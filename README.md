@@ -14,19 +14,17 @@ checkout each can access.
   English | <a href="README.zh-CN.md">简体中文</a> | <a href="README.fa.md">فارسی</a>
 </p>
 
-Build **[Rosterloom v0.1.0-preview.7](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.7)**
-for the current source-only preview. The tag points to commit `4ca2f57a`.
-Its application code passed the Debian build and package checks on Ubuntu 24.04
-amd64. With zero ACP agents selected, opening the council leaves eligibility
-checks idle. **Check eligibility** checks the agent you click. Linked chats
-with a valid council show all six role controls, including with zero agents
-selected.
+Build **[Rosterloom v0.1.0-preview.9](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.9)**
+for the current source-only preview. The application code passed strict
+preflight and Debian package verification on Ubuntu 24.04 amd64 with all 27
+release features enabled. This preview includes retained ACP checkout recovery
+and a collapsible Usage limits section for Claude Code, Antigravity CLI, and
+Muse Code.
 
-**For the preview.7 release profile, use the signed OpenAI amd64 package
-`26.1123.101703` and its archived signed index.** Follow the archive steps
-before running either build command. The current upstream desktop bundle
-needs compatibility work for the release profile.
-[Build preview.7 with the archived package](docs/build-ubuntu-24.04.md#build-preview7-with-the-archived-openai-package)
+The verified OpenAI input is the signed amd64 package `26.1201.41126`.
+Use the standard build steps while the stable index lists that version. If
+the index has moved, use the package and its matching signed archive metadata.
+[Build preview.9 with the archived package](docs/build-ubuntu-24.04.md#build-preview9-with-the-archived-openai-package)
 OpenAI publishes signed Linux packages for amd64 and arm64.
 Rosterloom on arm64 and the inherited recipes for other distributions remain
 unverified. Gentoo and Nix/NixOS are unsupported.
@@ -59,7 +57,7 @@ Start with Git installed (`sudo apt install git` if needed), then clone the
 preview tag.
 
 ```sh
-git clone --branch v0.1.0-preview.7 --single-branch https://github.com/ashokallu/rosterloom.git
+git clone --branch v0.1.0-preview.9 --single-branch https://github.com/ashokallu/rosterloom.git
 cd rosterloom
 ```
 
