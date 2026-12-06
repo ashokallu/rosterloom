@@ -12,11 +12,16 @@ assignment. A new assignment, stale workspace, or cold or unknown prompt cache
 does not by itself require a new provider session. Create one only when the
 owner requests it or no suitable supported existing session can take the work.
 
-Before sending to a resumed workhorse, check the exact session's eligibility,
-idle state, and prior delivery. Continue in its retained checkout and give
-it Main's committed revision for comparison. Ask it to explain any relevant
-differences and explicitly request a refresh if it needs one. Refresh only
-when authorized and when the host can preserve existing work.
+Before resuming an isolated workhorse or sending it another assignment,
+check the exact session's eligibility, activity, prior delivery, and checkout
+against the committed source tip. Use the
+[checkout refresh procedure](session-continuity.md#refresh-a-stale-isolated-checkout-before-a-follow-up)
+when it is behind. Preserve the earlier edits, verify the refreshed revision,
+and only then release the assignment. When the host starts a workspace-only
+repair, observe the same session through repair and checkout verification.
+An original assignment held for repair is still pending. Reconcile its exact
+delivery before retrying, and keep it held while the host reports an unfinished
+repair or an unverified checkout.
 
 Refresh updates the existing workspace; unrelated
 untracked or ignored files can remain, and a non-fast-forward or conflicting

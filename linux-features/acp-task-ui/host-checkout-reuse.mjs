@@ -525,7 +525,7 @@ export async function computeRetainedWorktreeStateDigest(worktreePath, inventory
 // remain a separate prerequisite for the successor.
 export async function captureRetainedWorktreeStateDigest(worktreePath, worktree, collectInventory) {
   const baseline = {
-    schema: 1, head: worktree.baseHead, states: {}, indexStates: {}, inputDigests: {},
+    schema: 1, head: worktree.scopedHead ?? worktree.baseHead, states: {}, indexStates: {}, inputDigests: {},
     ignoredPrefixes: [], rootIdentity: worktree.rootIdentity,
   };
   const inventory = await collectInventory(worktreePath, baseline, {
@@ -1010,10 +1010,10 @@ export function createCheckoutReuseInspector({
     }
     if (rootIdentity !== worktree.rootIdentity)
       return { error: "retained checkout directory identity changed during verification", code: "checkout_verification_failed" };
-    const inventoryBaseHead = priorLock.inventoryBaseHead ?? worktree.baseHead;
+    const inventoryBaseHead = priorLock.scopedRefresh?.head ?? priorLock.inventoryBaseHead ?? worktree.scopedHead ?? worktree.baseHead;
     // Owner manual no-prompt same-child as-is reopen opens the worktree
     // as-is: skip baseline ancestry, diff/inventory and conflict policing.
-    if (!isManualSameChildAsIsReopen && inventoryBaseHead !== worktree.baseHead) {
+    if (!isManualSameChildAsIsReopen && inventoryBaseHead !== (worktree.scopedHead ?? worktree.baseHead)) {
       try { await isolatedGit(worktree.path, ['merge-base', '--is-ancestor', inventoryBaseHead, 'HEAD']); }
       catch { return { error: 'the refreshed workspace baseline is not an ancestor of the retained checkout',
         code: 'retained_work_invalid' }; }
@@ -1087,7 +1087,7 @@ export function createCheckoutReuseInspector({
       parentTaskId: priorChild.parentTaskId, creatorChildId, worktreePath: worktree.path,
     });
     if (!checkedLock || checkedLock.activeChildId !== priorId ||
-        (checkedLock.inventoryBaseHead ?? checkedLock.baseHead) !== inventoryBaseHead)
+        (checkedLock.scopedRefresh?.head ?? checkedLock.inventoryBaseHead ?? worktree.scopedHead ?? checkedLock.baseHead) !== inventoryBaseHead)
       return { error: 'workspace ownership or its refreshed baseline changed during inspection',
         code: 'checkout_ownership_fenced' };
     if (ownResumeReservation && retainedStateDigest !== earlyLock.sameChildResume.retainedStateDigest)

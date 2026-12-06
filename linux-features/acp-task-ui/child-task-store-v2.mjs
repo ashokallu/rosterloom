@@ -3065,7 +3065,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       throw error;
     }
   });
-  for (const method of ['recordActivity','setBinding','setProgress','setUsageLive','setOutputFolder','setWorktree','setWorktreeState','markResumeContact','markResumeOpen']) api[method] = locked(legacy[method]);
+  for (const method of ['recordActivity','setBinding','setProgress','setUsageLive','setOutputFolder','setWorktree','setWorktreeState','markResumeContact','markResumeOpen','settleStoppedWorkspaceResume']) api[method] = locked(legacy[method]);
   api.setStatus = withCheckoutReservations(locked(legacy.setStatus));
   // The paged read returns the message total and the head of the same
   // journal snapshot as the page. A consumer that certifies a head needs the

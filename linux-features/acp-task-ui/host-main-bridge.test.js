@@ -84,6 +84,31 @@ test("the ACP-off host loads only the stored activity reader", async t => {
   assert.equal((await route("send", { conversationId: "task" })).ok, false);
 });
 
+test("project branch metadata answers while ACP is off and never starts the router", async t => {
+  const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-off-branch-"));
+  t.after(() => fs.rm(feature, { recursive: true, force: true }));
+  await fs.writeFile(path.join(feature, "host-council-defaults.mjs"),
+    'export async function projectCouncilPresence(p){return {present:false,gitCheckout:true,projectBranch:"topic/"+p.projectRoot.split("/").pop(),branchState:"branch"}}');
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"),
+    'export async function createStoredAcpActivityReader(){return {}};\nexport async function createAcpChildTaskRouter(){throw Error("router must not start")};');
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+    require(name) {
+      if (name === "electron") return { app: { on() {}, quit() {} } };
+      if (name === "node:module") return {};
+      return require(name);
+    } };
+  sandbox.require.cache = {};
+  const script = new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+  script.runInNewContext(sandbox);
+  const result = await sandbox.__codexLinuxAcpHostRouteV1("projectCouncilPresence", { projectRoot: "/work/proj" });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.json.projectBranch, "topic/proj");
+  assert.equal(result.json.branchState, "branch");
+  assert.equal((await sandbox.__codexLinuxAcpHostRouteV1("send", { conversationId: "task" })).ok, false,
+    "the ACP-off gate still refuses agent work");
+});
+
 test("both ACP bridges preserve exact-turn interruption while ACP is off", async t => {
   const { rendererBridgeSource } = require("./host-renderer-bridge.js");
   const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-off-control-"));
@@ -163,6 +188,27 @@ test("both ACP bridges preserve exact-turn interruption while ACP is off", async
   assert.equal(result.sessionRetained, true);
   assert.equal((await bridge.read(scope)).liveInterruptControl, undefined);
   assert.match((await route("send", scope)).error, /ACP is off/);
+});
+
+test("native usage checks require the exact current grant before invoking the host", async t => {
+  const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-usage-host-"));
+  t.after(() => fs.rm(feature, { recursive: true, force: true }));
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"),
+    'export async function createAcpChildTaskRouter(){return {route:async(action)=>({ok:true,json:{action,committed:action==="grantCommit"}}),shutdown:async()=>({confirmedEmpty:true})}}');
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+    require(name) { if (name === "electron") return { app: { on() {}, quit() {} } }; if (name === "node:module") return {}; return require(name); } };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  await route("setAcpStartupEnabled", { enabled: true });
+  await route("eligibleAgents", {});
+  const current = { conversationId: "thread", sourceThreadId: "thread", sourceTurnId: "turn",
+    sourceHostId: "local", agentKind: "claude-code" };
+  assert.equal((await route("codexProviderUsage", current)).ok, false);
+  await route("grantCommit", { threadId: "thread", turnId: "turn", agentConfigs: [{}] });
+  assert.equal((await route("codexProviderUsage", { ...current, sourceTurnId: "older-turn" })).ok, false);
+  assert.equal((await route("codexProviderUsage", current)).json.action, "codexProviderUsage");
 });
 
 test("turning ACP off refuses Autopilot native control and re-enabling while off", async t => {

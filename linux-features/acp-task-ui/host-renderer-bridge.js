@@ -311,7 +311,7 @@ return json?.conversationId===conversationId&&typeof json.enabled==="boolean"&&(
 function call(action,params){
 var storedRead=action==="turnHistory"||(!acpStartupEnabled&&acpGlobalStartupPending()===null&&
   (action==="read"||(action==="list"&&params?.grantOnly!==true)));
-if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder"].includes(action))
+if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence"].includes(action))
 return Promise.resolve({ok:false,error:"ACP is off; enable it to use the council"});
 var preparing=action==="prepareGrant";
 if(preparing)foregroundGrantRequests++;
@@ -1028,7 +1028,7 @@ var projectRoot=firstText(payload&&payload.projectRoot);
 if(projectRoot===null||projectRoot.length>4096||projectRoot.charAt(0)!=="/"||/[\\0\\r\\n]/.test(projectRoot))return Promise.resolve(bridgeError("an absolute project directory is required"));
 if(typeof ROUTES.projectCouncilPresence!=="string")return Promise.resolve(bridgeError("project council status is unavailable"));
 return call("projectCouncilPresence",{projectRoot:projectRoot}).then(function(result){
-return result.ok&&typeof result.json?.present==="boolean"?{present:result.json.present,gitCheckout:result.json.gitCheckout===true,projectBranch:firstText(result.json.projectBranch)}:bridgeError(result.error||"project council status is unavailable");
+return result.ok&&typeof result.json?.present==="boolean"?{present:result.json.present,gitCheckout:result.json.gitCheckout===true,projectBranch:firstText(result.json.projectBranch),branchState:["branch","detached","unavailable"].includes(result.json.branchState)?result.json.branchState:null}:bridgeError(result.error||"project council status is unavailable");
 });
 },
 refreshAgentModels:function(payload){
@@ -1092,6 +1092,19 @@ return{refreshed:true,kind:kind};
 }).then(function(outcome){if(modelRefreshes[kind]===pending){delete modelRefreshes[kind];delete modelRefreshKeys[kind];delete modelRefreshModes[kind];}return outcome;},function(error){if(modelRefreshes[kind]===pending){delete modelRefreshes[kind];delete modelRefreshKeys[kind];delete modelRefreshModes[kind];}var outcome=modelFailure(describe(error));return outcome;});
 modelRefreshes[kind]=pending;modelRefreshKeys[kind]=refreshKey;modelRefreshModes[kind]=background?"background":automaticRefresh?"automatic":"manual";
 return modelRefreshes[kind];
+},
+checkProviderUsage:function(payload){
+var kind=firstText(payload&&payload.kind);
+if(!["claude-code","agy"].includes(kind)||typeof ROUTES.checkProviderUsage!=="string")return Promise.resolve(bridgeError("Usage limits are unavailable"));
+return call("checkProviderUsage",{kind:kind});
+},
+openClaudeSignIn:function(){
+if(typeof ROUTES.openClaudeSignIn!=="string")return Promise.resolve(bridgeError("Claude sign-in is unavailable"));
+return call("openClaudeSignIn",{});
+},
+checkClaudeSignIn:function(){
+if(typeof ROUTES.checkClaudeSignIn!=="string")return Promise.resolve(bridgeError("Claude sign-in status is unavailable"));
+return call("checkClaudeSignIn",{});
 },
 refreshAgentAuth:function(payload){
 var kind=firstText(payload&&payload.kind);

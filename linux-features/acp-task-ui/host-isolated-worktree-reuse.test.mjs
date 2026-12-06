@@ -2,7 +2,7 @@
 // and read-only main checkout reviewer window stability.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, mkdir, writeFile, readFile, rm, stat, symlink, truncate } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, symlink, truncate } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
@@ -75,7 +75,7 @@ test('an idle workhorse refreshes its workspace before a follow-up without creat
   fx.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'integrate');
   const nextHead = fx.git('rev-parse', 'HEAD');
   const follow = await fx.invokeNativeSend({ childId: first.body.childId, agentKind: 'muse', modelId: fx.museSeat.model,
-    originHead: nextHead, sourceRevision: nextHead, refreshWorkspace: true,
+    originHead: nextHead, sourceRevision: nextHead,
     intentId: 'refresh-follow-up', writeScope: { prefixes: ['src/app.js'] },
     message: 'Continue on the integrated project revision' });
   assert.equal(follow.ok, true, follow.body.error);
@@ -123,7 +123,7 @@ test('an idle workhorse refreshes its workspace before a follow-up without creat
   assert.equal(admission.started, true, JSON.stringify(admission));
   try {
     const replay = await fx.invokeNativeSend({ childId: first.body.childId, agentKind: 'muse', modelId: fx.museSeat.model,
-      originHead: nextHead, sourceRevision: nextHead, refreshWorkspace: true,
+      originHead: nextHead, sourceRevision: nextHead,
       intentId: 'refresh-follow-up', writeScope: { prefixes: ['src/app.js'] },
       message: 'Continue on the integrated project revision' });
     assert.equal(replay.ok, true, replay.body.error);
@@ -931,4 +931,341 @@ test('late output during a failed writer handoff keeps its checkout held', async
   assert.ok(prior.outputReconciliation || prior.durableOutput?.invalidated,
     'late output must leave a durable output hold');
   assert.equal(fx.observedSessions.length, sessions, 'no successor may start while output is unresolved');
+});
+
+for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'cancelled repair']) {
+  test('retained workspace conflict holds the original until repair verification for ' + mode, async t => {
+    const fx = await createReuseFixture(t);
+    const scope = { prefixes: ['.'] };
+    const prompts = [];
+    let worktree;
+    let settleBusy;
+    let signalBusy;
+    const busy = new Promise(resolve => { signalBusy = resolve; });
+    const busyGate = new Promise(resolve => { settleBusy = resolve; });
+    t.after(settleBusy);
+    let sourceHead;
+    const original = 'Continue the authorized work after preparation.';
+    const tail = 'Continue after the earlier queued task.';
+    const remainsHeld = ['failed verification', 'source drift', 'cancelled repair'].includes(mode);
+    const gitInTarget = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' }).trim();
+    fx.sessionHooks.museSend = async req => {
+      worktree = req.target;
+      prompts.push({ text: req.text, sessionId: req.sessionId, connectionId: req.connectionId });
+      if (prompts.length === 1) await writeFile(path.join(worktree, 'p00-overlap.txt'), 'retained local work\n');
+      if (req.text === 'Occupy the retained session.') {
+        signalBusy();
+        await busyGate;
+      }
+      if (req.text.startsWith('Workspace repair only.') && mode === 'cancelled repair')
+        return { turnComplete: false, sessionClosed: true, cancelled: true, cleanupComplete: true, messages: [] };
+      if (req.text.startsWith('Workspace repair only.') && mode !== 'failed verification') {
+        assert.ok(req.text.includes(sourceHead));
+        assert.ok(!req.text.includes(original));
+        await writeFile(path.join(worktree, 'p00-retained.txt'), await readFile(path.join(worktree, 'p00-overlap.txt')));
+        await rm(path.join(worktree, 'p00-overlap.txt'));
+        gitInTarget('merge', '--ff-only', sourceHead);
+        if (mode === 'source drift') {
+          await writeFile(path.join(fx.source, 'p00-drift.txt'), 'later source revision\n');
+          fx.git('add', 'p00-drift.txt');
+          fx.git('commit', '-qm', 'drift during repair');
+        }
+      }
+      return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: req.jobId,
+        messages: [{ actor: 'agent', messageId: 'p00-agent-' + prompts.length, text: 'Fixture turn complete.' }] };
+    };
+
+    const start = await fx.invokeNativeSend({ agentKind: 'muse', modelId: fx.museSeat.model,
+      intentId: 'p00-start', writeScope: scope, message: 'Establish the retained writer.' });
+    assert.equal(start.ok, true, start.body?.code);
+    const childId = start.body.childId;
+    const continuing = { childId, agentKind: 'muse', modelId: fx.museSeat.model, writeScope: scope };
+    let busySend;
+    try {
+      if (mode === 'queued') {
+        busySend = fx.invokeNativeSend({ ...continuing, intentId: 'p00-busy', message: 'Occupy the retained session.' });
+        await busy;
+      }
+      await writeFile(path.join(fx.source, 'p00-overlap.txt'), 'updated source work\n');
+      fx.git('add', 'p00-overlap.txt');
+      fx.git('commit', '-qm', 'advance source into an untracked collision');
+      sourceHead = fx.git('rev-parse', 'HEAD');
+      const originalRequest = { ...continuing, originHead: sourceHead, sourceRevision: mode === 'queued' ? fx.head : sourceHead,
+        intentId: 'p00-original', message: original };
+      const originalSend = fx.invokeNativeSend({ ...originalRequest, ...(mode === 'queued' ? { completion: 'accepted' } : {}) });
+      if (mode === 'queued') {
+        const receipt = await Promise.race([originalSend, new Promise(resolve => {
+          const timer = setTimeout(() => resolve({ body: { code: 'fixture_queue_admission_timeout' } }), 3500);
+          timer.unref();
+        })]);
+        if (receipt.body.queued !== true) {
+          settleBusy();
+          assert.fail(receipt.body.error ?? receipt.body.code ?? 'fixture_queue_ack_missing');
+        }
+        const tailReceipt = await fx.invokeNativeSend({ ...originalRequest, intentId: 'p00-tail', message: tail, completion: 'accepted' });
+        assert.equal(tailReceipt.body.queued, true);
+        assert.equal(prompts.length, 2);
+        settleBusy();
+        await busySend;
+        const deadline = Date.now() + 16000;
+        let delivered = false;
+        let queue;
+        while (!delivered && Date.now() < deadline) {
+          const snapshot = await fx.host.read({ conversationId: fx.selection.conversationId, childId });
+          queue = snapshot.json?.followUps;
+          delivered = queue?.draining === false && [receipt.body.messageId, tailReceipt.body.messageId].every(messageId =>
+            queue.recent.some(item => item.messageId === messageId && item.state === 'delivered'));
+          if (!delivered) await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        if (!delivered) {
+          const kinds = prompts.map(({ text }) => text === original ? 'original' : text === tail ? 'tail' :
+            text.startsWith('Workspace repair only.') ? 'repair' : 'other');
+          const states = [receipt.body.messageId, tailReceipt.body.messageId].map(id => {
+            const row = [...(queue?.items ?? []), ...(queue?.recent ?? [])].find(entry => entry.messageId === id);
+            const reason = row?.reason ?? '';
+            return [row?.state ?? 'missing', row?.delivery ?? 'missing', /authoriz|grant|revok/.test(reason),
+              /scope/.test(reason), /session|binding/.test(reason), /workspace|repair/.test(reason)].join('/');
+          });
+          assert.fail(['queued_repair_unreleased', ...kinds, ...states].join(' '));
+        }
+        assert.ok(prompts.findIndex(prompt => prompt.text === original) < prompts.findIndex(prompt => prompt.text === tail));
+      } else {
+        const result = await originalSend;
+        assert.equal(result.ok, !remainsHeld, result.body?.code ?? 'fixture_send_receipt_missing');
+      }
+
+      const repairs = prompts.filter(prompt => prompt.text.startsWith('Workspace repair only.'));
+      assert.equal(repairs.length, 1);
+      assert.equal(repairs[0].sessionId, prompts[0].sessionId);
+      assert.equal(repairs[0].connectionId, prompts[0].connectionId);
+      assert.equal(gitInTarget('show', 'stash@{0}^3:p00-overlap.txt'), 'retained local work');
+      if (remainsHeld) {
+        assert.equal(prompts.filter(prompt => prompt.text === original).length, 0);
+        const retained = mode === 'source drift' ? 'p00-retained.txt' : 'p00-overlap.txt';
+        assert.equal(await readFile(path.join(worktree, retained), 'utf8'), 'retained local work\n');
+      } else {
+        assert.equal(prompts.filter(prompt => prompt.text === original).length, 1);
+        assert.ok(prompts.findIndex(prompt => prompt.text === original) > prompts.indexOf(repairs[0]));
+        assert.equal(gitInTarget('rev-parse', 'HEAD'), sourceHead);
+        assert.equal(await readFile(path.join(worktree, 'p00-retained.txt'), 'utf8'), 'retained local work\n');
+      }
+      await fx.invokeNativeSend({ ...originalRequest, ...(mode === 'queued' ? { completion: 'accepted' } : {}) });
+      assert.equal(prompts.filter(prompt => prompt.text.startsWith('Workspace repair only.')).length, 1);
+      assert.equal(prompts.filter(prompt => prompt.text === original).length, remainsHeld ? 0 : 1);
+    } finally {
+      settleBusy();
+      if (busySend) await busySend.catch(() => {});
+      if (mode === 'queued') await fx.host.shutdown();
+    }
+  });
+}
+
+test('owner follow-up and Compact now refresh the retained granted checkout', async t => {
+  const fx = await createReuseFixture(t);
+  const conversationId = fx.selection.conversationId;
+  const prompts = [];
+  let expectedHead = fx.head;
+  fx.sessionHooks.museSend = async request => {
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: request.target, encoding: 'utf8' }).trim();
+    assert.equal(head, expectedHead);
+    prompts.push(request.text);
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+      messages: [{ actor: 'agent', messageId: 'owner-freshness-' + prompts.length, text: 'Fixture turn complete.' }] };
+  };
+  const start = await fx.host.startGrantedChild({ conversationId, agentKind: 'muse', message: 'Start from the owner panel.' });
+  assert.equal(start.ok, true, start.code);
+  const childId = start.json.childId;
+  const before = (await fx.host.read({ conversationId, childId })).json.child;
+  assert.equal(before.projectRoot ?? null, null);
+  const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+  const key = { parentTaskId: conversationId, creatorChildId: childId, worktreePath: before.target };
+  const oldLock = await ledger.readCheckoutOwnership(key);
+  await ledger.setCheckoutRefreshFence({ ...key, childId, id: 'interrupted-pre-marker', acquire: true,
+    expectedEpoch: oldLock.ownerEpoch, expectedWriterBindingDigest: writerBindingFingerprint(oldLock.writerBinding) });
+  const advance = async name => {
+    await writeFile(path.join(fx.source, name), 'source update\n');
+    fx.git('add', name);
+    fx.git('commit', '-qm', 'advance the owner project');
+    expectedHead = fx.git('rev-parse', 'HEAD');
+  };
+  await advance('owner-follow-up.txt');
+  const follow = await fx.host.sendGrantedFollowUp({ conversationId, childId, message: 'Continue from the owner panel.' });
+  assert.equal(follow.ok, true, follow.code);
+  assert.equal((await ledger.readCheckoutOwnership(key)).workspaceRefreshId, null);
+  await advance('owner-compact.txt');
+  const compact = await fx.host.sendGrantedFollowUp({ conversationId, childId, message: '/compact', compactNow: true });
+  assert.equal(compact.ok, true, compact.code);
+  assert.deepEqual(prompts.slice(1), ['Continue from the owner panel.', '/compact']);
+  const after = (await fx.host.read({ conversationId, childId })).json.child;
+  assert.equal(after.binding.sessionId, before.binding.sessionId);
+  assert.equal(after.worktree.ownerEpoch, before.worktree.ownerEpoch);
+});
+
+for (const fault of ['none', 'backup', 'outside scope']) {
+  test('narrow repair verifies upstream delta and host backup custody with ' + fault, async t => {
+    const fx = await createReuseFixture(t);
+    const scope = { prefixes: ['p00'] };
+    const prompts = [];
+    let targetHead;
+    let checkout;
+    const bundleRoot = path.join(fx.rootDir, 'workspace-repair-backups');
+    const git = (...args) => execFileSync('git', args, { cwd: checkout, encoding: 'utf8' }).trim();
+    fx.sessionHooks.museSend = async request => {
+      checkout = request.target;
+      prompts.push(request.text);
+      if (prompts.length === 1) {
+        await mkdir(path.join(checkout, 'p00'));
+        await writeFile(path.join(checkout, 'p00', 'overlap.txt'), 'saved user work\n');
+      } else if (request.text.startsWith('Workspace repair only.')) {
+        git('stash', 'drop');
+        await rm(path.join(checkout, 'p00', 'overlap.txt'));
+        git('merge', '--ff-only', targetHead);
+        if (fault === 'backup') {
+          const [folder] = await readdir(bundleRoot);
+          await truncate(path.join(bundleRoot, folder, 'saved.bundle'), 16);
+        } else if (fault === 'outside scope') {
+          await writeFile(path.join(checkout, 'outside-p00.txt'), 'writer edit outside the scope\n');
+        }
+      }
+      return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+        messages: [{ actor: 'agent', messageId: 'narrow-repair-' + prompts.length, text: 'Fixture turn complete.' }] };
+    };
+    const start = await fx.invokeNativeSend({ agentKind: 'muse', modelId: fx.museSeat.model,
+      intentId: 'narrow-start', writeScope: scope, message: 'Start a narrow writer.' });
+    assert.equal(start.ok, true);
+    await mkdir(path.join(fx.source, 'p00'));
+    await writeFile(path.join(fx.source, 'p00', 'overlap.txt'), 'committed incoming work\n');
+    await writeFile(path.join(fx.source, 'outside-p00.txt'), 'committed outside prefix\n');
+    fx.git('add', 'p00', 'outside-p00.txt');
+    fx.git('commit', '-qm', 'incoming scope and outside prefix');
+    targetHead = fx.git('rev-parse', 'HEAD');
+    const params = { childId: start.body.childId, agentKind: 'muse', modelId: fx.museSeat.model, writeScope: scope,
+      originHead: targetHead, sourceRevision: targetHead, intentId: 'narrow-follow', message: 'Original scoped follow-up.' };
+    const result = await fx.invokeNativeSend(params);
+    assert.equal(result.ok, fault === 'none', result.body?.code);
+    assert.equal(prompts.filter(prompt => prompt.startsWith('Workspace repair only.')).length, 1);
+    assert.equal(prompts.includes(params.message), fault === 'none');
+    await fx.invokeNativeSend(params);
+    assert.equal(prompts.filter(prompt => prompt === params.message).length, fault === 'none' ? 1 : 0);
+    if (fault === 'none') {
+      const [folder] = await readdir(bundleRoot);
+      const file = path.join(bundleRoot, folder, 'saved.bundle');
+      const [head, ref] = git('bundle', 'list-heads', file).split(' ');
+      git('fetch', '--no-write-fetch-head', file, ref);
+      assert.equal(git('show', head + '^3:p00/overlap.txt'), 'saved user work');
+    }
+  });
+}
+
+test('failed backup publishes no repair lease and allows an authorized retry', async t => {
+  const fx = await createReuseFixture(t);
+  let sends = 0;
+  let repairTurns = 0;
+  let checkout;
+  let sourceHead;
+  fx.sessionHooks.museSend = async request => {
+    checkout = request.target;
+    sends++;
+    if (sends === 1) await writeFile(path.join(checkout, 'backup-collision.txt'), 'retained before backup\n');
+    if (request.text.startsWith('Workspace repair only.')) {
+      repairTurns++;
+      await rm(path.join(checkout, 'backup-collision.txt'));
+      execFileSync('git', ['merge', '--ff-only', sourceHead], { cwd: checkout, stdio: 'ignore' });
+    }
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+      messages: [{ actor: 'agent', messageId: 'backup-fixture-' + sends, text: 'Fixture turn complete.' }] };
+  };
+  const scope = { prefixes: ['.'] };
+  const start = await fx.invokeNativeSend({ agentKind: 'muse', modelId: fx.museSeat.model,
+    intentId: 'backup-start', writeScope: scope, message: 'Start the retained checkout.' });
+  assert.equal(start.ok, true);
+  await writeFile(path.join(fx.source, 'backup-collision.txt'), 'incoming source\n');
+  fx.git('add', 'backup-collision.txt');
+  fx.git('commit', '-qm', 'advance into a collision');
+  sourceHead = fx.git('rev-parse', 'HEAD');
+  const unavailable = path.join(fx.rootDir, 'workspace-repair-backups');
+  await writeFile(unavailable, 'fixture blocks the host backup directory');
+  const childId = start.body.childId;
+  const params = { childId, agentKind: 'muse', modelId: fx.museSeat.model, writeScope: scope,
+    originHead: sourceHead, sourceRevision: sourceHead, intentId: 'backup-follow', message: 'Continue the task.' };
+  const failed = await fx.invokeNativeSend(params);
+  assert.equal(failed.ok, false);
+  assert.equal(sends, 1);
+  const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+  const lock = await ledger.readCheckoutOwnership({ parentTaskId: fx.selection.conversationId,
+    creatorChildId: childId, worktreePath: checkout });
+  assert.equal(lock.workspaceRepair ?? null, null);
+  assert.equal(await readFile(path.join(checkout, 'backup-collision.txt'), 'utf8'), 'retained before backup\n');
+
+  await rm(unavailable);
+  assert.equal((await fx.invokeNativeSend({ ...params, intentId: 'backup-follow-retry' })).ok, true);
+  assert.equal(repairTurns, 1);
+  assert.equal(sends, 3);
+  assert.equal((await fx.invokeNativeSend(params)).ok, false);
+  assert.equal(sends, 3);
+});
+
+test('a transient branch hold re-arms the exact queued task ahead of later work', async t => {
+  const fx = await createReuseFixture(t);
+  const prompts = [];
+  let signalBusy, settleBusy, busySend;
+  const busy = new Promise(resolve => { signalBusy = resolve; });
+  const gate = new Promise(resolve => { settleBusy = resolve; });
+  const scope = { prefixes: ['.'] };
+  fx.sessionHooks.museSend = async request => {
+    prompts.push(request.text);
+    if (request.text === 'Keep the session occupied.') {
+      signalBusy();
+      await gate;
+    }
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+      messages: [{ actor: 'agent', messageId: 'branch-hold-' + prompts.length, text: 'Fixture turn complete.' }] };
+  };
+  const start = await fx.invokeNativeSend({ agentKind: 'muse', modelId: fx.museSeat.model,
+    intentId: 'branch-start', writeScope: scope, message: 'Start the retained checkout.' });
+  assert.equal(start.ok, true);
+  const childId = start.body.childId;
+  const base = { childId, agentKind: 'muse', modelId: fx.museSeat.model, writeScope: scope };
+  const conversationId = fx.selection.conversationId;
+  const waitFor = async predicate => {
+    const deadline = Date.now() + 20000;
+    do {
+      const snapshot = await fx.host.read({ conversationId, childId });
+      if (predicate(snapshot.json?.followUps)) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } while (Date.now() < deadline);
+    assert.fail('workspace_queue_state_not_observed');
+  };
+  try {
+    busySend = fx.invokeNativeSend({ ...base, intentId: 'branch-busy', message: 'Keep the session occupied.' });
+    await busy;
+    const branch = fx.git('symbolic-ref', '--short', 'HEAD');
+    await writeFile(path.join(fx.source, 'branch-update.txt'), 'committed source\n');
+    fx.git('add', 'branch-update.txt');
+    fx.git('commit', '-qm', 'advance the recorded source branch');
+    const originHead = fx.git('rev-parse', 'HEAD');
+    const queued = { ...base, originHead, sourceRevision: fx.head, completion: 'accepted' };
+    const original = { ...queued, intentId: 'branch-held', message: 'First queued task.' };
+    const first = await fx.invokeNativeSend(original);
+    const tail = await fx.invokeNativeSend({ ...queued, intentId: 'branch-tail', message: 'Later queued task.' });
+    assert.equal(first.body.queued, true);
+    assert.equal(tail.body.queued, true);
+    fx.git('switch', '-c', 'temporarily-selected');
+    settleBusy();
+    await busySend;
+    await waitFor(queue => queue?.items?.[0]?.messageId === first.body.messageId && queue.items[0].state === 'held');
+    assert.equal(prompts.length, 2);
+    fx.git('switch', branch);
+    const trigger = await fx.invokeNativeSend({ ...queued, intentId: 'branch-trigger', message: 'Trigger after returning to the source branch.' });
+    assert.equal(trigger.body.queued, true);
+    await waitFor(queue => queue?.draining === false && [first.body.messageId, tail.body.messageId, trigger.body.messageId]
+      .every(messageId => queue.recent.some(row => row.messageId === messageId && row.state === 'delivered')));
+    assert.deepEqual(prompts.slice(2), [original.message, 'Later queued task.', 'Trigger after returning to the source branch.']);
+    await fx.invokeNativeSend(original);
+    assert.equal(prompts.filter(prompt => prompt === original.message).length, 1);
+  } finally {
+    settleBusy();
+    if (busySend) await busySend.catch(() => {});
+    await fx.host.shutdown();
+  }
 });

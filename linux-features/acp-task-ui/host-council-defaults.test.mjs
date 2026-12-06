@@ -28,7 +28,7 @@ test('project metadata reports the checked-out branch before any council files e
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   execFileSync('git', ['init', '--quiet', '--initial-branch=feature/picker', root]);
   assert.deepEqual(await projectCouncilPresence({ projectRoot: root }),
-    { present: false, gitCheckout: true, projectBranch: 'feature/picker' });
+    { present: false, gitCheckout: true, projectBranch: 'feature/picker', branchState: 'branch' });
   execFileSync('git', ['-C', root, 'symbolic-ref', 'HEAD', 'refs/heads/other-branch']);
   assert.equal((await projectCouncilPresence({ projectRoot: root })).projectBranch, 'other-branch');
 });
@@ -43,7 +43,21 @@ test('council directory presence is advisory and needs neither a Git repo nor co
   fs.symlinkSync(root, path.join(root, '.codex-council'));
   assert.deepEqual(await projectCouncilPresence({ projectRoot: root }), { present: false, gitCheckout: false });
   fs.mkdirSync(path.join(root, ".git"));
-  assert.deepEqual(await projectCouncilPresence({ projectRoot: root }), { present: false, gitCheckout: true });
+  // A .git that Git cannot read is a checkout whose branch is unavailable, not a detached HEAD.
+  assert.deepEqual(await projectCouncilPresence({ projectRoot: root }),
+    { present: false, gitCheckout: true, branchState: 'unavailable' });
+});
+
+test('a detached HEAD is reported as detached, never as an unknown or invented branch', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-council-detached-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.test', ...args], { encoding: 'utf8' }).trim();
+  execFileSync('git', ['init', '--quiet', '--initial-branch=main', root]);
+  git('commit', '--allow-empty', '-q', '-m', 'one');
+  git('checkout', '-q', '--detach');
+  const result = await projectCouncilPresence({ projectRoot: root });
+  assert.deepEqual(result, { present: false, gitCheckout: true, branchState: 'detached' });
+  assert.equal('projectBranch' in result, false);
 });
 
 test('active council requires an exact selected model while off roles keep dormant choices', () => {

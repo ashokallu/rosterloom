@@ -363,6 +363,15 @@ export function createChildTransferLedger({ rootDir } = {}) {
     if (Object.hasOwn(body, 'inventoryBaseHead') &&
         (typeof body.inventoryBaseHead !== 'string' || !COMMIT.test(body.inventoryBaseHead)))
       throw journalError('STORE_CORRUPT', 'Checkout refresh baseline is malformed');
+    if (body.scopedRefresh != null && !validScopedRefresh(body.scopedRefresh))
+      throw journalError('STORE_CORRUPT', 'Scoped checkout refresh is malformed');
+    if (body.workspaceRefreshId != null && !valid(body.workspaceRefreshId))
+      throw journalError('STORE_CORRUPT', 'Checkout refresh fence is malformed');
+    if (body.workspaceRepair != null && (!valid(body.workspaceRepair.id) ||
+        !COMMIT.test(body.workspaceRepair.sourceHead ?? '') ||
+        !Number.isSafeInteger(body.workspaceRepair.epoch) ||
+        !['pending', 'held', 'verified'].includes(body.workspaceRepair.state)))
+      throw journalError('STORE_CORRUPT', 'Checkout repair record is malformed');
     if (body.releasedIntentId != null && !valid(body.releasedIntentId))
       throw journalError('STORE_CORRUPT', 'Checkout release intent is malformed');
     if (body.priorReleasedIntentId != null && !valid(body.priorReleasedIntentId))
@@ -1267,24 +1276,118 @@ export function createChildTransferLedger({ rootDir } = {}) {
     const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
     return locked(() => readCheckoutLockRaw(key));
   }
+  function validScopedRefresh(checkpoint) {
+    return [checkpoint?.sourceHead, checkpoint?.subtreeOid, checkpoint?.head]
+      .every(value => typeof value === 'string' && COMMIT.test(value));
+  }
+
+  function assertWorkspaceCustody(lock, { childId, expectedEpoch, expectedWriterBindingDigest,
+    expectedScopeDigest, resumeAttemptId = null }) {
+    const current = resumeAttemptId === null ? lock?.state === 'active' :
+      lock?.state === 'reserved' && lock.reservedForChildId === childId && lock.sameChildResume?.attemptId === resumeAttemptId;
+    if (!current || lock.activeChildId !== childId || lock.ownerEpoch !== expectedEpoch ||
+        (expectedScopeDigest !== undefined && lock.scopeDigest !== expectedScopeDigest) || writerBindingProblem(lock.writerBinding) ||
+        writerBindingFingerprint(lock.writerBinding) !== expectedWriterBindingDigest)
+      throw journalError('CONFLICT', 'Checkout custody changed during workspace preparation');
+  }
+
+  async function setCheckoutRefreshFence({ parentTaskId, creatorChildId, worktreePath, id, acquire, refreshProof = null, ...custody }) {
+    if (!valid(id)) throw journalError('INVALID_INPUT', 'Invalid checkout refresh fence');
+    const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
+    return locked(async () => {
+      const lock = await readCheckoutLockRaw(key);
+      assertWorkspaceCustody(lock, custody);
+      if (acquire ? lock.workspaceRefreshId != null || lock.workspaceRepair?.state === 'pending' : lock.workspaceRefreshId !== id)
+        throw journalError('CONFLICT', 'Another checkout refresh or repair owns this checkout');
+      await writeCheckoutLock({ ...lock, workspaceRefreshId: acquire ? id : null,
+        workspaceRefreshBootId: acquire ? bootId : null, workspaceRefreshProof: acquire ? refreshProof : null,
+        updatedAt: new Date().toISOString() });
+    });
+  }
+
+  async function beginCheckoutRepair({ parentTaskId, creatorChildId, worktreePath, id, sourceHead, evidence, ...custody }) {
+    if (!valid(id) || !COMMIT.test(sourceHead ?? '') || !evidence ||
+        !COMMIT.test(evidence.checkoutHead ?? '') || !COMMIT.test(evidence.target ?? '') ||
+        !HASH.test(evidence.scopeDigest ?? '') || !evidence.baselineArtifact)
+      throw journalError('INVALID_INPUT', 'Invalid checkout repair');
+    const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
+    return locked(async () => {
+      const lock = await readCheckoutLockRaw(key);
+      assertWorkspaceCustody(lock, custody);
+      if (lock.workspaceRefreshId != null || ['pending', 'held'].includes(lock.workspaceRepair?.state) || lock.workspaceRepair?.id === id) return false;
+      await writeCheckoutLock({ ...lock, workspaceRepair: { id, sourceHead, epoch: custody.expectedEpoch,
+        state: 'pending', bootId, contactPossible: false, evidence },
+        updatedAt: new Date().toISOString() });
+      return true;
+    });
+  }
+
+  async function updateCheckoutRepair({ parentTaskId, creatorChildId, worktreePath, id, contact = false, settled = false, ...custody }) {
+    const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
+    return locked(async () => {
+      const lock = await readCheckoutLockRaw(key);
+      assertWorkspaceCustody(lock, custody);
+      const repair = lock.workspaceRepair;
+      if (repair?.id !== id || repair.state !== 'pending' || repair.bootId !== bootId)
+        throw journalError('CONFLICT', 'Checkout repair lease changed');
+      if (contact && repair.contactPossible) throw journalError('CONFLICT', 'Workspace repair contact is already possible');
+      const workspaceRepair = contact ? { ...repair, contactPossible: true } :
+        repair.contactPossible ? { ...repair, state: 'held', settled } : null;
+      await writeCheckoutLock({ ...lock, workspaceRepair, updatedAt: new Date().toISOString() });
+    });
+  }
+
+  // The caller has the exclusive host queue lease and has verified the
+  // recorded checkout. Crash recovery never starts or repeats a repair turn.
+  async function recoverCheckoutWorkspace({ parentTaskId, creatorChildId, worktreePath, childId,
+    expectedEpoch, expectedWriterBindingDigest, refreshId = null, repairId = null, verifyRefresh = null,
+    allowCurrentRefresh = false }) {
+    const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
+    return locked(async () => {
+      const lock = await readCheckoutLockRaw(key);
+      if (!lock || lock.activeChildId !== childId || lock.ownerEpoch !== expectedEpoch ||
+          writerBindingFingerprint(lock.writerBinding) !== expectedWriterBindingDigest)
+        throw journalError('CONFLICT', 'Checkout custody changed during recovery');
+      const patch = {};
+      if (refreshId !== null && lock.workspaceRefreshId === refreshId &&
+          (lock.workspaceRefreshBootId !== bootId || allowCurrentRefresh) && await verifyRefresh?.(lock) === true)
+        Object.assign(patch, { workspaceRefreshId: null, workspaceRefreshBootId: null, workspaceRefreshProof: null });
+      const repair = lock.workspaceRepair;
+      if (repairId !== null && repair?.id === repairId && repair.state === 'pending' && repair.bootId !== bootId)
+        patch.workspaceRepair = repair.contactPossible === false ? null : { ...repair, state: 'held', settled: false };
+      if (!Object.keys(patch).length) return false;
+      await writeCheckoutLock({ ...lock, ...patch, updatedAt: new Date().toISOString() });
+      return true;
+    });
+  }
+
   async function recordCheckoutRefresh({ parentTaskId, creatorChildId, worktreePath, childId,
-    expectedEpoch, expectedBaseHead, expectedWriterBindingDigest, head }) {
+    expectedEpoch, expectedBaseHead, expectedWriterBindingDigest, expectedScopeDigest, resumeAttemptId = null,
+    head, scopedRefresh = null, refreshId = null, repairId = null, repairedStateDigest = null, verifiedSourceHead = null }) {
     if (!valid(childId) || !Number.isSafeInteger(expectedEpoch) || expectedEpoch < 1 ||
         typeof expectedBaseHead !== 'string' || !COMMIT.test(expectedBaseHead) ||
         typeof head !== 'string' || !COMMIT.test(head) ||
-        typeof expectedWriterBindingDigest !== 'string' || !HASH.test(expectedWriterBindingDigest))
+        typeof expectedWriterBindingDigest !== 'string' || !HASH.test(expectedWriterBindingDigest) ||
+        (scopedRefresh !== null && (!validScopedRefresh(scopedRefresh) || scopedRefresh.head !== head)) ||
+        (repairedStateDigest !== null && !HASH.test(repairedStateDigest)) ||
+        (verifiedSourceHead !== null && !COMMIT.test(verifiedSourceHead)))
       throw journalError('INVALID_INPUT', 'Invalid checkout refresh baseline');
     const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
     return locked(async () => {
       const lock = await readCheckoutLockRaw(key);
-      if (!lock || lock.state !== 'active' || lock.activeChildId !== childId ||
-          lock.ownerEpoch !== expectedEpoch ||
-          (lock.inventoryBaseHead ?? lock.baseHead) !== expectedBaseHead ||
-          writerBindingProblem(lock.writerBinding) ||
-          writerBindingFingerprint(lock.writerBinding) !== expectedWriterBindingDigest)
+      assertWorkspaceCustody(lock, { childId, expectedEpoch, expectedWriterBindingDigest, expectedScopeDigest, resumeAttemptId });
+      if ((lock.inventoryBaseHead ?? lock.baseHead) !== expectedBaseHead || (lock.workspaceRefreshId ?? null) !== refreshId ||
+          (lock.workspaceRepair?.state === 'pending' && lock.workspaceRepair.id !== repairId) ||
+          (repairId !== null && (!['pending', 'held'].includes(lock.workspaceRepair?.state) ||
+            lock.workspaceRepair.id !== repairId || lock.workspaceRepair.epoch > expectedEpoch ||
+            !lock.workspaceRepair.evidence)))
         throw journalError('CONFLICT', 'Checkout ownership changed during workspace refresh');
-      if (lock.inventoryBaseHead === head) return lock;
-      const next = { ...lock, inventoryBaseHead: head, updatedAt: new Date().toISOString() };
+      const next = { ...lock, ...(scopedRefresh === null ? { inventoryBaseHead: head } : { scopedRefresh }),
+        ...(repairId === null ? {} : { workspaceRepair: { ...lock.workspaceRepair, state: 'verified',
+          verifiedSourceHead: verifiedSourceHead ?? lock.workspaceRepair.sourceHead } }),
+        ...(repairedStateDigest === null ? {} : { retainedStateDigest: repairedStateDigest,
+          ...(lock.sameChildResume ? { sameChildResume: { ...lock.sameChildResume, retainedStateDigest: repairedStateDigest } } : {}) }),
+        updatedAt: new Date().toISOString() };
       await writeCheckoutLock(next);
       return next;
     });
@@ -1294,6 +1397,7 @@ export function createChildTransferLedger({ rootDir } = {}) {
     return locked(async () => {
       const lock = await readCheckoutLockRaw(key);
       if (!lock) throw journalError('CONFLICT', 'Checkout ownership record is missing; the writer is fenced');
+      if (lock.workspaceRefreshId != null) throw journalError('CONFLICT', 'Checkout refresh is in progress');
       if (lock.state === 'reconciliation-required') {
         throw journalError('CONFLICT', 'Isolated checkout requires writer reconciliation before use');
       }
@@ -1366,7 +1470,8 @@ export function createChildTransferLedger({ rootDir } = {}) {
     const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
     return locked(async () => {
       const lock = await readCheckoutLockRaw(key);
-      if (!lock || lock.worktreePath !== worktreePath || lock.sourcePath !== sourcePath ||
+      if (!lock || lock.workspaceRefreshId != null || lock.workspaceRepair?.state === 'pending' ||
+          lock.worktreePath !== worktreePath || lock.sourcePath !== sourcePath ||
           lock.sourceBranch !== sourceBranch || lock.baseHead !== baseHead || lock.branch !== branch || lock.activeChildId !== childId ||
           lock.ownerEpoch !== expectedEpoch)
         throw journalError('CONFLICT', 'Same-child checkout identity or ownership changed');
@@ -1432,6 +1537,8 @@ export function createChildTransferLedger({ rootDir } = {}) {
     const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
     return locked(async () => {
       let lock = await readCheckoutLockRaw(key);
+      if (lock?.workspaceRefreshId != null || lock?.workspaceRepair?.state === 'pending')
+        throw journalError('CONFLICT', 'Checkout workspace refresh or repair is held');
       const now = new Date().toISOString();
       // A missing ownership record is not evidence that the previous writer
       // stopped. Fabricating `state: 'released'` here would let a successor take
@@ -1737,6 +1844,8 @@ export function createChildTransferLedger({ rootDir } = {}) {
     return locked(async () => {
       const lock = await readCheckoutLockRaw(key);
       if (!lock) return null;
+      if (lock.workspaceRefreshId != null || lock.workspaceRepair?.state === 'pending')
+        throw journalError('CONFLICT', 'Checkout workspace refresh or repair is held');
       if (expectedPrecontact !== null && (writerSessionAttempted !== false || lock.state !== 'reserved' || lock.sameChildResume ||
           lock.handoffContactPossible !== false || lock.activeChildId !== sourceChildId ||
           lock.reservedForChildId !== destinationChildId || lock.ownerEpoch !== expectedPrecontact.ownerEpoch ||
@@ -1887,7 +1996,7 @@ export function createChildTransferLedger({ rootDir } = {}) {
       if (!lock) return null;
       // A reservation is owned by the successor transition. A late release
       // must not erase it, even when a caller omits compare-and-set fields.
-      if (lock.state === 'reserved') {
+      if (lock.state === 'reserved' || lock.workspaceRefreshId != null || lock.workspaceRepair?.state === 'pending') {
         throw journalError('CONFLICT', 'Checkout state changed: reserved for a successor');
       }
       if (lock.activeChildId !== childId && lock.reservedForChildId !== childId) {
@@ -1977,7 +2086,9 @@ export function createChildTransferLedger({ rootDir } = {}) {
     reconcilePrecontactGap, settle,
     read: (id) => locked(() => readTransfer(id)), reserveOrdinarySend, finishOrdinarySend,
     createReservedChild, assertChildSendAllowed,
-    bindInitialCheckout, bindCheckoutWriter, readCheckoutOwnership, recordCheckoutRefresh, assertCheckoutWritable, assertCheckoutReservationCurrent,
+    bindInitialCheckout, bindCheckoutWriter, readCheckoutOwnership, recordCheckoutRefresh, beginCheckoutRepair,
+    updateCheckoutRepair, recoverCheckoutWorkspace, setCheckoutRefreshFence,
+    assertCheckoutWritable, assertCheckoutReservationCurrent,
     bindCheckoutScopeGeneration, rebindCheckoutScope,
     reserveCheckoutHandoff, reserveSameChildResume, markCheckoutHandoffContactPossible,
     activateCheckoutHandoff, releaseCheckoutHandoffReservation,

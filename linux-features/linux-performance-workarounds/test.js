@@ -382,6 +382,8 @@ test("Markdown animation workaround fails closed without the image rule or with 
   const source = currentMarkdownStylesheetFixture();
   for (const drifted of [
     source.replace("both image-enter-VfEUgK", "both image-pop-VfEUgK"),
+    source.replace(":where(:not(.AdaptiveStreaming-uuYOZc)) ", " "),
+    source.replace("[data-markdown-animated]:where", "[data-markdown-animated-legacy]:where"),
     source + source,
   ]) {
     assert.equal(matchesLinuxMarkdownAnimationPerformanceContract(drifted), false);

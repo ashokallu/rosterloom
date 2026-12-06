@@ -814,7 +814,7 @@ test("signed upstream bundle keeps one automation owner for every patched contra
   assert.equal(applyAutomationReadProjectionPatch(patchedProjection), patchedProjection);
 });
 const DYNAMIC_TOOLS =
-  'mjAH(e,t,n){var r=n("x1"),i="codex_app";function a({tools:e,eagerToolNames:t,deferredToolNames:n,supportsDynamicToolNamespaces:s,additionalNamespaces:o}){let l=e.map(e=>({type:"function",...e,...s&&(!t.has(e.name)||n.includes(e.name))?{deferLoading:!0}:{}}));return s?[{type:"namespace",name:i,description:r.l2,tools:l},...o]:l}n.d(t,{Nz:()=>a})}';
+  'mjAH(e,t,n){var r=n("x1"),i="codex_app";function a({tools:e,eagerToolNames:t,deferredToolNames:n,additionalNamespaces:o}){let l=e.map(e=>({type:"function",...e,...!t.has(e.name)||n.includes(e.name)?{deferLoading:!0}:{}}));return[{type:"namespace",name:i,description:r.l2,tools:l},...o]}n.d(t,{Nz:()=>a})}';
 
 test("automation_update remains eager in the current dynamic tool catalog", () => {
   const source = chunk(

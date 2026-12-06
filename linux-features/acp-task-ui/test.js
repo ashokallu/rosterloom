@@ -4862,6 +4862,26 @@ test("renderer bridge loads only bounded project council tuples through the dedi
   ]);
 });
 
+test("renderer bridge asks for project branch metadata while ACP is off", async () => {
+  const calls = [];
+  const post = async (route, payload) => {
+    calls.push({ route, payload });
+    return { ok: true, json: { present: false, gitCheckout: true, projectBranch: "topic/example", branchState: "branch" } };
+  };
+  const source = rendererBridgeSource({ initialEnabledForTests: false, requestAsset: "fake.js", requestExportName: "post" })
+    .replace('import("./fake.js")', "Promise.resolve({post:post})");
+  const context = { post };
+  vm.runInNewContext(source, context);
+  await settlePicker();
+  const result = await context.__codexLinuxAcpTaskUiBridge.projectCouncilPresence({ projectRoot: "/work/project" });
+  assert.equal(result.error, undefined, "the ACP-off gate must not block checkout metadata");
+  assert.equal(result.projectBranch, "topic/example");
+  assert.equal(result.branchState, "branch");
+  assert.equal(calls.at(-1).route, ROUTES.projectCouncilPresence);
+  const refused = await context.__codexLinuxAcpTaskUiBridge.refreshAgentModels({ kind: "claude-code" });
+  assert.match(String(refused.error ?? ""), /ACP is off/, "agent work stays gated");
+});
+
 test("renderer bridge exposes the advisory project council presence without importing a council", async () => {
   const calls = [];
   const post = async (route, payload) => {
@@ -5426,6 +5446,27 @@ test("transfer readback accepts a lost preparation receipt by idempotency key", 
   assert.match(source, /name:"acp_read_child_transfer"[^`]*idempotency_key:\{type:"string"\}/);
   assert.match(source, /if\(action==="codexReadTransfer"\)params\.idempotencyKey=input\.idempotency_key/);
   assert.match(source, /action==="codexDispatchTransfer"\?codexLinuxAcpToolText\(params\.transferId,256\)/);
+});
+
+test("native ACP usage checks send the chosen provider and current-turn identity", async () => {
+  const context = vm.createContext({});
+  new vm.Script(toolRuntimeSource({ requestAsset: 'unused.js', requestExportName: 'post',
+    routes: { codexProviderUsage: '/usage' } })).runInContext(context);
+  new vm.Script(`codexLinuxAcpRequest = async () => async (route, body) => {
+    globalThis.captured = { route, params: body.params };
+    return { ok: true, json: { accountScope: 'desktop-cli', limits: [] } };
+  };`).runInContext(context);
+  const definitions = new vm.Script('codexLinuxAcpToolDefinitions()').runInContext(context);
+  const usage = definitions.find(entry => entry.name === 'acp_check_provider_usage');
+  assert.deepEqual(Array.from(usage.inputSchema.properties.agent_kind.enum), ['claude-code', 'agy']);
+  const result = await new vm.Script(`codexLinuxAcpToolCall('codexProviderUsage', {
+    agent_kind: 'claude-code'
+  }, { hostId: 'local', threadId: 'thread', turnId: 'turn', callId: 'call' })`).runInContext(context);
+  assert.equal(result.success, true);
+  assert.equal(context.captured.route, '/usage');
+  assert.equal(context.captured.params.kind, 'claude-code');
+  assert.equal(context.captured.params.sourceTurnId, 'turn');
+  assert.equal(JSON.parse(result.contentItems[0].text).accountScope, 'desktop-cli');
 });
 
 test("native ACP calls get standalone, expandable rows with honest host status", () => {

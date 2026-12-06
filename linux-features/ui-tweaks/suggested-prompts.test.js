@@ -38,13 +38,16 @@ function captureWarnings(callback) {
 
 // Fixtures follow the current rspack/SWC renderer shapes: module-member hook
 // calls, double-quoted strings, and literal-first comparisons.
+// Official 26.1201 General settings row: the toggle renders only while the
+// availability atom `l` is set.
 function settingsFixture() {
   return [
-    "function ci(){let e=(0,li.c)(12),o=(0,h.Ul)(tS.Fg),c=(0,E.iK)(m.hij.enabled);",
-    "if(!o)return null;let d=!0===c;",
-    'let label=i.formatMessage({id:"settings.agent.ambientSuggestions.toggleLabel",defaultMessage:"Enable ambient suggestions"});',
-    'let save=()=>danger(i.formatMessage({id:"settings.agent.ambientSuggestions.saveError",defaultMessage:"Could not save suggested prompts preference"}));',
-    "return row(d,label,save)}",
+    "function t_(){let e,t=(0,n.c)(4),a=(0,p.gh)(k.u),r=(0,x.A)(),l=(0,p.Ul)(tC.Fg),i=(0,I.iK)(h.hij.enabled);",
+    "return l?(t[0]!==r||t[1]!==i||t[2]!==a?(e=(0,s.jsx)(N.GC,{entry:tC.Ke,control:e=>(0,s.jsx)(T.l,{...e,",
+    "checked:!0===i,onChange:e=>{(0,I.gc)(a,h.hij.enabled,e).catch(()=>{a.get(X.Id).danger(r.formatMessage(",
+    '{id:"settings.agent.ambientSuggestions.saveError",defaultMessage:"Could not save homepage suggestions preference"}),',
+    '{errorAnalytics:{toastId:"settings.agent.ambientSuggestions.saveError"}})})}})}),t[0]=r,t[1]=i,t[2]=a,t[3]=e):',
+    "e=t[3],e):null}",
   ].join("");
 }
 
@@ -73,7 +76,7 @@ function workPageFixture() {
 
 function mainFixture() {
   return [
-    "function Or(e){return br().ambientSuggestions&&!0===e.getEffective(n.Wi.enabled.key)}",
+    "function Or(e){return(0,tq.Ms)().ambientSuggestions&&!0===e.getEffective(n.Wi.enabled.key)}",
     "async function kr({appServerConnection:e,settingsStore:t}){",
     "let{ambientSuggestionsFeatureDiscovery:n,ambientSuggestionsStaleTimeMs:r,computerUse:i}=(0,br.Ms)();",
     "if(!Or(t)||null==r)return{enabled:!1};let{account:a}=await e.getAccount();",
@@ -133,10 +136,10 @@ test("settings patch exposes the upstream row while preserving eligibility diagn
   assert.equal((patched.match(new RegExp(SETTINGS_ELIGIBILITY_MARKER, "g")) || []).length, 1);
   assert.match(
     patched,
-    /if\(!\(o\|\|function codexLinuxUiTweaksSuggestedPromptsSettingsEligible\(\)\{return!0\}\(\)\)\)return null/,
+    /return\(l\|\|function codexLinuxUiTweaksSuggestedPromptsSettingsEligible\(\)\{return!0\}\(\)\)\?\(t\[0\]/,
   );
-  assert.match(patched, /settings\.agent\.ambientSuggestions\.toggleLabel/);
-  assert.match(patched, /settings\.agent\.ambientSuggestions\.saveError/);
+  assert.match(patched, /,l=\(0,p\.Ul\)\(tC\.Fg\),/);
+  assert.match(patched, /\):null\}$/);
   assert.equal(applySuggestedPromptsSettingsPatch(patched), patched);
 });
 
@@ -148,9 +151,16 @@ test("settings patch rejects semantic anchors owned by sibling functions byte-id
       current.replace("settings.agent.ambientSuggestions.saveError", "settings.agent.ambientSuggestions.saveFailure"),
     ].join(""),
     [
-      current.replace("settings.agent.ambientSuggestions.toggleLabel", "settings.agent.ambientSuggestions.label"),
-      'function later(){return{id:"settings.agent.ambientSuggestions.toggleLabel"}}',
+      current.replace('toastId:"settings.agent.ambientSuggestions.saveError"', 'toastId:"settings.agent.saveError"'),
+      'function later(){return{toastId:"settings.agent.ambientSuggestions.saveError"}}',
     ].join(""),
+    // The availability flag must be a module-member atom read of the owner.
+    current.replace("l=(0,p.Ul)(tC.Fg),", "l=available,"),
+    // The row must still render nothing while unavailable.
+    current.replace("e):null}", "e):fallback}"),
+    // The retired early-return eligibility shape is no longer accepted.
+    current.replace("return l?(", "if(!l)return null;return(").replace("e):null}", "e)}"),
+    current + current,
   ];
 
   for (const source of sources) {
@@ -251,6 +261,8 @@ test("main patch rejects incomplete, duplicate, and mixed contracts byte-identic
   const patched = applySuggestedPromptsMainPatch(current);
   const sources = [
     current.replace("ambientSuggestionsStaleTimeMs", "ambientSuggestionStaleTimeMs"),
+    // The retired plain feature-state accessor call is no longer accepted.
+    current.replace("computerUse:i}=(0,tq.Ms)();", "computerUse:i}=br();"),
     current.replace("ambientSuggestionsFeatureDiscovery", "ambientSuggestionFeatureDiscovery"),
     current.replace("computerUseAvailable:i", "computerUseAvailable:n"),
     current.replace("featureDiscoveryEnabled:n", "featureDiscoveryEnabled:i"),

@@ -349,7 +349,7 @@ test("chronicle-skysight fails closed for missing duplicate ambiguous mixed and 
   const current = currentChronicleMainFixture();
   const patched = applyChronicleSkysightMainBridgePatch(current);
   const serviceStart = current.indexOf("class $O extends");
-  const serviceEnd = current.indexOf("function Cr", serviceStart);
+  const serviceEnd = current.indexOf("var Fl=", serviceStart);
   const duplicateService = current
     .slice(serviceStart, serviceEnd)
     .replace("class $O extends", "class $P extends");
@@ -359,6 +359,7 @@ test("chronicle-skysight fails closed for missing duplicate ambiguous mixed and 
     .replace("class Hse{", "class Hsf{");
   const variants = {
     retiredMinifier: retiredMinifierChronicleMainFixture(),
+    retiredDirectFeatureFlagCall: current.replaceAll("(0,Fl.Cr)()", "Cr()"),
     missingFetchEntry: current.replace(
       '"/codex/dictation-stream-connect-info"===t.url',
       '"/codex/other-route"===t.url',

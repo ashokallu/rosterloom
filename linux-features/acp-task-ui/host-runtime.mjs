@@ -1598,6 +1598,7 @@ export async function createAcpChildTaskRouter(options = {}) {
     'grok-build', 'mcode', 'mimo', 'muse', 'opencode', 'pi', 'qwen-code', 'vibe'];
   let trustedHostRuntimeForKind, refreshTrustedHostRouteForKind, isTrustedHostRouteCurrent;
   let pendingFamilies = null;
+  const providerUsageChecks = new Map();
   const deferredAuthRechecks = new Set();
   let authMaintenanceRequested = options.supervisorInternal !== true;
 
@@ -3031,7 +3032,7 @@ export async function createAcpChildTaskRouter(options = {}) {
         ? Math.min(options.deadlineMs, 45000) : 45000;
       const shutdownStartedAt = Date.now();
       let timer;
-      const ownedStartup = Promise.allSettled([startup, activeReadiness, ...enabledStartupWaves, ...agentRetries.values()]);
+      const ownedStartup = Promise.allSettled([startup, activeReadiness, ...enabledStartupWaves, ...agentRetries.values(), ...providerUsageChecks.values()]);
       const startupSettled = await Promise.race([ownedStartup.then(() => true), new Promise(resolve => {
         timer = setTimeout(() => resolve(false), deadlineMs);
       })]);
@@ -3105,6 +3106,29 @@ export async function createAcpChildTaskRouter(options = {}) {
         mimo: cleanupRows(mimoResults) } };
     },
     route: async function route(action, params, ownsBackgroundSlot = false) {
+      if (action === 'checkProviderUsage' || action === 'codexProviderUsage' ||
+          action === 'openClaudeSignIn' || action === 'checkClaudeSignIn') {
+        const signInAction = action === 'openClaudeSignIn' || action === 'checkClaudeSignIn';
+        if ((signInAction && options.enableAuthRefresh !== true) || options.readOnlyDiagnostics === true || startupDraining)
+          return { ok: false, error: 'Provider account controls are unavailable.' };
+        const kind = action === 'checkClaudeSignIn' ? 'claude-sign-in' : params?.kind ?? params?.agentKind;
+        if (action === 'codexProviderUsage') {
+          if (!['agy', 'claude-code'].includes(kind))
+            return { ok: false, error: 'Choose Antigravity CLI or Claude Code for the usage check.' };
+          const current = await host.codexGrant(params);
+          if (current?.ok !== true || current.json?.acpEnabled === false ||
+              !current.json?.agents?.some(agent => agent.kind === kind))
+            return { ok: false, error: 'The current turn has no ACP grant for this provider.' };
+        }
+        const accounts = await import(pathToFileURL(path.join(featureDir, 'host-provider-accounts.mjs')).href);
+        if (startupDraining) return { ok: false, error: 'ACP host is shutting down.' };
+        if (action === 'openClaudeSignIn') return accounts.openClaudeSignIn();
+        if (providerUsageChecks.has(kind)) return providerUsageChecks.get(kind);
+        const query = action === 'checkClaudeSignIn' ? accounts.checkClaudeSignIn() : accounts.checkProviderUsage(kind);
+        const pending = query.finally(() => providerUsageChecks.delete(kind));
+        providerUsageChecks.set(kind, pending);
+        return pending;
+      }
       const hasExplicitParamRoot = Object.hasOwn(params ?? {}, 'projectRoot') && params.projectRoot !== undefined;
       if (action === 'prepareGrant' && (Object.hasOwn(options, 'projectRoot') || Object.hasOwn(params ?? {}, 'projectRoot'))) {
         try {

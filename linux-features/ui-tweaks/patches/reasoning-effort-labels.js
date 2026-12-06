@@ -175,6 +175,9 @@ function findZhCnLocaleAsset(extractedDir) {
     }
   }
   if (catalogs.length !== 1) {
+    if (source.includes(".json.codex-gzip")) {
+      throw new Error(`Expected one Simplified Chinese compressed catalog in ${assetName}`);
+    }
     throw new Error(`Expected one Simplified Chinese locale catalog in ${assetName}, found ${catalogs.length}`);
   }
   return { assetName, source };
@@ -187,11 +190,15 @@ function applyEnglishReasoningLabelsToApp(extractedDir, context = {}) {
     locale = findZhCnLocaleAsset(extractedDir);
     if (locale.keyAssetName) {
       const assetsDir = path.join(extractedDir, "webview", "assets");
-      const readTable = asset => JSON.parse(gunzipSync(fs.readFileSync(path.join(assetsDir, asset))));
+      const readTable = asset => {
+        const file = path.join(assetsDir, asset);
+        if (!fs.existsSync(file)) throw new Error(`Simplified Chinese compressed catalog ${asset} is missing`);
+        return JSON.parse(gunzipSync(fs.readFileSync(file)));
+      };
       const keys = readTable(locale.keyAssetName);
       const values = readTable(locale.assetName);
       if (!Array.isArray(keys) || !Array.isArray(values) || values.length !== keys.length) {
-        throw new Error("Simplified Chinese locale values do not match the key table");
+        throw new Error("Invalid Simplified Chinese compressed catalog: the key and value tables differ");
       }
       let changed = false;
       for (const [key, label] of Object.entries(ENGLISH_REASONING_LABELS)) {

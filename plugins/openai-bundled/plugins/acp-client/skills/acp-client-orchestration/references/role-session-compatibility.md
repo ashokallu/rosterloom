@@ -169,6 +169,12 @@ Refresh mutable gates before each dispatch; unchanged inputs need only a delta
 check. Do not reread unchanged source or call the council again as ceremony.
 Retained context is not guaranteed cache savings. Never send paid keepalives.
 
+When account quota could change the choice among eligible providers, use
+`acp_check_provider_usage` if the current host exposes it. Check only the
+providers under consideration. Use a limit and its reset time only when the
+reported account scope matches the candidate session. An unavailable or
+different-account result leaves that candidate's quota unknown.
+
 ## Acceptance scenarios
 
 - I→P→A: allow only configured, host-supported producer transitions; keep the

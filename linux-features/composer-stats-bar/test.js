@@ -564,17 +564,17 @@ test("tool totals separate timed calls and recover timestamps carried by complet
   assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 7000), { ms: 4200, timedCalls: 1 });
 
   complete("timestamp-tie", { startedAtMs: 5700, completedAtMs: 5700, durationMs: 800 });
-  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 7000), { ms: 5000, timedCalls: 2 });
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 7000), { ms: 4200, timedCalls: 2 });
 
   const batched = { threadId, turnId, item: { id: "batched", type: "dynamicToolCall" } };
   codexLinuxStatsBarApplyItemStart(state, batched, 7000);
   codexLinuxStatsBarApplyItem(state, batched, 7000);
   assert.equal(codexLinuxStatsBarApplyItem(state, batched, 9000), false);
-  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 7000), { ms: 5000, timedCalls: 2 });
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 7000), { ms: 4200, timedCalls: 2 });
 
   complete("untimed-0", { startedAtMs: 6000, completedAtMs: 7000 });
   assert.equal(thread.turnStats[turnId].calls, 128);
-  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 7000), { ms: 6000, timedCalls: 3 });
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 7000), { ms: 5200, timedCalls: 3 });
   assert.equal(complete("untimed-0", { startedAtMs: 6000, completedAtMs: 7000 }), false);
 });
 
@@ -600,6 +600,59 @@ test("a live unfinished call ticks only until its turn completes", () => {
   assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 4000), { ms: 3000, timedCalls: 1 });
   codexLinuxStatsBarApplyTurn(state, { threadId, turn: { id: turnId, durationMs: 4000 } }, 5000);
   assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 10_000_000_000), { ms: null, timedCalls: 0 });
+});
+
+test("Execution time counts overlapping call lifecycles once while the raw sum stays reported", () => {
+  const state = freshState(), threadId = "overlap", turnId = "long-turn", H = 3600 * 1000;
+  codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: turnId } }, 1000);
+  const run = (id, startedAtMs, completedAtMs, type = "collabAgentToolCall") => {
+    codexLinuxStatsBarApplyItemStart(state, { threadId, turnId, startedAtMs, item: { id, type } }, startedAtMs);
+    codexLinuxStatsBarApplyItem(state, { threadId, turnId, completedAtMs, item: { id, type } }, completedAtMs);
+  };
+  // Twenty background calls run together for 5 hours inside a 6 hour turn.
+  for (let index = 0; index < 20; index++) run("background-" + index, 1000 + index, 1000 + index + 5 * H);
+  const thread = state.threads[threadId];
+  assert.equal(thread.turnStats[turnId].toolMs, 100 * H, "the raw per-call sum is unchanged");
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 6 * H), { ms: 5 * H + 19, timedCalls: 20 });
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, null, 6 * H), { ms: 5 * H + 19, timedCalls: 20 });
+  // The distinct window contributes time, and an unlocated duration only supplies a lower bound.
+  run("later", 5 * H + 5000, 5 * H + 9000, "commandExecution");
+  codexLinuxStatsBarApplyItem(state, { threadId, turnId, item: { id: "reported", type: "dynamicToolCall", durationMs: 500 } }, 6 * H);
+  run("later", 5 * H + 5000, 5 * H + 9000, "commandExecution");
+  assert.equal(codexLinuxStatsBarToolTiming(thread, turnId, 6 * H).ms, 5 * H + 19 + 4000);
+  assert.ok(codexLinuxStatsBarToolTiming(thread, turnId, 6 * H).ms <= 6 * H, "tool time never exceeds the turn's elapsed time");
+});
+
+test("Execution clips old and overhanging tool intervals to the observed turn", () => {
+  const state = freshState(), threadId = "bounds", turnId = "bounded-turn", H = 3600 * 1000;
+  const item = { id: "tool", type: "commandExecution" };
+  codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: turnId, startedAt: 128 * H / 1000 } }, 128 * H);
+  codexLinuxStatsBarApplyItemStart(state, { threadId, turnId, startedAtMs: H, item }, 128 * H);
+  const thread = state.threads[threadId];
+  assert.equal(codexLinuxStatsBarToolTiming(thread, turnId, 128 * H + 1000).ms, 1000);
+  codexLinuxStatsBarApplyItem(state, { threadId, turnId, completedAtMs: 129 * H, item }, 129 * H);
+  codexLinuxStatsBarApplyTurn(state, { threadId, turn: {
+    id: turnId, startedAt: 128 * H / 1000, durationMs: 5000,
+  } }, 129 * H);
+  assert.equal(codexLinuxStatsBarToolTiming(thread, turnId, 129 * H).ms, 5000);
+});
+
+test("restart drops tool time saved before it was a union but keeps tokens and pace", () => {
+  const { seedStorage } = completedTurnFixture(Date.now() - 60 * 1000);
+  const key = "codex-linux-stats-bar-completed-v1";
+  const legacy = JSON.parse(seedStorage[key]);
+  for (const entry of legacy) {
+    delete entry[1].toolSpan;
+    entry[1].toolTiming = { ms: 127 * 3600 * 1000, timedCalls: 497 };
+  }
+  const { threadId } = usageParams();
+  const { document } = runRuntime({ pathname: "/local/" + threadId, seedStorage: { [key]: JSON.stringify(legacy) } });
+  const bar = findBar(document);
+  assert.equal(railVals(railCell(bar, "execution"))[0], "—", "the contaminated sample is not shown");
+  const current = runRuntime({ pathname: "/local/" + threadId, seedStorage });
+  const restored = findBar(current.document);
+  for (const cell of ["tokens", "pace"]) assert.deepEqual(railVals(railCell(bar, cell)), railVals(railCell(restored, cell)));
+  assert.equal(railVals(railCell(restored, "execution"))[0], "4.2s", "current samples restore their tool time");
 });
 
 test("a completion without a turn id closes the open call instead of counting a second one", () => {
@@ -1852,6 +1905,24 @@ test("bar scopes Requests to the current turn across multi-turn threads", () => 
   // while the hover card carries the cumulative turns.
   assert.deepEqual(railVals(railCell(bar, "execution"))[2], "1");
   assert.equal(railHover(bar).TURNS, "2");
+});
+
+test("known thread totals stay visible when idle and after a completed-turn snapshot is restored", () => {
+  const params = usageParams();
+  const pathname = "/local/" + params.threadId;
+  const { sandbox, document, localStorage } = runRuntime({ pathname });
+  sandbox[TURN_START_GLOBAL]({ threadId: params.threadId, turn: { id: params.turnId } });
+  sandbox[NOTIFY_GLOBAL](params);
+  const label = (doc) => railCell(findBar(doc), "tokens").children[0].textContent;
+  assert.equal(label(document), "TOKENS");
+  sandbox[TURN_GLOBAL]({ threadId: params.threadId, turn: { id: params.turnId } });
+  assert.equal(label(document), "THREAD TOKENS");
+  const keys = ["codex-linux-stats-bar-usage-v1", "codex-linux-stats-bar-completed-v1"];
+  const seedStorage = Object.fromEntries(keys.map(key => [key, localStorage.getItem(key)]));
+  assert.ok(seedStorage[keys[1]], "the restart includes completed-turn data");
+  const restored = runRuntime({ pathname, seedStorage });
+  assert.equal(label(restored.document), "THREAD TOKENS");
+  assert.deepEqual(railVals(railCell(findBar(restored.document), "tokens")), ["1.98k", "169.9k", "496"]);
 });
 
 test("restart restores reported usage before any notification without inventing execution or pace", () => {

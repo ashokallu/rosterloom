@@ -47,7 +47,13 @@ function deviceKeySubclassPattern(baseClass, flags = "u") {
     flags,
   );
 }
+
+function isStatementStart(source, index) {
+  return /[;}]$/u.test(source.slice(Math.max(0, index - 1), index));
+}
+
 const REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER = "codexLinuxRemoteControlOutboundTabGate";
+const REMOTE_CONTROL_OUTBOUND_SETTINGS_GATE_MARKER = "codexLinuxRemoteControlOutboundSettingsGate";
 const REMOTE_CONNECTIONS_REFRESH_MARKER = "codexLinuxRemoteConnectionsRefreshNow";
 const REMOTE_CONTROL_LOAD_GATE_MARKER = "codexLinuxRemoteControlLoadGateEnabled";
 const REMOTE_CONTROL_FEATURE_SYNC_MARKER = "codexLinuxRemoteControlFeatureSyncEnabled";
@@ -292,7 +298,7 @@ function deviceKeyPatchState(source) {
   if (currentConstructions.length === 1 && patchedConstructions.length === 0 &&
       providerSourceCount === 0 && !source.includes(DEVICE_KEY_CLIENT_MARKER) &&
       !source.includes(DEVICE_KEY_ADDON_MARKER) &&
-      /[;}]$/u.test(source.slice(Math.max(0, providerStart - 1), providerStart))) {
+      isStatementStart(source, providerStart) && isStatementStart(source, providerMatch.index)) {
     return {
       kind: "current",
       providerStart,
@@ -886,6 +892,7 @@ function applyLinuxRemoteControlCopyPatch(source) {
 function applyLinuxRemoteControlSettingsUxPatch(source) {
   let patched = replaceLinuxRemoteControlCopy(source).patched;
   patched = applyLinuxRemoteControlOutboundTabGatePatch(patched);
+  patched = applyLinuxRemoteControlOutboundSettingsGatePatch(patched);
 
   if (patched === source) {
     const alreadyApplied = source.includes(REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER);
@@ -899,23 +906,78 @@ function applyLinuxRemoteControlSettingsUxPatch(source) {
   return patched;
 }
 
+// The connections settings tab list adds "Control other devices" only while
+// the remote-connections hide gate is off. The gate id is imported from the
+// same remote-connections module that supplies the slingshot gate.
+function remoteControlOutboundTabGatePattern(flags = "u") {
+  const I = DEVICE_KEY_IDENT;
+  return new RegExp(
+    `(?<state>${I})=null!=(?<connections>${I})&&\\(0,${I}\\.${I}\\)\\(\\{remoteControlConnectionsState:\\k<connections>,` +
+      `slingshotEnabled:(?<getter>${I})\\((?<gateGetter>${I}\\.${I}),(?<gates>${I})\\.${I}\\)\\}\\),(?<items>${I})=\\[\\];` +
+      `(?:(?!"access-other-devices")[^;]){0,240}?` +
+      `(?<tail>\\k<state>&&!\\k<getter>\\(\\k<gateGetter>,(?<hideGate>\\k<gates>\\.${I})\\)&&` +
+      `\\k<items>\\.push\\((?<route>${I})\\("access-other-devices",(?<platform>${I})\\)\\))`,
+    flags,
+  );
+}
+
 function applyLinuxRemoteControlOutboundTabGatePatch(source) {
   if (source.includes(REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER)) {
     return source;
   }
 
-  // The outbound gate arrives through a module import, so the negated call
-  // whose second member is the imported gate (`M.K0`) and which directly
-  // guards the other-devices push is the anchor; it must be the unique one
-  // in the settings tab context.
-  if (source.includes('"settings.remoteConnections.tabs.accessOtherDevices"')) {
-    const memberGate = /(?<=&&)![A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\.K0\)(?=&&[A-Za-z_$][\w$]*\.push\([A-Za-z_$][\w$]*\("access-other-devices",[A-Za-z_$][\w$]*\))/gu;
+  const matches = [...source.matchAll(remoteControlOutboundTabGatePattern("gu"))];
+  if (matches.length === 0 && source.includes('"settings.remoteConnections.tabs.accessOtherDevices"')) {
+    const memberGate = /(?<=&&)![A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\.K0\)(?=&&[A-Za-z_$][\w$]*\.push\([A-Za-z_$][\w$]*\("access-other-devices",[A-Za-z_$][\w$]*\)\))/gu;
     const consumers = [...source.matchAll(memberGate)];
     if (consumers.length === 1) return source.replace(memberGate, match =>
       `(/*${REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER}*/typeof navigator!=="undefined"&&navigator.userAgent.includes("Linux")||${match})`);
   }
-  console.warn("WARN: Could not find unique remote-control outbound tab gate - skipping Linux outbound tab gate patch");
-  return source;
+  if (matches.length !== 1) {
+    console.warn("WARN: Could not find unique remote-control outbound tab gate - skipping Linux outbound tab gate patch");
+    return source;
+  }
+  const match = matches[0];
+  const g = match.groups;
+  const tailStart = match.index + match[0].length - g.tail.length;
+  return source.slice(0, tailStart) +
+    `${g.state}&&/*${REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER}*/(typeof navigator!=\`undefined\`&&navigator.userAgent.includes(\`Linux\`)||!${g.getter}(${g.gateGetter},${g.hideGate}))&&${g.items}.push(${g.route}("access-other-devices",${g.platform}))` +
+    source.slice(match.index + match[0].length);
+}
+
+function applyLinuxRemoteControlOutboundSettingsGatePatch(source) {
+  if (source.includes(REMOTE_CONTROL_OUTBOUND_SETTINGS_GATE_MARKER)) {
+    return source;
+  }
+  const skip = () => {
+    console.warn("WARN: Could not find unique remote-control outbound settings gate - skipping Linux outbound settings gate patch");
+    return source;
+  };
+
+  const I = DEVICE_KEY_IDENT;
+  const panels = [...source.matchAll(new RegExp(
+    `(?<![\\w$.])(?<gate>${I})&&"access-other-devices"===${I}&&(?<negated>!?)(?<authorized>${I})\\?`,
+    "gu",
+  ))];
+  if (panels.length !== 2) return skip();
+  const [first, second] = panels.map((panel) => panel.groups);
+  if (first.gate !== second.gate || first.authorized !== second.authorized || first.negated === second.negated) {
+    return skip();
+  }
+
+  const gate = escapeRegExp(first.gate);
+  const tabs = [...source.matchAll(new RegExp(`(?<![\\w$.])(?<visible>${I})=${gate}&&\\(${I}\\|\\|!1\\)(?=[,;])`, "gu"))];
+  if (tabs.length !== 1) return skip();
+  const push = new RegExp(`(?<![\\w$.])${escapeRegExp(tabs[0].groups.visible)}&&${I}\\.push\\("access-other-devices"\\)`, "gu");
+  if ([...source.matchAll(push)].length !== 1) return skip();
+
+  const declarations = [...source.matchAll(new RegExp(`(?<prefix>[,;]${gate}=)!(?<hidden>${I})(?=[,;])`, "gu"))];
+  if (declarations.length !== 1) return skip();
+  const [declaration] = declarations;
+  const { prefix, hidden } = declaration.groups;
+  return source.slice(0, declaration.index) +
+    `${prefix}/*${REMOTE_CONTROL_OUTBOUND_SETTINGS_GATE_MARKER}*/(typeof navigator!="undefined"&&navigator.userAgent.includes("Linux")||!${hidden})` +
+    source.slice(declaration.index + declaration[0].length);
 }
 
 // The settings page polls remote connections every 15s from an effect

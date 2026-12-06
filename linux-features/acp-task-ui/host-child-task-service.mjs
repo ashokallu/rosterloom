@@ -46,7 +46,9 @@ import { createIsolatedWorktree, removeCreatedIsolatedWorktree,
   verifyRecordedIsolatedWorktree, reuseRecordedIsolatedWorktree, isolatedGit,
   refreshRecordedIsolatedWorktree, assertNoPendingIsolatedRefresh,
   inspectRecordedCheckoutParent, migrateIsolatedWorktreeChanges,
-  createScopedIsolatedWorktree, verifyRecordedScopedIsolatedWorktree } from "./host-isolated-worktree.mjs";
+  createScopedIsolatedWorktree, verifyRecordedScopedIsolatedWorktree,
+  inspectIsolatedWorktreeFreshness, scopedCustodyFields, backUpIsolatedWorktreeForRepair,
+  verifyIsolatedRepairBackup, reconcileIsolatedRefresh } from "./host-isolated-worktree.mjs";
 import { captureRetainedWorktreeStateDigest, inspectMainCheckoutReviewSnapshot, createReviewWindowTracker,
   createCheckoutReuseInspector, durableReleaseRecorded, releaseRecoveryFor,
   RETAINED_SCOPE_MISMATCH } from "./host-checkout-reuse.mjs";
@@ -3510,6 +3512,7 @@ export function createAcpChildTaskHost(options = {}) {
       delivery: item.delivery ?? "queued",
       reason: item.reason ?? null,
       custodyHold: item.custodyHold ?? null,
+      workspaceHold: item.workspaceHold ?? null,
       // Durable provenance for the only tails a historical held Codex floor
       // is allowed to keep protected: a bounded cohort, assigned when the
       // original crash cohort is recovered, never renewed by later rows.
@@ -3664,6 +3667,7 @@ export function createAcpChildTaskHost(options = {}) {
       autoCompact: record.autoCompact === true,
       compactSettledEpoch: typeof record.compactSettledEpoch === 'number' ? record.compactSettledEpoch : null,
       custodyHold: record.custodyHold ?? null,
+      workspaceHold: record.workspaceHold ?? null,
       custodyCohortId: cohortId,
       custodyCohortMembers: Array.isArray(record.custodyCohortMembers)
         ? record.custodyCohortMembers.slice(0, MAX_FOLLOW_UP_QUEUE) : null,
@@ -3835,7 +3839,7 @@ export function createAcpChildTaskHost(options = {}) {
         // may only protect rows durably carrying that exact id. An unrelated
         // later crash row has no cohort marker and is never preserved.
         const activeFloors = records.filter((record) =>
-          record.state === "held" && record.custodyHold != null);
+          record.state === "held" && (record.custodyHold != null || record.workspaceHold?.schema === 1));
         const activeCohortId = activeFloors.length
           ? journalDigest(JSON.stringify([childId, "custody-cohort",
             ...activeFloors.map((record) => record.messageId).sort()]))
@@ -3872,7 +3876,7 @@ export function createAcpChildTaskHost(options = {}) {
         }
         const historicalFloors = records.filter((record) =>
           record.actor === "codex" && record.state === "interrupted-not-dispatched" &&
-          record.delivery === "not-dispatched" && record.custodyHold != null &&
+          record.delivery === "not-dispatched" && (record.custodyHold != null || record.workspaceHold?.schema === 1) &&
           typeof record.custodyCohortId === "string");
         const historicalProtections = historicalFloors.map((record) => ({
           cohortId: record.custodyCohortId,
@@ -3919,13 +3923,13 @@ export function createAcpChildTaskHost(options = {}) {
         // observes a half-rebuilt ordered queue.
         await withFollowUpQueueLock(childId, async () => {
           const sorted = [...entries].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
-          const held = sorted.filter((entry) => entry.state === "held" && entry.custodyHold != null);
+          const held = sorted.filter((entry) => entry.state === "held" && (entry.custodyHold != null || entry.workspaceHold?.schema === 1));
           // A fail-closed Codex head is an ordering floor only while its
           // durable cohort provenance exists. It protects exactly the rows
           // that carry its cohort id, never rows from a later crash.
           const failedCodexFloor = sorted.filter((entry) => entry.actor === "codex" &&
             entry.state === "interrupted-not-dispatched" && entry.delivery === "not-dispatched" &&
-            entry.custodyHold != null && typeof entry.custodyCohortId === "string" &&
+            (entry.custodyHold != null || entry.workspaceHold?.schema === 1) && typeof entry.custodyCohortId === "string" &&
             Number.isSafeInteger(entry.ordinal));
           const floorRows = [...held, ...failedCodexFloor];
           if (floorRows.length) {
@@ -3962,6 +3966,7 @@ export function createAcpChildTaskHost(options = {}) {
                 state: asHeld ? "held" : "queued",
                 delivery: asHeld ? "not-dispatched" : "queued",
                 custodyHold: asHeld ? (entry.custodyHold ?? null) : null,
+                workspaceHold: asHeld ? (entry.workspaceHold ?? null) : null,
                 custodyCohortId: entry.custodyCohortId ?? null,
                 queuedAt: entry.queuedAt,
                 startedAt: null,
@@ -4302,10 +4307,11 @@ export function createAcpChildTaskHost(options = {}) {
       { code: "FOLLOW_UP_RETIREMENT_PENDING" });
     return count;
   }
-  async function findQueuedFollowUpForMutation(childId, messageId) {
+  async function findQueuedFollowUpForMutation(childId, messageId, { deleteHeldWorkspace = false } = {}) {
     const queue = followUpQueues.get(childId) ?? [];
     const live = queue.find(entry => entry.messageId === messageId);
-    if (live && live.state === "queued") return { item: live };
+    if (live && (live.state === "queued" || (deleteHeldWorkspace && live.state === "held" &&
+        live.workspaceHold?.schema === 1 && live.delivery === "not-dispatched"))) return { item: live };
     if (live) {
       return { refused: fail("the follow-up is no longer queued and cannot be changed or deleted",
         { childId, messageId, state: live.state, delivery: live.delivery ?? "queued", code: "follow_up_not_queued" }) };
@@ -4708,7 +4714,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
       const freshRefused = await authorizeQueuedFollowUpMutation(params, fresh.child);
       if (freshRefused) return freshRefused;
-      const found = await findQueuedFollowUpForMutation(childId, messageId);
+      const found = await findQueuedFollowUpForMutation(childId, messageId, { deleteHeldWorkspace: true });
       if (found.refused) {
         // Retrying a delete of an item that an earlier delete already
         // retired is an idempotent success, not a refusal: the caller is
@@ -4840,6 +4846,11 @@ export function createAcpChildTaskHost(options = {}) {
     }
   }
   async function steerFollowUp(adapter, request, child, live, messageId) {
+    const stale = await prepareRetainedWorkspace(request, child, { allowRefresh: false });
+    if (stale) return stale.code === "workspace_refresh_source_changed"
+      ? fail("The source advanced during this turn. Queue a follow-up for the idle checkout.",
+        { childId: child.childId, code: "workspace_refresh_busy", delivery: "not-dispatched" })
+      : stale;
     const steeringSettlement = Promise.withResolvers();
     followUpSteering.set(child.childId, steeringSettlement.promise);
     const jobId = live.jobId;
@@ -4896,6 +4907,11 @@ export function createAcpChildTaskHost(options = {}) {
         targetMode: child.targetMode,
         target: child.target,
         assertPromptRouteNotPaused: async () => {
+          const staleAtContact = await prepareRetainedWorkspace(request, child, { allowRefresh: false });
+          if (staleAtContact) {
+            refused = true;
+            throw new Error(staleAtContact.error);
+          }
           await assertPromptDispatchCurrent(adapter, request, child.childId, null, child.projectRoot);
           if (activePromptMessages.get(child.childId) !== request.steerTurnMessageId ||
               liveChildren.get(child.childId) !== live || live.jobId !== jobId ||
@@ -5046,7 +5062,10 @@ export function createAcpChildTaskHost(options = {}) {
           messageId: prepared.promptMessageId ?? null,
           request,
         });
-        if (replay !== null) return replay;
+        if (replay !== null) {
+          scheduleFollowUpDrain(childId, { retryWorkspaceHold: true });
+          return replay;
+        }
         return prepared;
       }
     }
@@ -5299,7 +5318,7 @@ export function createAcpChildTaskHost(options = {}) {
         queueLength: queue.length });
     });
     if (item.completionPromise) request.followUpCompletionPromise = item.completionPromise;
-    scheduleFollowUpDrain(childId);
+    scheduleFollowUpDrain(childId, { retryWorkspaceHold: true });
     return receipt;
   }
   function queuedFollowUpBinding(child, connectionId = child.binding?.connectionId) {
@@ -5407,6 +5426,78 @@ export function createAcpChildTaskHost(options = {}) {
     return codexDispatchAllowedInner(request);
   }
 
+  function workspaceFollowUpHeld(result) {
+    return result?.delivery === "not-dispatched" && /^workspace_(repair|refresh|freshness)_/.test(result.code ?? "");
+  }
+
+  async function reArmWorkspaceQueueHead(childId, item) {
+    if (item?.workspaceHold?.schema !== 1 || item.delivery !== "not-dispatched" ||
+        item.restartRehydrated || !readAcpControlState(item.parentTaskId).enabled) return false;
+    const request = item.request;
+    request.reservedMessageId = item.messageId;
+    const child = (await store.read({ childId })).child;
+    if (child.status !== STATUS_RUNNING || child.parentTaskId !== item.parentTaskId ||
+        child.binding?.sessionId !== item.sessionId || liveChildren.get(childId)?.sessionId !== item.sessionId ||
+        child.messages?.some(message => message.messageId === item.messageId)) return false;
+    if (request.actor === "codex") {
+      const key = activeTurnByThread.get(item.parentTaskId);
+      if (item.authorization?.kind !== "turn-grant" ||
+          !await currentGrantAuthorizesQueuedFollowUp(item, turnGrants.get(key), key)) {
+        // Retain a non-dispatched draft when its original lease has expired,
+        // then let later independently authorized rows reach their own gate.
+        return withFollowUpQueueLock(childId, async () => {
+          const queue = followUpQueues.get(childId) ?? [];
+          if (!queue.includes(item) || item.state !== "held" ||
+              !await failQueuedFollowUp(item, "the held follow-up's turn authorization expired", "not-dispatched", { retainDraft: true }))
+            return false;
+          followUpQueues.set(childId, queue.filter(entry => entry !== item));
+          return true;
+        });
+      }
+    } else if (!ownerWorkspaceSourceCurrent(request, child) ||
+        (request.ownerResumeAuthority != null && await retainedOwnerAccessProblem(request.ownerResumeAuthority,
+          { parentTaskId: item.parentTaskId, childId }))) return false;
+    if (request.intentId) {
+      const intent = await transferLedger.readSendIntent(request.parentTaskId, request.intentId);
+      if (intent?.dispatcherCurrent !== true || intent.state !== "preparing" ||
+          intent.contactPossible || intent.promptMessageId !== item.messageId) return false;
+    }
+    await recoverRetainedWorkspace(child);
+    const stale = await prepareRetainedWorkspace(request, child);
+    if (stale && !workspaceRepairPlans.has(stale)) return false;
+    return withFollowUpQueueLock(childId, async () => {
+      if (!(followUpQueues.get(childId) ?? []).includes(item) || item.state !== "held") return false;
+      await persistFollowUpRecord(item, { state: "queued", delivery: "queued", reason: null, workspaceHold: null });
+      item.state = "queued"; item.delivery = "queued"; item.reason = null; item.workspaceHold = null;
+      updateFollowUp(item);
+      return true;
+    });
+  }
+
+  async function restoreWorkspaceQueueAfterResume(childId, request) {
+    if (request.resumeChildId !== childId || request.automaticResumeGuard) return;
+    const child = (await store.read({ childId })).child;
+    if (child.targetMode !== "isolated-worktree" || child.status !== STATUS_RUNNING ||
+        await prepareRetainedWorkspace(request, child, { allowRefresh: false })) return;
+    const recovered = await recoverFollowUps(childId);
+    if (recovered.error != null) return;
+    const cohorts = new Set(recovered.entries.filter(entry => entry.workspaceHold?.schema === 1 &&
+      entry.delivery === "not-dispatched" && entry.sessionId === child.binding?.sessionId)
+      .map(entry => entry.custodyCohortId).filter(Boolean));
+    await withFollowUpQueueLock(childId, async () => {
+      for (const item of followUpQueues.get(childId) ?? []) {
+        if (item.actor !== "user" || item.sessionId !== child.binding?.sessionId ||
+            item.targetMode !== child.targetMode || item.parentTaskId !== child.parentTaskId ||
+            !(item.workspaceHold?.schema === 1 || cohorts.has(item.custodyCohortId))) continue;
+        item.request = { ...item.request, trustedHostSelection: request.trustedHostSelection,
+          ownerResumeAuthority: request.ownerResumeAuthority };
+        item.restartRehydrated = false;
+        updateFollowUp(item);
+      }
+    });
+    scheduleFollowUpDrain(childId, { retryWorkspaceHold: true });
+  }
+
   function compactQueueHeadWaits(childId, queue) {
     const head = queue.reduce((first, item) =>
       first === null || item.ordinal < first.ordinal ? item : first, null);
@@ -5446,7 +5537,10 @@ export function createAcpChildTaskHost(options = {}) {
         if (peekedQueue.length) {
           let peekedHead = peekedQueue[0];
           for (const entry of peekedQueue) if (entry.ordinal < peekedHead.ordinal) peekedHead = entry;
-          if (peekedHead?.state === "held") break;
+          if (peekedHead?.state === "held") {
+            if (await reArmWorkspaceQueueHead(childId, peekedHead)) continue;
+            break;
+          }
           // Rows rehydrated for a later Resume are fenced until that exact
           // production Resume rebinds them; a pre-Resume trigger (delete,
           // re-enable, automatic resume settlement) must not dispatch them.
@@ -5614,9 +5708,20 @@ export function createAcpChildTaskHost(options = {}) {
         item.request.fromFollowUpQueue = true;
         // The dispatch marker is durable before the adapter is invoked. A
         // restart from here is ambiguous, never "definitely not dispatched".
+        const markDispatch = async () => {
+          await persistFollowUpRecord(item, { state: "dispatching", delivery: "uncertain", reason: null,
+            startedAt: item.startedAt ?? new Date().toISOString() });
+          item.state = "sending";
+        };
+        const markWorkspaceHold = async (reason, code = "workspace_repair_held") => {
+          item.workspaceHold = { schema: 1, code };
+          await persistFollowUpRecord(item, { state: "held", delivery: "not-dispatched", reason });
+        };
         try {
-          await persistFollowUpRecord(item, { state: "dispatching", delivery: "uncertain",
-            startedAt: item.startedAt });
+          if (item.request.targetMode === "isolated-worktree") {
+            item.request.queueDispatchMarker = markDispatch;
+            item.request.queueWorkspaceHold = markWorkspaceHold;
+          } else await markDispatch();
         } catch (error) {
           await failQueuedFollowUp(item, "the dispatch marker could not be persisted; nothing was dispatched: " +
             errorMessage(error), "not-dispatched");
@@ -5717,6 +5822,18 @@ export function createAcpChildTaskHost(options = {}) {
             const queue = followUpQueues.get(childId) ?? [];
             followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
           });
+          break;
+        } else if (workspaceFollowUpHeld(result)) {
+          try { await markWorkspaceHold(result.error, result.code); }
+          catch { /* The prior queued record still proves no contact with the original task. */ }
+          item.state = "held"; item.reason = result.error; item.startedAt = null; item.delivery = "not-dispatched";
+          item.position = 0;
+          updateFollowUp(item);
+          await withFollowUpQueueLock(childId, async () => {
+            const queue = followUpQueues.get(childId) ?? [];
+            followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
+          });
+          item.resolveCompletion?.(result);
           break;
         } else if (result?.code === "acp_chat_off" ||
             !readAcpControlState(item.request.parentTaskId).enabled) {
@@ -6176,7 +6293,7 @@ export function createAcpChildTaskHost(options = {}) {
       scheduleFollowUpDrain(queuedChildId);
     }
   }
-  function scheduleFollowUpDrain(childId) {
+  function scheduleFollowUpDrain(childId, { retryWorkspaceHold = false } = {}) {
     // Held queues in temporarily off chats stay idle (no scheduling) until
     // re-enabled; resumeFollowUpQueues on re-enable re-schedules them.
     const pending = followUpQueues.get(childId);
@@ -6202,7 +6319,8 @@ export function createAcpChildTaskHost(options = {}) {
       for (const entry of q) if (entry.ordinal < h.ordinal) h = entry;
       return h;
     })();
-    if (pendingHead?.state === "held") return;
+    if (pendingHead?.state === "held" &&
+        !(retryWorkspaceHold && pendingHead.workspaceHold?.schema === 1)) return;
     // A rehydrated row is fenced until its exact production Resume proves
     // ownership; scheduling here would only spin on the fenced barrier.
     if (pendingHead?.restartRehydrated === true) return;
@@ -11436,6 +11554,9 @@ export function createAcpChildTaskHost(options = {}) {
 
   async function classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child, entries, recoveryPromptId = null) {
     const provenNotDispatchedPromptIds = [];
+    const workspaceCohorts = new Set((entries ?? []).filter(entry => entry.workspaceHold?.schema === 1 &&
+      entry.delivery === "not-dispatched" && typeof entry.custodyCohortId === "string")
+      .map(entry => entry.custodyCohortId));
     for (const entry of entries ?? []) {
       if (!entry || (recoveryPromptId !== null && entry.messageId === recoveryPromptId)) continue;
       const uncertainDelivery = entry.delivery === "uncertain" ||
@@ -11444,6 +11565,13 @@ export function createAcpChildTaskHost(options = {}) {
         entry.state === "interrupted-uncertain";
       const terminalState = ["delivered", "failed", "cancelled"].includes(entry.state);
       if (!uncertainDelivery && terminalState) continue;
+      if (!uncertainDelivery && entry.sessionId === child.binding?.sessionId &&
+          entry.targetMode === "isolated-worktree" && !child.messages?.some(message => message.messageId === entry.messageId) &&
+          ((entry.workspaceHold?.schema === 1 && entry.delivery === "not-dispatched") ||
+            (entry.state === "queued" && entry.delivery === "queued" && workspaceCohorts.has(entry.custodyCohortId)))) {
+        provenNotDispatchedPromptIds.push(entry.messageId);
+        continue;
+      }
       if (await isIntentProvenNotDispatchedFollowUp(childId, parentTaskId, child, entry)) {
         provenNotDispatchedPromptIds.push(entry.messageId);
         continue;
@@ -13403,7 +13531,7 @@ export function createAcpChildTaskHost(options = {}) {
   // Selects the verifier from the durable scope marker: a scoped isolated
   // checkout has independent history and must never face the full-clone
   // ancestry proof, and a full clone must never be accepted as scoped.
-  async function verifyRecordedCheckoutRecord(child, worktree = child.worktree) {
+  function recordedCheckoutVerification(child, worktree = child.worktree) {
     const common = { rootDir: recordedCloneRoot(child), childId: child.childId,
       creatorChildId: worktree.creatorChildId ?? child.childId,
       sourcePath: worktree.sourcePath, sourceBranch: worktree.sourceBranch,
@@ -13411,10 +13539,381 @@ export function createAcpChildTaskHost(options = {}) {
       worktreePath: worktree.path, expectedRootIdentity: worktree.rootIdentity ?? null,
       expectedGitIdentity: worktree.gitIdentity ?? null, expectedObjectsIdentity: worktree.objectsIdentity ?? null };
     if (isScopedIsolatedRecord(worktree)) {
-      return verifyRecordedScopedIsolatedWorktree({ ...common, projectFolder: worktree.projectFolder ?? null,
-        expectedScopedHead: worktree.scopedHead ?? null, expectedSubtreeOid: worktree.subtreeOid ?? null });
+      return { ...common, scopeKind: "scoped-isolated", projectFolder: worktree.projectFolder ?? null,
+        expectedScopedHead: worktree.scopedHead ?? null, expectedSubtreeOid: worktree.subtreeOid ?? null };
     }
-    return verifyRecordedIsolatedWorktree(common);
+    return common;
+  }
+
+  async function verifyRecordedCheckoutRecord(child, worktree = child.worktree) {
+    const proof = recordedCheckoutVerification(child, worktree);
+    return proof.scopeKind === "scoped-isolated" ? verifyRecordedScopedIsolatedWorktree(proof) : verifyRecordedIsolatedWorktree(proof);
+  }
+
+  // Keep the sent prompt tied to a verified idle checkout. The owner may
+  // have landed changes since either the previous turn or queue admission.
+  // This check runs on the durable checkout, under current dispatch authority.
+  const workspaceRepairPlans = new WeakMap();
+  const workspaceRefreshes = new Set();
+  const workspaceRepairs = new Set();
+  const workspaceBackupRoot = path.join(rootDir, "workspace-repair-backups");
+  async function retainedWorkspaceLock(child) {
+    const worktree = child.worktree;
+    const key = { parentTaskId: child.parentTaskId, creatorChildId: worktree.creatorChildId ?? child.childId,
+      worktreePath: worktree.path, childId: child.childId };
+    const lock = await transferLedger?.readCheckoutOwnership?.(key);
+    if (!lock || lock.activeChildId !== child.childId || lock.ownerEpoch !== (worktree.ownerEpoch ?? 1))
+      throw Error("the exact retained checkout owner is unavailable");
+    return { key, lock, expectedEpoch: lock.ownerEpoch, expectedWriterBindingDigest: writerBindingFingerprint(lock.writerBinding),
+      expectedBaseHead: lock.inventoryBaseHead ?? lock.baseHead };
+  }
+
+  function ownerWorkspaceSourceCurrent(request, child) {
+    if (request.actor !== "user" || !derivedGrantStillCurrent(request)) return false;
+    const worktree = child.worktree;
+    const root = request.grantProjectRoot ?? request.projectRoot ?? request.sourceCheckout ?? child.projectRoot ?? null;
+    const active = turnGrants.get(activeTurnByThread.get(child.parentTaskId));
+    if (active && !active.revoked && active.projectRoot != null && active.projectRoot !== worktree.sourcePath) return false;
+    if (root != null && root !== worktree.sourcePath) return false;
+    // The owner entry points bind the durable child and tuple before reaching
+    // here. Legacy owner-panel writers deliberately omit projectRoot.
+    return ["owner-panel-selection", "native-core-project", "native-projectless-workspace"].includes(worktree.proofKind) &&
+      (request.childId === child.childId || request.resumeChildId === child.childId);
+  }
+
+  async function recoverRetainedWorkspace(child) {
+    if (child?.targetMode !== "isolated-worktree" || child.worktree == null ||
+        workspaceRefreshes.has(child.childId) || workspaceRepairs.has(child.childId) || childPromptActive(child.childId)) return;
+    try {
+      const { key, lock, expectedEpoch, expectedWriterBindingDigest } = await retainedWorkspaceLock(child);
+      const repairId = lock.workspaceRepair?.state === 'pending' ? lock.workspaceRepair.id : null;
+      if (lock.workspaceRefreshId == null && repairId === null) return;
+      if (!(await ensureQueueOwnership()).owner) return;
+      const proof = recordedCheckoutVerification(child);
+      if (lock.workspaceRefreshId == null) await verifyRecordedCheckoutRecord(child);
+      await transferLedger.recoverCheckoutWorkspace({ ...key, expectedEpoch, expectedWriterBindingDigest,
+        refreshId: lock.workspaceRefreshId ?? null, repairId, allowCurrentRefresh: true,
+        verifyRefresh: current => reconcileIsolatedRefresh(proof, { id: current.workspaceRefreshId,
+          beforeHead: current.workspaceRefreshProof?.head,
+          recordedHead: current.scopedRefresh?.head ?? current.inventoryBaseHead,
+          verifyOriginal: async () => current.workspaceRefreshProof != null &&
+            await captureRetainedWorktreeStateDigest(child.worktree.path, child.worktree, collectInventory) === current.workspaceRefreshProof.digest,
+        }) });
+    } catch { /* Keep the exact unresolved maintenance evidence. */ }
+  }
+
+  async function verifyWorkspaceRepairEffects(child, evidence, scope, after, incomingHead) {
+    if (evidence.backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, evidence.backup);
+    await isolatedGit(child.worktree.path, ["merge-base", "--is-ancestor", evidence.checkoutHead, after.checkoutHead]);
+    await isolatedGit(child.worktree.path, ["merge-base", "--is-ancestor", evidence.target, after.checkoutHead]);
+    const data = await store.readArtifact({ childId: child.childId, ...evidence.baselineArtifact });
+    const baseline = JSON.parse(data.toString("utf8"));
+    const inventory = await collectInventory(child.worktree.path, baseline, {
+      scopePrefixes: scope.prefixes, writerActive: false, commitsAllowed: true, incomingHead,
+    });
+    return inventory.ok && inventory.complete && !inventory.unstable &&
+      !inventory.outsideScope?.length && !inventory.outsideEffectCeiling?.length && !inventory.unsupported?.length;
+  }
+
+  async function proveWorkspaceRepairScope(child, lock) {
+    const repair = lock?.workspaceRepair;
+    const evidence = repair?.evidence;
+    if (lock?.activeChildId !== child.childId || lock.ownerEpoch !== (child.worktree?.ownerEpoch ?? 1) ||
+        !['held', 'verified'].includes(repair?.state) || repair.epoch > lock.ownerEpoch ||
+        !evidence?.writeScope || lock.scopeDigest !== evidence.scopeDigest) return null;
+    const scope = normalizeWriteScope(evidence.writeScope);
+    if (sha256(JSON.stringify(scope)) !== evidence.scopeDigest) return null;
+    if (evidence.backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, evidence.backup);
+    await store.readArtifact({ childId: child.childId, ...evidence.baselineArtifact });
+    const head = await store.readScopeProofHead?.({ childId: child.childId });
+    if (!head || !await store.scopeProofHeadMatches({ childId: child.childId, head })) return null;
+    return { childId: child.childId, scope, scopeDigest: evidence.scopeDigest, head };
+  }
+
+  async function prepareRetainedWorkspace(request, child, { allowRefresh = true, resumeAttemptId = null,
+    reproveRetainedState = false } = {}) {
+    if (child.targetMode !== "isolated-worktree") return null;
+    if (request.workspaceRepairCheck) return await request.workspaceRepairCheck();
+    const worktree = child.worktree;
+    const refuse = (message, code, details = {}) => fail(message, {
+      code, delivery: "not-dispatched", beforeContact: true, childId: child.childId, ...details,
+    });
+    let freshness, custody;
+    try {
+      custody = await retainedWorkspaceLock(child);
+      if (custody.lock.workspaceRefreshId != null)
+        return refuse("The retained checkout has an unfinished refresh transaction.", "workspace_refresh_pending");
+      if (custody.lock.workspaceRepair?.state === 'pending')
+        return refuse("The retained checkout is held for workspace repair verification.", "workspace_repair_held");
+      freshness = await inspectIsolatedWorktreeFreshness({ ...recordedCheckoutVerification(child),
+        scopedRefresh: custody.lock.scopedRefresh, inventoryBaseHead: custody.lock.inventoryBaseHead });
+    }
+    catch (error) {
+      if (error?.code === "REFRESH_PENDING" || error?.code === "REFRESH_UNCERTAIN") {
+        await markReconciliationRequired(child.childId, "Workspace refresh needs reconciliation before reuse");
+        return refuse("Workspace refresh needs reconciliation; no prompt was sent.", "workspace_refresh_pending",
+          { status: STATUS_RECONCILIATION_REQUIRED });
+      }
+      return refuse("The retained checkout or its recorded source could not be verified; no prompt was sent.",
+        "workspace_freshness_unverified");
+    }
+    if (request.workspaceRepairSourceHead != null && freshness.sourceHead !== request.workspaceRepairSourceHead)
+      return refuse("The source moved after workspace repair. The original task is held.", "workspace_refresh_source_changed");
+    if (request.nativeOrigin?.checkout && (request.nativeOrigin.checkout.checkoutRoot !== worktree.sourcePath ||
+        request.nativeOrigin.checkout.head !== freshness.sourceHead))
+      return refuse("The current native request does not attest this source revision.", "workspace_refresh_source_mismatch");
+    if (request.workspaceRepairBackup) {
+      try { await verifyIsolatedRepairBackup(workspaceBackupRoot, request.workspaceRepairBackup); }
+      catch { return refuse("The workspace repair backup is unavailable. The original task is held.", "workspace_repair_held"); }
+    }
+    const priorRepair = custody.lock.workspaceRepair;
+    const priorOperation = priorRepair?.evidence?.operation;
+    if (priorRepair?.state === 'verified' && priorOperation &&
+        (['intentId', 'reservedMessageId', 'resumeAttemptId'].some(key => priorOperation[key] != null &&
+          priorOperation[key] === request[key]))) {
+      if (freshness.sourceHead !== (priorRepair.verifiedSourceHead ?? priorRepair.sourceHead) ||
+          custody.lock.scopeDigest !== priorRepair.evidence.scopeDigest)
+        return refuse("The verified repair no longer covers this source revision and scope.", "workspace_repair_held");
+      try {
+        if (priorRepair.evidence.backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, priorRepair.evidence.backup);
+      } catch { return refuse("The workspace repair backup is unavailable. The original task is held.", "workspace_repair_held"); }
+    }
+    if (priorRepair?.state === 'held') {
+      const evidence = priorRepair.evidence;
+      const scope = request.writeScope ?? liveChildren.get(child.childId)?.authorizedWriteScope ?? evidence?.writeScope;
+      if (evidence && scope && custody.lock.scopeDigest === evidence.scopeDigest &&
+          sha256(JSON.stringify(scope)) === evidence.scopeDigest &&
+          (priorRepair.settled || custody.lock.ownerEpoch > priorRepair.epoch ||
+            (resumeAttemptId !== null && custody.lock.sameChildResume?.attemptId === resumeAttemptId)) &&
+          (freshness.current || evidence.scopedRefresh?.sourceHead === freshness.sourceHead) &&
+          (request.actor === "user" ? ownerWorkspaceSourceCurrent(request, child) : await nativeWriteAllowed(request)) &&
+          codexDispatchAllowed(request)) {
+        try {
+          const scopedRefresh = evidence.scopedRefresh ?? custody.lock.scopedRefresh ?? null;
+          const after = scopedRefresh === null ? freshness : await inspectIsolatedWorktreeFreshness({
+            ...recordedCheckoutVerification(child), scopedRefresh,
+          });
+          const head = scopedRefresh?.head ?? after.sourceHead;
+          if (after.current && await verifyWorkspaceRepairEffects(child, evidence, scope, after, head)) {
+            await transferLedger.recordCheckoutRefresh({ ...custody.key, expectedEpoch: custody.expectedEpoch,
+              expectedBaseHead: custody.expectedBaseHead, expectedWriterBindingDigest: custody.expectedWriterBindingDigest,
+              expectedScopeDigest: evidence.scopeDigest, resumeAttemptId, head, scopedRefresh, repairId: priorRepair.id,
+              verifiedSourceHead: after.sourceHead });
+            request.workspaceRepairBackup = evidence.backup;
+            request.workspaceRepairSourceHead = after.sourceHead;
+            return await prepareRetainedWorkspace(request, child, { allowRefresh: false, resumeAttemptId });
+          }
+        } catch { /* The recorded repair remains available for reconciliation. */ }
+      }
+      return refuse("The previous workspace repair needs verified reconciliation.", "workspace_repair_held");
+    }
+    if (freshness.current) return null;
+    const revisions = { sourceRevision: freshness.sourceHead, checkoutRevision: freshness.checkoutHead };
+    if (!allowRefresh) return refuse("The source advanced during dispatch preparation. Check the retained workspace again before sending.",
+      "workspace_refresh_source_changed", revisions);
+
+    const origin = request.nativeOrigin;
+    const nativeCheckout = origin?.checkout;
+    const nativeSourceCurrent = nativeCheckout?.checkoutRoot === worktree.sourcePath &&
+      nativeCheckout.head === freshness.sourceHead &&
+      (request.sourceCheckout == null || request.sourceCheckout === worktree.sourcePath);
+    const trustedOwner = ownerWorkspaceSourceCurrent(request, child);
+    if (!nativeSourceCurrent && !trustedOwner)
+      return refuse("The current grant does not verify the latest source revision. Refresh the selection before sending.",
+        "workspace_refresh_source_mismatch", revisions);
+    const { key, lock, expectedEpoch, expectedWriterBindingDigest, expectedBaseHead } = custody;
+    const refreshId = `refresh_${randomUUID().replaceAll('-', '')}`;
+    const fence = { ...key, expectedEpoch, expectedWriterBindingDigest, resumeAttemptId, id: refreshId };
+    let fenced = false;
+    const assertCurrent = async () => {
+      const current = await retainedWorkspaceLock(child);
+      const owned = resumeAttemptId === null ? current.lock.state === 'active' :
+        current.lock.state === 'reserved' && current.lock.sameChildResume?.attemptId === resumeAttemptId;
+      if (!owned || (fenced && current.lock.workspaceRefreshId !== refreshId) || current.expectedWriterBindingDigest !== expectedWriterBindingDigest ||
+          current.expectedBaseHead !== expectedBaseHead || !readAcpControlState(child.parentTaskId).enabled)
+        throw Error("workspace refresh custody changed");
+      if (nativeSourceCurrent) await origin.assertCheckout();
+      if (trustedOwner && !ownerWorkspaceSourceCurrent(request, child)) throw Error("owner source authority changed");
+      if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request))
+        throw Error("the current writer grant changed during workspace refresh");
+    };
+    let refreshCompleted = false;
+    try {
+      if (typeof transferLedger?.recordCheckoutRefresh !== 'function' || typeof transferLedger?.setCheckoutRefreshFence !== 'function')
+        throw new Error('the workspace ownership ledger cannot record a refresh');
+      await assertCurrent();
+      const digest = await captureRetainedWorktreeStateDigest(worktree.path, worktree, collectInventory);
+      workspaceRefreshes.add(child.childId);
+      await transferLedger.setCheckoutRefreshFence({ ...fence, acquire: true, refreshProof: { head: freshness.checkoutHead, digest } });
+      fenced = true;
+      await refreshRecordedIsolatedWorktree({ rootDir: recordedCloneRoot(child), childId: child.childId,
+        creatorChildId: key.creatorChildId, sourcePath: worktree.sourcePath,
+        sourceBranch: worktree.sourceBranch, baseHead: worktree.baseHead, branch: worktree.branch,
+        worktreePath: worktree.path, rootIdentity: worktree.rootIdentity, gitIdentity: worktree.gitIdentity,
+        objectsIdentity: worktree.objectsIdentity, targetHead: freshness.sourceHead,
+        ...scopedCustodyFields(worktree), scopedRefresh: lock.scopedRefresh, refreshId,
+        recordRefresh: async ({ head, scopedRefresh }) => {
+          const repairedStateDigest = reproveRetainedState ?
+            await captureRetainedWorktreeStateDigest(worktree.path, worktree, collectInventory) : null;
+          await transferLedger.recordCheckoutRefresh({ ...key, expectedEpoch, expectedBaseHead, expectedWriterBindingDigest,
+            resumeAttemptId, head, scopedRefresh, repairedStateDigest, refreshId });
+        },
+        assertCurrent });
+      refreshCompleted = true;
+      await transferLedger.setCheckoutRefreshFence({ ...fence, acquire: false });
+      fenced = false;
+      if (nativeSourceCurrent) await origin.assertCheckout();
+      const afterLock = await retainedWorkspaceLock(child);
+      const after = await inspectIsolatedWorktreeFreshness({ ...recordedCheckoutVerification(child), scopedRefresh: afterLock.lock.scopedRefresh });
+      if (!after.current || after.sourceHead !== freshness.sourceHead)
+        return refuse("The workspace was refreshed, but the project changed before dispatch. No prompt was sent.", "workspace_refresh_source_changed", revisions);
+      return null;
+    } catch (error) {
+      if (error?.code === "REFRESH_UNCERTAIN" || error?.code === "REFRESH_PENDING") {
+        await markReconciliationRequired(child.childId, "Workspace refresh needs reconciliation before reuse");
+        return refuse("Workspace refresh needs reconciliation; no prompt was sent.", "workspace_refresh_pending",
+          { ...revisions, status: STATUS_RECONCILIATION_REQUIRED });
+      }
+      if (fenced) {
+        try { await transferLedger.setCheckoutRefreshFence({ ...fence, acquire: false }); }
+        catch { return refuse("The retained checkout refresh fence could not be retired.", "workspace_refresh_pending", revisions); }
+      }
+      if (refreshCompleted) return refuse("The workspace was refreshed, but the project changed before dispatch. No prompt was sent.",
+        "workspace_refresh_source_changed", revisions);
+      const conflict = typeof error?.repairTarget === 'string';
+      const failure = refuse(conflict ? "The retained checkout has conflicting local work. The original task is held for same-session repair." :
+        "The retained checkout could not be refreshed safely; no prompt was sent.",
+        conflict ? "workspace_refresh_conflict" : "workspace_refresh_refused", revisions);
+      if (conflict) workspaceRepairPlans.set(failure, { sourceHead: freshness.sourceHead,
+        checkoutHead: freshness.checkoutHead, target: error.repairTarget, scopedRefresh: error.scopedRefresh });
+      return failure;
+    } finally { workspaceRefreshes.delete(child.childId); }
+  }
+
+  async function repairRetainedWorkspace(adapter, request, child, conflict) {
+    const plan = workspaceRepairPlans.get(conflict);
+    if (!plan) return conflict;
+    const childId = child.childId;
+    let repairStage = "authority";
+    const held = () => fail("The original task is held. Same-session workspace repair has not been verified.", {
+      code: "workspace_repair_held", delivery: "not-dispatched", beforeContact: true, childId, repairStage,
+    });
+    const live = liveChildren.get(childId);
+    const binding = child.binding;
+    const scope = live?.authorizedWriteScope;
+    if (!scope || live.sessionId !== binding?.sessionId || childPromptActive(childId) ||
+        (request.writeScope != null && JSON.stringify(request.writeScope) !== JSON.stringify(scope))) return held();
+
+    let lease = null, repair = null;
+    try {
+      const bound = await bindWriterCheckoutIdentity({ parentTaskId: child.parentTaskId, childId,
+        worktree: child.worktree, sessionId: binding.sessionId, connectionId: binding.connectionId, jobId: live.jobId });
+      if (bound.error != null) return held();
+      const { key, lock, expectedEpoch, expectedWriterBindingDigest, expectedBaseHead } = await retainedWorkspaceLock(child);
+      const scopeDigest = sha256(JSON.stringify(scope));
+      if (lock.state !== 'active' || lock.scopeDigest !== scopeDigest ||
+          lock.writerBinding?.provider?.sessionId !== binding.sessionId ||
+          lock.writerBinding?.provider?.connectionId !== binding.connectionId) return held();
+      if (request.resumeChildId == null && request.reservedMessageId == null) request.reservedMessageId = mintFollowUpMessageId();
+      const operation = request.intentId ?? request.reservedMessageId ?? request.resumeAttemptId;
+      const id = `repair_${sha256(JSON.stringify([childId, operation, plan.sourceHead])).slice(0, 48)}`;
+      const checkout = recordedCheckoutVerification(child);
+      const inspect = scopedRefresh => inspectIsolatedWorktreeFreshness({ ...checkout, scopedRefresh });
+      const authority = { ...key, expectedEpoch, expectedWriterBindingDigest, expectedBaseHead, expectedScopeDigest: scopeDigest };
+      const check = async (started = false) => {
+        const current = await retainedWorkspaceLock(child);
+        const durable = (await store.read({ childId })).child;
+        if (request.sendIntent) {
+          const intent = await transferLedger.readSendIntent(request.parentTaskId, request.intentId);
+          const prePromptResume = request.resumeChildId === childId && request.resumeContactMarked === true &&
+            request.resumeWorkspaceConflict === conflict && intent?.state === 'contact-possible';
+          if (intent?.dispatcherCurrent !== true || (!prePromptResume && (intent.state !== 'preparing' || intent.contactPossible === true)))
+            throw Error("the original intent is no longer exclusively held before contact");
+        }
+        if (current.lock.state !== 'active' || current.expectedWriterBindingDigest !== expectedWriterBindingDigest ||
+            current.expectedBaseHead !== expectedBaseHead || current.lock.scopeDigest !== scopeDigest ||
+            (started && (current.lock.workspaceRepair?.id !== id || current.lock.workspaceRepair?.state !== 'pending')) ||
+            liveChildren.get(childId) !== live || live.sessionId !== binding.sessionId ||
+            durable.binding?.sessionId !== binding.sessionId || durable.binding?.connectionId !== binding.connectionId ||
+            sha256(JSON.stringify(live.authorizedWriteScope)) !== scopeDigest ||
+            cancellingChildren.has(childId) || reconciliationRequired.has(childId) || draining ||
+            !await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) throw Error("workspace repair authority changed");
+      };
+      await check();
+      repairStage = "preparation";
+      const before = await inspect(lock.scopedRefresh);
+      if (before.sourceHead !== plan.sourceHead || before.checkoutHead !== plan.checkoutHead) return held();
+      const repairBaseline = await captureBaseline(child.worktree.path, { ignoredPrefixes: scope.ignoredPrefixes ?? [], paths: [] });
+      if (request.queueWorkspaceHold) await request.queueWorkspaceHold(conflict.error);
+      else if (request.resumeChildId == null) {
+        const draft = { childId, request, messageId: request.reservedMessageId, sessionId: binding.sessionId,
+          ordinal: ++followUpOrdinal, queuedAt: new Date().toISOString(), state: "held", delivery: "not-dispatched",
+          reason: conflict.error, workspaceHold: { schema: 1, code: conflict.code } };
+        await persistFollowUpRecord(draft, {}, { createOnly: true });
+        request.workspaceHeldDraft = draft;
+      }
+      const retainedDigest = await captureRetainedWorktreeStateDigest(child.worktree.path, child.worktree, collectInventory);
+      const backup = await backUpIsolatedWorktreeForRepair(checkout, plan.checkoutHead, workspaceBackupRoot, check);
+      if (await captureRetainedWorktreeStateDigest(child.worktree.path, child.worktree, collectInventory) !== retainedDigest)
+        return held();
+      if (backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, backup);
+      const baselineArtifact = await store.putArtifact({ childId, content: JSON.stringify(repairBaseline) });
+      const evidence = { checkoutHead: plan.checkoutHead, target: plan.target, scopedRefresh: plan.scopedRefresh,
+        scopeDigest, writeScope: scope, backup, baselineArtifact, operation: { intentId: request.intentId ?? null,
+          reservedMessageId: request.reservedMessageId ?? null, resumeAttemptId: request.resumeAttemptId ?? null } };
+      await check();
+      workspaceRepairs.add(childId);
+      if (!await transferLedger.beginCheckoutRepair({ ...authority, id, sourceHead: plan.sourceHead, evidence })) return held();
+      lease = { ...authority, id };
+
+      repair = { ...request, childId, adapter, reopenChildId: null, resumeChildId: null,
+        resumeAttemptId: undefined, resumeWithoutPrompt: false,
+        message: ["Workspace repair only. The original task remains held.",
+          `Reconcile this existing checkout with Git commit ${plan.target}.`,
+          ...(backup?.stash ? [`A backup is available in stash object ${backup.stash}. Retain that backup.`] : []),
+          "Work only in this checkout and within your current write scope. Preserve all local commits, staged and unstaged changes, untracked files, and existing stashes. Save exact recoverable copies before resolving overlaps.",
+          "Include the supplied commit in the current branch without discarding retained commits. Resolve any unfinished Git operation and leave no unmerged index entries. Stop if this requires broader access or loss of retained work. Report the result and stop."].join("\n"),
+        label: "Workspace repair", reservedMessageId: id, writeScope: scope,
+        intentId: null, useIntent: false, sendIntent: null, inputs: null, frozenInputs: null, retainedEvidence: false,
+        completion: "settled", dispatchAck: false, acceptedCompletion: false, dispatchAckOwned: false,
+        dispatchState: { attempted: false }, acceptedAdmission: null, queueDispatchMarker: null, queueWorkspaceHold: null,
+        workspaceHeldDraft: null, transfer: null, targetReceipt: null, stagedBaseline: null, inputsDigest: null,
+        autoCompact: false, queueCompact: false,
+        automaticResumeGuard: () => codexDispatchAllowed(request), compactKicked: false,
+        workspaceRepairContact: async () => {
+          await check(true);
+          if (backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, backup);
+          await transferLedger.updateCheckoutRepair({ ...lease, contact: true });
+        },
+        workspaceRepairCheck: async () => {
+          try {
+            await check(true);
+            const observed = await inspect(lock.scopedRefresh);
+            return observed.sourceHead === plan.sourceHead && observed.checkoutHead === plan.checkoutHead ? null : held();
+          } catch { return held(); }
+        } };
+      let result;
+      repairStage = "repair-turn";
+      try { result = await continueChild(adapter, repair); }
+      finally { finishPrompt(childId); }
+      if (result?.ok !== true || repair.workspaceRepairCompleted !== true || result.json?.status !== STATUS_RUNNING) return held();
+      repairStage = "readback";
+      await check(true);
+      const after = await inspect(plan.scopedRefresh ?? lock.scopedRefresh);
+      if (!after.current || after.sourceHead !== plan.sourceHead) return held();
+      if (!await verifyWorkspaceRepairEffects(child, evidence, scope, after, plan.target)) return held();
+      await check(true);
+      if (backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, backup);
+      await transferLedger.recordCheckoutRefresh({ ...authority, head: plan.target, scopedRefresh: plan.scopedRefresh, repairId: id });
+      lease = null;
+      request.workspaceRepairBackup = backup;
+      request.workspaceRepairSourceHead = plan.sourceHead;
+      return await prepareRetainedWorkspace(request, child, { allowRefresh: false });
+    } catch { return held(); }
+    finally {
+      if (lease) await transferLedger.updateCheckoutRepair({ ...lease, settled: repair?.workspaceRepairSettled === true }).catch(() => {});
+      workspaceRepairs.delete(childId);
+    }
   }
 
   // An "invalid" stamp is re-verified on every exact read: one transient or
@@ -16132,7 +16631,7 @@ export function createAcpChildTaskHost(options = {}) {
     }
     // Scheduled at the next available child-turn boundary through the queue.
     // The settled turn's own /compact never schedules another one.
-    if (turnSuccess && !isCompactMessage(request?.message) && status === STATUS_RUNNING &&
+    if (turnSuccess && !request?.workspaceRepairCheck && !isCompactMessage(request?.message) && status === STATUS_RUNNING &&
         !reconciliationRequired.has(childId)) {
       try {
         const settledChild = (await store.read({ childId }).catch(() => null))?.child ?? null;
@@ -16537,6 +17036,10 @@ export function createAcpChildTaskHost(options = {}) {
     const preContact = provenPreContact === true ||
       (delivery === "not-dispatched" && request.followUpTransportObserved !== true);
     if (preContact) {
+      if (request.workspaceHeldDraft) {
+        await persistFollowUpRecord(request.workspaceHeldDraft, { state: "held", delivery: "not-dispatched", reason }).catch(() => {});
+        return;
+      }
       const removed = await removeFollowUpRecord(childId, messageId).catch(() => false);
       if (!removed) {
         await settlePersistedFollowUp(childId, messageId, "failed", "not-dispatched", reason).catch(() => false);
@@ -16735,7 +17238,12 @@ export function createAcpChildTaskHost(options = {}) {
     const settlement=trackOperation(async()=>{
       const durable=await invocation;
       let receipt;
-      try {receipt=await finishInvokedPrompt(request,childId,messageId,observed,extras,durable);return receipt;}
+      try {
+        receipt=await finishInvokedPrompt(request,childId,messageId,observed,extras,durable);
+        if (request.workspaceHeldDraft && ["complete", "response-observed"].includes(receipt?.json?.delivery))
+          await settlePersistedFollowUp(childId, messageId, "delivered", "delivered").catch(() => false);
+        return receipt;
+      }
       finally {await releaseDispatchFence(request,childId);if(request.laneReleaseUncertain && receipt){receipt.laneReleaseUncertain=true;receipt.laneReleaseReason=request.laneReleaseUncertain;}}
     });
     try {
@@ -17127,6 +17635,10 @@ export function createAcpChildTaskHost(options = {}) {
     if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) {
       return fail("the Codex turn grant or tool call was revoked before ACP dispatch", { delivery: "not-dispatched" });
     }
+    if (request.targetMode === "isolated-worktree" && !request.workspaceRepairCheck) {
+      const retained = (await store.read({ childId: request.childId }).catch(() => null))?.child;
+      if (retained?.parentTaskId === request.parentTaskId) await recoverRetainedWorkspace(retained);
+    }
     const bound = await loadBoundChild(request.childId, request.parentTaskId);
     if (bound.error != null) {
       return fail(bound.error, { delivery: "not-dispatched", ...(bound.status == null ? {} : { status: bound.status }) });
@@ -17284,63 +17796,15 @@ export function createAcpChildTaskHost(options = {}) {
       });
     }
 
-    if (request.refreshWorkspace) {
-      const worktree = child.worktree;
-      if (worktree?.scopeKind === "scoped-isolated") {
-        return fail("scoped isolated refresh is refused", {
-          code: "PROJECT_FOLDER_ISOLATED_SCOPE_UNSUPPORTED", delivery: "not-dispatched", beforeContact: true,
-          childId: child.childId, reason: "scoped-refresh-unsupported",
-          alternatives: ["follow-up-without-refresh", "new-session"],
-        });
-      }
-      const origin = request.nativeOrigin;
-      if (!origin?.checkout || origin.checkout.checkoutRoot !== worktree.sourcePath ||
-          typeof origin.checkout.head !== "string" || request.sourceCheckout !== worktree.sourcePath)
-        return fail("the current project checkout does not match this workhorse's workspace", {
-          code: "workspace_refresh_source_mismatch", delivery: "not-dispatched",
-        });
-      let refreshCompleted = false;
-      try {
-        if (typeof transferLedger?.recordCheckoutRefresh !== 'function')
-          throw new Error('the workspace ownership ledger cannot record a refresh');
-        const creatorChildId = worktree.creatorChildId ?? child.childId;
-        const refreshLock = await transferLedger.readCheckoutOwnership({ parentTaskId: child.parentTaskId,
-          creatorChildId, worktreePath: worktree.path });
-        if (!refreshLock || refreshLock.state !== 'active' || refreshLock.activeChildId !== child.childId ||
-            refreshLock.ownerEpoch !== (worktree.ownerEpoch ?? 1))
-          throw new Error('the workspace owner changed before refresh');
-        const expectedWriterBindingDigest = writerBindingFingerprint(refreshLock.writerBinding);
-        await refreshRecordedIsolatedWorktree({ rootDir: recordedCloneRoot(child), childId: child.childId,
-          creatorChildId, sourcePath: worktree.sourcePath,
-          sourceBranch: worktree.sourceBranch, baseHead: worktree.baseHead, branch: worktree.branch,
-          worktreePath: worktree.path, rootIdentity: worktree.rootIdentity, gitIdentity: worktree.gitIdentity,
-          objectsIdentity: worktree.objectsIdentity, targetHead: origin.checkout.head,
-          recordRefresh: ({ head }) => transferLedger.recordCheckoutRefresh({
-            parentTaskId: child.parentTaskId, creatorChildId, worktreePath: worktree.path, childId: child.childId,
-            expectedEpoch: worktree.ownerEpoch ?? 1, expectedBaseHead: refreshLock.inventoryBaseHead ?? refreshLock.baseHead,
-            expectedWriterBindingDigest, head }),
-          assertCurrent: async () => {
-            await origin.assertCheckout();
-            if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request))
-              throw new Error("the current workhorse grant changed during workspace refresh");
-          } });
-        refreshCompleted = true;
-        await origin.assertCheckout();
-      } catch (error) {
-        if (error?.code === "REFRESH_UNCERTAIN" || error?.code === "REFRESH_PENDING") {
-          await markReconciliationRequired(child.childId, "Workspace refresh needs reconciliation before reuse");
-          return fail("workspace refresh needs reconciliation; no follow-up was sent", {
-            code: "workspace_refresh_pending", status: STATUS_RECONCILIATION_REQUIRED, delivery: "not-dispatched",
-          });
-        }
-        if (refreshCompleted) return fail("workspace was refreshed, but the project changed before the follow-up; no message was sent", {
-          code: "workspace_refresh_source_changed", delivery: "not-dispatched",
-        });
-        return fail("workspace was not refreshed: " + errorMessage(error), {
-          code: "workspace_refresh_refused", delivery: "not-dispatched",
-        });
-      }
+    const freshnessFailure = await prepareRetainedWorkspace(request, child);
+    if (freshnessFailure) {
+      const repairFailure = await repairRetainedWorkspace(adapter, request, child, freshnessFailure);
+      if (repairFailure) return repairFailure;
     }
+    if (request.queueDispatchMarker) await request.queueDispatchMarker();
+    if (request.workspaceHeldDraft) await persistFollowUpRecord(request.workspaceHeldDraft, {
+      state: "dispatching", delivery: "uncertain", reason: null, startedAt: new Date().toISOString(),
+    });
 
     if (request.retainedEvidence) {
       // Frozen evidence reaches a retained sandbox only through its host-owned
@@ -17438,10 +17902,10 @@ export function createAcpChildTaskHost(options = {}) {
         text: request.message,
         currentPurpose: (request.label ?? request.message.split(/\r?\n/).find(line => line.trim()) ?? "Follow-up")
           .replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 160) || "Follow-up",
-        councilAssignment: request.councilAssignment,
-        ...((request.queuedFollowUpSourceTurnId ?? request.originTurnId) === null ? {} :
+        councilAssignment: request.workspaceRepairCheck ? undefined : request.councilAssignment,
+        ...(request.workspaceRepairCheck || (request.queuedFollowUpSourceTurnId ?? request.originTurnId) === null ? {} :
           { sourceTurnId: request.queuedFollowUpSourceTurnId ?? request.originTurnId }),
-        ...(request.originCallId === null ? {} : { sourceCallId: request.originCallId }),
+        ...(request.workspaceRepairCheck || request.originCallId === null ? {} : { sourceCallId: request.originCallId }),
       });
     } catch (error) {
       return fail("the message could not be persisted: " + errorMessage(error));
@@ -17638,9 +18102,10 @@ export function createAcpChildTaskHost(options = {}) {
           for (const listener of request.dispatchDelivery.listeners) listener();
         });
       }
-      // Synchronous final eligibility after the last await. No grant, route,
-      // cancellation or ACP state change may be observed after this point
-      // without preventing provider contact.
+      const finalFreshnessFailure = await prepareRetainedWorkspace(request, child, { allowRefresh: false });
+      if (finalFreshnessFailure) return await refusePrecontact(finalFreshnessFailure);
+      // Recheck eligibility after the workspace read and before handing the
+      // prompt to the adapter. The transport also checks before its write.
       if (request.ownerResumeAuthority != null) {
         let ownerProblem = activeTurnByThread.get(request.parentTaskId) !== undefined
           ? fail("a current turn grant supersedes retained owner-resume access",
@@ -17668,6 +18133,7 @@ export function createAcpChildTaskHost(options = {}) {
         return fail("the queued follow-up's authorization is no longer current; it was not dispatched",
           { code: "follow_up_authority_revoked", delivery: "not-dispatched" });
       }
+      if (request.workspaceRepairContact) await request.workspaceRepairContact();
       request.dispatchState.attempted = true;
       const promptWriteStartedAt = Date.now();
       captureDispatchOwner(adapter, request, child.childId,
@@ -17688,7 +18154,11 @@ export function createAcpChildTaskHost(options = {}) {
         ...(child.targetMode === "current-branch"
           ? { verifyCurrentCheckout: currentCheckoutVerifier(request, child.childId) } : {}),
         text: request.message,
-        assertPromptRouteNotPaused: () => assertPromptDispatchCurrent(adapter, request, child.childId, null, child.projectRoot),
+        assertPromptRouteNotPaused: async () => {
+          const staleAtContact = await prepareRetainedWorkspace(request, child, { allowRefresh: false });
+          if (staleAtContact) throw Object.assign(new Error(staleAtContact.error), { code: staleAtContact.code });
+          await assertPromptDispatchCurrent(adapter, request, child.childId, null, child.projectRoot);
+        },
         onLocalWrite: async (event) => {
           if (event?.completed === true) {
             recordRouteTiming(rootDir, "send", "prompt-write", Date.now() - promptWriteStartedAt,
@@ -17755,6 +18225,11 @@ export function createAcpChildTaskHost(options = {}) {
     }
 
     const problem = await persistAdapterResult(child.childId, messageId, result, request);
+    if (request.workspaceRepairCheck) {
+      request.workspaceRepairCompleted = problem == null && result?.turnComplete === true && result?.sessionClosed !== true && result?.cancelled !== true;
+      request.workspaceRepairSettled = result?.turnComplete === true || isPreWritePromptRefusal(result) ||
+        (result?.cleanupComplete === true && (result?.cancelled === true || result?.sessionClosed === true));
+    }
     if (problem?.code === "host-cleanup-unconfirmed")
       return succeed({ childId: child.childId, messageId, promptState: "complete",
         status: STATUS_RECONCILIATION_REQUIRED, continued: true,
@@ -17976,6 +18451,35 @@ export function createAcpChildTaskHost(options = {}) {
     else request.boundStartupAbort = true;
     return fail(why, { childId, status: STATUS_RECONCILIATION_REQUIRED,
       ...(preDispatchPromptId !== null ? { delivery: "not-dispatched" } : {}) });
+  }
+
+  async function stopWorkspaceRepairResume(adapter, request, child, startup) {
+    const childId = child.childId;
+    startup.cancelRequested = true;
+    const live = liveChildren.get(childId);
+    try {
+      if (live && live.sessionId === child.binding?.sessionId) {
+        const result = await adapter.cancel({ childId, parentTaskId: child.parentTaskId,
+          sessionId: live.sessionId, jobId: live.jobId });
+        if (await cancellationStoppedLocally(result, live.jobId, child)) {
+          await flushProgress(childId);
+          await flushOutput(childId);
+          const settled = await store.settleStoppedWorkspaceResume({ childId, attemptId: request.resumeAttemptId,
+            expectedBinding: child.binding, expectedEpoch: child.worktree.ownerEpoch });
+          reconciliationRequired.delete(childId);
+          unconfirmedTrustedHostChildren.delete(childId);
+          return settled.status;
+        }
+      }
+      await markReconciliationRequired(childId, "Workspace repair is held and the retained transport stop is unconfirmed.");
+      return STATUS_RECONCILIATION_REQUIRED;
+    } catch {
+      await markReconciliationRequired(childId, "Workspace repair is held and its cleanup could not be verified.");
+      return STATUS_RECONCILIATION_REQUIRED;
+    } finally {
+      releaseLiveChild(childId);
+      startingChildren.delete(childId);
+    }
   }
 
   function startChild(adapter, request) {
@@ -18332,6 +18836,7 @@ export function createAcpChildTaskHost(options = {}) {
     let isolatedStartComplete = false;
     let writerSessionAttempted = false;
     const reusedHandoff = request.reusedWorktreeHandoff ?? null;
+    const sameRetainedResume = reusedHandoff !== null && request.resumeChildId === reusedHandoff.sourceChildId;
     let handoffReserved = false;
     let handoffActivated = false;
     async function startupStillAuthorized() {
@@ -18464,7 +18969,8 @@ export function createAcpChildTaskHost(options = {}) {
     }
     if (request.targetMode === "isolated-worktree") {
       if (request.projectFolder != null && typeof request.projectFolder === "object") {
-        if (reusedHandoff !== null || request.freshResumeCheckout || request.migratedReopenSource ||
+        if (reusedHandoff !== null && !(reusedHandoff.sameChildRecovery && isScopedIsolatedRecord(reusedHandoff.worktree)) ||
+            request.freshResumeCheckout || request.migratedReopenSource ||
             request.freshReopenSource || request.refreshWorkspace === true) {
           try { assertScopedAutomaticPathRefused({ scopeKind: "scoped-isolated", projectFolder: request.projectFolder }); }
           catch (error) {
@@ -18544,6 +19050,19 @@ export function createAcpChildTaskHost(options = {}) {
               code: "isolated_checkout_state_changed",
             });
           }
+          if (reusedHandoff.sameChildRecovery) {
+            const retained = request.resumePrior;
+            const stale = await prepareRetainedWorkspace(request, retained, { resumeAttemptId: request.resumeAttemptId,
+              reproveRetainedState: reusedHandoff.manualAsIs !== true });
+            if (stale) {
+              if (!workspaceRepairPlans.has(stale) || request.automaticResumeGuard || request.transfer || request.inputs?.length)
+                throw Object.assign(new Error(stale.error), { code: stale.code });
+              request.resumeWorkspaceConflict = stale;
+            } else if (reusedHandoff.manualAsIs !== true) {
+              const current = await retainedWorkspaceLock(retained);
+              reusedHandoff.retainedStateDigest = current.lock.sameChildResume.retainedStateDigest;
+            }
+          }
           isolatedCopy = await reuseRecordedIsolatedWorktree({
             rootDir: reusedHandoff.cloneRoot,
             childId,
@@ -18559,6 +19078,7 @@ export function createAcpChildTaskHost(options = {}) {
             rootIdentity: reusedHandoff.worktree.rootIdentity,
             gitIdentity: reusedHandoff.worktree.gitIdentity,
             objectsIdentity: reusedHandoff.worktree.objectsIdentity,
+            ...scopedCustodyFields(reusedHandoff.worktree),
           });
           isolatedWorktree = {
             sourcePath: isolatedCopy.sourcePath,
@@ -18578,6 +19098,7 @@ export function createAcpChildTaskHost(options = {}) {
             gitIdentity: isolatedCopy.gitIdentity,
             objectsIdentity: isolatedCopy.objectsIdentity,
             retainedStateDigest: reusedHandoff.retainedStateDigest,
+            ...scopedCustodyFields(reusedHandoff.worktree),
             ...(request.transfer?.transferId ? { transferId: request.transfer.transferId } : {}),
           };
           if (request.resumeChildId !== childId) {
@@ -19446,6 +19967,25 @@ export function createAcpChildTaskHost(options = {}) {
             throw Object.assign(new Error("authorization retired before adapter invocation"), { code: "ACP_STARTUP_RETIRED" });
           invokeCheckedSync();
           if (isResume && request.resumeContactMarked !== true) {
+            if (reusedHandoff?.sameChildRecovery) {
+              const retained = request.resumePrior;
+              const plan = workspaceRepairPlans.get(request.resumeWorkspaceConflict);
+              const custody = await retainedWorkspaceLock(retained);
+              if (custody.lock.state !== 'reserved' || custody.lock.sameChildResume?.attemptId !== request.resumeAttemptId)
+                throw Object.assign(new Error("The retained workspace reservation changed before resume."), { code: "workspace_freshness_unverified" });
+              if (plan) {
+                if (request.writeScope == null || custody.lock.scopeDigest !== sha256(JSON.stringify(request.writeScope)))
+                  throw Object.assign(new Error("The retained write scope cannot authorize workspace repair."),
+                    { code: "workspace_repair_held" });
+                const before = await inspectIsolatedWorktreeFreshness({ ...recordedCheckoutVerification(retained),
+                  scopedRefresh: custody.lock.scopedRefresh });
+                if (before.sourceHead !== plan.sourceHead || before.checkoutHead !== plan.checkoutHead)
+                  throw Object.assign(new Error("The checkout changed before repair-only reopen."), { code: "workspace_refresh_source_changed" });
+              } else {
+                const stale = await prepareRetainedWorkspace(request, retained, { allowRefresh: false });
+                if (stale) throw Object.assign(new Error(stale.error), { code: stale.code });
+              }
+            }
             // Reject an already incompatible grant before recording possible
             // provider contact. The launcher still checks again at transport creation.
             if (request.trustedHostSelection != null) {
@@ -20018,6 +20558,23 @@ export function createAcpChildTaskHost(options = {}) {
       void request.nativeOrigin.inheritCodexProject(sessionId).catch(() => {});
     }
 
+    if (sameRetainedResume) {
+      const resumed = (await store.read({ childId })).child;
+      const conflict = request.resumeWorkspaceConflict ?? await prepareRetainedWorkspace(request, resumed,
+        { allowRefresh: reusedHandoff.sameChildRecovery !== true && !startup.cancelRequested });
+      const stale = conflict && workspaceRepairPlans.has(conflict) && !startup.cancelRequested &&
+        !request.automaticResumeGuard && !request.transfer && !request.inputs?.length
+        ? await repairRetainedWorkspace(adapter, request, resumed, conflict) : conflict;
+      if (stale) {
+        isolatedStartComplete = true;
+        return { ...stale, status: await stopWorkspaceRepairResume(adapter, request, resumed, startup) };
+      }
+      if (conflict && request.stagedBaseline) {
+        const baseline = await captureBaseline(resolvedTarget, { paths: [], ignoredPrefixes: request.writeScope?.ignoredPrefixes ?? [] });
+        request.stagedBaseline = { ...request.stagedBaseline, ...baseline };
+      }
+    }
+
     if (request.resumeWithoutPrompt) {
       // Publish turn attribution only at final fenced success for this exact
       // attempt. A cancellation or grant revocation after session creation
@@ -20070,6 +20627,8 @@ export function createAcpChildTaskHost(options = {}) {
       const workspaceReconstructed = request.resumePrior?.worktree?.reconstructed === true;
       if (!workspaceReconstructed && !request.automaticBoundResume && !request.boundStartupRecovery)
         try { await reArmHeldFollowUpsForCustodyRestored(childId, { request }); } catch {}
+      if (sameRetainedResume)
+        try { await restoreWorkspaceQueueAfterResume(childId, request); } catch {}
       // Ordinary resume refinement: queue /compact as the first new
       // follow-up only when the retained reading qualifies. Resume success
       // stays independent of any later compaction error.
@@ -20079,7 +20638,8 @@ export function createAcpChildTaskHost(options = {}) {
           if (resumedChild) await maybeScheduleResumeCompact(childId, resumedChild, liveUsageValues.get(childId) ?? null);
         } catch {}
       }
-      return succeed({ childId, status: STATUS_RUNNING, continued: true, resumed: true, promptFree: true, label: childLabel,
+      return succeed({ childId, status: STATUS_RUNNING, continued: true, resumed: true,
+        promptFree: request.resumeWorkspaceConflict == null, ...(request.resumeWorkspaceConflict ? { workspaceRepaired: true } : {}), label: childLabel,
         ...(workspaceReconstructed ? { workspaceReconstructed: true } : {}),
         ...(request.workspaceMigration ? {
           workspaceMigrated: true,
@@ -20302,7 +20862,14 @@ export function createAcpChildTaskHost(options = {}) {
         ...(request.targetMode === "current-branch"
           ? { verifyCurrentCheckout: currentCheckoutVerifier(request, childId) } : {}),
         text: request.message,
-        assertPromptRouteNotPaused: () => assertPromptDispatchCurrent(adapter, request, childId, startup),
+        assertPromptRouteNotPaused: async () => {
+          if (sameRetainedResume) {
+            const resumed = (await store.read({ childId })).child;
+            const stale = await prepareRetainedWorkspace(request, resumed, { allowRefresh: false });
+            if (stale) throw Object.assign(new Error(stale.error), { code: stale.code });
+          }
+          await assertPromptDispatchCurrent(adapter, request, childId, startup);
+        },
         onLocalWrite: (event) => {
           if (event?.completed === true) {
             recordRouteTiming(rootDir, "send", "prompt-delivery", Date.now() - promptDeliveryStartedAt,
@@ -20977,6 +21544,7 @@ export function createAcpChildTaskHost(options = {}) {
           delivery: "not-dispatched",
         });
       }
+      await recoverRetainedWorkspace(prior.child);
       if (!request.resumeWithoutPrompt && isBoundExceededCleanupFailure(prior.child.lastFailure?.diagnostic) &&
           ["uncertain", "unknown"].includes(classifyDeliveryProof(prior.child, failurePromptFor(prior.child)))) {
         return fail("the prior bound-exceeded turn's delivery is uncertain; reconcile it before sending a prompt",
@@ -21391,11 +21959,8 @@ export function createAcpChildTaskHost(options = {}) {
         return fail("The original startup transport, checkout, or retained output could not be verified.",
           { code: "resume_reconciliation_required", delivery: "not-dispatched" });
       if (request.targetMode === "isolated-worktree" && !assignedWorkspaceVerified) {
-        // A scoped snapshot has no reuse, relocation or reconstruction path.
-        // Refuse before any restore, handoff reservation or checkout mutation,
-        // leaving the prior record, checkout and recovery state untouched.
-        if (isScopedIsolatedRecord(prior.child.worktree)) {
-          return fail("resuming a scoped isolated project folder is not supported; send a follow-up to the open child or start a new one",
+        if (isScopedIsolatedRecord(prior.child.worktree) && (canReconstructMissing || canRelocate)) {
+          return fail("A scoped project folder requires its original retained checkout.",
             { code: "PROJECT_FOLDER_ISOLATED_SCOPE_UNSUPPORTED", delivery: "not-dispatched" });
         }
         if (verifiedInvalidWorktree) {
@@ -21508,8 +22073,10 @@ export function createAcpChildTaskHost(options = {}) {
           // Establish the exact scope for each distinct owner. A target binding
           // can precede transport, so its digest is compared with the operation
           // and intent, or with a separately verified legacy creation.
-          const proveScope = child => proveRetainedScope(child, priorWorktree,
-            priorWorktree.creatorChildId ?? prior.child.childId, checkoutLock, checkoutOwner.childId, request.parentTaskId);
+          const proveScope = async child => (await proveRetainedScope(child, priorWorktree,
+            priorWorktree.creatorChildId ?? prior.child.childId, checkoutLock, checkoutOwner.childId, request.parentTaskId)) ??
+            (isOwnerManualNoPromptReopen && child.childId === checkoutOwner.childId ?
+              await proveWorkspaceRepairScope(child, checkoutLock) : null);
 
           async function proveEffectiveScope() {
             try {
@@ -21585,6 +22152,11 @@ export function createAcpChildTaskHost(options = {}) {
             checkoutOwner = await settleScopedHostForResume(checkoutOwner.childId, request.parentTaskId, checkoutOwner) ?? checkoutOwner;
           }
           const sameChildResume = checkoutOwner.childId === request.resumeChildId;
+          if (sameChildResume) await recoverRetainedWorkspace(checkoutOwner);
+          if (!sameChildResume) {
+            const staleResume = await prepareRetainedWorkspace(request, checkoutOwner, { allowRefresh: false });
+            if (staleResume) return staleResume;
+          }
           const reconciled = await reconcileAndInspectPriorIsolatedWorktree(checkoutOwner, request, {
             allowSelfReservationForChildId: sameChildResume ? checkoutOwner.childId : null,
           });
@@ -21970,6 +22542,16 @@ export function createAcpChildTaskHost(options = {}) {
       request.routeChildStartedAt = Date.now();
       try {
         sendResult = await continueChild(adapter, request);
+        if (request.workspaceRepairSourceHead != null && sendResult?.ok === false &&
+            !workspaceFollowUpHeld(sendResult) && !dispatchState.attempted &&
+            request.sendIntent?.contactPossible !== true && sendResult.delivery !== "uncertain")
+          sendResult = { ...sendResult, code: "workspace_repair_held", delivery: "not-dispatched", beforeContact: true };
+        if (request.workspaceHeldDraft) {
+          if (sendResult?.ok === true && !request.dispatchAckOwned && !request.acceptedAdmission)
+            await removeFollowUpRecord(request.childId, request.workspaceHeldDraft.messageId).catch(() => {});
+          else if (sendResult?.delivery === "not-dispatched")
+            await persistFollowUpRecord(request.workspaceHeldDraft, { state: "held", delivery: "not-dispatched", reason: sendResult.error }).catch(() => {});
+        }
         return sendResult;
       } finally {
         if (!request.dispatchAckOwned) {
@@ -22020,7 +22602,9 @@ export function createAcpChildTaskHost(options = {}) {
         // It mirrors another dispatcher's settled receipt, never writes under a
         // new dispatcher, holds a possible-contact failure, and never reports
         // "not-dispatched" without a current-dispatcher no-contact proof.
-        if (transferLedger && typeof transferLedger.readSendIntent === "function")
+        if (transferLedger && typeof transferLedger.readSendIntent === "function" &&
+            !(request.fromFollowUpQueue && workspaceFollowUpHeld(sendResult) &&
+              !dispatchState.attempted && request.sendIntent.contactPossible !== true))
           await settleFailedSendIntent({ transferLedger, parentTaskId: request.parentTaskId,
             intentId: request.intentId, sendResult, attempted: dispatchState.attempted,
             provenNoContact: dispatchState.provenNoContact === true });
@@ -23638,6 +24222,7 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("this child session does not belong to the parent conversation",
         { code: "child_not_found", delivery: "not-dispatched" });
     }
+    await recoverRetainedWorkspace(child);
     if (isOutputInvalidatedFailure(child)) {
       return fail("this session has an unresolved output hold and cannot be closed for replacement",
         { code: "output_reconciliation_required", delivery: "not-dispatched" });
@@ -26114,6 +26699,7 @@ export function createAcpChildTaskHost(options = {}) {
       projectRoot: selected.projectRoot, councilWorkflow,
       grantChanges: compareHostGrants(finalGrant.comparisonBaseline ?? null, grantComparisonView(finalGrant)),
       dispatchCapabilities: { ...DISPATCH_CAPABILITIES,
+        retainedWorkspaceFreshness: { schema: 1, resume: true, followUps: true, queuedFollowUps: true, scoped: true },
         followUps: { schema: 1, queue: true,
           steeringKinds: [...new Set([...selected.agentConfigs.values()].map(config => config.kind))]
             .filter(kind => adapters.get(kind)?.steering === true).sort(),

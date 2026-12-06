@@ -138,9 +138,10 @@ test("remote mobile README assigns every descriptor to one control topology", ()
   assert.match(readme, /service-owned auto-connect choices/);
 });
 
-// Mirrors the rspack/SWC-minified 26.1029 main-process provider: a base class
-// routes every method through getAddon() and signBytes(); its subclass inlines
-// the signing payload serializer, validated by module-level helpers.
+// Mirrors the rspack/SWC-minified 26.1201 main-process provider: a base class
+// routes every method through getAddon() and signBytes() and also backs the
+// Mac installation ID store; its separately declared subclass inlines the
+// signing payload serializer, validated by module-level helpers.
 function syntheticDeviceKeyProvider({ digestValidator, noncePattern, nonceValidator, pathAlias, provider, requireVar }) {
   const base = `${provider}Base`;
   return [
@@ -423,7 +424,8 @@ function loadRevokeSettings(patched, data) {
   return { handler, query, writes };
 }
 
-// The outbound tab gate of the remote connections settings page.
+// The outbound tab gate of the remote connections settings tab list: the
+// hide gate id is imported from the module that also supplies the slingshot gate.
 function syntheticOutboundTabGateBundle() {
   return [
     'let tabLabels={id:"settings.remoteConnections.tabs.accessOtherDevices",defaultMessage:"Control other devices"};',
@@ -1121,7 +1123,7 @@ function writeRspackRemoteMobileApp(tempApp, overrides = {}) {
     visibility: syntheticCurrentUsePluginVisibilityBundle(),
     visibilityCopy: syntheticCurrentUsePluginVisibilityBundle().replace("slingshotEnabled:t}){return t&&", "slingshotEnabled:n}){return n&&"),
     settings: syntheticCurrentRevokeSetupResetBundle() + syntheticRemoteConnectionsSettingsCopyBundle() +
-      syntheticOutboundTabGateBundle() + syntheticCurrentSettingsRefreshBundle(),
+      syntheticOutboundTabGateBundle() + syntheticOutboundSettingsGateBundle() + syntheticCurrentSettingsRefreshBundle(),
     mobileSetup: syntheticMobileSetupDialogCopyBundle() + syntheticMobileSetupDialogComputerUseBundle(),
     bridge: syntheticCurrentAppMainEnablementBridgeBundle(),
     activeStatus: syntheticAppMainActiveStatusBundle(),
@@ -1169,7 +1171,8 @@ test("remote mobile control feature exposes opt-in main-bundle and webview patch
       "linux-remote-control-load-gate": syntheticRemoteConnectionVisibilityBundle(),
       "linux-remote-control-visibility": syntheticCurrentUsePluginVisibilityBundle(),
       "linux-remote-control-copy": syntheticMobileSetupDialogCopyBundle(),
-      "linux-remote-control-settings-ux": syntheticOutboundTabGateBundle() + syntheticCurrentSettingsRefreshBundle(),
+      "linux-remote-control-settings-ux":
+        syntheticOutboundTabGateBundle() + syntheticOutboundSettingsGateBundle() + syntheticCurrentSettingsRefreshBundle(),
       "linux-remote-control-client-revoke-setup-reset": syntheticCurrentRevokeSetupResetBundle(),
       "linux-remote-connections-refresh": syntheticCurrentSettingsRefreshBundle(),
       "linux-remote-mobile-reasoning-summary-none": syntheticCurrentReasoningSummaryTurnStartBundle(),
@@ -2917,7 +2920,8 @@ test("Linux remote-control status wait rejects duplicate, missing, and partial t
 });
 
 test("Linux remote-control settings UX patch does not require retired SSH installer anchors", () => {
-  const source = syntheticRemoteConnectionsSettingsCopyBundle() + syntheticOutboundTabGateBundle();
+  const source = syntheticRemoteConnectionsSettingsCopyBundle() + syntheticOutboundTabGateBundle() +
+    syntheticOutboundSettingsGateBundle();
   const { result, warnings } = captureWarnings(() => applyLinuxRemoteControlSettingsUxPatch(source));
 
   assert.notEqual(result, source);
@@ -4052,6 +4056,7 @@ test("remote mobile control feature participates in ASAR patching and reports", 
         }
         const settings = readAsset("settings");
         assert.match(settings, /codexLinuxRemoteControlOutboundTabGate/);
+        assert.match(settings, /codexLinuxRemoteControlOutboundSettingsGate/);
         assert.match(settings, /codexLinuxRemoteControlResetMobileSetupAfterRevoke/);
         assert.match(settings, /codexLinuxRemoteConnectionsRefreshNow/);
         assert.match(settings, /window\.setInterval\(\(\)=>\{n\(\)\},5e3\)/);
@@ -4180,8 +4185,9 @@ test(
     const provider = construction[1];
 
     // Run the injected addon with the signed provider classes and payload
-    // validators exactly as they ship: from the injected declarations through
-    // the base provider, the signing subclass, and its module-level validators.
+    // validators exactly as they ship: the injected declarations with the base
+    // provider that follows them, then the separately declared signing
+    // subclass with its nonce pattern and module-level validators.
     // The base getAddon (native addon + schema) is replaced and never runs.
     const injectedStart = patched.indexOf("const codexLinuxRemoteControlPath=");
     const providerStart = patched.indexOf(`class ${provider} extends `, injectedStart);
@@ -4343,6 +4349,10 @@ test(
     for (const name of keys) {
       const source = fs.readFileSync(path.join(assetsDir, name), "utf8");
       assert.equal(source.split('CODEX_MOBILE_SETUP_COMPLETED:"codex-mobile-has-connected-device"').length - 1, 1, name);
+    }
+    // The settings page keeps its own outbound gate besides the tab list.
+    for (const marker of ["codexLinuxRemoteControlOutboundTabGate", "codexLinuxRemoteControlOutboundSettingsGate"]) {
+      assert.equal([...patchedAssets.values()].filter((source) => source.includes(marker)).length, 1, marker);
     }
     for (const [name, patched] of patchedAssets) {
       execFileSyncForModuleCheck(patched, name);

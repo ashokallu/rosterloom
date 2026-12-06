@@ -52,6 +52,7 @@
     { "source": "host-project-folder.mjs", "target": ".codex-linux/features/acp-task-ui/host-project-folder.mjs", "mode": "0644" },
     { "source": "host-project-folder-launch.mjs", "target": ".codex-linux/features/acp-task-ui/host-project-folder-launch.mjs", "mode": "0644" },
     { "source": "host-auth-refresh.mjs", "target": ".codex-linux/features/acp-task-ui/host-auth-refresh.mjs", "mode": "0644" },
+    { "source": "host-provider-accounts.mjs", "target": ".codex-linux/features/acp-task-ui/host-provider-accounts.mjs", "mode": "0644" },
     { "source": "host-grok-auth.mjs", "target": ".codex-linux/features/acp-task-ui/host-grok-auth.mjs", "mode": "0644" },
     { "source": "host-mcode-auth.mjs", "target": ".codex-linux/features/acp-task-ui/host-mcode-auth.mjs", "mode": "0644" },
     {"source": "host-pi-api-key-providers.mjs", "target": ".codex-linux/features/acp-task-ui/host-pi-api-key-providers.mjs", "mode": "0644"},

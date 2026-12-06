@@ -2138,6 +2138,29 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
     });
   }
 
+  async function settleStoppedWorkspaceResume({ childId, attemptId, expectedBinding, expectedEpoch }) {
+    return serialize(async () => {
+      requireId(childId, "childId");
+      requireId(attemptId, "attemptId");
+      const record = await load(childId);
+      const resume = record.resumeState;
+      if (record.targetMode !== "isolated-worktree" || resume?.phase !== "bound" || resume.attemptId !== attemptId ||
+          record.worktree?.ownerEpoch !== expectedEpoch || JSON.stringify(record.binding) !== JSON.stringify(expectedBinding) ||
+          !["running", "reconciliation-required"].includes(record.status))
+        fail("CONFLICT", "the stopped workspace repair no longer names this resume attempt");
+      if (resume.promptMessageId && record.activity?.some(entry => entry.messageId === resume.promptMessageId &&
+          ["adapter-invoked", "response-observed", "complete"].includes(entry.stage)))
+        fail("CONFLICT", "the original resume prompt may have been dispatched");
+      record.status = "failed";
+      delete record.resumeState;
+      record.retiredResumeAttemptId = attemptId;
+      record.progress = { kind: "status", title: "Workspace repair held; the retained transport was stopped",
+        status: "failed", observedAt: new Date().toISOString() };
+      await save(record);
+      return { childId, status: record.status };
+    });
+  }
+
   async function setStatus({ childId, status, usageUsd, usageSource, usageObservedAt, usageTokens, usageSpeed, messageId, activityStage, progress, sourceTurnId }) {
     return serialize(async () => {
       requireId(childId, "childId");
@@ -2456,7 +2479,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
     });
   }
 
-  return Object.freeze({ create, claimResume, markResumeContact, restorePrelaunchResume, settleInterruptedResumeForReplacement, markResumeOpen, appendMessage, recordActivity, setBinding, setStatus, setProgress,
+  return Object.freeze({ create, claimResume, markResumeContact, restorePrelaunchResume, settleInterruptedResumeForReplacement, markResumeOpen, settleStoppedWorkspaceResume, appendMessage, recordActivity, setBinding, setStatus, setProgress,
     setUsageLive, setOutputFolder, setWorktree, setWorktreeState, reconstructMissingWorktree,
     read, list, supportsAtomicResumeRebaseline: true });
 }

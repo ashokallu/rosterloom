@@ -222,6 +222,27 @@ function fixture({ agents = [codexAgent()], models = [], decisions = [], host = 
   };
 }
 
+test("usage limits are checked only on a click for the chosen provider", async () => {
+  const checked = [];
+  const f = fixture({ host: {
+    async checkProviderUsage({ kind }) {
+      checked.push(kind);
+      return { ok: true, json: { limits: [{ label: "Gemini Pro", usedPercent: 25 }] } };
+    },
+  } });
+  await f.settle();
+  assert.deepEqual(checked, []);
+  assert.ok(f.byFocus("claude-code:check-usage"));
+  f.byFocus("agy:check-usage").click();
+  await f.settle();
+  assert.deepEqual(checked, ["agy"]);
+  assert.ok(find(f.mount, (node) => node.textContent === "75% left"));
+  const bar = find(f.mount, (node) => node.attributes?.role === "progressbar");
+  assert.ok(bar);
+  assert.equal(bar.attributes["aria-valuenow"], "75");
+  assert.equal(bar.attributes["aria-valuetext"], "75% left");
+});
+
 test("confirmed projectless scope clears a stale ACP project", async () => {
   const f = fixture();
   await f.settle();
@@ -1298,7 +1319,9 @@ async function branchRows({ presence, localStorage, projectRoot }) {
   route.fire("change");
   await f.settle();
   return { f, texts: () => findAll(cardsIn(f.mount)[0], hasAttr("data-acp-checkout-branch"))
-    .map(node => find(node, child => child.tagName === "CODE")?.textContent) };
+    .map(node => find(node, child => child.tagName === "CODE")?.textContent),
+  states: () => findAll(cardsIn(f.mount)[0], hasAttr("data-acp-checkout-branch"))
+    .map(node => node.getAttribute("data-acp-checkout-branch-state")) };
 }
 
 test("a source branch lookup in progress reads Checking, not Unavailable, until the host answers", async () => {
@@ -1340,6 +1363,46 @@ test("a failed branch lookup drops the cached branch and reads Unavailable, neve
     "a rejected lookup must not keep rendering the unverified cached branch");
   const malformed = await branchRows({ localStorage, projectRoot: "/proj", presence: async () => ({}) });
   assert.ok(malformed.texts().every(text => text === "Unavailable"));
+});
+
+test("the source branch is requested while ACP is off or starting, never waiting on the council", async () => {
+  for (const host of [{ acpEnabled: false, acpEnabledForChat: () => false },
+    { acpStartupPending: true, acpEnabledForChat: () => false }]) {
+    const asked = [];
+    const view = fixture({ projectRoot: "/proj", host: { ...host,
+      projectCouncilPresence: async ({ projectRoot }) => { asked.push(projectRoot); return { present: false, gitCheckout: true, projectBranch: "topic/example", branchState: "branch" }; } } });
+    await view.settle();
+    assert.deepEqual(asked, ["/proj"], "the project's own branch is asked for without ACP");
+  }
+});
+
+test("a source branch answer names a detached HEAD, a non-Git folder and a Git failure separately", async () => {
+  for (const [answer, text, state] of [
+    [{ present: false, gitCheckout: true, branchState: "detached" }, "Detached HEAD", "detached"],
+    [{ present: false, gitCheckout: false }, "Not a Git checkout", "not-git"],
+    [{ present: false, gitCheckout: true, branchState: "unavailable" }, "Unavailable", "unavailable"],
+  ]) {
+    const view = await branchRows({ presence: async () => answer, localStorage: memoryStorage(), projectRoot: "/proj" });
+    assert.ok(view.texts().length > 0 && view.texts().every(value => value === text), text);
+    assert.ok(view.states().every(value => value === state), state);
+  }
+});
+
+test("a cached branch reads last known while checking, and a Git failure keeps it for the next start", async () => {
+  const localStorage = memoryStorage(), never = () => new Promise(() => {});
+  await branchRows({ localStorage, projectRoot: "/proj",
+    presence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example", branchState: "branch" }) });
+  const warm = await branchRows({ localStorage, projectRoot: "/proj", presence: never });
+  assert.ok(warm.states().length > 0 && warm.states().every(value => value === "stale"), "cached value is labelled stale");
+  const failed = await branchRows({ localStorage, projectRoot: "/proj",
+    presence: async () => ({ present: false, gitCheckout: true, branchState: "unavailable" }) });
+  assert.ok(failed.texts().every(text => text === "Unavailable"), "the failed lookup does not show the unverified value");
+  const next = await branchRows({ localStorage, projectRoot: "/proj", presence: never });
+  assert.ok(next.texts().every(text => text === "topic/example"), "a Git failure did not erase the last verified branch");
+  await branchRows({ localStorage, projectRoot: "/proj",
+    presence: async () => ({ present: false, gitCheckout: true, branchState: "detached" }) });
+  const afterDetach = await branchRows({ localStorage, projectRoot: "/proj", presence: never });
+  assert.ok(afterDetach.texts().every(text => text === "Checking…"), "a detached HEAD invalidates the cached branch");
 });
 
 test("a host without a council presence check never shows Checking forever", async () => {

@@ -159,14 +159,28 @@ export async function captureBaseline(root,{inputDigests={},ignoredPrefixes=[],p
       ignoredPaths,ignoredCoverage:'complete',rootIdentity:opened.identity};
   } finally {await opened.handle.close();}
 }
-export async function inventoryCheckout(root,baseline,{scopePrefixes=null,writerActive=false,commitsAllowed=false}={}) {
+export async function inventoryCheckout(root,baseline,{scopePrefixes=null,writerActive=false,commitsAllowed=false,incomingHead=null}={}) {
   if(baseline?.schema!==1 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseline.head??''))return {ok:false,complete:false,reason:'invalid-baseline'};
   const opened=await openVerifiedRoot(root);
   try {
     if(baseline.rootIdentity && baseline.rootIdentity!==opened.identity)return {ok:false,complete:false,reason:'root-changed'};
     const before=await indexIdentity(root),head=(await git(root,['rev-parse','HEAD'])).trim(),format=(await git(root,['rev-parse','--show-object-format'])).trim();
     const [baseTree,headTree,cached]=await Promise.all([tree(root,baseline.head),tree(root,head),index(root)]);
+    const incomingPaths = new Set();
+    let incomingTree = null, commonTree = null;
+    if (incomingHead !== null) {
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(incomingHead))
+        return {ok:false,complete:false,reason:'invalid-incoming-head'};
+      const common = (await git(root,['merge-base','--all',baseline.head,incomingHead])).trim();
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(common))
+        return {ok:false,complete:false,reason:'ambiguous-incoming-base'};
+      await git(root,['merge-base','--is-ancestor',incomingHead,head]);
+      [incomingTree,commonTree] = await Promise.all([tree(root,incomingHead),tree(root,common)]);
+      for (const name of splitZ(await git(root,['diff','--no-ext-diff','--no-textconv','--name-only','--no-renames','-z',common,incomingHead])))
+        incomingPaths.add(name);
+    }
     const names=await dirtyNames(root,baseline.head);for(const name of Object.keys(baseline.states??{}))names.add(name);
+    for (const name of incomingPaths) names.add(name);
     for(const name of splitZ(await git(root,['diff','--no-ext-diff','--no-textconv','--name-only','--no-renames','-z',baseline.head,head])))names.add(name);
     const currentIgnored=baseline.ignoredCoverage==='complete' ? await ignoredInventory(root)
       : {paths:splitZ(await git(root,['ls-files','--others','-i','--exclude-standard','-z'])),directories:new Map()};
@@ -187,7 +201,12 @@ export async function inventoryCheckout(root,baseline,{scopePrefixes=null,writer
       if(current.kind==='unstable'){unstable=true;continue;}
       if(baseline.states?.[name]?.kind==='unsupported')
         unsupported.push({path:name,kind:'baseline-unsupported',reason:baseline.states[name].reason});
-      const original=baseTree.get(name)??null,committed=headTree.get(name)??null,indexRows=cached.get(name)??null;
+      const previous=baseTree.get(name)??null,committed=headTree.get(name)??null,indexRows=cached.get(name)??null;
+      // Incoming changes may replace only a clean, untouched pre-repair path.
+      // Dirt and pre-existing writer commits keep their original baseline.
+      const fromIncoming=incomingPaths.has(name) && !Object.hasOwn(baseline.states??{},name) &&
+        JSON.stringify(previous)===JSON.stringify(commonTree.get(name)??null);
+      const original=fromIncoming ? incomingTree.get(name)??null : previous;
       const baselineIndex=Object.hasOwn(baseline.indexStates??{},name)?baseline.indexStates[name]:original?[{mode:original.mode,oid:original.oid,stage:0}]:null;
       const input=baseline.states?.[name];
       const workChanged=input ? current.kind!==input.kind || current.sha256!==input.sha256 || current.mode!==input.mode : current.kind==='deleted' ? original!==null : !original || current.gitOid!==original.oid || current.mode!==original.mode;
@@ -201,6 +220,7 @@ export async function inventoryCheckout(root,baseline,{scopePrefixes=null,writer
         working:current,index:rows,committed:commitState,inputOverlay:!!baseline.inputDigests?.[name]});
     }
     const observedNames=await dirtyNames(root,baseline.head);for(const name of Object.keys(baseline.states??{}))observedNames.add(name);
+    for (const name of incomingPaths) observedNames.add(name);
     for(const name of splitZ(await git(root,['diff','--no-ext-diff','--no-textconv','--name-only','--no-renames','-z',baseline.head,head])))observedNames.add(name);
     const finalIgnored=baseline.ignoredCoverage==='complete' ? await ignoredInventory(root)
       : {paths:splitZ(await git(root,['ls-files','--others','-i','--exclude-standard','-z'])),directories:new Map()};
@@ -219,7 +239,8 @@ export async function inventoryCheckout(root,baseline,{scopePrefixes=null,writer
     }
     if(before!==await indexIdentity(root) || head!==(await git(root,['rev-parse','HEAD'])).trim())unstable=true;
     const verify=await openVerifiedRoot(root);try{if(verify.identity!==opened.identity)unstable=true;}finally{await verify.handle.close();}
-    const commits=(await git(root,['rev-list','--reverse',`${baseline.head}..${head}`])).trim().split('\n').filter(Boolean);
+    const commits=(await git(root,['rev-list','--reverse',`${baseline.head}..${head}`,
+      ...(incomingHead === null ? [] : ['^' + incomingHead])])).trim().split('\n').filter(Boolean);
     const outside=commitsAllowed?[]:[...commits];
     if(scopePrefixes)for(const commit of commits){const paths=splitZ(await git(root,['diff-tree','--root','--no-commit-id','--name-only','-r','-z',commit]));if(paths.some(name=>!scoped(name,scopePrefixes))){if(!outside.includes(commit))outside.push(commit);}}
     const complete=!unstable && unsupported.length===0 && outside.length===0 && outsidePaths.length===0;

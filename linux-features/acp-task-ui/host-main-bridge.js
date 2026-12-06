@@ -50,6 +50,9 @@ const ROUTES = Object.freeze({
   refreshAgentAuth: `${ROUTE_PREFIX}-recheck-login`,
   setAgentAuthAutomatic: `${ROUTE_PREFIX}-auth-automatic`,
   readAgentAuthStatus: `${ROUTE_PREFIX}-auth-status`,
+  checkProviderUsage: `${ROUTE_PREFIX}-provider-usage-check`,
+  openClaudeSignIn: `${ROUTE_PREFIX}-claude-sign-in`,
+  checkClaudeSignIn: `${ROUTE_PREFIX}-claude-sign-in-check`,
   trustedHostRoutes: `${ROUTE_PREFIX}-trusted-host-routes`,
   commitOwnerDirectSend: `${ROUTE_PREFIX}-owner-direct-send`,
   send: `${ROUTE_PREFIX}-send`,
@@ -98,6 +101,7 @@ const ROUTES = Object.freeze({
   codexHostDiagnosticsRevoke: `${ROUTE_PREFIX}-codex-host-diagnostics-revoke`,
   codexGrant: `${ROUTE_PREFIX}-codex-grant`,
   codexGrantChanges: `${ROUTE_PREFIX}-codex-grant-changes`,
+  codexProviderUsage: `${ROUTE_PREFIX}-codex-provider-usage`,
   codexRefreshAgentModels: `${ROUTE_PREFIX}-codex-refresh-models`,
   codexStartupStatus: `${ROUTE_PREFIX}-codex-startup-status`,
   codexCheckFailedTurns: `${ROUTE_PREFIX}-codex-check-failed-turns`,
@@ -612,7 +616,17 @@ try{return await (await loadStoredActivity()).list(params);}
 catch(error){return{ok:false,error:"Stored ACP activity is unavailable"};}
 }
 if(action==="chooseFolder")return await chooseFolder(params);
+// Project checkout metadata is a read-only stat and Git query, never an ACP authority,
+// so it answers while ACP is off or still starting.
+if(action==="projectCouncilPresence")return await projectCouncilPresence(params);
 var gateThread=params&&typeof params.conversationId==="string"&&/^[A-Za-z0-9:._-]{1,256}$/.test(params.conversationId)?params.conversationId:null;
+if(action==="codexProviderUsage"){
+var usageTurn=params?.sourceTurnId;
+if(gateThread===null||params?.sourceThreadId!==gateThread||params?.sourceHostId!=="local"||
+typeof usageTurn!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(usageTurn)||
+!acpChatEffective(gateThread)||pending===null||!selectedTurns.has(JSON.stringify([gateThread,usageTurn])))
+return{ok:false,error:"The current turn has no ACP grant for this provider."};
+}
 if(!acpChatEffective(gateThread)){
 if(action==="list"&&params?.grantOnly!==true){
 try{return await (await loadStoredActivity()).list(params);}

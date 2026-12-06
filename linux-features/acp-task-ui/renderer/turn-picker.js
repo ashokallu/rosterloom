@@ -975,14 +975,24 @@ function acpTurnPickerFactory() {
     if (!branchLabel) return;
     var branchRow = el("span", branchLabel + " ");
     branchRow.setAttribute("data-acp-checkout-branch", "");
-    var branch = state.councilPresenceRoot === state.projectRoot ? state.projectBranch : null;
-    // A lookup that has not answered is not an unavailable branch.
+    // The branch is project metadata answered by Git alone. It never waits for
+    // ACP, the council, agents or history, and each answer keeps its own name.
+    var known = state.branchRoot === state.projectRoot ? state.branchStatus : null;
+    var branch = known && state.projectBranch ? state.projectBranch : null;
     var presenceHost = bridge();
-    var branchLooking = !branch && !state.councilPresenceError &&
-      !!presenceHost && typeof presenceHost.projectCouncilPresence === "function" &&
-      (state.councilPresenceRoot !== state.projectRoot || state.councilPresence === null);
-    branchRow.appendChild(checkoutDetailValue(branch || (branchLooking ? "Checking…" : "Unavailable"), "Copy source branch",
-      branch && copyFocusPrefix && copyFocusPrefix + "-branch"));
+    var lookupAvailable = !!presenceHost && typeof presenceHost.projectCouncilPresence === "function";
+    var shown = branch ? "known" : known === "detached" ? "detached" : known === "not-git" ? "not-git"
+      : known === "unavailable" || !lookupAvailable ? "unavailable" : "pending";
+    if (branch && state.branchStale === true) shown = "stale";
+    branchRow.setAttribute("data-acp-checkout-branch-state", shown);
+    branchRow.appendChild(checkoutDetailValue(branch || (shown === "detached" ? "Detached HEAD" :
+      shown === "not-git" ? "Not a Git checkout" : shown === "pending" ? "Checking…" : "Unavailable"),
+      "Copy source branch", branch && copyFocusPrefix && copyFocusPrefix + "-branch"));
+    if (shown === "stale") {
+      var staleNote = el("small", " last known · checking");
+      staleNote.setAttribute("data-acp-checkout-branch-note", "");
+      branchRow.appendChild(staleNote);
+    }
     summary.appendChild(branchRow);
   }
   function appendWorkspacePaths(summary, workspacePath, outputPath, copyFocusPrefix, projectScope) {
@@ -1014,7 +1024,14 @@ function acpTurnPickerFactory() {
     var box = el("fieldset");
     box.setAttribute("data-acp-project-folder", "");
     box.setAttribute("data-acp-project-folder-key", tupleKey);
-    box.appendChild(el("legend", "Folder inside this project"));
+    box.setAttribute("data-acp-project-folder-mode", trusted ? "trusted" : "sandboxed");
+    if (disabled || initial?.pending === true) box.setAttribute("data-acp-project-folder-disabled", "");
+    var legend = el("legend", "Folder inside this project");
+    legend.appendChild(createHelpButton("project folder", trusted
+      ? "Trusted full host starts the agent in the subfolder you choose, which makes it the working directory only. The process keeps the desktop account's access outside it, so this does not confine the agent. The folder must sit inside this project, and the choice is checked again at Send."
+      : "The sandbox uses the subfolder you choose as its workspace and mounts only that folder, not the whole project. The folder must sit inside this project; a pick outside it is refused and keeps your previous choice. The choice is checked again at Send.",
+      "project-folder-help-" + tupleKey, "How the project folder works"));
+    box.appendChild(legend);
     var subheading = el("div", "Project subfolder");
     subheading.setAttribute("data-acp-folder-label", "project");
     box.appendChild(subheading);
@@ -1036,6 +1053,11 @@ function acpTurnPickerFactory() {
     hint.setAttribute("data-acp-project-folder-hint", "");
     if (entry && !current) { hint.setAttribute("role", "alert"); hint.setAttribute("data-acp-severity", "warning"); }
     box.appendChild(hint);
+    if (disabled) {
+      var locked = el("small", "Locked while this Send is in progress.");
+      locked.setAttribute("data-acp-project-folder-disabled-reason", "");
+      box.appendChild(locked);
+    }
     var button = el("button", "Choose project folder…");
     button.type = "button";
     button.setAttribute("data-acp-project-folder-choose", "");
@@ -1058,6 +1080,7 @@ function acpTurnPickerFactory() {
       result.textContent = message;
       result.setAttribute("data-acp-severity", tone);
       button.disabled = disabled || draft.pending; clearButton.disabled = disabled || draft.pending;
+      box.toggleAttribute("data-acp-project-folder-disabled", disabled || draft.pending);
       return draft;
     }
     button.addEventListener("click", function () {
@@ -3991,16 +4014,57 @@ function acpTurnPickerFactory() {
         entries: entries.slice(-PROJECT_BRANCH_MAX) })); } catch (_) {}
     },
   };
+  // Apply one Git answer for this exact project. While a lookup is pending the
+  // verified last-known branch shows as stale; once it fails it reads Unavailable.
+  function applyProjectBranch(state, root, result) {
+    var git = result.gitCheckout === true;
+    var named = typeof result.projectBranch === "string" && result.projectBranch.length > 0;
+    var status = !git ? "not-git" : result.branchState === "detached" ? "detached"
+      : named && result.branchState !== "unavailable" ? "known" : "unavailable";
+    state.branchRoot = root; state.projectGitCheckout = git; state.branchStale = false;
+    state.projectBranch = status === "known" ? result.projectBranch : null;
+    state.branchStatus = status;
+    // A Git failure keeps the last verified branch for the next start; any other
+    // host answer replaces it, so a moved or detached HEAD never resurfaces stale.
+    if (result.branchState !== "unavailable") projectBranchCache.set(root, state.projectBranch);
+  }
+  function checkProjectBranch(key, force) {
+    var state = stateFor(key), host = bridge(), root = state.projectRoot;
+    if (!root || state.projectContextPending || !host || typeof host.projectCouncilPresence !== "function") return;
+    if (!force && state.branchRoot === root && (state.branchStatus === "known" || state.branchLookupPending)) return;
+    var seq = state.branchSeq = (state.branchSeq || 0) + 1;
+    if (state.branchRoot !== root) {
+      // The last verified answer for this exact project shows immediately as
+      // last known; another project's answer is never reused.
+      var cached = projectBranchCache.get(root);
+      state.branchRoot = root; state.projectBranch = cached || null; state.projectGitCheckout = !!cached;
+      state.branchStatus = cached ? "known" : "pending"; state.branchStale = !!cached;
+    } else if (state.projectBranch) state.branchStale = true;
+    else state.branchStatus = "pending";
+    state.branchLookupPending = true;
+    var timer = null, settled = false;
+    function finish(apply) {
+      if (settled || state.branchSeq !== seq || state.projectRoot !== root) return;
+      settled = true; state.branchLookupPending = false;
+      if (timer !== null) clearTimeout(timer);
+      apply(); render(key); signal();
+    }
+    function failed() {
+      // A lookup that fails never keeps showing an unverified branch.
+      finish(function () { state.projectBranch = null; state.branchStale = false; state.branchStatus = "unavailable"; });
+    }
+    if (typeof setTimeout === "function") timer = setTimeout(failed, 8000);
+    Promise.resolve().then(function () { return host.projectCouncilPresence({ projectRoot: root }); }).then(function (result) {
+      if (!result || typeof result.present !== "boolean") throw new Error("Project branch could not be checked");
+      finish(function () { applyProjectBranch(state, root, result); });
+    }).catch(failed);
+  }
   function checkProjectCouncilPresence(key, force) {
     var state = stateFor(key), host = bridge(), root = state.projectRoot;
     if (!root || state.projectContextPending || !host || typeof host.projectCouncilPresence !== 'function') return;
     if (!force && state.councilPresenceRoot === root) return;
     var seq = state.councilPresenceSeq = (state.councilPresenceSeq || 0) + 1;
     if (state.councilPresenceRoot !== root) {
-      // The last verified answer for this exact project is advisory and shown
-      // while the refresh runs; another project's answer is never reused.
-      var cachedBranch = projectBranchCache.get(root);
-      state.projectGitCheckout = !!cachedBranch; state.projectBranch = cachedBranch || null;
     }
     state.councilPresenceRoot = root; state.councilPresence = null; state.councilPresenceError = false;
     Promise.resolve().then(function () { return host.projectCouncilPresence({ projectRoot: root }); }).then(function (result) {
@@ -4008,10 +4072,7 @@ function acpTurnPickerFactory() {
       if (state.projectContextPending) { state.councilPresenceRoot = null; return; }
       if (!result || typeof result.present !== 'boolean') throw new Error('Council presence could not be checked');
       state.councilPresence = result.present;
-      state.projectGitCheckout = result.gitCheckout === true;
-      state.projectBranch = state.projectGitCheckout && typeof result.projectBranch === "string"
-        ? result.projectBranch : null;
-      projectBranchCache.set(root, state.projectBranch);
+      applyProjectBranch(state, root, result);
       if (!result.present) {
         // A vanished project council cannot continue to provide roles. Keep
         // the selected agents and their independently chosen access modes.
@@ -4030,8 +4091,6 @@ function acpTurnPickerFactory() {
       if (state.councilPresenceSeq !== seq || state.projectRoot !== root) return;
       if (state.projectContextPending) { state.councilPresenceRoot = null; return; }
       state.councilPresenceError = true;
-      // A failed check never leaves a cached, unverified branch on screen.
-      state.projectBranch = null; state.projectGitCheckout = false;
       render(key); signal();
     });
   }
@@ -4348,6 +4407,86 @@ function acpTurnPickerFactory() {
       });
     });
   }
+  function appendProviderUsageLimits(body, key, state, host) {
+    if (!host || typeof host.checkProviderUsage !== "function") return;
+    var section = el("fieldset");
+    section.setAttribute("data-acp-provider-usage", "");
+    section.appendChild(el("legend", "Usage limits"));
+    var cards = el("div");
+    cards.setAttribute("data-acp-provider-usage-cards", "");
+    if (!state.providerUsage) state.providerUsage = new Map();
+    [["claude-code", "Claude Code"], ["agy", "Antigravity CLI"]].forEach(function (provider) {
+      var kind = provider[0], name = provider[1];
+      var result = state.providerUsage.get(kind), row = el("div"), actions = el("div");
+      row.setAttribute("data-acp-provider-usage-row", kind);
+      actions.setAttribute("data-acp-provider-usage-header", "");
+      actions.appendChild(el("strong", name));
+      var button = el("button", result?.pending ? "Checking…" : "Check now");
+      button.type = "button";
+      button.setAttribute("data-acp-focus", kind + ":check-usage");
+      button.setAttribute("aria-label", "Check " + name + " usage limits now");
+      button.disabled = !!result?.pending;
+      button.addEventListener("click", function () {
+        if (state.providerUsage.get(kind)?.pending) return;
+        state.providerUsage.set(kind, { ...state.providerUsage.get(kind), pending: true });
+        render(key, null, true);
+        Promise.resolve().then(function () { return host.checkProviderUsage({ kind: kind }); }).then(function (reply) {
+          var json = reply?.json || {};
+          state.providerUsage.set(kind, reply?.ok === true && Array.isArray(json.limits) && json.limits.length ? json :
+            { error: reply?.error || "Usage limits are unavailable." });
+        }, function () {
+          state.providerUsage.set(kind, { error: "Could not check usage limits." });
+        }).finally(function () { render(key, null, true); });
+      });
+      actions.appendChild(button);
+      row.appendChild(actions);
+      var status = el("div");
+      status.setAttribute("role", "status");
+      status.setAttribute("data-acp-provider-usage-status", "");
+      if (result?.limits) {
+        var items = el("ul");
+        result.limits.forEach(function (limit) {
+          var item = el("li"), details = el("div");
+          details.setAttribute("data-acp-quota-details", "");
+          details.appendChild(el("span", limit.label));
+          var remaining = Number.isFinite(limit.usedPercent) ?
+            Math.round((100 - Math.min(100, Math.max(0, limit.usedPercent))) * 10) / 10 : null;
+          var value = el("strong", remaining == null ? "Unavailable" : remaining + "% left");
+          details.appendChild(value);
+          item.appendChild(details);
+          if (remaining != null) {
+            var track = el("div");
+            track.setAttribute("data-acp-quota-track", "");
+            track.setAttribute("role", "progressbar");
+            track.setAttribute("aria-label", name + " " + limit.label);
+            track.setAttribute("aria-valuenow", String(remaining));
+            track.setAttribute("aria-valuetext", remaining + "% left");
+            track.setAttribute("style", "--acp-quota-remaining:" + remaining + "%");
+            item.appendChild(track);
+          }
+          var resetTime = limit.resetsAt ? new Date(limit.resetsAt) : null;
+          var reset = resetTime && Number.isFinite(resetTime.getTime()) ? resetTime.toLocaleString(undefined, {
+            month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+          }) : limit.resetLabel;
+          if (reset) item.appendChild(el("small", "Resets " + reset));
+          items.appendChild(item);
+        });
+        status.appendChild(items);
+      }
+      if (result?.pending || result?.error || result?.checkedAt) {
+        status.appendChild(el("small", result.pending ? "Checking account limits…" : result.error ||
+          "Checked " + new Date(result.checkedAt).toLocaleTimeString()));
+      }
+      row.appendChild(status);
+      var account = el("small", "Uses the desktop " + name + " sign-in.");
+      account.setAttribute("data-acp-quota-account", "");
+      row.appendChild(account);
+      cards.appendChild(row);
+    });
+    section.appendChild(cards);
+    body.appendChild(section);
+  }
+
   function refreshAgentAuth(key, kind) {
     var state = stateFor(key), host = bridge();
     var name = kind === "mcode" ? "MiniMax Code" : "Grok Build";
@@ -4482,7 +4621,8 @@ function acpTurnPickerFactory() {
       var remaining = Date.parse(expiry.expiresAt) - now;
       state = remaining <= 0 ? "expired" : remaining <= 30 * 60000 ? "soon" : "ok";
       var owner = entries.length > 1 && entries[0] ? " (" + entries[0].label + ")" : "";
-      parts.push((remaining <= 0 ? "Auth expired " : "Auth expires ") +
+      var expiryLabel = agent.kind === "claude-code" ? "Access token" : "Auth";
+      parts.push(expiryLabel + (remaining <= 0 ? " expired " : " expires ") +
         localDeadline(expiry.expiresAt, now) + owner + " · " + remainingLabel(remaining));
       for (var i = 1; i < entries.length && i < 6; i++) {
         parts.push(entries[i].label + " " + localDeadline(entries[i].expiresAt, now));
@@ -7887,7 +8027,39 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-assigned-access-group]{display:flex;flex-wrap:wrap;gap:6px 16px;margin:9px 0}" +
       "[data-codex-acp-turn-picker] [data-acp-assigned-access-group] label,[data-codex-acp-turn-picker] [data-acp-tool-network-group] label{align-items:flex-start;font-size:.78rem;line-height:1.4;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-assigned-folder] small,[data-codex-acp-turn-picker] [data-acp-output-folder] small,[data-codex-acp-turn-picker] [data-acp-project-folder] small,[data-codex-acp-turn-picker] [data-acp-tool-network-group] small{display:block;margin-top:7px;color:var(--acp-muted);font-size:.73rem;line-height:1.4;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-output-folder] small[data-acp-output-hint]:not([data-acp-folder-disabled-reason]){color:var(--acp-accent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-sandbox-options]{--acp-workspace-accent:var(--acp-accent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-sandbox-mode=trusted-full-host]{--acp-workspace-accent:var(--acp-status-warning)}" +
+      "[data-codex-acp-turn-picker] small:is([data-acp-assigned-folder-hint],[data-acp-output-hint]):not([data-acp-folder-disabled-reason]){color:var(--acp-workspace-accent,var(--acp-accent))}" +
+      "[data-codex-acp-turn-picker] button[data-acp-folder-choose]:not(:disabled){border-color:var(--acp-workspace-accent,var(--acp-accent));color:var(--acp-workspace-accent,var(--acp-accent))}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage]{min-inline-size:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-cards]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:12px}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-row]{--acp-quota-accent:var(--acp-accent,#76b6ff);display:flex;flex-direction:column;gap:12px;min-width:0;padding:12px;border:1px solid color-mix(in srgb,var(--acp-quota-accent) 38%,transparent);border-radius:12px;background:color-mix(in srgb,var(--acp-quota-accent) 5%,transparent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=claude-code]{--acp-quota-accent:light-dark(#9a471c,#f0a682)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=agy]{--acp-quota-accent:light-dark(#394bb3,#a8b7ff)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-header]{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-header] strong,[data-codex-acp-turn-picker] [data-acp-quota-details] strong{color:var(--acp-quota-accent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-header] button:not(:disabled){color:var(--acp-quota-accent);border-color:color-mix(in srgb,var(--acp-quota-accent) 55%,transparent);background:color-mix(in srgb,var(--acp-quota-accent) 9%,transparent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-header] button:not(:disabled):hover{background:color-mix(in srgb,var(--acp-quota-accent) 17%,transparent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status]:empty{display:none}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] ul{display:grid;gap:12px;list-style:none;padding:0;margin:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] li{display:grid;gap:5px;min-width:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] small,[data-codex-acp-turn-picker] [data-acp-quota-account]{font-size:12px;color:var(--acp-muted,#a6a6a6);margin:0;padding:0;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status]>small{display:block;margin-block-start:6px}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-account]{margin-block-start:auto}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-details]{display:flex;align-items:baseline;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-details] strong{font-size:18px;font-variant-numeric:tabular-nums;white-space:nowrap}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-track]{height:6px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,currentColor 13%,transparent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-track]::before{content:'';display:block;height:100%;width:var(--acp-quota-remaining);border-radius:inherit;background:var(--acp-quota-accent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-project-folder][data-acp-project-folder-mode]{--acp-folder-accent:var(--acp-accent);border-inline-start:3px solid var(--acp-folder-accent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-project-folder][data-acp-project-folder-mode=trusted]{--acp-folder-accent:var(--acp-status-warning)}" +
+      "[data-codex-acp-turn-picker] [data-acp-project-folder] legend{color:var(--acp-folder-accent,var(--acp-accent))}" +
+      "[data-codex-acp-turn-picker] [data-acp-project-folder] small[data-acp-project-folder-hint]:not([data-acp-severity]){color:var(--acp-folder-accent,var(--acp-accent))}" +
+      "[data-codex-acp-turn-picker] [data-acp-project-folder] [data-acp-council-hint]{color:var(--acp-folder-accent,var(--acp-accent));font-weight:600}" +
+      "[data-codex-acp-turn-picker] [data-acp-project-folder] button[data-acp-project-folder-choose]{border:1px solid var(--acp-folder-accent,var(--acp-accent));color:var(--acp-folder-accent,var(--acp-accent));font-weight:600}" +
+      "[data-codex-acp-turn-picker] [data-acp-project-folder] button[data-acp-project-folder-clear]{color:var(--acp-muted)}" +
+      "[data-codex-acp-turn-picker] [data-acp-project-folder] :is(button[data-acp-project-folder-choose],button[data-acp-project-folder-clear]):disabled{opacity:.55;cursor:not-allowed}" +
+      "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-project-folder][data-acp-project-folder-mode][data-acp-project-folder-disabled]{--acp-folder-accent:var(--acp-muted)}" +
+      "[data-codex-acp-turn-picker] [data-acp-project-folder] small[data-acp-project-folder-disabled-reason]{color:var(--acp-muted);font-style:italic}" +
       "[data-codex-acp-turn-picker] :is([data-acp-selected-folder],[data-acp-project-folder-path]){display:block;min-width:0;margin-top:5px;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] :is([data-acp-folder-validation-actions],[data-acp-project-folder-actions]){display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-block-start:8px;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-folder-validation-actions]>small[data-acp-folder-validation-result]{margin:0;min-width:0}" +
@@ -9990,7 +10162,7 @@ function acpTurnPickerFactory() {
     refreshCouncil.setAttribute("data-acp-focus", "refresh-council");
     refreshCouncil.disabled = state.loadingCouncil || state.refreshing || inventoryInFlight !== null || !list.host || typeof list.host.refreshEligibleAgents !== "function";
     refreshCouncil.title = "Recheck ACP readiness now; this does not send a prompt or grant access";
-    refreshCouncil.addEventListener("click", function () { checkProjectCouncilPresence(key, true); refresh(key, true); });
+    refreshCouncil.addEventListener("click", function () { checkProjectBranch(key, true); checkProjectCouncilPresence(key, true); refresh(key, true); });
     presetActions.appendChild(refreshCouncil);
     var unhealthyKinds = list.rows.filter(needsAgentRetry).map(function (agent) { return agent.kind; });
     if (unhealthyKinds.length && list.host && typeof list.host.retryAgent === 'function') {
@@ -10351,6 +10523,7 @@ function acpTurnPickerFactory() {
       agentsStatus.appendChild(el("small", list.unavailable ? "ACP agents unavailable: " + list.unavailable :
         configuredAgentStates && state.projectRoot ? "No agents are enabled. Edit .codex-council/agents.json and refresh the council." :
         list.host ? "No eligible ACP agents are available." : "ACP host bridge unavailable."));
+    appendProviderUsageLimits(body, key, state, list.host);
     for (var i = 0; i < list.rows.length; i++) {
       var agent = list.rows[i];
       var row = el("section"), label = el("label"), input = el("input");
@@ -10667,6 +10840,59 @@ function acpTurnPickerFactory() {
           piProviders.appendChild(el("small", provider.label + ": " + provider.reason));
         });
         agentBody.appendChild(piProviders);
+      }
+      if (agent.kind === "claude-code" && typeof list.host?.openClaudeSignIn === "function") {
+        var claudeSignIn = el("button", "Refresh sign-in");
+        claudeSignIn.type = "button";
+        claudeSignIn.disabled = state.loadingAuth.has("claude-code");
+        claudeSignIn.setAttribute("data-acp-focus", "claude-code:refresh-sign-in");
+        claudeSignIn.setAttribute("data-acp-agent-action", "session");
+        explainCouncilControl(claudeSignIn, "Opens Claude Code’s sign-in in a terminal. Complete OAuth there, then check eligibility again.");
+        claudeSignIn.addEventListener("click", function () {
+          if (state.loadingAuth.has("claude-code")) return;
+          state.loadingAuth.add("claude-code");
+          Promise.resolve().then(function () { return list.host.openClaudeSignIn(); }).then(function (result) {
+            state.note = result?.ok === true ? "Complete Claude Code sign-in in the terminal, then check sign-in." :
+              result?.error || "Could not open Claude Code sign-in.";
+            state.noteTone = result?.ok === true ? "neutral" : "error";
+          }, function () {
+            state.note = "Could not open Claude Code sign-in."; state.noteTone = "error";
+          }).finally(function () {
+            state.loadingAuth.delete("claude-code"); render(key, null, true);
+          });
+        });
+        agentActions.appendChild(claudeSignIn);
+        if (typeof list.host.checkClaudeSignIn === "function") {
+          var checkClaude = el("button", "Check sign-in");
+          checkClaude.type = "button";
+          checkClaude.disabled = state.loadingAuth.has("claude-code");
+          checkClaude.setAttribute("data-acp-focus", "claude-code:check-sign-in");
+          checkClaude.setAttribute("data-acp-agent-action", "session");
+          checkClaude.addEventListener("click", function () {
+            if (state.loadingAuth.has("claude-code")) return;
+            state.loadingAuth.add("claude-code");
+            render(key, null, true);
+            Promise.resolve().then(function () { return list.host.checkClaudeSignIn(); }).then(function (result) {
+              if (result?.ok !== true) throw new Error("Could not check Claude Code sign-in.");
+              state.claudeSignInStatus = result.json || { loggedIn: false };
+            }, function () {
+              state.claudeSignInStatus = { error: "Could not check Claude Code sign-in." };
+            }).catch(function () {
+              state.claudeSignInStatus = { error: "Could not check Claude Code sign-in." };
+            }).finally(function () {
+              state.loadingAuth.delete("claude-code"); render(key, null, true);
+            });
+          });
+          agentActions.appendChild(checkClaude);
+          if (state.claudeSignInStatus) {
+            var result = state.claudeSignInStatus;
+            var signInSummary = result.error || (result.loggedIn ? (result.loginExpiresAt ?
+              "Sign-in valid until " + new Date(result.loginExpiresAt).toLocaleString() : "Signed in") : "Sign-in needed");
+            var signInNote = el("small", signInSummary);
+            signInNote.setAttribute("role", "status");
+            agentBody.appendChild(signInNote);
+          }
+        }
       }
       if (["grok-build", "mcode"].indexOf(agent.kind) >= 0 && list.host && typeof list.host.refreshAgentAuth === "function" &&
           (agent.kind === "grok-build" || agent.authRefresh)) {
@@ -12781,6 +13007,8 @@ function acpTurnPickerFactory() {
         state.councilLoadInvalidated = true; state.councilStartupPending = false;
         state.councilPresenceSeq = (state.councilPresenceSeq || 0) + 1;
         state.councilPresenceRoot = null; state.councilPresence = null; state.councilPresenceError = false;
+        state.branchSeq = (state.branchSeq || 0) + 1; state.branchRoot = null; state.branchStatus = null;
+        state.branchStale = false; state.branchLookupPending = false; state.projectBranch = null; state.projectGitCheckout = false;
         if (state.projectRoot !== null) state.pendingCustomRoleSettings = false;
         state.presetSettingsSeq = (state.presetSettingsSeq || 0) + 1;
         state.presetSettingsPromise = null; state.optionalRoleSettingsPromise = null; clearRoleSettingsError(state);
@@ -12819,6 +13047,7 @@ function acpTurnPickerFactory() {
       state.nodes.add(node);
       if (taskId) state.composerNodes.add(node);
       else homeNodes.add(node);
+      if (projectRoot !== null) checkProjectBranch(key, false);
       if (acpIsEnabled(key) && projectRoot !== null) checkProjectCouncilPresence(key, false);
       if (!initialized) {
         // A node that was already drawing this picker under another key has the

@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import test from 'node:test';
+import { checkClaudeSignIn, checkProviderUsage, openClaudeSignIn } from './host-provider-accounts.mjs';
+
+test('Antigravity uses the explicit quota command and returns only safe limit fields', async () => {
+  const result = await checkProviderUsage('agy', {
+    resolve: async (name) => `/opt/local/${name}`,
+    execute: async (file, args, options) => {
+      assert.equal(file, '/opt/local/agy');
+      assert.deepEqual(args, ['usage', '--json']);
+      assert.equal(options.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+      return { stdout: JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini', buckets: [
+        { window: 'weekly', remaining_fraction: 0.75, reset_time: '2026-12-07T02:00:00Z', privateData: 'ignored' },
+        { window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+        { name: 'Invalid', remaining_fraction: -1 },
+      ] }] } } }) };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.json.limits, [
+    { label: 'Gemini · Weekly', usedPercent: 25, resetsAt: '2026-12-07T02:00:00.000Z' },
+    { label: 'Gemini · 5-hour', usedPercent: 0, resetsAt: null },
+  ]);
+});
+
+test('Antigravity usage returns signed-out and unsupported states without copying CLI diagnostics', async () => {
+  const resolve = async () => '/opt/local/agy';
+  for (const [stderr, message] of [
+    ['Eligibility check failed: verify your account', /complete Google account verification/],
+    ['unexpected argument "usage"', /Update Antigravity CLI/],
+  ]) {
+    const result = await checkProviderUsage('agy', {
+      resolve,
+      execute: async () => { throw Object.assign(new Error('probe failed'), { stderr }); },
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, message);
+  }
+});
+
+test('Claude usage returns machine-readable desktop-account limits without opening a terminal', async () => {
+  const result = await checkProviderUsage('claude-code', {
+    resolve: async (name) => `/opt/local/${name}`,
+    execute: async (file, args) => {
+      assert.equal(file, '/opt/local/node');
+      assert.deepEqual(args.slice(-2), ['/opt/local/claude-agent-acp', '/opt/local/claude']);
+      return { stdout: JSON.stringify({ supported: true, limits: [{ label: '5-hour', usedPercent: 70, resetsAt: null }] }) };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.json.accountScope, 'desktop-cli');
+  assert.deepEqual(result.json.limits, [{ label: '5-hour', usedPercent: 70, resetsAt: null }]);
+});
+
+test('Claude usage sends only the SDK control request and closes without a model prompt', async () => {
+  const { probeClaudeQueryUsage } = await import('./host-provider-accounts.mjs');
+  let stream, initialized = false, closed = false;
+  const result = await probeClaudeQueryUsage(({ prompt, options }) => {
+    stream = prompt.next();
+    assert.deepEqual(options.tools, []);
+    assert.deepEqual(options.mcpServers, {});
+    assert.equal(options.persistSession, false);
+    return {
+      initializationResult: async () => { initialized = true; },
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async (args) => {
+        assert.equal(initialized, true);
+        assert.deepEqual(args, { skipBehaviors: true });
+        return { rate_limits_available: true, rate_limits: {
+          five_hour: { utilization: 70, resets_at: null },
+          model_scoped: [
+            { display_name: 'Sonnet', utilization: 33, resets_at: '2026-12-07T02:00:00Z' },
+            { display_name: 'invalid@example.test', utilization: 12 },
+          ],
+        } };
+      },
+      close: () => { closed = true; },
+    };
+  }, '/opt/local/claude');
+  assert.equal(closed, true);
+  assert.equal((await stream).done, true);
+  assert.deepEqual(result.limits, [
+    { label: '5-hour', usedPercent: 70, resetsAt: null },
+    { label: 'Weekly · Sonnet', usedPercent: 33, resetsAt: '2026-12-07T02:00:00.000Z' },
+  ]);
+});
+
+test('Claude sign-in status exposes only the vendor login deadline and owner sign-in uses the native command', async () => {
+  const resolve = async (name) => `/opt/local/${name}`;
+  const status = await checkClaudeSignIn({ resolve, execute: async () => ({ stdout: JSON.stringify({
+    loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: '2026-12-31T00:00:00Z', privateData: 'ignored',
+  }) }) });
+  assert.deepEqual(status, { ok: true, json: { loggedIn: true, loginExpiresAt: '2026-12-31T00:00:00.000Z' } });
+  const launch = (file, args) => {
+    assert.equal(file, '/opt/local/x-terminal-emulator');
+    assert.deepEqual(args, ['-e', '/opt/local/claude', 'auth', 'login']);
+    const child = new EventEmitter();
+    child.unref = () => {};
+    queueMicrotask(() => child.emit('spawn'));
+    return child;
+  };
+  assert.deepEqual(await openClaudeSignIn({ resolve, launch }), { ok: true, json: { opened: true } });
+});

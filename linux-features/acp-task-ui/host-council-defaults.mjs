@@ -229,10 +229,15 @@ export async function projectCouncilPresence({ projectRoot } = {}) {
     .then(info => info.isDirectory() || info.isFile(), () => false);
   const checkout = { gitCheckout };
   if (gitCheckout) {
-    const branch = await execFileAsync("git", ["-C", root, "branch", "--show-current"], {
+    // `symbolic-ref -q` separates the three honest answers: a named branch
+    // (exit 0), a detached HEAD (silent exit 1) and a Git failure or timeout.
+    const head = await execFileAsync("git", ["-C", root, "symbolic-ref", "-q", "--short", "HEAD"], {
       timeout: 3000, maxBuffer: 4096, encoding: "utf8",
-    }).then(({ stdout }) => stdout.trim(), () => "");
-    if (branch && branch.length <= 1024 && !/[ -]/.test(branch)) checkout.projectBranch = branch;
+    }).then(({ stdout }) => ({ state: "branch", name: stdout.trim() }),
+      (error) => ({ state: error?.code === 1 && !error?.killed ? "detached" : "unavailable" }));
+    if (head.state === "branch" && head.name && head.name.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(head.name)) {
+      checkout.projectBranch = head.name; checkout.branchState = "branch";
+    } else checkout.branchState = head.state === "branch" ? "unavailable" : head.state;
   }
   const directory = path.join(root, COUNCIL_DIRECTORY);
   try {

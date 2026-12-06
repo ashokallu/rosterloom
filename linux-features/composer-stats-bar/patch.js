@@ -115,7 +115,7 @@ function codexLinuxStatsBarEmptyThread() {
     last: null, total: null, contextWindow: null, updatedAt: 0,
     lastTurnId: null, turnMs: null, turnToolMs: Object.create(null), toks: null,
     turnStats: Object.create(null), currentTurnId: null, latestStartedTurnId: null,
-    toolItems: Object.create(null), turnToolIntervals: Object.create(null),
+    toolItems: Object.create(null), turnToolIntervals: Object.create(null), turnToolSpans: Object.create(null),
     modelItems: Object.create(null), turnModelIntervals: Object.create(null),
     modelWindow: Object.create(null),
     turnStartedAt: Object.create(null),
@@ -299,20 +299,46 @@ function codexLinuxStatsBarApplyItemStart(state, params, now = Date.now()) {
   return true;
 }
 
+// Tool time is the union of measured call lifecycles, so parallel or background
+// calls count once. A duration without a usable endpoint is a lower bound.
+function codexLinuxStatsBarToolUnionMs(thread, turnId, now) {
+  const scope = thread.turnStats?.[turnId];
+  const turnSpan = thread.turnMs?.turnId === turnId ? thread.turnMs : null;
+  const from = turnSpan?.startedAt ?? scope?.serverStartedAt;
+  const to = turnSpan?.endedAt ?? scope?.completedAt ?? now;
+  const bounded = Number.isFinite(from) && Number.isFinite(to) && to >= from;
+  const maximum = turnSpan?.durationMs ?? (bounded ? to - from : Infinity);
+  if (scope?.retainedToolSpanMs != null)
+    return Math.min(maximum, Math.max(scope.retainedToolSpanMs, scope.unplacedToolMs || 0));
+  const intervals = (thread.turnToolSpans?.[turnId] || []).slice();
+  for (const item of Object.values(thread.toolItems || {})) {
+    if (!item.completed && item.turnId === turnId && turnId === thread.currentTurnId &&
+        scope?.seen && now > item.startedAt) intervals.push([item.startedAt, now]);
+  }
+  let ms = 0;
+  for (const [a, b] of codexLinuxStatsBarMergeIntervals(intervals)) {
+    ms += bounded ? Math.max(0, Math.min(to, b) - Math.max(from, a)) : b - a;
+  }
+  return Math.min(maximum, Math.max(ms, scope?.unplacedToolMs || 0));
+}
+
 function codexLinuxStatsBarToolTiming(thread, turnId, now) {
-  const scope = turnId ? thread.turnStats?.[turnId] : thread;
-  let ms = scope?.toolMs || 0;
-  let timedCalls = scope?.toolCalls || 0;
+  let timedCalls = (turnId ? thread.turnStats?.[turnId] : thread)?.toolCalls || 0;
   for (const item of Object.values(thread.toolItems || {})) {
     // An unfinished call ticks only inside a turn this renderer saw start.
     // A replayed or abandoned call has no known end, so its open interval
     // would otherwise grow with wall-clock time and never stop.
     if (!item.completed && item.turnId === thread.currentTurnId &&
         thread.turnStats?.[item.turnId]?.seen &&
-        (!turnId || item.turnId === turnId) && now > item.startedAt) {
-      ms += now - item.startedAt;
-      timedCalls += 1;
+        (!turnId || item.turnId === turnId) && now > item.startedAt) timedCalls += 1;
+  }
+  let ms = 0;
+  if (turnId) ms = codexLinuxStatsBarToolUnionMs(thread, turnId, now);
+  else {
+    for (const id of Object.keys(thread.turnStats || {})) {
+      ms += codexLinuxStatsBarToolUnionMs(thread, id, now);
     }
+    ms = Math.max(ms, thread.unplacedToolMs || 0);
   }
   return { ms: timedCalls ? ms : null, timedCalls };
 }
@@ -382,10 +408,10 @@ function codexLinuxStatsBarApplyItem(state, params, now = Date.now()) {
     Number.isFinite(serverEnd) && serverEnd > serverStart;
   const observedPair = !observed?.completed && Number.isFinite(observed?.observedAt) && now > observed.observedAt;
   const reportedMs = codexLinuxStatsBarItemMs(item);
+  const reportedInterval = reportedMs != null && Number.isFinite(serverEnd) && serverEnd > reportedMs
+    ? [serverEnd - reportedMs, serverEnd] : null;
   const interval = serverPair ? [serverStart, serverEnd]
-    : observedPair ? [observed.observedAt, now]
-    : reportedMs != null && Number.isFinite(serverEnd) && serverEnd > 0
-      ? [serverEnd - reportedMs, serverEnd] : null;
+    : observedPair ? [observed.observedAt, now] : reportedInterval;
   // Lifecycle timestamps cover the whole call, not just the process runtime.
   // Replayed notifications without a server pair retain their reported time.
   const ms = serverPair && interval ? interval[1] - interval[0]
@@ -405,6 +431,15 @@ function codexLinuxStatsBarApplyItem(state, params, now = Date.now()) {
   if (ms === null) return true;
   if (interval) {
     codexLinuxStatsBarAddInterval(thread.turnToolIntervals, itemScopeId, interval);
+  }
+  const spanScope = typeof itemScopeId === "string" && itemScopeId ? thread.turnStats?.[itemScopeId] : null;
+  const toolSpan = serverPair ? interval : reportedInterval ?? (observedPair && reportedMs == null ? interval : null);
+  if (spanScope && toolSpan) {
+    if (spanScope.retainedToolSpanMs == null) codexLinuxStatsBarAddInterval(thread.turnToolSpans, itemScopeId, toolSpan);
+    else spanScope.retainedToolSpanMs = Math.max(spanScope.retainedToolSpanMs, toolSpan[1] - toolSpan[0]);
+  } else {
+    const unplaced = spanScope ?? thread;
+    unplaced.unplacedToolMs = Math.max(unplaced.unplacedToolMs || 0, ms);
   }
   thread.toolMs += ms;
   thread.toolCalls += 1;
@@ -436,9 +471,17 @@ function codexLinuxStatsBarApplyTurnStart(state, params, now = Date.now()) {
   const opened = codexLinuxStatsBarOpenTurn(state, threadId, turn.id, true);
   if (!opened) return false;
   const thread = state.threads[threadId];
-  thread.turnStartedAt[turn.id] = Number.isFinite(turn.startedAt) && turn.startedAt > 0
-    ? turn.startedAt * 1000 : now;
+  const serverStartedAt = Number.isFinite(turn.startedAt) && turn.startedAt > 0 ? turn.startedAt * 1000 : null;
+  thread.turnStats[turn.id].serverStartedAt = serverStartedAt;
+  thread.turnStartedAt[turn.id] = serverStartedAt ?? now;
   thread.toks = null;
+  const spanTurns = Object.keys(thread.turnToolSpans);
+  while (spanTurns.length > 50) {
+    const id = spanTurns.shift();
+    const scope = thread.turnStats[id];
+    if (scope) scope.retainedToolSpanMs = codexLinuxStatsBarToolUnionMs(thread, id, now);
+    delete thread.turnToolSpans[id];
+  }
   for (const map of [thread.turnStartedAt, thread.turnToolIntervals, thread.turnModelIntervals, thread.modelWindow]) {
     const keys = Object.keys(map);
     while (keys.length > 50) delete map[keys.shift()];
@@ -528,6 +571,7 @@ function codexLinuxStatsBarHelpersSource() {
     codexLinuxStatsBarMergeIntervals,
     codexLinuxStatsBarApplyModelItem,
     codexLinuxStatsBarApplyItemStart,
+    codexLinuxStatsBarToolUnionMs,
     codexLinuxStatsBarToolTiming,
     codexLinuxStatsBarToolSpanMs,
     codexLinuxStatsBarLiveToks,
@@ -569,16 +613,18 @@ function codexLinuxStatsBarRuntimeSource() {
     "if(Array.isArray(stored))stored.slice(-100).forEach(function(entry){\n" +
     "var saved=Array.isArray(entry)&&entry[1];\n" +
     "if(saved&&typeof entry[0]==='string'&&typeof saved.turnId==='string'&&saved.scope&&saved.toolTiming&&\n" +
-    "Number.isFinite(saved.completedAt)&&saved.completedAt>0&&saved.completedAt>Date.now()-30*24*3600*1000)\n" +
-    "completedTurns.set(entry[0],saved);});}catch(e){}\n" +
+    "Number.isFinite(saved.completedAt)&&saved.completedAt>0&&saved.completedAt>Date.now()-30*24*3600*1000){\n" +
+    "// Samples saved before tool time became a union summed overlapping calls; keep their tokens and pace, drop the unverifiable time.\n" +
+    "if(saved.toolSpan!==2)saved.toolTiming={ms:null,timedCalls:0};\n" +
+    "completedTurns.set(entry[0],saved);}});}catch(e){}\n" +
     "function recordCompletedTurn(threadId){\n" +
     "var thread=state.threads[threadId],turnId=thread?.latestStartedTurnId,scope=thread?.turnStats?.[turnId];\n" +
     "if(!scope?.seen||!scope.completed||!Number.isFinite(scope.completedAt))return;\n" +
     "var previous=completedTurns.get(threadId);if(previous&&previous.completedAt>scope.completedAt)return;\n" +
     "var saved={turnId:turnId,completedAt:scope.completedAt,scope:{in:scope.in,cached:scope.cached,\n" +
-    "inputTotal:scope.inputTotal,cachedTotal:scope.cachedTotal,out:scope.out,reqs:scope.reqs,calls:scope.calls,\n" +
+    "inputTotal:scope.inputTotal,cachedTotal:scope.cachedTotal,out:scope.out,reqs:scope.reqs,calls:scope.calls,unplacedToolMs:scope.unplacedToolMs,\n" +
     "inputIncomplete:scope.inputIncomplete,cacheIncomplete:scope.cacheIncomplete,paceIncomplete:scope.paceIncomplete},\n" +
-    "toolTiming:codexLinuxStatsBarToolTiming(thread,turnId,scope.completedAt),\n" +
+    "toolSpan:2,toolTiming:codexLinuxStatsBarToolTiming(thread,turnId,scope.completedAt),\n" +
     "pace:thread.turnMs?.turnId===turnId?thread.toks:null};\n" +
     "if(previous&&JSON.stringify(previous)===JSON.stringify(saved))return;\n" +
     "completedTurns.delete(threadId);completedTurns.set(threadId,saved);\n" +
@@ -727,7 +773,8 @@ function codexLinuxStatsBarRuntimeSource() {
     "var scope=observed?sample:restored?.scope;\n" +
     "var uncachedTokens,cachedTokens,outputTokens,cachedInputTokens,reqs=null,toolTiming=null;\n" +
     "var total=thread.total||history?.total,last=thread.last||history?.last;\n" +
-    "var historicalUsage=scope?null:total||last;\n" +
+    "var active=observed&&thread.currentTurnId===scopeId;\n" +
+    "var historicalUsage=!active&&total?total:scope?null:last;\n" +
     "var live=scope?((scope.in!=null)?{inputTokens:scope.in,cachedInputTokens:scope.cached}:null):last;\n" +
     "if(live)cachedInputTokens=live.cachedInputTokens;\n" +
     "if(scope){reqs=scope.reqs;toolTiming=restored?restored.toolTiming:codexLinuxStatsBarToolTiming(thread,scopeId,Date.now());\n" +
@@ -739,7 +786,6 @@ function codexLinuxStatsBarRuntimeSource() {
     "if(!scope&&!historicalUsage)return null;\n" +
     "var cache=codexLinuxStatsBarCacheFraction(live?.inputTokens,cachedInputTokens);\n" +
     "var anchorMs=restored?.completedAt??scope?.completedAt??scope?.updatedAt;\n" +
-    "var active=observed&&thread.currentTurnId===scopeId;\n" +
     "var cstate=codexLinuxStatsBarCacheState(live?.inputTokens,cachedInputTokens,Date.now()-anchorMs,observed||!!restored,active);\n" +
     "var title='';\n" +
     "if(total){var tc=codexLinuxStatsBarCacheFraction(total.inputTokens,total.cachedInputTokens);\n" +
@@ -758,8 +804,8 @@ function codexLinuxStatsBarRuntimeSource() {
     "tokenLabel:historicalUsage?(total?'THREAD TOKENS':'LAST REQUEST'):'TOKENS',\n" +
     "uncachedT:codexLinuxStatsBarFmtCount(uncachedTokens),cachedT:codexLinuxStatsBarFmtCount(cachedTokens),outT:codexLinuxStatsBarFmtCount(outputTokens),\n" +
     "reqT:codexLinuxStatsBarFmtCount(reqs),toolT:codexLinuxStatsBarFmtSecs(toolTiming?.ms),\n" +
-    "toolPartial:toolTiming!=null&&toolTiming.timedCalls<scope.calls,\n" +
-    "toolTitle:toolTiming&&scope.calls>0?'Timing recorded for '+toolTiming.timedCalls+' of '+scope.calls+' observed tool calls. Parallel calls can overlap.':'Summed tool-call lifecycle time.',\n" +
+    "toolPartial:toolTiming!=null&&(toolTiming.timedCalls<scope.calls||scope.unplacedToolMs>0),\n" +
+    "toolTitle:toolTiming&&scope.calls>0?'Timing recorded for '+toolTiming.timedCalls+' of '+scope.calls+' observed tool calls. Overlapping calls count once. Calls without a time window contribute a lower bound.':'Elapsed tool activity.',\n" +
     "callsT:codexLinuxStatsBarFmtCount(scope?scope.calls:null),\n" +
     "toks:(pace!=null?'~':'')+codexLinuxStatsBarFmtToks(pace),live:active,\n" +
     "title:title,hover:hover};}\n" +
@@ -1167,6 +1213,7 @@ module.exports = {
   codexLinuxStatsBarFmtPct,
   codexLinuxStatsBarFmtSecs,
   codexLinuxStatsBarFmtToks,
+  codexLinuxStatsBarToolUnionMs,
   codexLinuxStatsBarToolTiming,
   codexLinuxStatsBarRuntimeSource,
   codexLinuxStatsBarUsageSig,

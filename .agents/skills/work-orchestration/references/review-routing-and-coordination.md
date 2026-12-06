@@ -32,6 +32,22 @@ explicit whole-target requirement. No universal reviewer floor. Bind actual
 content and relevant base/context, not patch-id alone; explicitly rebind judgment
 after changes. Availability cannot silently reduce required demand.
 
+## Upstream Freshness Before A Candidate Review
+
+For a Rosterloom change intended for review, fetch the configured wrapper
+upstream before preparing the candidate. Use the custom-build workflow to
+verify the latest stable ChatGPT inputs from the signed package index. Bring
+the authorized checkout up to date with the wrapper through the Git workflow,
+preserve local changes, and resolve conflicts before porting or finishing the
+candidate. If the signed input advances, adapt affected hooks and run focused
+checks and strict inspection for the selected profile.
+
+Before assigning review, confirm the recorded wrapper tip and signed package
+version still match upstream. Integrate newly published changes and rerun
+affected checks before freezing the exact review range. Bind every reviewer to
+that same refreshed candidate and its upstream evidence. For a read-only review
+of an owner-pinned target, record any upstream divergence with the verdict.
+
 ## Review Assignment And Coordination
 
 - **Lane ID:** `review-coordination`

@@ -3286,8 +3286,10 @@ test("avatar cursor bridge skips anchor-free, changed, and partial chunks", (t) 
   ]) {
     assert.equal(applyLinuxComputerUseAvatarCursorBridgePatch(source), source);
   }
-  assert.equal(warnings.length, 5);
+  assert.equal(warnings.length, 6);
   assert.match(warnings[0], /Could not find the Computer Use cursor handler marker/);
+  assert.match(warnings[1], /darwin-only Computer Use addon helper/);
+  assert.match(warnings[2], /Could not identify the Computer Use cursor registration function/);
 });
 
 test("headed UI guidance requires isolated tests and protects the live clipboard", () => {

@@ -13,7 +13,9 @@ import { createTrustedHostRoutes, trustedWorkspaceIdentity } from './host-truste
 import { createHostRetainedRuntime } from './host-trusted-host-launch.mjs';
 import { createChildTransferLedger } from './host-child-transfer-ledger.mjs';
 import { writerBindingFingerprint } from './host-writer-release-producer.mjs';
-import { createIsolatedWorktree } from './host-isolated-worktree.mjs';
+import { normalizeWriteScope } from './host-release-contracts.mjs';
+import { createIsolatedWorktree, createScopedIsolatedWorktree, scopedCustodyFields } from './host-isolated-worktree.mjs';
+import { bindProjectFolder } from './host-project-folder.mjs';
 import { createTrustedHostScopeManager } from './host-trusted-host-scopes.mjs';
 import { classifyDeliveryProof } from './host-recovery-policy.mjs';
 import { RECONCILIATION_PROGRESS } from './host-reconciliation-progress.mjs';
@@ -23,12 +25,12 @@ import { RECONCILIATION_PROGRESS } from './host-reconciliation-progress.mjs';
 // session's trusted-host route, that grant admits the resume, and every later
 // work frame re-resolves authority from it. The admitted resume must carry the
 // grant's project, or session creation fails after the claim.
-async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined = false, firstRefusal, isolated = false, startupHold = false, interruptStartup = false, onScopeRetired } = {}) {
+async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined = false, firstRefusal, isolated = false, keepCheckout = false, repairPrompt = null, scopedFolder = false, startupHold = false, interruptStartup = false, onScopeRetired } = {}) {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'owner-resume-grant-')));
   t.after(() => rm(base, { recursive: true, force: true }));
   const root = path.join(base, 'project'), other = path.join(base, 'other');
   for (const dir of [root, other]) execFileSync('git', ['init', '-q', dir]);
-  const agentKind = startupHold ? 'codex-acp' : 'test-agent';
+  const agentKind = (startupHold || keepCheckout) ? 'codex-acp' : 'test-agent';
   const rootDir = path.join(base, 'state');
   const executable = await realpath(process.execPath);
   const executableSha256 = createHash('sha256').update(await readFile(executable)).digest('hex');
@@ -70,15 +72,31 @@ async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined 
     if (!startupHold) for (const stage of ['adapter-invoked', 'response-observed', 'complete']) {
       await store.recordActivity({ childId, messageId: prior.messageId, stage });
     }
+    let projectFolder;
+    if (scopedFolder) {
+      await mkdir(path.join(root, 'selected'));
+      await writeFile(path.join(root, 'selected', 'base.txt'), 'scope baseline');
+      git('add', 'selected');
+      git('-c', 'user.name=P00 test', '-c', 'user.email=p00@localhost', 'commit', '-qm', 'select a narrower folder');
+      projectFolder = await bindProjectFolder({ projectRoot: root, relativePath: 'selected' });
+    }
     const baseHead = git('rev-parse', 'HEAD');
-    const clone = await createIsolatedWorktree({ rootDir: path.join(root, 'tmp'),
-      childId, sourcePath: root, baseHead, branch: `acp/child/${childId}` });
+    const clone = await (projectFolder ? createScopedIsolatedWorktree : createIsolatedWorktree)({ rootDir: path.join(root, 'tmp'),
+      childId, sourcePath: root, baseHead, branch: `acp/child/${childId}` , ...(projectFolder ? { projectFolder } : {}) });
     const { sourcePath, sourceBranch, branch, worktreePath, rootIdentity, gitIdentity, objectsIdentity } = clone;
     await store.setWorktree({ childId, sourcePath, sourceBranch, branch, baseHead, path: worktreePath,
       lifecycleState: 'active', cleanupEligible: false, proofKind: 'native-core-project', creatorChildId: childId, ownerEpoch: 1,
-      rootIdentity, gitIdentity, objectsIdentity });
+      rootIdentity, gitIdentity, objectsIdentity , ...scopedCustodyFields(clone) });
     const ledger = createChildTransferLedger({ rootDir });
-    await ledger.bindInitialCheckout({ parentTaskId, childId, worktreePath, sourcePath, sourceBranch, baseHead, branch });
+    const writeScope = repairPrompt ? normalizeWriteScope({ prefixes: ['.'] }) : null;
+    const scopeDigest = writeScope ? createHash('sha256').update(JSON.stringify(writeScope)).digest('hex') : null;
+    if (writeScope) {
+      const baselineArtifact = await store.putArtifact({ childId: prior.childId, content: JSON.stringify({ writeScope }) });
+      await store.appendEvidence({ childId: prior.childId, kind: 'target-binding', schema: 1,
+        creatorPath: clone.worktreePath, branch: clone.branch, baseHead: clone.baseHead,
+        ownerEpoch: 1, creatorChildId: prior.childId, inputsDigest: null, baselineArtifact, scopeDigest });
+    }
+    await ledger.bindInitialCheckout({ parentTaskId, childId, worktreePath, sourcePath, sourceBranch, baseHead, branch, scopeDigest });
     const binding = (await store.read({ childId })).child.binding;
     scopes = await createTrustedHostScopeManager({ rootDir });
     assert.ok(scopes);
@@ -97,8 +115,8 @@ async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined 
       bootId: drained.bootId, controllerGeneration: 'prior-controller' });
     const displaced = path.join(base, 'saved-checkout');
     await writeFile(path.join(worktreePath, 'owner-edit.txt'), 'preserved edit');
-    if (!startupHold) await rename(worktreePath, displaced);
-    if (!startupHold) commit('--allow-empty', '-m', 'advance source');
+    if (!startupHold && !keepCheckout) await rename(worktreePath, displaced);
+    if (!startupHold && !keepCheckout) commit('--allow-empty', '-m', 'advance source');
     workspace = { worktreePath, displaced, baseHead, binding };
   }
   if (startupHold) {
@@ -181,14 +199,14 @@ async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined 
       // The trusted-host transport performs this exact check for every frame.
       const current = trustedHost.resolveCurrentSelection();
       observed.resolved.push(current === trustedHost.selection);
-      if (startupHold) {
+      if (startupHold || keepCheckout) {
         assertReusedMountBeforeSpawn({ command: '/usr/bin/bwrap', args: ['--bind', target, '/workspace', '--'] });
         await startTransport(childId, trustedHost.resumeAttemptId);
       }
       return { sessionId, connectionId: 'resumed-conn', jobId: 'resumed-job', provider: 'test-agent',
         model: 'test-model', accessMode: 'trusted-full-host', resumed: true, resumedFromSessionId: sessionId };
     },
-    sendMessage: async () => { observed.prompts++; throw Error('a prompt-free resume must not send a prompt'); },
+    sendMessage: async request => { observed.prompts++; if (repairPrompt) return repairPrompt(request); throw Error('a prompt-free resume must not send a prompt'); },
     cancel: async ({ childId, jobId }) => {
       if (interruptStartup && observed.resumeCalls === 0) {
         signalCancelling(childId);
@@ -543,4 +561,170 @@ test('cold startup list reports durable queue evidence without taking ownership'
   }
   await assert.rejects(lstat(marker), { code: 'ENOENT' });
   assert.ok((await readFile(recordPath, 'utf8')) === raw);
+});
+
+test('a stale isolated writer fast-forwards before prompt-free owner resume', async t => {
+  const f = await fixture(t, { isolated: true, keepCheckout: true });
+  const prior = (await f.store.read({ childId: f.prior.childId })).child;
+  const target = prior.worktree.path;
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  await writeFile(path.join(target, 'retained-untracked.txt'), 'keep the retained work\n');
+  await writeFile(path.join(f.root, 'fresh-source.txt'), 'latest source file\n');
+  git(f.root, 'add', 'fresh-source.txt');
+  git(f.root, '-c', 'user.name=P00 test', '-c', 'user.email=p00@localhost', 'commit', '-qm', 'advance source');
+  const head = git(f.root, 'rev-parse', 'HEAD');
+
+  const result = await ownerResume(f.host, f.panelResume);
+  assert.equal(result.ok, true, result.error ?? result.code);
+  assert.equal(result.json.promptFree, true);
+  assert.equal(result.json.childId, f.prior.childId);
+  assert.equal(f.observed.resumeCalls, 1);
+  assert.equal(f.observed.prompts, 0);
+  assert.equal(git(target, 'rev-parse', 'HEAD'), head);
+  assert.equal(await readFile(path.join(target, 'retained-untracked.txt'), 'utf8'), 'keep the retained work\n');
+  const reopened = (await f.store.read({ childId: f.prior.childId })).child;
+  assert.equal(reopened.binding.sessionId, prior.binding.sessionId);
+  assert.equal(reopened.worktree.path, target);
+});
+
+test('a conflicting owner resume sends only a repair turn to the retained provider', async t => {
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const prompts = [];
+  let head;
+  const f = await fixture(t, { isolated: true, keepCheckout: true, repairPrompt: async request => {
+    prompts.push({ text: request.text, sessionId: request.sessionId, connectionId: request.connectionId });
+    assert.ok(request.text.startsWith('Workspace repair only.'));
+    assert.ok(request.text.includes(head));
+    await rename(path.join(request.target, 'resume-overlap.txt'), path.join(request.target, 'resume-retained.txt'));
+    git(request.target, 'merge', '--ff-only', head);
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+      messages: [{ actor: 'agent', messageId: 'p00-repair-result', text: 'Repair fixture completed.' }] };
+  } });
+  const prior = (await f.store.read({ childId: f.prior.childId })).child;
+  await writeFile(path.join(prior.target, 'resume-overlap.txt'), 'preserved resume work\n');
+  await writeFile(path.join(f.root, 'resume-overlap.txt'), 'incoming resume revision\n');
+  git(f.root, 'add', 'resume-overlap.txt');
+  git(f.root, '-c', 'user.name=P00 test', '-c', 'user.email=p00@localhost', 'commit', '-qm', 'advance into a conflict');
+  head = git(f.root, 'rev-parse', 'HEAD');
+
+  const result = await ownerResume(f.host, f.panelResume);
+  assert.equal(result.ok, true, [result.code, result.repairStage, prompts.length].join(' '));
+  assert.equal(result.json.workspaceRepaired, true);
+  assert.equal(result.json.promptFree, false);
+  assert.equal(result.json.childId, prior.childId);
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].sessionId, prior.binding.sessionId);
+  const reopened = (await f.store.read({ childId: prior.childId })).child;
+  assert.equal(prompts[0].connectionId, reopened.binding.connectionId);
+  assert.equal(reopened.worktree.ownerEpoch, prior.worktree.ownerEpoch + 1);
+  assert.equal(git(prior.target, 'rev-parse', 'HEAD'), head);
+  assert.equal(await readFile(path.join(prior.target, 'resume-retained.txt'), 'utf8'), 'preserved resume work\n');
+});
+
+test('a scoped owner resume refreshes only its recorded folder', async t => {
+  const f = await fixture(t, { isolated: true, keepCheckout: true, scopedFolder: true });
+  const prior = (await f.store.read({ childId: f.prior.childId })).child;
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  await rename(path.join(f.root, 'selected'), path.join(f.root, 'previous selected'));
+  await mkdir(path.join(f.root, 'selected'));
+  await writeFile(path.join(f.root, 'selected', 'base.txt'), 'updated scoped source');
+  await writeFile(path.join(f.root, 'sibling.txt'), 'outside the assigned folder');
+  git(f.root, 'add', 'selected', 'sibling.txt');
+  git(f.root, '-c', 'user.name=P00 test', '-c', 'user.email=p00@localhost', 'commit', '-qm', 'advance scoped source');
+  const fullHead = git(f.root, 'rev-parse', 'HEAD');
+  const siblingBlob = git(f.root, 'rev-parse', fullHead + ':sibling.txt');
+  await writeFile(path.join(f.root, 'selected', 'base.txt'), 'uncommitted replacement directory bytes');
+
+  const result = await ownerResume(f.host, f.panelResume);
+  assert.equal(result.ok, true, result.error ?? result.code);
+  assert.equal(result.json.promptFree, true);
+  assert.equal(f.observed.resumeCalls, 1);
+  assert.equal(f.observed.prompts, 0);
+  const reopened = (await f.store.read({ childId: prior.childId })).child;
+  assert.equal(reopened.worktree.scopeKind, 'scoped-isolated');
+  assert.deepEqual(reopened.worktree.projectFolder, prior.worktree.projectFolder);
+  assert.equal(reopened.target, prior.target);
+  assert.equal(reopened.binding.sessionId, prior.binding.sessionId);
+  assert.equal(git(prior.target, 'show', 'HEAD:base.txt'), 'updated scoped source');
+  assert.equal(git(prior.target, 'remote'), '');
+  for (const object of [fullHead, siblingBlob]) {
+    assert.throws(() => execFileSync('git', ['cat-file', '-e', object], { cwd: prior.target, stdio: 'ignore' }));
+  }
+});
+
+test('a scoped resume repair receives only its synthetic scoped commit', async t => {
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const prompts = [];
+  let fullHead;
+  let siblingBlob;
+  const f = await fixture(t, { isolated: true, keepCheckout: true, scopedFolder: true, repairPrompt: async request => {
+    prompts.push(request.sessionId);
+    const scopedCommit = request.text.match(/Reconcile this existing checkout with Git commit ([a-f0-9]{40,64})\./)?.[1];
+    assert.ok(scopedCommit);
+    assert.ok(!request.text.includes(fullHead));
+    assert.ok(!request.text.includes(siblingBlob));
+    assert.equal(git(request.target, 'show', scopedCommit + ':base.txt'), 'incoming scoped repair');
+    for (const object of [fullHead, siblingBlob]) {
+      assert.throws(() => execFileSync('git', ['cat-file', '-e', object], { cwd: request.target, stdio: 'ignore' }));
+    }
+    const old = git(request.target, 'rev-parse', 'HEAD');
+    await rename(path.join(request.target, 'base.txt'), path.join(request.target, 'retained.txt'));
+    git(request.target, 'restore', '--source', old, '--', 'base.txt');
+    git(request.target, 'merge', '--ff-only', scopedCommit);
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+      messages: [{ actor: 'agent', messageId: 'p00-scoped-repair-result', text: 'Scoped repair fixture completed.' }] };
+  } });
+  const prior = (await f.store.read({ childId: f.prior.childId })).child;
+  await writeFile(path.join(prior.target, 'base.txt'), 'keep scoped local work');
+  await writeFile(path.join(f.root, 'selected', 'base.txt'), 'incoming scoped repair');
+  await writeFile(path.join(f.root, 'sibling.txt'), 'private sibling file');
+  git(f.root, 'add', 'selected', 'sibling.txt');
+  git(f.root, '-c', 'user.name=P00 test', '-c', 'user.email=p00@localhost', 'commit', '-qm', 'advance into scoped conflict');
+  fullHead = git(f.root, 'rev-parse', 'HEAD');
+  siblingBlob = git(f.root, 'rev-parse', fullHead + ':sibling.txt');
+
+  const result = await ownerResume(f.host, f.panelResume);
+  assert.equal(result.ok, true, [result.code, result.repairStage, prompts.length].join(' '));
+  assert.equal(result.json.workspaceRepaired, true);
+  assert.equal(f.observed.resumeCalls, 1);
+  assert.deepEqual(prompts, [prior.binding.sessionId]);
+  assert.equal(await readFile(path.join(prior.target, 'retained.txt'), 'utf8'), 'keep scoped local work');
+  assert.equal(git(prior.target, 'show', 'HEAD:base.txt'), 'incoming scoped repair');
+});
+
+test('failed resume repair stops the retained transport and keeps its checkout recoverable', async t => {
+  const f = await fixture(t, { isolated: true, keepCheckout: true, repairPrompt: async request => {
+    assert.ok(request.text.startsWith('Workspace repair only.'));
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+      messages: [{ actor: 'agent', messageId: 'failed-resume-repair', text: 'No workspace changes were made.' }] };
+  } });
+  const prior = (await f.store.read({ childId: f.prior.childId })).child;
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  await writeFile(path.join(prior.target, 'failed-resume.txt'), 'original retained work\n');
+  await writeFile(path.join(f.root, 'failed-resume.txt'), 'incoming source\n');
+  git(f.root, 'add', 'failed-resume.txt');
+  git(f.root, '-c', 'user.name=P00 test', '-c', 'user.email=p00@localhost', 'commit', '-qm', 'advance to conflict');
+  const head = git(f.root, 'rev-parse', 'HEAD');
+
+  const outcome = await ownerResume(f.host, f.panelResume);
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, 'workspace_repair_held');
+  assert.equal(outcome.status, 'failed');
+  const held = (await f.store.read({ childId: prior.childId })).child;
+  assert.equal(held.binding.sessionId, prior.binding.sessionId);
+  assert.equal(held.resumeState, undefined);
+  const ledger = createChildTransferLedger({ rootDir: f.rootDir });
+  const key = { parentTaskId: prior.parentTaskId, creatorChildId: prior.childId, worktreePath: prior.target };
+  const lock = await ledger.readCheckoutOwnership(key);
+  assert.equal(lock.workspaceRepair.state, 'held');
+  assert.ok(lock.workspaceRepair.evidence.backup);
+  assert.equal(await readFile(path.join(prior.target, 'failed-resume.txt'), 'utf8'), 'original retained work\n');
+
+  await rename(path.join(prior.target, 'failed-resume.txt'), path.join(prior.target, 'saved-resume.txt'));
+  git(prior.target, 'merge', '--ff-only', head);
+  const retry = await ownerResume(f.host, f.panelResume);
+  assert.equal(retry.ok, true, retry.error ?? retry.code);
+  assert.equal(retry.json.promptFree, true);
+  assert.equal(f.observed.prompts, 1);
+  assert.equal((await ledger.readCheckoutOwnership(key)).workspaceRepair.state, 'verified');
 });

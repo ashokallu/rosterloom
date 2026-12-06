@@ -1,0 +1,177 @@
+import { execFile, spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { resolveSystemExecutable } from './host-system-runtime.mjs';
+
+const run = promisify(execFile);
+const outputLimit = 128 * 1024;
+const commandOptions = { encoding: 'utf8', maxBuffer: outputLimit, timeout: 10_000, killSignal: 'SIGKILL' };
+const safeLabel = (value) => typeof value === 'string' && /^[\p{L}\p{N} ._()/-]{1,80}$/u.test(value) &&
+  !/(?:[a-f\d]{24,}|[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})/i.test(value)
+  ? value : null;
+const safePercent = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+const resetDate = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) value = new Date(value < 1e12 ? value * 1000 : value);
+  else if (typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value)) value = new Date(value);
+  return value instanceof Date && value.getTime() > 0 ? value.toISOString() : null;
+};
+
+export function parseAgyUsage(value) {
+  const data = value?.command?.data;
+  if (value?.status !== 'SUCCESS' || value?.command?.name !== 'usage' || !Array.isArray(data?.groups)) return [];
+  const limits = [];
+  for (const group of data.groups) {
+    if (!Array.isArray(group?.buckets)) continue;
+    for (const bucket of group.buckets) {
+      const fraction = bucket?.remaining_fraction;
+      if (!safePercent(fraction) || fraction > 1) continue;
+      const groupLabel = safeLabel(group.name) ?? 'Antigravity';
+      const windowLabel = bucket.window === 'weekly' ? 'Weekly' : bucket.window === '5h' ? '5-hour' :
+        safeLabel(bucket.name) ?? 'Quota';
+      const label = groupLabel + ' · ' + windowLabel;
+      const percent = 100 * (1 - fraction);
+      limits.push({ label, usedPercent: Math.round(percent * 10) / 10,
+        resetsAt: resetDate(bucket.reset_time) });
+      if (limits.length === 24) return limits;
+    }
+  }
+  return limits;
+}
+
+export function parseClaudeUsage(value) {
+  if (value?.rate_limits_available !== true || !value.rate_limits) return [];
+  const windows = value.rate_limits;
+  const models = Array.isArray(windows.model_scoped) ? windows.model_scoped.slice(0, 16) : [];
+  const rows = [
+    ['5-hour', windows.five_hour],
+    ['Weekly · all models', windows.seven_day],
+    ['Weekly · OAuth apps', windows.seven_day_oauth_apps],
+    ...(models.length ? models.map(model => {
+      const name = safeLabel(model?.display_name);
+      return [name && 'Weekly · ' + name, model];
+    }) : [['Weekly · Opus', windows.seven_day_opus], ['Weekly · Sonnet', windows.seven_day_sonnet]]),
+  ];
+  return rows.flatMap(([label, bucket]) => {
+    const usedPercent = safePercent(bucket?.utilization_precise) ? bucket.utilization_precise : bucket?.utilization;
+    return label && safePercent(usedPercent)
+      ? [{ label, usedPercent, resetsAt: resetDate(bucket.resets_at) }] : [];
+  });
+}
+
+// Invoked in a separate Node process so the installed SDK runs with the same
+// process boundary as the installed adapter. Keep stdin open without yielding
+// a model prompt. The control request asks only for the plan usage information.
+export async function probeClaudeSdkUsage(adapter, cli) {
+  const sdk = createRequire(adapter).resolve('@anthropic-ai/claude-agent-sdk');
+  const { query } = await import(pathToFileURL(sdk).href);
+  return probeClaudeQueryUsage(query, cli);
+}
+
+export async function probeClaudeQueryUsage(query, cli) {
+  const controller = new AbortController();
+  async function* noPrompts() {
+    if (!controller.signal.aborted)
+      await new Promise(done => controller.signal.addEventListener('abort', done, { once: true }));
+  }
+  const session = query({ prompt: noPrompts(), options: {
+    cwd: os.homedir(), pathToClaudeCodeExecutable: cli, abortController: controller,
+    settingSources: [], tools: [], mcpServers: {}, strictMcpConfig: true, persistSession: false,
+    extraArgs: { 'safe-mode': null },
+  } });
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  try {
+    const getUsage = session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+    if (typeof getUsage !== 'function') return { supported: false, limits: [] };
+    await session.initializationResult();
+    const reply = await getUsage.call(session, { skipBehaviors: true });
+    return { supported: true, limits: parseClaudeUsage(reply) };
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+    session.close();
+  }
+}
+
+async function checkClaudeUsage(resolve, execute) {
+  try {
+    const [node, adapter, cli] = await Promise.all(
+      ['node', 'claude-agent-acp', 'claude'].map(name => resolve(name)));
+    const code = 'try { const m = await import(process.argv[1]); ' +
+      'process.stdout.write(JSON.stringify(await m.probeClaudeSdkUsage(process.argv[2], process.argv[3]))); ' +
+      '} catch { process.exitCode = 1; }';
+    const { stdout } = await execute(node, ['--input-type=module', '--eval', code, import.meta.url, adapter, cli],
+      { ...commandOptions, timeout: 28_000, cwd: os.homedir() });
+    const reply = JSON.parse(stdout);
+    if (reply.supported === true && Array.isArray(reply.limits) && reply.limits.length)
+      return { ok: true, json: { limits: reply.limits, checkedAt: new Date().toISOString(), accountScope: 'desktop-cli' } };
+    return { ok: false, error: 'Claude did not return account limits. Run /usage in Claude Code to check the account directly.' };
+  } catch {
+    return { ok: false, error: 'Could not check Claude usage. Run /usage in Claude Code to check the account directly.' };
+  }
+}
+
+async function openClaudeTerminal(args, { resolve, launch }) {
+  try {
+    const [cli, terminal] = await Promise.all([resolve('claude'), resolve('x-terminal-emulator', { trustedSystem: true })]);
+    return await new Promise((done) => {
+      const child = launch(terminal, ['-e', cli, ...args], {
+        cwd: os.homedir(), detached: true, stdio: 'ignore',
+      });
+      child.once('error', () => done(false));
+      child.once('spawn', () => { child.unref(); done(true); });
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function checkProviderUsage(kind, { resolve = resolveSystemExecutable, execute = run } = {}) {
+  if (kind === 'claude-code') return checkClaudeUsage(resolve, execute);
+  if (kind !== 'agy') return { ok: false, error: 'Usage limits are unavailable for this agent.' };
+  try {
+    const cli = await resolve('agy');
+    const { stdout } = await execute(cli, ['usage', '--json'], {
+      ...commandOptions,
+      cwd: os.homedir(),
+      env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+    });
+    const limits = parseAgyUsage(JSON.parse(stdout));
+    return limits.length ? { ok: true, json: { limits, checkedAt: new Date().toISOString(), accountScope: 'desktop-cli' } } :
+      { ok: false, error: 'The Antigravity CLI returned no recognizable account limits.' };
+  } catch (error) {
+    const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
+    if (/sign in|not authenticated|eligibility check failed|verify your account/i.test(stderr)) {
+      return { ok: false, error: 'Open Antigravity CLI to sign in or complete Google account verification, then check again.' };
+    }
+    if (/(?:unexpected argument|unknown (?:command|subcommand)).{0,40}\busage\b/i.test(stderr)) {
+      return { ok: false, error: 'Update Antigravity CLI to a version with the usage command, then check again.' };
+    }
+    return { ok: false, error: 'Could not read usage limits from the Antigravity CLI sign-in on this desktop.' };
+  }
+}
+
+export async function openClaudeSignIn({ resolve = resolveSystemExecutable, launch = spawn } = {}) {
+  const opened = await openClaudeTerminal(['auth', 'login'], { resolve, launch });
+  return opened ? { ok: true, json: { opened: true } } :
+    { ok: false, error: 'Could not open a terminal. Run claude auth login.' };
+}
+
+export async function checkClaudeSignIn({ resolve = resolveSystemExecutable, execute = run } = {}) {
+  try {
+    const cli = await resolve('claude');
+    let stdout;
+    try { ({ stdout } = await execute(cli, ['auth', 'status', '--json'], commandOptions)); }
+    catch (error) {
+      if (error?.code !== 1 || typeof error.stdout !== 'string') throw error;
+      stdout = error.stdout;
+    }
+    const result = JSON.parse(stdout);
+    if (typeof result.loggedIn !== 'boolean') throw Error('INVALID_SIGN_IN_STATUS');
+    return { ok: true, json: { loggedIn: result.loggedIn,
+      loginExpiresAt: result.authMethod === 'claude.ai' ? resetDate(result.loginExpiresAt) : null } };
+  } catch {
+    return { ok: false, error: 'Could not check Claude Code sign-in.' };
+  }
+}
