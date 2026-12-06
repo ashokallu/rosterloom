@@ -3113,8 +3113,8 @@ export async function createAcpChildTaskRouter(options = {}) {
           return { ok: false, error: 'Provider account controls are unavailable.' };
         const kind = action === 'checkClaudeSignIn' ? 'claude-sign-in' : params?.kind ?? params?.agentKind;
         if (action === 'codexProviderUsage') {
-          if (!['agy', 'claude-code'].includes(kind))
-            return { ok: false, error: 'Choose Antigravity CLI or Claude Code for the usage check.' };
+          if (!['agy', 'claude-code', 'muse'].includes(kind))
+            return { ok: false, error: 'Choose Antigravity CLI, Claude Code, or Muse Code for the usage check.' };
           const current = await host.codexGrant(params);
           if (current?.ok !== true || current.json?.acpEnabled === false ||
               !current.json?.agents?.some(agent => agent.kind === kind))

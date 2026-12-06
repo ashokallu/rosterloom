@@ -127,8 +127,40 @@ async function openClaudeTerminal(args, { resolve, launch }) {
   }
 }
 
+function parseMuseUsage(value) {
+  const { window, weekly } = value?.allowance ?? {};
+  const limits = [];
+  for (const [period, label] of [[window, 'Current window'], [weekly, 'Weekly']]) {
+    if (!safePercent(period?.usedPercent)) continue;
+    const reset = Number.isFinite(period.resetsAtMs) ? new Date(period.resetsAtMs) : null;
+    const resetsAt = reset?.getTime() > 0 ? reset.toISOString() : null;
+    limits.push({ label, usedPercent: period.usedPercent, ...(resetsAt ? { resetsAt } : {}) });
+  }
+  return limits;
+}
+
+async function checkMuseUsage(resolve, execute) {
+  try {
+    const cli = await resolve('muse');
+    const { stdout } = await execute(cli, ['usage', '--json'], { ...commandOptions, cwd: os.homedir() });
+    const limits = parseMuseUsage(JSON.parse(stdout));
+    return limits.length ? { ok: true, json: { limits, checkedAt: new Date().toISOString(), accountScope: 'desktop-cli' } } :
+      { ok: false, error: 'Muse Code returned no recognizable subscription limits.' };
+  } catch (error) {
+    const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
+    if (/sign in|not authenticated|not logged in/i.test(stderr)) {
+      return { ok: false, error: 'Sign in to Muse Code, then check again.' };
+    }
+    if (/(?:unknown|unrecognized) (?:command|subcommand).{0,40}\busage\b/i.test(stderr)) {
+      return { ok: false, error: 'Update Muse Code to a version with the usage command, then check again.' };
+    }
+    return { ok: false, error: 'Could not read usage limits from the Muse Code sign-in on this desktop.' };
+  }
+}
+
 export async function checkProviderUsage(kind, { resolve = resolveSystemExecutable, execute = run } = {}) {
   if (kind === 'claude-code') return checkClaudeUsage(resolve, execute);
+  if (kind === 'muse') return checkMuseUsage(resolve, execute);
   if (kind !== 'agy') return { ok: false, error: 'Usage limits are unavailable for this agent.' };
   try {
     const cli = await resolve('agy');

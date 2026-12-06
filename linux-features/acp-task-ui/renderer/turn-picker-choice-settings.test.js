@@ -233,6 +233,11 @@ test("usage limits are checked only on a click for the chosen provider", async (
   await f.settle();
   assert.deepEqual(checked, []);
   assert.ok(f.byFocus("claude-code:check-usage"));
+  f.byFocus("usage-limits-toggle").click();
+  assert.equal(f.byFocus("usage-limits-toggle").attributes["aria-expanded"], "false");
+  f.byFocus("usage-limits-toggle").click();
+  assert.equal(f.byFocus("usage-limits-toggle").attributes["aria-expanded"], "true");
+  assert.deepEqual(checked, []);
   f.byFocus("agy:check-usage").click();
   await f.settle();
   assert.deepEqual(checked, ["agy"]);
@@ -241,6 +246,9 @@ test("usage limits are checked only on a click for the chosen provider", async (
   assert.ok(bar);
   assert.equal(bar.attributes["aria-valuenow"], "75");
   assert.equal(bar.attributes["aria-valuetext"], "75% left");
+  f.byFocus("muse:check-usage").click();
+  await f.settle();
+  assert.deepEqual(checked, ["agy", "muse"]);
 });
 
 test("confirmed projectless scope clears a stale ACP project", async () => {

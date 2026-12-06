@@ -101,3 +101,42 @@ test('Claude sign-in status exposes only the vendor login deadline and owner sig
   };
   assert.deepEqual(await openClaudeSignIn({ resolve, launch }), { ok: true, json: { opened: true } });
 });
+test('Muse usage reads only the current window and weekly CLI allowance', async () => {
+  const result = await checkProviderUsage('muse', {
+    resolve: async (name) => {
+      assert.equal(name, 'muse');
+      return '/mock/bin/muse';
+    },
+    execute: async (file, args, options) => {
+      assert.equal(file, '/mock/bin/muse');
+      assert.deepEqual(args, ['usage', '--json']);
+      assert.equal(options.timeout, 10_000);
+      return { stdout: JSON.stringify({
+        allowance: {
+          window: { usedPercent: 37.5, resetsAtMs: Date.parse('2026-12-07T03:00:00Z'), internal: 'ignored' },
+          weekly: { usedPercent: 0 },
+        },
+        metadata: 'ignored',
+      }) };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.json.accountScope, 'desktop-cli');
+  assert.deepEqual(result.json.limits, [
+    { label: 'Current window', usedPercent: 37.5, resetsAt: '2026-12-07T03:00:00.000Z' },
+    { label: 'Weekly', usedPercent: 0 },
+  ]);
+});
+
+test('Muse usage leaves missing allowance unknown without a second command', async () => {
+  let calls = 0;
+  const result = await checkProviderUsage('muse', {
+    resolve: async () => '/mock/bin/muse',
+    execute: async () => {
+      calls++;
+      return { stdout: JSON.stringify({ allowance: { weekly: { usedPercent: null } } }) };
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(calls, 1);
+});

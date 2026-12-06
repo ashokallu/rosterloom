@@ -1095,7 +1095,7 @@ return modelRefreshes[kind];
 },
 checkProviderUsage:function(payload){
 var kind=firstText(payload&&payload.kind);
-if(!["claude-code","agy"].includes(kind)||typeof ROUTES.checkProviderUsage!=="string")return Promise.resolve(bridgeError("Usage limits are unavailable"));
+if(!["claude-code","agy","muse"].includes(kind)||typeof ROUTES.checkProviderUsage!=="string")return Promise.resolve(bridgeError("Usage limits are unavailable"));
 return call("checkProviderUsage",{kind:kind});
 },
 openClaudeSignIn:function(){

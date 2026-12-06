@@ -4407,15 +4407,12 @@ function acpTurnPickerFactory() {
       });
     });
   }
-  function appendProviderUsageLimits(body, key, state, host) {
-    if (!host || typeof host.checkProviderUsage !== "function") return;
-    var section = el("fieldset");
-    section.setAttribute("data-acp-provider-usage", "");
-    section.appendChild(el("legend", "Usage limits"));
+  function createProviderUsageSection(key, state, host) {
+    if (!host || typeof host.checkProviderUsage !== "function") return null;
     var cards = el("div");
     cards.setAttribute("data-acp-provider-usage-cards", "");
     if (!state.providerUsage) state.providerUsage = new Map();
-    [["claude-code", "Claude Code"], ["agy", "Antigravity CLI"]].forEach(function (provider) {
+    [["claude-code", "Claude Code"], ["agy", "Antigravity CLI"], ["muse", "Muse Code"]].forEach(function (provider) {
       var kind = provider[0], name = provider[1];
       var result = state.providerUsage.get(kind), row = el("div"), actions = el("div");
       row.setAttribute("data-acp-provider-usage-row", kind);
@@ -4483,8 +4480,19 @@ function acpTurnPickerFactory() {
       row.appendChild(account);
       cards.appendChild(row);
     });
-    section.appendChild(cards);
-    body.appendChild(section);
+    var section = createCollapsibleSection({
+      title: "Usage limits",
+      ariaLabel: "Usage limits",
+      sectionAttr: "data-acp-provider-usage",
+      toggleFocusId: "usage-limits-toggle",
+      expanded: state.providerUsageExpanded !== false,
+      onToggle: function (expanded) {
+        state.providerUsageExpanded = expanded;
+        render(key, null, true);
+      }
+    });
+    section.body.appendChild(cards);
+    return section;
   }
 
   function refreshAgentAuth(key, kind) {
@@ -7622,6 +7630,17 @@ function acpTurnPickerFactory() {
         ctx.agentsToggle.setAttribute("aria-label", "Collapse agent cards");
       }
     });
+    if (ctx.providerUsageSection) {
+      var usageSection = ctx.providerUsageSection;
+      usageSection.section.setAttribute("data-acp-ledger-section", "usage-limits");
+      usageSection.header.setAttribute("data-acp-ledger-section-head", "true");
+      usageSection.summary.setAttribute("data-acp-ledger-section-title-row", "true");
+      scrollBody.appendChild(usageSection.section);
+      registerJump("usage-limits", "Usage limits", usageSection.section, false, function () {
+        state.providerUsageExpanded = true;
+        usageSection.expandInPlace();
+      });
+    }
     // Only Workbench can group the links. Otherwise the list is flat in panel
     // order, which is the order the sections register above.
     var groupedRail = ctx.workbenchCopy && ledgerSections.grouped;
@@ -7631,7 +7650,7 @@ function acpTurnPickerFactory() {
     } else {
       [
         { label: "ACP readiness", ids: ["availability", "status"] },
-        { label: "Agents", ids: ["agents"] },
+        { label: "Agents", ids: ["agents", "usage-limits"] },
         { label: "Council", ids: ["overview", "roles", "access", "grant-diff", "shortcuts"] },
         { label: "Settings & help", ids: ["automation", "composer-stats", "errors", "help", "view"] },
       ].forEach(function (group) {
@@ -8032,23 +8051,24 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] small:is([data-acp-assigned-folder-hint],[data-acp-output-hint]):not([data-acp-folder-disabled-reason]){color:var(--acp-workspace-accent,var(--acp-accent))}" +
       "[data-codex-acp-turn-picker] button[data-acp-folder-choose]:not(:disabled){border-color:var(--acp-workspace-accent,var(--acp-accent));color:var(--acp-workspace-accent,var(--acp-accent))}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage]{min-inline-size:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-provider-usage-cards]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:12px}" +
-      "[data-codex-acp-turn-picker] [data-acp-provider-usage-row]{--acp-quota-accent:var(--acp-accent,#76b6ff);display:flex;flex-direction:column;gap:12px;min-width:0;padding:12px;border:1px solid color-mix(in srgb,var(--acp-quota-accent) 38%,transparent);border-radius:12px;background:color-mix(in srgb,var(--acp-quota-accent) 5%,transparent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-cards]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));align-items:start;gap:10px}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-row]{--acp-quota-accent:var(--acp-accent,#76b6ff);display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px;border:1px solid color-mix(in srgb,var(--acp-quota-accent) 38%,transparent);border-radius:10px;background:color-mix(in srgb,var(--acp-quota-accent) 5%,transparent);font-size:13px;line-height:1.35}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=claude-code]{--acp-quota-accent:light-dark(#9a471c,#f0a682)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=agy]{--acp-quota-accent:light-dark(#394bb3,#a8b7ff)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=muse]{--acp-quota-accent:light-dark(#21674f,#8ed8b7)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-header]{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-header] strong,[data-codex-acp-turn-picker] [data-acp-quota-details] strong{color:var(--acp-quota-accent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage] [data-acp-provider-usage-header] button{min-height:30px;padding:4px 9px;font-size:12px}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-header] button:not(:disabled){color:var(--acp-quota-accent);border-color:color-mix(in srgb,var(--acp-quota-accent) 55%,transparent);background:color-mix(in srgb,var(--acp-quota-accent) 9%,transparent)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-header] button:not(:disabled):hover{background:color-mix(in srgb,var(--acp-quota-accent) 17%,transparent)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-status]:empty{display:none}" +
-      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] ul{display:grid;gap:12px;list-style:none;padding:0;margin:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] li{display:grid;gap:5px;min-width:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] small,[data-codex-acp-turn-picker] [data-acp-quota-account]{font-size:12px;color:var(--acp-muted,#a6a6a6);margin:0;padding:0;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] ul{display:grid;gap:8px;list-style:none;padding:0;margin:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] li{display:grid;gap:4px;min-width:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] small,[data-codex-acp-turn-picker] [data-acp-quota-account]{font-size:11px;color:var(--acp-muted,#a6a6a6);margin:0;padding:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-status]>small{display:block;margin-block-start:6px}" +
-      "[data-codex-acp-turn-picker] [data-acp-quota-account]{margin-block-start:auto}" +
-      "[data-codex-acp-turn-picker] [data-acp-quota-details]{display:flex;align-items:baseline;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-quota-details] strong{font-size:18px;font-variant-numeric:tabular-nums;white-space:nowrap}" +
-      "[data-codex-acp-turn-picker] [data-acp-quota-track]{height:6px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,currentColor 13%,transparent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-details]{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:8px;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-details] strong{font-size:15px;font-variant-numeric:tabular-nums;white-space:nowrap}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-track]{height:5px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,currentColor 13%,transparent)}" +
       "[data-codex-acp-turn-picker] [data-acp-quota-track]::before{content:'';display:block;height:100%;width:var(--acp-quota-remaining);border-radius:inherit;background:var(--acp-quota-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-project-folder][data-acp-project-folder-mode]{--acp-folder-accent:var(--acp-accent);border-inline-start:3px solid var(--acp-folder-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-project-folder][data-acp-project-folder-mode=trusted]{--acp-folder-accent:var(--acp-status-warning)}" +
@@ -10523,7 +10543,6 @@ function acpTurnPickerFactory() {
       agentsStatus.appendChild(el("small", list.unavailable ? "ACP agents unavailable: " + list.unavailable :
         configuredAgentStates && state.projectRoot ? "No agents are enabled. Edit .codex-council/agents.json and refresh the council." :
         list.host ? "No eligible ACP agents are available." : "ACP host bridge unavailable."));
-    appendProviderUsageLimits(body, key, state, list.host);
     for (var i = 0; i < list.rows.length; i++) {
       var agent = list.rows[i];
       var row = el("section"), label = el("label"), input = el("input");
@@ -11566,7 +11585,9 @@ function acpTurnPickerFactory() {
       agentsGroup.appendChild(body);
     }
     details.appendChild(agentsGroup);
+    var providerUsageSection = createProviderUsageSection(key, state, list.host);
     if (layout === "classic") {
+      if (providerUsageSection) details.appendChild(providerUsageSection.section);
       var supportSections = el("div");
       supportSections.setAttribute("data-acp-classic-support", "");
       var commandHelp = createCollapsibleSection({
@@ -11738,6 +11759,7 @@ function acpTurnPickerFactory() {
         agentsToggle: agentsRoster ? agentsRoster.toggle : null,
         agentsStatus: agentsStatus,
         agentsBodyNode: agentsRoster ? agentsRoster.body : body,
+        providerUsageSection: providerUsageSection,
         enabledRolesCount: typeof enabledRoleCount === "number" ? enabledRoleCount : 0,
         restoreBtn: restoreNode,
         rolesGroup: rolesGroup,
