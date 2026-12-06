@@ -12,7 +12,7 @@ export const TESTED_ACP_VERSIONS = Object.freeze({
   'codex-acp': Object.freeze({ adapter: '2.13.0', cli: '0.174.0' }),
   muse: Object.freeze({ adapter: '1.4.25', cli: '1.4.25' }),
   opencode: Object.freeze({ cli: '2.4.5' }),
-  mcode: Object.freeze({ cli: '0.8.3' }),
+  mcode: Object.freeze({ cli: '0.8.4' }),
   deepseek: Object.freeze({ cli: '0.2.2-rc.5' }),
 });
 
