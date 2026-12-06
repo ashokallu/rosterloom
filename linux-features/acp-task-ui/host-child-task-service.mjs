@@ -7722,12 +7722,19 @@ export function createAcpChildTaskHost(options = {}) {
     }
   }
 
+  function currentAutopilotSelection(threadId) {
+    const selection = autopilotSelections.get(threadId);
+    try { selection?.councilPolicyGuard?.assertCurrent(); }
+    catch { return undefined; }
+    return selection;
+  }
+
   function readAutopilotMode(params) {
     const threadId = trimmed(params?.conversationId);
     if (threadId === null || !TURN_ID_PATTERN.test(threadId)) return fail('an exact task is required');
     const mode = autopilotMode(threadId);
     if (!mode) return fail('ACP Autopilot has reached its task limit');
-    const selection = autopilotSelections.get(threadId);
+    const selection = currentAutopilotSelection(threadId);
     const liveCounts = autopilotLiveCounts(threadId, selection);
     syncAutopilotEligibility(mode, selection, liveCounts);
     const choices = [...(selection?.configs ?? new Map())]
@@ -7755,7 +7762,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (params.enabled && !readAcpControlState(threadId).enabled) return fail('ACP is off; Autopilot is disabled');
     const current = autopilotMode(threadId);
     if (!current) return fail('ACP Autopilot has reached its task limit');
-    const selection = autopilotSelections.get(threadId), approved = new Map();
+    const selection = currentAutopilotSelection(threadId), approved = new Map();
     const liveCounts = autopilotLiveCounts(threadId, selection);
     // A revision covers the choices the owner saw, including live eligibility.
     // A session becoming live must invalidate an earlier Select all click.
@@ -7796,7 +7803,8 @@ export function createAcpChildTaskHost(options = {}) {
     const configs = new Map([...grant.agentConfigs].map(([key, value]) => [key, structuredClone(value)]));
     const trusted = new Map();
     for (const [key, selection] of grant.trustedHosts ?? []) trusted.set(key, selection.snapshot());
-    const next = { configs, trusted, projectRoot: grant.projectRoot ?? null, turnId };
+    const next = { configs, trusted, projectRoot: grant.projectRoot ?? null, turnId,
+      councilPolicyGuard: grant.councilPolicyGuard };
     autopilotSelections.set(threadId, next);
     const mode = autopilotModes.get(threadId);
     if (mode) {
@@ -10114,7 +10122,7 @@ export function createAcpChildTaskHost(options = {}) {
         origin.threadId !== identity.threadId || origin.turnId !== identity.turnId || origin.callId !== identity.callId)
       throw Error('ACP Autopilot requires the exact local tool call');
     origin.assertCurrent();
-    const mode = autopilotMode(identity.threadId), selection = autopilotSelections.get(identity.threadId);
+    const mode = autopilotMode(identity.threadId), selection = currentAutopilotSelection(identity.threadId);
     if (!readAcpControlState(identity.threadId).enabled || !mode?.enabled || !selection)
       throw Error('ACP Autopilot is off or has no previously granted agents');
     const scope = { identity, mode, selection, origin, retired: false };
@@ -10122,7 +10130,7 @@ export function createAcpChildTaskHost(options = {}) {
       const control = readAcpControlState(identity.threadId);
       if (draining || scope.retired || !control.enabled || control.generation !== mode.acpGeneration ||
           autopilotModes.get(identity.threadId) !== mode || !mode.enabled ||
-          autopilotSelections.get(identity.threadId) !== selection || pendingIntentByThread.has(identity.threadId))
+          currentAutopilotSelection(identity.threadId) !== selection || pendingIntentByThread.has(identity.threadId))
         throw Error('ACP Autopilot selection or control changed');
       scope.origin.assertCurrent();
       if (scope.childId && (liveChildren.get(scope.childId) !== scope.live ||

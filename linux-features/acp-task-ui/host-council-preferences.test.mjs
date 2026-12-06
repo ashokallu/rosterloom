@@ -375,7 +375,7 @@ test('overlap at consent capture cannot revive either a new or a steered turn', 
   }
 });
 
-test('turn settings reach the exact grant, survive steering, never expand writes and reject policy drift', async t => {
+async function createCouncilPreferencesGrant(t) {
   const root = await mkdtemp(join(tmpdir(), 'council-turn-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q', root]);
@@ -418,6 +418,34 @@ test('turn settings reach the exact grant, survive steering, never expand writes
   const commit = intentId => host.grantCommit({ ...selection, threadId: 'parent', turnId: 'turn', intentId,
     councilPreferences: { ...preferences, rankWorkhorses: false } });
   const source = { conversationId: 'parent', sourceThreadId: 'parent', sourceTurnId: 'turn', sourceHostId: 'local' };
+  return { commit, config, file, grantStatus, host, policy, preferences, prepare, providerCalls, roles, root, seat, selection, source };
+}
+
+test("Autopilot retires the last grant's live selection after council policy changes", async t => {
+  const { commit, config, file, host, prepare, source } = await createCouncilPreferencesGrant(t);
+  const prepared = await prepare();
+  assert.equal(prepared.ok, true);
+  assert.equal((await commit(prepared.json.intentId)).json.committed, true);
+  const task = { conversationId: source.conversationId };
+  const mode = host.readAutopilotMode(task);
+  assert.equal(mode.ok, true);
+  const shown = host.setAutopilotMode({ ...task, expectedRevision: mode.json.revision,
+    enabled: true, includeUnstarted: true, allowAll: false, choices: [] });
+  assert.equal(shown.ok, true);
+  const before = host.readAutopilotMode(task);
+  assert.ok(before.json.choices.length > 0);
+
+  config.roles.planner.quorum = 2; await writeFile(file, JSON.stringify(config));
+  const after = host.readAutopilotMode(task);
+  assert.equal(after.json.choices.length, 0);
+  assert.notEqual(after.json.revision, before.json.revision);
+  const { kind, modelId, effortId } = before.json.choices[0];
+  assert.equal(host.setAutopilotMode({ ...task, expectedRevision: after.json.revision,
+    enabled: true, includeUnstarted: true, allowAll: false, choices: [{ kind, modelId, effortId }] }).ok, false);
+});
+
+test('turn settings reach the exact grant, survive steering, never expand writes and reject policy drift', async t => {
+  const { commit, config, file, grantStatus, host, policy, preferences, prepare, providerCalls, roles, root, seat, selection, source } = await createCouncilPreferencesGrant(t);
   const prepared = await prepare(); assert.equal(prepared.ok, true, prepared.error);
   assert.equal((await commit(prepared.json.intentId)).ok, true);
   const status = (await grantStatus()).json;

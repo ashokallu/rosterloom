@@ -1412,6 +1412,14 @@ function acpTurnPickerFactory() {
     state.projectWriteRoot = state.projectRoot;
     if (!preserveOverrides || !state.projectWriteOverrides) state.projectWriteOverrides = new Set();
   }
+  function validCouncilTurnPolicy(policy) {
+    return policy && /^[0-9a-f]{64}$/.test(policy.revision || "") && COUNCIL_ROLES.every(function (role) {
+      var block = policy.roles && policy.roles[role[0]];
+      return block && Number.isSafeInteger(block.quorum) && block.quorum >= 0 &&
+        Number.isSafeInteger(block.width) && block.width >= block.quorum &&
+        Number.isSafeInteger(block.parallelAgents) && block.parallelAgents >= 1 && block.parallelAgents <= 64;
+    });
+  }
   function setProjectRoleDefaults(state, result) {
     // Roster metadata is display-only; exact host grants still own role access.
     var defaults = Array.isArray(result.defaults) ? result.defaults : [];
@@ -1429,12 +1437,7 @@ function acpTurnPickerFactory() {
     });
     state.projectRoleRoot = state.projectRoot;
     var policy = result.turnPolicy;
-    if (policy && /^[0-9a-f]{64}$/.test(policy.revision || "") && COUNCIL_ROLES.every(function (role) {
-      var block = policy.roles && policy.roles[role[0]];
-      return block && Number.isSafeInteger(block.quorum) && block.quorum >= 0 &&
-        Number.isSafeInteger(block.width) && block.width >= block.quorum &&
-        Number.isSafeInteger(block.parallelAgents) && block.parallelAgents >= 1 && block.parallelAgents <= 64;
-    })) {
+    if (validCouncilTurnPolicy(policy)) {
       if (!state.councilPreferences || state.councilPreferences.revision !== policy.revision) {
         state.roleParallelCounts = null;
         resetRoleScope(state);
@@ -10333,6 +10336,7 @@ function acpTurnPickerFactory() {
     resetAll.title = "Clear this council's selected agents, models and efforts; saved presets, a saved task council and active turn access remain unchanged";
     resetAll.addEventListener("click", function () {
       resetCouncil(state, key, "Council selection reset. Saved favourite and previous council remain available. Use Revoke saved task council to remove task retention; active turn ACP access was not revoked.");
+      if (state.autopilot.loaded || state.autopilot.enabled) loadTaskAutopilot(key, state);
     });
     presetActions.appendChild(resetAll);
     if (taskCouncilActions) presetActions.appendChild(taskCouncilActions);
@@ -11837,38 +11841,52 @@ function acpTurnPickerFactory() {
     }
     activeRenderPickerToken = "";
   }
+  function councilMetadataContext(state) {
+    if (!state.turnPolicy || !state.councilPreferences || state.projectRoleRoot !== state.projectRoot ||
+        savedPreferencesAreUnassigned(state.councilPreferences)) return null;
+    return { root: state.projectRoot, revision: state.turnPolicy.revision, loadSeq: state.councilLoadSeq,
+      settingsSeq: state.presetSettingsSeq, draft: councilDraftSignature(state) };
+  }
   async function refreshCouncilMetadata(key, context) {
     var state = stateFor(key), host = bridge(), root = state.projectRoot;
-    if (!context || !state.selected.size || !state.turnPolicy || state.projectRoleRoot !== root ||
-        savedPreferencesAreUnassigned(state.councilPreferences) ||
-        !host || typeof host.loadCouncilDefaults !== "function") return;
-    var revision = state.turnPolicy.revision;
-    function stillCurrent() { return state.projectRoot === context.root && state.selected.size && state.turnPolicy &&
-      !savedPreferencesAreUnassigned(state.councilPreferences) &&
-      state.turnPolicy.revision === context.revision && state.councilLoadSeq === context.loadSeq && state.presetSettingsSeq === context.settingsSeq; }
+    if (!context || !host || typeof host.loadCouncilDefaults !== "function") return;
+    function stillCurrent() {
+      var current = councilMetadataContext(state);
+      return current && current.root === context.root && current.revision === context.revision &&
+        current.loadSeq === context.loadSeq && current.settingsSeq === context.settingsSeq && current.draft === context.draft;
+    }
     if (!stillCurrent()) return;
     var timeout;
     try {
       var result = await Promise.race([host.loadCouncilDefaults({ projectRoot: root }), new Promise(function (_, reject) {
-        timeout = setTimeout(function () { reject(new Error("Project metadata check timed out; load project council again")); }, 15000);
+        timeout = setTimeout(function () { reject(new Error("Project council policy check timed out. Try Send again.")); }, 15000);
       })]);
-      if (!stillCurrent()) return;
-      if (!result || result.loaded !== true || !result.turnPolicy || result.turnPolicy.revision !== revision)
-        throw new Error("Project policy changed; load project council again before Send");
-      // Check policy only. Never import selections, role caps or writes.
+      if (!stillCurrent()) return "Council choices changed while checking project policy. Review them and send again.";
+      if (!result || result.loaded !== true || !validCouncilTurnPolicy(result.turnPolicy))
+        return "Cannot read the current project council policy. Check the project configuration and try Send again.";
+      var policy = result.turnPolicy;
+      if (policy.revision !== context.revision) {
+        var preferences = state.councilPreferences;
+        // Keep the owner's exact role choices. A changed file can reduce the
+        // cap, but new defaults cannot add seats, concurrency or access.
+        var parallelAgents = Object.fromEntries(COUNCIL_ROLES.map(function (entry) {
+          var role = entry[0];
+          return [role, Math.min(preferences.parallelAgents[role], policy.roles[role].parallelAgents)];
+        }));
+        state.councilPreferences = Object.assign({}, preferences, { revision: policy.revision,
+          selectedMembers: preferences.selectedMembers || defaultCouncilMembers(state), parallelAgents: parallelAgents });
+        setProjectRoleDefaults(state, result);
+      }
       normalizeCouncilPreferences(state, catalog(state).rows);
     } catch (error) {
-      if (!stillCurrent()) return;
-      state.presetSettingsError = error.message || "Project metadata check failed; load project council again";
-      state.note = state.presetSettingsError; state.noteTone = "error";
+      if (stillCurrent()) return error.message || "Project council policy check failed. Try Send again.";
     } finally { clearTimeout(timeout); }
   }
   function refresh(key, force) {
     var state = stateFor(key), host = bridge();
     if (!acpIsEnabled(key)) { render(key); return; }
     if (force === true) activateAgentProject(state, host);
-    var councilContext = force === true && state.turnPolicy ? { root: state.projectRoot, revision: state.turnPolicy.revision,
-      loadSeq: state.councilLoadSeq, settingsSeq: state.presetSettingsSeq } : null;
+    var councilContext = force === true ? councilMetadataContext(state) : null;
     refreshGrantStatus(key, force === true);
     if (!host || typeof host.refreshEligibleAgents !== "function" || state.refreshing) { render(key); return; }
     var retryProject = force === true && state.councilLoadWarnings && state.councilLoadWarnings.length &&
@@ -11896,7 +11914,10 @@ function acpTurnPickerFactory() {
         if (error) { inventoryError = error; inventorySuspended = true; }
         else noteLoadedInventory();
       }
-      if (force === true) await refreshCouncilMetadata(key, councilContext);
+      if (force === true) {
+        var metadataError = await refreshCouncilMetadata(key, councilContext);
+        if (metadataError) { state.note = metadataError; state.noteTone = "error"; }
+      }
       state.refreshing = false;
       render(key);
       if (retryProject && retryProject === councilDraftSignature(state) && !state.loadingCouncil)
@@ -11997,6 +12018,13 @@ function acpTurnPickerFactory() {
       // only one whose failure the owner pays for. If no composer drew this
       // thread between the choice and this click, claim the slot here.
       if (adoptNewChatDraft(key, state)) { render(key); signal(); }
+      var councilContext = councilMetadataContext(state);
+      if (councilContext) {
+        var metadataError = await waitPreflight(refreshCouncilMetadata(key, councilContext));
+        assertSendOrderingCurrent();
+        if (metadataError) throw new Error(metadataError);
+        list = catalog(state);
+      }
       var agentStatesForSend = list.agentStates;
       var chosen = turnAgentKinds(state, agentStatesForSend);
       var roleProblems = activeRoleSelectionProblems(state);

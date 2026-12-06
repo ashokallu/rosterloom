@@ -538,3 +538,18 @@ test('workhorse dispatch requires write access and preserves read-only for other
   // But checkRoleAssignment with mismatched tuple still fails for exact seat
   assert.throws(() => checkRoleAssignment({ role: 'workhorse', phaseId: 'p', sourceRevision: 'h', roles: fullRoles({ workhorse: { seats: [{ agent: 'pi', model: 'other', 'reasoning-effort': 'high' }] } }), config: { ...haiku, targetMode: 'isolated-worktree' }, targetMode: 'isolated-worktree' }));
 });
+
+test("an explicitly selected Architect can dispatch with empty project seats and zero quorum", async () => {
+  const { selectedCouncilRoles } = await import("./host-council-defaults.mjs");
+  const roles = Object.fromEntries(COUNCIL_ROLES.map(role => [role, { quorum: role === "architect" ? 0 : 1, seats: [] }]));
+  const config = { kind: "muse", modelId: "selected-model", effortId: "high", targetMode: "read-only" };
+  const selectedMembers = Object.fromEntries(COUNCIL_ROLES.map(role => [role, role === "architect" ? [config] : []]));
+  const parallelAgents = Object.fromEntries(COUNCIL_ROLES.map(role => [role, role === "architect" ? 1 : 0]));
+  const assignment = { role: "architect", phaseId: "design", sourceRevision: "source", config };
+  const effective = selectedCouncilRoles(roles, { selectedMembers, parallelAgents });
+  assert.equal(checkRoleAssignment({ ...assignment, roles: effective }).role, "architect");
+  assert.equal(roles.architect.seats.length, 0);
+  assert.throws(() => checkRoleAssignment({ ...assignment,
+    roles: selectedCouncilRoles(roles, { selectedMembers, parallelAgents, mainRoles: ["architect"] }),
+  }), /valid populated declaration/);
+});

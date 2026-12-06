@@ -1744,3 +1744,43 @@ test("both holds persist independently across further restarts until each is cho
   assert.equal(Boolean(find(again.mount, node => node.getAttribute?.("data-acp-withheld-folder-default") === TUPLE)), true);
   await refusedSend(again);
 });
+
+test("same-chat Send refreshes a changed council policy and retains the exact role selection", async () => {
+  const agent = codexAgent();
+  const model = agent.modelOptions[0];
+  const choice = { kind: agent.kind, modelId: model.id, effortId: model.effortOptions[0].id };
+  const previousRevision = "1".repeat(64);
+  const nextRevision = "2".repeat(64);
+  let revision = previousRevision;
+  const prepared = [];
+  const f = fixture({ agents: [agent], host: {
+    loadCouncilDefaults: async () => ({ loaded: true,
+      defaults: [{ ...choice, roles: [revision === previousRevision ? "planner" : "critic"] }],
+      turnPolicy: { revision, roles: Object.fromEntries(
+        ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"].map(role =>
+          [role, { quorum: 1, width: 2, parallelAgents: revision === previousRevision ? 2 : 1 }])
+      ) },
+    }),
+  } });
+  f.bridge.prepareGrant = async params => {
+    prepared.push(params);
+    return { prepared: true, intentId: `council-${prepared.length}` };
+  };
+  await f.settle();
+  f.byFocus("load-project-council").fire("click");
+  await f.settle();
+
+  let submits = 0;
+  const submit = f.picker.wrap(() => ({ threadId: TASK_ID, turnId: `council-turn-${++submits}` }), TASK_ID);
+  await submit();
+  revision = nextRevision;
+  await submit();
+
+  assert.equal(submits, 2);
+  const [first, followUp] = prepared.map(request => request.councilPreferences);
+  assert.equal(first.revision, previousRevision);
+  assert.equal(followUp.revision, nextRevision);
+  assert.equal(followUp.parallelAgents.planner, 1);
+  assert.equal(JSON.stringify(followUp.selectedMembers.planner), JSON.stringify([choice]));
+  assert.equal(followUp.selectedMembers.critic.length, 0);
+});

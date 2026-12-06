@@ -202,7 +202,9 @@ export function checkRoleAssignment({ role, phaseId, sourceRevision, child, role
   const declaration=classifyDeclaredCouncil({ok:true,roles});
   if(declaration.held || declaration.state==="empty")throw new Error("council role needs a valid populated declaration");
   const block = roles?.[role];
-  if (!block || (role === "architect" && block.quorum === 0) || !block.seats.some((seat) =>
+  // The effective roster already removes off and Main-owned roles. A zero
+  // quorum makes a role optional and its exact granted seats remain usable.
+  if (!block || !block.seats.some((seat) =>
     seat.agent === config.kind && seat.model === config.modelId && seat["reasoning-effort"] === config.effortId)) {
     throw new Error("exact tuple is not configured for the requested council role");
   }
