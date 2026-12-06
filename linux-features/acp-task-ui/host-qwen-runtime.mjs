@@ -17,7 +17,7 @@ import { projectReadOnlyMount, attestProjectMount, currentCheckoutMountArgs, ver
 import { mintTrustedHostRuntimeDescriptor } from './host-trusted-host-launch.mjs';
 
 // Reference version for the advisory mismatch check; other installed versions may run.
-export const QWEN_CLI_VERSION = '0.29.4';
+export const QWEN_CLI_VERSION = '0.29.5';
 // The Qwen CLI's settings schema marker. A system-settings file without the current
 // marker is migrated by the CLI, which writes the result back to the same path. That
 // changes the bytes the content-addressed trusted-host profile was minted over, so
