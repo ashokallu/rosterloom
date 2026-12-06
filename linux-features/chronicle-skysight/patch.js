@@ -263,8 +263,8 @@ const CHRONICLE_FEATURE_ACCESSOR =
 
 function chronicleControllerGetterMatches(source, patched) {
   const pattern = patched
-    ? `getSkysightRecorderController:\\(\\)=>${LINUX_PLATFORM_PATTERN}\\|\\|(${CHRONICLE_FEATURE_ACCESSOR})\\(\\)\\.skysight\\?(${IDENTIFIER}):null,artifactSessionHostLifecycle:`
-    : `getSkysightRecorderController:\\(\\)=>(${CHRONICLE_FEATURE_ACCESSOR})\\(\\)\\.skysight\\?(${IDENTIFIER}):null,artifactSessionHostLifecycle:`;
+    ? `getSkysightRecorderController:\\(\\)=>${LINUX_PLATFORM_PATTERN}\\|\\|${FEATURE_FLAGS_CALL}\\.skysight\\?(${IDENTIFIER}):null,artifactSessionHostLifecycle:`
+    : `getSkysightRecorderController:\\(\\)=>${FEATURE_FLAGS_CALL}\\.skysight\\?(${IDENTIFIER}):null,artifactSessionHostLifecycle:`;
   return matchAll(source, new RegExp(pattern, "g"));
 }
 
@@ -274,7 +274,7 @@ function chronicleServiceGateMatches(source) {
   return matchAll(
     source,
     new RegExp(
-      `chronicle:"darwin"===process\\.platform&&null!=this\\.options\\.getSkysightRecorderController\\?new (${IDENTIFIER})\\((${IDENTIFIER}),this\\.options\\.getSkysightRecorderController,\\(\\)=>(${CHRONICLE_FEATURE_ACCESSOR})\\(\\)\\.skysight,`,
+      `chronicle:"darwin"===process\\.platform&&null!=this\\.options\\.getSkysightRecorderController\\?new (${IDENTIFIER})\\((${IDENTIFIER}),this\\.options\\.getSkysightRecorderController,\\(\\)=>${FEATURE_FLAGS_CALL}\\.skysight,`,
       "g",
     ),
   );
