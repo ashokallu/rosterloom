@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
-const { observePlanApproval, checkPlanApproval, explainPlanApproval, applyCoreIngressSource } = require("./host-native-origin.js");
+const { observePlanApproval, checkPlanApproval, checkPlanFolderApproval, explainPlanApproval, applyCoreIngressSource } = require("./host-native-origin.js");
 
 const plan = `ACP round plan:
 
@@ -654,4 +654,112 @@ for (const withProject of [true, false]) test(`direct unassigned dispatch works 
     assert.equal(follow.success, true, follow.contentItems[0]?.text);
     assert.equal(prompts, 2);
   }
+});
+
+const folderLine = "  - Project folder: `packages/app` · isolated-worktree · test-agent · test-model · high";
+const folderPlan = (...lines) => plan.replace("- Access: Read-only, the affected module.",
+  "- Access: Read-only, the affected module.\n" + (lines.length ? lines : [folderLine]).join("\n"));
+const folderTuple = { relativePath: "packages/app", targetMode: "isolated-worktree", agentKind: "test-agent",
+  modelId: "test-model", effortId: "high" };
+function approvedFolder(t, text) {
+  const f = fixture(t);
+  f.publish(text);
+  f.ask();
+  f.record.binding.artifact_digest = "sha256:" + createHash("sha256").update(text).digest("hex");
+  f.journal(); f.answer();
+  return f;
+}
+
+test("an owner-approved plan grants only its exact Access project folder tuple", t => {
+  const f = approvedFolder(t, folderPlan());
+  const home = path.dirname(path.dirname(f.dir));
+  assert.equal(checkPlanFolderApproval(f.source, folderTuple, path.dirname(f.dir)), false, "a wrong decision home never approves");
+  assert.equal(checkPlanFolderApproval(f.source, folderTuple, home), true);
+  for (const change of [{ relativePath: "packages/other" }, { targetMode: "read-only" }, { agentKind: "other-agent" },
+    { modelId: "other-model" }, { effortId: "low" }])
+    assert.equal(checkPlanFolderApproval(f.source, { ...folderTuple, ...change }, home), false);
+  assert.equal(checkPlanFolderApproval({ ...f.source, sourceTurnId: "another-turn" }, folderTuple, home), false);
+  assert.equal(checkPlanFolderApproval({ ...f.source, sourceThreadId: "another-chat" }, folderTuple, home), false);
+  assert.equal(checkPlanFolderApproval({ ...f.source, approved: true }, { ...folderTuple, approved: true, relativePath: "x" }, home), false);
+  assert.equal(checkPlanFolderApproval(f.source, null, home), false);
+});
+
+test("folder approval needs the verified owner decision, not automatic or role approval", t => {
+  const f = fixture(t), text = folderPlan(), home = path.dirname(path.dirname(f.dir));
+  f.publish(text);
+  assert.equal(checkPlanFolderApproval(f.source, folderTuple, home), false, "plan alone");
+  const auto = fixture(t);
+  auto.publish(text);
+  assert.equal(checkPlanApproval(auto.source, home, { autoApprove: true }), true);
+  assert.equal(checkPlanFolderApproval(auto.source, folderTuple, home), false, "automatic approval grants no folder");
+  f.ask(); f.record.binding.artifact_digest = "sha256:" + createHash("sha256").update(text).digest("hex"); f.journal();
+  assert.equal(checkPlanFolderApproval(f.source, folderTuple, home), false, "pending decision");
+  f.answer("Decline");
+  assert.equal(checkPlanFolderApproval(f.source, folderTuple, home), false, "declined");
+});
+
+test("feedback or a revised plan retires folder approval", t => {
+  const f = fixture(t), text = folderPlan(), home = path.dirname(path.dirname(f.dir));
+  f.publish(text); f.ask();
+  f.record.binding.artifact_digest = "sha256:" + createHash("sha256").update(text).digest("hex"); f.journal();
+  f.answer("Give feedback");
+  assert.equal(checkPlanFolderApproval(f.source, folderTuple, home), false);
+  const g = approvedFolder(t, text), gHome = path.dirname(path.dirname(g.dir));
+  assert.equal(checkPlanFolderApproval(g.source, folderTuple, gHome), true);
+  g.publish(folderPlan("  - Project folder: `packages/other` · isolated-worktree · test-agent · test-model · high"));
+  assert.equal(checkPlanFolderApproval(g.source, folderTuple, gHome), false, "revised plan needs its own approval");
+  assert.equal(checkPlanFolderApproval(g.source, { ...folderTuple, relativePath: "packages/other" }, gHome), false);
+});
+
+test("a malformed, unsafe or misplaced folder line grants nothing but leaves plan approval intact", t => {
+  const bad = [
+    "  - Project folder: `../escape` · isolated-worktree · test-agent · test-model · high",
+    "  - Project folder: `a/../b` · isolated-worktree · test-agent · test-model · high",
+    "  - Project folder: `/etc` · isolated-worktree · test-agent · test-model · high",
+    "  - Project folder: `a//b` · isolated-worktree · test-agent · test-model · high",
+    "  - Project folder: `a\u0001b` · isolated-worktree · test-agent · test-model · high",
+    "  - Project folder: `a\\b` · isolated-worktree · test-agent · test-model · high",
+    "  - Project folder: `./a` · isolated-worktree · test-agent · test-model · high",
+    "  - Project folder: `a` · isolated-worktree · test-agent · test-model",
+    "  - Project folder: `a` · writable · test-agent · test-model · high",
+    "  - Project folder: `a` - isolated-worktree - test-agent - test-model - high",
+    "  * Project folder: `a` · isolated-worktree · test-agent · test-model · high",
+  ];
+  for (const line of bad) {
+    const text = folderPlan(folderLine, line), f = approvedFolder(t, text), home = path.dirname(path.dirname(f.dir));
+    assert.equal(checkPlanApproval(f.source, home), true, "ordinary plan approval is unchanged");
+    assert.equal(checkPlanFolderApproval(f.source, folderTuple, home), false, "a bad line poisons folder approval");
+  }
+  // A folder line outside the Access field, or at the top level, grants nothing.
+  const outside = plan.replace("- Bounds:", "- Note: see below\n  - Project folder: `packages/app` · isolated-worktree · test-agent · test-model · high\n- Bounds:");
+  const o = approvedFolder(t, outside);
+  assert.equal(checkPlanFolderApproval(o.source, folderTuple, path.dirname(path.dirname(o.dir))), false);
+  const dup = approvedFolder(t, folderPlan(folderLine, folderLine));
+  assert.equal(checkPlanFolderApproval(dup.source, folderTuple, path.dirname(path.dirname(dup.dir))), false, "ambiguous duplicate");
+});
+
+test("literal emphasis markers inside a backticked folder path are never stripped before approval", t => {
+  const shown = "  - Project folder: `packages/**x**` · isolated-worktree · test-agent · test-model · high";
+  const f = approvedFolder(t, folderPlan(shown)), home = path.dirname(path.dirname(f.dir));
+  const literal = { ...folderTuple, relativePath: "packages/**x**" };
+  assert.equal(checkPlanFolderApproval(f.source, literal, home), true);
+  assert.equal(checkPlanFolderApproval(f.source, { ...literal, relativePath: "packages/x" }, home), false,
+    "the stripped lookalike is a different folder and is not approved");
+});
+
+test("a folder approval generation is stable for one approval and differs for an approved revised plan with the same folder tuple", t => {
+  const text = folderPlan();
+  const first = approvedFolder(t, text), firstHome = path.dirname(path.dirname(first.dir));
+  const want = { ...folderTuple, wantGeneration: true };
+  const a = checkPlanFolderApproval(first.source, want, firstHome);
+  assert.match(a, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(checkPlanFolderApproval(first.source, want, firstHome), a, "unchanged approval keeps its generation");
+  assert.equal(checkPlanFolderApproval(first.source, folderTuple, firstHome), true, "a plain request stays boolean");
+  const revised = text.replace("- Objective:", "- Objective: revised wording for");
+  assert.notEqual(revised, text, "the revision changes the plan digest");
+  const second = approvedFolder(t, revised), secondHome = path.dirname(path.dirname(second.dir));
+  const b = checkPlanFolderApproval(second.source, want, secondHome);
+  assert.match(b, /^sha256:[a-f0-9]{64}$/);
+  assert.notEqual(b, a, "an approved revised plan with the same tuple is a different generation");
+  assert.equal(checkPlanFolderApproval(first.source, { ...want, relativePath: "packages/other" }, firstHome), false);
 });

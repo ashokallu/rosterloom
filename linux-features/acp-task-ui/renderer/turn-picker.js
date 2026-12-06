@@ -82,14 +82,16 @@ function acpTurnPickerFactory() {
       return kept === undefined ? null : kept;
     });
     if (!value || typeof value !== "object") return value;
-    var clean = {}, scope = null, withheld = [];
+    var clean = {}, scope = null, withheld = [], withheldOutputs = [];
     Object.keys(value).forEach(function (name) {
       var item = value[name];
       if (isFilesystemPath(name)) return;
       if (name === "projectRoot" && isFilesystemPath(item)) { scope = projectScopeOf(item); return; }
       if (name === "projectCouncilSignature") item = replaceSignatureRoot(item, isFilesystemPath, projectScopeOf);
       if ((name === "assignedFolders" || name === "outputFolders") && Array.isArray(item)) {
-        item.forEach(function (pair) { if (Array.isArray(pair) && typeof pair[0] === "string") withheld.push(pair[0]); });
+        item.forEach(function (pair) {
+          if (Array.isArray(pair) && typeof pair[0] === "string") (name === "outputFolders" ? withheldOutputs : withheld).push(pair[0]);
+        });
         clean[name] = [];
         return;
       }
@@ -110,6 +112,8 @@ function acpTurnPickerFactory() {
     // Never shortened: a dropped entry would release a held choice.
     if (withheld.length) clean.withheldFolders = Array.from(new Set(
       (Array.isArray(clean.withheldFolders) ? clean.withheldFolders : []).concat(withheld)));
+    if (withheldOutputs.length) clean.withheldOutputs = Array.from(new Set(
+      (Array.isArray(clean.withheldOutputs) ? clean.withheldOutputs : []).concat(withheldOutputs)));
     return clean;
   }
   // The persistable form of one record, or null when it cannot be proven clean.
@@ -766,35 +770,33 @@ function acpTurnPickerFactory() {
     var hostSelected = state.trustedHostChoices && state.trustedHostChoices.has(tupleKey);
     var heading = el("legend", "Workspace folder");
     heading.appendChild(createHelpButton("the workspace folder", hostSelected
-      ? "Choose an existing absolute path to control where the agent starts, like changing folders in a terminal. Relative paths start there. The agent keeps your desktop account’s permissions and can work with other host paths that account can access."
-      : "Use this field when the sandbox needs files from a folder you already have. Enter its absolute path. Access starts read-only. Select Read and write if the agent supports it and you want edits in that folder.",
+      ? "Choose an existing folder to control where the agent starts, like changing folders in a terminal. The agent keeps your desktop account’s permissions and can work with other host paths that account can access."
+      : "Use this when the sandbox needs files from a folder you already have. Choose it with the folder picker. Access starts read-only. Select Read and write if the agent supports it and you want edits in that folder.",
       "workspace-folder-help-" + tupleKey));
     if (!state.projectRoot && !unavailableReason) box.setAttribute("data-acp-workspace-folder-active", "");
     box.appendChild(heading);
     var assigned = assignedFolderFor(state, tupleKey);
-    var label = el("label", "Existing folder");
-    var input = el("input");
-    input.type = "text";
-    input.setAttribute("aria-label", "Workspace folder for " + agent.label);
-    input.setAttribute("data-acp-focus", tupleKey + ":workspace-path");
-    input.placeholder = "/absolute/path/to/folder";
-    input.value = assigned ? assigned.path : "";
-    input.disabled = state.submitting === true || !!unavailableReason;
-    label.appendChild(input);
-    box.appendChild(label);
+    // Folders are chosen with the native picker; there is no typed field.
+    var input = { value: assigned ? assigned.path : "", disabled: state.submitting === true || !!unavailableReason,
+      label: "Existing folder", agentLabel: agent.label, focusId: tupleKey + ":workspace-path" };
+    appendFolderLabel(box, input, "workspace");
     var hint = el("small", unavailableReason || (assigned
       ? (hostSelected ? "The agent starts in this folder with your account’s access."
         : "Choose whether the sandbox can edit this folder.")
-      : state.projectRoot ? "Leave blank to use this project." : "Enter an absolute path to an existing folder before Send."));
+      : state.projectRoot ? "Uses this project when no folder is selected." : "Choose an existing folder before Send."));
     hint.setAttribute("data-acp-assigned-folder-hint", "");
     if (unavailableReason) hint.setAttribute("data-acp-folder-disabled-reason", "");
     var clearValidation = renderFolderValidation(state, key, box, input, tupleKey, "workspace",
       function (value) {
         state.assignedFolders = state.assignedFolders || new Map();
-        if (!value) state.assignedFolders.delete(tupleKey);
+        if (!value) { state.assignedFolders.delete(tupleKey); state.workspaceFolderDrafts?.delete(tupleKey); }
         else {
           var current = assignedFolderFor(state, tupleKey);
           state.assignedFolders.set(tupleKey, { path: value, access: current ? current.access : "read-only" });
+          if (state.projectFolders) state.projectFolders.delete(tupleKey);
+          // The Existing folder replaces any project subfolder choice, so its
+          // status (and a still-pending project pick) must not survive it.
+          if (state.folderValidations) state.folderValidations.delete("project:" + tupleKey);
         }
       }, render, signal);
     if (assigned) {
@@ -817,18 +819,9 @@ function acpTurnPickerFactory() {
           label2.appendChild(radio); label2.appendChild(el("span", option[1])); group.appendChild(label2);
         });
       box.appendChild(group);
-      var clear = el("button", "Use the default workspace");
-      clear.type = "button";
-      clear.addEventListener("click", function () {
-        state.assignedFolders.delete(tupleKey);
-        state.workspaceFolderDrafts?.delete(tupleKey);
-        clearValidation();
-        render(key); signal();
-      });
-      box.appendChild(clear);
     }
     if (folderChoiceRequired(state, tupleKey)) {
-      var required = el("small", "This choice’s folder was not kept after a restart. Validate the folder again, " +
+      var required = el("small", "This choice’s folder was not kept after a restart. Choose the folder again, " +
         "or choose the default workspace, before Send.");
       required.setAttribute("data-acp-severity", "warning");
       required.setAttribute("role", "alert");
@@ -839,6 +832,7 @@ function acpTurnPickerFactory() {
       useDefault.addEventListener("click", function () {
         if (useDefault.disabled) return;
         state.withheldFolders = state.withheldFolders.filter(function (held) { return held !== tupleKey; });
+        state.withheldOutputs = (state.withheldOutputs || []).filter(function (held) { return held !== tupleKey; });
         state.note = ""; state.noteTone = "neutral";
         render(key); signal();
       });
@@ -848,76 +842,95 @@ function acpTurnPickerFactory() {
     }
     return box;
   }
+  // Folders are chosen with the native picker, never typed. The field only
+  // displays the last successfully chosen path; a canceled or failed choice
+  // leaves it untouched. A reply is dropped when its tuple or project changed
+  // while the picker was open, so it cannot select a folder for another scope.
+  // Subheading plus the chosen path as ordinary visible text, only once selected.
+  function appendFolderLabel(box, field, kind) {
+    var heading = el("div", field.label);
+    heading.setAttribute("data-acp-folder-label", kind);
+    box.appendChild(heading);
+    if (field.value) {
+      var shown = el("span", field.value);
+      shown.setAttribute("data-acp-selected-folder", kind);
+      box.appendChild(shown);
+    }
+  }
   function renderFolderValidation(state, key, box, input, tupleKey, kind, apply, render, signal) {
     state.folderValidations = state.folderValidations || new Map();
     var validationKey = kind + ":" + tupleKey;
     var initial = state.folderValidations.get(validationKey);
-    if (initial && !input.disabled) input.value = initial.value;
-    var button = el("button", "Validate folder");
+    var button = el("button", "Choose folder…");
     button.type = "button";
-    button.setAttribute("aria-label", kind === "workspace" ? "Validate workspace folder" : "Validate report output folder");
+    button.setAttribute("data-acp-folder-choose", kind);
+    if (input.focusId) button.setAttribute("data-acp-focus", input.focusId);
+    button.setAttribute("aria-label", (kind === "workspace" ? "Choose workspace folder" : "Choose report output folder") +
+      " for " + input.agentLabel);
     button.disabled = input.disabled || initial?.pending === true;
+    var clearButton = el("button", "Clear");
+    clearButton.type = "button";
+    clearButton.setAttribute("data-acp-folder-clear", kind);
+    clearButton.setAttribute("aria-label", (kind === "workspace" ? "Clear workspace folder" : "Clear report output folder") +
+      " for " + input.agentLabel);
+    clearButton.hidden = !input.value;
+    clearButton.disabled = input.disabled || initial?.pending === true;
     var result = el("small", !input.disabled && initial ? initial.message : "");
     result.setAttribute("aria-live", "polite");
     result.setAttribute("data-acp-folder-validation-result", "");
     if (initial?.tone) result.setAttribute("data-acp-severity", initial.tone);
     function update(message, tone, pending) {
+      // The draft always names the applied path, so Send never sees a typed value.
       var draft = { value: input.value, message: message, tone: tone, pending: pending === true };
       state.folderValidations.set(validationKey, draft);
       result.textContent = message;
       result.setAttribute("data-acp-severity", tone);
       button.disabled = input.disabled || draft.pending;
+      clearButton.disabled = input.disabled || draft.pending;
       return draft;
     }
-    input.addEventListener("input", function () {
-      update("Folder change not validated.", "warning");
-    });
-    function validate() {
+    function choose() {
       if (button.disabled) return;
-      var value = input.value.trim();
-      if (!value) {
-        apply("");
-        state.folderValidations.delete(validationKey);
-        render(key); signal();
-        return;
-      }
-      if (!value.startsWith("/") || value.length > 4096 || /[\0\r\n]/.test(value)) {
-        update("Enter an absolute path to an existing directory.", "error");
-        return;
-      }
       var host = bridge();
-      if (typeof host?.validateFolder !== "function") {
-        update("Folder validation is unavailable on this host.", "error");
+      if (typeof host?.chooseFolder !== "function") {
+        update("The folder picker is unavailable on this host.", "error");
         return;
       }
-      var pending = update("Checking folder…", "neutral", true);
+      var root = state.projectRoot || null, current = input.value.trim() || null;
+      var assigned = assignedFolderFor(state, tupleKey);
+      var pending = update("Waiting for the folder choice…", "neutral", true);
       Promise.resolve().then(function () {
-        return host.validateFolder({ conversationId: key, kind: kind, path: value });
-      }).catch(function () { return null; }).then(function (reply) {
+        return host.chooseFolder({ conversationId: key, kind: kind,
+          workspace: assigned ? { path: assigned.path, access: assigned.access } : null,
+          projectRoot: root, defaultPath: current });
+      }).catch(function () { return { error: "The folder picker could not be opened." }; }).then(function (reply) {
         if (state.folderValidations.get(validationKey) !== pending) return;
-        if (reply?.valid === true) {
-          apply(value);
-          pending.value = value;
-          pending.message = "Folder validated.";
-          pending.tone = "success";
+        if ((state.projectRoot || null) !== root) { state.folderValidations.delete(validationKey); render(key); signal(); return; }
+        if (reply && reply.canceled === true) {
+          pending.message = "Folder choice canceled."; pending.tone = "neutral";
+        } else if (reply && reply.canceled === false && reply.valid === true && reply.kind === kind &&
+            typeof reply.path === "string" && reply.path.startsWith("/") && reply.path.length <= 4096 &&
+            !/[\0\r\n]/.test(reply.path)) {
+          apply(reply.path);
+          pending.value = reply.path;
+          pending.message = "Folder selected."; pending.tone = "success";
         } else {
-          pending.message = reply?.error || "The folder could not be validated.";
-          pending.tone = "error";
+          pending.message = reply && reply.error || "The folder could not be selected."; pending.tone = "error";
         }
         pending.pending = false;
         render(key); signal();
       });
     }
-    button.addEventListener("click", validate);
-    input.addEventListener("keydown", function (event) {
-      if (event.key !== "Enter") return;
-      event.preventDefault();
-      event.stopPropagation();
-      validate();
+    button.addEventListener("click", choose);
+    clearButton.addEventListener("click", function () {
+      if (clearButton.disabled) return;
+      apply("");
+      state.folderValidations.delete(validationKey);
+      render(key); signal();
     });
     var actions = el("div");
     actions.setAttribute("data-acp-folder-validation-actions", "");
-    actions.append(button, result);
+    actions.append(button, clearButton, result);
     box.appendChild(actions);
     return function () { state.folderValidations.delete(validationKey); };
   }
@@ -963,12 +976,19 @@ function acpTurnPickerFactory() {
     var branchRow = el("span", branchLabel + " ");
     branchRow.setAttribute("data-acp-checkout-branch", "");
     var branch = state.councilPresenceRoot === state.projectRoot ? state.projectBranch : null;
-    branchRow.appendChild(checkoutDetailValue(branch || "Unavailable", "Copy source branch",
+    // A lookup that has not answered is not an unavailable branch.
+    var presenceHost = bridge();
+    var branchLooking = !branch && !state.councilPresenceError &&
+      !!presenceHost && typeof presenceHost.projectCouncilPresence === "function" &&
+      (state.councilPresenceRoot !== state.projectRoot || state.councilPresence === null);
+    branchRow.appendChild(checkoutDetailValue(branch || (branchLooking ? "Checking…" : "Unavailable"), "Copy source branch",
       branch && copyFocusPrefix && copyFocusPrefix + "-branch"));
     summary.appendChild(branchRow);
   }
-  function appendWorkspacePaths(summary, workspacePath, outputPath, copyFocusPrefix) {
-    [["workspace", "Workspace folder", workspacePath, "Copy workspace folder"],
+  function appendWorkspacePaths(summary, workspacePath, outputPath, copyFocusPrefix, projectScope) {
+    [["project", projectScope ? "Project folder " + projectScope.rel : "", projectScope && projectScope.path,
+        "Copy project folder"],
+      ["workspace", "Workspace folder", workspacePath, "Copy workspace folder"],
       ["report", "Separate report output", outputPath, "Copy separate report output folder"]].forEach(function (entry) {
       if (!entry[2]) return;
       var line = el("span");
@@ -981,6 +1001,117 @@ function acpTurnPickerFactory() {
       summary.appendChild(line);
     });
   }
+  // A folder inside the active project, chosen with the native picker. It is an
+  // alternative to an external workspace and never a fallback: an outside,
+  // dotted or stale pick is refused and keeps the previous selection.
+  function renderProjectFolder(state, key, agent, tupleKey, render, signal) {
+    if (!state.projectRoot) return null;
+    state.folderValidations = state.folderValidations || new Map();
+    var validationKey = "project:" + tupleKey, initial = state.folderValidations.get(validationKey);
+    var entry = projectFolderEntry(state, tupleKey), current = projectFolderCurrent(state, entry);
+    var trusted = !!(state.trustedHostChoices && state.trustedHostChoices.has(tupleKey));
+    var disabled = state.submitting === true;
+    var box = el("fieldset");
+    box.setAttribute("data-acp-project-folder", "");
+    box.setAttribute("data-acp-project-folder-key", tupleKey);
+    box.appendChild(el("legend", "Folder inside this project"));
+    var subheading = el("div", "Project subfolder");
+    subheading.setAttribute("data-acp-folder-label", "project");
+    box.appendChild(subheading);
+    if (entry) {
+      var relShown = el("span", entry.rel);
+      relShown.setAttribute("data-acp-selected-folder", "project");
+      box.appendChild(relShown);
+    }
+    if (entry && current) {
+      var selected = el("small", "Selected path " + entry.root.replace(/\/$/, "") + "/" + entry.rel);
+      selected.setAttribute("data-acp-project-folder-path", "");
+      box.appendChild(selected);
+    }
+    var hint = el("small", !entry
+      ? "Optional. Choose a folder inside this project to use as the workspace instead of the whole project."
+      : !current ? "The project changed. Choose the subfolder again or clear it before Send."
+        : trusted ? "The agent starts in this folder. Trusted full host is not limited to it."
+          : "The sandbox uses this subfolder of the project as its workspace.");
+    hint.setAttribute("data-acp-project-folder-hint", "");
+    if (entry && !current) { hint.setAttribute("role", "alert"); hint.setAttribute("data-acp-severity", "warning"); }
+    box.appendChild(hint);
+    var button = el("button", "Choose project folder…");
+    button.type = "button";
+    button.setAttribute("data-acp-project-folder-choose", "");
+    button.setAttribute("data-acp-focus", tupleKey + ":project-folder");
+    button.setAttribute("aria-label", "Choose project folder for " + agent.label);
+    button.disabled = disabled || initial?.pending === true;
+    var clearButton = el("button", "Clear");
+    clearButton.type = "button";
+    clearButton.setAttribute("data-acp-project-folder-clear", "");
+    clearButton.setAttribute("aria-label", "Clear project subfolder for " + agent.label);
+    clearButton.hidden = !entry;
+    clearButton.disabled = disabled || initial?.pending === true;
+    var result = el("small", initial ? initial.message : "");
+    result.setAttribute("aria-live", "polite");
+    result.setAttribute("data-acp-project-folder-result", "");
+    if (initial?.tone) result.setAttribute("data-acp-severity", initial.tone);
+    function update(message, tone, pending) {
+      var draft = { message: message, tone: tone, pending: pending === true };
+      state.folderValidations.set(validationKey, draft);
+      result.textContent = message;
+      result.setAttribute("data-acp-severity", tone);
+      button.disabled = disabled || draft.pending; clearButton.disabled = disabled || draft.pending;
+      return draft;
+    }
+    button.addEventListener("click", function () {
+      if (button.disabled) return;
+      var host = bridge();
+      if (typeof host?.chooseFolder !== "function") {
+        update("The folder picker is unavailable on this host.", "error");
+        return;
+      }
+      var root = state.projectRoot, start = entry && current ? root.replace(/\/$/, "") + "/" + entry.rel : root;
+      var pending = update("Waiting for the folder choice…", "neutral", true);
+      Promise.resolve().then(function () {
+        return host.chooseFolder({ conversationId: key, kind: "workspace", workspace: null,
+          projectRoot: root, defaultPath: start, projectFolder: true });
+      }).catch(function () { return { error: "The folder picker could not be opened." }; }).then(function (reply) {
+        if (state.folderValidations.get(validationKey) !== pending) return;
+        // A reply for another project is dropped, never applied to this one.
+        if (state.projectRoot !== root) { state.folderValidations.delete(validationKey); render(key); signal(); return; }
+        if (reply && reply.canceled === true) {
+          pending.message = "Folder choice canceled."; pending.tone = "neutral";
+        } else if (reply && reply.canceled === false && reply.valid === true && reply.kind === "workspace" &&
+            typeof reply.path === "string") {
+          var rel = projectSubfolderRelative(root, reply.path);
+          if (rel === null) {
+            pending.message = "Choose a folder inside this project. The previous selection was kept.";
+            pending.tone = "error";
+          } else {
+            state.projectFolders = state.projectFolders || new Map();
+            state.projectFolders.set(tupleKey, { root: root, rel: rel });
+            if (state.assignedFolders) state.assignedFolders.delete(tupleKey);
+            state.workspaceFolderDrafts?.delete(tupleKey);
+            state.folderValidations.delete("workspace:" + tupleKey);
+            pending.message = "Project folder selected."; pending.tone = "success";
+          }
+        } else {
+          pending.message = reply && reply.error || "The folder could not be selected."; pending.tone = "error";
+        }
+        pending.pending = false;
+        render(key); signal();
+      });
+    });
+    clearButton.addEventListener("click", function () {
+      if (clearButton.disabled) return;
+      if (state.projectFolders) state.projectFolders.delete(tupleKey);
+      state.folderValidations.delete(validationKey);
+      if (state.withheldFolders) state.withheldFolders = state.withheldFolders.filter(function (held) { return held !== tupleKey; });
+      render(key); signal();
+    });
+    var actions = el("div");
+    actions.setAttribute("data-acp-project-folder-actions", "");
+    actions.append(button, clearButton, result);
+    box.appendChild(actions);
+    return box;
+  }
   function renderOutputFolder(state, key, agent, tupleKey, unavailableReason, trustedHost, render, signal) {
     var box = el("fieldset");
     box.setAttribute("data-acp-output-folder", "");
@@ -990,16 +1121,10 @@ function acpTurnPickerFactory() {
       : "Use this when you want reports in a known host folder while keeping the agent sandboxed. Choose an existing parent folder. Desktop creates a separate subfolder for this session and mounts it writable at /agent-output. The reports stay after the session ends.",
       "report-output-help-" + tupleKey));
     box.appendChild(heading);
-    var label = el("label", "Parent folder · optional");
-    var input = el("input");
-    input.type = "text";
-    input.setAttribute("aria-label", "Output parent folder for " + agent.label);
-    input.setAttribute("data-acp-focus", tupleKey + ":output-path");
-    input.setAttribute("data-acp-output-parent", tupleKey);
-    input.placeholder = "/absolute/path/to/output-parent";
-    input.value = state.outputFolders && state.outputFolders.get(tupleKey) || "";
-    input.disabled = state.submitting === true || !!unavailableReason;
-    label.appendChild(input); box.appendChild(label);
+    var input = { value: state.outputFolders && state.outputFolders.get(tupleKey) || "",
+      disabled: state.submitting === true || !!unavailableReason, label: "Parent folder · optional",
+      agentLabel: agent.label, focusId: tupleKey + ":output-path" };
+    appendFolderLabel(box, input, "report");
     var hint = el("small", unavailableReason ||
       "Each session writes reports to its own subfolder at /agent-output. Reports stay after the session ends.");
     hint.setAttribute("data-acp-output-hint", "");
@@ -1075,10 +1200,43 @@ function acpTurnPickerFactory() {
     var entry = state.assignedFolders && state.assignedFolders.get(tupleKey);
     return entry && typeof entry.path === "string" && entry.path.length > 0 ? entry : null;
   }
+  // The approved relative scope of a folder inside the project, or null. This is
+  // a lexical check for the UI only; the host verifies the scope again. No dot
+  // segments, empty segments, backslashes or control characters, and the path
+  // must sit strictly below this exact project root.
+  function projectSubfolderRelative(root, path) {
+    if (typeof root !== "string" || typeof path !== "string") return null;
+    var base = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
+    if (!base.startsWith("/") || base === "/" || !path.startsWith(base + "/")) return null;
+    var rel = path.slice(base.length + 1);
+    var relBytes = typeof TextEncoder === "function" ? new TextEncoder().encode(rel || "").length : (rel || "").length;
+    if (!rel || relBytes > 512 || /[\\\0\r\n]/.test(rel)) return null;
+    var relParts = rel.split("/");
+    return relParts.length <= 32 && relParts.every(function (part) { return part && part !== "." && part !== ".." && part !== ".git"; }) ? rel : null;
+  }
+  function projectFolderEntry(state, tupleKey) {
+    var entry = state.projectFolders && state.projectFolders.get(tupleKey);
+    return entry && typeof entry.rel === "string" && entry.rel.length > 0 && typeof entry.root === "string" ? entry : null;
+  }
+  // A selection only counts for the project it was made in.
+  function projectFolderCurrent(state, entry) {
+    return !!entry && !!state.projectRoot && entry.root === state.projectRoot &&
+      projectSubfolderRelative(entry.root, entry.root.replace(/\/$/, "") + "/" + entry.rel) === entry.rel;
+  }
+  function projectScopeLine(state, tupleKey) {
+    var entry = projectFolderEntry(state, tupleKey);
+    return projectFolderCurrent(state, entry)
+      ? { rel: entry.rel, path: entry.root.replace(/\/$/, "") + "/" + entry.rel } : null;
+  }
   // Folder choice for one tuple: a grant config carries the exact path and access.
   function withAssignedFolder(state, config) {
-    var assigned = assignedFolderFor(state, JSON.stringify([config.kind, config.modelId, config.effortId]));
-    if (assigned === null) return config;
+    var tupleKey = JSON.stringify([config.kind, config.modelId, config.effortId]);
+    var assigned = assignedFolderFor(state, tupleKey);
+    if (assigned === null) {
+      // An alternative to an external folder: the normalized relative scope only.
+      var scope = projectScopeLine(state, tupleKey);
+      return scope ? Object.assign({}, config, { projectFolder: scope.rel }) : config;
+    }
     var bound = Object.assign({}, config, { workspace: { path: assigned.path, access: assigned.access } });
     if (assigned.access === "read-write") bound.targetMode = "current-branch";
     return bound;
@@ -1101,7 +1259,7 @@ function acpTurnPickerFactory() {
           (typeof saved.projectRoot !== "string" || !saved.projectRoot.startsWith("/") ||
            saved.projectRoot.length > 4096 || /[\0\r\n]/.test(saved.projectRoot)))) return null;
       return { projectRoot: saved.projectRoot, projectScope: savedProjectScopeIn(saved),
-        withheldFolders: savedTupleKeys(saved.withheldFolders), writerTargets: savedWriterTargets(saved.writerTargets),
+        withheldFolders: savedTupleKeys(saved.withheldFolders), withheldOutputs: savedTupleKeys(saved.withheldOutputs), writerTargets: savedWriterTargets(saved.writerTargets),
         trustedHostChoices: savedTrustedHostChoices(saved.trustedHostChoices),
         assignedFolders: savedAssignedFolders(saved.assignedFolders), outputFolders: savedOutputFolders(saved.outputFolders) };
     } catch (_) { return null; }
@@ -1113,15 +1271,30 @@ function acpTurnPickerFactory() {
   }
   // A choice whose folder was not kept cannot dispatch until the owner validates
   // a folder for it again or chooses the default workspace.
-  function folderChoiceRequired(state, tupleKey) {
+  // Each withheld kind is released only by choosing that kind again, so picking a
+  // report folder can never restore the whole-project workspace by itself.
+  function workspaceChoiceRequired(state, tupleKey) {
     return !!state.withheldFolders && state.withheldFolders.includes(tupleKey) &&
-      assignedFolderFor(state, tupleKey) === null && !(state.outputFolders && state.outputFolders.get(tupleKey));
+      assignedFolderFor(state, tupleKey) === null && !projectFolderEntry(state, tupleKey);
+  }
+  function outputChoiceRequired(state, tupleKey) {
+    // Choosing an existing workspace folder replaces the separate report option
+    // (the picker offers them as alternatives), so it settles that hold too.
+    return !!state.withheldOutputs && state.withheldOutputs.includes(tupleKey) &&
+      assignedFolderFor(state, tupleKey) === null &&
+      !(state.outputFolders && state.outputFolders.get(tupleKey));
+  }
+  function folderChoiceRequired(state, tupleKey) {
+    return workspaceChoiceRequired(state, tupleKey) || outputChoiceRequired(state, tupleKey);
   }
   // A folder choice that did not survive a restart takes that choice's write and
   // host consent with it, so nothing moves to the default workspace unasked.
-  function dropWithheldFolderConsent(state, tupleKeys) {
-    if (!tupleKeys.length) return;
+  function dropWithheldFolderConsent(state, tupleKeys, outputKeys) {
+    outputKeys = Array.isArray(outputKeys) ? outputKeys : [];
+    if (!tupleKeys.length && !outputKeys.length) return;
     state.withheldFolders = tupleKeys;
+    state.withheldOutputs = outputKeys;
+    tupleKeys = tupleKeys.concat(outputKeys.filter(function (key) { return !tupleKeys.includes(key); }));
     state.writePreferences = state.writePreferences || new Map();
     state.projectWriteOverrides = state.projectWriteOverrides || new Set();
     tupleKeys.forEach(function (tupleKey) {
@@ -1154,9 +1327,16 @@ function acpTurnPickerFactory() {
     try {
       var saved = { version: 1, projectRoot: state.projectRoot,
         projectScope: state.projectRoot ? undefined : state.savedProjectScope || undefined,
-        withheldFolders: state.withheldFolders = (state.withheldFolders || []).filter(function (tupleKey) {
-          return folderChoiceRequired(state, tupleKey);
-        }),
+        withheldFolders: (state.withheldFolders = (state.withheldFolders || []).filter(function (tupleKey) {
+          return workspaceChoiceRequired(state, tupleKey);
+        })).concat(Array.from(state.projectFolders ? state.projectFolders.keys() : []).filter(function (tupleKey) {
+          // Only the marker survives a restart, never the folder, so the
+          // owner must choose it again instead of silently getting the project.
+          return !state.withheldFolders.includes(tupleKey);
+        })),
+        withheldOutputs: (state.withheldOutputs = (state.withheldOutputs || []).filter(function (tupleKey) {
+          return outputChoiceRequired(state, tupleKey);
+        })),
         writerTargets: savedWriterTargets(Array.from(state.writerTargets || [])),
         trustedHostChoices: savedTrustedHostChoices(Array.from(state.trustedHostChoices || [])),
         assignedFolders: savedAssignedFolders(Array.from(state.assignedFolders || [])),
@@ -1349,7 +1529,9 @@ function acpTurnPickerFactory() {
       var hasSelected = Array.isArray(members) && members.some(function (member) {
         return selected.has(JSON.stringify([member.kind, member.modelId, member.effortId]));
       });
-      if (enabled && !hasSelected) problems.push({ role: role, message: entry[1] +
+      // Members the current selection cannot grant are stale, not a missing choice.
+      var allStale = !hasSelected && Array.isArray(members) && members.length > 0 && !!exactSelectedTuples(state);
+      if (enabled && !hasSelected && !allStale) problems.push({ role: role, message: entry[1] +
         ' is enabled but no model is selected for it. Select a model or turn the role off.' });
     });
     return problems;
@@ -1618,12 +1800,68 @@ function acpTurnPickerFactory() {
   function armNewChatDraft(key, state) {
     if (key === NEW_CHAT_DRAFT_KEY) state.armedAt = Date.now();
   }
-  function savedTurnSettings(state) {
+  // forSend projects the grant; favourites and previous-Send records keep the
+  // saved editing defaults untrimmed.
+  function savedTurnSettings(state, forSend) {
     normalizeCouncilPreferences(state, catalog(state).rows);
     if (!state.councilPreferences || !state.projectRoot) return null;
     var settings = JSON.parse(JSON.stringify({ projectRoot: state.projectRoot, preferences: state.councilPreferences }));
     settings.preferences.autoApprovePlans = state.autoApproval.enabled === true;
+    if (forSend) projectLiveRoleMembers(state, settings.preferences);
     return settings;
+  }
+  // The exact kind/model/effort tuples a Send would grant, or null while the
+  // inventory or a selected agent's choices are still loading. Null means
+  // unknown: nothing may be retired or hidden on that basis.
+  function exactSelectedTuples(state) {
+    var list = catalog(state), states = list.agentStates, tuples = new Set();
+    // Unknown or still-loading inventory keeps every saved member: a partial
+    // agentStates map must never read as "these agents are disabled".
+    var settled = list.inventoryReady === true && list.inventoryInitializing !== true &&
+      !!states && typeof states === "object";
+    if (!settled) return null;
+    state.selected.forEach(function (kind) {
+      if (!settled) return;
+      if (states[kind] === undefined) { settled = false; return; }
+      if (states[kind] !== "enabled") return;
+      var raw = state.configs.get(kind);
+      // Not loaded yet: unknown. Loaded but outside the allowed catalog or on an
+      // off role: turnConfigForSend returns null and the agent grants nothing.
+      if (!raw) { settled = false; return; }
+      var config = turnConfigForSend(state, kind, raw);
+      if (!config) return;
+      [config].concat(config.alternatives || []).forEach(function (choice) {
+        tuples.add(JSON.stringify([kind, choice.modelId, choice.effortId]));
+      });
+    });
+    return settled ? tuples : null;
+  }
+  // Saved members that the current selection can actually grant. Members stay
+  // in the saved draft (re-selecting restores them); only displays and the
+  // Send projection use this list. Unknown inventory keeps every member.
+  function liveRoleMembers(state, role, tuples) {
+    var members = state.councilPreferences && state.councilPreferences.selectedMembers &&
+      state.councilPreferences.selectedMembers[role] || [];
+    tuples = tuples === undefined ? exactSelectedTuples(state) : tuples;
+    return !tuples ? members : members.filter(function (member) {
+      return tuples.has(JSON.stringify([member.kind, member.modelId, member.effortId]));
+    });
+  }
+  // Trim stale members from the Send projection so the host sees only exact
+  // selected tuples. A role that had members and lost them all is off for this
+  // Send; a genuinely empty role and Main-owned roles are left as they are.
+  function projectLiveRoleMembers(state, preferences) {
+    var tuples = exactSelectedTuples(state), members = preferences.selectedMembers;
+    if (!tuples || !members) return;
+    COUNCIL_ROLES.forEach(function (entry) {
+      var role = entry[0], list = members[role];
+      if (!Array.isArray(list) || !list.length) return;
+      var live = liveRoleMembers(state, role, tuples);
+      if (live.length === list.length) return;
+      members[role] = live;
+      if (!live.length && !(preferences.mainRoles || []).includes(role) && preferences.parallelAgents)
+        preferences.parallelAgents[role] = 0;
+    });
   }
   function fillPreset(state, key, kind, savedPreset) {
     var preset = savedPreset || readPreset(kind);
@@ -2802,9 +3040,9 @@ function acpTurnPickerFactory() {
           }
         }
         state.projectCouncilSignature = cached.projectCouncilSignature;
-        if (accessPreferences) dropWithheldFolderConsent(state, accessPreferences.withheldFolders);
+        if (accessPreferences) dropWithheldFolderConsent(state, accessPreferences.withheldFolders, accessPreferences.withheldOutputs);
         if (startupRestoreWindow) holdStartupSelection(state, null); }
-      else if (accessPreferences) dropWithheldFolderConsent(state, accessPreferences.withheldFolders);
+      else if (accessPreferences) dropWithheldFolderConsent(state, accessPreferences.withheldFolders, accessPreferences.withheldOutputs);
     }
     if (store === taskDrafts && store.has(key)) store.delete(key);
     store.set(key, state);
@@ -3714,14 +3952,55 @@ function acpTurnPickerFactory() {
     state.projectCouncilSignature = null; state.roleParallelCounts = null;
     resetRoleScope(state);
   }
+  // Last host-verified source branch per project, kept across app restarts as
+  // an advisory display value only. The key is an opaque digest of the root, so
+  // no filesystem path reaches storage; the host never receives this value and
+  // every lookup still replaces it.
+  var PROJECT_BRANCH_KEY = "codex-linux-acp-project-branch-v1", PROJECT_BRANCH_MAX = 32;
+  function projectRootDigest(root) {
+    var a = 0x811c9dc5, b = 0x9747b28c;
+    for (var i = 0; i < root.length; i++) {
+      var c = root.charCodeAt(i);
+      a = Math.imul(a ^ c, 0x01000193) >>> 0; b = Math.imul(b ^ c, 0x85ebca6b) >>> 0;
+    }
+    return a.toString(16) + b.toString(16) + root.length.toString(16);
+  }
+  function readProjectBranches() {
+    try {
+      var parsed = JSON.parse(globalThis.localStorage.getItem(PROJECT_BRANCH_KEY));
+      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.entries)) return [];
+      return parsed.entries.filter(function (entry) {
+        return Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "string" &&
+          entry[1].length > 0 && entry[1].length <= 200 && !/[\u0000-\u001f]/.test(entry[1]);
+      }).slice(-PROJECT_BRANCH_MAX);
+    } catch (_) { return []; }
+  }
+  var projectBranchCache = {
+    get: function (root) {
+      var digest = projectRootDigest(root), found = readProjectBranches().find(function (entry) {
+        return entry[0] === digest;
+      });
+      return found ? found[1] : null;
+    },
+    set: function (root, branch) {
+      var digest = projectRootDigest(root), entries = readProjectBranches().filter(function (entry) {
+        return entry[0] !== digest;
+      });
+      if (branch) entries.push([digest, branch]);
+      try { globalThis.localStorage.setItem(PROJECT_BRANCH_KEY, JSON.stringify({ v: 1,
+        entries: entries.slice(-PROJECT_BRANCH_MAX) })); } catch (_) {}
+    },
+  };
   function checkProjectCouncilPresence(key, force) {
     var state = stateFor(key), host = bridge(), root = state.projectRoot;
     if (!root || state.projectContextPending || !host || typeof host.projectCouncilPresence !== 'function') return;
     if (!force && state.councilPresenceRoot === root) return;
     var seq = state.councilPresenceSeq = (state.councilPresenceSeq || 0) + 1;
     if (state.councilPresenceRoot !== root) {
-      state.projectGitCheckout = false;
-      state.projectBranch = null;
+      // The last verified answer for this exact project is advisory and shown
+      // while the refresh runs; another project's answer is never reused.
+      var cachedBranch = projectBranchCache.get(root);
+      state.projectGitCheckout = !!cachedBranch; state.projectBranch = cachedBranch || null;
     }
     state.councilPresenceRoot = root; state.councilPresence = null; state.councilPresenceError = false;
     Promise.resolve().then(function () { return host.projectCouncilPresence({ projectRoot: root }); }).then(function (result) {
@@ -3732,6 +4011,7 @@ function acpTurnPickerFactory() {
       state.projectGitCheckout = result.gitCheckout === true;
       state.projectBranch = state.projectGitCheckout && typeof result.projectBranch === "string"
         ? result.projectBranch : null;
+      projectBranchCache.set(root, state.projectBranch);
       if (!result.present) {
         // A vanished project council cannot continue to provide roles. Keep
         // the selected agents and their independently chosen access modes.
@@ -3750,6 +4030,8 @@ function acpTurnPickerFactory() {
       if (state.councilPresenceSeq !== seq || state.projectRoot !== root) return;
       if (state.projectContextPending) { state.councilPresenceRoot = null; return; }
       state.councilPresenceError = true;
+      // A failed check never leaves a cached, unverified branch on screen.
+      state.projectBranch = null; state.projectGitCheckout = false;
       render(key); signal();
     });
   }
@@ -4800,7 +5082,7 @@ function acpTurnPickerFactory() {
     return wantsWrite ? writerTargetFor(state, tupleKey) : "read-only";
   }
   function projectCheckoutReadLabel(state) {
-    return state.councilPresenceRoot === state.projectRoot && state.projectGitCheckout === true
+    return state.councilPresenceRoot === state.projectRoot && !state.councilPresenceError && state.projectGitCheckout === true
       ? "Current checkout · Read-only" : "Project files · Read-only";
   }
   function choiceWorkspaceSummary(state, tupleKey, writable, capabilities) {
@@ -4816,7 +5098,7 @@ function acpTurnPickerFactory() {
         : { label: "Assigned-folder writes unavailable", tone: "unavailable" };
     }
     if (!state.projectRoot && state.workspaceFolderDrafts?.has(tupleKey))
-      return { label: "Enter an existing folder before Send", tone: "unavailable" };
+      return { label: "Choose an existing folder before Send", tone: "unavailable" };
     var target = trustedHostTarget(state, tupleKey);
     if (trusted && !state.projectRoot) return { label: "Private starting folder", tone: "read-only" };
     if (target === "read-only") return {
@@ -7585,7 +7867,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-workspace-extras] > fieldset{margin-top:8px}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] legend{padding:0 4px;font-weight:650;color:var(--acp-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] small[data-acp-sandbox-when]{display:block;margin:0 0 8px;color:var(--acp-muted);font-size:.73rem;line-height:1.4;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > :is([data-acp-assigned-folder],[data-acp-tool-network-group],[data-acp-writer-target],[data-acp-output-folder]){min-width:0;margin:0;padding:10px 12px;border:var(--acp-settings-outline);border-radius:9px;background:transparent}" +
+      "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > :is([data-acp-assigned-folder],[data-acp-project-folder],[data-acp-tool-network-group],[data-acp-writer-target],[data-acp-output-folder]){min-width:0;margin:0;padding:10px 12px;border:var(--acp-settings-outline);border-radius:9px;background:transparent}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] :is([data-acp-assigned-folder],[data-acp-output-folder]) > label{display:grid;grid-template-columns:minmax(0,1fr);gap:5px;align-items:start;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] :is([data-acp-assigned-folder],[data-acp-output-folder]) > label > input{box-sizing:border-box;min-width:0;width:100%}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] [data-acp-write-choice]{margin:0;padding:9px 12px;border:var(--acp-settings-outline);border-radius:9px;background:transparent;line-height:1.4}" +
@@ -7604,9 +7886,10 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-assigned-folder] input[type=text],[data-codex-acp-turn-picker] [data-acp-output-folder] input[type=text]{box-sizing:border-box;width:100%;min-width:0;padding:7px 9px;border:1px solid var(--acp-border);border-radius:6px;background:var(--acp-surface);color:CanvasText;font:inherit}" +
       "[data-codex-acp-turn-picker] [data-acp-assigned-access-group]{display:flex;flex-wrap:wrap;gap:6px 16px;margin:9px 0}" +
       "[data-codex-acp-turn-picker] [data-acp-assigned-access-group] label,[data-codex-acp-turn-picker] [data-acp-tool-network-group] label{align-items:flex-start;font-size:.78rem;line-height:1.4;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-assigned-folder] small,[data-codex-acp-turn-picker] [data-acp-output-folder] small,[data-codex-acp-turn-picker] [data-acp-tool-network-group] small{display:block;margin-top:7px;color:var(--acp-muted);font-size:.73rem;line-height:1.4;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-assigned-folder] small,[data-codex-acp-turn-picker] [data-acp-output-folder] small,[data-codex-acp-turn-picker] [data-acp-project-folder] small,[data-codex-acp-turn-picker] [data-acp-tool-network-group] small{display:block;margin-top:7px;color:var(--acp-muted);font-size:.73rem;line-height:1.4;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-output-folder] small[data-acp-output-hint]:not([data-acp-folder-disabled-reason]){color:var(--acp-accent)}" +
-      "[data-codex-acp-turn-picker] [data-acp-folder-validation-actions]{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-block-start:8px;min-width:0}" +
+      "[data-codex-acp-turn-picker] :is([data-acp-selected-folder],[data-acp-project-folder-path]){display:block;min-width:0;margin-top:5px;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] :is([data-acp-folder-validation-actions],[data-acp-project-folder-actions]){display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-block-start:8px;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-folder-validation-actions]>small[data-acp-folder-validation-result]{margin:0;min-width:0}" +
       "[data-codex-acp-turn-picker] :is([data-acp-plan-approval], [data-acp-layout=classic] [data-acp-attention-alerts]){margin:10px 2px;padding:12px 14px;border:var(--acp-section-outline);border-radius:12px;background:var(--acp-overview-bg);font-size:.75rem;line-height:1.45}" +
       "[data-codex-acp-turn-picker] :is([data-acp-plan-approval], [data-acp-layout=classic] [data-acp-attention-alerts])>legend{font-weight:600}" +
@@ -8417,7 +8700,8 @@ function acpTurnPickerFactory() {
     var previewRoles = state.turnPolicy && state.councilPreferences ? COUNCIL_ROLES.map(function (role, index) {
       var enabled = state.councilPreferences.parallelAgents[role[0]] > 0;
       var members = state.councilPreferences.selectedMembers && state.councilPreferences.selectedMembers[role[0]] || [];
-      var selectedMembers = members.filter(function (member) {
+      var exactTuples = exactSelectedTuples(state);
+      var selectedMembers = exactTuples ? liveRoleMembers(state, role[0], exactTuples).length : members.filter(function (member) {
         if (!state.selected.has(member.kind)) return false;
         var config = state.configs.get(member.kind);
         return config && [config].concat(config.alternatives || []).some(function (choice) {
@@ -9271,7 +9555,7 @@ function acpTurnPickerFactory() {
       var enabledRoleCount = state.councilPreferences ? COUNCIL_ROLES.filter(function (role) {
         var count = state.councilPreferences.parallelAgents && state.councilPreferences.parallelAgents[role[0]];
         return Number.isInteger(count) && count > 0 && (mainOwnsRole(state, role[0]) ||
-          !state.councilPreferences.selectedMembers || state.councilPreferences.selectedMembers[role[0]].length > 0);
+          !state.councilPreferences.selectedMembers || liveRoleMembers(state, role[0]).length > 0);
       }).length : 0;
       if (members.length && enabledRoleCount === 0) {
         var roleIntent = el("p", "Unassigned agents can work directly on your request with their selected read-only, write-target, or trusted-host access. They use the same round-plan approval setting as agents with roles.");
@@ -10737,7 +11021,8 @@ function acpTurnPickerFactory() {
             appendProjectCheckoutDetails(renderedChoice.workspaceSummary, state, "Source branch",
               "checkout-copy-" + writeKey);
             appendWorkspacePaths(renderedChoice.workspaceSummary, assignedWriteFolder?.path,
-              separateOutputAvailable ? savedOutputPath : null, "checkout-copy-" + writeKey);
+              separateOutputAvailable ? savedOutputPath : null, "checkout-copy-" + writeKey,
+              projectScopeLine(state, writeKey));
           }
           var editBox = el("fieldset");
           editBox.setAttribute("data-acp-file-edits", "");
@@ -10776,8 +11061,8 @@ function acpTurnPickerFactory() {
                   "Choose this for analysis, planning or a response in chat. ACP leaves host workspace writes and the report mount off. The sandbox can still keep temporary and session files. Each adapter controls which tools the agent can use."],
                 ["isolated-worktree", "Create files in a private workspace", "Desktop prepares a writable workspace for this agent at launch. Use it for drafts, reports or other files.",
                   "Choose this for drafts, scripts or reports without a project. Desktop prepares an empty writable folder at /workspace when the agent launches. To keep reports in a location you choose, set the parent folder under Separate report output. For your own working folder, select Work in an existing folder."],
-                ["existing-folder", "Work in an existing folder", "Enter your own existing folder and choose read-only or read and write.",
-                  "Choose this to inspect or edit files in a folder you already have. Enter its absolute path. The sandbox starts with read-only access. Select Read and write if this agent supports it and you want edits there. Use the private workspace option if you need a separate report folder."]]);
+                ["existing-folder", "Work in an existing folder", "Choose your own existing folder, then pick read-only or read and write.",
+                  "Choose this to inspect or edit files in a folder you already have. Pick it with the folder picker. The sandbox starts with read-only access. Select Read and write if this agent supports it and you want edits there. Use the private workspace option if you need a separate report folder."]]);
           accessOptions.forEach(function (option) {
             var value = option[0];
             var label = el("label");
@@ -10800,6 +11085,7 @@ function acpTurnPickerFactory() {
                 var owner = Array.from(state.nodes).find(function (node) { return node.contains(input); });
                 state.workspaceFolderDrafts = state.workspaceFolderDrafts || new Set();
                 state.workspaceFolderDrafts.add(tupleKey);
+                if (state.projectFolders) state.projectFolders.delete(tupleKey);
                 render(key, null, true);
                 focusInOwner(owner, [tupleKey + ":workspace-path"]);
                 signal();
@@ -10864,8 +11150,10 @@ function acpTurnPickerFactory() {
           var workspaceDisabledReason = state.projectRoot || pickingExistingFolder ? null
             : trustedRun ? "Select Existing folder to choose your own starting directory."
               : writesOn ? "Desktop prepares this workspace. Select Work in an existing folder to use your own."
-                : "Review or discuss uses the sandbox’s default workspace. Select Work in an existing folder to enter a path.";
+                : "Review or discuss uses the sandbox’s default workspace. Select Work in an existing folder to choose one.";
           sandboxBox.appendChild(renderAssignedFolder(state, key, agent, writeKey, workspaceDisabledReason, render, signal));
+          var projectFolderBox = renderProjectFolder(state, key, agent, writeKey, render, signal);
+          if (projectFolderBox) sandboxBox.appendChild(projectFolderBox);
           var reportDisabledReason = separateOutputAvailable ? null
             : trustedRun || trustedUnavailable ? "This field supplies a sandbox mount. In Trusted full host, give the agent an absolute report destination your desktop account can write."
               : state.projectRoot ? "Use the read-only project checkout or an isolated worktree with the default workspace to enable a separate report folder."
@@ -10923,7 +11211,8 @@ function acpTurnPickerFactory() {
           nextSend.appendChild(el("span", trustedUnavailable
             ? "Trusted full host is unavailable. Choose an available mode or target."
             : (trustedRun ? "Trusted full host · " : "Sandboxed · ") + nextWorkspace.label));
-          appendWorkspacePaths(nextSend, assignedWriteFolder?.path, separateOutputAvailable ? savedOutputPath : null);
+          appendWorkspacePaths(nextSend, assignedWriteFolder?.path, separateOutputAvailable ? savedOutputPath : null,
+            undefined, projectScopeLine(state, writeKey));
           var workspacePlanHint = el("small", trustedRun
             ? "The process has your desktop account’s file, Git, and network access."
             : trustedUnavailable ? "Send is held until this access choice is resolved."
@@ -11529,7 +11818,11 @@ function acpTurnPickerFactory() {
       var hasCouncilSelection = chosen.length > 0 || hasMainRoles(state);
       var hasActiveRoleSettings = !!state.councilPreferences && (state.autoApproval.enabled === true ||
         hasMainRoles(state) || COUNCIL_ROLES.some(function (entry) {
-          return state.councilPreferences.parallelAgents[entry[0]] > 0;
+          if (!(state.councilPreferences.parallelAgents[entry[0]] > 0)) return false;
+          // Match the Send projection: a role whose saved members are all
+          // stale is off for this Send, while a genuinely empty role is not.
+          var saved = state.councilPreferences.selectedMembers && state.councilPreferences.selectedMembers[entry[0]];
+          return !Array.isArray(saved) || !saved.length || liveRoleMembers(state, entry[0]).length > 0;
         }));
       // Inactive role settings remain a draft, not a dependency of an
       // unassigned turn. A chosen auto-approval preference remains explicit.
@@ -11715,7 +12008,7 @@ function acpTurnPickerFactory() {
       });
       if (heldConfig) {
         state.note = heldConfig.kind + " / " + heldConfig.modelId + " / " + heldConfig.effortId +
-          " lost its folder at restart. Validate the folder again, choose the default workspace for it, or remove the choice before Send.";
+          " lost its folder at restart. Choose the folder again, choose the default workspace for it, or remove the choice before Send.";
         state.noteTone = "error";
         render(key); throw new Error(state.note);
       }
@@ -11752,12 +12045,22 @@ function acpTurnPickerFactory() {
         var outputPath = trusted ? null : state.outputFolders?.get(writeKey);
         var folders = [["workspace", config.workspace?.path]];
         if (!trusted) folders.push(["report", outputPath]);
+        var projectEntry = projectFolderEntry(state, writeKey);
+        if (projectEntry && !projectFolderCurrent(state, projectEntry)) {
+          rejectChoice("The project changed. Choose the project subfolder again or clear it before Send.");
+        }
+        if (projectEntry && config.workspace) {
+          rejectChoice("Use either an existing folder or a project subfolder, not both.");
+        }
+        if (state.folderValidations?.get("project:" + writeKey)?.pending) {
+          rejectChoice("Finish or cancel the project folder choice before Send.");
+        }
         var folderNeedsValidation = folders.some(function (entry) {
           var draft = state.folderValidations?.get(entry[0] + ":" + writeKey);
           return draft && (draft.pending || draft.value.trim() !== (entry[1] || ""));
         });
         if (folderNeedsValidation) {
-          rejectChoice("Validate or clear the changed folder path before Send.");
+          rejectChoice("Finish or cancel the folder choice before Send.");
         }
         if (config.kind === "deepseek" && state.deepSeekTeamworkChoices.has(writeKey))
           config = Object.assign({}, config, { deepSeekTeamwork: true });
@@ -11797,7 +12100,8 @@ function acpTurnPickerFactory() {
         state.noteTone = "error"; render(key);
         throw new Error(state.note);
       }
-      var submittedSettings = savedTurnSettings(state);
+      var submittedSettings = savedTurnSettings(state, true);
+      var submittedDraftSettings = savedTurnSettings(state);
       var submittedAutoApproval = state.autoApproval.enabled === true;
       var submittedGrantSettings = hasActiveRoleSettings ? submittedSettings : null;
       // Older role preferences omit selectedMembers: the host binds the
@@ -12231,7 +12535,7 @@ function acpTurnPickerFactory() {
         }
         if (grant.autoApprovePlans === true) state.autoApproval.nextSendNotice = false;
         intentId = null;
-        if (chosen.length) writePreset("previous", chosen, presetConfigs, submittedSettings);
+        if (chosen.length) writePreset("previous", chosen, presetConfigs, submittedDraftSettings);
         if (state.grant) state.grant.revoked = true;
         var grantState = stateFor(result.threadId);
         // Carry a council only if the confirmed task has no settings of its

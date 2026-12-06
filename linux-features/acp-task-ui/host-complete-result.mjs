@@ -98,7 +98,21 @@ export async function collectPromptResult(store,child,{promptMessageId=null}={})
   const assembled=assemblePages(pageText(body).map(p=>({...p,promptId:prompt.messageId})),{promptId:prompt.messageId,remoteComplete,
     expectedSha256:output?.sha256??null,expectedBytes:output?.finalObserved?output.bytes:null});
   const current=(await store.read({childId:child.childId})).child;
-  if(current.historyHead?.hash!==child.historyHead.hash)return {...fail('history-changed',body),identity};
+  if(current.historyHead?.hash!==child.historyHead.hash){
+    // A later prompt appends frames after the snapshot head. That cannot touch an
+    // exact historical reply: every frame read above is at or before the
+    // snapshot head, and the journal is hash-chained. Accept growth only when
+    // the snapshot's own head frame is still the same frame in the live chain;
+    // any rewrite, truncation or fork is still history-changed.
+    let intact=false;
+    try{
+      const tip=await store.readHistory({childId:child.childId,beforeSeq:child.historyHead.seq+1,limit:1});
+      const frame=tip?.entries?.at(-1);
+      intact=Number.isSafeInteger(current.historyHead?.seq)&&current.historyHead.seq>child.historyHead.seq&&
+        frame?.seq===child.historyHead.seq&&frame.hash===child.historyHead.hash;
+    }catch{intact=false;}
+    if(!intact)return {...fail('history-changed',body),identity};
+  }
   return {...assembled,identity};
 }
 export function resultEdition(assembled,identity) {return {schema:1,kind:'result-edition',...identity,sha256:assembled.sha256??null,bytes:assembled.bytes??null,complete:assembled.complete===true,

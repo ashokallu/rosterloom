@@ -20,7 +20,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { projectReadOnlyMount, attestProjectMount, currentCheckoutMountArgs, verifyCurrentCheckoutForLaunch } from "./host-project-context.mjs";
-import { verifyRecordedIsolatedWorktree } from "./host-isolated-worktree.mjs";
+import { verifyRecordedCheckout, scopedCustodyFields } from "./host-isolated-worktree.mjs";
 import { resolveSystemExecutable, systemFileDigest, TESTED_ACP_VERSIONS } from './host-system-runtime.mjs';
 import { prepareSessionHome } from './host-session-home.mjs';
 import { mintTrustedHostRuntimeDescriptor } from './host-trusted-host-launch.mjs';
@@ -891,12 +891,13 @@ export function createMuseCandidateRuntime({ featureDir, home = os.homedir(), mu
     if (writable) {
       if (!direct && (worktree?.lifecycleState !== "active" || worktree.sourcePath !== projectRoot || target !== worktree.path ||
           !path.isAbsolute(projectRoot ?? ""))) throw Error("Muse writer has no exact host clone receipt");
-      if (!direct) await verifyRecordedIsolatedWorktree({ rootDir: path.join(projectRoot, "tmp"), childId,
+      if (!direct) await verifyRecordedCheckout({ rootDir: path.join(projectRoot, "tmp"), childId,
         creatorChildId: worktree.creatorChildId ?? childId,
         sourcePath: worktree.sourcePath, sourceBranch: worktree.sourceBranch, baseHead: worktree.baseHead,
         branch: worktree.branch, worktreePath: worktree.path,
         expectedRootIdentity: worktree.rootIdentity ?? null, expectedGitIdentity: worktree.gitIdentity ?? null,
-        expectedObjectsIdentity: worktree.objectsIdentity ?? null });
+        expectedObjectsIdentity: worktree.objectsIdentity ?? null,
+        ...scopedCustodyFields(worktree) });
     }
     await verifyCurrentCheckoutForLaunch(directOptions);
     let sessionHome = null;

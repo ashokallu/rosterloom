@@ -1558,6 +1558,33 @@ test('a historical pending conflict stays partial after a later prompt and resul
   assert.equal((await collectPromptResult(reopened, child, { promptMessageId: messageId })).complete, false);
   assert.equal((await collectPromptResult(reopened, child, { promptMessageId: 'next' })).complete, true);
 });
+test('an exact completed reply exports while a later prompt appends, and a forged snapshot head is refused', async t => {
+  const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
+  const { childId, messageId } = await store.create(input);
+  const hash = text => createHash('sha256').update(text).digest('hex');
+  await store.appendEvidence({ childId, kind: 'chunk', promptMessageId: messageId, jobId: 'job1',
+    fragments: [{ ordinal: 0, text: 'first reply', sha256: hash('first reply') }] });
+  await store.appendEvidence({ childId, kind: 'turn-final', promptMessageId: messageId, jobId: 'job1',
+    complete: true, fragments: 1, bytes: 11, sha256: hash('first reply'), finalMessageId: 'first-final' });
+  const snapshot = (await store.read({ childId })).child;
+  // The next queued follow-up starts and appends history after the snapshot.
+  await store.appendMessage({ childId, messageId: 'next', actor: 'codex', text: 'Continue' });
+  await store.appendEvidence({ childId, kind: 'chunk', promptMessageId: 'next', jobId: 'job2',
+    fragments: [{ ordinal: 0, text: 'second', sha256: hash('second') }] });
+  const exact = await collectPromptResult(store, snapshot, { promptMessageId: messageId });
+  assert.equal(exact.complete, true, exact.reason);
+  assert.equal(exact.body, 'first reply');
+  assert.equal(exact.sha256, hash('first reply'));
+  assert.equal(exact.bytes, 11);
+  // A snapshot whose head no longer matches the live chain is refused.
+  const forged = { ...snapshot, historyHead: { ...snapshot.historyHead, hash: '0'.repeat(64) } };
+  const refused = await collectPromptResult(store, forged, { promptMessageId: messageId });
+  assert.equal(refused.complete, false);
+  assert.equal(refused.reason, 'history-changed');
+  // An unchanged journal still passes as before.
+  const idle = (await store.read({ childId })).child;
+  assert.equal((await collectPromptResult(store, idle, { promptMessageId: messageId })).complete, true);
+});
 test('a final without durable fragments cannot claim unseen output', async t => {
   const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
   const { childId, messageId } = await store.create(input);

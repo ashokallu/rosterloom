@@ -335,3 +335,196 @@ test("host main bridge defaults council layout to classic and persists durable w
   const route3 = bootSandbox();
   assert.deepEqual(plain(await route3("readAcpCouncilLayout", {})), { ok: true, json: { layout: "classic", source: "file" } });
 });
+
+test("host chooseFolder opens the native directory picker and returns only validated folders", async (t) => {
+  const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-choose-folder-"));
+  t.after(() => fs.rm(feature, { recursive: true, force: true }));
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"),
+    'export async function createAcpChildTaskRouter(){return {async route(action, params){' +
+    'if(action==="validateFolder"){globalThis.__chooseFolderFixtureValidations.push(params);' +
+    'return params.path==="/picked-workspace"||params.path==="/picked-report"' +
+    '?{ok:true,json:{valid:true}}:{ok:false,error:"Choose an existing, readable workspace directory using its absolute path."};}' +
+    'return{ok:false,error:"unexpected fixture action"};}};}');
+  // The ACP-off picker applies the owning folder rules from their own modules.
+  for (const name of ["host-assigned-folder.mjs", "host-output-folder.mjs", "host-project-folder.mjs"])
+    await fs.symlink(path.join(__dirname, name), path.join(feature, name));
+  const boot = (electron) => {
+    const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+      require(name) {
+        if (name === "electron") return electron;
+        if (name === "node:module") return {};
+        return require(name);
+      } };
+    sandbox.require.cache = {};
+    new vm.Script(applyAcpHostMainBridgePatch(source),
+      { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+    return sandbox.__codexLinuxAcpHostRouteV1;
+  };
+  const visibleWindow = { isDestroyed: () => false, isVisible: () => true };
+  const dialogCalls = [];
+  let pickerResult = { canceled: false, filePaths: ["/picked-workspace"] };
+  const electron = { app: { on() {}, quit() {} },
+    dialog: { showOpenDialog: async (...args) => { dialogCalls.push(args); return pickerResult; } },
+    BrowserWindow: { getFocusedWindow: () => visibleWindow } };
+  assert.equal(typeof ROUTES.chooseFolder, "string");
+  // Validated pick: native openDirectory dialog parented to the focused
+  // Desktop window, starting at defaultPath, then owning validation.
+  // With ACP off, the picker validates on the filesystem only and never loads
+  // the runtime, which would start auth maintenance and startup work.
+  const offRoute = boot(electron);
+  globalThis.__chooseFolderFixtureValidations = [];
+  pickerResult = { canceled: false, filePaths: [feature] };
+  const offPick = await offRoute("chooseFolder", { conversationId: "task", kind: "workspace" });
+  assert.deepEqual(JSON.parse(JSON.stringify(offPick)),
+    { ok: true, json: { canceled: false, path: feature, kind: "workspace", valid: true } });
+  pickerResult = { canceled: false, filePaths: [path.join(feature, "host-runtime.mjs")] };
+  assert.equal((await offRoute("chooseFolder", { conversationId: "task", kind: "workspace" })).ok, false, "a file is not a folder");
+  pickerResult = { canceled: false, filePaths: ["/picked-workspace"] };
+  assert.equal(globalThis.__chooseFolderFixtureValidations.length, 0, "ACP off never reaches the runtime router");
+  dialogCalls.length = 0;
+  const route = boot(electron);
+  await route("setAcpStartupEnabled", { enabled: true });
+  const picked = await route("chooseFolder", { conversationId: "task", kind: "workspace",
+    workspace: { path: "/old-workspace", access: "read-only" }, projectRoot: "/project", defaultPath: "/start" });
+  assert.deepEqual(JSON.parse(JSON.stringify(picked)),
+    { ok: true, json: { canceled: false, path: "/picked-workspace", kind: "workspace", valid: true } });
+  assert.equal(dialogCalls.length, 1);
+  assert.equal(dialogCalls[0][0], visibleWindow);
+  // The dialog options are built inside the patched VM, so compare across the
+  // context boundary through JSON like the layout checks above.
+  assert.deepEqual(JSON.parse(JSON.stringify(dialogCalls[0][1].properties)), ["openDirectory"]);
+  assert.equal(dialogCalls[0][1].defaultPath, "/start");
+  assert.equal(globalThis.__chooseFolderFixtureValidations.length, 1);
+  assert.equal(globalThis.__chooseFolderFixtureValidations[0].kind, "workspace");
+  assert.equal(globalThis.__chooseFolderFixtureValidations[0].path, "/picked-workspace");
+  // Report pick shares the same single-call contract.
+  pickerResult = { canceled: false, filePaths: ["/picked-report"] };
+  const report = await route("chooseFolder", { kind: "report" });
+  assert.equal(report.json.path, "/picked-report");
+  assert.equal(globalThis.__chooseFolderFixtureValidations.at(-1).kind, "report");
+  // Explicit cancellation returns without a selection and without validation.
+  pickerResult = { canceled: true, filePaths: [] };
+  const cancelled = await route("chooseFolder", { kind: "workspace" });
+  assert.deepEqual(JSON.parse(JSON.stringify(cancelled)), { ok: true, json: { canceled: true, path: null } });
+  assert.equal(globalThis.__chooseFolderFixtureValidations.length, 2);
+  // A pick the owning validation refuses is never returned.
+  pickerResult = { canceled: false, filePaths: ["/other-place"] };
+  const refused = await route("chooseFolder", { kind: "workspace" });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /readable workspace directory/);
+  assert.equal(refused.json, undefined);
+  // Malformed requests and a missing dialog fail closed without opening anything.
+  pickerResult = { canceled: false, filePaths: ["/picked-workspace"] };
+  const beforeInvalid = dialogCalls.length;
+  assert.equal((await route("chooseFolder", { kind: "other" })).ok, false);
+  assert.equal((await route("chooseFolder", { workspace: "/old" })).ok, false);
+  assert.equal(dialogCalls.length, beforeInvalid);
+  const noDialog = boot({ app: { on() {}, quit() {} } });
+  assert.equal((await noDialog("chooseFolder", { kind: "workspace" })).ok, false);
+  delete globalThis.__chooseFolderFixtureValidations;
+});
+
+test("host bridge passes a folder approval generation request through to the native origin check", async (t) => {
+  const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-generation-bridge-"));
+  t.after(() => fs.rm(feature, { recursive: true, force: true }));
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"),
+    'export async function createAcpChildTaskRouter(o){globalThis.__generationFixtureOptions=o;' +
+    'return {async route(){return{ok:true,json:{valid:true}};}};}');
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+    require(name) {
+      if (name === "electron") return { app: { on() {}, quit() {} } };
+      if (name === "node:module") return {};
+      return require(name);
+    } };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  await route("setAcpStartupEnabled", { enabled: true });
+  await route("validateFolder", { kind: "workspace", path: "/x" });
+  const options = globalThis.__generationFixtureOptions;
+  assert.equal(typeof options?.checkPlanFolderApproval, "function", "the runtime router was loaded with the approval hook");
+  const generation = "sha256:" + "d".repeat(64);
+  const seen = [];
+  sandbox.__codexLinuxAcpCheckPlanFolderApprovalV1 = (params, folder) => {
+    seen.push(folder.wantGeneration === true);
+    return folder.wantGeneration === true ? generation : true;
+  };
+  const origin = { sourceThreadId: "task", sourceTurnId: "turn" };
+  assert.equal(options.checkPlanFolderApproval(origin, { relativePath: "a", wantGeneration: true }), generation);
+  assert.equal(options.checkPlanFolderApproval(origin, { relativePath: "a" }), true);
+  sandbox.__codexLinuxAcpCheckPlanFolderApprovalV1 = () => "not-a-digest";
+  assert.equal(options.checkPlanFolderApproval(origin, { wantGeneration: true }), false, "a malformed generation is refused");
+  assert.deepEqual(seen, [true, false]);
+  delete globalThis.__generationFixtureOptions;
+});
+
+test("a project subfolder pick is refused on selection when it holds Git metadata or aliases, with ACP off", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "acp-project-pick-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const clean = path.join(root, "clean"), nested = path.join(root, "nested"), alias = path.join(root, "alias");
+  await fs.mkdir(clean); await fs.mkdir(path.join(nested, ".git"), { recursive: true }); await fs.symlink(clean, alias);
+  let picked = clean;
+  const electron = { app: { on() {}, quit() {} },
+    dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [picked] }) },
+    BrowserWindow: { getFocusedWindow: () => null } };
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: __dirname } }, Buffer,
+    require(name) { return name === "electron" ? electron : name === "node:module" ? {} : require(name); } };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  const pick = () => route("chooseFolder", { conversationId: "task", kind: "workspace", projectRoot: root, projectFolder: true });
+  assert.equal((await pick()).ok, true);
+  picked = nested;
+  assert.match((await pick()).error, /Git metadata/);
+  picked = alias;
+  assert.equal((await pick()).ok, false, "a symlink alias is not a project folder");
+  picked = root;
+  assert.equal((await pick()).ok, false, "the project root itself is not a subfolder");
+  const dotted = path.join(root, "..cache");
+  await fs.mkdir(dotted);
+  picked = dotted;
+  assert.equal((await pick()).ok, true, "a first-level folder whose name starts with two dots is inside the project");
+  picked = path.dirname(root);
+  assert.equal((await pick()).ok, false, "a parent of the project is not inside it");
+  await fs.mkdir(path.join(root, "vendor", "subrepo", "src"), { recursive: true });
+  await fs.writeFile(path.join(root, "vendor", "subrepo", ".git"), "gitdir: elsewhere\n");
+  picked = path.join(root, "vendor", "subrepo", "src");
+  assert.match((await pick()).error, /nested Git repository/);
+});
+
+test("an ACP-off pick applies the owning access and ambient-root rules before accepting a folder", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "acp-off-rules-"));
+  t.after(async () => { await fs.chmod(path.join(root, "locked"), 0o700).catch(() => {}); await fs.rm(root, { recursive: true, force: true }); });
+  const locked = path.join(root, "locked"), open = path.join(root, "open");
+  await fs.mkdir(locked); await fs.mkdir(open);
+  let picked = open;
+  const electron = { app: { on() {}, quit() {} },
+    dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [picked] }) },
+    BrowserWindow: { getFocusedWindow: () => null } };
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: __dirname } }, Buffer,
+    require(name) { return name === "electron" ? electron : name === "node:module" ? {} : require(name); } };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  const pick = (params) => route("chooseFolder", { conversationId: "task", ...params });
+  assert.equal((await pick({ kind: "workspace" })).ok, true);
+  assert.equal((await pick({ kind: "report" })).ok, true);
+  if (process.getuid?.() !== 0) {
+    picked = locked;
+    await fs.chmod(locked, 0o500);
+    assert.equal((await pick({ kind: "report" })).ok, false, "a report folder the user cannot write is refused");
+    await fs.chmod(locked, 0o300);
+    assert.equal((await pick({ kind: "workspace" })).ok, false, "a workspace the user cannot read is refused");
+    await fs.chmod(locked, 0o700);
+  }
+  // A project whose root is an ambient filesystem root never scopes a folder.
+  const ambient = path.join(os.homedir(), ".cache");
+  if (await fs.stat(ambient).then((info) => info.isDirectory(), () => false)) {
+    picked = ambient;
+    assert.equal((await pick({ kind: "workspace", projectRoot: os.homedir(), projectFolder: true })).ok, false,
+      "the home directory is not a project root");
+  }
+});

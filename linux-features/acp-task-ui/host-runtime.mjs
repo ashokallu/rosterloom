@@ -47,6 +47,19 @@ function canConfirmTrustedHostScopeRetired(registry, childId, proof, { allowUnbo
     (entry.settledReason !== 'broker-cleanup-unconfirmed' || brokerCleanupConfirmed === true));
 }
 
+// The host receives the folder approval as `true`, or, only when the caller
+// asks for it with `wantGeneration: true`, a well-formed sha256 generation.
+// Anything else is refused, so a truthy non-digest value never approves.
+export function planFolderApprovalForHost(check) {
+  return (params, folder) => {
+    if (typeof check !== "function") return false;
+    const approved = check(params, folder);
+    if (approved === true) return true;
+    return folder?.wantGeneration === true && typeof approved === "string" &&
+      /^sha256:[a-f0-9]{64}$/.test(approved) ? approved : false;
+  };
+}
+
 export function confirmTrustedHostScopeRetired(registry, childId, proof, settings) {
   if (!canConfirmTrustedHostScopeRetired(registry, childId, proof, settings)) return false;
   return !registry.list().some(item => item.sessionId === childId) || registry.resolveUnconfirmed(childId).ok === true;
@@ -2306,6 +2319,7 @@ export async function createAcpChildTaskRouter(options = {}) {
       confirmTrustedHostScopeRetired: (childId, proof, settings) =>
         confirmTrustedHostScopeRetired(trustedHostActiveRegistry, childId, proof, settings),
       checkPlanApproval: (params, context) => typeof options.checkPlanApproval === "function" && options.checkPlanApproval(params, context) === true,
+      checkPlanFolderApproval: planFolderApprovalForHost(options.checkPlanFolderApproval),
       explainPlanApproval: params => typeof options.explainPlanApproval === "function" ? options.explainPlanApproval(params) : "diagnostic-unavailable",
       backgroundRetention: options.supervisorInternal === true && runtimeEnv.CODEX_LINUX_ACP_BACKGROUND_SESSIONS === "1",
       agentCandidates: [claudeCandidate, ...disabledCandidates].map(candidate =>

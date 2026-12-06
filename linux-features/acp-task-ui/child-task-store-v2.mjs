@@ -35,7 +35,7 @@ const GATE_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const CONTRACT_KINDS = ['dispatch-operation', 'input-manifest', 'result-edition', 'target-binding', 'release-record'];
 const metadataKeys = ['childId','parentTaskId','agentKind','targetMode','accessMode','trustedHostRouteId','target','projectRoot','label','assignmentSummary',
   'reopenedFromChildId','originTurnId','statusTurnIds','restartStampTurnId','modelId','effortId','catalogRevision','runtimeRevision','admissionRevision','toolNetworkDisabled','deepSeekTeamwork','fastMode',
-  'continuity','progress','branch','currentCheckout','assignedWorkspace','outputFolder','worktree','status','binding','resumeState','retiredResumeAttemptId','autoBoundResumeKey','resumeOpened','resumeTurnIds','usageUsd','usageSource','usageObservedAt','usageTokens','usageSpeed','usageLive','messageTiming'];
+  'continuity','progress','branch','currentCheckout','assignedWorkspace','projectFolder','outputFolder','worktree','status','binding','resumeState','retiredResumeAttemptId','autoBoundResumeKey','resumeOpened','resumeTurnIds','usageUsd','usageSource','usageObservedAt','usageTokens','usageSpeed','usageLive','messageTiming'];
 const projectedOutput = (output) => {
   if (!output || output.pending === undefined) return output;
   if (output.lastOrdinal === -1 && output.bytes === 0 && output.preview === '' && output.finalObserved !== true)

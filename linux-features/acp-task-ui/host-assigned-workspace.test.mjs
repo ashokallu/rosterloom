@@ -13,7 +13,7 @@ import { createChildTaskStore } from "./child-task-store-v2.mjs";
 import { createChildTransferLedger } from "./host-child-transfer-ledger.mjs";
 import { dispatchNative } from "./host-native-dispatch.mjs";
 import { createTrustedHostRoutes } from "./host-trusted-host-access.mjs";
-import { projectReadOnlyMount } from "./host-project-context.mjs";
+import { currentCheckoutMountArgs, projectReadOnlyMount } from "./host-project-context.mjs";
 
 const { coreIngress, mcpIngress, observeMcpSource } = createRequire(import.meta.url)("./host-native-origin.js");
 const GIT = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
@@ -38,7 +38,7 @@ async function treeSnapshot(root) {
   return entries.sort();
 }
 
-async function setup(t, { trustedHost = false } = {}) {
+async function setup(t, { trustedHost = false, checkPlanFolderApproval = null } = {}) {
   const root = await mkdtemp(path.join(process.env.TMPDIR || tmpdir(), "assigned-workspace-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const source = path.join(root, "chat-project");
@@ -72,12 +72,13 @@ async function setup(t, { trustedHost = false } = {}) {
   if (trustedHost) routes.register("pi", { routeId: "pi-host", accessModes: ["trusted-full-host"],
     runtimeDigest: RUNTIME, runtimeDescriptor: { runtimeDigest: RUNTIME }, launchReady: true });
   const host = createAcpChildTaskHost({ rootDir: path.join(root, "state"), storeFactory: createChildTaskStore,
-    trustedHostRoutes: routes,
+    trustedHostRoutes: routes, checkPlanFolderApproval,
     assignedFolder: { home, env: {}, uid: process.getuid() } });
   t.after(() => host.shutdown());
   const role = { admittedBy: "fixture", roleId: "fixture", evidence: "fake adapter" };
   host.registerAgentAdapter({
-    kind: "pi", label: "Pi", admission: role, readOnlyRole: role, assignedFolderWriterRole: role,
+    kind: "pi", label: "Pi", admission: role, readOnlyRole: role, directBranchRole: role,
+    assignedFolderWriterRole: role, worktreeRole: role, preparedInputs: true,
     trustedHost, trustedHostTargetModes: trustedHost ? ["read-only", "current-branch"] : [],
     readinessCheck: async () => ({ eligible: true, status: "ready", expectedVersion: "1", installedVersion: "1",
       expectedCliVersion: "1", installedCliVersion: "1", runtimeIdentityVerified: true, confinementVerified: true,
@@ -92,6 +93,9 @@ async function setup(t, { trustedHost = false } = {}) {
         if (calls.beforeReadOnlyMount) await calls.beforeReadOnlyMount();
         calls.readOnlyMount = projectReadOnlyMount(request.projectRoot);
       }
+      if (request.targetMode === "current-branch" && request.trustedHost == null && request.checkoutWriterProof != null) {
+        calls.currentCheckoutMount = currentCheckoutMountArgs(request);
+      }
       calls.sessions.push({ target: request.target, projectRoot: request.projectRoot, targetMode: request.targetMode,
         trustedHost: request.trustedHost != null });
       return { sessionId: `session-${calls.sessions.length}`, connectionId: "connection", jobId: "job", provider: "pi", model: "model" };
@@ -102,7 +106,12 @@ async function setup(t, { trustedHost = false } = {}) {
         provider: "pi", model: "model", resumed: true, resumedFromSessionId: request.sessionId };
     },
     sendMessage: async (request) => {
-      calls.prompts.push({ target: request.target, targetMode: request.targetMode, verifier: request.verifyCurrentCheckout ?? null });
+      const row = { target: request.target, targetMode: request.targetMode, verifier: request.verifyCurrentCheckout ?? null,
+        liveProof: null, liveError: null };
+      calls.prompts.push(row);
+      // The writer verifier is bound to the call that owns this prompt. Prove it
+      // while that call is live, as the real adapter does before each prompt.
+      if (row.verifier) { try { row.liveProof = await row.verifier(); } catch (error) { row.liveError = error.message; } }
       if (calls.refuseBeforeWrite) return { turnComplete: false, sessionClosed: false, sessionRetained: true,
         nextJobId: request.jobId, messages: [], terminalSummary: { outcome: "BLOCKED", completeness: "COMPLETE",
           reason: "PROMPT_PRE_WRITE_REFUSED", failure: { code: "PROMPT_PRE_WRITE_REFUSED", method: "session/prompt",
@@ -140,9 +149,10 @@ async function setup(t, { trustedHost = false } = {}) {
       namespace: "codex_app", tool: item.tool, threadId: taskId, turnId, callId, arguments: args } },
       new AbortController().signal, (bound, argumentsValue) => dispatchNative(host, bound, argumentsValue), coreIngress);
   };
-  const grant = async ({ taskId, turnId, workspace = null, targetMode = null, projectRoot = source, hostAccess = false }) => {
+  const grant = async ({ taskId, turnId, workspace = null, projectFolder = null, targetMode = null, projectRoot = source, hostAccess = false }) => {
     const config = { kind: "pi", modelId: "model", effortId: "high", catalogRevision: CATALOG, runtimeRevision: RUNTIME,
-      ...(targetMode ? { targetMode } : {}), ...(workspace ? { workspace } : {}) };
+      ...(targetMode ? { targetMode } : {}), ...(workspace ? { workspace } : {}),
+      ...(projectFolder ? { projectFolder } : {}) };
     const selection = { conversationId: taskId, agentKinds: ["pi"], agentConfigs: [config], projectRoot,
       ...(hostAccess ? { trustedHosts: [{ agentKind: "pi", modelId: "model", effortId: "high",
         accessMode: "trusted-full-host", routeId: "pi-host" }] } : {}),
@@ -163,6 +173,101 @@ async function grantAndCommit(env, options) {
   assert.equal(committed.ok, true, committed.error);
   return committed;
 }
+
+function assertFolderDispatch(reply) {
+  const fields = [reply, reply?.result, reply?.error];
+  for (const part of reply?.contentItems ?? reply?.result?.content ?? reply?.content ?? []) {
+    if (typeof part?.text !== "string") continue;
+    try { fields.push(JSON.parse(part.text)); } catch { /* Content can be plain text. */ }
+  }
+  const code = fields.map(field => field?.code).find(value => typeof value === "string" && /^[a-z0-9_-]+$/i.test(value));
+  const details = fields.flatMap(field => [field?.error, field?.message, field?.reason]).filter(value => typeof value === "string").join(" ");
+  const safeDetails = details.replace(/\/[^\s]+/g, "[path]").replace(/\b\S*\d\S*\b/g, "[value]").slice(0, 190);
+  assert.ok(reply?.success, `project folder dispatch failed (${code || "no error code"}; ${safeDetails})`);
+}
+
+for (const targetMode of ["read-only", "current-branch", "isolated-worktree"]) {
+  test(`project folder grants launch only the selected subtree for ${targetMode}`, async (t) => {
+    const env = await setup(t);
+    const relativePath = "packages/backend";
+    const folder = path.join(env.source, relativePath);
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, "service.txt"), "backend\n");
+    execFileSync("git", ["-C", env.source, "add", relativePath]);
+    execFileSync("git", ["-C", env.source, ...GIT, "commit", "-qm", "Project subtree fixture"]);
+
+    const taskId = "01a00000-0000-7000-8000-000000000160";
+    const turnId = `turn-${targetMode}`;
+    await grantAndCommit(env, { taskId, turnId, projectFolder: relativePath, targetMode });
+    const sent = await env.native({ taskId, turnId, callId: "call-subtree", message: "Check the service",
+      targetMode, intentId: "send_granted_subtree",
+      ...(targetMode === "read-only" ? { completion: "dispatch" } : { writeScope: { prefixes: ["service.txt"] } }) });
+    assertFolderDispatch(sent);
+    assert.equal(env.calls.sessions.length, 1);
+    const session = env.calls.sessions[0];
+    assert.notEqual(session.target, env.source);
+    if (targetMode === "isolated-worktree") {
+      assert.equal(session.projectRoot, env.source, "adapters receive the source checkout as provenance, never a path object");
+      assert.notEqual(session.target, folder);
+      assert.equal(await readFile(path.join(session.target, "service.txt"), "utf8"), "backend\n");
+      await assert.rejects(readFile(path.join(session.target, "README.md")), { code: "ENOENT" });
+    } else if (targetMode === "current-branch") {
+      assert.equal(session.target, folder);
+      assert.equal(session.projectRoot, folder);
+      assert.deepEqual(env.calls.currentCheckoutMount, ["--bind", folder, "/workspace"]);
+    } else {
+      assert.equal(session.projectRoot, folder);
+      assert.deepEqual(env.calls.readOnlyMount, ["--ro-bind", folder, "/workspace"]);
+    }
+  });
+}
+
+test("a native folder proposal requires specific owner approval before launch", async (t) => {
+  const taskId = "01a00000-0000-7000-8000-000000000161";
+  const turnId = "turn-propose-folder";
+  const targetMode = "read-only";
+  const relativePath = "backend";
+  let approved = false;
+  const approvals = [];
+  const generation = "sha256:" + "a".repeat(64);
+  const env = await setup(t, { checkPlanFolderApproval: (origin, folder) => {
+    approvals.push({ origin, folder });
+    return approved && (folder.wantGeneration === true ? generation : true);
+  } });
+  const folder = path.join(env.source, relativePath);
+  await mkdir(folder);
+  await grantAndCommit(env, { taskId, turnId, targetMode });
+  const proposal = { taskId, turnId, targetMode, completion: "dispatch", message: "Check backend",
+    extra: { project_folder: relativePath } };
+  const refused = await env.native({ ...proposal, callId: "call-unapproved-folder", intentId: "subtree_unapproved" });
+  assert.equal(refused?.success, false);
+  assert.equal(env.calls.sessions.length, 0);
+  approved = true;
+  const accepted = await env.native({ ...proposal, callId: "call-approved-folder", intentId: "subtree_approved" });
+  assertFolderDispatch(accepted);
+  assert.equal(env.calls.sessions[0]?.projectRoot, folder);
+  assert.deepEqual(approvals.filter(entry => entry.folder.wantGeneration !== true).at(-1), {
+    origin: { sourceThreadId: taskId, sourceTurnId: turnId },
+    folder: { relativePath, targetMode, agentKind: "pi", modelId: "model", effortId: "high" },
+  });
+});
+
+test("a trusted project folder sets the working directory without a sandbox mount", async (t) => {
+  const env = await setup(t, { trustedHost: true });
+  const relativePath = "backend";
+  const folder = path.join(env.source, relativePath);
+  await mkdir(folder);
+  const taskId = "01a00000-0000-7000-8000-000000000162";
+  const turnId = "turn-trusted-project-folder";
+  const targetMode = "read-only";
+  await grantAndCommit(env, { taskId, turnId, targetMode, projectFolder: relativePath, hostAccess: true });
+  const sent = await env.native({ taskId, turnId, targetMode, callId: "call-trusted-folder", completion: "dispatch",
+    message: "Inspect the backend", intentId: "trusted_project_folder" });
+  assertFolderDispatch(sent);
+  assert.equal(env.calls.sessions[0]?.projectRoot, folder);
+  assert.equal(env.calls.sessions[0]?.trustedHost, true);
+  assert.equal(env.calls.readOnlyMount, undefined);
+});
 
 async function onlyChild(env, conversationId) {
   const listed = await env.host.list({ conversationId, sessionState: "all" });
@@ -185,7 +290,10 @@ test("a read-write grant binds the owner's folder; the native writer runs on tha
   assert.equal(env.calls.sessions[0].target, env.folder);
   assert.equal(env.calls.sessions[0].projectRoot, env.folder);
   assert.equal(env.calls.prompts[0].target, env.folder);
-  const proof = await env.calls.prompts[0].verifier();
+  assert.equal(env.calls.prompts[0].liveError, null, "the verifier accepts the live grant and folder");
+  const proof = env.calls.prompts[0].liveProof;
+  // Once the owning call has ended its authority is retired: a later prompt cannot reuse it.
+  await assert.rejects(env.calls.prompts[0].verifier(), /assigned workspace authorization changed/);
   assert.equal(proof.checkoutPath, env.folder);
   assert.equal(proof.headCommit, execFileSync("git", ["-C", env.folder, "rev-parse", "HEAD"], { encoding: "utf8" }).trim());
 
@@ -345,7 +453,8 @@ test("a plain directory is a writable workspace with no Git metadata to bind", a
     targetMode: "current-branch", writeScope: { prefixes: ["."] }, intentId: "intent_plain" });
   assert.equal(sent.success, true, JSON.stringify(sent));
   assert.equal(env.calls.prompts[0].target, env.plain);
-  const proof = await env.calls.prompts[0].verifier();
+  assert.equal(env.calls.prompts[0].liveError, null);
+  const proof = env.calls.prompts[0].liveProof;
   assert.equal(proof.headCommit, null);
   assert.equal(proof.gitDirectory, null);
   assert.equal(await readFile(path.join(env.plain, "notes.txt"), "utf8"), "keep this\n");
@@ -370,10 +479,12 @@ test("a grant is refused when its access does not match its target, or when the 
 test("a writer's folder is never supplied by an owner-direct send without a grant", async (t) => {
   const env = await setup(t);
   const sent = await env.host.commitOwnerDirectSend({ conversationId: PARENT_B, agentKind: "pi", message: "no grant",
-    targetMode: "current-branch", acknowledgedDirectBranch: true, agentConfig: { kind: "pi", modelId: "model", effortId: "high",
+    // The fixture adapter now has a direct-branch role, so only the missing
+    // acknowledgement keeps this ungranted send from reaching the folder.
+    targetMode: "current-branch", acknowledgedDirectBranch: false, agentConfig: { kind: "pi", modelId: "model", effortId: "high",
       catalogRevision: CATALOG, runtimeRevision: RUNTIME }, projectRoot: env.folder });
   assert.notEqual(sent.ok, true);
-  assert.match(String(sent.error), /unavailable or not acknowledged|granted workspace folder/);
+  assert.match(String(sent.error), /unavailable or not acknowledged|granted workspace folder|explicit direct-branch acknowledgement/);
   assert.equal(env.calls.sessions.length, 0);
 });
 
@@ -405,7 +516,304 @@ test("a granted writer resumes on its own folder, and its resumed prompt is boun
   assert.equal(resumed.success, true, JSON.stringify(resumed));
   const last = env.calls.prompts.at(-1);
   assert.equal(last.target, env.folder);
-  const proof = await last.verifier();
+  assert.equal(last.liveError, null);
+  const proof = last.liveProof;
   assert.equal(proof.checkoutPath, env.folder);
   assert.equal((await env.record(child.childId)).assignedWorkspace.path, env.folder);
+});
+
+
+test("a folder approval replaced before dispatch refuses the send, even when another row still matches", async (t) => {
+  const taskId = "01a00000-0000-7000-8000-000000000170";
+  const turnId = "turn-folder-generation";
+  const targetMode = "read-only";
+  let generationCalls = 0;
+  const env = await setup(t, { checkPlanFolderApproval: (origin, folder) => {
+    // The exact tuple stays approved in every row, but a revised plan and a
+    // fresh decision change the generation after admission.
+    if (folder.wantGeneration !== true) return true;
+    generationCalls += 1;
+    return "sha256:" + (generationCalls === 1 ? "a" : "b").repeat(64);
+  } });
+  await mkdir(path.join(env.source, "backend"));
+  await grantAndCommit(env, { taskId, turnId, targetMode });
+  const sent = await env.native({ taskId, turnId, targetMode, callId: "call-generation", completion: "dispatch",
+    message: "Check backend", intentId: "folder_generation", extra: { project_folder: "backend" } });
+  assert.equal(sent?.success, false, "a different approval generation never authorizes the earlier admission");
+  assert.equal(env.calls.prompts.length, 0, "no prompt reaches the provider");
+  assert.ok(generationCalls >= 2, "the generation was compared again before contact");
+});
+
+async function scopedIsolatedChild(t, taskId) {
+  const env = await setup(t);
+  const relativePath = "packages/backend";
+  const folder = path.join(env.source, relativePath);
+  await mkdir(folder, { recursive: true });
+  await writeFile(path.join(folder, "service.txt"), "backend\n");
+  execFileSync("git", ["-C", env.source, "add", relativePath]);
+  execFileSync("git", ["-C", env.source, ...GIT, "commit", "-qm", "Project subtree fixture"]);
+  await grantAndCommit(env, { taskId, turnId: "turn-scoped-1", projectFolder: relativePath, targetMode: "isolated-worktree" });
+  const sent = await env.native({ taskId, turnId: "turn-scoped-1", callId: "call-scoped-1", message: "first",
+    targetMode: "isolated-worktree", intentId: "scoped_first", writeScope: { prefixes: ["service.txt"] } });
+  assertFolderDispatch(sent);
+  const child = await onlyChild(env, taskId);
+  return { env, child, folder, leaf: env.calls.sessions[0].target };
+}
+
+test("a scoped isolated child stays active through read, list, a writer commit and a same-child follow-up", async (t) => {
+  const taskId = "01a00000-0000-7000-8000-000000000171";
+  const { env, child, leaf } = await scopedIsolatedChild(t, taskId);
+  const afterList = await env.record(child.childId);
+  assert.equal(afterList.worktree.scopeKind, "scoped-isolated");
+  assert.equal(afterList.worktree.lifecycleState, "active", "listing never invalidates a healthy scoped snapshot");
+  const read = await env.host.codexRead({ conversationId: taskId, sourceThreadId: taskId, sourceTurnId: "turn-scoped-1",
+    sourceHostId: "local", sourceCallId: "read-scoped-1", childId: child.childId });
+  assert.equal((await env.record(child.childId)).worktree.lifecycleState, "active", JSON.stringify(read?.error ?? null));
+  // The writer commits inside its own leaf; the baseline is its synthetic root, not the parent commit.
+  await writeFile(path.join(leaf, "result.txt"), "done\n");
+  execFileSync("git", ["-C", leaf, "add", "result.txt"]);
+  execFileSync("git", ["-C", leaf, ...GIT, "commit", "-qm", "result"]);
+  await env.host.list({ conversationId: taskId, sessionState: "all" });
+  assert.equal((await env.record(child.childId)).worktree.lifecycleState, "active");
+  await grantAndCommit(env, { taskId, turnId: "turn-scoped-2", projectFolder: "packages/backend", targetMode: "isolated-worktree" });
+  const followUp = await env.native({ taskId, turnId: "turn-scoped-2", callId: "call-scoped-2", message: "second",
+    targetMode: "isolated-worktree", intentId: "scoped_second", writeScope: { prefixes: ["service.txt"] },
+    extra: { child_id: child.childId } });
+  assert.equal(followUp?.success, true, JSON.stringify(followUp));
+  assert.equal(env.calls.prompts.at(-1).target, leaf, "the follow-up runs in the same independent snapshot");
+  await assert.rejects(readFile(path.join(leaf, "README.md")), { code: "ENOENT" });
+  assert.equal((await env.record(child.childId)).worktree.scopedHead.length >= 40, true, "baseline is the recorded synthetic root");
+});
+
+test("a scoped current-branch folder resumes only on its unchanged plain leaf", async (t) => {
+  const env = await setup(t);
+  const relativePath = "packages/leaf";
+  const leaf = path.join(env.source, relativePath);
+  await mkdir(leaf, { recursive: true });
+  await writeFile(path.join(leaf, "work.txt"), "leaf\n");
+  const taskId = "01a00000-0000-7000-8000-000000000172";
+  await grantAndCommit(env, { taskId, turnId: "turn-leaf-1", projectFolder: relativePath, targetMode: "current-branch" });
+  env.calls.failNextPrompt = true;
+  await env.native({ taskId, turnId: "turn-leaf-1", callId: "call-leaf-1", message: "first, then fail",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "leaf_first" });
+  const child = await onlyChild(env, taskId);
+  assert.equal(child.status, "failed");
+  await grantAndCommit(env, { taskId, turnId: "turn-leaf-2", projectFolder: relativePath, targetMode: "current-branch" });
+  const resumed = await env.native({ taskId, turnId: "turn-leaf-2", callId: "call-leaf-2", message: "resume",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "leaf_second",
+    extra: { resume_child_id: child.childId } });
+  assert.equal(resumed?.success, true, JSON.stringify(resumed));
+  assert.equal(env.calls.prompts.at(-1).target, leaf);
+  // A replaced leaf is refused rather than rebaselined.
+  env.calls.failNextPrompt = true;
+  await env.native({ taskId, turnId: "turn-leaf-2", callId: "call-leaf-3", message: "fail again",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "leaf_third",
+    extra: { child_id: child.childId } });
+  await rm(leaf, { recursive: true });
+  await mkdir(leaf);
+  await grantAndCommit(env, { taskId, turnId: "turn-leaf-3", projectFolder: relativePath, targetMode: "current-branch" });
+  const promptsBeforeReplaced = env.calls.prompts.length;
+  const replaced = await env.native({ taskId, turnId: "turn-leaf-3", callId: "call-leaf-4", message: "resume replaced",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "leaf_fourth",
+    extra: { resume_child_id: child.childId } });
+  assert.equal(replaced?.success, false, "a replaced leaf never resumes");
+  assert.equal(env.calls.prompts.length, promptsBeforeReplaced, "a replaced leaf refusal makes no provider call");
+  assert.equal(typeof replaced?.contentItems?.[0]?.text, "string");
+  assert.ok(replaced.contentItems[0].text.length > 0, "the refusal states a reason");
+});
+
+test("a follow-up to a saved current-checkout folder writer keeps its saved folder under a sibling grant, and an owner send needs its own confirmation", async (t) => {
+  const env = await setup(t);
+  for (const name of ["packages/one", "packages/two"]) {
+    await mkdir(path.join(env.source, name), { recursive: true });
+    await writeFile(path.join(env.source, name, "work.txt"), `${name}\n`);
+  }
+  const taskId = "01a00000-0000-7000-8000-000000000177";
+  await grantAndCommit(env, { taskId, turnId: "turn-sib-1", projectFolder: "packages/one", targetMode: "current-branch" });
+  const first = await env.native({ taskId, turnId: "turn-sib-1", callId: "call-sib-1", message: "first",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "sib_first" });
+  assert.equal(first?.success, true, JSON.stringify(first));
+  const child = await onlyChild(env, taskId);
+  const savedFolder = path.join(env.source, "packages/one");
+  await grantAndCommit(env, { taskId, turnId: "turn-sib-2", projectFolder: "packages/two", targetMode: "current-branch" });
+  const followUp = await env.native({ taskId, turnId: "turn-sib-2", callId: "call-sib-2", message: "sibling grant",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "sib_second",
+    extra: { child_id: child.childId } });
+  assert.equal(followUp?.success, true, JSON.stringify(followUp));
+  assert.equal(env.calls.prompts.at(-1).target, savedFolder, "the saved folder, not the sibling, is the working directory");
+});
+
+test("a saved scoped folder child is refused before contact under another project root", async (t) => {
+  const env = await setup(t);
+  await mkdir(path.join(env.source, "packages/one"), { recursive: true });
+  await writeFile(path.join(env.source, "packages/one", "work.txt"), "one\n");
+  const other = path.join(path.dirname(env.source), "other-project");
+  await mkdir(path.join(other, "packages/two"), { recursive: true });
+  await writeFile(path.join(other, "packages/two", "work.txt"), "two\n");
+  execFileSync("git", ["-C", other, "init", "-q", "-b", "main"]);
+  execFileSync("git", ["-C", other, "add", "."]);
+  execFileSync("git", ["-C", other, ...GIT, "commit", "-qm", "Other project"]);
+  const taskId = "01a00000-0000-7000-8000-000000000180";
+  await grantAndCommit(env, { taskId, turnId: "turn-root-1", projectFolder: "packages/one", targetMode: "current-branch" });
+  const first = await env.native({ taskId, turnId: "turn-root-1", callId: "call-root-1", message: "first",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "root_first" });
+  assert.equal(first?.success, true, JSON.stringify(first));
+  const child = await onlyChild(env, taskId);
+  const prompts = env.calls.prompts.length;
+  await grantAndCommit(env, { taskId, turnId: "turn-root-2", projectRoot: other, projectFolder: "packages/two", targetMode: "current-branch" });
+  const followUp = await env.native({ taskId, turnId: "turn-root-2", callId: "call-root-2", message: "after root switch",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "root_second", projectRoot: other,
+    extra: { child_id: child.childId } });
+  assert.equal(followUp?.success, false);
+  const body = JSON.parse(followUp.contentItems[0].text);
+  assert.equal(body.delivery, "not-dispatched");
+  assert.match(body.error, /different project/);
+  assert.equal(env.calls.prompts.length, prompts, "the refused follow-up makes no provider call");
+});
+
+test("a folder grant confirms an owner follow-up to its own saved folder writer and never to a sibling's", async (t) => {
+  const env = await setup(t);
+  for (const name of ["packages/one", "packages/two"]) {
+    await mkdir(path.join(env.source, name), { recursive: true });
+    await writeFile(path.join(env.source, name, "work.txt"), `${name}\n`);
+  }
+  const taskId = "01a00000-0000-7000-8000-000000000178";
+  await grantAndCommit(env, { taskId, turnId: "turn-own-1", projectFolder: "packages/one", targetMode: "current-branch" });
+  const first = await env.native({ taskId, turnId: "turn-own-1", callId: "call-own-1", message: "first",
+    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "own_first" });
+  assert.equal(first?.success, true, JSON.stringify(first));
+  const child = await onlyChild(env, taskId);
+  const ownerSend = (message) => env.host.commitOwnerDirectSend({ conversationId: taskId, agentKind: "pi", message,
+    targetMode: "current-branch", childId: child.childId, projectRoot: env.source,
+    agentConfig: { kind: "pi", modelId: "model", effortId: "high", catalogRevision: CATALOG, runtimeRevision: RUNTIME } });
+  const prompts = env.calls.prompts.length;
+  await grantAndCommit(env, { taskId, turnId: "turn-own-2", projectFolder: "packages/two", targetMode: "current-branch" });
+  const sibling = await ownerSend("sibling grant");
+  assert.notEqual(sibling.ok, true, "a sibling folder grant does not confirm the saved checkout");
+  assert.match(String(sibling.error), /explicit direct-branch acknowledgement/);
+  assert.equal(env.calls.prompts.length, prompts, "the refused owner follow-up makes no provider call");
+  await grantAndCommit(env, { taskId, turnId: "turn-own-3", projectFolder: "packages/one", targetMode: "current-branch" });
+  const same = await ownerSend("own grant");
+  assert.equal(same.ok, true, JSON.stringify(same));
+});
+
+test("an exact replay of a scoped send returns its recorded receipt instead of an intent conflict", async (t) => {
+  const env = await setup(t);
+  const relativePath = "packages/backend";
+  await mkdir(path.join(env.source, relativePath), { recursive: true });
+  await writeFile(path.join(env.source, relativePath, "service.txt"), "backend\n");
+  execFileSync("git", ["-C", env.source, "add", "packages"]);
+  execFileSync("git", ["-C", env.source, ...GIT, "commit", "-qm", "Replay fixture"]);
+  const taskId = "01a00000-0000-7000-8000-000000000181";
+  await grantAndCommit(env, { taskId, turnId: "turn-replay", projectFolder: relativePath, targetMode: "isolated-worktree" });
+  const send = (callId) => env.native({ taskId, turnId: "turn-replay", callId, message: "same task",
+    targetMode: "isolated-worktree", writeScope: { prefixes: ["service.txt"] }, intentId: "scoped_replay" });
+  const first = await send("call-replay-1");
+  assert.equal(first?.success, true, JSON.stringify(first));
+  const sessions = env.calls.sessions.length, prompts = env.calls.prompts.length;
+  const replay = await send("call-replay-2");
+  const text = JSON.stringify(replay);
+  assert.equal(text.includes("conflict"), false, "an identical replay is not a conflicting intent");
+  assert.equal(env.calls.sessions.length, sessions, "a replay starts no second session");
+  assert.equal(env.calls.prompts.length, prompts, "a replay sends no second prompt");
+});
+
+test("filesystem inputs are refused in a project-folder scope with a typed pre-contact code", async (t) => {
+  // Working inputs resolve against the whole parent checkout through staging,
+  // harness verification and the trusted-host launch check, so a folder scope
+  // does not support them; only owned artifacts may cross that boundary.
+  const env = await setup(t);
+  const relativePath = "packages/backend";
+  await mkdir(path.join(env.source, relativePath), { recursive: true });
+  await mkdir(path.join(env.source, "packages/other"), { recursive: true });
+  await writeFile(path.join(env.source, relativePath, "service.txt"), "backend\n");
+  await writeFile(path.join(env.source, "packages/other", "secret.txt"), "sibling\n");
+  execFileSync("git", ["-C", env.source, "add", "packages"]);
+  execFileSync("git", ["-C", env.source, ...GIT, "commit", "-qm", "Inputs fixture"]);
+  const taskId = "01a00000-0000-7000-8000-000000000179";
+  await grantAndCommit(env, { taskId, turnId: "turn-inputs", projectFolder: relativePath, targetMode: "isolated-worktree" });
+  for (const [name, source] of [["sibling", "packages/other/secret.txt"], ["in-scope", "packages/backend/service.txt"]]) {
+    const refused = await env.native({ taskId, turnId: "turn-inputs", callId: `call-inputs-${name}`, message: "use the input",
+      targetMode: "isolated-worktree", writeScope: { prefixes: ["service.txt"] }, intentId: `inputs_${name}`,
+      extra: { inputs: [{ source, destination: "copied.txt", purpose: "working-baseline" }] } });
+    assert.equal(refused?.success, false, name);
+    const body = JSON.parse(refused.contentItems[0].text);
+    assert.equal(body.code, "inputs-outside-project-folder", name);
+    assert.equal(body.delivery, "not-dispatched", name);
+    assert.equal(env.calls.sessions.length, 0, `${name} input refusal must precede any session`);
+  }
+});
+
+test("an owner one-click start with a committed folder reaches the adapter with the granted subtree", async (t) => {
+  const env = await setup(t);
+  const relativePath = "backend";
+  const folder = path.join(env.source, relativePath);
+  await mkdir(folder);
+  const taskId = "01a00000-0000-7000-8000-000000000173";
+  await grantAndCommit(env, { taskId, turnId: "turn-one-click", projectFolder: relativePath, targetMode: "read-only" });
+  const started = await env.host.startGrantedChild({ conversationId: taskId, agentKind: "pi",
+    message: "Inspect backend", idempotencyKey: "one-click-folder-1" });
+  assert.equal(started?.ok, true, JSON.stringify(started?.error ?? started?.code ?? null));
+  assert.equal(env.calls.sessions[0]?.projectRoot, folder);
+  assert.equal(started.json?.grantedStart?.projectFolder?.relativePath, relativePath);
+  const grantView = await env.host.codexGrant({ conversationId: taskId, sourceThreadId: taskId, sourceTurnId: "turn-one-click", sourceHostId: "local" });
+  assert.equal(grantView.json.agents[0].projectFolder.relativePath, relativePath, "the grant read names its effective folder");
+});
+
+for (const targetMode of ["isolated-worktree", "current-branch"]) test(`an owner one-click ${targetMode} start with a committed folder is confined to the granted subtree`, async (t) => {
+  const env = await setup(t);
+  const relativePath = "backend";
+  const folder = path.join(env.source, relativePath);
+  await mkdir(folder);
+  await writeFile(path.join(folder, "service.txt"), "backend\n");
+  await writeFile(path.join(env.source, "README.md"), "outside\n").catch(() => {});
+  execFileSync("git", ["-C", env.source, "add", "."]);
+  execFileSync("git", ["-C", env.source, ...GIT, "commit", "-qm", "One-click folder fixture"]);
+  const taskId = `01a00000-0000-7000-8000-00000000018${targetMode === "current-branch" ? 2 : 1}`;
+  await grantAndCommit(env, { taskId, turnId: "turn-one-click-w", projectFolder: relativePath, targetMode });
+  const started = await env.host.startGrantedChild({ conversationId: taskId, agentKind: "pi",
+    message: "Edit backend", idempotencyKey: `one-click-${targetMode}`,
+    ...(targetMode === "current-branch" ? { acknowledgedDirectBranch: false } : {}) });
+  assert.equal(started?.ok, true, JSON.stringify(started?.error ?? started?.code ?? null));
+  assert.equal(started.json?.grantedStart?.projectFolder?.relativePath, relativePath);
+  const session = env.calls.sessions[0];
+  if (targetMode === "isolated-worktree") {
+    assert.notEqual(session.target, folder);
+    assert.equal(await readFile(path.join(session.target, "service.txt"), "utf8"), "backend\n");
+    await assert.rejects(readFile(path.join(session.target, "README.md")), { code: "ENOENT" });
+  } else {
+    assert.equal(session.target, folder);
+  }
+});
+
+test("resuming a scoped isolated child is refused before any checkout state changes", async (t) => {
+  const taskId = "01a00000-0000-7000-8000-000000000174";
+  const { env, child, leaf } = await scopedIsolatedChild(t, taskId);
+  env.calls.failNextPrompt = true;
+  await env.native({ taskId, turnId: "turn-scoped-1", callId: "call-scoped-fail", message: "fail now",
+    targetMode: "isolated-worktree", intentId: "scoped_fail", writeScope: { prefixes: ["service.txt"] },
+    extra: { child_id: child.childId } });
+  const before = JSON.stringify((await env.record(child.childId)).worktree);
+  await grantAndCommit(env, { taskId, turnId: "turn-scoped-3", projectFolder: "packages/backend", targetMode: "isolated-worktree" });
+  const resumed = await env.native({ taskId, turnId: "turn-scoped-3", callId: "call-scoped-resume", message: "resume",
+    targetMode: "isolated-worktree", intentId: "scoped_resume", writeScope: { prefixes: ["service.txt"] },
+    extra: { resume_child_id: child.childId } });
+  assert.equal(resumed?.success, false);
+  assert.equal(JSON.stringify((await env.record(child.childId)).worktree), before, "the checkout record is untouched");
+  assert.equal((await lstat(leaf)).isDirectory(), true, "the checkout stays for recovery");
+});
+
+test("a follow-up keeps its child's saved scope when a later turn grants a different project folder", async (t) => {
+  const env = await setup(t);
+  await mkdir(path.join(env.source, "backend"));
+  const taskId = "01a00000-0000-7000-8000-000000000175";
+  await grantAndCommit(env, { taskId, turnId: "turn-unscoped-1", targetMode: "read-only" });
+  const first = await env.native({ taskId, turnId: "turn-unscoped-1", callId: "call-unscoped-1", message: "first",
+    targetMode: "read-only", completion: "dispatch", intentId: "unscoped_first" });
+  assert.equal(first?.success, true, JSON.stringify(first));
+  const child = await onlyChild(env, taskId);
+  await grantAndCommit(env, { taskId, turnId: "turn-unscoped-2", projectFolder: "backend", targetMode: "read-only" });
+  const followUp = await env.native({ taskId, turnId: "turn-unscoped-2", callId: "call-unscoped-2", message: "second",
+    targetMode: "read-only", completion: "dispatch", intentId: "unscoped_second", extra: { child_id: child.childId } });
+  assert.equal(followUp?.success, true, "the later grant's folder must not refuse an unscoped child's follow-up");
 });

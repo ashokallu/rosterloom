@@ -1066,3 +1066,34 @@ test("Terra F-002 keeps and repairs the IPC adapter when it shares the composer 
   assert.equal(applyAcpHostRendererBridgePatch(root).changed, 0);
   assert.equal(fs.readFileSync(shared, "utf8"), applied);
 });
+
+test("chooseFolder forwards exact scope and returns only validated picks", async () => {
+  const { bridge, calls } = installBridge((route, params) => {
+    if (route === ROUTES.chooseFolder) {
+      if (params.kind === "workspace" && params.defaultPath === "/picked-start") {
+        return { ok: true, json: { canceled: false, path: "/picked", kind: "workspace", valid: true } };
+      }
+      if (params.kind === "report") return { ok: true, json: { canceled: true, path: null } };
+      return { ok: false, error: "The picked folder could not be validated" };
+    }
+    return { ok: false, error: "unexpected fixture route" };
+  });
+  const picked = await bridge.chooseFolder({ conversationId: "task", kind: "workspace",
+    workspace: { path: "/old", access: "read-only" }, projectRoot: "/proj", defaultPath: "/picked-start" });
+  // The bridge result is built inside the VM, so compare across the context
+  // boundary through JSON (strict equality would fail on prototypes alone).
+  assert.deepEqual(JSON.parse(JSON.stringify(picked)), { canceled: false, path: "/picked", kind: "workspace", valid: true });
+  const forwarded = calls.filter(call => call.route === ROUTES.chooseFolder);
+  assert.equal(forwarded.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(forwarded[0].params)), { conversationId: "task", kind: "workspace",
+    workspace: { path: "/old", access: "read-only" }, projectRoot: "/proj", defaultPath: "/picked-start" });
+  assert.deepEqual(calls.filter(call => [ROUTES.prepareGrant, ROUTES.grantCommit].includes(call.route)), []);
+  await bridge.chooseFolder({ kind: "workspace", projectRoot: "/proj", projectFolder: true });
+  assert.equal(calls.filter(call => call.route === ROUTES.chooseFolder).at(-1).params.projectFolder, true,
+    "a project subfolder pick asks the host for the binder's checks");
+  assert.deepEqual(JSON.parse(JSON.stringify(await bridge.chooseFolder({ kind: "report" }))), { canceled: true });
+  assert.match((await bridge.chooseFolder({ kind: "workspace" })).error, /could not be validated/);
+  const malformed = await bridge.chooseFolder({ kind: "other" });
+  assert.match(malformed.error, /workspace or report/);
+  assert.equal(calls.filter(call => call.route === ROUTES.chooseFolder).length, 4);
+});

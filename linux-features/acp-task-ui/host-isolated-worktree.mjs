@@ -6,10 +6,11 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, mkdir, open, readlink, realpath, rename, rm, rmdir, stat, unlink } from "node:fs/promises";
+import { access, lstat, mkdir, open, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { openVerifiedRoot, openVerifiedRelative } from "./host-input-staging.mjs";
+import { verifyProjectFolderForLaunch } from "./host-project-folder.mjs";
 import { normalizeWriteScope } from "./host-release-contracts.mjs";
 
 const execFile = promisify(execFileCallback);
@@ -384,7 +385,10 @@ export async function createIsolatedWorktree({ rootDir, childId, sourcePath, bas
 
 export async function verifyRecordedIsolatedWorktree({ rootDir, childId, creatorChildId, sourcePath, sourceBranch,
   baseHead, branch, worktreePath, expectedRootIdentity = null, expectedGitIdentity = null,
-  expectedObjectsIdentity = null }) {
+  expectedObjectsIdentity = null, scopeKind = undefined }) {
+  // A scoped snapshot has independent history; the full-clone ancestry proof
+  // can never accept it, so fail closed rather than mis-verify.
+  if (scopeKind !== undefined) fail("SCOPED_VERIFIER_REQUIRED", "a scoped isolated checkout needs the scoped verifier");
   const root = absolute(rootDir, "child-task root");
   if (typeof childId !== "string" || !CHILD_ID.test(childId)) fail("INVALID_INPUT", "childId is malformed");
   if (creatorChildId !== undefined && creatorChildId !== null &&
@@ -434,7 +438,12 @@ export async function verifyRecordedIsolatedWorktree({ rootDir, childId, creator
 // interrupted operation until its retained Git stash is reconciled.
 export async function refreshRecordedIsolatedWorktree({ rootDir, childId, creatorChildId, sourcePath, sourceBranch,
   baseHead, branch, worktreePath, rootIdentity, gitIdentity, objectsIdentity, targetHead,
-  assertCurrent = () => {}, recordRefresh = async () => {} }) {
+  assertCurrent = () => {}, recordRefresh = async () => {},
+  projectFolder, relativePath, subtreeOid, scopedHead, scopeKind }) {
+  if (scopeKind === "scoped-isolated" || projectFolder !== undefined || relativePath !== undefined ||
+      subtreeOid !== undefined || scopedHead !== undefined) {
+    fail("SCOPED_REFRESH_UNSUPPORTED", "refresh of a scoped isolated worktree is explicitly unsupported; there is no fallback to the ordinary full clone");
+  }
   if (typeof targetHead !== "string" || !SHA.test(targetHead) || typeof assertCurrent !== "function" ||
       typeof recordRefresh !== "function")
     fail("INVALID_INPUT", "workspace refresh requires an exact source commit and current authority");
@@ -624,7 +633,15 @@ export async function refreshRecordedIsolatedWorktree({ rootDir, childId, creato
 }
 
 export async function reuseRecordedIsolatedWorktree({ rootDir, childId, creatorChildId, reusedFromChildId, resumeSameChild = false,
-  ownerEpoch, sourcePath, sourceBranch, baseHead, branch, worktreePath, rootIdentity, gitIdentity, objectsIdentity }) {
+  ownerEpoch, sourcePath, sourceBranch, baseHead, branch, worktreePath, rootIdentity, gitIdentity, objectsIdentity,
+  projectFolder, relativePath, subtreeOid, scopedHead, scopeKind }) {
+  if (scopeKind === "scoped-isolated" || projectFolder !== undefined || relativePath !== undefined ||
+      subtreeOid !== undefined || scopedHead !== undefined) {
+    fail("SCOPED_REUSE_UNSUPPORTED", "reuse of a scoped isolated worktree is explicitly unsupported; scoped reuse requires a separate scoped verify and is not a fallback to the ordinary full clone");
+  }
+  if (isScopedRecord({ scopeKind, projectFolder, relativePath, subtreeOid, scopedHead })) {
+    fail("SCOPED_REUSE_UNSUPPORTED", "reuse of a scoped isolated worktree is explicitly unsupported");
+  }
   if (typeof childId !== "string" || !CHILD_ID.test(childId)) fail("INVALID_INPUT", "childId is malformed");
   if (typeof creatorChildId !== "string" || !CHILD_ID.test(creatorChildId)) {
     fail("INVALID_INPUT", "creatorChildId is malformed");
@@ -667,11 +684,14 @@ export async function removeCreatedIsolatedWorktree(created, { rootDir } = {}) {
   if (created === null || typeof created !== "object" || Array.isArray(created)) {
     fail("INVALID_INPUT", "created isolated worktree receipt is required");
   }
-  const verified = await verifyRecordedIsolatedWorktree({ rootDir, childId: created.childId,
+  const verifyCreated = created.scopeKind === "scoped-isolated" ? verifyRecordedScopedIsolatedWorktree : verifyRecordedIsolatedWorktree;
+  const verified = await verifyCreated({ rootDir, childId: created.childId,
     sourcePath: created.sourcePath, sourceBranch: created.sourceBranch,
     baseHead: created.baseHead, branch: created.branch,
     worktreePath: created.worktreePath, expectedRootIdentity: created.rootIdentity ?? null,
-    expectedGitIdentity: created.gitIdentity ?? null, expectedObjectsIdentity: created.objectsIdentity ?? null });
+    expectedGitIdentity: created.gitIdentity ?? null, expectedObjectsIdentity: created.objectsIdentity ?? null,
+    ...(created.scopeKind === "scoped-isolated" ? { projectFolder: created.projectFolder ?? null,
+      expectedScopedHead: created.scopedHead ?? null, expectedSubtreeOid: created.subtreeOid ?? null } : {}) });
   await rm(verified.path, { recursive: true, force: false });
   return Object.freeze({ removed: verified.path });
 }
@@ -688,7 +708,11 @@ export async function removeRecordedIsolatedWorktree(record, { rootDir } = {}) {
   if (record.worktree.creatorChildId != null && record.worktree.creatorChildId !== record.childId) {
     fail("CLEANUP_UNAUTHORIZED", "a reused checkout cannot be removed through a successor alias");
   }
-  const verified = await verifyRecordedIsolatedWorktree({ rootDir, childId: record.childId,
+  const scopedRecord = record.worktree.scopeKind === "scoped-isolated";
+  const verifyRecord = scopedRecord ? verifyRecordedScopedIsolatedWorktree : verifyRecordedIsolatedWorktree;
+  const verified = await verifyRecord({ rootDir, childId: record.childId,
+    ...(scopedRecord ? { projectFolder: record.worktree.projectFolder ?? null,
+      expectedScopedHead: record.worktree.scopedHead ?? null, expectedSubtreeOid: record.worktree.subtreeOid ?? null } : {}),
     creatorChildId: record.worktree.creatorChildId,
     sourcePath: record.worktree.sourcePath, sourceBranch: record.worktree.sourceBranch,
     baseHead: record.worktree.baseHead,
@@ -1051,6 +1075,15 @@ export async function migrateIsolatedWorktreeChanges({
   scopePrefixes = null,
   limits = {},
 } = {}) {
+  if (isScopedRecord({ oldWorktree, freshWorktree })) {
+    fail("SCOPED_MIGRATION_UNSUPPORTED", "handoff of a scoped isolated worktree via migration is explicitly unsupported; there is no fallback to the ordinary full clone");
+  }
+  if (oldWorktree && (oldWorktree.scopeKind === "scoped-isolated" || oldWorktree.projectFolder !== undefined || oldWorktree.relativePath !== undefined || oldWorktree.subtreeOid !== undefined)) {
+    fail("SCOPED_MIGRATION_UNSUPPORTED", "handoff of a scoped isolated worktree is explicitly unsupported");
+  }
+  if (freshWorktree && (freshWorktree.scopeKind === "scoped-isolated" || freshWorktree.projectFolder !== undefined || freshWorktree.relativePath !== undefined || freshWorktree.subtreeOid !== undefined)) {
+    fail("SCOPED_MIGRATION_UNSUPPORTED", "handoff of a scoped isolated worktree is explicitly unsupported");
+  }
   const root = absolute(rootDir, "child-task root");
   const worktrees = await worktreesRoot(root);
   if (!oldWorktree || typeof oldWorktree !== "object" || !freshWorktree || typeof freshWorktree !== "object") {
@@ -1379,4 +1412,744 @@ export async function migrateIsolatedWorktreeChanges({
     migratedCount: migratedFiles.length + deletedFiles.length,
     migrationDigest,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Scoped isolated-worktree mechanism
+//
+// A scoped isolated worktree materializes only the tracked files of a single
+// directory inside the real source checkout at a pinned revision. The files
+// are laid flat at the root of a new, independently-owned Git repository whose
+// object store contains only that subtree. There is no clone of the parent
+// repository, no remote to the source, no alternates, and no embedded parent
+// history.
+//
+// Contract dependency note: the optional `projectFolder` binding
+// ({ relativePath, projectRoot, rootIdentity, identity }) originates from a
+// host-owned folder binder. Reverify the directory identities against the
+// pinned source before constructing or reopening the isolated snapshot.
+//
+// Durable metadata returned by `createScopedIsolatedWorktree` (frozen) and
+// accepted by `verifyRecordedScopedIsolatedWorktree`:
+//   - scopeKind: "scoped-isolated"
+//   - sourcePath, sourceBranch, baseHead, subtreeOid, relativePath, projectRoot
+//   - childId, branch
+//   - worktreePath, gitDir, objectDirectory, refDirectory
+//   - rootIdentity, gitIdentity, objectsIdentity
+//   - scopedHead (synthetic isolated commit)
+//   - fileCount
+//
+// Reuse, refresh and handoff for scoped checkouts are explicitly unsupported:
+// `reuseRecordedIsolatedWorktree`, `refreshRecordedIsolatedWorktree` and
+// `migrateIsolatedWorktreeChanges` fail closed when invoked with a scoped
+// record instead of widening `verifyRecordedIsolatedWorktree` to accept it.
+// There is no fallback to the ordinary full-clone path.
+
+function isSafeScopedRelative(rel) {
+  if (typeof rel !== "string" || rel.length === 0 || rel.length > 512) return false;
+  if (rel.includes("\\") || rel.includes("\0") || rel.includes("\r") || rel.includes("\n")) return false;
+  if (path.posix.isAbsolute(rel)) return false;
+  if (rel.endsWith("/") || rel.startsWith("./") || rel.startsWith("/")) return false;
+  const parts = rel.split("/");
+  for (const part of parts) {
+    if (part.length === 0 || part === "." || part === "..") return false;
+    if (part.toLowerCase() === ".git") return false;
+  }
+  return true;
+}
+
+function isSymlinkTargetSafe(flatPath, target) {
+  if (typeof target !== "string" || target.length === 0 || target.length > 512) return false;
+  if (target.includes("\0") || target.includes("\r") || target.includes("\n") || target.includes("\\")) return false;
+  if (path.posix.isAbsolute(target)) return false;
+  const linkDir = path.posix.dirname(flatPath);
+  const joined = path.posix.normalize(path.posix.join(linkDir, target));
+  if (joined === ".." || joined.startsWith("../") || path.posix.isAbsolute(joined)) return false;
+  // A link may not point into the snapshot's own Git metadata (or name .git
+  // anywhere along the way), in any letter case.
+  if ([...target.split("/"), ...joined.split("/")].some(segment => segment.toLowerCase() === ".git")) return false;
+  return true;
+}
+
+// `live: false` is for a recorded snapshot. Its content is re-derived from the
+// pinned commit and its own scoped repository, so the live source folder is
+// provenance only: replacing or renaming it must not strand committed work.
+// Creation always uses the live check.
+async function scopedValidateProjectFolderBinding(projectFolder, sourceState, { live = true } = {}) {
+  if (projectFolder === undefined || projectFolder === null) {
+    // Allow explicit undefined to mean the caller omitted it in tests that do
+    // not exercise the binding, but production callers must supply it. Callers
+    // that omit it get a deterministic INVALID_SCOPE rather than a fallback.
+    fail("INVALID_SCOPE", "projectFolder binding is required for scoped isolated worktree");
+  }
+  if (typeof projectFolder !== "object" || Array.isArray(projectFolder)) {
+    fail("INVALID_SCOPE", "projectFolder binding is malformed");
+  }
+  if (projectFolder.schema === "acp-project-folder-v1") {
+    if (!isSafeScopedRelative(projectFolder.relativePath))
+      fail("INVALID_SCOPE", "projectFolder.relativePath does not select a subtree");
+    const verified = live ? await verifyProjectFolderForLaunch(projectFolder)
+      : { projectRoot: projectFolder.projectRoot };
+    if (verified.projectRoot !== sourceState.source)
+      fail("SOURCE_IDENTITY", "projectFolder.projectRoot does not match the pinned source checkout");
+    return projectFolder;
+  }
+  const { relativePath, projectRoot, rootIdentity, identity } = projectFolder;
+  if (typeof relativePath !== "string" || !isSafeScopedRelative(relativePath)) {
+    fail("INVALID_SCOPE", "projectFolder.relativePath is invalid or contains a .git alias or escape");
+  }
+  if (typeof projectRoot !== "string" || !path.isAbsolute(projectRoot)) {
+    fail("INVALID_SCOPE", "projectFolder.projectRoot must be absolute");
+  }
+  if (typeof rootIdentity !== "string" || !/^[0-9]+:[0-9]+$/.test(rootIdentity)) {
+    fail("INVALID_SCOPE", "projectFolder.rootIdentity is malformed");
+  }
+  if (typeof identity !== "string" || !/^[0-9]+:[0-9]+$/.test(identity)) {
+    fail("INVALID_SCOPE", "projectFolder.identity is malformed");
+  }
+  if (!live) {
+    if (projectRoot !== sourceState.source)
+      fail("SOURCE_IDENTITY", "projectFolder.projectRoot does not match the pinned source checkout");
+    return projectFolder;
+  }
+  // projectRoot must be the real source checkout toplevel, canonical.
+  let canonicalProjectRoot;
+  try {
+    canonicalProjectRoot = await realpath(projectRoot);
+  } catch {
+    fail("INVALID_SCOPE", "projectFolder.projectRoot is missing");
+  }
+  if (canonicalProjectRoot !== projectRoot) {
+    fail("INVALID_SCOPE", "projectFolder.projectRoot must be canonical");
+  }
+  if (canonicalProjectRoot !== sourceState.source) {
+    fail("SOURCE_IDENTITY", "projectFolder.projectRoot does not match the pinned source checkout");
+  }
+  let projectRootInfo;
+  try {
+    projectRootInfo = await lstat(projectRoot, { bigint: true });
+  } catch {
+    fail("INVALID_SCOPE", "projectFolder.projectRoot is missing");
+  }
+  if (!projectRootInfo.isDirectory() || projectRootInfo.isSymbolicLink()) {
+    fail("INVALID_SCOPE", "projectFolder.projectRoot must be a real directory");
+  }
+  if (`${projectRootInfo.dev}:${projectRootInfo.ino}` !== rootIdentity) {
+    fail("SOURCE_IDENTITY", "projectFolder.rootIdentity does not match the project root directory");
+  }
+  // Resolve scoped directory.
+  const scopedPath = path.join(projectRoot, relativePath);
+  // Containment (relativePath safe already, but double-check).
+  if (!scopedPath.startsWith(projectRoot + path.sep)) {
+    fail("INVALID_SCOPE", "projectFolder.relativePath escapes the project root");
+  }
+  let scopedInfo;
+  try {
+    scopedInfo = await lstat(scopedPath, { bigint: true });
+  } catch {
+    fail("INVALID_SCOPE", "scoped project folder does not exist at the pinned source");
+  }
+  if (!scopedInfo.isDirectory() || scopedInfo.isSymbolicLink()) {
+    fail("INVALID_SCOPE", "scoped project folder must be a real directory");
+  }
+  let canonicalScopedPath;
+  try {
+    canonicalScopedPath = await realpath(scopedPath);
+  } catch {
+    fail("INVALID_SCOPE", "scoped project folder is unreadable");
+  }
+  if (canonicalScopedPath !== scopedPath) {
+    fail("INVALID_SCOPE", "scoped project folder must be canonical");
+  }
+  if (`${scopedInfo.dev}:${scopedInfo.ino}` !== identity) {
+    fail("SOURCE_IDENTITY", "projectFolder.identity does not match the scoped directory");
+  }
+  try {
+    await lstat(path.join(scopedPath, ".git"));
+    fail("INVALID_SCOPE", "scoped subtree contains a .git alias");
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  return { relativePath, projectRoot: canonicalProjectRoot, scopedPath, rootIdentity, identity };
+}
+
+async function scopedGetSubtreeOid(sourcePath, baseHead, relativePath) {
+  let buffer;
+  try {
+    const result = await isolatedGit(sourcePath, ["ls-tree", "-z", baseHead, "--", `:(literal)${relativePath}`], { encoding: "buffer", maxBuffer: 1024 * 1024 });
+    buffer = result.stdout;
+  } catch {
+    fail("INVALID_SCOPE", "scoped subtree cannot be resolved at the pinned revision");
+  }
+  const records = splitZBuffer(buffer);
+  if (records.length !== 1) {
+    fail("INVALID_SCOPE", "scoped subtree not found at the pinned revision");
+  }
+  const record = records[0];
+  const tab = record.indexOf("\t");
+  if (tab <= 0) fail("INVALID_SCOPE", "scoped subtree ls-tree record is malformed");
+  const meta = record.slice(0, tab).split(" ");
+  if (meta.length !== 3) fail("INVALID_SCOPE", "scoped subtree ls-tree metadata is malformed");
+  const [mode, type, oid] = meta;
+  const name = record.slice(tab + 1);
+  if (type !== "tree" || mode !== "040000") {
+    fail("SCOPE_NOT_DIRECTORY", "scoped subtree is not a tracked directory at the pinned revision");
+  }
+  if (!SHA.test(oid)) fail("INVALID_SCOPE", "scoped subtree OID is invalid");
+  if (name !== relativePath) {
+    fail("INVALID_SCOPE", "scoped subtree name mismatch");
+  }
+  return oid;
+}
+
+async function scopedLsTreeEntries(sourcePath, subtreeOid) {
+  const map = await lsTreeMap(sourcePath, subtreeOid);
+  // lsTreeMap(root) already recursed; ensure we only have blobs.
+  for (const [rel, entry] of map.entries()) {
+    if (!safeMigrationPath(rel)) {
+      fail("INVALID_SCOPE", `scoped subtree contains an unsafe path: ${rel}`);
+    }
+    if (entry.type !== "blob") {
+      fail("INVALID_SCOPE", `scoped subtree contains an unsupported entry type at ${rel}`);
+    }
+    if (!["100644", "100755", "120000"].includes(entry.mode)) {
+      fail("INVALID_SCOPE", `scoped subtree contains an unsupported mode at ${rel}`);
+    }
+    if (rel.split("/").some((p) => p.toLowerCase() === ".git")) {
+      fail("INVALID_SCOPE", `scoped subtree contains a .git alias at ${rel}`);
+    }
+  }
+  return map;
+}
+
+async function scopedReadBlobs(sourcePath, entriesMap, limits) {
+  const blobs = new Map();
+  let total = 0;
+  if (entriesMap.size > limits.maxFiles) {
+    fail("SCOPE_LIMIT_EXCEEDED", "scoped subtree file count exceeds limit");
+  }
+  for (const [rel, entry] of entriesMap.entries()) {
+    let stdout;
+    try {
+      const result = await isolatedGit(sourcePath, ["cat-file", "-p", entry.oid], { encoding: "buffer", maxBuffer: 8 * 1024 * 1024 });
+      stdout = result.stdout;
+    } catch {
+      fail("GIT_FAILED", `cannot read scoped subtree blob ${entry.oid}`);
+    }
+    if (!Buffer.isBuffer(stdout)) {
+      fail("GIT_FAILED", "scoped subtree blob is not a buffer");
+    }
+    if (stdout.length > limits.maxFileBytes) {
+      fail("SCOPE_LIMIT_EXCEEDED", `scoped subtree file exceeds size limit: ${rel}`);
+    }
+    total += stdout.length;
+    if (total > limits.maxTotalBytes) {
+      fail("SCOPE_LIMIT_EXCEEDED", "scoped subtree total size exceeds limit");
+    }
+    if (entry.mode === "120000") {
+      let target;
+      try {
+        target = stdout.toString("utf8");
+      } catch {
+        fail("UNSAFE_SYMLINK", `scoped symlink target is not valid UTF-8: ${rel}`);
+      }
+      // Strict UTF-8 round-trip check; Buffer to string then back must be equal.
+      if (!Buffer.from(target, "utf8").equals(stdout)) {
+        fail("UNSAFE_SYMLINK", `scoped symlink target is not valid UTF-8: ${rel}`);
+      }
+      if (!isSymlinkTargetSafe(rel, target)) {
+        fail("UNSAFE_SYMLINK", `scoped symlink escapes the subtree root: ${rel}`);
+      }
+    }
+    blobs.set(rel, { bytes: stdout, mode: entry.mode, oid: entry.oid });
+  }
+  return { blobs, total };
+}
+
+async function ensureScopedSubdir(parentHandle, name) {
+  const dirTarget = `/proc/self/fd/${parentHandle.fd}/${name}`;
+  try {
+    await mkdir(dirTarget, { mode: 0o755 });
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+  }
+  try {
+    return await open(dirTarget, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW | fsConstants.O_CLOEXEC);
+  } catch (error) {
+    if (["ELOOP", "ENOTDIR"].includes(error?.code)) {
+      fail("MIGRATION_PATH_CONFLICT", `Target parent component is not a safe directory: ${name}`);
+    }
+    throw error;
+  }
+}
+
+async function writeScopedFileAtomic(rootHandle, rel, bytes, mode) {
+  const parts = rel.split("/");
+  const held = [];
+  let parent = rootHandle;
+  let tempTarget = null;
+  try {
+    for (const part of parts.slice(0, -1)) {
+      parent = await ensureScopedSubdir(parent, part);
+      held.push(parent);
+    }
+    const leaf = parts.at(-1);
+    const destTarget = `/proc/self/fd/${parent.fd}/${leaf}`;
+    try {
+      const existing = await lstat(destTarget);
+      if (existing.isSymbolicLink() || existing.isDirectory()) {
+        fail("MIGRATION_PATH_CONFLICT", `Scoped destination is blocked by non-file entry: ${rel}`);
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    const modeNum = mode === "100755" ? 0o755 : 0o644;
+    const tempName = `.acp-scoped-${randomUUID()}`;
+    tempTarget = `/proc/self/fd/${parent.fd}/${tempName}`;
+    const fh = await open(tempTarget,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW | fsConstants.O_CLOEXEC,
+      modeNum);
+    try {
+      await fh.writeFile(bytes);
+      await fh.chmod(modeNum);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await rename(tempTarget, destTarget);
+    tempTarget = null;
+  } finally {
+    if (tempTarget) await unlink(tempTarget).catch(() => {});
+    for (const h of held.reverse()) await h.close().catch(() => {});
+  }
+}
+
+async function createScopedSymlinkAtomic(rootHandle, rel, targetBytes) {
+  const target = targetBytes.toString("utf8");
+  const parts = rel.split("/");
+  const held = [];
+  let parent = rootHandle;
+  try {
+    for (const part of parts.slice(0, -1)) {
+      parent = await ensureScopedSubdir(parent, part);
+      held.push(parent);
+    }
+    const leaf = parts.at(-1);
+    const destTarget = `/proc/self/fd/${parent.fd}/${leaf}`;
+    try {
+      const existing = await lstat(destTarget);
+      fail("MIGRATION_PATH_CONFLICT", `Scoped destination already exists: ${rel}`);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    await symlink(target, destTarget);
+  } finally {
+    for (const h of held.reverse()) await h.close().catch(() => {});
+  }
+}
+
+async function deleteScopedPath(rootHandle, rel) {
+  const parts = rel.split("/");
+  let held = [];
+  try {
+    held = await (async () => {
+      const flags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_CLOEXEC | fsConstants.O_DIRECTORY;
+      let parent = rootHandle;
+      const collected = [];
+      for (const part of parts.slice(0, -1)) {
+        const target = `/proc/self/fd/${parent.fd}/${part}`;
+        const next = await open(target, flags);
+        collected.push(next);
+        parent = next;
+      }
+      return collected;
+    })();
+    const parent = held.length > 0 ? held.at(-1) : rootHandle;
+    const leaf = parts.at(-1);
+    const leafTarget = `/proc/self/fd/${parent.fd}/${leaf}`;
+    try {
+      const info = await lstat(leafTarget);
+      if (info.isDirectory() && !info.isSymbolicLink()) {
+        fail("MIGRATION_PATH_CONFLICT", `Scoped delete target is a directory: ${rel}`);
+      }
+      await unlink(leafTarget);
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
+    for (let i = held.length - 1; i >= 0; i--) {
+      const ancestorParent = i === 0 ? rootHandle : held[i - 1];
+      const dirName = parts[i];
+      await held[i].close().catch(() => {});
+      held[i] = null;
+      try {
+        await rmdir(`/proc/self/fd/${ancestorParent.fd}/${dirName}`);
+      } catch (error) {
+        if (!["ENOTEMPTY", "EEXIST", "ENOENT"].includes(error?.code)) throw error;
+        break;
+      }
+    }
+  } finally {
+    for (const h of held.reverse()) {
+      if (h) await h.close().catch(() => {});
+    }
+  }
+}
+
+async function verifyScopedClone({ sourcePath, destination, expectedScopedHead, expectedBranch, subtreeOid, allowDescendants = false }) {
+  await directory(destination, "scoped isolated worktree");
+  const gitDir = path.join(destination, ".git");
+  await directory(gitDir, "scoped isolated worktree .git");
+  const [cloneGitDir, cloneObjectPath, cloneRefPath] = await gitLines(destination,
+    ["rev-parse", "--absolute-git-dir", "--git-path", "objects", "--git-path", "refs"], 3);
+  const cloneObjectDirectory = resolveGitPath(destination, cloneObjectPath);
+  const cloneRefDirectory = resolveGitPath(destination, cloneRefPath);
+  const sourceObjects = await realpath(await gitPath(sourcePath, "objects"));
+  const cloneObjects = await realpath(path.join(cloneGitDir, "objects"));
+  if (cloneGitDir !== gitDir || cloneObjects !== path.join(gitDir, "objects"))
+    fail("REDIRECTED_OBJECTS", "scoped isolated clone metadata or objects are redirected");
+  if (sourceObjects === cloneObjects) fail("SHARED_OBJECTS", "scoped isolated clone shares the source object database");
+  const alternates = path.join(cloneObjects, "info", "alternates");
+  if (await exists(alternates)) fail("ALTERNATES", "scoped isolated clone has object alternates");
+  const head = await git(destination, ["rev-parse", "HEAD"]);
+  // The writer may commit on top of the synthetic baseline. Its history must
+  // still start at the recorded scoped head and never borrow parent history.
+  let descendant = false;
+  if (expectedScopedHead !== null && expectedScopedHead !== undefined && head !== expectedScopedHead) {
+    if (!allowDescendants) fail("HEAD_MISMATCH", "scoped isolated clone HEAD differs from the recorded scoped head");
+    try {
+      await isolatedGit(destination, ["merge-base", "--is-ancestor", expectedScopedHead, head]);
+      const roots = (await git(destination, ["rev-list", "--max-parents=0", "HEAD"])).trim().split("\n");
+      if (roots.length !== 1 || roots[0] !== expectedScopedHead) throw new Error("foreign root");
+      // The synthetic baseline itself must still be the pinned subtree.
+      if (subtreeOid != null && await git(destination, ["rev-parse", `${expectedScopedHead}^{tree}`]) !== subtreeOid)
+        throw new Error("baseline tree changed");
+    } catch {
+      fail("HEAD_MISMATCH", "scoped isolated clone HEAD differs from the recorded scoped head and does not descend from it");
+    }
+    descendant = true;
+  }
+  if (await git(destination, ["symbolic-ref", "--quiet", "--short", "HEAD"]) !== expectedBranch) {
+    fail("BRANCH_MISMATCH", "scoped isolated clone branch differs from the recorded branch");
+  }
+  const shared = await gitOptional(destination, ["config", "--get", "core.sharedRepository"]);
+  if (shared && !["false", "0"].includes(shared.toLowerCase())) {
+    fail("SHARED_REPOSITORY", "scoped isolated clone enables shared Git repository mode");
+  }
+  if (await realpath(cloneObjectDirectory) !== cloneObjects) fail("REDIRECTED_OBJECTS", "scoped isolated clone redirects object writes");
+  const refDirectory = cloneRefDirectory;
+  const relativeRefs = path.relative(await realpath(gitDir), await realpath(refDirectory));
+  if (relativeRefs === "" || relativeRefs.startsWith("..") || path.isAbsolute(relativeRefs)) {
+    fail("REDIRECTED_REFS", "scoped isolated clone redirects ref writes outside its own .git");
+  }
+  // No remotes: a scoped isolated repository never carries a remote to the source.
+  const remotes = await git(destination, ["remote"]);
+  if (remotes.trim() !== "") {
+    fail("REMOTE_PRESENT", "scoped isolated clone carries a Git remote");
+  }
+  if (descendant) {
+    const cloneRootEarly = await realpath(destination);
+    return Object.freeze({ path: cloneRootEarly, gitDir: await realpath(gitDir), objectDirectory: cloneObjects,
+      refDirectory: await realpath(refDirectory), head, branch: expectedBranch, treeOid: null });
+  }
+  // Fresh history: only a single synthetic root commit, never borrowed parent history.
+  try {
+    const count = await git(destination, ["rev-list", "--count", "HEAD"]);
+    if (count.trim() !== "1") {
+      fail("BORROWED_HISTORY", "scoped isolated clone does not have a fresh single-commit history");
+    }
+  } catch (error) {
+    if (error?.code === "BORROWED_HISTORY") throw error;
+    fail("BORROWED_HISTORY", "scoped isolated clone history cannot be verified");
+  }
+  try {
+    await isolatedGit(destination, ["rev-parse", "--verify", "HEAD^"]);
+    fail("BORROWED_HISTORY", "scoped isolated clone has a parent commit and therefore borrowed history");
+  } catch (error) {
+    if (error?.code === "BORROWED_HISTORY") throw error;
+    // A single-commit scoped repository has no parent, so `HEAD^` fails.
+    // Any failure here is the fresh-history case (exit 1 or 128 on some Git
+    // versions); only a successful resolution proved borrowed history above.
+    // Other verifications (rev-list count and tree equality) still gate a
+    // fresh single commit, so swallowing rev-parse parent-absence is safe.
+  }
+  const treeOid = await git(destination, ["rev-parse", "HEAD^{tree}"]);
+  if (treeOid !== subtreeOid) {
+    fail("TREE_MISMATCH", "scoped isolated clone tree does not match the pinned subtree");
+  }
+  const cloneRoot = await realpath(destination);
+  return Object.freeze({ path: cloneRoot, gitDir: await realpath(gitDir), objectDirectory: cloneObjects,
+    refDirectory: await realpath(refDirectory), head, branch: expectedBranch, treeOid });
+}
+
+export async function createScopedIsolatedWorktree({ rootDir, childId, sourcePath, baseHead, branch,
+  projectFolder, expectedWorktreesIdentity = null }) {
+  const root = absolute(rootDir, "child-task root");
+  if (typeof childId !== "string" || !CHILD_ID.test(childId)) fail("INVALID_INPUT", "childId is malformed");
+  if (typeof baseHead !== "string" || !SHA.test(baseHead)) fail("INVALID_INPUT", "baseHead is malformed");
+  if (typeof branch !== "string" || !BRANCH.test(branch)) fail("INVALID_INPUT", "scoped child branch is malformed");
+  const source = absolute(sourcePath, "source checkout");
+  const worktrees = path.join(root, "worktrees");
+  const destination = path.join(worktrees, childId);
+  if (path.dirname(destination) !== worktrees) fail("PATH_ESCAPE", "scoped child worktree escapes the worktrees subtree");
+  if (projectFolder !== undefined && (projectFolder === null || typeof projectFolder !== "object" || Array.isArray(projectFolder))) {
+    fail("INVALID_SCOPE", "projectFolder binding is malformed");
+  }
+  const verifyParent = async () => {
+    await worktreesRoot(root, { create: expectedWorktreesIdentity === null });
+    if (expectedWorktreesIdentity !== null) {
+      const info = await lstat(worktrees, { bigint: true });
+      if (!info.isDirectory() || `${info.dev}:${info.ino}` !== expectedWorktreesIdentity)
+        fail("WORKTREE_PARENT_CHANGED", "the verified worktrees parent changed");
+    }
+  };
+  // Pin and prove the real source checkout on the host before touching the target.
+  const sourceState = await pinnedSource(source, baseHead);
+  const binding = await scopedValidateProjectFolderBinding(projectFolder, sourceState);
+  const relativePath = binding.relativePath;
+  // Re-resolve the subtree at the pinned revision. Reject invalid HEAD.
+  try {
+    await isolatedGit(sourceState.source, ["cat-file", "-e", `${baseHead}^{commit}`]);
+  } catch {
+    fail("SOURCE_IDENTITY", "scoped subtree base is not a valid commit");
+  }
+  const subtreeOid = await scopedGetSubtreeOid(sourceState.source, baseHead, relativePath);
+  const entriesMap = await scopedLsTreeEntries(sourceState.source, subtreeOid);
+  if (entriesMap.size === 0) {
+    fail("INVALID_SCOPE", "scoped subtree contains no tracked files at the pinned revision");
+  }
+  const limits = {
+    maxFiles: DEFAULT_MIGRATION_LIMITS.maxFiles,
+    maxFileBytes: DEFAULT_MIGRATION_LIMITS.maxFileBytes,
+    maxTotalBytes: DEFAULT_MIGRATION_LIMITS.maxTotalBytes,
+  };
+  const { blobs } = await scopedReadBlobs(sourceState.source, entriesMap, limits);
+  await verifyParent();
+  let created = false, createdIdentity = null;
+  try {
+    try {
+      await mkdir(destination, { mode: 0o700 });
+      created = true;
+      // Always retain the reserved leaf's identity: failed-creation cleanup may
+      // remove only the directory this call created.
+      const info = await lstat(destination, { bigint: true });
+      createdIdentity = `${info.dev}:${info.ino}`;
+    } catch (error) {
+      if (error?.code === "EEXIST") fail("PATH_COLLISION", "the scoped isolated worktree path already exists");
+      throw error;
+    }
+    // Include the branch in the initial init so HEAD is on the recorded child branch.
+    try {
+      await isolatedGit(destination, ["init", "-q", "-b", branch]);
+    } catch {
+      fail("GIT_INIT_FAILED", "could not initialize the scoped checkout branch");
+    }
+    const rootHandle = await openVerifiedRoot(destination);
+    try {
+      // Materialize only the subtree, flat at the scoped root.
+      const sortedRels = [...blobs.keys()].sort();
+      for (const rel of sortedRels) {
+        const entry = blobs.get(rel);
+        const mode = entriesMap.get(rel).mode;
+        if (mode === "120000") {
+          await createScopedSymlinkAtomic(rootHandle.handle, rel, entry.bytes);
+        } else {
+          await writeScopedFileAtomic(rootHandle.handle, rel, entry.bytes, mode);
+        }
+      }
+      // Hide .gitattributes before staging so the add cannot execute an
+      // untrusted clean filter. The file is restored and staged separately.
+      const gitAttrRels = [];
+      for (const rel of sortedRels) {
+        if (path.posix.basename(rel) === ".gitattributes") {
+          gitAttrRels.push(rel);
+        }
+      }
+      const hiddenAttrs = [];
+      for (const rel of gitAttrRels) {
+        const entry = blobs.get(rel);
+        hiddenAttrs.push({ rel, bytes: entry.bytes, mode: entriesMap.get(rel).mode });
+        await deleteScopedPath(rootHandle.handle, rel);
+      }
+      // Every materialized path came from the committed subtree, including
+      // tracked files that a .gitignore rule would exclude from a fresh add.
+      await isolatedGit(destination, ["add", "-f", "-A"]);
+      for (const { rel, bytes, mode } of hiddenAttrs) {
+        // A tracked symlink named .gitattributes must come back as a symlink.
+        if (mode === "120000") await createScopedSymlinkAtomic(rootHandle.handle, rel, bytes);
+        else await writeScopedFileAtomic(rootHandle.handle, rel, bytes, mode);
+        // Stage the restored attributes file individually.
+        await isolatedGit(destination, ["add", "-f", "--", rel]);
+      }
+      await isolatedGit(destination, ["-c", "user.name=ACP scoped isolated worktree",
+        "-c", "user.email=acp-scoped@localhost", "commit", "-qm", "scoped isolated snapshot"]);
+    } finally {
+      await rootHandle.handle.close().catch(() => {});
+    }
+    const scopedHead = await git(destination, ["rev-parse", "HEAD"]);
+    if (!SHA.test(scopedHead)) fail("GIT_FAILED", "scoped isolated clone HEAD is invalid");
+    const clone = await verifyScopedClone({
+      sourcePath: sourceState.source,
+      destination,
+      expectedScopedHead: scopedHead,
+      expectedBranch: branch,
+      subtreeOid,
+    });
+    if (expectedWorktreesIdentity !== null) await verifyParent();
+    const rootStat = await lstat(clone.path, { bigint: true });
+    if (expectedWorktreesIdentity !== null && `${rootStat.dev}:${rootStat.ino}` !== createdIdentity)
+      fail("PATH_COLLISION", "the newly reserved scoped checkout changed during creation");
+    const gitStat = await lstat(clone.gitDir, { bigint: true });
+    const objectsStat = await lstat(clone.objectDirectory, { bigint: true });
+    return Object.freeze({
+      scopeKind: "scoped-isolated",
+      sourcePath: sourceState.source,
+      sourceBranch: sourceState.branch,
+      baseHead,
+      subtreeOid,
+      relativePath,
+      projectRoot: binding.projectRoot,
+      projectFolder: Object.freeze({ ...(binding.schema ? { schema: binding.schema } : {}),
+        relativePath, projectRoot: binding.projectRoot, rootIdentity: binding.rootIdentity, identity: binding.identity }),
+      childId,
+      branch,
+      worktreePath: clone.path,
+      gitDir: clone.gitDir,
+      objectDirectory: clone.objectDirectory,
+      refDirectory: clone.refDirectory,
+      rootIdentity: `${rootStat.dev}:${rootStat.ino}`,
+      gitIdentity: `${gitStat.dev}:${gitStat.ino}`,
+      objectsIdentity: `${objectsStat.dev}:${objectsStat.ino}`,
+      scopedHead,
+      fileCount: blobs.size,
+    });
+  } catch (error) {
+    if (created) {
+      if (expectedWorktreesIdentity !== null) { try { await verifyParent(); } catch { throw error; } }
+      // Both checks must pass before removal. A replaced or unprovable leaf is
+      // left for reconciliation, and the original failure is reported.
+      let current = null;
+      try { current = await lstat(destination, { bigint: true }); } catch { throw error; }
+      if (createdIdentity === null || createdIdentity !== `${current.dev}:${current.ino}`) throw error;
+      if (await worktreesRoot(root).catch(() => "") !== worktrees) {
+        fail("UNSAFE_PATH", "worktrees root changed before failed-scoped cleanup");
+      }
+      await rm(destination, { recursive: true, force: true }).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+export async function verifyRecordedScopedIsolatedWorktree({ rootDir, childId, creatorChildId, sourcePath, sourceBranch,
+  baseHead, branch, worktreePath, projectFolder, expectedRootIdentity = null, expectedGitIdentity = null,
+  expectedObjectsIdentity = null, expectedScopedHead = null, expectedSubtreeOid = null }) {
+  const root = absolute(rootDir, "child-task root");
+  if (typeof childId !== "string" || !CHILD_ID.test(childId)) fail("INVALID_INPUT", "childId is malformed");
+  if (creatorChildId !== undefined && creatorChildId !== null &&
+      (typeof creatorChildId !== "string" || !CHILD_ID.test(creatorChildId))) {
+    fail("INVALID_INPUT", "creatorChildId is malformed");
+  }
+  const ownerChildId = creatorChildId ?? childId;
+  if (typeof baseHead !== "string" || !SHA.test(baseHead)) fail("INVALID_INPUT", "baseHead is malformed");
+  if (typeof branch !== "string" || !BRANCH.test(branch)) fail("INVALID_INPUT", "scoped child branch is malformed");
+  if (ownerChildId !== childId && branch !== `acp/child/${ownerChildId}`) {
+    fail("BRANCH_MISMATCH", "reused scoped isolated clone branch differs from its creator child branch");
+  }
+  if (projectFolder === undefined || projectFolder === null) {
+    // A caller that recorded a scoped checkout must supply the same binding.
+    // Callers that omitted it are trying a widened verify; fail closed.
+    fail("INVALID_SCOPE", "verifyRecordedScopedIsolatedWorktree requires projectFolder binding");
+  }
+  if (typeof projectFolder !== "object" || Array.isArray(projectFolder)) {
+    fail("INVALID_SCOPE", "projectFolder binding is malformed");
+  }
+  absolute(worktreePath, "recorded scoped isolated worktree path");
+  const worktrees = await worktreesRoot(root);
+  const expected = path.join(worktrees, ownerChildId);
+  if (path.resolve(worktreePath) !== expected) fail("PATH_MISMATCH", "recorded scoped isolated worktree path is not its child-root path");
+  const before = await lstat(expected, { bigint: true });
+  if (expectedRootIdentity !== null && `${before.dev}:${before.ino}` !== expectedRootIdentity)
+    fail("ROOT_IDENTITY_CHANGED", "recorded scoped isolated checkout directory was replaced");
+  if (await refreshPending(path.join(expected, ".git")))
+    fail("REFRESH_PENDING", "an interrupted refresh needs reconciliation before scoped reuse");
+  const source = await recordedSource(absolute(sourcePath, "source checkout"), baseHead, sourceBranch);
+  // Revalidate the binding against the recorded source. The source proof is
+  // performed on the host, not by the scoped repository.
+  const binding = await scopedValidateProjectFolderBinding(projectFolder, { source, branch: sourceBranch }, { live: false });
+  const relativePath = binding.relativePath;
+  // Re-derive the expected subtree OID from the pinned parent commit. This
+  // closes the loop between the host pin and the scoped HEAD.
+  const subtreeOid = await scopedGetSubtreeOid(source, baseHead, relativePath);
+  if (expectedSubtreeOid !== null && expectedSubtreeOid !== undefined) {
+    if (typeof expectedSubtreeOid !== "string" || !SHA.test(expectedSubtreeOid) || expectedSubtreeOid !== subtreeOid) {
+      fail("TREE_MISMATCH", "recorded scoped subtree OID does not match the pinned parent subtree");
+    }
+  }
+  const verified = await verifyScopedClone({
+    sourcePath: source,
+    destination: expected,
+    expectedScopedHead,
+    expectedBranch: branch,
+    subtreeOid,
+    allowDescendants: true,
+  });
+  if (verified.path !== expected || path.dirname(verified.path) !== worktrees) {
+    fail("PATH_MISMATCH", "scoped isolated worktree is not directly beneath its canonical worktrees root");
+  }
+  const after = await lstat(expected, { bigint: true });
+  if (before.dev !== after.dev || before.ino !== after.ino)
+    fail("ROOT_IDENTITY_CHANGED", "scoped isolated checkout directory changed during verification");
+  for (const [dir, identity] of [[verified.gitDir, expectedGitIdentity],
+    [verified.objectDirectory, expectedObjectsIdentity]]) {
+    if (identity !== null) {
+      const info = await lstat(dir, { bigint: true });
+      if (`${info.dev}:${info.ino}` !== identity)
+        fail("GIT_IDENTITY_CHANGED", "recorded scoped isolated checkout Git storage was replaced");
+    }
+  }
+  return verified;
+}
+
+// Scoped reuse, refresh and handoff are explicitly unsupported. These guards
+// keep the ordinary isolated lifecycle from silently widening to a scoped
+// subtree. Callers must use the scoped verify path, not these entry points.
+function isScopedRecord(input) {
+  if (!input || typeof input !== "object") return false;
+  if (input.scopeKind === "scoped-isolated") return true;
+  if (input.projectFolder !== undefined && input.projectFolder !== null) return true;
+  if (input.relativePath !== undefined || input.subtreeOid !== undefined || input.scopedHead !== undefined) return true;
+  if (input.worktree && (input.worktree.scopeKind === "scoped-isolated" || input.worktree.projectFolder !== undefined ||
+      input.worktree.relativePath !== undefined || input.worktree.subtreeOid !== undefined)) return true;
+  if (input.oldWorktree && (input.oldWorktree.scopeKind === "scoped-isolated" || input.oldWorktree.projectFolder !== undefined ||
+      input.oldWorktree.relativePath !== undefined)) return true;
+  if (input.freshWorktree && (input.freshWorktree.scopeKind === "scoped-isolated" || input.freshWorktree.projectFolder !== undefined ||
+      input.freshWorktree.relativePath !== undefined)) return true;
+  return false;
+}
+
+
+// Exact custody verification for any consumer holding a recorded isolated
+// checkout. The durable scope marker selects the verifier, so a runtime handed
+// a scoped record can never fall back to the full-clone proof.
+export async function verifyRecordedCheckout(input) {
+  if (input === null || typeof input !== "object") fail("INVALID_INPUT", "recorded checkout is required");
+  const { scopeKind, scopedHead, subtreeOid, projectFolder, relativePath: _relativePath, projectRoot: _projectRoot,
+    fileCount: _fileCount, ...rest } = input;
+  if (scopeKind === "scoped-isolated") {
+    return verifyRecordedScopedIsolatedWorktree({ ...rest, projectFolder: projectFolder ?? null,
+      expectedScopedHead: input.expectedScopedHead ?? scopedHead ?? null,
+      expectedSubtreeOid: input.expectedSubtreeOid ?? subtreeOid ?? null });
+  }
+  if (scopeKind !== undefined || scopedHead !== undefined || subtreeOid !== undefined || projectFolder != null) {
+    fail("INVALID_SCOPE", "scoped checkout fields require scopeKind scoped-isolated");
+  }
+  return verifyRecordedIsolatedWorktree(rest);
+}
+
+// The scope fields a custody check needs from a recorded checkout; empty for
+// an ordinary full clone so existing callers are unchanged.
+export function scopedCustodyFields(worktree) {
+  if (worktree?.scopeKind !== "scoped-isolated") return {};
+  return { scopeKind: worktree.scopeKind, scopedHead: worktree.scopedHead, subtreeOid: worktree.subtreeOid,
+    projectFolder: worktree.projectFolder };
 }

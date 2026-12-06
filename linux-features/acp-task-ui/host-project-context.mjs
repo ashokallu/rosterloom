@@ -4,6 +4,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import os from "node:os";
 import path from "node:path";
+import { projectFolderReadOnlyMountArgs } from "./host-project-folder-launch.mjs";
 
 function projectPath(value, { allowAmbient = false } = {}) {
   if (typeof value !== "string" || value.length > 4096 || !path.isAbsolute(value) ||
@@ -34,6 +35,50 @@ export async function validateProjectRoot(value) {
 // startup. Parallel launches may select different folders without sharing a
 // process-global current folder.
 const assignedWorkspaceLaunch = new AsyncLocalStorage();
+// Project-subfolder launch scope. Parallel to the assigned store: the
+// grant project stays the exact owner selection while the sandbox mount
+// and attestation use only the verified subfolder. Parent .git, linked
+// auxiliary metadata, and siblings are never mounted.
+const projectFolderLaunch = new AsyncLocalStorage();
+
+function assertProjectFolderTarget(scope, targetPath) {
+  if (targetPath !== scope.targetPath) throw new Error("project folder target changed");
+  const { binding } = scope;
+  for (const [directory, identity] of [[scope.projectRoot, binding.rootIdentity], [targetPath, binding.identity]]) {
+    const info = lstatSync(directory, { bigint: true });
+    if (!info.isDirectory() || realpathSync(directory) !== directory ||
+        String(info.dev) !== identity?.dev || String(info.ino) !== identity?.ino)
+      throw new Error("project folder directory changed before sandbox launch");
+  }
+}
+
+export function withProjectFolderReadOnlyWorkspace({ projectRoot, targetPath, binding } = {}, action) {
+  if (typeof action !== "function") throw new Error("project folder launch action is required");
+  if (typeof projectRoot !== "string" || typeof targetPath !== "string" ||
+      !path.isAbsolute(projectRoot) || !path.isAbsolute(targetPath) ||
+      path.normalize(projectRoot) !== projectRoot || path.normalize(targetPath) !== targetPath ||
+      !targetPath.startsWith(projectRoot + path.sep) || targetPath === projectRoot) {
+    throw new Error("project folder launch scope is invalid");
+  }
+  if (binding === null || typeof binding !== "object" || binding.projectRoot !== projectRoot) {
+    throw new Error("project folder launch binding is invalid");
+  }
+  return projectFolderLaunch.run({ projectRoot, targetPath, binding, readable: true }, action);
+}
+
+export function withProjectFolderWritableWorkspace({ projectRoot, targetPath, binding } = {}, action) {
+  if (typeof action !== "function") throw new Error("project folder launch action is required");
+  if (typeof projectRoot !== "string" || typeof targetPath !== "string" ||
+      !path.isAbsolute(projectRoot) || !path.isAbsolute(targetPath) ||
+      path.normalize(projectRoot) !== projectRoot || path.normalize(targetPath) !== targetPath ||
+      !targetPath.startsWith(projectRoot + path.sep) || targetPath === projectRoot) {
+    throw new Error("project folder launch scope is invalid");
+  }
+  if (binding === null || typeof binding !== "object" || binding.projectRoot !== projectRoot) {
+    throw new Error("project folder launch binding is invalid");
+  }
+  return projectFolderLaunch.run({ projectRoot, targetPath, binding, readable: false }, action);
+}
 export function withAssignedReadOnlyWorkspace(binding, mountArgs, action) {
   if (binding?.access !== "read-only" || typeof binding.path !== "string" ||
       typeof binding.identity?.dev !== "string" || typeof binding.identity?.ino !== "string" ||
@@ -52,6 +97,14 @@ export function withAssignedWritableWorkspace(binding, action) {
 // Some launchers construct their own bubblewrap argument list. Give them a
 // launch-bound provider so they recheck the grant when constructing it.
 export function assignedReadOnlyMountProvider(projectRoot) {
+  const scope = projectFolderLaunch.getStore();
+  if (scope) {
+    if (!scope.readable || scope.targetPath !== projectRoot) throw new Error("project folder target changed");
+    return () => {
+      assertProjectFolderTarget(scope, projectRoot);
+      return projectFolderReadOnlyMountArgs(scope);
+    };
+  }
   const assigned = assignedWorkspaceLaunch.getStore();
   if (!assigned) return null;
   if (assigned.binding.access !== "read-only" || assigned.binding.path !== projectRoot)
@@ -68,7 +121,8 @@ export function assertAssignedWorkspaceIdentity(projectRoot, info) {
 
 export function projectReadOnlyMount(projectRoot) {
   if (projectRoot == null) {
-    if (assignedWorkspaceLaunch.getStore()) throw new Error("assigned workspace target changed");
+    if (assignedWorkspaceLaunch.getStore() || projectFolderLaunch.getStore())
+      throw new Error("assigned workspace target changed");
     return [];
   }
   const assignedMount = assignedReadOnlyMountProvider(projectRoot);
@@ -92,6 +146,24 @@ const safeCheckoutPath = value => typeof value === 'string' && value.length <= 4
 // the common metadata at that path as an additional read-only mount.
 export function currentCheckoutMountArgs({ target, projectRoot, checkoutWriterProof }) {
   const proof = checkoutWriterProof;
+  const folderScope = projectFolderLaunch.getStore() ?? null;
+  if (folderScope !== null) {
+    // Writable subfolder: only a plain directory may be written. A Git
+    // layout would need parent metadata, which must never be mounted.
+    // Delegates to the plain proof path with the subfolder as both
+    // target and root; any Git proof refuses closed.
+    if (target !== folderScope.targetPath || proof?.checkoutPath !== folderScope.targetPath ||
+        !(proof && proof.gitDirectory === null && proof.gitCommonDirectory === null && proof.headCommit === null)) {
+      throw Error('CURRENT_CHECKOUT_TARGET_INVALID');
+    }
+    if (folderScope.readable) throw Error('CURRENT_CHECKOUT_TARGET_INVALID');
+    assertProjectFolderTarget(folderScope, projectRoot);
+    if (!safeCheckoutPath(target) ||
+        !/^[0-9]+:[0-9]+$/.test(proof.rootIdentity ?? '') || proof.gitEntryIdentity !== null ||
+        proof.gitEntrySha256 !== null || proof.gitCommonIdentity !== null || proof.gitDirectoryIdentity !== null ||
+        proof.linkedWorktree !== false) throw Error('CURRENT_CHECKOUT_TARGET_INVALID');
+    return ['--bind', folderScope.targetPath, '/workspace'];
+  }
   // A plain-directory proof carries no Git layout: bind the folder read-write and nothing else.
   if (proof && proof.gitDirectory === null && proof.gitCommonDirectory === null && proof.headCommit === null) {
     if (target !== projectRoot || target !== proof.checkoutPath || !safeCheckoutPath(target) ||
@@ -168,11 +240,31 @@ async function ownedProcesses(pid) {
 }
 export async function attestProjectMount(pid, projectRoot, { writable = false, currentCheckout = null, projectView = null } = {}) {
   const assigned = assignedWorkspaceLaunch.getStore()?.binding ?? null;
+  const folderScope = projectFolderLaunch.getStore() ?? null;
   if (projectRoot == null) {
     if (assigned) throw new Error("assigned workspace target changed");
+    if (folderScope !== null) throw new Error("project folder target changed");
     return;
   }
-  if (assigned) {
+  if (folderScope !== null) {
+    if (writable === folderScope.readable) throw new Error("project folder target changed");
+    if (projectView !== null) {
+      // A filtered read-only view is mounted instead of the folder itself. The
+      // view must be built from exactly the granted folder, whose live identity
+      // is re-proved here, and the mount is attested against the view root.
+      const granted = folderScope.binding?.identity;
+      const grantedIdentity = typeof granted === "string" ? granted : `${granted?.dev}:${granted?.ino}`;
+      const viewSource = projectView.sourceIdentity;
+      if (writable || projectView.root !== projectRoot || projectView.projectRoot !== folderScope.targetPath ||
+          viewSource == null || `${viewSource.dev}:${viewSource.ino}` !== grantedIdentity)
+        throw new Error("project folder target changed");
+      assertProjectFolderTarget(folderScope, folderScope.targetPath);
+    } else assertProjectFolderTarget(folderScope, projectRoot);
+    if (writable && currentCheckout !== null && currentCheckout.checkoutPath !== folderScope.targetPath)
+      throw new Error("project folder target changed");
+    if (!writable && currentCheckout !== null && projectView === null)
+      throw new Error("project folder target changed");
+  } else if (assigned) {
     if ((assigned.access === "read-write") !== writable ||
         projectView === null && assigned.path !== projectRoot ||
         projectView !== null && (writable || projectView.root !== projectRoot || projectView.projectRoot !== assigned.path))
@@ -181,7 +273,8 @@ export async function attestProjectMount(pid, projectRoot, { writable = false, c
     if (await realpath(projectRoot) !== projectRoot) throw new Error("assigned workspace target changed");
   } else await validateProjectRoot(projectRoot);
   if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("ACP project mount has no live process identity");
-  const source = await lstat(projectRoot, { bigint: true });
+  const sourceRoot = folderScope !== null && projectView === null ? folderScope.targetPath : projectRoot;
+  const source = await lstat(sourceRoot, { bigint: true });
   if (assigned && projectView === null) assertAssignedWorkspaceIdentity(projectRoot, source);
   if (assigned && projectView !== null) {
     assertAssignedWorkspaceIdentity(assigned.path, projectView.sourceIdentity);
@@ -214,7 +307,8 @@ export async function attestProjectMount(pid, projectRoot, { writable = false, c
         if (writable && currentCheckout && currentCheckout.gitDirectory === null) {
           // Plain directory: the sandbox must not expose any Git metadata mount.
           if (mounts.some(fields => fields[4] === "/workspace/.git" || fields[4].startsWith("/workspace/.git/"))) continue;
-          if (currentCheckout.checkoutPath !== projectRoot || currentCheckout.rootIdentity !== `${source.dev}:${source.ino}`) continue;
+          const expectedCheckout = folderScope !== null ? folderScope.targetPath : projectRoot;
+          if (currentCheckout.checkoutPath !== expectedCheckout || currentCheckout.rootIdentity !== `${source.dev}:${source.ino}`) continue;
         } else if (writable) {
           const metadata = mounts.filter(fields => fields[4] === "/workspace/.git");
           const expectedGit = await lstat(path.join(projectRoot, ".git"));

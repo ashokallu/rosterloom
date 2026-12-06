@@ -578,6 +578,45 @@ test("tool totals separate timed calls and recover timestamps carried by complet
   assert.equal(complete("untimed-0", { startedAtMs: 6000, completedAtMs: 7000 }), false);
 });
 
+test("an unfinished call from a replayed turn never accrues wall-clock time", () => {
+  const state = freshState(), threadId = "replay", turnId = "old-turn";
+  const H = 3600 * 1000, startedAtMs = 1_000_000;
+  // Usage replay opens the turn without turn/started, so it is not live.
+  codexLinuxStatsBarApplyUsage(state, usageParams({ threadId, turnId }), startedAtMs, 100);
+  codexLinuxStatsBarApplyItemStart(state, { threadId, turnId, startedAtMs,
+    item: { id: "abandoned", type: "commandExecution" } }, startedAtMs);
+  const thread = state.threads[threadId];
+  assert.equal(thread.currentTurnId, turnId);
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, startedAtMs + 266 * H), { ms: null, timedCalls: 0 });
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, null, startedAtMs + 266 * H), { ms: null, timedCalls: 0 });
+});
+
+test("a live unfinished call ticks only until its turn completes", () => {
+  const state = freshState(), threadId = "live", turnId = "live-turn";
+  codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: turnId } }, 1000);
+  codexLinuxStatsBarApplyItemStart(state, { threadId, turnId, startedAtMs: 1000,
+    item: { id: "open", type: "commandExecution" } }, 1000);
+  const thread = state.threads[threadId];
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 4000), { ms: 3000, timedCalls: 1 });
+  codexLinuxStatsBarApplyTurn(state, { threadId, turn: { id: turnId, durationMs: 4000 } }, 5000);
+  assert.deepEqual(codexLinuxStatsBarToolTiming(thread, turnId, 10_000_000_000), { ms: null, timedCalls: 0 });
+});
+
+test("a completion without a turn id closes the open call instead of counting a second one", () => {
+  const state = freshState(), threadId = "no-turn-id";
+  codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: "first" } }, 1000);
+  codexLinuxStatsBarApplyItemStart(state, { threadId, turnId: "first", startedAtMs: 1000,
+    item: { id: "call", type: "commandExecution" } }, 1000);
+  codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: "second" } }, 2000);
+  codexLinuxStatsBarApplyItem(state, { threadId, item: { id: "call", type: "commandExecution",
+    duration: { secs: 1, nanos: 0 } } }, 3000);
+  const thread = state.threads[threadId];
+  assert.equal(thread.turnStats.first.calls, 1);
+  assert.equal(thread.turnStats.second?.calls ?? 0, 0);
+  assert.equal(thread.toolItems["first\ncall"].completed, true);
+  assert.equal(thread.toolCalls, 1);
+});
+
 test("Pace clips tools to the turn window and never subtracts unlocated durations", () => {
   const state = freshState(), threadId = "thread-1", turnId = "turn-1";
   codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: turnId } }, 11000);
@@ -1996,4 +2035,40 @@ test("history-only usage keeps context absent", () => {
   const bar = findBar(document);
   assert.deepEqual(railVals(railCell(bar, "tokens")), ["—", "—", "—"]);
   assert.equal(railWalk(bar, n => n.attrs?.["data-cell"] === "context"), null);
+});
+
+test("a turnless completion closes the earlier open call even when the current turn already completed the same item id", () => {
+  const state = freshState();
+  const threadId = "thread-1";
+  assert.equal(codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: "turn-1" } }, 1000), true);
+  assert.equal(codexLinuxStatsBarApplyItemStart(state, { threadId, turnId: "turn-1", startedAtMs: 1000,
+    item: { id: "call", type: "commandExecution" } }, 1100), true);
+  assert.equal(codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: "turn-2" } }, 2000), true);
+  assert.equal(codexLinuxStatsBarApplyItemStart(state, { threadId, turnId: "turn-2", startedAtMs: 2000,
+    item: { id: "call", type: "commandExecution" } }, 2100), true);
+  assert.equal(codexLinuxStatsBarApplyItem(state, { threadId, turnId: "turn-2", completedAtMs: 2500,
+    item: { id: "call", type: "commandExecution", durationMs: 400 } }, 2600), true);
+  assert.equal(state.threads[threadId].toolItems["turn-2\ncall"].completed, true);
+  assert.equal(state.threads[threadId].toolItems["turn-1\ncall"].completed, false, "turn 1's call is still open");
+  assert.equal(codexLinuxStatsBarApplyItem(state, { threadId, completedAtMs: 3000,
+    item: { id: "call", type: "commandExecution", durationMs: 1800 } }, 3100), true);
+  assert.ok(state.threads[threadId].toolItems["turn-1\ncall"].completed, "the turnless completion lands on the open call");
+});
+
+test("a tool completion without a thread id still persists the completed turn's tool timing", () => {
+  const { threadId, turnId } = usageParams();
+  const { sandbox, localStorage } = runRuntime({ pathname: "/local/" + threadId });
+  const key = "codex-linux-stats-bar-completed-v1";
+  let now = Date.now() - 100000;
+  sandbox.Date = { now: () => now };
+  sandbox[TURN_START_GLOBAL]({ threadId, turn: { id: turnId } });
+  now += 5000;
+  sandbox[NOTIFY_GLOBAL](usageParams());
+  now += 5000;
+  sandbox[TURN_GLOBAL]({ threadId, turn: { id: turnId, durationMs: 10000 } });
+  const before = localStorage.getItem(key);
+  assert.ok(before, "the completed turn was persisted");
+  sandbox[ITEM_GLOBAL]({ turnId, completedAtMs: now - 2000,
+    item: { id: "late-tool", type: "dynamicToolCall", durationMs: 1500 } });
+  assert.notEqual(localStorage.getItem(key), before, "the late tool changed the persisted tool timing");
 });

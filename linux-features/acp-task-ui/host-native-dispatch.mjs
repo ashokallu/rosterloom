@@ -9,7 +9,7 @@ export async function dispatchNative(host, origin, args, witnesses) {
       "include_history", "history_view", "history_before_seq", "history_limit", "artifact_sha256", "artifact_bytes", "artifact_offset"] :
     ["agent_kind", "model_id", "effort_id", "message", "purpose_label", "child_id",
       "reopen_child_id", "recovery_first", "resume_child_id", "target_mode", "council_role", "phase_id", "source_revision",
-      "completion", "intent_id", "inputs", "write_scope", "refresh_workspace"];
+      "completion", "intent_id", "inputs", "write_scope", "refresh_workspace", "project_folder"];
   if (Object.keys(args).some((key) => !allowed.includes(key))) {
     const failure = { ok: false, error: "unknown native ACP argument", code: "native_argument_invalid",
       operation: origin.tool, projection: "compact-failure",
@@ -148,7 +148,7 @@ export async function dispatchNative(host, origin, args, witnesses) {
     target_mode: "targetMode", council_role: "councilRole", phase_id: "phaseId",
     source_revision: "sourceRevision", message: "message", completion: "completion",
     intent_id: "intentId", inputs: "inputs", write_scope: "writeScope", transfer_id: "transferId",
-    refresh_workspace: "refreshWorkspace", action: "action", limit: "limit", offset: "offset", cursor: "cursor",
+    refresh_workspace: "refreshWorkspace", project_folder: "projectFolder", action: "action", limit: "limit", offset: "offset", cursor: "cursor",
     until_ready: "untilReady", wait_seconds: "waitSeconds", complete: "complete", prompt_message_id: "promptMessageId",
     include_history: "includeHistory", history_view: "historyView", history_before_seq: "historyBeforeSeq",
     history_limit: "historyLimit", artifact_sha256: "artifactSha256", artifact_bytes: "artifactBytes",

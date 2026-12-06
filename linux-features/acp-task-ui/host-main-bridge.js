@@ -71,6 +71,7 @@ const ROUTES = Object.freeze({
   editQueuedFollowUp: `${ROUTE_PREFIX}-queued-follow-up-edit`,
   deleteQueuedFollowUp: `${ROUTE_PREFIX}-queued-follow-up-delete`,
   validateFolder: `${ROUTE_PREFIX}-folder-validate`,
+  chooseFolder: `${ROUTE_PREFIX}-folder-choose`,
   prepareGrant: `${ROUTE_PREFIX}-grant-prepare`,
   abortGrant: `${ROUTE_PREFIX}-grant-abort`,
   grantCommit: `${ROUTE_PREFIX}-grant-commit`,
@@ -401,6 +402,74 @@ if(!module||typeof module.projectCouncilPresence!=="function")return{ok:false,er
 return{ok:true,json:await module.projectCouncilPresence(params??{})};
 }catch(error){return{ok:false,error:describe(error).replace(/\s+/g," ").slice(0,1000)};}
 }
+// User-click folder picker for workspace/report selection. It only opens the
+// native directory dialog and validates the picked folder through the owning
+// validateFolder route; it never dispatches, grants, or writes a selection.
+async function chooseFolder(params){
+var nodePath=require("node:path");
+if(params===null||typeof params!=="object"||Array.isArray(params))return{ok:false,error:"Choose a workspace or report folder"};
+var kind=params.kind;
+if(kind!=="workspace"&&kind!=="report")return{ok:false,error:"Choose a workspace or report folder"};
+var conversationId=null;
+if(params.conversationId!=null){if(typeof params.conversationId!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(params.conversationId))return{ok:false,error:"ACP chat scope is invalid"};conversationId=params.conversationId;}
+var workspacePath=null;
+if(params.workspace!=null){var workspace=params.workspace;if(typeof workspace!=="object"||Array.isArray(workspace))return{ok:false,error:"Workspace scope is invalid"};if(workspace.path!=null){if(typeof workspace.path!=="string"||workspace.path.length>4096||!nodePath.isAbsolute(workspace.path)||/[\\0\\r\\n]/.test(workspace.path))return{ok:false,error:"Workspace scope path is invalid"};workspacePath=workspace.path;}if(workspace.access!=null&&workspace.access!=="read-only"&&workspace.access!=="read-write")return{ok:false,error:"Workspace scope access is invalid"};}
+var projectRoot=null;
+if(params.projectRoot!=null){if(typeof params.projectRoot!=="string"||params.projectRoot.length>4096||!nodePath.isAbsolute(params.projectRoot)||/[\\0\\r\\n]/.test(params.projectRoot))return{ok:false,error:"ACP project checkout is invalid"};projectRoot=params.projectRoot;}
+var defaultPath=null;
+if(params.defaultPath!=null){if(typeof params.defaultPath!=="string"||params.defaultPath.length>4096||!nodePath.isAbsolute(params.defaultPath)||/[\\0\\r\\n]/.test(params.defaultPath))return{ok:false,error:"The starting folder is invalid"};defaultPath=params.defaultPath;}
+var start=defaultPath||workspacePath||projectRoot;
+var electron=null;
+try{electron=require("electron");}catch(_){}
+if(!electron||!electron.dialog||typeof electron.dialog.showOpenDialog!=="function")return{ok:false,error:"Folder picker is unavailable"};
+var options={title:kind==="report"?"Choose report folder":"Choose workspace folder",properties:["openDirectory"]};
+if(start!==null)options.defaultPath=start;
+var parent=null;
+try{var BrowserWindow=electron.BrowserWindow;if(BrowserWindow&&typeof BrowserWindow.getFocusedWindow==="function"){var candidate=BrowserWindow.getFocusedWindow();if(candidate&&typeof candidate.isDestroyed==="function"?!candidate.isDestroyed():candidate!==null){var visible=candidate&&typeof candidate.isVisible==="function"?candidate.isVisible():true;if(visible)parent=candidate;}}}catch(_){}
+var picked;
+try{picked=parent!==null?await electron.dialog.showOpenDialog(parent,options):await electron.dialog.showOpenDialog(options);}catch(_){return{ok:false,error:"Folder picker could not be opened"};}
+var filePaths=picked&&Array.isArray(picked.filePaths)?picked.filePaths:[];
+if(!picked||picked.canceled===true||filePaths.length===0)return{ok:true,json:{canceled:true,path:null}};
+var folderPath=filePaths[0];
+if(typeof folderPath!=="string"||folderPath.length===0||folderPath.length>4096||!nodePath.isAbsolute(folderPath)||/[\\0\\r\\n]/.test(folderPath))return{ok:false,error:"The picked folder is invalid"};
+if(params.projectFolder===true){
+// A project subfolder is confined by the host binder at Send; surface its
+// refusals (symlink aliases, nested Git entries, depth and size) on selection.
+if(projectRoot===null)return{ok:false,error:"A project folder needs a project"};
+var projectRel=nodePath.relative(projectRoot,folderPath);
+if(!projectRel||projectRel===".."||projectRel.startsWith(".."+nodePath.sep)||nodePath.isAbsolute(projectRel)||projectRel.split(nodePath.sep).length>32||Buffer.byteLength(projectRel)>512)return{ok:false,error:"Choose a folder inside this project"};
+try{var projectFs=require("node:fs").promises,walk=projectRoot,parts=projectRel.split(nodePath.sep);
+var rootInfo=await projectFs.lstat(projectRoot);
+for(var partIndex=0;partIndex<parts.length;partIndex++){var projectPart=parts[partIndex];if(projectPart===".git")return{ok:false,error:"A project folder cannot be inside or contain Git metadata"};walk=nodePath.join(walk,projectPart);var walkInfo=await projectFs.lstat(walk);if(!walkInfo.isDirectory()||walkInfo.isSymbolicLink())return{ok:false,error:"A project folder must be a real directory inside the project"};
+if(walkInfo.dev!==rootInfo.dev)return{ok:false,error:"A project folder must be on the same device as the project"};
+if(partIndex<parts.length-1){var nestedGit=null;try{nestedGit=await projectFs.lstat(nodePath.join(walk,".git"));}catch(nestedError){if(!nestedError||nestedError.code!=="ENOENT")return{ok:false,error:"The project folder could not be inspected"};}
+if(nestedGit!==null)return{ok:false,error:"A project folder cannot sit inside a nested Git repository"};}}
+var gitEntry=null;try{gitEntry=await projectFs.lstat(nodePath.join(folderPath,".git"));}catch(gitError){if(!gitError||gitError.code!=="ENOENT")return{ok:false,error:"The project folder could not be inspected"};}
+if(gitEntry!==null)return{ok:false,error:"A project folder cannot contain its own Git metadata"};}
+catch(_){return{ok:false,error:"The project folder could not be inspected"};}
+}
+if(!acpChatEffective(conversationId)){
+// ACP is off: apply the owning folder rules from their light modules, without
+// loading the runtime. Loading it would start auth maintenance and startup
+// work for a chat that disabled ACP.
+try{var nodeFs=require("node:fs"),nodeUrl=require("node:url"),featureDir=stagedFeatureDir();
+if(featureDir===null)return{ok:false,error:"Folder validation is unavailable"};
+var folderInfo=await nodeFs.promises.lstat(folderPath);if(!folderInfo.isDirectory()||folderInfo.isSymbolicLink()||await nodeFs.promises.realpath(folderPath)!==folderPath)return{ok:false,error:"The picked folder could not be validated"};
+var ruleModule=function(name){return import(nodeUrl.pathToFileURL(nodePath.join(featureDir,name)).href);};
+if(kind==="workspace")await(await ruleModule("host-assigned-folder.mjs")).validateAssignedFolder({path:folderPath,access:"read-only"},{});
+else(await ruleModule("host-output-folder.mjs")).inspectAgentOutputParent(folderPath);
+if(params.projectFolder===true)await(await ruleModule("host-project-folder.mjs")).bindProjectFolder({projectRoot:projectRoot,relativePath:nodePath.relative(projectRoot,folderPath).split(nodePath.sep).join("/")});}
+catch(_){return{ok:false,error:"The picked folder could not be validated"};}
+return{ok:true,json:{canceled:false,path:folderPath,kind:kind,valid:true}};
+}
+var router;
+try{router=await load();}catch(_){return{ok:false,error:"Folder validation is unavailable"};}
+if(!router||typeof router.route!=="function")return{ok:false,error:"Folder validation is unavailable"};
+var validation;
+try{validation=await router.route("validateFolder",{kind:kind,path:folderPath,conversationId:conversationId});}catch(_){return{ok:false,error:"The picked folder could not be validated"};}
+if(!validation||validation.ok!==true||!validation.json||validation.json.valid!==true)return{ok:false,error:validation&&typeof validation.error==="string"&&validation.error?validation.error:"The picked folder could not be validated"};
+return{ok:true,json:{canceled:false,path:folderPath,kind:kind,valid:true}};
+}
 function load(){
 if(pending!==null)return pending;
 pending=(async function(){
@@ -411,6 +480,7 @@ if(!runtime||typeof runtime.createAcpChildTaskRouter!=="function")return refuse(
 return await runtime.createAcpChildTaskRouter({featureDir:dir,loadWitness:loadWitness,enableAuthRefresh:true,paceDesktopStartup:true,startupPriorityKinds:acpStartupPriorityKinds,projectRoot:acpStartupProjectRoot,startupStartedAt:acpStartupStartedAt,
 readAcpControlState:function(threadId){var key=typeof threadId==="string"?threadId:undefined;return{enabled:acpChatEffective(key),generation:acpChatGen(key)};},
 checkPlanApproval:function(params,context){return typeof globalThis.__codexLinuxAcpCheckPlanApprovalV1==="function"&&globalThis.__codexLinuxAcpCheckPlanApprovalV1(params,undefined,context)===true;},
+checkPlanFolderApproval:function(params,context){if(typeof globalThis.__codexLinuxAcpCheckPlanFolderApprovalV1!=="function")return false;var approved=globalThis.__codexLinuxAcpCheckPlanFolderApprovalV1(params,context);if(approved===true)return true;return context&&context.wantGeneration===true&&typeof approved==="string"&&/^sha256:[a-f0-9]{64}$/.test(approved)?approved:false;},
 explainPlanApproval:function(params){return typeof globalThis.__codexLinuxAcpExplainPlanApprovalV1==="function"?globalThis.__codexLinuxAcpExplainPlanApprovalV1(params):"diagnostic-unavailable";}});
 })().catch(function(error){pending=null;return refuse("the ACP child-task host runtime failed to load: "+describe(error));});
 return pending;
@@ -541,6 +611,7 @@ if(action==="list"&&params?.storedFallback===true&&params?.grantOnly!==true){
 try{return await (await loadStoredActivity()).list(params);}
 catch(error){return{ok:false,error:"Stored ACP activity is unavailable"};}
 }
+if(action==="chooseFolder")return await chooseFolder(params);
 var gateThread=params&&typeof params.conversationId==="string"&&/^[A-Za-z0-9:._-]{1,256}$/.test(params.conversationId)?params.conversationId:null;
 if(!acpChatEffective(gateThread)){
 if(action==="list"&&params?.grantOnly!==true){

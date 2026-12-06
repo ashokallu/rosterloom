@@ -311,7 +311,7 @@ return json?.conversationId===conversationId&&typeof json.enabled==="boolean"&&(
 function call(action,params){
 var storedRead=action==="turnHistory"||(!acpStartupEnabled&&acpGlobalStartupPending()===null&&
   (action==="read"||(action==="list"&&params?.grantOnly!==true)));
-if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp"].includes(action))
+if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder"].includes(action))
 return Promise.resolve({ok:false,error:"ACP is off; enable it to use the council"});
 var preparing=action==="prepareGrant";
 if(preparing)foregroundGrantRequests++;
@@ -1577,6 +1577,31 @@ if(typeof ROUTES.validateFolder!=="string")return Promise.resolve(bridgeError("F
 return call("validateFolder",{conversationId:firstText(payload&&payload.conversationId),
 kind:payload&&payload.kind,path:payload&&payload.path}).then(function(result){
 return result.ok&&result.json?.valid===true?{valid:true}:bridgeError(result.error||"The folder could not be validated");
+});
+},
+// User-click folder picker only: one host call, no grant/dispatch/selection
+// write. The host validates the picked folder before returning it.
+chooseFolder:function(payload){
+if(typeof ROUTES.chooseFolder!=="string")return Promise.resolve(bridgeError("Folder picker is unavailable"));
+var kind=payload&&payload.kind;
+if(kind!=="workspace"&&kind!=="report")return Promise.resolve(bridgeError("Choose a workspace or report folder"));
+var conversationId=payload&&payload.conversationId;
+if(conversationId!=null&&!/^[A-Za-z0-9:._-]{1,256}$/.test(conversationId))return Promise.resolve(bridgeError("ACP chat scope is invalid"));
+var rawWorkspace=payload&&Object.prototype.hasOwnProperty.call(payload,"workspace")?payload.workspace:null;
+var workspace=null;
+if(rawWorkspace!=null){if(typeof rawWorkspace!=="object"||Array.isArray(rawWorkspace))return Promise.resolve(bridgeError("Workspace scope is invalid"));var workspacePath=firstText(rawWorkspace.path);var workspaceAccess=rawWorkspace.access;if(rawWorkspace.path!=null&&workspacePath===null)return Promise.resolve(bridgeError("Workspace scope path is invalid"));if(workspacePath!==null&&(workspacePath.charAt(0)!=="/"||workspacePath.length>4096||/[\\0\\r\\n]/.test(workspacePath)))return Promise.resolve(bridgeError("Workspace scope path is invalid"));if(workspaceAccess!=null&&workspaceAccess!=="read-only"&&workspaceAccess!=="read-write")return Promise.resolve(bridgeError("Workspace scope access is invalid"));workspace={};if(workspacePath!==null)workspace.path=workspacePath;if(workspaceAccess!=null)workspace.access=workspaceAccess;}
+var projectRoot=payload&&Object.prototype.hasOwnProperty.call(payload,"projectRoot")?payload.projectRoot:null;
+if(projectRoot!==null&&(typeof projectRoot!=="string"||projectRoot.charAt(0)!=="/"||projectRoot.length>4096||/[\\0\\r\\n]/.test(projectRoot)))return Promise.resolve(bridgeError("ACP project checkout is invalid"));
+var defaultPath=payload&&Object.prototype.hasOwnProperty.call(payload,"defaultPath")?payload.defaultPath:null;
+if(defaultPath!==null&&(typeof defaultPath!=="string"||defaultPath.charAt(0)!=="/"||defaultPath.length>4096||/[\\0\\r\\n]/.test(defaultPath)))return Promise.resolve(bridgeError("The starting folder is invalid"));
+var chooseParams={conversationId:firstText(conversationId),kind:kind,workspace:workspace,projectRoot:projectRoot,defaultPath:defaultPath};
+if(payload&&payload.projectFolder===true)chooseParams.projectFolder=true;
+return call("chooseFolder",chooseParams).then(function(result){
+if(!result.ok)return bridgeError(result.error);
+var json=result.json;
+if(json&&json.canceled===true&&json.path==null)return{canceled:true};
+if(json&&json.canceled===false&&typeof json.path==="string"&&json.path.charAt(0)==="/"&&json.kind===kind&&json.valid===true)return{canceled:false,path:json.path,kind:json.kind,valid:true};
+return bridgeError("the host did not confirm the folder selection");
 });
 },
 prepareGrant:function(payload){

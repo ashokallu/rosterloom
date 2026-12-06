@@ -1183,6 +1183,8 @@ test("legacy draft records are scrubbed on load without touching other storage",
   assert.equal(prior.workspace.path, "folder not retained");
   assert.equal(prior.outputFolder, "folder not retained");
   assert.deepEqual(JSON.parse(localStorage.getItem(KEYS.access)).withheldFolders, [TUPLE]);
+  // A withheld report folder is tracked apart from the workspace, so choosing one never releases the other.
+  assert.deepEqual(JSON.parse(localStorage.getItem(KEYS.access)).withheldOutputs, [TUPLE]);
 });
 
 for (const [name, choice, kept] of [
@@ -1275,4 +1277,399 @@ test("a restart under a different project does not adopt the saved project scope
   assert.equal(view.picker.getProjectRoot(TASK_ID), "/proj");
   await refusedSend(view);
   assertNoStoredPaths(restarted, sessionStorage);
+});
+
+async function branchRows({ presence, localStorage, projectRoot }) {
+  const f = fixture({ globals: { localStorage, sessionStorage: memoryStorage() }, projectRoot, host: {
+    projectCouncilPresence: presence,
+    trustedHostRoutes: async () => ({ launchState: "ready", launchReason: "ready", checkingAgents: [], routes: [{
+      routeId: "codex-trusted-host", agentKind: "codex-acp", accessModes: ["trusted-full-host"], selectable: true,
+      targetModes: ["read-only", "isolated-worktree", "current-branch"], runtimeDigest: "b".repeat(64),
+      launchState: "ready", launchReason: "ready",
+    }] }),
+  } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const route = find(cardsIn(f.mount)[0],
+    node => node.getAttribute?.("data-acp-trusted-host-choice") === "codex-trusted-host");
+  route.checked = true;
+  route.fire("change");
+  await f.settle();
+  return { f, texts: () => findAll(cardsIn(f.mount)[0], hasAttr("data-acp-checkout-branch"))
+    .map(node => find(node, child => child.tagName === "CODE")?.textContent) };
+}
+
+test("a source branch lookup in progress reads Checking, not Unavailable, until the host answers", async () => {
+  let answer;
+  const pending = new Promise(resolve => { answer = resolve; });
+  const view = await branchRows({ presence: () => pending, localStorage: memoryStorage(), projectRoot: "/proj" });
+  assert.ok(view.texts().length > 0 && view.texts().every(text => text === "Checking…"));
+  answer({ present: false, gitCheckout: true, projectBranch: "topic/example" });
+  await view.f.settle();
+  assert.ok(view.texts().every(text => text === "topic/example"));
+});
+
+test("the last verified source branch survives a restart for the same project only and clears when the host finds none", async () => {
+  const localStorage = memoryStorage(), never = () => new Promise(() => {});
+  const first = await branchRows({ localStorage, projectRoot: "/proj",
+    presence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example" }) });
+  assert.ok(first.texts().every(text => text === "topic/example"));
+  for (const [, value] of localStorage.rows) assert.equal(value.includes("/proj"), false, "the cache stored a path");
+
+  const warm = await branchRows({ localStorage, projectRoot: "/proj", presence: never });
+  assert.ok(warm.texts().length > 0 && warm.texts().every(text => text === "topic/example"),
+    "a restarted picker shows the cached branch while the host lookup is pending");
+  const other = await branchRows({ localStorage, projectRoot: "/other", presence: never });
+  assert.ok(other.texts().length > 0 && other.texts().every(text => text === "Checking…"),
+    "another project never borrows a cached branch");
+
+  await branchRows({ localStorage, projectRoot: "/proj",
+    presence: async () => ({ present: false, gitCheckout: true, projectBranch: null }) });
+  const cleared = await branchRows({ localStorage, projectRoot: "/proj", presence: never });
+  assert.ok(cleared.texts().every(text => text === "Checking…"), "a host answer with no branch invalidates the cache");
+});
+
+test("a failed branch lookup drops the cached branch and reads Unavailable, never the stale value", async () => {
+  const localStorage = memoryStorage();
+  await branchRows({ localStorage, projectRoot: "/proj",
+    presence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example" }) });
+  const failed = await branchRows({ localStorage, projectRoot: "/proj", presence: async () => { throw new Error("offline"); } });
+  assert.ok(failed.texts().length > 0 && failed.texts().every(text => text === "Unavailable"),
+    "a rejected lookup must not keep rendering the unverified cached branch");
+  const malformed = await branchRows({ localStorage, projectRoot: "/proj", presence: async () => ({}) });
+  assert.ok(malformed.texts().every(text => text === "Unavailable"));
+});
+
+test("a host without a council presence check never shows Checking forever", async () => {
+  const view = await branchRows({ localStorage: memoryStorage(), projectRoot: "/proj", presence: undefined });
+  assert.ok(view.texts().every(text => text !== "Checking…"));
+});
+
+// Two agents are loaded and assigned to roles; the second is then disabled, as
+// after an owner pauses agents and restarts. Its saved members are stale.
+async function staleRoleSend(seats, { partialInventoryAtSend = false } = {}) {
+  const roles = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+  const agents = [codexAgent(), codexAgent({ kind: "second-acp", label: "Second",
+    modelOptions: [{ id: "gpt-standard", label: "GPT Standard", supportsFastMode: false,
+      effortOptions: [{ id: "high", label: "High" }] }] })];
+  const modelOf = { "codex-acp": "gpt-fast", "second-acp": "gpt-standard" };
+  const modelLabel = { "gpt-fast": "GPT Fast", "gpt-standard": "GPT Standard" };
+  const agentStates = { "codex-acp": "enabled", "second-acp": "enabled" };
+  const seated = new Set(seats.flatMap(([, seatRoles]) => seatRoles));
+  const f = fixture({ agents, globals: { localStorage: memoryStorage({ "codex-linux-acp-panel-view-v1": "advanced" }),
+    sessionStorage: memoryStorage() }, host: {
+    agentStates,
+    projectCouncilPresence: async () => ({ present: true, gitCheckout: false }),
+    loadCouncilDefaults: async () => ({ loaded: true,
+      defaults: seats.map(([kind, seatRoles]) => ({ kind, modelId: modelOf[kind], effortId: "high", roles: seatRoles })),
+      turnPolicy: { revision: REVISION, roles: Object.fromEntries(roles.map(role =>
+        [role, { quorum: 1, width: 3, parallelAgents: 2 }])) } }),
+  } });
+  await f.settle();
+  find(f.mount, node => node.textContent === "Load project council").fire("click");
+  await f.settle();
+  const label = role => role[0].toUpperCase() + role.slice(1);
+  for (const role of seated) {
+    find(f.mount, node => node.getAttribute?.("data-acp-edit-members") === role).fire("click");
+    await f.settle();
+  }
+  for (const [kind, seatRoles] of seats) for (const role of seatRoles) {
+    const box = find(f.mount, node => node.getAttribute?.("aria-label") ===
+      "Allow " + modelLabel[modelOf[kind]] + " / High as " + label(role));
+    assert.ok(box, "the " + role + " role lists " + kind);
+    box.checked = true; box.fire("change");
+    await f.settle();
+  }
+  // A partial inventory has not reported the agent yet; a settled one disables it.
+  if (partialInventoryAtSend) delete agentStates["second-acp"]; else agentStates["second-acp"] = "disabled";
+  await f.settle();
+  const grant = JSON.parse(await sendGrant(f));
+  assert.ok(grant.councilPreferences && grant.councilPreferences.selectedMembers,
+    "the prepared grant carries the role preferences");
+  return grant.councilPreferences;
+}
+
+test("Send trims saved role members the exact selection cannot grant", async () => {
+  const preferences = await staleRoleSend([["codex-acp", ["workhorse", "critic"]], ["second-acp", ["workhorse"]]]);
+  assert.deepEqual(preferences.selectedMembers.workhorse.map(member => member.modelId), ["gpt-fast"]);
+  assert.equal(preferences.parallelAgents.workhorse, 2);
+  assert.deepEqual(preferences.selectedMembers.critic.map(member => member.modelId), ["gpt-fast"]);
+});
+
+test("Send turns a role off only when every saved member is stale", async () => {
+  const preferences = await staleRoleSend([["codex-acp", ["critic"]], ["second-acp", ["workhorse"]]]);
+  assert.deepEqual(preferences.selectedMembers.workhorse, []);
+  assert.equal(preferences.parallelAgents.workhorse, 0);
+  assert.deepEqual(preferences.selectedMembers.critic.map(member => member.modelId), ["gpt-fast"]);
+  assert.equal(preferences.parallelAgents.critic, 2, "a valid role still sends");
+});
+
+test("Send keeps saved role members while an agent is missing from a partial inventory", async () => {
+  const preferences = await staleRoleSend([["codex-acp", ["workhorse"]], ["second-acp", ["workhorse"]]],
+    { partialInventoryAtSend: true });
+  assert.deepEqual(preferences.selectedMembers.workhorse.map(member => member.modelId).sort(), ["gpt-fast", "gpt-standard"],
+    "an unsettled inventory never reads as disabled agents");
+});
+
+async function workspaceFolderView(replies) {
+  const calls = [];
+  const f = fixture({ host: { chooseFolder: async request => { calls.push(request); return replies.shift(); } } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const reveal = find(cardsIn(f.mount)[0], node => node.textContent === "Show workspace and writes");
+  if (reveal) { reveal.fire("click"); await f.settle(); }
+  const box = () => find(f.mount, hasAttr("data-acp-assigned-folder"));
+  const control = name => find(box(), hasAttr(name));
+  const shown = () => find(box(), hasAttr("data-acp-selected-folder"))?.textContent ?? "";
+  async function press(name) { control(name).fire("click"); await f.settle(); }
+  return { f, calls, box, control, shown, press };
+}
+
+test("workspace folder chooser records the validated native choice in a read-only field", async () => {
+  const v = await workspaceFolderView([{ canceled: false, path: "/example/chosen", kind: "workspace", valid: true }]);
+  assert.ok(v.control("data-acp-folder-choose"), "the native chooser button renders");
+  assert.ok(!find(v.box(), node => node.textContent === "Validate folder"), "typed validation is gone");
+  await v.press("data-acp-folder-choose");
+  assert.equal(v.calls.length, 1);
+  assert.equal(v.calls[0].kind, "workspace");
+  assert.equal(v.calls[0].projectRoot, "/proj");
+  assert.equal(v.shown(), "/example/chosen");
+  assert.equal(findAll(v.box(), node => node.tagName === "INPUT" && node.type === "text").length, 0,
+    "the Existing folder has no text input, not even a read-only one");
+});
+
+test("workspace folder chooser keeps the last chosen path when the picker is canceled or fails", async () => {
+  const v = await workspaceFolderView([
+    { canceled: false, path: "/example/chosen", kind: "workspace", valid: true },
+    { canceled: true },
+    { error: "The folder could not be validated" },
+  ]);
+  await v.press("data-acp-folder-choose");
+  await v.press("data-acp-folder-choose");
+  assert.equal(v.shown(), "/example/chosen");
+  assert.equal(v.calls[1].defaultPath, "/example/chosen", "the picker starts at the current folder");
+  await v.press("data-acp-folder-choose");
+  assert.equal(v.shown(), "/example/chosen");
+});
+
+test("workspace folder Clear removes the chosen path and hides itself", async () => {
+  const v = await workspaceFolderView([{ canceled: false, path: "/example/chosen", kind: "workspace", valid: true }]);
+  await v.press("data-acp-folder-choose");
+  assert.equal(v.control("data-acp-folder-clear").hidden, false);
+  await v.press("data-acp-folder-clear");
+  assert.equal(v.shown(), "");
+  assert.equal(v.control("data-acp-folder-clear").hidden, true);
+});
+
+// Project subfolder scope. Every path is synthetic.
+async function projectFolderView(replies) {
+  const calls = [];
+  const f = fixture({ host: {
+    chooseFolder: async request => { calls.push(request); const next = replies.shift(); return typeof next === "function" ? next() : next; },
+    projectCouncilPresence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example" }),
+    trustedHostRoutes: async () => ({ launchState: "ready", launchReason: "ready", checkingAgents: [], routes: [{
+      routeId: "codex-trusted-host", agentKind: "codex-acp", accessModes: ["trusted-full-host"], selectable: true,
+      targetModes: ["read-only", "isolated-worktree", "current-branch"], runtimeDigest: "b".repeat(64),
+      launchState: "ready", launchReason: "ready",
+    }] }),
+  } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const route = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-trusted-host-choice") === "codex-trusted-host");
+  route.checked = true; route.fire("change"); await f.settle();
+  const box = () => find(f.mount, hasAttr("data-acp-project-folder"));
+  const shown = () => find(box(), hasAttr("data-acp-selected-folder"))?.textContent ?? "";
+  async function press(name) { find(box(), hasAttr(name)).fire("click"); await f.settle(); }
+  async function mode(value) {
+    const radio = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-writer-target-choice") === value);
+    radio.checked = true; radio.fire("change"); await f.settle();
+  }
+  async function sent() { return JSON.parse(await sendGrant(f)).agentConfigs[0]; }
+  return { f, calls, box, shown, press, mode, sent };
+}
+
+for (const target of ["read-only", "isolated-worktree", "current-branch"]) {
+  test("project subfolder scope is sent as a relative projectFolder with the " + target + " target", async () => {
+    const v = await projectFolderView([{ canceled: false, path: "/proj/packages/app", kind: "workspace", valid: true }]);
+    await v.mode(target);
+    await v.press("data-acp-project-folder-choose");
+    assert.equal(v.calls[0].kind, "workspace");
+    assert.equal(v.calls[0].projectRoot, "/proj");
+    assert.equal(v.calls[0].defaultPath, "/proj", "the picker starts at the active project");
+    assert.equal(v.shown(), "packages/app");
+    assert.equal(find(v.box(), hasAttr("data-acp-project-folder-path")).textContent, "Selected path /proj/packages/app");
+    const config = await v.sent();
+    assert.equal(config.projectFolder, "packages/app");
+    assert.equal(config.workspace, undefined, "the scope is an alternative to an external workspace");
+  });
+}
+
+test("a project subfolder pick outside the project, with dot segments or a backslash is refused and the project is not substituted", async () => {
+  const v = await projectFolderView([
+    { canceled: false, path: "/elsewhere/app", kind: "workspace", valid: true },
+    { canceled: false, path: "/proj/a/../b", kind: "workspace", valid: true },
+    { canceled: false, path: "/proj", kind: "workspace", valid: true },
+    { canceled: false, path: "/proj-other/app", kind: "workspace", valid: true },
+    { canceled: false, path: "/proj/a\\b", kind: "workspace", valid: true },
+    { error: "The picked folder could not be validated" },
+  ]);
+  for (let i = 0; i < 6; i += 1) {
+    await v.press("data-acp-project-folder-choose");
+    assert.equal(v.shown(), "", "refused pick " + i + " selects nothing");
+  }
+  assert.equal((await v.sent()).projectFolder, undefined, "an unscoped Send is unchanged");
+});
+
+test("a pending project subfolder choice blocks Send and a cleared scope sends none", async () => {
+  let release;
+  const v = await projectFolderView([
+    () => new Promise(resolve => { release = resolve; }),
+    { canceled: false, path: "/proj/docs", kind: "workspace", valid: true },
+  ]);
+  await v.press("data-acp-project-folder-choose");
+  await assert.rejects(v.f.picker.wrap(async () => {}, TASK_ID)(), /project folder choice/);
+  release({ canceled: true });
+  await v.f.settle();
+  assert.equal(v.shown(), "", "cancellation keeps the empty selection");
+  await v.press("data-acp-project-folder-choose");
+  assert.equal(v.shown(), "docs");
+  await v.press("data-acp-project-folder-clear");
+  assert.equal(v.shown(), "");
+  assert.equal((await v.sent()).projectFolder, undefined);
+});
+
+const folderInputs = root => findAll(root, node => node.tagName === "INPUT" && (node.type === "text" || node.type === undefined));
+
+test("Existing folder and Parent folder pickers use native choosers, not text inputs, and each accepts one reply", async () => {
+  const calls = [];
+  let release;
+  const f = fixture({ host: { chooseFolder: async request => {
+    calls.push(request);
+    if (request.kind === "report") return new Promise(resolve => { release = resolve; });
+    return { canceled: false, path: "/example/chosen", kind: "workspace", valid: true };
+  } } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const reveal = find(cardsIn(f.mount)[0], node => node.textContent === "Show workspace and writes");
+  if (reveal) { reveal.fire("click"); await f.settle(); }
+  const workspace = () => find(f.mount, hasAttr("data-acp-assigned-folder"));
+  const report = () => find(f.mount, hasAttr("data-acp-output-folder"));
+  assert.ok(workspace() && report(), "both folder sections render");
+  for (const section of [workspace(), report(), find(f.mount, hasAttr("data-acp-project-folder"))].filter(Boolean))
+    assert.equal(folderInputs(section).length, 0, "no folder text input remains");
+  assert.ok(find(workspace(), node => node.getAttribute?.("aria-label")?.startsWith("Choose workspace folder")));
+  assert.ok(find(report(), node => node.getAttribute?.("aria-label")?.startsWith("Choose report output folder")));
+
+  find(workspace(), hasAttr("data-acp-folder-choose")).fire("click"); await f.settle();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].kind, "workspace");
+  assert.equal(find(workspace(), hasAttr("data-acp-selected-folder")).textContent, "/example/chosen");
+  find(workspace(), hasAttr("data-acp-folder-clear")).fire("click"); await f.settle();
+
+  const chooseReport = () => find(report(), hasAttr("data-acp-folder-choose"));
+  chooseReport().fire("click"); await f.settle();
+  chooseReport().fire("click"); await f.settle();
+  assert.equal(calls.filter(call => call.kind === "report").length, 1, "a pending choice accepts no second picker");
+  assert.equal(chooseReport().disabled, true);
+  release({ canceled: false, path: "/example/reports", kind: "report", valid: true });
+  await f.settle();
+  assert.equal(find(report(), hasAttr("data-acp-selected-folder")).textContent, "/example/reports");
+});
+
+test("a folder reply of the wrong kind is refused and the selected-path text only appears once selected", async () => {
+  const f = fixture({ host: { chooseFolder: async () => ({ canceled: false, path: "/example/chosen", kind: "report", valid: true }) } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const reveal = find(cardsIn(f.mount)[0], node => node.textContent === "Show workspace and writes");
+  if (reveal) { reveal.fire("click"); await f.settle(); }
+  const box = () => find(f.mount, hasAttr("data-acp-assigned-folder"));
+  assert.equal(find(box(), hasAttr("data-acp-selected-folder")), null);
+  find(box(), hasAttr("data-acp-folder-choose")).fire("click"); await f.settle();
+  assert.equal(find(box(), hasAttr("data-acp-selected-folder")), null, "a workspace picker never accepts a report reply");
+});
+
+// Restart with both a workspace and a report folder withheld, and a native
+// chooser whose replies the test controls per kind.
+async function restartedHoldView(replies) {
+  const restarted = restartedStorage(), sessionStorage = memoryStorage();
+  const calls = [];
+  const view = fixture({ globals: { localStorage: restarted, sessionStorage }, projectRoot: ROOT,
+    host: { chooseFolder: async request => {
+      calls.push(request.kind);
+      const next = replies[request.kind].shift();
+      return typeof next === "function" ? next() : next;
+    } } });
+  await view.settle();
+  const holdOffered = () => Boolean(find(view.mount, node => node.getAttribute?.("data-acp-withheld-folder-default") === TUPLE));
+  const choose = async kind => {
+    find(view.mount, node => node.getAttribute?.("data-acp-folder-choose") === kind).fire("click");
+    await view.settle();
+  };
+  const stored = () => JSON.parse(restarted.getItem(KEYS.access));
+  return { view, restarted, sessionStorage, calls, holdOffered, choose, stored };
+}
+const picked = (kind, name) => ({ canceled: false, path: "/example/" + name, kind, valid: true });
+
+test("a report folder chosen after restart never releases the workspace hold", async () => {
+  const h = await restartedHoldView({ report: [picked("report", "reports")], workspace: [picked("workspace", "work")] });
+  assert.equal(h.holdOffered(), true);
+  await h.choose("report");
+  assert.equal(h.holdOffered(), true, "a report folder does not stand in for the workspace");
+  await refusedSend(h.view);
+  assert.deepEqual(h.stored().withheldFolders, [TUPLE], "the workspace hold survives in storage");
+  await h.choose("workspace");
+  assert.equal(h.holdOffered(), false, "choosing the workspace releases it once the report folder is also chosen");
+  assert.equal(h.view.picker.getModelChoices(TASK_ID, "codex-acp").length, 1);
+  assertNoStoredPaths(h.restarted, h.sessionStorage);
+});
+
+test("an existing workspace folder chosen after restart settles both holds, since it replaces the report option", async () => {
+  const h = await restartedHoldView({ report: [], workspace: [picked("workspace", "work")] });
+  assert.equal(h.holdOffered(), true);
+  await h.choose("workspace");
+  assert.equal(h.holdOffered(), false, "the owner made an explicit workspace choice; nothing falls back to the project");
+  assert.equal(h.view.picker.getModelChoices(TASK_ID, "codex-acp").length, 1);
+});
+
+test("a rejected, canceled, wrong-kind or stale reply releases neither hold", async () => {
+  let release;
+  const h = await restartedHoldView({
+    workspace: [{ error: "The picked folder could not be validated" }, { canceled: true }, picked("report", "wrong-kind"),
+      () => new Promise(resolve => { release = resolve; })],
+    report: [{ error: "The picked folder could not be validated" }, { canceled: true }, picked("workspace", "wrong-kind")],
+  });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await h.choose("workspace");
+    await h.choose("report");
+    assert.equal(h.holdOffered(), true, "attempt " + attempt + " released a hold");
+  }
+  // A reply that arrives after the project changed is discarded.
+  await h.choose("workspace");
+  const other = h.view.picker.Entry({ jsx: (_, props) => props, taskId: TASK_ID, projectRoot: "/other", submitKey() {} });
+  other.ref(h.view.mount);
+  await h.view.settle();
+  release(picked("workspace", "late"));
+  await h.view.settle();
+  await refusedSend(h.view);
+  assert.equal(JSON.stringify(h.stored()).includes("/example/late"), false);
+});
+
+test("both holds persist independently across further restarts until each is chosen", async () => {
+  const h = await restartedHoldView({ report: [picked("report", "reports")], workspace: [] });
+  await h.choose("report");
+  const again = fixture({ globals: { localStorage: memoryStorage(Object.fromEntries(h.restarted.rows)), sessionStorage: memoryStorage() },
+    projectRoot: ROOT });
+  await again.settle();
+  assert.equal(Boolean(find(again.mount, node => node.getAttribute?.("data-acp-withheld-folder-default") === TUPLE)), true);
+  await refusedSend(again);
 });

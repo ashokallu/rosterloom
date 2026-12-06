@@ -90,7 +90,11 @@ EXECUTION keeps one compact line inside its column at desktop widths:
 - **TOOLS / CALLS**: summed tool lifecycle time and the current turn's observed
   tool calls, including active calls. Code-mode nested operations are not separate
   calls unless the app-server emits separate items. Calls without timing still
-  count; duplicate starts/completions do not.
+  count; duplicate starts/completions do not. An unfinished call ticks only
+  while its turn is the current one and this renderer saw `turn/started`; a
+  replayed or abandoned call has no known end and stays untimed rather than
+  growing with wall-clock time. A completion without a turn id closes the open
+  call with that id.
 - **REQUESTS**: the current turn's observed model requests with usage, not
   reasoning items or hidden thinking steps. Estimated LLM time is not displayed.
   The hover details retain TURNS: observed usage-bearing turn IDs in bounded

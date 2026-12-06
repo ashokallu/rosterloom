@@ -1117,3 +1117,33 @@ for (const [name, createStore] of [["legacy", createChildTaskStore], ["journal",
     );
   });
 }
+
+test("a scoped current-checkout proof must carry exactly the plain-directory writer fields", async t => {
+  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-scoped-proof-"));
+  t.after(() => fs.rm(rootDir, { recursive: true, force: true }));
+  const store = createChildTaskStore({ rootDir });
+  const projectFolder = { schema: "acp-project-folder-v1", projectRoot: "/project", relativePath: "sub",
+    rootIdentity: { dev: "1", ino: "2" }, identity: { dev: "3", ino: "4" } };
+  const proof = { writerId: "owner-folder-fixture", checkoutPath: "/project/sub", headCommit: null, rootIdentity: "3:4",
+    gitEntryIdentity: null, gitEntrySha256: null, gitDirectory: null, gitDirectoryIdentity: null,
+    gitCommonDirectory: null, gitCommonIdentity: null, linkedWorktree: false };
+  const request = { parentTaskId: "parent", agentKind: "codex-acp", targetMode: "current-branch", target: "/project/sub",
+    projectRoot: "/project", projectFolder, currentCheckout: proof, actor: "user", text: "work" };
+  assert.ok((await store.create(request)).childId, "the exact proof is accepted");
+  await assert.rejects(store.create({ ...request, currentCheckout: { ...proof, extra: "field" } }), /current checkout is malformed/);
+  const { gitCommonIdentity: _omitted, ...missing } = proof;
+  await assert.rejects(store.create({ ...request, currentCheckout: missing }), /current checkout is malformed/);
+});
+
+test("the project folder path limit is 512 bytes and 32 segments in the store", async t => {
+  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-folder-limit-"));
+  t.after(() => fs.rm(rootDir, { recursive: true, force: true }));
+  const store = createChildTaskStore({ rootDir });
+  const make = relativePath => ({ parentTaskId: "parent", agentKind: "codex-acp", targetMode: "read-only", target: "/workspace",
+    projectRoot: "/project", actor: "user", text: "look",
+    projectFolder: { schema: "acp-project-folder-v1", projectRoot: "/project", relativePath,
+      rootIdentity: { dev: "1", ino: "2" }, identity: { dev: "3", ino: "4" } } });
+  assert.ok((await store.create(make("a".repeat(500)))).childId);
+  await assert.rejects(store.create(make("a".repeat(513))), /relative path is malformed/);
+  await assert.rejects(store.create(make(Array.from({ length: 33 }, () => "d").join("/"))), /relative path is malformed/);
+});

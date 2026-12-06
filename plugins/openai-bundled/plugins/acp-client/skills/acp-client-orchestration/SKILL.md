@@ -763,6 +763,6 @@ Source changes take effect in the installed app only after an updated build is i
 
 - When writes depend on project inputs or coordinated ownership, use [target preflight](references/authority-and-targets.md#write-target-preflight-before-session-creation).
 - Before a role reads an existing report or document, choose a supported handoff route with [existing-file handoffs](references/authority-and-targets.md#existing-file-handoffs-and-route-selection).
-- For failed turns or sessions, load [recovery](references/outage-recovery.md#classify-the-interruption).
+- For failed turns, refused reuse, or blocked evidence delivery, load [recovery](references/outage-recovery.md#classify-the-interruption).
 - For complex or role-assigned batches, use [parallel dispatch](references/parallel-dispatch.md).
 - Load [Workhorse owner recovery](references/workhorse-recovery.md) before replacing a stopped or failing Workhorse writer.

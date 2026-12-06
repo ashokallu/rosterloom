@@ -18,6 +18,177 @@ import { catalogSelectionRefused } from './host-catalog-lease.mjs';
 import { verifyHarnessView } from "./host-input-staging.mjs";
 const { coreIngress, mcpIngress, observeMcpSource } = createRequire(import.meta.url)("./host-native-origin.js");
 
+test("a scoped isolated council assignment takes its approved root brief inline, not from the flattened checkout", async (t) => {
+  const councilRole = "workhorse";
+  const root = await mkdtemp(join(tmpdir(), "native-write-inputs-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "source");
+  await mkdir(source);
+  const git = (...args) => execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  await mkdir(join(source, ".codex-council"));
+  const seat = { agent: "pi", model: "model", "reasoning-effort": "high" };
+  const roles = Object.fromEntries(["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]
+    .map((role) => [role, { quorum: 1, width: 1, seats: [seat] }]));
+  await writeFile(join(source, ".codex-council/config.jsonc"), JSON.stringify({ version: 2, roles }));
+  await mkdir(join(source, "pkg"));
+  await writeFile(join(source, "pkg", "file.txt"), "scoped\n");
+  await writeFile(join(source, `.codex-council/${councilRole}.md`), `---\nrole: ${councilRole}\n---\nBounded fixture brief.\n`);
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+  const head = git("rev-parse", "HEAD");
+  const models = [{ id: "model", label: "Model", effortOptions: [{ id: "high", label: "High" }] }];
+  const tuple = {
+    kind: "pi",
+    modelId: "model",
+    effortId: "high",
+    catalogRevision: createHash("sha256").update(JSON.stringify(models)).digest("hex"),
+    runtimeRevision: "a".repeat(64),
+  };
+
+  let sessionOptions = null, lastSend = null;
+  let starts = 0, calls = 0;
+  let diagnosticResult = null;
+
+  const host = createAcpChildTaskHost({
+    rootDir: join(root, "state"),
+    storeFactory: createChildTaskStore,
+  });
+
+  const role = { admittedBy: "fixture", roleId: "fixture", evidence: "fake adapter" };
+  host.registerAgentAdapter({
+    kind: "pi",
+    label: "Pi",
+    admission: role,
+    readOnlyRole: role,
+    worktreeRole: role,
+    preparedInputs: true,
+    readinessCheck: async () => ({
+      eligible: true,
+      status: "ready",
+      expectedVersion: "1",
+      installedVersion: "1",
+      expectedCliVersion: "1",
+      installedCliVersion: "1",
+      runtimeIdentityVerified: true,
+      confinementVerified: true,
+      runtimeRevision: tuple.runtimeRevision,
+      modelOptions: models,
+      modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() },
+    }),
+    discoverModelOptions: async () => ({ refreshed: false }),
+    resolveTarget: async () => ({ target: "/workspace" }),
+    createSession: async (options = {}) => {
+      starts++;
+      sessionOptions = options;
+      return { sessionId: "s", connectionId: "c", jobId: "j", provider: "pi", model: "model" };
+    },
+    sendMessage: async (sent) => {
+      lastSend = sent;
+      calls++;
+      diagnosticResult = await sessionOptions.diagnostics.request({ operation: 'host-resource-summary' });
+      return {
+        messages: [{ messageId: "reply-" + calls, actor: "agent", text: "done" }],
+        turnComplete: true,
+        sessionClosed: false,
+        cleanupComplete: false,
+        nextJobId: "job-" + (calls + 1),
+      };
+    },
+    cancel: async ({ jobId }) => ({ cancelled: true, reconciled: true, jobId, descendants: [] }),
+    shutdown: async () => ({ confirmedEmpty: true }),
+  });
+
+  const write = { ...tuple, targetMode: "isolated-worktree", projectFolder: "pkg" };
+  const taskId = "01a00000-0000-7000-8000-000000000010";
+  const turnPolicy = (await loadProjectCouncilDefaults({ projectRoot: source })).turnPolicy;
+  const councilPreferences = { version: 1, revision: turnPolicy.revision, rankWorkhorses: false,
+    parallelAgents: Object.fromEntries(Object.keys(roles).map(name => [name, name === councilRole ? 1 : 0])) };
+  const selection = { conversationId: taskId, agentKinds: ["pi"], agentConfigs: [write], projectRoot: source,
+    diagnostics: ['host-resource-summary'], councilPreferences };
+  const p = await host.prepareGrant(selection);
+  assert.equal(p.ok, true, p.error);
+  const c = await host.grantCommit({ ...selection, threadId: taskId, turnId: "write-turn", intentId: p.json.intentId });
+  assert.equal(c.ok, true, c.error);
+
+  const mcpConnection = {
+    hostId: "local",
+    connection: {},
+    disposed: false,
+    isLocalAppServerConnection: () => true,
+    captureRequestLifetime: () => () => {},
+    registerInternalNotificationHandler: () => () => {},
+  };
+
+  const mcpCall = (input) => {
+    const args = {
+      ...(input.intentId ? { intent_id: input.intentId } : {}),
+      ...(input.inputs ? { inputs: input.inputs } : {}),
+      ...(input.writeScope ? { write_scope: input.writeScope } : {}),
+      ...(input.completion ? { completion: input.completion } : {}),
+      ...(input.childId ? { child_id: input.childId } : {}),
+      message: input.message,
+      target_mode: input.targetMode,
+      agent_kind: input.agentKind,
+      council_role: input.councilRole,
+      phase_id: input.phaseId,
+      source_revision: input.sourceRevision,
+      purpose_label: `[${input.councilRole}] prepared input test`,
+    };
+    const item = {
+      type: "mcpToolCall",
+      id: input.sourceCallId,
+      server: "codex_app",
+      tool: "acp_send_child_task",
+      status: "inProgress",
+      arguments: structuredClone(args),
+    };
+    mcpConnection.readThread = async () => ({
+      id: taskId,
+      cwd: source,
+      turns: [{ id: input.sourceTurnId, status: "inProgress", items: [item] }],
+    });
+    observeMcpSource(mcpConnection, {
+      method: "turn/started",
+      params: { threadId: taskId, turn: { id: input.sourceTurnId, status: "inProgress" } },
+    });
+    observeMcpSource(mcpConnection, {
+      method: "item/started",
+      params: { threadId: taskId, turnId: input.sourceTurnId, item },
+    });
+    return mcpIngress(
+      () => mcpConnection,
+      {
+        callerSource: "codex",
+        hostId: "local",
+        params: {
+          namespace: "codex_app",
+          tool: item.tool,
+          threadId: taskId,
+          turnId: input.sourceTurnId,
+          callId: input.sourceCallId,
+          arguments: args,
+        },
+      },
+      new AbortController().signal,
+      (bound, argumentsValue) => dispatchNative(host, bound, argumentsValue),
+      coreIngress
+    );
+  };
+
+  const params = { conversationId: taskId, sourceThreadId: taskId, sourceTurnId: "write-turn", sourceHostId: "local",
+    sourceCallId: "scoped-brief-1", agentKind: "pi", message: "scoped task", targetMode: "isolated-worktree", councilRole,
+    phaseId: "implement", sourceRevision: head, intentId: "intent_scoped_brief", writeScope: { prefixes: ["file.txt"] } };
+  const result = await mcpCall(params);
+  assert.equal(result.success, true, result.contentItems?.[0]?.text);
+  assert.equal(starts, 1);
+  assert.equal(calls, 1);
+  const sentText = JSON.stringify(lastSend ?? {});
+  assert.equal(sentText.includes("Bounded fixture brief."), true, "the approved brief travels in the prompt");
+  assert.equal(sentText.includes("Read and follow"), false, "the prompt does not point at a file the flattened checkout lacks");
+  await host.shutdown();
+});
+
 for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`ordinary settled ${councilRole} native send delivers prepared inputs to guest verifier unchanged`, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "native-write-inputs-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -44,6 +215,7 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
   };
 
   let sessionOptions = null;
+  let attestCalls = 0, denyAttest = false;
   let starts = 0, calls = 0;
   let diagnosticResult = null;
 
@@ -60,6 +232,14 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
     readOnlyRole: role,
     worktreeRole: role,
     preparedInputs: true,
+    // The exact live-guest proof the real adapter gives: the staged files must
+    // be visible at the recorded path with the recorded bytes.
+    attestRetainedInputs: async ({ targetRoot, preparedInputs }) => {
+      attestCalls++;
+      if (denyAttest) throw new Error("the guest does not see the staged files");
+      const view = await verifyHarnessView({ targetRoot, guestRoot: targetRoot, ...preparedInputs });
+      if (!view.ok || !view.guestVerified) throw new Error(view.reason);
+    },
     readinessCheck: async () => ({
       eligible: true,
       status: "ready",
@@ -122,6 +302,7 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
       ...(input.inputs ? { inputs: input.inputs } : {}),
       ...(input.writeScope ? { write_scope: input.writeScope } : {}),
       ...(input.completion ? { completion: input.completion } : {}),
+      ...(input.childId ? { child_id: input.childId } : {}),
       message: input.message,
       target_mode: input.targetMode,
       agent_kind: input.agentKind,
@@ -173,6 +354,9 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
 
   // 1. Prepare input on source
   await writeFile(join(source, "input.txt"), "exact prepared input content\n", "utf8");
+  const patchBytes = "diff --git a/owned/x b/owned/x\n+uncommitted review change\n";
+  const patchSha = createHash("sha256").update(patchBytes).digest("hex");
+  await writeFile(join(source, "frozen.patch"), patchBytes, "utf8");
   const params = {
     conversationId: taskId,
     sourceThreadId: taskId,
@@ -220,6 +404,147 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
   assert.equal(starts, 1);
   assert.equal(calls, 1);
   assert.equal(diagnosticResult?.ok, true, 'the selected diagnostics category is usable during the writable prompt');
+
+  if (councilRole === "investigator" || councilRole === "code-reviewer") {
+    // An idle existing scoped writer: a follow-up that omits the saved scope is
+    // refused before provider contact with a specific code, and the exact saved
+    // scope is then accepted. The host never supplies or widens the scope.
+    const childId = JSON.parse(frame.contentItems[0].text).childId;
+    assert.equal(typeof childId, "string");
+    const followUp = { ...params, childId, inputs: [], message: "follow up" };
+    let callsBefore = calls;
+    // Both omitted: the missing intent is named, the scope is never guessed.
+    const bare = await mcpCall({ ...followUp, writeScope: null, intentId: null,
+      sourceCallId: `${councilRole}-followup-bare` });
+    assert.equal(bare.success, false);
+    const bareBody = JSON.parse(bare.contentItems[0].text);
+    assert.ok(["WRITE_INTENT_REQUIRED", "intent_id_required"].includes(bareBody.code), bareBody.code);
+    assert.equal(bareBody.delivery, "not-dispatched");
+    assert.match(bareBody.error, /intent_id/);
+    assert.equal(calls, callsBefore, "the refused follow-up must make no provider call");
+    assert.equal(starts, 1);
+    // An omitted scope with a stable intent recovers the exact saved scope.
+    const omitted = await mcpCall({ ...followUp, writeScope: null, intentId: `${councilRole}_followup_omitted`,
+      sourceCallId: `${councilRole}-followup-omitted` });
+    assert.equal(omitted.success, true, omitted.contentItems?.[0]?.text);
+    assert.equal(calls, callsBefore + 1);
+    assert.equal(starts, 1, "the retained session is reused");
+    callsBefore = calls;
+    // An explicit different scope is the caller's own declaration under a new
+    // intent: the host honours exactly that scope (an existing, intent-recorded
+    // scope change) and never substitutes the saved one for it.
+    const widened = await mcpCall({ ...followUp, writeScope: { prefixes: ["elsewhere"] },
+      intentId: `${councilRole}_followup_different`, sourceCallId: `${councilRole}-followup-different` });
+    assert.equal(widened.success, true, widened.contentItems?.[0]?.text);
+    assert.equal(calls, callsBefore + 1);
+    assert.equal(starts, 1);
+    callsBefore = calls;
+    const resent = await mcpCall({ ...followUp, intentId: `${councilRole}_followup_saved`,
+      sourceCallId: `${councilRole}-followup-saved` });
+    assert.equal(resent.success, true, resent.contentItems?.[0]?.text);
+    assert.equal(calls, callsBefore + 1);
+  }
+
+  {
+    // Verified capability limit: fresh prepared inputs need a new target, so an
+    // existing child refuses them before provider contact. Nothing is widened.
+    const childId = JSON.parse(frame.contentItems[0].text).childId;
+    const callsBefore = calls;
+    const refusedInputs = await mcpCall({ ...params, childId, message: "follow up with new evidence",
+      intentId: `${councilRole}_followup_inputs`, sourceCallId: `${councilRole}-followup-inputs` });
+    assert.equal(refusedInputs.success, false);
+    const body = JSON.parse(refusedInputs.contentItems[0].text);
+    assert.equal(body.code, "retained-evidence-invalid", body.error);
+    assert.equal(body.delivery, "not-dispatched");
+    assert.equal(body.beforeContact, true);
+    assert.equal(calls, callsBefore);
+    assert.equal(starts, 1);
+  }
+
+  if (councilRole === "investigator" || councilRole === "code-reviewer") {
+    // Frozen uncommitted evidence into the retained sandbox: a host-owned
+    // per-intent slot, hash-bound, proved visible to the live guest, with no
+    // provider contact on any failure and an exact replay that sends nothing.
+    const childId = JSON.parse(frame.contentItems[0].text).childId;
+    const worktree = sessionOptions.target;
+    const send = (intent, inputs, extra = {}) => mcpCall({ ...params, childId, message: "review the frozen patch",
+      inputs, intentId: intent, sourceCallId: `${intent}-call`, ...extra });
+    const slot = intent => join(worktree, ".codex-evidence", intent, "review.patch");
+    const entry = { source: "frozen.patch", destination: "review.patch", purpose: "working-baseline", expectedSha256: patchSha };
+    const refused = async (result, code) => {
+      assert.equal(result.success, false, result.contentItems?.[0]?.text);
+      const refusal = JSON.parse(result.contentItems[0].text);
+      assert.equal(refusal.code, code, refusal.error);
+      assert.equal(refusal.delivery, "not-dispatched");
+      return refusal;
+    };
+    let before = calls, attests = attestCalls;
+
+    // Positive: the exact bytes land in the intent's slot and the session replies.
+    const ok = await send(`${councilRole}_evidence_ok`, [entry]);
+    assert.equal(ok.success, true, ok.contentItems?.[0]?.text);
+    assert.equal(calls, before + 1);
+    assert.equal(starts, 1, "the retained sandbox is reused");
+    assert.equal(attestCalls, attests + 1, "the live guest was attested once");
+    assert.equal(await readFile(slot(`${councilRole}_evidence_ok`), "utf8"), patchBytes);
+
+    // Exact replay: same intent, new call id. The slot is unchanged and nothing is sent again.
+    before = calls; attests = attestCalls;
+    const replay = await send(`${councilRole}_evidence_ok`, [entry], { sourceCallId: `${councilRole}-evidence-replay` });
+    assert.equal(calls, before, "a replay sends no second prompt");
+    assert.equal(await readFile(slot(`${councilRole}_evidence_ok`), "utf8"), patchBytes);
+    assert.equal(replay.success, true, replay.contentItems?.[0]?.text);
+    assert.equal(attestCalls, attests, "a replay does not re-attest or restage");
+
+    // A hash mismatch is refused before staging or contact.
+    await refused(await send(`${councilRole}_evidence_hash`, [{ ...entry, expectedSha256: "0".repeat(64) }]), "digest-mismatch");
+    assert.equal(calls, before);
+    await assert.rejects(readFile(slot(`${councilRole}_evidence_hash`)), { code: "ENOENT" });
+
+    // A collision on the slot is refused, and the occupant is not overwritten.
+    await mkdir(join(worktree, ".codex-evidence", `${councilRole}_evidence_collide`), { recursive: true });
+    await writeFile(slot(`${councilRole}_evidence_collide`), "someone else's bytes\n", "utf8");
+    await refused(await send(`${councilRole}_evidence_collide`, [entry]), "retained-evidence-destination-exists");
+    assert.equal(await readFile(slot(`${councilRole}_evidence_collide`), "utf8"), "someone else's bytes\n");
+    assert.equal(calls, before);
+
+    // A send whose scope is not the saved scope cannot take evidence.
+    await refused(await send(`${councilRole}_evidence_scope`, [entry], { writeScope: { prefixes: ["elsewhere"] } }),
+      "retained-evidence-scope-changed");
+    assert.equal(calls, before);
+    await assert.rejects(readFile(slot(`${councilRole}_evidence_scope`)), { code: "ENOENT" });
+
+    // The guest cannot be proved: refused before contact, earlier evidence preserved.
+    denyAttest = true;
+    try {
+      await refused(await send(`${councilRole}_evidence_guest`, [entry]), "retained-evidence-guest-unverified");
+    } finally { denyAttest = false; }
+    assert.equal(calls, before);
+    assert.equal(await readFile(slot(`${councilRole}_evidence_ok`), "utf8"), patchBytes);
+
+    // No arbitrary host path or nested destination is accepted.
+    await refused(await send(`${councilRole}_evidence_abs`, [{ ...entry, source: "/etc/hostname" }]), "source-absolute");
+    await refused(await send(`${councilRole}_evidence_nested`, [{ ...entry, destination: "../escape" }]), "retained-evidence-invalid");
+    assert.equal(calls, before);
+    assert.equal(starts, 1);
+  }
+
+  if (councilRole === "investigator" || councilRole === "code-reviewer") {
+    // Last, because a turn without a grant ends the harness's active turn. A
+    // stale grant never lends its saved scope: the refusal is a certified
+    // no-contact one, so the caller retries this same session on a current turn.
+    const childId = JSON.parse(frame.contentItems[0].text).childId;
+    const callsBefore = calls;
+    const stale = await mcpCall({ ...params, childId, inputs: [], writeScope: null, message: "follow up",
+      sourceTurnId: "stale-unauthorized-turn", intentId: `${councilRole}_followup_stale`,
+      sourceCallId: `${councilRole}-followup-stale` });
+    assert.equal(stale.success, false, "an ungranted turn must not recover a saved scope");
+    const staleBody = JSON.parse(stale.contentItems[0].text);
+    assert.equal(staleBody.delivery, "not-dispatched");
+    assert.equal(staleBody.code, "council_not_recorded");
+    assert.equal(calls, callsBefore);
+    assert.equal(starts, 1);
+  }
 
   // 2. Positive control: verify that preparedInputs reached createSession
   assert.ok(sessionOptions?.preparedInputs, "sessionOptions must receive preparedInputs");
@@ -290,6 +615,10 @@ test("unassigned write-enabled selection dispatches native isolated-worktree wri
     rootDir: join(root, "state"),
     storeFactory: createChildTaskStore,
     readProjectAgentConfig,
+    agentCandidates: [{ kind: "pi", label: "Pi", status: "not-ready", reason: "checking runtime readiness", expectedVersion: "1.0.0", installedVersion: "1.0.0",
+      expectedCliVersion: "1.0.0", cliInstalledVersion: "1.0.0", components: { adapter: { expectedVersion: "1.0.0", installedVersion: "1.0.0" }, cli: { expectedVersion: "1.0.0", installedVersion: "1.0.0" } }, modelOptions: models, modelDiscovery: null,
+      catalogRevision: null, runtimeRevision: "a".repeat(64),
+      capabilities: { readOnly: false, isolatedWorktree: false, currentBranch: false }, eligible: false }],
     checkPlanApproval: (_params, { autoApprove }) => autoApprove === true || approveRolePlan,
     diagnostics: event => diagnostics.push(event),
   });
@@ -359,8 +688,15 @@ test("unassigned write-enabled selection dispatches native isolated-worktree wri
   });
   assert.equal(roGrant.ok, true, roGrant.error);
   assert.equal(roGrant.json.councilWorkflow.roleIntent.mode, "unassigned");
-  assert.match(roGrant.json.councilWorkflow.roleIntent.instruction, /unassigned with their selected access/);
-  assert.equal(roGrant.json.orchestrationPolicy.unassignedDirect, true);
+  // A grant with no role selection takes the direct branch, whose wording names
+  // the role fields to omit and the selected access; the declared-roles branch
+  // keeps its own "unassigned with their selected access" wording.
+  assert.match(roGrant.json.councilWorkflow.roleIntent.instruction,
+    /no council roles\. Omit council_role, phase_id and source_revision; use each tuple with its selected read-only, write-target or trusted-host access/);
+  // Unassigned agents are still orchestrated under the round-plan approval
+  // setting; the grant never marks them as bypassing it.
+  assert.equal(roGrant.json.orchestrationPolicy.unassignedDirect, false);
+  assert.match(roGrant.json.orchestrationPolicy.planApproval, /including unassigned agents/);
 
   await prepareTurn([writeTuple], "unassigned-write-turn");
   const rwGrant = await host.codexGrant({
@@ -369,8 +705,9 @@ test("unassigned write-enabled selection dispatches native isolated-worktree wri
   });
   assert.equal(rwGrant.ok, true, rwGrant.error);
   assert.equal(rwGrant.json.councilWorkflow.roleIntent.mode, "unassigned");
-  assert.match(rwGrant.json.councilWorkflow.roleIntent.instruction, /targetMode: "isolated-worktree"/);
-  assert.match(rwGrant.json.councilWorkflow.dispatch.nextAction, /target_mode: "isolated-worktree"/);
+  assert.match(rwGrant.json.councilWorkflow.roleIntent.instruction, /target_mode: "isolated-worktree"/);
+  // With plan approval required, dispatch.nextAction is the approval step; the writable target is named by the role intent.
+  assert.match(rwGrant.json.councilWorkflow.dispatch.nextAction, /round plan and request owner approval/);
   assert.match(rwGrant.json.orchestrationPolicy.customReadOnly, /narrower write_scope/);
 
   const mcpConnection = {
@@ -411,6 +748,8 @@ test("unassigned write-enabled selection dispatches native isolated-worktree wri
     }, new AbortController().signal, (bound, argumentsValue) => dispatchNative(host, bound, argumentsValue), coreIngress);
   };
 
+  // Unassigned agents still run under round-plan approval: the owner approved this plan.
+  approveRolePlan = true;
   const smuggled = await mcpCall({
     conversationId: taskId, sourceThreadId: taskId, sourceTurnId: "unassigned-write-turn",
     sourceHostId: "local", sourceCallId: "smuggled-role", agentKind: "pi",
@@ -515,7 +854,7 @@ test("unassigned write-enabled selection dispatches native isolated-worktree wri
   assert.equal(rolesGrant.ok, true, rolesGrant.error);
   assert.equal(rolesGrant.json.councilWorkflow.roleIntent.mode, "roles-enabled");
   assert.match(rolesGrant.json.councilWorkflow.roleIntent.instruction, /outside active role selections may run unassigned/);
-  assert.match(rolesGrant.json.councilWorkflow.dispatch.nextAction, /target_mode: "isolated-worktree"/);
+  assert.match(rolesGrant.json.councilWorkflow.dispatch.nextAction, /round plan and request owner approval/);
 
   const rolesWrite = await mcpCall({
     conversationId: taskId, sourceThreadId: taskId, sourceTurnId: "roles-enabled-write-turn",
@@ -546,7 +885,8 @@ test("unassigned write-enabled selection dispatches native isolated-worktree wri
   assert.equal(starts, 2);
 
   await rm(join(source, '.codex-council'), { recursive: true });
-  approveRolePlan = false;
+  // Without a project council the unassigned writer still needs the owner's approved plan.
+  approveRolePlan = true;
   await prepareTurn([writeTuple], 'no-council-write-turn', null);
   const noCouncilWrite = await mcpCall({
     conversationId: taskId, sourceThreadId: taskId, sourceTurnId: 'no-council-write-turn',
@@ -577,6 +917,10 @@ test("unassigned write-enabled selection dispatches native isolated-worktree wri
   // A project-free chat can grant a private writer without borrowing either
   // the previous checkout or a role from its council.
   activeSource = null;
+  // A chat without a project needs the owner's explicit eligibility check for the agent.
+  const eligibility = await host.checkProjectlessAgent({ kind: 'pi' });
+  assert.equal(eligibility.ok, true, eligibility.error);
+  assert.equal(eligibility.json.evaluated.eligible, true, JSON.stringify({ s: eligibility.json.evaluated.status, r: eligibility.json.evaluated.reason }));
   await prepareTurn([writeTuple], 'projectless-write-turn', null, null);
   const projectlessWrite = await mcpCall({
     conversationId: taskId, sourceThreadId: taskId, sourceTurnId: 'projectless-write-turn',

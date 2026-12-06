@@ -89,6 +89,22 @@ test('an idle workhorse refreshes its workspace before a follow-up without creat
   assert.equal(fx.observedSessions.filter(row => row.phase === 'createSession').length, 1);
   assert.equal(sends, 2);
 
+  // After a refresh, a follow-up that omits the scope recovers the exact saved
+  // scope on the same session; the refreshed snapshot is not rewritten.
+  fx.sessionHooks.museSend = async () => {
+    sends++;
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: 'idle-job',
+      messages: [{ actor: 'agent', messageId: 'omitted-reply', text: 'ready' }] };
+  };
+  const omitted = await fx.invokeNativeSend({ childId: first.body.childId, agentKind: 'muse', modelId: fx.museSeat.model,
+    originHead: nextHead, sourceRevision: nextHead, intentId: 'omitted-scope-after-refresh', message: 'Carry on' });
+  assert.equal(omitted.ok, true, omitted.body.error);
+  assert.equal(sends, 3);
+  assert.equal(fx.observedSessions.filter(row => row.phase === 'createSession').length, 1);
+  const stable = await createChildTransferLedger({ rootDir: fx.rootDir }).readCheckoutOwnership({
+    parentTaskId: 'parent', creatorChildId: before.worktree.creatorChildId ?? before.childId, worktreePath: before.target });
+  assert.equal(stable.inventoryBaseHead, nextHead);
+
   let started, release;
   const running = new Promise(resolve => { started = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
@@ -116,7 +132,7 @@ test('an idle workhorse refreshes its workspace before a follow-up without creat
       intentId: 'different-refresh', writeScope: { prefixes: ['src/app.js'] }, message: 'Wait to refresh' });
     assert.equal(busyRefresh.ok, false);
     assert.match(busyRefresh.body.error, /healthy idle session|requires an idle session/);
-    assert.equal(sends, 3);
+    assert.equal(sends, 4);
   } finally { release(); }
   assert.equal((await pending).ok, true);
 });

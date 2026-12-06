@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, realpath, readFile, readlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { verifyRecordedIsolatedWorktree, isolatedGit } from "./host-isolated-worktree.mjs";
+import { verifyRecordedIsolatedWorktree, verifyRecordedScopedIsolatedWorktree, isolatedGit } from "./host-isolated-worktree.mjs";
 import { bindingRecord, isPromptResponseBinding } from "./host-current-checkout-response-binding.mjs";
 import { readVersionedRecord } from "./host-release-contracts.mjs";
 import { openVerifiedRoot } from "./host-input-staging.mjs";
@@ -876,19 +876,44 @@ export function createCheckoutReuseInspector({
     let cloneRootForPrior;
     try {
       cloneRootForPrior = recordedCloneRoot(priorChild);
-      await verifyRecordedIsolatedWorktree({
-        rootDir: cloneRootForPrior,
-        childId: priorId,
-        creatorChildId,
-        sourcePath: worktree.sourcePath,
-        sourceBranch: worktree.sourceBranch,
-        baseHead: worktree.baseHead,
-        branch: worktree.branch,
-        worktreePath: worktree.path,
-        expectedRootIdentity: worktree.rootIdentity,
-        expectedGitIdentity: worktree.gitIdentity,
-        expectedObjectsIdentity: worktree.objectsIdentity,
-      });
+      if (worktree.scopeKind === "scoped-isolated") {
+        if (!sameChild) {
+          return {
+            error: "scoped isolated reuse is refused",
+            code: "PROJECT_FOLDER_ISOLATED_SCOPE_UNSUPPORTED",
+          };
+        }
+        await verifyRecordedScopedIsolatedWorktree({
+          rootDir: cloneRootForPrior,
+          childId: priorId,
+          creatorChildId,
+          sourcePath: worktree.sourcePath,
+          sourceBranch: worktree.sourceBranch,
+          baseHead: worktree.baseHead,
+          branch: worktree.branch,
+          worktreePath: worktree.path,
+          projectFolder: worktree.projectFolder,
+          expectedRootIdentity: worktree.rootIdentity,
+          expectedGitIdentity: worktree.gitIdentity,
+          expectedObjectsIdentity: worktree.objectsIdentity,
+          expectedScopedHead: worktree.scopedHead,
+          expectedSubtreeOid: worktree.subtreeOid,
+        });
+      } else {
+        await verifyRecordedIsolatedWorktree({
+          rootDir: cloneRootForPrior,
+          childId: priorId,
+          creatorChildId,
+          sourcePath: worktree.sourcePath,
+          sourceBranch: worktree.sourceBranch,
+          baseHead: worktree.baseHead,
+          branch: worktree.branch,
+          worktreePath: worktree.path,
+          expectedRootIdentity: worktree.rootIdentity,
+          expectedGitIdentity: worktree.gitIdentity,
+          expectedObjectsIdentity: worktree.objectsIdentity,
+        });
+      }
     } catch (error) {
       try { await store.setWorktreeState({ childId: priorId, lifecycleState: "invalid" }); } catch {}
       return {

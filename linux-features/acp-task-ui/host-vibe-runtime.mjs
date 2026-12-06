@@ -21,7 +21,7 @@ import {
   attestProjectMount, projectReadOnlyMount, validateProjectRoot,
 } from './host-project-context.mjs';
 import { AGY_CONNECT_SOCKET_NAME, startAgyConnectProxy } from './host-agy-connect-proxy.mjs';
-import { verifyRecordedIsolatedWorktree } from './host-isolated-worktree.mjs';
+import { verifyRecordedCheckout, scopedCustodyFields } from './host-isolated-worktree.mjs';
 import { prepareSessionHome } from './host-session-home.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -1020,13 +1020,14 @@ export function createVibeRuntime({ featureDir, coreDir = path.join(featureDir, 
     if (writable) {
       if (!path.isAbsolute(options.projectRoot ?? '') || options.worktree.sourcePath !== options.projectRoot ||
           typeof options.childId !== 'string' || !options.childId) throw Error('VIBE_WORKTREE_TARGET_INVALID');
-      await verifyRecordedIsolatedWorktree({ rootDir: path.join(options.projectRoot, 'tmp'), childId: options.childId,
+      await verifyRecordedCheckout({ rootDir: path.join(options.projectRoot, 'tmp'), childId: options.childId,
         creatorChildId: options.worktree.creatorChildId ?? options.childId,
         sourcePath: options.worktree.sourcePath, sourceBranch: options.worktree.sourceBranch,
         baseHead: options.worktree.baseHead, branch: options.worktree.branch, worktreePath: options.worktree.path,
         expectedRootIdentity: options.worktree.rootIdentity ?? null,
         expectedGitIdentity: options.worktree.gitIdentity ?? null,
-        expectedObjectsIdentity: options.worktree.objectsIdentity ?? null });
+        expectedObjectsIdentity: options.worktree.objectsIdentity ?? null,
+        ...scopedCustodyFields(options.worktree) });
     }
     const proof = await verifyRuntime({ fresh: true });
     if (!ready(proof)) throw Error(proof.reason);

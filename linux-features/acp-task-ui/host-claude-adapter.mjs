@@ -1255,6 +1255,23 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     } } };
   }
 
+  // Prove that the exact idle live session sees host-staged prompt files at the
+  // path and bytes the host recorded. A sandboxed session is attested through
+  // its own guest namespace; a trusted-host session reads the host path itself.
+  async function attestRetainedInputs({ childId, sessionId, targetRoot, preparedInputs } = {}) {
+    const session = sessions.get(childId);
+    if (!session || session.sessionId !== sessionId || session.active !== null)
+      throw new Error("Claude ACP session is not the exact idle live child");
+    const staging = await import(pathToFileURL(path.join(featureDir, "host-input-staging.mjs")).href);
+    if (session.accessMode === TRUSTED_HOST_ACCESS_MODE) {
+      const view = await staging.verifyHarnessView({ targetRoot, guestRoot: targetRoot, ...preparedInputs });
+      if (view?.ok !== true || view.guestVerified !== true)
+        throw new Error(`retained host input verification failed: ${view?.reason ?? "unverified"}`);
+      return view;
+    }
+    return staging.attestPreparedInputView(session.transport?.identity?.pid, targetRoot, preparedInputs);
+  }
+
   return Object.freeze({
     kind: "claude-code",
     label: "Claude Code",
@@ -1268,6 +1285,7 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     // The route proves its guest namespace before a prepared-input dispatch
     // may use staged bytes, so the service may stage inputs for it.
     preparedInputs: true,
+    attestRetainedInputs,
     readinessCheck,
     discoverModelOptions,
     resolveTarget,

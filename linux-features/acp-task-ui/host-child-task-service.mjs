@@ -29,8 +29,14 @@ import { createLocalHostDiagnosticsBroker } from './host-diagnostics-broker.mjs'
 import { createTrustedHostRoutes, createTrustedHostSelection,
   describeEffectiveAccess, trustedWorkspaceIdentity, assertTrustedWorkspaceIdentity, TRUSTED_HOST_LAUNCH_HOLD,
   TRUSTED_HOST_LAUNCH_READY, isTrustedHostRuntimeUpdate, isTrustedHostSuccessor, succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
+import { inspectPlainCheckout } from "./host-current-checkout-target.mjs";
 import { assertAssignedFolderRoute, assignedFolderMountArgs, verifyAssignedFolderForLaunch,
   validateAssignedFolder, writableWorkspaceProof } from './host-assigned-folder.mjs';
+import { PROJECT_FOLDER_SCHEMA, assertProjectFolderMatchesGrant, assertProjectFolderPreserved,
+  assertScopedAutomaticPathRefused,
+  checkProjectFolderApproval as projectFolderApproved, projectFolderApprovalGeneration, isScopedIsolatedRecord,
+  isolatedProjectFolderScopeArg, projectFolderTrustedCwd,
+  resolveProjectFolderBinding, verifyProjectFolderForLaunchBinding } from './host-project-folder-launch.mjs';
 import { isTrustedHostScopeReceipt, trustedHostBindingDigest, trustedHostUnboundScopeDigest,
   trustedHostScopeProvesBinding, trustedHostScopeProvesResumeDrain,
   trustedHostScopeProvesHistoricalResumeDrain } from './host-trusted-host-scopes.mjs';
@@ -39,7 +45,8 @@ import { promisify } from "node:util";
 import { createIsolatedWorktree, removeCreatedIsolatedWorktree,
   verifyRecordedIsolatedWorktree, reuseRecordedIsolatedWorktree, isolatedGit,
   refreshRecordedIsolatedWorktree, assertNoPendingIsolatedRefresh,
-  inspectRecordedCheckoutParent, migrateIsolatedWorktreeChanges } from "./host-isolated-worktree.mjs";
+  inspectRecordedCheckoutParent, migrateIsolatedWorktreeChanges,
+  createScopedIsolatedWorktree, verifyRecordedScopedIsolatedWorktree } from "./host-isolated-worktree.mjs";
 import { captureRetainedWorktreeStateDigest, inspectMainCheckoutReviewSnapshot, createReviewWindowTracker,
   createCheckoutReuseInspector, durableReleaseRecorded, releaseRecoveryFor,
   RETAINED_SCOPE_MISMATCH } from "./host-checkout-reuse.mjs";
@@ -109,7 +116,8 @@ async function probeRecordedCheckoutHistory(options) {
 }
 
 import { validateProjectRoot, projectBootstrap, withAssignedReadOnlyWorkspace,
-  withAssignedWritableWorkspace } from "./host-project-context.mjs";
+  withAssignedWritableWorkspace, withProjectFolderReadOnlyWorkspace,
+  withProjectFolderWritableWorkspace } from "./host-project-context.mjs";
 
 async function transferSourceIdentity(projectRoot) {
   const snapshot = await inspectMainCheckoutReviewSnapshot(projectRoot);
@@ -148,13 +156,18 @@ async function readProjectRoleBrief(projectRoot, role) {
     const bytes = buffer.subarray(0, length);
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (!text.trim()) throw new Error('Council role brief is empty');
-    return { sha256: sha256(bytes) };
+    return { sha256: sha256(bytes), text };
   } finally {
     await handle.close();
   }
 }
 
-function councilRoleBriefInstruction(role) {
+function councilRoleBriefInstruction(role, inlineText = null) {
+  // A scoped project folder has no project-root .codex-council directory, so
+  // the host-verified approved brief travels in the prompt instead.
+  if (inlineText !== null) return "### Council role brief\n\n" +
+    `The approved \`${role}\` brief follows; it was verified by the host.\n\n${inlineText}\n\n` +
+    "### Assigned task\n\n";
   return "### Council role brief\n\n" +
     `Read and follow \`.codex-council/${role}.md\` in your assigned project checkout before starting.\n\n` +
     "### Assigned task\n\n";
@@ -866,6 +879,20 @@ function fail(reason, extra) {
   return { ok: false, error: reason, ...(extra ?? {}) };
 }
 
+// A scoped writer admission refusal happens before any provider contact. It
+// names the missing field and never supplies or widens a scope on its own.
+function scopedWriterAdmissionFailure(params, subject) {
+  const intentOk = typeof params.intentId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(params.intentId);
+  const scopeMissing = params.writeScope == null;
+  const code = scopeMissing ? "WRITE_SCOPE_REQUIRED" : "WRITE_INTENT_REQUIRED";
+  const missing = scopeMissing && !intentOk ? "write_scope and intent_id"
+    : scopeMissing ? "write_scope" : "intent_id";
+  return fail(`${subject} requires an explicit write_scope and intent_id; the send omitted ${missing}. ` +
+    "Resend with the exact write_scope recorded for this session and a valid intent_id. " +
+    "Nothing was dispatched, and the host did not supply or widen a scope.",
+    { code, delivery: "not-dispatched" });
+}
+
 // A pre-contact custody release is a hold, never a permanent failure: keep the
 // typed code and the full checkout identity so the queue holds only the head
 // and the verified same-child reopen can re-arm it.
@@ -1512,6 +1539,7 @@ function normalizeAdapter(descriptor) {
     probeProviderHealth: typeof descriptor.probeProviderHealth === "function" ? descriptor.probeProviderHealth : null,
     resolveTarget: descriptor.resolveTarget,
     preparedInputs: descriptor.preparedInputs === true,
+    attestRetainedInputs: typeof descriptor.attestRetainedInputs === "function" ? descriptor.attestRetainedInputs : null,
     resumeNeedsSessionHome: descriptor.resumeNeedsSessionHome === true,
     resumeUnsupported: descriptor.resumeUnsupported === true,
     resumeReconstructedWorkspace: descriptor.resumeReconstructedWorkspace === true,
@@ -2474,6 +2502,18 @@ export function createAcpChildTaskHost(options = {}) {
   // committed grant. Only that host-derived value may accompany an owner send;
   // native sends keep their own origin marker.
   const ownerGrantedWorkspaceRequests = new WeakMap();
+  // Host-owned folder bindings for one-click starts. Like the assigned
+  // workspace, an object scope is accepted only for the exact params object
+  // the host derived from the owner's grant, never from caller-supplied JSON.
+  const ownerGrantedProjectFolders = new WeakMap();
+  function projectFolderScopeIdentity(folder) {
+    if (folder == null) return null;
+    if (typeof folder === "string") return { relativePath: folder };
+    // The caller's declaration and the host-resolved binding must digest the
+    // same, so a replay of an explicit or inherited folder matches its first
+    // dispatch. The binding's identities are verified separately at launch.
+    return { relativePath: folder.relativePath ?? null };
+  }
   const activeTransferDispatches = new Set();
   const {
     bumpCheckoutMutationEpoch,
@@ -2506,6 +2546,17 @@ export function createAcpChildTaskHost(options = {}) {
       if (!origin) return false;
       origin.assertCurrent();
       const adapter = adapters.get(request.agentKind);
+      if (request.targetMode === "current-branch" && request.projectFolderBinding != null) {
+        if (!adapter?.assignedFolderWriterRole && !adapter?.nativeCurrentBranchRole) return false;
+        await origin.assertCheckout();
+        const { targetPath } = await verifyProjectFolderForLaunchBinding(request.projectFolderBinding);
+        const proof = request.directBranchProof;
+        if (targetPath !== request.projectFolderTargetPath || (requireCheckoutProof && proof == null)) return false;
+        if (proof != null && (proof.checkoutPath !== targetPath ||
+            JSON.stringify(await inspectPlainCheckout(proof)) !== JSON.stringify(proof))) return false;
+        origin.assertCurrent();
+        return true;
+      }
       // A granted folder is authorized by its own binding, verified in full here;
       // the native checkout only has to remain current for the turn.
       if (request.assignedWorkspace != null) {
@@ -4943,6 +4994,11 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("workspace refresh requires an idle session; no follow-up was queued", {
         code: "workspace_refresh_busy", delivery: "not-dispatched",
       });
+    // Evidence is staged and proved against the live guest at dispatch time, so
+    // a busy session cannot carry it in a queue entry.
+    if (request.inputs?.length)
+      return fail("frozen evidence needs an idle session; it was not queued, staged or sent. Resend it when the session is idle.", {
+        code: "retained_evidence_requires_idle", delivery: "not-dispatched", beforeContact: true, childId: request.childId });
     if (request.completion === "dispatch" && request.actor !== "codex") {
       return fail("owner-panel sends keep the settled completion barrier");
     }
@@ -7721,6 +7777,26 @@ export function createAcpChildTaskHost(options = {}) {
       identity: current.identity, git: current.git, proof }) };
   }
 
+  // Host-validates a manual project-relative selection as an immutable
+  // binding scoped to the exact grant project. Manual owner selection
+  // needs no journal approval; dynamic tool paths do (checked at send).
+  async function grantedProjectFolder(value, { projectRoot, targetMode } = {}) {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== "string") {
+      return { error: "project folder must be a project-relative string", code: "PROJECT_FOLDER_RELATIVE_INVALID" };
+    }
+    if (projectRoot === null || projectRoot === undefined) {
+      return { error: "a selected project is required for a project folder", code: "PROJECT_FOLDER_PROJECT_ROOT_REQUIRED" };
+    }
+    try {
+      const binding = await resolveProjectFolderBinding({ projectRoot, relativePath: value });
+      assertProjectFolderMatchesGrant(binding, { projectRoot, targetMode: targetMode ?? null });
+      return { binding };
+    } catch (error) {
+      return { error: "the selected project folder is unavailable: " + errorMessage(error), code: error?.code ?? "PROJECT_FOLDER_BINDING_INVALID" };
+    }
+  }
+
   function parseSelectedAgents(params, options) {
     return readinessProject.run(options.projectRoot, () => parseSelectedAgentsForProject(params, options));
   }
@@ -7764,8 +7840,24 @@ export function createAcpChildTaskHost(options = {}) {
       const workspace = item?.workspace == null ? null : await grantDiagnosticStage(diagnosticTrace, diagnosticPhase,
         "workspace", () => grantedWorkspace(item.workspace, item.targetMode ?? null), agentIndex);
       if (workspace?.error != null) return { error: workspace.error, code: workspace.code ?? undefined, timings };
+      const grantProjectRoot = options.projectRoot ?? readinessProject.getStore() ?? null;
+      const effectiveProjectFolder = item?.projectFolder !== undefined ? item.projectFolder : params?.projectFolder ?? null;
+      if (item?.projectFolder !== undefined && params?.projectFolder !== undefined && params?.projectFolder !== null &&
+          item.projectFolder !== params.projectFolder) {
+        return { error: "project folder is ambiguous; per-agent and turn selections differ", code: "PROJECT_FOLDER_SCOPE_MISMATCH", timings };
+      }
+      if (effectiveProjectFolder !== null && workspace !== null) {
+        return { error: "workspace and project folder are mutually exclusive", code: "PROJECT_FOLDER_SCOPE_MISMATCH", timings };
+      }
+      const projectFolder = effectiveProjectFolder == null ? null : await grantDiagnosticStage(diagnosticTrace, diagnosticPhase,
+        "project-folder", () => grantedProjectFolder(effectiveProjectFolder, { projectRoot: grantProjectRoot, targetMode: item.targetMode ?? null }), agentIndex);
+      if (projectFolder?.error != null) return { error: projectFolder.error, code: projectFolder.code ?? undefined, timings };
       let outputFolder = null;
       if (item?.outputFolder != null) {
+        // A separately chosen output folder mounts only its fresh
+        // per-session child directory at /agent-output, so it stays
+        // safe beside a project subfolder at /workspace; only the
+        // existing sandbox shape (read-only or isolated) may combine.
         if (!item.outputFolder || typeof item.outputFolder !== 'object' || Array.isArray(item.outputFolder) ||
             Object.keys(item.outputFolder).join(',') !== 'path' || workspace !== null ||
             (item.targetMode !== 'isolated-worktree' && (writable || readinessProject.getStore() == null)))
@@ -7780,6 +7872,7 @@ export function createAcpChildTaskHost(options = {}) {
         ...(item?.fastMode === true ? { fastMode: true } : {}),
         ...(writable ? { targetMode: item.targetMode } : {}),
         ...(workspace === null ? {} : { assignedWorkspace: workspace.binding }),
+        ...(projectFolder === null ? {} : { projectFolder: projectFolder.binding }),
         ...(outputFolder === null ? {} : { outputFolder }) });
     }
     const selected = new Set();
@@ -7810,7 +7903,15 @@ export function createAcpChildTaskHost(options = {}) {
         return { error: `tool network isolation is unavailable for '${config.kind}'`, timings };
       if (config.targetMode === "isolated-worktree" && !adapter?.worktreeRole)
         return { error: `isolated worktree writes are unavailable for '${config.kind}'`, timings };
-      if (config.assignedWorkspace != null) {
+      if (config.projectFolder != null) {
+        if (config.projectFolder.schema !== PROJECT_FOLDER_SCHEMA)
+          return { error: `project folder binding is invalid for '${config.kind}'`, code: "PROJECT_FOLDER_BINDING_INVALID", timings };
+        if (config.targetMode === "isolated-worktree" && !adapter?.worktreeRole)
+          return { error: `isolated worktree writes are unavailable for '${config.kind}'`, timings };
+        if (config.targetMode === "current-branch" && adapter?.assignedFolderWriterRole == null &&
+            (!adapter?.nativeCurrentBranchRole || !checkoutWriterProvers.has(config.kind)))
+          return { error: `project folder writes are unavailable for '${config.kind}'`, timings };
+      } else if (config.assignedWorkspace != null) {
         if (config.assignedWorkspace.access === "read-write" && adapter?.assignedFolderWriterRole == null)
           return { error: `writable assigned folders are unavailable for '${config.kind}'`, timings };
       } else if (config.targetMode === "current-branch" &&
@@ -8714,6 +8815,7 @@ export function createAcpChildTaskHost(options = {}) {
           grant.historicalTrustedTuples?.includes(JSON.stringify([config.kind, config.modelId, config.effortId]))
           ? 'trusted-full-host' : 'ordinary',
         workspace: config.assignedWorkspace ? { path: config.assignedWorkspace.path, access: config.assignedWorkspace.access } : null,
+        projectFolder: config.projectFolder ? { relativePath: config.projectFolder.relativePath, schema: config.projectFolder.schema } : null,
         outputFolder: config.outputFolder ? { path: config.outputFolder.parentPath } : null,
         toolNetwork: config.toolNetworkDisabled === true ? 'disabled' : 'enabled',
         ...(config.kind === 'deepseek' ? { deepSeekTeamwork: config.deepSeekTeamwork === true } : {}),
@@ -10249,6 +10351,9 @@ export function createAcpChildTaskHost(options = {}) {
       evaluateOwnerRoleIntent({ role: request.councilAssignment?.role,
         preferences: grant.councilPreferences, legacyRoleMembers: grant.legacyRoleMembers, config: selected }).ok &&
       planApprovalCurrent({ sourceThreadId: request.parentTaskId, sourceTurnId: request.originTurnId }) &&
+      (request.dynamicFolderApproval == null ||
+        projectFolderApprovalGeneration({ ...request.dynamicFolderApproval.tuple }, options.checkPlanFolderApproval) ===
+          request.dynamicFolderApproval.generation) &&
       request.originCallKey !== null && !codexCallAborted(request.originCallKey);
   }
 
@@ -10280,6 +10385,11 @@ export function createAcpChildTaskHost(options = {}) {
     if (!grant || grant.revoked === true || grant.superseded === true) return false;
     const key = JSON.stringify([child.agentKind, child.modelId, child.effortId]);
     const config = grant.agentConfigs?.get?.(key) ?? null;
+    // A writer saved for the whole project is wider than a folder-only grant, so
+    // that grant cannot continue it. A saved folder child keeps its own saved
+    // scope, which can only be narrower, and a read-only child never writes.
+    if (config != null && config.projectFolder != null && child.projectFolder == null &&
+        child.targetMode !== "read-only") return false;
     return grant.agentKinds?.has?.(child.agentKind) === true && config != null &&
       (config.targetMode ?? "read-only") === child.targetMode;
   }
@@ -13290,6 +13400,23 @@ export function createAcpChildTaskHost(options = {}) {
     return work;
   }
 
+  // Selects the verifier from the durable scope marker: a scoped isolated
+  // checkout has independent history and must never face the full-clone
+  // ancestry proof, and a full clone must never be accepted as scoped.
+  async function verifyRecordedCheckoutRecord(child, worktree = child.worktree) {
+    const common = { rootDir: recordedCloneRoot(child), childId: child.childId,
+      creatorChildId: worktree.creatorChildId ?? child.childId,
+      sourcePath: worktree.sourcePath, sourceBranch: worktree.sourceBranch,
+      baseHead: worktree.baseHead, branch: worktree.branch,
+      worktreePath: worktree.path, expectedRootIdentity: worktree.rootIdentity ?? null,
+      expectedGitIdentity: worktree.gitIdentity ?? null, expectedObjectsIdentity: worktree.objectsIdentity ?? null };
+    if (isScopedIsolatedRecord(worktree)) {
+      return verifyRecordedScopedIsolatedWorktree({ ...common, projectFolder: worktree.projectFolder ?? null,
+        expectedScopedHead: worktree.scopedHead ?? null, expectedSubtreeOid: worktree.subtreeOid ?? null });
+    }
+    return verifyRecordedIsolatedWorktree(common);
+  }
+
   // An "invalid" stamp is re-verified on every exact read: one transient or
   // rebase-epoch failure must never poison a checkout permanently. A passing
   // verification restores "active"; "removed" (path gone) stays terminal.
@@ -13301,12 +13428,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (child?.targetMode !== "isolated-worktree" || worktree == null ||
         worktree.lifecycleState === "removed") return child;
     try {
-      await verifyRecordedIsolatedWorktree({ rootDir: recordedCloneRoot(child), childId: child.childId,
-        creatorChildId: worktree.creatorChildId ?? child.childId,
-        sourcePath: worktree.sourcePath, sourceBranch: worktree.sourceBranch,
-        baseHead: worktree.baseHead, branch: worktree.branch,
-        worktreePath: worktree.path, expectedRootIdentity: worktree.rootIdentity ?? null,
-        expectedGitIdentity: worktree.gitIdentity ?? null, expectedObjectsIdentity: worktree.objectsIdentity ?? null });
+      await verifyRecordedCheckoutRecord(child, worktree);
       return { ...child, worktreeVerification: "verified" };
     } catch {
       return { ...child, worktreeVerification: "unavailable" };
@@ -13319,12 +13441,7 @@ export function createAcpChildTaskHost(options = {}) {
         worktree.lifecycleState === "removed") return child;
     const wasInvalid = worktree.lifecycleState === "invalid";
     try {
-      await verifyRecordedIsolatedWorktree({ rootDir: recordedCloneRoot(child), childId: child.childId,
-        creatorChildId: worktree.creatorChildId ?? child.childId,
-        sourcePath: worktree.sourcePath, sourceBranch: worktree.sourceBranch,
-        baseHead: worktree.baseHead, branch: worktree.branch,
-        worktreePath: worktree.path, expectedRootIdentity: worktree.rootIdentity ?? null,
-        expectedGitIdentity: worktree.gitIdentity ?? null, expectedObjectsIdentity: worktree.objectsIdentity ?? null });
+      await verifyRecordedCheckoutRecord(child, worktree);
       if (wasInvalid) {
         await store.setWorktreeState({ childId: child.childId, lifecycleState: "active" });
         return (await store.read({ childId: child.childId })).child;
@@ -14434,6 +14551,175 @@ export function createAcpChildTaskHost(options = {}) {
     return verify;
   }
 
+  // Project-subfolder admission for a send. Manual grant scope supplies
+  // the default; a mismatching tool path never overrides it. Dynamic
+  // paths need the host-only journal approval for the exact tuple.
+  // Any failure refuses closed and never falls back to the whole
+  // project. Prompt-free reuse/resume/replacement/refresh refuse when
+  // confinement cannot be proven from the stored binding.
+  async function authorizeProjectFolder(adapter, request) {
+    const proposed = request.projectFolder;
+    const activeKey = activeTurnByThread.get(request.parentTaskId);
+    const grant = activeKey == null ? null : turnGrants.get(activeKey);
+    const config = grant?.agentConfigs?.get(JSON.stringify([request.agentKind,
+      request.agentConfig?.modelId, request.agentConfig?.effortId])) ?? null;
+    const grantBinding = config?.projectFolder ?? null;
+    const grantRoot = grant?.projectRoot ?? request.grantProjectRoot ?? request.projectRoot ?? null;
+    // Existing sessions keep their exact working directory and mount scope.
+    let stored = null;
+    const storedChildId = request.resumeChildId ?? request.reopenChildId ?? request.childId ?? null;
+    if (storedChildId !== null) {
+      try {
+        const record = (await store.read({ childId: storedChildId }))?.child ?? null;
+        stored = record?.projectFolder ?? null;
+      } catch (error) {
+        // A transient store failure keeps its own code; it is not a scope refusal.
+        return { error: "the saved project folder scope cannot be proven: " + errorMessage(error),
+          code: error?.code ?? "PROJECT_FOLDER_SCOPE_MISSING" };
+      }
+    }
+    let binding = null;
+    const isBindingObject = proposed !== null && typeof proposed === "object" && !Array.isArray(proposed);
+    if (isBindingObject) {
+      binding = proposed;
+      // The saved scope restored by an earlier admission pass is a continuation,
+      // not a new proposal: it is judged against its own project root, never a
+      // later turn's grant.
+      const continuesSavedScope = stored !== null && JSON.stringify(binding) === JSON.stringify(stored);
+      try { assertProjectFolderMatchesGrant(binding, { projectRoot: continuesSavedScope ? binding.projectRoot : grantRoot ?? binding.projectRoot, targetMode: request.targetMode }); }
+      catch (error) { return { error: errorMessage(error), code: error?.code ?? "PROJECT_FOLDER_SCOPE_MISMATCH" }; }
+      if (grantBinding !== null && !continuesSavedScope && JSON.stringify(binding) !== JSON.stringify(grantBinding)) {
+        return { error: "project folder does not match the granted scope", code: "PROJECT_FOLDER_SCOPE_MISMATCH" };
+      }
+    } else if (typeof proposed === "string" || proposed === null) {
+      if (storedChildId !== null && proposed === null) {
+        // An existing session keeps its own saved scope. A later turn's grant
+        // for a different folder never re-scopes (or refuses) its follow-up.
+        if (stored === null) return null;
+        binding = stored;
+      } else if (grantBinding !== null) {
+        if (proposed === null) {
+          binding = grantBinding;
+        } else if (proposed === grantBinding.relativePath) {
+          binding = grantBinding;
+        } else {
+          return { error: "project folder does not match the granted scope", code: "PROJECT_FOLDER_SCOPE_MISMATCH" };
+        }
+      } else if (proposed === null) {
+        if (stored === null) return null;
+        binding = stored;
+      } else {
+        // Dynamic tool path with no manual grant: bind + journal check.
+        let resolved;
+        try { resolved = await resolveProjectFolderBinding({ projectRoot: grantRoot, relativePath: proposed }); }
+        catch (error) { return { error: "the selected project folder is unavailable: " + errorMessage(error), code: error?.code ?? "PROJECT_FOLDER_BINDING_INVALID" }; }
+        try { assertProjectFolderMatchesGrant(resolved, { projectRoot: grantRoot, targetMode: request.targetMode }); }
+        catch (error) { return { error: errorMessage(error), code: error?.code ?? "PROJECT_FOLDER_SCOPE_MISMATCH" }; }
+        const threadId = request.parentTaskId;
+        const turnId = request.originTurnId ?? null;
+        const folderTuple = Object.freeze({
+          threadId, turnId, relativePath: resolved.relativePath, targetMode: request.targetMode,
+          agentKind: request.agentKind, modelId: request.agentConfig?.modelId, effortId: request.agentConfig?.effortId,
+        });
+        const approved = projectFolderApproved({ ...folderTuple }, options.checkPlanFolderApproval);
+        if (approved !== true) {
+          return { error: "project folder was not approved in the exact overhead plan", code: "PROJECT_FOLDER_APPROVAL_REQUIRED" };
+        }
+        // Rechecked at the pre-contact gate: a same-turn plan revision during
+        // asynchronous admission retires this approval. Non-enumerable so it
+        // never enters request fingerprints.
+        const folderGeneration = projectFolderApprovalGeneration({ ...folderTuple }, options.checkPlanFolderApproval);
+        if (folderGeneration === null) {
+          return { error: "project folder was not approved in the exact overhead plan", code: "PROJECT_FOLDER_APPROVAL_REQUIRED" };
+        }
+        Object.defineProperty(request, "dynamicFolderApproval", { value: Object.freeze({ tuple: folderTuple, generation: folderGeneration }),
+          enumerable: false, configurable: true, writable: true });
+        binding = resolved;
+      }
+    } else {
+      return { error: "project folder must be a project-relative string", code: "PROJECT_FOLDER_RELATIVE_INVALID" };
+    }
+    if (storedChildId !== null) {
+      try { assertProjectFolderPreserved({ stored, requested: binding }); }
+      catch (error) { return { error: errorMessage(error), code: error?.code ?? "PROJECT_FOLDER_SCOPE_MISMATCH" }; }
+    }
+    // An existing scoped isolated child runs from its own independent snapshot,
+    // verified through its durable record; the live source folder is provenance
+    // only and must not gate a follow-up.
+    if (storedChildId !== null && stored !== null && request.targetMode === "isolated-worktree") {
+      request.projectFolder = binding;
+      request.projectFolderBinding = binding;
+      return { binding, targetPath: null };
+    }
+    let verified;
+    try { verified = await verifyProjectFolderForLaunchBinding(binding); }
+    catch (error) { return { error: "the project folder changed after it was granted: " + errorMessage(error), code: error?.code ?? "PROJECT_FOLDER_TARGET_MISMATCH" }; }
+    // Scoped isolated snapshot through the implemented scoped API.
+    // The exact canonical binding is passed unchanged; baseHead stays
+    // parent provenance while scopedHead becomes the leaf HEAD.
+    if (request.targetMode === "isolated-worktree") {
+      try { request.projectFolder = isolatedProjectFolderScopeArg({ binding, targetPath: verified.targetPath }); }
+      catch (error) { return { error: errorMessage(error), code: error?.code ?? "PROJECT_FOLDER_TARGET_MISMATCH" }; }
+      binding = request.projectFolder;
+    }
+    // Writable subfolders are plain checkouts, including inside a Git
+    // project. The mount carries no parent .git, so the parent stays
+    // inaccessible while the leaf is writable.
+    if (request.targetMode === "current-branch") {
+      if (request.acknowledgedDirectBranch !== true || (adapter != null && adapter.assignedFolderWriterRole == null &&
+          (request.nativeOrigin ? adapter.nativeCurrentBranchRole : (adapter.directBranchRole ?? adapter.nativeCurrentBranchRole)) == null)) {
+        return { error: "writable project folders require a supported and acknowledged current-checkout grant",
+          code: "PROJECT_FOLDER_WRITER_UNAVAILABLE" };
+      }
+      const writerId = "owner-folder-" + createHash("sha256")
+        .update(JSON.stringify([verified.targetPath, binding.identity])).digest("hex").slice(0, 40);
+      try {
+        request.directBranchProof = await inspectPlainCheckout({ writerId, checkoutPath: verified.targetPath });
+      } catch (error) {
+        return { error: "the writable project folder cannot be bound: " + errorMessage(error), code: error?.code ?? "PROJECT_FOLDER_TARGET_MISMATCH" };
+      }
+      request.projectFolderProof = request.directBranchProof;
+      // The plain proof's writable mount must never carry parent Git.
+      request.projectFolder = binding;
+    } else {
+      request.projectFolder = binding;
+    }
+    request.projectFolderTargetPath = verified.targetPath;
+    request.projectFolderBinding = binding;
+    return { binding, targetPath: verified.targetPath };
+  }
+
+  function projectFolderVerifier(request, childId) {
+    if (request.projectFolder == null || typeof request.projectFolder !== "object") return null;
+    const granted = request.projectFolder;
+    const verify = async () => {
+      if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request))
+        throw new Error("project folder authorization changed");
+      const { child } = await store.read({ childId });
+      if (child?.parentTaskId !== request.parentTaskId || child.agentKind !== request.agentKind ||
+          child.modelId !== request.agentConfig?.modelId || child.effortId !== request.agentConfig?.effortId ||
+          JSON.stringify(child.projectFolder ?? null) !== JSON.stringify(granted))
+        throw new Error("project folder child binding changed");
+      const verified = await verifyProjectFolderForLaunchBinding(granted);
+      if (request.targetMode === "current-branch") {
+        if (request.directBranchProof?.checkoutPath !== verified.targetPath)
+          throw new Error("project folder child binding changed");
+        const reproved = await inspectPlainCheckout({ writerId: request.directBranchProof.writerId, checkoutPath: verified.targetPath });
+        if (JSON.stringify(reproved) !== JSON.stringify(request.directBranchProof))
+          throw new Error("project folder authorization changed");
+        return Object.freeze({ ...reproved });
+      }
+      return verified.targetPath;
+    };
+    checkoutVerifierBindings.set(verify, Object.freeze({ childId, agentKind: request.agentKind,
+      modelId: request.agentConfig?.modelId, effortId: request.agentConfig?.effortId, target: verifiedTargetForVerifier(request) }));
+    return verify;
+  }
+
+  function verifiedTargetForVerifier(request) {
+    return request.projectFolderTargetPath ?? null;
+  }
+
   // Direct current-branch work needs a supported current-branch role on the
   // adapter and a checkout-writer proof for the precise
   // checkout. The renderer acknowledgement is necessary but never sufficient.
@@ -14592,6 +14878,7 @@ export function createAcpChildTaskHost(options = {}) {
   // This callback is scoped to the current native send, never to the lifetime
   // of the session. Follow-ups must use their own origin and turn grant.
   function currentCheckoutVerifier(request, childId) {
+    if (request.projectFolder != null && typeof request.projectFolder === "object") return projectFolderVerifier(request, childId);
     if (request.assignedWorkspace != null) return assignedWorkspaceVerifier(request, childId);
     if (request.targetMode !== "current-branch") return null;
     const verify = async () => {
@@ -14743,6 +15030,11 @@ export function createAcpChildTaskHost(options = {}) {
       return grantedWorkspace !== null && savedWorkspace !== null &&
         JSON.stringify(grantedWorkspace) === JSON.stringify(savedWorkspace);
     }
+    // A folder grant never confirms a different saved checkout: the saved and
+    // granted folder scopes must name the same project subfolder (or neither).
+    const folderPath = (folder) => folder == null ? null
+      : typeof folder === "string" ? folder : folder.relativePath ?? null;
+    if (folderPath(config.projectFolder) !== folderPath(child?.projectFolder)) return false;
     const grantedRoot = grant.projectRoot ?? null;
     const savedRoot = child?.projectRoot ?? null;
     return grantedRoot !== null && savedRoot !== null && grantedRoot === savedRoot;
@@ -14786,7 +15078,11 @@ export function createAcpChildTaskHost(options = {}) {
             } else {
               const grantedRoot = grant.projectRoot ?? null;
               const requestedRoot = params?.projectRoot ?? null;
-              confirmed = grantedRoot !== null && requestedRoot !== null && grantedRoot === requestedRoot;
+              const folderPath = (folder) => folder == null ? null
+                : typeof folder === "string" ? folder : folder.relativePath ?? null;
+              // A new child's folder must be the granted folder, never a wider or sibling one.
+              confirmed = grantedRoot !== null && requestedRoot !== null && grantedRoot === requestedRoot &&
+                folderPath(granted.projectFolder) === folderPath(params?.projectFolder ?? params?.project_folder);
             }
           }
         }
@@ -14917,9 +15213,26 @@ export function createAcpChildTaskHost(options = {}) {
           params.assignedWorkspace.schema !== "acp-assigned-folder-v1")
         return { error: "a workspace folder must come from the owner's grant" };
     }
+    // Project subfolder scope is a project-relative string, distinct from the
+    // legacy external workspace. Native origin direct sends use
+    // project_folder; manual renderer grants use projectFolder. Admission
+    // validates the binding and, for dynamic paths, the journal approval.
+    const proposedFolderCamel = params?.projectFolder ?? null;
+    const proposedFolderSnake = params?.project_folder ?? null;
+    if (proposedFolderCamel !== null && proposedFolderSnake !== null && proposedFolderCamel !== proposedFolderSnake) {
+      return { error: "project folder is ambiguous", code: "PROJECT_FOLDER_SCOPE_MISMATCH" };
+    }
+    const proposedProjectFolder = proposedFolderCamel ?? proposedFolderSnake;
+    const ownerGrantedFolder = ownerGrantedProjectFolders.get(params);
+    const proposedOwnerFolder = ownerGrantedFolder != null && proposedProjectFolder !== null &&
+      typeof proposedProjectFolder === "object" &&
+      JSON.stringify(ownerGrantedFolder) === JSON.stringify(proposedProjectFolder);
+    if (proposedProjectFolder !== null && typeof proposedProjectFolder !== "string" && !proposedOwnerFolder) {
+      return { error: "project folder must be a project-relative string", code: "PROJECT_FOLDER_RELATIVE_INVALID" };
+    }
     // A prompt-free resume recovers the saved session's write scope from its
     // durable contracts; a new or prompted writer still needs an explicit scope.
-    if(params?.intentId && !resumeWithoutPrompt && ["isolated-worktree", "current-branch"].includes(targetMode) && !writeScope)return {error:"intent-based writers require an explicit write_scope"};
+    if(params?.intentId && !resumeWithoutPrompt && ["isolated-worktree", "current-branch"].includes(targetMode) && !writeScope)return {error:"intent-based writers require an explicit write_scope; nothing was dispatched, and the host did not supply or widen a scope. Resend the exact write_scope recorded for this session with the same intent_id on the same session.",code:"WRITE_SCOPE_REQUIRED",delivery:"not-dispatched"};
     const agentKind = trimmed(params?.agentKind);
     const acknowledgedDirectBranch = params?.acknowledgedDirectBranch === true ||
       (targetMode === "current-branch" && directBranchConfirmed === true);
@@ -14955,6 +15268,7 @@ export function createAcpChildTaskHost(options = {}) {
           acknowledgedDirectBranch === true && params?.acknowledgedDirectBranch !== true,
         sourceCheckout: params?.sourceCheckout == null ? null : trimmed(params.sourceCheckout),
         assignedWorkspace: params?.assignedWorkspace ?? null,
+        projectFolder: proposedProjectFolder,
         actor: "user",
         originTurnId: actor === "codex"
           ? (TURN_ID_PATTERN.test(trimmed(params?.originTurnId) ?? "") ? trimmed(params?.originTurnId) : null)
@@ -15001,6 +15315,7 @@ export function createAcpChildTaskHost(options = {}) {
       acknowledgedDirectBranch: request.acknowledgedDirectBranch,
       sourceCheckout: request.sourceCheckout,
       projectRoot: request.projectRoot,
+      projectFolderScope: projectFolderScopeIdentity(request.projectFolder),
       modelId: trimmed(config?.modelId),
       effortId: trimmed(config?.effortId),
       catalogRevision: trimmed(config?.catalogRevision),
@@ -16473,6 +16788,24 @@ export function createAcpChildTaskHost(options = {}) {
     return succeed(receipt);
   }
 
+  // The slot is derived only from the caller's stable intent, so a replay of
+  // the same intent names the same files and a different intent never collides.
+  function retainedEvidenceEntries(request) {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(request.intentId ?? "")) return { error: "retained evidence needs a stable intent_id; nothing was staged or contacted" };
+    const entries = [];
+    for (const entry of request.inputs) {
+      const name = entry?.destination;
+      if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(name))
+        return { error: "retained evidence destinations must be a single plain file name; nothing was staged or contacted" };
+      if (entry.purpose != null && entry.purpose !== "working-baseline")
+        return { error: "retained evidence supports only the working-baseline purpose; nothing was staged or contacted" };
+      if (entry.artifactSha256 == null && !/^[a-f0-9]{64}$/.test(entry.expectedSha256 ?? entry.sha256 ?? ""))
+        return { error: "retained evidence from a checkout file must declare its sha256; nothing was staged or contacted" };
+      entries.push({ ...entry, destination: `.codex-evidence/${request.intentId}/${name}`, purpose: "working-baseline" });
+    }
+    return { entries };
+  }
+
   async function prepareDispatchIntent(request,{lookupOnly=false}={}) {
     if (!transferLedger?.reserveSendIntent) return fail("send intent ledger is unavailable");
     const sourceRoot = request.sourceCheckout || request.projectRoot;
@@ -16483,6 +16816,7 @@ export function createAcpChildTaskHost(options = {}) {
       configurationDigest:request.councilAssignment?.configurationDigest??null,briefRevision:request.councilAssignment?.briefRevision??null,writeScope:request.writeScope,
       targetMode: request.targetMode, agentKind: request.agentKind,
       ...(request.refreshWorkspace ? { refreshWorkspace: true } : {}),
+      ...(request.projectFolder == null ? {} : { projectFolderScope: projectFolderScopeIdentity(request.projectFolder) }),
       ...(request.agentConfig?.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
       ...(request.agentConfig?.deepSeekTeamwork === true ? { deepSeekTeamwork: true } : {}),
       modelId: request.agentConfig?.modelId ?? null, effortId: request.agentConfig?.effortId ?? null,
@@ -16496,6 +16830,11 @@ export function createAcpChildTaskHost(options = {}) {
       })),
     });
     let existing = await transferLedger.readSendIntent(request.parentTaskId, request.intentId);
+    // A lookup-only replay skips folder admission, so a folder inherited from
+    // the grant is not on the request. It declares nothing new: compare the
+    // recorded folder scope with itself rather than reporting a conflict.
+    if (lookupOnly && request.projectFolder == null && existing?.fieldDigests?.projectFolderScope !== undefined)
+      declared.projectFolderScope = existing.fieldDigests.projectFolderScope;
     // Queue-publication crash window: a durable marker without the published
     // mark means the previous publisher died between the queue record and its
     // completion mark. The durable queue record, not the marker, is the
@@ -16522,15 +16861,38 @@ export function createAcpChildTaskHost(options = {}) {
       existing = await recoverScopePublication(request.parentTaskId, existing);
     const contactedReplay = replayContactedSendIntent(existing, declared);
     if (contactedReplay !== null) return contactedReplay;
-    if(!existing && request.inputs?.length && (request.childId || request.adapter?.preparedInputs!==true))
-      return fail("input preparation requires a new target on a route with an actual guest verifier",{code:"input-route-unqualified",delivery:"not-dispatched"});
+    // A retained sandbox takes frozen evidence only through a host-owned per-intent
+    // slot that the live adapter can prove its guest sees. Without that proof the
+    // existing refusal stands and nothing is staged or contacted.
+    const retainedEvidence = Boolean(request.childId) && request.inputs?.length > 0 &&
+      typeof request.adapter?.attestRetainedInputs === "function" && request.targetMode === "isolated-worktree";
+    if(!existing && request.inputs?.length && ((request.childId && !retainedEvidence) || (!request.childId && request.adapter?.preparedInputs!==true)))
+      return fail(request.childId
+        ? "working inputs cannot be staged into this retained sandbox: its adapter cannot prove that the live guest sees prompt-time files, so nothing was staged or contacted. Use refresh_workspace for committed revisions, read the artifact through an authorized read route, or start a new session with the inputs and record the reason."
+        : "input preparation requires a new target on a route with an actual guest verifier",
+      {code:"input-route-unqualified",delivery:"not-dispatched",beforeContact:true,
+        ...(request.childId?{reason:"retained-sandbox-inputs-unsupported",childId:request.childId,
+          alternatives:["refresh_workspace","artifact-read","new-session"]}:{})});
+    if (retainedEvidence) {
+      const slot = retainedEvidenceEntries(request);
+      if (slot.error) return fail(slot.error, { code: "retained-evidence-invalid", delivery: "not-dispatched", beforeContact: true,
+        childId: request.childId, intentId: request.intentId });
+      request.retainedEvidence = true;
+    }
     let fieldDigests = declared;
     let frozen = null;
     if (request.inputs?.length) {
       if (request.targetMode !== "isolated-worktree") {
         return fail("working inputs require an isolated target; nothing was staged or contacted", { delivery: "not-dispatched", code: "inputs-need-isolated-target" });
       }
-      frozen = await freezeInputs({sourceRoot,entries:request.inputs,custodyRoot:existing?null:custodyRoot,readArtifact:async entry=>{
+      // Filesystem inputs resolve against the whole parent checkout, which the
+      // owner's folder grant excludes. Only owned artifacts may cross a folder
+      // boundary; a sibling file needs a send without a project folder.
+      if (request.projectFolder != null && request.inputs.some(entry => entry?.artifactChildId == null)) {
+        return fail("working inputs from the project checkout are not allowed in a project-folder scope; nothing was staged or contacted",
+          { delivery: "not-dispatched", code: "inputs-outside-project-folder" });
+      }
+      frozen = await freezeInputs({sourceRoot,entries:request.retainedEvidence?retainedEvidenceEntries(request).entries:request.inputs,custodyRoot:existing?null:custodyRoot,readArtifact:async entry=>{
         const bound=await loadBoundChild(entry.artifactChildId,request.parentTaskId,{evidenceOnly:true});
         if(bound.error) throw new Error("input artifact is not owned by this parent");
         return store.readArtifact({childId:entry.artifactChildId,sha256:entry.artifactSha256,bytes:entry.artifactBytes});
@@ -16763,11 +17125,11 @@ export function createAcpChildTaskHost(options = {}) {
   async function continueChild(adapter, request) {
     if (draining) return refuseWhileDraining();
     if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) {
-      return fail("the Codex turn grant or tool call was revoked before ACP dispatch");
+      return fail("the Codex turn grant or tool call was revoked before ACP dispatch", { delivery: "not-dispatched" });
     }
     const bound = await loadBoundChild(request.childId, request.parentTaskId);
     if (bound.error != null) {
-      return fail(bound.error, bound.status == null ? undefined : { status: bound.status });
+      return fail(bound.error, { delivery: "not-dispatched", ...(bound.status == null ? {} : { status: bound.status }) });
     }
     const child = bound.child;
     if (request.queuedFollowUpBinding != null && queuedFollowUpBinding(child) !== request.queuedFollowUpBinding)
@@ -16851,17 +17213,17 @@ export function createAcpChildTaskHost(options = {}) {
       // bound; the current proof's path must match, but no past HEAD is invented.
       if (!child.currentCheckout) {
         if (request.nativeOrigin) {
-          return fail("the direct-branch checkout no longer matches this child's bound target");
+          return fail("the direct-branch checkout no longer matches this child's bound target", { delivery: "not-dispatched" });
         }
         if (request.directBranchProof?.checkoutPath !== child.target) {
-          return fail("the direct-branch checkout no longer matches this child's bound target");
+          return fail("the direct-branch checkout no longer matches this child's bound target", { delivery: "not-dispatched" });
         }
       } else if (request.directBranchProof?.checkoutPath !== child.target ||
           !child.currentCheckout ||
           ["writerId", "checkoutPath", "headCommit", "rootIdentity", "gitEntryIdentity", "gitEntrySha256",
             "gitDirectory", "gitDirectoryIdentity", "gitCommonDirectory", "gitCommonIdentity", "linkedWorktree"].some(key =>
             request.directBranchProof?.[key] !== child.currentCheckout[key])) {
-        return fail("the direct-branch checkout no longer matches this child's bound target");
+        return fail("the direct-branch checkout no longer matches this child's bound target", { delivery: "not-dispatched" });
       }
     }
     const binding = child.binding;
@@ -16882,7 +17244,7 @@ export function createAcpChildTaskHost(options = {}) {
         "the bound ACP session is not live in this app run, so the message was not sent",
         "SESSION_NOT_LIVE",
       );
-      return fail(why, { status: STATUS_RECONCILIATION_REQUIRED });
+      return fail(why, { status: STATUS_RECONCILIATION_REQUIRED, code: "SESSION_NOT_LIVE", delivery: "not-dispatched" });
     }
     if ((child.accessMode === 'trusted-full-host') !== (request.trustedHostSelection !== null)) {
       return fail('this child session has a different process access mode; start a new child for the selected access',
@@ -16924,6 +17286,13 @@ export function createAcpChildTaskHost(options = {}) {
 
     if (request.refreshWorkspace) {
       const worktree = child.worktree;
+      if (worktree?.scopeKind === "scoped-isolated") {
+        return fail("scoped isolated refresh is refused", {
+          code: "PROJECT_FOLDER_ISOLATED_SCOPE_UNSUPPORTED", delivery: "not-dispatched", beforeContact: true,
+          childId: child.childId, reason: "scoped-refresh-unsupported",
+          alternatives: ["follow-up-without-refresh", "new-session"],
+        });
+      }
       const origin = request.nativeOrigin;
       if (!origin?.checkout || origin.checkout.checkoutRoot !== worktree.sourcePath ||
           typeof origin.checkout.head !== "string" || request.sourceCheckout !== worktree.sourcePath)
@@ -16973,10 +17342,43 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
 
+    if (request.retainedEvidence) {
+      // Frozen evidence reaches a retained sandbox only through its host-owned
+      // per-intent slot, proved by the live adapter, before the message is
+      // persisted or any provider contact. The creation-time input manifest and
+      // every earlier slot are left exactly as recorded.
+      const refuse = (code, why, extra = {}) => fail(`frozen evidence was not delivered: ${why}; the session was not contacted`,
+        { code, delivery: "not-dispatched", beforeContact: true, childId: child.childId, intentId: request.intentId, ...extra });
+      const frozen = request.frozenInputs;
+      if (!frozen?.ok || child.targetMode !== "isolated-worktree" || typeof adapter.attestRetainedInputs !== "function")
+        return refuse("retained-evidence-unavailable", "the frozen evidence or the live guest attestation is unavailable");
+      if (live.authorizedWriteScope == null || request.writeScope == null ||
+          JSON.stringify(live.authorizedWriteScope) !== JSON.stringify(request.writeScope))
+        return refuse("retained-evidence-scope-changed", "the saved write scope is unverified or differs from this send");
+      if (!request.recoveredFrozenInputs) {
+        const sources = await verifyFrozenSources(frozen);
+        if (!sources.ok) return refuse("retained-evidence-source-changed", `the source changed (${sources.reason})`);
+      }
+      const expected = Object.fromEntries(frozen.manifest.entries.map(e => [e.destination, { sha256: e.sha256 }]));
+      const staged = await stageFrozenInputs({ targetRoot: child.worktree.path, manifest: frozen.manifest,
+        contents: frozen.contents, overlayBaseline: expected });
+      if (!staged.ok) return refuse(`retained-evidence-${staged.reason}`, `staging was refused (${staged.reason})`,
+        { path: staged.path });
+      const prepared = { manifest: frozen.manifest, staged: staged.staged };
+      const view = await verifyHarnessView({ sourceRoot: request.sourceCheckout || request.projectRoot,
+        targetRoot: child.worktree.path, ...prepared });
+      if (!view.ok) return refuse(`retained-evidence-${view.reason}`, `host verification failed (${view.reason})`);
+      try {
+        await adapter.attestRetainedInputs({ childId: child.childId, sessionId: binding.sessionId,
+          targetRoot: child.worktree.path, preparedInputs: prepared });
+      } catch { return refuse("retained-evidence-guest-unverified", "the live guest could not be proved to see the staged files"); }
+    }
     if(request.useIntent && child.targetMode==="isolated-worktree") {
-      request.inputsDigest=child.releaseContracts?.["input-manifest"]?.inputsDigest??null;
+      if (!request.retainedEvidence) request.inputsDigest=child.releaseContracts?.["input-manifest"]?.inputsDigest??null;
       let captured;
-      try{captured=await captureBaseline(child.worktree.path,{ignoredPrefixes:request.writeScope.ignoredPrefixes});}
+      try{captured=await captureBaseline(child.worktree.path,{ignoredPrefixes:request.writeScope.ignoredPrefixes,
+        ...(request.retainedEvidence?{paths:request.frozenInputs.manifest.entries.map(e=>e.destination),
+          inputDigests:Object.fromEntries(request.frozenInputs.manifest.entries.map(e=>[e.destination,e.sha256]))}:{})});}
       catch(error){return fail("follow-up baseline cannot be accepted: "+errorMessage(error),{code:"baseline-unavailable",delivery:"not-dispatched"});}
       request.stagedBaseline={ ...captured, writeScope: request.writeScope,
         ...(child.worktree.reusedFromChildId ? { preHandoffStateDigest: child.worktree.retainedStateDigest ?? null } : {}) };
@@ -16985,7 +17387,7 @@ export function createAcpChildTaskHost(options = {}) {
       // The intent holds the proposed baseline. The journal's effective
       // binding stays on the last delivered scope until settlement.
     }
-    if (request.useIntent && child.targetMode === "current-branch" && child.assignedWorkspace == null) {
+    if (request.useIntent && child.targetMode === "current-branch" && child.assignedWorkspace == null && child.projectFolder == null) {
       try { request.stagedBaseline = await captureBaseline(child.target, { ignoredPrefixes: request.writeScope?.ignoredPrefixes ?? [] }); }
       catch (error) { return fail("current-checkout baseline cannot be accepted: " + errorMessage(error), { code: "baseline-unavailable", delivery: "not-dispatched" }); }
       if (request.stagedBaseline.head !== child.currentCheckout.headCommit ||
@@ -17596,7 +17998,9 @@ export function createAcpChildTaskHost(options = {}) {
       // A writer's target is the assigned host folder. A read-only adapter uses
       // its ordinary sandbox target (usually /workspace); projectRoot supplies
       // the selected folder to its mount and trusted-host cwd.
-      target = request.assignedWorkspace?.access === 'read-write' ? request.projectRoot : await adapter.resolveTarget({
+      target = request.targetMode === "current-branch" && request.projectFolderTargetPath != null
+        ? request.projectFolderTargetPath
+        : request.assignedWorkspace?.access === 'read-write' ? request.projectRoot : await adapter.resolveTarget({
         parentTaskId: request.parentTaskId,
         targetMode: request.targetMode,
         selection: request.agentConfig,
@@ -17623,7 +18027,8 @@ export function createAcpChildTaskHost(options = {}) {
     // A writable project root must come from the authenticated native request.
     // Owner-panel current-branch writes use the proven checkout as the project
     // root, so allow them when the proven path matches.
-    const isOwnerCurrentBranch = request.targetMode === "current-branch" && !request.nativeOrigin && request.directBranchProof != null && request.directBranchProof.checkoutPath === request.projectRoot;
+    const isOwnerCurrentBranch = request.targetMode === "current-branch" && !request.nativeOrigin && request.directBranchProof != null &&
+      request.directBranchProof.checkoutPath === (request.projectFolderTargetPath ?? request.projectRoot);
     const retainedWorktree = request.reusedWorktreeHandoff?.sourceChildId === request.resumeChildId
       ? request.reusedWorktreeHandoff.worktree
       : request.freshResumeCheckout;
@@ -17638,7 +18043,7 @@ export function createAcpChildTaskHost(options = {}) {
        request.freshReopenSource?.checkoutPath === request.projectRoot) &&
       request.isolatedWorktreeSource?.checkoutPath === request.projectRoot;
     if (request.projectRoot !== null && request.targetMode !== "read-only" &&
-        !request.nativeOrigin && request.assignedWorkspace == null && !isOwnerCurrentBranch && !isOwnerRetainedWorktree && !isOwnerRecoveredReopenWorktree)
+        !request.nativeOrigin && request.assignedWorkspace == null && request.projectFolder == null && !isOwnerCurrentBranch && !isOwnerRetainedWorktree && !isOwnerRecoveredReopenWorktree)
       return fail("projectRoot is for read-only context; write sessions must use the selected isolated source target");
     if (request.projectRoot !== null) {
       try {
@@ -17648,11 +18053,33 @@ export function createAcpChildTaskHost(options = {}) {
       }
       catch (error) { return fail(errorMessage(error)); }
     }
+    const projectFolderAdmitted = await authorizeProjectFolder(adapter, request);
+    if (projectFolderAdmitted !== null && projectFolderAdmitted.error != null) {
+      return fail(projectFolderAdmitted.error, { code: projectFolderAdmitted.code ?? "PROJECT_FOLDER_SCOPE_MISMATCH", delivery: "not-dispatched" });
+    }
+    if (request.targetMode === "current-branch" && request.projectFolderTargetPath != null) {
+      target = request.projectFolderTargetPath;
+      resolvedTarget = trimmed(typeof target === "string" ? target : target?.target);
+      if (resolvedTarget === null) return fail("the agent adapter did not resolve an exact run target");
+    }
     const childLabel = request.resumePrior?.label ?? request.label ?? (request.resumeWithoutPrompt ? "Resumed session" : request.message.split(/\r?\n/, 1)[0].trim().slice(0, 160));
     const accessMode = request.trustedHostSelection === null ? undefined : "trusted-full-host";
     let trustedIdentity = null;
     let trustedWorkspaceRoot = request.projectRoot;
-    if (accessMode === "trusted-full-host" && (request.targetMode === "read-only" || request.assignedWorkspace != null)) {
+    if (accessMode === "trusted-full-host" && request.projectFolderTargetPath != null && request.targetMode !== "isolated-worktree") {
+      // Trusted full-host cwd only; sandbox policy unchanged. Scoped
+      // isolated trusted cwd is set to the isolated leaf after creation.
+      try {
+        trustedWorkspaceRoot = projectFolderTrustedCwd({ targetPath: request.projectFolderTargetPath, projectRoot: request.projectRoot });
+        trustedIdentity = trustedWorkspaceIdentity(trustedWorkspaceRoot);
+        if (request.resumeChildId !== null)
+          assertTrustedWorkspaceIdentity(trustedWorkspaceRoot, request.resumePrior?.trustedWorkspaceIdentity);
+      } catch {
+        return fail("the trusted-host project folder cwd is unavailable or changed; use a linked replacement",
+          { code: "resume_workspace_identity_unavailable", delivery: "not-dispatched" });
+      }
+    }
+    if (accessMode === "trusted-full-host" && request.projectFolderTargetPath == null && (request.targetMode === "read-only" || request.assignedWorkspace != null)) {
       try {
         // A projectless trusted-host session still needs a stable working
         // directory, but must not turn the whole home directory into its cwd.
@@ -17677,6 +18104,7 @@ export function createAcpChildTaskHost(options = {}) {
     const initialRole = request.resumeChildId === null && request.reopenChildId === null
       ? request.transfer?.role ?? request.councilAssignment?.role : undefined;
     let roleBriefSha256;
+    let roleBriefInline = null;
     let bootstrap = "";
     if (bootstrapRoot != null && request.resumeChildId === null) {
       bootstrap = request.projectRoot === null && request.targetMode === "isolated-worktree"
@@ -17698,12 +18126,13 @@ export function createAcpChildTaskHost(options = {}) {
           if (targetBrief.sha256 !== brief.sha256) throw new Error("file in the assigned checkout differs from the approved brief");
         }
         roleBriefSha256 = brief.sha256;
+        if (request.targetMode === "isolated-worktree" && request.projectFolder != null) roleBriefInline = brief.text;
       } catch (error) {
         const reason = error.code === 'ENOENT' ? 'file is missing' : errorMessage(error);
         return fail(`Cannot load .codex-council/${initialRole}.md for this assignment: ${reason}`,
           { code: "council_role_brief_unavailable", delivery: "not-dispatched" });
       }
-      request.message = councilRoleBriefInstruction(initialRole) + request.message;
+      request.message = councilRoleBriefInstruction(initialRole, roleBriefInline) + request.message;
     }
     request.message = bootstrap + request.message;
 
@@ -17786,6 +18215,7 @@ export function createAcpChildTaskHost(options = {}) {
           ...(trustedIdentity === null ? {} : { trustedWorkspaceIdentity: trustedIdentity }),
           ...(request.targetMode === "current-branch" && request.assignedWorkspace == null && request.directBranchProof ? { currentCheckout: request.directBranchProof } : {}),
           ...(request.assignedWorkspace == null ? {} : { assignedWorkspace: request.assignedWorkspace }),
+          ...(request.projectFolderTargetPath == null || typeof request.projectFolder !== "object" || request.projectFolder === null ? {} : { projectFolder: request.projectFolder }),
           ...(request.assignedWorkspace?.access === "read-write" && request.assignedWorkspace.kind !== "directory" && request.directBranchProof ? { currentCheckout: request.directBranchProof } : {}),
           label: childLabel,
           ...(initialAssignmentSummary === null ? {} : { assignmentSummary: initialAssignmentSummary }),
@@ -18033,6 +18463,17 @@ export function createAcpChildTaskHost(options = {}) {
       } finally { startingChildren.delete(childId); }
     }
     if (request.targetMode === "isolated-worktree") {
+      if (request.projectFolder != null && typeof request.projectFolder === "object") {
+        if (reusedHandoff !== null || request.freshResumeCheckout || request.migratedReopenSource ||
+            request.freshReopenSource || request.refreshWorkspace === true) {
+          try { assertScopedAutomaticPathRefused({ scopeKind: "scoped-isolated", projectFolder: request.projectFolder }); }
+          catch (error) {
+            try { await store.setStatus({ childId, status: STATUS_FAILED }); } catch {}
+            startingChildren.delete(childId);
+            return fail(errorMessage(error), { code: error?.code ?? "PROJECT_FOLDER_ISOLATED_SCOPE_UNSUPPORTED", delivery: "not-dispatched" });
+          }
+        }
+      }
       const proof = request.freshReopenSource ?? request.isolatedWorktreeSource;
       if (proof?.verified !== true) {
         const restored = await refusePrecontactResume(
@@ -18249,6 +18690,46 @@ export function createAcpChildTaskHost(options = {}) {
           resolvedTarget = isolatedCopy.worktreePath;
           request.workspaceMigration = migration;
           recordStartupPhase(rootDir, childId, "isolated-worktree-migrated-reopen");
+        } else if (request.projectFolder != null && typeof request.projectFolder === "object") {
+          const branch = `acp/child/${childId}`;
+          isolatedCopy = await createScopedIsolatedWorktree({ rootDir: cloneRoot(proof.checkoutPath), childId,
+            sourcePath: proof.checkoutPath, baseHead: proof.headCommit, branch,
+            projectFolder: request.projectFolder });
+          recordStartupPhase(rootDir, childId, "isolated-worktree-cloned");
+          isolatedWorktree = { sourcePath: isolatedCopy.sourcePath,
+            sourceBranch: isolatedCopy.sourceBranch, baseHead: isolatedCopy.baseHead,
+            branch: isolatedCopy.branch, path: isolatedCopy.worktreePath,
+            lifecycleState: "active", cleanupEligible: false, proofKind: proof.proofKind,
+            creatorChildId: childId, ownerEpoch: 1, rootIdentity: isolatedCopy.rootIdentity,
+            gitIdentity: isolatedCopy.gitIdentity, objectsIdentity: isolatedCopy.objectsIdentity,
+            scopeKind: isolatedCopy.scopeKind, scopedHead: isolatedCopy.scopedHead,
+            subtreeOid: isolatedCopy.subtreeOid, relativePath: isolatedCopy.relativePath,
+            projectRoot: isolatedCopy.projectRoot, projectFolder: isolatedCopy.projectFolder };
+          await store.setWorktree({ childId, ...isolatedWorktree, lifecycleState: "created" });
+          await store.setWorktreeState({ childId, lifecycleState: "active" });
+          if (typeof transferLedger?.bindInitialCheckout !== 'function')
+            throw Object.assign(new Error('checkout ownership ledger is unavailable'), { code: 'CHECKOUT_LEDGER_UNAVAILABLE' });
+          {
+            await transferLedger.bindInitialCheckout({
+              parentTaskId: request.parentTaskId,
+              childId,
+              worktreePath: isolatedCopy.worktreePath,
+              sourcePath: isolatedCopy.sourcePath,
+              sourceBranch: isolatedCopy.sourceBranch,
+              baseHead: isolatedCopy.baseHead,
+              branch: isolatedCopy.branch,
+              agentKind: adapter.kind,
+              modelId: request.agentConfig?.modelId ?? null,
+              effortId: request.agentConfig?.effortId ?? null,
+              intentId: request.intentId ?? null,
+              scopeDigest: request.writeScope ? sha256(JSON.stringify(request.writeScope)) : null,
+            });
+          }
+          resolvedTarget = isolatedCopy.worktreePath;
+          if (accessMode === "trusted-full-host") {
+            trustedWorkspaceRoot = isolatedCopy.worktreePath;
+            trustedIdentity = trustedWorkspaceIdentity(trustedWorkspaceRoot);
+          }
         } else {
           const branch = `acp/child/${childId}`;
           if (request.freshReopenSource) await assertFreshReopenSource(request);
@@ -18306,7 +18787,7 @@ export function createAcpChildTaskHost(options = {}) {
           await store.appendEvidence({childId,kind:"input-manifest",...request.frozenInputs.manifest});
           recordStartupPhase(rootDir, childId, "inputs-staged");
         }
-        if (initialRole !== undefined) {
+        if (initialRole !== undefined && roleBriefInline === null) {
           try {
             const brief = await readProjectRoleBrief(resolvedTarget, initialRole);
             if (brief.sha256 !== roleBriefSha256) throw new Error("file differs from the approved brief");
@@ -18414,7 +18895,10 @@ export function createAcpChildTaskHost(options = {}) {
           code: /^[a-z0-9_-]{1,100}$/i.test(error?.code ?? '') ? error.code : 'isolated_checkout_failed' });
       }
     }
-    if (request.useIntent && request.targetMode === "current-branch" && request.assignedWorkspace == null && request.directBranchProof) {
+    // A scoped current checkout uses a plain-directory proof, like an assigned
+    // folder. Git discovery here would scan the parent repository.
+    if (request.useIntent && request.targetMode === "current-branch" && request.assignedWorkspace == null &&
+        request.projectFolderBinding == null && request.directBranchProof) {
       try {
         request.stagedBaseline = await captureBaseline(resolvedTarget, { ignoredPrefixes: request.writeScope?.ignoredPrefixes ?? [] });
         if (request.stagedBaseline.head !== request.directBranchProof.headCommit ||
@@ -18884,7 +19368,10 @@ export function createAcpChildTaskHost(options = {}) {
               resolveCurrentSelection: () => currentTrustedHostSelectionForChild(request, childId),
               ...(request.resumeWithoutPrompt && request.resumeAttemptId != null ? { resumeAttemptId: request.resumeAttemptId } : {}),
               ...(trustedIdentity === null ? {} : { expectedWorkspaceIdentity: trustedIdentity }) }) }),
-          projectRoot: request.projectRoot ?? (request.targetMode === "isolated-worktree"
+          // A scoped snapshot reports its source checkout path as provenance, as the
+          // ordinary isolated contract does. The provider only ever sees the leaf.
+          projectRoot: (isScopedIsolatedRecord(isolatedWorktree) ? isolatedWorktree.sourcePath : request.projectFolderTargetPath)
+            ?? request.projectRoot ?? (request.targetMode === "isolated-worktree"
             ? request.isolatedWorktreeSource?.checkoutPath ?? null
             : accessMode === "trusted-full-host" ? trustedWorkspaceRoot : null),
           ...(sessionDiagnostics === null ? {} : { diagnostics: sessionDiagnostics }),
@@ -19051,6 +19538,13 @@ export function createAcpChildTaskHost(options = {}) {
         session = await profileAdapterStartup(reportAdapterStartup, () => {
           const launch = () => reusedHandoff === null ? startAdapterSession()
             : launchWithReusedMountAuthority(adapter, request, childId, startup, isolatedWorktree, startAdapterSession);
+          if (request.projectFolderTargetPath != null && request.targetMode !== "isolated-worktree" &&
+              accessMode !== "trusted-full-host") {
+            const scope = { projectRoot: request.projectRoot, targetPath: request.projectFolderTargetPath, binding: request.projectFolder };
+            return request.targetMode === "read-only"
+              ? withProjectFolderReadOnlyWorkspace(scope, launch)
+              : withProjectFolderWritableWorkspace(scope, launch);
+          }
           if (request.assignedWorkspace != null && accessMode !== "trusted-full-host")
             return request.assignedWorkspace.access === "read-only"
               ? withAssignedReadOnlyWorkspace(request.assignedWorkspace, assignedFolderMountArgs, launch)
@@ -20184,6 +20678,10 @@ export function createAcpChildTaskHost(options = {}) {
     if (!readAcpControlState(request.parentTaskId).enabled)
       return fail("ACP is off in this chat; this prompt was not dispatched",
         { code: "acp_chat_off", delivery: "not-dispatched" });
+    const followUpFolder = await authorizeProjectFolder(null, request);
+    if (followUpFolder !== null && followUpFolder.error != null) {
+      return fail(followUpFolder.error, { code: followUpFolder.code ?? "PROJECT_FOLDER_SCOPE_MISMATCH", delivery: "not-dispatched" });
+    }
     let dispatchBoundChild = null;
     if (transferLedger && (request.childId !== null || request.reopenChildId !== null || request.resumeChildId !== null)) {
       let bound;
@@ -20639,6 +21137,21 @@ export function createAcpChildTaskHost(options = {}) {
       }
       let currentCheckoutVerified = false;
       if (prior.child.targetMode === 'current-branch' && request.targetMode === 'current-branch' &&
+          !assignedWorkspaceVerified && prior.child.projectFolder != null) {
+        // A saved scoped writer is a plain directory, not a Git checkout.
+        // Folder admission re-derives its leaf proof; the parent Git proof
+        // never applies, and a replaced leaf refuses without a rebaseline.
+        const folder = await authorizeProjectFolder(adapter, request);
+        if (folder?.error != null) return fail(folder.error, { code: 'resume_checkout_unavailable', delivery: 'not-dispatched' });
+        const stored = prior.child.currentCheckout ?? null;
+        if (folder == null || stored == null || request.directBranchProof == null ||
+            JSON.stringify(stored) !== JSON.stringify(request.directBranchProof) ||
+            request.directBranchProof.checkoutPath !== prior.child.target) {
+          return fail('the current checkout no longer matches this session',
+            { code: 'resume_checkout_changed', delivery: 'not-dispatched' });
+        }
+        currentCheckoutVerified = true;
+      } else if (prior.child.targetMode === 'current-branch' && request.targetMode === 'current-branch' &&
           !assignedWorkspaceVerified) {
         const authorized = await authorizeDirectBranch(adapter, request);
         if (authorized.error != null) return fail(authorized.error, { code: 'resume_checkout_unavailable', delivery: 'not-dispatched' });
@@ -20878,6 +21391,13 @@ export function createAcpChildTaskHost(options = {}) {
         return fail("The original startup transport, checkout, or retained output could not be verified.",
           { code: "resume_reconciliation_required", delivery: "not-dispatched" });
       if (request.targetMode === "isolated-worktree" && !assignedWorkspaceVerified) {
+        // A scoped snapshot has no reuse, relocation or reconstruction path.
+        // Refuse before any restore, handoff reservation or checkout mutation,
+        // leaving the prior record, checkout and recovery state untouched.
+        if (isScopedIsolatedRecord(prior.child.worktree)) {
+          return fail("resuming a scoped isolated project folder is not supported; send a follow-up to the open child or start a new one",
+            { code: "PROJECT_FOLDER_ISOLATED_SCOPE_UNSUPPORTED", delivery: "not-dispatched" });
+        }
         if (verifiedInvalidWorktree) {
           const restored = await withJournalLock(rootDir, async () => {
             const current = (await store.read({ childId: request.resumeChildId })).child;
@@ -20919,12 +21439,7 @@ export function createAcpChildTaskHost(options = {}) {
         // A replaced or removed worktree invalidates the prior session.
         let verified = false;
         try {
-          await verifyRecordedIsolatedWorktree({ rootDir: recordedCloneRoot(prior.child), childId: prior.child.childId,
-            creatorChildId: priorWorktree.creatorChildId ?? prior.child.childId,
-            sourcePath: priorWorktree.sourcePath, sourceBranch: priorWorktree.sourceBranch,
-            baseHead: priorWorktree.baseHead, branch: priorWorktree.branch,
-            worktreePath: priorWorktree.path, expectedRootIdentity: priorWorktree.rootIdentity ?? null,
-            expectedGitIdentity: priorWorktree.gitIdentity ?? null, expectedObjectsIdentity: priorWorktree.objectsIdentity ?? null });
+          await verifyRecordedCheckoutRecord(prior.child, priorWorktree);
           verified = true;
         } catch { verified = false; }
         if (!verified) {
@@ -21350,14 +21865,17 @@ export function createAcpChildTaskHost(options = {}) {
       request.projectRoot = authorized.binding.path;
       request.directBranchProof = authorized.proof;
     } else if (request.targetMode === "current-branch") {
-      const authorized = await authorizeDirectBranch(adapter, request);
+      const folder = await authorizeProjectFolder(adapter, request);
+      if (folder?.error != null) return fail(folder.error, { code: folder.code, delivery: "not-dispatched" });
+      const authorized = folder ? { proof: request.directBranchProof } : await authorizeDirectBranch(adapter, request);
       if (authorized.error != null) {
         return fail(authorized.error);
       }
       // Same-session reauthorization: if the pre-admission authorized a
       // legitimate evolution or legacy rebaseline, the second check must not
       // re-fail the same mismatch before the new baseline is persisted.
-      if (request.resumePrior && !request.needsRebaseline && !resumeCheckoutMatches(request.resumePrior, authorized.proof, request.nativeOrigin))
+      if (request.resumePrior && !request.needsRebaseline && !(folder && request.resumePrior.projectFolder != null) &&
+          !resumeCheckoutMatches(request.resumePrior, authorized.proof, request.nativeOrigin))
         return fail('the current checkout changed before this session could resume',
           { code: 'resume_checkout_changed', delivery: 'not-dispatched' });
       if (request.needsRebaseline &&
@@ -21590,8 +22108,10 @@ export function createAcpChildTaskHost(options = {}) {
   // request object. The folder is never renderer supplied: validateSendRequest
   // only accepts a value this host derived from the owner's grant.
   function ownerSendParams(derived, ownerDirectToken) {
-    const params = ownerDirectToken == null ? derived : { ...derived, ownerDirectToken };
+    const params = ownerDirectToken == null ? { ...derived } : { ...derived, ownerDirectToken };
     if (derived.assignedWorkspace != null) ownerGrantedWorkspaceRequests.set(params, derived.assignedWorkspace);
+    if (derived.projectFolder != null && typeof derived.projectFolder === "object")
+      ownerGrantedProjectFolders.set(params, derived.projectFolder);
     return params;
   }
 
@@ -21621,6 +22141,7 @@ export function createAcpChildTaskHost(options = {}) {
       present: config !== null,
       targetMode: config?.targetMode ?? null,
       workspace: config?.assignedWorkspace ?? null,
+      ...(config?.projectFolder == null ? {} : { projectFolderScope: projectFolderScopeIdentity(config.projectFolder) }),
       projectRoot: grant?.projectRoot ?? null,
       accessMode: selection !== null ? "trusted-full-host" : "ordinary",
       routeId: selection?.snapshot?.().routeId ?? null,
@@ -21636,6 +22157,7 @@ export function createAcpChildTaskHost(options = {}) {
       const selection = trustedHostForConfig(grant, config);
       return [config.kind, config.modelId, config.effortId, config.targetMode ?? "read-only",
         config.assignedWorkspace ?? null,
+        projectFolderScopeIdentity(config.projectFolder),
         selection === null ? "ordinary" : (selection.snapshot?.().routeId ?? "trusted-full-host")];
     }).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     return sha256(JSON.stringify({ rows, projectRoot: grant.projectRoot ?? null }));
@@ -21962,6 +22484,7 @@ export function createAcpChildTaskHost(options = {}) {
       projectRoot: requestProjectRoot,
       agentConfig: config,
       assignedWorkspace: config.assignedWorkspace ?? null,
+      projectFolder: config.projectFolder ?? null,
       idempotencyKey,
     };
     derived.agentConfig = { ...config,
@@ -21976,6 +22499,8 @@ export function createAcpChildTaskHost(options = {}) {
       accessMode: trustedHostSelection === null ? "ordinary" : "trusted-full-host",
       workspace: config.assignedWorkspace
         ? { path: config.assignedWorkspace.path, access: config.assignedWorkspace.access } : null,
+      projectFolder: config.projectFolder
+        ? { relativePath: config.projectFolder.relativePath, schema: config.projectFolder.schema } : null,
       projectRoot,
     } } };
     });
@@ -23420,6 +23945,10 @@ export function createAcpChildTaskHost(options = {}) {
   async function codexSend(params, nativeOrigin = null, autopilot = null) {
     const call = codexCallIdentity(params);
     if (call.error != null) return fail(call.error);
+    if (params?.projectFolder != null && (nativeOrigin?.tool !== "acp_send_child_task" || autopilot)) {
+      return fail("project folder proposals require the native ACP send route",
+        { code: "unattested_source", delivery: "not-dispatched" });
+    }
     if (!autopilot && nativeOrigin?.tool === "acp_send_child_task" && params?.childId != null) {
       await awaitGrantCommitSettlement(params);
       let retainedChild = null;
@@ -23664,6 +24193,27 @@ export function createAcpChildTaskHost(options = {}) {
         const unassignedWriter = requestedRole === undefined && !linkedChild?.continuity;
         if (!autopilot && !unassignedWriter && !["investigator", "workhorse", "planner", "architect", "critic", "code-reviewer"].includes(requestedRole))
           return fail("native writes require a configured investigator, workhorse, planner, architect, critic or code-reviewer role");
+        // A direct follow-up to a retained isolated writer that omits write_scope
+        // recovers the exact scope the session already holds: the live scope, or
+        // the proven saved record. It never defaults to the whole target and
+        // never widens. A scope that cannot be proven fails before contact with
+        // a typed receipt naming the child and intent so the exact attempt can
+        // be read and reconciled before any replacement is created.
+        if (targetMode === "isolated-worktree" && !autopilot && !promptFreeResume && linkedChild !== null &&
+            trimmed(params?.childId) !== null && params.writeScope == null &&
+            typeof params?.message === "string" && params.message.trim().length > 0) {
+          let retained = liveChildren.get(linkedChild.childId)?.authorizedWriteScope ?? null;
+          if (retained == null) {
+            try { retained = (await recoverIsolatedScopeForChild(linkedChild))?.scope ?? null; }
+            catch { retained = null; }
+          }
+          if (retained == null)
+            return fail("The saved write scope could not be proven for this session, so nothing was dispatched. " +
+              "Read the exact child and intent, then resend with the original write_scope and a stable intent_id on this same session.",
+              { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched", childId: linkedChild.childId,
+                intentId: typeof params.intentId === "string" ? params.intentId : null });
+          params = { ...params, writeScope: structuredClone(retained) };
+        }
         // Autopilot only continues an exact live session; its route refuses
         // start, reopen and resume before this gate, and the Autopilot send
         // path supplies the live recorded scope plus a call intent. A
@@ -23671,10 +24221,10 @@ export function createAcpChildTaskHost(options = {}) {
         // unconditional for the prompted continuations it governs.
         if (autopilot && ['investigator', 'code-reviewer'].includes(currentRole?.role) &&
             (params.writeScope == null || typeof params.intentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(params.intentId)))
-          return fail('this writable session requires an explicit write_scope and intent_id');
+          return scopedWriterAdmissionFailure(params, 'this writable session');
         if (["investigator", "code-reviewer"].includes(requestedRole) && !promptFreeResume &&
             (params.writeScope == null || typeof params.intentId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(params.intentId)))
-          return fail(`a writable ${requestedRole} requires an explicit write_scope and intent_id`);
+          return scopedWriterAdmissionFailure(params, `a writable ${requestedRole}`);
         if (unassignedWriter && !promptFreeResume) {
           const defaultedScope = params.writeScope == null;
           const defaultedIntent = params.intentId == null;
@@ -23715,7 +24265,7 @@ export function createAcpChildTaskHost(options = {}) {
         // needs a scope and intent, including owner-granted defaults.
         if (targetMode === "current-branch" && !promptFreeResume &&
             (params.writeScope == null || params.intentId == null))
-          return fail("a current-checkout writer requires an explicit write_scope and intent_id");
+          return scopedWriterAdmissionFailure(params, "a current-checkout writer");
       }
       // Autopilot may only continue the exact selected live child. Preserve
       // its existing role provenance for the new prompt without creating a
@@ -23842,6 +24392,7 @@ export function createAcpChildTaskHost(options = {}) {
         sourceCheckout: targetMode === "read-only" ? undefined : sourceCheckout,
         acknowledgedDirectBranch: targetMode === "current-branch",
         assignedWorkspace: candidates[0].assignedWorkspace ?? null,
+        projectFolder: params.projectFolder ?? null,
         originTurnId: params.sourceTurnId,
         originCallKey: call.callKey,
         originCallId: call.callId,
@@ -24437,11 +24988,7 @@ export function createAcpChildTaskHost(options = {}) {
             throw new Error("writer changed during settlement; inspect its effects again");
           if (effectEvidence) {
             const worktree = child.worktree;
-            await verifyRecordedIsolatedWorktree({ rootDir: recordedCloneRoot(child), childId: child.childId,
-              creatorChildId: worktree.creatorChildId ?? child.childId, sourcePath: worktree.sourcePath,
-              sourceBranch: worktree.sourceBranch, baseHead: worktree.baseHead, branch: worktree.branch,
-              worktreePath: worktree.path, expectedRootIdentity: worktree.rootIdentity ?? null,
-              expectedGitIdentity: worktree.gitIdentity ?? null, expectedObjectsIdentity: worktree.objectsIdentity ?? null });
+            await verifyRecordedCheckoutRecord(child, worktree);
             const recheck = await collectInventory(worktree.path, settlementBaseline,
               { scopePrefixes: settlementBaseline.writeScope.prefixes, writerActive: false });
             if (recheck.acceptanceSnapshot !== true || recheck.digest !== effectEvidence.inventoryDigest ||
@@ -24495,7 +25042,10 @@ export function createAcpChildTaskHost(options = {}) {
     try {
       const run = async (args) => (await isolatedGit(worktree.path, args)).stdout.trim();
       const currentHead = await run(["rev-parse", "--verify", "HEAD"]);
-      const countText = await run(["rev-list", "--count", `${worktree.baseHead}..${currentHead}`]);
+      // A scoped snapshot's history starts at its own synthetic root, never at
+      // the parent baseHead (which stays provenance only).
+      const aheadFrom = worktree.scopeKind === "scoped-isolated" ? worktree.scopedHead : worktree.baseHead;
+      const countText = await run(["rev-list", "--count", `${aheadFrom}..${currentHead}`]);
       const aheadCount = Number(countText);
       if (!/^[0-9a-f]{40,64}$/.test(currentHead) || !Number.isSafeInteger(aheadCount) || aheadCount < 0) {
         throw new Error("invalid Git readback");
@@ -25156,7 +25706,12 @@ export function createAcpChildTaskHost(options = {}) {
       /^[A-Z][A-Z0-9_]{0,63}$/.test(diagnostic.reason) ? diagnostic.reason : "host_refused");
     // A generic refusal can cross the bridge after possible contact. Only
     // the originating route can certify that an exact attempt did not send.
-    const delivery = result.delivery ?? (action === "send" ? "uncertain" : undefined);
+    // The council grant gate runs before any attempt exists. A refusal that
+    // carries no prompt identity is a certified no-contact refusal, so a stale
+    // turn is retried on the same session rather than reconciled or replaced.
+    const preAttemptGrantRefusal = Object.hasOwn(COUNCIL_FAILURES, code) &&
+      (result.messageId ?? result.promptMessageId ?? null) === null;
+    const delivery = result.delivery ?? (preAttemptGrantRefusal ? "not-dispatched" : action === "send" ? "uncertain" : undefined);
     const call = action === "send" ? codexCallIdentity(params) : null;
     const attemptIdentity = call?.callId ? {
       callId: call.callId,
@@ -25168,7 +25723,7 @@ export function createAcpChildTaskHost(options = {}) {
     const body = { ...identity, code, projection: "compact-failure",
       ...(attemptIdentity === null ? {} : { attemptIdentity }),
       ...(delivery === undefined ? {} : { delivery }),
-      error: typeof error === "string" ? error : "The ACP host refused the request.",
+      error: typeof error === "string" && error.trim().length > 0 ? error : "The ACP host refused the request.",
       source: Object.fromEntries([["threadId", params?.sourceThreadId],
         ["turnId", params?.sourceTurnId], ["callId", params?.sourceCallId]]
         .filter(([, value]) => typeof value === "string" && value.length > 0)),
@@ -25471,13 +26026,20 @@ export function createAcpChildTaskHost(options = {}) {
       // Project association and role assignment are independent of selecting
       // a tuple. Dormant role preferences cannot hold a direct grant.
       const directAction = 'Use the selected ACP agents directly for suitable contributions within each exact tuple and access grant.';
+      // Name the granted writable targets, exactly as the declared-roles branch
+      // does, so a writer-only selection is not left to guess its target_mode.
+      const directConfigs = [...selected.agentConfigs.values()];
+      const directWriterTargets = [
+        ...(directConfigs.some(config => config.targetMode === "isolated-worktree") ? ['isolated-worktree tuples may use target_mode: "isolated-worktree"'] : []),
+        ...(directConfigs.some(config => config.targetMode === "current-branch") ? ['current-branch tuples may use target_mode: "current-branch"; their checkout is shared'] : []),
+      ].join('; ');
       councilWorkflow = { version: 3, selection: 'selected', state: 'unassigned', held: false,
         mainMayExecute: true, executionMode: 'orchestrator', turnPreferences: selected.councilPreferences ?? null,
         nextAction: directAction,
         dispatch: { state: 'host-check-required', readinessCheck: 'at-dispatch',
-          nextAction: directAction + ' Leave role fields empty and use the current ACP round-plan approval setting.' },
+          nextAction: directAction + (directWriterTargets ? ' ' + directWriterTargets + '.' : '') + ' Leave role fields empty and use the current ACP round-plan approval setting.' },
         roleIntent: { mode: 'unassigned', enabledRoles: [], candidateSeats: 'eligibility-only',
-          instruction: 'Selected agents have no council roles. Omit council_role, phase_id and source_revision; use each tuple with its selected read-only, write-target or trusted-host access.' },
+          instruction: 'Selected agents have no council roles. Omit council_role, phase_id and source_revision; use each tuple with its selected read-only, write-target or trusted-host access.' + (directWriterTargets ? ' For writable tuples, ' + directWriterTargets + '.' : '') },
         seats: {}, capacity: {}, implicitStages: false };
     } else try{const declaration=await loadProjectCouncilDefaults({projectRoot:selected.projectRoot});
       const turnPreferences = selected.councilPreferences ? validateCouncilPreferences(selected.councilPreferences, declaration.roles,
@@ -25595,6 +26157,7 @@ export function createAcpChildTaskHost(options = {}) {
           ...(config.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
           ...(config.kind === 'deepseek' ? { deepSeekTeamwork: config.deepSeekTeamwork === true } : {}),
           ...(config.assignedWorkspace == null ? {} : { workspace: { path: config.assignedWorkspace.path, access: config.assignedWorkspace.access } }),
+          ...(config.projectFolder == null ? {} : { projectFolder: { relativePath: config.projectFolder.relativePath, schema: config.projectFolder.schema } }),
           accessMode: hostAccess === null ? 'ordinary' : 'trusted-full-host',
           ...(hostAccess === null ? {} : { trustedHostRouteId: hostAccess.routeId }),
           ...(pauseStatus.state === 'paused' ? { paused: true, pauseReason: pauseStatus.reason }
@@ -29023,7 +29586,9 @@ export function createAcpChildTaskHost(options = {}) {
         gitIdentity: worktree.gitIdentity, objectsIdentity: worktree.objectsIdentity,
         rootDir: recordedCloneRoot(child),
         sourcePath: worktree.sourcePath, sourceBranch: worktree.sourceBranch, baseHead: worktree.baseHead,
-        branch: worktree.branch, worktreePath: worktree.path };
+        branch: worktree.branch, worktreePath: worktree.path,
+        ...(worktree.scopeKind !== "scoped-isolated" ? {} : { scopeKind: worktree.scopeKind, scopedHead: worktree.scopedHead,
+          subtreeOid: worktree.subtreeOid, projectFolder: worktree.projectFolder }) };
     },
     shutdown,
     prepareDetach,

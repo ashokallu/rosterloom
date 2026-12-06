@@ -45,7 +45,7 @@ const DIGEST_FIELDS = Object.freeze([
   "message", "targetMode", "agentKind", "modelId", "effortId", "councilRole", "phaseId",
   "sourceRevision", "childId", "reopenChildId", "resumeChildId", "sourceCheckout", "inputDeclarations", "inputBytes",
   "completion", "sourceBaseHead", "catalogRevision", "runtimeRevision",
-  "configurationDigest", "briefRevision", "writeScope", "purposeLabel", "toolNetworkDisabled", "deepSeekTeamwork", "refreshWorkspace",
+  "configurationDigest", "briefRevision", "writeScope", "purposeLabel", "toolNetworkDisabled", "deepSeekTeamwork", "refreshWorkspace", "projectFolderScope",
 ]);
 
 export function sha256(value) {

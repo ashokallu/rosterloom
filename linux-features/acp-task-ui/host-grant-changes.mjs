@@ -2,7 +2,7 @@
 // only the current host grant can authorize an ACP action.
 const identity = agent => JSON.stringify([agent.kind, agent.modelId, agent.effortId]);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const fieldNames = ['targetMode', 'accessMode', 'workspace', 'outputFolder', 'toolNetwork', 'deepSeekTeamwork'];
+const fieldNames = ['targetMode', 'accessMode', 'workspace', 'projectFolder', 'outputFolder', 'toolNetwork', 'deepSeekTeamwork'];
 
 function severity(field, before, after) {
   if (field === 'accessMode' && before !== 'trusted-full-host' && after === 'trusted-full-host') return 'warning';

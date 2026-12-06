@@ -43,6 +43,38 @@ If the session is unavailable or cannot accept a follow-up, report that state
 and use the same recovery guidance.
 Reconcile prior delivery and effects before any replacement or successor writes.
 
+## Reuse a retained writer before opening another
+
+A follow-up to a retained isolated writer may omit `write_scope`. The host then
+recovers the verified saved scope and still needs a stable `intent_id`. It never
+infers whole-target access, widens the grant or bypasses a role. When the saved
+scope cannot be proven it refuses with `WRITE_SCOPE_UNVERIFIED` and
+`not-dispatched` before provider contact. Read the exact child and intent, then
+resend the original scope and intent on the same session. A different explicit
+scope is judged against the saved one as before.
+
+Pick the evidence route before a new session. Use `refresh_workspace` for a
+committed revision on an idle session; scoped project-folder sandboxes refuse it
+with `PROJECT_FOLDER_ISOLATED_SCOPE_UNSUPPORTED`; that is a refresh limit, not a
+reason to open another provider session. Frozen evidence, including an
+uncommitted patch, reaches an idle retained sandbox through the host-owned
+per-intent slot `.codex-evidence/<intent_id>/<name>` when the adapter can prove
+the live guest sees the file (the Claude adapter can). Send `inputs` entries with
+a single plain `destination` name, `working-baseline` purpose and either an owned
+artifact identity or a checkout file with its `expected_sha256`, plus the saved
+`write_scope` and a stable `intent_id`. The host freezes and verifies the bytes
+and refuses a collision, a hash mismatch, a changed scope or an unattested guest
+before any provider contact. An exact replay of the intent sends nothing again,
+and earlier slots and the creation-time manifest are never rewritten. A busy
+session refuses with `retained_evidence_requires_idle`. Adapters without live
+attestation still refuse with `input-route-unqualified`,
+`reason: retained-sandbox-inputs-unsupported`, `not-dispatched`, naming the
+alternatives. Never overwrite files behind a live checkout.
+
+An exact completed reply stays exportable while a later prompt queues. The host
+checks the hash chain from the recorded frame and refuses only when that frame
+changed. Wait for idle only when the export itself reports a change.
+
 ## Bound recovery
 
 A known missing write route, unsupported selector or absent grant needs zero
@@ -79,6 +111,20 @@ the unavailable capability and queue, reassign within policy or hold/escalate.
 No standing Main producer exception or silent reduction of required coverage.
 Keep unrelated ready work moving. Missing authority, uncertain writers or
 mandatory proof hold their affected actions; recovery grants no new effects.
+
+When dispatch, reuse, or evidence delivery behaves unexpectedly, first restore
+the affected assignment through a supported route. Reconcile the exact intent,
+prompt, delivery and checkout before any retry. Before replacing an eligible
+session, check that it can receive and verify the new evidence under its saved
+access. Evidence from an earlier assignment does not establish that the session
+cannot receive a new artifact. When the retained route requires an explicit
+write scope, pass the exact saved scope. Keep other assignments running.
+
+Once the assignment is safely progressing, route an authorized, bounded
+root-cause task to an available Investigator or Workhorse. Give them the failing
+route, observed receipts and successful recovery. Keep the investigation and
+repair separate from the original assignment and its frozen evidence. Add a
+focused regression check and record the verified repair in the owning workflow.
 
 ## Prevent overlapping writers and retain results
 

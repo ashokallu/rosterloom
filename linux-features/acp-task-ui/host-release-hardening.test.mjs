@@ -26,7 +26,7 @@ test('intent terminal immutability, retirement authority and future schema execu
  assert.throws(()=>decideSendIntent({...record,schema:7},claim(),{bootId:'two'}),{code:'CONTRACT_UNSUPPORTED'});
  assert.equal(publicView({...record,schema:7}).schema,7);
  assert.equal(publicView({...record,schema:7}).executable,false);
- for(const key of ['sourceBaseHead','configurationDigest','briefRevision','catalogRevision','runtimeRevision','completion','resumeChildId','refreshWorkspace']) {
+ for(const key of ['sourceBaseHead','configurationDigest','briefRevision','catalogRevision','runtimeRevision','completion','resumeChildId','refreshWorkspace','projectFolderScope']) {
    assert.notEqual(requestDigest(declaredFieldDigests({[key]:'one'})),requestDigest(declaredFieldDigests({[key]:'two'})),key);
  }
  const marker=transitionSendIntent(record,{contactPossible:true});

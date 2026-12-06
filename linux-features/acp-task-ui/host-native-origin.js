@@ -135,7 +135,10 @@ function observePlanApproval(connection, event, response = false) {
     else if (turn.message?.id === params.item.id) turn.message = null;
     // Beginning a revised plan retires approval immediately, including while
     // that message is streaming. Ordinary progress updates retain it.
-    const structure = text.replace(/\*\*([^\n*]+)\*\*/g, "$1");
+    // Strip heading emphasis only outside code spans: a literal `**` inside a
+    // backticked path is part of the displayed (and digested) folder name.
+    const structure = text.split("\n").map(line => line.split("`")
+      .map((part, index) => index % 2 ? part : part.replace(/\*\*([^\n*]+)\*\*/g, "$1")).join("`")).join("\n");
     if (!planStart.test(structure)) return;
     const lines = structure.split("\n");
     const heading = lines[0];
@@ -160,7 +163,24 @@ function observePlanApproval(connection, event, response = false) {
     const digest = "sha256:" + require("node:crypto").createHash("sha256").update(text).digest("hex");
     if (turn.plan?.itemId === params.item.id && turn.plan.digest === digest) return;
     turn.approval = null;
-    turn.plan = { itemId: params.item.id, digest };
+    // Exact nested Access grammar for approved project folders; self-contained
+    // because this function is injected as source. Only lines nested under the
+    // top-level Access field count. Any nested line that mentions a project
+    // folder but misses the grammar poisons folder approval for this plan
+    // without affecting ordinary plan approval.
+    const folders = []; let folderParseError = false;
+    const accessAt = lines.findIndex(line => /^- Access:/.test(line));
+    const folderLine = /^[ \t]+- Project folder: `([^`\n]+)` · (read-only|isolated-worktree|current-branch) · ([a-z][a-z0-9_-]{0,63}) · ([A-Za-z0-9][A-Za-z0-9._:\/-]{0,127}) · ([a-z0-9][a-z0-9_-]{0,31})$/;
+    for (let i = accessAt + 1; accessAt >= 0 && i < lines.length && !/^- \S/.test(lines[i]); i++) {
+      if (!/project[ \t]+folder/i.test(lines[i])) continue;
+      const m = folderLine.exec(lines[i]);
+      const rel = m?.[1];
+      if (!m || Buffer.byteLength(rel) > 512 || rel.split("/").length > 32 || /[\u0000-\u001f\u007f-\u009f\\]/.test(rel) || rel.startsWith("/") ||
+          rel.startsWith("~") || rel.split("/").some(part => !part || part === "." || part === "..") ||
+          folders.length >= 16) { folderParseError = true; continue; }
+      folders.push({ relativePath: rel, targetMode: m[2], agentKind: m[3], modelId: m[4], effortId: m[5] });
+    }
+    turn.plan = { itemId: params.item.id, digest, folders: folderParseError ? [] : folders, folderParseError };
     return;
   }
   if (event.method !== "item/tool/requestUserInput") return;
@@ -267,6 +287,32 @@ function checkPlanApproval(params, codexHome, { autoApprove = false } = {}) {
   } catch { return false; }
 }
 
+
+// A project folder is granted only by an owner-approved, journal-verified
+// current plan whose Access field names the exact folder tuple. Automatic
+// approval, role plans and model-supplied flags can never satisfy this.
+function checkPlanFolderApproval(params, folder, codexHome) {
+  const turn = observePlanApproval.checks?.get(params?.sourceThreadId ?? params?.threadId)?.turn;
+  if (!turn?.plan || turn.plan.folderParseError || !Array.isArray(turn.plan.folders) || !folder ||
+      typeof folder !== "object") return false;
+  if (checkPlanApproval(params, codexHome, { autoApprove: false }) !== true ||
+      turn.approval?.verified !== true || turn.explicitRefusal) return false;
+  const exact = turn.plan.folders.filter(entry =>
+    entry.relativePath === folder.relativePath && entry.targetMode === folder.targetMode &&
+    entry.agentKind === folder.agentKind && entry.modelId === folder.modelId &&
+    entry.effortId === folder.effortId).length === 1;
+  if (!exact) return false;
+  // A caller that must hold the SAME approval across an await asks for its
+  // generation: the plan item, plan digest and the approving decision call.
+  // A revised plan or a fresh decision yields a different value, so a later
+  // matching row from another approval cannot stand in for this one.
+  if (folder.wantGeneration === true) {
+    return "sha256:" + require("node:crypto").createHash("sha256").update(JSON.stringify([
+      turn.id, turn.plan.itemId, turn.plan.digest, turn.approval.callId, folder.relativePath, folder.targetMode,
+      folder.agentKind, folder.modelId, folder.effortId])).digest("hex");
+  }
+  return true;
+}
 
 // Expose only fixed status codes, never plan text, decision data or identifiers.
 // This is diagnostic only and cannot make a refused check succeed.
@@ -772,7 +818,7 @@ function mcpIngress(getConnection, request, signal, dispatch, ingress) {
 }
 
 function authoritySource() {
-  return `\nconst codexLinuxAcpCreateReplayIndex=${codexLinuxAcpCreateReplayIndex.toString()};\n${codexLinuxAcpReplayIndex.toString()}\n${codexLinuxAcpReplaySet.toString()}\n${codexLinuxAcpReplayMap.toString()}\n${coreIngress.toString()}\n${observeMcpSource.toString()}\n${allowCoreResponse.toString()}\n${sendCoreResponse.toString()}\n${observePlanApproval.toString()}\n${checkPlanApproval.toString()}\n${explainPlanApproval.toString()}\nglobalThis.__codexLinuxAcpCheckPlanApprovalV1=checkPlanApproval;\nglobalThis.__codexLinuxAcpExplainPlanApprovalV1=explainPlanApproval;\nexports.codexLinuxAcpCoreIngressV1=coreIngress;\nglobalThis.__codexLinuxAcpCoreIngressV1=coreIngress;\n`;
+  return `\nconst codexLinuxAcpCreateReplayIndex=${codexLinuxAcpCreateReplayIndex.toString()};\n${codexLinuxAcpReplayIndex.toString()}\n${codexLinuxAcpReplaySet.toString()}\n${codexLinuxAcpReplayMap.toString()}\n${coreIngress.toString()}\n${observeMcpSource.toString()}\n${allowCoreResponse.toString()}\n${sendCoreResponse.toString()}\n${observePlanApproval.toString()}\n${checkPlanApproval.toString()}\n${checkPlanFolderApproval.toString()}\n${explainPlanApproval.toString()}\nglobalThis.__codexLinuxAcpCheckPlanApprovalV1=checkPlanApproval;\nglobalThis.__codexLinuxAcpCheckPlanFolderApprovalV1=checkPlanFolderApproval;\nglobalThis.__codexLinuxAcpExplainPlanApprovalV1=explainPlanApproval;\nexports.codexLinuxAcpCoreIngressV1=coreIngress;\nglobalThis.__codexLinuxAcpCoreIngressV1=coreIngress;\n`;
 }
 
 function patchUtilityRelay(source) {
@@ -932,7 +978,7 @@ function applyCoreIngress(extractedDir) {
   return { matched: 1, changed: 1 };
 }
 
-module.exports = { observePlanApproval, checkPlanApproval, explainPlanApproval, coreIngress, mcpIngress, observeMcpSource, allowCoreResponse, sendCoreResponse, applyCoreIngressSource,
+module.exports = { observePlanApproval, checkPlanApproval, checkPlanFolderApproval, explainPlanApproval, coreIngress, mcpIngress, observeMcpSource, allowCoreResponse, sendCoreResponse, applyCoreIngressSource,
   applyMcpIngressSource, descriptors: [{
   id: "acp-task-core-origin", phase: "extracted-app:post-webview", order: 20769,
   ciPolicy: "optional", apply: applyCoreIngress,

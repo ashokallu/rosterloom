@@ -84,6 +84,7 @@ const WORKTREE_OPTIONAL_FIELDS = new Set([
   "relocatedFromRootIdentity",
   "relocationMigrationDigest",
   "relocationMigratedCount",
+  "scopeKind", "scopedHead", "subtreeOid", "relativePath", "projectRoot", "projectFolder", "fileCount",
 ]);
 
 export class ChildTaskStoreError extends Error {
@@ -189,6 +190,44 @@ function requireAssignedWorkspace(value, record, code = "INVALID_INPUT") {
       bad("currentCheckout does not match the writer proof");
   } else if (value.proof !== null || record.currentCheckout !== undefined) {
     bad("a read-only binding carries no writer proof");
+  }
+}
+
+function requireProjectFolder(value, record, code = "INVALID_INPUT") {
+  const bad = (message) => fail(code, `project folder ${message}`);
+  const numeric = (text) => typeof text === "string" && /^[0-9]+$/.test(text);
+  const identity = (entry) => (entry !== null && typeof entry === "object" && !Array.isArray(entry) &&
+    numeric(entry.dev) && numeric(entry.ino)) ||
+    (typeof entry === "string" && /^[0-9]+:[0-9]+$/.test(entry));
+  const absolute = (entry) => typeof entry === "string" && entry.length > 0 && entry.length <= 4096 &&
+    path.isAbsolute(entry) && path.normalize(entry) === entry && !/[\0\r\n]/.test(entry);
+  // One limit for every project-folder surface: 512 bytes, 32 segments.
+  const relative = (entry) => typeof entry === "string" && entry.length > 0 && Buffer.byteLength(entry) <= 512 &&
+    entry.split("/").length <= 32 && !path.isAbsolute(entry) && !/[\0\r\n]/.test(entry);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) bad("is malformed");
+  if (value.schema !== "acp-project-folder-v1") bad("schema is unsupported");
+  if (!absolute(value.projectRoot)) bad("project root is malformed");
+  if (!relative(value.relativePath) || value.relativePath === ".") bad("relative path is malformed");
+  if (!identity(value.rootIdentity)) bad("root identity is malformed");
+  if (!identity(value.identity)) bad("identity is malformed");
+  if (record.projectRoot !== undefined && record.projectRoot !== value.projectRoot) bad("project root does not match the record");
+  if (record.assignedWorkspace !== undefined && record.assignedWorkspace !== null) bad("cannot combine with an external workspace");
+  const targetPath = path.join(value.projectRoot, value.relativePath);
+  if (!targetPath.startsWith(value.projectRoot + path.sep) || value.relativePath !== path.posix.normalize(value.relativePath))
+    bad("relative path must identify a strict descendant");
+  if (record.targetMode === "current-branch" && record.currentCheckout !== undefined) {
+    const proof = record.currentCheckout;
+    const rootIdentity = typeof value.identity === "string" ? value.identity : `${value.identity.dev}:${value.identity.ino}`;
+    const emptyGitFields = ["headCommit", "gitEntryIdentity", "gitEntrySha256", "gitDirectory",
+      "gitDirectoryIdentity", "gitCommonDirectory", "gitCommonIdentity"];
+    // A scoped plain-directory proof carries exactly the writer-proof fields.
+    const exactProofKeys = "checkoutPath,gitCommonDirectory,gitCommonIdentity,gitDirectory,gitDirectoryIdentity,gitEntryIdentity,gitEntrySha256,headCommit,linkedWorktree,rootIdentity,writerId";
+    if (!proof || typeof proof !== "object" || Object.keys(proof).sort().join(",") !== exactProofKeys ||
+        record.target !== targetPath || proof.checkoutPath !== targetPath ||
+        proof.rootIdentity !== rootIdentity || proof.linkedWorktree !== false ||
+        !emptyGitFields.every(field => proof[field] === null) ||
+        typeof proof.writerId !== "string" || !proof.writerId || proof.writerId.length > 256 ||
+        /[\0\r\n]/.test(proof.writerId)) bad("current checkout is malformed");
   }
 }
 
@@ -439,6 +478,38 @@ function requireWorktree(value, label = "record.worktree") {
   if (value.resumeEvidenceDigest !== undefined &&
       (typeof value.resumeEvidenceDigest !== "string" || !REVISION_RE.test(value.resumeEvidenceDigest))) {
     fail("STORE_CORRUPT", `${label}.resumeEvidenceDigest must be a SHA-256 hex digest`);
+  }
+  if (value.scopeKind !== undefined && value.scopeKind !== "scoped-isolated") {
+    fail("STORE_CORRUPT", `${label}.scopeKind is malformed`);
+  }
+  if (value.scopedHead !== undefined && !COMMIT_RE.test(value.scopedHead)) {
+    fail("STORE_CORRUPT", `${label}.scopedHead is malformed`);
+  }
+  if (value.subtreeOid !== undefined && !(COMMIT_RE.test(value.subtreeOid) || /^[0-9a-f]{40,64}$/.test(value.subtreeOid))) {
+    fail("STORE_CORRUPT", `${label}.subtreeOid is malformed`);
+  }
+  if (value.relativePath !== undefined &&
+      (typeof value.relativePath !== "string" || value.relativePath.length === 0 || value.relativePath.length > 512 ||
+        value.relativePath === "." || path.isAbsolute(value.relativePath) || /[\0\r\n]/.test(value.relativePath))) {
+    fail("STORE_CORRUPT", `${label}.relativePath is malformed`);
+  }
+  if (value.projectRoot !== undefined &&
+      (typeof value.projectRoot !== "string" || !path.isAbsolute(value.projectRoot) || path.normalize(value.projectRoot) !== value.projectRoot)) {
+    fail("STORE_CORRUPT", `${label}.projectRoot is malformed`);
+  }
+  if (value.fileCount !== undefined && (!Number.isSafeInteger(value.fileCount) || value.fileCount < 0)) {
+    fail("STORE_CORRUPT", `${label}.fileCount is malformed`);
+  }
+  if (value.projectFolder !== undefined) {
+    requireProjectFolder(value.projectFolder, { projectRoot: value.projectRoot }, "STORE_CORRUPT");
+  }
+  const scoped = value.scopeKind === "scoped-isolated";
+  if (scoped && (value.scopedHead === undefined || value.subtreeOid === undefined || value.relativePath === undefined ||
+      value.projectFolder === undefined)) {
+    fail("STORE_CORRUPT", `${label} scoped state is incomplete`);
+  }
+  if (!scoped && (value.scopedHead !== undefined || value.subtreeOid !== undefined)) {
+    fail("STORE_CORRUPT", `${label} scoped state without scopeKind`);
   }
   return value;
 }
@@ -923,6 +994,7 @@ function childSummary(record) {
     ...(record.projectRoot === undefined ? {} : { projectRoot: record.projectRoot }),
     ...(record.trustedWorkspaceIdentity === undefined ? {} : { trustedWorkspaceIdentity: record.trustedWorkspaceIdentity }),
     ...(record.assignedWorkspace === undefined ? {} : { assignedWorkspace: structuredClone(record.assignedWorkspace) }),
+    ...(record.projectFolder === undefined ? {} : { projectFolder: structuredClone(record.projectFolder) }),
     ...(record.outputFolder === undefined ? {} : { outputFolder: structuredClone(record.outputFolder) }),
     ...(record.continuity === undefined ? {} : { continuity: structuredClone(record.continuity) }),
     ...(record.label === undefined ? {} : { label: record.label }),
@@ -995,6 +1067,7 @@ function snapshot(record, { includeMessages = true } = {}) {
     ...(record.projectRoot === undefined ? {} : { projectRoot: record.projectRoot }),
     ...(record.trustedWorkspaceIdentity === undefined ? {} : { trustedWorkspaceIdentity: record.trustedWorkspaceIdentity }),
     ...(record.assignedWorkspace === undefined ? {} : { assignedWorkspace: structuredClone(record.assignedWorkspace) }),
+    ...(record.projectFolder === undefined ? {} : { projectFolder: structuredClone(record.projectFolder) }),
     ...(record.outputFolder === undefined ? {} : { outputFolder: structuredClone(record.outputFolder) }),
     ...(record.continuity === undefined ? {} : { continuity: structuredClone(record.continuity) }),
     ...(record.label === undefined ? {} : { label: record.label }),
@@ -1083,6 +1156,7 @@ function validateRecord(value) {
   if (value.resumedFromChildId !== undefined) requireId(value.resumedFromChildId, "record.resumedFromChildId");
   if (value.sessionHomeChildId !== undefined) requireId(value.sessionHomeChildId, "record.sessionHomeChildId");
   if (value.assignedWorkspace !== undefined) requireAssignedWorkspace(value.assignedWorkspace, value, "STORE_CORRUPT");
+  if (value.projectFolder !== undefined) requireProjectFolder(value.projectFolder, value, "STORE_CORRUPT");
   if (value.outputFolder !== undefined) {
     requireOutputFolder(value.outputFolder, "STORE_CORRUPT");
     if (!supportsOutputFolder(value))
@@ -1090,14 +1164,14 @@ function validateRecord(value) {
   }
   if (value.trustedWorkspaceIdentity !== undefined &&
       (value.accessMode !== "trusted-full-host" || !(value.targetMode === "read-only" ||
-        value.targetMode === "current-branch" && value.assignedWorkspace?.access === "read-write") ||
+        value.targetMode === "current-branch" && (value.assignedWorkspace?.access === "read-write" || value.projectFolder !== undefined)) ||
        !/^[0-9]+:[0-9]+$/.test(value.trustedWorkspaceIdentity)))
     fail("STORE_CORRUPT", "record trusted workspace identity is malformed");
   if (typeof value.target !== "string" || value.target.length > MAX_TARGET_CHARS) {
     fail("STORE_CORRUPT", "record.target is malformed");
   }
   requireBranch(value.branch);
-  if (value.currentCheckout !== undefined &&
+  if (value.currentCheckout !== undefined && !(value.targetMode === "current-branch" && value.projectFolder !== undefined) &&
       (value.targetMode !== "current-branch" || !value.currentCheckout ||
        Object.keys(value.currentCheckout).sort().join(",") !== "checkoutPath,gitCommonDirectory,gitCommonIdentity,gitDirectory,gitDirectoryIdentity,gitEntryIdentity,gitEntrySha256,headCommit,linkedWorktree,rootIdentity,writerId" ||
        value.currentCheckout.checkoutPath !== value.target || value.currentCheckout.checkoutPath !== value.projectRoot ||
@@ -1454,7 +1528,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
 
   async function create({ parentTaskId, agentKind, targetMode, accessMode, trustedHostRouteId, target, label, assignmentSummary, reopenedFromChildId, resumedFromChildId, sessionHomeChildId, branch, originTurnId, originCallId,
     modelId, effortId, catalogRevision, runtimeRevision, projectRoot, currentCheckout, trustedWorkspaceIdentity, toolNetworkDisabled, deepSeekTeamwork, fastMode, actor, text, councilAssignment, priorContinuity,
-    reservedChildId, reservedMessageId, assignedWorkspace }) {
+    reservedChildId, reservedMessageId, assignedWorkspace, projectFolder }) {
     return serialize(async () => {
       await ensureReady();
       if (typeof parentTaskId !== "string" || !PARENT_ID_RE.test(parentTaskId)) {
@@ -1476,9 +1550,12 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
       if (assignedWorkspace !== undefined) {
         requireAssignedWorkspace(assignedWorkspace, { accessMode, targetMode, projectRoot, target, currentCheckout });
       }
+      if (projectFolder !== undefined) {
+        requireProjectFolder(projectFolder, { accessMode, targetMode, projectRoot, target, currentCheckout, assignedWorkspace });
+      }
       if (trustedWorkspaceIdentity !== undefined &&
           (accessMode !== "trusted-full-host" || !(targetMode === "read-only" ||
-            targetMode === "current-branch" && assignedWorkspace?.access === "read-write") ||
+            targetMode === "current-branch" && (assignedWorkspace?.access === "read-write" || projectFolder !== undefined)) ||
            !/^[0-9]+:[0-9]+$/.test(trustedWorkspaceIdentity))) fail("INVALID_INPUT", "trusted workspace identity is malformed");
       const normalizedLabel = requireOptionalLabel(label);
       const normalizedAssignmentSummary = (() => {
@@ -1533,6 +1610,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         ...(projectRoot === undefined ? {} : { projectRoot }),
         ...(trustedWorkspaceIdentity === undefined ? {} : { trustedWorkspaceIdentity }),
         ...(assignedWorkspace === undefined ? {} : { assignedWorkspace: structuredClone(assignedWorkspace) }),
+        ...(projectFolder === undefined ? {} : { projectFolder: structuredClone(projectFolder) }),
         ...(currentCheckout === undefined ? {} : { currentCheckout: { ...currentCheckout } }),
         ...(normalizedLabel === undefined ? {} : { label: normalizedLabel }),
         ...(normalizedAssignmentSummary === undefined ? {} : { assignmentSummary: normalizedAssignmentSummary }),
@@ -2218,7 +2296,8 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
     lifecycleState, cleanupEligible, proofKind, creatorChildId, reusedFromChildId,
     reusedByChildId, ownerEpoch, retainedStateDigest, transferId, rootIdentity, gitIdentity, objectsIdentity,
     reconstructed, relocated, relocatedFromPath, relocatedFromCreatorChildId, relocatedFromBaseHead,
-    relocatedFromRootIdentity, relocationMigrationDigest, relocationMigratedCount }) {
+    relocatedFromRootIdentity, relocationMigrationDigest, relocationMigratedCount,
+    scopeKind, scopedHead, subtreeOid, relativePath, projectRoot, projectFolder, fileCount }) {
     return serialize(async () => {
       requireId(childId, "childId");
       const worktree = { sourcePath, sourceBranch, baseHead, branch, path: worktreePath,
@@ -2239,6 +2318,15 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         ...(relocationMigrationDigest === undefined ? {} : { relocationMigrationDigest }),
         ...(relocationMigratedCount === undefined ? {} : { relocationMigratedCount }),
         ...(retainedStateDigest === undefined ? {} : { retainedStateDigest }),
+        // Durable scope marker: later reads, follow-ups, resume and removal
+        // choose the scoped verifier from these fields, so they must persist.
+        ...(scopeKind === undefined ? {} : { scopeKind }),
+        ...(scopedHead === undefined ? {} : { scopedHead }),
+        ...(subtreeOid === undefined ? {} : { subtreeOid }),
+        ...(relativePath === undefined ? {} : { relativePath }),
+        ...(projectRoot === undefined ? {} : { projectRoot }),
+        ...(projectFolder === undefined ? {} : { projectFolder }),
+        ...(fileCount === undefined ? {} : { fileCount }),
         ...(transferId === undefined ? {} : { transferId }) };
       requireWorktree(worktree, "worktree");
       if (cleanupEligible !== false) {

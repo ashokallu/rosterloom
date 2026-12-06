@@ -304,7 +304,11 @@ function codexLinuxStatsBarToolTiming(thread, turnId, now) {
   let ms = scope?.toolMs || 0;
   let timedCalls = scope?.toolCalls || 0;
   for (const item of Object.values(thread.toolItems || {})) {
+    // An unfinished call ticks only inside a turn this renderer saw start.
+    // A replayed or abandoned call has no known end, so its open interval
+    // would otherwise grow with wall-clock time and never stop.
     if (!item.completed && item.turnId === thread.currentTurnId &&
+        thread.turnStats?.[item.turnId]?.seen &&
         (!turnId || item.turnId === turnId) && now > item.startedAt) {
       ms += now - item.startedAt;
       timedCalls += 1;
@@ -357,8 +361,16 @@ function codexLinuxStatsBarApplyItem(state, params, now = Date.now()) {
     (typeof state.activeThreadId === "string" ? state.activeThreadId : null);
   if (!threadId || !state.threads[threadId]) return false;
   const thread = state.threads[threadId];
+  // A completion without a turn id belongs to the open call with that id,
+  // wherever it started; otherwise it would count as a second call and leave
+  // the original open.
+  const openMatch = !(typeof params.turnId === "string" && params.turnId) &&
+    typeof item.id === "string" && item.id &&
+    (!thread.toolItems[thread.currentTurnId + "\n" + item.id] || thread.toolItems[thread.currentTurnId + "\n" + item.id].completed)
+    ? Object.entries(thread.toolItems).filter(([k, v]) => !v.completed && k.slice(v.turnId.length + 1) === item.id)
+    : [];
   const itemScopeId = (typeof params.turnId === "string" && params.turnId)
-    ? params.turnId : thread.currentTurnId;
+    ? params.turnId : openMatch.length === 1 ? openMatch[0][1].turnId : thread.currentTurnId;
   const key = itemScopeId && typeof item.id === "string" ? itemScopeId + "\n" + item.id : null;
   const observed = key && thread.toolItems[key];
   if (observed?.completed && observed.timed) return false;
@@ -817,7 +829,7 @@ function codexLinuxStatsBarRuntimeSource() {
     "if(!state.receipt){state.receipt=true;try{console.info('[codex-linux-stats-bar] receiving " + TOKEN_USAGE_EVENT + "');}catch(e){}}\n" +
     "recordThreadUsage(params?.threadId);recordCompletedTurn(params?.threadId);ensureBar();schedule();}}catch(e){}};\n" +
     "globalThis." + ITEM_GLOBAL + "=function(params){try{\n" +
-    "if(codexLinuxStatsBarApplyItem(state,params||{})){recordCompletedTurn(params?.threadId);schedule();}}catch(e){}};\n" +
+    "if(codexLinuxStatsBarApplyItem(state,params||{})){recordCompletedTurn((typeof params?.threadId==='string'&&params.threadId)?params.threadId:state.activeThreadId);schedule();}}catch(e){}};\n" +
     "globalThis." + ITEM_START_GLOBAL + "=function(params){try{\n" +
     "if(codexLinuxStatsBarApplyItemStart(state,params||{}))schedule();}catch(e){}};\n" +
     "globalThis." + TURN_GLOBAL + "=function(params){try{\n" +

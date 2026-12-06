@@ -1,5 +1,5 @@
 import { prepareSessionHome } from "./host-session-home.mjs";
-import { verifyRecordedIsolatedWorktree } from "./host-isolated-worktree.mjs";
+import { verifyRecordedCheckout } from "./host-isolated-worktree.mjs";
 import { projectReadOnlyMount, attestProjectMount, currentCheckoutMountArgs, verifyCurrentCheckoutForLaunch } from "./host-project-context.mjs";
 // Pi ACP runtime for confined subscription providers.
 
@@ -75,7 +75,7 @@ export async function verifyPiWriterTarget(worktree, projectRoot, loadWriteTarge
   const expected = await loadWriteTarget(worktree.childId);
   if (!expected || expected.childId !== worktree.childId || expected.worktreePath !== projectRoot)
     throw new Error("Pi writer differs from the host-owned target");
-  const verified = await verifyRecordedIsolatedWorktree({ ...expected,
+  const verified = await verifyRecordedCheckout({ ...expected,
     expectedRootIdentity: expected.rootIdentity ?? null, expectedGitIdentity: expected.gitIdentity ?? null,
     expectedObjectsIdentity: expected.objectsIdentity ?? null });
   if (verified.path !== projectRoot) throw new Error("Pi writer clone identity changed");
