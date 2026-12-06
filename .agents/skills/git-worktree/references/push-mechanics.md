@@ -5,6 +5,8 @@
 - **Contract ID:** `push-admission`
 - **Type:** gate
 - **Use:** Before every push, including a retry or remote history rewrite.
+  For a Rosterloom preview publication, complete the
+  [preview gate](#rosterloom-preview-publication).
 - **Inputs:** Push authority, exact remote/refspec/upstream, fetch freshness,
   authentication, local/remote SHAs, workflow/hooks, predictable effects,
   force/lease state.
@@ -26,6 +28,33 @@ Inspect hooks/workflows whose normal success can trigger external effects and
 require current authority for those predictable effects. A force operation
 requires explicit force authority and `--force-with-lease` against the observed
 remote SHA; never use unqualified force.
+
+## Rosterloom preview publication
+
+Complete this gate before publishing a new Rosterloom preview.
+
+1. Fetch public Rosterloom `main` and its fork upstream,
+   `ilysenko/codex-desktop-linux:main`. Record both exact tips. Merge the
+   upstream tip into the candidate when it is missing from the candidate's
+   ancestry.
+2. Inspect the merge and preserve Rosterloom's branding, build profile, and
+   local fixes. When the release already carries the upstream fixes, check for
+   any remaining upstream changes before retaining the tested Rosterloom tree
+   in the merge. Verify the preserved tree or the intended source delta.
+3. Wait for the required [GitHub CI checks](../../github-workflow/references/actions-and-pr-operations.md#github-state-separation)
+   to pass on the exact candidate commit. Use a candidate branch or PR when
+   CI needs a remote ref. Recheck both remote tips before publication and
+   confirm they are ancestors of the candidate. Integrate missing commits
+   and verify CI again on the resulting candidate.
+4. Record the remote preview tag refs and their peeled commit IDs. Pick a new
+   tag name that is absent locally and remotely. Tag the CI-verified commit,
+   push the explicit new tag refspec, and fast-forward public `main` to the
+   same commit. Keep every published preview tag pinned. Use a new tag when
+   publishing a corrected preview.
+5. Read back public `main`, the new tag's peeled commit, and the existing
+   preview refs. Verify that both new refs resolve to the checked commit,
+   public `main` contains the recorded upstream tip, and the previous tag
+   objects and commit targets match the pre-publication record.
 
 ## Push mechanics
 
