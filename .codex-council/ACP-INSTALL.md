@@ -89,13 +89,13 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.337`, adapter `0.115.0`.
+- Tested: CLI `2.1.337`, adapter `0.115.1`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
 curl -fsSL https://claude.ai/install.sh | bash -s 2.1.337
-npm install --global @agentclientprotocol/claude-agent-acp@0.115.0
+npm install --global @agentclientprotocol/claude-agent-acp@0.115.1
 ```
 
 ### Codex CLI: `codex-acp`
@@ -198,11 +198,11 @@ npm install --global pi-acp@0.0.35
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.29.4`.
+- Tested: CLI `0.29.6`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.29.4
+npm install --global @qwen-code/qwen-code@0.29.6
 ```
 
 ### Mistral Vibe: `vibe`
