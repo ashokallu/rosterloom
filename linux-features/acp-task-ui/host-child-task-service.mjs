@@ -3381,9 +3381,22 @@ export function createAcpChildTaskHost(options = {}) {
       resultDigest: resultBytes === null || resultBytes === undefined ? null : sha256(resultBytes),
     };
   }
+  function noteAutomaticEmptyFollowUp(childId, messageId, evidence) {
+    const request = activePromptRequests.get(childId);
+    const attempt = request?.automaticEmptyAttempt;
+    if (!attempt || activePromptMessages.get(childId) !== messageId) return false;
+    if (request.promptOperationGeneration !== (childOperationGeneration.get(childId) ?? 0)) return false;
+    // The binding lives only in the bounded supervisor job state; its exact
+    // attempt token and prompt id reject stale or superseded updates there.
+    return autoResume.noteFollowUp(childId, attempt.followUpAttemptToken,
+      { promptMessageId: messageId, ...evidence });
+  }
   function beginPrompt(childId, messageId, request) {
     if (!request.automaticResumeGuard) autoResume.clear(childId);
     request.promptOperationGeneration = childOperationGeneration.get(childId) ?? 0;
+    if (request.automaticEmptyAttempt)
+      autoResume.noteFollowUp(childId, request.automaticEmptyAttempt.followUpAttemptToken,
+        { promptMessageId: messageId });
     let resolve;
     const promise = new Promise(done => { resolve = done; });
     promptSettlements.set(childId, { promise, resolve });
@@ -6969,7 +6982,7 @@ export function createAcpChildTaskHost(options = {}) {
     let expectedPromptId = messageId;
     const accepted = autoResume.start({
       childId, kind: "empty-result-follow-up", attemptLimit: 2, dispose: () => origin?.release(),
-      attempt: ({ number, isCurrent }) => trackOperation(async () => {
+      attempt: ({ number, isCurrent, attemptToken }) => trackOperation(async () => {
         const authorized = () => isCurrent() && sameAuthority();
         if (!authorized()) return { outcome: "held", reason: "turn-authority-unavailable" };
         // Recovery reads can omit rows owned by this boot. Inspect both the
@@ -7030,6 +7043,7 @@ export function createAcpChildTaskHost(options = {}) {
         };
         const attempt = {
           emptyPromptId: null,
+          followUpAttemptToken: attemptToken ?? null,
           advanceGeneration: (next) => { generation = next; },
         };
         automaticEmptyFollowUpRequests.set(params, attempt);
@@ -7441,6 +7455,11 @@ export function createAcpChildTaskHost(options = {}) {
     const observedAt = typeof progress?.observedAt === "string" && Number.isFinite(Date.parse(progress.observedAt))
       ? progress.observedAt : new Date().toISOString();
     const tool = observeToolCall(childId, progress, kind, activePromptMessages.get(childId) ?? null);
+    // Only actual tool activity for the exact in-flight follow-up prompt is
+    // a working display hint; host lifecycle/status scaffolding is not, and
+    // it never upgrades delivery proof in the supervisor view.
+    if (kind === "tool-call" && status !== "idle" && activePromptMessages.get(childId))
+      noteAutomaticEmptyFollowUp(childId, activePromptMessages.get(childId), { working: true });
     let state = progressWrites.get(childId);
     if (!state) {
       state = { latest: null, inFlight: null, timer: null, error: null };
@@ -13824,7 +13843,21 @@ export function createAcpChildTaskHost(options = {}) {
   // checkout release authority. The durable fence remains authoritative.
   function automaticResumeView(child) {
     const current = autoResume.status(child?.childId);
-    if (current) return current;
+    if (current) {
+      if (current.kind !== "empty-result-follow-up" || !current.followUp) return current;
+      // Only an exact prompt response milestone for the bound follow-up
+      // prompt upgrades delivery: partial bytes, any later agent message, a
+      // transport write or tool progress stay unconfirmed. Recovery itself
+      // is a terminal outcome and only drives the completed phase above.
+      const promptMessageId = autoResume.followUpPromptMessageId(child?.childId);
+      const activity = Array.isArray(child?.activity) ? child.activity : [];
+      const observed = promptMessageId !== null && (
+        (child?.lastActivity?.messageId === promptMessageId && child.lastActivity?.stage === "response-observed") ||
+        activity.some(entry => entry?.messageId === promptMessageId && entry?.stage === "response-observed"));
+      if (!observed) return current;
+      const phase = current.followUp.phase === "preparing" ? "sent" : current.followUp.phase;
+      return { ...current, followUp: { phase, delivery: "observed" } };
+    }
     if (child?.resumeState?.automaticBoundResume === true && child.resumeState.phase !== "open")
       return { status: "held", reason: child.resumeState.contactPossible
         ? "bound-resume-contact-unconfirmed" : "bound-resume-precontact-interrupted",
@@ -16379,6 +16412,8 @@ export function createAcpChildTaskHost(options = {}) {
       responseState.binding.observeTransportFailure("local-write-callback-timeout");
     }
     if (event.completed === true) {
+      // Only this exact prompt's completed transport write proves a send.
+      noteAutomaticEmptyFollowUp(childId, messageId, { sent: true });
       recordStartupPhase(rootDir, childId, "prompt-write-complete");
       await store.recordActivity({ childId, messageId, stage: "local-write-complete",
         transportRequestId: event.requestId, transportObservedAt: event.observedAt });

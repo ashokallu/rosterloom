@@ -2378,6 +2378,8 @@ function acpTaskInlineFactory() {
   function activityLabel(item, state, messageTiming, card) {
     if (state.storedOnly) return savedActivityLabel(state);
     if (item.recoveryPending) return "Check eligibility in Resume sessions";
+    var emptyLabel = emptyResultActivityLabel(item, state);
+    if (emptyLabel !== null) return emptyLabel;
     if (recoveryInProgress(item)) return "Recovering session";
     if (retainedFailedTurn(item)) return claudeUsageLimitTitle(item) || "Last turn failed; session retained";
     var bindingState = sessionBindingEvidence(item, card || (state && state.cards && state.cards.get(item.childId)));
@@ -2640,6 +2642,67 @@ function acpTaskInlineFactory() {
   }
   function recoveryInProgress(item) {
     return item && item.automaticResume && ["preparing", "waiting", "attempting"].includes(item.automaticResume.status);
+  }
+  function isEmptyResultFollowUp(item) {
+    return !!(item && item.automaticResume && item.automaticResume.kind === "empty-result-follow-up");
+  }
+  // Host-bound exact-attempt state. The host is the only source of truth for
+  // sent/working; Activity does not consistently expose prompt-correlated
+  // proof, and generic phase/providerAcceptance may describe an older prompt.
+  function automaticFollowUpState(item) {
+    var auto = item && item.automaticResume;
+    if (!auto || auto.kind !== "empty-result-follow-up") return null;
+    var f = auto.followUp;
+    if (!f || typeof f !== "object") return null;
+    var phase = f.phase;
+    if (phase !== "preparing" && phase !== "sent" && phase !== "working" && phase !== "completed") return null;
+    var delivery = f.delivery;
+    if (delivery !== "unconfirmed" && delivery !== "observed") delivery = null;
+    return { phase: phase, delivery: delivery };
+  }
+  function emptyResultBadgeLabel(item, state) {
+    var auto = item && item.automaticResume;
+    if (!auto || auto.kind !== "empty-result-follow-up") return null;
+    var attempts = Number.isSafeInteger(auto.attempts) ? auto.attempts : 0;
+    var total = Number.isSafeInteger(auto.maxAttempts) ? auto.maxAttempts : 5;
+    if (auto.status === "recovered") return "automatic follow-up completed · " + attempts + " of " + total;
+    var info = automaticFollowUpState(item);
+    if (info && info.phase === "completed") return "automatic follow-up completed · " + attempts + " of " + total;
+    if (!recoveryInProgress(item)) return null;
+    if (auto.status === "waiting") return "automatic follow-up scheduled";
+    if (auto.status === "preparing") return "preparing automatic follow-up";
+    if (info) {
+      if (info.phase === "preparing") return "preparing automatic follow-up";
+      if (info.phase === "sent") return info.delivery === "observed" ? "automatic follow-up sent" : "automatic follow-up sent · delivery unconfirmed";
+      if (info.phase === "working") {
+        if (info.delivery === "observed") return "agent working on follow-up";
+        return "Session activity observed · delivery unconfirmed";
+      }
+    }
+    // Legacy no-evidence attempting: never claim sent; await verified evidence.
+    return "Preparing automatic follow-up · awaiting verified evidence · delivery unconfirmed";
+  }
+  function emptyResultActivityLabel(item, state) {
+    var auto = item && item.automaticResume;
+    if (!auto || auto.kind !== "empty-result-follow-up") return null;
+    var attempts = Number.isSafeInteger(auto.attempts) ? auto.attempts : 0;
+    var total = Number.isSafeInteger(auto.maxAttempts) ? auto.maxAttempts : 5;
+    if (auto.status === "recovered") return "Automatic follow-up completed · " + attempts + " of " + total;
+    var info = automaticFollowUpState(item);
+    if (info && info.phase === "completed") return "Automatic follow-up completed · " + attempts + " of " + total;
+    if (!recoveryInProgress(item)) return null;
+    if (auto.status === "waiting") return "Automatic follow-up scheduled";
+    if (auto.status === "preparing") return "Preparing automatic follow-up · delivery unconfirmed";
+    if (info) {
+      if (info.phase === "preparing") return "Preparing automatic follow-up · delivery unconfirmed";
+      if (info.phase === "sent") return info.delivery === "observed" ? "Automatic follow-up sent" : "Automatic follow-up sent · delivery unconfirmed";
+      if (info.phase === "working") {
+        if (info.delivery === "observed") return "Agent working on follow-up";
+        return "Session activity observed · delivery unconfirmed";
+      }
+    }
+    // Legacy no-evidence attempting: never claim sent; await verified evidence.
+    return "Preparing automatic follow-up · awaiting verified evidence · delivery unconfirmed";
   }
   function touchedInTurn(item, turnId) {
     return item.originTurnId === turnId ||
@@ -4433,6 +4496,7 @@ function acpTaskInlineFactory() {
       item.totalMessages ?? null,
       (item.historyHead ? (item.historyHead.seq ?? null) : null),
       item.automaticResume || null,
+      item.automaticResume && item.automaticResume.followUp ? [item.automaticResume.followUp.phase ?? null, item.automaticResume.followUp.delivery ?? null] : null,
       item.accessMode ?? null,
       item.targetMode ?? null,
       item.modelId ?? null,
@@ -4683,14 +4747,29 @@ function acpTaskInlineFactory() {
         automatic.status === "recovered" ? "delivered" : automatic.status === "cancelled" ? "pending" : "failed");
       if (rs.automaticFollowUp) {
         var seconds = Math.max(0, Math.ceil((timeValue(automatic.nextAttemptAt) - Date.now()) / 1000));
-        card.autoResumeStatus.textContent = automatic.status === "waiting"
-          ? "Empty reply. Automatic follow-up " + Math.min(attempts + 1, total) + " of " + total +
-            (seconds ? " in " + seconds + "s." : " is due.")
-          : automatic.status === "attempting" ? "Automatic follow-up " + attempts + " of " + total + " in progress."
-          : automatic.status === "recovered" ? "Automatic follow-up completed."
-          : automatic.status === "cancelled" ? "Automatic follow-up stopped. Session stays open."
-          : automatic.status === "exhausted" ? "No reply after " + attempts + " automatic follow-ups."
-          : "Automatic follow-up held. Check the session before sending.";
+        var fuInfo = automaticFollowUpState({ automaticResume: automatic });
+        if (automatic.status === "waiting") {
+          card.autoResumeStatus.textContent = "Empty reply. Automatic follow-up " + Math.min(attempts + 1, total) + " of " + total +
+            (seconds ? " in " + seconds + "s." : " is due.");
+        } else if (automatic.status === "attempting") {
+          if (fuInfo && fuInfo.phase === "sent") card.autoResumeStatus.textContent = fuInfo.delivery === "observed" ? "Automatic follow-up " + attempts + " of " + total + " sent." : "Automatic follow-up " + attempts + " of " + total + " sent · delivery unconfirmed.";
+          else if (fuInfo && fuInfo.phase === "working") {
+            if (fuInfo.delivery === "observed") card.autoResumeStatus.textContent = "Agent working on follow-up (" + attempts + " of " + total + ").";
+            else card.autoResumeStatus.textContent = "Session activity observed · delivery unconfirmed (automatic follow-up " + attempts + " of " + total + ").";
+          } else if (fuInfo && fuInfo.phase === "preparing") card.autoResumeStatus.textContent = "Preparing automatic follow-up · delivery unconfirmed.";
+          else if (fuInfo && fuInfo.phase === "completed") card.autoResumeStatus.textContent = "Automatic follow-up completed (attempt " + attempts + " of " + total + ").";
+          else card.autoResumeStatus.textContent = "Preparing automatic follow-up · awaiting verified evidence · delivery unconfirmed.";
+        } else if (automatic.status === "preparing") {
+          card.autoResumeStatus.textContent = "Preparing automatic follow-up · delivery unconfirmed.";
+        } else if (automatic.status === "recovered" || (fuInfo && fuInfo.phase === "completed")) {
+          card.autoResumeStatus.textContent = "Automatic follow-up completed (attempt " + attempts + " of " + total + ").";
+        } else if (automatic.status === "cancelled") {
+          card.autoResumeStatus.textContent = "Automatic follow-up stopped. Session stays open.";
+        } else if (automatic.status === "exhausted") {
+          card.autoResumeStatus.textContent = "No reply after " + attempts + " automatic follow-ups.";
+        } else {
+          card.autoResumeStatus.textContent = "Automatic follow-up held. Check the session before sending.";
+        }
       } else card.autoResumeStatus.textContent = automatic.status === "preparing" ? "Automatic resume: preparing recovery."
         : automatic.status === "waiting"
         ? "Automatic resume: waiting for attempt " + Math.min(attempts + 1, total) + " of " + total +
@@ -6076,7 +6155,8 @@ function acpTaskInlineFactory() {
   function detailRevision(item) {
     var activity = item.lastActivity || {};
     return JSON.stringify([item.status, item.activityState, activity.messageId, activity.stage, activity.at,
-      item.totalMessages, item.hostMessages, item.agentReplies, item.historyHead && item.historyHead.seq, item.messageTiming, item.followUps, item.automaticResume]);
+      item.totalMessages, item.hostMessages, item.agentReplies, item.historyHead && item.historyHead.seq, item.messageTiming, item.followUps, item.automaticResume,
+      item.automaticResume && item.automaticResume.followUp ? [item.automaticResume.followUp.phase ?? null, item.automaticResume.followUp.delivery ?? null] : null]);
   }
   // The timing metadata is read in the background, after the verified stored
   // messages have painted. The walk reuses a complete cache for the same
@@ -7277,6 +7357,13 @@ function acpTaskInlineFactory() {
     return ["running", "starting"].includes(item.status) ? "Saved · connection unverified" : "saved status · " + item.status;
   }
   function sessionCardStatusLabel(item, state, bindingState) {
+    var emptyBadge = emptyResultBadgeLabel(item, state);
+    if (emptyBadge !== null && !savedConnectionUnverified(item, state)) {
+      var badgeState = emptyBadge;
+      if (state.snapshotFailed && !state.storedOnly && !item.recoveryPending && item.savedFallback !== true)
+        badgeState = "last known · " + badgeState;
+      return badgeState || "unknown";
+    }
     var sessionState = savedConnectionUnverified(item, state) ? savedSessionStatus(item) :
       recoveryInProgress(item) ? "session recovery in progress" :
       retainedFailedTurn(item) ? (!openSession(item) && item.recoveryDecision && item.recoveryDecision.schema === 1 &&
@@ -7777,6 +7864,8 @@ function acpTaskInlineFactory() {
       item.lastActivity && item.lastActivity.messageId || "",
       item.lastFailure && item.lastFailure.promptMessageId || "",
       item.automaticResume && item.automaticResume.status || "",
+      item.automaticResume && item.automaticResume.followUp && item.automaticResume.followUp.phase || "",
+      item.automaticResume && item.automaticResume.followUp && item.automaticResume.followUp.delivery || "",
       item.automaticResume && item.automaticResume.nextAttemptAt || "",
       item.followUps && item.followUps.state || "",
       item.followUps && item.followUps.queueLength || 0,
@@ -12112,7 +12201,11 @@ function acpTaskInlineFactory() {
       journalHeadId: journalHeadId, headSeqOf: headSeqOf, invalidateCardWalks: invalidateCardWalks,
       applyHistoryPage: applyHistoryPage, applyMessagePositions: applyMessagePositions,
       historyPageHead: historyPageHead, detailCompletesHistory: detailCompletesHistory,
-      timingMatchesHead: timingMatchesHead, timingEvidence: deriveExactTimingEvidence } };
+      timingMatchesHead: timingMatchesHead, timingEvidence: deriveExactTimingEvidence },
+    // Provider-free decision helpers for empty-result-follow-up activity.
+    activityLabel: activityLabel,
+    sessionCardStatusLabel: sessionCardStatusLabel,
+    automaticFollowUpHelpers: { isEmptyResultFollowUp, automaticFollowUpState, emptyResultBadgeLabel, emptyResultActivityLabel } };
 }
 
 // Shared Home and existing-task composer control. Existing-task drafts use

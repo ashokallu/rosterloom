@@ -66,6 +66,7 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
   assert.equal(admitted.stdout.trim(), source);
 
   const active = new Set(), closed = new Set(), starts = [], sendHooks = { deepseek: null, pi: null };
+  const progressCallbacks = new Map();
   const ledger = createChildTransferLedger({ rootDir });
   const scopes = trustedHost ? await createTrustedHostScopeManager({ rootDir }) : null;
   if (trustedHost && !scopes) { t.skip('a systemd user manager is unavailable'); return null; }
@@ -234,6 +235,7 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
         modelDiscovery: { source: 'acp-session-config', observedAt: new Date().toISOString() } }),
       discoverModelOptions: async () => ({ refreshed: allowModelDiscovery }), resolveTarget: async () => ({ target: source }),
       createSession: async req => {
+        if (typeof req.onProgress === 'function') progressCallbacks.set(req.childId, req.onProgress);
         starts.push({ kind: seat.agent, childId: req.childId, target: req.target });
         active.add(req.childId);
         if (req.worktree?.reusedFromChildId) {
@@ -366,6 +368,7 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
     message: 'Continue the existing scoped work.' },
   (params, origin) => host.nativeAutopilot(params, origin));
   return { refreshModels, readIntent, missingScopeEvidence, get host() { return host; }, rootDir, source, selection, enableAutopilot, autopilot, agentConfig: tuples.get('deepseek'), get head() { return head; }, send, resume, dispatch, sendHooks, starts, closed,
+    emitProgress: (childId, progress) => progressCallbacks.get(childId)?.(progress),
     holdTrustedRoute(routeId) {
       const route = routes.get(routeId);
       routes.register(route.kind, { routeId, accessModes: route.accessModes,
@@ -2686,6 +2689,46 @@ test('a retained current-checkout EMPTY_RESULT retries twice at 30 and 60 second
   assert.equal(child.progress.status, 'idle');
   const done = await fx.host.read(bound);
   assert.equal((done.json?.automaticResume ?? done.json?.child?.automaticResume)?.status, 'exhausted');
+});
+
+test('automatic empty-result follow-up status tracks write, tool work and terminal proof', { timeout: 60_000 }, async t => {
+  const { fx, prompts, waiting, childId, bound } = await emptyResultBackoffFixture(t);
+  const view = async () => {
+    const read = await fx.host.read(bound);
+    return (read.json?.automaticResume ?? read.json?.child?.automaticResume) ?? null;
+  };
+  const before = await view();
+  assert.equal(before?.kind, 'empty-result-follow-up');
+  assert.deepEqual(before?.followUp, { phase: 'preparing', delivery: 'unconfirmed' },
+    'no transport write yet for the scheduled follow-up');
+  const entered = Promise.withResolvers();
+  const completion = Promise.withResolvers();
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    // Real callbacks for this exact follow-up prompt: a completed transport
+    // write, then actual tool-call progress, before any terminal result.
+    await req.onLocalWrite({ method: 'session/prompt', completed: true,
+      requestId: 2, observedAt: new Date().toISOString() });
+    fx.emitProgress(childId, { kind: 'tool-call', title: 'fixture tool call',
+      status: 'in_progress', toolCallId: 'fixture-tool-1' });
+    entered.resolve();
+    return completion.promise;
+  };
+  const firing = waiting.shift().fn();
+  await entered.promise;
+  const live = await view();
+  assert.deepEqual(live?.followUp, { phase: 'working', delivery: 'unconfirmed' },
+    'sent plus live tool work, still without a prompt response milestone');
+  completion.resolve({ turnComplete: true, sessionClosed: false, cleanupComplete: true,
+    nextJobId: `next-${randomUUID()}`,
+    messages: [{ actor: 'agent', messageId: `reply-${randomUUID()}`, text: 'done' }] });
+  await firing;
+  const settled = await view();
+  assert.equal(settled?.status, 'recovered');
+  assert.deepEqual(settled?.followUp, { phase: 'completed', delivery: 'observed' },
+    'terminal recovery plus the exact prompt response-observed milestone');
+  assert.equal(prompts.length, 2, 'exactly one actual follow-up prompt, no extra ping');
+  assert.equal(waiting.length, 0);
 });
 
 test('two queued follow-ups win over EMPTY_RESULT recovery and each reaches the adapter once', { timeout: 60_000 }, async t => {

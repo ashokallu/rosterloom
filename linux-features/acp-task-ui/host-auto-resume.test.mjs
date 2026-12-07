@@ -167,6 +167,79 @@ test('the fifth attempt stays observable while it is in flight', async () => {
   assert.equal(recovery.status('child').status, 'recovered');
 });
 
+test('empty-result follow-up evidence is bound to the exact attempt and prompt', async () => {
+  const fake = fakeClock();
+  const recovery = createAutoResumeSupervisor({ clock: fake.clock });
+  const tokens = [];
+  recovery.start({ childId: 'child', kind: 'empty-result-follow-up', attemptLimit: 2,
+    attempt: async ({ attemptToken }) => {
+      tokens.push(attemptToken);
+      if (tokens.length === 1) {
+        // Generic attempting is not a send, and absent evidence stays preparing.
+        assert.deepEqual(recovery.status('child').followUp, { phase: 'preparing', delivery: 'unconfirmed' });
+        assert.equal(recovery.noteFollowUp('child', {}, { promptMessageId: 'prompt-a', sent: true }), false);
+        assert.equal(recovery.noteFollowUp('child', attemptToken, { sent: true }), false);
+        recovery.noteFollowUp('child', attemptToken, { promptMessageId: 'prompt-a' });
+        assert.deepEqual(recovery.status('child').followUp, { phase: 'preparing', delivery: 'unconfirmed' });
+        recovery.noteFollowUp('child', attemptToken, { promptMessageId: 'prompt-a', working: true });
+        assert.equal(recovery.status('child').followUp.phase, 'preparing', 'working before a write is not sent');
+        recovery.noteFollowUp('child', attemptToken, { promptMessageId: 'prompt-a', sent: true });
+        assert.deepEqual(recovery.status('child').followUp, { phase: 'working', delivery: 'unconfirmed' });
+        assert.equal(recovery.noteFollowUp('child', attemptToken, { promptMessageId: 'prompt-b', observed: true }), false);
+        recovery.noteFollowUp('child', attemptToken, { promptMessageId: 'prompt-a', observed: true });
+        assert.deepEqual(recovery.status('child').followUp, { phase: 'working', delivery: 'observed' });
+        assert.equal(JSON.stringify(recovery.status('child')).includes('prompt-a'), false, 'raw ids stay private');
+        return { outcome: 'retry', reason: 'empty-result' };
+      }
+      // A new attempt resets evidence and rejects the stale token.
+      assert.deepEqual(recovery.status('child').followUp, { phase: 'preparing', delivery: 'unconfirmed' });
+      assert.equal(recovery.noteFollowUp('child', tokens[0], { promptMessageId: 'prompt-a', sent: true }), false);
+      recovery.noteFollowUp('child', attemptToken, { promptMessageId: 'prompt-b', sent: true });
+      assert.deepEqual(recovery.status('child').followUp, { phase: 'sent', delivery: 'unconfirmed' });
+      return { outcome: 'recovered' };
+    } });
+  assert.deepEqual(recovery.status('child').followUp, { phase: 'preparing', delivery: 'unconfirmed' });
+  await fake.advance();
+  assert.equal(recovery.status('child').status, 'waiting');
+  await fake.advance();
+  assert.equal(recovery.status('child').status, 'recovered');
+  assert.deepEqual(recovery.status('child').followUp, { phase: 'completed', delivery: 'unconfirmed' },
+    'recovered is completed without fabricating observed delivery proof');
+});
+
+test('unverified follow-up output and stale attempts never upgrade delivery', async () => {
+  const fake = fakeClock();
+  const recovery = createAutoResumeSupervisor({ clock: fake.clock });
+  let savedToken;
+  recovery.start({ childId: 'child', kind: 'empty-result-follow-up', attemptLimit: 1,
+    attempt: async ({ attemptToken }) => {
+      savedToken = attemptToken;
+      recovery.noteFollowUp('child', attemptToken, { promptMessageId: 'prompt-a' });
+      recovery.noteFollowUp('child', attemptToken, { promptMessageId: 'prompt-a', sent: true, working: true });
+      // Sent plus live working, with no prompt response milestone noted, is
+      // still unconfirmed delivery.
+      assert.deepEqual(recovery.status('child').followUp, { phase: 'working', delivery: 'unconfirmed' });
+      return { outcome: 'held', reason: 'follow-up-unverified' };
+    } });
+  await fake.advance();
+  const settled = recovery.status('child');
+  assert.equal(settled.status, 'held');
+  assert.deepEqual(settled.followUp, { phase: 'sent', delivery: 'unconfirmed' });
+  // A stale attempt token cannot change a settled job at all.
+  assert.equal(recovery.noteFollowUp('child', savedToken, { promptMessageId: 'prompt-a', observed: true }), false);
+  assert.equal(recovery.noteFollowUp('child', savedToken, { promptMessageId: 'prompt-b', sent: true }), false);
+  assert.deepEqual(recovery.status('child'), settled);
+});
+
+test('ordinary resume jobs expose no follow-up evidence', async () => {
+  const fake = fakeClock();
+  const recovery = createAutoResumeSupervisor({ clock: fake.clock });
+  recovery.start({ childId: 'child', attempt: async () => ({ outcome: 'recovered' }) });
+  assert.equal('followUp' in recovery.status('child'), false);
+  await fake.advance();
+  assert.equal('followUp' in recovery.status('child'), false);
+});
+
 test('checkout ownership fence retries locally without repeated provider probes', async () => {
   const fake = fakeClock(), recovery = createAutoResumeSupervisor({ clock: fake.clock });
   const childId = String(0);

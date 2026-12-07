@@ -42,10 +42,22 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
   const publish = job => {
     try { onUpdate(job.childId); } catch { /* status must not control recovery */ }
   };
+  // Public follow-up evidence is only phase/delivery: transport-write, live
+  // working and prompt-specific observed proof, bound to one attempt token.
+  // Working never upgrades delivery, and only a recovered job is completed.
+  const followUpView = job => {
+    const evidence = job.followUpEvidence;
+    const delivery = evidence?.observed === true ? 'observed' : 'unconfirmed';
+    if (job.status === 'recovered') return { phase: 'completed', delivery };
+    if (evidence?.sent === true && evidence?.working === true && job.inFlight === true)
+      return { phase: 'working', delivery };
+    if (evidence?.sent === true) return { phase: 'sent', delivery };
+    return { phase: 'preparing', delivery };
+  };
   const snapshot = job => job ? { status: job.status, attempts: job.attempts, maxAttempts: job.attemptLimit ?? maxAttempts,
     nextAttemptAt: job.nextAttemptAt ?? null, attemptStartedAt: job.attemptStartedAt ?? null,
     inFlight: job.inFlight === true, reason: job.reason ?? null,
-    ...(job.kind === 'empty-result-follow-up' ? { kind: job.kind } : {}) } : null;
+    ...(job.kind === 'empty-result-follow-up' ? { kind: job.kind, followUp: followUpView(job) } : {}) } : null;
   function reserveStatusSlot(childId) {
     if (jobs.has(childId) || jobs.size < 512) return true;
     const old = [...jobs].find(([, job]) => !job.running && !job.inFlight);
@@ -85,12 +97,17 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
     if (!active(job) || job.inFlight) return;
     job.timer = null; job.nextAttemptAt = null; job.status = 'attempting'; job.attempts++; job.inFlight = true;
     job.attemptStartedAt = new Date(now()).toISOString();
+    // A new attempt generation discards every prior attempt's evidence.
+    if (job.kind === 'empty-result-follow-up') {
+      job.followUpEvidence = { sent: false, working: false, observed: false, promptMessageId: null };
+      job.followUpAttemptToken = {};
+    }
     const abort = new AbortController();
     job.abort = abort;
     publish(job);
     let result;
     try { result = await job.attempt({ number: job.attempts, previousReason: job.reason ?? null, isCurrent: () => active(job),
-      signal: abort.signal }); }
+      signal: abort.signal, attemptToken: job.followUpAttemptToken ?? null }); }
     catch { result = { outcome: 'held', reason: 'recovery-error' }; }
     job.abort = null;
     job.inFlight = false;
@@ -131,6 +148,36 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
       if (!reserveStatusSlot(childId)) return false;
       const job = { childId, attempt, dispose, immediate, attemptLimit, kind, running: true, attempts: 0, timer: null };
       jobs.set(childId, job); queue(job); return true;
+    },
+    // Evidence is accepted only for the exact live attempt token and, when a
+    // prompt id is supplied, only for that attempt's one prompt. Raw ids are
+    // retained privately and never appear in a snapshot.
+    // Internal only: the exact prompt id bound to this bounded job state.
+    // Callers must not expose it in any public view.
+    followUpPromptMessageId(childId) {
+      const job = jobs.get(childId);
+      return job?.kind === 'empty-result-follow-up' ? (job.followUpEvidence?.promptMessageId ?? null) : null;
+    },
+    noteFollowUp(childId, attemptToken, evidence = {}) {
+      const job = jobs.get(childId);
+      if (!job || job.kind !== 'empty-result-follow-up' || !active(job) ||
+          attemptToken == null || job.followUpAttemptToken !== attemptToken) return false;
+      if (!job.followUpEvidence)
+        job.followUpEvidence = { sent: false, working: false, observed: false, promptMessageId: null };
+      const stored = job.followUpEvidence;
+      const promptMessageId = typeof evidence.promptMessageId === 'string' && evidence.promptMessageId
+        ? evidence.promptMessageId : null;
+      if (promptMessageId !== null && stored.promptMessageId !== null && stored.promptMessageId !== promptMessageId)
+        return false;
+      if (promptMessageId !== null) stored.promptMessageId = promptMessageId;
+      if (stored.promptMessageId === null && (evidence.sent === true || evidence.working === true || evidence.observed === true))
+        return false;
+      let changed = false;
+      for (const key of ['sent', 'working', 'observed']) {
+        if (evidence[key] === true && stored[key] !== true) { stored[key] = true; changed = true; }
+      }
+      if (changed) publish(job);
+      return changed;
     },
     status(childId) { return snapshot(jobs.get(childId)); },
     hold(childId, reason) {

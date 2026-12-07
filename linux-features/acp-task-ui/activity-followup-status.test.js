@@ -532,3 +532,238 @@ test("an edit of a complete queued preview still reads the full text first, and 
       [["complete preview text, edited", "rev-complete"]], "the save carries the full read's revision");
   });
 });
+
+// --- empty-result-follow-up: host-bound automaticResume.followUp exclusively ---
+// Provider-free decision tests. They use only the loaded host snapshot; no ping.
+function emptyResultState() {
+  return { snapshotAt: Date.now(), snapshotFailed: false, storedOnly: false, hasSnapshot: true,
+    cards: new Map(), children: [], taskId: "task-1" };
+}
+function iso(offsetMs) { return new Date(Date.now() + offsetMs).toISOString(); }
+function emptyResultItem(overrides = {}) {
+  const baseAuto = { kind: "empty-result-follow-up", status: "attempting", attempts: 1, maxAttempts: 2,
+    attemptStartedAt: iso(-2000), nextAttemptAt: iso(30000), inFlight: true, reason: null };
+  const item = {
+    childId: "child-1", status: "running", activityState: "idle",
+    activityObservedAt: iso(0),
+    automaticResume: { ...baseAuto, ...(overrides.automaticResume || {}) },
+    lastActivity: { messageId: "orig-empty", stage: "failed-after-response", at: iso(-5000) },
+    providerAcceptance: "unconfirmed",
+    phase: "waiting-provider", phaseScope: "prompt",
+    phaseEvidence: "prompt-local-write-complete",
+    phaseSince: iso(-5000),
+    progress: { kind: "status", status: "idle" },
+    ...Object.fromEntries(Object.entries(overrides).filter(([k]) => k !== "automaticResume")),
+  };
+  return item;
+}
+function automaticDetailText(factory, item, state) {
+  // Detailed status is not exported; exercise badge/activity + state helper instead.
+  const h = factory.automaticFollowUpHelpers;
+  return h.automaticFollowUpState(item);
+}
+
+test("scheduled empty-result-follow-up shows scheduled, never sent", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const item = emptyResultItem({ automaticResume: { status: "waiting", attempts: 0, attemptStartedAt: null } });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  const activity = factory.activityLabel(item, state, item.messageTiming, null);
+  assert.match(badge, /automatic follow-up scheduled/);
+  assert.match(activity, /Automatic follow-up scheduled/);
+  assert.ok(!badge.includes("sent") && !badge.includes("working"), "scheduled alone is not sent or working");
+  assert.ok(!activity.includes("sent"), "scheduled waiting does not claim sent");
+});
+
+test("host sent phase shows Sent with delivery unconfirmed", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const item = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "sent", delivery: "unconfirmed" } },
+  });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  const activity = factory.activityLabel(item, state, null, null);
+  assert.match(badge, /automatic follow-up sent · delivery unconfirmed/);
+  assert.match(activity, /Automatic follow-up sent · delivery unconfirmed/);
+  assert.ok(badge.includes("delivery unconfirmed"));
+  const info = automaticDetailText(factory, item, state);
+  assert.deepEqual(info, { phase: "sent", delivery: "unconfirmed" });
+});
+
+test("host sent with observed delivery shows Sent without uncertainty", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const item = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "sent", delivery: "observed" } },
+  });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  const activity = factory.activityLabel(item, state, null, null);
+  assert.match(badge, /^automatic follow-up sent$/);
+  assert.match(activity, /^Automatic follow-up sent$/);
+  assert.ok(!badge.includes("delivery unconfirmed") && !activity.includes("delivery unconfirmed"),
+    "observed sent must not render delivery unconfirmed");
+  const info = automaticDetailText(factory, item, state);
+  assert.deepEqual(info, { phase: "sent", delivery: "observed" });
+});
+
+test("host working with observed delivery shows Agent working", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const item = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "working", delivery: "observed" } },
+  });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  const activity = factory.activityLabel(item, state, null, null);
+  assert.match(badge, /agent working on follow-up/);
+  assert.match(activity, /Agent working on follow-up/);
+  assert.ok(!badge.includes("Session activity observed"));
+});
+
+test("host working with unconfirmed delivery shows Session activity observed", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const item = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "working", delivery: "unconfirmed" } },
+  });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  const activity = factory.activityLabel(item, state, null, null);
+  assert.match(badge, /Session activity observed · delivery unconfirmed/);
+  assert.match(activity, /Session activity observed · delivery unconfirmed/);
+  assert.ok(!badge.includes("agent working on follow-up"), "unconfirmed must not claim provider working");
+});
+
+test("host preparing phase shows Preparing without claiming sent", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const item = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "preparing", delivery: "unconfirmed" } },
+  });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  const activity = factory.activityLabel(item, state, null, null);
+  assert.equal(badge, "preparing automatic follow-up");
+  assert.equal(activity, "Preparing automatic follow-up · delivery unconfirmed");
+  assert.ok(!badge.includes("not yet sent") && !activity.includes("not yet sent"),
+    "preparing must not claim non-send merely because exact send proof is missing");
+  assert.ok(!badge.includes("sent · delivery") && !badge.includes("working"), "preparing never claims sent/working");
+});
+
+test("legacy no-evidence attempting shows Preparing awaiting evidence, never sent", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const item = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 1, attemptStartedAt: iso(-2000) },
+    // No followUp field at all (legacy snapshot)
+  });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  const activity = factory.activityLabel(item, state, null, null);
+  assert.equal(badge, "Preparing automatic follow-up · awaiting verified evidence · delivery unconfirmed");
+  assert.equal(activity, "Preparing automatic follow-up · awaiting verified evidence · delivery unconfirmed");
+  assert.ok(!badge.includes("sent") && !activity.includes("sent"), "no host evidence must not claim sent");
+  assert.ok(!badge.includes("not yet sent"), "legacy must not claim non-send");
+  const info = automaticDetailText(factory, item, state);
+  assert.equal(info, null, "missing host field is treated as no evidence");
+});
+
+test("stale generic phase/providerAcceptance do not override host state", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  // Host says preparing, but generic lifecycle pretends working/observed; must still show preparing.
+  const item = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "preparing", delivery: "unconfirmed" } },
+    providerAcceptance: "observed", phase: "working", phaseScope: "prompt",
+    phaseEvidence: "prompt-response-observed", phaseSince: iso(-1000),
+    lastActivity: { messageId: "new", stage: "response-observed", at: iso(-500) },
+    activityState: "working",
+  });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  assert.match(badge, /preparing/);
+  assert.ok(!badge.includes("agent working") && !badge.includes("sent · delivery"),
+    "generic Activity fields must not override exact-attempt host phase");
+  // Legacy missing host field with generic working also must not claim working.
+  const legacy = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 1 },
+    providerAcceptance: "observed", phase: "working", phaseScope: "prompt",
+    phaseEvidence: "prompt-response-observed", phaseSince: iso(-1000),
+    activityState: "working",
+  });
+  assert.equal(factory.sessionCardStatusLabel(legacy, state, "confirmed"), "Preparing automatic follow-up · awaiting verified evidence · delivery unconfirmed");
+  assert.ok(!factory.sessionCardStatusLabel(legacy, state, "confirmed").includes("agent working"));
+});
+
+test("transition preparing -> sent -> working -> completed updates labels", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const steps = [
+    { phase: "preparing", delivery: "unconfirmed", badge: /preparing/ },
+    { phase: "sent", delivery: "unconfirmed", badge: /sent · delivery unconfirmed/ },
+    { phase: "working", delivery: "unconfirmed", badge: /Session activity observed/ },
+    { phase: "working", delivery: "observed", badge: /agent working on follow-up/ },
+    { phase: "completed", delivery: "observed", badge: /completed · 1 of 2/ },
+  ];
+  for (const step of steps) {
+    const item = emptyResultItem({ automaticResume: { status: "attempting", attempts: 1, followUp: { phase: step.phase, delivery: step.delivery } } });
+    // completed also appears with recovered status for badge fallback
+    if (step.phase === "completed") item.automaticResume.status = "recovered";
+    const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+    assert.match(badge, step.badge, `phase ${step.phase}/${step.delivery} should render`);
+  }
+});
+
+test("host completed phase shows completed with exact attempt identity", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const item = emptyResultItem({
+    automaticResume: { status: "attempting", attempts: 2, followUp: { phase: "completed", delivery: "observed" } },
+  });
+  const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+  const activity = factory.activityLabel(item, state, null, null);
+  assert.match(badge, /automatic follow-up completed · 2 of 2/);
+  assert.match(activity, /Automatic follow-up completed · 2 of 2/);
+  assert.ok(badge.includes("2 of 2"));
+});
+
+test("recovered fallback remains completed without host followUp", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const recovered = emptyResultItem({ automaticResume: { kind: "empty-result-follow-up", status: "recovered", attempts: 1, maxAttempts: 2 } });
+  assert.equal(automaticDetailText(factory, recovered, state), null, "no host field");
+  assert.match(factory.sessionCardStatusLabel(recovered, state, "confirmed"), /automatic follow-up completed · 1 of 2/);
+  assert.match(factory.activityLabel(recovered, state, null, null), /Automatic follow-up completed · 1 of 2/);
+});
+
+test("held, cancelled and exhausted remain distinct and do not claim sent/working", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  for (const status of ["held", "cancelled", "exhausted"]) {
+    const item = emptyResultItem({ automaticResume: { kind: "empty-result-follow-up", status, attempts: 1, maxAttempts: 2, reason: "test" } });
+    // held/cancelled/exhausted are terminal; helpers return null because recoveryInProgress false.
+    const badge = factory.sessionCardStatusLabel(item, state, "confirmed");
+    assert.ok(!badge.includes("automatic follow-up sent") && !badge.includes("automatic follow-up working")
+      && !badge.includes("agent working"), `${status} must not claim sent/working`);
+  }
+});
+
+test("missing or invalid host followUp never claims sent", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const invalid = emptyResultItem({ automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "invalid", delivery: "unconfirmed" } } });
+  assert.equal(automaticDetailText(factory, invalid, state), null);
+  assert.equal(factory.sessionCardStatusLabel(invalid, state, "confirmed"), "Preparing automatic follow-up · awaiting verified evidence · delivery unconfirmed");
+  const noDelivery = emptyResultItem({ automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "working" } } });
+  // Missing delivery is treated as unconfirmed for working.
+  assert.match(factory.sessionCardStatusLabel(noDelivery, state, "confirmed"), /Session activity observed · delivery unconfirmed/);
+});
+
+test("exact followUp field is in the update fingerprint and detail revision", () => {
+  const factory = acpTaskInlineFactory();
+  const state = emptyResultState();
+  const a = emptyResultItem({ automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "sent", delivery: "unconfirmed" } } });
+  const b = emptyResultItem({ automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "working", delivery: "observed" } } });
+  // The helpers are the exact source of truth; fingerprint is exercised via label change.
+  assert.notEqual(factory.sessionCardStatusLabel(a, state, "confirmed"), factory.sessionCardStatusLabel(b, state, "confirmed"),
+    "phase/delivery change must change presentation and thus the rendered fingerprint");
+  // Detail vs list with same followUp should match.
+  const c1 = factory.sessionCardStatusLabel(a, state, "confirmed");
+  const c2 = factory.sessionCardStatusLabel(emptyResultItem({ automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "sent", delivery: "unconfirmed" } } }), state, "confirmed");
+  assert.equal(c1, c2, "identical host followUp renders identically");
+});
