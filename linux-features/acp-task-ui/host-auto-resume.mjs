@@ -4,7 +4,8 @@ const PERMANENT_REFUSALS = new Set(['project_agent_unavailable', 'resume_policy_
   'resume_home_unavailable', 'resume_worktree_unavailable', 'resume_workspace_identity_unavailable',
   'resume_tuple_mismatch', 'resume_already_consumed', 'route_paused', 'pause_policy_unavailable',
   'session_owner_unavailable', 'trusted_host_adapter_unavailable', 'trusted_host_target_unavailable',
-  'trusted_host_selection_mismatch', 'trusted_host_selection_revoked', 'trusted_host_selection_changed']);
+  'trusted_host_selection_mismatch', 'trusted_host_selection_revoked', 'trusted_host_selection_changed',
+  'resume_scope_unavailable', 'resume_workspace_custody_unverified', 'intent-held', 'checkout_writer_busy']);
 
 export function canRetryResumeRefusal({ status, delivery, code, hasRecoveryHold, releaseNextAction } = {}) {
   if (status !== 'failed' || delivery !== 'not-dispatched' || hasRecoveryHold !== false ||

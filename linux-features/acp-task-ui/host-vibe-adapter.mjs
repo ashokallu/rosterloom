@@ -535,6 +535,24 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
             terminalSummary: terminalSummary(terminal), originalTerminalJson, messages, ...usageEvidence };
           return result;
         }
+        // Same-session recovery for a verified empty result: this adapter
+        // already requires a text response, and the ACP core proves
+        // EMPTY_RESULT recoverable on a live, READY session (typed terminal
+        // reason, cleanup NOT_REQUIRED, exact session binding). Only that
+        // verified case is retained; every other failure still closes.
+        if (!closing && !session.cancelIntent && session.core.state === 'READY' &&
+            typeof session.core.recoverSession === 'function' &&
+            terminal?.outcome === 'FAILED' && terminal.completeness === 'COMPLETE' &&
+            terminal.reason === 'EMPTY_RESULT' && terminal.stopReason === 'NORMAL_COMPLETION') {
+          let recovered = null;
+          try { recovered = session.core.recoverSession(jobId); } catch { recovered = null; }
+          if (recovered) {
+            session.jobId = recovered.jobId; session.updates.length = 0; session.outputWrites.length = 0;
+            return { turnComplete: false, sessionClosed: false, sessionRetained: true,
+              nextJobId: recovered.jobId, terminalSummary: terminalSummary(terminal),
+              originalTerminalJson, messages, ...usageEvidence };
+          }
+        }
         const done = await release(session);
         return { turnComplete: false, sessionClosed: done.reconciled, cleanupComplete: done.cleanupComplete,
           cancelled: done.cleanupComplete && session.cancelIntent && terminal?.outcome === 'CANCELLED' &&

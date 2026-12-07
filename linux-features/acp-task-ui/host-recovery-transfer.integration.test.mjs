@@ -2728,6 +2728,35 @@ test('stopping an automatic EMPTY_RESULT follow-up leaves the session open', { t
   assert.equal(child.progress.status, 'idle');
 });
 
+test('a closed EMPTY_RESULT does not auto-reopen but manual prompt-free resume still works', { timeout: 60_000 }, async t => {
+  const waiting = [];
+  const clock = { now: () => Date.now(), random: () => 1,
+    schedule(fn, delay) { const item = { fn, delay }; waiting.push(item); return item; },
+    cancel(item) { const index = waiting.indexOf(item); if (index >= 0) waiting.splice(index, 1); } };
+  const fx = await fixture(t, { currentBranch: true, nativeOnlyCurrentBranch: true,
+    writableRoles: ['architect'], automaticResumeClock: clock });
+  const prompts = [];
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    return { turnComplete: false, sessionRetained: false, sessionClosed: true,
+      cleanupComplete: true, messages: [],
+      terminalSummary: { outcome: 'FAILED', completeness: 'COMPLETE', reason: 'EMPTY_RESULT',
+        stopReason: 'NORMAL_COMPLETION' } };
+  };
+  const assignment = { targetMode: 'current-branch', acknowledgedDirectBranch: true,
+    councilRole: 'architect', phaseId: 'review', sourceRevision: fx.head, writeScope: { prefixes: ['src'] } };
+  const first = await fx.send({ ...assignment, intentId: 'closed-empty-initial', message: 'Review the requested scope' });
+  assert.equal(first.ok, false);
+  const childId = first.body?.childId;
+  assert.ok(childId);
+  assert.equal(waiting.length, 0, 'closed EMPTY_RESULT schedules no automatic reopen or live-session backoff');
+  assert.equal(prompts.length, 1);
+  const resumed = await fx.resume(childId);
+  assert.ok(resumed.ok, resumed.body?.error ?? 'manual resume refused');
+  assert.equal(resumed.body.resumed, true);
+  assert.equal(prompts.length, 1, 'manual prompt-free resume sends no prompt');
+});
+
 test('a new manual follow-up wins over the pending automatic EMPTY_RESULT follow-up', { timeout: 60_000 }, async t => {
   const { fx, assignment, prompts, waiting, childId } = await emptyResultBackoffFixture(t);
   const pending = waiting[0];
@@ -2890,6 +2919,7 @@ test('a branded pre-write refusal retains the live scope and uncertain follow-up
     catch (error) {
       assert.equal(isBeforeTransportRefusal(error), true);
       return { turnComplete: false, sessionClosed: false, sessionRetained: true, cleanupComplete: true,
+        nextJobId: `next-${randomUUID()}`,
         terminalSummary: { outcome: 'BLOCKED', completeness: 'COMPLETE', reason: 'PROMPT_PRE_WRITE_REFUSED',
           failure: { code: 'PROMPT_PRE_WRITE_REFUSED', message: error.message } }, messages: [] };
     }

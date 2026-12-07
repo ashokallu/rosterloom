@@ -331,8 +331,21 @@ function reservesCheckout(record) {
   if (record?.targetMode !== 'current-branch' ||
       !['starting', 'running', 'cancelling', 'reconciliation-required'].includes(record.status)) return false;
   if (!checkoutWriterMayBeIdle(record)) return true;
-  const prompt = record.messages?.findLast(message => message.actor !== 'agent');
+  let prompt = record.messages?.findLast(message => message.actor !== 'agent');
   if (!prompt) return true;
+  // A steered follow-up is journaled as its own human message, but it belongs
+  // to the turn it steered. Resolve it to that owning prompt; without an
+  // exact earlier owning prompt, fail closed and keep the reservation.
+  const promptActivity = record.activity?.filter(entry => entry.messageId === prompt.messageId) ?? [];
+  const steeredTargetId = promptActivity.at(-1)?.stage === 'steered'
+    ? promptActivity.at(-1)?.steeredTurnMessageId : null;
+  if (steeredTargetId != null) {
+    const target = typeof steeredTargetId === 'string'
+      ? record.messages.find(message => message.actor !== 'agent' && message.messageId === steeredTargetId)
+      : null;
+    if (!target || target === prompt) return true;
+    prompt = target;
+  }
   const resume = record.resumeState;
   if (resume?.phase === 'open' && resume.connectionId === record.binding.connectionId &&
       resume.lastPromptMessageId === prompt.messageId) return false;

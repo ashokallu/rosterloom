@@ -5508,6 +5508,42 @@ export function createAcpChildTaskHost(options = {}) {
     });
   }
 
+  // A temporary peer checkout reservation is proven non-contact (the store
+  // refused before journaling this message). Hold the head, keep the tail
+  // queued behind it, and re-arm the same message/intent identity on a wake.
+  async function reArmCheckoutBusyQueueHead(childId, item) {
+    if (item?.workspaceHold?.schema !== 1 || item.workspaceHold.code !== "checkout_writer_busy" ||
+        item.delivery !== "not-dispatched" || item.restartRehydrated ||
+        !readAcpControlState(item.parentTaskId).enabled) return false;
+    const request = item.request;
+    request.reservedMessageId = item.messageId;
+    let child;
+    try { child = (await store.read({ childId })).child; } catch { return false; }
+    if (!child || child.status !== STATUS_RUNNING || child.parentTaskId !== item.parentTaskId ||
+        child.binding?.sessionId !== item.sessionId || liveChildren.get(childId)?.sessionId !== item.sessionId ||
+        child.messages?.some(message => message.messageId === item.messageId)) return false;
+    if (request.actor === "codex") {
+      const key = activeTurnByThread.get(item.parentTaskId);
+      if (item.authorization?.kind !== "turn-grant" ||
+          !await currentGrantAuthorizesQueuedFollowUp(item, turnGrants.get(key), key)) return false;
+    } else if (request.ownerResumeAuthority != null &&
+        await retainedOwnerAccessProblem(request.ownerResumeAuthority,
+          { parentTaskId: item.parentTaskId, childId })) return false;
+    if (request.intentId && transferLedger && typeof transferLedger.readSendIntent === "function") {
+      const intent = await transferLedger.readSendIntent(request.parentTaskId, request.intentId).catch(() => null);
+      if (intent && (intent.dispatcherCurrent !== true || intent.contactPossible ||
+          intent.promptMessageId !== item.messageId ||
+          !["preparing", "queued"].includes(intent.state))) return false;
+    }
+    return withFollowUpQueueLock(childId, async () => {
+      if (!(followUpQueues.get(childId) ?? []).includes(item) || item.state !== "held") return false;
+      await persistFollowUpRecord(item, { state: "queued", delivery: "queued", reason: null, workspaceHold: null });
+      item.state = "queued"; item.delivery = "queued"; item.reason = null; item.workspaceHold = null;
+      updateFollowUp(item);
+      return true;
+    });
+  }
+
   async function restoreWorkspaceQueueAfterResume(childId, request) {
     if (request.resumeChildId !== childId || request.automaticResumeGuard) return;
     const child = (await store.read({ childId })).child;
@@ -5572,6 +5608,7 @@ export function createAcpChildTaskHost(options = {}) {
           let peekedHead = peekedQueue[0];
           for (const entry of peekedQueue) if (entry.ordinal < peekedHead.ordinal) peekedHead = entry;
           if (peekedHead?.state === "held") {
+            if (await reArmCheckoutBusyQueueHead(childId, peekedHead)) continue;
             if (await reArmWorkspaceQueueHead(childId, peekedHead)) continue;
             break;
           }
@@ -5852,6 +5889,24 @@ export function createAcpChildTaskHost(options = {}) {
             await failFollowUpQueue(childId, "an earlier queued follow-up could not be marked as held");
             break;
           }
+          await withFollowUpQueueLock(childId, async () => {
+            const queue = followUpQueues.get(childId) ?? [];
+            followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
+          });
+          break;
+        } else if (result?.code === "checkout_writer_busy" && result?.delivery === "not-dispatched" &&
+            item.request.dispatchState?.attempted !== true) {
+          // Proven pre-contact peer contention: hold the head durably, keep
+          // the tail queued in FIFO order, and wake on the peer's settlement
+          // or the next idle boundary. No provider contact occurred.
+          try { await markWorkspaceHold(result.error, "checkout_writer_busy"); }
+          catch (persistError) {
+            await failQueuedFollowUp(item, "the checkout-busy hold could not be persisted; it was not dispatched: " + errorMessage(persistError), "not-dispatched");
+            break;
+          }
+          item.state = "held"; item.reason = result.error; item.startedAt = null; item.delivery = "not-dispatched";
+          item.position = 0;
+          updateFollowUp(item);
           await withFollowUpQueueLock(childId, async () => {
             const queue = followUpQueues.get(childId) ?? [];
             followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
@@ -6354,7 +6409,8 @@ export function createAcpChildTaskHost(options = {}) {
       return h;
     })();
     if (pendingHead?.state === "held" &&
-        !(retryWorkspaceHold && pendingHead.workspaceHold?.schema === 1)) return;
+        !(retryWorkspaceHold && pendingHead.workspaceHold?.schema === 1) &&
+        pendingHead.workspaceHold?.code !== "checkout_writer_busy") return;
     // A rehydrated row is fenced until its exact production Resume proves
     // ownership; scheduling here would only spin on the fenced barrier.
     if (pendingHead?.restartRehydrated === true) return;
@@ -6878,6 +6934,9 @@ export function createAcpChildTaskHost(options = {}) {
     if (targetMode !== "read-only" && !writeScope) return false;
     const liveScope = JSON.stringify(live.authorizedWriteScope ?? null);
     const { child: settledChild } = await store.read({ childId });
+    // A closed EMPTY_RESULT never enters this live-session backoff; only an
+    // explicit prompt-free resume may reopen it.
+    if (settledChild.lastFailure?.diagnostic?.sessionClosed === true) return false;
     const retainedBinding = queuedFollowUpBinding(settledChild);
     const incomingLease = request.followUpTurnLease ?? null;
     let origin = null;
@@ -6912,10 +6971,31 @@ export function createAcpChildTaskHost(options = {}) {
         // Recovery reads can omit rows owned by this boot. Inspect both the
         // live and durable queue before admitting a new continuation.
         const queue = await inspectStartupFollowUps(childId);
-        if (queue.error != null || queue.entries.some(item =>
+        if (queue.error != null) return { outcome: "held", reason: "follow-up-queue-not-clear" };
+        // Uncertain delivery always holds. Other rows block only when not
+        // proven settled by exact durable journal evidence for that message.
+        const blockers = queue.entries.filter(item =>
           ["queued", "sending", "sent", "held"].includes(item.state) ||
-          ["uncertain", "invoked-unconfirmed"].includes(item.delivery)))
-          return { outcome: "held", reason: "follow-up-queue-not-clear" };
+          ["uncertain", "invoked-unconfirmed"].includes(item.delivery));
+        if (blockers.length > 0) {
+          const sentOnly = blockers.every(item => item.state === "sent" &&
+            !["uncertain", "invoked-unconfirmed"].includes(item.delivery));
+          let proven = false;
+          if (sentOnly) {
+            try {
+              const journal = (await store.read({ childId })).child;
+              const ids = [...new Set(blockers.map(item => item.messageId).filter(Boolean))];
+              proven = ids.length > 0 && ids.every(id => {
+                const stages = journal.activity?.filter(entry => entry.messageId === id) ?? [];
+                const last = stages.at(-1)?.stage;
+                return (last === "complete" || last === "failed-after-response") &&
+                  blockers.some(item => item.messageId === id &&
+                    typeof item.settledAt === "string" && item.settledAt.length > 0);
+              });
+            } catch { proven = false; }
+          }
+          if (!proven) return { outcome: "held", reason: "follow-up-queue-not-clear" };
+        }
         const { child } = await store.read({ childId });
         const prompt = latestSubmittedPrompt(child);
         const diagnostic = child.lastFailure?.diagnostic;
@@ -6955,10 +7035,43 @@ export function createAcpChildTaskHost(options = {}) {
           (actor === "codex" ? codexTrustedHostRequests : ownerTrustedHostRequests)
             .set(params, request.trustedHostSelection);
         const receipt = await sendInternal(params, actor);
+        const receiptStatus = receipt?.json?.status ?? receipt?.status ?? null;
+        // A scope/custody hold, a checkout-busy refusal, a workspace hold or
+        // a reconciliation-required receipt is held even when it also carries
+        // an observed empty reply or an ok:true envelope.
+        if (receipt?.code === "checkout_writer_busy" && receipt?.delivery === "not-dispatched")
+          return { outcome: "held", reason: "checkout-writer-busy" };
+        if (receipt?.code === "resume_scope_unavailable" ||
+            receipt?.code === "resume_workspace_custody_unverified" ||
+            receipt?.code === "intent-held")
+          return { outcome: "held", reason: receipt.code.replaceAll("_", "-") };
+        if (workspaceFollowUpHeld(receipt))
+          return { outcome: "held", reason: receipt.code.replaceAll("_", "-") };
+        if (receiptStatus === "reconciliation-required" || receipt?.json?.cleanupConfirmed === false ||
+            reconciliationRequired.has(childId))
+          return { outcome: "held", reason: "reconciliation-required" };
         if (receipt?.ok === true) return { outcome: "recovered" };
-        if (attempt.emptyPromptId && receipt?.delivery !== "uncertain") {
-          expectedPromptId = attempt.emptyPromptId;
-          return { outcome: "retry", reason: "empty-result" };
+        if (attempt.emptyPromptId && receipt?.delivery !== "uncertain" && !receipt?.code) {
+          // Retry only on exact durable evidence of a second verified empty
+          // reply on a retained, idle, observed session; never on a typed
+          // refusal or an unproven delivery.
+          let secondEmptyProven = false;
+          try {
+            const current = (await store.read({ childId })).child;
+            const diag = current.lastFailure?.diagnostic;
+            secondEmptyProven = current.status === STATUS_RUNNING &&
+              current.progress?.status === "idle" &&
+              current.lastFailure?.promptMessageId === attempt.emptyPromptId &&
+              current.lastActivity?.messageId === attempt.emptyPromptId &&
+              current.lastActivity?.stage === "failed-after-response" &&
+              diag?.reason === "EMPTY_RESULT" && diag.sessionRetained === true &&
+              diag.sessionClosed === false &&
+              classifyDeliveryProof(current, latestSubmittedPrompt(current)) === "observed";
+          } catch { secondEmptyProven = false; }
+          if (secondEmptyProven) {
+            expectedPromptId = attempt.emptyPromptId;
+            return { outcome: "retry", reason: "empty-result" };
+          }
         }
         return { outcome: "held", reason: "follow-up-unverified" };
       }),
@@ -7037,6 +7150,7 @@ export function createAcpChildTaskHost(options = {}) {
     const hold = reason => autoResume.finishPreparation(prepared, reason);
     const samePromptOperation = () => autoResume.isCurrent(prepared) &&
       request.promptOperationGeneration === (childOperationGeneration.get(childId) ?? 0);
+    if (result?.terminalSummary?.reason === "EMPTY_RESULT") { hold("empty-result-closed"); return; }
     if (!request || draining || request.automaticResumeGuard || result?.cancelled === true || result?.turnComplete === true ||
         result?.terminalSummary?.claudeUsageLimit ||
         result?.sessionClosed !== true || result?.cleanupComplete !== true ||
@@ -13951,6 +14065,9 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function repairRetainedWorkspace(adapter, request, child, conflict) {
+    // An automatic empty-result continuation must never send a workspace
+    // repair prompt: return the workspace conflict itself as the hold.
+    if (request.automaticEmptyAttempt) return conflict;
     const plan = workspaceRepairPlans.get(conflict);
     if (!plan) return conflict;
     const childId = child.childId;
@@ -16329,6 +16446,7 @@ export function createAcpChildTaskHost(options = {}) {
     // Reserve recovery before the first asynchronous read. Cancellation can
     // then retire this settled turn without calling an already-closed job.
     const recoveryPreparation = request && !request.automaticResumeGuard && !claudeUsageLimit &&
+      result.terminalSummary?.reason !== "EMPTY_RESULT" &&
       result.turnComplete !== true && result.cancelled !== true &&
       !["UPDATE_BOUND_EXCEEDED", "EVIDENCE_BOUND_EXCEEDED"].includes(result.terminalSummary?.reason) &&
       result.sessionClosed === true && (result.cleanupComplete === true || request.trustedHostSelection != null) &&
@@ -22759,6 +22877,9 @@ export function createAcpChildTaskHost(options = {}) {
           if (request.pendingHostCleanupError && await retireFailedTrustedHost(request.childId, request.pendingHostCleanupError))
             await scheduleScopedTransportRecovery(request.childId, request);
           notifyObservation(request.childId);
+          // This prompt's settlement is the peer checkout's idle boundary:
+          // wake any checkout-busy held queue in the same conversation.
+          resumeFollowUpQueues(request.parentTaskId);
         }
       }
     }
@@ -22801,7 +22922,9 @@ export function createAcpChildTaskHost(options = {}) {
         // new dispatcher, holds a possible-contact failure, and never reports
         // "not-dispatched" without a current-dispatcher no-contact proof.
         if (transferLedger && typeof transferLedger.readSendIntent === "function" &&
-            !(request.fromFollowUpQueue && workspaceFollowUpHeld(sendResult) &&
+            !(request.fromFollowUpQueue &&
+              (workspaceFollowUpHeld(sendResult) ||
+                (sendResult?.code === "checkout_writer_busy" && sendResult?.delivery === "not-dispatched")) &&
               !dispatchState.attempted && request.sendIntent.contactPossible !== true))
           await settleFailedSendIntent({ transferLedger, parentTaskId: request.parentTaskId,
             intentId: request.intentId, sendResult, attempted: dispatchState.attempted,

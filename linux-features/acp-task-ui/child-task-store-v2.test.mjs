@@ -192,6 +192,30 @@ test("v2 steering projection retains the active target and drops an evicted targ
   assert.equal(steered.steeredTurnMessageId, undefined);
 });
 
+test('a settled steered turn does not keep an idle current-branch checkout reserved', async t => {
+  const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
+  const checkout = path.join(rootDir, 'checkout');
+  await fs.mkdir(checkout);
+  const branched = { ...input, targetMode: 'current-branch', target: checkout };
+  const first = await store.create(branched);
+  const binding = { sessionId: 'session-a', connectionId: 'conn-a', provider: 'provider', model: 'model' };
+  await store.setBinding({ childId: first.childId, ...binding });
+  await store.setStatus({ childId: first.childId, status: 'running' });
+  await store.setProgress({ childId: first.childId, progress: {
+    kind: 'status', title: 'Idle', status: 'idle', observedAt: new Date().toISOString() } });
+  const originalId = first.messageId;
+  await store.recordActivity({ childId: first.childId, messageId: originalId, stage: 'complete' });
+  const steeringId = 'steered-settled-followup';
+  await store.appendMessage({ childId: first.childId, messageId: steeringId, actor: 'codex', text: 'Steer it' });
+  await store.recordActivity({ childId: first.childId, messageId: steeringId, stage: 'steered', steeredTurnMessageId: originalId });
+  const sibling = await store.create({ ...branched, parentTaskId: 'other-parent' });
+  const siblingBinding = { sessionId: 'session-b', connectionId: 'conn-b', provider: 'provider', model: 'model' };
+  await store.setBinding({ childId: sibling.childId, ...siblingBinding });
+  await store.setStatus({ childId: sibling.childId, status: 'running' });
+  // The original prompt is settled, so the sibling may journal its prompt.
+  await store.appendMessage({ childId: sibling.childId, messageId: 'sibling-prompt', actor: 'codex', text: 'Sibling work' });
+});
+
 test('the read carries authoritative per-actor message counts that track new messages', async t => {
   const rootDir = await fixture(t);
   const store = createChildTaskStore({ rootDir });

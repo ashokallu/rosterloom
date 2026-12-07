@@ -194,6 +194,17 @@ test("the bridge forwards only well-formed observed turn IDs", async () => {
     (call) => call.params.sourceTurnId === "turn-valid"), true);
 });
 
+test("the bridge accepts a successful automatic-retry stop with cancelled false", async () => {
+  const { bridge } = installBridge((route) => {
+    if (route === ROUTES.cancel) return { ok: true, json: { cancelled: false, status: "running", automaticResumeStopped: true } };
+    return { ok: false, error: "unexpected fixture route" };
+  });
+  const stopped = await bridge.cancel({ childId: "child-1", conversationId: "fixture-task", stopAutomaticFollowUp: true });
+  assert.equal(stopped.cancelled, false);
+  assert.equal(stopped.automaticResumeStopped, true);
+  assert.equal(stopped.error, undefined);
+});
+
 test("the bridge carries retained resumed-session access separately from a current grant", async () => {
   const { bridge } = installBridge((route) => {
     if (route !== ROUTES.list) return { ok: false, error: "unexpected fixture route" };

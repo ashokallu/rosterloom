@@ -19,7 +19,8 @@ test('only a transient, proven-undispatched resume failure can be retried', () =
   assert.equal(canRetryResumeRefusal({ ...base, code: 'temporary' }), true);
   for (const code of ['project_agent_unavailable', 'resume_worktree_unavailable', 'resume_workspace_identity_unavailable',
     'trusted_host_adapter_unavailable', 'trusted_host_target_unavailable', 'trusted_host_selection_mismatch',
-    'trusted_host_selection_revoked', 'trusted_host_selection_changed'])
+    'trusted_host_selection_revoked', 'trusted_host_selection_changed', 'resume_scope_unavailable',
+    'resume_workspace_custody_unverified', 'intent-held', 'checkout_writer_busy'])
     assert.equal(canRetryResumeRefusal({ ...base, code }), false, code);
   assert.equal(canRetryResumeRefusal({ ...base, code: 'temporary', delivery: 'unknown' }), false);
   assert.equal(canRetryResumeRefusal({ ...base, code: 'temporary', hasRecoveryHold: true }), false);

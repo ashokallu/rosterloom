@@ -1,5 +1,6 @@
 import {classifyDeclaredCouncil} from "./host-council-demand.mjs";
-import { classifyDeliveryProof, isOutputInvalidatedFailure, latestSubmittedPrompt } from "./host-recovery-policy.mjs";
+import { classifyDeliveryProof, isOutputInvalidatedFailure, isPreWritePromptRefusalFailure,
+  latestSubmittedPrompt } from "./host-recovery-policy.mjs";
 
 // Role metadata records host-accepted dispatches, never permission or a verdict.
 // Keep producer/judge ancestry permanently even when the display tail is bounded.
@@ -129,16 +130,18 @@ function settledSameRoleFailure(child, role, sourceRevision, config, targetMode)
   const failure = child.lastFailure;
   const diagnostic = failure?.diagnostic;
   const prompt = latestSubmittedPrompt(child);
-  return child.status === "running" && !child.recoveryFence && !isOutputInvalidatedFailure(child) &&
-    prior?.role === role && prior.sourceRevision === sourceRevision &&
-    child.targetMode === targetMode && child.agentKind === config.kind &&
-    child.modelId === config.modelId && child.effortId === config.effortId &&
-    prompt != null && child.lastActivity?.stage === "failed-after-response" &&
-    prior.messageId === prompt.messageId && child.lastActivity.messageId === prompt.messageId &&
-    failure?.promptMessageId === prompt.messageId &&
-    diagnostic?.sessionRetained === true && diagnostic.sessionClosed === false &&
-    diagnostic.agentSignals?.rpc?.completion !== "unproved" &&
-    classifyDeliveryProof(child, prompt) === "observed";
+  if (child.status !== "running" || child.recoveryFence || isOutputInvalidatedFailure(child) ||
+      prior?.role !== role || prior.sourceRevision !== sourceRevision ||
+      child.targetMode !== targetMode || child.agentKind !== config.kind ||
+      child.modelId !== config.modelId || child.effortId !== config.effortId ||
+      prompt == null || prior.messageId !== prompt.messageId || child.lastActivity?.messageId !== prompt.messageId ||
+      failure?.promptMessageId !== prompt.messageId ||
+      diagnostic?.sessionRetained !== true || diagnostic.sessionClosed !== false ||
+      diagnostic.agentSignals?.rpc?.completion === "unproved") return false;
+  const proof = classifyDeliveryProof(child, prompt);
+  return (child.lastActivity.stage === "failed-after-response" && proof === "observed") ||
+    (child.lastActivity.stage === "failed-unconfirmed" && proof === "not-dispatched" &&
+      isPreWritePromptRefusalFailure(diagnostic));
 }
 
 function freshlyResumedIdleSession(child, role, sourceRevision) {

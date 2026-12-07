@@ -1547,8 +1547,10 @@ return call("cancel",{childId:childId,conversationId:conversationId,...(payload&
 if(!result.ok)return result.childId===childId&&result.status==="cancelling"
 ?{childId:childId,status:"cancelling",cancelled:false,pending:true,automaticResumeStopped:result.automaticResumeStopped===true,resumeAuthorized:false,error:result.error}:bridgeError(result.error);
 var fenced=result.json.closedAndFenced===true;
-if(result.json.cancelled!==true&&!fenced)return bridgeError("the host did not confirm cancellation");
-return{childId:childId,cancelled:result.json.cancelled===true,closedAndFenced:fenced,transportDrained:result.json.transportDrained===true,resumeAuthorized:false,status:firstText(result.json.status),automaticResumeStopped:result.json.automaticResumeStopped===true};
+var stoppedRetry=result.json.automaticResumeStopped===true;
+var alreadyTerminal=result.json.alreadyTerminal===true;
+if(result.json.cancelled!==true&&!fenced&&!stoppedRetry&&!alreadyTerminal)return bridgeError("the host did not confirm cancellation");
+return{childId:childId,cancelled:result.json.cancelled===true,closedAndFenced:fenced,transportDrained:result.json.transportDrained===true,resumeAuthorized:false,status:firstText(result.json.status),automaticResumeStopped:stoppedRetry,alreadyTerminal:alreadyTerminal,cleanupConfirmed:result.json.cleanupConfirmed===true};
 });
 },
 readQueuedFollowUpText:function(payload){

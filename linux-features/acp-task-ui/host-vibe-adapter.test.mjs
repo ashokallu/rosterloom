@@ -330,6 +330,29 @@ test('Vibe adapter discovers, binds, prompts and closes through the ACP core', a
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
 
+test('Vibe retains the same session after a verified empty result and continues it', async () => {
+  const f = fixture(); const { adapter, status } = await ready(f);
+  try {
+    const child = await start(adapter, status);
+    const peersBefore = f.state.peers.length;
+    f.state.outputChunks = [];
+    const empty = await adapter.sendMessage({ childId: 'child-1', sessionId: child.sessionId,
+      jobId: child.jobId, text: 'fixture empty' });
+    assert.equal(empty.turnComplete, false);
+    assert.equal(empty.sessionClosed, false);
+    assert.equal(empty.sessionRetained, true);
+    assert.equal(empty.terminalSummary.reason, 'EMPTY_RESULT');
+    assert.ok(empty.nextJobId && empty.nextJobId !== child.jobId);
+    assert.equal(f.state.peers.length, peersBefore, 'empty recovery does not launch a new session');
+    f.state.outputChunks = ['synthetic reply'];
+    const continued = await adapter.sendMessage({ childId: 'child-1', sessionId: child.sessionId,
+      jobId: empty.nextJobId, text: 'continue' });
+    assert.equal(continued.turnComplete, true);
+    assert.equal(continued.messages[0].text, 'synthetic reply');
+    assert.equal(f.state.peers.length, peersBefore);
+  } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
+});
+
 test('Vibe reports its session token split and labels its calculated cost as estimated', async () => {
   const f = fixture(); const { adapter, status } = await ready(f);
   try {
