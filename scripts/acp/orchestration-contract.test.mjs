@@ -135,14 +135,14 @@ test("ACP approval instructions provide the literal plan and assigned-seat prefl
 });
 const read = name => readFileSync(new URL(name, root), "utf8").replace(/\s+/g, " ");
 
-test("shared checkout scheduling defers other writers and preserves idle sessions", () => {
+test("shared checkout scheduling permits concurrent writers and preserves idle sessions", () => {
   const dispatch = read(`${base}references/dispatch-and-acceptance.md`);
   const handoffs = read(`${base}references/workhorse-reuse-and-handoffs.md`);
-  assert.match(dispatch, /Keep idle sandboxed ACP sessions open/);
-  assert.match(dispatch, /wait for its\s+other writers to be idle/);
-  assert.match(dispatch, /hold follow-ups for the others/);
-  assert.match(dispatch, /keep that assignment pending and\s+preserve the existing sessions/);
-  assert.match(dispatch, /Never cancel, close, or replace one\s+solely to free a checkout reservation/);
+  assert.match(dispatch, /Keep idle ACP sessions open/);
+  assert.match(dispatch, /inspect its selected or retained write target/);
+  assert.match(dispatch, /trusted full-host writers can work concurrently in the current\s+checkout/);
+  assert.match(dispatch, /shared-checkout note in ordinary prompts/);
+  assert.match(dispatch, /sends slash commands verbatim/);
   assert.match(handoffs, /#schedule-writers-on-the-same-current-checkout/);
 });
 

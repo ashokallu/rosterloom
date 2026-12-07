@@ -21,18 +21,17 @@ dispatches or merely because a reply is pending.
 
 ### Schedule writers on the same current checkout
 
-Keep idle sandboxed ACP sessions open. Before opening, resuming, or
-following up with a different writer on the same checkout, wait for its
-other writers to be idle. Check the exact active and queued prompts, and
-reconcile unconfirmed delivery or cleanup before moving to the next
-writer. While one writer is working, hold follow-ups for the others
-instead of queuing them to start independently.
+Keep idle ACP sessions open. Before opening, resuming, or following up
+with a writer, inspect its selected or retained write target. Sandboxed
+and trusted full-host writers can work concurrently in the current
+checkout. Reconcile uncertain delivery or cleanup for the affected
+session before sending it another prompt.
 
-Recheck the host's checkout admission after the active work settles.
-An idle prompt does not prove the host has released the checkout. If
-the host still holds the next writer, keep that assignment pending and
-preserve the existing sessions. Never cancel, close, or replace one
-solely to free a checkout reservation.
+Desktop includes a shared-checkout note in ordinary prompts for those
+writers. It asks agents to expect concurrent edits, preserve unrelated
+changes, reread assigned files before editing, and raise conflicts that
+affect their assignment. A prompt-free resume leaves the note for the
+next ordinary prompt. Desktop sends slash commands verbatim.
 
 ## Image evidence handoff
 

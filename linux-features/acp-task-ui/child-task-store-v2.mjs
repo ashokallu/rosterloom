@@ -317,9 +317,6 @@ export function allowsResumeRouteBinding(previous, next, drainedRefusalAttempt =
   return false;
 }
 
-const CHECKOUT_RESERVATION_BYTES = 256 * 1024;
-const CHECKOUT_UNKNOWN_KEY = 'unknown';
-const CHECKOUT_KEY = /^[a-f0-9]{64}$/u;
 const CHECKOUT_IDENTITY = /^\d+:\d+$/u;
 
 function checkoutWriterMayBeIdle(record) {
@@ -327,7 +324,7 @@ function checkoutWriterMayBeIdle(record) {
     record.progress?.kind === 'status' && record.progress.status === 'idle';
 }
 
-function reservesCheckout(record) {
+function hasActiveCheckoutAttempt(record) {
   if (record?.targetMode !== 'current-branch' ||
       !['starting', 'running', 'cancelling', 'reconciliation-required'].includes(record.status)) return false;
   if (!checkoutWriterMayBeIdle(record)) return true;
@@ -370,7 +367,7 @@ function recordedCheckoutIdentity(record) {
   return identity;
 }
 
-async function checkoutReservationKeys(record, { existing = false } = {}) {
+async function verifyCheckoutTarget(record) {
   const target = record.target;
   if (typeof target !== 'string' || !path.isAbsolute(target)) throw Error('checkout target is not absolute');
   const before = await fs.stat(target, { bigint: true });
@@ -381,12 +378,9 @@ async function checkoutReservationKeys(record, { existing = false } = {}) {
   const expected = recordedCheckoutIdentity(record);
   if (!after.isDirectory() || before.dev !== after.dev || before.ino !== after.ino ||
       current.dev !== after.dev || current.ino !== after.ino ||
-      (existing && expected === null) || (expected !== null && expected !== identity) ||
+      (expected !== null && expected !== identity) ||
       (record.assignedWorkspace?.kind === 'directory' && canonical !== target))
     throw Error('checkout target identity could not be verified');
-  // A changed alias cannot bypass an active physical or path reservation.
-  return [...new Set([digest('identity:' + identity), digest('path:' + path.resolve(target)),
-    digest('path:' + canonical)])];
 }
 
 export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
@@ -1386,16 +1380,19 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     // Validate the complete bounded state BEFORE publishing irreversible history.
     apply(candidate, { seq: candidate.seq + 1, body });
     body.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
-    const wasReserved = reservesCheckout(previous?.record);
-    const needsReservation = reservesCheckout(record);
-    if (needsReservation && !wasReserved) await reserveCheckout(record);
+    // Check this session's target when an attempt starts. Other sessions may use it concurrently.
+    if (hasActiveCheckoutAttempt(record) && !hasActiveCheckoutAttempt(previous?.record)) {
+      try { await verifyCheckoutTarget(record); }
+      catch {
+        throw journalError('RESUME_CHECKOUT_UNAVAILABLE', 'the current checkout target could not be verified');
+      }
+    }
     const ack = await log.append(body);
     const frame = await log.readEntry(ack.seq);
     candidate.seq = ack.seq; candidate.hash = ack.hash;
     candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
     candidate.checkpointIncludesOutputReconciliation = false;
     await indexMessages(id, frame); await publishProjection(candidate); remember(id, candidate);
-    if (wasReserved && !needsReservation) await releaseCheckoutReservation(id);
   }
   const legacy = createLegacyStore({ rootDir: root, storageBackend: {
     load: async (id) => structuredClone((await loadState(id)).record), save,
@@ -1940,212 +1937,6 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       summaryCache: { reused, derived, scanned, skipped, deriveWorkerMs: Math.round(deriveWorkerMs),
         slowestChildMs: Math.round(slowestChildMs), poisoned } };
   }
-  const checkoutReservationsFile = path.join(root, 'checkout-reservations.json');
-  let checkoutBootstrap;
-  async function readCheckoutReservations() {
-    let raw;
-    try { raw = await readFileBounded(checkoutReservationsFile, CHECKOUT_RESERVATION_BYTES); }
-    catch (error) {
-      if (error.code === 'ENOENT') return { ready: false, byChild: new Map(), byKey: new Map() };
-      throw error;
-    }
-    const { checksum, ...body } = JSON.parse(raw);
-    if (body.schema !== 1 || typeof body.ready !== 'boolean' || !Array.isArray(body.entries) ||
-        checksum !== digest(JSON.stringify(body)))
-      throw journalError('STORE_CORRUPT', 'Checkout reservation index is invalid');
-    const byChild = new Map(), byKey = new Map();
-    for (const entry of body.entries) {
-      requireId(entry?.childId, 'checkout reservation child');
-      const keys = entry.keys;
-      if (byChild.has(entry.childId) || !Array.isArray(keys) || keys.length < 1 || keys.length > 3 ||
-          new Set(keys).size !== keys.length ||
-          !(keys.length === 1 && keys[0] === CHECKOUT_UNKNOWN_KEY || keys.every(key => typeof key === 'string' && CHECKOUT_KEY.test(key))))
-        throw journalError('STORE_CORRUPT', 'Checkout reservation keys are invalid');
-      byChild.set(entry.childId, keys);
-      for (const key of keys) {
-        const owners = byKey.get(key) ?? [];
-        owners.push(entry.childId);
-        byKey.set(key, owners);
-      }
-    }
-    return { ready: body.ready, byChild, byKey };
-  }
-
-  async function publishCheckoutReservations(index) {
-    const body = { schema: 1, ready: index.ready,
-      entries: [...index.byChild].map(([childId, keys]) => ({ childId, keys })) };
-    const data = JSON.stringify({ ...body, checksum: digest(JSON.stringify(body)) });
-    if (Buffer.byteLength(data) > CHECKOUT_RESERVATION_BYTES)
-      throw journalError('RESUME_CHECKOUT_UNAVAILABLE', 'Checkout reservation index is full');
-    await publishFile(checkoutReservationsFile, data, { replace: true });
-  }
-
-  // Only upgrade and overlapping stale reservations need a journal read.
-  // The reader verifies an immutable genesis and a bounded committed tail.
-  async function readCheckoutWriterRecord(id) {
-    const log = journal(id);
-    const history = path.join(root, 'history', id);
-    let genesis;
-    try {
-      // The journal reader prepares shard directories. A v1 child must
-      // keep an unused destination for the atomic legacy migration.
-      const directory = await fs.lstat(history);
-      if (!directory.isDirectory() || directory.isSymbolicLink())
-        throw journalError('STORE_CORRUPT', 'Checkout admission cannot verify the history directory');
-      await fs.lstat(path.join(history, '000000', '000000000001.json'));
-      genesis = await log.readGenesis(1);
-    }
-    catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      const headExists = await fs.lstat(path.join(history, 'head.json')).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-        return null;
-      });
-      if (headExists) throw journalError('STORE_CORRUPT', 'Checkout admission cannot verify child genesis');
-      let record;
-      try { record = JSON.parse(await readFileBounded(pointer(id), 160 * 1024 * 1024)); }
-      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-      validateRecord(record);
-      if (record.schema === 2 || record.childId !== id)
-        throw journalError('STORE_CORRUPT', 'Checkout admission cannot verify a legacy child');
-      return record;
-    }
-    if (genesis.body.kind !== 'record' || genesis.body.meta?.childId !== id)
-      throw journalError('STORE_CORRUPT', 'Checkout admission cannot verify child genesis');
-    if (genesis.body.meta.targetMode !== 'current-branch') return null;
-    const head = await log.headCache();
-    if (!head) throw journalError('STORE_CORRUPT', 'Checkout admission cannot verify the writer head');
-    const tip = await log.readCommitted(head.seq, head.seq);
-    if (tip.hash !== head.hash)
-      throw journalError('STORE_CORRUPT', 'Checkout admission cannot verify the writer tip');
-    let record = tip.body.kind === 'record' ? tip.body.meta : null;
-    if (!record) {
-      try {
-        const page = await log.readPage({ expectedHead: head });
-        record = page.entries.findLast(frame => frame.body.kind === 'record')?.body.meta;
-      } catch (error) { if (error.code !== 'PAGE_TOO_SMALL') throw error; }
-      record ??= (await loadProjection(id))?.state.record;
-    }
-    if (!record || record.childId !== id || record.targetMode !== 'current-branch' ||
-        record.target !== genesis.body.meta.target)
-      throw journalError('STORE_CORRUPT', 'Checkout admission cannot verify the writer record');
-    // Record metadata omits messages and activity. An idle-looking writer
-    // needs journal-backed evidence that its latest prompt is settled.
-    if (checkoutWriterMayBeIdle(record)) {
-      return (await loadState(id, { resolvePositions: false, backfillMessageCounts: false })).record;
-    }
-    return record;
-  }
-
-  async function holdCheckoutReservation(index, record) {
-    if (index.byChild.has(record.childId)) return;
-    const keys = await checkoutReservationKeys(record, { existing: true }).catch(() => [CHECKOUT_UNKNOWN_KEY]);
-    index.byChild.set(record.childId, keys);
-    await publishCheckoutReservations(index);
-  }
-
-  function checkoutReservationLease(operation) {
-    return withJournalLock(root, operation, { label: 'checkout-reservation', onTiming: recordLockHold });
-  }
-
-  async function checkoutBootstrapChildren(directory) {
-    const stamp = async () => {
-      const info = await fs.lstat(directory, { bigint: true });
-      if (!info.isDirectory() || info.isSymbolicLink())
-        throw journalError('STORE_CORRUPT', 'Child inventory is not a directory');
-      return `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}`;
-    };
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const before = await stamp();
-      const names = await fs.readdir(directory);
-      if (await checkoutReservationLease(async () => before === await stamp()))
-        return names.filter(name => name.endsWith('.json'));
-    }
-    throw journalError('RESUME_CHECKOUT_UNAVAILABLE', 'Child inventory changed during checkout reservation bootstrap');
-  }
-
-  function bootstrapCheckoutReservations() {
-    if (checkoutBootstrap) return checkoutBootstrap;
-    checkoutBootstrap = (async () => {
-      if (await checkoutReservationLease(async () => (await readCheckoutReservations()).ready)) return;
-      const directory = path.join(root, 'children');
-      await safeDirectory(directory);
-      for (const name of await checkoutBootstrapChildren(directory)) {
-        // No new writer can be admitted before ready. Terminal updates and
-        // reconciliation holds can interleave and update the very same index.
-        const done = await checkoutReservationLease(async () => {
-          const index = await readCheckoutReservations();
-          if (index.ready) return true;
-          const record = await readCheckoutWriterRecord(name.slice(0, -5));
-          if (reservesCheckout(record)) await holdCheckoutReservation(index, record);
-          return false;
-        });
-        if (done) return;
-        await new Promise(resolve => setImmediate(resolve));
-      }
-      await checkoutReservationLease(async () => {
-        const index = await readCheckoutReservations();
-        if (!index.ready) await publishCheckoutReservations({ ...index, ready: true });
-      });
-    })().finally(() => { checkoutBootstrap = null; });
-    return checkoutBootstrap;
-  }
-
-  function withCheckoutReservations(operation) {
-    return async args => {
-      try { return await operation(args); }
-      catch (error) {
-        if (error.code !== 'CHECKOUT_RESERVATIONS_UNREADY' || journalLockHeldInContext(root)) throw error;
-      }
-      try { await bootstrapCheckoutReservations(); }
-      catch { throw journalError('RESUME_CHECKOUT_UNAVAILABLE', 'checkout writer inventory could not be verified'); }
-      return operation(args);
-    };
-  }
-
-  async function reserveCheckout(record) {
-    const index = await readCheckoutReservations();
-    if (!index.ready) throw journalError('CHECKOUT_RESERVATIONS_UNREADY', 'Checkout reservations need initialization');
-    let keys;
-    try { keys = await checkoutReservationKeys(record); }
-    catch { throw journalError('RESUME_CHECKOUT_UNAVAILABLE', 'checkout writer identity could not be verified'); }
-    const overlapping = new Set([CHECKOUT_UNKNOWN_KEY, ...keys].flatMap(key => index.byKey.get(key) ?? []));
-    overlapping.delete(record.childId);
-    // Every live reservation immediately fences. A small bounded set of
-    // overlapping ghosts can be removed after a crash using their journals.
-    let verified = 0;
-    for (const id of overlapping) {
-      if (verified++ >= 4)
-        throw journalError('RESUME_CHECKOUT_UNAVAILABLE', 'checkout reservation recovery is incomplete');
-      let current;
-      try { current = await readCheckoutWriterRecord(id); }
-      catch { throw journalError('RESUME_CHECKOUT_UNAVAILABLE', 'checkout writer reservation could not be verified'); }
-      if (reservesCheckout(current)) throw journalError('RESUME_CHECKOUT_IN_USE',
-        'the current checkout has an active writer; admission is fenced until it settles');
-      index.byChild.delete(id);
-      await publishCheckoutReservations(index);
-    }
-    index.byChild.set(record.childId, keys);
-    // Write ahead of the starting frame. A crash before it is committed
-    // leaves a ghost that cannot authorize launch and is verified on overlap.
-    await publishCheckoutReservations(index);
-    await fault?.('checkout-reservation-published');
-  }
-
-  async function releaseCheckoutReservation(childId) {
-    // The terminal frame is already durable. Keep a stale, conservative
-    // reservation on cleanup failure so the next admission can verify it.
-    try {
-      const index = await readCheckoutReservations();
-      if (index.byChild.delete(childId)) await publishCheckoutReservations(index);
-    } catch {}
-  }
-
-  async function reserveReconciliationCheckout(record) {
-    if (record.targetMode !== 'current-branch' || reservesCheckout(record)) return;
-    await holdCheckoutReservation(await readCheckoutReservations(), record);
-  }
-
   async function verifyResumeClaim(args, priorId) {
       const priorState = await loadState(priorId);
       for (const { childId, head } of args.expectedScopeProofHeads ?? []) {
@@ -2726,8 +2517,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     }
     return structuredClone(result);
   }
-  const api = { create: withCheckoutReservations(locked(create)), claimNativeBranch: locked(claimNativeBranch),
-    claimResume: withCheckoutReservations(locked(claimResume)),
+  const api = { create: locked(create), claimNativeBranch: locked(claimNativeBranch),
+    claimResume: locked(claimResume),
     reconstructMissingWorktree: locked(async args => {
       const state = await loadState(args.childId);
       await verifyResumeRestore(state, args);
@@ -3121,7 +2912,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     }
   });
   for (const method of ['recordActivity','setBinding','setProgress','setUsageLive','setOutputFolder','setWorktree','setWorktreeState','markResumeContact','markResumeOpen','settleStoppedWorkspaceResume']) api[method] = locked(legacy[method]);
-  api.setStatus = withCheckoutReservations(locked(legacy.setStatus));
+  api.setStatus = locked(legacy.setStatus);
   // The paged read returns the message total and the head of the same
   // journal snapshot as the page. A consumer that certifies a head needs the
   // total of that head, so a projection that lags the page withholds the
@@ -3221,7 +3012,6 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });
     payload.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
-    await reserveReconciliationCheckout(state.record);
     const ack = await log.append(payload);
     await fault?.('output-hold-after-append');
     candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
@@ -3249,7 +3039,6 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });
     payload.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
-    await reserveReconciliationCheckout(state.record);
     const ack = await log.append(payload);
     candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
     candidate.checkpointIncludesOutputReconciliation = false;
@@ -3351,7 +3140,6 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const ack = await journal(childId).append(payload);
     candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
     await publishProjection(candidate); remember(childId, candidate);
-    if (reservesCheckout(record)) await releaseCheckoutReservation(childId);
     return ack;
   });
   // Verified closure for a confined session that exited cleanly after hitting
@@ -3445,7 +3233,6 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const ack = await journal(childId).append(payload);
     candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
     await publishProjection(candidate); remember(childId, candidate);
-    if (reservesCheckout(record)) await releaseCheckoutReservation(childId);
     return ack;
   });
   api.verifyResumeAttemptFence = locked(async ({ childId, attemptId, expectedHistoryHead, allowPromptFailureEvidence = false }) => {
@@ -3457,7 +3244,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     }
     return verifyResumeAttemptFenceLocked(state, attemptId, { allowPromptFailureEvidence });
   });
-  api.settleInterruptedResumeForReplacement = withCheckoutReservations(locked(async ({
+  api.settleInterruptedResumeForReplacement = locked(async ({
     childId, parentTaskId, attemptId, expectedBinding, expectedHistoryHead, resumeDrainProof = null,
     allowHistoricalScopeDrain = false, sameBoot = null, confinedDrainVerified = false, verifyQuiescent,
   }) => {
@@ -3490,7 +3277,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     return legacy.settleInterruptedResumeForReplacement({
       childId, parentTaskId, attemptId, expectedBinding, scopeDigest, verifyQuiescent,
     });
-  }));
+  });
   api.appendEvidence = locked(async ({ childId, kind, ...body }) => {
     if (!['chunk','output-pending','turn-final','turn-failure','checkpoint','cleanup-proof','lease','lease-end','dispatch-operation','input-manifest','result-edition','target-binding','release-record','handoff-attempt','scope-gate','writer-job'].includes(kind)) throw journalError('INVALID_INPUT', 'Unknown evidence kind');
     if (kind === 'writer-job') validateWriterJobEvidence(body);

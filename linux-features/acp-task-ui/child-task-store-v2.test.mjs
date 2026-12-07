@@ -192,7 +192,7 @@ test("v2 steering projection retains the active target and drops an evicted targ
   assert.equal(steered.steeredTurnMessageId, undefined);
 });
 
-test('a settled steered turn does not keep an idle current-branch checkout reserved', async t => {
+test('a settled steered turn stays intact when another session uses the same checkout', async t => {
   const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
   const checkout = path.join(rootDir, 'checkout');
   await fs.mkdir(checkout);
@@ -1854,7 +1854,7 @@ test('a repeated read of a child that needs reconciliation does not walk the jou
     'a repeated read reuses the scan result instead of walking the journal again');
 });
 
-test('a current-branch rebaseline claim fences an active writer on the same checkout atomically', async t => {
+test('a resume claim and a new writer can share an active checkout', async t => {
   const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
   const checkout = path.join(rootDir, 'checkout');
   await fs.mkdir(checkout);
@@ -1867,10 +1867,6 @@ test('a current-branch rebaseline claim fences an active writer on the same chec
   await store.setStatus({ childId: sibling.childId, status: 'running' });
   const claim = extra => store.claimResume({ childId: prior.childId, parentTaskId: input.parentTaskId,
     expectedBinding: binding, sessionHomeChildId: prior.childId, actor: "codex", text: "", ...extra });
-  await assert.rejects(claim({ expectedCurrentCheckoutTarget: checkout }), { code: "RESUME_CHECKOUT_IN_USE" });
-  await assert.rejects(claim({}), { code: "RESUME_CHECKOUT_IN_USE" });
-  await store.setStatus({ childId: sibling.childId, status: "failed" });
-
   // An unrelated non-writer's tail is irrelevant to checkout admission.
   const unrelated = await store.create({ ...input, parentTaskId: "unrelated-conversation", targetMode: "read-only" });
   const unrelatedJournal = createChildJournal({ rootDir, childId: unrelated.childId });
@@ -1878,14 +1874,12 @@ test('a current-branch rebaseline claim fences an active writer on the same chec
   await fs.writeFile(path.join(rootDir, "history", unrelated.childId, "000000",
     String(tail.seq).padStart(12, "0") + ".json"), "invalid test frame");
 
-  // The claim's starting record now fences a fresh admission in reverse.
   const ok = await claim({ expectedCurrentCheckoutTarget: checkout });
   assert.ok(ok.attemptId);
-  await assert.rejects(createChildTaskStore({ rootDir }).create({ ...branched, parentTaskId: "fresh-conversation" }),
-    { code: "RESUME_CHECKOUT_IN_USE" });
+  assert.ok((await createChildTaskStore({ rootDir }).create({ ...branched, parentTaskId: "fresh-conversation" })).childId);
 });
 
-test('two concurrent current-branch claims for one checkout grant one writer', async t => {
+test('two distinct sessions can claim resume concurrently on one checkout', async t => {
   const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
   const checkout = path.join(rootDir, 'checkout');
   await fs.mkdir(checkout);
@@ -1902,49 +1896,8 @@ test('two concurrent current-branch claims for one checkout grant one writer', a
   const claim = (entry) => store.claimResume({ childId: entry.prior.childId, parentTaskId: input.parentTaskId,
     expectedBinding: entry.binding, sessionHomeChildId: entry.prior.childId, actor: 'codex', text: '',
     expectedCurrentCheckoutTarget: checkout });
-  const results = await Promise.allSettled([claim(a), claim(b)]);
-  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1,
-    'exactly one concurrent claim may fence the checkout');
-  assert.equal(results.filter(r => r.status === 'rejected' &&
-    r.reason?.code === 'RESUME_CHECKOUT_IN_USE').length, 1);
-});
-
-test('the checkout fence holds cancelling and trailing-slash writers', async t => {
-  const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
-  const checkout = path.join(rootDir, 'checkout');
-  await fs.mkdir(checkout);
-  const prior = await store.create({ ...input, targetMode: 'current-branch', target: checkout });
-  const binding = { sessionId: 'session', connectionId: 'first', provider: 'provider', model: 'model' };
-  await store.setBinding({ childId: prior.childId, ...binding });
-  await store.setStatus({ childId: prior.childId, status: 'failed' });
-  const claim = (target) => store.claimResume({ childId: prior.childId, parentTaskId: input.parentTaskId,
-    expectedBinding: binding, sessionHomeChildId: prior.childId, actor: 'codex', text: '',
-    expectedCurrentCheckoutTarget: target });
-  const cancelling = await store.create({ ...input, targetMode: 'current-branch', target: checkout });
-  await store.setStatus({ childId: cancelling.childId, status: 'cancelling' });
-  await assert.rejects(claim(checkout), { code: 'RESUME_CHECKOUT_IN_USE' });
-  await store.setStatus({ childId: cancelling.childId, status: 'reconciliation-required' });
-  await assert.rejects(claim(checkout), { code: 'RESUME_CHECKOUT_IN_USE' });
-  await store.setStatus({ childId: cancelling.childId, status: 'failed' });
-  const alias = await store.create({ ...input, targetMode: 'current-branch', target: `${checkout}/` });
-  await store.setStatus({ childId: alias.childId, status: 'running' });
-  await assert.rejects(claim(checkout), { code: 'RESUME_CHECKOUT_IN_USE' });
-  await store.setStatus({ childId: alias.childId, status: 'succeeded' });
-  const linked = path.join(rootDir, 'checkout-link');
-  await fs.symlink(checkout, linked);
-  const info = await fs.stat(checkout, { bigint: true });
-  const rootIdentity = `${info.dev}:${info.ino}`;
-  const symlinked = await store.create({ ...input, targetMode: 'current-branch', target: linked, projectRoot: linked,
-    currentCheckout: { checkoutPath: linked, rootIdentity, writerId: 'fixture-writer', headCommit: 'a'.repeat(40),
-      gitDirectory: linked, gitCommonDirectory: linked, gitEntryIdentity: rootIdentity,
-      gitDirectoryIdentity: rootIdentity, gitCommonIdentity: rootIdentity, linkedWorktree: false, gitEntrySha256: null } });
-  await store.setStatus({ childId: symlinked.childId, status: 'running' });
-  await assert.rejects(claim(checkout), error => error.code === 'RESUME_CHECKOUT_IN_USE');
-  const other = path.join(rootDir, 'other-checkout');
-  await fs.mkdir(other);
-  await fs.unlink(linked);
-  await fs.symlink(other, linked);
-  await assert.rejects(claim(checkout), error => error.code === 'RESUME_CHECKOUT_IN_USE');
+  const results = await Promise.all([claim(a), claim(b)]);
+  assert.ok(results.every(result => result.attemptId));
 });
 
 test('legacy resume creation proof rejects any later binding or dispatch operation', async t => {
@@ -2173,23 +2126,18 @@ test("a scope proof releases its lease between pages and refuses a moved journal
   await rejected;
 });
 
-test("checkout reservations survive startup crashes and fence a second process", async (t) => {
+test("a second process can start a session despite a stale checkout reservation index", async (t) => {
   const rootDir = await fixture(t);
   const checkout = path.join(rootDir, "checkout");
   await fs.mkdir(checkout);
   const args = { ...input, targetMode: "current-branch", target: checkout };
-  const interrupted = createChildTaskStore({ rootDir, fault(point) {
-    if (point === "checkout-reservation-published") throw Object.assign(Error("simulated startup crash"), { code: "EIO" });
-  } });
-  await assert.rejects(interrupted.create(args), { code: "EIO" });
-
   const writer = createChildTaskStore({ rootDir });
   const first = await writer.create(args);
+  await fs.writeFile(path.join(rootDir, "checkout-reservations.json"), "stale index from an older build");
   const code = `
     import { createChildTaskStore } from ${JSON.stringify(storeModuleURL)};
     const store = createChildTaskStore({ rootDir: process.argv[1] });
-    try { await store.create(JSON.parse(process.argv[2])); }
-    catch (error) { if (error.code === "RESUME_CHECKOUT_IN_USE") process.exitCode = 17; else throw error; }
+    await store.create(JSON.parse(process.argv[2]));
   `;
   const peer = spawn(process.execPath, ["--input-type=module", "-e", code, rootDir,
     JSON.stringify({ ...args, parentTaskId: "other-conversation" })], { stdio: "ignore" });
@@ -2197,14 +2145,14 @@ test("checkout reservations survive startup crashes and fence a second process",
     peer.once("error", reject);
     peer.once("close", resolve);
   });
-  assert.equal(exit, 17);
+  assert.equal(exit, 0);
 
   await writer.setStatus({ childId: first.childId, status: "cancelled" });
   const next = await createChildTaskStore({ rootDir }).create({ ...args, parentTaskId: "other-conversation" });
   assert.ok(next.childId);
 });
 
-test("checkout index bootstrap uses an assigned plain folder's verified directory identity", async (t) => {
+test("new sessions can use a replacement folder while prior sessions keep their original identity", async (t) => {
   const rootDir = await fixture(t);
   const folder = path.join(rootDir, "plain-folder");
   const checkout = path.join(rootDir, "unrelated-checkout");
@@ -2220,10 +2168,10 @@ test("checkout index bootstrap uses an assigned plain folder's verified director
   assert.ok((await store.create(args)).childId);
   await assert.rejects(fs.lstat(path.join(rootDir, "history", original.childId)), { code: "ENOENT" });
 
-  // Replacing the path cannot bypass the old writer's path reservation.
+  // A fresh session can target the replacement without acquiring the original session's directory identity.
   await fs.rename(folder, path.join(rootDir, "retained-folder"));
   await fs.mkdir(folder);
-  await assert.rejects(store.create({ ...args, target: folder }), { code: "RESUME_CHECKOUT_IN_USE" });
+  assert.ok((await store.create({ ...args, target: folder })).childId);
   await store.setStatus({ childId: original.childId, status: "cancelled" });
   assert.ok((await store.create({ ...args, target: folder })).childId);
 });

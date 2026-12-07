@@ -2570,56 +2570,94 @@ test('a cancelled current-checkout session reopens after an observed EMPTY_RESUL
   assert.equal(fx.starts.filter(start => start.resumed).length, 1);
 });
 
-test('trusted main-checkout sessions can both reopen while idle and reserve the checkout only during prompts', { timeout: 60_000 }, async t => {
-  const fx = await fixture(t, { trustedHost: true, currentBranch: true });
+test('a trusted main-checkout session can reopen and run while another session is active', { timeout: 60_000 },
+  t => exerciseSharedCheckout(t, true));
+
+test('a sandboxed main-checkout session can reopen and run while another session is active', { timeout: 60_000 },
+  t => exerciseSharedCheckout(t, false));
+
+async function exerciseSharedCheckout(t, trustedHost) {
+  const fx = await fixture(t, { trustedHost, currentBranch: true,
+    nativeOnlyCurrentBranch: !trustedHost, writableRoles: trustedHost ? [] : ['architect'] });
   if (!fx) return;
   const assignment = { targetMode: 'current-branch', acknowledgedDirectBranch: true,
-    councilRole: undefined, phaseId: undefined, sourceRevision: undefined, writeScope: { prefixes: ['scoped'] } };
-  fx.sendHooks.deepseek = async () => ({
-    turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false, messages: [],
-    terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR' },
-  });
+    councilRole: trustedHost ? undefined : 'architect', phaseId: trustedHost ? undefined : 'review',
+    sourceRevision: trustedHost ? undefined : fx.head, writeScope: { prefixes: ['scoped'] } };
+  const delivered = [];
+  fx.sendHooks.deepseek = async req => {
+    delivered.push(req.text);
+    return {
+      turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false, messages: [],
+      terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR' },
+    };
+  };
   const first = await fx.send({ ...assignment, intentId: 'trusted-idle-first' });
   const second = await fx.send({ ...assignment, intentId: 'trusted-idle-second' });
   assert.equal(first.body?.status, 'failed');
   assert.equal(second.body?.status, 'failed');
   const children = [first.body.childId, second.body.childId];
   fx.sendHooks.deepseek = async () => assert.fail('prompt-free resume reached the provider prompt');
-  for (const childId of children) {
-    const reopened = await fx.resume(childId);
-    assert.ok(reopened.ok, /^[a-z_]+$/.test(reopened.body?.code ?? '') ? reopened.body.code : 'resume refused');
-    assert.equal(reopened.body.resumed, true);
-  }
-  assert.equal(fx.starts.filter(start => start.resumed).length, 2);
+  const firstResume = await fx.resume(children[0]);
+  assert.ok(firstResume.ok);
+  assert.equal(firstResume.body.resumed, true);
+  assert.equal(delivered.length, 2, 'prompt-free resume does not dispatch the note');
 
-  let entered, release;
-  const active = new Promise(resolve => { entered = resolve; });
+  let enteredFirst, enteredSecond, release;
+  const firstActive = new Promise(resolve => { enteredFirst = resolve; });
+  const secondActive = new Promise(resolve => { enteredSecond = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
   t.after(release);
-  fx.sendHooks.deepseek = async () => {
-    entered();
+  fx.sendHooks.deepseek = async req => {
+    delivered.push(req.text);
+    if (req.childId === children[0]) enteredFirst();
+    else if (req.childId === children[1]) enteredSecond();
+    else assert.fail('Unexpected continuation target');
     await gate;
     return { turnComplete: true, sessionClosed: false, sessionRetained: true,
       nextJobId: `next-${randomUUID()}`, messages: [] };
   };
-  const pending = fx.send({ ...assignment, childId: children[0], intentId: 'trusted-idle-first-follow-up' });
-  await Promise.race([active, pending.then(() => assert.fail('the first prompt did not reach the adapter'))]);
-  const secondPrompt = { ...assignment, childId: children[1], intentId: 'trusted-idle-second-follow-up' };
+  const firstSend = fx.send({ ...assignment, childId: children[0], intentId: 'first-concurrent-checkout-send' });
+  let secondSend;
   try {
-    const busy = await fx.send(secondPrompt);
-    assert.equal(busy.body?.code, 'checkout_writer_busy');
-    assert.equal(busy.body?.delivery, 'not-dispatched');
+    await Promise.race([firstActive, firstSend.then(() => assert.fail('First follow-up did not reach the adapter'))]);
+    const resumed = await fx.resume(children[1]);
+    assert.ok(resumed.ok, /^[a-z_]+$/.test(resumed.body?.code ?? '') ? resumed.body.code : 'resume refused');
+    assert.equal(resumed.body.resumed, true);
+    assert.equal(delivered.length, 3, 'reopening during an active prompt does not send a second prompt');
+    secondSend = fx.send({ ...assignment, childId: children[1], intentId: 'second-concurrent-checkout-send' });
+    await Promise.race([secondActive, secondSend.then(() => assert.fail('Second follow-up did not reach the adapter'))]);
   } finally { release(); }
-  assert.ok((await pending).ok);
-  const continued = await fx.send({ ...secondPrompt, intentId: 'trusted-idle-second-after-release' });
-  assert.ok(continued.ok, /^[a-z_]+$/.test(continued.body?.code ?? '') ? continued.body.code : 'follow-up refused');
+  assert.ok((await firstSend).ok);
+  assert.ok((await secondSend).ok);
+  assert.equal(delivered.length, 4);
+  for (const prompt of delivered) {
+    assert.equal(prompt.split('\n\nShared checkout:').length, 2);
+    assert.ok(prompt.includes('preserve them'));
+    assert.ok(prompt.includes('Focus on your assigned files'));
+  }
+  // Slash commands reach the provider verbatim: appending the note would
+  // break exact /compact detection and rewrite arbitrary command arguments.
+  fx.sendHooks.deepseek = async req => {
+    delivered.push(req.text);
+    return { turnComplete: true, sessionClosed: false, sessionRetained: true,
+      nextJobId: `next-${randomUUID()}`, messages: [] };
+  };
+  const compact = await fx.send({ ...assignment, childId: children[0],
+    intentId: 'verbatim-compact-send', message: '/compact' });
+  assert.ok(compact.ok, /^[a-z_]+$/.test(compact.body?.code ?? '') ? compact.body.code : 'verbatim /compact refused');
+  const command = await fx.send({ ...assignment, childId: children[1],
+    intentId: 'verbatim-command-send', message: '/review src/app.js --focus correctness' });
+  assert.ok(command.ok, /^[a-z_]+$/.test(command.body?.code ?? '') ? command.body.code : 'verbatim command refused');
+  assert.deepEqual(delivered.slice(4),
+    ['/compact', '/review src/app.js --focus correctness']);
   const store = createChildTaskStore({ rootDir: fx.rootDir });
   for (const childId of children) {
     const { child } = await store.read({ childId });
     assert.equal(child.status, 'running');
     assert.equal(child.progress.status, 'idle');
+    assert.ok(child.messages.every(message => !message.text.includes('Shared checkout:')));
   }
-});
+}
 
 test('a retained current-checkout EMPTY_RESULT retries twice at 30 and 60 seconds without replay', { timeout: 60_000 }, async t => {
   const { fx, prompts, waiting, childId, bound, message } = await emptyResultBackoffFixture(t);

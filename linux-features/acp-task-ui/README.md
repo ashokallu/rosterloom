@@ -104,6 +104,13 @@ need the original workspace; confined sessions need their saved home. Completed
 bound sessions retain that home, but previously removed homes cannot be
 reconstructed. MiMo cannot resume.
 
+Sandboxed and trusted full-host sessions configured to edit the current checkout
+can reopen and run concurrently on that checkout. Desktop checks each outgoing
+prompt's recorded target and reminds current-checkout agents to preserve others'
+edits and report conflicts that affect their assignment. A prompt-free resume
+sends the reminder with the next ordinary prompt. Slash commands are sent
+verbatim.
+
 After a host restart, a retained `running` or `starting` session whose live
 connection cannot be verified is shown as **Saved · connection unverified**
 rather than as open, idle or waiting. The activity summary counts such rows

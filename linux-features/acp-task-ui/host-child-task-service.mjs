@@ -273,6 +273,25 @@ const STATUS_FAILED = "failed";
 const STATUS_CANCELLED = "cancelled";
 const STATUS_RECONCILIATION_REQUIRED = "reconciliation-required";
 
+const SHARED_CHECKOUT_NOTE = "Shared checkout: other agents and the user may edit this checkout concurrently. " +
+  "Expect unrelated changes and preserve them. Focus on your assigned files, reread them before editing, " +
+  "and raise a conflict only if concurrent edits interfere with your task. Do not revert or overwrite others' work.";
+
+// Slash commands are provider commands, not prose: appending the note would
+// change their arguments and break exact-command detection (trimmed text
+// literally "/compact" in scripts/acp/core.mjs and the Muse adapter). Match
+// the catalog name syntax in host-slash-commands.mjs at the start of the
+// trimmed prompt: "/" plus a command name, then end of input or whitespace
+// before any arguments. Commands are preserved verbatim; normal prompts get
+// exactly one note.
+const SLASH_COMMAND_PATTERN = /^\/[A-Za-z0-9][A-Za-z0-9._-]*(?:\s|$)/u;
+
+function providerPromptText(message, targetMode) {
+  if (targetMode !== "current-branch") return message;
+  if (typeof message === "string" && SLASH_COMMAND_PATTERN.test(message.trim())) return message;
+  return `${message}\n\n${SHARED_CHECKOUT_NOTE}`;
+}
+
 // A writer resume needs an active worktree record with a recorded path. The
 // lifecycle check mirrors worktreeReconciled in host-recovery-policy.mjs.
 const isActiveWorktreeRecord = (worktree) => worktree !== null && typeof worktree === "object" &&
@@ -4937,7 +4956,7 @@ export function createAcpChildTaskHost(options = {}) {
         sessionId: live.sessionId,
         jobId,
         messageId,
-        text: request.message,
+        text: providerPromptText(request.message, child.targetMode),
         targetMode: child.targetMode,
         target: child.target,
         assertPromptRouteNotPaused: async () => {
@@ -5508,9 +5527,8 @@ export function createAcpChildTaskHost(options = {}) {
     });
   }
 
-  // A temporary peer checkout reservation is proven non-contact (the store
-  // refused before journaling this message). Hold the head, keep the tail
-  // queued behind it, and re-arm the same message/intent identity on a wake.
+  // Older builds could persist a checkout-busy hold before provider contact.
+  // Re-arm that exact message only when its session and authority are still valid.
   async function reArmCheckoutBusyQueueHead(childId, item) {
     if (item?.workspaceHold?.schema !== 1 || item.workspaceHold.code !== "checkout_writer_busy" ||
         item.delivery !== "not-dispatched" || item.restartRehydrated ||
@@ -5889,24 +5907,6 @@ export function createAcpChildTaskHost(options = {}) {
             await failFollowUpQueue(childId, "an earlier queued follow-up could not be marked as held");
             break;
           }
-          await withFollowUpQueueLock(childId, async () => {
-            const queue = followUpQueues.get(childId) ?? [];
-            followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
-          });
-          break;
-        } else if (result?.code === "checkout_writer_busy" && result?.delivery === "not-dispatched" &&
-            item.request.dispatchState?.attempted !== true) {
-          // Proven pre-contact peer contention: hold the head durably, keep
-          // the tail queued in FIFO order, and wake on the peer's settlement
-          // or the next idle boundary. No provider contact occurred.
-          try { await markWorkspaceHold(result.error, "checkout_writer_busy"); }
-          catch (persistError) {
-            await failQueuedFollowUp(item, "the checkout-busy hold could not be persisted; it was not dispatched: " + errorMessage(persistError), "not-dispatched");
-            break;
-          }
-          item.state = "held"; item.reason = result.error; item.startedAt = null; item.delivery = "not-dispatched";
-          item.position = 0;
-          updateFollowUp(item);
           await withFollowUpQueueLock(childId, async () => {
             const queue = followUpQueues.get(childId) ?? [];
             followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
@@ -7039,8 +7039,6 @@ export function createAcpChildTaskHost(options = {}) {
         // A scope/custody hold, a checkout-busy refusal, a workspace hold or
         // a reconciliation-required receipt is held even when it also carries
         // an observed empty reply or an ok:true envelope.
-        if (receipt?.code === "checkout_writer_busy" && receipt?.delivery === "not-dispatched")
-          return { outcome: "held", reason: "checkout-writer-busy" };
         if (receipt?.code === "resume_scope_unavailable" ||
             receipt?.code === "resume_workspace_custody_unverified" ||
             receipt?.code === "intent-held")
@@ -18199,9 +18197,6 @@ export function createAcpChildTaskHost(options = {}) {
         ...(request.workspaceRepairCheck || request.originCallId === null ? {} : { sourceCallId: request.originCallId }),
       });
     } catch (error) {
-      if (error?.code === "RESUME_CHECKOUT_IN_USE")
-        return fail("another session has an active prompt in this checkout. Wait for that prompt to settle before sending here",
-          { code: "checkout_writer_busy", delivery: "not-dispatched" });
       return fail("the message could not be persisted: " + errorMessage(error));
     }
     if (cancellingChildren.has(child.childId) || reconciliationRequired.has(child.childId) ||
@@ -18447,7 +18442,7 @@ export function createAcpChildTaskHost(options = {}) {
         target: child.target,
         ...(child.targetMode === "current-branch"
           ? { verifyCurrentCheckout: currentCheckoutVerifier(request, child.childId) } : {}),
-        text: request.message,
+        text: providerPromptText(request.message, child.targetMode),
         assertPromptRouteNotPaused: async () => {
           const staleAtContact = await prepareRetainedWorkspace(request, child, { allowRefresh: false });
           if (staleAtContact) throw Object.assign(new Error(staleAtContact.error), { code: staleAtContact.code });
@@ -19095,12 +19090,8 @@ export function createAcpChildTaskHost(options = {}) {
         return fail("the saved scope changed before the resume claim",
           { code: "resume_scope_unavailable", delivery: "not-dispatched" });
       }
-      if (error?.code === "RESUME_CHECKOUT_IN_USE") {
-        return fail("the current checkout is in use. Recheck after the active prompt or session recovery settles",
-          { code: "resume_checkout_unavailable", delivery: "not-dispatched" });
-      }
       if (error?.code === "RESUME_CHECKOUT_UNAVAILABLE") {
-        return fail("the current checkout writer inventory is unavailable",
+        return fail("the saved current checkout target could not be verified",
           { code: "resume_checkout_unavailable", delivery: "not-dispatched" });
       }
       if (error?.code === "RESUME_HOME_IN_USE" || error?.code === "RESUME_PRIOR_CHANGED" || error?.code === "RESUME_HOME_UNAVAILABLE") {
@@ -21157,7 +21148,7 @@ export function createAcpChildTaskHost(options = {}) {
         target: resolvedTarget,
         ...(request.targetMode === "current-branch"
           ? { verifyCurrentCheckout: currentCheckoutVerifier(request, childId) } : {}),
-        text: request.message,
+        text: providerPromptText(request.message, request.targetMode),
         assertPromptRouteNotPaused: async () => {
           if (sameRetainedResume) {
             const resumed = (await store.read({ childId })).child;
@@ -22923,8 +22914,7 @@ export function createAcpChildTaskHost(options = {}) {
         // "not-dispatched" without a current-dispatcher no-contact proof.
         if (transferLedger && typeof transferLedger.readSendIntent === "function" &&
             !(request.fromFollowUpQueue &&
-              (workspaceFollowUpHeld(sendResult) ||
-                (sendResult?.code === "checkout_writer_busy" && sendResult?.delivery === "not-dispatched")) &&
+              workspaceFollowUpHeld(sendResult) &&
               !dispatchState.attempted && request.sendIntent.contactPossible !== true))
           await settleFailedSendIntent({ transferLedger, parentTaskId: request.parentTaskId,
             intentId: request.intentId, sendResult, attempted: dispatchState.attempted,
