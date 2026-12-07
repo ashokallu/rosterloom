@@ -8022,7 +8022,7 @@ function acpTaskInlineFactory() {
     if (result.code === "resume_tuple_mismatch" || result.code === "process_access_mismatch")
       return "Resume was blocked by the current project's agent or access selection. Check the saved session's original target and access mode.";
     if (result.code === "resume_checkout_unavailable" && /active writer/.test(result.error))
-      return "Another session is writing to the current checkout. Wait for it to settle, then use Retry check.";
+      return "Another writable session holds this checkout, even while idle. Keep it open and check eligibility again after active work finishes.";
     if (result.code === "resume_checkout_changed")
       return "The current checkout no longer matches the saved session. Verify its branch and repository before retrying.";
     if (result.code === "resume_scope_unavailable")

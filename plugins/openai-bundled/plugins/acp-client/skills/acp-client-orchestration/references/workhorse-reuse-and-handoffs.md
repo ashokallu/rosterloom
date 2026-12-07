@@ -118,6 +118,9 @@ through `acp_send_child_task` with that exact `child_id`, a unique
 required write scope. The active prompt keeps running. Busy status alone is
 expected and is never a reason to defer the send or create a new child.
 
+For a follow-up to a different writer on the same current checkout, follow
+[shared checkout scheduling](dispatch-and-acceptance.md#schedule-writers-on-the-same-current-checkout).
+
 Verify a queued receipt and retain its message ID. Call
 `acp_manage_queued_followup` with `action: "read"` and that exact child and
 message ID to verify the queue state or local dispatch, then read the exact

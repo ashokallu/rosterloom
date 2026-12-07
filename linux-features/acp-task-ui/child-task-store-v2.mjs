@@ -2883,7 +2883,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     return { ...body, childId };
   }
 
-  api.readScopeRefusalChain = async ({ childId, scopeOperation }) => {
+  api.readScopeRefusalChain = async ({ childId, scopeOperation, allowHeldResponseObserved = false }) => {
     const state = await scopeProofSnapshot(childId);
     // Current-branch has no target-binding anchor. Its newest settled
     // operation is eligible for proof only if every later attempt was refused.
@@ -2900,7 +2900,27 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       }
       later.push(operation);
     }
-    if (anchor === null || !await scopeProofHeadMatches({ childId, head: state.head })) return null;
+    if (anchor === null) {
+      // A held operation can prove its original scope for an explicit
+      // prompt-free resume without settling its delivery. Require the complete
+      // sequence for the child's sole operation, with no later attempts.
+      if (!allowHeldResponseObserved || scopeOperation !== undefined || later.length !== 3) return null;
+      const [held, invoked, preparing] = later;
+      const { intentId, operationId, promptMessageId, requestDigest } = held;
+      if (held.state !== 'held' || held.delivery !== 'response-observed' ||
+          held.noTransportRefusal === true ||
+          !validScopeOperation({ intentId, operationId, promptMessageId, requestDigest }) ||
+          invoked.state !== 'prompt-invoked' || invoked.delivery !== 'invoked-unconfirmed' ||
+          !sameScopeOperation(invoked, held) ||
+          preparing.state !== 'preparing' || preparing.delivery !== 'not-dispatched' ||
+          preparing.intentId !== held.intentId || preparing.operationId !== held.operationId ||
+          preparing.requestDigest !== held.requestDigest ||
+          (preparing.promptMessageId != null && preparing.promptMessageId !== held.promptMessageId) ||
+          later.some(frame => frame.parentTaskId !== held.parentTaskId) ||
+          !await scopeProofHeadMatches({ childId, head: state.head })) return null;
+      return { operation: held, refusals: [], head: state.head, heldResponseObserved: true };
+    }
+    if (!await scopeProofHeadMatches({ childId, head: state.head })) return null;
     if (!later.length) return scopeOperation === undefined ? { operation: anchor, refusals: [], head: state.head } : null;
     const refusals = [];
     let current = null;

@@ -591,6 +591,31 @@ test("opening the section, regrouping, changing turns and quiet polling read, ve
   assert.deepEqual(measure(), baseline, "a quiet poll verifies nothing");
 });
 
+test("a checkout reservation explains why an idle writable session blocks another resume", async () => {
+  const [childId] = childIds(1);
+  const f = fixture({
+    childCount: 1,
+    ...RESUMABLE,
+    sendResult: {
+      ok: false,
+      code: "resume_checkout_unavailable",
+      delivery: "not-dispatched",
+      error: "the current checkout has an active writer",
+    },
+  });
+  await flush();
+  await openResumeSection(f);
+  checkButton(f).fire("click");
+  await flush(40);
+  await selectSessions(f, [childId]);
+  batchButton(f, /^Resume selected/).fire("click");
+  await flush(40);
+
+  assert.match(resumeRowReason(f, childId), /holds this checkout, even while idle/);
+  assert.match(resumeRowReason(f, childId), /Keep it open/);
+  assert.equal(f.bridge.sends.length, 1);
+});
+
 test("Check eligibility is the only trigger: valid rows are selectable pre-check, Resume waits for verification, and reads stay exact", async () => {
   const f = fixture({ childCount: 3, ...RESUMABLE });
   const reads = recordReads(f);

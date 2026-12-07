@@ -19,6 +19,21 @@ dependent phases. Retain receipts, read every result before dependent work, then
 obtain required verdicts or hold the affected assignment. Never end between
 dispatches or merely because a reply is pending.
 
+### Schedule writers on the same current checkout
+
+Keep idle sandboxed ACP sessions open. Before opening, resuming, or
+following up with a different writer on the same checkout, wait for its
+other writers to be idle. Check the exact active and queued prompts, and
+reconcile unconfirmed delivery or cleanup before moving to the next
+writer. While one writer is working, hold follow-ups for the others
+instead of queuing them to start independently.
+
+Recheck the host's checkout admission after the active work settles.
+An idle prompt does not prove the host has released the checkout. If
+the host still holds the next writer, keep that assignment pending and
+preserve the existing sessions. Never cancel, close, or replace one
+solely to free a checkout reservation.
+
 ## Image evidence handoff
 
 Bind each relevant owner-supplied image to the assignment that needs it.

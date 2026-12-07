@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { assertReusedMountBeforeSpawn } from '../../scripts/acp/stdio-transport.mjs';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { captureRetainedWorktreeStateDigest } from './host-checkout-reuse.mjs';
-import { createAcpChildTaskHost, recoverDispatchScopePublication, replayContactedSendIntent, resumeScopeDispatchProven,
+import { createAcpChildTaskHost, heldCurrentBranchResumeScopeProven, recoverDispatchScopePublication, replayContactedSendIntent, resumeScopeDispatchProven,
   scopeRefusalProven, terminalDispatchAck } from './host-child-task-service.mjs';
 import { declaredFieldDigests, normalizeWriteScope, requestDigest } from './host-release-contracts.mjs';
 import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
@@ -243,7 +243,8 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
         }
         if (trustedHost) return openTrusted(req, seat, `session-${req.childId}`);
         return { sessionId: `session-${req.childId}`, jobId: `job-${req.childId}`,
-          connectionId: `connection-${req.childId}`, provider: 'fixture', model: seat.model, ...writerScope(req) };
+          connectionId: `connection-${req.childId}`, provider: 'fixture', model: seat.model,
+          ...(req.worktree ? writerScope(req) : {}) };
       },
       resumeSession: async req => {
         starts.push({ kind: seat.agent, childId: req.childId, target: req.target, resumed: true });
@@ -254,7 +255,7 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
           resumedFromSessionId: req.sessionId };
         return { sessionId: req.sessionId, resumed: true, resumedFromSessionId: req.sessionId,
           jobId: `resume-job-${randomUUID()}`, connectionId: `resume-connection-${randomUUID()}`,
-          provider: 'fixture', model: seat.model, ...writerScope(req) };
+          provider: 'fixture', model: seat.model, ...(req.worktree ? writerScope(req) : {}) };
       },
       sendMessage: async req => {
         const custom = sendHooks[seat.agent] ? await sendHooks[seat.agent](req) : null;
@@ -316,7 +317,8 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
       threadId: 'parent', turnId: 'turn', callId, arguments: currentBranch && input.action === 'send'
         ? { action: input.action, child_id: input.childId, message: input.message }
         : tool === 'acp_send_child_task'
-        ? (currentBranch
+        ? (input.resumeChildId != null ? { resume_child_id: input.resumeChildId, message: input.message }
+          : currentBranch
           ? { target_mode: 'current-branch', write_scope: input.writeScope, intent_id: input.intentId }
           : { target_mode: 'isolated-worktree', council_role: 'workhorse' })
         : { transfer_id: input.transferId, intent_id: input.intentId, write_scope: input.writeScope } } };
@@ -332,6 +334,8 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
     effortId: 'high', message: 'Write', targetMode: 'isolated-worktree', councilRole: 'workhorse',
     phaseId: 'source', sourceRevision: head, writeScope: { prefixes: ['src'] }, ...overrides },
   (params, origin) => host.nativeSend(params, origin));
+  const resume = resumeChildId => nativeCall('acp_send_child_task', { resumeChildId, message: '' },
+    (params, origin) => host.nativeSend(params, origin));
   const dispatch = (transferId, intentId) => nativeCall('acp_dispatch_child_transfer',
     { transferId, intentId, writeScope: { prefixes: ['src'] } },
     (params, origin) => host.nativeDispatchTransfer(params, origin));
@@ -359,7 +363,7 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
   const autopilot = childId => nativeCall('acp_autopilot', { action: 'send', childId,
     message: 'Continue the existing scoped work.' },
   (params, origin) => host.nativeAutopilot(params, origin));
-  return { refreshModels, readIntent, missingScopeEvidence, get host() { return host; }, rootDir, source, selection, enableAutopilot, autopilot, agentConfig: tuples.get('deepseek'), get head() { return head; }, send, dispatch, sendHooks, starts, closed,
+  return { refreshModels, readIntent, missingScopeEvidence, get host() { return host; }, rootDir, source, selection, enableAutopilot, autopilot, agentConfig: tuples.get('deepseek'), get head() { return head; }, send, resume, dispatch, sendHooks, starts, closed,
     holdTrustedRoute(routeId) {
       const route = routes.get(routeId);
       routes.register(route.kind, { routeId, accessModes: route.accessModes,
@@ -2422,6 +2426,140 @@ test('resume scope transport proof refuses unconfirmed invocation and ledger-bef
   assert.equal(resumeScopeDispatchProven(operation, { ...intent, held: true, executable: false }, ids), false);
   assert.equal(resumeScopeDispatchProven(operation, { ...intent, contactPossible: false }, ids), false);
   assert.equal(resumeScopeDispatchProven(operation, { ...intent, promptMessageId: 'different-prompt' }, ids), false);
+});
+
+test('held current-branch resume scope proof accepts the exact held shape and refuses uncertainty variants', () => {
+  const scope = normalizeWriteScope({ prefixes: ['src'] });
+  const fieldDigests = declaredFieldDigests({ writeScope: scope });
+  const ids = { parentTaskId: 'held-proof-parent', childId: 'held-proof-child', scope };
+  const operation = { schema: 1, parentTaskId: ids.parentTaskId, childId: ids.childId,
+    intentId: 'held-proof-intent', operationId: 'held-proof-operation', promptMessageId: 'held-proof-prompt',
+    requestDigest: requestDigest(fieldDigests), state: 'held', delivery: 'response-observed' };
+  const intent = { ...operation, fieldDigests, state: 'held', held: true, executable: false, contactPossible: true,
+    scopePublicationPending: false, fenceHold: false,
+    targetReceipt: { mode: 'current-branch', writeScope: scope, currentCheckout: { checkoutPath: '/fixture' } },
+    receipt: { ok: false, childId: ids.childId, intentId: operation.intentId, delivery: 'uncertain' } };
+  assert.equal(heldCurrentBranchResumeScopeProven(operation, intent, ids), true);
+  // The general settled proof still rejects this held shape.
+  assert.equal(resumeScopeDispatchProven(operation, intent, ids), false);
+  // Negative uncertainty: no post-invocation rank, a positive receipt, a
+  // scope mismatch, or an unresolved receipt all stay unproven.
+  const invoked = { ...operation, delivery: 'invoked-unconfirmed' };
+  assert.equal(heldCurrentBranchResumeScopeProven(invoked, { ...intent, ...invoked }, ids), false);
+  assert.equal(heldCurrentBranchResumeScopeProven(operation,
+    { ...intent, receipt: { ok: true, childId: ids.childId, intentId: operation.intentId, delivery: 'response-observed' } }, ids), false);
+  assert.equal(heldCurrentBranchResumeScopeProven(operation, intent,
+    { ...ids, scope: normalizeWriteScope({ prefixes: ['other'] }) }), false);
+  assert.equal(heldCurrentBranchResumeScopeProven(operation,
+    { ...intent, receipt: { ...intent.receipt, intentDeliveryUnresolved: true } }, ids), false);
+  assert.equal(heldCurrentBranchResumeScopeProven(operation,
+    { ...intent, scopePublicationPending: true }, ids), false);
+});
+
+for (const [route, trustedHost] of [['the trusted owner panel', true], ['the sandboxed native tool', false]]) {
+  test(`a prompt-free current-branch resume recovers a held response-observed writer via ${route} without replaying its prompt`, { timeout: 60_000 }, async t => {
+    const fx = await fixture(t, { trustedHost, currentBranch: true });
+    if (!fx) return;
+    const scope = { prefixes: ['scoped'] };
+    fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
+      sessionRetained: false, messages: [{ actor: 'agent', messageId: 'held-partial', text: 'partial work' }],
+      terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE',
+        reason: trustedHost ? 'TRANSPORT_LOST' : 'REMOTE_ERROR' } });
+    const failed = await fx.send({ targetMode: 'current-branch', acknowledgedDirectBranch: true,
+      councilRole: undefined, phaseId: undefined, sourceRevision: undefined, writeScope: scope,
+      message: 'Write then stop' });
+    assert.equal(failed.ok, false);
+    const refusalCode = /^[a-z_]{3,70}$/.test(failed.body?.code ?? '') ? failed.body.code : 'no-code';
+    assert.equal(failed.body?.status, 'failed', refusalCode);
+    const childId = failed.body.childId;
+    const store = createChildTaskStore({ rootDir: fx.rootDir });
+    const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+    const operation = await store.readContract({ childId, kind: 'dispatch-operation' });
+    const intent = await ledger.readSendIntent(fx.selection.conversationId, operation.intentId);
+    // The observed durable shape: one held operation at response-observed, a
+    // held contact-possible intent with no pending scope publication, the
+    // original target receipt, and a terminal failure receipt whose delivery
+    // is uncertain rather than a positive delivery decision.
+    assert.equal(operation.state, 'held');
+    assert.equal(operation.delivery, 'response-observed');
+    assert.equal(intent.state, 'held');
+    assert.equal(intent.delivery, 'response-observed');
+    assert.equal(intent.contactPossible, true);
+    assert.equal(intent.scopePublicationPending, false);
+    assert.deepEqual(intent.targetReceipt.writeScope, normalizeWriteScope(scope));
+    assert.equal(intent.receipt?.ok, false);
+    assert.equal(intent.receipt?.delivery, 'uncertain');
+    const chain = await store.readScopeRefusalChain({ childId, allowHeldResponseObserved: true });
+    assert.ok(chain?.heldResponseObserved === true && chain.operation.operationId === operation.operationId);
+    let promptsDuringResume = 0;
+    fx.sendHooks.deepseek = async () => {
+      promptsDuringResume++;
+      throw new Error('prompt-free resume called the adapter prompt');
+    };
+    await fx.restartWithoutReleaseRoute();
+    const request = { conversationId: fx.selection.conversationId, agentKind: SOURCE.agent,
+      agentConfig: fx.agentConfig, targetMode: 'current-branch', sourceCheckout: fx.source,
+      acknowledgedDirectBranch: true, resumeChildId: childId, message: '' };
+    const startsBefore = fx.starts.length;
+    let resumed;
+    if (trustedHost) {
+      const approval = await fx.host.commitOwnerDirectSend(request);
+      assert.ok(approval.ok, approval.error);
+      assert.ok(approval.ok, approval.error);
+      resumed = await fx.host.send({ ...request, ownerDirectToken: approval.json.ownerDirectToken });
+    } else {
+      const result = await fx.resume(childId);
+      resumed = { ok: result.ok, json: result.body, error: result.body.error };
+    }
+    assert.ok(resumed.ok, resumed.error);
+    assert.equal(resumed.json.resumed, true);
+    assert.equal(fx.starts.filter(start => start.resumed).length, 1, 'resume reopens the saved session once');
+    assert.ok(fx.starts.length > startsBefore);
+    assert.equal(promptsDuringResume, 0);
+    fx.sendHooks.deepseek = null;
+    // A continuation still carries the original scope, proving it was recovered
+    // from the held intent rather than restated by the caller.
+    assert.ok(fx.enableAutopilot().ok);
+    const continued = await fx.autopilot(childId);
+    assert.ok(continued.ok, continued.body?.error);
+    const nextOperation = await store.readContract({ childId, kind: 'dispatch-operation' });
+    const nextIntent = await ledger.readSendIntent(fx.selection.conversationId, nextOperation.intentId);
+    assert.deepEqual(nextIntent.targetReceipt.writeScope, normalizeWriteScope(scope));
+  });
+}
+
+test('a prompt-free current-branch resume refuses a held writer without post-invocation delivery', { timeout: 60_000 }, async t => {
+  const fx = await fixture(t, { trustedHost: true, currentBranch: true });
+  if (!fx) return;
+  fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
+    sessionRetained: false, messages: [],
+    terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
+  const failed = await fx.send({ targetMode: 'current-branch', acknowledgedDirectBranch: true,
+    councilRole: undefined, phaseId: undefined, sourceRevision: undefined, writeScope: { prefixes: ['scoped'] },
+    message: 'Write then stop' });
+  assert.equal(failed.ok, false);
+  const childId = failed.body.childId;
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  const operation = await store.readContract({ childId, kind: 'dispatch-operation' });
+  // Force the negative uncertainty shape: the newest durable frame is held
+  // only at invoked-unconfirmed, so no response-observed proof exists.
+  await store.appendEvidence({ childId, kind: 'dispatch-operation', schema: operation.schema,
+    parentTaskId: fx.selection.conversationId, intentId: operation.intentId, operationId: operation.operationId,
+    promptMessageId: operation.promptMessageId, requestDigest: operation.requestDigest,
+    inputsDigest: operation.inputsDigest ?? null, state: 'held', delivery: 'invoked-unconfirmed' });
+  assert.equal(await store.readScopeRefusalChain({ childId }), null);
+  fx.sendHooks.deepseek = null;
+  await fx.restartWithoutReleaseRoute();
+  const request = { conversationId: fx.selection.conversationId, agentKind: SOURCE.agent,
+    agentConfig: fx.agentConfig, targetMode: 'current-branch', sourceCheckout: fx.source,
+    acknowledgedDirectBranch: true, resumeChildId: childId, message: '' };
+  const startsBefore = fx.starts.length;
+  const approval = await fx.host.commitOwnerDirectSend(request);
+  assert.ok(approval.ok, approval.error);
+  const refused = await fx.host.send({ ...request, ownerDirectToken: approval.json.ownerDirectToken });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, 'resume_scope_unavailable');
+  assert.equal(fx.starts.length, startsBefore, 'an unproven held scope starts no adapter');
 });
 
 test('a branded pre-write refusal retains the live scope and uncertain follow-up delivery holds it', { timeout: 60_000 }, async t => {

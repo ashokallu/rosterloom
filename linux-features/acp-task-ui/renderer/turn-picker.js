@@ -8054,7 +8054,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] small:is([data-acp-assigned-folder-hint],[data-acp-output-hint]):not([data-acp-folder-disabled-reason]){color:var(--acp-workspace-accent,var(--acp-accent))}" +
       "[data-codex-acp-turn-picker] button[data-acp-folder-choose]:not(:disabled){border-color:var(--acp-workspace-accent,var(--acp-accent));color:var(--acp-workspace-accent,var(--acp-accent))}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage]{min-inline-size:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-provider-usage-cards]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));align-items:start;gap:10px}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-cards]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));grid-auto-rows:1fr;align-items:stretch;gap:10px}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row]{--acp-quota-accent:var(--acp-accent,#76b6ff);display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px;border:1px solid color-mix(in srgb,var(--acp-quota-accent) 38%,transparent);border-radius:10px;background:color-mix(in srgb,var(--acp-quota-accent) 5%,transparent);font-size:13px;line-height:1.35}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=claude-code]{--acp-quota-accent:light-dark(#9a471c,#f0a682)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=agy]{--acp-quota-accent:light-dark(#394bb3,#a8b7ff)}" +
@@ -8068,6 +8068,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] ul{display:grid;gap:8px;list-style:none;padding:0;margin:0}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] li{display:grid;gap:4px;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-status] small,[data-codex-acp-turn-picker] [data-acp-quota-account]{font-size:11px;color:var(--acp-muted,#a6a6a6);margin:0;padding:0;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-quota-account]{margin-block-start:auto}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-status]>small{display:block;margin-block-start:6px}" +
       "[data-codex-acp-turn-picker] [data-acp-quota-details]{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:8px;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-quota-details] strong{font-size:15px;font-variant-numeric:tabular-nums;white-space:nowrap}" +

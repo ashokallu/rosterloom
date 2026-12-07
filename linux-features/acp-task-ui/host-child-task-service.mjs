@@ -1162,6 +1162,41 @@ export function resumeScopeDispatchProven(operation, intent, { parentTaskId, chi
     (result.promptMessageId == null || result.promptMessageId === operation.promptMessageId);
 }
 
+// Prompt-free current-branch resume only: a held operation at
+// response-observed never settled, so resumeScopeDispatchProven cannot prove
+// it. This narrower proof never replays the prompt and does not change the
+// held delivery classification: it only recovers the originally authorized
+// scope when the durable operation, intent and target receipt identify the
+// exact same child, prompt and checkout scope, the intent is still held with
+// contact possible and no pending scope publication, and its terminal
+// receipt is a failure with uncertain delivery rather than a positive
+// delivery decision for the operation's response-observed rank.
+export function heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope }) {
+  const contract = readVersionedRecord('dispatch-operation', operation);
+  if (!operation || !intent || !contract.ok || contract.reason !== undefined || operation.tombstone === true ||
+      operation.state !== 'held' || operation.delivery !== 'response-observed' ||
+      operation.parentTaskId !== parentTaskId || operation.childId !== childId ||
+      intent.childId !== childId || intent.intentId !== operation.intentId ||
+      intent.operationId !== operation.operationId || intent.requestDigest !== operation.requestDigest ||
+      !operation.promptMessageId || intent.promptMessageId !== operation.promptMessageId ||
+      (intent.inputsDigest ?? null) !== (operation.inputsDigest ?? null) ||
+      intent.state !== 'held' || intent.held !== true || intent.executable !== false ||
+      intent.delivery !== 'response-observed' || intent.noTransportRefusal === true ||
+      intent.contactPossible !== true || intent.fenceHold === true ||
+      intent.scopePublicationPending !== false ||
+      !intent.fieldDigests || requestDigest(intent.fieldDigests) !== intent.requestDigest ||
+      intent.fieldDigests?.writeScope !== declaredFieldDigests({ writeScope: scope }).writeScope) return false;
+  const receipt = intent.receipt;
+  const target = intent.targetReceipt;
+  return receipt?.ok === false && receipt.delivery === 'uncertain' &&
+    receipt.childId === childId && receipt.intentId === intent.intentId &&
+    receipt.intentDeliveryUnresolved !== true &&
+    (receipt.promptMessageId == null || receipt.promptMessageId === operation.promptMessageId) &&
+    target?.mode === 'current-branch' && target.writeScope != null &&
+    declaredFieldDigests({ writeScope: normalizeWriteScope(target.writeScope) }).writeScope ===
+      intent.fieldDigests.writeScope;
+}
+
 function scopeOperationReference(operation) {
   const { intentId, operationId, promptMessageId, requestDigest: digest } = operation;
   return { intentId, operationId, promptMessageId, requestDigest: digest };
@@ -18811,8 +18846,8 @@ export function createAcpChildTaskHost(options = {}) {
       }
       if (error?.code === "RESUME_CHECKOUT_IN_USE") {
         return fail(request.resumeChildId === null
-          ? "the current checkout has an active writer; dispatch is fenced until it settles"
-          : "the current checkout has an active writer; resume is fenced until it settles",
+          ? "the current checkout has an active writer reservation. Wait for its active work to settle and recheck checkout admission. Keep the existing session open"
+          : "the current checkout has an active writer reservation. An idle session can still hold it. Keep the existing session open and recheck checkout admission after active work settles",
           { code: "resume_checkout_unavailable", delivery: "not-dispatched" });
       }
       if (error?.code === "RESUME_CHECKOUT_UNAVAILABLE") {
@@ -21787,7 +21822,17 @@ export function createAcpChildTaskHost(options = {}) {
           try {
             const childId = prior.child.childId;
             const parentTaskId = request.parentTaskId;
-            const chain = await store.readScopeRefusalChain?.({ childId });
+            // Unlike trusted-host process recovery, proving a saved scope
+            // also applies to a prompt-free native sandboxed resume.
+            const nativeSandboxedResume = request.actor === "codex" &&
+              request.nativeOrigin?.tool === "acp_send_child_task" &&
+              !request.automaticResumeGuard && request.trustedHostSelection == null &&
+              prior.child.accessMode !== "trusted-full-host";
+            const chain = await store.readScopeRefusalChain?.({
+              childId,
+              allowHeldResponseObserved: prior.child.status === STATUS_FAILED &&
+                (isExplicitPromptFreeResume(request) || nativeSandboxedResume),
+            });
             if (chain && await scopeRefusalsProven(chain, parentTaskId, childId)) {
               const operation = chain.operation;
               const intent = await recoverScopePublication(parentTaskId,
@@ -21800,7 +21845,10 @@ export function createAcpChildTaskHost(options = {}) {
                 (request.trustedHostSelection != null);
               const scopeUnchanged = request.writeScope == null ||
                 declaredFieldDigests({ writeScope: request.writeScope }).writeScope === intent?.fieldDigests?.writeScope;
-              if (resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope: candidate }) &&
+              const dispatchProven = chain.heldResponseObserved === true
+                ? heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope: candidate })
+                : resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope: candidate });
+              if (dispatchProven &&
                   receipt?.mode === 'current-branch' && priorCheckout?.checkoutPath === prior.child.target) {
                 const observed = await observeCheckoutIdentity(prior.child.target).catch(() => null);
                 if (resumeScopeBindingAccepted({ recorded: priorCheckout, observed, savedCheckout,

@@ -2061,6 +2061,45 @@ test("scope publication and refusal proofs cross bounded journal pages", async (
   assert.deepEqual(await store.readScopePublicationEvidence(args), { held: true });
 });
 
+test("scope refusal chain anchors a sole held response-observed current-branch operation and refuses uncertainty without it", async (t) => {
+  const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
+  const { childId } = await store.create({ ...input, targetMode: "current-branch", target: rootDir });
+  const base = { childId, kind: "dispatch-operation", schema: 1, parentTaskId: input.parentTaskId,
+    intentId: "held-scope", operationId: "held-operation", promptMessageId: "held-prompt",
+    requestDigest: "a".repeat(64) };
+  await store.appendEvidence({ ...base, promptMessageId: null, state: "preparing", delivery: "not-dispatched" });
+  await store.appendEvidence({ ...base, state: "prompt-invoked", delivery: "invoked-unconfirmed" });
+  await store.appendEvidence({ ...base, state: "held", delivery: "response-observed" });
+  assert.equal(await store.readScopeRefusalChain({ childId }), null);
+  const chain = await store.readScopeRefusalChain({ childId, allowHeldResponseObserved: true });
+  assert.ok(chain?.heldResponseObserved === true && chain.operation.operationId === "held-operation" &&
+    chain.operation.state === "held" && chain.refusals.length === 0 && chain.head != null);
+  // The held anchor is only for the prompt-free current-branch lookup: an
+  // explicit operation lookup and an isolated child keep the settled anchor.
+  assert.equal(await store.readScopeRefusalChain({
+    childId, scopeOperation: base, allowHeldResponseObserved: true,
+  }), null);
+  const isolated = await store.create({ ...input, targetMode: "isolated-worktree", target: rootDir });
+  const isolatedBase = { ...base, childId: isolated.childId, intentId: "held-isolated", operationId: "held-isolated-operation" };
+  await store.appendEvidence({ ...isolatedBase, promptMessageId: null, state: "preparing", delivery: "not-dispatched" });
+  await store.appendEvidence({ ...isolatedBase, state: "prompt-invoked", delivery: "invoked-unconfirmed" });
+  await store.appendEvidence({ ...isolatedBase, state: "held", delivery: "response-observed" });
+  assert.equal(await store.readScopeRefusalChain({ childId: isolated.childId, allowHeldResponseObserved: true }), null);
+
+  // Negative uncertainty: held without the response-observed rank, and a
+  // later distinct operation after the held anchor, both stay unproven.
+  await store.setStatus({ childId, status: "failed" });
+  const uncertain = await store.create({ ...input, targetMode: "current-branch", target: rootDir });
+  const uncertainBase = { ...base, childId: uncertain.childId, intentId: "uncertain-scope", operationId: "uncertain-operation" };
+  await store.appendEvidence({ ...uncertainBase, promptMessageId: null, state: "preparing", delivery: "not-dispatched" });
+  await store.appendEvidence({ ...uncertainBase, state: "prompt-invoked", delivery: "invoked-unconfirmed" });
+  await store.appendEvidence({ ...uncertainBase, state: "held", delivery: "invoked-unconfirmed" });
+  assert.equal(await store.readScopeRefusalChain({ childId: uncertain.childId, allowHeldResponseObserved: true }), null);
+  await store.appendEvidence({ ...base, intentId: "later-scope", operationId: "later-operation",
+    promptMessageId: "later-prompt", requestDigest: "b".repeat(64), state: "preparing", delivery: "not-dispatched" });
+  assert.equal(await store.readScopeRefusalChain({ childId, allowHeldResponseObserved: true }), null);
+});
+
 test("legacy creation scope proof reaches genesis beyond 128 journal frames", async (t) => {
   const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
   const { childId } = await store.create({ ...input, targetMode: "isolated-worktree" });
