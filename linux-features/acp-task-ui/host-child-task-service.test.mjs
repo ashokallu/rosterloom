@@ -171,7 +171,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
   resumeNeedsSessionHome = true, resumeUnsupported = false, automaticResumeClock, failedTurn = null,
   hostCleanupOnly = false, failFirstOnly = false, failedReply = true, networkIsolation = false, providerProbe = null, readiness = null, discovery = null,
   fixtureKind = "test-agent", readAcpControlState, memoryReader = null, onMemoryAccess = () => {},
-  onSendMessage = null, turnControlAdapter = null } = {}) {
+  onSendMessage = null, turnControlAdapter = null, confinedRestartCleanup = null } = {}) {
   const storeFactory = storeKind === "v2" ? createChildTaskStoreV2 : createChildTaskStore;
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-resume-skeleton-"));
   const store = storeFactory({ rootDir });
@@ -253,9 +253,17 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
   let createSessionGate = null;
   let createSessionEntered = false;
   let progressCallback = null;
+  const confinedRestartCalls = [];
   const adapter = {
     kind: fixtureKind, label: "Test agent", resumeNeedsSessionHome, resumeUnsupported,
     ...(providerProbe ? { probeProviderHealth: providerProbe } : {}),
+    ...(confinedRestartCleanup === null ? {} : {
+      inspectConfinedRestartCleanup: async (args) => {
+        confinedRestartCalls.push(args);
+        return typeof confinedRestartCleanup === "function"
+          ? confinedRestartCleanup(args) : confinedRestartCleanup;
+      },
+    }),
     toolNetworkIsolation: networkIsolation,
     readOnlyRole: { roleId: "readonly" },
     worktreeRole: { roleId: "worktree" },
@@ -415,7 +423,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
   function setBeforeFailedProgress(hook) { beforeFailedProgress = hook; }
   function setReadSnapshotHook(hook) { readSnapshotHook = hook; }
   function resetReadSnapshotCalls() { readSnapshotCalls.length = 0; }
-  return { host, rootDir, store, hostStore, creates, selections, prompts, resumeCalls, resumeSelections, assignmentBindings, loadCalls, cancelCalls, seedPrior, seedCompletedOrphan, seedRecoveredFollowUp, attemptResume, worktreeAt, agentConfig,
+  return { host, rootDir, store, hostStore, creates, selections, prompts, resumeCalls, resumeSelections, assignmentBindings, loadCalls, cancelCalls, confinedRestartCalls, seedPrior, seedCompletedOrphan, seedRecoveredFollowUp, attemptResume, worktreeAt, agentConfig,
     setCreateSessionGate, hasEnteredCreateSession, setResumeError, registerOn, setCancelError,
     setNextHostReadHook, setNextAppendHook, setNextResumeClaimHook, setNextResumeContactHook, setNextResumeOpenHook, setNextFailedStatusHook, setNextStartingStatusHook, setBeforeCancellingStatusHook, setBeforeFailedStatusHook, setBeforeFailedResultRead, setBeforeFailedProgress,
     readSnapshotCalls, setReadSnapshotHook, resetReadSnapshotCalls };
@@ -2722,6 +2730,127 @@ test("a pre-fenced confirmed-complete orphan settles on list", async (t) => {
   const row = listed.json.children.find((c) => c.childId === b);
   assert.equal(row.status, "failed", "durable complete-turn proof outranks a pre-existing fence");
   assert.equal((await f.store.read({ childId: b })).child.status, "failed");
+});
+
+async function seedAppRestartedOrphan(f, t) {
+  const childId = await f.seedCompletedOrphan({ status: "reconciliation-required", cleanup: false });
+  await f.store.setStatus({ childId, status: "reconciliation-required", progress: {
+    kind: "status", title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: "failed", observedAt: new Date().toISOString(),
+  } });
+  const host2 = createAcpChildTaskHost({ rootDir: f.rootDir, storeFactory: createChildTaskStoreV2 });
+  t.after(async () => { await host2.shutdown(); });
+  f.registerOn(host2);
+  return { childId, host2 };
+}
+
+async function promptFreeResumeOn(host2, f, childId) {
+  const req = { conversationId: "parent", agentKind: "test-agent", targetMode: "read-only",
+    acknowledgedDirectBranch: false, agentConfig: f.agentConfig, resumeChildId: childId, message: "" };
+  const grant = await host2.commitOwnerDirectSend(req);
+  assert.equal(grant.ok, true, grant.error);
+  return host2.send({ ...req, ownerDirectToken: grant.json.ownerDirectToken });
+}
+
+test("an app-restarted orphan with exact confined cleanup proof resumes only on a consuming prompt-free Resume", async (t) => {
+  const f = await fixture(t, { storeKind: "v2", confinedRestartCleanup: true });
+  const { childId, host2 } = await seedAppRestartedOrphan(f, t);
+  const saved = (await f.store.read({ childId })).child;
+  const preflight = await host2.read({ conversationId: "parent", childId, resumePreflight: true });
+  assert.equal(preflight.ok, true, preflight.error);
+  assert.equal(preflight.json.child.recoveryDecision.actions.resume.allowed, true);
+  assert.equal(preflight.json.child.recoveryDecision.actions.linkedReplacementReplay.allowed, false);
+  assert.equal(preflight.json.child.status, "reconciliation-required",
+    "a read-only preflight does not settle on adapter proof alone");
+  assert.equal((await f.store.read({ childId })).child.status, "reconciliation-required");
+  let history = await f.store.readHistory({ childId, limit: 128 });
+  assert.equal(history.entries.some(frame => frame.body.kind === "cleanup-proof"), false,
+    "preflight writes no durable cleanup proof");
+  const resumed = await promptFreeResumeOn(host2, f, childId);
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.childId, childId);
+  assert.deepEqual(f.confinedRestartCalls.at(-1), { childId, sessionId: saved.binding.sessionId,
+    connectionId: saved.binding.connectionId,
+    sessionHome: path.join(f.rootDir, "session-homes", childId) });
+  assert.equal(f.resumeCalls.length, 1);
+  assert.equal(f.prompts.length, 0, "orphan recovery never replays the completed prompt");
+  history = await f.store.readHistory({ childId, limit: 128 });
+  const proof = history.entries.map(frame => frame.body)
+    .find(body => body.kind === "cleanup-proof" && body.reason === "app-restart-cleanup");
+  assert.ok(proof, "the consuming Resume writes the durable matched cleanup proof");
+  assert.deepEqual(proof.binding, saved.binding);
+  assert.equal(proof.transportEmpty, true);
+});
+
+test("an app-restarted orphan without matching confined cleanup proof stays held", async (t) => {
+  const matched = { childId: null };
+  const f = await fixture(t, { storeKind: "v2",
+    confinedRestartCleanup: args => args.childId === matched.childId });
+  const held = await seedAppRestartedOrphan(f, t);
+  const refused = await promptFreeResumeOn(held.host2, f, held.childId);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "resume_reconciliation_required");
+  assert.equal(f.resumeCalls.length, 0);
+  assert.equal((await f.store.read({ childId: held.childId })).child.status, "reconciliation-required");
+  const history = await f.store.readHistory({ childId: held.childId, limit: 128 });
+  assert.equal(history.entries.some(frame => frame.body.kind === "cleanup-proof"), false);
+  // The same child resumes once the proof matches its exact binding/home.
+  matched.childId = held.childId;
+  const resumed = await promptFreeResumeOn(held.host2, f, held.childId);
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(f.resumeCalls.length, 1);
+  assert.equal(f.prompts.length, 0);
+});
+
+test("a stale retained EMPTY_RESULT superseded by a completed prompt is not classified as a retained failure", async (t) => {
+  const f = await fixture(t, { storeKind: "v2", confinedRestartCleanup: true });
+  const { childId, saved } = await seedRetainedFailure(f);
+  await f.store.appendEvidence({ childId, kind: "turn-failure",
+    promptMessageId: saved.messages[0].messageId, jobId: "job-fixture",
+    diagnostic: { outcome: "FAILED", completeness: "COMPLETE", reason: "EMPTY_RESULT",
+      sessionClosed: false, cleanupComplete: true, sessionRetained: true, detail: "" } });
+  await f.store.appendMessage({ childId, messageId: "later-prompt", actor: "user", text: "Continue" });
+  await f.store.recordActivity({ childId, messageId: "later-prompt", stage: "adapter-invoked" });
+  await f.store.appendMessage({ childId, messageId: "later-reply", actor: "agent", text: "answer" });
+  await f.store.recordActivity({ childId, messageId: "later-prompt", stage: "complete" });
+  await f.store.setStatus({ childId, status: "reconciliation-required", progress: {
+    kind: "status", title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: "failed", observedAt: new Date().toISOString(),
+  } });
+  const host2 = createAcpChildTaskHost({ rootDir: f.rootDir, storeFactory: createChildTaskStoreV2 });
+  t.after(async () => { await host2.shutdown(); });
+  f.registerOn(host2);
+  const checked = await host2.read({ conversationId: "parent", childId, resumePreflight: true });
+  assert.equal(checked.ok, true, checked.error);
+  assert.notEqual(checked.json.child.retainedFailedResumeEligible, true,
+    "the earlier EMPTY_RESULT is stale next to the latest completed prompt");
+  const resumed = await promptFreeResumeOn(host2, f, childId);
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.childId, childId);
+  assert.equal(f.resumeCalls.length, 1);
+  assert.equal(f.prompts.length, 0, "the completed later prompt is never replayed");
+});
+
+test("an app-restarted retained failure for the latest prompt resumes after exact confined cleanup proof", async (t) => {
+  const f = await fixture(t, { storeKind: "v2", confinedRestartCleanup: true });
+  const { childId } = await seedRetainedFailure(f);
+  await f.store.setStatus({ childId, status: "reconciliation-required", progress: {
+    kind: "status", title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: "failed", observedAt: new Date().toISOString(),
+  } });
+  const checked = await f.host.read({ conversationId: "parent", childId, resumePreflight: true });
+  assert.equal(checked.ok, true, checked.error);
+  assert.equal(checked.json.child.retainedFailedResumeEligible, true);
+  assert.equal((await f.store.read({ childId })).child.status, "reconciliation-required",
+    "preflight remains read-only");
+  const resumed = await f.attemptResume({ resumeChildId: childId, message: "" });
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.childId, childId);
+  assert.equal(f.resumeCalls.length, 1);
+  assert.equal(f.prompts.length, 0);
+  const history = await f.store.readHistory({ childId, limit: 128 });
+  assert.ok(history.entries.some(frame => frame.body.kind === "cleanup-proof" &&
+    frame.body.reason === "app-restart-cleanup"), "the consuming Resume makes the adapter proof durable");
 });
 
 test("a pre-fenced child settles on an exact read without a list", async (t) => {

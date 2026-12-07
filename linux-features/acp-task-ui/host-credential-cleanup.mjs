@@ -9,6 +9,14 @@ import { withJournalLock } from './child-task-journal.mjs';
 
 const phases = new Set(['prepared', 'spawn-possible', 'confirmed-empty']);
 const idOf = stat => `${stat.dev}:${stat.ino}`;
+const bindingDigest = (sessionId, connectionId) =>
+  createHash('sha256').update(JSON.stringify([sessionId, connectionId])).digest('hex');
+
+function processGroupIsEmpty(groupId) {
+  try { process.kill(-groupId, 0); }
+  catch (error) { return error?.code === 'ESRCH'; }
+  return false;
+}
 
 async function privateDir(dir) {
   const info = await lstat(dir);
@@ -42,7 +50,7 @@ async function processStart(pid) {
 }
 
 export function createCredentialCleanupObligations({ homesRoot, profile, runParent = null, removeDatabaseCredential = null,
-  readBootId = bootId, readProcessStart = processStart } = {}) {
+  readBootId = bootId, readProcessStart = processStart, isGroupEmpty = processGroupIsEmpty } = {}) {
   const profiles = {
     grok: { directory: 'grok-cleanup-obligations', credentialParts: ['grok-home'],
       credentialNames: ['auth.json', 'auth.json.host.tmp'],
@@ -62,6 +70,7 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
   if (typeof homesRoot !== 'string' || !path.isAbsolute(homesRoot)) throw Error('CREDENTIAL_CLEANUP_ROOT_INVALID');
   const directory = path.join(path.dirname(homesRoot), selected.directory);
   const fileFor = home => path.join(directory, createHash('sha256').update(home).digest('hex') + '.json');
+  const proofFor = home => fileFor(home) + '.drained';
   const withFileLock = (file, fn) => withJournalLock(path.join(directory, '.locks', path.basename(file, '.json')), fn);
   const sameGeneration = (a, b) => ['sessionHome', 'runRoot', 'homeIdentity', 'credentialDirIdentity',
     'runIdentity', 'ownerPid', 'ownerStart', 'bootId'].every(key => a[key] === b[key]);
@@ -69,7 +78,7 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await privateDir(directory);
   }
-  async function readRecord(file) {
+  async function readRecord(file, proof = false) {
     const info = await lstat(file);
     if (!info.isFile() || info.isSymbolicLink() || info.uid !== process.getuid() || info.nlink !== 1 ||
         (info.mode & 0o077) !== 0 || info.size > 4096) throw Error('CREDENTIAL_CLEANUP_RECORD_UNSAFE');
@@ -86,22 +95,29 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
       'bootId,grokHomeIdentity,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome';
     const legacy = profile !== 'opencode' && keys ===
       'bootId,credentialDirIdentity,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome';
+    const withTransport = profile === 'agy' && keys ===
+      'bootId,credentialDirIdentity,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome,transport';
     if (oldGrok) { data.credentialDirIdentity = data.grokHomeIdentity; delete data.grokHomeIdentity; data.database = null; }
     if (legacy) data.database = null;
     if (!data || typeof data !== 'object' || Array.isArray(data) ||
-        (!legacy && !oldGrok && keys !== 'bootId,credentialDirIdentity,database,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome') ||
+        (!legacy && !oldGrok && !withTransport && keys !== 'bootId,credentialDirIdentity,database,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome') ||
         data.schema !== 1 || !phases.has(data.phase) || !Number.isSafeInteger(data.ownerPid) || data.ownerPid < 1 ||
         !/^[0-9]+$/.test(data.ownerStart ?? '') || !/^[a-f0-9-]{36}$/i.test(data.bootId ?? '') ||
         !['homeIdentity', 'credentialDirIdentity', 'runIdentity'].every(key => /^[0-9]+:[0-9]+$/.test(data[key] ?? '')) ||
-        !(data.database === null || profile === 'opencode' && data.database &&
+        !(data.database === null || withTransport && data.database === undefined || profile === 'opencode' && data.database &&
           Object.keys(data.database).sort().join(',') === 'dev,id,ino' &&
           /^[0-9a-f-]{36}$/i.test(data.database.id ?? '') &&
           Number.isSafeInteger(data.database.dev) && data.database.dev >= 0 &&
           Number.isSafeInteger(data.database.ino) && data.database.ino > 0) ||
         typeof data.sessionHome !== 'string' || path.dirname(data.sessionHome) !== homesRoot ||
         typeof data.runRoot !== 'string' || !path.isAbsolute(data.runRoot) ||
-        !selected.validRun(data.runRoot) || fileFor(data.sessionHome) !== file)
+        !selected.validRun(data.runRoot) || (proof ? proofFor(data.sessionHome) : fileFor(data.sessionHome)) !== file ||
+        (withTransport && (!data.transport || Object.keys(data.transport).sort().join(',') !== 'binding,pid,start' ||
+          !/^[a-f0-9]{64}$/.test(data.transport.binding ?? '') || !Number.isSafeInteger(data.transport.pid) ||
+          data.transport.pid < 2 || !/^[0-9]+$/.test(data.transport.start ?? ''))) ||
+        (proof && (!withTransport || data.phase !== 'confirmed-empty')))
       throw Error('CREDENTIAL_CLEANUP_RECORD_INVALID');
+    if (withTransport) data.database = null;
     return data;
   }
   async function writeRecord(file, data, exclusive = false) {
@@ -133,6 +149,30 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
       { dev: record.database.dev, ino: record.database.ino }) === true; }
     catch { return false; }
   }
+  async function transportExited(record, currentBoot) {
+    if (profile !== 'agy' || !record.transport || !/^[a-f0-9-]{36}$/i.test(currentBoot ?? '')) return false;
+    if (currentBoot !== record.bootId) return true;
+    if (await readProcessStart(record.ownerPid) === record.ownerStart ||
+        await readProcessStart(record.transport.pid) === record.transport.start) return false;
+    return await isGroupEmpty(record.transport.pid) === true;
+  }
+
+  async function inspectTransportExit(sessionHome, { sessionId, connectionId } = {}) {
+    if (profile !== 'agy' || typeof sessionHome !== 'string' || path.dirname(sessionHome) !== homesRoot ||
+        typeof sessionId !== 'string' || !sessionId || typeof connectionId !== 'string' || !connectionId) return false;
+    try {
+      let record;
+      try { record = await readRecord(fileFor(sessionHome)); }
+      catch (error) {
+        if (error?.code !== 'ENOENT') return false;
+        record = await readRecord(proofFor(sessionHome), true);
+      }
+      if (record.transport?.binding !== bindingDigest(sessionId, connectionId) ||
+          await privateDir(record.sessionHome) !== record.homeIdentity) return false;
+      return record.phase === 'confirmed-empty' || await transportExited(record, await readBootId());
+    } catch { return false; }
+  }
+
   async function recoverFile(file) {
     let record;
     try { record = await readRecord(file); } catch (error) { return error?.code === 'ENOENT'; }
@@ -140,7 +180,8 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
       const currentBoot = await readBootId();
       const owner = currentBoot === record.bootId ? await readProcessStart(record.ownerPid) : null;
       if (currentBoot === record.bootId && owner === record.ownerStart) return false;
-      if (currentBoot === record.bootId && record.phase === 'spawn-possible') return false;
+      if (currentBoot === record.bootId && record.phase === 'spawn-possible' &&
+          !await transportExited(record, currentBoot)) return false;
       if (await privateDir(record.sessionHome) !== record.homeIdentity ||
           await privateDir(credentialDir(record.sessionHome)) !== record.credentialDirIdentity) return false;
       try {
@@ -148,6 +189,7 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
         await rm(record.runRoot, { recursive: true });
       } catch (error) { if (error?.code !== 'ENOENT') return false; }
       if (!await removeCredentials(record.sessionHome) || !await removeDatabase(record)) return false;
+      if (record.transport) await writeRecord(proofFor(record.sessionHome), { ...record, phase: 'confirmed-empty' });
       await unlink(file); await syncDir(directory);
       return true;
     } catch { return false; }
@@ -190,6 +232,21 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
       await writeRecord(file, record, true);
       let closed = false;
       return Object.freeze({
+        async bindTransport({ sessionId, connectionId, identity }) {
+          const start = String(identity?.startTicks ?? '');
+          const pid = identity?.pid;
+          if (closed || profile !== 'agy' || typeof sessionId !== 'string' || !sessionId ||
+              typeof connectionId !== 'string' || !connectionId || !Number.isSafeInteger(pid) ||
+              pid < 2 || pid !== identity.processGroupId || !/^[0-9]+$/.test(start)) return false;
+          return withFileLock(file, async () => {
+            const current = await readRecord(file);
+            if (!sameGeneration(current, record) || current.phase !== 'spawn-possible' || current.transport ||
+                await readProcessStart(pid) !== start) return false;
+            record.transport = { pid, start, binding: bindingDigest(sessionId, connectionId) };
+            await writeRecord(file, record);
+            return true;
+          });
+        },
         async recordDatabase(id, identity) {
           if (closed || profile !== 'opencode' || !/^[0-9a-f-]{36}$/i.test(id ?? '') ||
               !Number.isSafeInteger(identity?.dev) || identity.dev < 0 ||
@@ -224,11 +281,12 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
               catch (error) { if (error?.code !== 'ENOENT') throw error; }
             }
             if (!await removeDatabase(current)) throw Error('CREDENTIAL_CLEANUP_DATABASE_REMAINS');
+            if (current.transport) await writeRecord(proofFor(current.sessionHome), current);
             await unlink(file); await syncDir(directory); closed = true;
           });
         },
       });
     });
   }
-  return Object.freeze({ begin, recoverAll });
+  return Object.freeze({ begin, recoverAll, inspectTransportExit });
 }

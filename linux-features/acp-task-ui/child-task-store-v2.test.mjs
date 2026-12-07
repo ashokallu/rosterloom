@@ -2747,3 +2747,24 @@ test('verifyResumeAttemptFence lookback skips setProgress after turn-failure and
   assert.equal(check2.ok, true);
   assert.equal(check2.priorBindingClosedBeforeClaim, false);
 });
+test('an app-restart cleanup proof is durable and binding-matched in the v2 journal', async t => {
+  const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
+  const { childId } = await store.create(input);
+  const binding = { sessionId: 'session-restart-1', connectionId: 'conn-restart-1', provider: 'test', model: 'm1' };
+  await store.setBinding({ childId, ...binding });
+  await store.setStatus({ childId, status: 'reconciliation-required',
+    progress: { kind: 'status', title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+      status: 'failed', observedAt: new Date().toISOString() } });
+  await store.appendEvidence({ childId, kind: 'cleanup-proof', reason: 'app-restart-cleanup',
+    binding, transportEmpty: true, observedAt: new Date().toISOString() });
+  const reopened = createChildTaskStore({ rootDir });
+  const history = await reopened.readHistory({ childId, limit: 128 });
+  const proof = history.entries.map(frame => frame.body)
+    .find(body => body.kind === 'cleanup-proof' && body.reason === 'app-restart-cleanup');
+  assert.ok(proof, 'a fresh store instance reads the durable restart cleanup proof');
+  assert.deepEqual(proof.binding, binding);
+  assert.equal(proof.transportEmpty, true);
+  const child = (await reopened.read({ childId })).child;
+  assert.equal(child.status, 'reconciliation-required',
+    'the proof frame alone does not settle or reopen the saved session');
+});

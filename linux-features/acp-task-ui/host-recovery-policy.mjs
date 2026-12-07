@@ -570,6 +570,7 @@ export function classifyFailedTurnRecovery({
   settledScopeDrainProven = false,
   resumeAttemptFence = null,
   retainedCleanupProven = false,
+  confinedRestartResumeProven = false,
   boundStartupRecoveryProven = false,
   hasResumedSuccessor = false,
   hasReplacementSuccessor = false,
@@ -747,6 +748,7 @@ export function classifyFailedTurnRecovery({
     cleanupProven = true;
   } else if (child.status === 'reconciliation-required') {
     cleanupProven = Boolean(
+      (confinedRestartResumeProven && !isTrustedHost && !isResumeHold) ||
       (!isResumeHold &&
         child.recoveryFence?.reason === 'IN_PROCESS_RECONCILIATION' &&
         ((isManualPromptFreeRecoveryFailure(diagnostic) || confirmedDrainedPreDispatch) &&
@@ -796,7 +798,7 @@ export function classifyFailedTurnRecovery({
     adapterAvailable, adapterResumeSupported, modelAvailable, routeAvailable,
     worktreeReady, worktreeReason, claudeUsageLimit,
     authorityBlocked: Boolean(ownerResumeBlocked),
-    checkoutWriteEffectsUnreconciled: Boolean(checkoutWriteEffectsUnreconciled),
+    checkoutWriteEffectsUnreconciled: Boolean(checkoutWriteEffectsUnreconciled && !confinedRestartResumeProven),
   });
   const manualEligibleForRecon = Boolean(
     isManualPromptFreeRecoveryFailure(diagnostic) ||
@@ -938,6 +940,14 @@ export function classifyFailedTurnRecovery({
     const recoveryClass = !cleanupProven ? 'reconciliation-hold'
       : delivery === 'not-dispatched' ? 'pre-dispatch-refusal' : 'uncertain-delivery-drained';
     return { schema: 1, recoveryClass, summary: actions.resume.reason, proof, actions };
+  }
+
+  if (confinedRestartResumeProven && cleanupProven && child.status === 'reconciliation-required') {
+    actions.resume = mkAction(blocker === null, blocker?.reasonCode || 'prompt-free-resume-ready',
+      blocker?.reason || 'The prior sandbox is closed. Reopen the saved session without sending a prompt.',
+      { label: 'Try resume', manualOnly: true });
+    return { schema: 1, recoveryClass: blocker ? 'reconciliation-hold' : 'prompt-free-reattach',
+      summary: actions.resume.reason, proof, actions };
   }
 
   // Ledger-class UPDATE_BOUND_EXCEEDED / EVIDENCE_BOUND_EXCEEDED with confirmed drain.

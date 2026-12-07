@@ -828,7 +828,7 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
   verifyRuntime, createLeasedTransport, createTrustedHostTransport = null,
   discoverCatalog,
   verifyRelocatedCwd = null, canResumeRelocatedChild = null,
-  shutdownRuntime, resolveReadOnlyTarget, runtimeRole, ownerHome = homedir() } = {}) {
+  shutdownRuntime, inspectConfinedRestartCleanup, resolveReadOnlyTarget, runtimeRole, ownerHome = homedir() } = {}) {
   if (typeof featureDir !== "string" || !path.isAbsolute(featureDir) ||
       typeof verifyRuntime !== "function" || typeof createLeasedTransport !== "function" ||
       typeof discoverCatalog !== "function" ||
@@ -1239,6 +1239,10 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
       // measurement would resolve to no artifact at all.
       const usageArtifact = agyUsageArtifactLocator({ hostAccess, usageHome: launched.usageHome,
         ownerHome, sessionId: job.sessionId });
+      if (!hostAccess && typeof launched.transport.bindCleanupSession === "function") {
+        // A failed observation leaves future crash recovery on hold. The live session remains usable.
+        try { await launched.transport.bindCleanupSession({ sessionId: job.sessionId, connectionId }); } catch {}
+      }
       sessions.set(childId, { core, transport: launched.transport, jobId: job.jobId,
         assignment: sessionAssignment, assignmentHolder,
         accessMode: hostAccess ? "trusted-full-host" : null,
@@ -1555,6 +1559,9 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
       ? ["read-only", "isolated-worktree", "current-branch"] : [],
     readOnlyRole: runtimeRole, readinessCheck, discoverModelOptions, resolveTarget,
     createSession, resumeSession, sendMessage, cancel, shutdown,
+    ...(typeof inspectConfinedRestartCleanup === "function" ? {
+      inspectConfinedRestartCleanup: request => sessions.has(request?.childId) ? false : inspectConfinedRestartCleanup(request),
+    } : {}),
     liveHostRuntime: childId => {
       const session = sessions.get(childId);
       return !shuttingDown && session?.launchedRuntime && !session.cancelIntent

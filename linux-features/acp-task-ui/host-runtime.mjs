@@ -2510,6 +2510,7 @@ export async function createAcpChildTaskRouter(options = {}) {
           },
           createTrustedHostTransport,
           shutdownRuntime: agyRuntime.shutdown,
+          inspectConfinedRestartCleanup: agyRuntime.inspectConfinedRestartCleanup,
           resolveReadOnlyTarget: agyRuntime.resolveReadOnlyTarget,
           runtimeRole: agyRole });
         registerAgentAdapter(adapter);

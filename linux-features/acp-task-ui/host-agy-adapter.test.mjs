@@ -1415,13 +1415,18 @@ test('Antigravity trusted host uses each selected workspace and rechecks its aut
 
 test('Antigravity can resume a prior sessionId without a new session/new', async (t) => {
   const calls = [];
+  const cleanupBindings = [];
   const coreDir = await stagedCore(calls);
   t.after(async () => { await rm(coreDir, { recursive: true, force: true }); });
   const adapter = await createAgyReadOnlyAdapter({ featureDir: '/feature', coreDir,
     runtimeRole: { roleId: AGY_ROLE_ID, runtimeRevision: REVISION },
     verifyRuntime: async () => proof,
     resolveReadOnlyTarget: async () => '/workspace',
-    createLeasedTransport: async () => lease(calls),
+    createLeasedTransport: async () => {
+      const launched = lease(calls);
+      launched.transport.bindCleanupSession = async binding => cleanupBindings.push(binding);
+      return launched;
+    },
     shutdownRuntime: async () => ({ confirmedEmpty: true, pendingStartupCount: 0, activeLeaseCount: 0 }) });
   try {
     t.after(async () => { await adapter.shutdown(); });
@@ -1436,6 +1441,10 @@ test('Antigravity can resume a prior sessionId without a new session/new', async
       parentTaskId: 'task', targetMode: 'read-only', target: '/workspace', selection });
     assert.equal(resumed.resumed, true);
     assert.equal(resumed.sessionId, first.sessionId);
+    assert.deepEqual(cleanupBindings, [
+      { sessionId: first.sessionId, connectionId: first.connectionId },
+      { sessionId: resumed.sessionId, connectionId: resumed.connectionId },
+    ]);
     const wire = calls.slice(callsBefore);
     assert.equal(wire.some(call => call.includes('session/resume')), true);
     assert.equal(wire.some(call => call.includes('session/new')), false);

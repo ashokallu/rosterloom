@@ -1595,6 +1595,10 @@ function normalizeAdapter(descriptor) {
     resolveTarget: descriptor.resolveTarget,
     preparedInputs: descriptor.preparedInputs === true,
     attestRetainedInputs: typeof descriptor.attestRetainedInputs === "function" ? descriptor.attestRetainedInputs : null,
+    // Optional read-only restart-cleanup proof for confined sessions. An
+    // adapter implements it only where it can prove the exact persisted
+    // transport/connection process ended; absent means unproven.
+    inspectConfinedRestartCleanup: typeof descriptor.inspectConfinedRestartCleanup === "function" ? descriptor.inspectConfinedRestartCleanup : null,
     resumeNeedsSessionHome: descriptor.resumeNeedsSessionHome === true,
     resumeUnsupported: descriptor.resumeUnsupported === true,
     resumeReconstructedWorkspace: descriptor.resumeReconstructedWorkspace === true,
@@ -11967,7 +11971,7 @@ export function createAcpChildTaskHost(options = {}) {
         if (body?.kind === "record" && (body.messages ?? []).some(message =>
             message.actor !== "agent" && !ignoredMessageIds.has(message.messageId))) return { proven: false };
         if (body?.kind === "cleanup-proof" && body.transportEmpty === true &&
-            ["desktop-shutdown", "owner-cancel-reconciliation"].includes(body.reason) &&
+            ["desktop-shutdown", "owner-cancel-reconciliation", "app-restart-cleanup"].includes(body.reason) &&
             body.binding?.sessionId === child.binding.sessionId &&
             body.binding?.connectionId === child.binding.connectionId) return { proven: true };
       }
@@ -11980,12 +11984,75 @@ export function createAcpChildTaskHost(options = {}) {
   // A failed turn can retain its ACP session: the provider session stays bound
   // and the child keeps a live status instead of a closed one. Only that
   // exact state may be reopened, and only without replaying the failed prompt.
-  function retainedFailureFacts(child) {
+  function retainedFailureFacts(child, { allowTrailingPrompts = false } = {}) {
     const diagnostic = child?.lastFailure?.diagnostic;
     if (diagnostic?.sessionRetained !== true || diagnostic?.sessionClosed === true) return null;
     if (![STATUS_RUNNING, STATUS_RECONCILIATION_REQUIRED].includes(child?.status)) return null;
     if (!isNonEmptyString(child?.binding?.sessionId) || !isNonEmptyString(child?.binding?.connectionId)) return null;
-    return { promptMessageId: child.lastFailure?.promptMessageId ?? null };
+    // Only the exact same-scope fence proof may retain a failure with trailing prompts.
+    const promptMessageId = child.lastFailure?.promptMessageId;
+    if (!isNonEmptyString(promptMessageId) ||
+        (!allowTrailingPrompts && latestSubmittedPrompt(child)?.messageId !== promptMessageId))
+      return null;
+    return { promptMessageId };
+  }
+
+  // A sandboxed saved session left by an app restart: status-only hold, no
+  // recovery fence, exact bound session. Trusted-host sessions keep their
+  // own scope-drain proof and never use this path.
+  function isAppRestartedSavedSession(child) {
+    return child?.accessMode !== "trusted-full-host" &&
+      child?.status === STATUS_RECONCILIATION_REQUIRED &&
+      child?.progress?.title === RECONCILIATION_PROGRESS.APP_RESTARTED &&
+      !child?.recoveryFence && child.resumeState?.phase !== "starting";
+  }
+
+  // Read-only adapter proof that the confined process behind this exact
+  // binding and session home has ended. The adapter alone decides which
+  // agent kinds and transport identities can prove this; the host only
+  // accepts an exact true for the persisted binding/home it passes in.
+  async function confinedRestartCleanupProven(childId, child) {
+    if (!isAppRestartedSavedSession(child) || hasLocalChildActivity(childId) ||
+        hasUnresolvedRecoveryEvidence(child)) return false;
+    if (!isNonEmptyString(child?.binding?.sessionId) || !isNonEmptyString(child?.binding?.connectionId))
+      return false;
+    const adapter = adapters.get(child.agentKind);
+    if (!adapter || typeof adapter.inspectConfinedRestartCleanup !== "function") return false;
+    const homeChildId = child.sessionHomeChildId ?? child.resumedFromChildId ?? childId;
+    if (typeof homeChildId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(homeChildId)) return false;
+    const homesRoot = path.join(rootDir, "session-homes");
+    const sessionHome = path.join(homesRoot, homeChildId);
+    if (typeof child.binding?.sessionHomeIdentity === "string") {
+      try {
+        if (await sessionHomeIdentity(homesRoot, sessionHome) !== child.binding.sessionHomeIdentity) return false;
+      } catch { return false; }
+    } else if (adapter.resumeNeedsSessionHome) return false;
+    try {
+      return await adapter.inspectConfinedRestartCleanup({
+        childId, sessionId: child.binding.sessionId,
+        connectionId: child.binding.connectionId, sessionHome,
+      }) === true;
+    } catch { return false; }
+  }
+
+  // Durable matched cleanup proof for a restart-proved session. Written only
+  // by a consuming Resume, never by a read-only preflight.
+  async function appendAppRestartCleanupProof(childId, child) {
+    if (typeof store.appendEvidence !== "function") return false;
+    try {
+      if (!(await ensureQueueOwnership()).owner) return false;
+      const { child: current } = await store.read({ childId });
+      if (!isAppRestartedSavedSession(current) || hasLocalChildActivity(childId) ||
+          hasUnresolvedRecoveryEvidence(current) ||
+          current.historyHead?.seq !== child.historyHead?.seq || current.historyHead?.hash !== child.historyHead?.hash ||
+          current.binding?.sessionId !== child.binding?.sessionId || current.binding?.connectionId !== child.binding?.connectionId) return false;
+      const ack = await store.appendEvidence({
+        childId, kind: "cleanup-proof", reason: "app-restart-cleanup",
+        binding: current.binding,
+        transportEmpty: true, observedAt: new Date().toISOString(),
+      });
+      return durableEvidenceReceipt(ack);
+    } catch { return false; }
   }
 
   // A cleanup proof must follow the retained failure. A frame from an earlier
@@ -12007,7 +12074,7 @@ export function createAcpChildTaskHost(options = {}) {
         if (body?.kind === "turn-failure" && body.promptMessageId === promptMessageId)
           return { proven: cleanupSeen };
         if (body?.kind === "cleanup-proof" && body.transportEmpty === true &&
-            ["desktop-shutdown", "owner-cancel-reconciliation"].includes(body.reason) &&
+            ["desktop-shutdown", "owner-cancel-reconciliation", "app-restart-cleanup"].includes(body.reason) &&
             body.binding?.sessionId === child.binding.sessionId &&
             body.binding?.connectionId === child.binding.connectionId)
           cleanupSeen = true;
@@ -12054,7 +12121,7 @@ export function createAcpChildTaskHost(options = {}) {
           durable.durableOutput?.invalidationUnverified === true ||
           durable.lastFailure?.diagnostic?.outputInvalidated === true ||
           durable.lastFailure?.diagnostic?.reason === "OUTPUT_LATE") return false;
-      const facts = retainedFailureFacts(durable);
+      const facts = retainedFailureFacts(durable, { allowTrailingPrompts: true });
       const promptId = facts?.promptMessageId;
       if (!isNonEmptyString(promptId)) return false;
       if (typeof store.readHistory !== "function" || typeof store.readContract !== "function" ||
@@ -12181,13 +12248,14 @@ export function createAcpChildTaskHost(options = {}) {
     if (child?.status === STATUS_RECONCILIATION_REQUIRED && !child.recoveryFence) {
       try { durable = (await store.read({ childId })).child ?? child; } catch { durable = child; }
     }
-    if (retainedFailureFacts(durable) === null) return { eligible: false, reason: "not-a-retained-failure" };
+    const sameScopeFollowUpFence = durable.recoveryFence?.reason === "IN_PROCESS_RECONCILIATION"
+      ? await isProvenSameScopeRetainedFollowUpFence(childId, durable) : false;
+    if (retainedFailureFacts(durable, { allowTrailingPrompts: sameScopeFollowUpFence }) === null)
+      return { eligible: false, reason: "not-a-retained-failure" };
     // The retained session is only reopened without a message: the failed turn
     // is never replayed and no new prompt rides on this claim.
     if (request && !isExplicitPromptFreeResume(request))
       return { eligible: false, reason: "resume-not-prompt-free" };
-    const sameScopeFollowUpFence = durable.recoveryFence?.reason === "IN_PROCESS_RECONCILIATION"
-      ? await isProvenSameScopeRetainedFollowUpFence(childId, durable) : false;
     // A live or unknown local operation, a broader recovery or output fence
     // and an unknown delivery all keep the hold: the failed turn is never
     // replayed and never silently dropped.
@@ -12229,14 +12297,22 @@ export function createAcpChildTaskHost(options = {}) {
     }
     // An ordinary session is only reopened while its durable status is still
     // the retained running one. A durable reconciliation record keeps its own
-    // hold and its own recovery path.
-    if (durable.status !== STATUS_RUNNING) return { eligible: false, reason: "reconciliation-required" };
-    const cleanup = await retainedFailureCleanupProven(childId, durable);
+    // hold and its own recovery path, except an app-restarted sandboxed
+    // session whose exact cleanup the adapter proves read-only.
+    const appRestarted = isAppRestartedSavedSession(durable);
+    if (durable.status !== STATUS_RUNNING && !appRestarted)
+      return { eligible: false, reason: "reconciliation-required" };
+    let cleanup = await retainedFailureCleanupProven(childId, durable);
+    if (cleanup.proven !== true && appRestarted &&
+        await confinedRestartCleanupProven(childId, durable)) {
+      cleanup = { proven: true };
+    }
     if (cleanup.proven !== true) return { eligible: false, reason: "reconciliation-required" };
     if (await inspectResumeAvailability({ child: { ...durable, status: STATUS_FAILED }, adapter,
       childId, parentTaskId: durable.parentTaskId, rootDir }) !== null)
       return { eligible: false, reason: "resume-unavailable" };
-    return { eligible: true, scope: "ordinary" };
+    return { eligible: true, scope: "ordinary",
+      ...(appRestarted ? { confinedRestartCleanupProven: true } : {}) };
   }
 
   // Readiness/eligibility reasons are host-internal; translate each into a
@@ -12283,7 +12359,15 @@ export function createAcpChildTaskHost(options = {}) {
     if (!hasConfirmedCompleteTurn(child, ignored) && !hasCleanPromptFreeResume(child))
       return { child, complete: false };
     const cleanup = await orphanCleanupProven(childId, child, ignored);
-    if (!cleanup.proven) return { child, complete: false, reason: cleanup.reason };
+    if (!cleanup.proven) {
+      // An app-restarted sandboxed session has no shutdown cleanup frame.
+      // The adapter's read-only restart proof can stand in for it, but only
+      // a consuming Resume may settle on it (after writing the durable
+      // matched proof below); a read-only preflight stays held.
+      if (await confinedRestartCleanupProven(childId, child))
+        return { child, complete: false, confinedRestartCleanupProven: true };
+      return { child, complete: false, reason: cleanup.reason };
+    }
     // Hold the host owner while rechecking the exact journal head; otherwise a
     // new host could start a prompt between the cleanup check and settlement.
     const ownership = await ensureQueueOwnership();
@@ -13440,6 +13524,17 @@ export function createAcpChildTaskHost(options = {}) {
           ownerResumeBlocked = true;
       }
     }
+    let confinedRestartResumeProven = false;
+    if (isAppRestartedSavedSession(child) && !liveTransportOpen && !hasLocalChildActivity(childId) &&
+        !reconciliationRequired.has(childId)) {
+      if (retainedFailureFacts(child) !== null) {
+        const retained = await retainedFailedResumeEligibility(childId, child, null);
+        confinedRestartResumeProven = retained.eligible === true && retained.confinedRestartCleanupProven === true;
+      } else {
+        const orphan = await recoveredOrphanEvidence(childId, child);
+        confinedRestartResumeProven = orphan.confinedRestartCleanupProven === true || orphan.complete === true;
+      }
+    }
     const checkoutWriteEffectsUnreconciled = child.status === STATUS_RECONCILIATION_REQUIRED &&
       child.targetMode === "current-branch" &&
       child.checkoutWriteEffectsReconciled !== true &&
@@ -13497,6 +13592,7 @@ export function createAcpChildTaskHost(options = {}) {
       settledScopeDrainProven,
       resumeAttemptFence,
       retainedCleanupProven,
+      confinedRestartResumeProven,
       boundStartupRecoveryProven: boundStartupHold && readAcpControlState(parentTaskId).enabled &&
         !ownerResumeBlocked && routeAvailable && !followUpQueueUncertain && !startupQueueBlocked &&
         !hasResumedSuccessor && !hasReplacementSuccessor && await proveBoundStartupRecovery(child),
@@ -13647,14 +13743,16 @@ export function createAcpChildTaskHost(options = {}) {
     }
   }
 
-  async function settleOrphanedCompleteChild(childId) {
+  async function settleOrphanedCompleteChild(childId, { retainedFailure = false } = {}) {
     // A fence or live operation from this process is not a restart orphan.
     if (reconciliationRequired.has(childId) || hasLocalChildActivity(childId) || orphanSettlements.has(childId)) return false;
     orphanSettlements.add(childId);
     try {
       try {
         await store.setStatus({ childId, status: STATUS_FAILED, progress: {
-          kind: "status", title: RECONCILIATION_PROGRESS.APP_RESTART_INTERRUPTED_COMPLETE,
+          kind: "status", title: retainedFailure
+            ? "Desktop stopped the previous session after a retained failure"
+            : RECONCILIATION_PROGRESS.APP_RESTART_INTERRUPTED_COMPLETE,
           status: "failed", observedAt: new Date().toISOString(),
         } });
       } catch {
@@ -21945,10 +22043,23 @@ export function createAcpChildTaskHost(options = {}) {
           { code, delivery: "not-dispatched", status: prior.child.status });
       }
       if (retained.eligible === true && retained.scope === "ordinary") {
-        // An ordinary session has no trusted-host scope to retire: the store
-        // claim itself proves the retained failure and keeps the exact binding.
-        prior.child = { ...prior.child, status: STATUS_FAILED };
-        request.retainedFailedResume = true;
+        if (retained.confinedRestartCleanupProven === true) {
+          // An app-restarted retained failure is settled through the existing
+          // orphan settlement (durable failed status first), so the ordinary
+          // failed-session claim below, not the running retained claim, is
+          // the consuming route. The adapter proof becomes durable here,
+          // only on this consuming Resume.
+          if (!await appendAppRestartCleanupProof(request.resumeChildId, prior.child) ||
+              !await settleOrphanedCompleteChild(request.resumeChildId, { retainedFailure: true }))
+            return fail("this session's prior process cleanup is not confirmed, so it cannot yet be resumed",
+              { code: "resume_reconciliation_required", delivery: "not-dispatched", status: prior.child.status });
+          prior.child = (await store.read({ childId: request.resumeChildId })).child;
+        } else {
+          // An ordinary session has no trusted-host scope to retire: the store
+          // claim itself proves the retained failure and keeps the exact binding.
+          prior.child = { ...prior.child, status: STATUS_FAILED };
+          request.retainedFailedResume = true;
+        }
       }
       // A live child with no local transport is projected as needing
       // reconciliation until its cleanup is proven. A trusted-host scope is
@@ -21957,13 +22068,23 @@ export function createAcpChildTaskHost(options = {}) {
       if (prior.child.status === STATUS_RECONCILIATION_REQUIRED && boundStartupHold === null &&
           !(retained.eligible === true && retained.scope === "ordinary")) {
         const manualPromptFree = isExplicitPromptFreeResume(request);
-        const recovered = prior.child.accessMode === "trusted-full-host"
+        let recovered = prior.child.accessMode === "trusted-full-host"
           ? await settleScopedHostForResume(request.resumeChildId, request.parentTaskId, prior.child, {
               manualPromptFree,
               normalResume: true,
               retainedSameScope: retained.sameScopeFollowUpFence === true,
             })
           : (manualPromptFree ? await settleConfinedDrainedFailure(request.resumeChildId, request.parentTaskId, prior.child) : null);
+        if (!recovered && manualPromptFree && prior.child.accessMode !== "trusted-full-host") {
+          // Confirmed-complete app-restarted orphan: settle through the
+          // existing orphan settlement without replaying any prompt, after
+          // making the adapter's read-only cleanup proof durable.
+          const orphan = await recoveredOrphanEvidence(request.resumeChildId, prior.child);
+          if (orphan.confinedRestartCleanupProven === true &&
+              await appendAppRestartCleanupProof(request.resumeChildId, prior.child) &&
+              await settleOrphanedCompleteChild(request.resumeChildId))
+            recovered = (await store.read({ childId: request.resumeChildId })).child;
+        }
         if (recovered) prior.child = recovered;
         else if (retained.eligible === true)
           return fail("this session's prior process cleanup is not confirmed, so it cannot yet be resumed",

@@ -7,6 +7,43 @@ import path from 'node:path';
 import test from 'node:test';
 import { createCredentialCleanupObligations } from './host-credential-cleanup.mjs';
 
+test('AGY restart cleanup is bound to the dead transport and exact connection', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agy-transport-proof-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const homesRoot = path.join(root, 'homes'), home = path.join(homesRoot, 'child');
+  const credentialDir = path.join(home, 'gemini', 'antigravity-acp');
+  const runParent = path.join(root, 'runs'), bridge = path.join(runParent, 'lease-0000000000000001');
+  await mkdir(credentialDir, { recursive: true, mode: 0o700 });
+  await mkdir(bridge, { recursive: true, mode: 0o700 });
+  const pid = process.pid + 10_000;
+  let ownerStart = '10', transportStart = '20', groupEmpty = false;
+  const options = { homesRoot, profile: 'agy', runParent,
+    readBootId: async () => '00000000-0000-4000-8000-000000000001',
+    readProcessStart: async candidate => candidate === process.pid ? ownerStart : transportStart,
+    isGroupEmpty: async candidate => candidate === pid && groupEmpty };
+  const binding = { sessionId: 'saved-session', connectionId: 'old-connection' };
+  const launch = await createCredentialCleanupObligations(options).begin(home, bridge);
+  await launch.advance('spawn-possible');
+  assert.equal(await launch.bindTransport({ ...binding, identity: { pid, processGroupId: pid, startTicks: '20' } }), true);
+  const restarted = createCredentialCleanupObligations(options);
+  assert.equal(await restarted.inspectTransportExit(home, binding), false);
+  ownerStart = transportStart = null;
+  assert.equal(await restarted.inspectTransportExit(home, binding), false);
+  assert.equal((await restarted.recoverAll()).pending, 1);
+  groupEmpty = true;
+  assert.equal(await restarted.inspectTransportExit(home, { ...binding, connectionId: 'new-connection' }), false);
+  assert.equal(await restarted.inspectTransportExit(home, binding), true);
+  assert.equal((await restarted.recoverAll()).pending, 0);
+  await assert.rejects(lstat(bridge), { code: 'ENOENT' });
+  assert.equal(await restarted.inspectTransportExit(home, binding), true);
+
+  const replacement = path.join(runParent, 'lease-0000000000000002');
+  await mkdir(replacement, { mode: 0o700 });
+  ownerStart = '30';
+  await restarted.begin(home, replacement);
+  assert.equal(await restarted.inspectTransportExit(home, binding), false);
+});
+
 test('AGY crash cleanup retains an uncertain launch and removes its private copies after reboot', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'agy-cleanup-obligation-'));
   t.after(() => rm(root, { recursive: true, force: true }));

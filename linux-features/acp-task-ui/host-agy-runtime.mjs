@@ -716,7 +716,9 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
   // empty process group and a closed proxy with its socket gone. The
   // durable per-child session home (when one backs the lease) is retained:
   // removal is tied to the child-store lifecycle, not one transport reap.
-  function leasedTransport(inner, proxy, bridgeRoot, { sessionHome = null, obligation = null, onCleanup = null } = {}) {
+  function leasedTransport(inner, proxy, bridgeRoot, {
+    sessionHome = null, obligation = null, onCleanup = null, restartProofAllowed = false,
+  } = {}) {
     let pending = null;
     const transport = {
       get identity() { return inner.identity; },
@@ -725,6 +727,10 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
       get ownerMcpServers() { return inner.ownerMcpServers; },
       get closed() { return inner.closed; },
       hasExactLiveIdentity: () => inner.hasExactLiveIdentity(),
+      async bindCleanupSession({ sessionId, connectionId }) {
+        if (!restartProofAllowed || obligation == null || !inner.hasExactLiveIdentity()) return false;
+        return obligation.bindTransport({ sessionId, connectionId, identity: inner.identity });
+      },
       onClose: (handler) => inner.onClose(handler),
       onLocalWrite: (handler) => inner.onLocalWrite(handler),
       onMessage: (handler) => inner.onMessage(handler),
@@ -921,7 +927,11 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
       await verifyDirect();
       await projectView?.close();
       projectView = null;
-      const transport = leasedTransport(inner, proxy, bridgeRoot, { sessionHome: durableSessionHome, obligation });
+      const transport = leasedTransport(inner, proxy, bridgeRoot, {
+        sessionHome: durableSessionHome, obligation,
+        // Owner MCP helpers can own separate process groups outside this sandbox.
+        restartProofAllowed: ownerMcp === null,
+      });
       activeTransports.add(transport);
       return { confined: true, credentialHomeBound: true, egressBound: true,
         networkAvailable: proof.egressVerified, diagnosticOnly: !proof.egressVerified,
@@ -1057,6 +1067,8 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
   return Object.freeze({ verifyRuntime, createConfinedTransport, createOwnerConnectTransport,
     ownerTerminalLoginCommand, verifyOwnerTerminalLogin,
     nativeRuntimeIdentity,
+    inspectConfinedRestartCleanup: ({ sessionHome, sessionId, connectionId } = {}) =>
+      cleanupObligations.inspectTransportExit(sessionHome, { sessionId, connectionId }),
     createLeasedTransport, trustedHostRuntimeDescriptor, listHostModels, probeAuthenticationMethods, shutdown,
     resolveReadOnlyTarget: async () => EMPTY_TARGET,
     prerequisite: Object.freeze({ serverVersion: SERVER_VERSION, cliVersion: null,
