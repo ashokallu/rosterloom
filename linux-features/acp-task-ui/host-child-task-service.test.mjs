@@ -2803,6 +2803,72 @@ test("an app-restarted orphan without matching confined cleanup proof stays held
   assert.equal(f.prompts.length, 0);
 });
 
+async function nativePromptFreeResumeOn(host2, f, childId, callId) {
+  const selection = { conversationId: "parent", agentKinds: ["test-agent"], agentConfigs: [f.agentConfig] };
+  const prepared = await host2.prepareGrant(selection);
+  assert.equal(prepared.ok, true, prepared.error);
+  assert.equal((await host2.grantCommit({ ...selection, threadId: "parent", turnId: "turn",
+    intentId: prepared.json.intentId })).ok, true);
+  const origin = { tool: "acp_send_child_task", threadId: "parent", turnId: "turn", callId,
+    hostId: "local", checkout: null, assertCurrent() {}, assertSource: async () => {},
+    readThread: async () => ({ id: "parent", cwd: "/workspace" }) };
+  return host2.nativeSend({ conversationId: "parent", sourceThreadId: "parent",
+    sourceTurnId: "turn", sourceHostId: "local", sourceCallId: callId,
+    resumeChildId: childId, message: "" }, origin, []);
+}
+
+test("a native sandboxed prompt-free resume consumes exact confined orphan cleanup with no prompt replay", async (t) => {
+  const matched = { childId: null };
+  const f = await fixture(t, { storeKind: "v2",
+    confinedRestartCleanup: args => args.childId === matched.childId });
+  const { childId, host2 } = await seedAppRestartedOrphan(f, t);
+  const saved = (await f.store.read({ childId })).child;
+  const preflight = await host2.read({ conversationId: "parent", childId, resumePreflight: true });
+  assert.equal(preflight.ok, true, preflight.error);
+  assert.equal(preflight.json.child.status, "reconciliation-required",
+    "a read-only preflight does not settle on adapter proof alone");
+  let history = await f.store.readHistory({ childId, limit: 128 });
+  assert.equal(history.entries.some(frame => frame.body.kind === "cleanup-proof"), false,
+    "preflight writes no durable cleanup proof");
+  const proofless = await nativePromptFreeResumeOn(host2, f, childId, "native-orphan-proofless");
+  assert.equal(proofless.ok, false);
+  assert.equal(proofless.code, "resume_reconciliation_required");
+  assert.equal(f.resumeCalls.length, 0);
+  assert.equal((await f.store.read({ childId })).child.status, "reconciliation-required");
+  history = await f.store.readHistory({ childId, limit: 128 });
+  assert.equal(history.entries.some(frame => frame.body.kind === "cleanup-proof"), false);
+  matched.childId = childId;
+  const resumed = await nativePromptFreeResumeOn(host2, f, childId, "native-orphan-resume");
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.childId, childId);
+  assert.deepEqual(f.confinedRestartCalls.at(-1), { childId, sessionId: saved.binding.sessionId,
+    connectionId: saved.binding.connectionId,
+    sessionHome: path.join(f.rootDir, "session-homes", childId),
+    expectedHomeIdentity: saved.binding.sessionHomeIdentity });
+  assert.equal(f.resumeCalls.length, 1);
+  assert.equal(f.prompts.length, 0, "native orphan recovery never replays the completed prompt");
+  history = await f.store.readHistory({ childId, limit: 128 });
+  const proof = history.entries.map(frame => frame.body)
+    .find(body => body.kind === "cleanup-proof" && body.reason === "app-restart-cleanup");
+  assert.ok(proof, "the consuming native Resume writes the durable matched cleanup proof");
+  assert.deepEqual(proof.binding, saved.binding);
+  assert.equal(proof.transportEmpty, true);
+});
+
+test("a native sandboxed prompt-free resume with uncertain delivery stays held with no replay", async (t) => {
+  const f = await fixture(t, { storeKind: "v2", confinedRestartCleanup: true });
+  const { childId, host2 } = await seedAppRestartedOrphan(f, t);
+  await f.seedRecoveredFollowUp(childId, "uncertain");
+  const refused = await nativePromptFreeResumeOn(host2, f, childId, "native-orphan-uncertain");
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "resume_reconciliation_required");
+  assert.equal(f.resumeCalls.length, 0);
+  assert.equal(f.prompts.length, 0, "an uncertain delivery is never replayed by native resume");
+  assert.equal((await f.store.read({ childId })).child.status, "reconciliation-required");
+  const history = await f.store.readHistory({ childId, limit: 128 });
+  assert.equal(history.entries.some(frame => frame.body.kind === "cleanup-proof"), false);
+});
+
 test("a stale retained EMPTY_RESULT superseded by a completed prompt is not classified as a retained failure", async (t) => {
   const f = await fixture(t, { storeKind: "v2", confinedRestartCleanup: true });
   const { childId, saved } = await seedRetainedFailure(f);

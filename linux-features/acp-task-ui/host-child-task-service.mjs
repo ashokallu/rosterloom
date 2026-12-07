@@ -11900,6 +11900,17 @@ export function createAcpChildTaskHost(options = {}) {
         (request.actor === "codex" && request.nativeOrigin != null && request.trustedHostSelection != null));
   }
 
+  // A native sandboxed prompt-free resume carries no trusted-host selection,
+  // so the explicit predicate above never matches it. Its exact child grant,
+  // queue ownership, cleanup proof and known-delivery checks are unchanged;
+  // only the entry to the confirmed confined restart settlement is shared.
+  function isNativeSandboxedPromptFreeResume(request) {
+    return request.resumeChildId !== null && request.resumeWithoutPrompt === true &&
+      !request.automaticResumeGuard && request.actor === "codex" &&
+      request.nativeOrigin?.tool === "acp_send_child_task" &&
+      request.trustedHostSelection == null;
+  }
+
   function reopeningRetiredResume(request) {
     return request.resumePrior?.retiredResumeAttemptId !== undefined && isExplicitPromptFreeResume(request);
   }
@@ -22069,6 +22080,8 @@ export function createAcpChildTaskHost(options = {}) {
       if (prior.child.status === STATUS_RECONCILIATION_REQUIRED && boundStartupHold === null &&
           !(retained.eligible === true && retained.scope === "ordinary")) {
         const manualPromptFree = isExplicitPromptFreeResume(request);
+        const orphanConsumingResume = manualPromptFree ||
+          (isNativeSandboxedPromptFreeResume(request) && prior.child.accessMode !== "trusted-full-host");
         let recovered = prior.child.accessMode === "trusted-full-host"
           ? await settleScopedHostForResume(request.resumeChildId, request.parentTaskId, prior.child, {
               manualPromptFree,
@@ -22076,7 +22089,7 @@ export function createAcpChildTaskHost(options = {}) {
               retainedSameScope: retained.sameScopeFollowUpFence === true,
             })
           : (manualPromptFree ? await settleConfinedDrainedFailure(request.resumeChildId, request.parentTaskId, prior.child) : null);
-        if (!recovered && manualPromptFree && prior.child.accessMode !== "trusted-full-host") {
+        if (!recovered && orphanConsumingResume && prior.child.accessMode !== "trusted-full-host") {
           // Confirmed-complete app-restarted orphan: settle through the
           // existing orphan settlement without replaying any prompt, after
           // making the adapter's read-only cleanup proof durable.
