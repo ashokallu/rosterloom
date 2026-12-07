@@ -105,7 +105,7 @@ function reportFileAllowed(target, output) {
 }
 
 export function agyIsolatedWorktreePermissionDecision(permission, cloneRoot = null, {
-  observedCall = false, observedToolName = null, reportOutput = null,
+  observedCall = false, observedToolName = null, reportOutput = null, workspaceNativeEdits = false,
 } = {}) {
   const toolCall = permission?.toolCall, rawInput = toolCall?.rawInput;
   if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput) ||
@@ -114,18 +114,26 @@ export function agyIsolatedWorktreePermissionDecision(permission, cloneRoot = nu
       ["sandbox_permissions", "permission_profile", "approval", "env"].some(key =>
         Object.hasOwn(rawInput, key))) return null;
   if (toolCall.kind === "edit") {
-    const name = /^Run (\w+)\?$/.exec(toolCall.title ?? "")?.[1];
-    // The current native write reports its identity and Path separately
-    // from its display title. This form only authorizes the report mount.
-    const nativeReportWrite = observedToolName === "write_file" &&
-      toolCall.name === observedToolName && Object.hasOwn(rawInput, "Path");
-    const targets = nativeReportWrite ? ["Path"] : AGY_FILE_FIELDS.filter(key => Object.hasOwn(rawInput, key));
+    const titleName = /^Run (\w+)\?$/.exec(toolCall.title ?? "")?.[1];
+    // The current native tools report their identity in the observed call
+    // name and their target in Path, separately from a human display title
+    // that does not match the legacy `Run <tool>?` form. Only an identity
+    // observed on the preceding tool call can select this form; a name that
+    // first appears in the permission subject itself authorizes nothing.
+    const observedName = observedCall && AGY_EDIT_TOOLS.has(observedToolName) &&
+      (toolCall.name == null || toolCall.name === observedToolName)
+      ? observedToolName : null;
+    const name = workspaceNativeEdits ? observedName ?? titleName : titleName;
+    const nativeWrite = observedName === "write_file" && Object.hasOwn(rawInput, "Path");
+    const nativeEdit = workspaceNativeEdits && observedName != null && Object.hasOwn(rawInput, "Path");
+    const targets = nativeWrite ? ["Path"] :
+      [...(nativeEdit ? ["Path"] : []), ...AGY_FILE_FIELDS.filter(key => Object.hasOwn(rawInput, key))];
     const target = rawInput[targets[0]];
-    const allowed = nativeReportWrite
+    const allowed = nativeWrite
       ? Object.keys(rawInput).every(key => ["Path", "Content", "Overwrite"].includes(key)) &&
         typeof rawInput.Content === "string" &&
         (!Object.hasOwn(rawInput, "Overwrite") || typeof rawInput.Overwrite === "boolean") &&
-        reportFileAllowed(target, reportOutput)
+        (reportFileAllowed(target, reportOutput) || workspaceNativeEdits && workspacePathAllowed(target, cloneRoot))
       : AGY_EDIT_TOOLS.has(name) && targets.length === 1 &&
         (workspacePathAllowed(target, cloneRoot) || reportFileAllowed(target, reportOutput));
     if (!allowed || toolCall.locations != null && (!Array.isArray(toolCall.locations) ||
@@ -232,7 +240,8 @@ export function agyOwnerMcpPermissionDecision(permission, ownerMcpServers = []) 
 
 // Bind exact-once approval to the server's preceding pending tool event and
 // this active core job. A late request after cancellation never executes.
-export function createAgyWorktreePermissionController(cloneRoot, { projectTools = false, diagnostics = false, browser = false, toolNetworkDisabled = false, ownerMcpServers = [], reportOutput = null } = {}) {
+export function createAgyWorktreePermissionController(cloneRoot, { projectTools = false, diagnostics = false, browser = false,
+  toolNetworkDisabled = false, ownerMcpServers = [], reportOutput = null, workspaceNativeEdits = false } = {}) {
   const calls = new Map();
   let activeJobId = null;
   return {
@@ -293,7 +302,7 @@ export function createAgyWorktreePermissionController(cloneRoot, { projectTools 
       return (projectTools ? agyProjectToolPermissionDecision(bound, { diagnostics, browser, toolNetworkDisabled, bound: true }) : null) ??
         (!toolNetworkDisabled ? agyOwnerMcpPermissionDecision(bound, ownerMcpServers) : null) ??
         agyIsolatedWorktreePermissionDecision(bound, cloneRoot, {
-          observedCall: true, observedToolName: recorded.name, reportOutput,
+          observedCall: true, observedToolName: recorded.name, reportOutput, workspaceNativeEdits,
         });
     },
   };
@@ -1096,7 +1105,8 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
       const permissions = hostAccess ? null : createAgyWorktreePermissionController(permissionRoot,
         { projectTools: projectRoot !== null, diagnostics: diagnostics !== null, browser: browser === true,
           toolNetworkDisabled: selection?.toolNetworkDisabled === true,
-          ownerMcpServers: launched.transport.ownerMcpServers ?? [], reportOutput: currentAgentOutputFolder() });
+          ownerMcpServers: launched.transport.ownerMcpServers ?? [], reportOutput: currentAgentOutputFolder(),
+          workspaceNativeEdits: directTargetValid });
       const connected = await connect({ coreDir, launched, onPromptResponse,
         permissionDecision: hostAccess ? trustedHostPermission : permissions ? (permission, job) => {
           const choice = permissions.decide(permission, job);

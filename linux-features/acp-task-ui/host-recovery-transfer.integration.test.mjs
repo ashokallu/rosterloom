@@ -2442,6 +2442,8 @@ test('held current-branch resume scope proof accepts the exact held shape and re
     targetReceipt: { mode: 'current-branch', writeScope: scope, currentCheckout: { checkoutPath: '/fixture' } },
     receipt: { ok: false, childId: ids.childId, intentId: operation.intentId, delivery: 'uncertain' } };
   assert.equal(heldCurrentBranchResumeScopeProven(operation, intent, ids), true);
+  assert.equal(heldCurrentBranchResumeScopeProven(operation,
+    { ...intent, receipt: { ...intent.receipt, delivery: 'response-observed' } }, ids), true);
   // The general settled proof still rejects this held shape.
   assert.equal(resumeScopeDispatchProven(operation, intent, ids), false);
   // Negative uncertainty: no post-invocation rank, a positive receipt, a
@@ -2557,6 +2559,68 @@ async function emptyResultBackoffFixture(t) {
     bound: { conversationId: fx.selection.conversationId, childId } };
 }
 
+test('a cancelled current-checkout session reopens after an observed EMPTY_RESULT without replaying it', { timeout: 60_000 }, async t => {
+  const { fx, prompts, childId, bound } = await emptyResultBackoffFixture(t);
+  const cancelled = await fx.host.cancel(bound);
+  assert.equal(cancelled.json?.status, 'cancelled');
+  const result = await fx.resume(childId);
+  assert.ok(result.ok, /^[a-z_]+$/.test(result.body?.code ?? '') ? result.body.code : 'resume refused');
+  assert.equal(result.body.resumed, true);
+  assert.equal(prompts.length, 1);
+  assert.equal(fx.starts.filter(start => start.resumed).length, 1);
+});
+
+test('trusted main-checkout sessions can both reopen while idle and reserve the checkout only during prompts', { timeout: 60_000 }, async t => {
+  const fx = await fixture(t, { trustedHost: true, currentBranch: true });
+  if (!fx) return;
+  const assignment = { targetMode: 'current-branch', acknowledgedDirectBranch: true,
+    councilRole: undefined, phaseId: undefined, sourceRevision: undefined, writeScope: { prefixes: ['scoped'] } };
+  fx.sendHooks.deepseek = async () => ({
+    turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false, messages: [],
+    terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR' },
+  });
+  const first = await fx.send({ ...assignment, intentId: 'trusted-idle-first' });
+  const second = await fx.send({ ...assignment, intentId: 'trusted-idle-second' });
+  assert.equal(first.body?.status, 'failed');
+  assert.equal(second.body?.status, 'failed');
+  const children = [first.body.childId, second.body.childId];
+  fx.sendHooks.deepseek = async () => assert.fail('prompt-free resume reached the provider prompt');
+  for (const childId of children) {
+    const reopened = await fx.resume(childId);
+    assert.ok(reopened.ok, /^[a-z_]+$/.test(reopened.body?.code ?? '') ? reopened.body.code : 'resume refused');
+    assert.equal(reopened.body.resumed, true);
+  }
+  assert.equal(fx.starts.filter(start => start.resumed).length, 2);
+
+  let entered, release;
+  const active = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  fx.sendHooks.deepseek = async () => {
+    entered();
+    await gate;
+    return { turnComplete: true, sessionClosed: false, sessionRetained: true,
+      nextJobId: `next-${randomUUID()}`, messages: [] };
+  };
+  const pending = fx.send({ ...assignment, childId: children[0], intentId: 'trusted-idle-first-follow-up' });
+  await Promise.race([active, pending.then(() => assert.fail('the first prompt did not reach the adapter'))]);
+  const secondPrompt = { ...assignment, childId: children[1], intentId: 'trusted-idle-second-follow-up' };
+  try {
+    const busy = await fx.send(secondPrompt);
+    assert.equal(busy.body?.code, 'checkout_writer_busy');
+    assert.equal(busy.body?.delivery, 'not-dispatched');
+  } finally { release(); }
+  assert.ok((await pending).ok);
+  const continued = await fx.send({ ...secondPrompt, intentId: 'trusted-idle-second-after-release' });
+  assert.ok(continued.ok, /^[a-z_]+$/.test(continued.body?.code ?? '') ? continued.body.code : 'follow-up refused');
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  for (const childId of children) {
+    const { child } = await store.read({ childId });
+    assert.equal(child.status, 'running');
+    assert.equal(child.progress.status, 'idle');
+  }
+});
+
 test('a retained current-checkout EMPTY_RESULT retries twice at 30 and 60 seconds without replay', { timeout: 60_000 }, async t => {
   const { fx, prompts, waiting, childId, bound, message } = await emptyResultBackoffFixture(t);
   const initial = await fx.host.read(bound);
@@ -2584,6 +2648,69 @@ test('a retained current-checkout EMPTY_RESULT retries twice at 30 and 60 second
   assert.equal(child.progress.status, 'idle');
   const done = await fx.host.read(bound);
   assert.equal((done.json?.automaticResume ?? done.json?.child?.automaticResume)?.status, 'exhausted');
+});
+
+test('two queued follow-ups win over EMPTY_RESULT recovery and each reaches the adapter once', { timeout: 60_000 }, async t => {
+  const waiting = [];
+  const automaticResumeClock = { now: () => Date.now(),
+    schedule(fn, delay) { const timer = { fn, delay }; waiting.push(timer); return timer; },
+    cancel(timer) { const index = waiting.indexOf(timer); if (index >= 0) waiting.splice(index, 1); },
+  };
+  const fx = await fixture(t, { currentBranch: true, nativeOnlyCurrentBranch: true,
+    writableRoles: ['architect'], automaticResumeClock });
+  let entered, release, drained;
+  const initialInvoked = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const queuedInvoked = new Promise(resolve => { drained = resolve; });
+  t.after(release);
+  const prompts = [];
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    const nextJobId = `next-${randomUUID()}`;
+    if (prompts.length === 1) {
+      entered(req.childId);
+      await gate;
+      return { turnComplete: false, sessionRetained: true, sessionClosed: false, nextJobId, messages: [],
+        terminalSummary: { outcome: 'FAILED', completeness: 'COMPLETE', reason: 'EMPTY_RESULT',
+          stopReason: 'NORMAL_COMPLETION' } };
+    }
+    if (prompts.length === 3) drained();
+    return { turnComplete: true, sessionRetained: true, sessionClosed: false, nextJobId, messages: [] };
+  };
+  const assignment = { targetMode: 'current-branch', acknowledgedDirectBranch: true,
+    councilRole: 'architect', phaseId: 'review', sourceRevision: fx.head, writeScope: { prefixes: ['src'] } };
+  const initial = fx.send({ ...assignment, message: 'Initial review brief', intentId: 'two-queued-initial' });
+  const childId = await Promise.race([initialInvoked, initial.then(() => assert.fail('initial prompt did not dispatch'))]);
+  const first = { ...assignment, childId, completion: 'accepted', message: 'Inspect the API tests',
+    intentId: 'two-queued-first' };
+  const second = { ...first, message: 'Inspect the migration tests', intentId: 'two-queued-second' };
+  try {
+    const one = await fx.send(first);
+    const repeated = await fx.send(first);
+    const two = await fx.send(second);
+    const codes = [one, two].map(result => result.ok ? 'accepted' :
+      /^[a-z_]+$/.test(result.body?.code ?? '') ? result.body.code : 'refused');
+    assert.ok(one.ok && two.ok, codes.join(', '));
+    assert.ok(one.body.messageId);
+    if (repeated.ok || repeated.body.messageId != null)
+      assert.equal(repeated.body.messageId, one.body.messageId);
+    assert.notEqual(two.body.messageId, one.body.messageId);
+    assert.equal(prompts.length, 1);
+  } finally { release(); }
+  assert.equal((await initial).ok, false);
+  await queuedInvoked;
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const snapshot = await fx.host.read({ conversationId: fx.selection.conversationId, childId });
+    const queue = snapshot.json?.followUps;
+    if (queue?.queueLength === 0 && queue.recent?.filter(item => item.state === 'delivered').length === 2) break;
+    if (Date.now() >= deadline) assert.fail('both queued prompts did not settle exactly once');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(waiting.length, 0, 'ordinary queued prompts supersede automatic recovery');
+  assert.equal(prompts.length, 3);
+  assert.ok(prompts[1].includes(first.message));
+  assert.ok(prompts[2].includes(second.message));
 });
 
 test('stopping an automatic EMPTY_RESULT follow-up leaves the session open', { timeout: 60_000 }, async t => {

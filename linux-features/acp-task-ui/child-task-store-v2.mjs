@@ -322,9 +322,26 @@ const CHECKOUT_UNKNOWN_KEY = 'unknown';
 const CHECKOUT_KEY = /^[a-f0-9]{64}$/u;
 const CHECKOUT_IDENTITY = /^\d+:\d+$/u;
 
+function checkoutWriterMayBeIdle(record) {
+  return record.status === 'running' && record.binding != null && record.recoveryFence == null &&
+    record.progress?.kind === 'status' && record.progress.status === 'idle';
+}
+
 function reservesCheckout(record) {
-  return record?.targetMode === 'current-branch' &&
-    ['starting', 'running', 'cancelling', 'reconciliation-required'].includes(record.status);
+  if (record?.targetMode !== 'current-branch' ||
+      !['starting', 'running', 'cancelling', 'reconciliation-required'].includes(record.status)) return false;
+  if (!checkoutWriterMayBeIdle(record)) return true;
+  const prompt = record.messages?.findLast(message => message.actor !== 'agent');
+  if (!prompt) return true;
+  const resume = record.resumeState;
+  if (resume?.phase === 'open' && resume.connectionId === record.binding.connectionId &&
+      resume.lastPromptMessageId === prompt.messageId) return false;
+  const activity = record.activity?.filter(entry => entry.messageId === prompt.messageId) ?? [];
+  const stage = activity.at(-1)?.stage;
+  if (stage === 'complete' || stage === 'failed-after-response') return false;
+  // A new prompt starts with a recorded entry. Only a refusal before any
+  // invocation can put that prompt back in the idle state without a reply.
+  return !(stage === 'failed-unconfirmed' && activity.length === 2 && activity[0].stage === 'recorded');
 }
 
 function recordedCheckoutIdentity(record) {
@@ -1999,6 +2016,11 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     if (!record || record.childId !== id || record.targetMode !== 'current-branch' ||
         record.target !== genesis.body.meta.target)
       throw journalError('STORE_CORRUPT', 'Checkout admission cannot verify the writer record');
+    // Record metadata omits messages and activity. An idle-looking writer
+    // needs journal-backed evidence that its latest prompt is settled.
+    if (checkoutWriterMayBeIdle(record)) {
+      return (await loadState(id, { resolvePositions: false, backfillMessageCounts: false })).record;
+    }
     return record;
   }
 

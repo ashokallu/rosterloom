@@ -26,7 +26,7 @@ import { createCatalogLease, isCatalogSelectionRefused, isBeforeTransportRefusal
 import { contextWindow, hasDurableResume } from "./child-task-store.mjs";
 import { createHostDiagnostics, DIAGNOSTIC_OPERATIONS } from './host-diagnostics.mjs';
 import { createLocalHostDiagnosticsBroker } from './host-diagnostics-broker.mjs';
-import { createTrustedHostRoutes, createTrustedHostSelection,
+import { bindTrustedHostCheckoutReservation, createTrustedHostRoutes, createTrustedHostSelection,
   describeEffectiveAccess, trustedWorkspaceIdentity, assertTrustedWorkspaceIdentity, TRUSTED_HOST_LAUNCH_HOLD,
   TRUSTED_HOST_LAUNCH_READY, isTrustedHostRuntimeUpdate, isTrustedHostSuccessor, succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
 import { inspectPlainCheckout } from "./host-current-checkout-target.mjs";
@@ -1168,9 +1168,8 @@ export function resumeScopeDispatchProven(operation, intent, { parentTaskId, chi
 // held delivery classification: it only recovers the originally authorized
 // scope when the durable operation, intent and target receipt identify the
 // exact same child, prompt and checkout scope, the intent is still held with
-// contact possible and no pending scope publication, and its terminal
-// receipt is a failure with uncertain delivery rather than a positive
-// delivery decision for the operation's response-observed rank.
+// contact possible and no pending scope publication, and its receipt records
+// a failure. A verified empty reply can give that failure observed delivery.
 export function heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope }) {
   const contract = readVersionedRecord('dispatch-operation', operation);
   if (!operation || !intent || !contract.ok || contract.reason !== undefined || operation.tombstone === true ||
@@ -1188,7 +1187,7 @@ export function heldCurrentBranchResumeScopeProven(operation, intent, { parentTa
       intent.fieldDigests?.writeScope !== declaredFieldDigests({ writeScope: scope }).writeScope) return false;
   const receipt = intent.receipt;
   const target = intent.targetReceipt;
-  return receipt?.ok === false && receipt.delivery === 'uncertain' &&
+  return receipt?.ok === false && ['uncertain', 'response-observed'].includes(receipt.delivery) &&
     receipt.childId === childId && receipt.intentId === intent.intentId &&
     receipt.intentDeliveryUnresolved !== true &&
     (receipt.promptMessageId == null || receipt.promptMessageId === operation.promptMessageId) &&
@@ -6866,7 +6865,8 @@ export function createAcpChildTaskHost(options = {}) {
   async function scheduleEmptyResultFollowUp(childId, messageId, request) {
     const live = liveChildren.get(childId);
     if (!request || request.automaticResumeGuard || request.workspaceRepairCheck ||
-        isCompactMessage(request.message) || !live || draining) return false;
+        isCompactMessage(request.message) || !live || draining ||
+        (followUpQueues.get(childId)?.length ?? 0) > 0) return false;
     const { parentTaskId, agentConfig, targetMode, actor } = request;
     let generation = request.promptOperationGeneration;
     const activeKey = activeTurnByThread.get(parentTaskId);
@@ -6909,9 +6909,12 @@ export function createAcpChildTaskHost(options = {}) {
       attempt: ({ number, isCurrent }) => trackOperation(async () => {
         const authorized = () => isCurrent() && sameAuthority();
         if (!authorized()) return { outcome: "held", reason: "turn-authority-unavailable" };
-        const recovered = await recoverFollowUps(childId, { bounded: true });
-        if (recovered.error != null || recovered.entries.some(item =>
-          ["queued", "draining", "pending", "dispatching"].includes(item.state) || item.delivery === "uncertain"))
+        // Recovery reads can omit rows owned by this boot. Inspect both the
+        // live and durable queue before admitting a new continuation.
+        const queue = await inspectStartupFollowUps(childId);
+        if (queue.error != null || queue.entries.some(item =>
+          ["queued", "sending", "sent", "held"].includes(item.state) ||
+          ["uncertain", "invoked-unconfirmed"].includes(item.delivery)))
           return { outcome: "held", reason: "follow-up-queue-not-clear" };
         const { child } = await store.read({ childId });
         const prompt = latestSubmittedPrompt(child);
@@ -18078,6 +18081,9 @@ export function createAcpChildTaskHost(options = {}) {
         ...(request.workspaceRepairCheck || request.originCallId === null ? {} : { sourceCallId: request.originCallId }),
       });
     } catch (error) {
+      if (error?.code === "RESUME_CHECKOUT_IN_USE")
+        return fail("another session has an active prompt in this checkout. Wait for that prompt to settle before sending here",
+          { code: "checkout_writer_busy", delivery: "not-dispatched" });
       return fail("the message could not be persisted: " + errorMessage(error));
     }
     if (cancellingChildren.has(child.childId) || reconciliationRequired.has(child.childId) ||
@@ -18972,9 +18978,7 @@ export function createAcpChildTaskHost(options = {}) {
           { code: "resume_scope_unavailable", delivery: "not-dispatched" });
       }
       if (error?.code === "RESUME_CHECKOUT_IN_USE") {
-        return fail(request.resumeChildId === null
-          ? "the current checkout has an active writer reservation. Wait for its active work to settle and recheck checkout admission. Keep the existing session open"
-          : "the current checkout has an active writer reservation. An idle session can still hold it. Keep the existing session open and recheck checkout admission after active work settles",
+        return fail("the current checkout is in use. Recheck after the active prompt or session recovery settles",
           { code: "resume_checkout_unavailable", delivery: "not-dispatched" });
       }
       if (error?.code === "RESUME_CHECKOUT_UNAVAILABLE") {
@@ -20056,7 +20060,11 @@ export function createAcpChildTaskHost(options = {}) {
           selection: request.agentConfig,
           ...(request.trustedHostSelection == null ? {} :
             { trustedHost: Object.freeze({ selection: request.trustedHostSelection,
-              resolveCurrentSelection: () => currentTrustedHostSelectionForChild(request, childId),
+              resolveCurrentSelection: request.targetMode === "current-branch" &&
+                  request.directBranchProof?.checkoutPath === resolvedTarget && request.assignedWorkspace == null
+                ? bindTrustedHostCheckoutReservation(
+                    () => currentTrustedHostSelectionForChild(request, childId), childId, resolvedTarget)
+                : () => currentTrustedHostSelectionForChild(request, childId),
               ...(request.resumeWithoutPrompt && request.resumeAttemptId != null ? { resumeAttemptId: request.resumeAttemptId } : {}),
               ...(trustedIdentity === null ? {} : { expectedWorkspaceIdentity: trustedIdentity }) }) }),
           // A scoped snapshot reports its source checkout path as provenance, as the
@@ -21958,7 +21966,7 @@ export function createAcpChildTaskHost(options = {}) {
               prior.child.accessMode !== "trusted-full-host";
             const chain = await store.readScopeRefusalChain?.({
               childId,
-              allowHeldResponseObserved: prior.child.status === STATUS_FAILED &&
+              allowHeldResponseObserved: [STATUS_FAILED, STATUS_CANCELLED].includes(prior.child.status) &&
                 (isExplicitPromptFreeResume(request) || nativeSandboxedResume),
             });
             if (chain && await scopeRefusalsProven(chain, parentTaskId, childId)) {

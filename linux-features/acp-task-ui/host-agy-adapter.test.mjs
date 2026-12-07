@@ -248,6 +248,60 @@ test("AGY authorizes a bound shell call with a summarized title and confines rep
   assert.equal(unmounted.decide({ ...base, toolCall: exact }, job), null);
 });
 
+test("AGY sandboxed writer permissions authorize bound native workspace writes and edits", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agy-native-writer-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, "theory"));
+  await writeFile(path.join(root, "theory", "README.md"), "old\n");
+  const job = { jobId: "job", sessionId: "session", phase: "TURN_ACTIVE", stopIntent: "NONE" };
+  const base = { sessionId: job.sessionId, options: [{ kind: "allow_once", optionId: "allow" }] };
+  const target = "/workspace/theory/README.md";
+  const write = { toolCallId: "native-write", name: "write_file", title: "Write README.md",
+    kind: "edit", status: "pending",
+    rawInput: { Path: target, Content: "new\n", Overwrite: true }, locations: [{ path: target }] };
+  const edit = { toolCallId: "native-edit", name: "edit_file", title: "Edit README.md",
+    kind: "edit", status: "pending",
+    rawInput: { Path: target, OldText: "old", NewText: "new" }, locations: [{ path: target }] };
+  // The checkout host path is the permission root; the agent only ever
+  // names the sandbox /workspace projection of it.
+  const writer = createAgyWorktreePermissionController(root, { workspaceNativeEdits: true });
+  writer.observe({ sessionUpdate: "tool_call", ...write }, job);
+  assert.equal(writer.decide({ ...base, toolCall: write }, job), "allow");
+  assert.equal(writer.decide({ ...base, toolCall: write }, job), null);
+  writer.observe({ sessionUpdate: "tool_call", ...edit }, job);
+  assert.equal(writer.decide({ ...base, toolCall: edit }, job), "allow");
+  assert.equal(writer.decide({ ...base, toolCall: edit }, job), null);
+  for (const [suffix, toolCall] of [
+    ["outside", { ...write, toolCallId: "native-outside",
+      rawInput: { Path: "/etc/README.md", Content: "x" }, locations: [{ path: "/etc/README.md" }] }],
+    ["traversal", { ...write, toolCallId: "native-traversal",
+      rawInput: { Path: "/workspace/../etc/README.md", Content: "x" } }],
+    ["conflicting-location", { ...write, toolCallId: "native-conflicting-location",
+      locations: [{ path: "/workspace/theory/other.md" }] }],
+    ["extra-field", { ...write, toolCallId: "native-extra",
+      rawInput: { Path: target, Content: "x", TargetFile: target } }],
+    ["name-mismatch", { ...edit, toolCallId: "native-mismatch", name: "write_file" }],
+  ]) {
+    const controller = createAgyWorktreePermissionController(root, { workspaceNativeEdits: true });
+    const observed = suffix === "name-mismatch" ? edit : toolCall;
+    controller.observe({ sessionUpdate: "tool_call", ...observed, toolCallId: toolCall.toolCallId }, job);
+    assert.equal(controller.decide({ ...base, toolCall }, job), null, suffix);
+  }
+  // A name first appearing in the permission subject was never observed.
+  const unobserved = createAgyWorktreePermissionController(root, { workspaceNativeEdits: true });
+  assert.equal(unobserved.decide({ ...base, toolCall: write }, job), null);
+  // A reader has no workspace root: the same native write stays refused,
+  // while a legacy in-workspace edit is still authorized for a writer.
+  const reader = createAgyWorktreePermissionController(null);
+  reader.observe({ sessionUpdate: "tool_call", ...write }, job);
+  assert.equal(reader.decide({ ...base, toolCall: write }, job), null);
+  assert.equal(agyIsolatedWorktreePermissionDecision({ toolCall: { kind: "edit",
+    title: "Run write_to_file?", rawInput: { TargetFile: target, CodeContent: "x" } },
+    options: base.options }, root), "allow");
+  assert.equal(await readFile(path.join(root, "theory", "README.md"), "utf8"), "old\n",
+    "permission decisions alone never write the file");
+});
+
 test('AGY contextual permission rejects real symlinks and hard links', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'agy-links-'));
   t.after(() => rm(root, {recursive:true,force:true}));

@@ -175,6 +175,25 @@ const MAX_CLAIM_PATH = 4096;
 // claim. The host attaches it only after checking the child copy and its live
 // writer authority; normalization preserves it across internal projections.
 const isolatedCopyOrigins = new WeakMap();
+const turnReservedCheckoutResolvers = new WeakMap();
+const turnReservedCheckoutClaims = new WeakSet();
+
+// The child service binds this resolver only after the durable checkout
+// admission succeeds. Keep the binding out of caller-supplied workspace JSON.
+export function bindTrustedHostCheckoutReservation(resolveSelection, childId, root) {
+  turnReservedCheckoutResolvers.set(resolveSelection, { childId, root });
+  return resolveSelection;
+}
+
+export function trustedHostCheckoutClaimForLaunch(claim, resolveSelection, childId) {
+  const reservation = turnReservedCheckoutResolvers.get(resolveSelection);
+  if (!reservation || reservation.childId !== childId || claim?.root !== reservation.root ||
+      claim?.targetMode !== 'current-branch') return claim;
+  const normalized = normalizeWorkspaceClaim(claim);
+  if (!normalized.ok) return claim;
+  turnReservedCheckoutClaims.add(normalized.claim);
+  return normalized.claim;
+}
 
 // The host canonicalizes (realpath) the workspace before it records a claim.
 // This only accepts an already canonical absolute path, so a relative path, a
@@ -193,6 +212,7 @@ export function normalizeWorkspaceClaim(value) {
   const claim = Object.freeze({ targetMode, root });
   const origin = isolatedCopyOrigins.get(value);
   if (origin) isolatedCopyOrigins.set(claim, origin);
+  if (turnReservedCheckoutClaims.has(value)) turnReservedCheckoutClaims.add(claim);
   return { ok: true, reason: null, claim };
 }
 
@@ -242,7 +262,9 @@ export function findTrustedHostOverlap({ claim = null, sessionId, activeSessions
     const peer = normalizeWorkspaceClaim(entry.workspaceClaim);
     if (!own.ok) blocking.push({ sessionId: entry.sessionId, reason: own.reason });
     else if (!peer.ok) blocking.push({ sessionId: entry.sessionId, reason: `peer-${peer.reason}` });
-    else if (workspaceClaimsOverlap(own.claim, peer.claim)) {
+    else if (workspaceClaimsOverlap(own.claim, peer.claim) &&
+        !(entry.state === 'running' && own.claim.root === peer.claim.root &&
+          turnReservedCheckoutClaims.has(own.claim) && turnReservedCheckoutClaims.has(peer.claim))) {
       blocking.push({ sessionId: entry.sessionId, reason: 'workspace-overlap' });
     } else coexisting.push(entry.sessionId);
   }
@@ -723,11 +745,9 @@ export function authorizeTrustedHost({ selection, session, request, routes, now 
   }
   if (!route.accessModes.includes(selection.accessMode)) return deny('route-unavailable', selection.accessMode);
 
-  // Full-host work can overlap outside any project. Concurrent trusted sessions
-  // are admitted only for distinct declared working targets, including an
-  // attested nested copy; an undeclared workspace is refused. A
-  // public hash of the session ids is reproducible by the requester, so it is
-  // never an overlap approval.
+  // Concurrent trusted sessions need distinct declared targets or an exact
+  // shared checkout with host-managed prompt reservations. A public hash of
+  // session IDs cannot confer overlap approval.
   let workspaceClaim = null;
   if (session.workspaceClaim !== undefined && session.workspaceClaim !== null) {
     const normalized = normalizeWorkspaceClaim(session.workspaceClaim);

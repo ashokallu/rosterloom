@@ -25,7 +25,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   assertLaunchAccess, authorizeTrustedHost, createTrustedHostSession,
   isTrustedHostAuthorization, isTrustedHostSelection, isTrustedHostSession,
-  TRUSTED_HOST_LAUNCH_READY,
+  TRUSTED_HOST_LAUNCH_READY, trustedHostCheckoutClaimForLaunch,
 } from "./host-trusted-host-access.mjs";
 import { DEFAULT_PROC_ROOT, parseProcStat } from "./host-writer-release-producer.mjs";
 
@@ -505,6 +505,7 @@ export async function createTrustedHostTransportForSelection({
     return refuse("runtime-digest-mismatch");
   }
 
+  workspaceClaim = trustedHostCheckoutClaimForLaunch(workspaceClaim, resolveCurrentSelection, sessionId);
   const liveSelection = { ...selected, revoked: selected.revokedAt !== null };
   const liveSession = {
     sessionId,

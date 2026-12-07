@@ -10,6 +10,7 @@ import {
   createTrustedHostSelection, createTrustedHostSession, describeAccessMode, describeEffectiveAccess, hostToolInventory,
   isTrustedHostSession,
   overlapAuthorizationDigest,
+  bindTrustedHostCheckoutReservation, trustedHostCheckoutClaimForLaunch,
   TRUSTED_HOST_BLOCKING_STATES, WORKSPACE_TARGET_MODES, createTrustedHostActiveRegistry,
   attestIsolatedWorkspaceClaim, findTrustedHostOverlap, normalizeWorkspaceClaim, workspaceClaimsOverlap,
   trustedWorkspaceIdentity, assertTrustedWorkspaceIdentity,
@@ -614,6 +615,24 @@ test('host admission is a synchronous, fail-closed host decision about the exact
     hostAdmission: () => { consulted = true; return { ok: true }; } });
   assert.equal(overlapped.reason, 'concurrency-refused');
   assert.equal(consulted, false);
+});
+
+test('checkout overlap needs host reservations and still holds unconfirmed cleanup', () => {
+  const registry = createTrustedHostActiveRegistry();
+  const root = '/work/shared';
+  const rawClaim = { targetMode: 'current-branch', root, turnReserved: true };
+  const claim = sessionId => trustedHostCheckoutClaimForLaunch(rawClaim,
+    bindTrustedHostCheckoutReservation(() => null, sessionId, root), sessionId);
+  const first = registry.reserve({ sessionId: 'first-writer', workspaceClaim: claim('first-writer') });
+  assert.ok(first.ok);
+  assert.equal(registry.reserve({ sessionId: 'starting-peer', workspaceClaim: claim('starting-peer') }).ok, false);
+  first.lease.running();
+  assert.equal(registry.reserve({ sessionId: 'unbound-peer', workspaceClaim: rawClaim }).ok, false);
+  const second = registry.reserve({ sessionId: 'second-writer', workspaceClaim: claim('second-writer') });
+  assert.ok(second.ok);
+  second.lease.running();
+  first.lease.settle({ confirmed: false, reason: 'descendants-remain' });
+  assert.equal(registry.reserve({ sessionId: 'third-writer', workspaceClaim: claim('third-writer') }).ok, false);
 });
 
 test('the active registry admits and records in one step and releases only on confirmed cleanup', () => {
