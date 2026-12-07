@@ -1543,7 +1543,7 @@ if(childId===null)return Promise.resolve(bridgeError("a childId is required"));
 var conversationId=parentFor(payload);
 if(conversationId===null)return Promise.resolve(bridgeError("the parent conversation for this child task is unknown"));
 var sourceTurnId=validTurnId(payload&&payload.sourceTurnId);
-return call("cancel",{childId:childId,conversationId:conversationId,...(sourceTurnId===null?{}:{sourceTurnId:sourceTurnId})}).then(function(result){
+return call("cancel",{childId:childId,conversationId:conversationId,...(payload&&payload.stopAutomaticFollowUp===true?{stopAutomaticFollowUp:true}:{}),...(sourceTurnId===null?{}:{sourceTurnId:sourceTurnId})}).then(function(result){
 if(!result.ok)return result.childId===childId&&result.status==="cancelling"
 ?{childId:childId,status:"cancelling",cancelled:false,pending:true,automaticResumeStopped:result.automaticResumeStopped===true,resumeAuthorized:false,error:result.error}:bridgeError(result.error);
 var fenced=result.json.closedAndFenced===true;

@@ -4494,7 +4494,9 @@ function acpTaskInlineFactory() {
     var liveDetail = hasLiveDetail ? card.detail : null;
     var automatic = !acpOff && !state.storedOnly &&
       (liveDetail ? liveDetail.automaticResume : card.data.automaticResume);
-    var recovering = !!(automatic && ["preparing", "waiting", "attempting"].includes(automatic.status));
+    var automaticFollowUp = automatic?.kind === "empty-result-follow-up";
+    var automaticPending = !!(automatic && ["preparing", "waiting", "attempting"].includes(automatic.status));
+    var recovering = automaticPending && !automaticFollowUp;
     // The list is a snapshot and may still say starting after an exact child
     // read has observed the session running. A terminal or reconciliation
     // status in either source remains a hard stop.
@@ -4642,6 +4644,7 @@ function acpTaskInlineFactory() {
     return {
       host: host, acpOff: acpOff, checkingLive: checkingLive, liveCard: liveCard,
       hasLiveDetail: hasLiveDetail, liveDetail: liveDetail, automatic: automatic, recovering: recovering,
+      automaticFollowUp: automaticFollowUp, automaticPending: automaticPending,
       running: running, reopenable: reopenable, cancellable: cancellable, resumable: resumable,
       hasBinding: hasBinding, hasBindingCandidate: hasBindingCandidate,
       hasLiveProviderSessionId: hasLiveProviderSessionId,
@@ -4676,9 +4679,19 @@ function acpTaskInlineFactory() {
     if (automatic) {
       var attempts = Number.isSafeInteger(automatic.attempts) ? automatic.attempts : 0;
       var total = Number.isSafeInteger(automatic.maxAttempts) ? automatic.maxAttempts : 5;
-      card.autoResumeStatus.setAttribute("data-acp-send-state", recovering ? "sending" :
+      card.autoResumeStatus.setAttribute("data-acp-send-state", rs.automaticPending ? "sending" :
         automatic.status === "recovered" ? "delivered" : automatic.status === "cancelled" ? "pending" : "failed");
-      card.autoResumeStatus.textContent = automatic.status === "preparing" ? "Automatic resume: preparing recovery."
+      if (rs.automaticFollowUp) {
+        var seconds = Math.max(0, Math.ceil((timeValue(automatic.nextAttemptAt) - Date.now()) / 1000));
+        card.autoResumeStatus.textContent = automatic.status === "waiting"
+          ? "Empty reply. Automatic follow-up " + Math.min(attempts + 1, total) + " of " + total +
+            (seconds ? " in " + seconds + "s." : " is due.")
+          : automatic.status === "attempting" ? "Automatic follow-up " + attempts + " of " + total + " in progress."
+          : automatic.status === "recovered" ? "Automatic follow-up completed."
+          : automatic.status === "cancelled" ? "Automatic follow-up stopped. Session stays open."
+          : automatic.status === "exhausted" ? "No reply after " + attempts + " automatic follow-ups."
+          : "Automatic follow-up held. Check the session before sending.";
+      } else card.autoResumeStatus.textContent = automatic.status === "preparing" ? "Automatic resume: preparing recovery."
         : automatic.status === "waiting"
         ? "Automatic resume: waiting for attempt " + Math.min(attempts + 1, total) + " of " + total +
           (automatic.nextAttemptAt ? " at " + readableTime(automatic.nextAttemptAt) : "") + "."
@@ -4754,10 +4767,12 @@ function acpTaskInlineFactory() {
       (acpOff || interrupting || (!running && !reopenable) || workingBlocked || rs.followUpBlockedByDecision);
     card.ack.disabled = acpOff || (!running && !reopenable) || workingBlocked || rs.followUpBlockedByDecision;
     card.refresh.disabled = card.reading === true;
-    card.cancel.disabled = !liveCard || acpOff || checkingLive || !cancellable || card.cancelling || interrupting || card.closingFailedTurn || !host || typeof host.cancel !== "function";
-    card.cancel.hidden = !cancellable;
-    card.cancel.textContent = recovering ? "Stop recovery" : rs.closeFenceLabel;
-    card.cancel.title = rs.cancelDecision && rs.cancelDecision.reason
+    var stopAutomaticFollowUp = rs.automaticFollowUp && rs.automaticPending;
+    card.cancel.disabled = !liveCard || acpOff || checkingLive || (!cancellable && !stopAutomaticFollowUp) || card.cancelling || interrupting || card.closingFailedTurn || !host || typeof host.cancel !== "function";
+    card.cancel.hidden = !cancellable && !stopAutomaticFollowUp;
+    card.cancel.textContent = stopAutomaticFollowUp ? "Stop automatic follow-up" : recovering ? "Stop recovery" : rs.closeFenceLabel;
+    card.cancel.title = stopAutomaticFollowUp ? "Stop automatic attempts and keep the session open."
+      : rs.cancelDecision && rs.cancelDecision.reason
       ? rs.cancelDecision.reason
       : (recovering ? "Stop automatic recovery without resuming." : "Cancel this child session.");
     if (card.closeForReplacement) {
@@ -5939,15 +5954,19 @@ function acpTaskInlineFactory() {
   function cancelChild(state, card) {
     refreshChildActions(state, card);
     if (card.cancel.disabled || card.cancelling) return;
+    var rs = resumeStateForCard(state, card);
+    var stopAutomaticFollowUp = rs.automaticFollowUp && rs.automaticPending;
     var host = bridge();
     var childId = card.data.childId;
     card.cancelling = true;
     refreshChildActions(state, card);
     card.cancelResult.setAttribute("data-acp-send-state", "sending");
-    card.cancelResult.textContent = "Requesting cancellation…";
+    card.cancelResult.textContent = stopAutomaticFollowUp ? "Stopping automatic follow-up…" : "Requesting cancellation…";
     renderPage(state);
     Promise.resolve().then(function () {
-      return host.cancel({ conversationId: state.taskId, childId: childId, ...(validResumeTurnId(state.turnId) ? { sourceTurnId: validResumeTurnId(state.turnId) } : {}) });
+      return host.cancel({ conversationId: state.taskId, childId: childId,
+        ...(stopAutomaticFollowUp ? { stopAutomaticFollowUp: true } : {}),
+        ...(validResumeTurnId(state.turnId) ? { sourceTurnId: validResumeTurnId(state.turnId) } : {}) });
     }).then(function (result) {
       if (!active(state) || (!card.element.isConnected && !(state.resumeCandidateIds && state.resumeCandidateIds.has(childId)))) return;
       var pending = result && result.childId === childId && result.status === "cancelling" && result.pending === true;
@@ -5958,7 +5977,7 @@ function acpTaskInlineFactory() {
       card.cancelResult.textContent = result && result.childId === childId &&
         result.status === "cancelling" && result.pending === true
           ? stoppedRecovery ? "Recovery stopped; session cleanup is still pending." : "Cancellation pending; not yet confirmed." :
-        stoppedRecovery ? "Automatic recovery stopped." :
+        stoppedRecovery ? (stopAutomaticFollowUp ? "Automatic follow-up stopped. Session stays open." : "Automatic recovery stopped.") :
         fenced
           ? (result.transportDrained === true
               ? "Transport stopped and drained; session remains fenced for review (closing does not authorize resume)."
@@ -5967,7 +5986,7 @@ function acpTaskInlineFactory() {
           ? "Session cancelled." :
         result && typeof result.error === "string" ? "Cancellation not confirmed: " + result.error :
           "Cancellation was not confirmed. Check activity before another action.";
-      if (!fenced && (confirmed || stoppedRecovery || (result && result.status === "cancelled"))) {
+      if (!fenced && !stopAutomaticFollowUp && (confirmed || stoppedRecovery || (result && result.status === "cancelled"))) {
         card.data.status = "cancelled";
         if (card.detail) card.detail.status = "cancelled";
         card.resumeResult.textContent = "";
@@ -7235,6 +7254,7 @@ function acpTaskInlineFactory() {
     for (var i = 0; i < children.length; i++) {
       var item = children[i];
       if (!item) continue;
+      if (item.automaticResume?.kind === "empty-result-follow-up" && recoveryInProgress(item)) return true;
       if (item.activityState === "starting" || item.activityState === "working" || item.activityState === "cancelling") return true;
       if (item.status === "starting" || item.status === "cancelling") return true;
       if (item.status !== "running") continue;

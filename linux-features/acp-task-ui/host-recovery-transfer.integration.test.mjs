@@ -38,7 +38,7 @@ const SOURCE = { agent: 'deepseek', model: 'deepseek-fixture', 'reasoning-effort
 const PI = { agent: 'pi', model: 'pi-fixture', 'reasoning-effort': 'high' };
 
 async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, dynamicReleaseRoute = false,
-  trustedHost = false, extraTrustedRoute = false, unconfirmedTrustedShutdown = false, extraUnconfirmedShutdown = false, modelRouteRefresh = null, allowModelDiscovery = false, currentBranch = false, writableRoles = [] } = {}) {
+  trustedHost = false, extraTrustedRoute = false, unconfirmedTrustedShutdown = false, extraUnconfirmedShutdown = false, modelRouteRefresh = null, allowModelDiscovery = false, currentBranch = false, nativeOnlyCurrentBranch = false, writableRoles = [] } = {}) {
   const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
   const fixtureRoot = path.join(repository, 'tmp/worktrees');
   await mkdir(fixtureRoot, { recursive: true });
@@ -224,7 +224,8 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
       runtimeRevision: seat.agent === 'deepseek' ? 'a'.repeat(64) : 'c'.repeat(64), targetMode: currentBranch ? 'current-branch' : 'isolated-worktree' };
     tuples.set(seat.agent, tuple);
     host.registerAgentAdapter({ kind: seat.agent, label: seat.agent, readOnlyRole: ROLE, worktreeRole: ROLE,
-      ...(currentBranch ? { directBranchRole: ROLE, nativeCurrentBranchRole: ROLE } : {}),
+      ...(currentBranch ? { nativeCurrentBranchRole: ROLE,
+        ...(nativeOnlyCurrentBranch ? {} : { directBranchRole: ROLE }) } : {}),
       ...(trustedHost ? { trustedHost: true, trustedHostTargetModes: currentBranch
         ? ['isolated-worktree', 'current-branch', ...(unconfirmedTrustedShutdown ? ['read-only'] : [])] : ['isolated-worktree', ...(unconfirmedTrustedShutdown ? ['read-only'] : [])] } : {}),
       readinessCheck: async () => ({ eligible: true, status: 'ready', runtimeIdentityVerified: true,
@@ -297,7 +298,8 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
       rankWorkhorses: false,
       parallelAgents: Object.fromEntries(NAMES.map(name =>
         [name, writableRoles.includes(name) || !currentBranch && name === 'workhorse' ? 1 : 0])),
-      ...(currentBranch ? { selectedMembers: Object.fromEntries(NAMES.map(name => [name, []])) } : {}) } };
+      ...(currentBranch && writableRoles.length === 0
+        ? { selectedMembers: Object.fromEntries(NAMES.map(name => [name, []])) } : {}) } };
   async function grant() {
     const prepared = await host.prepareGrant(selection); assert.equal(prepared.ok, true, prepared.error);
     const committed = await host.grantCommit({ ...selection, threadId: 'parent', turnId: 'turn',
@@ -2527,6 +2529,186 @@ for (const [route, trustedHost] of [['the trusted owner panel', true], ['the san
     assert.deepEqual(nextIntent.targetReceipt.writeScope, normalizeWriteScope(scope));
   });
 }
+
+async function emptyResultBackoffFixture(t) {
+  const waiting = [];
+  const clock = { now: () => Date.now(), random: () => 1,
+    schedule(fn, delay) { const item = { fn, delay }; waiting.push(item); return item; },
+    cancel(item) { const index = waiting.indexOf(item); if (index >= 0) waiting.splice(index, 1); } };
+  const fx = await fixture(t, { currentBranch: true, nativeOnlyCurrentBranch: true,
+    writableRoles: ['architect'], automaticResumeClock: clock });
+  const prompts = [];
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    return { turnComplete: false, sessionRetained: true, sessionClosed: false,
+      cleanupComplete: false, nextJobId: `next-${randomUUID()}`, messages: [],
+      terminalSummary: { outcome: 'FAILED', completeness: 'COMPLETE', reason: 'EMPTY_RESULT',
+        stopReason: 'NORMAL_COMPLETION' } };
+  };
+  const message = 'Review the requested scope';
+  const assignment = { targetMode: 'current-branch', acknowledgedDirectBranch: true,
+    councilRole: 'architect', phaseId: 'review', sourceRevision: fx.head, writeScope: { prefixes: ['src'] } };
+  const first = await fx.send({ ...assignment, intentId: 'empty-auto-initial', message });
+  assert.equal(first.ok, false);
+  const childId = first.body?.childId;
+  assert.ok(childId);
+  assert.deepEqual(waiting.map(item => item.delay), [30_000]);
+  return { fx, assignment, prompts, waiting, childId, message,
+    bound: { conversationId: fx.selection.conversationId, childId } };
+}
+
+test('a retained current-checkout EMPTY_RESULT retries twice at 30 and 60 seconds without replay', { timeout: 60_000 }, async t => {
+  const { fx, prompts, waiting, childId, bound, message } = await emptyResultBackoffFixture(t);
+  const initial = await fx.host.read(bound);
+  const scheduled = initial.json?.automaticResume ?? initial.json?.child?.automaticResume;
+  assert.equal(scheduled?.kind, 'empty-result-follow-up');
+  assert.equal(scheduled?.status, 'waiting');
+  await waiting.shift().fn();
+  const checked = await fx.host.read(bound);
+  const recovery = checked.json?.automaticResume ?? checked.json?.child?.automaticResume;
+  const reason = /^[a-z0-9_-]{1,60}$/.test(recovery?.reason ?? "") ? recovery.reason : 'no-recovery-reason';
+  assert.deepEqual(waiting.map(item => item.delay), [60_000], reason);
+  await waiting.shift().fn();
+  assert.equal(waiting.length, 0);
+  assert.equal(fx.starts.length, 1);
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  const { child } = await store.read({ childId });
+  const turns = child.messages.filter(item => item.actor !== 'agent').map(item => item.text);
+  assert.equal(turns.length, 3);
+  assert.ok(turns[0].includes(message));
+  assert.ok(turns.slice(1).every(text => !text.includes(message) && text.includes('Check what you already did')));
+  assert.equal(prompts.length, 3);
+  assert.ok(prompts[0].includes(message));
+  assert.ok(prompts.slice(1).every(text => !text.includes(message) && text.includes('Check what you already did')));
+  assert.equal(child.status, 'running');
+  assert.equal(child.progress.status, 'idle');
+  const done = await fx.host.read(bound);
+  assert.equal((done.json?.automaticResume ?? done.json?.child?.automaticResume)?.status, 'exhausted');
+});
+
+test('stopping an automatic EMPTY_RESULT follow-up leaves the session open', { timeout: 60_000 }, async t => {
+  const { fx, prompts, waiting, childId, bound } = await emptyResultBackoffFixture(t);
+  const pending = waiting[0];
+  const stopped = await fx.host.cancel({ ...bound, stopAutomaticFollowUp: true });
+  assert.equal(stopped.json?.automaticResumeStopped, true);
+  assert.equal(stopped.json?.cancelled, false);
+  assert.equal(waiting.length, 0);
+  await pending.fn();
+  assert.equal(prompts.length, 1);
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  const { child } = await store.read({ childId });
+  assert.equal(child.status, 'running');
+  assert.equal(child.progress.status, 'idle');
+});
+
+test('a new manual follow-up wins over the pending automatic EMPTY_RESULT follow-up', { timeout: 60_000 }, async t => {
+  const { fx, assignment, prompts, waiting, childId } = await emptyResultBackoffFixture(t);
+  const pending = waiting[0];
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    return null;
+  };
+  const message = 'Resume my review with the new requirements';
+  const manual = await fx.send({ ...assignment, childId, message, intentId: 'empty-auto-manual' });
+  assert.ok(manual.ok);
+  assert.equal(waiting.length, 0);
+  await pending.fn();
+  assert.equal(fx.starts.length, 1);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].includes(message));
+});
+
+test('automatic EMPTY_RESULT follow-up stops when turn authority expires', { timeout: 60_000 }, async t => {
+  const { fx, prompts, waiting, bound } = await emptyResultBackoffFixture(t);
+  fx.retireRecoveryLease();
+  await waiting.shift().fn();
+  assert.equal(waiting.length, 0);
+  assert.equal(prompts.length, 1);
+  const result = await fx.host.read(bound);
+  const recovery = result.json?.automaticResume ?? result.json?.child?.automaticResume;
+  assert.equal(recovery?.status, 'held');
+  assert.equal(recovery?.reason, 'turn-authority-unavailable');
+});
+
+test('automatic EMPTY_RESULT follow-up stops after a successful continuation', { timeout: 60_000 }, async t => {
+  const { fx, prompts, waiting, bound } = await emptyResultBackoffFixture(t);
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    return null;
+  };
+  await waiting.shift().fn();
+  assert.equal(waiting.length, 0);
+  assert.equal(prompts.length, 2);
+  assert.equal(fx.starts.length, 1);
+  const result = await fx.host.read(bound);
+  assert.equal((result.json?.automaticResume ?? result.json?.child?.automaticResume)?.status, 'recovered');
+});
+
+test('the native Council can nudge a current-checkout Architect after an empty result', { timeout: 60_000 }, async t => {
+  const fx = await fixture(t, { currentBranch: true, nativeOnlyCurrentBranch: true,
+    writableRoles: ['architect'] });
+  fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionRetained: true, sessionClosed: false,
+    cleanupComplete: false, nextJobId: `next-${randomUUID()}`, messages: [],
+    terminalSummary: { outcome: 'FAILED', completeness: 'COMPLETE', reason: 'EMPTY_RESULT',
+      stopReason: 'NORMAL_COMPLETION' } });
+  const assignment = { targetMode: 'current-branch', acknowledgedDirectBranch: true,
+    councilRole: 'architect', phaseId: 'review', sourceRevision: fx.head, writeScope: { prefixes: ['src'] } };
+  const initial = await fx.send({ ...assignment, intentId: 'council-empty-initial' });
+  assert.equal(initial.ok, false);
+  const childId = initial.body?.childId;
+  assert.ok(childId, 'the initial Council prompt reached a live child');
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  const { child: before } = await store.read({ childId });
+  assert.equal(before.progress.status, 'idle');
+  assert.equal(before.lastFailure.diagnostic.reason, 'EMPTY_RESULT');
+  assert.equal(before.continuity.history.at(-1).role, 'architect');
+
+  fx.sendHooks.deepseek = null;
+  const message = 'Continue the current assignment';
+  const nudged = await fx.send({ ...assignment, childId, message, intentId: 'council-empty-nudge' });
+  assert.ok(nudged.ok, nudged.body?.error);
+  const { child: after } = await store.read({ childId });
+  assert.equal(fx.starts.length, 1, 'the nudge does not create or reopen a session');
+  assert.deepEqual(after.messages.filter(msg => msg.actor !== 'agent').map(msg => msg.text),
+    [before.messages.find(msg => msg.actor !== 'agent').text, message]);
+});
+
+test('the owner can nudge a failed native-only current-checkout session from Activity', { timeout: 60_000 }, async t => {
+  const fx = await fixture(t, { currentBranch: true, nativeOnlyCurrentBranch: true });
+  fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionRetained: true, sessionClosed: false,
+    cleanupComplete: false, nextJobId: `next-${randomUUID()}`, messages: [],
+    terminalSummary: { outcome: 'FAILED', completeness: 'COMPLETE', reason: 'EMPTY_RESULT',
+      stopReason: 'NORMAL_COMPLETION' } });
+  const initial = await fx.send({ targetMode: 'current-branch', acknowledgedDirectBranch: true,
+    councilRole: undefined, phaseId: undefined, sourceRevision: undefined,
+    writeScope: { prefixes: ['src'] }, intentId: 'native-empty-initial' });
+  assert.equal(initial.ok, false);
+  const childId = initial.body?.childId;
+  assert.ok(childId, 'the initial prompt reached a live child');
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  const { child: before } = await store.read({ childId });
+  assert.equal(before.progress.status, 'idle');
+  assert.equal(before.lastFailure.diagnostic.reason, 'EMPTY_RESULT');
+  assert.equal(before.lastActivity.stage, 'failed-after-response');
+
+  const request = { conversationId: fx.selection.conversationId, agentKind: SOURCE.agent,
+    agentConfig: fx.agentConfig, targetMode: 'current-branch', sourceCheckout: fx.source,
+    acknowledgedDirectBranch: true, childId, message: 'Please continue the assignment' };
+  const newWriter = await fx.host.commitOwnerDirectSend({ ...request, childId: null });
+  assert.equal(newWriter.ok, false, 'the native capability cannot start a new writer from Activity');
+  const foreign = await fx.host.commitOwnerDirectSend({ ...request, conversationId: 'another-chat' });
+  assert.equal(foreign.ok, false, 'a different chat cannot use the native checkout binding');
+  const approval = await fx.host.commitOwnerDirectSend(request);
+  assert.ok(approval.ok, approval.error);
+
+  fx.sendHooks.deepseek = null;
+  const nudged = await fx.host.send({ ...request, ownerDirectToken: approval.json.ownerDirectToken });
+  assert.ok(nudged.ok, nudged.error);
+  const { child: after } = await store.read({ childId });
+  assert.equal(fx.starts.length, 1, 'both prompts use the same live adapter session');
+  assert.deepEqual(after.messages.filter(msg => msg.actor !== 'agent').map(msg => msg.text),
+    [before.messages.find(msg => msg.actor !== 'agent').text, request.message]);
+});
 
 test('a prompt-free current-branch resume refuses a held writer without post-invocation delivery', { timeout: 60_000 }, async t => {
   const fx = await fixture(t, { trustedHost: true, currentBranch: true });

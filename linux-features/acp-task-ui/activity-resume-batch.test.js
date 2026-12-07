@@ -198,7 +198,7 @@ function fixture(options = {}) {
       return typeof options.sendResult === "function" ? options.sendResult(payload)
         : options.sendResult ?? { ok: true };
     },
-    async cancel() { return { ok: true }; },
+    async cancel(payload) { return options.cancel ? options.cancel(payload) : { ok: true }; },
     ...(typeof options.sendGrantedFollowUp === "function" ? {
       async sendGrantedFollowUp(payload) {
         bridge.followUps.push(payload);
@@ -249,6 +249,45 @@ function fixture(options = {}) {
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 async function flush(turns = 30) { for (let i = 0; i < turns; i++) await tick(); }
+
+test("Activity shows the automatic EMPTY_RESULT countdown and stops only the retry", async () => {
+  const automaticResume = {
+    kind: "empty-result-follow-up", status: "waiting", attempts: 0, maxAttempts: 2,
+    nextAttemptAt: new Date(Date.now() + 30_000).toISOString(),
+  };
+  const cancellations = [];
+  const f = fixture({
+    childCount: 1,
+    childData: (_, data) => ({ ...data, status: "running", activityState: "idle",
+      progress: { kind: "status", status: "idle" }, automaticResume }),
+    detailData: (detail) => ({ ...detail, status: "running", automaticResume }),
+    cancel(payload) {
+      cancellations.push(payload);
+      automaticResume.status = "cancelled";
+      return { ok: true, status: "running", automaticResumeStopped: true, cancelled: false };
+    },
+  });
+  await flush();
+  const session = find(f.mount, (node) => node.getAttribute("data-acp-session-card") !== null);
+  assert.ok(session);
+  session.open = true;
+  session.fire("toggle");
+  await flush();
+  const countdown = find(session, (node) => node.getAttribute("data-acp-auto-resume-status") !== null);
+  assert.ok(countdown && !countdown.hidden);
+  assert.match(countdown.textContent, /Automatic follow-up 1 of 2 in \d+s/);
+  const listCount = f.bridge.lists;
+  f.fireTimer();
+  await flush();
+  assert.ok(f.bridge.lists > listCount, "a pending retry keeps the countdown on the fast poll cadence");
+  const stop = find(session, (node) => node.textContent === "Stop automatic follow-up");
+  assert.ok(stop && !stop.disabled);
+  stop.fire("click");
+  await flush();
+  assert.equal(cancellations.length, 1);
+  assert.equal(cancellations[0].stopAutomaticFollowUp, true);
+  assert.match(countdown.textContent, /Session stays open/);
+});
 
 // Idle sessions use every fourth timer tick for their live list refresh.
 async function pollActivity(f) {

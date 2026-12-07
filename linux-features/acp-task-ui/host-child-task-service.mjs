@@ -6604,6 +6604,10 @@ export function createAcpChildTaskHost(options = {}) {
   async function admitFollowUp(request) {
     const childId = request.childId;
     if (draining) return { handled: true, receipt: refuseWhileDraining() };
+    if (!request.automaticEmptyAttempt && liveChildren.get(childId)?.parentTaskId === request.parentTaskId &&
+        autoResume.status(childId)?.kind === "empty-result-follow-up") {
+      autoResume.stop(childId, "new-follow-up");
+    }
     if (interruptingTurns.has(childId)) {
       return { handled: true, receipt: fail("the current turn is still settling after interrupt",
         { delivery: "not-dispatched" }) };
@@ -6631,7 +6635,9 @@ export function createAcpChildTaskHost(options = {}) {
           "Compact now needs an idle session; this session is busy. Use Queue compact to schedule /compact for the next turn.",
           { code: "compact_now_busy", delivery: "not-dispatched", childId }) };
       }
-      return { handled: true, receipt: await enqueueFollowUp(request) };
+      return { handled: true, receipt: request.automaticEmptyAttempt
+        ? fail("automatic follow-up lost its idle session", { delivery: "not-dispatched", childId })
+        : await enqueueFollowUp(request) };
     }
     // Compact now is idle-only: at each enqueue decision under serialized
     // admission, refuse instead of queueing when the child is no longer
@@ -6639,8 +6645,11 @@ export function createAcpChildTaskHost(options = {}) {
     const compactNowBusyReceipt = () => fail(
       "Compact now needs an idle session; this session is busy. Use Queue compact to schedule /compact for the next turn.",
       { code: "compact_now_busy", delivery: "not-dispatched", childId });
-    const enqueueOrCompactNow = async () => request.compactNow === true
-      ? compactNowBusyReceipt() : await enqueueFollowUp(request);
+    const enqueueOrCompactNow = async () => {
+      if (request.automaticEmptyAttempt)
+        return fail("automatic follow-up lost its idle session", { delivery: "not-dispatched", childId });
+      return request.compactNow === true ? compactNowBusyReceipt() : await enqueueFollowUp(request);
+    };
     // An already reserved intent is a replay/lookup, not a new queued
     // message. Let the ordinary path return its exact receipt or conflict;
     // queueing it would turn a replay into a second delivery identity.
@@ -6840,6 +6849,7 @@ export function createAcpChildTaskHost(options = {}) {
 
   const automaticResumeRequests = new WeakMap();
   const automaticBoundResumeRequests = new WeakMap();
+  const automaticEmptyFollowUpRequests = new WeakMap();
   const autoResume = createAutoResumeSupervisor({ clock: options.automaticResumeClock,
     onUpdate: childId => {
       notifyObservation(childId);
@@ -6848,7 +6858,111 @@ export function createAcpChildTaskHost(options = {}) {
       if (!recoveryInProgress(childId)) scheduleFollowUpDrain(childId);
     } });
   function recoveryInProgress(childId) {
-    return ["preparing", "waiting", "attempting"].includes(autoResume.status(childId)?.status);
+    const recovery = autoResume.status(childId);
+    return recovery?.kind !== "empty-result-follow-up" &&
+      ["preparing", "waiting", "attempting"].includes(recovery?.status);
+  }
+
+  async function scheduleEmptyResultFollowUp(childId, messageId, request) {
+    const live = liveChildren.get(childId);
+    if (!request || request.automaticResumeGuard || request.workspaceRepairCheck ||
+        isCompactMessage(request.message) || !live || draining) return false;
+    const { parentTaskId, agentConfig, targetMode, actor } = request;
+    let generation = request.promptOperationGeneration;
+    const activeKey = activeTurnByThread.get(parentTaskId);
+    const grant = turnGrants.get(activeKey);
+    const configKey = JSON.stringify([request.agentKind, agentConfig?.modelId, agentConfig?.effortId]);
+    const selected = grant?.agentConfigs.get(configKey);
+    if (!selected || JSON.stringify(selected) !== JSON.stringify(agentConfig)) return false;
+    const writeScope = normalizeWriteScope(live.authorizedWriteScope);
+    if (targetMode !== "read-only" && !writeScope) return false;
+    const liveScope = JSON.stringify(live.authorizedWriteScope ?? null);
+    const { child: settledChild } = await store.read({ childId });
+    const retainedBinding = queuedFollowUpBinding(settledChild);
+    const incomingLease = request.followUpTurnLease ?? null;
+    let origin = null;
+    if (request.nativeOrigin) {
+      try { origin = incomingLease ?? await request.nativeOrigin.retainFollowUpTurn(); } catch { return false; }
+      if (!origin) return false;
+    } else if (actor === "codex" && targetMode !== "read-only") return false;
+    const sameAuthority = () => {
+      if (draining || (childOperationGeneration.get(childId) ?? 0) !== generation ||
+          liveChildren.get(childId) !== live || JSON.stringify(live.authorizedWriteScope ?? null) !== liveScope ||
+          activeTurnByThread.get(parentTaskId) !== activeKey || turnGrants.get(activeKey) !== grant ||
+          grant.revoked || grant.superseded || !currentCouncilPolicy(grant) || pendingIntentByThread.has(parentTaskId) ||
+          !readAcpControlState(parentTaskId).enabled || cancellingChildren.has(childId) ||
+          routePauseStatus(request.agentKind, agentConfig.modelId, agentConfig.effortId).state !== "unpaused")
+        return false;
+      try {
+        origin?.assertCurrent();
+        request.trustedHostSelection?.assertCurrent();
+        return actor !== "codex" || codexDispatchAllowed({ ...request, nativeOrigin: origin });
+      } catch { return false; }
+    };
+    if (!sameAuthority()) {
+      if (origin !== incomingLease) origin?.release();
+      return false;
+    }
+    let expectedPromptId = messageId;
+    const accepted = autoResume.start({
+      childId, kind: "empty-result-follow-up", attemptLimit: 2, dispose: () => origin?.release(),
+      attempt: ({ number, isCurrent }) => trackOperation(async () => {
+        const authorized = () => isCurrent() && sameAuthority();
+        if (!authorized()) return { outcome: "held", reason: "turn-authority-unavailable" };
+        const recovered = await recoverFollowUps(childId, { bounded: true });
+        if (recovered.error != null || recovered.entries.some(item =>
+          ["queued", "draining", "pending", "dispatching"].includes(item.state) || item.delivery === "uncertain"))
+          return { outcome: "held", reason: "follow-up-queue-not-clear" };
+        const { child } = await store.read({ childId });
+        const prompt = latestSubmittedPrompt(child);
+        const diagnostic = child.lastFailure?.diagnostic;
+        if (!authorized() || childPromptActive(childId) || sendingChildren.has(childId) ||
+            startingChildren.has(childId) || resumeClaimsInFlight.has(childId) ||
+            followUpClaims.has(childId) || followUpDraining.has(childId) || reconciliationRequired.has(childId) ||
+            unexpectedOutputHolds.has(childId) || hasUnresolvedRecoveryEvidence(child) ||
+            child.parentTaskId !== parentTaskId || child.status !== STATUS_RUNNING ||
+            child.progress?.status !== "idle" || child.binding?.sessionId !== live.sessionId ||
+            queuedFollowUpBinding(child) !== retainedBinding ||
+            child.targetMode !== targetMode || child.lastActivity?.stage !== "failed-after-response" ||
+            child.lastActivity.messageId !== expectedPromptId || prompt?.messageId !== expectedPromptId ||
+            child.lastFailure?.promptMessageId !== expectedPromptId || diagnostic?.reason !== "EMPTY_RESULT" ||
+            diagnostic.sessionRetained !== true || diagnostic.sessionClosed !== false ||
+            classifyDeliveryProof(child, prompt) !== "observed") {
+          return { outcome: "held", reason: "session-changed" };
+        }
+        const params = {
+          childId, conversationId: parentTaskId, agentKind: request.agentKind, agentConfig, targetMode,
+          message: "Continue the same assignment from the current session. Check what you already did before making changes. Avoid repeating edits or tool actions. If the assignment is complete, report the result.",
+          completion: "settled", intentId: `empty_followup_${sha256(JSON.stringify([childId, expectedPromptId, number]))}`,
+          projectRoot: request.grantProjectRoot !== undefined ? request.grantProjectRoot : request.projectRoot,
+          sourceCheckout: request.sourceCheckout,
+          acknowledgedDirectBranch: request.acknowledgedDirectBranch, assignedWorkspace: request.assignedWorkspace,
+          projectFolder: request.projectFolder, writeScope, label: child.label,
+          originTurnId: request.originTurnId, originCallKey: request.originCallKey, originCallId: request.originCallId,
+          councilAssignment: request.councilAssignment, priorContinuity: child.continuity,
+        };
+        const attempt = {
+          emptyPromptId: null,
+          advanceGeneration: (next) => { generation = next; },
+        };
+        automaticEmptyFollowUpRequests.set(params, attempt);
+        automaticResumeRequests.set(params, authorized);
+        if (origin) nativeRequests.set(params, origin);
+        if (request.trustedHostSelection)
+          (actor === "codex" ? codexTrustedHostRequests : ownerTrustedHostRequests)
+            .set(params, request.trustedHostSelection);
+        const receipt = await sendInternal(params, actor);
+        if (receipt?.ok === true) return { outcome: "recovered" };
+        if (attempt.emptyPromptId && receipt?.delivery !== "uncertain") {
+          expectedPromptId = attempt.emptyPromptId;
+          return { outcome: "retry", reason: "empty-result" };
+        }
+        return { outcome: "held", reason: "follow-up-unverified" };
+      }),
+    });
+    if (accepted && incomingLease) request.followUpTurnLease = null;
+    else if (!accepted && origin !== incomingLease) origin?.release();
+    return accepted;
   }
 
   function boundResumeEvidence(child, promptId, emptyOutputProof) {
@@ -13054,7 +13168,7 @@ export function createAcpChildTaskHost(options = {}) {
     const starting = startingChildren.has(childId) || child.status === STATUS_STARTING;
     const liveTransportIdle = liveTransportOpen && !activePromptInFlight && !cancelling && !starting &&
       !sendingChildren.has(childId) && child.status === STATUS_RUNNING && child.progress?.status === "idle";
-    const recovering = ["preparing", "waiting", "attempting"].includes(autoResume.status(childId)?.status);
+    const recovering = recoveryInProgress(childId);
     let trustedScopeState = null;
     if (child.accessMode === "trusted-full-host" && typeof options.trustedHostScopes?.inspectState === "function") {
       try { trustedScopeState = await options.trustedHostScopes.inspectState(childId, child.binding); }
@@ -15947,8 +16061,14 @@ export function createAcpChildTaskHost(options = {}) {
     if (request.targetMode === "isolated-worktree" && adapter.worktreeRole === null) {
       return fail("isolated worktree writing is not available for this ACP agent");
     }
+    // A native-only checkout capability can continue its exact saved child
+    // from Activity. It does not authorize a new owner-panel writer.
+    const hasNativeCheckoutBinding = continuedChild?.status === STATUS_RUNNING &&
+      continuedChild.parentTaskId === request.parentTaskId &&
+      continuedChild.targetMode === "current-branch" && continuedChild.currentCheckout != null &&
+      isNonEmptyString(continuedChild.originTurnId) && adapter.nativeCurrentBranchRole !== null;
     if (request.targetMode === "current-branch" &&
-        (request.acknowledgedDirectBranch !== true || adapter.directBranchRole === null)) {
+        (request.acknowledgedDirectBranch !== true || (adapter.directBranchRole === null && !hasNativeCheckoutBinding))) {
       return fail("direct current-branch writing is unavailable or not acknowledged");
     }
     // Readiness and child lookups may have yielded while the owner changed
@@ -16665,6 +16785,12 @@ export function createAcpChildTaskHost(options = {}) {
       "the child task needs reconciliation before its checkpoint can be accepted");
     if (sessionRetained) {
       if (claudeUsageLimit) return claudeUsageLimit;
+      if (verifiedEmptyReply && request) {
+        if (request.automaticEmptyAttempt) request.automaticEmptyAttempt.emptyPromptId = messageId;
+        else {
+          try { await scheduleEmptyResultFollowUp(childId, messageId, request); } catch {}
+        }
+      }
       if (isPreWritePromptRefusal(result)) {
         return "The prompt was stopped before reaching the agent because trusted-host access changed. " +
           "The session remains open; refresh the access selection before a follow-up.";
@@ -16959,16 +17085,17 @@ export function createAcpChildTaskHost(options = {}) {
       const settledWriterFailure = request.targetMode === "isolated-worktree" && failureStatus === STATUS_FAILED &&
         result.turnComplete !== true && result.sessionClosed === true && result.cleanupComplete === true &&
         !deliveryUnconfirmed;
-      const settledTerminal = settledFailure || settledWriterFailure;
-      const observedTerminal = settledTerminal || isVerifiedEmptyReply(result);
       const reportedPreWriteRefusal = isPreWritePromptRefusal(result);
       const proposed = request.scopedFollowUp;
       const preWriteRefusal = failureStatus === STATUS_RUNNING && reportedPreWriteRefusal && !request.followUpTransportObserved;
+      const verifiedEmpty = isVerifiedEmptyReply(result);
       const sameScopeRetainedFailure = proposed?.scopeChanged === false &&
         failureStatus === STATUS_RUNNING &&
         result?.sessionRetained === true && result?.sessionClosed !== true &&
-        !reportedPreWriteRefusal && proposed.localWrite === true &&
+        !deliveryUnconfirmed && !reportedPreWriteRefusal && (proposed.localWrite === true || verifiedEmpty) &&
         !isOutputInvalidatedFailure({ lastFailure: { diagnostic: result?.terminalSummary } });
+      const settledTerminal = settledFailure || settledWriterFailure || (sameScopeRetainedFailure && verifiedEmpty);
+      const observedTerminal = settledTerminal || verifiedEmpty;
       if (proposed && !preWriteRefusal && !sameScopeRetainedFailure && (reportedPreWriteRefusal ||
           (result?.turnComplete !== true && !proposed.localWrite) || (problem != null && !settledTerminal))) {
         const why = await markReconciliationRequired(childId, "follow-up scope delivery is unconfirmed");
@@ -21124,6 +21251,7 @@ export function createAcpChildTaskHost(options = {}) {
     request.autopilotCapability = autopilotRequests.get(params) ?? null;
     request.automaticResumeGuard = automaticResumeRequests.get(params) ?? null;
     request.automaticBoundResume = automaticBoundResumeRequests.get(params) ?? null;
+    request.automaticEmptyAttempt = automaticEmptyFollowUpRequests.get(params) ?? null;
     request.explicitAwaitCompletion = params?.completion === "settled" || params?.completion === "dispatch";
     request.linkedReplacementSourceHeld = linkedReplacementSourceHeld === true;
     request.actor = actor;
@@ -22593,7 +22721,13 @@ export function createAcpChildTaskHost(options = {}) {
         sendResult = fail("another message to this child task is still running");
         return sendResult;
       }
-      childOperationGeneration.set(request.childId,(childOperationGeneration.get(request.childId)??0)+1);
+      if (request.automaticEmptyAttempt && !request.automaticResumeGuard()) {
+        sendResult = fail("the automatic follow-up no longer owns this session attempt", { delivery: "not-dispatched" });
+        return sendResult;
+      }
+      const nextGeneration = (childOperationGeneration.get(request.childId) ?? 0) + 1;
+      childOperationGeneration.set(request.childId, nextGeneration);
+      request.automaticEmptyAttempt?.advanceGeneration(nextGeneration);
       sendingChildren.add(request.childId);
       request.routeChildStartedAt = Date.now();
       try {
@@ -28921,6 +29055,12 @@ export function createAcpChildTaskHost(options = {}) {
     if (authorize) { try { authorize(); } catch { return fail("ACP Autopilot control changed", { delivery: "not-dispatched" }); } }
     if (bound.error != null) {
       return fail(bound.error, bound.status == null ? undefined : { status: bound.status });
+    }
+    if (params?.stopAutomaticFollowUp === true) {
+      const stopped = autoResume.status(childId)?.kind === "empty-result-follow-up" &&
+        autoResume.stop(childId, "owner-cancelled");
+      if (!stopped) return fail("no automatic follow-up is scheduled", { childId, delivery: "not-dispatched" });
+      return succeed({ childId, status: bound.child.status, cancelled: false, automaticResumeStopped: true });
     }
     if (interruptingTurns.has(childId) || followUpSteering.has(childId)) {
       return fail("a turn control is still settling; check the child before cancelling it", { childId });

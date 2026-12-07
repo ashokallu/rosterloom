@@ -51,6 +51,41 @@ test('acknowledged retained Muse read failure permits a new same-role prompt, ne
   assert.throws(()=>checkRoleAssignment({...assignment,sourceRevision:'different',roles,config,child:retained}));
   assert.deepEqual(councilAssignments({...retained,messages:[]}).map(r=>r.state),['unavailable']);
 });
+test('an observed empty result allows only a new nudge on the same Council assignment', () => {
+  const prior = { role: 'architect', phaseId: 'draft', sourceRevision: 'saved-revision' };
+  const prompt = { actor: 'codex', messageId: 'original-prompt', text: 'Initial assignment' };
+  const diagnostic = { reason: 'EMPTY_RESULT', sessionRetained: true, sessionClosed: false };
+  const child = {
+    agentKind: config.kind, modelId: config.modelId, effortId: config.effortId,
+    targetMode: 'current-branch', status: 'running', progress: { status: 'idle' },
+    messages: [prompt],
+    lastActivity: { messageId: prompt.messageId, stage: 'failed-after-response' },
+    lastFailure: { promptMessageId: prompt.messageId, diagnostic },
+    continuity: nextContinuity(undefined, prior, {
+      childId: 'test-child', turnId: 'test-turn', messageId: prompt.messageId,
+      at: '2026-12-07T00:00:00.000Z',
+    }),
+  };
+  const roles = fullRoles({ architect: { seats: [seat] },
+    planner: { seats: [seat], 'reuse-from': ['architect'] } });
+  const request = { ...prior, phaseId: 'continue', config, roles, child };
+  assert.deepEqual(checkRoleAssignment(request), { ...prior, phaseId: 'continue' });
+  assert.throws(() => checkRoleAssignment({ ...request, role: 'planner' }), /complete operation/);
+  assert.throws(() => checkRoleAssignment({ ...request, sourceRevision: 'new-revision' }), /complete operation/);
+  assert.throws(() => checkRoleAssignment({ ...request, targetMode: 'isolated-worktree' }), /complete operation/);
+  for (const changed of [
+    { recoveryFence: { reason: 'IN_PROCESS_RECONCILIATION' } },
+    { lastActivity: { ...child.lastActivity, stage: 'failed-unconfirmed' } },
+    { lastFailure: { ...child.lastFailure, promptMessageId: 'older-prompt' } },
+    { lastFailure: { ...child.lastFailure, diagnostic: { ...diagnostic, outputInvalidated: true } } },
+    { lastFailure: { ...child.lastFailure, diagnostic: { ...diagnostic, sessionRetained: false } } },
+    { lastFailure: { ...child.lastFailure, diagnostic: { ...diagnostic,
+      agentSignals: { rpc: { completion: 'unproved' } } } } },
+  ]) {
+    assert.throws(() => checkRoleAssignment({ ...request, child: { ...child, ...changed } }), /complete operation/);
+  }
+});
+
 test('prompt-free resume allows same-role follow-up only for the current idle connection and prompt', () => {
   const resumed = { ...child(), status: 'running', lastActivity: { stage: 'failed-after-response' },
     messages: [{ actor: 'codex', messageId: 'm_first' }], binding: { connectionId: 'conn-new' },

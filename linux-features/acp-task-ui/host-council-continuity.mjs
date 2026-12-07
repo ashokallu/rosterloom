@@ -1,4 +1,5 @@
 import {classifyDeclaredCouncil} from "./host-council-demand.mjs";
+import { classifyDeliveryProof, isOutputInvalidatedFailure, latestSubmittedPrompt } from "./host-recovery-policy.mjs";
 
 // Role metadata records host-accepted dispatches, never permission or a verdict.
 // Keep producer/judge ancestry permanently even when the display tail is bounded.
@@ -123,6 +124,23 @@ function retainedReadTurn(child, role, sourceRevision) {
     rpc?.completion === 'failed' && rpc.sessionRetained === true;
 }
 
+function settledSameRoleFailure(child, role, sourceRevision, config, targetMode) {
+  const prior = child.continuity?.history?.at(-1);
+  const failure = child.lastFailure;
+  const diagnostic = failure?.diagnostic;
+  const prompt = latestSubmittedPrompt(child);
+  return child.status === "running" && !child.recoveryFence && !isOutputInvalidatedFailure(child) &&
+    prior?.role === role && prior.sourceRevision === sourceRevision &&
+    child.targetMode === targetMode && child.agentKind === config.kind &&
+    child.modelId === config.modelId && child.effortId === config.effortId &&
+    prompt != null && child.lastActivity?.stage === "failed-after-response" &&
+    prior.messageId === prompt.messageId && child.lastActivity.messageId === prompt.messageId &&
+    failure?.promptMessageId === prompt.messageId &&
+    diagnostic?.sessionRetained === true && diagnostic.sessionClosed === false &&
+    diagnostic.agentSignals?.rpc?.completion !== "unproved" &&
+    classifyDeliveryProof(child, prompt) === "observed";
+}
+
 function freshlyResumedIdleSession(child, role, sourceRevision) {
   const prior = child.continuity?.history?.at(-1);
   const resume = child.resumeState;
@@ -233,6 +251,7 @@ export function checkRoleAssignment({ role, phaseId, sourceRevision, child, role
       throw new Error("unassigned session can only be reused as a read-only investigator");
     }
     if ((child.lastActivity?.stage !== "complete" && !retainedReadTurn(child, role, sourceRevision) &&
+        !settledSameRoleFailure(child, role, sourceRevision, config, targetMode) &&
         !freshlyResumedIdleSession(child, role, sourceRevision)) || child.progress?.status !== "idle") {
       throw new Error("council reuse requires a complete operation and a healthy idle session");
     }

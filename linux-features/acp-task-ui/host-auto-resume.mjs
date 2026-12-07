@@ -43,7 +43,8 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
   };
   const snapshot = job => job ? { status: job.status, attempts: job.attempts, maxAttempts: job.attemptLimit ?? maxAttempts,
     nextAttemptAt: job.nextAttemptAt ?? null, attemptStartedAt: job.attemptStartedAt ?? null,
-    inFlight: job.inFlight === true, reason: job.reason ?? null } : null;
+    inFlight: job.inFlight === true, reason: job.reason ?? null,
+    ...(job.kind === 'empty-result-follow-up' ? { kind: job.kind } : {}) } : null;
   function reserveStatusSlot(childId) {
     if (jobs.has(childId) || jobs.size < 512) return true;
     const old = [...jobs].find(([, job]) => !job.running && !job.inFlight);
@@ -65,7 +66,8 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
     if (!active(job)) return;
     const delayCap = 5 * 60_000;
     const baseDelay = Math.min(delayCap, 30_000 * 2 ** job.attempts);
-    const jitter = providerUnavailable ? 0 : Math.max(0, Math.min(1, Number(random()) || 0));
+    const jitter = providerUnavailable || job.kind === 'empty-result-follow-up'
+      ? 0 : Math.max(0, Math.min(1, Number(random()) || 0));
     const delay = job.immediate && job.attempts === 0
       ? 0 : Math.min(delayCap, baseDelay + Math.floor(jitter * baseDelay / 2));
     job.status = 'waiting'; job.nextAttemptAt = new Date(now() + delay).toISOString();
@@ -112,20 +114,21 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
     finishPreparation(job, reason = 'recovery-unavailable') {
       if (job?.status === 'preparing') finish(job, 'held', reason);
     },
-    start({ childId, attempt, dispose, prepared = null, immediate = false, attemptLimit = immediate ? 1 : maxAttempts }) {
+    start({ childId, attempt, dispose, prepared = null, immediate = false, attemptLimit = immediate ? 1 : maxAttempts,
+      kind = 'resume' }) {
       if (typeof childId !== 'string' || !childId || typeof attempt !== 'function') throw new TypeError('invalid recovery job');
       if (!Number.isInteger(attemptLimit) || attemptLimit < 1 || attemptLimit > maxAttempts)
         throw new RangeError('invalid recovery attempt limit');
       if (prepared !== null) {
         if (prepared.childId !== childId || prepared.status !== 'preparing' || !active(prepared)) return false;
-        Object.assign(prepared, { attempt, dispose, immediate, attemptLimit });
+        Object.assign(prepared, { attempt, dispose, immediate, attemptLimit, kind });
         queue(prepared); return true;
       }
       const existing = jobs.get(childId);
       if (existing?.running || existing?.inFlight) return false;
       // Keep bounded status history without evicting in-flight recoveries.
       if (!reserveStatusSlot(childId)) return false;
-      const job = { childId, attempt, dispose, immediate, attemptLimit, running: true, attempts: 0, timer: null };
+      const job = { childId, attempt, dispose, immediate, attemptLimit, kind, running: true, attempts: 0, timer: null };
       jobs.set(childId, job); queue(job); return true;
     },
     status(childId) { return snapshot(jobs.get(childId)); },
