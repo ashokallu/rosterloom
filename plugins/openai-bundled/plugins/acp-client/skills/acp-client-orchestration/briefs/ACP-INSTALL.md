@@ -128,11 +128,11 @@ npm install --global @deepseek-ai/dsh@0.2.2-rc.5
 ### Grok Build: `grok-build`
 
 - Needs `grok`. No separate adapter.
-- Tested: CLI `1.0.104`.
+- Tested: CLI `1.0.106`.
 - Vendor: [Grok Build](https://github.com/xai-org/grok-build).
 
 ```bash
-npm install --global @xai-official/grok@1.0.104
+npm install --global @xai-official/grok@1.0.106
 ```
 
 ### MiniMax Code: `mcode`
