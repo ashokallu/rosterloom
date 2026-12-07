@@ -1067,8 +1067,9 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
   return Object.freeze({ verifyRuntime, createConfinedTransport, createOwnerConnectTransport,
     ownerTerminalLoginCommand, verifyOwnerTerminalLogin,
     nativeRuntimeIdentity,
-    inspectConfinedRestartCleanup: ({ sessionHome, sessionId, connectionId } = {}) =>
-      cleanupObligations.inspectTransportExit(sessionHome, { sessionId, connectionId }),
+    inspectConfinedRestartCleanup: ({ childId, sessionHome, sessionId, connectionId, expectedHomeIdentity } = {}) =>
+      cleanupObligations.inspectTransportExit(sessionHome, { sessionId, connectionId, expectedHomeIdentity,
+        originalHome: typeof sessionHome === "string" && AGY_CHILD_ID.test(childId ?? "") && path.basename(sessionHome) === childId }),
     createLeasedTransport, trustedHostRuntimeDescriptor, listHostModels, probeAuthenticationMethods, shutdown,
     resolveReadOnlyTarget: async () => EMPTY_TARGET,
     prerequisite: Object.freeze({ serverVersion: SERVER_VERSION, cliVersion: null,

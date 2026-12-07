@@ -9,6 +9,7 @@ import { withJournalLock } from './child-task-journal.mjs';
 
 const phases = new Set(['prepared', 'spawn-possible', 'confirmed-empty']);
 const idOf = stat => `${stat.dev}:${stat.ino}`;
+const validBootId = value => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
 const bindingDigest = (sessionId, connectionId) =>
   createHash('sha256').update(JSON.stringify([sessionId, connectionId])).digest('hex');
 
@@ -97,14 +98,16 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
       'bootId,credentialDirIdentity,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome';
     const withTransport = profile === 'agy' && keys ===
       'bootId,credentialDirIdentity,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome,transport';
+    const withLegacyBootProof = proof && profile === 'agy' && keys ===
+      'bootId,credentialDirIdentity,drainedBootId,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome';
     if (oldGrok) { data.credentialDirIdentity = data.grokHomeIdentity; delete data.grokHomeIdentity; data.database = null; }
     if (legacy) data.database = null;
     if (!data || typeof data !== 'object' || Array.isArray(data) ||
-        (!legacy && !oldGrok && !withTransport && keys !== 'bootId,credentialDirIdentity,database,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome') ||
+        (!legacy && !oldGrok && !withTransport && !withLegacyBootProof && keys !== 'bootId,credentialDirIdentity,database,homeIdentity,ownerPid,ownerStart,phase,runIdentity,runRoot,schema,sessionHome') ||
         data.schema !== 1 || !phases.has(data.phase) || !Number.isSafeInteger(data.ownerPid) || data.ownerPid < 1 ||
         !/^[0-9]+$/.test(data.ownerStart ?? '') || !/^[a-f0-9-]{36}$/i.test(data.bootId ?? '') ||
         !['homeIdentity', 'credentialDirIdentity', 'runIdentity'].every(key => /^[0-9]+:[0-9]+$/.test(data[key] ?? '')) ||
-        !(data.database === null || withTransport && data.database === undefined || profile === 'opencode' && data.database &&
+        !(data.database === null || (withTransport || withLegacyBootProof) && data.database === undefined || profile === 'opencode' && data.database &&
           Object.keys(data.database).sort().join(',') === 'dev,id,ino' &&
           /^[0-9a-f-]{36}$/i.test(data.database.id ?? '') &&
           Number.isSafeInteger(data.database.dev) && data.database.dev >= 0 &&
@@ -115,9 +118,10 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
         (withTransport && (!data.transport || Object.keys(data.transport).sort().join(',') !== 'binding,pid,start' ||
           !/^[a-f0-9]{64}$/.test(data.transport.binding ?? '') || !Number.isSafeInteger(data.transport.pid) ||
           data.transport.pid < 2 || !/^[0-9]+$/.test(data.transport.start ?? ''))) ||
-        (proof && (!withTransport || data.phase !== 'confirmed-empty')))
+        (withLegacyBootProof && (!validBootId(data.drainedBootId) || data.drainedBootId === data.bootId)) ||
+        (proof && ((!withTransport && !withLegacyBootProof) || data.phase !== 'confirmed-empty')))
       throw Error('CREDENTIAL_CLEANUP_RECORD_INVALID');
-    if (withTransport) data.database = null;
+    if (withTransport || withLegacyBootProof) data.database = null;
     return data;
   }
   async function writeRecord(file, data, exclusive = false) {
@@ -157,7 +161,7 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
     return await isGroupEmpty(record.transport.pid) === true;
   }
 
-  async function inspectTransportExit(sessionHome, { sessionId, connectionId } = {}) {
+  async function inspectTransportExit(sessionHome, { sessionId, connectionId, originalHome = false, expectedHomeIdentity } = {}) {
     if (profile !== 'agy' || typeof sessionHome !== 'string' || path.dirname(sessionHome) !== homesRoot ||
         typeof sessionId !== 'string' || !sessionId || typeof connectionId !== 'string' || !connectionId) return false;
     try {
@@ -167,9 +171,17 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
         if (error?.code !== 'ENOENT') return false;
         record = await readRecord(proofFor(sessionHome), true);
       }
-      if (record.transport?.binding !== bindingDigest(sessionId, connectionId) ||
-          await privateDir(record.sessionHome) !== record.homeIdentity) return false;
-      return record.phase === 'confirmed-empty' || await transportExited(record, await readBootId());
+      if (await privateDir(record.sessionHome) !== record.homeIdentity) return false;
+      if (record.transport) {
+        if (record.transport.binding !== bindingDigest(sessionId, connectionId)) return false;
+        return record.phase === 'confirmed-empty' || await transportExited(record, await readBootId());
+      }
+      // A legacy lease has no exact process identity. Its owning session can
+      // use the kernel boot boundary while this home has no newer lease.
+      if (!originalHome || expectedHomeIdentity !== record.homeIdentity ||
+          (record.phase !== 'spawn-possible' && record.drainedBootId === undefined)) return false;
+      const currentBoot = await readBootId();
+      return validBootId(currentBoot) && currentBoot !== record.bootId;
     } catch { return false; }
   }
 
@@ -178,6 +190,7 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
     try { record = await readRecord(file); } catch (error) { return error?.code === 'ENOENT'; }
     try {
       const currentBoot = await readBootId();
+      if (!validBootId(currentBoot)) return false;
       const owner = currentBoot === record.bootId ? await readProcessStart(record.ownerPid) : null;
       if (currentBoot === record.bootId && owner === record.ownerStart) return false;
       if (currentBoot === record.bootId && record.phase === 'spawn-possible' &&
@@ -189,7 +202,11 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
         await rm(record.runRoot, { recursive: true });
       } catch (error) { if (error?.code !== 'ENOENT') return false; }
       if (!await removeCredentials(record.sessionHome) || !await removeDatabase(record)) return false;
-      if (record.transport) await writeRecord(proofFor(record.sessionHome), { ...record, phase: 'confirmed-empty' });
+      if (record.transport) {
+        await writeRecord(proofFor(record.sessionHome), { ...record, phase: 'confirmed-empty' });
+      } else if (profile === 'agy' && record.phase === 'spawn-possible' && currentBoot !== record.bootId) {
+        await writeRecord(proofFor(record.sessionHome), { ...record, phase: 'confirmed-empty', drainedBootId: currentBoot });
+      }
       await unlink(file); await syncDir(directory);
       return true;
     } catch { return false; }
@@ -229,6 +246,11 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
         runIdentity: await privateDir(runRoot), bootId: await readBootId(), ownerPid: process.pid,
         ownerStart: await readProcessStart(process.pid) };
       if (record.ownerStart === null) throw Error('CREDENTIAL_CLEANUP_OWNER_UNKNOWN');
+      if (profile === 'agy') {
+        // Retire the previous generation before this lease can launch.
+        try { await unlink(proofFor(sessionHome)); await syncDir(directory); }
+        catch (error) { if (error?.code !== 'ENOENT') throw error; }
+      }
       await writeRecord(file, record, true);
       let closed = false;
       return Object.freeze({

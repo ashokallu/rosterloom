@@ -12031,6 +12031,7 @@ export function createAcpChildTaskHost(options = {}) {
       return await adapter.inspectConfinedRestartCleanup({
         childId, sessionId: child.binding.sessionId,
         connectionId: child.binding.connectionId, sessionHome,
+        expectedHomeIdentity: child.binding.sessionHomeIdentity,
       }) === true;
     } catch { return false; }
   }

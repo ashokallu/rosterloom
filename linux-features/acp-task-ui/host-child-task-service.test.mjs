@@ -2771,7 +2771,8 @@ test("an app-restarted orphan with exact confined cleanup proof resumes only on 
   assert.equal(resumed.json.childId, childId);
   assert.deepEqual(f.confinedRestartCalls.at(-1), { childId, sessionId: saved.binding.sessionId,
     connectionId: saved.binding.connectionId,
-    sessionHome: path.join(f.rootDir, "session-homes", childId) });
+    sessionHome: path.join(f.rootDir, "session-homes", childId),
+    expectedHomeIdentity: saved.binding.sessionHomeIdentity });
   assert.equal(f.resumeCalls.length, 1);
   assert.equal(f.prompts.length, 0, "orphan recovery never replays the completed prompt");
   history = await f.store.readHistory({ childId, limit: 128 });

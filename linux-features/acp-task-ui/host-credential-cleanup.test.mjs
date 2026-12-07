@@ -61,14 +61,32 @@ test('AGY crash cleanup retains an uncertain launch and removes its private copi
   await writeFile(path.join(credentialDir, 'transcript'), 'retain', { mode: 0o600 });
   await obligation.advance('spawn-possible');
   owner = null;
+  const homeInfo = await lstat(home);
+  const originalBinding = { sessionId: 'saved-session', connectionId: 'saved-connection', originalHome: true,
+    expectedHomeIdentity: `${homeInfo.dev}:${homeInfo.ino}` };
+  assert.equal(await manager.inspectTransportExit(home, originalBinding), false);
   assert.equal((await manager.recoverAll()).pending, 1);
   assert.equal(await readFile(path.join(credentialDir, 'acp_token.json'), 'utf8'), 'fixture');
   boot = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  assert.equal(await manager.inspectTransportExit(home, originalBinding), true);
+  assert.equal(await manager.inspectTransportExit(home, { ...originalBinding, originalHome: false }), false);
+  assert.equal(await manager.inspectTransportExit(home, { ...originalBinding, expectedHomeIdentity: '0:0' }), false);
   assert.equal((await manager.recoverAll()).pending, 0);
+  assert.equal(await manager.inspectTransportExit(home, originalBinding), true);
   await assert.rejects(lstat(path.join(credentialDir, 'acp_token.json')), { code: 'ENOENT' });
   await assert.rejects(lstat(path.join(credentialDir, 'settings.json')), { code: 'ENOENT' });
   assert.equal(await readFile(path.join(credentialDir, 'transcript'), 'utf8'), 'retain');
   await assert.rejects(lstat(bridge), { code: 'ENOENT' });
+  const replacement = path.join(runParent, 'lease-0000000000000002');
+  await mkdir(replacement, { mode: 0o700 });
+  owner = '200';
+  const next = await manager.begin(home, replacement);
+  assert.equal(await manager.inspectTransportExit(home, originalBinding), false);
+  await next.advance('spawn-possible');
+  await next.advance('confirmed-empty');
+  await rm(replacement, { recursive: true });
+  await next.settle();
+  assert.equal(await manager.inspectTransportExit(home, originalBinding), false);
 });
 
 test('AGY cleanup obligations reject a bridge outside the configured parent', async t => {
