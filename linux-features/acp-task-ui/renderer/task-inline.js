@@ -8019,6 +8019,16 @@ function acpTaskInlineFactory() {
     var rpc = /\brpc=(-?\d{1,10})\b/.exec(result.error);
     var rpcCode = rpc ? Number(rpc[1]) : null;
     var detail = rpcCode !== null && rpcCode >= -2147483648 && rpcCode <= 2147483647 ? " (rpc=" + rpcCode + ")" : "";
+    if (result.code === "resume_tuple_mismatch" || result.code === "process_access_mismatch")
+      return "Resume was blocked by the current project's agent or access selection. Check the saved session's original target and access mode.";
+    if (result.code === "resume_checkout_unavailable" && /active writer/.test(result.error))
+      return "Another session is writing to the current checkout. Wait for it to settle, then use Retry check.";
+    if (result.code === "resume_checkout_changed")
+      return "The current checkout no longer matches the saved session. Verify its branch and repository before retrying.";
+    if (result.code === "resume_scope_unavailable")
+      return "The host could not verify this session's saved write scope. No prompt was sent.";
+    if (result.code === "resume_owner_route_unavailable")
+      return "The host could not verify the saved session's agent route. Use Retry check to refresh eligibility.";
     if (result.code === "resume_reopen_failed" || result.code === "resume_provider_error")
       return "The saved session could not be reopened" + detail + ". No prompt was sent." +
         (result.reconciliationReason ? " The saved claim still needs reconciliation." : "");

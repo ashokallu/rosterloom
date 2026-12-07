@@ -25,7 +25,7 @@ import { RECONCILIATION_PROGRESS } from './host-reconciliation-progress.mjs';
 // session's trusted-host route, that grant admits the resume, and every later
 // work frame re-resolves authority from it. The admitted resume must carry the
 // grant's project, or session creation fails after the claim.
-async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined = false, firstRefusal, isolated = false, keepCheckout = false, repairPrompt = null, scopedFolder = false, startupHold = false, interruptStartup = false, onScopeRetired } = {}) {
+async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined = false, firstRefusal, isolated = false, keepCheckout = false, repairPrompt = null, scopedFolder = false, startupHold = false, interruptStartup = false, onScopeRetired, separateGrantTarget = null } = {}) {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'owner-resume-grant-')));
   t.after(() => rm(base, { recursive: true, force: true }));
   const root = path.join(base, 'project'), other = path.join(base, 'other');
@@ -174,7 +174,7 @@ async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined 
   const role = { admittedBy: 'fixture', roleId: 'fixture', evidence: 'provider-free test' };
   host.registerAgentAdapter({
     kind: agentKind, label: 'Test', admission: role, readOnlyRole: role, trustedHost: true,
-    ...(isolated ? { worktreeRole: role, resumeReconstructedWorkspace: true,
+    ...(isolated || separateGrantTarget === 'isolated-worktree' ? { worktreeRole: role, resumeReconstructedWorkspace: true,
       trustedHostTargetModes: ['read-only', 'isolated-worktree'] } : {}),
     readinessCheck: async () => ({ eligible: true, status: 'ready', runtimeRevision, catalogRevision,
       runtimeIdentityVerified: true, confinementVerified: true, modelOptions: models,
@@ -225,6 +225,10 @@ async function fixture(t, { grantRoot: chooseGrantRoot = root => root, confined 
     agentKinds: [agentKind], agentConfigs: [isolated ? { ...agentConfig, targetMode } : agentConfig],
     trustedHosts: confined ? [] : [{ agentKind, modelId: 'test-model', effortId: 'high',
       accessMode: 'trusted-full-host', routeId: 'test-host' }] };
+    if (separateGrantTarget !== null) {
+      selection.agentConfigs[0].targetMode = separateGrantTarget;
+      selection.trustedHosts = [];
+    }
   const prepared = await host.prepareGrant(selection);
   assert.equal(prepared.ok, true, prepared.error);
   const committed = await host.grantCommit({ ...selection, threadId: parentTaskId, turnId: 'current-turn',
@@ -262,6 +266,22 @@ test('saved source authority reconstructs the exact checkout without accepting a
   assert.equal(await readFile(path.join(displaced, 'owner-edit.txt'), 'utf8'), 'preserved edit');
   assert.equal(await readFile(path.join(worktreePath, 'tracked.txt'), 'utf8'), 'saved base\n');
   assert.equal(observed.prompts, 0);
+});
+
+test("owner resume keeps the saved trusted session separate from a sandboxed worktree for the same model", async t => {
+  const f = await fixture(t, { separateGrantTarget: 'isolated-worktree' });
+  const result = await ownerResume(f.host, { ...f.panelResume,
+    agentConfig: { ...f.panelResume.agentConfig, targetMode: f.panelResume.targetMode } });
+  const errorCodes = [result.code, result.diagnostic?.reason].filter(value => /^[A-Za-z][A-Za-z0-9_-]{1,55}$/.test(value ?? ''));
+  assert.equal(result.ok, true, errorCodes.join(' ') || 'Unclassified resume refusal');
+  assert.equal(result.json.resumed, true);
+});
+
+test("an explicit sandbox selection for the saved target keeps trusted resume held", async t => {
+  const f = await fixture(t, { separateGrantTarget: 'read-only' });
+  const result = await ownerResume(f.host, f.panelResume);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'resume_tuple_mismatch');
 });
 
 test('a panel resume under the current grant binds that grant project for every work frame', async t => {

@@ -9849,7 +9849,7 @@ export function createAcpChildTaskHost(options = {}) {
       readinessRuntimeRevision = null } = {}) {
     const activeKey = activeTurnByThread.get(threadId);
     const grant = activeKey === undefined ? null : turnGrants.get(activeKey);
-    const selection = trustedHostForConfig(grant, { ...request.agentConfig, kind: request.agentKind });
+    let selection = trustedHostForConfig(grant, { ...request.agentConfig, kind: request.agentKind });
     const isPromptFreeResume = request.resumeChildId !== null && request.message === '';
     let resumeGrantProjectRoot;
     // An in-process pending submission owns the next turn. The retained
@@ -9863,30 +9863,29 @@ export function createAcpChildTaskHost(options = {}) {
       let prior = null;
       try { prior = (await store.read({ childId: request.resumeChildId }))?.child ?? null; }
       catch { prior = null; }
-      // Ordinary saved sessions resume without trusted authority. A matching
-      // trusted grant keeps its normal hold/match path below.
+      // Ordinary saved sessions resume without trusted authority.
       if (prior?.accessMode !== 'trusted-full-host') return { selection: null };
-      if (selection === null) {
-        return { selection: null, error: fail(
-          "the current turn grant does not select this session's original trusted-host route; select that route before resuming",
-          { code: 'resume_tuple_mismatch', delivery: 'not-dispatched' }) };
-      }
-      // The current grant authorizes this resume, so it is bound to that
-      // grant's project. The panel omits the root; the saved session must
-      // belong to the grant's project and run target, and an explicit root
-      // must name that same project. Otherwise every later work frame would
-      // fail the grant check after the session was claimed.
-      const grantRoot = grant.projectRoot ?? null;
-      const grantConfig = grant.agentConfigs.get(JSON.stringify(
+      const grantRoot = grant?.projectRoot ?? null;
+      const grantConfig = grant?.agentConfigs.get(JSON.stringify(
         [request.agentKind, request.agentConfig?.modelId, request.agentConfig?.effortId]));
-      if (!grantProjectMatchesSavedSession(prior, grantRoot, grantConfig) ||
-          (grantConfig?.targetMode ?? 'read-only') !== prior.targetMode ||
+      if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
+          !grantProjectMatchesSavedSession(prior, grantRoot, grantConfig) ||
           ((request.grantProjectRoot ?? null) !== null && request.grantProjectRoot !== grantRoot)) {
         return { selection: null, error: fail(
-          "the current turn grant does not cover this session's project and run target; select a grant for that project and target before resuming",
+          "the current turn grant does not cover this session's project; select a grant for that project before resuming",
           { code: 'resume_tuple_mismatch', delivery: 'not-dispatched' }) };
       }
-      resumeGrantProjectRoot = grantRoot;
+      if (grantConfig && (grantConfig.targetMode ?? 'read-only') === prior.targetMode) {
+        if (selection === null)
+          return { selection: null, error: fail(
+            "the current turn selects this session's target without its saved trusted-host access",
+            { code: 'resume_tuple_mismatch', delivery: 'not-dispatched' }) };
+        resumeGrantProjectRoot = grantRoot;
+      } else {
+        // This owner action selects the saved child. A different choice in
+        // the same project cannot supply that child's trusted authority.
+        selection = null;
+      }
     }
     if (selection === null || (isPromptFreeResume && activeKey === undefined)) {
       // An active or revoked turn remains authoritative for ordinary sends;
@@ -9983,22 +9982,23 @@ export function createAcpChildTaskHost(options = {}) {
         ...(deepSeekTeamwork === undefined ? {} : { deepSeekTeamwork }),
       };
       const turnId = priorChildId;
-      // Owner resume authority is independent of the current turn grant: an
-      // active turn must not invalidate it. Owner-level revocation (ACP
-      // disabled or a new control generation), draining, and an unsettled
-      // pending turn still do. A compact-only selection made without a grant
-      // also expires as soon as the task publishes a turn grant.
+      // Bind this explicit owner resume to the turn selection observed at
+      // approval. Another session's grant stays separate and a replacement
+      // or revocation of that grant still fences this authorization.
+      const turnUnchanged = () => activeTurnByThread.get(threadId) === activeKey &&
+        (activeKey === undefined || (turnGrants.get(activeKey) === grant &&
+          grant.revoked === false && grant.superseded !== true && currentCouncilPolicy(grant)));
       const currentGrant = () => {
         const current = readAcpControlState(threadId);
         return { active: !draining && current.enabled && current.generation === control.generation &&
-            !pendingIntentByThread.has(threadId) && activeTurnByThread.get(threadId) === undefined,
+            !pendingIntentByThread.has(threadId) && turnUnchanged(),
           taskId: threadId, turnId, ownerEpoch, agentConfigs: [agentConfig] };
       };
       const created = createTrustedHostSelection({ currentGrant, route: routes[0], agentConfig, osUid, bootId });
       if (!created.ok) return { selection: null, error: fail('The saved session\'s trusted-host access could not be restored',
         { code: 'resume_owner_access_unavailable', delivery: 'not-dispatched' }) };
       trustedHostEpochByThread.set(threadId, ownerEpoch);
-      return { selection: created.selection, ownerResumeAuthority: Object.freeze({ selection: created.selection,
+      return { selection: created.selection, ownerResumeAuthority: Object.freeze({ selection: created.selection, turnUnchanged,
         childId: priorChildId, parentTaskId: threadId, agentKind: request.agentKind,
         modelId: prior.modelId, effortId: prior.effortId, targetMode: prior.targetMode,
         ...(deepSeekTeamwork === undefined ? {} : { deepSeekTeamwork }),
@@ -10035,7 +10035,7 @@ export function createAcpChildTaskHost(options = {}) {
         authority.childId !== childId)
       return fail("the retained owner-resume authority does not match this exact chat and child",
         { code: 'resume_owner_route_unavailable', delivery: 'not-dispatched' });
-    if (activeTurnByThread.get(parentTaskId) !== undefined)
+    if (!authority.turnUnchanged())
       return fail("a current turn grant supersedes retained owner-resume access",
         { code: 'process_access_mismatch', delivery: 'not-dispatched' });
     const live = suppliedLive ?? liveChildren.get(childId);
