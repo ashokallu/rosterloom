@@ -57,6 +57,7 @@ import { createSlashCommandCatalog, slashCommandAgentKind } from "./host-slash-c
 import { RECONCILIATION_PROGRESS, isAppRestartReconciliation } from "./host-reconciliation-progress.mjs";
 
 import { councilFileName, loadProjectCouncilDefaults, validateCouncilPreferences, validateActiveRoleSelection, selectedCouncilRoles, createCouncilPolicyGuard } from "./host-council-defaults.mjs";
+import { identifyCheckout } from "./host-task-context-resolver.mjs";
 import { explainCouncilSeats } from "./host-council-demand.mjs";
 import { checkRoleAssignment, councilRoleIntent, evaluateOwnerRoleIntent, councilMemberSelected } from "./host-council-continuity.mjs";
 import { CLAUDE_USAGE_METHOD, MCODE_USAGE_METHOD, PI_SPEED_METHOD, AGY_SPEED_METHOD, MIMO_SPEED_METHOD, CODEX_SPEED_METHOD, DEEPSEEK_SESSION_SPEED_METHOD, usageTokensFromObservation, readAgentUsageArtifact, readAgentLiveUsageArtifact, resolveAgentUsageArtifact,
@@ -20278,6 +20279,8 @@ export function createAcpChildTaskHost(options = {}) {
       let readOnlyProjection = null;
       if (request.readOnlyBranch != null) {
         try {
+          if (await identifyCheckout(request.projectRoot) !== request.readOnlyBranch.checkoutIdentity)
+            throw new Error("the original read-only branch checkout was replaced or its identity is unavailable");
           const { openReadOnlyBranchProjection } = await import("./host-read-only-branch.mjs");
           readOnlyProjection = await openReadOnlyBranchProjection({
             rootDir, projectRoot: request.projectRoot, expectedCommit: request.readOnlyBranch.commit,
@@ -25497,7 +25500,11 @@ export function createAcpChildTaskHost(options = {}) {
             return fail("read_only_branch does not match the assignment source revision",
               { code: "read_only_branch_revision_mismatch", delivery: "not-dispatched" });
           }
-          readOnlyBranchPin = Object.freeze({ name: readOnlyBranch, commit: readOnlyBranchCommit });
+          if (retainedPin) readOnlyBranchPin = retainedPin;
+          else {
+            const checkoutIdentity = nativeOrigin.checkout?.checkoutIdentity ?? await identifyCheckout(selected.projectRoot);
+            readOnlyBranchPin = Object.freeze({ name: readOnlyBranch, commit: readOnlyBranchCommit, checkoutIdentity });
+          }
         }
       }
       // Autopilot may only continue the exact selected live child. Preserve

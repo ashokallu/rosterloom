@@ -709,13 +709,16 @@ function acpTurnPickerFactory() {
         if (acpIsEnabled() && (!modelWaitState.loaded || !modelWaitState.error)) loadModelWaitPreferences();
         if (acpIsEnabled() && (!autoCompactState.loaded || !autoCompactState.error)) loadAutoCompactPreferences();
         var refreshed = new Set();
-        homeNodes.forEach(function (node) {
-          var key = renderedKeys.get(node);
+        function refreshOpenWorkspace(node, key) {
           var workspace = node.querySelector?.('[data-acp-workspace-accordion][data-acp-expanded="true"]');
           if (key && !refreshed.has(key) && workspace?.getClientRects?.().length) {
             refreshed.add(key);
             checkProjectBranch(key, true);
           }
+        }
+        homeNodes.forEach(function (node) { refreshOpenWorkspace(node, renderedKeys.get(node)); });
+        taskDrafts.forEach(function (state, key) {
+          state.composerNodes?.forEach(function (node) { refreshOpenWorkspace(node, key); });
         });
       });
     }

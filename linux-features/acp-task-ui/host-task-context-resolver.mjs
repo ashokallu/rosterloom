@@ -45,7 +45,7 @@ function taskFromResult(result, expectedId) {
   return thread;
 }
 
-async function identifyCheckout(root) {
+export async function identifyCheckout(root) {
   const gitPath = await boundedGit(root, ["--absolute-git-dir"]);
   if (!validCwd(gitPath)) throw new Error("local Git directory is unavailable");
   const gitDir = await realpath(gitPath);

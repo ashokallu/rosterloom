@@ -575,7 +575,7 @@ test("an ACP-off pick applies the owning access and ambient-root rules before ac
   }
 });
 
-test("project favourite writes use the local chat checkout or a confirmed native folder", async t => {
+test("project favourite writes require a confirmed native folder and match a saved chat checkout", async t => {
   const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-favourite-route-"));
   t.after(() => fs.rm(feature, { recursive: true, force: true }));
   const project = path.join(feature, "project");
@@ -603,9 +603,13 @@ test("project favourite writes use the local chat checkout or a confirmed native
   const preset = { version: 1 };
   const wrong = await route("projectCouncilFavourite", { projectRoot: other, conversationId: "local-chat", preset }, owner);
   assert.equal(wrong.ok, false);
+  const unconfirmed = await route("projectCouncilFavourite", { projectRoot: project, conversationId: "local-chat", preset }, owner);
+  assert.equal(unconfirmed.ok, false);
+  picked = project;
   const matched = await route("projectCouncilFavourite", { projectRoot: project, conversationId: "local-chat", preset }, owner);
   assert.equal(matched.ok, true);
   await fs.unlink(path.join(project, "write-observed"));
+  picked = other;
   const refused = await route("projectCouncilFavourite", { projectRoot: project, preset }, owner);
   assert.equal(refused.ok, false);
   await assert.rejects(fs.stat(path.join(project, "write-observed")), { code: "ENOENT" });

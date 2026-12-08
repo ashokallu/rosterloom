@@ -159,15 +159,16 @@ export async function openReadOnlyBranchProjection({ rootDir, projectRoot, expec
     await verifyClone({ sourcePath: source, destination, expectedCommit });
     if (await gitTrim(destination, ["config", "--local", "--get", "remote.origin.url"]) !== source)
       fail("SOURCE_IDENTITY", "retained read-only branch projection belongs to a different checkout");
+    if (await gitTrim(destination, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored"]))
+      fail("PROJECTION_DIRTY", "retained read-only branch projection differs from its committed files");
     return { projectionPath: destination };
   };
 
-  // A crash before publication can leave a partial clone. Only inspect this
-  // pin's staging names and remove them when their creating process is gone.
+  // A crash before publication can leave a partial clone. Reclaim only the
+  // host's staging names whose creating process is gone.
   for (const entry of await readdir(parent, { withFileTypes: true })) {
-    const prefix = `building-${key}-`;
-    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
-    const match = /^(\d+)-[a-f0-9]{32}$/.exec(entry.name.slice(prefix.length));
+    if (!entry.isDirectory()) continue;
+    const match = /^building-[a-f0-9]{64}-(\d+)-[a-f0-9]{32}$/.exec(entry.name);
     if (!match) continue;
     const pid = Number(match[1]);
     if (!Number.isSafeInteger(pid) || pid < 2 || pid > 2 ** 31 - 1) continue;

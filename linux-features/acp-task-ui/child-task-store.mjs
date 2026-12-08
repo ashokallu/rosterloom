@@ -1135,7 +1135,9 @@ function requireReadOnlyBranch(value, { targetMode, accessMode, projectRoot }, c
   if (targetMode !== "read-only" || accessMode === "trusted-full-host" || typeof projectRoot !== "string" ||
       value == null || typeof value !== "object" || Array.isArray(value) ||
       typeof value.name !== "string" || value.name.length === 0 || value.name.length > 255 ||
-      typeof value.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.commit))
+      typeof value.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.commit) ||
+      (value.checkoutIdentity !== undefined && (typeof value.checkoutIdentity !== "string" ||
+        value.checkoutIdentity.length === 0 || value.checkoutIdentity.length > 20000)))
     fail(code, "read-only branch pin is malformed");
 }
 
@@ -1630,7 +1632,10 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         ...(resumedFromChildId === undefined ? {} : { resumedFromChildId }),
         ...(sessionHomeChildId === undefined ? {} : { sessionHomeChildId }),
         ...(branch === undefined ? {} : { branch }),
-        ...(readOnlyBranch === undefined ? {} : { readOnlyBranch: { name: readOnlyBranch.name, commit: readOnlyBranch.commit } }),
+        ...(readOnlyBranch === undefined ? {} : { readOnlyBranch: {
+          name: readOnlyBranch.name, commit: readOnlyBranch.commit,
+          ...(readOnlyBranch.checkoutIdentity === undefined ? {} : { checkoutIdentity: readOnlyBranch.checkoutIdentity }),
+        } }),
         ...(originTurnId === undefined ? {} : { originTurnId }),
         ...(modelId === undefined ? {} : { modelId, effortId, catalogRevision, runtimeRevision }),
         status: "starting",

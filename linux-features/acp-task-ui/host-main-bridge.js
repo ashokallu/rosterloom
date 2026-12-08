@@ -423,7 +423,8 @@ if(!connection?.isLocalAppServerConnection?.()||connection.hostId!=="local"||!co
 var transport=connection.connection,thread=(await connection.readThread(threadId,{includeTurns:false}))?.thread;
 if(thread?.id!==threadId||typeof thread.cwd!=="string"||!nodePath.isAbsolute(thread.cwd)||await nodeFs.realpath(thread.cwd)!==canonical||
 registry.getMaybeConnection("local")!==registered||connection.connection!==transport||connection.disposed)return{ok:false,error:"The favourite project differs from the local chat checkout"};
-}else if(params.preset!==undefined){
+}
+if(params.preset!==undefined){
 var electron=require("electron"),window=electron.BrowserWindow?.getFocusedWindow?.();
 if(typeof electron.dialog?.showOpenDialog!=="function")return{ok:false,error:"The project folder picker is unavailable"};
 var options={title:"Confirm the project for this Council favourite",defaultPath:canonical,properties:["openDirectory"]};

@@ -77,7 +77,7 @@ test("a durable branch projection is shared and recovers interrupted staging saf
   const root = path.join(f.hostRoot, "read-only-projections");
   await mkdir(root);
   const key = createHash("sha256").update(JSON.stringify([f.source, f.branchACommit])).digest("hex");
-  const dead = path.join(root, `building-${key}-2147483647-${"a".repeat(32)}`);
+  const dead = path.join(root, `building-${"c".repeat(64)}-2147483647-${"a".repeat(32)}`);
   const alive = path.join(root, `building-${key}-${process.pid}-${"b".repeat(32)}`);
   await Promise.all([mkdir(dead), mkdir(alive)]);
   const args = { rootDir: f.hostRoot, projectRoot: f.source, expectedCommit: f.branchACommit };
@@ -86,6 +86,8 @@ test("a durable branch projection is shared and recovers interrupted staging saf
   assert.equal((await openReadOnlyBranchProjection(args)).projectionPath, first.projectionPath);
   await assert.rejects(lstat(dead), { code: "ENOENT" });
   assert.equal((await lstat(alive)).isDirectory(), true);
+  await writeFile(path.join(first.projectionPath, "unexpected.txt"), "extra file");
+  await assert.rejects(openReadOnlyBranchProjection(args), { code: "PROJECTION_DIRTY" });
 });
 
 test("materializes two diverging branches as independent detached projections without moving live HEAD or index", async (t) => {

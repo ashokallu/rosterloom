@@ -2867,7 +2867,9 @@ test("a native sandboxed read-only branch start and resume mount the pinned comm
   assert.equal(git("branch", "--show-current"), "current");
   assert.equal(await fs.readFile(path.join(projectRoot, fileName), "utf8"), "local edit");
   const { child } = await f.store.read({ childId: result.json.childId });
-  assert.deepEqual(child.readOnlyBranch, { name: "review-topic", commit });
+  const { checkoutIdentity, ...branch } = child.readOnlyBranch;
+  assert.equal(typeof checkoutIdentity, "string");
+  assert.deepEqual(branch, { name: "review-topic", commit });
 
   git("branch", "-D", "review-topic");
   git("reflog", "expire", "--expire=now", "--all");
@@ -2888,6 +2890,20 @@ test("a native sandboxed read-only branch start and resume mount the pinned comm
   }, { ...origin, callId: resumeCallId }, []);
   assert.equal(resumed.ok, true, `Native branch resume failed (${resumed.code ?? resumed.json?.code ?? "unknown"})`);
   assert.equal(mountedContents, "reviewed");
+
+  assert.equal((await f.host.cancel({ conversationId: threadId, childId: child.childId })).ok, true);
+  await fs.rename(projectRoot, path.join(f.rootDir, "original-project"));
+  await fs.mkdir(projectRoot);
+  git("init", "--quiet", "--initial-branch=current");
+  git("commit", "--allow-empty", "-qm", "Replacement project");
+  mountedContents = null;
+  const replacedCallId = "sandboxed-branch-replaced-project";
+  const replaced = await f.host.nativeSend({
+    conversationId: threadId, sourceThreadId: threadId, sourceTurnId: turnId, sourceHostId: "local", sourceCallId: replacedCallId,
+    resumeChildId: child.childId, message: "",
+  }, { ...origin, callId: replacedCallId }, []);
+  assert.equal(replaced.ok, false);
+  assert.equal(mountedContents, null);
 });
 
 test("a native sandboxed prompt-free resume consumes exact confined orphan cleanup with no prompt replay", async (t) => {
