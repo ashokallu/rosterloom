@@ -1871,3 +1871,245 @@ test("same-chat Send refreshes a changed council policy and retains the exact ro
   assert.equal(JSON.stringify(followUp.selectedMembers.planner), JSON.stringify([choice]));
   assert.equal(followUp.selectedMembers.critic.length, 0);
 });
+
+// Portable per-choice access. Every path, branch and route below is synthetic.
+const accessRoute = { routeId: "codex-trusted-host", agentKind: "codex-acp", accessModes: ["trusted-full-host"],
+  selectable: true, targetModes: ["read-only", "isolated-worktree", "current-branch"], runtimeDigest: "b".repeat(64),
+  launchState: "ready", launchReason: "ready" };
+const accessAgent = (capabilities = {}) => codexAgent({ capabilities: { ...codexAgent().capabilities,
+  isolatedWorktree: true, nativeCurrentBranch: true, ...capabilities } });
+const accessHost = (routes, extra) => ({
+  projectCouncilPresence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example" }),
+  trustedHostRoutes: async () => ({ launchState: "ready", launchReason: "ready", checkingAgents: [], routes }),
+  ...extra,
+});
+const savedChoice = (effortId, access) => ({ modelId: "gpt-fast", effortId, catalogRevision: REVISION,
+  runtimeRevision: REVISION, ...(access ? { access } : {}) });
+const hostCheckout = { mode: "trusted-full-host", target: "current-branch" };
+const sandboxWorktree = { mode: "sandboxed", target: "isolated-worktree" };
+const accessSummary = prepared => ({
+  targets: prepared.agentConfigs.map(config => [config.kind, config.effortId, config.targetMode ?? "read-only"]),
+  hosts: prepared.trustedHosts.map(host => [host.effortId, host.routeId]),
+});
+
+test("a project favourite round-trips access per choice and skips disabled agents", async () => {
+  let saved = null;
+  const f = fixture({ agents: [accessAgent()], projectRoot: "/other-project", host: accessHost([accessRoute], {
+    readProjectAgentSettings: async () => ({ agentStates: { "codex-acp": "enabled", "claude-code": "disabled" } }),
+    projectCouncilFavourite: async ({ preset }) => {
+      if (preset) { saved = JSON.parse(JSON.stringify(preset)); return {}; }
+      return { preset: { version: 1, configs: [
+        ["codex-acp", { ...savedChoice("medium", hostCheckout), alternatives: [savedChoice("high", sandboxWorktree)] }],
+        ["claude-code", savedChoice("high", hostCheckout)],
+      ] } };
+    },
+  }) });
+  await f.settle();
+  f.byFocus("use-favourite").fire("click");
+  await f.settle();
+  f.byFocus("save-project-favourite").fire("click");
+  await f.settle();
+
+  assert.deepEqual(saved.configs.map(([kind, config]) => [kind, config.access, config.alternatives[0].access]),
+    [["codex-acp", hostCheckout, sandboxWorktree]]);
+  assert.doesNotMatch(JSON.stringify(saved), /routeId|codex-trusted-host|other-project/);
+  const prepared = JSON.parse(await sendGrant(f));
+  assert.deepEqual(accessSummary(prepared), {
+    targets: [["codex-acp", "medium", "current-branch"], ["codex-acp", "high", "isolated-worktree"]],
+    hosts: [["medium", "codex-trusted-host"]],
+  });
+  assert.equal(prepared.agentConfigs.some(config => Object.hasOwn(config, "access")), false);
+});
+
+test("a saved access setting this runtime cannot honor holds Send instead of changing", async () => {
+  for (const [agent, routes, access] of [
+    [accessAgent(), [], { mode: "trusted-full-host", target: "read-only" }],
+    [accessAgent({ nativeCurrentBranch: false }), [accessRoute], { mode: "sandboxed", target: "current-branch" }],
+  ]) {
+    const f = fixture({ agents: [agent], host: accessHost(routes, {
+      projectCouncilFavourite: async () => ({ preset: { version: 1,
+        configs: [["codex-acp", savedChoice("medium", access)]] } }),
+    }) });
+    await f.settle();
+    f.byFocus("use-favourite").fire("click");
+    await f.settle();
+    let prepared = 0;
+    f.bridge.prepareGrant = async () => { prepared += 1; throw new Error("stop after capture"); };
+    await f.picker.wrap(async () => {}, TASK_ID)().catch(() => {});
+    assert.equal(prepared, 0, access.mode + " " + access.target);
+  }
+});
+
+test("loading the project council applies seat access and leaves conflicting choices read-only", async () => {
+  const roles = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+  const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {
+    loadCouncilDefaults: async () => ({ loaded: true, autoWorkhorseWrites: false,
+      defaults: [
+        { kind: "codex-acp", modelId: "gpt-fast", effortId: "medium", roles: ["workhorse"],
+          access: { mode: "trusted-full-host", target: "isolated-worktree" } },
+        { kind: "codex-acp", modelId: "gpt-fast", effortId: "high", roles: ["planner", "critic"],
+          accessConflict: true },
+      ],
+      turnPolicy: { revision: REVISION, roles: Object.fromEntries(
+        roles.map(role => [role, { quorum: 0, width: 2, parallelAgents: 2 }])) },
+    }),
+  }) });
+  await f.settle();
+  f.byFocus("load-project-council").fire("click");
+  await f.settle();
+
+  assert.deepEqual(accessSummary(JSON.parse(await sendGrant(f))), {
+    targets: [["codex-acp", "medium", "isolated-worktree"], ["codex-acp", "high", "read-only"]],
+    hosts: [["medium", "codex-trusted-host"]],
+  });
+
+  // The owner switches back to the sandbox; a refresh retry must not undo that.
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const sandbox = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-trusted-host-choice") === "read-only");
+  sandbox.checked = true; sandbox.fire("change"); await f.settle();
+  f.byFocus("refresh-council").fire("click");
+  await f.settle();
+  assert.deepEqual(accessSummary(JSON.parse(await sendGrant(f))).hosts, []);
+});
+
+const councilReply = (defaults, extra = {}) => ({ loaded: true, autoWorkhorseWrites: false, defaults,
+  turnPolicy: { revision: REVISION, roles: Object.fromEntries(
+    ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]
+      .map(role => [role, { quorum: 0, width: 2, parallelAgents: 2 }])) }, ...extra });
+const seat = (effortId, extra) => ({ kind: "codex-acp", modelId: "gpt-fast", effortId, roles: ["workhorse"], ...extra });
+const favouriteOf = choice => ({ preset: { version: 1, configs: [["codex-acp", choice]] } });
+const sandboxReadOnly = { mode: "sandboxed", target: "read-only" };
+const press = async (f, focus) => { f.byFocus(focus).fire("click"); await f.settle(); await f.settle(); };
+const openAccess = async f => {
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const reveal = find(cardsIn(f.mount)[0], node => node.textContent === "Show workspace and writes");
+  if (reveal) { reveal.fire("click"); await f.settle(); }
+};
+const pickRadio = async (f, attribute, value) => {
+  const radio = find(cardsIn(f.mount)[0], node => node.getAttribute?.(attribute) === value);
+  radio.checked = true; radio.fire("change"); await f.settle();
+};
+const sentAccess = async f => accessSummary(JSON.parse(await sendGrant(f)));
+
+test("a conflicting seat drops a trusted current-branch choice even with auto-writes on", async () => {
+  const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {
+    projectCouncilFavourite: async () => favouriteOf(savedChoice("medium", hostCheckout)),
+    loadCouncilDefaults: async () => councilReply([seat("medium", { accessConflict: true })],
+      { autoWorkhorseWrites: true }),
+  }) });
+  await f.settle();
+  await press(f, "use-favourite");
+  assert.deepEqual(await sentAccess(f), {
+    targets: [["codex-acp", "medium", "current-branch"]], hosts: [["medium", "codex-trusted-host"]],
+  });
+  await press(f, "load-project-council");
+  assert.deepEqual(await sentAccess(f), { targets: [["codex-acp", "medium", "read-only"]], hosts: [] });
+
+  // The owner then picks access with the usual control; a refresh retry keeps it.
+  await openAccess(f);
+  await pickRadio(f, "data-acp-writer-target-choice", "isolated-worktree");
+  await press(f, "refresh-council");
+  assert.deepEqual(await sentAccess(f), { targets: [["codex-acp", "medium", "isolated-worktree"]], hosts: [] });
+});
+
+test("a refresh retry neither grants nor restores trusted or current-branch access", async () => {
+  let loads = 0;
+  const missing = seat("medium", { modelId: "gpt-missing" });
+  const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {
+    loadCouncilDefaults: async () => councilReply(++loads === 1
+      ? [seat("medium", { access: sandboxReadOnly }), missing]
+      : [seat("medium", { access: hostCheckout }), seat("high", { access: hostCheckout }), missing]),
+  }) });
+  await f.settle();
+  await press(f, "load-project-council");
+  await press(f, "refresh-council");
+
+  assert.equal(loads, 2, "the refresh retried the project load");
+  assert.deepEqual(await sentAccess(f), {
+    targets: [["codex-acp", "medium", "read-only"], ["codex-acp", "high", "read-only"]], hosts: [],
+  });
+});
+
+test("a late project favourite reply does not overwrite access picked while it loaded", async () => {
+  for (const [start, attribute, expected] of [
+    [hostCheckout, "data-acp-trusted-host-choice", "current-branch"],
+    [sandboxWorktree, "data-acp-writer-target-choice", "read-only"],
+  ]) {
+    let reads = 0, release;
+    const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {
+      projectCouncilFavourite: async () => ++reads === 1 ? favouriteOf(savedChoice("medium", start))
+        : new Promise(resolve => { release = resolve; }),
+    }) });
+    await f.settle();
+    await press(f, "use-favourite");
+    await openAccess(f);
+    await press(f, "use-favourite");
+    await pickRadio(f, attribute, "read-only");
+    release(favouriteOf(savedChoice("medium", hostCheckout)));
+    await f.settle();
+    assert.deepEqual(await sentAccess(f), { targets: [["codex-acp", "medium", expected]], hosts: [] }, attribute);
+  }
+});
+
+test("the Desktop favourite fallback skips disabled agents and keeps the draft when none survive", async () => {
+  const key = "codex-linux-acp-council-presets-v1";
+  const desktop = (...kinds) => JSON.stringify({ favourite: { savedAt: Date.now() - 1000, selected: kinds,
+    configs: kinds.map(kind => [kind, savedChoice("medium", sandboxWorktree)]) } });
+  const localStorage = memoryStorage({ [key]: desktop("codex-acp", "claude-code") });
+  let saved = null;
+  const f = fixture({ agents: [accessAgent()], globals: { localStorage, sessionStorage: memoryStorage() },
+    host: accessHost([accessRoute], {
+      readProjectAgentSettings: async () => ({ agentStates: { "codex-acp": "enabled", "claude-code": "disabled" } }),
+      projectCouncilFavourite: async ({ preset }) => {
+        if (preset) { saved = JSON.parse(JSON.stringify(preset)); return {}; }
+        return { preset: null };
+      },
+    }) });
+  await f.settle();
+  await press(f, "use-favourite");
+  await press(f, "save-project-favourite");
+  assert.deepEqual(saved.configs.map(([kind]) => kind), ["codex-acp"]);
+
+  localStorage.setItem(key, desktop("claude-code"));
+  saved = null;
+  await press(f, "use-favourite");
+  await press(f, "save-project-favourite");
+  assert.deepEqual(saved.configs.map(([kind]) => kind), ["codex-acp"]);
+});
+
+test("restored access that removes a report folder also clears its validation hold", async () => {
+  let reads = 0;
+  const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {
+    chooseFolder: async () => picked("report", "reports"),
+    projectCouncilFavourite: async () => favouriteOf(savedChoice("medium",
+      ++reads === 1 ? sandboxReadOnly : { mode: "sandboxed", target: "current-branch" })),
+  }) });
+  await f.settle();
+  await press(f, "use-favourite");
+  await openAccess(f);
+  const report = () => find(f.mount, hasAttr("data-acp-output-folder"));
+  find(report(), hasAttr("data-acp-folder-choose")).fire("click");
+  await f.settle();
+  assert.ok(find(report(), hasAttr("data-acp-selected-folder")), "a report folder is selected");
+
+  await press(f, "use-favourite");
+  assert.deepEqual(await sentAccess(f), { targets: [["codex-acp", "medium", "current-branch"]], hosts: [] });
+});
+
+test("seat access on an empty reasoning effort is reported instead of silently dropped", async () => {
+  const agent = { ...accessAgent(), modelOptions: [
+    { id: "gpt-fast", label: "GPT Fast", effortOptions: [{ id: "", label: "Default" }] }] };
+  const f = fixture({ agents: [agent], host: accessHost([accessRoute], {
+    loadCouncilDefaults: async () => councilReply([seat("", { access: hostCheckout })]),
+  }) });
+  await f.settle();
+  await press(f, "load-project-council");
+
+  assert.ok(find(f.mount, node => /needs? a reasoning effort/.test(node.textContent || "")));
+  let prepared = 0;
+  f.bridge.prepareGrant = async () => { prepared += 1; throw new Error("stop after capture"); };
+  await f.picker.wrap(async () => {}, TASK_ID)().catch(() => {});
+  assert.equal(prepared, 0);
+});

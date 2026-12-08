@@ -420,7 +420,7 @@ if(typeof threadId!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(threadId))return
 var registry=owner?.appServerConnectionRegistry,registered=registry?.getMaybeConnection?.("local"),shape=globalThis.__codexLinuxAcpConnectionShapeV1;
 var connection=shape&&registered&&typeof shape.adaptConnection==="function"?shape.adaptConnection(registered):registered;
 if(!connection?.isLocalAppServerConnection?.()||connection.hostId!=="local"||!connection.connection||connection.disposed||typeof connection.readThread!=="function")return{ok:false,error:"The local chat project could not be verified"};
-var transport=connection.connection,thread=(await connection.readThread(threadId,{includeTurns:false}))?.thread;
+var transport=connection.connection,reply=await connection.readThread(threadId,{includeTurns:false}),thread=reply?.thread??reply;
 if(thread?.id!==threadId||typeof thread.cwd!=="string"||!nodePath.isAbsolute(thread.cwd)||await nodeFs.realpath(thread.cwd)!==canonical||
 registry.getMaybeConnection("local")!==registered||connection.connection!==transport||connection.disposed)return{ok:false,error:"The favourite project differs from the local chat checkout"};
 }

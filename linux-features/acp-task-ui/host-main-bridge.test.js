@@ -618,3 +618,41 @@ test("project favourite writes require a confirmed native folder and match a sav
   assert.equal((await route("projectCouncilFavourite", { projectRoot: project, preset }, owner)).ok, true);
   assert.equal((await fs.stat(path.join(project, "write-observed"))).isFile(), true);
 });
+
+test("project favourite load accepts a direct local thread reply and rejects mismatches", async t => {
+  const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-favourite-direct-"));
+  t.after(() => fs.rm(feature, { recursive: true, force: true }));
+  const project = path.join(feature, "project");
+  const other = path.join(feature, "other");
+  await Promise.all([fs.mkdir(project), fs.mkdir(other)]);
+  await fs.writeFile(path.join(feature, "host-council-defaults.mjs"),
+    'import { writeFile } from "node:fs/promises"; export async function projectCouncilFavourite({projectRoot}){ await writeFile(projectRoot + "/write-observed", ""); return {saved:true}; }');
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"),
+    'export async function createStoredAcpActivityReader(){return {}};\nexport async function createAcpChildTaskRouter(){throw Error("router must not start")};');
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+    require(name) {
+      if (name === "electron") return { app: { on() {}, quit() {} },
+        dialog: { showOpenDialog: async () => ({ filePaths: [project] }) } };
+      if (name === "node:module") return {};
+      return require(name);
+    } };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  let directThread = { id: "local-chat", cwd: project };
+  const connection = { hostId: "local", connection: {}, isLocalAppServerConnection: () => true,
+    readThread: async () => directThread };
+  const owner = { appServerConnectionRegistry: { getMaybeConnection: () => connection } };
+  const mismatchedCheckout = await route("projectCouncilFavourite", { projectRoot: other, conversationId: "local-chat" }, owner);
+  assert.equal(mismatchedCheckout.ok, false);
+  directThread = { id: "another-chat", cwd: project };
+  const mismatchedChat = await route("projectCouncilFavourite", { projectRoot: project, conversationId: "local-chat" }, owner);
+  assert.equal(mismatchedChat.ok, false);
+  await assert.rejects(fs.stat(path.join(project, "write-observed")), { code: "ENOENT" });
+  await assert.rejects(fs.stat(path.join(other, "write-observed")), { code: "ENOENT" });
+  directThread = { id: "local-chat", cwd: project };
+  const matched = await route("projectCouncilFavourite", { projectRoot: project, conversationId: "local-chat" }, owner);
+  assert.equal(matched.ok, true);
+  assert.equal((await fs.stat(path.join(project, "write-observed"))).isFile(), true);
+});

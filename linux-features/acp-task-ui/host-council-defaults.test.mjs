@@ -514,3 +514,51 @@ test("project favourites refuse a linked settings directory without writing thro
   await assert.rejects(projectCouncilFavourite({ projectRoot: root }), /symbolic links/);
   assert.deepEqual(fs.readdirSync(target), []);
 });
+
+test("seat access reaches project defaults, and roles that disagree declare none", async () => {
+  const root = fixture();
+  try {
+    const writer = { mode: "sandboxed", target: "isolated-worktree" };
+    const shared = { agent: "claude-code", model: "sonnet", "reasoning-effort": "low" };
+    const trusted = { agent: "pi", model: "xai/grok-4.7", "reasoning-effort": "high",
+      access: { mode: "trusted-full-host", target: "read-only" } };
+    const mixed = { agent: "muse", model: "muse-one", "reasoning-effort": "high" };
+    fs.writeFileSync(path.join(root, ".codex-council", "config.jsonc"), JSON.stringify(config({
+      planner: role([shared, { ...mixed, access: { mode: "sandboxed", target: "read-only" } }]),
+      workhorse: role([{ ...shared, access: writer }, { ...mixed, access: writer }]) })));
+    fs.writeFileSync(path.join(root, ".codex-council", "local.jsonc"), JSON.stringify({ version: 2,
+      roles: { critic: role([trusted]) } }));
+    const defaults = (await loadProjectCouncilDefaults({ projectRoot: root })).defaults;
+    const byKind = Object.fromEntries(defaults.map(item => [item.kind, item]));
+    assert.deepEqual(byKind["claude-code"].access, writer);
+    assert.deepEqual(byKind.pi.access, trusted.access);
+    assert.equal(byKind.muse.accessConflict, true);
+    assert.equal(Object.hasOwn(byKind.muse, "access"), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the version 1 project favourite keeps portable access on choices and alternatives only", async () => {
+  const { projectCouncilFavourite } = await import("./host-council-defaults.mjs");
+  const root = fixture(), otherRoot = fixture();
+  try {
+    const revision = "a".repeat(64);
+    const choice = (effortId, access) => ({ modelId: "model-one", effortId, catalogRevision: revision,
+      runtimeRevision: revision, ...(access ? { access } : {}) });
+    const primary = choice("high", { mode: "trusted-full-host", target: "current-branch" });
+    const alternative = choice("low", { mode: "sandboxed", target: "read-only" });
+    const preset = { version: 1, configs: [["muse", { ...primary, alternatives: [alternative, choice("medium")] }]] };
+    await projectCouncilFavourite({ projectRoot: root, preset });
+    // The file is copied to another project and loaded there unchanged.
+    const file = path.join(".codex-council", "config", "favourite-council-config.jsonc");
+    fs.mkdirSync(path.join(otherRoot, path.dirname(file)), { recursive: true });
+    fs.copyFileSync(path.join(root, file), path.join(otherRoot, file));
+    assert.deepEqual(await projectCouncilFavourite({ projectRoot: otherRoot }), { preset });
+    for (const access of [{ mode: "sandboxed" }, { mode: "root", target: "read-only" },
+      { mode: "trusted-full-host", target: "read-only", routeId: "route" }, "trusted-full-host"]) {
+      await assert.rejects(projectCouncilFavourite({ projectRoot: root,
+        preset: { version: 1, configs: [["muse", choice("high", access)]] } }), /invalid access settings/);
+    }
+  } finally {
+    for (const directory of [root, otherRoot]) fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

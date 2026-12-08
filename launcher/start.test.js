@@ -1221,3 +1221,126 @@ test("diagnose reports the SIGCHLD guard and warns when it is missing", (t) => {
   assert.match(present.stdout, /ok: .*\/\.codex-linux\/lib\/libcodex-sigchld-guard\.so/);
   assert.doesNotMatch(present.stderr, /SIGCHLD guard/);
 });
+
+test("launcher trims only oversized legacy launcher logs to their recent tail", (t) => {
+  // createApp bakes this ID; some branded templates ignore the environment value.
+  const appId = "codex-desktop";
+  const root = createApp(t);
+  const cacheDir = path.join(root, "cache", appId);
+  const outsideDir = path.join(root, "outside");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const keepBytes = 8 * 1024 * 1024;
+  const limitBytes = 64 * 1024 * 1024;
+  const oversizedBytes = 70 * 1024 * 1024;
+  const writeSparseLog = (filePath, tail, size = oversizedBytes) => {
+    const fd = fs.openSync(filePath, "w");
+    try {
+      fs.ftruncateSync(fd, size - tail.length);
+      fs.writeSync(fd, tail, size - tail.length);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+
+  const legacyLog = path.join(cacheDir, "launcher.log");
+  const instanceLog = path.join(cacheDir, "launcher-work.log");
+  writeSparseLog(legacyLog, "most recent legacy line\n");
+  writeSparseLog(instanceLog, "most recent instance line\n");
+  const atLimitLog = path.join(cacheDir, "launcher-at-limit.log");
+  writeSparseLog(atLimitLog, "at limit\n", limitBytes);
+  const overLimitLog = path.join(cacheDir, "launcher-over-limit.log");
+  writeSparseLog(overLimitLog, "over limit\n", limitBytes + 1);
+  const unrelatedLog = path.join(cacheDir, "updater.log");
+  writeSparseLog(unrelatedLog, "unrelated\n");
+  const linkTarget = path.join(outsideDir, "target.log");
+  writeSparseLog(linkTarget, "link target\n");
+  fs.symlinkSync(linkTarget, path.join(cacheDir, "launcher-link.log"));
+  const smallRoot = createApp(t);
+  const smallCacheDir = path.join(smallRoot, "cache", appId);
+  fs.mkdirSync(smallCacheDir, { recursive: true });
+  const smallLog = path.join(smallCacheDir, "launcher.log");
+  const smallContent = "recent diagnostics\n".repeat(1024);
+  fs.writeFileSync(smallLog, smallContent);
+
+  const launch = (appRoot, extraEnv = {}) =>
+    childProcess.spawnSync(path.join(appRoot, "start.sh"), [], {
+      env: {
+        ...process.env,
+        CODEX_LINUX_APP_ID: appId,
+        CODEX_HOME: path.join(appRoot, "codex-home"),
+        TEST_ROOT: appRoot,
+        XDG_CACHE_HOME: path.join(appRoot, "cache"),
+        XDG_CONFIG_HOME: path.join(appRoot, "config"),
+        XDG_STATE_HOME: path.join(appRoot, "state"),
+        ...extraEnv,
+      },
+      encoding: "utf8",
+    });
+
+  const result = launch(root);
+  assert.equal(result.status, 7, result.stderr);
+  for (const [log, tail, size] of [
+    [legacyLog, "most recent legacy line\n", oversizedBytes],
+    [instanceLog, "most recent instance line\n", oversizedBytes],
+    [overLimitLog, "over limit\n", limitBytes + 1],
+  ]) {
+    assert.ok(result.stderr.includes(`Trimmed oversized launcher log from ${size} bytes: ${log}\n`), result.stderr);
+    const content = fs.readFileSync(log);
+    const header = content.subarray(0, content.indexOf(10) + 1).toString("utf8");
+    assert.match(header, new RegExp(`^\\[[^\\]]+\\] Trimmed this launcher log from ${size} bytes to its last ${keepBytes} bytes\\.\\n$`));
+    assert.equal(content.length, Buffer.byteLength(header) + keepBytes);
+    assert.equal(content.subarray(content.length - tail.length).toString("utf8"), tail);
+  }
+  assert.equal(fs.statSync(atLimitLog).size, limitBytes);
+  assert.equal(fs.statSync(unrelatedLog).size, oversizedBytes);
+  assert.equal(fs.lstatSync(path.join(cacheDir, "launcher-link.log")).isSymbolicLink(), true);
+  assert.equal(fs.statSync(linkTarget).size, oversizedBytes);
+  assert.deepEqual(
+    fs.readdirSync(cacheDir).filter((name) => name.includes(".trim.")),
+    [],
+  );
+
+  const trimmedSize = fs.statSync(legacyLog).size;
+  const again = launch(root);
+  assert.equal(again.status, 7, again.stderr);
+  assert.doesNotMatch(again.stderr, /Trimmed oversized launcher log/);
+  assert.equal(fs.statSync(legacyLog).size, trimmedSize);
+
+  const small = launch(smallRoot);
+  assert.equal(small.status, 7, small.stderr);
+  assert.doesNotMatch(small.stderr, /launcher log/);
+  assert.equal(fs.readFileSync(smallLog, "utf8"), smallContent);
+
+  // Swap two selected logs after their tails are read and before replacement.
+  const swapRoot = createApp(t);
+  const swapCacheDir = path.join(swapRoot, "cache", appId);
+  const swapOutsideDir = path.join(swapRoot, "outside");
+  fs.mkdirSync(swapCacheDir, { recursive: true });
+  fs.mkdirSync(swapOutsideDir);
+  const linkedLog = path.join(swapCacheDir, "launcher.log");
+  const replacedLog = path.join(swapCacheDir, "launcher-replaced.log");
+  writeSparseLog(linkedLog, "becomes a directory link\n");
+  writeSparseLog(replacedLog, "becomes another file\n");
+  const tailPath = childProcess.execFileSync("bash", ["-c", "command -v tail"], { encoding: "utf8" }).trim();
+  writeExecutable(path.join(swapRoot, "bin", "tail"), `#!/bin/bash
+"${tailPath}" "$@" || exit
+case "\${!#}" in
+  */launcher.log) rm -- "\${!#}" && ln -s -- "$TEST_ROOT/outside" "\${!#}" ;;
+  */launcher-replaced.log) printf 'new file\\n' > "\${!#}.new" && mv -- "\${!#}.new" "\${!#}" ;;
+esac
+`);
+
+  const swapped = launch(swapRoot, { PATH: `${path.join(swapRoot, "bin")}:${process.env.PATH}` });
+  assert.equal(swapped.status, 7, swapped.stderr);
+  for (const log of [linkedLog, replacedLog]) {
+    assert.ok(swapped.stderr.includes(`warning: could not trim oversized launcher log: ${log}\n`), swapped.stderr);
+  }
+  assert.equal(fs.lstatSync(linkedLog).isSymbolicLink(), true);
+  assert.deepEqual(fs.readdirSync(swapOutsideDir), []);
+  assert.equal(fs.readFileSync(replacedLog, "utf8"), "new file\n");
+  assert.deepEqual(
+    fs.readdirSync(swapCacheDir).filter((name) => name.includes(".trim.")),
+    [],
+  );
+});

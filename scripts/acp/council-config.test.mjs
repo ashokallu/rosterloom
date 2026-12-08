@@ -721,3 +721,23 @@ test("organized councils refresh customized briefs and the model catalog", (t) =
   assert.ok(run.stdout.includes(path.join(council, "config/agents.json")));
   assert.ok(fs.readFileSync(path.join(council, ".gitignore"), "utf8").split("\n").includes("/config/local.jsonc"));
 });
+
+test("seats accept an optional portable access preference and reject anything else", () => {
+  const withAccess = (access) => {
+    const value = config();
+    value.roles.workhorse = block([{ ...seat, access }]);
+    return parse(value);
+  };
+  for (const mode of ["sandboxed", "trusted-full-host"]) {
+    for (const target of ["read-only", "isolated-worktree", "current-branch"]) {
+      const result = withAccess({ mode, target });
+      assert.equal(result.ok, true, result.errors.join("; "));
+      assert.deepEqual(result.roles.workhorse.seats[0].access, { mode, target });
+    }
+  }
+  assert.equal(Object.hasOwn(parse(config()).roles.workhorse.seats[0], "access"), false);
+  for (const access of [null, "sandboxed", { mode: "sandboxed" }, { target: "read-only" },
+    { mode: "sandboxed", target: "folder" }, { mode: "sandboxed", target: "read-only", path: "/absolute" }]) {
+    assert.match(withAccess(access).errors.join("; "), /workhorse\.seats\[0\]: access must contain only mode/);
+  }
+});

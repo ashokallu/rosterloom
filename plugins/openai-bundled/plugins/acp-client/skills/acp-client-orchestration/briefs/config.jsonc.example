@@ -60,6 +60,18 @@
 //   acp-effort-unavailable and "" are distinct values; null is not valid.
 // rank: positive integer priority; lower wins. Equal ranks use seat order.
 //   Omitted ranks sort last. Ranks express owner preference, not measured health.
+// access: optional { "mode": ..., "target": ... } preference for the picker draft.
+//   Omit it to keep the current choice. Both fields are required when present.
+//   mode: "sandboxed" or "trusted-full-host". Trusted full host runs outside the
+//     sandbox with your desktop account's permissions; it does not grant root.
+//   target: "read-only", "isolated-worktree" or "current-branch". With trusted full
+//     host, "read-only" starts in the project folder with no declared edit target;
+//     it does not stop that process from writing.
+//   It grants nothing. Review the draft before Send. Unsupported settings hold
+//   Send. An automatic load skips trusted full host and current-branch settings;
+//   use Load project council to apply them. If roles give the same agent, model
+//   and effort different access, none is applied. A target of "read-only" also
+//   keeps auto-writes off that seat. Older app versions reject this field.
 //
 // EXAMPLE: width 4 and parallel-agents 2 consider the best four eligible seats
 // and dispatch the top two. Others are standbys if bounded recovery is needed.
@@ -125,6 +137,7 @@
 //     "agent": "<agent-id>",
 //     "model": "<model-id>",
 //     "reasoning-effort": "<effort-id>",
-//     "rank": 1
+//     "rank": 1,
+//     "access": { "mode": "sandboxed", "target": "read-only" }
 //   }
 // ]

@@ -31,6 +31,17 @@ function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+const ACCESS_MODES = Object.freeze(["sandboxed", "trusted-full-host"]);
+const ACCESS_TARGETS = Object.freeze(["read-only", "isolated-worktree", "current-branch"]);
+
+// Optional portable access preference for one choice. It names no path, branch,
+// route or grant, so any other field is rejected rather than carried along.
+function councilAccess(value) {
+  return isObject(value) && Object.keys(value).length === 2 &&
+    ACCESS_MODES.includes(value.mode) && ACCESS_TARGETS.includes(value.target)
+    ? { mode: value.mode, target: value.target } : null;
+}
+
 function unknownFields(value, allowed, label, errors) {
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) errors.push(`${label}: unknown field ${JSON.stringify(key)}`);
@@ -156,7 +167,11 @@ export function parseCouncilConfig(text, { overlay = false } = {}) {
       block.seats.forEach((seat, index) => {
         const label = `${name}.seats[${index}]`;
         if (!isObject(seat)) { errors.push(`${label}: must be an object`); return; }
-        unknownFields(seat, ["agent", "model", "reasoning-effort", "rank"], label, errors);
+        unknownFields(seat, ["agent", "model", "reasoning-effort", "rank", "access"], label, errors);
+        const access = councilAccess(seat.access);
+        if (Object.hasOwn(seat, "access") && !access) {
+          errors.push(`${label}: access must contain only mode (${ACCESS_MODES.join(" or ")}) and target (${ACCESS_TARGETS.join(", ")})`);
+        }
         if (!AGENT_KINDS.includes(seat.agent)) errors.push(`${label}: unknown agent ${JSON.stringify(seat.agent)}`);
         if (typeof seat.model !== "string" || !seat.model.trim()) errors.push(`${label}: model is required`);
         if (typeof seat["reasoning-effort"] !== "string") {
@@ -170,7 +185,8 @@ export function parseCouncilConfig(text, { overlay = false } = {}) {
         identities.add(identity);
         seats.push({ agent: seat.agent, model: seat.model,
           "reasoning-effort": seat["reasoning-effort"],
-          ...(Object.hasOwn(seat, "rank") ? { rank: seat.rank } : {}) });
+          ...(Object.hasOwn(seat, "rank") ? { rank: seat.rank } : {}),
+          ...(access ? { access } : {}) });
       });
       roles[name] = { quorum: block.quorum, width: block.width,
         ...(Object.hasOwn(block, "auto-writes") ? { "auto-writes": block["auto-writes"] } : {}),
@@ -283,10 +299,18 @@ function collectDefaults(roles) {
   for (const role of ROLE_NAMES) {
     for (const seat of roles[role].seats) {
       const key = JSON.stringify([seat.agent, seat.model, seat["reasoning-effort"]]);
-      const prior = byAgent.get(key);
-      if (prior) prior.roles.push(role);
-      else byAgent.set(key, { kind: seat.agent, modelId: seat.model,
+      let entry = byAgent.get(key);
+      if (entry) entry.roles.push(role);
+      else byAgent.set(key, entry = { kind: seat.agent, modelId: seat.model,
         effortId: seat["reasoning-effort"], roles: [role] });
+      // One agent/model/effort is one runtime choice with one access setting.
+      // Roles that disagree leave it for the owner instead of picking a winner.
+      if (!seat.access || entry.accessConflict) continue;
+      if (!entry.access) entry.access = seat.access;
+      else if (entry.access.mode !== seat.access.mode || entry.access.target !== seat.access.target) {
+        delete entry.access;
+        entry.accessConflict = true;
+      }
     }
   }
   return Array.from(byAgent.values());
@@ -548,9 +572,12 @@ function projectFavouriteChoice(value, nested = false) {
       (value.providerId != null && !favouriteText(value.providerId, 64, true)) ||
       (value.alternatives != null && (nested || !Array.isArray(value.alternatives) || value.alternatives.length > 3)))
     throw new Error("Project favourite contains an invalid model choice");
+  const access = councilAccess(value.access);
+  if (value.access != null && !access) throw new Error("Project favourite contains invalid access settings");
   const { modelId, effortId, catalogRevision, runtimeRevision, providerId, fastMode, alternatives } = value;
   return { modelId, effortId, catalogRevision, runtimeRevision,
     ...(providerId ? { providerId } : {}), ...(fastMode === true ? { fastMode: true } : {}),
+    ...(access ? { access } : {}),
     ...(alternatives?.length ? { alternatives: alternatives.map(choice => projectFavouriteChoice(choice, true)) } : {}) };
 }
 

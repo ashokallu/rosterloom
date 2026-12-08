@@ -150,6 +150,25 @@ function installBridge(post, setInterval = () => ({ unref() {} })) {
   return { bridge, calls };
 }
 
+test("project Council access survives the generated renderer bridge", async () => {
+  let mode = "trusted-full-host";
+  const { bridge } = installBridge(route => {
+    assert.equal(route, ROUTES.loadCouncilDefaults);
+    return { ok: true, json: { loaded: true, defaults: [
+      { kind: "codex-acp", modelId: "fixture-model", effortId: "", roles: ["workhorse"],
+        access: { mode, target: "current-branch" } },
+      { kind: "codex-acp", modelId: "fixture-review", effortId: "", roles: ["code-reviewer"],
+        accessConflict: true },
+    ] } };
+  });
+  const result = await bridge.loadCouncilDefaults({ projectRoot: "/fixture/project" });
+  assert.equal(result.defaults[0].access.mode, "trusted-full-host");
+  assert.equal(result.defaults[0].access.target, "current-branch");
+  assert.equal(result.defaults[1].accessConflict, true);
+  mode = "unsupported";
+  assert.match((await bridge.loadCouncilDefaults({ projectRoot: "/fixture/project" })).error, /invalid project council access/);
+});
+
 test("a failed exact lookup for a cold OpenCode provider keeps verified sibling models", async () => {
   const model = { id: "opencode-go/ready", label: "Ready",
     effortOptions: [{ id: "default", label: "Default" }] };

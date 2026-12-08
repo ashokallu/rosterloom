@@ -1019,7 +1019,11 @@ var defaults=[];
 for(var i=0;i<raw.length;i++){
 var item=raw[i],kind=firstText(item&&item.kind),modelId=firstText(item&&item.modelId),effortId=item&&typeof item.effortId==="string"?item.effortId:null,roles=Array.isArray(item&&item.roles)?item.roles:[];
 if(kind===null||!${JSON.stringify(["agy","claude-code","codex-acp","cursor","deepseek","grok-build","mcode","qwen-code","mimo","muse","opencode","pi","vibe"])}.includes(kind)||modelId===null||modelId.length>256||/[\\0\\r\\n]/.test(modelId)||effortId===null||effortId.length>64||/[\\0\\r\\n]/.test(effortId)||roles.length>6||roles.some(function(role){return typeof role!=="string"||!${JSON.stringify(["investigator","planner","critic","architect","workhorse","code-reviewer"])}.includes(role);}))return bridgeError("the host returned an invalid project council tuple");
-defaults.push({kind:kind,modelId:modelId,effortId:effortId,roles:roles.slice()});
+var access=item.access;
+if(access!==undefined&&(!access||!["sandboxed","trusted-full-host"].includes(access.mode)||!["read-only","isolated-worktree","current-branch"].includes(access.target)))return bridgeError("the host returned an invalid project council access setting");
+defaults.push({kind:kind,modelId:modelId,effortId:effortId,roles:roles.slice(),
+...(access===undefined?{}:{access:{mode:access.mode,target:access.target}}),
+...(item.accessConflict===true?{accessConflict:true}:{})});
 }
 var roleSeats=[];
 ${JSON.stringify(["investigator","planner","architect","workhorse","critic","code-reviewer"])}.forEach(function(role){

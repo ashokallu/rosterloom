@@ -1414,10 +1414,149 @@ function acpTurnPickerFactory() {
       } else state.nativeWrites.delete(writeKey);
     }
   }
+  // Favourites and project seats may carry a portable access preference: process
+  // mode and edit target only. Paths, branches, routes and grants always come
+  // from the destination project and the current runtime.
+  var UNRESOLVED_TRUSTED_ROUTE = "unresolved-trusted-full-host";
+  function validChoiceAccess(access) {
+    return !!access && ["sandboxed", "trusted-full-host"].includes(access.mode) &&
+      ["read-only", "isolated-worktree", "current-branch"].includes(access.target);
+  }
+  function mapPresetChoices(pairs, change) {
+    return pairs.map(function (pair) {
+      if (!pair[1]) return pair;
+      var config = change(pair[0], pair[1]);
+      if (Array.isArray(config.alternatives)) config.alternatives = config.alternatives.map(function (choice) {
+        return change(pair[0], choice);
+      });
+      return [pair[0], config];
+    });
+  }
+  function configsWithAccess(state, pairs) {
+    return mapPresetChoices(pairs, function (kind, choice) {
+      var copy = Object.assign({}, choice), tupleKey = JSON.stringify([kind, choice.modelId, choice.effortId]);
+      delete copy.access;
+      // A folder choice is a local path, so that choice saves no access at all.
+      if (optId(choice.modelId) && optId(choice.effortId) && assignedFolderFor(state, tupleKey) === null &&
+          !projectFolderEntry(state, tupleKey) && !state.workspaceFolderDrafts?.has(tupleKey) &&
+          !folderChoiceRequired(state, tupleKey)) {
+        copy.access = { mode: state.trustedHostChoices?.has(tupleKey) ? "trusted-full-host" : "sandboxed",
+          target: trustedHostTarget(state, tupleKey) };
+      }
+      return copy;
+    });
+  }
+  // Send needs a reasoning effort and access is kept per model and effort, so
+  // anything beyond the sandboxed read-only default cannot attach to an empty one.
+  function accessNeedsEffort(effortId, access) {
+    return effortId === "" && (access.mode !== "sandboxed" || access.target !== "read-only");
+  }
+  // Draft configs never carry access; the per-choice access controls own it.
+  function splitChoiceAccess(pairs) {
+    var declared = new Map(), unsupported = new Map();
+    var configs = mapPresetChoices(pairs, function (kind, choice) {
+      var copy = Object.assign({}, choice);
+      if (optId(copy.modelId) && typeof copy.effortId === "string" && validChoiceAccess(copy.access)) {
+        var tupleKey = JSON.stringify([kind, copy.modelId, copy.effortId]);
+        if (accessNeedsEffort(copy.effortId, copy.access)) unsupported.set(tupleKey, kind + " / " + copy.modelId);
+        else declared.set(tupleKey, copy.access);
+      }
+      delete copy.access;
+      return copy;
+    });
+    return { configs: configs, declared: declared, unsupported: unsupported };
+  }
+  // A choice whose declared access cannot be applied keeps no writer or trusted
+  // target. It stays sandboxed read-only until the owner picks access for it.
+  // Returns how many choices actually lost a writer or trusted target.
+  function holdChoiceAccess(state, tupleKeys) {
+    if (!tupleKeys.length) return 0;
+    var lost = 0;
+    state.nativeWrites = state.nativeWrites || new Map();
+    state.writePreferences = state.writePreferences || new Map();
+    state.writerTargets = state.writerTargets || new Map();
+    state.projectWriteOverrides = state.projectWriteOverrides || new Set();
+    state.trustedHostChoices = state.trustedHostChoices || new Map();
+    tupleKeys.forEach(function (tupleKey) {
+      if (state.trustedHostChoices.has(tupleKey) || trustedHostTarget(state, tupleKey) !== "read-only") lost += 1;
+      var assigned = assignedFolderFor(state, tupleKey);
+      if (assigned !== null && assigned.access === "read-write")
+        state.assignedFolders.set(tupleKey, { path: assigned.path, access: "read-only" });
+      state.trustedHostChoices.delete(tupleKey);
+      state.writerTargets.delete(tupleKey);
+      state.nativeWrites.delete(tupleKey);
+      state.writePreferences.set(tupleKey, false);
+      state.projectWriteOverrides.add(tupleKey);
+    });
+    if (lost) state.trustedHostEpoch += 1;
+    return lost;
+  }
+  // Fill the same per-choice controls the owner uses. Eligibility, capability and
+  // route checks stay with the existing restore, render and Send paths, so an
+  // unsupported setting stays visible and held instead of becoming another one.
+  function applyChoiceAccess(state, declared) {
+    if (!declared.size) return;
+    state.nativeWrites = state.nativeWrites || new Map();
+    state.writePreferences = state.writePreferences || new Map();
+    state.writerTargets = state.writerTargets || new Map();
+    state.projectWriteOverrides = state.projectWriteOverrides || new Set();
+    state.trustedHostChoices = state.trustedHostChoices || new Map();
+    declared.forEach(function (access, tupleKey) {
+      var trusted = access.mode === "trusted-full-host";
+      state.assignedFolders?.delete(tupleKey);
+      state.projectFolders?.delete(tupleKey);
+      state.workspaceFolderDrafts?.delete(tupleKey);
+      // A removed folder's validation record would still hold Send.
+      state.folderValidations?.delete("workspace:" + tupleKey);
+      state.folderValidations?.delete("project:" + tupleKey);
+      if (trusted || access.target === "current-branch") {
+        state.outputFolders?.delete(tupleKey);
+        state.folderValidations?.delete("report:" + tupleKey);
+      }
+      state.nativeWrites.delete(tupleKey);
+      state.writePreferences.set(tupleKey, access.target !== "read-only");
+      if (access.target === "current-branch") state.writerTargets.set(tupleKey, access.target);
+      else state.writerTargets.delete(tupleKey);
+      state.projectWriteOverrides.add(tupleKey);
+      if (!trusted) state.trustedHostChoices.delete(tupleKey);
+      else {
+        if (!state.trustedHostChoices.has(tupleKey)) state.trustedHostChoices.set(tupleKey, UNRESOLVED_TRUSTED_ROUTE);
+        state.toolNetworkDisabled?.delete(tupleKey);
+      }
+    });
+    state.trustedHostEpoch += 1;
+  }
+  // Pick this runtime's route for a saved trusted full host preference. Without
+  // a single match the choice stays unavailable and Send stays blocked.
+  function resolveTrustedHostRoutes(state) {
+    trustedHostTuples(state).forEach(function (tuple) {
+      if (state.trustedHostChoices?.get(tuple.key) !== UNRESOLVED_TRUSTED_ROUTE) return;
+      var routes = trustedHostRouteCache.routes.filter(function (route) {
+        return route.agentKind === tuple.agentKind && route.accessModes.includes("trusted-full-host") &&
+          (tuple.agentKind !== "deepseek" ||
+            (route.routeId === "deepseek-teamwork-trusted-host") === state.deepSeekTeamworkChoices.has(tuple.key));
+      });
+      var ready = routes.filter(function (route) {
+        return route.selectable === true && route.launchState === "ready" &&
+          routeSupportsTarget(route, trustedHostTarget(state, tuple.key));
+      });
+      var match = ready.length === 1 ? ready[0] : routes.length === 1 ? routes[0] : null;
+      if (match) state.trustedHostChoices.set(tuple.key, match.routeId);
+    });
+  }
+  function accessLoadNote(declared) {
+    if (!declared.size) return "";
+    var trusted = Array.from(declared.values()).some(function (access) { return access.mode === "trusted-full-host"; });
+    return " Saved access settings were applied; review them before Send." + (trusted
+      ? " Trusted full host choices run outside the sandbox with your desktop account's permissions." : "");
+  }
   function setProjectWriteDefaults(state, result, preserveOverrides) {
     setProjectRoleDefaults(state, result);
     state.projectWriteDefaults = new Set(result.autoWorkhorseWrites === true ? result.defaults.filter(function (item) {
-      return Array.isArray(item.roles) && item.roles.some(function (role) {
+      // A seat declared read-only, or declared differently across roles, is
+      // never selected by auto-writes.
+      return item.accessConflict !== true && item.access?.target !== "read-only" &&
+        Array.isArray(item.roles) && item.roles.some(function (role) {
         return role === 'workhorse' || AUTHOR_ROLES.includes(role);
       });
     }).map(function (item) { return JSON.stringify([item.kind, item.modelId, item.effortId]); }) : []);
@@ -1848,10 +1987,31 @@ function acpTurnPickerFactory() {
     if (forSend) projectLiveRoleMembers(state, settings.preferences);
     return settings;
   }
-  // What a late project favourite reply must not overwrite: choices, role
-  // settings, a newer council load and Reset.
+  // Every selected choice, including one with an empty reasoning effort.
+  function draftChoiceKeys(state) {
+    var keys = [];
+    state.selected.forEach(function (kind) {
+      var config = state.configs.get(kind);
+      if (config) [config].concat(config.alternatives || []).forEach(function (choice) {
+        keys.push(JSON.stringify([kind, choice.modelId, choice.effortId]));
+      });
+    });
+    return keys;
+  }
+  // Every per-choice access control as it currently reads. Picking a runtime
+  // route for a saved preference is not an edit, so the epoch tracks routes.
+  function draftAccessSignature(state) {
+    return [state.trustedHostEpoch || 0, draftChoiceKeys(state).sort().map(function (tupleKey) {
+      return [tupleKey, state.trustedHostChoices?.has(tupleKey) === true, trustedHostTarget(state, tupleKey),
+        assignedFolderFor(state, tupleKey), state.projectFolders?.get(tupleKey) || null,
+        state.outputFolders?.get(tupleKey) || null, state.workspaceFolderDrafts?.has(tupleKey) === true,
+        state.toolNetworkDisabled?.get(tupleKey) === true];
+    })];
+  }
+  // What a late project favourite reply must not overwrite: choices, access,
+  // role settings, a newer council load and Reset.
   function projectFavouriteDraft(state) {
-    return JSON.stringify([councilDraftSignature(state), state.councilPreferences || null,
+    return JSON.stringify([councilDraftSignature(state), draftAccessSignature(state), state.councilPreferences || null,
       state.councilLoadSeq || 0, state.councilResetEpoch]);
   }
   async function projectFavouriteAgentStates(state, host, root) {
@@ -1890,9 +2050,9 @@ function acpTurnPickerFactory() {
     var host = bridge(), root = state.projectRoot;
     if (!root || !host || typeof host.projectCouncilFavourite !== "function" || state.projectFavouriteBusy) return;
     var settings = save ? savedTurnSettings(state) : null;
-    var preset = save ? { version: 1, configs: Array.from(state.selected, function (kind) {
+    var preset = save ? { version: 1, configs: configsWithAccess(state, Array.from(state.selected, function (kind) {
       return [kind, state.configs.get(kind)];
-    }), preferences: settings ? settings.preferences : null } : undefined;
+    })), preferences: settings ? settings.preferences : null } : undefined;
     state.projectFavouriteBusy = true;
     render(key);
     var originalDraft = projectFavouriteDraft(state);
@@ -1907,29 +2067,38 @@ function acpTurnPickerFactory() {
         state.noteTone = "success";
         return;
       }
-      var states = reply.preset === null ? null : await projectFavouriteAgentStates(state, host, root);
+      var fallback = reply.preset === null ? readPreset("favourite") : null;
+      var source = reply.preset || fallback && { configs: fallback.configs,
+        preferences: fallback.turnSettings?.preferences || null };
+      var states = source ? await projectFavouriteAgentStates(state, host, root) : null;
       if (stateFor(key) !== state || state.projectRoot !== root || state.projectContextPending) return;
       if (originalDraft !== projectFavouriteDraft(state)) {
         state.note = "Council choices changed while loading. Use favourite again to replace the draft.";
         state.noteTone = "warning";
-      } else if (reply.preset === null) {
-        if (readPreset("favourite")) fillPreset(state, key, "favourite");
-        else { state.note = "No favourite council has been saved."; state.noteTone = "warning"; }
+      } else if (!source) {
+        state.note = "No favourite council has been saved.";
+        state.noteTone = "warning";
       } else {
-        var saved = enabledProjectFavourite(reply.preset, states), rows = catalog(state).rows;
+        var saved = enabledProjectFavourite(source, states), rows = catalog(state).rows;
+        var label = fallback ? "favourite" : "project favourite";
         var skipped = saved.skipped.map(function (kind) {
           return rows.find(function (row) { return row.kind === kind; })?.label || kind;
         }).join(", ");
         if (!saved.configs.length) {
-          state.note = "No agent in the project favourite is enabled in this project (skipped: " + skipped + "). Current choices were kept.";
+          state.note = "No agent in the " + label + " is enabled in this project (skipped: " + skipped + "). Current choices were kept.";
           state.noteTone = "warning";
           return;
         }
+        // The Desktop favourite keeps its own settings scope, so another
+        // project's role settings are still not applied here.
+        var settings = !saved.preferences ? null : fallback
+          ? Object.assign({}, fallback.turnSettings, { preferences: saved.preferences })
+          : { projectRoot: root, preferences: saved.preferences };
         var restored = normalizedPreset({ savedAt: Date.now(), selected: saved.configs.map(function (pair) { return pair[0]; }),
-          configs: saved.configs, turnSettings: saved.preferences ? { projectRoot: root, preferences: saved.preferences } : null }, false);
-        if (!restored) throw new Error("Project favourite contains invalid choices or role settings");
+          configs: saved.configs, turnSettings: settings }, false);
+        if (!restored) throw new Error((fallback ? "Desktop" : "Project") + " favourite contains invalid choices or role settings");
         if (skipped) restored.skippedNote = " Skipped agents not enabled here: " + skipped + ".";
-        fillPreset(state, key, "project favourite", restored);
+        fillPreset(state, key, label, restored);
       }
     } catch (error) {
       if (stateFor(key) !== state || state.projectRoot !== root) return;
@@ -2006,7 +2175,8 @@ function acpTurnPickerFactory() {
       render(key); return;
     }
     state.selected = new Set(preset.selected);
-    state.configs = new Map(preset.configs);
+    var stored = splitChoiceAccess(preset.configs);
+    state.configs = new Map(stored.configs);
     state.projectCouncilSignature = null;
     state.projectWriteDefaults = null;
     state.turnPolicy = null; state.councilPreferences = null;
@@ -2019,10 +2189,16 @@ function acpTurnPickerFactory() {
     if (state.deepSeekTeamworkChoices.size) state.trustedHostEpoch += 1;
     state.deepSeekTeamworkChoices.clear();
     if (state.writePreferences) state.writePreferences.clear();
+    applyChoiceAccess(state, stored.declared);
+    holdChoiceAccess(state, Array.from(stored.unsupported.keys()));
+    var unsupportedNote = stored.unsupported.size
+      ? " Saved access needs a reasoning effort, so it was not applied to " +
+        Array.from(stored.unsupported.values()).join(", ") + ". Choose an effort, then set access." : "";
     armNewChatDraft(key, state);
     state.note = "Filled from " + (kind === "previous" ? "previous Send" : kind) +
-      ". Review current eligibility, model, and effort before Send." + (preset.skippedNote || "");
-    state.noteTone = "success";
+      ". Review current eligibility, model, and effort before Send." + accessLoadNote(stored.declared) +
+      unsupportedNote + (preset.skippedNote || "");
+    state.noteTone = stored.unsupported.size ? "warning" : "success";
     render(key);
     signal();
     if (preset.turnSettings && state.projectRoot &&
@@ -2067,7 +2243,8 @@ function acpTurnPickerFactory() {
         normalizeCouncilPreferences(state, catalog(state).rows);
         state.note = "Restored models and verified role settings. " +
           (lowered.length ? "Lowered to this project's limits: " + lowered.join(", ") + ". " : "") +
-          "Write consent remains off." + (preset.skippedNote || "");
+          (stored.declared.size ? accessLoadNote(stored.declared).trim() : "Write consent remains off.") +
+          (preset.skippedNote || "");
         state.noteTone = "success";
       }).catch(function (error) {
         if (state.presetSettingsSeq !== settingsSeq || state.projectRoot !== expectedRoot) return;
@@ -4268,7 +4445,7 @@ function acpTurnPickerFactory() {
     state.optionalRoleSettingsPromise = explicit ? null : state.presetSettingsPromise;
     render(key); signal();
   }
-  function loadProjectCouncil(key, automatic) {
+  function loadProjectCouncil(key, automatic, refreshRetry) {
     var state = stateFor(key), host = bridge();
     if (state.loadingCouncil) return;
     if (!automatic) activateAgentProject(state, host);
@@ -4407,6 +4584,7 @@ function acpTurnPickerFactory() {
         return;
       }
       var live = catalog(state), selected = new Set(), configs = new Map(), skipped = [];
+      var declared = new Map(), conflicts = [], unsupported = [], heldAccess = 0;
       for (var d = 0; d < defaults.length; d++) {
         var choice = defaults[d];
         var agent = live.rows.find(function (row) { return row.kind === choice.kind; });
@@ -4424,6 +4602,11 @@ function acpTurnPickerFactory() {
           continue;
         }
         selected.add(choice.kind);
+        if (choice.accessConflict === true) conflicts.push(choice);
+        else if (validChoiceAccess(choice.access)) {
+          if (accessNeedsEffort(choice.effortId, choice.access)) unsupported.push(choice);
+          else declared.set(JSON.stringify([choice.kind, choice.modelId, choice.effortId]), choice.access);
+        }
         var tuple = { providerId: choice.kind === "opencode" ? choice.modelId.split("/")[0] : "",
           modelId: choice.modelId, effortId: choice.effortId,
           catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision };
@@ -4437,11 +4620,23 @@ function acpTurnPickerFactory() {
       }
       state.councilLoadWarnings = skipped.map(function (entry) {
         return entry.choice.kind + " / " + entry.choice.modelId + " / " + entry.choice.effortId + ": " + entry.reason;
-      });
+      }).concat(conflicts.map(function (choice) {
+        return choice.kind + " / " + choice.modelId + " / " + choice.effortId +
+          ": roles declare different access, so none was applied; choose it for this choice";
+      }), unsupported.map(function (choice) {
+        return choice.kind + " / " + choice.modelId +
+          ": access needs a reasoning effort, so it was not applied; choose an effort, then set access";
+      }));
       if (!selected.size) throw new Error("no configured choices are currently available. " + state.councilLoadWarnings.join("; "));
       // Every successful click replaces the draft with the latest project
       // declaration. Manual overrides remain possible, and clicking this
       // button again deliberately resets those overrides.
+      // A refresh retry is not that click, so read the owner's access first.
+      var previous = new Set(), kept = new Map();
+      if (refreshRetry) {
+        previous = new Set(trustedHostTuples(state).map(function (tuple) { return tuple.key; }));
+        kept = splitChoiceAccess(configsWithAccess(state, Array.from(state.configs))).declared;
+      }
       state.selected = selected;
       state.configs = configs;
       pruneDeepSeekTeamworkChoices(state, automatic ? configs.get("deepseek") : null);
@@ -4455,12 +4650,43 @@ function acpTurnPickerFactory() {
         resetRoleScope(state);
       }
       setProjectWriteDefaults(state, result, automatic === true);
+      // An automatic load or refresh retry never goes past what auto-writes
+      // already selects. Other settings need the owner's own load.
+      if (automatic || refreshRetry) declared.forEach(function (access, tupleKey) {
+        if (previous.has(tupleKey)) {
+          // Keep what the draft shows, including a folder choice.
+          if (kept.has(tupleKey)) declared.set(tupleKey, kept.get(tupleKey));
+          else declared.delete(tupleKey);
+          return;
+        }
+        if (access.mode === "sandboxed" && (access.target === "read-only" ||
+            access.target === "isolated-worktree" && state.projectWriteDefaults.has(tupleKey))) return;
+        declared.delete(tupleKey);
+        heldAccess += 1;
+      });
+      // Conflicting or unsupported access leaves the choice read-only. A refresh
+      // retry keeps what the owner picked after first seeing that.
+      var unresolved = conflicts.concat(unsupported).map(function (choice) {
+        return JSON.stringify([choice.kind, choice.modelId, choice.effortId]);
+      });
+      var held = unresolved.filter(function (tupleKey) {
+        if (!refreshRetry || !previous.has(tupleKey) || !state.heldChoiceAccess?.has(tupleKey)) return true;
+        if (kept.has(tupleKey)) declared.set(tupleKey, kept.get(tupleKey));
+        return false;
+      });
+      state.heldChoiceAccess = new Set(unresolved);
+      applyChoiceAccess(state, declared);
+      holdChoiceAccess(state, held);
+      restoreWritePreferences(state, live.rows);
       restoreProjectWrites(state, live.rows);
       armNewChatDraft(key, state);
       state.note = "Loaded " + selected.size + " agent choice(s) from this project's council. " +
         (skipped.length ? "Skipped " + skipped.length + " unavailable choice(s). " : "") +
-        "Review or override them before Send; no ACP access was granted.";
-      state.noteTone = skipped.length ? "warning" : "success";
+        "Review or override them before Send; no ACP access was granted." + accessLoadNote(declared) +
+        (heldAccess ? " Load project council yourself to apply " + heldAccess + " held access setting(s)." : "") +
+        (conflicts.length ? " " + conflicts.length + " choice(s) have conflicting access across roles." : "") +
+        (unsupported.length ? " " + unsupported.length + " choice(s) have access that needs a reasoning effort." : "");
+      state.noteTone = skipped.length || conflicts.length || unsupported.length || heldAccess ? "warning" : "success";
     }), new Promise(function (_, reject) {
       expireLoad = function () {
         active = false;
@@ -4520,7 +4746,7 @@ function acpTurnPickerFactory() {
             return;
           }
         }
-        loadProjectCouncil(key, automatic);
+        loadProjectCouncil(key, automatic, refreshRetry);
         // Send continues to await the resumed load, even though the picker
         // released its controls at the startup deadline.
         return state.councilLoadPromise;
@@ -5459,6 +5685,7 @@ function acpTurnPickerFactory() {
       "A folder or worktree is only a starting point, not a confinement boundary. It does not grant root.";
   }
   function selectedTrustedHosts(state, allowedTuples) {
+    resolveTrustedHostRoutes(state);
     var tuples = trustedHostTuples(state).filter(function (tuple) {
       return !allowedTuples || allowedTuples.has(tuple.key);
     }), selected = [], invalid = [];
@@ -7841,6 +8068,7 @@ function acpTurnPickerFactory() {
     normalizeCouncilPreferences(state, catalog(state).rows);
     restoreWritePreferences(state, catalog(state).rows);
     restoreProjectWrites(state, catalog(state).rows);
+    resolveTrustedHostRoutes(state);
     for (var node of onlyNode ? [onlyNode] : state.nodes) {
     if (!node || !node.isConnected) { state.nodes.delete(node); if (state.openByNode) state.openByNode.delete(node); continue; }
     activeRenderPickerToken = pickerScopeToken(node);
@@ -8277,6 +8505,8 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-role-metric=write-available]{color:light-dark(#6d28d9,#c4b5fd)}" +
       "[data-codex-acp-turn-picker] [data-acp-role-metric=writes-selected]{color:var(--acp-status-warning)}" +
       "[data-codex-acp-turn-picker] [data-acp-role-readiness] small{margin:0;opacity:1}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-readiness] [data-acp-role-blockers]{display:grid;gap:3px;min-width:0;margin:0;padding:0;list-style:none}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-readiness] [data-acp-role-blockers]>li{min-width:0;margin:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-role-selection-error]{color:var(--acp-status-error);font-weight:600}" +
       "[data-codex-acp-turn-picker] [data-acp-member-role] ol{list-style:none;margin:0;padding:0;display:grid;gap:0}" +
       "[data-codex-acp-turn-picker] [data-acp-council-roles]{display:grid;gap:8px;min-width:0;margin:10px 2px;padding:12px 14px;border:var(--acp-section-outline);border-radius:12px;background:var(--acp-overview-bg);font-size:.75rem;line-height:1.45}" +
@@ -10075,7 +10305,15 @@ function acpTurnPickerFactory() {
             readiness.appendChild(writeCounts);
           }
           var roleProblem = !state.councilStartupPending && activeRoleSelectionProblems(state).find(function (item) { return item.role === role; });
-          if (readyState === "Blocked" && !roleProblem) readiness.appendChild(el("small", blockers.length ? blockers.join("; ") : "Not enough ready selected members for this role"));
+          if (readyState === "Blocked" && !roleProblem) {
+            // One warning row per distinct reason in agent order; repeated choices for one agent share a row.
+            var blockerRows = blockers.filter(function (reason, index) { return blockers.indexOf(reason) === index; });
+            var blockedList = el("ul"); blockedList.setAttribute("data-acp-role-blockers", "");
+            (blockerRows.length ? blockerRows : ["Not enough ready selected members for this role"]).forEach(function (reason) {
+              var row = el("li", reason); row.setAttribute("data-acp-severity", "warning"); blockedList.appendChild(row);
+            });
+            readiness.appendChild(blockedList);
+          }
           if (off && !roleProblem) readiness.appendChild(el("small", "No agents requested for this role. Required gates unchanged."));
           if (roleProblem) {
             var roleError = el("small", roleProblem.message);
@@ -10357,11 +10595,11 @@ function acpTurnPickerFactory() {
     saveFavourite.setAttribute("data-acp-preset-action", "save");
     saveFavourite.setAttribute("data-acp-focus", "save-favourite");
     saveFavourite.disabled = !councilReady;
-    saveFavourite.title = councilReady ? "Save selected models and role settings; write consent and ACP grants are never stored" :
+    saveFavourite.title = councilReady ? "Save selected models, role settings and access modes; folders, routes and ACP grants are never stored" :
       "Choose current eligible agents, models, and efforts first";
     saveFavourite.addEventListener("click", function () {
       var selected = Array.from(state.selected);
-      var configs = selected.map(function (kind) { return [kind, state.configs.get(kind)]; });
+      var configs = configsWithAccess(state, selected.map(function (kind) { return [kind, state.configs.get(kind)]; }));
       var saved = writePreset("favourite", selected, configs, savedTurnSettings(state));
       state.note = saved ?
         "Favourite council saved. Use favourite fills a future draft; Send still rechecks and grants only one turn." :
@@ -12077,7 +12315,7 @@ function acpTurnPickerFactory() {
       state.refreshing = false;
       render(key);
       if (retryProject && retryProject === councilDraftSignature(state) && !state.loadingCouncil)
-        loadProjectCouncil(key);
+        loadProjectCouncil(key, false, true);
       // If the initial snapshot is late, its inventory-change event can
       // schedule discovery for rows that need it after the panel opens.
       if (force !== true && !inventoryError && host.agentInventoryReady !== false) {

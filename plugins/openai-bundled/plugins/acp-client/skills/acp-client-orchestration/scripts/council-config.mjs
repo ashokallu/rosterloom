@@ -76,6 +76,13 @@ function unknownFields(value, allowed, label, errors) {
     if (!allowed.includes(key)) errors.push(`${label}: unknown field ${JSON.stringify(key)}`);
   }
 }
+const ACCESS_MODES = Object.freeze(["sandboxed", "trusted-full-host"]);
+const ACCESS_TARGETS = Object.freeze(["read-only", "isolated-worktree", "current-branch"]);
+// A seat's optional access preference. It never carries a path, route or grant.
+function validAccess(value) {
+  return isObject(value) && Object.keys(value).length === 2 &&
+    ACCESS_MODES.includes(value.mode) && ACCESS_TARGETS.includes(value.target);
+}
 export function parseCouncilConfig(text, { overlay = false } = {}) {
   let parsed;
   try {
@@ -138,7 +145,10 @@ export function parseCouncilConfig(text, { overlay = false } = {}) {
       block.seats.forEach((seat, index) => {
         const label = `${name}.seats[${index}]`;
         if (!isObject(seat)) { errors.push(`${label}: must be an object`); return; }
-        unknownFields(seat, ["agent", "model", "reasoning-effort", "rank"], label, errors);
+        unknownFields(seat, ["agent", "model", "reasoning-effort", "rank", "access"], label, errors);
+        if (Object.hasOwn(seat, "access") && !validAccess(seat.access)) {
+          errors.push(`${label}: access must contain only mode (${ACCESS_MODES.join(" or ")}) and target (${ACCESS_TARGETS.join(", ")})`);
+        }
         if (seat.agent !== "cursor" && !AGENT_KINDS.includes(seat.agent))
           errors.push(`${label}: unknown agent ${JSON.stringify(seat.agent)}`);
         if (typeof seat.model !== "string" || !seat.model.trim()) errors.push(`${label}: model is required`);
@@ -156,7 +166,8 @@ export function parseCouncilConfig(text, { overlay = false } = {}) {
         ...(Object.hasOwn(block, "parallel-agents") ? { "parallel-agents": block["parallel-agents"] } : {}),
         seats: block.seats.map((seat) => isObject(seat)
           ? { agent: seat.agent, model: seat.model, "reasoning-effort": seat["reasoning-effort"],
-            ...(Object.hasOwn(seat, "rank") ? { rank: seat.rank } : {}) } : seat) };
+            ...(Object.hasOwn(seat, "rank") ? { rank: seat.rank } : {}),
+            ...(validAccess(seat.access) ? { access: { mode: seat.access.mode, target: seat.access.target } } : {}) } : seat) };
     }
   }
   return { ok: errors.length === 0, roles: errors.length ? {} : roles, errors };

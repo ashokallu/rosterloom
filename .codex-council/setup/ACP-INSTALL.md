@@ -163,13 +163,13 @@ the [MiMo Code 0.1.18 release](https://github.com/XiaomiMiMo/MiMo-Code/releases/
 - Needs `muse` and the globally installed Node.js SDK, which the app's ACP
   bridge uses. Use an SDK version compatible with the CLI. `council-agents`
   detects only the `muse` command, so check the SDK yourself.
-- Tested: CLI `1.4.25`, SDK `1.4.25`.
+- Tested: CLI `1.4.28`, SDK `1.4.28`.
 - Vendors: [Muse Code CLI](https://dev.meta.ai/docs/muse-code),
   [SDK](https://github.com/meta-models/muse-code-sdk).
 
 ```bash
 curl -fsSL https://dev.meta.ai/install.sh | bash
-npm install --global @muse-code/sdk@1.4.25
+npm install --global @muse-code/sdk@1.4.28
 ```
 
 ### OpenCode: `opencode`
@@ -198,11 +198,11 @@ npm install --global pi-acp@0.0.35
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.29.6`.
+- Tested: CLI `0.29.7`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.29.6
+npm install --global @qwen-code/qwen-code@0.29.7
 ```
 
 ### Mistral Vibe: `vibe`
