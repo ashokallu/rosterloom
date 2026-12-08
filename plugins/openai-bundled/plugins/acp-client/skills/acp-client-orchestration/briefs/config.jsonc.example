@@ -85,7 +85,7 @@
 // distinct pairs. Each dispatched child gets its own session. The orchestrator
 // must name the exact granted pair when more than one exists for a harness.
 // Follow-ups and replacements retain the child's original model and effort.
-// The picker supports up to four pairs per agent. It rejects a larger project
+// The picker supports up to ten pairs per agent. It rejects a larger project
 // council import without changing the current draft. The host's total remains 64.
 //
 // SAFETY AND DEPENDENCIES

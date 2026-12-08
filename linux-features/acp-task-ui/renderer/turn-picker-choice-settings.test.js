@@ -376,6 +376,22 @@ test("reopening agent settings collapses all model choices", async () => {
   assert.deepEqual(expandedStates(), ["true", "false"]);
 });
 
+test("model choices stop at ten and refuse an eleventh", async () => {
+  const f = fixture();
+  await f.settle();
+  await selectCodexModel(f, "gpt-6.2-sol");
+  const add = () => find(f.mount, node => node.tagName === "BUTTON" && node.textContent === "Add choice");
+  for (let count = 2; count <= 10; count += 1) {
+    add().fire("click");
+    await f.settle();
+  }
+  assert.equal(cardsIn(f.mount).length, 10, "the primary and nine alternatives make ten choices");
+  assert.equal(add().disabled, true, "Add is disabled at the ten-choice cap");
+  add().fire("click");
+  await f.settle();
+  assert.equal(cardsIn(f.mount).length, 10, "an eleventh choice is refused");
+});
+
 test("Antigravity shows only offered reasoning efforts in ascending order", async () => {
   const agent = otherAgent();
   agent.kind = "agy";
@@ -1992,6 +2008,30 @@ const pickRadio = async (f, attribute, value) => {
   radio.checked = true; radio.fire("change"); await f.settle();
 };
 const sentAccess = async f => accessSummary(JSON.parse(await sendGrant(f)));
+
+test("a project Council sends ten choices and preserves them when an import offers eleven", async () => {
+  const agent = codexAgent();
+  const modelOptions = Array.from({ length: 11 }, (_, index) => ({
+    ...agent.modelOptions[0], id: `choice-${index + 1}`, label: `Choice ${index + 1}`,
+  }));
+  const defaults = modelOptions.map(model => seat("medium", { modelId: model.id, roles: [] }));
+  let count = 10;
+  const view = fixture({
+    agents: [{ ...agent, modelOptions }],
+    host: accessHost([], { loadCouncilDefaults: async () => councilReply(defaults.slice(0, count)) }),
+  });
+  await view.settle();
+  await press(view, "load-project-council");
+  const sentModels = async () =>
+    JSON.parse(await sendGrant(view)).agentConfigs.map(choice => choice.modelId);
+  const expected = modelOptions.slice(0, 10).map(model => model.id);
+  assert.deepEqual(await sentModels(), expected);
+
+  count = 11;
+  await press(view, "load-project-council");
+  assert.match(view.mount.textContent, /exceeds ten model\/effort pairs/);
+  assert.deepEqual(await sentModels(), expected);
+});
 
 test("a conflicting seat drops a trusted current-branch choice even with auto-writes on", async () => {
   const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {

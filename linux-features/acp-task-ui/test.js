@@ -12195,7 +12195,7 @@ test("agent accordions preserve choices and keep expired authentication visible"
   }
 });
 
-test("extra council choices have independent dropdowns and a four-choice ceiling", async () => {
+test("extra council choices have independent dropdowns", async () => {
   const keys=['document','__codexLinuxAcpTaskUiBridge','localStorage'];
   const saved=keys.map(k=>globalThis[k]);
   const {document,Element}=fakePickerDocument();
@@ -12232,8 +12232,7 @@ test("extra council choices have independent dropdowns and a four-choice ceiling
       select(number,'model',`m${number}`);
       select(number,'reasoning effort','medium');
     }
-    assert.equal(add().disabled,true);
-    add().fire('click');
+    assert.equal(add().disabled,false);
     assert.equal((mount.textContent.match(/Remove choice/g)||[]).length,4);
     const primaryCard=findNode(mount,n=>n.attributes?.['data-acp-choice-card']!==undefined && n.attributes?.['data-acp-extra-choice']===undefined);
     const extraCard=findNode(mount,n=>n.attributes?.['data-acp-extra-choice']==='2');
@@ -12367,13 +12366,13 @@ test("unfinished AGY extra choice names the row and can be removed before Send",
   } finally {keys.forEach((k,i)=>{if(saved[i]===undefined)delete globalThis[k];else globalThis[k]=saved[i];});}
 });
 
-test("legacy five-choice draft remains recoverable while an oversized project import preserves it", async () => {
+test("legacy eleven-choice draft remains recoverable while an oversized project import preserves it", async () => {
   const keys=['document','__codexLinuxAcpTaskUiBridge','localStorage'];
   const saved=keys.map(k=>globalThis[k]);
   const {document,Element}=fakePickerDocument();
   globalThis.document=document;
   const revision='c'.repeat(64);
-  const models=['m1','m2','m3','m4','m5'].map(id=>({id,label:id,effortOptions:[{id:'high',label:'High'}]}));
+  const models=['m1','m2','m3','m4','m5','m6','m7','m8','m9','m10','m11'].map(id=>({id,label:id,effortOptions:[{id:'high',label:'High'}]}));
   const tuple=id=>({modelId:id,effortId:'high',catalogRevision:revision,runtimeRevision:revision});
   const draft={savedAt:Date.now(),selected:['codex-acp'],configs:[['codex-acp',
     {...tuple('m1'),alternatives:models.slice(1).map(model=>tuple(model.id))}]]};
@@ -12391,20 +12390,20 @@ test("legacy five-choice draft remains recoverable while an oversized project im
     const picker=acpTurnPickerFactory(),mount=new Element('div');
     picker.Entry({jsx:(_,p)=>p,taskId:'legacy-choice-task',projectRoot:'/work/project',submitKey:()=>{}}).ref(mount);
     await settlePicker();
-    assert.equal((mount.textContent.match(/Remove choice/g)||[]).length,4);
+    assert.ok(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='11'),'all eleven saved choices remain visible');
     assert.match(mount.textContent,/Remove excess choices to enable Send/);
     assert.equal(findNode(mount,n=>n.attributes?.['aria-label']==='Add Codex CLI model choice').disabled,true);
-    await assert.rejects(picker.wrap(async()=>assert.fail('invalid dispatch'),'legacy-choice-task')(),/exceeds four choices/);
+    await assert.rejects(picker.wrap(async()=>assert.fail('invalid dispatch'),'legacy-choice-task')(),/exceeds ten choices/);
     assert.equal(grant,0);
     findNode(mount,n=>n.textContent==='Load project council').fire('click');await settlePicker();
-    assert.match(mount.textContent,/exceeds four model\/effort pairs/);
+    assert.match(mount.textContent,/exceeds ten model\/effort pairs/);
     assert.equal(discovery,0,'over-limit project import fails before model discovery');
-    assert.equal((mount.textContent.match(/Remove choice/g)||[]).length,4,'failed import preserves old draft');
-    const choice5=findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='5');
-    const remove5=findNode(choice5,n=>n.attributes?.['data-acp-remove-choice']!==undefined);
-    assert.match(remove5.attributes['aria-label'],/^Remove Codex CLI (?:.+ )?choice 5$/);
-    remove5.fire('click');
-    assert.equal((mount.textContent.match(/Remove choice/g)||[]).length,3);
+    assert.ok(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='11'),'failed import preserves old draft');
+    const choice11=findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='11');
+    const remove11=findNode(choice11,n=>n.attributes?.['data-acp-remove-choice']!==undefined);
+    assert.match(remove11.attributes['aria-label'],/^Remove Codex CLI (?:.+ )?choice 11$/);
+    remove11.fire('click');
+    assert.equal(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='11'),null,'removing the eleventh choice leaves ten');
     assert.match(findNode(mount,n=>n.tagName==='summary').textContent,/Ready for next Send/);
   } finally {keys.forEach((k,i)=>{if(saved[i]===undefined)delete globalThis[k];else globalThis[k]=saved[i];});}
 });

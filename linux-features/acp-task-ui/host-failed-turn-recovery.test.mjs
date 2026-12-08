@@ -99,12 +99,12 @@ function makeAdapter({
   };
 }
 
-async function grantSelection(host, { conversationId = 'parent-1', root, trustedHost = false, turnId = 'turn-1' }) {
+async function grantSelection(host, { conversationId = 'parent-1', root, trustedHost = false, turnId = 'turn-1', config = CONFIG }) {
   const selection = {
     conversationId,
     projectRoot: root,
-    agentKinds: ['test-agent'],
-    agentConfigs: [CONFIG],
+    agentKinds: [config.kind],
+    agentConfigs: [config],
     diagnostics: [],
     ...(trustedHost ? { trustedHost: { accessMode: 'trusted-full-host', routeId: 'test-host' } } : {}),
   };
@@ -1711,4 +1711,334 @@ test('list nudge eligibility follows current authority even when delivery is obs
   const unblockedRow = (await host.list({ conversationId: 'parent-1' })).json.children
     .find(child => child.childId === childId);
   assert.equal(unblockedRow.liveIdleNudgeEligible, true);
+});
+
+// ---------------------------------------------------------------------------
+// Antigravity Neon: reconnect the same provider session, then retry once
+// ---------------------------------------------------------------------------
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const confirmedStop = jobId => ({ cancelled: true, reconciled: true, jobId, descendants: [] });
+
+// `calls` lists provider contact in order: create, prompt:N, close, resume:ID.
+async function recoveryFollowUpFixture(t, { kind = 'agy', modelId = 'gemini-4-neon',
+  firstTurnEmpty = false, followUp, followUpClosed = false, partialReply = false, transportLost = false, close, resume,
+  resumedSessionId = 'sess-1' } = {}) {
+  const { root, rootDir } = await withTempWorkspace(t);
+  const waiting = [];
+  const clock = { now: () => Date.now(), random: () => 0,
+    schedule(fn, delay) { const item = { fn, delay }; waiting.push(item); return item; },
+    cancel(item) { const index = waiting.indexOf(item); if (index >= 0) waiting.splice(index, 1); } };
+  const host = createAcpChildTaskHost({ rootDir, storeFactory: createChildTaskStore, automaticResumeClock: clock });
+  t.after(() => host.shutdown().catch(() => {}));
+  const calls = [];
+  const texts = [];
+  const base = makeAdapter({ root });
+  const modelOptions = [{ id: modelId, label: modelId, effortOptions: [{ id: 'high', label: 'High' }] }];
+  const config = { ...CONFIG, kind, modelId,
+    catalogRevision: createHash('sha256').update(JSON.stringify(modelOptions)).digest('hex') };
+  const opened = (sessionId, connectionId, jobId) =>
+    ({ sessionId, connectionId, jobId, provider: 'agy', model: 'gemini-4-neon' });
+  host.registerAgentAdapter({
+    ...base,
+    kind,
+    label: 'Recovery fixture',
+    readinessCheck: async () => ({ ...await base.readinessCheck(), modelOptions, catalogRevision: config.catalogRevision }),
+    createSession: async () => { calls.push('create'); return opened('sess-1', 'conn-1', 'job-1'); },
+    resumeSession: async ({ sessionId }) => {
+      calls.push(`resume:${sessionId}`);
+      if (resume) await resume();
+      return { ...opened(resumedSessionId, 'conn-2', 'job-resumed'), resumed: true, resumedFromSessionId: sessionId };
+    },
+    sendMessage: async ({ text, message }) => {
+      texts.push(text ?? message);
+      const turn = texts.length;
+      calls.push(`prompt:${turn}`);
+      if (turn === 1 && !firstTurnEmpty) {
+        return { turnComplete: true, sessionClosed: false, nextJobId: 'job-after-1',
+          messages: [{ actor: 'agent', messageId: 'reply-1', text: 'initial answer' }] };
+      }
+      if (turn === 2 && followUp) await followUp();
+      if (turn === 2 && transportLost)
+        return { turnComplete: false, sessionClosed: true, cleanupComplete: transportLost !== 'unproven',
+          messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      if (turn === 2 && partialReply) {
+        return { turnComplete: false, sessionRetained: true, sessionClosed: false,
+          nextJobId: 'job-after-partial',
+          messages: [{ actor: 'agent', messageId: 'partial-neon-reply', text: 'A partial reply before the error.' }],
+          terminalSummary: { outcome: 'FAILED', completeness: 'COMPLETE', reason: 'REMOTE_ERROR',
+            ...(partialReply === 'unproved' ? { failure: { completion: 'unproved' } } : {}) } };
+      }
+      const terminalSummary = { outcome: 'FAILED', completeness: 'COMPLETE', reason: 'EMPTY_RESULT',
+        stopReason: 'NORMAL_COMPLETION' };
+      if (turn === 2 && followUpClosed)
+        return { turnComplete: false, sessionClosed: true, cleanupComplete: followUpClosed !== 'unproven',
+          messages: [], terminalSummary };
+      return { turnComplete: false, sessionRetained: true, sessionClosed: false, cleanupComplete: false,
+        nextJobId: `job-after-${turn}`, messages: [], terminalSummary };
+    },
+    cancel: async ({ jobId }) => {
+      calls.push('close');
+      return close ? close(jobId) : confirmedStop(jobId);
+    },
+  });
+  const selection = await grantSelection(host, { root, config });
+  let callSequence = 0;
+  const send = extra => host.codexSend({
+    conversationId: 'parent-1', sourceThreadId: 'parent-1', sourceTurnId: 'turn-1', sourceHostId: 'local',
+    sourceCallId: `call-${++callSequence}`, agentKind: kind, targetMode: 'read-only', completion: 'settled',
+    ...extra,
+  });
+  const first = await send({ message: 'initial task' });
+  assert.equal(first.ok, !firstTurnEmpty);
+  const childId = firstTurnEmpty ? first.childId : first.json.childId;
+  const bound = { conversationId: 'parent-1', childId };
+  const recovery = async () => {
+    const read = await host.read(bound);
+    return read.json?.automaticResume ?? read.json?.child?.automaticResume;
+  };
+  // Assertion messages carry only the bounded recovery code.
+  const reason = async () => {
+    const value = (await recovery())?.reason;
+    return /^[a-z0-9_-]{1,60}$/.test(value ?? '') ? value : 'no-recovery-reason';
+  };
+  const readChild = async () => (await createChildTaskStore({ rootDir }).read({ childId })).child;
+  return { host, calls, texts, waiting, send, childId, bound, selection, recovery, reason, readChild };
+}
+
+test('Neon follow-up recovery waits for settlement, then retries once on the same provider session', async t => {
+  const promptStarted = deferred();
+  const promptRelease = deferred();
+  const closeStarted = deferred();
+  const closeRelease = deferred();
+  const fx = await recoveryFollowUpFixture(t, {
+    followUp: async () => { promptStarted.resolve(); await promptRelease.promise; },
+    close: async jobId => { closeStarted.resolve(); await closeRelease.promise; return confirmedStop(jobId); },
+  });
+  const followUp = fx.send({ childId: fx.childId, message: 'follow-up request' });
+  await promptStarted.promise;
+  assert.equal(fx.waiting.length, 0, 'nothing is scheduled while the prompt is unsettled');
+  assert.deepEqual(fx.calls, ['create', 'prompt:1', 'prompt:2']);
+  promptRelease.resolve();
+  assert.equal((await followUp).ok, false);
+  assert.deepEqual(fx.waiting.map(item => item.delay), [30_000]);
+  assert.equal((await fx.recovery()).maxAttempts, 1);
+
+  const retry = fx.waiting.shift().fn();
+  await Promise.race([closeStarted.promise, retry]);
+  assert.deepEqual(fx.calls.slice(3), ['close'], await fx.reason());
+  // Cleanup is still unsettled: no resume, no automatic prompt, no queued owner prompt.
+  const refused = await fx.send({ childId: fx.childId, message: 'owner message while reconnecting' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, 'session_recovering');
+  assert.equal(refused.delivery, 'not-dispatched');
+  assert.deepEqual(fx.calls.slice(3), ['close']);
+  closeRelease.resolve();
+  await retry;
+
+  assert.deepEqual(fx.calls.slice(3), ['close', 'resume:sess-1', 'prompt:3'], await fx.reason());
+  assert.ok(fx.texts[2].includes('Check what you already did'));
+  assert.ok(!fx.texts[2].includes('follow-up request'));
+  // The retry was empty too: it is not retried again.
+  assert.equal((await fx.recovery()).status, 'exhausted');
+  assert.equal(fx.waiting.length, 0);
+  const child = await fx.readChild();
+  assert.equal(child.binding.sessionId, 'sess-1');
+  assert.equal(child.binding.connectionId, 'conn-2');
+  assert.equal(child.status, 'running');
+
+  // A follow-up that already closed with confirmed cleanup needs no second close.
+  const closed = await recoveryFollowUpFixture(t, { followUpClosed: true });
+  await closed.send({ childId: closed.childId, message: 'follow-up request' });
+  assert.equal((await closed.readChild()).status, 'failed');
+  assert.deepEqual(closed.waiting.map(item => item.delay), [30_000]);
+  await closed.waiting.shift().fn();
+  assert.deepEqual(closed.calls.slice(3), ['resume:sess-1', 'prompt:3'], await closed.reason());
+  assert.ok(closed.texts[2].includes('Check what you already did'));
+  assert.equal(closed.waiting.length, 0);
+  assert.equal((await closed.readChild()).binding.sessionId, 'sess-1');
+});
+
+for (const [failureName, failure] of [
+  ['a retained partial reply', { partialReply: true }],
+  ['a closed empty reply', { followUpClosed: true }],
+]) {
+  test(`Neon follow-up recovery settles the intent for ${failureName}`, async t => {
+    const fx = await recoveryFollowUpFixture(t, failure);
+    const result = await fx.send({ childId: fx.childId, message: 'Continue the assignment.',
+      intentId: 'observed-neon-follow-up' });
+    assert.equal(result.ok, false);
+    assert.equal(fx.texts.length, 2);
+    assert.equal(result.delivery, 'response-observed');
+    assert.equal(fx.waiting.length, 1);
+    await fx.waiting.shift().fn();
+    assert.equal(fx.calls.filter(call => call.startsWith('resume:')).length, 1, await fx.reason());
+    assert.equal(fx.texts.length, 3);
+    assert.equal(fx.waiting.length, 0);
+  });
+}
+
+for (const [name, kind, modelId] of [
+  ['Antigravity Carbon', 'agy', 'gemini-4-carbon'],
+  ['Claude Sonnet', 'claude-code', 'sonnet'],
+  ['Codex Sol', 'codex-acp', 'gpt-6.2-sol'],
+  ['Grok Build', 'grok-build', 'grok-build'],
+  ['Muse Ember', 'muse', 'muse-ember-1.1'],
+]) {
+  test(`${name} reconnects before sending one continuation of a settled failed follow-up`, async t => {
+    const fx = await recoveryFollowUpFixture(t, { kind, modelId });
+    await fx.send({ childId: fx.childId, message: 'Continue the assignment.' });
+    assert.equal(fx.waiting.length, 1);
+    await fx.waiting.shift().fn();
+    assert.deepEqual(fx.calls.map(call => call.split(':')[0]), ['create', 'prompt', 'prompt', 'close', 'resume', 'prompt'],
+      await fx.reason());
+    assert.equal(fx.waiting.length, 0);
+  });
+
+  test(`${name} resumes a drained transport loss without replaying uncertain delivery`, async t => {
+    const fx = await recoveryFollowUpFixture(t, { kind, modelId, transportLost: true });
+    const receipt = await fx.send({ childId: fx.childId, message: 'Continue the assignment.',
+      intentId: 'transport-loss-follow-up' });
+    assert.equal(receipt.ok, false);
+    assert.equal(receipt.delivery, 'uncertain');
+    const failed = await fx.readChild();
+    assert.equal(failed.status, 'failed');
+    assert.equal(fx.waiting.length, 1);
+    await fx.waiting.shift().fn();
+    assert.equal((await fx.recovery()).status, 'recovered', await fx.reason());
+    assert.equal(fx.calls.filter(call => call.startsWith('resume:')).length, 1);
+    assert.equal(fx.texts.length, 2);
+    const reopened = await fx.readChild();
+    assert.equal(reopened.binding.sessionId === failed.binding.sessionId, true);
+    assert.equal(reopened.resumeState.promptFree, true);
+  });
+}
+
+test('a pending turn submission defers reconnect until the original grant can be checked again', async t => {
+  const fx = await recoveryFollowUpFixture(t);
+  await fx.send({ childId: fx.childId, message: 'Continue the assignment.' });
+  assert.equal(fx.waiting.length, 1);
+  const pending = await fx.host.prepareGrant(fx.selection);
+  assert.equal(pending.ok, true);
+  await fx.waiting.shift().fn();
+  assert.equal(fx.texts.length, 2);
+  assert.equal(fx.calls.some(call => call.startsWith('resume:')), false);
+  assert.equal((await fx.recovery()).attempts, 0);
+  assert.equal(fx.waiting[0]?.delay, 1_000, await fx.reason());
+  assert.equal((await fx.host.abortGrant({ intentId: pending.json.intentId })).ok, true);
+  await fx.waiting.shift().fn();
+  assert.equal(fx.calls.filter(call => call.startsWith('resume:')).length, 1, await fx.reason());
+  assert.equal(fx.texts.length, 3);
+});
+
+test('an explicit unproved RPC completion blocks continuation even after a partial reply', async t => {
+  const fx = await recoveryFollowUpFixture(t, { partialReply: 'unproved' });
+  await fx.send({ childId: fx.childId, message: 'Continue the assignment.' });
+  assert.equal(fx.waiting.length, 0);
+  assert.equal(fx.calls.some(call => call.startsWith('resume:')), false);
+  assert.equal(fx.texts.length, 2);
+});
+
+test('a locally drained failed follow-up reconnects without a cancel acknowledgement', async t => {
+  const fx = await recoveryFollowUpFixture(t, {
+    close: async jobId => ({ cancelled: false, reconciled: true, jobId, descendants: [] }),
+  });
+  await fx.send({ childId: fx.childId, message: 'Continue the assignment.' });
+  assert.equal(fx.waiting.length, 1);
+  await fx.waiting.shift().fn();
+  assert.equal(fx.calls.filter(call => call.startsWith('resume:')).length, 1, await fx.reason());
+  assert.equal(fx.texts.length, 3);
+});
+
+test('transport loss without cleanup proof does not open a second connection', async t => {
+  const fx = await recoveryFollowUpFixture(t, { transportLost: 'unproven' });
+  await fx.send({ childId: fx.childId, message: 'Continue the assignment.' });
+  assert.equal((await fx.readChild()).status, 'reconciliation-required');
+  assert.equal(fx.waiting.length, 0);
+  assert.equal(fx.calls.some(call => call.startsWith('resume:')), false);
+  assert.equal(fx.texts.length, 2);
+});
+
+test('Neon follow-up recovery holds without a prompt when the reopened session identity differs', async t => {
+  const fx = await recoveryFollowUpFixture(t, { resumedSessionId: 'sess-other' });
+  await fx.send({ childId: fx.childId, message: 'follow-up request' });
+  await fx.waiting.shift().fn();
+  assert.ok(fx.calls.includes('resume:sess-1'), await fx.reason());
+  assert.equal(fx.texts.length, 2);
+  assert.equal(fx.calls.filter(call => call === 'create').length, 1);
+  assert.equal((await fx.recovery()).status, 'held');
+  assert.match(await fx.reason(), /^reconnect-/);
+  assert.equal(fx.waiting.length, 0);
+});
+
+test('Neon follow-up recovery neither resumes nor prompts when the old connection close is unproven', async t => {
+  const fx = await recoveryFollowUpFixture(t, {
+    close: async jobId => ({ cancelled: false, reconciled: false, jobId, descendants: [] }),
+  });
+  await fx.send({ childId: fx.childId, message: 'follow-up request' });
+  await fx.waiting.shift().fn();
+  assert.deepEqual(fx.calls.slice(3), ['close'], await fx.reason());
+  assert.equal((await fx.recovery()).status, 'held');
+  assert.equal(await fx.reason(), 'reconnect-cleanup-unconfirmed');
+  assert.equal((await fx.readChild()).status, 'reconciliation-required');
+
+  // An already closed follow-up without confirmed cleanup schedules nothing.
+  const closed = await recoveryFollowUpFixture(t, { followUpClosed: 'unproven' });
+  await closed.send({ childId: closed.childId, message: 'follow-up request' });
+  assert.equal(closed.waiting.length, 0);
+  assert.deepEqual(closed.calls.slice(3), []);
+  assert.equal((await closed.readChild()).status, 'reconciliation-required');
+});
+
+test('owner cancellation during a Neon reconnect closes once and sends nothing', async t => {
+  const closeStarted = deferred();
+  const closeRelease = deferred();
+  const fx = await recoveryFollowUpFixture(t, {
+    close: async jobId => { closeStarted.resolve(); await closeRelease.promise; return confirmedStop(jobId); },
+  });
+  await fx.send({ childId: fx.childId, message: 'follow-up request' });
+  const retry = fx.waiting.shift().fn();
+  await Promise.race([closeStarted.promise, retry]);
+  assert.deepEqual(fx.calls.slice(3), ['close'], await fx.reason());
+  const cancelling = fx.host.cancel(fx.bound);
+  for (let turn = 0; turn < 500 && (await fx.recovery())?.status !== 'cancelled'; turn++)
+    await new Promise(done => setTimeout(done, 10));
+  assert.equal((await fx.recovery()).status, 'cancelled');
+  closeRelease.resolve();
+  await Promise.all([retry, cancelling]);
+  assert.deepEqual(fx.calls.slice(3), ['close']);
+  assert.equal(fx.texts.length, 2);
+});
+
+test('owner cancellation during same-session resume prevents a continuation', async t => {
+  const routeEntered = deferred();
+  const allowReturn = deferred();
+  const fx = await recoveryFollowUpFixture(t, {
+    resume: async () => { routeEntered.resolve(); await allowReturn.promise; },
+  });
+  await fx.send({ childId: fx.childId, message: 'Continue the assignment.' });
+  const retry = fx.waiting.shift().fn();
+  const entered = await Promise.race([routeEntered.promise.then(() => true), retry.then(() => false)]);
+  assert.equal(entered, true, await fx.reason());
+  const cancelling = fx.host.cancel(fx.bound);
+  for (let turn = 0; turn < 500 && (await fx.recovery())?.status !== 'cancelled'; turn++)
+    await new Promise(done => setTimeout(done, 10));
+  const cancelled = (await fx.recovery())?.status;
+  allowReturn.resolve();
+  await Promise.all([retry, cancelling]);
+  assert.equal(cancelled, 'cancelled');
+  assert.equal(fx.calls.filter(call => call === 'close').length, 2);
+  assert.equal(fx.texts.length, 2);
+});
+
+test('an empty Neon first turn is never closed or resumed', async t => {
+  const fx = await recoveryFollowUpFixture(t, { firstTurnEmpty: true });
+  // A read-only first turn schedules nothing, as before this recovery.
+  assert.equal(fx.waiting.length, 0);
+  assert.deepEqual(fx.calls, ['create', 'prompt:1']);
+  assert.equal((await fx.readChild()).status, 'running');
 });

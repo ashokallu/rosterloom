@@ -425,7 +425,7 @@ function acpTurnPickerFactory() {
   var PI_WARM_MS = INVENTORY_FRESH_MS;
   var PI_RETRY_MS = 10 * 60 * 1000;
   var COMPOSITE_UNOFFERED_WARM_CAP = 3;
-  var MAX_COUNCIL_CHOICES = 4;
+  var MAX_COUNCIL_CHOICES = 10;
   var MODEL_ACCENTS = [
     ["#b4233c", "#ff6b7a"], ["#176c3a", "#50e38a"], ["#743ac2", "#c18aff"],
     ["#00727d", "#55d9ed"], ["#9c4e0a", "#ffae66"], ["#274eb5", "#87a9ff"],
@@ -724,9 +724,10 @@ function acpTurnPickerFactory() {
     }
   }
   var AUTHOR_ROLES = ["planner", "architect", "critic"];
+  // Stored councils may exceed the cap by four choices so the recovery warning can show them.
   function validSavedConfig(value, nested) {
     return value && (!value.alternatives || (!nested && Array.isArray(value.alternatives) &&
-      value.alternatives.length <= 7 && value.alternatives.every(function (entry) { return validSavedConfig(entry, true); }))) && typeof value.modelId === "string" && value.modelId.length <= 256 &&
+      value.alternatives.length <= MAX_COUNCIL_CHOICES + 3 && value.alternatives.every(function (entry) { return validSavedConfig(entry, true); }))) && typeof value.modelId === "string" && value.modelId.length <= 256 &&
       typeof value.effortId === "string" && value.effortId.length <= 128 &&
       (!value.providerId || (typeof value.providerId === "string" && value.providerId.length <= 64)) &&
       /^[0-9a-f]{64}$/.test(value.catalogRevision || "") &&
@@ -2169,7 +2170,7 @@ function acpTurnPickerFactory() {
     if (!preset) return;
     var overflow = preset.configs.find(function (pair) { return choiceCount(pair[1]) > MAX_COUNCIL_CHOICES; });
     if (overflow) {
-      state.note = "Saved " + kind + " council has more than four choices for " + overflow[0] +
+      state.note = "Saved " + kind + " council has more than ten choices for " + overflow[0] +
         ". Current choices were preserved; remove excess choices from a task draft before saving a new preset.";
       state.noteTone = "error";
       render(key); return;
@@ -4514,7 +4515,7 @@ function acpTurnPickerFactory() {
       var tupleCounts = new Map();
       defaults.forEach(function (item) {
         var count = (tupleCounts.get(item.kind) || 0) + 1;
-        if (count > MAX_COUNCIL_CHOICES) throw new Error(item.kind + " exceeds four model/effort pairs");
+        if (count > MAX_COUNCIL_CHOICES) throw new Error(item.kind + " exceeds ten model/effort pairs");
         tupleCounts.set(item.kind, count);
       });
       if (defaults.length > 64) throw new Error("project council exceeds 64 model/effort pairs");
@@ -4614,7 +4615,7 @@ function acpTurnPickerFactory() {
         if (!primary) configs.set(choice.kind, tuple);
         else {
           var alternatives = (primary.alternatives || []).concat([tuple]);
-          if (alternatives.length >= MAX_COUNCIL_CHOICES) throw new Error(choice.kind + " exceeds four model/effort pairs");
+          if (alternatives.length >= MAX_COUNCIL_CHOICES) throw new Error(choice.kind + " exceeds ten model/effort pairs");
           configs.set(choice.kind, Object.assign({}, primary, { alternatives: alternatives }));
         }
       }
@@ -5222,7 +5223,7 @@ function acpTurnPickerFactory() {
     current = current || { modelId: "", effortId: "", alternatives: [] };
     var extras = current.alternatives || [];
     if (choiceCount(current) > MAX_COUNCIL_CHOICES) {
-      var recovery = el("small", "Saved council has more than four choices for " + agent.label +
+      var recovery = el("small", "Saved council has more than ten choices for " + agent.label +
         ". Remove excess choices to enable Send; all saved choices remain visible.");
       // This persistent validation text is rebuilt with the picker; an alert
       // would re-announce the same error after every unrelated redraw.
@@ -12638,7 +12639,7 @@ function acpTurnPickerFactory() {
           throw new Error(state.note);
         }
         if (choiceCount(choice) > MAX_COUNCIL_CHOICES || hasDuplicateChoice(choice)) {
-          state.note = "ACP selection for " + agent.kind + " exceeds four choices or repeats an exact model and effort. Remove or edit choices before Send.";
+          state.note = "ACP selection for " + agent.kind + " exceeds ten choices or repeats an exact model and effort. Remove or edit choices before Send.";
           state.noteTone = "error";
           render(key); throw new Error(state.note);
         }

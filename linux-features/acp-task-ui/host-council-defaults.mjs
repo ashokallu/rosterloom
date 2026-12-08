@@ -562,6 +562,8 @@ export function validateCouncilPreferences(value, roles, eligibleSelectedConfigs
 }
 
 const PROJECT_FAVOURITE_FILE = "favourite-council-config.jsonc";
+// One primary choice plus nine alternatives: ten model choices per provider, the same cap the picker enforces.
+const PROJECT_FAVOURITE_MAX_ALTERNATIVES = 9;
 const favouriteText = (value, max, empty = false) => typeof value === "string" &&
   (empty || value.length > 0) && value.length <= max && !/[\0\r\n]/.test(value);
 const favouriteRevision = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
@@ -570,7 +572,7 @@ function projectFavouriteChoice(value, nested = false) {
   if (!value || !favouriteText(value.modelId, 256) || !favouriteText(value.effortId, 128, true) ||
       !favouriteRevision(value.catalogRevision) || !favouriteRevision(value.runtimeRevision) ||
       (value.providerId != null && !favouriteText(value.providerId, 64, true)) ||
-      (value.alternatives != null && (nested || !Array.isArray(value.alternatives) || value.alternatives.length > 3)))
+      (value.alternatives != null && (nested || !Array.isArray(value.alternatives) || value.alternatives.length > PROJECT_FAVOURITE_MAX_ALTERNATIVES)))
     throw new Error("Project favourite contains an invalid model choice");
   const access = councilAccess(value.access);
   if (value.access != null && !access) throw new Error("Project favourite contains invalid access settings");

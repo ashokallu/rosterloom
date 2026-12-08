@@ -38,6 +38,7 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
   });
   const cancelTimer = clock.cancel ?? clearTimeout;
   const maxAttempts = 5;
+  const maxLocalRechecks = 3;
   const active = job => jobs.get(job.childId) === job && job.running;
   const publish = job => {
     try { onUpdate(job.childId); } catch { /* status must not control recovery */ }
@@ -75,14 +76,15 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
     try { job.dispose?.(); } catch { /* a retired lease never authorizes another attempt */ }
     publish(job);
   }
-  function queue(job, { providerUnavailable = false } = {}) {
+  function queue(job, { providerUnavailable = false, localRecheck = false } = {}) {
     if (!active(job)) return;
     const delayCap = 5 * 60_000;
     const baseDelay = Math.min(delayCap, 30_000 * 2 ** job.attempts);
     const jitter = providerUnavailable || job.kind === 'empty-result-follow-up'
       ? 0 : Math.max(0, Math.min(1, Number(random()) || 0));
-    const delay = job.immediate && job.attempts === 0
-      ? 0 : Math.min(delayCap, baseDelay + Math.floor(jitter * baseDelay / 2));
+    const delay = localRecheck ? 1_000 * 2 ** (job.localRechecks - 1) :
+      job.immediate && job.attempts === 0 ? 0 :
+        Math.min(delayCap, baseDelay + Math.floor(jitter * baseDelay / 2));
     job.status = 'waiting'; job.nextAttemptAt = new Date(now() + delay).toISOString();
     const ticket = {};
     job.timerTicket = ticket;
@@ -115,6 +117,15 @@ export function createAutoResumeSupervisor({ onUpdate = () => {}, clock = {} } =
     const reason = typeof result?.reason === 'string' && /^[a-z0-9_-]{1,80}$/.test(result.reason)
       ? result.reason : null;
     if (result?.outcome === 'recovered') return finish(job, 'recovered');
+    if (result?.outcome === 'defer' && job.followUpEvidence?.sent !== true && job.followUpEvidence?.observed !== true) {
+      // The caller found an in-process fence before adapter contact. Give it
+      // time to settle without spending a reconnect or continuation attempt.
+      job.attempts -= 1;
+      job.localRechecks = (job.localRechecks ?? 0) + 1;
+      if (job.localRechecks > maxLocalRechecks) return finish(job, 'held', reason ?? 'local-settlement-pending');
+      job.reason = reason;
+      return queue(job, { localRecheck: true });
+    }
     if (result?.outcome !== 'retry') return finish(job, 'held', reason ?? 'recovery-unconfirmed');
     if (job.attempts >= job.attemptLimit) return finish(job, 'exhausted', reason ?? 'retry-limit');
     job.reason = reason;

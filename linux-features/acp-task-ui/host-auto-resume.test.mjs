@@ -93,6 +93,27 @@ test('uncertain failure is held without further attempts', async () => {
   assert.equal(fake.pending.length, 0);
 });
 
+test('local settlement defers without spending the only continuation attempt', async () => {
+  const fake = fakeClock();
+  const recovery = createAutoResumeSupervisor({ clock: fake.clock });
+  const attempts = [];
+  const childId = 'local-settlement';
+  recovery.start({ childId, kind: 'empty-result-follow-up', attemptLimit: 1, attempt: async ({ number }) => {
+    attempts.push(number);
+    return attempts.length < 4
+      ? { outcome: 'defer', reason: 'follow-up-settlement-pending' } : { outcome: 'recovered' };
+  } });
+  assert.equal(await fake.advance(), 30_000);
+  assert.equal(recovery.status(childId).attempts, 0);
+  assert.equal(await fake.advance(), 1_000);
+  assert.equal(await fake.advance(), 2_000);
+  assert.equal(await fake.advance(), 4_000);
+  assert.deepEqual(attempts, [1, 1, 1, 1]);
+  assert.equal(recovery.status(childId).attempts, 1);
+  assert.equal(recovery.status(childId).status, 'recovered');
+  assert.equal(fake.pending.length, 0);
+});
+
 test('writer holds retry only while output may still drain', async () => {
   const fake = fakeClock(), recovery = createAutoResumeSupervisor({ clock: fake.clock });
   let checks = 0, attempts = 0;

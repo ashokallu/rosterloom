@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { buildRecoveryCheckpoint, verifyRecoveryCheckpoint,
   chooseRecovery, recoveryContext, isResumable, RESUMABLE_REASONS,
   latestSubmittedPrompt, assessLinkedReplacementPrompt,
-  classifyFailedTurnRecovery, summarizeSessionContinuation } from './host-recovery-policy.mjs';
+  classifyFailedTurnRecovery, summarizeSessionContinuation,
+  isCleanlyClosedTransportFailure, isSettledRetainedProviderFailure, supportsSameSessionReconnect } from './host-recovery-policy.mjs';
 import { RECONCILIATION_PROGRESS } from './host-reconciliation-progress.mjs';
 
 test('session continuation reports the strict 48-hour age, durable usage and host reuse mode', () => {
@@ -379,4 +380,33 @@ test('later prelaunch marker cannot erase same-prompt response or invocation', (
     assert.equal(replay.safeToReplay, false);
     assert.equal(replay.observed, expected === 'observed');
   }
+});
+
+test('best-effort reconnect requires a same-session resume or load route', () => {
+  assert.equal(supportsSameSessionReconnect({ resumeSession() {} }), true);
+  assert.equal(supportsSameSessionReconnect({ loadSession() {} }), true);
+  assert.equal(supportsSameSessionReconnect({ resumeUnsupported: true, resumeSession() {} }), false);
+  assert.equal(supportsSameSessionReconnect({ createSession() {} }), false);
+  assert.equal(supportsSameSessionReconnect(undefined), false);
+});
+
+test('prompt-free transport recovery requires confirmed cleanup and valid output', () => {
+  const closed = { outcome: 'FAILED', reason: 'TRANSPORT_LOST', completeness: 'INCOMPLETE',
+    sessionClosed: true, cleanupComplete: true };
+  assert.equal(isCleanlyClosedTransportFailure(closed), true);
+  assert.equal(isCleanlyClosedTransportFailure({ ...closed, reason: 'TRANSPORT_WRITE_FAILED' }), true);
+  for (const override of [{ cleanupComplete: false }, { sessionRetained: true }, { outputInvalidated: true }])
+    assert.equal(isCleanlyClosedTransportFailure({ ...closed, ...override }), false);
+});
+
+test('follow-up reconnect accepts only a finished provider failure on a retained session', () => {
+  const settled = { outcome: 'FAILED', completeness: 'COMPLETE', reason: 'EMPTY_RESULT',
+    sessionRetained: true, sessionClosed: false };
+  for (const reason of ['EMPTY_RESULT', 'REMOTE_ERROR', 'REQUEST_TIMEOUT'])
+    assert.equal(isSettledRetainedProviderFailure({ ...settled, reason }), true);
+  for (const change of [{ completeness: 'INCOMPLETE' }, { outcome: 'CANCELLED' }, { outcome: 'BLOCKED' },
+    { sessionRetained: false }, { sessionClosed: true }, { outputInvalidated: true },
+    { reason: 'AGENT_REFUSAL' }, { reason: 'MAX_TOKENS' }, { reason: 'TRANSPORT_LOST' },
+    { reason: 'REMOTE_ERROR', agentSignals: { rpc: { completion: 'unproved' } } }])
+    assert.equal(isSettledRetainedProviderFailure({ ...settled, ...change }), false);
 });

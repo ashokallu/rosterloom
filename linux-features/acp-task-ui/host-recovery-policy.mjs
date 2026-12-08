@@ -291,12 +291,42 @@ export function isBoundExceededCleanupFailure(diagnostic) {
   );
 }
 
-export function isSettledTransportLoss(diagnostic, delivery) {
-  return diagnostic?.outcome === 'FAILED' && diagnostic.reason === 'TRANSPORT_LOST' &&
+export function isCleanlyClosedTransportFailure(diagnostic) {
+  return diagnostic?.outcome === 'FAILED' &&
+    (diagnostic.reason === 'TRANSPORT_LOST' || diagnostic.reason === 'TRANSPORT_WRITE_FAILED') &&
     diagnostic.completeness === 'INCOMPLETE' &&
     diagnostic.sessionClosed === true && diagnostic.cleanupComplete === true &&
-    diagnostic.sessionRetained !== true && diagnostic.outputInvalidated !== true &&
-    delivery === 'observed';
+    diagnostic.sessionRetained !== true && diagnostic.outputInvalidated !== true;
+}
+
+export function isSettledTransportLoss(diagnostic, delivery) {
+  return diagnostic?.reason === 'TRANSPORT_LOST' &&
+    delivery === 'observed' && isCleanlyClosedTransportFailure(diagnostic);
+}
+
+export function supportsSameSessionReconnect(adapter) {
+  return adapter != null && adapter.resumeUnsupported !== true &&
+    (typeof adapter.resumeSession === 'function' || typeof adapter.loadSession === 'function');
+}
+
+// A verified empty reply whose connection is already closed with its cleanup
+// confirmed.
+export function isSettledClosedEmptyReply(diagnostic) {
+  return diagnostic?.outcome === 'FAILED' && diagnostic.completeness === 'COMPLETE' &&
+    diagnostic.reason === 'EMPTY_RESULT' && diagnostic.sessionClosed === true &&
+    diagnostic.cleanupComplete === true && diagnostic.sessionRetained !== true &&
+    diagnostic.outputInvalidated !== true;
+}
+
+// A failed turn the provider finished answering and left on a consistent
+// session. Refusals, limits, cancellation and anything incomplete are excluded.
+// Delivery and journal proof remain separate checks for the caller.
+export function isSettledRetainedProviderFailure(diagnostic) {
+  return diagnostic?.outcome === 'FAILED' && diagnostic.completeness === 'COMPLETE' &&
+    diagnostic.sessionRetained === true && diagnostic.sessionClosed === false &&
+    diagnostic.outputInvalidated !== true &&
+    (['EMPTY_RESULT', 'REQUEST_TIMEOUT'].includes(diagnostic.reason) ||
+      diagnostic.reason === 'REMOTE_ERROR' && diagnostic.agentSignals?.rpc?.completion !== 'unproved');
 }
 
 export const PRE_DISPATCH_REFUSAL_REASONS = Object.freeze([

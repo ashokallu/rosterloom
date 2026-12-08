@@ -1429,9 +1429,13 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
         }
         const closed = await release(session);
         if (closed.reconciled) sessions.delete(childId);
+        // A broken wire cannot acknowledge release. The exact local lease
+        // can still be proved empty and a later prompt-free resume is safe.
+        const brokenWire = terminal?.completeness === "INCOMPLETE" &&
+          (terminal.reason === "TRANSPORT_LOST" || terminal.reason === "TRANSPORT_WRITE_FAILED");
         return { turnComplete: false, terminalSummary: terminalSummary(terminal), originalTerminalJson,
           sessionClosed: closed.reconciled, reconciled: closed.reconciled,
-          cleanupComplete: closed.complete,
+          cleanupComplete: brokenWire ? closed.reconciled : closed.complete,
           cancelled: closed.complete && ((terminal?.outcome === "CANCELLED" &&
             terminal?.completeness === "COMPLETE" && terminal?.reason === "CANCELLED_BY_PARENT" &&
             terminal?.stopReason === "CANCEL_REQUESTED") || cancelledDuringCapture),

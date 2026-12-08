@@ -1261,6 +1261,41 @@ test("Antigravity confirms a cancel that lands during the usage capture instead 
   assert.equal(done.confirmedEmpty, true);
 });
 
+test("Antigravity proves local cleanup after losing the wire before release", async t => {
+  const calls = [];
+  const coreDir = await stagedCore(calls);
+  t.after(() => rm(coreDir, { recursive: true, force: true }));
+  const base = globalThis.__agyAdapterTestCore;
+  globalThis.__agyAdapterTestCore = () => {
+    const core = base();
+    core.prompt = async () => {
+      core.state = "FAULTED";
+      core.release = async () => ({ released: false });
+      return { outcome: "FAILED", completeness: "INCOMPLETE", reason: "TRANSPORT_LOST" };
+    };
+    return core;
+  };
+  const adapter = await createAgyReadOnlyAdapter({ featureDir: "/feature", coreDir,
+    verifyRuntime: async () => proof,
+    createLeasedTransport: async () => lease(calls),
+    shutdownRuntime: async () => ({ confirmedEmpty: true }),
+    resolveReadOnlyTarget: async () => "/workspace",
+    runtimeRole: { roleId: AGY_ROLE_ID, runtimeRevision: REVISION } });
+  await adapter.discoverModelOptions();
+  const readiness = await adapter.readinessCheck();
+  const childId = "drained-transport-loss";
+  const session = await adapter.createSession({ childId, targetMode: "read-only",
+    target: "/workspace", selection: { modelId: "gemini-4-argon", effortId: "high",
+      catalogRevision: readiness.catalogRevision, runtimeRevision: REVISION } });
+  const result = await adapter.sendMessage({ childId, sessionId: session.sessionId,
+    jobId: session.jobId, text: "Run the task." });
+  assert.equal(result.terminalSummary.reason, "TRANSPORT_LOST");
+  assert.equal(result.sessionClosed, true);
+  assert.equal(result.cleanupComplete, true);
+  assert.equal(result.turnComplete, false);
+  await adapter.shutdown();
+});
+
 test("Antigravity does not report a closed session when credential cleanup is unproven", async t => {
   const calls = [];
   const coreDir = await stagedCore(calls);

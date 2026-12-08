@@ -65,7 +65,7 @@ import { CLAUDE_USAGE_METHOD, MCODE_USAGE_METHOD, PI_SPEED_METHOD, AGY_SPEED_MET
 
 import { findNativeSessionsForAdapter, nativeSessionHomeInUse, recordedSessionHome } from "./host-native-sessions.mjs";
 import { createOutputSink } from "./host-output-sink.mjs";
-import { isSettledTransportLoss } from "./host-recovery-policy.mjs";
+import { isCleanlyClosedTransportFailure, isSettledClosedEmptyReply, isSettledRetainedProviderFailure, isSettledTransportLoss, supportsSameSessionReconnect } from "./host-recovery-policy.mjs";
 import { inspectAgentOutputParent, openAgentOutputFolder, withAgentOutputFolder } from "./host-output-folder.mjs";
 import { sessionHomeIdentity, withResumeHomeGuard } from "./host-session-home.mjs";
 import { assessLinkedReplacementPrompt, buildRecoveryCheckpoint, claudeUsageLimitNotice, recoveryContext, classifyDeliveryProof, classifyFailedTurnRecovery, isBoundExceededCleanupFailure, isBoundStartupRecoveryCandidate, isBoundStartupRecoveryHold, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isProvenUnboundPrePromptFailure, isReopenablePromptFailure, isResumable, latestSubmittedPrompt, storedClaudeUsageLimitNotice, summarizeSessionContinuation } from "./host-recovery-policy.mjs";
@@ -6734,6 +6734,11 @@ export function createAcpChildTaskHost(options = {}) {
   async function admitFollowUp(request) {
     const childId = request.childId;
     if (draining) return { handled: true, receipt: refuseWhileDraining() };
+    // Refuse rather than queue: the connection is between sessions.
+    if (!request.automaticEmptyAttempt && followUpReconnects.get(childId)?.parentTaskId === request.parentTaskId) {
+      return { handled: true, receipt: fail("the session is reconnecting after a failed follow-up; the message was not sent",
+        { code: "session_recovering", delivery: "not-dispatched", childId }) };
+    }
     if (!request.automaticEmptyAttempt && liveChildren.get(childId)?.parentTaskId === request.parentTaskId &&
         autoResume.status(childId)?.kind === "empty-result-follow-up") {
       autoResume.stop(childId, "new-follow-up");
@@ -6980,6 +6985,9 @@ export function createAcpChildTaskHost(options = {}) {
   const automaticResumeRequests = new WeakMap();
   const automaticBoundResumeRequests = new WeakMap();
   const automaticEmptyFollowUpRequests = new WeakMap();
+  // childId -> a Neon reconnect that is replacing the failed follow-up's
+  // connection. Owner sends are refused and cancellation waits while present.
+  const followUpReconnects = new Map();
   const autoResume = createAutoResumeSupervisor({ clock: options.automaticResumeClock,
     onUpdate: childId => {
       notifyObservation(childId);
@@ -6993,11 +7001,136 @@ export function createAcpChildTaskHost(options = {}) {
       ["preparing", "waiting", "attempting"].includes(recovery?.status);
   }
 
+  function isReconnectableFollowUp(request) {
+    // A first turn keeps the ordinary same-connection recovery.
+    return (request.liveFollowUp === true || request.resumeChildId != null) &&
+      supportsSameSessionReconnect(adapters.get(request.agentKind));
+  }
+
+  // Returns null once the old connection is closed and recorded, else why not.
+  async function closeFailedFollowUpConnection(childId, child, live, request) {
+    const { sessionId, jobId } = live;
+    let stopped = null;
+    try {
+      stopped = await adapters.get(request.agentKind).cancel({ childId, parentTaskId: request.parentTaskId,
+        sessionId, jobId });
+    } catch {}
+    if (stopped === null || !(completedFailureCleanupReconciled(stopped, jobId, child.accessMode) ||
+        await cancellationStoppedLocally(stopped, jobId, child))) {
+      await markReconciliationRequired(childId, "the failed follow-up connection could not be closed with proof");
+      return "reconnect-cleanup-unconfirmed";
+    }
+    try {
+      await flushProgress(childId);
+      await flushOutput(childId);
+      const closing = (await store.read({ childId })).child;
+      if (reconciliationRequired.has(childId) || unexpectedOutputHolds.has(childId) ||
+          hasUnresolvedRecoveryEvidence(closing)) throw new Error("the closed connection left a recovery hold");
+      const failure = closing.lastFailure;
+      if (failure?.promptMessageId !== child.lastFailure?.promptMessageId)
+        throw new Error("the failed prompt changed during reconnect");
+      if (failure?.diagnostic && typeof store.appendEvidence === "function") {
+        const { outcome, completeness, reason, detail, agentSignals } = failure.diagnostic;
+        await store.appendEvidence({ childId, kind: "turn-failure", promptMessageId: failure.promptMessageId,
+          jobId: failure.jobId ?? null, diagnostic: { outcome, completeness, reason, detail,
+            sessionClosed: true, cleanupComplete: true, sessionRetained: false,
+            ...(agentSignals == null ? {} : { agentSignals }) } });
+      }
+      await store.setStatus({ childId, status: STATUS_FAILED });
+    } catch (error) {
+      await markReconciliationRequired(childId,
+        "the closed follow-up connection could not be recorded: " + errorMessage(error));
+      releaseLiveChild(childId);
+      return "reconciliation-required";
+    }
+    if (child.accessMode === "trusted-full-host") unconfirmedTrustedHostChildren.delete(childId);
+    releaseLiveChild(childId);
+    await recordStoppedWriterRelease(request, childId);
+    return null;
+  }
+
+  // Replace a settled connection with one reopened on the same provider
+  // session, without a prompt. `live` is null when that connection is already
+  // closed with proof. Every failure holds: the caller sends only when this
+  // returns a verified live entry.
+  async function reconnectFailedFollowUp({ childId, child, live, request, origin, writeScope,
+    mayClose, mayReopen }) {
+    const { parentTaskId, actor } = request;
+    const adapter = adapters.get(request.agentKind);
+    const sessionId = live ? live.sessionId : child.binding.sessionId;
+    // Never close a connection that has no proven way back.
+    if (!supportsSameSessionReconnect(adapter) ||
+        child.accessMode === "trusted-full-host" && typeof options.trustedHostScopes?.recover !== "function" ||
+        await inspectResumeAvailability({ child: { ...child, status: STATUS_FAILED }, adapter,
+          childId, parentTaskId, rootDir }) !== null)
+      return { reason: "reconnect-unavailable" };
+    let selection = null;
+    if (request.trustedHostSelection) {
+      selection = currentTrustedHostSelectionForAutomaticResume(request);
+      if (selection === null) return { reason: "turn-authority-unavailable" };
+    }
+    // Admissions reserve their slot before awaiting, and refuse any owner
+    // send that arrives after the reconnect is registered.
+    if (!mayClose()) return { reason: "session-changed" };
+    if (hasUnsettledTurn(childId) || followUpAdmissions.has(childId) || followUpSteering.has(childId) ||
+        (followUpQueues.get(childId)?.length ?? 0) > 0)
+      return { deferred: true, reason: "follow-up-settlement-pending" };
+    let closeSettled;
+    followUpReconnects.set(childId, { parentTaskId, closed: new Promise(resolve => { closeSettled = resolve; }) });
+    try {
+      if (live) {
+        const held = await closeFailedFollowUpConnection(childId, child, live, request);
+        if (held !== null) return { reason: held };
+      }
+      // A later cancellation handles the resume like any other recovery.
+      closeSettled();
+      if (!mayReopen()) return { reason: "turn-authority-unavailable" };
+      const params = { conversationId: parentTaskId, agentKind: request.agentKind, targetMode: request.targetMode,
+        agentConfig: request.agentConfig, message: "", resumeChildId: childId, label: child.label ?? null,
+        projectRoot: request.grantProjectRoot !== undefined ? request.grantProjectRoot : request.projectRoot,
+        sourceCheckout: request.sourceCheckout, assignedWorkspace: request.assignedWorkspace,
+        projectFolder: request.projectFolder,
+        acknowledgedDirectBranch: request.acknowledgedDirectBranch, writeScope,
+        originTurnId: request.originTurnId, originCallKey: request.originCallKey, originCallId: request.originCallId,
+        councilAssignment: request.councilAssignment, priorContinuity: child.continuity };
+      automaticResumeRequests.set(params, mayReopen);
+      if (origin) nativeRequests.set(params, origin);
+      if (selection !== null) {
+        (actor === "codex" ? codexTrustedHostRequests : ownerTrustedHostRequests).set(params, selection);
+        if (actor === "user" && request.ownerResumeAuthority?.selection === selection)
+          ownerResumeRequests.set(params, request.ownerResumeAuthority);
+      }
+      const response = await sendInternal(params, actor);
+      if (response?.ok !== true) return { reason: "reconnect-failed" };
+      const reopened = (await store.read({ childId }).catch(() => null))?.child;
+      const next = liveChildren.get(childId);
+      if (response.json?.promptFree !== true || response.json.workspaceReconstructed === true ||
+          !reopened || !hasCleanPromptFreeResume(reopened) || reopened.binding.sessionId !== sessionId ||
+          next?.sessionId !== sessionId ||
+          JSON.stringify(next.authorizedWriteScope == null ? null :
+            normalizeWriteScope(next.authorizedWriteScope)) !== JSON.stringify(writeScope)) {
+        await markReconciliationRequired(childId, "the reconnected session could not be verified");
+        return { reason: "reconnect-identity-unverified" };
+      }
+      return { live: next };
+    } finally {
+      followUpReconnects.delete(childId);
+      closeSettled();
+    }
+  }
+
+  function hasUnsettledTurn(childId) {
+    return childPromptActive(childId) || sendingChildren.has(childId) || promptSettlements.has(childId) ||
+      startingChildren.has(childId) || resumeClaimsInFlight.has(childId) ||
+      followUpClaims.has(childId) || followUpDraining.has(childId);
+  }
+
   async function scheduleEmptyResultFollowUp(childId, messageId, request) {
-    const live = liveChildren.get(childId);
+    let live = liveChildren.get(childId);
     if (!request || request.automaticResumeGuard || request.workspaceRepairCheck ||
-        isCompactMessage(request.message) || !live || draining ||
+        isCompactMessage(request.message) || !live && !isReconnectableFollowUp(request) || draining ||
         (followUpQueues.get(childId)?.length ?? 0) > 0) return false;
+    const closed = !live;
     const { parentTaskId, agentConfig, targetMode, actor } = request;
     let generation = request.promptOperationGeneration;
     const activeKey = activeTurnByThread.get(parentTaskId);
@@ -7005,13 +7138,18 @@ export function createAcpChildTaskHost(options = {}) {
     const configKey = JSON.stringify([request.agentKind, agentConfig?.modelId, agentConfig?.effortId]);
     const selected = grant?.agentConfigs.get(configKey);
     if (!selected || JSON.stringify(selected) !== JSON.stringify(agentConfig)) return false;
-    const writeScope = normalizeWriteScope(live.authorizedWriteScope);
+    // A read-only session has no write scope to normalize, and the normalizer
+    // rejects null. Reconnectable follow-ups also support read-only sessions.
+    const authorizedScope = closed ? request.writeScope : live.authorizedWriteScope;
+    const readOnlyReconnect = targetMode === "read-only" && authorizedScope == null && isReconnectableFollowUp(request);
+    const writeScope = readOnlyReconnect ? null : normalizeWriteScope(authorizedScope);
     if (targetMode !== "read-only" && !writeScope) return false;
-    const liveScope = JSON.stringify(live.authorizedWriteScope ?? null);
+    let liveScope = JSON.stringify(live?.authorizedWriteScope ?? null);
     const { child: settledChild } = await store.read({ childId });
-    // A closed EMPTY_RESULT never enters this live-session backoff; only an
-    // explicit prompt-free resume may reopen it.
-    if (settledChild.lastFailure?.diagnostic?.sessionClosed === true) return false;
+    // Apart from a proven reconnectable follow-up, a closed EMPTY_RESULT never enters
+    // this backoff; only an explicit prompt-free resume may reopen it.
+    if (closed ? !isSettledClosedEmptyReply(settledChild.lastFailure?.diagnostic) :
+        settledChild.lastFailure?.diagnostic?.sessionClosed === true) return false;
     const retainedBinding = queuedFollowUpBinding(settledChild);
     const incomingLease = request.followUpTurnLease ?? null;
     let origin = null;
@@ -7019,9 +7157,8 @@ export function createAcpChildTaskHost(options = {}) {
       try { origin = incomingLease ?? await request.nativeOrigin.retainFollowUpTurn(); } catch { return false; }
       if (!origin) return false;
     } else if (actor === "codex" && targetMode !== "read-only") return false;
-    const sameAuthority = () => {
-      if (draining || (childOperationGeneration.get(childId) ?? 0) !== generation ||
-          liveChildren.get(childId) !== live || JSON.stringify(live.authorizedWriteScope ?? null) !== liveScope ||
+    const sameTurnAuthority = () => {
+      if (draining ||
           activeTurnByThread.get(parentTaskId) !== activeKey || turnGrants.get(activeKey) !== grant ||
           grant.revoked || grant.superseded || !currentCouncilPolicy(grant) || pendingIntentByThread.has(parentTaskId) ||
           !readAcpControlState(parentTaskId).enabled || cancellingChildren.has(childId) ||
@@ -7033,16 +7170,26 @@ export function createAcpChildTaskHost(options = {}) {
         return actor !== "codex" || codexDispatchAllowed({ ...request, nativeOrigin: origin });
       } catch { return false; }
     };
+    const sameAuthority = () => (childOperationGeneration.get(childId) ?? 0) === generation &&
+      liveChildren.get(childId) === live && JSON.stringify(live?.authorizedWriteScope ?? null) === liveScope &&
+      sameTurnAuthority();
     if (!sameAuthority()) {
       if (origin !== incomingLease) origin?.release();
       return false;
     }
     let expectedPromptId = messageId;
+    const reconnectFirst = isReconnectableFollowUp(request);
     const accepted = autoResume.start({
-      childId, kind: "empty-result-follow-up", attemptLimit: 2, dispose: () => origin?.release(),
+      childId, kind: "empty-result-follow-up", attemptLimit: reconnectFirst ? 1 : 2, dispose: () => origin?.release(),
       attempt: ({ number, isCurrent, attemptToken }) => trackOperation(async () => {
         const authorized = () => isCurrent() && sameAuthority();
-        if (!authorized()) return { outcome: "held", reason: "turn-authority-unavailable" };
+        if (!authorized()) {
+          if (reconnectFirst && isCurrent() && !cancellingChildren.has(childId) &&
+              generation === (childOperationGeneration.get(childId) ?? 0) && liveChildren.get(childId) === live &&
+              activeTurnByThread.get(parentTaskId) === activeKey && pendingIntentByThread.has(parentTaskId))
+            return { outcome: "defer", reason: "turn-submission-pending" };
+          return { outcome: "held", reason: "turn-authority-unavailable" };
+        }
         // Recovery reads can omit rows owned by this boot. Inspect both the
         // live and durable queue before admitting a new continuation.
         const queue = await inspectStartupFollowUps(childId);
@@ -7074,19 +7221,45 @@ export function createAcpChildTaskHost(options = {}) {
         const { child } = await store.read({ childId });
         const prompt = latestSubmittedPrompt(child);
         const diagnostic = child.lastFailure?.diagnostic;
+        if (reconnectFirst && authorized() &&
+            (hasUnsettledTurn(childId) || followUpAdmissions.has(childId) || followUpSteering.has(childId)))
+          return { outcome: "defer", reason: "follow-up-settlement-pending" };
         if (!authorized() || childPromptActive(childId) || sendingChildren.has(childId) ||
             startingChildren.has(childId) || resumeClaimsInFlight.has(childId) ||
             followUpClaims.has(childId) || followUpDraining.has(childId) || reconciliationRequired.has(childId) ||
             unexpectedOutputHolds.has(childId) || hasUnresolvedRecoveryEvidence(child) ||
-            child.parentTaskId !== parentTaskId || child.status !== STATUS_RUNNING ||
-            child.progress?.status !== "idle" || child.binding?.sessionId !== live.sessionId ||
+            child.parentTaskId !== parentTaskId ||
+            (closed ? child.status !== STATUS_FAILED || !isNonEmptyString(child.binding?.sessionId) :
+              child.status !== STATUS_RUNNING || child.progress?.status !== "idle" ||
+              child.binding?.sessionId !== live.sessionId) ||
             queuedFollowUpBinding(child) !== retainedBinding ||
             child.targetMode !== targetMode || child.lastActivity?.stage !== "failed-after-response" ||
             child.lastActivity.messageId !== expectedPromptId || prompt?.messageId !== expectedPromptId ||
-            child.lastFailure?.promptMessageId !== expectedPromptId || diagnostic?.reason !== "EMPTY_RESULT" ||
-            diagnostic.sessionRetained !== true || diagnostic.sessionClosed !== false ||
+            child.lastFailure?.promptMessageId !== expectedPromptId ||
+            (closed ? !isSettledClosedEmptyReply(diagnostic) :
+              reconnectFirst ? !isSettledRetainedProviderFailure(diagnostic) :
+              diagnostic?.reason !== "EMPTY_RESULT" || diagnostic.sessionRetained !== true ||
+              diagnostic.sessionClosed !== false) ||
             classifyDeliveryProof(child, prompt) !== "observed") {
           return { outcome: "held", reason: "session-changed" };
+        }
+        if (reconnectFirst) {
+          if (request.laneReleaseUncertain || request.fencePersistenceUncertain)
+            return { outcome: "held", reason: "follow-up-settlement-pending" };
+          if (request.useIntent) {
+            const intent = await transferLedger.readSendIntent(parentTaskId, request.intentId).catch(() => null);
+            if (intent?.childId !== childId || intent.promptMessageId !== expectedPromptId ||
+                intent.state !== "settled" || intent.held || intent.delivery !== "response-observed" ||
+                intent.fenceHold || intent.scopePublicationPending)
+              return { outcome: "held", reason: "follow-up-delivery-unverified" };
+          }
+          const reconnected = await reconnectFailedFollowUp({ childId, child, live, request, origin, writeScope,
+            mayClose: authorized, mayReopen: () => isCurrent() && sameTurnAuthority() });
+          if (!reconnected.live) return { outcome: reconnected.deferred ? "defer" : "held", reason: reconnected.reason };
+          live = reconnected.live;
+          liveScope = JSON.stringify(live.authorizedWriteScope ?? null);
+          generation = childOperationGeneration.get(childId) ?? 0;
+          if (!authorized()) return { outcome: "held", reason: "turn-authority-unavailable" };
         }
         const params = {
           childId, conversationId: parentTaskId, agentKind: request.agentKind, agentConfig, targetMode,
@@ -7230,8 +7403,7 @@ export function createAcpChildTaskHost(options = {}) {
         result?.sessionClosed !== true || result?.cleanupComplete !== true ||
         !["FAILED", "BLOCKED"].includes(result?.terminalSummary?.outcome) || !samePromptOperation()) return;
     const adapter = adapters.get(request.agentKind);
-    if (!adapter || adapter.resumeUnsupported ||
-        (typeof adapter.resumeSession !== "function" && typeof adapter.loadSession !== "function")) {
+    if (!supportsSameSessionReconnect(adapter)) {
       hold("resume-unsupported");
       return;
     }
@@ -7239,7 +7411,10 @@ export function createAcpChildTaskHost(options = {}) {
     try { child = (await store.read({ childId })).child; } catch { hold("session-unreadable"); return; }
     if (!samePromptOperation()) return;
     const remoteError = result?.terminalSummary?.reason === "REMOTE_ERROR";
-    const transportLoss = result.terminalSummary?.reason === "TRANSPORT_LOST" &&
+    // Reopening a drained connection does not send a task prompt or resolve
+    // the lost request's delivery. Keep its intent and queue evidence intact.
+    const promptFreeTransportRecovery = isCleanlyClosedTransportFailure(child.lastFailure?.diagnostic);
+    const transportLoss = promptFreeTransportRecovery || result.terminalSummary?.reason === "TRANSPORT_LOST" &&
       result.terminalSummary?.completeness === "INCOMPLETE";
     const boundPromptId = bound?.promptId ?? null;
     const emptyOutputProof = bound?.emptyOutputProof;
@@ -7306,7 +7481,10 @@ export function createAcpChildTaskHost(options = {}) {
     const unchangedFailedSession = current => sameFailedBindingAndPrompt(current) && releasableFailure(current);
     const template = { conversationId: request.parentTaskId, agentKind: request.agentKind,
       targetMode: request.targetMode, agentConfig: request.agentConfig, message: "", resumeChildId: childId,
-      label: child.label ?? null, projectRoot: request.projectRoot, sourceCheckout: request.sourceCheckout,
+      label: child.label ?? null,
+      projectRoot: request.grantProjectRoot !== undefined ? request.grantProjectRoot : request.projectRoot,
+      sourceCheckout: request.sourceCheckout,
+      assignedWorkspace: request.assignedWorkspace, projectFolder: request.projectFolder,
       acknowledgedDirectBranch: request.acknowledgedDirectBranch, writeScope: request.writeScope,
       originTurnId: request.originTurnId, originCallKey: request.originCallKey, originCallId: request.originCallId,
       councilAssignment: request.councilAssignment, priorContinuity: child.continuity };
@@ -7327,18 +7505,22 @@ export function createAcpChildTaskHost(options = {}) {
         if (retryBoundRecovery && classifyDeliveryProof(current, failurePromptFor(current)) !== "observed")
           return { outcome: "held", reason: "bound-resume-delivery-unverified" };
         if (transportLoss && current.lastFailure?.promptMessageId === failedPrompt &&
-            (!canSettlePromptTransportLoss(current) || request.scopedFollowUp?.scopeChanged === true))
+            (!(promptFreeTransportRecovery && current.status === STATUS_FAILED &&
+              isCleanlyClosedTransportFailure(current.lastFailure?.diagnostic)) && !canSettlePromptTransportLoss(current) ||
+              request.scopedFollowUp?.scopeChanged === true))
           return { outcome: "held", reason: "transport-delivery-unconfirmed" };
         if (!releasableFailure(current) || transportLoss && current.lastFailure?.promptMessageId !== failedPrompt)
           return { outcome: "held", reason: "session-changed" };
         if (transportLoss) {
-          if (hasLocalChildActivity(childId) || promptSettlements.has(childId))
+          if (hasLocalChildActivity(childId) || promptSettlements.has(childId) ||
+              request.laneReleaseUncertain || request.fencePersistenceUncertain)
             return { outcome: "held", reason: "transport-settlement-pending" };
           if (request.useIntent) {
             const intent = await transferLedger.readSendIntent(request.parentTaskId, request.intentId);
             if (intent?.childId !== childId || intent.promptMessageId !== failedPrompt ||
-                intent.state !== "settled" || intent.delivery !== "response-observed" ||
-                intent.held || intent.fenceHold || intent.scopePublicationPending)
+                intent.fenceHold || intent.scopePublicationPending ||
+                !promptFreeTransportRecovery && (intent.state !== "settled" ||
+                  intent.delivery !== "response-observed" || intent.held))
               return { outcome: "held", reason: "transport-delivery-unconfirmed" };
           }
         }
@@ -7454,11 +7636,16 @@ export function createAcpChildTaskHost(options = {}) {
         const response = await sendInternal(params, request.actor);
         if (!isCurrent()) return { outcome: "held", reason: "cancelled" };
         if (response.ok === true && response.json?.childId === childId && response.json?.resumed === true) {
-          const resumeQueue = response.json.promptFree === true && response.json.workspaceReconstructed !== true &&
+          const resumeQueue = !promptFreeTransportRecovery && response.json.promptFree === true &&
+            response.json.workspaceReconstructed !== true &&
             followUpQueues.get(childId)?.some(item => item.authorization?.kind === "turn-grant");
           const reopenedLive = liveChildren.get(childId);
-          const reopened = boundRecovery || resumeQueue
+          const reopened = boundRecovery || promptFreeTransportRecovery || resumeQueue
             ? (await store.read({ childId }).catch(() => null))?.child : null;
+          if (promptFreeTransportRecovery && (response.json.promptFree !== true ||
+              response.json.workspaceReconstructed === true || !hasCleanPromptFreeResume(reopened) ||
+              reopened.binding.sessionId !== originalSessionId || reopenedLive?.sessionId !== originalSessionId))
+            return { outcome: "held", reason: "resume-identity-unverified" };
           if (boundRecovery) {
             if (!isCurrent() || response.json.promptFree !== true || !hasCleanPromptFreeResume(reopened) ||
                 reopened.resumeState.automaticBoundResume !== true || reopened.autoBoundResumeKey !== boundKey ||
@@ -16655,6 +16842,12 @@ export function createAcpChildTaskHost(options = {}) {
     if (result === null || typeof result !== "object" || Array.isArray(result)) {
       return await markReconciliationRequired(childId, "the agent adapter returned no usable result");
     }
+    const promptCompletion = result.terminalSummary?.failure?.completion;
+    if ((promptCompletion === "failed" || promptCompletion === "unproved") &&
+        result.failureSignals?.rpc?.completion == null) {
+      result = { ...result, failureSignals: { ...result.failureSignals,
+        rpc: { ...result.failureSignals?.rpc, completion: promptCompletion } } };
+    }
     adoptReturnedJobIdentity(childId, result, request);
     const adapterReportedCancellation = result.cancelled === true;
     const claudeUsageLimit = request?.agentKind === "claude-code"
@@ -16869,11 +17062,17 @@ export function createAcpChildTaskHost(options = {}) {
       sink != null && messages.some(message => message.actor === "agent" && message.text.length > 0) &&
       !isOutputInvalidatedFailure({ lastFailure: { diagnostic: result.terminalSummary } }) &&
       result.outputInvalidated !== true;
+    const drainedResumableTransport = supportsSameSessionReconnect(adapters.get(request?.agentKind)) &&
+      isNonEmptyString(preChild?.binding?.sessionId) && result.outputInvalidated !== true &&
+      !hasUnresolvedRecoveryEvidence(preChild) &&
+      isCleanlyClosedTransportFailure({ ...result.terminalSummary, sessionClosed,
+        cleanupComplete: result.cleanupComplete === true, sessionRetained });
     const confirmedFailure = sessionClosed && result.cleanupComplete === true &&
       ["FAILED", "BLOCKED"].includes(result.terminalSummary?.outcome) &&
       ((scopedHostCleanup && (boundFailureObserved || SCOPE_RECOVERABLE_FAILURES.has(result.terminalSummary?.reason))) ||
         (preChild?.accessMode !== "trusted-full-host" && preChild?.targetMode === "isolated-worktree") ||
-        result.terminalSummary?.completeness === "COMPLETE" || result.terminalSummary?.reason === "REMOTE_ERROR");
+        result.terminalSummary?.completeness === "COMPLETE" || result.terminalSummary?.reason === "REMOTE_ERROR" ||
+        drainedResumableTransport);
     const status = result.cancelled === true
       ? !turnComplete && sessionClosed && result.cleanupComplete === true
         ? STATUS_CANCELLED
@@ -17086,6 +17285,12 @@ export function createAcpChildTaskHost(options = {}) {
       // trusted host that confirmation comes from the host scope, and can
       // differ from the adapter's original cleanupComplete flag.
       if (request) request.confirmedClosedFailure = true;
+      // A closed follow-up with a proven empty reply and cleanup can get the
+      // same single retry on its saved session.
+      if (verifiedEmptyReply && request && !request.automaticEmptyAttempt && sessionClosed &&
+          result.cleanupComplete === true && isReconnectableFollowUp(request)) {
+        try { await scheduleEmptyResultFollowUp(childId, messageId, request); } catch {}
+      }
       if (recoveryPreparation) {
         try { await scheduleAutomaticResume(childId, request, result, recoveryPreparation); }
         catch { autoResume.finishPreparation(recoveryPreparation, "recovery-unavailable"); }
@@ -17122,9 +17327,15 @@ export function createAcpChildTaskHost(options = {}) {
       "the child task needs reconciliation before its checkpoint can be accepted");
     if (sessionRetained) {
       if (claudeUsageLimit) return claudeUsageLimit;
-      if (verifiedEmptyReply && request) {
-        if (request.automaticEmptyAttempt) request.automaticEmptyAttempt.emptyPromptId = messageId;
-        else {
+      // A resumable adapter also recovers a follow-up whose partial reply ended in a settled
+      // provider failure. Without an observed reply, delivery stays uncertain.
+      const recoverablePartialFailure = request && replyObserved && isReconnectableFollowUp(request) &&
+        isSettledRetainedProviderFailure({ ...result.terminalSummary, sessionRetained: true,
+          sessionClosed: false, agentSignals: result.failureSignals });
+      if ((verifiedEmptyReply || recoverablePartialFailure) && request) {
+        if (request.automaticEmptyAttempt) {
+          if (verifiedEmptyReply) request.automaticEmptyAttempt.emptyPromptId = messageId;
+        } else {
           try { await scheduleEmptyResultFollowUp(childId, messageId, request); } catch {}
         }
       }
@@ -17404,8 +17615,9 @@ export function createAcpChildTaskHost(options = {}) {
           failureClass = confirmedReadOnlyFailureClass(result);
       }
       const failureStatus = failureChild?.status ?? null;
-      const uncertainTransportLoss = result.terminalSummary?.reason === "TRANSPORT_LOST" &&
-        !canSettlePromptTransportLoss(failureChild);
+      const terminalReason = result.terminalSummary?.reason;
+      const uncertainTransportLoss = terminalReason === "TRANSPORT_LOST" && !canSettlePromptTransportLoss(failureChild) ||
+        terminalReason === "TRANSPORT_WRITE_FAILED" && supportsSameSessionReconnect(adapters.get(request.agentKind));
       const uncertainBoundDelivery = ["UPDATE_BOUND_EXCEEDED", "EVIDENCE_BOUND_EXCEEDED"].includes(result.terminalSummary?.reason) &&
         (failureChild?.lastFailure?.promptMessageId !== messageId ||
           classifyDeliveryProof(failureChild, failurePromptFor(failureChild)) !== "observed");
@@ -17431,7 +17643,16 @@ export function createAcpChildTaskHost(options = {}) {
         result?.sessionRetained === true && result?.sessionClosed !== true &&
         !deliveryUnconfirmed && !reportedPreWriteRefusal && (proposed.localWrite === true || verifiedEmpty) &&
         !isOutputInvalidatedFailure({ lastFailure: { diagnostic: result?.terminalSummary } });
-      const settledTerminal = settledFailure || settledWriterFailure || (sameScopeRetainedFailure && verifiedEmpty);
+      const failureDiagnostic = failureChild?.lastFailure?.diagnostic;
+      const settledReconnectableFollowUp = isReconnectableFollowUp(request) && !deliveryUnconfirmed && !reportedPreWriteRefusal &&
+        (!proposed || sameScopeRetainedFailure) && !hasUnresolvedRecoveryEvidence(failureChild) &&
+        failureChild?.lastActivity?.stage === "failed-after-response" &&
+        failureChild.lastActivity.messageId === messageId && failureChild.lastFailure?.promptMessageId === messageId &&
+        classifyDeliveryProof(failureChild, failurePromptFor(failureChild)) === "observed" &&
+        (failureStatus === STATUS_FAILED && isSettledClosedEmptyReply(failureDiagnostic) ||
+          failureStatus === STATUS_RUNNING && isSettledRetainedProviderFailure(failureDiagnostic));
+      const settledTerminal = settledFailure || settledWriterFailure || settledReconnectableFollowUp ||
+        (sameScopeRetainedFailure && verifiedEmpty);
       const observedTerminal = settledTerminal || verifiedEmpty;
       if (proposed && !preWriteRefusal && !sameScopeRetainedFailure && (reportedPreWriteRefusal ||
           (result?.turnComplete !== true && !proposed.localWrite) || (problem != null && !settledTerminal))) {
@@ -18146,6 +18367,7 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function continueChild(adapter, request) {
+    request.liveFollowUp = true;
     if (draining) return refuseWhileDraining();
     if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) {
       return fail("the Codex turn grant or tool call was revoked before ACP dispatch", { delivery: "not-dispatched" });
@@ -29551,7 +29773,10 @@ export function createAcpChildTaskHost(options = {}) {
       void failFollowUpQueue(childId,
         "the child task was cancelled before this queued follow-up was dispatched").catch(() => {});
     }
-    if (stoppedRecovery || autoResume.status(childId)?.status === "recovered") {
+    // Do not stop a connection that a follow-up reconnect is already closing.
+    const reconnecting = followUpReconnects.get(childId);
+    if (reconnecting) await reconnecting.closed;
+    if (stoppedRecovery || reconnecting || autoResume.status(childId)?.status === "recovered") {
       // The recovery may have opened the session while the earlier read was
       // in progress. Inspect the current record after retiring its guard.
       try { child = withEffectiveAccess((await store.read({ childId })).child); }
