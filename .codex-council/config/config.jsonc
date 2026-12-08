@@ -85,35 +85,185 @@
 {
   "version": 2,
   "roles": {
+    // Diagnoses unknown causes and returns evidence; does not implement fixes.
     "investigator": {
+      "reuse-from": [
+        "planner",
+        "architect"
+      ],
       "quorum": 1,
-      "width": 1,
-      "seats": []
+      "width": 6,
+      "seats": [
+        {
+          "agent": "muse",
+          "model": "muse-wonder-1.0",
+          "reasoning-effort": "max",
+          "rank": 10
+        },
+        {
+          "agent": "claude-code",
+          "model": "sonnet",
+          "reasoning-effort": "high",
+          "rank": 30
+        },
+        {
+          "agent": "opencode",
+          "model": "opencode-go/glm-5.3-flash",
+          "reasoning-effort": "max",
+          "rank": 40
+        },
+        {
+          "agent": "pi",
+          "model": "deepseek/deepseek-flash",
+          "reasoning-effort": "max",
+          "rank": 50
+        }
+      ],
+      "parallel-agents": 4
     },
+    // Turns findings into a bounded plan; the critic reviews that plan.
     "planner": {
-      "quorum": 1,
-      "width": 3,
-      "seats": []
-    },
-    "critic": {
-      "quorum": 1,
-      "width": 2,
-      "seats": []
-    },
-    "architect": {
-      "quorum": 0,
-      "width": 2,
-      "seats": []
-    },
-    "workhorse": {
+      "reuse-from": [
+        "investigator",
+        "architect"
+      ],
       "quorum": 1,
       "width": 4,
-      "seats": []
+      "seats": [
+        {
+          "agent": "claude-code",
+          "model": "sonnet",
+          "reasoning-effort": "high",
+          "rank": 20
+        },
+        {
+          "agent": "claude-code",
+          "model": "opus",
+          "reasoning-effort": "high",
+          "rank": 30
+        },
+        {
+          "agent": "codex-acp",
+          "model": "gpt-6-astra",
+          "reasoning-effort": "medium",
+          "rank": 40
+        }
+      ],
+      "parallel-agents": 4
     },
+    // Judges investigations, plans and architecture; does not implement them.
+    "critic": {
+      "quorum": 1,
+      "width": 5,
+      "seats": [
+        {
+          "agent": "agy",
+          "model": "gemini-4-argon-high",
+          "reasoning-effort": "acp-effort-unavailable",
+          "rank": 20
+        },
+        {
+          "agent": "codex-acp",
+          "model": "gpt-6-astra",
+          "reasoning-effort": "medium",
+          "rank": 30
+        }
+      ],
+      "parallel-agents": 2
+    },
+    // Resolves design decisions when required; quorum 0 disables this phase.
+    "architect": {
+      "reuse-from": [
+        "investigator",
+        "planner"
+      ],
+      "quorum": 1,
+      "width": 4,
+      "seats": [
+        {
+          "agent": "claude-code",
+          "model": "opus",
+          "reasoning-effort": "high",
+          "rank": 20
+        },
+        {
+          "agent": "codex-acp",
+          "model": "gpt-6-astra",
+          "reasoning-effort": "medium",
+          "rank": 30
+        },
+        {
+          "agent": "claude-code",
+          "model": "claude-fable-5-1",
+          "reasoning-effort": "high",
+          "rank": 40
+        }
+      ],
+      "parallel-agents": 4
+    },
+    // Implements assigned slices through an admitted write route.
+    "workhorse": {
+      "quorum": 1,
+      "width": 10,
+      "seats": [
+        {
+          "agent": "claude-code",
+          "model": "haiku",
+          "reasoning-effort": "high",
+          "rank": 10
+        },
+        {
+          "agent": "grok-build",
+          "model": "grok-4.7-build-fast",
+          "reasoning-effort": "xhigh",
+          "rank": 20
+        },
+        {
+          "agent": "opencode",
+          "model": "opencode-go/deepseek-v4.1-flash",
+          "reasoning-effort": "max",
+          "rank": 30
+        },
+        {
+          "agent": "pi",
+          "model": "deepseek/deepseek-flash",
+          "reasoning-effort": "max",
+          "rank": 40
+        },
+        {
+          "agent": "codex-acp",
+          "model": "gpt-6-luna",
+          "reasoning-effort": "max",
+          "rank": 50
+        },
+        {
+          "agent": "opencode",
+          "model": "opencode-go/glm-5.3-flash",
+          "reasoning-effort": "max",
+          "rank": 60
+        }
+      ],
+      "parallel-agents": 4
+    },
+    // Reviews the implemented diff and verification evidence independently.
     "code-reviewer": {
       "quorum": 1,
-      "width": 2,
-      "seats": []
+      "width": 5,
+      "seats": [
+        {
+          "agent": "codex-acp",
+          "model": "gpt-6.1-sol",
+          "reasoning-effort": "max",
+          "rank": 20
+        },
+        {
+          "agent": "claude-code",
+          "model": "sonnet",
+          "reasoning-effort": "high",
+          "rank": 30
+        }
+      ],
+      "parallel-agents": 4
     }
   }
 }

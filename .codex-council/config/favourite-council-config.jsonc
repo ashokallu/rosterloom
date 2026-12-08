@@ -1,0 +1,434 @@
+{
+  "version": 1,
+  "configs": [
+    [
+      "muse",
+      {
+        "modelId": "muse-wonder-1.0",
+        "effortId": "high",
+        "catalogRevision": "a554d07ca4568ac8d0a7cad5b07036e2b25b106b28d32d44273a849a39df6745",
+        "runtimeRevision": "0b911dafd76353dafe0ba8834b380907ef2cee7c16e467dbec87b6619d638433",
+        "access": {
+          "mode": "trusted-full-host",
+          "target": "isolated-worktree"
+        },
+        "alternatives": [
+          {
+            "modelId": "muse-ember-1.1",
+            "effortId": "max",
+            "catalogRevision": "a554d07ca4568ac8d0a7cad5b07036e2b25b106b28d32d44273a849a39df6745",
+            "runtimeRevision": "0b911dafd76353dafe0ba8834b380907ef2cee7c16e467dbec87b6619d638433",
+            "access": {
+              "mode": "sandboxed",
+              "target": "current-branch"
+            }
+          }
+        ]
+      }
+    ],
+    [
+      "codex-acp",
+      {
+        "modelId": "gpt-6.2-sol",
+        "effortId": "xhigh",
+        "catalogRevision": "2e7efdf62e334739022781d7d364b2e53822e27e2eb3627fd2c042db1fef281d",
+        "runtimeRevision": "db504297506d9578a1074d8caf0302e6948a0872cf4f32f02775a3aa9148d3a3",
+        "access": {
+          "mode": "sandboxed",
+          "target": "read-only"
+        },
+        "alternatives": [
+          {
+            "modelId": "gpt-6.2-astra",
+            "effortId": "medium",
+            "catalogRevision": "2e7efdf62e334739022781d7d364b2e53822e27e2eb3627fd2c042db1fef281d",
+            "runtimeRevision": "db504297506d9578a1074d8caf0302e6948a0872cf4f32f02775a3aa9148d3a3",
+            "access": {
+              "mode": "trusted-full-host",
+              "target": "current-branch"
+            }
+          }
+        ]
+      }
+    ],
+    [
+      "claude-code",
+      {
+        "modelId": "sonnet",
+        "effortId": "high",
+        "catalogRevision": "16c53795efa82e4cf56438c077c30d4dbdb42c648a5de8642706c04f40f7d9aa",
+        "runtimeRevision": "f1749aa7c5728ea3af11e4e9dc2311ff4c9a1dd940b95a3978ce259fbd4e6289",
+        "access": {
+          "mode": "trusted-full-host",
+          "target": "isolated-worktree"
+        },
+        "alternatives": [
+          {
+            "modelId": "opus",
+            "effortId": "high",
+            "catalogRevision": "16c53795efa82e4cf56438c077c30d4dbdb42c648a5de8642706c04f40f7d9aa",
+            "runtimeRevision": "f1749aa7c5728ea3af11e4e9dc2311ff4c9a1dd940b95a3978ce259fbd4e6289",
+            "access": {
+              "mode": "sandboxed",
+              "target": "current-branch"
+            }
+          },
+          {
+            "modelId": "haiku",
+            "effortId": "xhigh",
+            "catalogRevision": "16c53795efa82e4cf56438c077c30d4dbdb42c648a5de8642706c04f40f7d9aa",
+            "runtimeRevision": "f1749aa7c5728ea3af11e4e9dc2311ff4c9a1dd940b95a3978ce259fbd4e6289",
+            "access": {
+              "mode": "trusted-full-host",
+              "target": "isolated-worktree"
+            }
+          },
+          {
+            "modelId": "fable",
+            "effortId": "medium",
+            "catalogRevision": "16c53795efa82e4cf56438c077c30d4dbdb42c648a5de8642706c04f40f7d9aa",
+            "runtimeRevision": "f1749aa7c5728ea3af11e4e9dc2311ff4c9a1dd940b95a3978ce259fbd4e6289",
+            "access": {
+              "mode": "trusted-full-host",
+              "target": "current-branch"
+            }
+          }
+        ]
+      }
+    ],
+    [
+      "agy",
+      {
+        "modelId": "gemini-pro-orchestrator-neon",
+        "effortId": "default",
+        "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
+        "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+        "access": {
+          "mode": "sandboxed",
+          "target": "current-branch"
+        },
+        "alternatives": [
+          {
+            "modelId": "gemini-pro-orchestrator",
+            "effortId": "default",
+            "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
+            "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+            "access": {
+              "mode": "sandboxed",
+              "target": "current-branch"
+            }
+          },
+          {
+            "modelId": "gemini-4-hydrogen",
+            "effortId": "high",
+            "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
+            "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+            "access": {
+              "mode": "trusted-full-host",
+              "target": "current-branch"
+            }
+          },
+          {
+            "modelId": "gemini-4-neon",
+            "effortId": "high",
+            "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
+            "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+            "access": {
+              "mode": "sandboxed",
+              "target": "current-branch"
+            }
+          },
+          {
+            "modelId": "gemini-4-carbon",
+            "effortId": "high",
+            "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
+            "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+            "access": {
+              "mode": "sandboxed",
+              "target": "current-branch"
+            }
+          }
+        ]
+      }
+    ],
+    [
+      "grok-build",
+      {
+        "modelId": "grok-4.7",
+        "effortId": "xhigh",
+        "catalogRevision": "2f223dd953692108dd5358ceac8a79ece6e72ff5752a62eef0a5599c511dc2d5",
+        "runtimeRevision": "912c534e71759e6adf2bcb49de5f825591a376aa6792a770e7a479d3f31f4489",
+        "access": {
+          "mode": "sandboxed",
+          "target": "current-branch"
+        },
+        "alternatives": [
+          {
+            "modelId": "grok-4.7-build-fast",
+            "effortId": "xhigh",
+            "catalogRevision": "2f223dd953692108dd5358ceac8a79ece6e72ff5752a62eef0a5599c511dc2d5",
+            "runtimeRevision": "912c534e71759e6adf2bcb49de5f825591a376aa6792a770e7a479d3f31f4489",
+            "access": {
+              "mode": "sandboxed",
+              "target": "current-branch"
+            }
+          }
+        ]
+      }
+    ]
+  ],
+  "preferences": {
+    "version": 1,
+    "revision": "c465c1944b2857bb92b36dc69673de6652b52deb3dc75750846d8e6bae36f76d",
+    "parallelAgents": {
+      "investigator": 4,
+      "planner": 4,
+      "critic": 2,
+      "architect": 4,
+      "workhorse": 4,
+      "code-reviewer": 4
+    },
+    "rankWorkhorses": false,
+    "newPlanningTask": false,
+    "mainRoles": [],
+    "selectedMembers": {
+      "investigator": [
+        {
+          "kind": "claude-code",
+          "modelId": "sonnet",
+          "effortId": "high"
+        },
+        {
+          "kind": "claude-code",
+          "modelId": "haiku",
+          "effortId": "xhigh"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-hydrogen",
+          "effortId": "high"
+        },
+        {
+          "kind": "muse",
+          "modelId": "muse-ember-1.1",
+          "effortId": "max"
+        },
+        {
+          "kind": "claude-code",
+          "modelId": "fable",
+          "effortId": "medium"
+        },
+        {
+          "kind": "grok-build",
+          "modelId": "grok-4.7",
+          "effortId": "xhigh"
+        },
+        {
+          "kind": "grok-build",
+          "modelId": "grok-4.7-build-fast",
+          "effortId": "xhigh"
+        }
+      ],
+      "planner": [
+        {
+          "kind": "claude-code",
+          "modelId": "fable",
+          "effortId": "medium"
+        },
+        {
+          "kind": "claude-code",
+          "modelId": "opus",
+          "effortId": "high"
+        },
+        {
+          "kind": "codex-acp",
+          "modelId": "gpt-6.2-sol",
+          "effortId": "xhigh"
+        },
+        {
+          "kind": "codex-acp",
+          "modelId": "gpt-6.2-astra",
+          "effortId": "medium"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-pro-orchestrator-neon",
+          "effortId": "default"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-pro-orchestrator",
+          "effortId": "default"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-hydrogen",
+          "effortId": "high"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-neon",
+          "effortId": "high"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-carbon",
+          "effortId": "high"
+        }
+      ],
+      "critic": [
+        {
+          "kind": "claude-code",
+          "modelId": "fable",
+          "effortId": "medium"
+        },
+        {
+          "kind": "codex-acp",
+          "modelId": "gpt-6.2-astra",
+          "effortId": "medium"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-carbon",
+          "effortId": "high"
+        }
+      ],
+      "architect": [
+        {
+          "kind": "claude-code",
+          "modelId": "fable",
+          "effortId": "medium"
+        },
+        {
+          "kind": "claude-code",
+          "modelId": "opus",
+          "effortId": "high"
+        },
+        {
+          "kind": "codex-acp",
+          "modelId": "gpt-6.2-sol",
+          "effortId": "xhigh"
+        },
+        {
+          "kind": "codex-acp",
+          "modelId": "gpt-6.2-astra",
+          "effortId": "medium"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-pro-orchestrator-neon",
+          "effortId": "default"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-pro-orchestrator",
+          "effortId": "default"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-hydrogen",
+          "effortId": "high"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-neon",
+          "effortId": "high"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-carbon",
+          "effortId": "high"
+        }
+      ],
+      "workhorse": [
+        {
+          "kind": "claude-code",
+          "modelId": "sonnet",
+          "effortId": "high"
+        },
+        {
+          "kind": "claude-code",
+          "modelId": "haiku",
+          "effortId": "xhigh"
+        },
+        {
+          "kind": "muse",
+          "modelId": "muse-ember-1.1",
+          "effortId": "max"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-hydrogen",
+          "effortId": "high"
+        },
+        {
+          "kind": "claude-code",
+          "modelId": "fable",
+          "effortId": "medium"
+        },
+        {
+          "kind": "grok-build",
+          "modelId": "grok-4.7-build-fast",
+          "effortId": "xhigh"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-pro-orchestrator-neon",
+          "effortId": "default"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-pro-orchestrator",
+          "effortId": "default"
+        },
+        {
+          "kind": "grok-build",
+          "modelId": "grok-4.7",
+          "effortId": "xhigh"
+        }
+      ],
+      "code-reviewer": [
+        {
+          "kind": "codex-acp",
+          "modelId": "gpt-6.2-sol",
+          "effortId": "xhigh"
+        },
+        {
+          "kind": "claude-code",
+          "modelId": "fable",
+          "effortId": "medium"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-pro-orchestrator-neon",
+          "effortId": "default"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-carbon",
+          "effortId": "high"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-4-neon",
+          "effortId": "high"
+        },
+        {
+          "kind": "agy",
+          "modelId": "gemini-pro-orchestrator",
+          "effortId": "default"
+        },
+        {
+          "kind": "claude-code",
+          "modelId": "opus",
+          "effortId": "high"
+        },
+        {
+          "kind": "codex-acp",
+          "modelId": "gpt-6.2-astra",
+          "effortId": "medium"
+        }
+      ]
+    }
+  }
+}
