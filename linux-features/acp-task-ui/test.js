@@ -13437,6 +13437,99 @@ test("automatic plan approval defaults off, reaches the next Send and is not sav
   } finally { keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; }); }
 });
 
+test("a project favourite copied from another project is rebound to the current policy before Send", async () => {
+  const keys = ['document', '__codexLinuxAcpTaskUiBridge', 'localStorage'], saved = keys.map(key => globalThis[key]);
+  const { document, Element } = fakePickerDocument(), storage = new Map();
+  globalThis.document = document;
+  globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  const exported = 'a'.repeat(64), current = 'b'.repeat(64);
+  const roles = ['investigator', 'planner', 'architect', 'workhorse', 'critic', 'code-reviewer'];
+  const agent = { kind: 'muse', label: 'Muse', eligible: true, status: 'ready', catalogRevision: current, runtimeRevision: current,
+    modelOptions: [{ id: 'model', label: 'Model', effortOptions: [{ id: 'high', label: 'High' }] }] };
+  const member = { kind: 'muse', modelId: 'model', effortId: 'high' };
+  const preset = { version: 1,
+    configs: [['muse', { modelId: 'model', effortId: 'high', catalogRevision: exported, runtimeRevision: exported }]],
+    preferences: { version: 1, revision: exported, rankWorkhorses: false, newPlanningTask: false,
+      parallelAgents: Object.fromEntries(roles.map(role => [role, role === 'investigator' ? 2 : 0])),
+      selectedMembers: Object.fromEntries(roles.map(role => [role, role === 'investigator' ? [member] : []])) } };
+  let submitted, policyReads = 0;
+  globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), agents: [agent], eligibleAgents: [agent], agentInventoryReady: true,
+    projectCouncilFavourite: async () => ({ preset: JSON.parse(JSON.stringify(preset)) }),
+    loadCouncilDefaults: async () => { policyReads++; return { loaded: true, defaults: [],
+      turnPolicy: { revision: current, roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 2, parallelAgents: 1 }])) } }; },
+    prepareGrant: async params => { submitted = JSON.parse(JSON.stringify(params)); return { prepared: true, intentId: 'copied-intent' }; },
+    grantCommit: async params => ({ committed: true, threadId: params.threadId, turnId: params.turnId }), abortGrant: async () => {} };
+  const picker = acpTurnPickerFactory(), mount = new Element('div');
+  const button = name => findNode(mount, node => node.tagName === 'button' && node.textContent === name);
+  try {
+    picker.Entry({ jsx: (_, props) => props, taskId: 'copied-favourite', projectRoot: '/work/destination', submitKey: () => {} }).ref(mount);
+    await settlePicker(); button('Use favourite').fire('click'); await settlePicker(); await settlePicker();
+    assert.ok(policyReads > 0, 'the destination policy is read');
+    assert.match(mount.textContent, /Lowered to this project's limits: Investigator 2 to 1/);
+    assert.doesNotMatch(mount.textContent, /Saved role policy changed/);
+    await picker.wrap(async () => ({ threadId: 'copied-favourite', turnId: 'turn' }), 'copied-favourite')();
+    assert.equal(submitted.councilPreferences.revision, current);
+    assert.equal(submitted.councilPreferences.parallelAgents.investigator, 1);
+    assert.deepEqual(submitted.councilPreferences.selectedMembers.investigator, [member]);
+    assert.deepEqual(submitted.agentConfigs.map(config => [config.catalogRevision, config.runtimeRevision]), [[current, current]]);
+  } finally { keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; }); }
+});
+
+test("a project favourite omits agents the destination does not enable and keeps newer drafts", async () => {
+  const keys = ['document', '__codexLinuxAcpTaskUiBridge', 'localStorage'], saved = keys.map(key => globalThis[key]);
+  const { document, Element } = fakePickerDocument(), storage = new Map();
+  globalThis.document = document;
+  globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  const revision = 'a'.repeat(64);
+  const roles = ['investigator', 'planner', 'architect', 'workhorse', 'critic', 'code-reviewer'];
+  const agent = { kind: 'muse', label: 'Muse', eligible: true, status: 'ready', catalogRevision: revision, runtimeRevision: revision,
+    modelOptions: [{ id: 'model', label: 'Model', effortOptions: [{ id: 'high', label: 'High' }] }] };
+  const choice = { modelId: 'model', effortId: 'high', catalogRevision: revision, runtimeRevision: revision };
+  const member = kind => ({ kind, modelId: 'model', effortId: 'high' });
+  const favourite = (kinds, members) => ({ version: 1, configs: kinds.map(kind => [kind, choice]),
+    preferences: { version: 1, revision, rankWorkhorses: false, newPlanningTask: false,
+      parallelAgents: Object.fromEntries(roles.map(role => [role, members[role] ? 1 : 0])),
+      selectedMembers: Object.fromEntries(roles.map(role => [role, (members[role] || []).map(member)])) } });
+  const mixed = favourite(['muse', 'deepseek', 'pi'], { investigator: ['muse', 'deepseek'], workhorse: ['pi'] });
+  const excluded = favourite(['deepseek', 'pi'], { investigator: ['deepseek'] });
+  const original = JSON.stringify(mixed), states = { muse: 'enabled', deepseek: 'disabled', pi: 'paused' };
+  let preset = mixed, gate = null, release, submitted, writes = 0;
+  const host = { ...fakePlanApprovalBridge(), agents: [agent], eligibleAgents: [agent], agentInventoryReady: true, agentStates: states,
+    readProjectAgentSettings: async () => { if (gate) await gate; return { agentStates: states }; },
+    projectCouncilFavourite: async params => { if (params.preset !== undefined) writes++; return { preset }; },
+    loadCouncilDefaults: async () => ({ loaded: true, defaults: [],
+      turnPolicy: { revision, roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 2, parallelAgents: 1 }])) } }),
+    prepareGrant: async params => { submitted = JSON.parse(JSON.stringify(params)); return { prepared: true, intentId: 'filtered-intent' }; },
+    grantCommit: async params => ({ committed: true, threadId: params.threadId, turnId: params.turnId }), abortGrant: async () => {} };
+  globalThis.__codexLinuxAcpTaskUiBridge = host;
+  const picker = acpTurnPickerFactory(), mount = new Element('div');
+  const button = name => findNode(mount, node => node.tagName === 'button' && node.textContent === name);
+  const labelled = name => findNode(mount, node => node.attributes?.['aria-label'] === name);
+  const use = async () => { button('Use favourite').fire('click'); await settlePicker(); await settlePicker(); };
+  try {
+    picker.Entry({ jsx: (_, props) => props, taskId: 'filtered-favourite', projectRoot: '/work/destination', submitKey: () => {} }).ref(mount);
+    await settlePicker(); await use();
+    assert.match(mount.textContent, /Skipped agents not enabled here: deepseek, pi/i);
+    preset = excluded; await use();
+    assert.match(mount.textContent, /No agent in the project favourite is enabled.*Current choices were kept/);
+    await picker.wrap(async () => ({ threadId: 'filtered-favourite', turnId: 'turn' }), 'filtered-favourite')();
+    assert.deepEqual(submitted.agentConfigs.map(config => config.kind), ['muse']);
+    assert.deepEqual(submitted.councilPreferences.selectedMembers.investigator, [member('muse')]);
+    assert.deepEqual(submitted.councilPreferences.selectedMembers.workhorse, []);
+    assert.equal(submitted.councilPreferences.parallelAgents.investigator, 1);
+    assert.equal(submitted.councilPreferences.parallelAgents.workhorse, 0);
+    assert.equal(JSON.stringify(mixed), original);
+    assert.equal(writes, 0);
+    // A role edit made while inventory is loading wins over the late favourite.
+    preset = mixed; host.agentStates = null; gate = new Promise(resolve => { release = resolve; });
+    await use();
+    const count = labelled('Investigator parallel agents'); count.value = '0'; count.fire('change');
+    host.agentStates = states; release(); await settlePicker(); await settlePicker();
+    assert.match(mount.textContent, /Council choices changed while loading/);
+    assert.equal(labelled('Use Investigator role').checked, false);
+  } finally { keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; }); }
+});
+
 test("host recovery and a newer panel choice are reflected during Send", async () => {
   for (const phase of ['before-send', 'during-commit', 'other-panel-check']) {
     const keys = ['document', '__codexLinuxAcpTaskUiBridge', 'localStorage'], saved = keys.map(key => globalThis[key]);

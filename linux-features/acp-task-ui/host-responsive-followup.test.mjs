@@ -1684,7 +1684,7 @@ test("the real native tool path returns accepted for an idle follow-up", async (
 });
 
 
-test("a writable current-branch owner follow-up returns accepted with its fence held", async (t) => {
+test("a writable current-branch follow-up after a commit keeps the same session and its fence", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "acp-responsive-writer-"));
   execFileSync("git", ["-C", root, "init", "-q", "-b", "main"]);
   execFileSync("git", ["-C", root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -1711,6 +1711,7 @@ test("a writable current-branch owner follow-up returns accepted with its fence 
     sendMessage: async request => {
       const turn = { text: request.text, release: null };
       turn.gate = new Promise(resolve => { turn.release = resolve; });
+      assert.equal((await request.verifyCurrentCheckout()).headCommit, head);
       turns.push(turn);
       await request.onLocalWrite({ method: "session/prompt", completed: true,
         requestId: turns.length, observedAt: new Date().toISOString() });
@@ -1722,8 +1723,8 @@ test("a writable current-branch owner follow-up returns accepted with its fence 
     cancel: async request => ({ cancelled: true, reconciled: true, jobId: request.jobId, descendants: [] }),
     shutdown: async () => ({ confirmedEmpty: true }),
   });
-  host.registerCheckoutWriterProver("test-agent", async () => ({ verified: true,
-    writerId: "fixture-writer", checkoutPath: root, headCommit: head }));
+  host.registerCheckoutWriterProver("test-agent", async ({ checkout }) => ({ verified: true,
+    writerId: "fixture-writer", checkoutPath: root, headCommit: checkout.head }));
   const threadId = "writer-parent";
   const writerConfig = { ...config, targetMode: "current-branch" };
   const selection = { conversationId: threadId, agentKinds: ["test-agent"],
@@ -1747,6 +1748,9 @@ test("a writable current-branch owner follow-up returns accepted with its fence 
   assert.equal(initial.ok, true, initial.error);
   const childId = initial.json.childId;
   assert.equal(initial.json.status, "running");
+  execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+    "commit", "--allow-empty", "-m", "Advance current branch"], { cwd: root, stdio: "ignore" });
+  assert.notEqual(execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(), head);
   const follow = { ...base, childId, message: "writer accepted follow-up" };
   const followGrant = await host.commitOwnerDirectSend(follow);
   assert.equal(followGrant.ok, true, followGrant.error);
@@ -1764,6 +1768,16 @@ test("a writable current-branch owner follow-up returns accepted with its fence 
     const read = await host.read({ conversationId: threadId, childId });
     return read.json?.child?.lastActivity?.stage === "complete";
   }, "the writable accepted follow-up did not settle");
+  execFileSync("git", ["switch", "-c", "different-branch"], { cwd: root, stdio: "ignore" });
+  const switched = { ...follow, message: "Follow-up on a different branch" };
+  const switchedGrant = await host.commitOwnerDirectSend(switched);
+  assert.equal(switchedGrant.ok, true, switchedGrant.error);
+  const callsBeforeRefusal = turns.length;
+  const refused = await host.send({ ...switched, ownerDirectToken: switchedGrant.json.ownerDirectToken });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.delivery, "not-dispatched");
+  assert.equal(turns.length, callsBeforeRefusal);
+
 });
 
 

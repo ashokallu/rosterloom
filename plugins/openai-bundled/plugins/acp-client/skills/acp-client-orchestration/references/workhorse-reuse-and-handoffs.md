@@ -12,6 +12,10 @@ assignment. A new assignment, stale workspace, or cold or unknown prompt cache
 does not by itself require a new provider session. Create one only when the
 owner requests it or no suitable supported existing session can take the work.
 
+For an open session granted edits in the current checkout, reuse it after a
+commit on the same branch. Send the next assignment to the existing child once
+its previous prompt has settled. The agent already sees the live checkout.
+
 Before resuming an isolated workhorse or sending it another assignment,
 check the exact session's eligibility, activity, prior delivery, and checkout
 against the committed source tip. Use the

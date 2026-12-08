@@ -31,19 +31,15 @@ test('resume preflight observes the current checkout without running Git for an 
   await writeFile(path.join(repo, 'file'), 'second');
   git('add', 'file');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'second');
-  // Forward history is accepted: the only Git probe is the ancestry check for
-  // the moved HEAD, and the recorded commit is its ancestor.
+  // A commit on the recorded branch keeps the checkout eligible.
   assert.equal(await inspect(), null);
   git('checkout', '--orphan', 'other');
   await writeFile(path.join(repo, 'file'), 'unrelated');
   git('add', 'file');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'unrelated');
-  // A rewritten history is refused by the read hint as well as by the resume
-  // itself. The hint learns the current HEAD from plain files and asks Git for
-  // one ancestry question, never for a full checkout inspection.
-  assert.equal(await inspect(), 'checkout-unavailable');
-  // The ancestry answer is cached per recorded/current commit pair.
-  assert.equal(await inspect(), 'checkout-unavailable');
+  // The checkout is still present, but its named branch changed.
+  assert.equal(await inspect(), 'checkout-changed');
+  assert.equal(await inspect(), 'checkout-changed');
   // A replaced Git entry is visible without Git and is a changed checkout.
   await rm(path.join(repo, '.git'), { recursive: true, force: true });
   await writeFile(path.join(repo, '.git'), 'gitdir: /somewhere/else\n');

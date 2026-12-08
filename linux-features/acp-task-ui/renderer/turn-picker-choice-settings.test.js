@@ -225,6 +225,7 @@ function fixture({ agents = [codexAgent()], models = [], decisions = [], host = 
 test("usage limits are checked only on a click for the chosen provider", async () => {
   const checked = [];
   const f = fixture({ host: {
+    agentStates: { "claude-code": "enabled", agy: "enabled", muse: "enabled", "grok-build": "enabled" },
     async checkProviderUsage({ kind }) {
       checked.push(kind);
       return { ok: true, json: { limits: [{ label: "Gemini Pro", usedPercent: 25 }] } };
@@ -249,6 +250,26 @@ test("usage limits are checked only on a click for the chosen provider", async (
   f.byFocus("muse:check-usage").click();
   await f.settle();
   assert.deepEqual(checked, ["agy", "muse"]);
+  assert.ok(f.byFocus("grok-build:check-usage"));
+  f.byFocus("grok-build:check-usage").click();
+  await f.settle();
+  assert.deepEqual(checked, ["agy", "muse", "grok-build"]);
+});
+
+test("usage limits show only providers enabled in the project", async () => {
+  const f = fixture({ host: {
+    agentStates: { "claude-code": "enabled", "grok-build": "enabled", agy: "paused" },
+    async checkProviderUsage() { throw new Error("Usage should not be checked during rendering"); },
+  } });
+  await f.settle();
+  assert.ok(f.byFocus("claude-code:check-usage"));
+  assert.ok(f.byFocus("grok-build:check-usage"));
+  assert.ok(!f.byFocus("agy:check-usage"));
+  assert.ok(!f.byFocus("muse:check-usage"));
+
+  const empty = fixture({ host: { agentStates: { "grok-build": "disabled" }, async checkProviderUsage() {} } });
+  await empty.settle();
+  assert.ok(!empty.byFocus("usage-limits-toggle"));
 });
 
 test("confirmed projectless scope clears a stale ACP project", async () => {

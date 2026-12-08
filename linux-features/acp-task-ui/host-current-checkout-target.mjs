@@ -77,18 +77,26 @@ async function assertCheckoutAliases(checkoutPath, gitCommonDirectory) {
   if (gitCommonDirectory !== null) await walk(gitCommonDirectory, true);
 }
 
+function checkoutIncarnation(rootBirth, gitBirth) {
+  return rootBirth > 0n && gitBirth > 0n ? `${rootBirth}:${gitBirth}` : null;
+}
+
 export async function inspectCurrentCheckout({ checkoutPath, headCommit, writerId }, { trustedFullHost = false } = {}) {
   if (!HEAD.test(headCommit ?? '') || typeof writerId !== 'string' || !writerId ||
       writerId.length > 256 || /[\0\r\n]/.test(writerId)) throw Error('CURRENT_CHECKOUT_PROOF_INVALID');
   const root = await openVerifiedRoot(checkoutPath);
-  let rootIdentity;
-  try { rootIdentity = root.identity; } finally { await root.handle.close(); }
+  let rootIdentity, rootBirth;
+  try { rootIdentity = root.identity; rootBirth = (await root.handle.stat({ bigint: true })).birthtimeNs; }
+  finally { await root.handle.close(); }
   const dotGit = path.join(checkoutPath, '.git'), gitEntry = await lstat(dotGit, { bigint: true });
   if (gitEntry.isSymbolicLink() || !(gitEntry.isDirectory() || gitEntry.isFile()) ||
       gitEntry.isFile() && (gitEntry.nlink !== 1n || gitEntry.size > 16384n)) throw Error('CURRENT_CHECKOUT_GIT_ENTRY_INVALID');
   const gitEntrySha256 = gitEntry.isFile() ? await gitFileDigest(dotGit, gitEntry) : null;
   const run = async (...args) => (await isolatedGit(checkoutPath, args)).stdout.trim();
   const actualHead = await run('rev-parse', '--verify', 'HEAD^{commit}');
+  const readBranch = () => run('rev-parse', '--symbolic-full-name', 'HEAD');
+  const symbolicHead = await readBranch();
+  const branchRef = symbolicHead.startsWith('refs/heads/') ? symbolicHead : null;
   const gitDirectory = await run('rev-parse', '--path-format=absolute', '--git-dir');
   const gitCommonDirectory = await run('rev-parse', '--path-format=absolute', '--git-common-dir');
   if (actualHead !== headCommit) throw Error('CURRENT_CHECKOUT_HEAD_CHANGED');
@@ -107,13 +115,19 @@ export async function inspectCurrentCheckout({ checkoutPath, headCommit, writerI
   // unrelated build-cache hard links must not prevent their launch.
   if (trustedFullHost !== true) await assertCheckoutAliases(checkoutPath, gitCommonDirectory);
   const afterRoot = await openVerifiedRoot(checkoutPath);
-  try { if (afterRoot.identity !== rootIdentity) throw Error('CURRENT_CHECKOUT_ROOT_CHANGED'); }
+  try {
+    if (afterRoot.identity !== rootIdentity || (await afterRoot.handle.stat({ bigint: true })).birthtimeNs !== rootBirth)
+      throw Error('CURRENT_CHECKOUT_ROOT_CHANGED');
+  }
   finally { await afterRoot.handle.close(); }
-  if (identity(await lstat(dotGit, { bigint: true })) !== identity(gitEntry) ||
+  const afterGitEntry = await lstat(dotGit, { bigint: true });
+  if (identity(afterGitEntry) !== identity(gitEntry) || afterGitEntry.birthtimeNs !== gitEntry.birthtimeNs ||
       gitEntrySha256 !== (gitEntry.isFile() ? await gitFileDigest(dotGit, gitEntry) : null) ||
+      await readBranch() !== symbolicHead ||
       await run('rev-parse', '--verify', 'HEAD^{commit}') !== headCommit)
     throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
-  return Object.freeze({ writerId, checkoutPath, headCommit, rootIdentity,
+  return Object.freeze({ writerId, checkoutPath, headCommit, branchRef, rootIdentity,
+    checkoutIncarnation: checkoutIncarnation(rootBirth, gitEntry.birthtimeNs),
     gitEntryIdentity: identity(gitEntry), gitEntrySha256, gitDirectory, gitDirectoryIdentity,
     gitCommonDirectory, gitCommonIdentity, linkedWorktree: gitEntry.isFile() });
 }
@@ -122,11 +136,9 @@ export async function inspectCurrentCheckout({ checkoutPath, headCommit, writerI
 // child repeatedly, and a repository inspection costs a process per question.
 // This observation binds the checkout root and its Git entry, so a replaced
 // checkout is still visible. It also reads the current HEAD through plain
-// files (HEAD, the loose ref, then packed-refs), so a moved HEAD is visible
-// without starting a Git process. It still cannot prove history: a caller that
-// observes a moved HEAD asks probeRecordedCheckoutHistory for the ancestry,
-// and only that probe runs Git. Both the observation and the probe are
-// provider-free filesystem work.
+// files (HEAD, the loose ref, then packed-refs), so branch and HEAD changes
+// are visible without starting a Git process. Explicit workspace bindings
+// can separately ask probeRecordedCheckoutHistory to verify ancestry.
 const MAX_GIT_REF_BYTES = 4096;
 const MAX_PACKED_REFS_BYTES = 64 * 1024;
 // The observation is a status hint; a cache is bounded like the journal pages
@@ -162,49 +174,52 @@ async function readBoundedRegularFile(file, maxBytes) {
   finally { if (handle) await handle.close(); }
 }
 
-async function observeHeadCommit(dotGit, gitEntry) {
+async function observeHead(dotGit, gitEntry) {
   // A linked worktree's .git is a pointer file; resolving its gitdir here would
   // add a second path trust decision to a status hint. Leave it unobserved.
-  if (!gitEntry.isDirectory()) return null;
+  if (!gitEntry.isDirectory()) return { headCommit: null };
   const head = await readBoundedRegularFile(path.join(dotGit, 'HEAD'), MAX_GIT_REF_BYTES);
-  if (head === null) return null;
+  if (head === null) return { headCommit: null };
   const value = head.trim();
-  if (HEAD.test(value)) return value;
+  if (HEAD.test(value)) return { headCommit: value, branchRef: null };
   const match = /^ref:\s*(refs\/[A-Za-z0-9._/-]{1,1023})$/u.exec(value);
-  if (!match || match[1].split('/').some(part => !part || part === '.' || part === '..')) return null;
+  if (!match || match[1].split('/').some(part => !part || part === '.' || part === '..')) return { headCommit: null };
   const ref = match[1];
+  const branchRef = ref.startsWith('refs/heads/') ? ref : undefined;
   const refFile = path.join(dotGit, ...ref.split('/'));
-  if (path.relative(dotGit, refFile).startsWith('..')) return null;
+  if (path.relative(dotGit, refFile).startsWith('..')) return { headCommit: null };
   const loose = await readBoundedRegularFile(refFile, MAX_GIT_REF_BYTES);
-  if (loose !== null && HEAD.test(loose.trim())) return loose.trim();
+  if (loose !== null && HEAD.test(loose.trim())) return { headCommit: loose.trim(), branchRef };
   // A packed ref is still a plain file. Read it bounded and only accept the
   // exact named ref, so a crafted line cannot redirect the observation.
   const packed = await readBoundedRegularFile(path.join(dotGit, 'packed-refs'), MAX_PACKED_REFS_BYTES);
-  if (packed === null) return null;
+  if (packed === null) return { headCommit: null, branchRef };
   for (const line of packed.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('^')) continue;
     const space = trimmed.indexOf(' ');
     if (space <= 0) continue;
     const hash = trimmed.slice(0, space), name = trimmed.slice(space + 1).trim();
-    if (name === ref && HEAD.test(hash)) return hash;
+    if (name === ref && HEAD.test(hash)) return { headCommit: hash, branchRef };
   }
-  return null;
+  return { headCommit: null, branchRef };
 }
 
 export async function observeCheckoutIdentity(checkoutPath) {
   if (!safePath(checkoutPath)) throw Error('CURRENT_CHECKOUT_GIT_PATH_INVALID');
   const root = await openVerifiedRoot(checkoutPath);
-  let rootIdentity;
-  try { rootIdentity = root.identity; } finally { await root.handle.close(); }
+  let rootIdentity, rootBirth;
+  try { rootIdentity = root.identity; rootBirth = (await root.handle.stat({ bigint: true })).birthtimeNs; }
+  finally { await root.handle.close(); }
   const dotGit = path.join(checkoutPath, '.git');
   const gitEntry = await lstat(dotGit, { bigint: true });
   if (gitEntry.isSymbolicLink() || !(gitEntry.isDirectory() || gitEntry.isFile()) ||
       gitEntry.isFile() && (gitEntry.nlink !== 1n || gitEntry.size > 16384n)) throw Error('CURRENT_CHECKOUT_GIT_ENTRY_INVALID');
   const gitEntrySha256 = gitEntry.isFile() ? await gitFileDigest(dotGit, gitEntry) : null;
-  const headCommit = gitEntry.isFile() ? null : await observeHeadCommit(dotGit, gitEntry);
+  const head = await observeHead(dotGit, gitEntry);
   return Object.freeze({ checkoutPath, rootIdentity, gitEntryIdentity: identity(gitEntry),
-    gitEntrySha256, linkedWorktree: gitEntry.isFile(), headCommit });
+    gitEntrySha256, linkedWorktree: gitEntry.isFile(), ...head,
+    checkoutIncarnation: checkoutIncarnation(rootBirth, gitEntry.birthtimeNs) });
 }
 
 // History probe for a moved HEAD. The caller runs this only when its observed

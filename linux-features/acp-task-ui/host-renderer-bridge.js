@@ -997,6 +997,16 @@ return row&&row.eligible?{refreshed:true,kind:kind}:bridgeError(row&&row.reason|
 },function(error){return epoch!==acpStartupEpoch?{superseded:true,kind:kind}:bridgeError(describe(error));}).then(function(result){if(modelRefreshes[kind]===pending){delete modelRefreshes[kind];delete modelRefreshKeys[kind];delete modelRefreshModes[kind];}if(forSend)scheduleStartupCatalogs([]);return result;});
 modelRefreshes[kind]=pending;modelRefreshKeys[kind]=forSend?"send":"retry";modelRefreshModes[kind]="automatic";return pending;
 },
+readProjectAgentSettings:function(payload){
+var projectRoot=firstText(payload&&payload.projectRoot);
+if(projectRoot===null||projectRoot.length>4096||projectRoot.charAt(0)!=="/"||/[\\0\\r\\n]/.test(projectRoot))return Promise.resolve(bridgeError("ACP agent settings need a project"));
+return call("eligibleAgents",{projectRoot:projectRoot,projectAgentSettingsOnly:true}).then(function(result){
+if(!result.ok)return bridgeError(result.error);
+if(result.json?.agentConfigInvalid===true)return bridgeError(invalidProjectAgentSettings);
+var states=result.json?.agentStates;
+return states&&typeof states==="object"&&!Array.isArray(states)?{agentStates:states}:bridgeError("Project agent settings are unavailable");
+});
+},
 loadCouncilDefaults:function(payload){
 var projectRoot=firstText(payload&&payload.projectRoot);
 if(projectRoot===null||projectRoot.length>4096||projectRoot.charAt(0)!=="/"||/[\\0\\r\\n]/.test(projectRoot))return Promise.resolve(bridgeError("this task does not expose an absolute local project checkout"));
@@ -1102,7 +1112,7 @@ return modelRefreshes[kind];
 },
 checkProviderUsage:function(payload){
 var kind=firstText(payload&&payload.kind);
-if(!["claude-code","agy","muse"].includes(kind)||typeof ROUTES.checkProviderUsage!=="string")return Promise.resolve(bridgeError("Usage limits are unavailable"));
+if(!["claude-code","agy","muse","grok-build"].includes(kind)||typeof ROUTES.checkProviderUsage!=="string")return Promise.resolve(bridgeError("Usage limits are unavailable"));
 return call("checkProviderUsage",{kind:kind});
 },
 openClaudeSignIn:function(){

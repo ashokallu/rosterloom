@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { checkClaudeSignIn, checkProviderUsage, openClaudeSignIn } from './host-provider-accounts.mjs';
+import { checkClaudeSignIn, checkProviderUsage, openClaudeSignIn, parseGrokUsage } from './host-provider-accounts.mjs';
 
 test('Antigravity uses the explicit quota command and returns only safe limit fields', async () => {
   const result = await checkProviderUsage('agy', {
@@ -126,6 +126,67 @@ test('Muse usage reads only the current window and weekly CLI allowance', async 
     { label: 'Current window', usedPercent: 37.5, resetsAt: '2026-12-07T03:00:00.000Z' },
     { label: 'Weekly', usedPercent: 0 },
   ]);
+});
+
+test('Grok usage reads only recognizable vendor plan windows from the usage command', async () => {
+  const result = await checkProviderUsage('grok-build', {
+    resolve: async (name) => {
+      assert.equal(name, 'grok');
+      return '/mock/bin/grok';
+    },
+    execute: async (file, args, options) => {
+      assert.equal(file, '/mock/bin/grok');
+      assert.deepEqual(args, ['usage', '--json']);
+      assert.equal(options.timeout, 10_000);
+      return { stdout: JSON.stringify({ limits: [
+        { label: 'Monthly', usedPercent: 40, resetsAt: '2026-12-07T03:00:00Z', privateData: 'ignored' },
+        { label: 'Weekly', remaining_fraction: 0.25, reset_time: '2026-12-07T02:00:00Z' },
+        { label: 'Invalid', usedPercent: -1 },
+      ], metadata: 'ignored' }) };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.json.accountScope, 'desktop-cli');
+  assert.deepEqual(result.json.limits, [
+    { label: 'Monthly', usedPercent: 40, resetsAt: '2026-12-07T03:00:00.000Z' },
+    { label: 'Weekly', usedPercent: 75, resetsAt: '2026-12-07T02:00:00.000Z' },
+  ]);
+  assert.deepEqual(parseGrokUsage({ allowance: {
+    window: { usedPercent: 10, resetsAtMs: Date.parse('2026-12-07T03:00:00Z') },
+    weekly: { remainingPercent: 50 },
+  } }), [
+    { label: 'window', usedPercent: 10, resetsAt: '2026-12-07T03:00:00.000Z' },
+    { label: 'weekly', usedPercent: 50, resetsAt: null },
+  ]);
+  assert.deepEqual(parseGrokUsage({ unrelated: true }), []);
+  assert.deepEqual(parseGrokUsage(null), []);
+});
+
+test('Grok usage represents shell-route unavailability and login accurately without inventing limits', async () => {
+  const resolve = async () => '/mock/bin/grok';
+  for (const [stderr, message] of [
+    ["Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead.", /Run \/usage inside Grok Build/],
+    ['you are not signed in', /grok login/],
+    ['unknown subcommand "usage"', /Update Grok Build/],
+  ]) {
+    const result = await checkProviderUsage('grok-build', {
+      resolve,
+      execute: async () => { throw Object.assign(new Error('probe failed'), { stderr }); },
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, message);
+  }
+  const managed = await checkProviderUsage('grok-build', {
+    resolve,
+    execute: async () => ({ stdout: 'Usage limits are managed by your team.' }),
+  });
+  assert.deepEqual(managed, { ok: false, error: 'Usage limits are managed by your team.' });
+  const unrecognized = await checkProviderUsage('grok-build', {
+    resolve,
+    execute: async () => ({ stdout: JSON.stringify({ unrelated: true }) }),
+  });
+  assert.equal(unrecognized.ok, false);
+  assert.match(unrecognized.error, /no recognizable plan limits/);
 });
 
 test('Muse usage leaves missing allowance unknown without a second command', async () => {

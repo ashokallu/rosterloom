@@ -158,9 +158,78 @@ async function checkMuseUsage(resolve, execute) {
   }
 }
 
+export function parseGrokUsage(value) {
+  // Only surface numbers the vendor CLI itself returned. The daemon-route
+  // `--json` shape is not published, so accept the window spellings the CLI
+  // family already uses and drop anything unrecognised instead of guessing.
+  const source = value && typeof value === 'object' && !Array.isArray(value) ?
+    (value.limits ?? value.windows ?? value.plan?.limits ?? value.plan?.windows ??
+      value.usage_limit?.limits ?? value.usage_limit?.windows ?? null) : value;
+  const entries = [];
+  if (Array.isArray(source)) entries.push(...source);
+  else if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const allowance = value.allowance ?? value.plan?.allowance ?? value.usage_limit?.allowance;
+    if (allowance && typeof allowance === 'object' && !Array.isArray(allowance)) {
+      for (const [name, bucket] of Object.entries(allowance)) entries.push({ name, ...bucket });
+    } else entries.push(value.plan ?? value.usage_limit ?? value);
+  }
+  const limits = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    let usedPercent = null;
+    for (const field of ['usedPercent', 'used_percent', 'used_percentage', 'usedPercentage']) {
+      if (safePercent(entry[field])) { usedPercent = entry[field]; break; }
+    }
+    if (usedPercent === null && safePercent(entry.remaining_fraction) && entry.remaining_fraction <= 1)
+      usedPercent = 100 * (1 - entry.remaining_fraction);
+    if (usedPercent === null) {
+      for (const field of ['remainingPercent', 'remaining_percent', 'remaining_percentage', 'remaining_percentage_precise']) {
+        if (safePercent(entry[field])) { usedPercent = 100 - entry[field]; break; }
+      }
+    }
+    if (usedPercent === null && Number.isFinite(entry.used) && Number.isFinite(entry.limit) && entry.limit > 0 &&
+        entry.used >= 0) usedPercent = Math.min(100, 100 * entry.used / entry.limit);
+    if (!safePercent(usedPercent)) continue;
+    const label = safeLabel(entry.label) ?? safeLabel(entry.name) ??
+      (entry.window === 'weekly' ? 'Weekly' : entry.window === '5h' ? '5-hour' :
+        entry.window === 'monthly' ? 'Monthly' : safeLabel(entry.window)) ?? 'Plan limit';
+    limits.push({ label, usedPercent: Math.round(usedPercent * 10) / 10,
+      resetsAt: resetDate(entry.resetsAt ?? entry.resets_at ?? entry.reset_time ?? entry.resetAt ?? entry.resetsAtMs) });
+    if (limits.length === 24) break;
+  }
+  return limits;
+}
+
+async function checkGrokUsage(resolve, execute) {
+  try {
+    const cli = await resolve('grok');
+    const { stdout } = await execute(cli, ['usage', '--json'], { ...commandOptions, cwd: os.homedir() });
+    if (/usage limits are managed by your team/i.test(stdout))
+      return { ok: false, error: 'Usage limits are managed by your team.' };
+    const limits = parseGrokUsage(JSON.parse(stdout));
+    return limits.length ? { ok: true, json: { limits, checkedAt: new Date().toISOString(), accountScope: 'desktop-cli' } } :
+      { ok: false, error: 'Grok Build returned no recognizable plan limits.' };
+  } catch (error) {
+    const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
+    const stdout = typeof error?.stdout === 'string' ? error.stdout : '';
+    if (/usage limits are managed by your team/i.test(stderr) || /usage limits are managed by your team/i.test(stdout))
+      return { ok: false, error: 'Usage limits are managed by your team.' };
+    if (/can't show your plan's usage here yet|run \/usage inside grok/i.test(stderr))
+      return { ok: false, error: 'Grok Build plan limits are not available from the desktop CLI here. Run /usage inside Grok Build to see plan usage.' };
+    if (/not signed in|not logged in|sign in|not authenticated|authentication required/i.test(stderr))
+      return { ok: false, error: 'Sign in to Grok Build with grok login, then check again.' };
+    if (/background service can't report usage yet|background service.*usage/i.test(stderr))
+      return { ok: false, error: 'Update Grok Build so its background service can report usage, then check again.' };
+    if (/(?:unknown|unrecognized) (?:command|subcommand).{0,40}\busage\b|unexpected argument.{0,40}\busage\b/i.test(stderr))
+      return { ok: false, error: 'Update Grok Build to a version with the usage command, then check again.' };
+    return { ok: false, error: 'Could not read usage limits from the Grok Build sign-in on this desktop.' };
+  }
+}
+
 export async function checkProviderUsage(kind, { resolve = resolveSystemExecutable, execute = run } = {}) {
   if (kind === 'claude-code') return checkClaudeUsage(resolve, execute);
   if (kind === 'muse') return checkMuseUsage(resolve, execute);
+  if (kind === 'grok-build') return checkGrokUsage(resolve, execute);
   if (kind !== 'agy') return { ok: false, error: 'Usage limits are unavailable for this agent.' };
   try {
     const cli = await resolve('agy');

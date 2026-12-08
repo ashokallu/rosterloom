@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   AGENT_KINDS, ROLES, ROLE_NAMES, MIGRATION_HINT, checkCouncilCatalog,
-  parseCouncilConfig, renderTemplate, stripJsonComments, loadCouncilDirectory, initCouncilDirectory, loadOrchestratorPolicy,
-  installedCatalogCommand, INSTALLED_INIT_COMMAND,
+  parseCouncilConfig, renderTemplate, stripJsonComments, loadCouncilDirectory, initCouncilDirectory, loadOrchestratorPolicy, councilFilePath,
+  installedCatalogCommand, INSTALLED_APP_ROOT, INSTALLED_INIT_COMMAND,
 } from "./council-config.mjs";
 import { createCouncilPolicyGuard, loadProjectCouncilDefaults } from "../../linux-features/acp-task-ui/host-council-defaults.mjs";
 
@@ -22,7 +22,7 @@ function project(t) {
   return directory;
 }
 function write(root, name, value) {
-  fs.writeFileSync(path.join(root, ".codex-council", name), typeof value === "string" ? value : JSON.stringify(value));
+  fs.writeFileSync(councilFilePath(path.join(root, ".codex-council"), name), typeof value === "string" ? value : JSON.stringify(value));
 }
 const cliPath = fileURLToPath(new URL("./council-config.mjs", import.meta.url));
 const cli = (cwd, ...args) => spawnSync(process.execPath, [cliPath, ...args], { cwd, encoding: "utf8" });
@@ -149,11 +149,25 @@ test("fresh CLI init writes the canonical project config and example", (t) => {
   assert.equal(cli(root, "--init", "--no-catalog").status, 0);
 
   const council = path.join(root, ".codex-council");
-  const example = fs.readFileSync(path.join(council, "config.jsonc.example"), "utf8");
+  assert.deepEqual(fs.readdirSync(council).sort(), [".gitignore", "README.md", "config", "roles", "setup"]);
+  const example = fs.readFileSync(path.join(council, "config/config.jsonc.example"), "utf8");
   assert.equal(example, renderTemplate());
-  assert.equal(fs.readFileSync(path.join(council, "config.jsonc"), "utf8"), example);
+  assert.equal(fs.readFileSync(path.join(council, "config/config.jsonc"), "utf8"), example);
   assert.equal(parseCouncilConfig(example).ok, true);
   assert.equal(fs.existsSync(path.join(council, "model-catalog.jsonc")), false);
+});
+
+test("fresh CLI init preserves a project favourite saved before setup", (t) => {
+  const root = project(t);
+  const config = path.join(root, ".codex-council", "config");
+  fs.mkdirSync(config, { recursive: true });
+  const favourite = path.join(config, "favourite-council-config.jsonc");
+  const content = '// Saved before Council setup.\n{}\n';
+  fs.writeFileSync(favourite, content);
+  assert.equal(cli(root, "--init", "--no-catalog").status, 0);
+  assert.equal(fs.readFileSync(favourite, "utf8"), content);
+  assert.ok(fs.existsSync(path.join(config, "config.jsonc")));
+  assert.ok(fs.existsSync(path.join(root, ".codex-council", "roles", "workhorse.md")));
 });
 
 test("project declaration checks ignore the example and model catalog", (t) => {
@@ -163,7 +177,7 @@ test("project declaration checks ignore the example and model catalog", (t) => {
   write(root, "model-catalog.jsonc", "// Catalog being regenerated\n");
 
   assert.equal(cli(root, "--check").status, 0);
-  assert.equal(fs.readFileSync(path.join(root, ".codex-council", "config.jsonc"), "utf8"), renderTemplate());
+  assert.equal(fs.readFileSync(path.join(root, ".codex-council", "config/config.jsonc"), "utf8"), renderTemplate());
 });
 
 test("docs refresh adds a missing config example and preserves project edits", (t) => {
@@ -171,7 +185,7 @@ test("docs refresh adds a missing config example and preserves project edits", (
   const initialized = initCouncilDirectory(root);
   assert.equal(initialized.ok, true);
   const council = initialized.directory;
-  const examplePath = path.join(council, "config.jsonc.example");
+  const examplePath = path.join(council, "config/config.jsonc.example");
   fs.unlinkSync(examplePath);
   const projectFiles = {
     "config.jsonc": `// Shared project preferences\n${initialized.configText}`,
@@ -188,7 +202,7 @@ test("docs refresh adds a missing config example and preserves project edits", (
   assert.equal(cli(root, "--init", "--refresh-docs").status, 0);
   assert.equal(fs.readFileSync(examplePath, "utf8"), editedExample);
   for (const [name, content] of Object.entries(projectFiles)) {
-    assert.equal(fs.readFileSync(path.join(council, name), "utf8"), content);
+    assert.equal(fs.readFileSync(councilFilePath(council, name), "utf8"), content);
   }
 });
 
@@ -198,20 +212,19 @@ test("init writes complete briefs and base once without overwriting project choi
   assert.equal(result.ok, true, result.errors.join("; "));
   assert.deepEqual(Object.keys(result.briefs), ROLE_NAMES);
   assert.deepEqual(result.warnings, []);
-  const mainTemplate = fs.readFileSync(fileURLToPath(new URL(
-    "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/briefs/orchestrator.md", import.meta.url)), "utf8");
-  assert.equal(loadOrchestratorPolicy(root).text, mainTemplate);
-  for (const relative of ["README.md", "references/paired-role-workflow.md",
-    "references/authority-and-targets.md"]) {
-    const source = fileURLToPath(new URL(
-      "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/briefs/" + relative, import.meta.url));
-    assert.deepEqual(fs.readFileSync(path.join(root, ".codex-council", relative)), fs.readFileSync(source));
-  }
-  assert.doesNotMatch(mainTemplate, /^role:/m);
+  const council = path.join(root, ".codex-council");
+  const read = (name) => fs.readFileSync(path.join(council, name), "utf8");
+  const mainPolicy = read("roles/orchestrator.md");
+  assert.equal(loadOrchestratorPolicy(root).text, mainPolicy);
+  assert.doesNotMatch(mainPolicy, /^role:/m);
+  assert.ok(read("README.md").includes("](setup/ACP-INSTALL.md)"));
+  assert.ok(read("README.md").includes("](roles/references/paired-role-workflow.md)"));
+  assert.ok(read("setup/ACP-INSTALL.md").includes("](../config/config.jsonc.example)"));
+  assert.ok(read("roles/references/authority-and-targets.md").trim());
   assert.equal(fs.readFileSync(path.join(root, ".codex-council", ".gitignore"), "utf8"),
-    "/local.jsonc\n/model-catalog.json\n/model-catalog.jsonc\n");
-  assert.equal(fs.existsSync(path.join(root, ".codex-council", "local.jsonc")), false);
-  const configPath = path.join(root, ".codex-council", "config.jsonc");
+    "/config/local.jsonc\n/model-catalog.json\n/model-catalog.jsonc\n");
+  assert.equal(fs.existsSync(path.join(root, ".codex-council", "config/local.jsonc")), false);
+  const configPath = path.join(root, ".codex-council", "config/config.jsonc");
   const ownerConfig = '// owner choices\n' + JSON.stringify(config());
   const ownerLocal = '// private choices\n' + JSON.stringify({ version: 2, roles: { critic: block([]) } });
   fs.writeFileSync(configPath, ownerConfig);
@@ -220,14 +233,14 @@ test("init writes complete briefs and base once without overwriting project choi
   write(root, "orchestrator.md", "owner Main policy");
   assert.throws(() => initCouncilDirectory(root), /refusing to overwrite/);
   assert.equal(fs.readFileSync(configPath, "utf8"), ownerConfig);
-  assert.equal(fs.readFileSync(path.join(root, ".codex-council", "local.jsonc"), "utf8"), ownerLocal);
-  assert.equal(fs.readFileSync(path.join(root, ".codex-council", "planner.md"), "utf8"), "owner text");
+  assert.equal(fs.readFileSync(path.join(root, ".codex-council", "config/local.jsonc"), "utf8"), ownerLocal);
+  assert.equal(fs.readFileSync(path.join(root, ".codex-council", "roles/planner.md"), "utf8"), "owner text");
   assert.equal(loadOrchestratorPolicy(root).text, "owner Main policy");
-  fs.unlinkSync(path.join(root, ".codex-council", "planner.md"));
+  fs.unlinkSync(path.join(root, ".codex-council", "roles/planner.md"));
   assert.throws(() => initCouncilDirectory(root), /refusing to overwrite/);
-  assert.equal(fs.existsSync(path.join(root, ".codex-council", "planner.md")), false);
+  assert.equal(fs.existsSync(path.join(root, ".codex-council", "roles/planner.md")), false);
   assert.equal(fs.readFileSync(configPath, "utf8"), ownerConfig);
-  assert.equal(fs.readFileSync(path.join(root, ".codex-council", "local.jsonc"), "utf8"), ownerLocal);
+  assert.equal(fs.readFileSync(path.join(root, ".codex-council", "config/local.jsonc"), "utf8"), ownerLocal);
 });
 
 test("documented existing-project copy reads before writing and refuses overwrite", (t) => {
@@ -236,10 +249,10 @@ test("documented existing-project copy reads before writing and refuses overwrit
     "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration", import.meta.url));
   const guide = fs.readFileSync(path.join(sourceSkill, "references", "council-setup.md"), "utf8");
   const snippet = [...guide.matchAll(/```bash\n([\s\S]*?)\n```/g)]
-    .map((match) => match[1]).find((block) => block.includes("/.codex-council/orchestrator.md"));
+    .map((match) => match[1]).find((block) => block.includes("/briefs/orchestrator.md"));
   assert.ok(snippet, "the published copy command is exercised directly");
   assert.match(guide, /distribution source checkout or a separate Node installation is not needed/);
-  const destination = path.join(root, ".codex-council", "orchestrator.md");
+  const destination = path.join(root, ".codex-council", "roles/orchestrator.md");
   const template = fs.readFileSync(path.join(sourceSkill, "briefs", "orchestrator.md"));
   const env = { ...process.env, project_root: root, council_node: process.execPath };
   delete env.council_skill_dir;
@@ -259,7 +272,7 @@ test("documented existing-project copy reads before writing and refuses overwrit
   fs.writeFileSync(path.join(emptySkill, "briefs", "orchestrator.md"), template);
   assert.notEqual(run(snippet, { council_skill_dir: emptySkill }).status, 0);
   assert.equal(fs.existsSync(destination), false, "missing workflow source leaves destination absent");
-  const reference = path.join(root, ".codex-council", "references", "paired-role-workflow.md");
+  const reference = path.join(root, ".codex-council", "roles", "references", "paired-role-workflow.md");
   const workflow = fs.readFileSync(reference);
   fs.writeFileSync(reference, "owner workflow");
   assert.notEqual(run(snippet, { council_skill_dir: sourceSkill }).status, 0);
@@ -270,7 +283,7 @@ test("documented existing-project copy reads before writing and refuses overwrit
 
   assert.equal(run(snippet, { council_skill_dir: sourceSkill }).status, 0, "loaded skill works from another cwd");
   assert.deepEqual(fs.readFileSync(destination), template);
-  assert.deepEqual(fs.readFileSync(reference), workflow, "legacy councils receive Main's paired reference too");
+  assert.deepEqual(fs.readFileSync(reference), fs.readFileSync(path.join(sourceSkill, "briefs/references/paired-role-workflow.md")));
   fs.writeFileSync(destination, "owner policy");
   assert.notEqual(run(snippet, { council_skill_dir: sourceSkill }).status, 0);
   assert.equal(fs.readFileSync(destination, "utf8"), "owner policy");
@@ -281,7 +294,7 @@ test("documented existing-project copy reads before writing and refuses overwrit
 
 test("Main policy loading is separate from backward-compatible declaration checks", (t) => {
   const root = project(t); initCouncilDirectory(root);
-  const file = path.join(root, ".codex-council", "orchestrator.md");
+  const file = path.join(root, ".codex-council", "roles/orchestrator.md");
   fs.unlinkSync(file);
   const legacy = loadCouncilDirectory(root);
   assert.equal(legacy.ok, true);
@@ -296,7 +309,7 @@ test("Main policy loading is separate from backward-compatible declaration check
   const elsewhere = path.join(root, "outside-policy.md");
   fs.writeFileSync(elsewhere, "outside policy");
   fs.symlinkSync(elsewhere, file);
-  assert.equal(loadCouncilDirectory(root).ok, true);
+  assert.equal(loadCouncilDirectory(root).ok, false);
   assert.throws(() => loadOrchestratorPolicy(root), /symbolic links/);
 });
 
@@ -436,9 +449,9 @@ test("first successful CLI init runs the installed catalog once for the exact pr
   const calls = `council-catalog\n--project-root\n${fs.realpathSync(root)}\n`;
   assert.equal(fs.readFileSync(trace, "utf8"), calls);
   const council = path.join(root, ".codex-council");
-  const guide = path.join(council, "ACP-INSTALL.md");
-  const role = path.join(council, "workhorse.md");
-  const agents = path.join(council, "agents.json");
+  const guide = path.join(council, "setup/ACP-INSTALL.md");
+  const role = path.join(council, "roles/workhorse.md");
+  const agents = path.join(council, "config/agents.json");
   const expectedGuide = fs.readFileSync(guide, "utf8");
   const expectedRole = fs.readFileSync(role, "utf8");
   const customRole = expectedRole + "\nProject-specific guidance.\n";
@@ -469,44 +482,43 @@ test("brief refresh updates pristine files and reports conflicting project edits
   const { root, briefs, run } = appFixture(t, 0);
   assert.equal(run("--init", "--no-catalog", root).status, 0);
   const council = path.join(root, ".codex-council");
-  const role = path.join(council, "workhorse.md");
+  const role = path.join(council, "roles/workhorse.md");
   const referenceName = "references/workhorse-recovery.md";
-  const reference = path.join(council, referenceName);
+  const reference = path.join(council, "roles", referenceName);
   const savedRole = fs.readFileSync(role, "utf8") + "\nProject-specific guidance.\n";
   fs.writeFileSync(role, savedRole);
   fs.appendFileSync(path.join(briefs, "workhorse.md"), "\nNew packaged guidance.\n");
   fs.appendFileSync(path.join(briefs, referenceName), "\nNew packaged reference.\n");
-  const nextReference = fs.readFileSync(path.join(briefs, referenceName), "utf8");
 
   const result = run("--init", "--refresh-briefs", root);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Council brief conflict: workhorse\.md \(project and packaged copies both changed\)/);
   assert.equal(fs.readFileSync(role, "utf8"), savedRole);
-  assert.equal(fs.readFileSync(reference, "utf8"), nextReference);
+  assert.match(fs.readFileSync(reference, "utf8"), /New packaged reference\./);
 
   fs.writeFileSync(role, fs.readFileSync(path.join(briefs, "workhorse.md"), "utf8"));
   assert.equal(run("--init", "--refresh-briefs", root).status, 0);
   fs.appendFileSync(path.join(briefs, "workhorse.md"), "\nAnother packaged update.\n");
   assert.equal(run("--init", "--refresh-briefs", root).status, 0);
-  assert.equal(fs.readFileSync(role, "utf8"), fs.readFileSync(path.join(briefs, "workhorse.md"), "utf8"));
+  assert.match(fs.readFileSync(role, "utf8"), /Another packaged update\./);
 });
 
 test("brief refresh preserves legacy files with no matching baseline", (t) => {
   const { root, briefs, run } = appFixture(t, 0);
   assert.equal(run("--init", "--no-catalog", root).status, 0);
   const council = path.join(root, ".codex-council");
-  fs.unlinkSync(path.join(council, ".brief-baselines.json"));
-  const role = path.join(council, "workhorse.md");
+  fs.unlinkSync(path.join(council, "config/.brief-baselines.json"));
+  const role = path.join(council, "roles/workhorse.md");
   const savedRole = fs.readFileSync(role, "utf8") + "\nOlder project guidance.\n";
   fs.writeFileSync(role, savedRole);
   const missingReference = "references/workhorse-recovery.md";
-  fs.unlinkSync(path.join(council, missingReference));
+  fs.unlinkSync(path.join(council, "roles", missingReference));
 
   const result = run("--init", "--refresh-briefs", root);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Council brief conflict: workhorse\.md \(no matching packaged baseline\)/);
   assert.equal(fs.readFileSync(role, "utf8"), savedRole);
-  assert.equal(fs.readFileSync(path.join(council, missingReference), "utf8"),
+  assert.equal(fs.readFileSync(path.join(council, "roles", missingReference), "utf8"),
     fs.readFileSync(path.join(briefs, missingReference), "utf8"));
 });
 
@@ -540,7 +552,7 @@ test("config header documents the exact installed init command", () => {
   const text = renderTemplate().replace(/^\/\/ {3}/gm, "");
   assert.ok(text.includes(INSTALLED_INIT_COMMAND));
   assert.equal(INSTALLED_INIT_COMMAND.replace(/ \\\n {2}/g, " "),
-    "/opt/rosterloom/resources/cua_node/bin/node /opt/rosterloom/resources/plugins/openai-bundled/plugins/"
+    `${INSTALLED_APP_ROOT}/resources/cua_node/bin/node ${INSTALLED_APP_ROOT}/resources/plugins/openai-bundled/plugins/`
     + "acp-client/skills/acp-client-orchestration/scripts/council-config.mjs --init \"$PWD\"");
   assert.match(renderTemplate(), /only when the project has no \.codex-council\//);
 });
@@ -644,27 +656,17 @@ test("version 1 is rejected with an explicit non-mutating migration and investig
   assert.deepEqual(template.roles.investigator, { quorum: 1, width: 1, seats: [] });
 });
 
-function organize(council) {
-  const move = (folder, names) => {
-    fs.mkdirSync(path.join(council, folder));
-    for (const name of names) fs.renameSync(path.join(council, name), path.join(council, folder, name));
-  };
-  move("config", ["config.jsonc", "config.jsonc.example", "agents.json", ".brief-baselines.json", "local.jsonc.example"]);
-  move("setup", ["ACP-INSTALL.md"]);
-  move("roles", ["orchestrator.md", "principles.md", ...ROLE_NAMES.map((role) => `${role}.md`), "references"]);
-}
 
 test("organized councils load in the skill and host, and overlays keep precedence in either place", async (t) => {
   const root = fs.realpathSync(project(t));
   assert.equal(spawnSync("git", ["init", "-q", root]).status, 0);
   const council = initCouncilDirectory(root).directory;
-  organize(council);
   assert.equal(loadCouncilDirectory(root).ok, true);
   assert.equal(loadOrchestratorPolicy(root).path, path.join(council, "roles/orchestrator.md"));
 
   // A personal overlay left at the top level by the move still applies.
   const overlay = { version: 2, roles: { critic: block() } };
-  write(root, "local.jsonc", overlay);
+  fs.writeFileSync(path.join(council, "local.jsonc"), JSON.stringify(overlay));
   assert.equal(loadCouncilDirectory(root).roles.critic.seats[0].model, seat.model);
   const host = await loadProjectCouncilDefaults({ projectRoot: root });
   assert.equal(host.roles.critic.seats[0].model, seat.model);
@@ -682,7 +684,6 @@ test("organized councils load in the skill and host, and overlays keep precedenc
 test("organized councils refuse linked folders and refresh in place", (t) => {
   const root = project(t);
   const council = initCouncilDirectory(root).directory;
-  organize(council);
   for (const name of ["setup/ACP-INSTALL.md", "config/config.jsonc.example", "roles/references/parallel-dispatch.md"]) {
     fs.unlinkSync(path.join(council, name));
   }
@@ -704,7 +705,6 @@ test("organized councils refuse linked folders and refresh in place", (t) => {
 test("organized councils refresh customized briefs and the model catalog", (t) => {
   const root = fs.realpathSync(project(t));
   const council = initCouncilDirectory(root).directory;
-  organize(council);
   // The recorded baseline predates the move; a project edit is not a conflict.
   const main = path.join(council, "roles/orchestrator.md");
   const edited = `${fs.readFileSync(main, "utf8")}\nProject rule.\n`;

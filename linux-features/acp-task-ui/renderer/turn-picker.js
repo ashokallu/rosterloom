@@ -1848,16 +1848,54 @@ function acpTurnPickerFactory() {
     if (forSend) projectLiveRoleMembers(state, settings.preferences);
     return settings;
   }
+  // What a late project favourite reply must not overwrite: choices, role
+  // settings, a newer council load and Reset.
+  function projectFavouriteDraft(state) {
+    return JSON.stringify([councilDraftSignature(state), state.councilPreferences || null,
+      state.councilLoadSeq || 0, state.councilResetEpoch]);
+  }
+  async function projectFavouriteAgentStates(state, host, root) {
+    if (typeof host.readProjectAgentSettings !== "function") return catalog(state).agentStates ?? null;
+    var deadline;
+    try {
+      var reply = await Promise.race([host.readProjectAgentSettings({ projectRoot: root }),
+        new Promise(function (_, reject) {
+          deadline = setTimeout(function () { reject(new Error("Project agent settings timed out. Try Use favourite again.")); }, 5000);
+        })]);
+      if (!reply?.agentStates || reply.error) throw new Error(reply?.error || "Project agent settings are unavailable");
+      return reply.agentStates;
+    } finally { clearTimeout(deadline); }
+  }
+  // Omit agents this project does not enable. A role that loses every explicit
+  // member is off unless Main owns it. The saved file is not rewritten.
+  function enabledProjectFavourite(saved, states) {
+    var skipped = new Set();
+    function enabled(kind) {
+      if (!states || states[kind] === "enabled") return true;
+      skipped.add(kind);
+      return false;
+    }
+    var configs = saved.configs.filter(function (pair) { return enabled(pair[0]); });
+    var preferences = saved.preferences ? JSON.parse(JSON.stringify(saved.preferences)) : null;
+    var members = preferences && preferences.selectedMembers;
+    if (members) COUNCIL_ROLES.forEach(function (entry) {
+      var role = entry[0];
+      if (!members[role]?.length) return;
+      members[role] = members[role].filter(function (member) { return enabled(member.kind); });
+      if (!members[role].length && !(preferences.mainRoles || []).includes(role)) preferences.parallelAgents[role] = 0;
+    });
+    return { configs: configs, preferences: preferences, skipped: Array.from(skipped) };
+  }
   async function useProjectFavourite(state, key, save) {
     var host = bridge(), root = state.projectRoot;
     if (!root || !host || typeof host.projectCouncilFavourite !== "function" || state.projectFavouriteBusy) return;
-    var originalDraft = councilDraftSignature(state);
     var settings = save ? savedTurnSettings(state) : null;
     var preset = save ? { version: 1, configs: Array.from(state.selected, function (kind) {
       return [kind, state.configs.get(kind)];
     }), preferences: settings ? settings.preferences : null } : undefined;
     state.projectFavouriteBusy = true;
     render(key);
+    var originalDraft = projectFavouriteDraft(state);
     try {
       var reply = await host.projectCouncilFavourite({ projectRoot: root,
         conversationId: key === NEW_CHAT_DRAFT_KEY ? null : key, preset: preset });
@@ -1867,17 +1905,30 @@ function acpTurnPickerFactory() {
       if (save) {
         state.note = "Project favourite saved to .codex-council/config/favourite-council-config.jsonc.";
         state.noteTone = "success";
-      } else if (originalDraft !== councilDraftSignature(state)) {
+        return;
+      }
+      var states = reply.preset === null ? null : await projectFavouriteAgentStates(state, host, root);
+      if (stateFor(key) !== state || state.projectRoot !== root || state.projectContextPending) return;
+      if (originalDraft !== projectFavouriteDraft(state)) {
         state.note = "Council choices changed while loading. Use favourite again to replace the draft.";
         state.noteTone = "warning";
       } else if (reply.preset === null) {
         if (readPreset("favourite")) fillPreset(state, key, "favourite");
         else { state.note = "No favourite council has been saved."; state.noteTone = "warning"; }
       } else {
-        var saved = reply.preset;
+        var saved = enabledProjectFavourite(reply.preset, states), rows = catalog(state).rows;
+        var skipped = saved.skipped.map(function (kind) {
+          return rows.find(function (row) { return row.kind === kind; })?.label || kind;
+        }).join(", ");
+        if (!saved.configs.length) {
+          state.note = "No agent in the project favourite is enabled in this project (skipped: " + skipped + "). Current choices were kept.";
+          state.noteTone = "warning";
+          return;
+        }
         var restored = normalizedPreset({ savedAt: Date.now(), selected: saved.configs.map(function (pair) { return pair[0]; }),
           configs: saved.configs, turnSettings: saved.preferences ? { projectRoot: root, preferences: saved.preferences } : null }, false);
         if (!restored) throw new Error("Project favourite contains invalid choices or role settings");
+        if (skipped) restored.skippedNote = " Skipped agents not enabled here: " + skipped + ".";
         fillPreset(state, key, "project favourite", restored);
       }
     } catch (error) {
@@ -1970,7 +2021,7 @@ function acpTurnPickerFactory() {
     if (state.writePreferences) state.writePreferences.clear();
     armNewChatDraft(key, state);
     state.note = "Filled from " + (kind === "previous" ? "previous Send" : kind) +
-      ". Review current eligibility, model, and effort before Send.";
+      ". Review current eligibility, model, and effort before Send." + (preset.skippedNote || "");
     state.noteTone = "success";
     render(key);
     signal();
@@ -1991,15 +2042,32 @@ function acpTurnPickerFactory() {
       ]).then(function (result) {
         if (state.presetSettingsSeq !== settingsSeq || state.projectRoot !== expectedRoot) return;
         if (councilDraftSignature(state) !== expectedDraft) throw new Error("Draft changed during saved role policy check; load project council again");
-        if (!result || result.loaded !== true || !result.turnPolicy || result.turnPolicy.revision !== preset.turnSettings.preferences.revision)
+        // The project favourite file travels between projects and branches, so
+        // its revision only records where it was saved. Bind its choices to
+        // this project's current policy; Send rechecks that revision.
+        var portable = kind === "project favourite";
+        if (!result || result.loaded !== true || !result.turnPolicy ||
+            (!portable && result.turnPolicy.revision !== preset.turnSettings.preferences.revision))
           throw new Error("Saved role policy changed; load project council and review this draft");
         setProjectRoleDefaults(state, result);
+        var preferences = JSON.parse(JSON.stringify(preset.turnSettings.preferences)), lowered = [];
         if (!state.turnPolicy || !COUNCIL_ROLES.every(function (role) {
-          return preset.turnSettings.preferences.parallelAgents[role[0]] <= state.turnPolicy.roles[role[0]].parallelAgents;
+          var count = preferences.parallelAgents[role[0]], limit = state.turnPolicy.roles[role[0]].parallelAgents;
+          if (!portable) return count <= limit;
+          // The host lets a Main-owned role keep one seat.
+          if ((preferences.mainRoles || []).includes(role[0])) limit = Math.max(1, limit);
+          if (count > limit) {
+            preferences.parallelAgents[role[0]] = limit;
+            lowered.push(role[1] + " " + count + " to " + limit);
+          }
+          return true;
         })) throw new Error("Saved role counts exceed current project limits");
-        state.councilPreferences = JSON.parse(JSON.stringify(preset.turnSettings.preferences));
+        if (portable) preferences.revision = state.turnPolicy.revision;
+        state.councilPreferences = preferences;
         normalizeCouncilPreferences(state, catalog(state).rows);
-        state.note = "Restored models and verified role settings. Write consent remains off.";
+        state.note = "Restored models and verified role settings. " +
+          (lowered.length ? "Lowered to this project's limits: " + lowered.join(", ") + ". " : "") +
+          "Write consent remains off." + (preset.skippedNote || "");
         state.noteTone = "success";
       }).catch(function (error) {
         if (state.presetSettingsSeq !== settingsSeq || state.projectRoot !== expectedRoot) return;
@@ -4466,11 +4534,17 @@ function acpTurnPickerFactory() {
     });
   }
   function createProviderUsageSection(key, state, host) {
-    if (!host || typeof host.checkProviderUsage !== "function") return null;
+    if (!host || typeof host.checkProviderUsage !== "function" || state.projectContextPending) return null;
+    var providers = [["claude-code", "Claude Code"], ["agy", "Antigravity CLI"], ["muse", "Muse Code"], ["grok-build", "Grok Build"]];
+    var agentStates = catalog(state).agentStates;
+    if (state.projectRoot || agentStates) {
+      providers = providers.filter(function (provider) { return agentStates?.[provider[0]] === "enabled"; });
+    }
+    if (!providers.length) return null;
     var cards = el("div");
     cards.setAttribute("data-acp-provider-usage-cards", "");
     if (!state.providerUsage) state.providerUsage = new Map();
-    [["claude-code", "Claude Code"], ["agy", "Antigravity CLI"], ["muse", "Muse Code"]].forEach(function (provider) {
+    providers.forEach(function (provider) {
       var kind = provider[0], name = provider[1];
       var result = state.providerUsage.get(kind), row = el("div"), actions = el("div");
       row.setAttribute("data-acp-provider-usage-row", kind);
@@ -8115,6 +8189,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=claude-code]{--acp-quota-accent:light-dark(#9a471c,#f0a682)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=agy]{--acp-quota-accent:light-dark(#394bb3,#a8b7ff)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=muse]{--acp-quota-accent:light-dark(#21674f,#8ed8b7)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=grok-build]{--acp-quota-accent:light-dark(#525252,#e5e5e5)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-header]{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-header] strong,[data-codex-acp-turn-picker] [data-acp-quota-details] strong{color:var(--acp-quota-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage] [data-acp-provider-usage-header] button{min-height:30px;padding:4px 9px;font-size:12px}" +

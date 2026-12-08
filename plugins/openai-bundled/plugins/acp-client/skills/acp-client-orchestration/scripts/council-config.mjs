@@ -332,14 +332,14 @@ function serializeBriefBaselines(briefs) {
   return JSON.stringify({ version: 1, briefs }, null, 2) + "\n";
 }
 
-// Packaged text describes the top-level layout; a refreshed copy names the
-// folders this project uses. For a top-level council the text is unchanged.
-function relocateTemplate(directory, name, text) {
-  const locate = (file) => councilFilePath(directory, file);
+// Packaged text describes the top-level layout. Generated copies link to the
+// layout of the project that receives them.
+function relocateTemplate(directory, name, text, locate = (file) => councilFilePath(directory, file)) {
   const posix = (from, file) => path.relative(from, locate(file)).split(path.sep).join("/");
-  if (name === INSTALL_GUIDE) {
-    text = text.replaceAll(`](${CONFIG_EXAMPLE})`, `](${posix(path.dirname(locate(name)), CONFIG_EXAMPLE)})`);
-  }
+  text = text.replace(/\]\(((?:references\/)?[\w.-]+)(#[^\s)]*)?\)/g,
+    (match, file, anchor = "") => councilFolder(file)
+      ? `](${posix(path.dirname(locate(name)), file)}${anchor})`
+      : match);
   return text.replace(/\.codex-council\/((?:references\/)?\.?(?:<role>|[\w-]+)(?:\.[\w-]+)+)/g,
     (match, file) => `${COUNCIL_DIRECTORY}/${posix(directory, file)}`);
 }
@@ -438,12 +438,15 @@ export function initCouncilDirectory(projectRoot = process.cwd()) {
   if (!favouriteOnly && fs.lstatSync(directory, { throwIfNoEntry: false }))
     throw new Error(`refusing to overwrite existing ${directory}`);
   // Validate every source before creating anything in the project.
-  const roleTemplates = readCouncilTemplates(ROLE_GUIDANCE_FILES);
+  const locate = (name) => path.join(directory, councilFolder(name) ?? "", name);
+  const readOrganizedTemplates = (names) => readCouncilTemplates(names).map(([name, text]) =>
+    [name, relocateTemplate(directory, name, text, locate)]);
+  const roleTemplates = readOrganizedTemplates(ROLE_GUIDANCE_FILES);
   const config = renderTemplate();
   const files = [[CONFIG_BASENAME, config], [CONFIG_EXAMPLE, config],
     ["agents.json", renderAgentConfigTemplate()],
-    [".gitignore", "/local.jsonc\n/model-catalog.json\n/model-catalog.jsonc\n"],
-    ...readCouncilTemplates(["README.md", INSTALL_GUIDE, "local.jsonc.example"]),
+    [".gitignore", "/config/local.jsonc\n/model-catalog.json\n/model-catalog.jsonc\n"],
+    ...readOrganizedTemplates(["README.md", INSTALL_GUIDE, "local.jsonc.example"]),
     ...roleTemplates,
     [BRIEF_BASELINES, serializeBriefBaselines(Object.fromEntries(
       roleTemplates.map(([name, text]) => [name, templateDigest(text)])))]];
@@ -452,7 +455,7 @@ export function initCouncilDirectory(projectRoot = process.cwd()) {
   if (!favouriteOnly) fs.mkdirSync(directory);
   try {
     for (const [name, text] of files) {
-      const file = path.join(directory, name);
+      const file = locate(name);
       if (path.dirname(file) !== directory && !fs.existsSync(path.dirname(file))) {
         fs.mkdirSync(path.dirname(file));
         directories.push(path.dirname(file));
@@ -601,9 +604,12 @@ export function runCouncilConfigCli(args = process.argv.slice(2)) {
         if (existing) {
           if (!names.length) {
             process.stdout.write("Council already initialized. Use --refresh-docs for the install guide and missing config example, or --refresh-briefs for role guidance.\n");
+            if (councilFilePath(result.directory, CONFIG_BASENAME) === path.join(result.directory, CONFIG_BASENAME)) {
+              process.stdout.write("To preview grouping this flat council, run council-migrate-layout.mjs from the same scripts directory.\n");
+            }
           }
         } else {
-          process.stdout.write(`All agents start disabled. See ${path.join(result.directory, "ACP-INSTALL.md")} to install and enable them.\n`);
+          process.stdout.write(`All agents start disabled. See ${councilFilePath(result.directory, INSTALL_GUIDE)} to install and enable them.\n`);
           if (!flags.has("--no-catalog")) refreshInitialCatalog(path.dirname(result.directory));
         }
       }

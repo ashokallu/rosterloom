@@ -40,10 +40,10 @@ running from that loaded skill, set `council_skill_dir` to the directory
 containing its `SKILL.md`. Use the Node runtime shipped with the app; a
 distribution source checkout or a separate Node installation is not needed.
 
-This creates `config.jsonc`, `README.md`, the Main-only `orchestrator.md` policy,
-all six editable peer role briefs, `principles.md`, and the paired-role, parallel
-dispatch, workhorse recovery and existing-file handoff references, plus
-`agents.json`, under `.codex-council/`. The defaults carry proportional
+Under `.codex-council/`, configuration and agent choices go in `config/`, the
+Main policy and editable role briefs go in `roles/`, and the install guide
+goes in `setup/`. Role reference files go in `roles/references/` and
+`README.md` links to the grouped files. The defaults carry proportional
 assignments, optional comparisons, preserved explicit full-scope review,
 feedback, custody and timing.
 Choose roles from outcome/evidence before capacity. Required demand/coverage
@@ -62,7 +62,19 @@ any provider. An existing council is refused before this step. If the command is
 missing or fails, `--init` still succeeds and prints the retry command. Append
 `--no-catalog` to skip the step.
 
-Set each agent you want to use to `enabled` in `agents.json`.
+For an existing flat Council, preview the moves using the same Node runtime
+and skill directory as above.
+
+```bash
+"$council_node" "$council_skill_dir/scripts/council-migrate-layout.mjs" \
+  --project-root "$project_root"
+```
+
+Rerun with `--apply` if the preview shows no conflicts. The migration preserves
+file contents and stops if two versions of a file differ. Review relative links
+in project-authored documents after applying it.
+
+Set each agent you want to use to `enabled` in `config/agents.json`.
 For an older project with missing entries, detect installed agents with:
 
 ```bash

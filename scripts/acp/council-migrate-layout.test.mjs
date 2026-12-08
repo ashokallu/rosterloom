@@ -38,7 +38,20 @@ test("Council migration keeps the personal overlay ignored after negated rules",
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "council-migrate-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  return { root, council: initCouncilDirectory(root).directory };
+  const council = initCouncilDirectory(root).directory;
+  // Build a legacy flat fixture now that the production initializer is grouped.
+  for (const [flat, grouped] of MIGRATION_MAP) {
+    const file = path.join(council, grouped);
+    if (!fs.existsSync(file)) continue;
+    const legacy = path.join(council, flat);
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.renameSync(file, legacy);
+  }
+  for (const folder of ["roles/references", "roles", "setup", "config"]) {
+    fs.rmdirSync(path.join(council, folder));
+  }
+  fs.writeFileSync(path.join(council, ".gitignore"), "/local.jsonc\n/model-catalog.json\n/model-catalog.jsonc\n");
+  return { root, council };
 }
 
 function snapshot(directory, prefix = "") {

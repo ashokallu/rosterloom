@@ -416,12 +416,18 @@ export async function inspectResumeAvailability({ child, adapter, childId, paren
       // This path runs on every owner-panel read, so it must not start a Git
       // process for an unchanged checkout. A filesystem observation of the
       // checkout root, its Git entry and the current HEAD still shows a
-      // replaced checkout. Only a moved HEAD asks Git for the ancestry, and
-      // that answer is cached per (recorded, current) commit pair.
+      // replaced checkout. The relaunch checks the branch with its fresh
+      // authorization. Explicit folder and workspace bindings still verify
+      // their recorded history here.
       const current = await observeCheckoutIdentity(root);
       const identityKeys = ["checkoutPath", "rootIdentity", "gitEntryIdentity", "gitEntrySha256"];
       if (!identityKeys.every(key => old[key] === current[key])) return "checkout-changed";
-      if (typeof old.headCommit === "string" && typeof current.headCommit === "string" &&
+      if (old.checkoutIncarnation != null && old.checkoutIncarnation !== current.checkoutIncarnation)
+        return "checkout-changed";
+      if (old.branchRef !== undefined && current.branchRef !== undefined && old.branchRef !== current.branchRef)
+        return "checkout-changed";
+      if ((child.assignedWorkspace != null || child.projectFolder != null || old.checkoutIncarnation == null) &&
+          typeof old.headCommit === "string" && typeof current.headCommit === "string" &&
           old.headCommit !== current.headCommit) {
         const ancestor = await probeRecordedCheckoutHistory({ checkoutPath: root,
           rootIdentity: current.rootIdentity, recordedHead: old.headCommit, observedHead: current.headCommit });
@@ -9757,15 +9763,14 @@ export function createAcpChildTaskHost(options = {}) {
       if (targetMode === 'current-branch') {
         if (activeTarget.currentCheckout) {
           try {
+            const checkoutPath = activeTarget.currentCheckout.checkoutPath;
+            const headCommit = (await isolatedGit(checkoutPath, ['rev-parse', '--verify', 'HEAD^{commit}'])).stdout.trim();
             const inspected = await inspectCurrentCheckout({
               writerId: activeTarget.currentCheckout.writerId,
-              checkoutPath: activeTarget.currentCheckout.checkoutPath,
-              headCommit: activeTarget.currentCheckout.headCommit,
+              checkoutPath,
+              headCommit,
             }, { trustedFullHost: accessMode === 'trusted-full-host' });
-            const identityKeys = ['writerId', 'checkoutPath', 'headCommit', 'rootIdentity',
-              'gitEntryIdentity', 'gitEntrySha256', 'gitDirectory', 'gitDirectoryIdentity',
-              'gitCommonDirectory', 'gitCommonIdentity', 'linkedWorktree'];
-            if (identityKeys.every(key => activeTarget.currentCheckout[key] === inspected[key])) {
+            if (retainedCurrentCheckoutMatches(activeTarget, inspected)) {
               directBranchProof = inspected;
               currentCheckoutValid = true;
             } else {
@@ -15837,16 +15842,25 @@ export function createAcpChildTaskHost(options = {}) {
       return true;
     }
     if (!proof.checkoutPath || !proof.headCommit || !proof.writerId) return false;
-    // Complete durable identity comparison for both native and owner origins
-    // when a durable identity exists.
-    return ['writerId', 'checkoutPath', 'headCommit', 'rootIdentity', 'gitEntryIdentity', 'gitEntrySha256',
-        'gitDirectory', 'gitDirectoryIdentity', 'gitCommonDirectory', 'gitCommonIdentity', 'linkedWorktree']
-        .every(key => child.currentCheckout[key] === proof[key]);
+    return retainedCurrentCheckoutMatches(child, proof) && child.currentCheckout.headCommit === proof.headCommit;
+  }
+
+  function retainedCurrentCheckoutMatches(child, proof) {
+    const recorded = child.currentCheckout;
+    if (!recorded || proof?.checkoutPath !== child.target ||
+        ["writerId", "checkoutPath", "rootIdentity", "gitEntryIdentity", "gitEntrySha256",
+          "gitDirectory", "gitDirectoryIdentity", "gitCommonDirectory", "gitCommonIdentity", "linkedWorktree"]
+          .some(key => recorded[key] !== proof[key])) return false;
+    if (recorded.checkoutIncarnation != null && recorded.checkoutIncarnation !== proof.checkoutIncarnation) return false;
+    if (child.assignedWorkspace != null || child.projectFolder != null) return recorded.headCommit === proof.headCommit;
+    // Older records have no captured branch. Their exact checkout identity
+    // still binds them to the live target and the new request verifies HEAD.
+    return recorded.branchRef === undefined || recorded.branchRef === proof.branchRef;
   }
 
   // This callback is scoped to the current native send, never to the lifetime
   // of the session. Follow-ups must use their own origin and turn grant.
-  function currentCheckoutVerifier(request, childId) {
+  function currentCheckoutVerifier(request, childId, { retainedLive = false } = {}) {
     if (request.projectFolder != null && typeof request.projectFolder === "object") return projectFolderVerifier(request, childId);
     if (request.assignedWorkspace != null) return assignedWorkspaceVerifier(request, childId);
     if (request.targetMode !== "current-branch") return null;
@@ -15864,22 +15878,23 @@ export function createAcpChildTaskHost(options = {}) {
       if (!child.currentCheckout) {
         if (request.nativeOrigin) throw new Error("current checkout child binding changed");
         if (request.directBranchProof?.checkoutPath !== child.target) throw new Error("current checkout child binding changed");
-      } else {
-        if (["writerId", "checkoutPath", "headCommit", "rootIdentity", "gitEntryIdentity", "gitEntrySha256",
-            "gitDirectory", "gitDirectoryIdentity", "gitCommonDirectory", "gitCommonIdentity", "linkedWorktree"].some(key =>
-            child.currentCheckout?.[key] !== request.directBranchProof?.[key]))
-          throw new Error("current checkout child binding changed");
+      } else if (!retainedCurrentCheckoutMatches(child, request.directBranchProof)) {
+        throw new Error("current checkout child binding changed");
       }
       // The store read yields. Revocation, a new turn or a changed checkout
       // during it must be observed at this send's final authorization boundary.
       if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request))
         throw new Error("current checkout authorization changed");
-      // Legacy owner without stored identity returns the current inspected
-      // proof; do not fabricate a past identity by spreading undefined.
-      if (!child.currentCheckout) {
-        return Object.freeze({ ...request.directBranchProof });
+      if (request.actor !== "codex") {
+        const inspected = await inspectCurrentCheckout(request.directBranchProof,
+          { trustedFullHost: request.trustedHostSelection != null });
+        if (JSON.stringify(inspected) !== JSON.stringify(request.directBranchProof))
+          throw new Error("current checkout authorization changed");
       }
-      return Object.freeze({ ...child.currentCheckout });
+      // A live adapter compares against the proof that mounted its workspace.
+      // The proof above validates this send against the current checkout.
+      const mountProof = retainedLive ? child.currentCheckout ?? request.directBranchProof : request.directBranchProof;
+      return Object.freeze({ ...mountProof });
     };
     checkoutVerifierBindings.set(verify, Object.freeze({ childId, agentKind: request.agentKind,
       modelId: request.agentConfig?.modelId, effortId: request.agentConfig?.effortId,
@@ -18230,12 +18245,8 @@ export function createAcpChildTaskHost(options = {}) {
         if (request.directBranchProof?.checkoutPath !== child.target) {
           return fail("the direct-branch checkout no longer matches this child's bound target", { delivery: "not-dispatched" });
         }
-      } else if (request.directBranchProof?.checkoutPath !== child.target ||
-          !child.currentCheckout ||
-          ["writerId", "checkoutPath", "headCommit", "rootIdentity", "gitEntryIdentity", "gitEntrySha256",
-            "gitDirectory", "gitDirectoryIdentity", "gitCommonDirectory", "gitCommonIdentity", "linkedWorktree"].some(key =>
-            request.directBranchProof?.[key] !== child.currentCheckout[key])) {
-        return fail("the direct-branch checkout no longer matches this child's bound target", { delivery: "not-dispatched" });
+      } else if (!retainedCurrentCheckoutMatches(child, request.directBranchProof)) {
+        return fail("the current checkout or branch no longer matches this session", { delivery: "not-dispatched" });
       }
     }
     const binding = child.binding;
@@ -18354,11 +18365,11 @@ export function createAcpChildTaskHost(options = {}) {
     if (request.useIntent && child.targetMode === "current-branch" && child.assignedWorkspace == null && child.projectFolder == null) {
       try { request.stagedBaseline = await captureBaseline(child.target, { ignoredPrefixes: request.writeScope?.ignoredPrefixes ?? [] }); }
       catch (error) { return fail("current-checkout baseline cannot be accepted: " + errorMessage(error), { code: "baseline-unavailable", delivery: "not-dispatched" }); }
-      if (request.stagedBaseline.head !== child.currentCheckout.headCommit ||
-          request.stagedBaseline.rootIdentity !== child.currentCheckout.rootIdentity)
+      if (request.stagedBaseline.head !== request.directBranchProof.headCommit ||
+          request.stagedBaseline.rootIdentity !== request.directBranchProof.rootIdentity)
         return fail("the current checkout HEAD changed before the follow-up", { code: "checkout-changed", delivery: "not-dispatched" });
       request.stagedBaseline.writeScope = request.writeScope;
-      request.targetReceipt = { mode: child.targetMode, writeScope: request.writeScope, currentCheckout: child.currentCheckout };
+      request.targetReceipt = { mode: child.targetMode, writeScope: request.writeScope, currentCheckout: request.directBranchProof };
       await transferLedger.updateSendIntent(request.parentTaskId, request.intentId, { baseline: request.stagedBaseline, targetReceipt: request.targetReceipt });
     }
     if (request.originCallKey !== null) {
@@ -18652,7 +18663,7 @@ export function createAcpChildTaskHost(options = {}) {
         targetMode: child.targetMode,
         target: child.target,
         ...(child.targetMode === "current-branch"
-          ? { verifyCurrentCheckout: currentCheckoutVerifier(request, child.childId) } : {}),
+          ? { verifyCurrentCheckout: currentCheckoutVerifier(request, child.childId, { retainedLive: true }) } : {}),
         text: providerPromptText(request.message, child.targetMode),
         assertPromptRouteNotPaused: async () => {
           const staleAtContact = await prepareRetainedWorkspace(request, child, { allowRefresh: false });
@@ -22293,40 +22304,19 @@ export function createAcpChildTaskHost(options = {}) {
         const isLegacyOwner = !prior.child.currentCheckout && !request.nativeOrigin;
         const matches = resumeCheckoutMatches(prior.child, authorized.proof, request.nativeOrigin);
         if (!matches) {
-          // Changed checkout: allow same-session reauthorization only for
-          // legitimate evolution (same repo path/identities, only HEAD moved)
-          // with explicit user acknowledgment and no active writer. Do not
-          // invent a past identity; the new verified proof becomes the new
-          // durable baseline for subsequent turns.
-          const old = prior.child.currentCheckout;
-          const neu = authorized.proof;
-          const sameRepo = old && neu &&
-            old.checkoutPath === neu.checkoutPath &&
-            old.rootIdentity === neu.rootIdentity &&
-            old.gitDirectoryIdentity === neu.gitDirectoryIdentity &&
-            old.gitCommonIdentity === neu.gitCommonIdentity &&
-            old.gitEntryIdentity === neu.gitEntryIdentity &&
-            old.linkedWorktree === neu.linkedWorktree &&
-            old.gitEntrySha256 === neu.gitEntrySha256;
-          if (!sameRepo) {
-            return fail('the current checkout no longer matches this session',
-              { code: 'resume_checkout_changed', delivery: 'not-dispatched' });
-          }
-          // Filesystem inode numbers can be reused after a repository is
-          // deleted. A legitimate forward commit must also retain the
-          // recorded commit in its ancestry before adopting a new HEAD.
-          try {
-            await isolatedGit(neu.checkoutPath, ['merge-base', '--is-ancestor', old.headCommit, neu.headCommit]);
-          } catch {
-            return fail('the current checkout history no longer matches this session',
+          // Rebaseline the resumed session from a fresh proof of its checkout
+          // and branch. The launch still uses that exact proof.
+          if (!retainedCurrentCheckoutMatches(prior.child, authorized.proof)) {
+            return fail('the current checkout or branch no longer matches this session',
               { code: 'resume_checkout_changed', delivery: 'not-dispatched' });
           }
           // The store checks the host-wide writer inventory under the
           // same lock as the rebaseline claim.
           request.needsRebaseline = true;
           request.rebaselineProof = authorized.proof;
-        } else if (isLegacyOwner) {
-          // Upgrade an unscoped legacy checkout identity under that lock too.
+        } else if (isLegacyOwner || prior.child.currentCheckout?.branchRef === undefined ||
+            prior.child.currentCheckout?.checkoutIncarnation === undefined) {
+          // Record branch and creation evidence for older sessions on relaunch.
           request.needsRebaseline = true;
           request.rebaselineProof = authorized.proof;
         }
@@ -23033,7 +23023,7 @@ export function createAcpChildTaskHost(options = {}) {
         return fail('the current checkout changed before this session could resume',
           { code: 'resume_checkout_changed', delivery: 'not-dispatched' });
       if (request.needsRebaseline &&
-          ['writerId', 'checkoutPath', 'headCommit', 'rootIdentity', 'gitEntryIdentity', 'gitEntrySha256',
+          ['writerId', 'checkoutPath', 'headCommit', 'branchRef', 'checkoutIncarnation', 'rootIdentity', 'gitEntryIdentity', 'gitEntrySha256',
             'gitDirectory', 'gitDirectoryIdentity', 'gitCommonDirectory', 'gitCommonIdentity', 'linkedWorktree']
             .some(key => request.rebaselineProof?.[key] !== authorized.proof?.[key]))
         return fail('the current checkout changed during reauthorization',

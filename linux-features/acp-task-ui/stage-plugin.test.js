@@ -55,14 +55,18 @@ test("staged ACP plugin initializes and checks a council without a repository ch
   assert.equal(fs.existsSync(path.join(project, "AGENTS.md")), false);
   assert.equal(fs.existsSync(path.join(project, "repo.md")), false);
   assert.equal(fs.existsSync(path.join(project, ".codex", "skills")), false);
-  assert.equal(fs.readFileSync(path.join(project, ".codex-council", "orchestrator.md"), "utf8"),
-    fs.readFileSync(path.join(skill, "briefs", "orchestrator.md"), "utf8"));
-  for (const role of roles) assert.equal(fs.readFileSync(path.join(project, ".codex-council", `${role}.md`), "utf8"),
-    fs.readFileSync(path.join(skill, "briefs", `${role}.md`), "utf8"));
-  for (const relative of ["README.md", "references/paired-role-workflow.md"]) {
-    assert.deepEqual(fs.readFileSync(path.join(project, ".codex-council", relative)),
-      fs.readFileSync(path.join(skill, "briefs", relative)));
-  }
+  const initializedCouncil = path.join(project, ".codex-council");
+  const readCouncilFile = (file) => fs.readFileSync(path.join(initializedCouncil, file), "utf8");
+  for (const role of ["orchestrator", ...roles]) assert.ok(readCouncilFile(`roles/${role}.md`).trim());
+  assert.ok(readCouncilFile("config/config.jsonc").trim());
+  assert.ok(readCouncilFile("config/agents.json").trim());
+  assert.ok(readCouncilFile("README.md").includes("](roles/references/paired-role-workflow.md)"));
+  assert.ok(readCouncilFile("setup/ACP-INSTALL.md").includes("](../config/config.jsonc.example)"));
+  assert.equal(fs.existsSync(path.join(initializedCouncil, "orchestrator.md")), false);
+  const migrator = path.join(skill, "scripts", "council-migrate-layout.mjs");
+  const migration = spawnSync(process.execPath, [migrator, "--project-root", project], { encoding: "utf8" });
+  assert.equal(migration.status, 0);
+  assert.match(migration.stdout, /Nothing to migrate/);
   const checkPortable = (directory) => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const file = path.join(directory, entry.name);
@@ -90,12 +94,12 @@ test("staged ACP plugin initializes and checks a council without a repository ch
     // SKILL.md repeats them.
     ['SKILL.md', ['ACP council is optional']],
     ["references/workhorse-reuse-and-handoffs.md", ["the complete original review report unchanged", "Before starting a workhorse, check for a healthy, eligible open session"]],
+    ["references/council-routing.md", ["Without a selected council, ordinary work does not require ACP dispatch"]],
     ['references/role-assigned-workflow.md', ['read the current turn grant once when the host exposes the ACP grant tool',
-      'If ACP is not selected, ordinary work continues without project council files, a round plan or provider calls',
       'explicitly selected council loses its tools or grant', 'request login only after an actual authentication failure',
       'The owner\'s explicit structured approval of the final Planner proposal',
       'An enabled ACP role needs selected models']],
-    ['references/orchestrator-contract.md', ['Main Codex must check `<project-root>/.codex-council/orchestrator.md`',
+    ['references/orchestrator-contract.md', ['`<project-root>/.codex-council/roles/orchestrator.md`',
       'keep the change sealed unless the owner expressly asks Main to inspect it',
       'Treat unknown authorship as someone else\'s work',
       'Avoid duplicating delegated investigation, implementation, testing or review.',
@@ -135,7 +139,7 @@ test("staged ACP plugin initializes and checks a council without a repository ch
   }
   const check = cli("council-config", "--check", project);
   assert.equal(check.status, 0, check.stderr);
-  assert.notEqual(cli("council-config", "--init", project).status, 0);
+  assert.equal(cli("council-config", "--init", project).status, 0);
   assert.equal(cli("council-config", "--check-catalog", project).status, 1);
   fs.writeFileSync(path.join(project, ".codex-council", "model-catalog.jsonc"), "// Generated local reference\n" + JSON.stringify({
     version: 1, generatedAt: "2026-09-22T00:00:00Z", agents: [],

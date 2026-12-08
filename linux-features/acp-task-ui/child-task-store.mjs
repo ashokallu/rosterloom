@@ -1186,7 +1186,11 @@ function validateRecord(value) {
   requireBranch(value.branch);
   if (value.currentCheckout !== undefined && !(value.targetMode === "current-branch" && value.projectFolder !== undefined) &&
       (value.targetMode !== "current-branch" || !value.currentCheckout ||
-       Object.keys(value.currentCheckout).sort().join(",") !== "checkoutPath,gitCommonDirectory,gitCommonIdentity,gitDirectory,gitDirectoryIdentity,gitEntryIdentity,gitEntrySha256,headCommit,linkedWorktree,rootIdentity,writerId" ||
+       Object.keys(value.currentCheckout).filter(key => key !== "branchRef" && key !== "checkoutIncarnation").sort().join(",") !== "checkoutPath,gitCommonDirectory,gitCommonIdentity,gitDirectory,gitDirectoryIdentity,gitEntryIdentity,gitEntrySha256,headCommit,linkedWorktree,rootIdentity,writerId" ||
+       (value.currentCheckout.branchRef != null && (typeof value.currentCheckout.branchRef !== "string" ||
+         !/^refs\/heads\/[^\x00-\x20\x7f]+$/u.test(value.currentCheckout.branchRef))) ||
+       (value.currentCheckout.checkoutIncarnation != null && (typeof value.currentCheckout.checkoutIncarnation !== "string" ||
+         !/^[1-9][0-9]*:[1-9][0-9]*$/.test(value.currentCheckout.checkoutIncarnation))) ||
        value.currentCheckout.checkoutPath !== value.target || value.currentCheckout.checkoutPath !== value.projectRoot ||
        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.currentCheckout.headCommit ?? "") ||
        !/^[0-9]+:[0-9]+$/.test(value.currentCheckout.rootIdentity ?? "") ||
