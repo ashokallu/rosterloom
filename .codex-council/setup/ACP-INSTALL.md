@@ -176,11 +176,11 @@ npm install --global @muse-code/sdk@1.4.25
 
 - Needs `opencode`. No separate adapter. Model discovery runs the installed
   `opencode models` command as your desktop user.
-- Tested: CLI `2.4.5`.
+- Tested: CLI `2.4.6`.
 - Vendor: [OpenCode](https://opencode.ai/docs/).
 
 ```bash
-npm install --global @opencode/cli@2.4.5
+npm install --global @opencode/cli@2.4.6
 ```
 
 ### Pi: `pi`
