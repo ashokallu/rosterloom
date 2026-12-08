@@ -155,6 +155,17 @@ async function checkWrappedCli(spec, manifestVersion, resolveSystemExecutable, h
 export async function inspectAcpBuildVersions(featureDir) {
   const load = file => import(pathToFileURL(path.resolve(featureDir, file)).href);
   const { TESTED_ACP_VERSIONS, resolveSystemExecutable } = await load('host-system-runtime.mjs');
+  const claudePath = await resolveSystemExecutable('claude').catch(() => null);
+  let claudeReleaseChannel;
+  if (claudePath && path.dirname(claudePath) === path.join(os.homedir(), '.local/share/claude/versions')) {
+    const settingsPath = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'settings.json');
+    let channel = 'latest';
+    try {
+      if ((await stat(settingsPath)).size <= 1024 * 1024 &&
+          JSON.parse(await readFile(settingsPath, 'utf8')).autoUpdatesChannel === 'stable') channel = 'stable';
+    } catch { /* The native installer defaults to latest. */ }
+    claudeReleaseChannel = `native-${channel}`;
+  }
   const { CLI_VERSION: grok } = await load('host-grok-runtime.mjs');
   const { MIMO_CLI_VERSION: mimo } = await load('host-mimo-contract.mjs');
   const { PI_TESTED_ADAPTER_VERSION: piAdapter, PI_TESTED_CLI_VERSION: pi } = await load('host-pi-system.mjs');
@@ -231,7 +242,8 @@ export async function inspectAcpBuildVersions(featureDir) {
       const mismatch = reported !== expected || (needsVersion && installed !== expected);
       const status = invalid ? 'broken' : mismatch
         ? 'mismatch' : installed ? 'verified' : 'not-installed';
-      return { kind, component, expected, reported, installed, status };
+      return { kind, component, expected, reported, installed, status,
+        ...(kind === 'claude-code' && component === 'cli' && claudeReleaseChannel ? { releaseChannel: claudeReleaseChannel } : {}) };
     });
   });
   return {

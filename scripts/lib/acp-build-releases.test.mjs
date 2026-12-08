@@ -4,6 +4,25 @@ import { inspectAcpBuildReleases } from './acp-build-releases.mjs';
 
 const version = (kind, component, installed, status = 'verified') => ({ kind, component, installed, status });
 
+test('native Claude freshness follows the installer channel while npm Claude follows the dist-tag', async () => {
+  const urls = [];
+  const report = await inspectAcpBuildReleases('', { components: [
+    { ...version('claude-code', 'cli', '2.1.339'), releaseChannel: 'native-latest' },
+    { ...version('claude-code', 'cli', '2.1.332'), releaseChannel: 'native-stable' },
+    version('claude-code', 'cli', '2.1.337'),
+  ] }, {
+    fetchRelease: async url => {
+      urls.push(url);
+      return { ok: true, text: async () => url.endsWith('/stable') ? '2.1.332\n' : '2.1.339\n',
+        json: async () => ({ latest: '2.1.337' }) };
+    },
+  });
+  assert.equal(report.passed, true);
+  assert.deepEqual(urls.map(url => new URL(url).hostname), [
+    'downloads.claude.ai', 'downloads.claude.ai', 'registry.npmjs.org',
+  ]);
+});
+
 test('version checks share release queries and skip absent optional runtimes', async () => {
   const fetched = [];
   const report = await inspectAcpBuildReleases('', { components: [

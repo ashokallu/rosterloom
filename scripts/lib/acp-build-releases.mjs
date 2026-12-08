@@ -21,6 +21,7 @@ const npmPackages = {
 };
 const agyManifests = { x64: 'linux_amd64', arm64: 'linux_arm64' };
 const agyManifestRoot = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests';
+const claudeNativeRoot = 'https://downloads.claude.ai/claude-code-releases';
 const versionPattern = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
 
 async function checkGrokRelease(featureDir) {
@@ -58,7 +59,12 @@ export async function inspectAcpBuildReleases(featureDir, { components }, {
     if (key === 'agy:server') return { ...observed, status: 'pinned-archive' };
     try {
       let latest;
-      if (npmPackage) {
+      if (key === 'claude-code:cli' && ['native-latest', 'native-stable'].includes(row.releaseChannel)) {
+        const channel = row.releaseChannel.slice('native-'.length);
+        const response = await fetchRelease(`${claudeNativeRoot}/${channel}`, { signal: AbortSignal.timeout(15000) });
+        if (!response.ok) throw Error('Native Claude release metadata unavailable');
+        latest = (await response.text()).trim();
+      } else if (npmPackage) {
         const url = `https://registry.npmjs.org/-/package/${encodeURIComponent(npmPackage)}/dist-tags`;
         latest = (await metadata(url)).latest;
       } else if (key === 'agy:cli' && agyManifests[process.arch]) {
