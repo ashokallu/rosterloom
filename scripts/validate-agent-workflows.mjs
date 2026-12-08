@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { kernelMirrorFailures, loadWorkflowKernel } from "./lib/workflow-kernel.mjs";
+import { repositoryDocumentPath } from "./acp/council-config.mjs";
 import {
   boundaryFlows,
   boundaryScenarios,
@@ -1159,7 +1160,10 @@ function collectAgentDocumentContractFailures({ exists, read }) {
         found.push(`missing agent document consumer: ${document} -> ${consumer}`);
         continue;
       }
-      if (!read(consumer).includes(document)) {
+      // A consumer may name a council document at its top-level or roles/ path.
+      const content = read(consumer);
+      const organized = document.replace(/^\.codex-council\//, ".codex-council/roles/");
+      if (!content.includes(document) && !content.includes(organized)) {
         found.push(`unlinked agent document consumer: ${document} -> ${consumer}`);
       }
     }
@@ -1210,6 +1214,13 @@ function runAgentDocumentContractSelfTest() {
   if (!evaluate(foreignProvenance).some((failure) => failure.startsWith("forbidden agent document provenance:"))) {
     throw new Error("foreign-provenance fixture stayed green");
   }
+
+  const organizedPolicy = new Map(complete);
+  for (const consumer of requiredAgentDocumentConsumers[".codex-council/orchestrator.md"]) {
+    organizedPolicy.set(consumer, organizedPolicy.get(consumer)
+      .replaceAll(".codex-council/orchestrator.md", ".codex-council/roles/orchestrator.md"));
+  }
+  if (evaluate(organizedPolicy).length) throw new Error("organized Main policy path fixture failed");
 
   const missingMainPolicy = new Map(complete);
   missingMainPolicy.delete(".codex-council/orchestrator.md");
@@ -1273,15 +1284,16 @@ for (const file of canonicalFiles.filter((path) => path.endsWith("SKILL.md"))) {
 }
 
 failures.push(...collectAgentDocumentContractFailures({
-  exists: (path) => existsSync(resolve(repository, path)),
-  read: (path) => readFileSync(resolve(repository, path), "utf8"),
+  exists: (path) => existsSync(repositoryDocumentPath(repository, path)),
+  read: (path) => readFileSync(repositoryDocumentPath(repository, path), "utf8"),
 }));
 
 const projectCouncilMarkdown = [
   ".codex-council/README.md", ".codex-council/orchestrator.md",
   ...["investigator", "planner", "critic", "architect", "workhorse", "code-reviewer"]
     .map((role) => `.codex-council/${role}.md`),
-];
+// Link checks resolve relative targets from where each document really is.
+].map((document) => relative(repository, repositoryDocumentPath(repository, document)));
 const shippedCouncilMarkdown = [
   "SKILL.md", "references/orchestrator-contract.md", "references/council-setup.md",
   "references/council-loop.md", "briefs/orchestrator.md",

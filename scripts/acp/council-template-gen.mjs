@@ -3,7 +3,7 @@
 // --check reports drift in shared workflow references. Role instructions are
 // owner-customizable and are never compared with or copied from project files.
 // --write updates only the selected shared references, never an installed cache.
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,6 +16,19 @@ function replaceOnce(text, before, after) {
     throw new Error("review the changed project policy before updating its portable template: " + before.slice(0, 70));
   }
   return text.replace(before, after);
+}
+
+// Project guidance may sit in .codex-council/roles/. Portable templates describe
+// the top-level layout, so remove that folder level before transforming.
+export function readProjectGuidance(repository, relative) {
+  const flat = join(repository, ".codex-council", relative);
+  const organized = join(repository, ".codex-council", "roles", relative);
+  if (!existsSync(organized)) return readFileSync(flat, "utf8");
+  if (existsSync(flat)) throw new Error(`both ${relative} and roles/${relative} exist; keep only one`);
+  const up = relative.startsWith("references/") ? "../../../" : "../../";
+  return readFileSync(organized, "utf8")
+    .replaceAll(`](${up}`, `](${up.slice(3)}`)
+    .replaceAll(".codex-council/roles/", ".codex-council/");
 }
 
 export function portablePrinciples(text) {
@@ -141,7 +154,6 @@ export function writePortableTroubleshooting({ repository = repo, destination = 
 }
 
 export function renderPortableBriefs({ repository = repo } = {}) {
-  const council = join(repository, ".codex-council");
   const briefs = {
     "references/parallel-dispatch.md": readFileSync(join(repository,"plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/parallel-dispatch.md"),"utf8")
       .replace("[the skill entry](../SKILL.md#direct-acp-calls)", "the ACP orchestration skill's Direct ACP calls section")
@@ -150,9 +162,9 @@ export function renderPortableBriefs({ repository = repo } = {}) {
       .replace("(outage-recovery.md)","(../orchestrator.md#standing-acp-error-recovery)")
       .replace("(orchestrator-contract.md#interruption-reconciliation)","(paired-role-workflow.md#custody-and-retries)"),
     "references/authority-and-targets.md": readFileSync(join(repository,"plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/authority-and-targets.md"),"utf8"),
-    "principles.md": portablePrinciples(readFileSync(join(council, "principles.md"), "utf8")),
-    "orchestrator.md": portableMain(readFileSync(join(council, "orchestrator.md"), "utf8")),
-    "references/paired-role-workflow.md": portableWorkflow(readFileSync(join(council, "references/paired-role-workflow.md"), "utf8")),
+    "principles.md": portablePrinciples(readProjectGuidance(repository, "principles.md")),
+    "orchestrator.md": portableMain(readProjectGuidance(repository, "orchestrator.md")),
+    "references/paired-role-workflow.md": portableWorkflow(readProjectGuidance(repository, "references/paired-role-workflow.md")),
   };
   return briefs;
 }

@@ -28,3 +28,17 @@ test('agent config reads the exact project file and refuses symlinked files', as
   await rm(file); await symlink('/dev/null', file);
   await assert.rejects(readProjectAgentConfig(root));
 });
+
+test('agent config reads config/agents.json and refuses duplicate or linked layouts', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'acp-agent-layout-'));
+  t.after(() => rm(root, {recursive: true}));
+  const council = path.join(root, '.codex-council'), folder = path.join(council, 'config');
+  await mkdir(folder, {recursive: true});
+  const text = JSON.stringify({schemaVersion: 1, agents: {muse: 'enabled'}});
+  await writeFile(path.join(folder, 'agents.json'), text);
+  assert.equal((await readProjectAgentConfig(root, { requireFile: true })).muse, 'enabled');
+  await writeFile(path.join(council, 'agents.json'), text);
+  await assert.rejects(readProjectAgentConfig(root), /keep only one/);
+  await rm(folder, {recursive: true}); await symlink(council, folder);
+  await assert.rejects(readProjectAgentConfig(root), /not exact/);
+});

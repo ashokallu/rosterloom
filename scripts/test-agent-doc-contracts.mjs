@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
-import { parseCouncilConfig, renderTemplate } from "./acp/council-config.mjs";
+import { parseCouncilConfig, renderTemplate, repositoryDocumentPath } from "./acp/council-config.mjs";
 import { checkCouncilRound } from "./acp/council-round.mjs";
 import { RUBRIC as planRubric, WEIGHTS as planWeights } from "./compare-plan-evaluations.mjs";
 
@@ -45,7 +45,7 @@ const requiredDocuments = {
 };
 
 function read(relativePath) {
-  return readFileSync(resolve(repository, relativePath), "utf8");
+  return readFileSync(repositoryDocumentPath(repository, relativePath), "utf8");
 }
 
 test("evidence guidance preserves its mirrored reconciliation contract", () => {
@@ -125,14 +125,14 @@ test("Main council policy is explicit while common instructions and peer roles s
   assert.match(template, /preserve explicit full-scope requirements/);
   assert.match(template, /template grants no standing cancellation or closure authority/);
   const skill = read("plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/SKILL.md");
-  assert.match(skill.replace(/\s+/g, " "), /For selected council roles, Main Codex checks the project's `\.codex-council\/orchestrator\.md`/);
-  assert.match(skill.replace(/\s+/g, " "), /No-project and unassigned direct work keep their existing routes and need no project council files/);
+  assert.match(skill.replace(/\s+/g, " "), /For selected council roles, Main Codex checks the project's `\.codex-council\/(?:roles\/)?orchestrator\.md`/);
+  assert.match(skill.replace(/\s+/g, " "), /No-project and unassigned work use the granted routes and the same plan approval policy without project council files/);
   assert.match(skill.replace(/\s+/g, " "), /Read the sections applicable to the current task/);
   assert.match(skill.replace(/\s+/g, " "), /Do not search Desktop's implementation to learn how to call its tools/);
   assert.match(skill.replace(/\s+/g, " "), /explicit owner instruction to fan out independent sessions takes precedence/);
   assert.match(skill, /orchestrator-contract\.md#project-main-policy/);
   const loader = read("plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/orchestrator-contract.md");
-  assert.match(loader.replace(/\s+/g, " "), /For role-assigned council coordination, Main Codex must check `<project-root>\/\.codex-council\/orchestrator\.md`/);
+  assert.match(loader.replace(/\s+/g, " "), /For role-assigned council coordination, Main Codex must check `<project-root>\/\.codex-council\/(?:roles\/)?orchestrator\.md`/);
   assert.match(loader.replace(/\s+/g, " "), /Unassigned direct ACP work does not require a project or council files/);
   assert.match(loader, /Other roles receive their brief and relevant constraints/);
 });
@@ -495,7 +495,7 @@ test("ACP stays optional in Desktop, CLI stays ordinary, and populated unavailab
   assert.match(skill, /`Decline` means Main handles the work directly without dispatching ACP/);
   assert.match(skill, /`Give feedback` is \*\*Revise\*\*, where the owner supplies the requested changes/);
   const contract = read(`${base}/references/orchestrator-contract.md`).replace(/\s+/g, " ");
-  assert.match(contract, /When the current grant explicitly assigns a role to Main in `mainExecutionRoles`, Main must assume that role and mandatorily read its `\.codex-council\/<role>\.md` brief/);
+  assert.match(contract, /When the current grant explicitly assigns a role to Main in `mainExecutionRoles`, Main must assume that role and mandatorily read its `\.codex-council\/(?:roles\/)?<role>\.md` brief/);
   assert.match(contract, /without needing to fit into a council role persona or read role briefs \(optional\), and uses the enabled ACP role agents/);
   assert.match(contract, /populated unavailable|populated council/);
   assert.match(contract, /Parent review is never an independent vote/);
@@ -775,7 +775,7 @@ test("existing-file handoff guidance states its route rules where it must appear
     assert.ok(projectPolicy.includes(phrase), `existing-file handoff rule missing from the project policy: ${phrase}`);
   }
   assert.match(projectPolicy,
-    /Load \[existing-file handoffs\]\(\.\.\/plugins\/openai-bundled\/plugins\/acp-client\/skills\/acp-client-orchestration\/references\/authority-and-targets\.md#existing-file-handoffs-and-route-selection\) before a role reads an existing report or document\./,
+    /Load \[existing-file handoffs\]\((?:\.\.\/){1,2}plugins\/openai-bundled\/plugins\/acp-client\/skills\/acp-client-orchestration\/references\/authority-and-targets\.md#existing-file-handoffs-and-route-selection\) before a role reads an existing report or document\./,
     "the project policy routes existing-file reads to the authority section");
 });
 

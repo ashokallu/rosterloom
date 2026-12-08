@@ -106,7 +106,7 @@ and full-scope requirements. Counts never substitute for evidence.
 5. For selected council work, enabled ACP roles (`enabledRoles`) execute through
    their selected ACP agents. When the current grant explicitly assigns a role
    to Main in `mainExecutionRoles`, Main must assume that role and mandatorily
-   read its `.codex-council/<role>.md` brief; when `mainExecutionRoles` omits a
+   read its `.codex-council/roles/<role>.md` brief; when `mainExecutionRoles` omits a
    role or is empty (or for a valid effective declaration with zero seats across
    all roles), Main performs its non-delegated task work directly under existing
    task authority without needing to assume a council role persona or read role

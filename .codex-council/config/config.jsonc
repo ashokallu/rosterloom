@@ -9,7 +9,7 @@
 // A first successful run also runs codex-desktop-acp council-catalog for the
 // project. Append --no-catalog to skip it. Every agent starts disabled in
 // agents.json, so that first catalog checks no provider. To install agents,
-// enable them and refresh, follow ACP-INSTALL.md.
+// enable them and refresh, follow ../setup/ACP-INSTALL.md.
 //
 // HOW TO EDIT
 // 1. Pick the role below, then edit its seats and dispatch limits.

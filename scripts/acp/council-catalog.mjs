@@ -83,9 +83,11 @@ export function publishCatalog(projectRoot, catalog) {
       existing = fs.readFileSync(fd, "utf8");
     } finally { fs.closeSync(fd); }
   }
+  // A council with a config/ folder also keeps the personal overlay private there.
+  const organized = fs.lstatSync(path.join(directory, "config"), { throwIfNoEntry: false })?.isDirectory();
   // Append after existing patterns so a previous negation cannot expose this
   // account-specific catalog. Preserve every existing byte and user pattern.
-  const needed = LOCAL_IGNORE.trimEnd().split("\n");
+  const needed = [...(organized ? ["/config/local.jsonc"] : []), ...LOCAL_IGNORE.trimEnd().split("\n")];
   const effectiveLines = existing.split(/\r?\n/).filter(line => line && !line.startsWith('#'));
   const tail = effectiveLines.slice(-needed.length);
   const alreadyFinal = tail.length === needed.length && needed.every(pattern => tail.includes(pattern));
@@ -243,6 +245,18 @@ export function runCatalogWorker({ featureDir, projectRoot, timeoutMs = DEFAULT_
   });
 }
 
+// Resolve settings through the host that will run discovery. A host without
+// folder support would see no agents.json there and check every agent.
+async function agentSettingsPath(directory, featureDir) {
+  const module = path.join(featureDir, "host-agent-config.mjs");
+  const resolve = fs.existsSync(module) ? (await import(pathToFileURL(module).href)).resolveAgentConfigPath : undefined;
+  if (resolve) return resolve(directory);
+  if (fs.existsSync(path.join(directory, "config", "agents.json"))) {
+    throw new Error("this ACP build cannot read .codex-council/config/agents.json; refresh with an updated build");
+  }
+  return path.join(directory, "agents.json");
+}
+
 // With nothing enabled there is nothing to discover, so the host router and
 // every provider adapter stay unloaded. Anything this strict read does not
 // recognize goes to the host, which owns validation and its diagnostics.
@@ -290,7 +304,7 @@ function describeProgress(event) {
 export async function runCouncilCatalogCli(argv = process.argv.slice(2)) {
   if (argv.includes("--help") || argv.includes("-h")) {
     process.stdout.write("usage: codex-desktop-acp council-catalog [--project-root <directory>] [--timeout-ms <1000..600000>] [--feature-dir <directory>] [--core-dir <directory>]\n");
-    process.stdout.write("Checks only agents enabled in .codex-council/agents.json and reports the selection and discovery progress.\n");
+    process.stdout.write("Checks only agents enabled in the project council's agents.json and reports the selection and discovery progress.\n");
     return;
   }
   const layout = resolveToolLayout(import.meta.url, argv, { preferInstalled: true });
@@ -309,10 +323,10 @@ export async function runCouncilCatalogCli(argv = process.argv.slice(2)) {
   }
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600000) throw new Error("timeout-ms must be 1000..600000");
   projectRoot = path.dirname(catalogDestination(projectRoot)); // Reject unsafe destinations before discovery.
-  const settings = path.join(projectRoot, ".codex-council", "agents.json");
+  const settings = await agentSettingsPath(path.join(projectRoot, ".codex-council"), layout.featureDir);
   regularOrMissing(settings);
   if (!fs.existsSync(settings)) throw new Error("council-catalog needs .codex-council/agents.json to select agents; ordinary ACP use does not");
-  process.stdout.write(`Reading project agent settings: ${path.join(projectRoot, ".codex-council", "agents.json")}\n`);
+  process.stdout.write(`Reading project agent settings: ${settings}\n`);
   const idle = agentStatesWithNoneEnabled(settings);
   let catalog;
   if (idle) {

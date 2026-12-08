@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { initCouncilDirectory, loadCouncilDirectory, ROLE_NAMES } from './council-config.mjs';
 import { portableMain, portableWorkflow, checkPortableBriefs,
   checkPortableTroubleshooting, portableTroubleshooting, renderPortableTroubleshooting,
-  writePortableTroubleshooting } from './council-template-gen.mjs';
+  writePortableTroubleshooting, readProjectGuidance } from './council-template-gen.mjs';
 import { AGENT_EXECUTABLES } from './council-agents.mjs';
 import { ACP_AGENT_KINDS } from '../../linux-features/acp-task-ui/host-agent-config.mjs';
 import { TESTED_ACP_VERSIONS } from '../../linux-features/acp-task-ui/host-system-runtime.mjs';
@@ -81,9 +81,9 @@ test("generator check reports portable drift without writing and shipped briefs 
 
 test('Main and paired defaults track current guidance without inheriting effect authority', () => {
   assert.equal(read(path.join(skill, 'briefs/orchestrator.md')),
-    portableMain(read(path.join(repo, '.codex-council/orchestrator.md'))));
+    portableMain(readProjectGuidance(repo, 'orchestrator.md')));
   assert.equal(read(path.join(skill, 'briefs/references/paired-role-workflow.md')),
-    portableWorkflow(read(path.join(repo, '.codex-council/references/paired-role-workflow.md'))));
+    portableWorkflow(readProjectGuidance(repo, 'references/paired-role-workflow.md')));
   for (const relative of ['orchestrator.md', 'references/paired-role-workflow.md', ...ROLE_NAMES.map(role => role + '.md')]) {
     const text = read(path.join(skill, 'briefs', relative));
     assert.doesNotMatch(text, /\/home\/|codex-desktop-linux|## Repository application/);
@@ -95,7 +95,7 @@ test('Main and paired defaults track current guidance without inheriting effect 
 });
 
 test('Main briefs explain reuse decisions for mixed, empty and shared-model roles', () => {
-  for (const file of [path.join(repo, '.codex-council/orchestrator.md'), path.join(skill, 'briefs/orchestrator.md')]) {
+  for (const file of [path.join(repo, '.codex-council/roles/orchestrator.md'), path.join(skill, 'briefs/orchestrator.md')]) {
     const text = read(file).replace(/\s+/g, ' ');
     for (const requirement of [
       /`reuse-from` is directional/,
@@ -147,7 +147,7 @@ test('selected councils show a reasoned plan and respect current-grant approval 
 });
 
 test('Planner-first instructions preserve owner decisions and require explicit proposal approval', () => {
-  for (const file of [path.join(repo, '.codex-council/orchestrator.md'), path.join(skill, 'briefs/orchestrator.md')]) {
+  for (const file of [path.join(repo, '.codex-council/roles/orchestrator.md'), path.join(skill, 'briefs/orchestrator.md')]) {
     const text = read(file).replace(/\s+/g, ' ');
     assert.match(text, /first `ACP round plan:` names only the exact Planner and its write-enabled target/, file);
     assert.match(text, /Current host-granted tuples take precedence over stale saved rosters/, file);
@@ -165,7 +165,7 @@ test('Planner-first instructions preserve owner decisions and require explicit p
 });
 
 test('project and portable plan examples are observed by the host and reject malformed revisions', () => {
-  const files = [path.join(repo, '.codex-council/orchestrator.md'), path.join(skill, 'briefs/orchestrator.md')];
+  const files = [path.join(repo, '.codex-council/roles/orchestrator.md'), path.join(skill, 'briefs/orchestrator.md')];
   for (const [index, file] of files.entries()) {
     const document = read(file);
     assert.match(document, /top-level Markdown list item beginning with `- `/);

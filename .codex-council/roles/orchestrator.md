@@ -34,7 +34,7 @@ visible. Member checks define candidates, not a requirement to call them all.
 A role's Main checkbox explicitly assigns that role to Main in
 `mainExecutionRoles` (and `roleIntent.mainRoles`), pauses saved ACP agents for
 that role, and requires Main to assume that role and mandatorily read its
-`.codex-council/<role>.md` brief; ACP `enabledRoles` excludes it. When `Main`
+`.codex-council/roles/<role>.md` brief; ACP `enabledRoles` excludes it. When `Main`
 is not explicitly selected for a role (`mainRoles` / `mainExecutionRoles` omits
 that role or is empty), Main does not need to fit itself into any of the six
 council role personas (`investigator`, `planner`, `architect`, `workhorse`,
@@ -281,7 +281,7 @@ Send. The host validates and captures that turn's `councilPreferences`; a
 positive `parallelAgents[role]` with selected exact members enables the role in
 `roleIntent.enabledRoles`, unless Main owns it. Explicit Main ownership is recorded
 in `roleIntent.mainRoles` and `mainExecutionRoles`; Main must then assume those
-explicitly assigned roles and mandatorily read their `.codex-council/<role>.md`
+explicitly assigned roles and mandatorily read their `.codex-council/roles/<role>.md`
 briefs while their saved agent choices are paused. Panel changes remain drafts
 until Send. Missing preferences or a zero count leave that role off for ACP
 dispatch, even with configured eligible seats. When the owner enables a subset
@@ -303,7 +303,7 @@ interaction coverage and limits; preserve explicit full-scope requirements.
 For selected council work, enabled ACP roles (`enabledRoles`) are executed by
 their selected ACP agents. When the current grant explicitly assigns a role to
 Main in `mainExecutionRoles`, Main must assume that role and mandatorily read
-its `.codex-council/<role>.md` brief; when `mainExecutionRoles` omits a role or
+its `.codex-council/roles/<role>.md` brief; when `mainExecutionRoles` omits a role or
 is empty (or when the valid effective declaration has zero seats across every
 role), Main performs its non-delegated task work directly under existing task
 authority without needing to fit into a council role or read role briefs
@@ -379,7 +379,7 @@ Start another session when genuine parallel work, independent judgment, a
 different target or access mode, stale or unsuitable context, or an unavailable
 incumbent makes that the better choice. Balance completion time and cost; do
 not duplicate a session solely because the assignment is new.
-Follow the packaged [workhorse reuse contract](../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/workhorse-reuse-and-handoffs.md#workhorse-reuse-contract)
+Follow the packaged [workhorse reuse contract](../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/workhorse-reuse-and-handoffs.md#workhorse-reuse-contract)
 for retained checkout readiness, follow-ups, and explicit refresh requests.
 On a follow-up, provide a short `purpose_label` describing the current
 assignment so the activity view reflects the work in progress.
@@ -414,7 +414,7 @@ requires a newly displayed plan and a fresh structured decision.
 ## Long-horizon execution and learning
 
 Maintain the shared live task list under the
-[work-orchestration contract](../.codex/skills/work-orchestration/references/live-task-list.md).
+[work-orchestration contract](../../.codex/skills/work-orchestration/references/live-task-list.md).
 Reflect the latest observed state of each reviewer, investigator and workhorse;
 an unreturned dispatch is not a completed task.
 
@@ -778,6 +778,6 @@ Independent approval never grants commits, builds, installs, restart or cleanup.
 
 ## Routing Pointers
 
-- Load [parallel dispatch](../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/parallel-dispatch.md) before any batch of concurrent ACP sends.
-- Load [Workhorse owner recovery](../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/workhorse-recovery.md) before a midway Workhorse stop on admitted work.
-- Load [existing-file handoffs](../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/authority-and-targets.md#existing-file-handoffs-and-route-selection) before a role reads an existing report or document.
+- Load [parallel dispatch](../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/parallel-dispatch.md) before any batch of concurrent ACP sends.
+- Load [Workhorse owner recovery](../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/workhorse-recovery.md) before a midway Workhorse stop on admitted work.
+- Load [existing-file handoffs](../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/authority-and-targets.md#existing-file-handoffs-and-route-selection) before a role reads an existing report or document.

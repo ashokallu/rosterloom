@@ -463,3 +463,49 @@ test('dormant custom members remain saved but must be in the grant when activate
   const malformed = { ...prefs, selectedMembers: { ...prefs.selectedMembers, critic: [{ ...custom, modelId: 'bad\nmodel' }] } };
   assert.throws(() => validateCouncilPreferences(malformed, roles), /invalid member/);
 });
+
+test("project favourites create, replace and read a project-local JSONC draft", async (t) => {
+  const { projectCouncilFavourite } = await import("./host-council-defaults.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "acp-project-favourite-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const projectRoot = path.join(home, "project");
+  const otherRoot = path.join(home, "other");
+  fs.mkdirSync(projectRoot);
+  fs.mkdirSync(otherRoot);
+  const file = path.join(projectRoot, ".codex-council", "config", "favourite-council-config.jsonc");
+  assert.deepEqual(await projectCouncilFavourite({ projectRoot }), { preset: null });
+  const choice = { modelId: "model-one", effortId: "high", catalogRevision: "a".repeat(64),
+    runtimeRevision: "b".repeat(64), trustedHost: true, projectFolder: "fixture" };
+  const preferences = { version: 1, revision: "c".repeat(64), autoApprovePlans: true,
+    parallelAgents: Object.fromEntries(["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]
+      .map(role => [role, role === "planner" ? 1 : 0])) };
+  await projectCouncilFavourite({ projectRoot, preset: { version: 1, configs: [["muse", choice]], preferences } });
+  const initial = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(initial.configs[0][1].modelId, "model-one");
+  assert.equal(Object.hasOwn(initial.configs[0][1], "trustedHost"), false);
+  assert.equal(Object.hasOwn(initial.configs[0][1], "projectFolder"), false);
+  assert.equal(initial.preferences.parallelAgents.planner, 1);
+  assert.equal(Object.hasOwn(initial.preferences, "autoApprovePlans"), false);
+  assert.deepEqual(await projectCouncilFavourite({ projectRoot: otherRoot }), { preset: null });
+  await projectCouncilFavourite({ projectRoot,
+    preset: { version: 1, configs: [["muse", { ...choice, modelId: "model-two" }]] } });
+  fs.writeFileSync(file, "// Favourite council\n" + fs.readFileSync(file, "utf8"));
+  const { preset } = await projectCouncilFavourite({ projectRoot });
+  assert.equal(preset.configs[0][1].modelId, "model-two");
+});
+
+test("project favourites refuse a linked settings directory without writing through it", async (t) => {
+  const { projectCouncilFavourite } = await import("./host-council-defaults.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-project-favourite-link-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const council = path.join(root, ".codex-council");
+  const target = path.join(root, "another-folder");
+  fs.mkdirSync(council);
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, path.join(council, "config"), "dir");
+  const preset = { version: 1, configs: [["muse", { modelId: "model-one", effortId: "high",
+    catalogRevision: "a".repeat(64), runtimeRevision: "b".repeat(64) }]] };
+  await assert.rejects(projectCouncilFavourite({ projectRoot: root, preset }), /symbolic links/);
+  await assert.rejects(projectCouncilFavourite({ projectRoot: root }), /symbolic links/);
+  assert.deepEqual(fs.readdirSync(target), []);
+});

@@ -160,6 +160,11 @@
       "mode": "0644"
     },
     {
+      "source": "host-read-only-branch.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-read-only-branch.mjs",
+      "mode": "0644"
+    },
+    {
       "source": "host-memory-access.mjs",
       "target": ".codex-linux/features/acp-task-ui/host-memory-access.mjs",
       "mode": "0644"

@@ -91,10 +91,16 @@ For an existing six-brief project missing only Main policy, inspect the exact
 project and its non-symlink council directory first, then copy without overwrite:
 
 ```bash
-"${council_node:?set the app Node path}" --input-type=module - "${council_skill_dir:?set the loaded skill directory}/briefs/orchestrator.md" "${project_root:?set the project root}/.codex-council/orchestrator.md" <<'NODE'
+"${council_node:?set the app Node path}" --input-type=module - "${council_skill_dir:?set the loaded skill directory}/briefs/orchestrator.md" "${project_root:?set the project root}/.codex-council" <<'NODE'
 import fs from 'node:fs';
 import path from 'node:path';
-const source = process.argv[2], destination = process.argv[3];
+const source = process.argv[2], council = process.argv[3];
+const councilStat = fs.lstatSync(council);
+if (!councilStat.isDirectory() || councilStat.isSymbolicLink()) throw new Error('Unsafe council directory');
+const roles = path.join(council, 'roles');
+const rolesStat = fs.lstatSync(roles, {throwIfNoEntry:false});
+if (rolesStat && (!rolesStat.isDirectory() || rolesStat.isSymbolicLink())) throw new Error('Unsafe roles directory');
+const destination = path.join(rolesStat ? roles : council, 'orchestrator.md');
 const relatives = ['principles.md', 'references/paired-role-workflow.md',
   'references/parallel-dispatch.md', 'references/workhorse-recovery.md',
   'references/authority-and-targets.md'];
@@ -107,7 +113,8 @@ const entries = ['orchestrator.md', ...relatives].map(relative => {
 });
 const root = path.dirname(destination), rootStat = fs.lstatSync(root);
 if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe council directory');
-if (fs.lstatSync(destination, {throwIfNoEntry:false})) throw new Error('Main policy already exists');
+if (fs.lstatSync(destination, {throwIfNoEntry:false}) ||
+    fs.lstatSync(path.join(council, 'orchestrator.md'), {throwIfNoEntry:false})) throw new Error('Main policy already exists');
 const parent = path.join(root, 'references'), directory = fs.lstatSync(parent, {throwIfNoEntry:false});
 if (directory && (!directory.isDirectory() || directory.isSymbolicLink())) throw new Error('Unsafe references directory');
 for (const entry of entries) {
@@ -313,7 +320,8 @@ resolves only a named decision. Implementation produces a diff; the distinct rev
 that diff. A revision returns to the producer and requires a fresh judgment.
 Close remains parent-owned and checks each requested effect's authority.
 
-Keep owner workflow preferences in `.codex-council/orchestrator.md`. Main reads
+Keep owner workflow preferences in `.codex-council/roles/orchestrator.md`
+or `.codex-council/orchestrator.md` for a flat council. Main reads
 it on a current-request grant and before council coordination; other agents use
 their own briefs and relevant sections. The packaged skill and host tools supply
 ACP routing; setup does not need to modify shared project instruction files.

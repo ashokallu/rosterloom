@@ -9,7 +9,7 @@ export async function dispatchNative(host, origin, args, witnesses) {
       "include_history", "history_view", "history_before_seq", "history_limit", "artifact_sha256", "artifact_bytes", "artifact_offset"] :
     ["agent_kind", "model_id", "effort_id", "message", "purpose_label", "child_id",
       "reopen_child_id", "recovery_first", "resume_child_id", "target_mode", "council_role", "phase_id", "source_revision",
-      "completion", "intent_id", "inputs", "write_scope", "refresh_workspace", "project_folder"];
+      "completion", "intent_id", "inputs", "write_scope", "refresh_workspace", "project_folder", "read_only_branch"];
   if (Object.keys(args).some((key) => !allowed.includes(key))) {
     const failure = { ok: false, error: "unknown native ACP argument", code: "native_argument_invalid",
       operation: origin.tool, projection: "compact-failure",
@@ -110,10 +110,10 @@ export async function dispatchNative(host, origin, args, witnesses) {
     if (checkout) {
       const activeOrigin = origin;
       origin = Object.freeze({ ...activeOrigin, checkout,
-      assertCheckout: async () => {
+      assertCheckout: async ({ allowHeadChange = false } = {}) => {
         await activeOrigin.assertSource?.();
         const current = await resolve(claim);
-        if (current.checkoutRoot !== checkout.checkoutRoot || current.head !== checkout.head)
+        if (current.checkoutRoot !== checkout.checkoutRoot || (!allowHeadChange && current.head !== checkout.head))
           throw Error("native source checkout changed");
         await activeOrigin.assertSource?.();
       },
@@ -129,9 +129,9 @@ export async function dispatchNative(host, origin, args, witnesses) {
             readLocalThread: view.readThread,
           });
           return { checkout, assertCurrent: view.assertCurrent,
-            assertCheckout: async () => {
+            assertCheckout: async ({ allowHeadChange = false } = {}) => {
               const current = await resolveLease(claim);
-              if (current.checkoutRoot !== checkout.checkoutRoot || current.head !== checkout.head)
+              if (current.checkoutRoot !== checkout.checkoutRoot || (!allowHeadChange && current.head !== checkout.head))
                 throw Error("native source checkout changed");
               view.assertCurrent();
             } };
@@ -146,7 +146,7 @@ export async function dispatchNative(host, origin, args, witnesses) {
   const fields = { agent_kind: "agentKind", model_id: "modelId", effort_id: "effortId",
     purpose_label: "label", child_id: "childId", reopen_child_id: "reopenChildId", recovery_first: "recoveryFirst", resume_child_id: "resumeChildId",
     target_mode: "targetMode", council_role: "councilRole", phase_id: "phaseId",
-    source_revision: "sourceRevision", message: "message", completion: "completion",
+    source_revision: "sourceRevision", read_only_branch: "readOnlyBranch", message: "message", completion: "completion",
     intent_id: "intentId", inputs: "inputs", write_scope: "writeScope", transfer_id: "transferId",
     refresh_workspace: "refreshWorkspace", project_folder: "projectFolder", action: "action", limit: "limit", offset: "offset", cursor: "cursor",
     until_ready: "untilReady", wait_seconds: "waitSeconds", complete: "complete", prompt_message_id: "promptMessageId",

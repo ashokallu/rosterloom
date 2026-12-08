@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { repositoryDocumentPath } from "./council-config.mjs";
 const root = new URL("../../", import.meta.url);
 const base = "plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/";
 
@@ -26,7 +28,7 @@ test("all three Planner routes require the current roster and a bounded allocati
 });
 
 test("project and packaged briefs keep the same Planner allocation instructions", () => {
-  const plannerAllocation = file => readFileSync(new URL(file, root), "utf8")
+  const plannerAllocation = file => readFileSync(repositoryDocumentPath(fileURLToPath(root), file), "utf8")
     .split("## Allocate work\n")[1]?.split("\n## ")[0];
   const shippedPlanner = plannerAllocation(base + "briefs/planner.md");
   assert.ok(shippedPlanner);
@@ -133,7 +135,7 @@ test("ACP approval instructions provide the literal plan and assigned-seat prefl
   assert.match(workflow, /plan-not-observed/);
   assert.match(workflow, /council_member_not_selected/);
 });
-const read = name => readFileSync(new URL(name, root), "utf8").replace(/\s+/g, " ");
+const read = name => readFileSync(repositoryDocumentPath(fileURLToPath(root), name), "utf8").replace(/\s+/g, " ");
 
 test("shared checkout scheduling permits concurrent writers and preserves idle sessions", () => {
   const dispatch = read(`${base}references/dispatch-and-acceptance.md`);

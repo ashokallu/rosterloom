@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { configureProjectAgents, AGENT_EXECUTABLES } from './council-agents.mjs';
-import { parseAgentConfig } from '../../linux-features/acp-task-ui/host-agent-config.mjs';
+import { parseAgentConfig, resolveAgentConfigPath } from '../../linux-features/acp-task-ui/host-agent-config.mjs';
 import { resolveSystemExecutable } from '../../linux-features/acp-task-ui/host-system-runtime.mjs';
 import { initCouncilDirectory } from '../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-config.mjs';
 
@@ -22,7 +22,7 @@ const resolver = installed => async name => {
 test('detects unspecified commands and preserves existing project choices', async t => {
   const root = await fixture(t), file = path.join(root, '.codex-council/agents.json');
   await writeFile(file, JSON.stringify({ schemaVersion: 1, agents: { muse: 'paused', mimo: 'enabled', 'qwen-code': 'disabled' } }));
-  const result = await configureProjectAgents({ projectRoot: root, parseAgentConfig,
+  const result = await configureProjectAgents({ projectRoot: root, parseAgentConfig, resolveAgentConfigPath,
     resolveExecutable: resolver(['muse', 'qwen', 'grok']) });
   assert.equal(result.agents.muse, 'paused');
   assert.equal(result.agents.mimo, 'enabled');
@@ -36,14 +36,14 @@ test('detects unspecified commands and preserves existing project choices', asyn
 
 test('an agent requiring an ACP adapter is detected only when both commands exist', async t => {
   const root = await fixture(t);
-  const result = await configureProjectAgents({ projectRoot: root, parseAgentConfig,
+  const result = await configureProjectAgents({ projectRoot: root, parseAgentConfig, resolveAgentConfigPath,
     resolveExecutable: resolver(['pi', 'claude', 'claude-agent-acp', 'codex', 'codex-acp']) });
   assert.equal(result.agents.pi, 'disabled');
   assert.equal(result.agents['claude-code'], 'enabled');
   assert.equal(result.agents['codex-acp'], 'enabled');
 });
 
-const configure = (projectRoot, installed, enable) => configureProjectAgents({ projectRoot, parseAgentConfig,
+const configure = (projectRoot, installed, enable) => configureProjectAgents({ projectRoot, parseAgentConfig, resolveAgentConfigPath,
   resolveExecutable: resolver(installed), enable });
 async function initialized(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'council-agents-'));
@@ -91,7 +91,7 @@ test('Antigravity is detected from its CLI or from the server with its companion
     await mkdir(bin, { recursive: true });
     for (const name of names) { await writeFile(path.join(bin, name), ''); await chmod(path.join(bin, name), 0o755); }
     await rm(path.join(root, '.codex-council/agents.json'), { force: true });
-    return (await configureProjectAgents({ projectRoot: root, parseAgentConfig,
+    return (await configureProjectAgents({ projectRoot: root, parseAgentConfig, resolveAgentConfigPath,
       resolveExecutable: resolveSystemExecutable, home, env: { PATH: bin } })).agents.agy;
   };
   assert.equal(await state(['agy']), 'enabled');
@@ -106,7 +106,7 @@ test('does not overwrite a config changed while discovery runs', async t => {
   const after = JSON.stringify({ schemaVersion: 1, agents: { pi: 'paused' } });
   await writeFile(file, before);
   let changed = false;
-  await assert.rejects(configureProjectAgents({ projectRoot: root, parseAgentConfig,
+  await assert.rejects(configureProjectAgents({ projectRoot: root, parseAgentConfig, resolveAgentConfigPath,
     resolveExecutable: async () => { if (!changed) { changed = true; await writeFile(file, after); } throw Error('missing'); } }), /changed while detecting/);
   assert.equal(await readFile(file, 'utf8'), after);
 });
@@ -115,9 +115,19 @@ test('rejects symlink targets and invalid owner configuration', async t => {
   const root = await fixture(t), file = path.join(root, '.codex-council/agents.json');
   const outside = path.join(root, 'outside'); await writeFile(outside, 'keep');
   await symlink(outside, file);
-  await assert.rejects(configureProjectAgents({ projectRoot: root, parseAgentConfig, resolveExecutable: resolver([]) }));
+  await assert.rejects(configureProjectAgents({ projectRoot: root, parseAgentConfig, resolveAgentConfigPath, resolveExecutable: resolver([]) }));
   assert.equal(await readFile(outside, 'utf8'), 'keep');
   await rm(file); await writeFile(file, '{ malformed');
-  await assert.rejects(configureProjectAgents({ projectRoot: root, parseAgentConfig, resolveExecutable: resolver([]) }), /not valid JSON/);
+  await assert.rejects(configureProjectAgents({ projectRoot: root, parseAgentConfig, resolveAgentConfigPath, resolveExecutable: resolver([]) }), /not valid JSON/);
   assert.equal(await readFile(file, 'utf8'), '{ malformed');
+});
+
+test('an organized council reads and writes config/agents.json and rejects a second copy', async t => {
+  const root = await fixture(t), council = path.join(root, '.codex-council');
+  await mkdir(path.join(council, 'config'));
+  const organized = path.join(council, 'config/agents.json'), flat = path.join(council, 'agents.json');
+  assert.equal((await configure(root, [], [])).path, organized);
+  await assert.rejects(readFile(flat), { code: 'ENOENT' });
+  await writeFile(flat, await readFile(organized));
+  await assert.rejects(configure(root, [], []), /keep only one/);
 });

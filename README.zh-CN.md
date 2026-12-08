@@ -54,3 +54,5 @@ make install
 - [ACP 代理安装指南](docs/agents/acp-host-checklist-ubuntu-24.md)
 - [项目说明](docs/how-rosterloom-works.md)
 - [许可证](LICENSE)
+
+现有 Council 可将设置、角色说明和安装指南迁移到分目录布局。请参阅[项目 Council 目录](.codex-council/README.md#layout)。

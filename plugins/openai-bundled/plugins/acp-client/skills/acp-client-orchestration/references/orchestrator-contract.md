@@ -46,8 +46,8 @@ route. An unavailable enabled role with a usable council grant still holds
 when it cannot be reassigned within that grant.
 
 When the current grant explicitly assigns a role to Main in `mainExecutionRoles`,
-Main must assume that role and mandatorily read its `.codex-council/<role>.md`
-brief. When `Main` is not checked on unselected roles (or for a valid effective
+Main must assume that role and mandatorily read the matching brief in `.codex-council/roles/`,
+or at the top level in a flat council. When `Main` is not checked on unselected roles (or for a valid effective
 declaration with zero seats across all roles), Main is not blocked: Main
 performs its non-delegated task work directly under existing task authority
 without needing to fit into a council role persona or read role briefs
@@ -62,7 +62,8 @@ change admission or silently repair owner choices.
 ## Project Main Policy
 
 For role-assigned council coordination, Main Codex must check
-`<project-root>/.codex-council/orchestrator.md`. Unassigned direct ACP work does
+`<project-root>/.codex-council/roles/orchestrator.md`, or
+`.codex-council/orchestrator.md` for a flat council. Unassigned direct ACP work does
 not require a project or council files. Read
 the policy sections applicable to the request, using the headings to navigate a
 large file; refresh affected content after policy changes or lost context. Do

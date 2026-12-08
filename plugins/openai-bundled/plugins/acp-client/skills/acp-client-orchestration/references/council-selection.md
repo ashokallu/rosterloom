@@ -26,7 +26,7 @@ Task/turn choices do not edit project JSONC. Restore project defaults is explici
   grant records this in `roleIntent.mainRoles` and `mainExecutionRoles`, excludes
   it from ACP `enabledRoles`, and rejects ACP dispatch for that Main-owned role.
   When a role is in `mainExecutionRoles`, Main must assume that role and
-  mandatorily read its `.codex-council/<role>.md` brief; `mainMayExecute: true`
+  mandatorily read its matching role brief (in `roles/` or the legacy council root); `mainMayExecute: true`
   is not blanket authority for other ACP roles. Existing task permissions and
   separately gated effects still apply. A Main-only selection needs no ACP call.
 - Missing tools, lost admission, unknown configuration and unavailable models

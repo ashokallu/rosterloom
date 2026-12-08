@@ -452,7 +452,8 @@ function coreIngress(connection, request, dispatch, assertSelectedConnection) {
   const p = request?.params;
   if (request?.method !== "item/tool/call" || p?.namespace !== "codex_app" ||
       !["acp_send_child_task", "acp_cancel_child_task", "acp_dispatch_child_transfer", "acp_autopilot"].includes(p?.tool)) return null;
-  if (p.tool === "acp_send_child_task" && !["isolated-worktree", "current-branch"].includes(p.arguments?.target_mode) &&
+  if (p.tool === "acp_send_child_task" && p.arguments?.read_only_branch == null &&
+      !["isolated-worktree", "current-branch"].includes(p.arguments?.target_mode) &&
       !(p.arguments?.completion === "dispatch" && p.arguments?.target_mode === "read-only") &&
       !((p.arguments?.target_mode == null || p.arguments?.target_mode === "read-only") &&
         (typeof p.arguments?.child_id === "string" || typeof p.arguments?.reopen_child_id === "string" || typeof p.arguments?.resume_child_id === "string"))) return null;
@@ -654,7 +655,8 @@ function mcpIngress(getConnection, request, signal, dispatch, ingress) {
   const p = request?.params;
   if (p?.namespace !== "codex_app" ||
       !["acp_send_child_task", "acp_cancel_child_task", "acp_dispatch_child_transfer", "acp_autopilot"].includes(p?.tool)) return null;
-  if (p.tool === "acp_send_child_task" && !["isolated-worktree", "current-branch"].includes(p.arguments?.target_mode) &&
+  if (p.tool === "acp_send_child_task" && p.arguments?.read_only_branch == null &&
+      !["isolated-worktree", "current-branch"].includes(p.arguments?.target_mode) &&
       !(p.arguments?.completion === "dispatch" && p.arguments?.target_mode === "read-only") &&
       !((p.arguments?.target_mode == null || p.arguments?.target_mode === "read-only") &&
         (typeof p.arguments?.child_id === "string" || typeof p.arguments?.reopen_child_id === "string" || typeof p.arguments?.resume_child_id === "string"))) return null;

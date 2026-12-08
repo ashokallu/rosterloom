@@ -56,7 +56,7 @@ import { createPromptResponseBinding, WIRE_STOP_REASONS } from "./host-current-c
 import { createSlashCommandCatalog, slashCommandAgentKind } from "./host-slash-commands.mjs";
 import { RECONCILIATION_PROGRESS, isAppRestartReconciliation } from "./host-reconciliation-progress.mjs";
 
-import { loadProjectCouncilDefaults, validateCouncilPreferences, validateActiveRoleSelection, selectedCouncilRoles, createCouncilPolicyGuard } from "./host-council-defaults.mjs";
+import { councilFileName, loadProjectCouncilDefaults, validateCouncilPreferences, validateActiveRoleSelection, selectedCouncilRoles, createCouncilPolicyGuard } from "./host-council-defaults.mjs";
 import { explainCouncilSeats } from "./host-council-demand.mjs";
 import { checkRoleAssignment, councilRoleIntent, evaluateOwnerRoleIntent, councilMemberSelected } from "./host-council-continuity.mjs";
 import { CLAUDE_USAGE_METHOD, MCODE_USAGE_METHOD, PI_SPEED_METHOD, AGY_SPEED_METHOD, MIMO_SPEED_METHOD, CODEX_SPEED_METHOD, DEEPSEEK_SESSION_SPEED_METHOD, usageTokensFromObservation, readAgentUsageArtifact, readAgentLiveUsageArtifact, resolveAgentUsageArtifact,
@@ -138,7 +138,8 @@ async function readProjectRoleBrief(projectRoot, role) {
   const directory = await lstat(councilDir);
   if (!directory.isDirectory() || directory.isSymbolicLink() || await realpath(councilDir) !== councilDir)
     throw new Error('Council role brief directory is unsafe');
-  const file = path.join(councilDir, `${role}.md`);
+  const relativePath = `.codex-council/${councilFileName(councilDir, `${role}.md`)}`;
+  const file = path.join(projectRoot, relativePath);
   const info = await lstat(file);
   if (!info.isFile() || info.isSymbolicLink() || info.size > 16 * 1024 || await realpath(file) !== file)
     throw new Error('Council role brief is missing, unsafe or oversized');
@@ -158,20 +159,20 @@ async function readProjectRoleBrief(projectRoot, role) {
     const bytes = buffer.subarray(0, length);
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (!text.trim()) throw new Error('Council role brief is empty');
-    return { sha256: sha256(bytes), text };
+    return { sha256: sha256(bytes), text, relativePath };
   } finally {
     await handle.close();
   }
 }
 
-function councilRoleBriefInstruction(role, inlineText = null) {
+function councilRoleBriefInstruction(role, inlineText = null, relativePath = `.codex-council/${role}.md`) {
   // A scoped project folder has no project-root .codex-council directory, so
   // the host-verified approved brief travels in the prompt instead.
   if (inlineText !== null) return "### Council role brief\n\n" +
     `The approved \`${role}\` brief follows; it was verified by the host.\n\n${inlineText}\n\n` +
     "### Assigned task\n\n";
   return "### Council role brief\n\n" +
-    `Read and follow \`.codex-council/${role}.md\` in your assigned project checkout before starting.\n\n` +
+    `Read and follow \`${relativePath}\` in your assigned project checkout before starting.\n\n` +
     "### Assigned task\n\n";
 }
 
@@ -187,6 +188,55 @@ const TARGET_TRANSFER_MISSING_INPUTS = Object.freeze([
   "checkout-stability-witness",
 ]);
 const checkoutVerifierBindings = new WeakMap();
+
+// An explicit read-only branch pins a local commit. Live read-only mounts
+// continue to follow the checked-out files at the granted project path.
+const READ_ONLY_BRANCH_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+function isValidReadOnlyBranchName(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 255 && !/[\0\r\n]/.test(value);
+}
+async function resolveReadOnlyBranchCommit(projectRoot, branch) {
+  if (typeof projectRoot !== "string" || !projectRoot) return null;
+  if (!isValidReadOnlyBranchName(branch)) return null;
+  try {
+    const top = (await isolatedGit(projectRoot, ["rev-parse", "--show-toplevel"])).stdout.trim();
+    if (top !== projectRoot) return null;
+    await isolatedGit(projectRoot, ["check-ref-format", `refs/heads/${branch}`]);
+    const commit = (await isolatedGit(projectRoot, ["rev-parse", "--verify", `refs/heads/${branch}^{commit}`])).stdout.trim();
+    if (!READ_ONLY_BRANCH_COMMIT.test(commit)) return null;
+    return commit;
+  } catch { return null; }
+}
+function isSandboxedReadOnlyModes({ actualTargetMode, actualAccessMode, candidateTargetMode }) {
+  const target = actualTargetMode ?? candidateTargetMode;
+  const candidate = candidateTargetMode ?? actualTargetMode;
+  if (target !== "read-only" || candidate !== "read-only") return false;
+  return actualAccessMode !== "trusted-full-host" && actualAccessMode !== "trusted";
+}
+async function assertNativeCheckoutForSend(request, { boundChild = null } = {}) {
+  // Native-only loose assert for the exact sandboxed read-only route. Must run
+  // only after existing grant/root/assigned-folder checks. The mode comes from
+  // the exact retained child for follow-ups, never from a calling target claim.
+  // Other routes keep their existing strict assertions in nativeWriteAllowed.
+  // Main owns origin.assertCheckout({ allowHeadChange }); the resolver still
+  // revalidates root/task/turn even when HEAD is loose.
+  if (request?.actor !== "codex" || request?.nativeOrigin == null) return;
+  const origin = request.nativeOrigin;
+  if (typeof origin.assertCheckout !== "function") return;
+  if (origin.tool !== undefined && origin.tool !== "acp_send_child_task") return;
+  const actualTargetMode = boundChild?.targetMode ?? request.targetMode;
+  const actualAccessMode = boundChild?.accessMode
+    ?? (request.trustedHostSelection !== null ? "trusted-full-host" : "confined");
+  if (!isSandboxedReadOnlyModes({ actualTargetMode, actualAccessMode,
+    candidateTargetMode: request.agentConfig?.targetMode ?? actualTargetMode })) return;
+  if (origin.checkout === null || origin.checkout?.checkoutRoot == null) return;
+  if (typeof request.projectRoot === "string" && request.projectRoot.length > 0
+      && origin.checkout.checkoutRoot !== request.projectRoot) {
+    throw Object.assign(new Error("native source checkout root does not match the granted project"),
+      { code: "read_only_branch_root_mismatch" });
+  }
+  await origin.assertCheckout({ allowHeadChange: true });
+}
 
 // Host-owned assignment binding minted from the parent task/list and the
 // selected child. The adapter starts the progress-only tools when the
@@ -2597,6 +2647,7 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   const nativeRequests = new WeakMap();
+  const readOnlyBranchRequests = new WeakMap();
   const autopilotRequests = new WeakMap();
   async function nativeWriteAllowed(request, { requireCheckoutProof = true } = {}) {
     if (request.actor !== "codex" || request.targetMode === "read-only") return true;
@@ -3224,6 +3275,7 @@ export function createAcpChildTaskHost(options = {}) {
     discardOutputSink(childId, sink);
   }
   const liveChildren = new Map();
+  const liveReadOnlyProjections = new Map();
   // The session slash menu keeps one command catalog per live session; it is
   // discarded with the session and rebound with its binding.
   const slashCommandCatalog = createSlashCommandCatalog();
@@ -7651,6 +7703,9 @@ export function createAcpChildTaskHost(options = {}) {
     liveUsageEpochs.delete(childId);
     slashCommandCatalog.discard(childId);
     liveChildren.delete(childId);
+    const projection = liveReadOnlyProjections.get(childId);
+    liveReadOnlyProjections.delete(childId);
+    if (projection) void projection.close().catch(() => {});
     liveOutputBindings.get(childId)?.close();
     liveOutputBindings.delete(childId);
     liveUsageLocators.delete(childId);
@@ -16063,6 +16118,10 @@ export function createAcpChildTaskHost(options = {}) {
     if (parentTaskId === null) {
       return { error: "a parent conversation is required" };
     }
+    if (params?.readOnlyBranch != null || params?.read_only_branch != null) {
+      return { error: "read_only_branch requires the native acp_send_child_task route",
+        code: "read_only_branch_native_only" };
+    }
     const message = typeof params?.message === "string" ? (params?.intentId ? params.message : params.message.trim()) : "";
     const targetMode = trimmed(params?.targetMode);
     if (targetMode === null || !TARGET_MODES.includes(targetMode)) {
@@ -16169,6 +16228,8 @@ export function createAcpChildTaskHost(options = {}) {
         resumeWithoutPrompt,
         label,
         nativeOrigin: nativeRequests.get(params),
+        readOnlyBranch: readOnlyBranchRequests.get(params) ?? null,
+        declaresReadOnlyBranch: readOnlyBranchRequests.has(params),
         councilAssignment: params.councilAssignment,
         writeScope,
         replayOnly:params.replayOnly===true,
@@ -17757,6 +17818,7 @@ export function createAcpChildTaskHost(options = {}) {
       catalogRevision:request.agentConfig?.catalogRevision??null,runtimeRevision:request.agentConfig?.runtimeRevision??null,
       configurationDigest:request.councilAssignment?.configurationDigest??null,briefRevision:request.councilAssignment?.briefRevision??null,writeScope:request.writeScope,
       targetMode: request.targetMode, agentKind: request.agentKind,
+      ...(request.declaresReadOnlyBranch ? { readOnlyBranch: request.readOnlyBranch } : {}),
       ...(request.refreshWorkspace ? { refreshWorkspace: true } : {}),
       ...(request.projectFolder == null ? {} : { projectFolderScope: projectFolderScopeIdentity(request.projectFolder) }),
       ...(request.agentConfig?.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
@@ -18952,6 +19014,11 @@ export function createAcpChildTaskHost(options = {}) {
     if (resolvedTarget === null) {
       return fail("the agent adapter did not resolve an exact run target");
     }
+    if (request.readOnlyBranch != null && (resolvedTarget !== "/workspace" || request.targetMode !== "read-only" ||
+        request.trustedHostSelection !== null || request.assignedWorkspace != null || request.projectFolder != null)) {
+      return fail("the read-only branch requires a sandboxed project workspace",
+        { code: "read_only_branch_workspace_unsupported", delivery: "not-dispatched" });
+    }
     if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) {
       return fail("the Codex turn grant or tool call was revoked before ACP dispatch");
     }
@@ -19043,6 +19110,7 @@ export function createAcpChildTaskHost(options = {}) {
       ? request.transfer?.role ?? request.councilAssignment?.role : undefined;
     let roleBriefSha256;
     let roleBriefInline = null;
+    let roleBriefPath;
     let bootstrap = "";
     if (bootstrapRoot != null && request.resumeChildId === null) {
       bootstrap = request.projectRoot === null && request.targetMode === "isolated-worktree"
@@ -19057,20 +19125,27 @@ export function createAcpChildTaskHost(options = {}) {
       try {
         const grantRoot = request.grantProjectRoot ?? bootstrapRoot;
         const brief = await readProjectRoleBrief(grantRoot, initialRole);
+        roleBriefPath = brief.relativePath;
         const expected = request.transfer?.roleBriefSha256 ?? request.councilAssignment?.roleBriefSha256;
         if (expected && expected !== brief.sha256) throw new Error('Council role brief changed before dispatch');
         if (request.targetMode !== "isolated-worktree" && bootstrapRoot !== grantRoot) {
           const targetBrief = await readProjectRoleBrief(bootstrapRoot, initialRole);
           if (targetBrief.sha256 !== brief.sha256) throw new Error("file in the assigned checkout differs from the approved brief");
+          roleBriefPath = targetBrief.relativePath;
         }
         roleBriefSha256 = brief.sha256;
-        if (request.targetMode === "isolated-worktree" && request.projectFolder != null) roleBriefInline = brief.text;
+        if ((request.targetMode === "isolated-worktree" && request.projectFolder != null) || request.readOnlyBranch != null)
+          roleBriefInline = brief.text;
       } catch (error) {
         const reason = error.code === 'ENOENT' ? 'file is missing' : errorMessage(error);
-        return fail(`Cannot load .codex-council/${initialRole}.md for this assignment: ${reason}`,
+        return fail(`Cannot load the ${initialRole} Council role brief for this assignment: ${reason}`,
           { code: "council_role_brief_unavailable", delivery: "not-dispatched" });
       }
-      request.message = councilRoleBriefInstruction(initialRole, roleBriefInline) + request.message;
+      request.message = councilRoleBriefInstruction(initialRole, roleBriefInline, roleBriefPath) + request.message;
+    }
+    if (request.readOnlyBranch != null && request.resumeChildId === null) {
+      const { name, commit } = request.readOnlyBranch;
+      bootstrap = `This sandbox reads the committed files of branch ${JSON.stringify(name)} at ${commit} in /workspace.\n${bootstrap}`;
     }
     request.message = bootstrap + request.message;
 
@@ -19162,7 +19237,8 @@ export function createAcpChildTaskHost(options = {}) {
             request.resumeChildId != null ? { resumedFromChildId: request.resumeChildId,
               sessionHomeChildId: request.resumePrior?.sessionHomeChildId ?? request.resumePrior?.resumedFromChildId ?? request.resumeChildId } :
             { reopenedFromChildId: request.reopenChildId ?? request.transfer.sourceChildId }),
-          ...(resolvedBranch === null ? {} : { branch: resolvedBranch }),
+          ...(request.readOnlyBranch == null ? (resolvedBranch === null ? {} : { branch: resolvedBranch }) :
+            { branch: request.readOnlyBranch.name, readOnlyBranch: request.readOnlyBranch }),
           ...(request.originTurnId === null ? {} : { originTurnId: request.originTurnId }),
           ...(request.originCallId === null ? {} : { originCallId: request.originCallId }),
           modelId: request.agentConfig.modelId,
@@ -19739,11 +19815,12 @@ export function createAcpChildTaskHost(options = {}) {
         if (initialRole !== undefined && roleBriefInline === null) {
           try {
             const brief = await readProjectRoleBrief(resolvedTarget, initialRole);
-            if (brief.sha256 !== roleBriefSha256) throw new Error("file differs from the approved brief");
+            if (brief.sha256 !== roleBriefSha256 || brief.relativePath !== roleBriefPath)
+              throw new Error("file differs from the approved brief or path");
           } catch (error) {
             const reason = error.code === "ENOENT" ? "file is missing" : errorMessage(error);
             throw Object.assign(new Error(
-              `Cannot read the approved .codex-council/${initialRole}.md in the assigned checkout: ${reason}`),
+              `Cannot read the approved ${initialRole} Council role brief in the assigned checkout: ${reason}`),
             { code: "council_role_brief_unavailable" });
           }
         }
@@ -20196,6 +20273,23 @@ export function createAcpChildTaskHost(options = {}) {
         : createAcpBrowserAccess({ isGranted: browserGrantedNow,
           signal: browserGrantSignal(request.parentTaskId, browserTurnId, childId) });
       const startAdapterSession = async () => {
+        let readOnlyProjection = null;
+        if (request.readOnlyBranch != null) {
+          const { materializeReadOnlyBranchProjection } = await import("./host-read-only-branch.mjs");
+          readOnlyProjection = await materializeReadOnlyBranchProjection({
+            rootDir, projectionId: `rp_${randomUUID()}`, projectRoot: request.projectRoot,
+            expectedCommit: request.readOnlyBranch.commit,
+          });
+          try {
+            if (draining || startup.cancelRequested || cancellingChildren.has(childId) || !codexDispatchAllowed(request))
+              throw new Error("read-only branch launch was cancelled before dispatch");
+            await assertNativeCheckoutForSend(request);
+          } catch (error) {
+            await readOnlyProjection.close();
+            throw error;
+          }
+          liveReadOnlyProjections.set(childId, readOnlyProjection);
+        }
         let writerScopeAuthority = null;
         if (request.targetMode === "isolated-worktree") {
           const assertScopeTargetCurrent = () => {
@@ -20323,7 +20417,8 @@ export function createAcpChildTaskHost(options = {}) {
               ...(trustedIdentity === null ? {} : { expectedWorkspaceIdentity: trustedIdentity }) }) }),
           // A scoped snapshot reports its source checkout path as provenance, as the
           // ordinary isolated contract does. The provider only ever sees the leaf.
-          projectRoot: (isScopedIsolatedRecord(isolatedWorktree) ? isolatedWorktree.sourcePath : request.projectFolderTargetPath)
+          projectRoot: readOnlyProjection?.projectionPath ??
+            (isScopedIsolatedRecord(isolatedWorktree) ? isolatedWorktree.sourcePath : request.projectFolderTargetPath)
             ?? request.projectRoot ?? (request.targetMode === "isolated-worktree"
             ? request.isolatedWorktreeSource?.checkoutPath ?? null
             : accessMode === "trusted-full-host" ? trustedWorkspaceRoot : null),
@@ -21793,6 +21888,15 @@ export function createAcpChildTaskHost(options = {}) {
     // intent still reports its receipt above; nothing new is contacted.
     const paused = pausedRequestFailure(adapter, request);
     if (paused) return paused;
+    // Derive continuation authority from the exact child after verifying the
+    // grant, including its folder and access mode.
+    if (request.actor === "codex" && request.nativeOrigin != null) {
+      try {
+        await assertNativeCheckoutForSend(request, { boundChild: dispatchBoundChild });
+      } catch (error) {
+        return fail(errorMessage(error), { code: error?.code ?? "native_source_unresolved", delivery: "not-dispatched" });
+      }
+    }
     let priorCouncilChild = null;
     if (request.reopenChildId !== null) {
       const prior = await loadBoundChild(request.reopenChildId, request.parentTaskId, {
@@ -21837,6 +21941,7 @@ export function createAcpChildTaskHost(options = {}) {
             { code: "council_replacement_grant_required", delivery: "not-dispatched" });
       }
       priorCouncilChild = prior.child;
+      request.readOnlyBranch ??= prior.child.readOnlyBranch ?? null;
       if (![STATUS_SUCCEEDED, STATUS_FAILED, STATUS_CANCELLED].includes(prior.child.status)) {
         return fail(prior.child.status === STATUS_RECONCILIATION_REQUIRED
           ? "this child needs reconciliation; its transport cleanup is not proven, so it cannot be reopened"
@@ -22408,6 +22513,7 @@ export function createAcpChildTaskHost(options = {}) {
       // The lineage reservation applies to owner prompts too, so a transfer
       // cannot race an owner-initiated resume of the same council session.
       priorCouncilChild = prior.child;
+      request.readOnlyBranch ??= prior.child.readOnlyBranch ?? null;
       if (prior.child.targetMode === "isolated-worktree") {
         const priorWorktree = prior.child.worktree;
         if (!isNonEmptyString(priorWorktree?.path) || prior.child.target !== priorWorktree?.path) {
@@ -22696,6 +22802,7 @@ export function createAcpChildTaskHost(options = {}) {
         }
       }
       request.resumePrior = prior.child;
+      request.readOnlyBranch ??= prior.child.readOnlyBranch ?? null;
       request.resumeSessionId = prior.child.binding.sessionId;
     }
     if (request.transfer && request.targetMode === "isolated-worktree" && request.reusedWorktreeHandoff == null) {
@@ -25333,6 +25440,52 @@ export function createAcpChildTaskHost(options = {}) {
             (params.writeScope == null || params.intentId == null))
           return scopedWriterAdmissionFailure(params, "a current-checkout writer");
       }
+      // Bound once for a new native, sandboxed project session. Resumes use
+      // the pin already recorded for the exact child.
+      let readOnlyBranchPin = null;
+      {
+        const rawReadOnlyBranch = params?.readOnlyBranch ?? params?.read_only_branch ?? null;
+        if (rawReadOnlyBranch !== null && rawReadOnlyBranch !== undefined) {
+          const readOnlyBranch = typeof rawReadOnlyBranch === "string" ? rawReadOnlyBranch.trim() : null;
+          if (readOnlyBranch === null || readOnlyBranch.length === 0) {
+            return fail("read_only_branch must be a non-empty local branch name", { code: "read_only_branch_invalid", delivery: "not-dispatched" });
+          }
+          if (!isValidReadOnlyBranchName(readOnlyBranch)) {
+            return fail("read_only_branch is not a valid local branch name", { code: "read_only_branch_invalid", delivery: "not-dispatched" });
+          }
+          if (nativeOrigin?.tool !== "acp_send_child_task" || autopilot) {
+            return fail("read_only_branch requires the native acp_send_child_task route", { code: "read_only_branch_native_only", delivery: "not-dispatched" });
+          }
+          if (linkedChildId !== null) {
+            return fail("read_only_branch requires a fresh start and cannot change an existing child's workspace", { code: "read_only_branch_follow_up_refused", delivery: "not-dispatched", childId: linkedChildId });
+          }
+          if (targetMode !== "read-only" || (candidates[0].targetMode ?? "read-only") !== "read-only") {
+            return fail("read_only_branch requires a sandboxed read-only target", { code: "read_only_branch_target_unsupported", delivery: "not-dispatched" });
+          }
+          if (trustedHostSelection !== null) {
+            return fail("read_only_branch requires sandboxed access and is not supported for trusted full host", { code: "read_only_branch_trusted_host_unsupported", delivery: "not-dispatched" });
+          }
+          if (params?.writeScope != null) {
+            return fail("read_only_branch cannot be combined with write_scope", { code: "read_only_branch_write_scope_unsupported", delivery: "not-dispatched" });
+          }
+          if (params?.projectFolder != null || params?.project_folder != null
+              || candidates[0]?.assignedWorkspace != null || candidates[0]?.projectFolder != null) {
+            return fail("read_only_branch currently requires project-wide read-only access", { code: "read_only_branch_folder_unsupported", delivery: "not-dispatched" });
+          }
+          if (selected.projectRoot === null) {
+            return fail("read_only_branch requires a selected project", { code: "read_only_branch_project_required", delivery: "not-dispatched" });
+          }
+          const readOnlyBranchCommit = await resolveReadOnlyBranchCommit(selected.projectRoot, readOnlyBranch);
+          if (readOnlyBranchCommit === null) {
+            return fail("read_only_branch does not name an existing local branch in the granted project", { code: "read_only_branch_not_found", delivery: "not-dispatched" });
+          }
+          if (params.sourceRevision != null && params.sourceRevision !== readOnlyBranchCommit) {
+            return fail("read_only_branch does not match the assignment source revision",
+              { code: "read_only_branch_revision_mismatch", delivery: "not-dispatched" });
+          }
+          readOnlyBranchPin = Object.freeze({ name: readOnlyBranch, commit: readOnlyBranchCommit });
+        }
+      }
       // Autopilot may only continue the exact selected live child. Preserve
       // its existing role provenance for the new prompt without creating a
       // new role grant or asking the current council roster to re-admit it.
@@ -25412,7 +25565,8 @@ export function createAcpChildTaskHost(options = {}) {
             const declaration=await loadProjectCouncilDefaults({projectRoot:selected.projectRoot});
             const policyPaths=[`${requestedRole}.md`,'principles.md','references/paired-role-workflow.md','references/parallel-dispatch.md','references/workhorse-recovery.md'];
             const entries=[],missing=[];
-            for(const relative of policyPaths){const source=`.codex-council/${relative}`;
+            const councilDirectory = path.join(selected.projectRoot, '.codex-council');
+            for(const relative of policyPaths){const source=`.codex-council/${councilFileName(councilDirectory, relative)}`;
               try{await lstat(path.join(selected.projectRoot,source));entries.push({source,destination:relative,purpose:'working-baseline'});}
               catch (error) {
                 if (error.code !== 'ENOENT') throw error;
@@ -25466,6 +25620,7 @@ export function createAcpChildTaskHost(options = {}) {
         selectionGroupId: groupSelection?.group.id ?? null,
         projectRoot: selected.projectRoot,
       };
+      if (readOnlyBranchPin !== null) readOnlyBranchRequests.set(requestParams, readOnlyBranchPin);
       const transfer = transferRequests.get(params);
       if (transfer) {
         transferRequests.set(requestParams, transfer);
@@ -25923,7 +26078,7 @@ export function createAcpChildTaskHost(options = {}) {
       `Current task: ${manifest.objective}\nAcceptance: ${manifest.acceptance}\n`;
     const bootstrap = projectBootstrap(selected.projectRoot, tuple.agentKind, manifest.targetMode);
     const compact = `[Linked checkpoint replacement for ${manifest.checkpoint.sourceChildId}; digest ${manifest.checkpoint.digest}; history head ${manifest.checkpoint.historyHead?.seq ?? "unknown"}. This is not protocol resume. Do not replay previous operations. The current prompt must specify the next work.]\n`;
-    if (Buffer.byteLength(bootstrap + councilRoleBriefInstruction(manifest.role) + briefing + compact) > 64 * 1024)
+    if (Buffer.byteLength(bootstrap + councilRoleBriefInstruction(manifest.role, null, roleBrief.relativePath) + briefing + compact) > 64 * 1024)
       return fail('transfer role brief and task exceed the 64 KiB prompt envelope; no provider call was made');
     let reservation;
     try { reservation = await transferLedger.reserveDispatch(id,
@@ -27123,7 +27278,7 @@ export function createAcpChildTaskHost(options = {}) {
       councilWorkflow={version:3,selection:"selected",...declaration.declaration,
       mainMayExecute: !declaration.declaration.held && (declaration.declaration.mainMayExecute || mainRoles.length > 0),
       ...(mainRoles.length ? { mainExecutionRoles: mainRoles,
-        mainExecutionScope: 'Main must assume these explicitly assigned roles and read their .codex-council/<role>.md briefs; saved ACP agent selections for them are paused, and unavailable enabledRoles never transfer to Main.',
+        mainExecutionScope: 'Main must assume these explicitly assigned roles and read the matching Council role briefs; saved ACP agent selections for them are paused, and unavailable enabledRoles never transfer to Main.',
         selfReview: mainRoles.some(role => !['critic', 'code-reviewer'].includes(role)) &&
           mainRoles.some(role => ['critic', 'code-reviewer'].includes(role)) } : {}),
       executionMode: declaration.declaration.held ? "held" : mainRoles.length ?
@@ -27145,7 +27300,7 @@ export function createAcpChildTaskHost(options = {}) {
           ? (unassignedWritable
             ? `Selected members have no owner-assigned council roles. Use neutral unassigned contributions; for tuples granted ${unassignedIsolated ? 'targetMode: "isolated-worktree"' : 'targetMode: "current-branch"'}, ${writerTargets}; omit council_role, phase_id and source_revision and do not use a role brief.`
             : "Selected members have no owner-assigned council roles. Use them unassigned with their selected access; omit council_role, phase_id and source_revision and do not use a role brief.")
-          : "Only enabledRoles may be dispatched to ACP. A granted tuple outside active role selections may run unassigned with its selected access, without a role brief, lineage or quorum credit. " + "When mainRoles/mainExecutionRoles is non-empty, Main must assume those explicitly assigned roles and read their .codex-council/<role>.md briefs under existing task authority while their saved agent selections are paused. When roles are left off without selecting Main, Main is not blocked: Main performs its non-delegated task work directly as orchestrator without needing to assume a council role or read role briefs (optional), and uses enabledRoles (such as critic or code-reviewer) in its tasks. Unavailable enabledRoles hold rather than transferring to Main, and self-review is not independent approval. Candidate seats not listed in either ownership list grant no ACP role dispatch.",
+          : "Only enabledRoles may be dispatched to ACP. A granted tuple outside active role selections may run unassigned with its selected access, without a role brief, lineage or quorum credit. " + "When mainRoles/mainExecutionRoles is non-empty, Main must assume those explicitly assigned roles and read the matching Council role briefs under existing task authority while their saved agent selections are paused. When roles are left off without selecting Main, Main is not blocked: Main performs its non-delegated task work directly as orchestrator without needing to assume a council role or read role briefs (optional), and uses enabledRoles (such as critic or code-reviewer) in its tasks. Unavailable enabledRoles hold rather than transferring to Main, and self-review is not independent approval. Candidate seats not listed in either ownership list grant no ACP role dispatch.",
       },
       ranking: { source: "project", ownerRanksChanged: false, grantsDispatchAuthority: false },
       // Grant inspection describes this turn's selection. Session history is

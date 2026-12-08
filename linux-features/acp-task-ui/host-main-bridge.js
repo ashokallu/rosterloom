@@ -46,6 +46,7 @@ const ROUTES = Object.freeze({
   checkProjectlessAgentWithRefresh: `${ROUTE_PREFIX}-check-projectless-agent`,
   loadCouncilDefaults: `${ROUTE_PREFIX}-load-project-council`,
   projectCouncilPresence: `${ROUTE_PREFIX}-project-council-presence`,
+  projectCouncilFavourite: `${ROUTE_PREFIX}-project-council-favourite`,
   refreshAgentModels: `${ROUTE_PREFIX}-refresh-models`,
   refreshAgentAuth: `${ROUTE_PREFIX}-recheck-login`,
   setAgentAuthAutomatic: `${ROUTE_PREFIX}-auth-automatic`,
@@ -406,6 +407,14 @@ if(!module||typeof module.projectCouncilPresence!=="function")return{ok:false,er
 return{ok:true,json:await module.projectCouncilPresence(params??{})};
 }catch(error){return{ok:false,error:describe(error).replace(/\s+/g," ").slice(0,1000)};}
 }
+async function projectCouncilFavourite(params){
+var nodePath=require("node:path"),nodeUrl=require("node:url"),dir=stagedFeatureDir();
+if(dir===null)return{ok:false,error:"project favourite is unavailable"};
+try{
+var module=await import(nodeUrl.pathToFileURL(nodePath.join(dir,${JSON.stringify(COUNCIL_DEFAULTS_MODULE)})).href);
+return{ok:true,json:await module.projectCouncilFavourite(params??{})};
+}catch(error){return{ok:false,error:describe(error).replace(/\\s+/g," ").slice(0,1000)};}
+}
 // User-click folder picker for workspace/report selection. It only opens the
 // native directory dialog and validates the picked folder through the owning
 // validateFolder route; it never dispatches, grants, or writes a selection.
@@ -619,6 +628,7 @@ if(action==="chooseFolder")return await chooseFolder(params);
 // Project checkout metadata is a read-only stat and Git query, never an ACP authority,
 // so it answers while ACP is off or still starting.
 if(action==="projectCouncilPresence")return await projectCouncilPresence(params);
+if(action==="projectCouncilFavourite")return await projectCouncilFavourite(params);
 var gateThread=params&&typeof params.conversationId==="string"&&/^[A-Za-z0-9:._-]{1,256}$/.test(params.conversationId)?params.conversationId:null;
 if(action==="codexProviderUsage"){
 var usageTurn=params?.sourceTurnId;

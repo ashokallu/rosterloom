@@ -1,6 +1,6 @@
 # Repository council
 
-The tracked [agents.json](agents.json) controls which ACP agents this project
+The tracked [agents.json](config/agents.json) controls which ACP agents this project
 loads. Set a kind to `enabled` to load and show it, `disabled` to hide it, or
 `paused` to show it as paused without loading it. Missing entries default to
 disabled. After editing, use **Refresh council** to apply the change.
@@ -8,7 +8,7 @@ disabled. After editing, use **Refresh council** to apply the change.
 This directory contains this repository's council preferences, the Main-only `orchestrator.md` policy, and six peer role
 briefs for optional Codex Desktop ACP use. Configuration/setup alone does not
 route every request through the council; Codex CLI uses ordinary workflows.
-Follow the [approved principles](principles.md): enabled ACP roles with no
+Follow the [approved principles](roles/principles.md): enabled ACP roles with no
 available eligible agent hold/queue/reassign; when `Main` is explicitly checked
 for a role (`mainExecutionRoles`), Main must assume that role and read its brief;
 when `Main` is not checked for unselected roles (or the council is empty), Main
@@ -30,9 +30,36 @@ brief edit, reported context reset or compaction, or observed role drift. The
 brief is project guidance; it never grants provider access or writes. The host
 does not currently deliver these briefs automatically.
 
+## Layout
+
+- `README.md` and `.gitignore` stay here, as does the generated model catalog.
+- `roles/` holds the Main policy, principles, the six role briefs and
+  `references/`.
+- `config/` holds `config.jsonc`, its example, `agents.json`, the brief
+  baselines and the optional personal `local.jsonc`.
+- `setup/` holds the ACP install guide.
+
+Projects that keep these files at the top level still load. Keep only one copy
+of each file: the loaders reject a file found in both places. A personal
+`local.jsonc` left at the top level still applies. A build without folder support
+reads only the top-level files.
+
+From the Rosterloom checkout, preview a migration for another project with
+`node scripts/acp/council-migrate-layout.mjs --project-root /path/to/project`.
+Add `--apply` after installing a build with folder support. The command moves
+the existing bytes and removes old duplicates only when the SHA-256 hashes
+match. A differing destination blocks the migration and reports both paths.
+Review any links that used to point to the old locations.
+
+In **Manage council → Saved council**, **Save as project favourite** creates
+or updates `config/favourite-council-config.jsonc` with the current choices and
+role settings. **Use favourite** loads the project file when it exists and
+uses the Desktop favourite when it is absent. A favourite fills a draft.
+Send still checks current availability and requests access for the turn.
+
 ## Main project policy
 
-Main Codex reads [.codex-council/orchestrator.md](orchestrator.md) before
+Main Codex reads [.codex-council/roles/orchestrator.md](roles/orchestrator.md) before
 role-assigned council coordination. Unassigned direct ACP work needs no council. Only Main
 loads the whole policy; other roles follow their brief and relevant sections.
 This is an owner-editable workflow policy, not an ACP seat or a source of grants.
@@ -48,7 +75,7 @@ project policy. Source checks do not prove future model consumption.
 
 ## Workflow reference
 
-[references/paired-role-workflow.md](references/paired-role-workflow.md) retains
+[roles/references/paired-role-workflow.md](roles/references/paired-role-workflow.md) retains
 its filename and useful anchors for selection, proportional assignments,
 optional comparisons, author repairs, recovery, feedback and timing. A role is a
 capability, not a mandatory stage or paired tournament. Verification is required;
@@ -92,7 +119,7 @@ From a project that has `.codex-council/`, run:
   council-agents --project-root "$PWD"
 ```
 
-This checks for the executable names above and writes `agents.json`: detected
+This checks for the executable names above and writes `config/agents.json`: detected
 agents without an existing choice become `enabled`; missing agents become
 `disabled`. Existing enabled, disabled and paused choices stay unchanged. It
 does not install software, authenticate, or make model calls.
@@ -100,7 +127,8 @@ Presence alone does not prove that the adapter, sign-in or session is ready;
 the Control Panel reports those results. Edit the tracked file to choose different
 project settings. The open picker reflects saved changes. For install commands and
 tested versions, see the [ACP adapter and CLI guide](../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/briefs/ACP-INSTALL.md).
-New projects receive the guide as `.codex-council/ACP-INSTALL.md`. After
+New projects receive the guide as `.codex-council/ACP-INSTALL.md`; this one keeps
+it at [setup/ACP-INSTALL.md](setup/ACP-INSTALL.md). After
 updating Desktop, add `--refresh-docs` to the installed `--init` command to
 replace the guide with the packaged version. Review the resulting Git diff
 if you track the file. Rerunning plain `--init` validates an existing council
@@ -113,7 +141,7 @@ or where a differing project file has no recorded baseline. The command exits
 with status 1 when it reports a conflict. Compare those files with the packaged
 copies and carry over the changes you want.
 
-Track `.brief-baselines.json` with the council so other checkouts can identify
+Track `config/.brief-baselines.json` with the council so other checkouts can identify
 the packaged baseline. You can combine `--refresh-docs` and `--refresh-briefs`.
 Both preserve `config.jsonc`, `local.jsonc`, `agents.json`, and the model catalog.
 
@@ -126,7 +154,7 @@ Run from the repository root to refresh the local model and effort reference:
   council-catalog --project-root "$PWD"
 ```
 
-The command reads this project's `agents.json` and checks only agents marked
+The command reads this project's `config/agents.json` and checks only agents marked
 `enabled`. It reports each check and identifies paused, disabled and omitted
 agents that were skipped. Paused agents remain in the catalog as paused
 entries without discovery. The absolute path works without adding the installed
@@ -138,7 +166,7 @@ changed efforts against the previous catalog. Agents whose discovery is paused,
 unavailable or empty are reported as not compared. Output uses color on a
 terminal; set `NO_COLOR` to disable it.
 
-The owner selects seats in `config.jsonc` by copying exact `agent`, model
+The owner selects seats in `config/config.jsonc` by copying exact `agent`, model
 `slug`, and reasoning-effort `id` strings from that catalog. Empty effort,
 `off`, `none`, and `default` are distinct values. A null effort list means
 unknown. Inspect effective base/local role blocks; do not infer today's roster from setup defaults. Architect quorum zero
@@ -177,10 +205,10 @@ executable/installed adoption.
 
 ## Local and tracked files
 
-Commit the configuration, Main policy, peer role briefs, the `references/`
+Commit the configuration, Main policy, peer role briefs, the `roles/references/`
 directory, this guide, and `.gitignore`. The
 generated `model-catalog.jsonc`, legacy `model-catalog.json`, and optional
-`local.jsonc` are ignored. The JSONC header repeats both regeneration commands;
+`config/local.jsonc` are ignored. The JSONC header repeats both regeneration commands;
 refresh replaces its contents and comments while preserving owner config.
 The checker prefers JSONC and reads legacy JSON only when JSONC is absent.
 An invalid JSONC file fails instead of falling back. Older installed generators

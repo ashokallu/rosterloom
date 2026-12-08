@@ -720,7 +720,7 @@ if(typeof revision==="string"&&/^[a-f0-9]{64}$/.test(revision)&&revision!==pause
 },function(){}).then(function(){pausePolicyPoll=null;});
 }
 var projectAgentSettingsPoll=null;
-var invalidProjectAgentSettings="Check .codex-council/agents.json for invalid ACP agent settings.";
+var invalidProjectAgentSettings="Check the project council agents.json for invalid ACP agent settings.";
 function checkProjectAgentSettings(){
 if(!acpStartupEnabled||typeof agentProjectRoot!=="string"||projectAgentSettingsPoll!==null||
   agentRefreshPromise!==null||typeof document!=="undefined"&&document.visibilityState==="hidden")return;
@@ -1022,6 +1022,13 @@ roleSeats.push({role:role,kind:seat.agent,modelId:seat.model,effortId:seat["reas
 });
 return{loaded:true,defaults:defaults,roleSeats:roleSeats,turnPolicy:result.json.turnPolicy||null,autoWorkhorseWrites:result.json.autoWorkhorseWrites===true,roleCount:Number.isSafeInteger(result.json.roleCount)?result.json.roleCount:null};
 });
+},
+projectCouncilFavourite:function(payload){
+var projectRoot=firstText(payload&&payload.projectRoot);
+if(projectRoot===null||typeof ROUTES.projectCouncilFavourite!=="string")return Promise.resolve(bridgeError("project favourite is unavailable"));
+return call("projectCouncilFavourite",{projectRoot:projectRoot,preset:payload.preset}).then(function(result){
+return result.ok?result.json:bridgeError(result.error);
+},function(){return bridgeError("project favourite request failed");});
 },
 projectCouncilPresence:function(payload){
 var projectRoot=firstText(payload&&payload.projectRoot);

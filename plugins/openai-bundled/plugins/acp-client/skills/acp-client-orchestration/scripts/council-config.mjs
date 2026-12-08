@@ -224,6 +224,32 @@ function rejectLegacy(projectRoot, target) {
   }
 }
 
+// Organized councils keep role guidance in roles/, settings in config/ and the
+// install guide in setup/. Other names, and earlier councils, use the top level.
+function councilFolder(name) {
+  if (name === INSTALL_GUIDE) return "setup";
+  if ([CONFIG_BASENAME, CONFIG_EXAMPLE, "local.jsonc", "local.jsonc.example", "agents.json", BRIEF_BASELINES].includes(name)) return "config";
+  return ROLE_GUIDANCE_FILES.includes(name) || name === "<role>.md" ? "roles" : null;
+}
+
+// Two copies are an error so a stale one never silently wins. A missing file
+// belongs in its folder only when the project already has that folder.
+export function councilFilePath(directory, name) {
+  const flat = path.join(directory, name);
+  const folder = councilFolder(name);
+  if (!folder) return flat;
+  const parent = assertNoSymlinks(path.join(directory, folder));
+  const info = fs.lstatSync(parent, { throwIfNoEntry: false });
+  if (!info) return flat;
+  if (!info.isDirectory()) throw new Error(`not a directory: ${parent}`);
+  const organized = assertNoSymlinks(path.join(parent, name));
+  if (!fs.lstatSync(flat, { throwIfNoEntry: false })) return organized;
+  if (fs.lstatSync(organized, { throwIfNoEntry: false })) {
+    throw new Error(`both ${name} and ${folder}/${name} exist; keep only one`);
+  }
+  return flat;
+}
+
 export function loadCouncilDirectory(target = process.cwd()) {
   const absolute = path.resolve(target);
   const directory = path.basename(absolute) === COUNCIL_DIRECTORY ? absolute : path.join(absolute, COUNCIL_DIRECTORY);
@@ -233,21 +259,26 @@ export function loadCouncilDirectory(target = process.cwd()) {
     rejectLegacy(projectRoot, absolute);
     assertNoSymlinks(directory);
     if (!fs.statSync(directory).isDirectory()) throw new Error(`not a directory: ${directory}`);
-    result.configText = readRegular(path.join(directory, CONFIG_BASENAME));
+    result.configText = readRegular(councilFilePath(directory, CONFIG_BASENAME));
     const base = parseCouncilConfig(result.configText);
     result.errors.push(...base.errors.map((error) => `config.jsonc: ${error}`));
     let local = { ok: true, roles: {} };
-    const localPath = path.join(directory, "local.jsonc");
+    const localPath = councilFilePath(directory, "local.jsonc");
     if (fs.lstatSync(localPath, { throwIfNoEntry: false })) {
       result.localText = readRegular(localPath);
       local = parseCouncilConfig(result.localText, { overlay: true });
       result.errors.push(...local.errors.map((error) => `local.jsonc: ${error}`));
     }
     for (const name of ROLE_NAMES) {
-      try { result.briefs[name] = parseBrief(readRegular(path.join(directory, `${name}.md`)), name); }
+      try { result.briefs[name] = parseBrief(readRegular(councilFilePath(directory, `${name}.md`)), name); }
       catch (error) { result.errors.push(error.message); }
     }
-    if (!fs.existsSync(path.join(directory, "orchestrator.md"))) {
+    // Files this check does not read must still have only one copy.
+    for (const name of ["agents.json", ...ROLE_GUIDANCE_FILES.filter((file) => !ROLE_NAMES.includes(path.basename(file, ".md")))]) {
+      try { councilFilePath(directory, name); }
+      catch (error) { result.errors.push(error.message); }
+    }
+    if (!["orchestrator.md", "roles/orchestrator.md"].some((file) => fs.existsSync(path.join(directory, file)))) {
       result.warnings.push("orchestrator.md is missing; declaration validation is separate from required Main policy loading before council coordination");
     }
     if (!result.errors.length && base.ok && local.ok) result.roles = { ...base.roles, ...local.roles };
@@ -265,7 +296,7 @@ function readMainPolicy(file) {
 // Main consumes the returned text; declaration validity never implies this read.
 export function loadOrchestratorPolicy(projectRoot = process.cwd()) {
   const root = assertNoSymlinks(projectRoot);
-  return readMainPolicy(path.join(root, COUNCIL_DIRECTORY, "orchestrator.md"));
+  return readMainPolicy(councilFilePath(path.join(root, COUNCIL_DIRECTORY), "orchestrator.md"));
 }
 
 const DEFAULT_BRIEFS = fileURLToPath(new URL("../briefs/", import.meta.url));
@@ -301,15 +332,28 @@ function serializeBriefBaselines(briefs) {
   return JSON.stringify({ version: 1, briefs }, null, 2) + "\n";
 }
 
+// Packaged text describes the top-level layout; a refreshed copy names the
+// folders this project uses. For a top-level council the text is unchanged.
+function relocateTemplate(directory, name, text) {
+  const locate = (file) => councilFilePath(directory, file);
+  const posix = (from, file) => path.relative(from, locate(file)).split(path.sep).join("/");
+  if (name === INSTALL_GUIDE) {
+    text = text.replaceAll(`](${CONFIG_EXAMPLE})`, `](${posix(path.dirname(locate(name)), CONFIG_EXAMPLE)})`);
+  }
+  return text.replace(/\.codex-council\/((?:references\/)?\.?(?:<role>|[\w-]+)(?:\.[\w-]+)+)/g,
+    (match, file) => `${COUNCIL_DIRECTORY}/${posix(directory, file)}`);
+}
+
 function templateUpdate(directory, name, text) {
-  const destination = assertNoSymlinks(path.join(directory, name));
+  const destination = assertNoSymlinks(councilFilePath(directory, name));
   const info = fs.lstatSync(destination, { throwIfNoEntry: false });
   const previous = info ? readRegular(destination) : null;
   return { name, text, destination, previous, mode: info ? info.mode & 0o777 : 0o644 };
 }
 
 function refreshCouncilTemplates(directory, names) {
-  const templates = readCouncilTemplates(names).map(([name, text]) => templateUpdate(directory, name, text));
+  const templates = readCouncilTemplates(names).map(([name, source]) =>
+    ({ ...templateUpdate(directory, name, relocateTemplate(directory, name, source)), source }));
   const conflicts = [];
   const updates = [];
   const state = names.some((name) => ROLE_GUIDANCE_FILES.includes(name))
@@ -322,14 +366,17 @@ function refreshCouncilTemplates(directory, names) {
   }
 
   for (const template of templates) {
-    const { name, text, previous } = template;
+    const { name, text, source, previous } = template;
     if (name === CONFIG_EXAMPLE && previous !== null) continue;
     if (ROLE_GUIDANCE_FILES.includes(name)) {
       const incoming = templateDigest(text);
       const local = previous === null ? null : templateDigest(previous);
       const base = Object.hasOwn(saved.briefs, name) ? saved.briefs[name] : null;
-      if (local !== incoming && local !== base) {
-        if (incoming !== base) conflicts.push({ name, unknownBaseline: base === null });
+      // The baseline may record the packaged text from before the project moved
+      // its files, so compare the unrelocated source as well.
+      const packaged = templateDigest(source);
+      if (local !== null && local !== incoming && local !== base && local !== packaged) {
+        if (incoming !== base && packaged !== base) conflicts.push({ name, unknownBaseline: base === null });
         continue;
       }
       saved.briefs[name] = incoming;
@@ -356,7 +403,8 @@ function writeTemplateUpdates(directory, updates) {
     });
     for (const [index, { name, destination, previous }] of updates.entries()) {
       assertNoSymlinks(destination);
-      if ((fs.existsSync(destination) ? readRegular(destination) : null) !== previous)
+      if (councilFilePath(directory, name) !== destination ||
+          (fs.existsSync(destination) ? readRegular(destination) : null) !== previous)
         throw new Error(`${name}: changed during refresh`);
       if (previous === null) {
         fs.mkdirSync(path.dirname(destination), { recursive: true });

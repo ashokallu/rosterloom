@@ -1384,6 +1384,55 @@ test("the source branch is requested while ACP is off or starting, never waiting
   }
 });
 
+// Sandboxed project access: the read-only option shows the source branch from the
+// same host lookup as the choice preview, and only what that lookup answered.
+async function sandboxReadOnlyView({ presence, localStorage = memoryStorage(), projectRoot = "/proj" }) {
+  const f = fixture({ globals: { localStorage, sessionStorage: memoryStorage() }, projectRoot, host: {
+    projectCouncilPresence: presence,
+  } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const card = cardsIn(f.mount)[0];
+  return { card, option: find(card, node => node.getAttribute?.("data-acp-workspace-option") === "read-only") };
+}
+
+test("a sandboxed read-only project option names the source branch that the preview names", async () => {
+  const view = await sandboxReadOnlyView({ presence: async () => ({
+    present: false, gitCheckout: true, projectBranch: "topic/example",
+  }) });
+  const row = find(view.option, hasAttr("data-acp-checkout-branch"));
+  assert.ok(row, "the read-only option has a source branch row");
+  assert.equal(find(row, node => node.tagName === "CODE")?.textContent, "topic/example");
+  assert.equal(row.getAttribute("data-acp-checkout-branch-state"), "known");
+  const previewRow = find(find(view.card, hasAttr("data-acp-choice-access-workspace")),
+    hasAttr("data-acp-checkout-branch"));
+  assert.equal(find(previewRow, node => node.tagName === "CODE")?.textContent, "topic/example");
+});
+
+test("a sandboxed read-only option reports a detached HEAD or a non-Git folder without inventing a branch", async () => {
+  for (const [answer, text, state] of [
+    [{ present: false, gitCheckout: true, branchState: "detached" }, "Detached HEAD", "detached"],
+    [{ present: false, gitCheckout: false }, "Not a Git checkout", "not-git"],
+  ]) {
+    const view = await sandboxReadOnlyView({ presence: async () => answer });
+    const row = find(view.option, hasAttr("data-acp-checkout-branch"));
+    assert.equal(find(row, node => node.tagName === "CODE")?.textContent, text, text);
+    assert.equal(row.getAttribute("data-acp-checkout-branch-state"), state, state);
+    assert.ok(find(view.option, hasAttr("data-acp-checkout-path")), "the project path row stays on the option");
+  }
+});
+
+test("a sandboxed read-only option without a project keeps its review label and shows no branch row", async () => {
+  const view = await sandboxReadOnlyView({ projectRoot: null, presence: async () => ({
+    present: false, gitCheckout: true, projectBranch: "topic/example",
+  }) });
+  assert.ok(view.option, "the read-only option renders");
+  assert.equal(find(view.option, hasAttr("data-acp-checkout-meta")), null);
+  assert.equal(find(view.option, hasAttr("data-acp-checkout-branch")), null);
+});
+
 test("a source branch answer names a detached HEAD, a non-Git folder and a Git failure separately", async () => {
   for (const [answer, text, state] of [
     [{ present: false, gitCheckout: true, branchState: "detached" }, "Detached HEAD", "detached"],

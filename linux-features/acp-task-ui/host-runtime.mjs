@@ -1091,7 +1091,7 @@ export async function createAcpChildTaskRouter(options = {}) {
     catch {
       // A broken project config must not take down stored-session access.
       // Inventory and grant requests reread it and return the exact error.
-      console.warn('ACP agent configuration could not be read at startup; check .codex-council/agents.json.');
+      console.warn('ACP agent configuration could not be read at startup; check the project council agents.json.');
       initialAgentStates = Object.freeze(Object.fromEntries(ACP_AGENT_KINDS.map(kind => [kind, 'disabled'])));
     }
   }

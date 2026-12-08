@@ -258,3 +258,5 @@ under their respective licenses.
 Their versions and attribution are in the [third-party notice](linux-features/acp-task-ui/markdown-preview/vendor/NOTICE.md).
 OpenAI’s runtime, assets and services remain subject to their respective terms.
 Rosterloom is an independent community project with no OpenAI affiliation.
+
+Existing Councils can migrate their settings, role briefs and setup guide into folders. See the [project Council layout](.codex-council/README.md#layout).

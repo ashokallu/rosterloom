@@ -10,6 +10,7 @@ import {
   parseCouncilConfig, renderTemplate, stripJsonComments, loadCouncilDirectory, initCouncilDirectory, loadOrchestratorPolicy,
   installedCatalogCommand, INSTALLED_INIT_COMMAND,
 } from "./council-config.mjs";
+import { createCouncilPolicyGuard, loadProjectCouncilDefaults } from "../../linux-features/acp-task-ui/host-council-defaults.mjs";
 
 const seat = { agent: "claude-code", model: "fixture-model", "reasoning-effort": "high" };
 const block = (seats = [seat]) => ({ quorum: 1, width: 2, seats });
@@ -641,4 +642,82 @@ test("version 1 is rejected with an explicit non-mutating migration and investig
   assert.equal(fs.readFileSync(path.join(root, ".codex-council/config.jsonc"), "utf8"), source);
   const template = parseCouncilConfig(renderTemplate());
   assert.deepEqual(template.roles.investigator, { quorum: 1, width: 1, seats: [] });
+});
+
+function organize(council) {
+  const move = (folder, names) => {
+    fs.mkdirSync(path.join(council, folder));
+    for (const name of names) fs.renameSync(path.join(council, name), path.join(council, folder, name));
+  };
+  move("config", ["config.jsonc", "config.jsonc.example", "agents.json", ".brief-baselines.json", "local.jsonc.example"]);
+  move("setup", ["ACP-INSTALL.md"]);
+  move("roles", ["orchestrator.md", "principles.md", ...ROLE_NAMES.map((role) => `${role}.md`), "references"]);
+}
+
+test("organized councils load in the skill and host, and overlays keep precedence in either place", async (t) => {
+  const root = fs.realpathSync(project(t));
+  assert.equal(spawnSync("git", ["init", "-q", root]).status, 0);
+  const council = initCouncilDirectory(root).directory;
+  organize(council);
+  assert.equal(loadCouncilDirectory(root).ok, true);
+  assert.equal(loadOrchestratorPolicy(root).path, path.join(council, "roles/orchestrator.md"));
+
+  // A personal overlay left at the top level by the move still applies.
+  const overlay = { version: 2, roles: { critic: block() } };
+  write(root, "local.jsonc", overlay);
+  assert.equal(loadCouncilDirectory(root).roles.critic.seats[0].model, seat.model);
+  const host = await loadProjectCouncilDefaults({ projectRoot: root });
+  assert.equal(host.roles.critic.seats[0].model, seat.model);
+  const guard = createCouncilPolicyGuard(root, host.turnPolicy.revision);
+  guard.assertCurrent();
+
+  write(root, "config/local.jsonc", overlay);
+  const duplicated = loadCouncilDirectory(root);
+  assert.equal(duplicated.ok, false);
+  assert.deepEqual(duplicated.roles, {});
+  await assert.rejects(loadProjectCouncilDefaults({ projectRoot: root }), /keep only one/);
+  assert.throws(() => guard.assertCurrent(), /keep only one/);
+});
+
+test("organized councils refuse linked folders and refresh in place", (t) => {
+  const root = project(t);
+  const council = initCouncilDirectory(root).directory;
+  organize(council);
+  for (const name of ["setup/ACP-INSTALL.md", "config/config.jsonc.example", "roles/references/parallel-dispatch.md"]) {
+    fs.unlinkSync(path.join(council, name));
+  }
+  assert.equal(cli(root, "--init", "--refresh-docs", "--refresh-briefs").status, 0);
+  for (const name of ["ACP-INSTALL.md", "config.jsonc.example", "references", "orchestrator.md", ".brief-baselines.json"]) {
+    assert.equal(fs.existsSync(path.join(council, name)), false, name);
+  }
+  const read = (name) => fs.readFileSync(path.join(council, name), "utf8");
+  assert.ok(read("setup/ACP-INSTALL.md").includes("](../config/config.jsonc.example)"));
+  assert.ok(read("roles/orchestrator.md").includes(".codex-council/roles/<role>.md"));
+  assert.ok(fs.existsSync(path.join(council, "roles/references/parallel-dispatch.md")));
+
+  const elsewhere = path.join(root, "elsewhere");
+  fs.renameSync(path.join(council, "config"), elsewhere);
+  fs.symlinkSync(elsewhere, path.join(council, "config"));
+  assert.equal(loadCouncilDirectory(root).ok, false);
+});
+
+test("organized councils refresh customized briefs and the model catalog", (t) => {
+  const root = fs.realpathSync(project(t));
+  const council = initCouncilDirectory(root).directory;
+  organize(council);
+  // The recorded baseline predates the move; a project edit is not a conflict.
+  const main = path.join(council, "roles/orchestrator.md");
+  const edited = `${fs.readFileSync(main, "utf8")}\nProject rule.\n`;
+  fs.writeFileSync(main, edited);
+  assert.equal(cli(root, "--init", "--refresh-briefs").status, 0);
+  assert.equal(fs.readFileSync(main, "utf8"), edited);
+
+  // Every agent starts disabled, so no host or provider adapter is loaded.
+  const catalog = fileURLToPath(new URL("./council-catalog.mjs", import.meta.url));
+  const featureDir = fileURLToPath(new URL("../../linux-features/acp-task-ui", import.meta.url));
+  const run = spawnSync(process.execPath, [catalog, "--feature-dir", featureDir, "--project-root", root],
+    { encoding: "utf8" });
+  assert.equal(run.status, 0);
+  assert.ok(run.stdout.includes(path.join(council, "config/agents.json")));
+  assert.ok(fs.readFileSync(path.join(council, ".gitignore"), "utf8").split("\n").includes("/config/local.jsonc"));
 });

@@ -1025,6 +1025,7 @@ function childSummary(record) {
       catalogRevision: record.catalogRevision, runtimeRevision: record.runtimeRevision,
     }),
     ...(record.branch === undefined ? {} : { branch: record.branch }),
+    ...(record.readOnlyBranch === undefined ? {} : { readOnlyBranch: { ...record.readOnlyBranch } }),
     ...(record.currentCheckout === undefined ? {} : { currentCheckout: { ...record.currentCheckout } }),
     ...(record.worktree === undefined ? {} : { worktree: Object.freeze({ ...record.worktree }) }),
     status: record.status,
@@ -1092,6 +1093,7 @@ function snapshot(record, { includeMessages = true } = {}) {
     }),
     ...(record.progress === undefined ? {} : { progress: { ...record.progress } }),
     ...(record.branch === undefined ? {} : { branch: record.branch }),
+    ...(record.readOnlyBranch === undefined ? {} : { readOnlyBranch: { ...record.readOnlyBranch } }),
     ...(record.currentCheckout === undefined ? {} : { currentCheckout: { ...record.currentCheckout } }),
     ...(record.worktree === undefined ? {} : { worktree: Object.freeze({ ...record.worktree }) }),
     status: record.status,
@@ -1129,6 +1131,14 @@ function snapshot(record, { includeMessages = true } = {}) {
   return Object.freeze(child);
 }
 
+function requireReadOnlyBranch(value, { targetMode, accessMode, projectRoot }, code = "INVALID_INPUT") {
+  if (targetMode !== "read-only" || accessMode === "trusted-full-host" || typeof projectRoot !== "string" ||
+      value == null || typeof value !== "object" || Array.isArray(value) ||
+      typeof value.name !== "string" || value.name.length === 0 || value.name.length > 255 ||
+      typeof value.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.commit))
+    fail(code, "read-only branch pin is malformed");
+}
+
 function validateRecord(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) fail("STORE_CORRUPT", "record must be an object");
   requireId(value.childId, "record.childId");
@@ -1157,6 +1167,7 @@ function validateRecord(value) {
   if (value.sessionHomeChildId !== undefined) requireId(value.sessionHomeChildId, "record.sessionHomeChildId");
   if (value.assignedWorkspace !== undefined) requireAssignedWorkspace(value.assignedWorkspace, value, "STORE_CORRUPT");
   if (value.projectFolder !== undefined) requireProjectFolder(value.projectFolder, value, "STORE_CORRUPT");
+  if (value.readOnlyBranch !== undefined) requireReadOnlyBranch(value.readOnlyBranch, value, "STORE_CORRUPT");
   if (value.outputFolder !== undefined) {
     requireOutputFolder(value.outputFolder, "STORE_CORRUPT");
     if (!supportsOutputFolder(value))
@@ -1528,7 +1539,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
 
   async function create({ parentTaskId, agentKind, targetMode, accessMode, trustedHostRouteId, target, label, assignmentSummary, reopenedFromChildId, resumedFromChildId, sessionHomeChildId, branch, originTurnId, originCallId,
     modelId, effortId, catalogRevision, runtimeRevision, projectRoot, currentCheckout, trustedWorkspaceIdentity, toolNetworkDisabled, deepSeekTeamwork, fastMode, actor, text, councilAssignment, priorContinuity,
-    reservedChildId, reservedMessageId, assignedWorkspace, projectFolder }) {
+    reservedChildId, reservedMessageId, assignedWorkspace, projectFolder, readOnlyBranch }) {
     return serialize(async () => {
       await ensureReady();
       if (typeof parentTaskId !== "string" || !PARENT_ID_RE.test(parentTaskId)) {
@@ -1537,6 +1548,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
       requireBoundedString(agentKind, "agentKind", MAX_FIELD_CHARS);
       requireTargetMode(targetMode);
       requireAccessMode(accessMode, targetMode);
+      if (readOnlyBranch !== undefined) requireReadOnlyBranch(readOnlyBranch, { targetMode, accessMode, projectRoot });
       if (trustedHostRouteId !== undefined) {
         if (accessMode !== "trusted-full-host") fail("INVALID_INPUT", "trustedHostRouteId requires trusted host access");
         requireBoundedString(trustedHostRouteId, "trustedHostRouteId", MAX_FIELD_CHARS);
@@ -1618,6 +1630,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         ...(resumedFromChildId === undefined ? {} : { resumedFromChildId }),
         ...(sessionHomeChildId === undefined ? {} : { sessionHomeChildId }),
         ...(branch === undefined ? {} : { branch }),
+        ...(readOnlyBranch === undefined ? {} : { readOnlyBranch: { name: readOnlyBranch.name, commit: readOnlyBranch.commit } }),
         ...(originTurnId === undefined ? {} : { originTurnId }),
         ...(modelId === undefined ? {} : { modelId, effortId, catalogRevision, runtimeRevision }),
         status: "starting",

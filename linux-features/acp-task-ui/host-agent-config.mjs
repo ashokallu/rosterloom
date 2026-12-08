@@ -24,6 +24,20 @@ export function parseAgentConfig(text) {
   return Object.freeze(result);
 }
 
+// agents.json lives in config/, or at the top level in earlier councils. A new
+// file follows an existing config/ directory. Two copies are an error.
+export async function resolveAgentConfigPath(directory) {
+  const entry = file => lstat(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  const flat = path.join(directory, 'agents.json'), folder = path.join(directory, 'config');
+  const info = await entry(folder);
+  if (!info) return flat;
+  if (!info.isDirectory()) throw Error('ACP council config directory is not exact');
+  const organized = path.join(folder, 'agents.json');
+  if (!await entry(flat)) return organized;
+  if (await entry(organized)) throw Error('ACP council has both agents.json and config/agents.json; keep only one');
+  return flat;
+}
+
 export async function readProjectAgentSettings(projectRoot, { requireFile = false } = {}) {
   if (projectRoot == null) return { agentStates: Object.freeze(available()), councilPresent: false };
   if (typeof projectRoot !== 'string' || !path.isAbsolute(projectRoot) || path.normalize(projectRoot) !== projectRoot ||
@@ -34,7 +48,7 @@ export async function readProjectAgentSettings(projectRoot, { requireFile = fals
     const info = await lstat(dir);
     if (!info.isDirectory() || info.isSymbolicLink() || await realpath(dir) !== dir) throw Error('ACP council directory is not exact');
     councilPresent = true;
-    const file = await open(path.join(dir, 'agents.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const file = await open(await resolveAgentConfigPath(dir), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const info = await file.stat();
       if (!info.isFile() || info.size > 16384) throw Error('ACP agent config is not a bounded file');

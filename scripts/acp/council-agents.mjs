@@ -57,12 +57,13 @@ export async function detectInstalledAgents({ resolveExecutable, home = os.homed
   return Object.fromEntries(pairs);
 }
 
-export async function configureProjectAgents({ projectRoot, parseAgentConfig, resolveExecutable, home, env, enable = [] } = {}) {
+export async function configureProjectAgents({ projectRoot, parseAgentConfig, resolveAgentConfigPath, resolveExecutable, home, env, enable = [] } = {}) {
   if (typeof parseAgentConfig !== 'function') throw new TypeError('agent config parser required');
+  if (typeof resolveAgentConfigPath !== 'function') throw new TypeError('agent config resolver required');
   for (const kind of enable)
     if (!Object.hasOwn(AGENT_EXECUTABLES, kind)) throw Error(`unknown agent: ${kind}`);
   const directory = catalogDestination(projectRoot);
-  const target = path.join(directory, 'agents.json');
+  const target = await resolveAgentConfigPath(directory);
   let original = null, originalInfo = null;
   try {
     const fd = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -94,12 +95,14 @@ export async function configureProjectAgents({ projectRoot, parseAgentConfig, re
       .map(kind => [kind, enable.includes(kind) ? 'enabled' : prior[kind]]))
     : Object.fromEntries(Object.entries(detected).map(([kind, installed]) =>
       [kind, Object.hasOwn(prior, kind) ? prior[kind] : installed ? 'enabled' : 'disabled']));
-  const temporary = path.join(directory, `.agents-${randomBytes(12).toString('hex')}.tmp`);
+  const temporary = path.join(path.dirname(target), `.agents-${randomBytes(12).toString('hex')}.tmp`);
   let created = false;
   try {
     const fd = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
     created = true;
     try { await fd.writeFile(JSON.stringify({ schemaVersion: 1, agents }, null, 2) + '\n'); } finally { await fd.close(); }
+    if (await resolveAgentConfigPath(directory) !== target)
+      throw Error('agent configuration moved while detecting installations; retry');
     let current = null;
     try { current = await lstat(target); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (originalInfo === null ? current !== null : !current || !current.isFile() || current.isSymbolicLink() ||
@@ -123,9 +126,10 @@ export async function runCouncilAgentsCli(argv = process.argv.slice(2)) {
     else if (layout.argv[i] === '--enable' && layout.argv[i + 1]) enable.push(layout.argv[++i]);
     else throw Error(`unknown or incomplete option: ${layout.argv[i]}`);
   }
-  const { parseAgentConfig } = await import(pathToFileURL(path.join(layout.featureDir, 'host-agent-config.mjs')).href);
+  const { parseAgentConfig, resolveAgentConfigPath } = await import(pathToFileURL(path.join(layout.featureDir, 'host-agent-config.mjs')).href);
   const { resolveSystemExecutable } = await import(pathToFileURL(path.join(layout.featureDir, 'host-system-runtime.mjs')).href);
-  const result = await configureProjectAgents({ projectRoot, parseAgentConfig, resolveExecutable: resolveSystemExecutable, enable });
+  const result = await configureProjectAgents({ projectRoot, parseAgentConfig, resolveAgentConfigPath,
+    resolveExecutable: resolveSystemExecutable, enable });
   for (const [kind, state] of Object.entries(result.agents)) process.stdout.write(`${kind}: ${state}\n`);
   process.stdout.write(`${result.path}\nExecutable detection does not check sign-in or session readiness. Edit this file to change a project choice.\n`);
 }

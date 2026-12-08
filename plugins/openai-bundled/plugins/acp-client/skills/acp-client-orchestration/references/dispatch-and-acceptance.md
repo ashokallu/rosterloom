@@ -19,6 +19,15 @@ dependent phases. Retain receipts, read every result before dependent work, then
 obtain required verdicts or hold the affected assignment. Never end between
 dispatches or merely because a reply is pending.
 
+### Choose a branch for a sandboxed read-only start
+
+Omit `read_only_branch` to read the live files in the granted project as its
+checkout changes. For a new sandboxed read-only session granted the whole
+project, set `read_only_branch` to an existing local branch name. Desktop
+pins its commit and mounts those committed files read-only. If the assignment
+also declares `source_revision`, use the same commit. An existing session
+keeps its original workspace when it resumes or receives a follow-up.
+
 ### Schedule writers on the same current checkout
 
 Keep idle ACP sessions open. Before opening, resuming, or following up

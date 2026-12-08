@@ -168,6 +168,52 @@ test("checkout-bound native dispatch rejects a connection replaced during a reta
   lease.release();
 });
 
+test("native sandbox read-only checkout proof tolerates HEAD changes on the same project", async (t) => {
+  const { mcpIngress, observeMcpSource } = require("./host-native-origin.js");
+  const { dispatchNative } = await import("./host-native-dispatch.mjs");
+  const { connection, request } = fixture();
+  const threadId = "00000000-0000-4000-8000-000000000001";
+  request.params.threadId = threadId;
+  const { turnId, callId, tool } = request.params;
+  const { execFileSync } = require("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-native-branch-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const checkout = path.join(root, "project");
+  const otherCheckout = path.join(root, "other");
+  const git = (cwd, ...args) => execFileSync("git", [
+    "-C", cwd, "-c", "user.name=ACP Test", "-c", "user.email=acp@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args,
+  ], { stdio: "ignore" });
+  for (const directory of [checkout, otherCheckout]) {
+    fs.mkdirSync(directory);
+    git(directory, "init", "--quiet");
+    git(directory, "commit", "--allow-empty", "-m", "Initial");
+  }
+  const thread = { id: threadId, cwd: checkout };
+  request.params.arguments = { target_mode: "read-only", read_only_branch: "review-topic" };
+  connection.readThread = async () => thread;
+  observeMcpSource(connection, { method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
+  observeMcpSource(connection, { method: "item/started", params: { threadId, turnId,
+    item: { id: callId, type: "mcpToolCall", server: "codex_app", tool, arguments: request.params.arguments, status: "inProgress" } } });
+  let lease;
+  const host = { nativeSend: async (params, origin) => {
+    assert.equal(params.readOnlyBranch, "review-topic");
+    lease = await origin.retainFollowUpTurn();
+    git(checkout, "commit", "--allow-empty", "-m", "Moved HEAD");
+    await assert.rejects(origin.assertCheckout(), /native source checkout changed/);
+    await origin.assertCheckout({ allowHeadChange: true });
+    return { ok: true };
+  } };
+  const frame = await mcpIngress(() => connection, { ...request, callerSource: "codex", hostId: "local" },
+    new AbortController().signal, (origin, args, witnesses) => dispatchNative(host, origin, args, witnesses), coreIngress);
+  assert.equal(frame.success, true);
+  const queued = lease.forQueuedFollowUpTurn(turnId);
+  await assert.rejects(queued.assertCheckout(), /native source checkout changed/);
+  await queued.assertCheckout({ allowHeadChange: true });
+  thread.cwd = otherCheckout;
+  await assert.rejects(queued.assertCheckout({ allowHeadChange: true }), /native source checkout changed/);
+});
+
 test("core origin wraps the main connection Thread result for checkout resolution", async () => {
   const { connection, request } = fixture();
   const expected = await connection.readThread("thread", { includeTurns: false });

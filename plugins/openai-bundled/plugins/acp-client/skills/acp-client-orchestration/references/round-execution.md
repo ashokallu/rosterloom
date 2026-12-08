@@ -5,7 +5,7 @@ Load only the section for the current assignment or wait phase.
 ## Project Council Routes
 
 Config v2 uses whole-role local overrides; catalog refresh changes no seats/grants.
-The host references the matching `.codex-council/<role>.md` on a fresh
+The host references the matching role brief by its resolved path on a fresh
 role-assigned send. The agent reads it from its assigned checkout before
 starting. Resolve a missing or unreadable brief before retrying.
 Give a neutral, direct assignment with the task,

@@ -598,7 +598,7 @@ read unless the task specifically requires it.
 ## Role-Assigned Council Work
 
 For selected council roles, Main Codex checks the project's
-`.codex-council/orchestrator.md`. Read the sections applicable to the current
+`.codex-council/roles/orchestrator.md` (or `.codex-council/orchestrator.md` for a flat council). Read the sections applicable to the current
 task; use the [project Main policy](references/orchestrator-contract.md#project-main-policy).
 Apply the [role/session compatibility table](references/role-session-compatibility.md)
 before reusing a role session. Read-only grants cannot implement edits. Follow
@@ -631,7 +631,7 @@ For role-assigned council work, load [project routes and prompt packets](referen
 When a role depends on an investigation, follow the
 [investigator report handoff](references/round-execution.md#investigator-report-handoff).
 On a fresh role-assigned send, the host directs the agent to read the matching
-`.codex-council/<role>.md` in its assigned checkout before starting. Follow-ups
+role brief in its assigned checkout before starting. The host supplies the path. Follow-ups
 to the same session carry the new task and its constraints. Reference any
 additional supporting files the role needs to read.
 If the host reports the brief is unavailable, fix the brief or reassign within

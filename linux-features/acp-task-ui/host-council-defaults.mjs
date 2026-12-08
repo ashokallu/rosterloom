@@ -6,11 +6,11 @@
 // host catalog before changing the draft.
 
 import { constants as fsConstants, lstatSync, realpathSync, openSync, closeSync, fstatSync, readSync } from "node:fs";
-import { open, lstat, realpath } from "node:fs/promises";
+import { mkdir, open, lstat, realpath, rename, unlink } from "node:fs/promises";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {classifyDeclaredCouncil} from "./host-council-demand.mjs";
 import { councilMemberSelected } from "./host-council-continuity.mjs";
 
@@ -18,6 +18,7 @@ const execFileAsync = promisify(execFile);
 const COUNCIL_DIRECTORY = ".codex-council";
 const CONFIG_BASENAME = "config.jsonc";
 const LOCAL_BASENAME = "local.jsonc";
+const SETTINGS_BASENAMES = new Set([CONFIG_BASENAME, LOCAL_BASENAME, "agents.json"]);
 const MAX_CONFIG_BYTES = 64 * 1024;
 const ROLE_NAMES = Object.freeze([
   "investigator", "planner", "critic", "architect", "workhorse", "code-reviewer",
@@ -34,6 +35,28 @@ function unknownFields(value, allowed, label, errors) {
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) errors.push(`${label}: unknown field ${JSON.stringify(key)}`);
   }
+}
+
+function councilEntry(directory, relative) {
+  const parts = relative.split("/");
+  let cursor = directory;
+  for (const [index, part] of parts.entries()) {
+    cursor = path.join(cursor, part);
+    const info = lstatSync(cursor, { throwIfNoEntry: false });
+    if (!info) return false;
+    if (index < parts.length - 1 && !info.isDirectory())
+      throw new Error(`${parts.slice(0, index + 1).join("/")} is not a real council directory`);
+  }
+  return true;
+}
+
+// Settings live in config/ and role guidance in roles/. Earlier councils keep
+// both at the top level. Two copies are an error, so a stale one never wins.
+export function councilFileName(directory, name) {
+  const organized = `${SETTINGS_BASENAMES.has(name) ? "config" : "roles"}/${name}`;
+  if (!councilEntry(directory, organized)) return name;
+  if (councilEntry(directory, name)) throw new Error(`both ${name} and ${organized} exist; keep only one`);
+  return organized;
 }
 
 // Keep comments as whitespace so removing them cannot join adjacent JSON
@@ -193,7 +216,7 @@ async function readRegular(filePath, { optional = false } = {}) {
   }
 }
 
-async function canonicalProjectRoot(projectRoot) {
+async function canonicalCouncilDirectoryRoot(projectRoot) {
   if (typeof projectRoot !== "string" || projectRoot.length === 0 || projectRoot.length > 4096 ||
       !path.isAbsolute(projectRoot) || /[\0\r\n]/.test(projectRoot)) {
     throw new Error("the current task did not provide an absolute local project checkout");
@@ -201,6 +224,12 @@ async function canonicalProjectRoot(projectRoot) {
   const absolute = await assertNoSymlinks(projectRoot);
   const canonical = await realpath(absolute);
   if (canonical !== absolute) throw new Error("the project checkout must use its canonical path");
+  if (!(await lstat(canonical)).isDirectory()) throw new Error("the current project must be a directory");
+  return canonical;
+}
+
+async function canonicalProjectRoot(projectRoot) {
+  const canonical = await canonicalCouncilDirectoryRoot(projectRoot);
   let stdout;
   try {
     ({ stdout } = await execFileAsync("git", ["-C", canonical, "rev-parse", "--show-toplevel"], {
@@ -322,7 +351,7 @@ export function createCouncilPolicyGuard(projectRoot, expectedRevision) {
     try { git = gitIdentity(); }
     catch { throw new Error("Council checkout is not a readable Git top level"); }
     const read = (name, optional) => {
-      const file = path.join(directory, name), before = optionalStat(file);
+      const file = path.join(directory, councilFileName(directory, name)), before = optionalStat(file);
       if (!before && optional) return { text: null, file, before };
       if (!before || !before.isFile() || before.isSymbolicLink() || before.size > BigInt(MAX_CONFIG_BYTES))
         throw new Error("Council policy is absent or invalid");
@@ -349,6 +378,8 @@ export function createCouncilPolicyGuard(projectRoot, expectedRevision) {
     }
     if (signature(optionalStat(base.file)) !== signature(base.before) ||
         signature(optionalStat(overlay.file)) !== signature(overlay.before) ||
+        path.join(directory, councilFileName(directory, CONFIG_BASENAME)) !== base.file ||
+        path.join(directory, councilFileName(directory, LOCAL_BASENAME)) !== overlay.file ||
         identity(lstatSync(projectRoot, { bigint: true })) !== identity(root) ||
         identity(lstatSync(directory, { bigint: true })) !== identity(dir) ||
         gitIdentity() !== git ||
@@ -506,6 +537,99 @@ export function validateCouncilPreferences(value, roles, eligibleSelectedConfigs
     ...(mainRoles ? { mainRoles } : {}) };
 }
 
+const PROJECT_FAVOURITE_FILE = "favourite-council-config.jsonc";
+const favouriteText = (value, max, empty = false) => typeof value === "string" &&
+  (empty || value.length > 0) && value.length <= max && !/[\0\r\n]/.test(value);
+const favouriteRevision = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
+function projectFavouriteChoice(value, nested = false) {
+  if (!value || !favouriteText(value.modelId, 256) || !favouriteText(value.effortId, 128, true) ||
+      !favouriteRevision(value.catalogRevision) || !favouriteRevision(value.runtimeRevision) ||
+      (value.providerId != null && !favouriteText(value.providerId, 64, true)) ||
+      (value.alternatives != null && (nested || !Array.isArray(value.alternatives) || value.alternatives.length > 3)))
+    throw new Error("Project favourite contains an invalid model choice");
+  const { modelId, effortId, catalogRevision, runtimeRevision, providerId, fastMode, alternatives } = value;
+  return { modelId, effortId, catalogRevision, runtimeRevision,
+    ...(providerId ? { providerId } : {}), ...(fastMode === true ? { fastMode: true } : {}),
+    ...(alternatives?.length ? { alternatives: alternatives.map(choice => projectFavouriteChoice(choice, true)) } : {}) };
+}
+
+function projectFavouritePreferences(value) {
+  if (value == null) return null;
+  if (value.version !== 1 || !favouriteRevision(value.revision) || !ROLE_NAMES.every(role =>
+    Number.isSafeInteger(value.parallelAgents?.[role]) && value.parallelAgents[role] >= 0 && value.parallelAgents[role] <= 64))
+    throw new Error("Project favourite contains invalid role settings");
+  const parallelAgents = Object.fromEntries(ROLE_NAMES.map(role => [role, value.parallelAgents[role]]));
+  const preferences = { version: 1, revision: value.revision, parallelAgents, rankWorkhorses: false,
+    newPlanningTask: value.newPlanningTask === true };
+  if (value.mainRoles != null) {
+    if (!Array.isArray(value.mainRoles) || new Set(value.mainRoles).size !== value.mainRoles.length ||
+        value.mainRoles.some(role => !ROLE_NAMES.includes(role) || parallelAgents[role] === 0))
+      throw new Error("Project favourite contains invalid Main roles");
+    preferences.mainRoles = value.mainRoles;
+  }
+  if (value.selectedMembers != null) {
+    preferences.selectedMembers = Object.fromEntries(ROLE_NAMES.map(role => {
+      const members = value.selectedMembers[role];
+      if (!Array.isArray(members) || members.length > 64 || members.some(member => !member ||
+          !favouriteText(member.kind, 64) || !favouriteText(member.modelId, 256) || !favouriteText(member.effortId, 128)))
+        throw new Error("Project favourite contains invalid role members");
+      return [role, members.map(({ kind, modelId, effortId }) => ({ kind, modelId, effortId }))];
+    }));
+  }
+  return preferences;
+}
+
+function normalizeProjectFavourite(value) {
+  if (value?.version !== 1 || !Array.isArray(value.configs) || value.configs.length === 0 || value.configs.length > 64)
+    throw new Error("Project favourite has an unsupported format or no choices");
+  const seen = new Set();
+  const configs = value.configs.map(pair => {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" ||
+        !/^[a-z][a-z0-9-]{0,63}$/.test(pair[0]) || seen.has(pair[0]))
+      throw new Error("Project favourite contains an invalid or repeated agent");
+    seen.add(pair[0]);
+    return [pair[0], projectFavouriteChoice(pair[1])];
+  });
+  const preferences = projectFavouritePreferences(value.preferences);
+  return { version: 1, configs, ...(preferences ? { preferences } : {}) };
+}
+
+export async function projectCouncilFavourite({ projectRoot, preset } = {}) {
+  const root = await canonicalCouncilDirectoryRoot(projectRoot);
+  const council = path.join(root, COUNCIL_DIRECTORY);
+  const directory = path.join(council, "config");
+  const file = path.join(directory, PROJECT_FAVOURITE_FILE);
+  if (preset === undefined) {
+    const text = await readRegular(file, { optional: true });
+    if (text === null) return { preset: null };
+    let saved;
+    try { saved = JSON.parse(stripJsonComments(text)); }
+    catch { throw new Error("Project favourite contains invalid JSONC"); }
+    return { preset: normalizeProjectFavourite(saved) };
+  }
+  const normalized = normalizeProjectFavourite(preset);
+  const contents = JSON.stringify(normalized, null, 2) + "\n";
+  if (Buffer.byteLength(contents) > MAX_CONFIG_BYTES) throw new Error("Project favourite exceeds 64 KiB");
+  for (const folder of [council, directory]) {
+    await assertNoSymlinks(folder);
+    await mkdir(folder).catch(error => { if (error.code !== "EEXIST") throw error; });
+    if (!(await lstat(folder)).isDirectory()) throw new Error("Project council settings need a real directory");
+  }
+  await readRegular(file, { optional: true });
+  const temporary = path.join(directory, `.${PROJECT_FAVOURITE_FILE}.${randomUUID()}.tmp`);
+  const handle = await open(temporary, "wx", 0o600);
+  try {
+    try { await handle.writeFile(contents, "utf8"); } finally { await handle.close(); }
+    await assertNoSymlinks(file);
+    await rename(temporary, file);
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
+  return { preset: normalized };
+}
+
 export async function loadProjectCouncilDefaults({ projectRoot } = {}) {
   const root = await canonicalProjectRoot(projectRoot);
   const directory = path.join(root, COUNCIL_DIRECTORY);
@@ -518,14 +642,14 @@ export async function loadProjectCouncilDefaults({ projectRoot } = {}) {
   }
   if (!directoryInfo.isDirectory()) throw new Error(".codex-council is not a real directory");
   let configText;
-  try { configText = await readRegular(path.join(directory, CONFIG_BASENAME)); }
+  try { configText = await readRegular(path.join(directory, councilFileName(directory, CONFIG_BASENAME))); }
   catch (error) {
     if (error?.code === "ENOENT") throw new Error("no .codex-council/config.jsonc was found in this project");
     throw error;
   }
   const base = parseCouncilConfig(configText);
   if (!base.ok) throw new Error(`config.jsonc: ${base.errors.slice(0, 4).join("; ")}`);
-  const localText = await readRegular(path.join(directory, LOCAL_BASENAME), { optional: true });
+  const localText = await readRegular(path.join(directory, councilFileName(directory, LOCAL_BASENAME)), { optional: true });
   let roles = base.roles;
   if (localText !== null) {
     const local = parseCouncilConfig(localText, { overlay: true });

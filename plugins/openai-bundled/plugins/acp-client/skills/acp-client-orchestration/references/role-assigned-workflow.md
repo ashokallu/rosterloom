@@ -42,7 +42,7 @@ actual refusal; request login only after an actual authentication failure. A
 read-only plan request authorizes no unrelated execution.
 
 For selected council roles, Main Codex checks the project's
-`.codex-council/orchestrator.md` before council coordination. Read the sections applicable to the
+Main policy before council coordination. Read the sections applicable to the
 current task; use its headings to navigate a large policy. Apply the
 [Main policy loading contract](orchestrator-contract.md#project-main-policy)
 before acting; other roles get only their brief and relevant constraints. Honor

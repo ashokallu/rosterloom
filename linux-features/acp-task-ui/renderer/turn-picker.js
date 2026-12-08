@@ -395,7 +395,7 @@ function acpTurnPickerFactory() {
     ["Initialize .codex-council", "Run this terminal command once from the project folder. It creates the project council and does not install agents. " +
       "The project config is config.jsonc. A config.jsonc.example ships for reference.",
       ["Set up a project council"]],
-    ["Generate model-catalog.jsonc", "Enable your agents in .codex-council/agents.json, then run this terminal command from the project folder.",
+    ["Generate model-catalog.jsonc", "Enable your agents in the project council’s agents.json, then run this terminal command from the project folder.",
       ["Refresh the model catalog"]]
   ];
   var COUNCIL_COMMAND_HELP = [
@@ -1836,6 +1836,47 @@ function acpTurnPickerFactory() {
     if (forSend) projectLiveRoleMembers(state, settings.preferences);
     return settings;
   }
+  async function useProjectFavourite(state, key, save) {
+    var host = bridge(), root = state.projectRoot;
+    if (!root || !host || typeof host.projectCouncilFavourite !== "function" || state.projectFavouriteBusy) return;
+    var originalDraft = councilDraftSignature(state);
+    var settings = save ? savedTurnSettings(state) : null;
+    var preset = save ? { version: 1, configs: Array.from(state.selected, function (kind) {
+      return [kind, state.configs.get(kind)];
+    }), preferences: settings ? settings.preferences : null } : undefined;
+    state.projectFavouriteBusy = true;
+    render(key);
+    try {
+      var reply = await host.projectCouncilFavourite({ projectRoot: root, preset: preset });
+      if (stateFor(key) !== state || state.projectRoot !== root) return;
+      if (!reply || reply.error) throw new Error(reply?.error || "Project favourite is unavailable");
+      if (save) {
+        state.note = "Project favourite saved to .codex-council/config/favourite-council-config.jsonc.";
+        state.noteTone = "success";
+      } else if (originalDraft !== councilDraftSignature(state)) {
+        state.note = "Council choices changed while loading. Use favourite again to replace the draft.";
+        state.noteTone = "warning";
+      } else if (reply.preset === null) {
+        if (readPreset("favourite")) fillPreset(state, key, "favourite");
+        else { state.note = "No favourite council has been saved."; state.noteTone = "warning"; }
+      } else {
+        var saved = reply.preset;
+        var restored = normalizedPreset({ savedAt: Date.now(), selected: saved.configs.map(function (pair) { return pair[0]; }),
+          configs: saved.configs, turnSettings: saved.preferences ? { projectRoot: root, preferences: saved.preferences } : null }, false);
+        if (!restored) throw new Error("Project favourite contains invalid choices or role settings");
+        fillPreset(state, key, "project favourite", restored);
+      }
+    } catch (error) {
+      if (stateFor(key) !== state || state.projectRoot !== root) return;
+      state.note = String(error?.message || "Project favourite request failed");
+      state.noteTone = "error";
+    } finally {
+      state.projectFavouriteBusy = false;
+      render(key);
+      signal();
+    }
+  }
+
   // The exact kind/model/effort tuples a Send would grant, or null while the
   // inventory or a selected agent's choices are still loading. Null means
   // unknown: nothing may be retired or hidden on that basis.
@@ -1914,7 +1955,7 @@ function acpTurnPickerFactory() {
     state.deepSeekTeamworkChoices.clear();
     if (state.writePreferences) state.writePreferences.clear();
     armNewChatDraft(key, state);
-    state.note = "Filled from " + (kind === "favourite" ? "favourite" : "previous Send") +
+    state.note = "Filled from " + (kind === "previous" ? "previous Send" : kind) +
       ". Review current eligibility, model, and effort before Send.";
     state.noteTone = "success";
     render(key);
@@ -2876,7 +2917,7 @@ function acpTurnPickerFactory() {
     var files = addTopic("council-files", "Council files");
     files.appendChild(el("p", "These files live in .codex-council/ in the project folder. " +
       "They steer which agents, models and instructions the council uses; they never install tools or grant access. " +
-      "Each entry names the Help topic that creates or refreshes the file."));
+      "The copy paths below match a flat council. Organized councils keep settings in config/, role briefs in roles/, and the install guide in setup/."));
     function addFileRow(file, description, focusSuffix) {
       files.appendChild(el("p", description));
       addCopyRow(files, "code", file, "Copy path", "council-help-copy-file-" + focusSuffix,
@@ -4200,7 +4241,7 @@ function acpTurnPickerFactory() {
       automaticIntent = result.autoWorkhorseWrites === true;
       var defaults = result.defaults;
       if (defaults.length > 64) throw new Error("project council exceeds 64 model/effort pairs");
-      if (!defaults.length) throw new Error(".codex-council/config.jsonc defines no agent seats");
+      if (!defaults.length) throw new Error("The project council config.jsonc defines no agent seats");
       var seen = new Map();
       for (var i = 0; i < defaults.length; i++) {
         var item = defaults[i];
@@ -7544,7 +7585,8 @@ function acpTurnPickerFactory() {
     addCluster("saved", "Saved council", [
       ctx.fillPrevious || makeDisabledShortcut("Fill from previous", "previous", "No previous successfully sent council saved yet"),
       ctx.useFavourite || makeDisabledShortcut("Use favourite", "favourite", "No favourite council saved yet"),
-      ctx.saveFavourite
+      ctx.saveFavourite,
+      ctx.saveProjectFavourite
     ]);
     addCluster("selection", "Selection", [ctx.selectAll]);
     var dangerClusterAct = addCluster("danger", "Danger zone", [ctx.resetAll]);
@@ -10168,6 +10210,8 @@ function acpTurnPickerFactory() {
     var presetActions = el("div");
     presetActions.setAttribute("data-acp-presets", "");
     var previousPreset = readPreset("previous"), favouritePreset = readPreset("favourite");
+    var projectFavouriteAvailable = !!state.projectRoot && !state.projectContextPending &&
+      !!list.host && typeof list.host.projectCouncilFavourite === "function";
     var loadCouncil = el("button", state.loadingCouncil ? "Loading project council…" : "Load project council");
     loadCouncil.type = "button";
     loadCouncil.setAttribute("data-acp-preset-action", "project-council");
@@ -10177,7 +10221,7 @@ function acpTurnPickerFactory() {
     loadCouncil.title = state.projectContextPending ? "Waiting for this composer's project metadata" : state.loadingCouncil ? "Reading and validating this project's council preferences" :
       !state.projectRoot ? "Available in a Local task with a repository checkout" :
       !list.host || typeof list.host.loadCouncilDefaults !== "function" ? "Project council import is unavailable in this Desktop runtime" :
-      "Reset this draft to exact live-valid tuples from .codex-council/config.jsonc; no ACP access is granted";
+      "Reset this draft to the currently available choices from the project council config.jsonc; no ACP access is granted";
     loadCouncil.addEventListener("click", function () { loadProjectCouncil(key); });
     presetActions.appendChild(loadCouncil);
     var refreshCouncil = el("button", inventoryInFlight || state.refreshing ? "Checking council…" : "Refresh council");
@@ -10205,13 +10249,18 @@ function acpTurnPickerFactory() {
       fillPrevious.addEventListener("click", function () { fillPreset(state, key, "previous"); });
       presetActions.appendChild(fillPrevious);
     }
-    if (favouritePreset) {
+    if (favouritePreset || projectFavouriteAvailable) {
       var useFavourite = el("button", "Use favourite");
       useFavourite.type = "button";
       useFavourite.setAttribute("data-acp-preset-action", "favourite");
       useFavourite.setAttribute("data-acp-focus", "use-favourite");
-      useFavourite.title = "Fill the saved favourite ACP council; no agent is called";
-      useFavourite.addEventListener("click", function () { fillPreset(state, key, "favourite"); });
+      useFavourite.title = projectFavouriteAvailable ? "Load the project favourite, or use the Desktop favourite when the project has none" :
+        "Fill the saved favourite ACP council";
+      useFavourite.disabled = !!state.projectFavouriteBusy;
+      useFavourite.addEventListener("click", function () {
+        if (projectFavouriteAvailable) void useProjectFavourite(state, key, false);
+        else fillPreset(state, key, "favourite");
+      });
       presetActions.appendChild(useFavourite);
     }
     var saveFavourite = el("button", favouritePreset ? "Replace favourite with current council" : "Save current council as favourite");
@@ -10233,6 +10282,17 @@ function acpTurnPickerFactory() {
       signal();
     });
     presetActions.appendChild(saveFavourite);
+    var saveProjectFavourite = null;
+    if (projectFavouriteAvailable) {
+      saveProjectFavourite = el("button", "Save as project favourite");
+      saveProjectFavourite.type = "button";
+      saveProjectFavourite.setAttribute("data-acp-preset-action", "save-project-favourite");
+      saveProjectFavourite.setAttribute("data-acp-focus", "save-project-favourite");
+      saveProjectFavourite.disabled = !councilReady || !!state.projectFavouriteBusy;
+      saveProjectFavourite.title = "Create or update .codex-council/config/favourite-council-config.jsonc in this project";
+      saveProjectFavourite.addEventListener("click", function () { void useProjectFavourite(state, key, true); });
+      presetActions.appendChild(saveProjectFavourite);
+    }
     // Checking six boxes one at a time is six renders and six separate model
     // discoveries, and on a fresh chat every route needs that discovery before
     // it can be granted. Select all takes exactly the rows this panel would
@@ -10546,7 +10606,7 @@ function acpTurnPickerFactory() {
     }
     if (list.rows.length === 0 && !checkingInventory)
       agentsStatus.appendChild(el("small", list.unavailable ? "ACP agents unavailable: " + list.unavailable :
-        configuredAgentStates && state.projectRoot ? "No agents are enabled. Edit .codex-council/agents.json and refresh the council." :
+        configuredAgentStates && state.projectRoot ? "No agents are enabled. Edit the project council’s agents.json and refresh the council." :
         list.host ? "No eligible ACP agents are available." : "ACP host bridge unavailable."));
     for (var i = 0; i < list.rows.length; i++) {
       var agent = list.rows[i];
@@ -11373,8 +11433,12 @@ function acpTurnPickerFactory() {
             if (state.projectRoot && value !== "existing-folder") {
               var checkoutMeta = el("span");
               checkoutMeta.setAttribute("data-acp-checkout-meta", "");
-              appendProjectCheckoutDetails(checkoutMeta, state, value === "read-only" ? null
-                : value === "isolated-worktree" ? "Source branch" : "Current branch");
+              // A sandboxed read-only mount shows files from this source checkout, so it
+              // names the same source branch as the choice preview. The trusted folder
+              // option keeps its path-only row.
+              var checkoutBranchLabel = value === "read-only" ? (trustedRun ? null : "Source branch")
+                : value === "isolated-worktree" ? "Source branch" : "Current branch";
+              appendProjectCheckoutDetails(checkoutMeta, state, checkoutBranchLabel);
               label.appendChild(checkoutMeta);
             }
             if (option[3]) {
@@ -11786,6 +11850,7 @@ function acpTurnPickerFactory() {
         fillPrevious: fillPrevious,
         useFavourite: useFavourite,
         saveFavourite: saveFavourite,
+        saveProjectFavourite: saveProjectFavourite,
         selectAll: selectAll,
         resetAll: resetAll,
         revokeTaskCouncil: revokeTaskCouncil,

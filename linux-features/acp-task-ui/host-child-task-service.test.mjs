@@ -171,7 +171,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
   resumeNeedsSessionHome = true, resumeUnsupported = false, automaticResumeClock, failedTurn = null,
   hostCleanupOnly = false, failFirstOnly = false, failedReply = true, networkIsolation = false, providerProbe = null, readiness = null, discovery = null,
   fixtureKind = "test-agent", readAcpControlState, memoryReader = null, onMemoryAccess = () => {},
-  onSendMessage = null, turnControlAdapter = null, confinedRestartCleanup = null } = {}) {
+  onSendMessage = null, turnControlAdapter = null, confinedRestartCleanup = null, onSessionProjectRoot = null } = {}) {
   const storeFactory = storeKind === "v2" ? createChildTaskStoreV2 : createChildTaskStore;
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-resume-skeleton-"));
   const store = storeFactory({ rootDir });
@@ -275,7 +275,8 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
     discoverModelOptions: discovery ?? (async () => ({ refreshed: false })),
     resolveTarget: async ({ targetMode }) => ({
       target: targetMode === "isolated-worktree" ? "/worktrees/w1" : "/workspace" }),
-    createSession: async ({ childId, onProgress, selection, assignment }) => {
+    createSession: async ({ childId, onProgress, selection, assignment, projectRoot }) => {
+      if (onSessionProjectRoot) await onSessionProjectRoot(projectRoot);
       onMemoryAccess(process[Symbol.for('codex-desktop.acp.memory-access.v1')]?.getStore());
       creates.push(childId);
       assignmentBindings.push(assignment?.binding ?? null);
@@ -287,7 +288,8 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
       return { sessionId: `session-${childId}`, connectionId: `conn-${childId}`,
         jobId: `job-${childId}`, provider: "test-agent", model: "test-model" };
     },
-    resumeSession: async ({ childId, sessionId, priorChildId, assignment, selection }) => {
+    resumeSession: async ({ childId, sessionId, priorChildId, assignment, selection, projectRoot }) => {
+      if (onSessionProjectRoot) await onSessionProjectRoot(projectRoot);
       creates.push(childId);
       assignmentBindings.push(assignment?.binding ?? null);
       resumeCalls.push({ childId, sessionId, priorChildId });
@@ -298,7 +300,8 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
         jobId: `job-resume-${childId}-${resumeCalls.length}`, provider: "test-agent", model: "test-model",
         resumed: true, resumedFromSessionId: sessionId };
     },
-    loadSession: async ({ childId, sessionId, priorChildId }) => {
+    loadSession: async ({ childId, sessionId, priorChildId, projectRoot }) => {
+      if (onSessionProjectRoot) await onSessionProjectRoot(projectRoot);
       loadCalls.push({ childId, sessionId, priorChildId });
       return { sessionId, connectionId: `conn-${childId}`,
         jobId: `job-${childId}`, provider: "test-agent", model: "test-model",
@@ -2816,6 +2819,65 @@ async function nativePromptFreeResumeOn(host2, f, childId, callId) {
     sourceTurnId: "turn", sourceHostId: "local", sourceCallId: callId,
     resumeChildId: childId, message: "" }, origin, []);
 }
+
+test("a native sandboxed read-only branch start and resume mount the pinned commit", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const fileName = "source.txt";
+  let mountedContents;
+  const f = await fixture(t, { onSessionProjectRoot: async (root) => {
+    mountedContents = await fs.readFile(path.join(root, fileName), "utf8");
+  } });
+  const projectRoot = path.join(f.rootDir, "test-project");
+  await fs.mkdir(projectRoot);
+  const git = (...args) => execFileSync("git", [
+    "-C", projectRoot, "-c", "user.name=ACP Test", "-c", "user.email=acp@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args,
+  ], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  git("init", "--quiet", "--initial-branch=current");
+  await fs.writeFile(path.join(projectRoot, fileName), "current");
+  git("add", fileName);
+  git("commit", "-qm", "Current branch");
+  git("switch", "-qc", "review-topic");
+  await fs.writeFile(path.join(projectRoot, fileName), "reviewed");
+  git("commit", "-qam", "Review branch");
+  const commit = git("rev-parse", "HEAD");
+  git("switch", "-q", "current");
+  await fs.writeFile(path.join(projectRoot, fileName), "local edit");
+
+  const threadId = "parent", turnId = "turn";
+  const selection = { conversationId: threadId, projectRoot, agentKinds: [f.agentConfig.kind],
+    agentConfigs: [f.agentConfig] };
+  const prepared = await f.host.prepareGrant(selection);
+  assert.equal(prepared.ok, true, prepared.error);
+  assert.equal((await f.host.grantCommit({ ...selection, threadId, turnId, intentId: prepared.json.intentId })).ok, true);
+  const callId = "sandboxed-branch-start";
+  const origin = { tool: "acp_send_child_task", threadId, turnId, callId, hostId: "local",
+    checkout: { checkoutRoot: projectRoot, head: git("rev-parse", "HEAD") },
+    assertCurrent() {}, assertSource: async () => {},
+    assertCheckout: async ({ allowHeadChange } = {}) => assert.equal(allowHeadChange, true),
+    readThread: async () => ({ id: threadId, cwd: projectRoot }) };
+  const result = await f.host.nativeSend({
+    conversationId: threadId, sourceThreadId: threadId, sourceTurnId: turnId, sourceHostId: "local", sourceCallId: callId,
+    agentKind: f.agentConfig.kind, targetMode: "read-only", readOnlyBranch: "review-topic", message: "Inspect the branch",
+  }, origin, []);
+  assert.equal(result.ok, true, `Native branch start failed (${result.code ?? result.json?.code ?? "unknown"})`);
+  assert.equal(mountedContents, "reviewed");
+  assert.equal(git("branch", "--show-current"), "current");
+  assert.equal(await fs.readFile(path.join(projectRoot, fileName), "utf8"), "local edit");
+  const { child } = await f.store.read({ childId: result.json.childId });
+  assert.deepEqual(child.readOnlyBranch, { name: "review-topic", commit });
+
+  assert.equal((await f.host.cancel({ conversationId: threadId, childId: child.childId })).ok, true);
+  git("branch", "-f", "review-topic", "current");
+  mountedContents = null;
+  const resumeCallId = "sandboxed-branch-resume";
+  const resumed = await f.host.nativeSend({
+    conversationId: threadId, sourceThreadId: threadId, sourceTurnId: turnId, sourceHostId: "local", sourceCallId: resumeCallId,
+    resumeChildId: child.childId, message: "",
+  }, { ...origin, callId: resumeCallId }, []);
+  assert.equal(resumed.ok, true, `Native branch resume failed (${resumed.code ?? resumed.json?.code ?? "unknown"})`);
+  assert.equal(mountedContents, "reviewed");
+});
 
 test("a native sandboxed prompt-free resume consumes exact confined orphan cleanup with no prompt replay", async (t) => {
   const matched = { childId: null };
