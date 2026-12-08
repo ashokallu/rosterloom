@@ -418,12 +418,25 @@ function writeTemplateUpdates(directory, updates) {
   }
 }
 
+function isFavouriteOnlyCouncil(directory) {
+  if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return false;
+  const entries = fs.readdirSync(directory);
+  if (entries.length !== 1 || entries[0] !== "config") return false;
+  const config = path.join(directory, "config");
+  if (!fs.lstatSync(config, { throwIfNoEntry: false })?.isDirectory()) return false;
+  const files = fs.readdirSync(config);
+  return files.length === 1 && files[0] === "favourite-council-config.jsonc" &&
+    fs.lstatSync(path.join(config, files[0]), { throwIfNoEntry: false })?.isFile() === true;
+}
+
 export function initCouncilDirectory(projectRoot = process.cwd()) {
   const root = assertNoSymlinks(projectRoot);
   rejectLegacy(root, root);
   if (!fs.statSync(root).isDirectory()) throw new Error(`not a directory: ${root}`);
   const directory = path.join(root, COUNCIL_DIRECTORY);
-  if (fs.lstatSync(directory, { throwIfNoEntry: false })) throw new Error(`refusing to overwrite existing ${directory}`);
+  const favouriteOnly = isFavouriteOnlyCouncil(directory);
+  if (!favouriteOnly && fs.lstatSync(directory, { throwIfNoEntry: false }))
+    throw new Error(`refusing to overwrite existing ${directory}`);
   // Validate every source before creating anything in the project.
   const roleTemplates = readCouncilTemplates(ROLE_GUIDANCE_FILES);
   const config = renderTemplate();
@@ -435,8 +448,8 @@ export function initCouncilDirectory(projectRoot = process.cwd()) {
     [BRIEF_BASELINES, serializeBriefBaselines(Object.fromEntries(
       roleTemplates.map(([name, text]) => [name, templateDigest(text)])))]];
   const written = [];
-  const directories = [directory];
-  fs.mkdirSync(directory);
+  const directories = favouriteOnly ? [] : [directory];
+  if (!favouriteOnly) fs.mkdirSync(directory);
   try {
     for (const [name, text] of files) {
       const file = path.join(directory, name);
@@ -556,7 +569,7 @@ export function runCouncilConfigCli(args = process.argv.slice(2)) {
       const directory = mode === "--init"
         ? assertNoSymlinks(path.join(path.resolve(target ?? process.cwd()), COUNCIL_DIRECTORY))
         : null;
-      const existing = directory !== null && fs.existsSync(directory);
+      const existing = directory !== null && fs.existsSync(directory) && !isFavouriteOnlyCouncil(directory);
       const names = [
         ...(flags.has("--refresh-docs") ? [INSTALL_GUIDE, CONFIG_EXAMPLE] : []),
         ...(flags.has("--refresh-briefs") ? ROLE_GUIDANCE_FILES : []),

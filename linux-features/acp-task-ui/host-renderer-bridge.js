@@ -1026,7 +1026,7 @@ return{loaded:true,defaults:defaults,roleSeats:roleSeats,turnPolicy:result.json.
 projectCouncilFavourite:function(payload){
 var projectRoot=firstText(payload&&payload.projectRoot);
 if(projectRoot===null||typeof ROUTES.projectCouncilFavourite!=="string")return Promise.resolve(bridgeError("project favourite is unavailable"));
-return call("projectCouncilFavourite",{projectRoot:projectRoot,preset:payload.preset}).then(function(result){
+return call("projectCouncilFavourite",{projectRoot:projectRoot,conversationId:payload.conversationId,preset:payload.preset}).then(function(result){
 return result.ok?result.json:bridgeError(result.error);
 },function(){return bridgeError("project favourite request failed");});
 },

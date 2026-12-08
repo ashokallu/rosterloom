@@ -5,10 +5,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { materializeReadOnlyBranchProjection } from "./host-read-only-branch.mjs";
+import { materializeReadOnlyBranchProjection, openReadOnlyBranchProjection } from "./host-read-only-branch.mjs";
 
 const GIT = "/usr/bin/git";
 
@@ -70,6 +71,22 @@ async function liveState(source) {
     lsFiles: git(source, ["ls-files", "-s"]),
   };
 }
+
+test("a durable branch projection is shared and recovers interrupted staging safely", async (t) => {
+  const f = await fixture(t);
+  const root = path.join(f.hostRoot, "read-only-projections");
+  await mkdir(root);
+  const key = createHash("sha256").update(JSON.stringify([f.source, f.branchACommit])).digest("hex");
+  const dead = path.join(root, `building-${key}-2147483647-${"a".repeat(32)}`);
+  const alive = path.join(root, `building-${key}-${process.pid}-${"b".repeat(32)}`);
+  await Promise.all([mkdir(dead), mkdir(alive)]);
+  const args = { rootDir: f.hostRoot, projectRoot: f.source, expectedCommit: f.branchACommit };
+  const [first, second] = await Promise.all([openReadOnlyBranchProjection(args), openReadOnlyBranchProjection(args)]);
+  assert.equal(first.projectionPath, second.projectionPath);
+  assert.equal((await openReadOnlyBranchProjection(args)).projectionPath, first.projectionPath);
+  await assert.rejects(lstat(dead), { code: "ENOENT" });
+  assert.equal((await lstat(alive)).isDirectory(), true);
+});
 
 test("materializes two diverging branches as independent detached projections without moving live HEAD or index", async (t) => {
   const f = await fixture(t);

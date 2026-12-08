@@ -4,11 +4,12 @@
 // index, never executes repository hooks or filters, and never borrows mutable
 // live Git metadata. The caller mounts the returned directory read-only; this
 // module only creates and owns the projection directory.
-import { lstat, mkdir, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { isolatedGit } from "./host-isolated-worktree.mjs";
 
-const SHA = /^[0-9a-f]{40,64}$/;
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const PROJECTION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export class ReadOnlyBranchProjectionError extends Error {
@@ -134,6 +135,59 @@ async function verifyClone({ sourcePath, destination, expectedCommit }) {
   const branch = await gitOptional(destination, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (branch) fail("BRANCH_NOT_DETACHED", "projection must be detached at the pinned commit");
   return Object.freeze({ gitDir: await realpath(gitDir), objectDirectory: cloneObjects });
+}
+
+// Publish one independent clone per project and commit so a closed session can
+// resume even after the original repository prunes that commit.
+export async function openReadOnlyBranchProjection({ rootDir, projectRoot, expectedCommit }) {
+  const root = absolute(rootDir, "child-task root");
+  const source = absolute(projectRoot, "source checkout");
+  if (typeof expectedCommit !== "string" || !SHA.test(expectedCommit))
+    fail("INVALID_INPUT", "expectedCommit must be a full Git object ID");
+  await canonicalDirectory(root, "child-task root");
+  await canonicalDirectory(source, "source checkout");
+  const key = createHash("sha256").update(JSON.stringify([source, expectedCommit])).digest("hex");
+  const parent = path.join(root, "read-only-projections");
+  if (contained(source, parent) || contained(parent, source))
+    fail("PROJECTION_AMBIGUITY", "projection and source checkout must be disjoint");
+  await projectionsParent(root, { create: true });
+  const destination = path.join(parent, `pin-${key}`);
+  const inspect = async () => {
+    const info = await lstat(destination).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+    if (info === null) return null;
+    await canonicalDirectory(destination, "retained read-only branch projection");
+    await verifyClone({ sourcePath: source, destination, expectedCommit });
+    if (await gitTrim(destination, ["config", "--local", "--get", "remote.origin.url"]) !== source)
+      fail("SOURCE_IDENTITY", "retained read-only branch projection belongs to a different checkout");
+    return { projectionPath: destination };
+  };
+
+  // A crash before publication can leave a partial clone. Only inspect this
+  // pin's staging names and remove them when their creating process is gone.
+  for (const entry of await readdir(parent, { withFileTypes: true })) {
+    const prefix = `building-${key}-`;
+    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+    const match = /^(\d+)-[a-f0-9]{32}$/.exec(entry.name.slice(prefix.length));
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid < 2 || pid > 2 ** 31 - 1) continue;
+    try { process.kill(pid, 0); continue; }
+    catch (error) { if (error.code !== "ESRCH") continue; }
+    await rm(path.join(parent, entry.name), { recursive: true, force: true });
+  }
+  const existing = await inspect();
+  if (existing) return existing;
+  const staged = await materializeReadOnlyBranchProjection({ rootDir: root, projectRoot: source, expectedCommit,
+    projectionId: `building-${key}-${process.pid}-${randomUUID().replaceAll("-", "")}` });
+  try {
+    await rename(staged.projectionPath, destination);
+  } catch (error) {
+    await staged.close();
+    if (!["EEXIST", "ENOTEMPTY"].includes(error.code)) throw error;
+  }
+  const published = await inspect();
+  if (published) return published;
+  fail("PATH_MISSING", "retained read-only branch projection disappeared before dispatch");
 }
 
 export async function materializeReadOnlyBranchProjection({ rootDir, projectionId, projectRoot, expectedCommit } = {}) {

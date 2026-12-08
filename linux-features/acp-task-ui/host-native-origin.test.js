@@ -210,6 +210,11 @@ test("native sandbox read-only checkout proof tolerates HEAD changes on the same
   const queued = lease.forQueuedFollowUpTurn(turnId);
   await assert.rejects(queued.assertCheckout(), /native source checkout changed/);
   await queued.assertCheckout({ allowHeadChange: true });
+  fs.renameSync(checkout, path.join(root, "original"));
+  fs.renameSync(otherCheckout, checkout);
+  await assert.rejects(queued.assertCheckout({ allowHeadChange: true }), /native source checkout changed/);
+  fs.renameSync(checkout, otherCheckout);
+  fs.renameSync(path.join(root, "original"), checkout);
   thread.cwd = otherCheckout;
   await assert.rejects(queued.assertCheckout({ allowHeadChange: true }), /native source checkout changed/);
 });

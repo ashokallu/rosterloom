@@ -18,6 +18,7 @@ function resolver(cwd, overrides = {}) {
   return createHostTaskContextResolver({
     getAuthenticatedCall: async () => call,
     readLocalThread: async () => ({ thread: { id: parentTaskId, cwd } }),
+    ...(overrides.canonicalize ? { identify: async (root) => root } : {}),
     ...overrides,
   });
 }
@@ -31,7 +32,9 @@ test("resolves only first-party local task cwd and bounded host Git HEAD", async
     const expectedHead = execFileSync("git", ["-C", cwd, "rev-parse", "HEAD"],
       { encoding: "utf8" }).trim();
     const result = await resolver(cwd)({ ...call });
-    assert.deepEqual(result, { ...call, cwd, checkoutRoot: cwd, head: expectedHead });
+    const { checkoutIdentity, ...scope } = result;
+    assert.equal(typeof checkoutIdentity, "string");
+    assert.deepEqual(scope, { ...call, cwd, checkoutRoot: cwd, head: expectedHead });
     assert.equal(Object.isFrozen(result), true);
   } finally {
     rmSync(cwd, { recursive: true, force: true });

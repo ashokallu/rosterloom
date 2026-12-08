@@ -3,7 +3,7 @@
 // first-party host seam, never from request parameters or a renderer header.
 
 import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -45,6 +45,18 @@ function taskFromResult(result, expectedId) {
   return thread;
 }
 
+async function identifyCheckout(root) {
+  const gitPath = await boundedGit(root, ["--absolute-git-dir"]);
+  if (!validCwd(gitPath)) throw new Error("local Git directory is unavailable");
+  const gitDir = await realpath(gitPath);
+  const identities = await Promise.all([root, gitDir].map(async (directory) => {
+    const info = await lstat(directory, { bigint: true });
+    if (!info.isDirectory()) throw new Error("local checkout directory changed");
+    return `${info.dev}:${info.ino}`;
+  }));
+  return JSON.stringify([root, gitDir, ...identities]);
+}
+
 function callFromHost(call) {
   if (call?.sourceHostId !== "local" ||
       !validIdentity(call.parentTaskId, TASK_ID) ||
@@ -57,7 +69,7 @@ function callFromHost(call) {
 // getAuthenticatedCall must be a host-owned zero-argument callback. Taking it
 // from a request, or creating one from renderer values, defeats this boundary.
 export function createHostTaskContextResolver({ getAuthenticatedCall, readLocalThread,
-  canonicalize = realpath, git = boundedGit } = {}) {
+  canonicalize = realpath, git = boundedGit, identify = identifyCheckout } = {}) {
   if (typeof getAuthenticatedCall !== "function" ||
       typeof readLocalThread !== "function") {
     throw new Error("authenticated task resolver dependencies are unavailable");
@@ -88,6 +100,7 @@ export function createHostTaskContextResolver({ getAuthenticatedCall, readLocalT
     }
     const head = await git(checkoutRoot, ["--verify", "HEAD^{commit}"]);
     if (!HEAD.test(head)) throw new Error("local Git HEAD is unavailable");
+    const checkoutIdentity = await identify(checkoutRoot);
 
     // Reject task relocation or HEAD movement during resolution. Consumers
     // must still recheck HEAD at their own effect boundary.
@@ -95,14 +108,15 @@ export function createHostTaskContextResolver({ getAuthenticatedCall, readLocalT
       { includeTurns: false }), call.parentTaskId);
     const finalCwd = await canonicalize(second.cwd);
     const finalHead = await git(checkoutRoot, ["--verify", "HEAD^{commit}"]);
+    const finalIdentity = await identify(checkoutRoot);
     const finalCall = callFromHost(await getAuthenticatedCall());
-    if (finalCwd !== cwd || finalHead !== head ||
+    if (finalCwd !== cwd || finalHead !== head || finalIdentity !== checkoutIdentity ||
         finalCall.parentTaskId !== call.parentTaskId ||
         finalCall.sourceCallId !== call.sourceCallId) {
       throw new Error("authenticated task checkout changed during resolution");
     }
     return Object.freeze({ parentTaskId: call.parentTaskId,
       sourceHostId: "local", sourceCallId: call.sourceCallId,
-      cwd, checkoutRoot, head });
+      cwd, checkoutRoot, checkoutIdentity, head });
   };
 }

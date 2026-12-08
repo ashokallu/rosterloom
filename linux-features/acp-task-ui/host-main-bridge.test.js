@@ -574,3 +574,43 @@ test("an ACP-off pick applies the owning access and ambient-root rules before ac
       "the home directory is not a project root");
   }
 });
+
+test("project favourite writes use the local chat checkout or a confirmed native folder", async t => {
+  const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-favourite-route-"));
+  t.after(() => fs.rm(feature, { recursive: true, force: true }));
+  const project = path.join(feature, "project");
+  const other = path.join(feature, "other");
+  await Promise.all([fs.mkdir(project), fs.mkdir(other)]);
+  await fs.writeFile(path.join(feature, "host-council-defaults.mjs"),
+    'import { writeFile } from "node:fs/promises"; export async function projectCouncilFavourite({projectRoot}){ await writeFile(projectRoot + "/write-observed", ""); return {saved:true}; }');
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"),
+    'export async function createStoredAcpActivityReader(){return {}};\nexport async function createAcpChildTaskRouter(){throw Error("router must not start")};');
+  let picked = other;
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+    require(name) {
+      if (name === "electron") return { app: { on() {}, quit() {} },
+        dialog: { showOpenDialog: async () => ({ filePaths: [picked] }) } };
+      if (name === "node:module") return {};
+      return require(name);
+    } };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  const connection = { hostId: "local", connection: {}, isLocalAppServerConnection: () => true,
+    readThread: async id => ({ thread: { id, cwd: project } }) };
+  const owner = { appServerConnectionRegistry: { getMaybeConnection: () => connection } };
+  const preset = { version: 1 };
+  const wrong = await route("projectCouncilFavourite", { projectRoot: other, conversationId: "local-chat", preset }, owner);
+  assert.equal(wrong.ok, false);
+  const matched = await route("projectCouncilFavourite", { projectRoot: project, conversationId: "local-chat", preset }, owner);
+  assert.equal(matched.ok, true);
+  await fs.unlink(path.join(project, "write-observed"));
+  const refused = await route("projectCouncilFavourite", { projectRoot: project, preset }, owner);
+  assert.equal(refused.ok, false);
+  await assert.rejects(fs.stat(path.join(project, "write-observed")), { code: "ENOENT" });
+  await assert.rejects(fs.stat(path.join(other, "write-observed")), { code: "ENOENT" });
+  picked = project;
+  assert.equal((await route("projectCouncilFavourite", { projectRoot: project, preset }, owner)).ok, true);
+  assert.equal((await fs.stat(path.join(project, "write-observed"))).isFile(), true);
+});

@@ -53,7 +53,8 @@ Review any links that used to point to the old locations.
 
 In **Manage council → Saved council**, **Save as project favourite** creates
 or updates `config/favourite-council-config.jsonc` with the current choices and
-role settings. **Use favourite** loads the project file when it exists and
+role settings. A new draft asks you to confirm its project folder before saving.
+**Use favourite** loads the project file when it exists and
 uses the Desktop favourite when it is absent. A favourite fills a draft.
 Send still checks current availability and requests access for the turn.
 

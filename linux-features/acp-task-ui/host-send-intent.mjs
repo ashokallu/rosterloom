@@ -48,6 +48,7 @@ export function decideSendIntent(existing, claim, { bootId }) {
         requestDigest: claim.requestDigest, fieldDigests: claim.fieldDigests, operationId, childId,
         promptMessageId, state: "preparing", delivery: "not-dispatched", contactPossible: false,
         tombstone: false, dispatcherBootId: bootId, receipt: null, inputsDigest: claim.inputsDigest ?? null,
+        ...(claim.readOnlyBranch ? { readOnlyBranch: claim.readOnlyBranch } : {}),
         createdAt: claim.at, updatedAt: claim.at,
       },
     };
@@ -244,6 +245,7 @@ export function publicView(record, disposition) {
     settlementIdentityUnavailable: record.settlementIdentityUnavailable === true,
     settlementIdentityReason: record.settlementIdentityReason ?? null,
     inputsDigest: record.inputsDigest ?? null,
+    ...(record.readOnlyBranch ? { readOnlyBranch: record.readOnlyBranch } : {}),
     // Queue-publication crash window: "publishing" is the durable phase marker
     // written before the queue record and cleared after its published mark.
     // Recovery uses it to tell an interrupted publication from an unpublished

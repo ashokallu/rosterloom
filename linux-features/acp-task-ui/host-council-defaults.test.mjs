@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { parseCouncilConfig as hostParse, loadProjectCouncilDefaults, projectCouncilPresence, councilPreferencesPolicy, validateCouncilPreferences, validateActiveRoleSelection, selectedCouncilRoles, createCouncilPolicyGuard } from "./host-council-defaults.mjs";
 
@@ -484,6 +485,10 @@ test("project favourites create, replace and read a project-local JSONC draft", 
   assert.equal(initial.configs[0][1].modelId, "model-one");
   assert.equal(Object.hasOwn(initial.configs[0][1], "trustedHost"), false);
   assert.equal(Object.hasOwn(initial.configs[0][1], "projectFolder"), false);
+  const cli = fileURLToPath(new URL("../../scripts/acp/council-config.mjs", import.meta.url));
+  execFileSync(process.execPath, [cli, "--init", projectRoot, "--no-catalog"], { stdio: "pipe" });
+  assert.equal(fs.existsSync(path.join(projectRoot, ".codex-council", "config.jsonc")), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), initial);
   assert.equal(initial.preferences.parallelAgents.planner, 1);
   assert.equal(Object.hasOwn(initial.preferences, "autoApprovePlans"), false);
   assert.deepEqual(await projectCouncilFavourite({ projectRoot: otherRoot }), { preset: null });

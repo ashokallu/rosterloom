@@ -1395,7 +1395,7 @@ async function sandboxReadOnlyView({ presence, localStorage = memoryStorage(), p
   setExpanded(cardsIn(f.mount)[0], true);
   await f.settle();
   const card = cardsIn(f.mount)[0];
-  return { card, option: find(card, node => node.getAttribute?.("data-acp-workspace-option") === "read-only") };
+  return { f, card, option: find(card, node => node.getAttribute?.("data-acp-workspace-option") === "read-only") };
 }
 
 test("a sandboxed read-only project option names the source branch that the preview names", async () => {
@@ -1409,6 +1409,23 @@ test("a sandboxed read-only project option names the source branch that the prev
   const previewRow = find(find(view.card, hasAttr("data-acp-choice-access-workspace")),
     hasAttr("data-acp-checkout-branch"));
   assert.equal(find(previewRow, node => node.tagName === "CODE")?.textContent, "topic/example");
+});
+
+test("reopening sandboxed workspace settings refreshes the source branch for the same project", async () => {
+  let projectBranch = "previous-branch";
+  const { f } = await sandboxReadOnlyView({ presence: async () => ({
+    present: false, gitCheckout: true, projectBranch,
+  }) });
+  const toggle = () => find(cardsIn(f.mount)[0], hasAttr("data-acp-workspace-toggle"));
+  if (toggle().getAttribute("aria-expanded") === "true") {
+    toggle().click();
+    await f.settle();
+  }
+  projectBranch = "updated-branch";
+  toggle().click();
+  await f.settle();
+  const option = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-option") === "read-only");
+  assert.equal(find(find(option, hasAttr("data-acp-checkout-branch")), node => node.tagName === "CODE")?.textContent, "updated-branch");
 });
 
 test("a sandboxed read-only option reports a detached HEAD or a non-Git folder without inventing a branch", async () => {

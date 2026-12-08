@@ -3275,7 +3275,6 @@ export function createAcpChildTaskHost(options = {}) {
     discardOutputSink(childId, sink);
   }
   const liveChildren = new Map();
-  const liveReadOnlyProjections = new Map();
   // The session slash menu keeps one command catalog per live session; it is
   // discarded with the session and rebound with its binding.
   const slashCommandCatalog = createSlashCommandCatalog();
@@ -7703,9 +7702,6 @@ export function createAcpChildTaskHost(options = {}) {
     liveUsageEpochs.delete(childId);
     slashCommandCatalog.discard(childId);
     liveChildren.delete(childId);
-    const projection = liveReadOnlyProjections.get(childId);
-    liveReadOnlyProjections.delete(childId);
-    if (projection) void projection.close().catch(() => {});
     liveOutputBindings.get(childId)?.close();
     liveOutputBindings.delete(childId);
     liveUsageLocators.delete(childId);
@@ -17812,9 +17808,12 @@ export function createAcpChildTaskHost(options = {}) {
   async function prepareDispatchIntent(request,{lookupOnly=false}={}) {
     if (!transferLedger?.reserveSendIntent) return fail("send intent ledger is unavailable");
     const sourceRoot = request.sourceCheckout || request.projectRoot;
+    const sandboxedReadOnly = request.targetMode === "read-only" && request.trustedHostSelection === null;
     const custodyRoot=path.join(rootDir,"send-inputs",sha256(request.parentTaskId));
     const declared = declaredFieldDigests({
-      message: request.message, purposeLabel:request.label??null, completion:request.completion??"settled", sourceBaseHead:request.isolatedWorktreeSource?.headCommit??request.nativeOrigin?.checkout?.head??null,
+      message: request.message, purposeLabel: request.label ?? null, completion: request.completion ?? "settled",
+      sourceBaseHead: sandboxedReadOnly ? request.readOnlyBranch?.commit ?? null :
+        request.isolatedWorktreeSource?.headCommit ?? request.nativeOrigin?.checkout?.head ?? null,
       catalogRevision:request.agentConfig?.catalogRevision??null,runtimeRevision:request.agentConfig?.runtimeRevision??null,
       configurationDigest:request.councilAssignment?.configurationDigest??null,briefRevision:request.councilAssignment?.briefRevision??null,writeScope:request.writeScope,
       targetMode: request.targetMode, agentKind: request.agentKind,
@@ -17834,6 +17833,9 @@ export function createAcpChildTaskHost(options = {}) {
       })),
     });
     let existing = await transferLedger.readSendIntent(request.parentTaskId, request.intentId);
+    if (sandboxedReadOnly && !request.declaresReadOnlyBranch &&
+        existing?.fieldDigests?.sourceBaseHead !== undefined)
+      declared.sourceBaseHead = existing.fieldDigests.sourceBaseHead;
     // A lookup-only replay skips folder admission, so a folder inherited from
     // the grant is not on the request. It declares nothing new: compare the
     // recorded folder scope with itself rather than reporting a conflict.
@@ -17928,6 +17930,7 @@ export function createAcpChildTaskHost(options = {}) {
         parentTaskId: request.parentTaskId, intentId: request.intentId,
         requestDigest: requestDigest(fieldDigests), fieldDigests,
         inputsDigest: frozen?.inputsDigest ?? existing?.inputsDigest ?? null,
+        ...(request.declaresReadOnlyBranch ? { readOnlyBranch: request.readOnlyBranch } : {}),
         childId: request.transfer?.destinationChildId ?? request.childId ?? request.resumeChildId ?? undefined,
         // A queued follow-up already published this messageId to its caller.
         // The durable intent must reserve that exact identity, not mint a
@@ -20272,24 +20275,22 @@ export function createAcpChildTaskHost(options = {}) {
       const browserCapability = request.trustedHostSelection != null || browserTurnId === null || !browserGrantedNow() ? null
         : createAcpBrowserAccess({ isGranted: browserGrantedNow,
           signal: browserGrantSignal(request.parentTaskId, browserTurnId, childId) });
-      const startAdapterSession = async () => {
-        let readOnlyProjection = null;
-        if (request.readOnlyBranch != null) {
-          const { materializeReadOnlyBranchProjection } = await import("./host-read-only-branch.mjs");
-          readOnlyProjection = await materializeReadOnlyBranchProjection({
-            rootDir, projectionId: `rp_${randomUUID()}`, projectRoot: request.projectRoot,
-            expectedCommit: request.readOnlyBranch.commit,
+      let readOnlyProjection = null;
+      if (request.readOnlyBranch != null) {
+        try {
+          const { openReadOnlyBranchProjection } = await import("./host-read-only-branch.mjs");
+          readOnlyProjection = await openReadOnlyBranchProjection({
+            rootDir, projectRoot: request.projectRoot, expectedCommit: request.readOnlyBranch.commit,
           });
-          try {
-            if (draining || startup.cancelRequested || cancellingChildren.has(childId) || !codexDispatchAllowed(request))
-              throw new Error("read-only branch launch was cancelled before dispatch");
-            await assertNativeCheckoutForSend(request);
-          } catch (error) {
-            await readOnlyProjection.close();
-            throw error;
-          }
-          liveReadOnlyProjections.set(childId, readOnlyProjection);
+          if (draining || startup.cancelRequested || cancellingChildren.has(childId) || !codexDispatchAllowed(request))
+            throw new Error("read-only branch launch was cancelled before dispatch");
+          await assertNativeCheckoutForSend(request);
+        } catch (error) {
+          return await retireUnstartedChild("the pinned read-only branch could not be prepared: " + errorMessage(error));
         }
+      }
+      const startAdapterSession = async () => {
+        await assertNativeCheckoutForSend(request);
         let writerScopeAuthority = null;
         if (request.targetMode === "isolated-worktree") {
           const assertScopeTargetCurrent = () => {
@@ -25443,6 +25444,8 @@ export function createAcpChildTaskHost(options = {}) {
       // Bound once for a new native, sandboxed project session. Resumes use
       // the pin already recorded for the exact child.
       let readOnlyBranchPin = null;
+      const existingIntent = params.intentId && transferLedger ?
+        await transferLedger.readSendIntent(params.conversationId, params.intentId) : null;
       {
         const rawReadOnlyBranch = params?.readOnlyBranch ?? params?.read_only_branch ?? null;
         if (rawReadOnlyBranch !== null && rawReadOnlyBranch !== undefined) {
@@ -25475,7 +25478,18 @@ export function createAcpChildTaskHost(options = {}) {
           if (selected.projectRoot === null) {
             return fail("read_only_branch requires a selected project", { code: "read_only_branch_project_required", delivery: "not-dispatched" });
           }
-          const readOnlyBranchCommit = await resolveReadOnlyBranchCommit(selected.projectRoot, readOnlyBranch);
+          let retainedPin = existingIntent?.readOnlyBranch;
+          if (!retainedPin && existingIntent?.fieldDigests?.readOnlyBranch && existingIntent.childId) {
+            try { retainedPin = (await store.read({ childId: existingIntent.childId }))?.child?.readOnlyBranch; } catch {}
+          }
+          if (existingIntent?.fieldDigests?.readOnlyBranch && !retainedPin) {
+            return fail("The original read-only branch pin could not be verified",
+              { code: "read_only_branch_intent_unresolved", delivery: "uncertain", uncertain: true });
+          }
+          if (retainedPin && retainedPin.name !== readOnlyBranch) {
+            return fail("The send intent belongs to a different read-only branch", { code: "intent-conflict" });
+          }
+          const readOnlyBranchCommit = retainedPin?.commit ?? await resolveReadOnlyBranchCommit(selected.projectRoot, readOnlyBranch);
           if (readOnlyBranchCommit === null) {
             return fail("read_only_branch does not name an existing local branch in the granted project", { code: "read_only_branch_not_found", delivery: "not-dispatched" });
           }
@@ -25492,7 +25506,6 @@ export function createAcpChildTaskHost(options = {}) {
       let councilAssignment = autopilot && currentRole ? {
         role: currentRole.role, phaseId: currentRole.phaseId, sourceRevision: currentRole.sourceRevision,
       } : undefined;
-      const existingIntent=params.intentId && transferLedger ? await transferLedger.readSendIntent(params.conversationId,params.intentId) : null;
       const replayOnly=!!existingIntent && (existingIntent.state!=="preparing" || existingIntent.dispatcherCurrent===true);
       const normalizedMessage = typeof params.message === "string" ? trimmed(params.message) : null;
       const effectiveLabel = trimmed(params.label) ?? (linkedChild === null && normalizedMessage !== null

@@ -49,6 +49,12 @@ function read(file) {
 }
 const digest = (file) => createHash("sha256").update(read(file)).digest("hex");
 
+function ignoreRuleWins(text, rule) {
+  const lines = text.split(/\r?\n/);
+  const lastRule = lines.lastIndexOf(rule);
+  return lastRule !== -1 && !lines.slice(lastRule + 1).some(line => line.startsWith("!"));
+}
+
 // Inspect every candidate before anything changes.
 export function planCouncilMigration(projectRoot = process.cwd()) {
   const root = path.resolve(projectRoot);
@@ -70,18 +76,21 @@ export function planCouncilMigration(projectRoot = process.cwd()) {
   const usesConfig = steps.some((step) => step.to.startsWith("config/"))
     || fs.lstatSync(path.join(directory, "config"), { throwIfNoEntry: false })?.isDirectory() === true;
   const ignored = present(directory, ".gitignore")
-    && read(path.join(directory, ".gitignore")).toString("utf8").split(/\r?\n/).includes(IGNORE_LINE);
-  return { directory, steps, conflicts, addIgnore: usesConfig && !ignored };
+    && ignoreRuleWins(read(path.join(directory, ".gitignore")).toString("utf8"), IGNORE_LINE);
+  const nested = usesConfig && present(directory, "config/.gitignore") ?
+    read(path.join(directory, "config", ".gitignore")).toString("utf8") : "";
+  const protectNested = /^!/m.test(nested) && !ignoreRuleWins(nested, "/local.jsonc");
+  return { directory, steps, conflicts, addIgnore: usesConfig && !ignored, protectNested };
 }
 
 // Append only, so every existing byte and pattern is kept.
-function appendIgnore(directory) {
+function appendIgnore(directory, rule = IGNORE_LINE) {
   const file = path.join(directory, ".gitignore");
   const existing = present(directory, ".gitignore") ? read(file) : Buffer.alloc(0);
   const separator = existing.length && existing.at(-1) !== 0x0a ? "\n" : "";
   const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT
     | fs.constants.O_NOFOLLOW, 0o644);
-  try { fs.writeFileSync(fd, `${separator}${IGNORE_LINE}\n`); }
+  try { fs.writeFileSync(fd, `${separator}${rule}\n`); }
   finally { fs.closeSync(fd); }
 }
 
@@ -95,10 +104,19 @@ function makeParents(directory, relative) {
   }
 }
 
-export function applyCouncilMigration({ directory, steps, conflicts, addIgnore }) {
+export function applyCouncilMigration({ directory, steps, conflicts, addIgnore, protectNested }) {
   if (conflicts.length) throw new Error("resolve the conflicting files first");
+  const current = planCouncilMigration(path.dirname(directory));
+  if (current.conflicts.length) {
+    const paths = current.conflicts.map(({ from, to }) => `${shown(from)} and ${shown(to)}`).join(", ");
+    throw new Error(`Council migration conflicts: ${paths}`);
+  }
+  if (current.addIgnore !== addIgnore || current.protectNested !== protectNested ||
+      JSON.stringify(current.steps) !== JSON.stringify(steps))
+    throw new Error("Council files changed after planning; preview the migration again");
   // Ignore the personal overlay at its new path before it can appear there.
   if (addIgnore) appendIgnore(directory);
+  if (protectNested) appendIgnore(path.join(directory, "config"), "/local.jsonc");
   for (const { from, to, sha256, duplicate } of steps) {
     const source = path.join(directory, from);
     const destination = path.join(directory, to);
@@ -140,11 +158,12 @@ export function runCouncilMigrationCli(argv = process.argv.slice(2)) {
     process.stderr.write("No files were changed. Keep one version of each conflicting file, then rerun.\n");
     return 1;
   }
-  if (!plan.steps.length && !plan.addIgnore) {
+  if (!plan.steps.length && !plan.addIgnore && !plan.protectNested) {
     process.stdout.write("Nothing to migrate.\n");
     return 0;
   }
   if (plan.addIgnore) process.stdout.write(`ignore: add ${IGNORE_LINE} to ${shown(".gitignore")}\n`);
+  if (plan.protectNested) process.stdout.write(`ignore: add /local.jsonc to ${shown("config/.gitignore")}\n`);
   for (const { from, to, duplicate } of plan.steps) {
     process.stdout.write(duplicate
       ? `remove duplicate: ${shown(from)} (identical file at ${shown(to)})\n`

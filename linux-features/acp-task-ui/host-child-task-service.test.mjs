@@ -2824,7 +2824,7 @@ test("a native sandboxed read-only branch start and resume mount the pinned comm
   const { execFileSync } = await import("node:child_process");
   const fileName = "source.txt";
   let mountedContents;
-  const f = await fixture(t, { onSessionProjectRoot: async (root) => {
+  const f = await fixture(t, { storeKind: "v2", onSessionProjectRoot: async (root) => {
     mountedContents = await fs.readFile(path.join(root, fileName), "utf8");
   } });
   const projectRoot = path.join(f.rootDir, "test-project");
@@ -2856,10 +2856,12 @@ test("a native sandboxed read-only branch start and resume mount the pinned comm
     assertCurrent() {}, assertSource: async () => {},
     assertCheckout: async ({ allowHeadChange } = {}) => assert.equal(allowHeadChange, true),
     readThread: async () => ({ id: threadId, cwd: projectRoot }) };
-  const result = await f.host.nativeSend({
+  const startupArgs = {
     conversationId: threadId, sourceThreadId: threadId, sourceTurnId: turnId, sourceHostId: "local", sourceCallId: callId,
     agentKind: f.agentConfig.kind, targetMode: "read-only", readOnlyBranch: "review-topic", message: "Inspect the branch",
-  }, origin, []);
+    intentId: "pinned-branch-start",
+  };
+  const result = await f.host.nativeSend(startupArgs, origin, []);
   assert.equal(result.ok, true, `Native branch start failed (${result.code ?? result.json?.code ?? "unknown"})`);
   assert.equal(mountedContents, "reviewed");
   assert.equal(git("branch", "--show-current"), "current");
@@ -2867,8 +2869,17 @@ test("a native sandboxed read-only branch start and resume mount the pinned comm
   const { child } = await f.store.read({ childId: result.json.childId });
   assert.deepEqual(child.readOnlyBranch, { name: "review-topic", commit });
 
+  git("branch", "-D", "review-topic");
+  git("reflog", "expire", "--expire=now", "--all");
+  git("gc", "--prune=now");
+  assert.throws(() => git("cat-file", "-e", commit));
+  const callsBeforeRetry = f.creates.length;
+  const retryCallId = "sandboxed-branch-retry";
+  const retried = await f.host.nativeSend({ ...startupArgs, sourceCallId: retryCallId },
+    { ...origin, callId: retryCallId }, []);
+  assert.equal(retried.ok, true, `Native branch replay failed (${retried.code ?? retried.json?.code ?? "unknown"})`);
+  assert.equal(f.creates.length, callsBeforeRetry);
   assert.equal((await f.host.cancel({ conversationId: threadId, childId: child.childId })).ok, true);
-  git("branch", "-f", "review-topic", "current");
   mountedContents = null;
   const resumeCallId = "sandboxed-branch-resume";
   const resumed = await f.host.nativeSend({

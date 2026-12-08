@@ -708,6 +708,15 @@ function acpTurnPickerFactory() {
       document.defaultView.addEventListener("focus", function () {
         if (acpIsEnabled() && (!modelWaitState.loaded || !modelWaitState.error)) loadModelWaitPreferences();
         if (acpIsEnabled() && (!autoCompactState.loaded || !autoCompactState.error)) loadAutoCompactPreferences();
+        var refreshed = new Set();
+        homeNodes.forEach(function (node) {
+          var key = renderedKeys.get(node);
+          var workspace = node.querySelector?.('[data-acp-workspace-accordion][data-acp-expanded="true"]');
+          if (key && !refreshed.has(key) && workspace?.getClientRects?.().length) {
+            refreshed.add(key);
+            checkProjectBranch(key, true);
+          }
+        });
       });
     }
   }
@@ -1847,9 +1856,11 @@ function acpTurnPickerFactory() {
     state.projectFavouriteBusy = true;
     render(key);
     try {
-      var reply = await host.projectCouncilFavourite({ projectRoot: root, preset: preset });
+      var reply = await host.projectCouncilFavourite({ projectRoot: root,
+        conversationId: key === NEW_CHAT_DRAFT_KEY ? null : key, preset: preset });
       if (stateFor(key) !== state || state.projectRoot !== root) return;
       if (!reply || reply.error) throw new Error(reply?.error || "Project favourite is unavailable");
+      if (reply.canceled) return;
       if (save) {
         state.note = "Project favourite saved to .codex-council/config/favourite-council-config.jsonc.";
         state.noteTone = "success";
@@ -11556,6 +11567,7 @@ function acpTurnPickerFactory() {
             var current = state.workspaceDetails && state.workspaceDetails.get(tupleKey) === true;
             if (!state.workspaceDetails) state.workspaceDetails = new Map();
             state.workspaceDetails.set(tupleKey, !current);
+            if (!current) checkProjectBranch(key, true);
             render(key, null, true); signal();
           }; })(writeKey));
           workspaceHeader.appendChild(workspaceToggle);

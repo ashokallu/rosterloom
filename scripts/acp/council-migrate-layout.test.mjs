@@ -6,10 +6,34 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { councilFilePath, initCouncilDirectory, loadCouncilDirectory } from "./council-config.mjs";
-import { MIGRATION_MAP } from "./council-migrate-layout.mjs";
+import { applyCouncilMigration, MIGRATION_MAP, planCouncilMigration } from "./council-migrate-layout.mjs";
 
 const cli = fileURLToPath(new URL("./council-migrate-layout.mjs", import.meta.url));
 const run = (root, ...args) => spawnSync(process.execPath, [cli, "--project-root", root, ...args], { encoding: "utf8" });
+
+test("a stale Council migration conflict leaves every earlier file untouched", (t) => {
+  const { root, council } = fixture(t);
+  fs.mkdirSync(path.join(council, "config"));
+  const destination = path.join(council, "config", "agents.json");
+  fs.copyFileSync(path.join(council, "agents.json"), destination);
+  const plan = planCouncilMigration(root);
+  assert.equal(plan.conflicts.length, 0);
+  fs.appendFileSync(destination, "\n ");
+  const before = snapshot(council);
+  assert.throws(() => applyCouncilMigration(plan), /config\/agents\.json/);
+  assert.deepEqual(snapshot(council), before);
+});
+
+test("Council migration keeps the personal overlay ignored after negated rules", (t) => {
+  const { root, council } = fixture(t);
+  assert.equal(spawnSync("git", ["-C", root, "init", "--quiet"]).status, 0);
+  fs.mkdirSync(path.join(council, "config"));
+  fs.writeFileSync(path.join(council, "local.jsonc"), "{}\n");
+  fs.appendFileSync(path.join(council, ".gitignore"), "\n/config/local.jsonc\n!/config/local.jsonc\n");
+  fs.writeFileSync(path.join(council, "config", ".gitignore"), "!/local.jsonc\n");
+  assert.equal(run(root, "--apply").status, 0);
+  assert.equal(spawnSync("git", ["-C", root, "check-ignore", "--quiet", ".codex-council/config/local.jsonc"]).status, 0);
+});
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "council-migrate-")));

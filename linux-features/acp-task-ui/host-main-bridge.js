@@ -407,12 +407,32 @@ if(!module||typeof module.projectCouncilPresence!=="function")return{ok:false,er
 return{ok:true,json:await module.projectCouncilPresence(params??{})};
 }catch(error){return{ok:false,error:describe(error).replace(/\s+/g," ").slice(0,1000)};}
 }
-async function projectCouncilFavourite(params){
+async function projectCouncilFavourite(params,owner){
 var nodePath=require("node:path"),nodeUrl=require("node:url"),dir=stagedFeatureDir();
 if(dir===null)return{ok:false,error:"project favourite is unavailable"};
 try{
+var nodeFs=require("node:fs/promises"),root=params?.projectRoot,threadId=params?.conversationId;
+if(typeof root!=="string"||!nodePath.isAbsolute(root)||root.length>4096||/[\\0\\r\\n]/.test(root))return{ok:false,error:"A local project is required"};
+var canonical=await nodeFs.realpath(root);
+if(canonical!==root)return{ok:false,error:"Use the project's canonical checkout path"};
+if(threadId!=null){
+if(typeof threadId!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(threadId))return{ok:false,error:"An exact local chat is required"};
+var registry=owner?.appServerConnectionRegistry,registered=registry?.getMaybeConnection?.("local"),shape=globalThis.__codexLinuxAcpConnectionShapeV1;
+var connection=shape&&registered&&typeof shape.adaptConnection==="function"?shape.adaptConnection(registered):registered;
+if(!connection?.isLocalAppServerConnection?.()||connection.hostId!=="local"||!connection.connection||connection.disposed||typeof connection.readThread!=="function")return{ok:false,error:"The local chat project could not be verified"};
+var transport=connection.connection,thread=(await connection.readThread(threadId,{includeTurns:false}))?.thread;
+if(thread?.id!==threadId||typeof thread.cwd!=="string"||!nodePath.isAbsolute(thread.cwd)||await nodeFs.realpath(thread.cwd)!==canonical||
+registry.getMaybeConnection("local")!==registered||connection.connection!==transport||connection.disposed)return{ok:false,error:"The favourite project differs from the local chat checkout"};
+}else if(params.preset!==undefined){
+var electron=require("electron"),window=electron.BrowserWindow?.getFocusedWindow?.();
+if(typeof electron.dialog?.showOpenDialog!=="function")return{ok:false,error:"The project folder picker is unavailable"};
+var options={title:"Confirm the project for this Council favourite",defaultPath:canonical,properties:["openDirectory"]};
+var pick=window?await electron.dialog.showOpenDialog(window,options):await electron.dialog.showOpenDialog(options);
+if(pick?.canceled||!pick?.filePaths?.[0])return{ok:true,json:{canceled:true}};
+if(await nodeFs.realpath(pick.filePaths[0])!==canonical)return{ok:false,error:"Choose the same project as the Council draft"};
+}
 var module=await import(nodeUrl.pathToFileURL(nodePath.join(dir,${JSON.stringify(COUNCIL_DEFAULTS_MODULE)})).href);
-return{ok:true,json:await module.projectCouncilFavourite(params??{})};
+return{ok:true,json:await module.projectCouncilFavourite({projectRoot:canonical,preset:params.preset})};
 }catch(error){return{ok:false,error:describe(error).replace(/\\s+/g," ").slice(0,1000)};}
 }
 // User-click folder picker for workspace/report selection. It only opens the
@@ -535,7 +555,7 @@ if(!acpChatEffective(origin.threadId)&&origin.tool==="acp_autopilot")throw Error
 if(router.supervised===true||typeof router.dispatchNative!=="function")throw Error("ACP native origin route unavailable");
 return router.dispatchNative(origin,args,witnesses);
 };
-return async function(action,params){
+return async function(action,params,owner){
 if(!quitHookInstalled)return await refuse("the ACP Desktop quit hook is unavailable").route(action);
 if(quitDrain!==null)return await refuse("the ACP host is draining for Desktop shutdown").route(action);
 if(action==="readTaskAttentionAlerts"||action==="setTaskAttentionAlerts"){
@@ -628,7 +648,7 @@ if(action==="chooseFolder")return await chooseFolder(params);
 // Project checkout metadata is a read-only stat and Git query, never an ACP authority,
 // so it answers while ACP is off or still starting.
 if(action==="projectCouncilPresence")return await projectCouncilPresence(params);
-if(action==="projectCouncilFavourite")return await projectCouncilFavourite(params);
+if(action==="projectCouncilFavourite")return await projectCouncilFavourite(params,owner);
 var gateThread=params&&typeof params.conversationId==="string"&&/^[A-Za-z0-9:._-]{1,256}$/.test(params.conversationId)?params.conversationId:null;
 if(action==="codexProviderUsage"){
 var usageTurn=params?.sourceTurnId;
@@ -772,7 +792,7 @@ function hostFetchSource() {
     `if(typeof url!=="string"||!url.startsWith(prefix))return!1;` +
     `let route=url.slice(prefix.length);if(!Object.prototype.hasOwnProperty.call(actions,route))return!1;` +
     `try{let body=request.body,params=typeof body==="string"&&body.length?JSON.parse(body):body??{};` +
-    `let result=actions[route]==="turnHistory"?await codexLinuxAcpReadTurnHistory(owner,params):typeof globalThis.${ROUTE_GLOBAL}==="function"?await globalThis.${ROUTE_GLOBAL}(actions[route],params):{ok:!1,error:"the ACP child-task host bridge is not installed"};` +
+    `let result=actions[route]==="turnHistory"?await codexLinuxAcpReadTurnHistory(owner,params):typeof globalThis.${ROUTE_GLOBAL}==="function"?await globalThis.${ROUTE_GLOBAL}(actions[route],params,owner):{ok:!1,error:"the ACP child-task host bridge is not installed"};` +
     `reply({type:"fetch-response",responseType:"success",requestId:request.requestId,status:200,headers:{"content-type":"application/json"},bodyJsonString:JSON.stringify(result??null)})}` +
     `catch(error){reply({type:"fetch-response",responseType:"error",requestId:request.requestId,status:500,error:error instanceof Error?error.message:String(error)})}return!0}`;
 }

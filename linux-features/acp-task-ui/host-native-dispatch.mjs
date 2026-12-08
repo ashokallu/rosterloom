@@ -113,7 +113,7 @@ export async function dispatchNative(host, origin, args, witnesses) {
       assertCheckout: async ({ allowHeadChange = false } = {}) => {
         await activeOrigin.assertSource?.();
         const current = await resolve(claim);
-        if (current.checkoutRoot !== checkout.checkoutRoot || (!allowHeadChange && current.head !== checkout.head))
+        if (current.checkoutIdentity !== checkout.checkoutIdentity || (!allowHeadChange && current.head !== checkout.head))
           throw Error("native source checkout changed");
         await activeOrigin.assertSource?.();
       },
@@ -131,7 +131,7 @@ export async function dispatchNative(host, origin, args, witnesses) {
           return { checkout, assertCurrent: view.assertCurrent,
             assertCheckout: async ({ allowHeadChange = false } = {}) => {
               const current = await resolveLease(claim);
-              if (current.checkoutRoot !== checkout.checkoutRoot || (!allowHeadChange && current.head !== checkout.head))
+              if (current.checkoutIdentity !== checkout.checkoutIdentity || (!allowHeadChange && current.head !== checkout.head))
                 throw Error("native source checkout changed");
               view.assertCurrent();
             } };
