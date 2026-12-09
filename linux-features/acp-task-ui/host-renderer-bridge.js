@@ -1048,7 +1048,14 @@ projectCouncilPresence:function(payload){
 var projectRoot=firstText(payload&&payload.projectRoot);
 if(projectRoot===null||projectRoot.length>4096||projectRoot.charAt(0)!=="/"||/[\\0\\r\\n]/.test(projectRoot))return Promise.resolve(bridgeError("an absolute project directory is required"));
 if(typeof ROUTES.projectCouncilPresence!=="string")return Promise.resolve(bridgeError("project council status is unavailable"));
-return call("projectCouncilPresence",{projectRoot:projectRoot}).then(function(result){
+return call("projectCouncilPresence",{projectRoot:projectRoot,...(payload.checkFiles===true?{checkFiles:true}:{})}).then(function(result){
+if(payload.checkFiles===true){
+if(result.ok&&result.json?.present===false)return{present:false};
+var files=result.json?.councilFiles;
+if(result.ok&&result.json?.present===true&&files&&[files.roster,files.policy,files.favourite].every(value=>typeof value==="string"&&/^[a-f0-9]{64}$/.test(value)))
+return{present:true,councilFiles:{roster:files.roster,policy:files.policy,favourite:files.favourite}};
+return bridgeError(result.error||"project council files could not be checked");
+}
 return result.ok&&typeof result.json?.present==="boolean"?{present:result.json.present,gitCheckout:result.json.gitCheckout===true,projectBranch:firstText(result.json.projectBranch),branchState:["branch","detached","unavailable"].includes(result.json.branchState)?result.json.branchState:null}:bridgeError(result.error||"project council status is unavailable");
 });
 },

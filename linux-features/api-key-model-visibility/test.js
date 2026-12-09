@@ -38,6 +38,17 @@ function modelVisibilityHelperFixture() {
   return 'function({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,availableModels:r,hasConfiguredModelCatalog:i,isCustomModelProvider:a,model:s,useHiddenModels:o}){let l=s.availableAccessPrograms?.cyber;return("apikey"!==n||!!t||null==l||!(l.length>0)||!!l.includes("standard"))&&(e?.has(s.model)===!0||"codex-auto-review"!==s.model&&(i&&!s.hidden||(o&&!a&&"amazonBedrock"!==n?r.has(s.model)||"apikey"===n&&t&&!s.hidden&&l?.some(e=>"standard"!==e)===!0:!s.hidden)))}';
 }
 
+// Official 26.1204 removed the desktop allowlist: the helper no longer takes
+// `availableModels`, `hasConfiguredModelCatalog`, `isCustomModelProvider` or
+// `useHiddenModels`, and API-key hosts see every non-hidden CLI model.
+function nativeModelVisibilityHelperFixture() {
+  return 'function({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:r}){let i=r.availableAccessPrograms?.cyber;return("apikey"!==n||!!t||null==i||!(i.length>0)||!!i.includes("standard"))&&(e?.has(r.model)===!0||"codex-auto-review"!==r.model&&!r.hidden)}';
+}
+
+function nativeModelCatalogFixture(helper = nativeModelVisibilityHelperFixture()) {
+  return "function iti({additionalAvailableModels:e,apiKeyDaybreakSupported:t=!1,authMethod:n,defaultModel:s,enabledReasoningEfforts:o,includeUltraReasoningEffort:u,models:c}){let h=[],f=null;return c.forEach(i=>{if(" + helper + "({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:i})){h.push(i),i.isDefault&&(f=i)}}),null==f&&(f=h.find(e=>e.model===s)??null),{models:h,defaultModel:f}}";
+}
+
 function modelCatalogFixture(helper = modelVisibilityHelperFixture()) {
   return "function iti({additionalAvailableModels:e,apiKeyDaybreakSupported:t=!1,authMethod:n,availableModels:a,defaultModel:s,enabledReasoningEfforts:o,hasConfiguredModelCatalog:l,includeUltraReasoningEffort:u,isCustomModelProvider:d=!1,models:c,useHiddenModels:p}){let h=[],f=null;return c.forEach(i=>{if(" + helper + "({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,availableModels:a,hasConfiguredModelCatalog:l,isCustomModelProvider:d,model:i,useHiddenModels:p})){h.push(i),i.isDefault&&(f=i)}}),null==f&&(f=h.find(e=>e.model===s)??null),{models:h,defaultModel:f}}";
 }
@@ -120,13 +131,77 @@ test("descriptor is optional and finds the model allowlist chunk by content", ()
   assert.equal(descriptors[0].pattern, undefined);
   assert.equal(descriptors[0].assetPattern, undefined);
   assert.deepEqual(descriptors[0].assetNeedles, [
-    "useHiddenModels",
+    "additionalAvailableModels:",
     "codex-auto-review",
     "availableAccessPrograms",
   ]);
-  for (const needle of descriptors[0].assetNeedles) {
-    assert.equal(modelCatalogFixture().includes(needle), true, needle);
+  for (const fixture of [modelCatalogFixture(), nativeModelCatalogFixture()]) {
+    for (const needle of descriptors[0].assetNeedles) {
+      assert.equal(fixture.includes(needle), true, needle);
+    }
+    assert.equal(descriptors[0].assetMatch(fixture), true);
   }
+  // A chunk that only mentions the helper's inputs does not own the helper.
+  assert.equal(descriptors[0].assetMatch(
+    'function(e){return{additionalAvailableModels:e.extra,availableAccessPrograms:e.programs,model:"codex-auto-review"}}',
+  ), false);
+  assert.equal(descriptors[0].allowMultipleAssets, true);
+});
+
+test("the 26.1204 helper without the allowlist is proved upstream-native and left byte-identical", () => {
+  const source = nativeModelCatalogFixture();
+  drainStrategies();
+  assert.equal(applyApiKeyModelVisibilityPatch(source), source);
+  assert.deepEqual(drainStrategies(), [{ group: "api-key-model-visibility-ui", strategy: "upstream-native" }]);
+  const catalog = Function(`${source};return iti;`)()({
+    additionalAvailableModels: new Set(),
+    apiKeyDaybreakSupported: false,
+    authMethod: "apikey",
+    defaultModel: "gpt-5.5",
+    enabledReasoningEfforts: new Set(),
+    includeUltraReasoningEffort: true,
+    models: [
+      { model: "gpt-5.6-sol", hidden: false, isDefault: true },
+      { model: "gpt-5.5", hidden: false, isDefault: false },
+      { model: "codex-auto-review", hidden: true, isDefault: false },
+    ],
+  });
+  assert.deepEqual(modelNames(catalog), ["gpt-5.6-sol", "gpt-5.5"]);
+  for (const drifted of [
+    source.replace("&&!r.hidden)", "&&!r.hidden&&featureGate)"),
+    source.replace('"codex-auto-review"!==r.model&&', ""),
+    source + source.replace("function iti(", "function itj("),
+    source + "/*codexLinuxApiKeyModelVisibility*/",
+  ]) {
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (message) => warnings.push(message);
+    try {
+      assert.equal(applyApiKeyModelVisibilityPatch(drifted), drifted);
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.equal(warnings.length, 1);
+    assert.deepEqual(drainStrategies(), [{ group: "api-key-model-visibility-ui", strategy: "none" }]);
+  }
+});
+
+test("enabled descriptor accepts the upstream-native helper without failing the build", () => {
+  withFeatureConfig(["api-key-model-visibility"], featuresRoot => withTempDir(extractedDir => {
+    const assets = path.join(extractedDir, "webview/assets");
+    fs.mkdirSync(path.join(assets, "async"), { recursive: true });
+    fs.writeFileSync(path.join(assets, "async/952782.0000000000.js"), nativeModelCatalogFixture());
+    fs.writeFileSync(path.join(assets, "async/503655.0000000000.js"),
+      'export const consumer={additionalAvailableModels:null,programs:"availableAccessPrograms",review:"codex-auto-review"};');
+    const selected = normalizePatchDescriptors(loadLinuxFeaturePatchDescriptors({ featuresRoot }));
+    const report = createPatchReport();
+    report.enabledFeatures = ["api-key-model-visibility"];
+    applyWebviewAssetPatchDescriptors(extractedDir, selected, {}, report);
+    assert.equal(enabledFeatureFailuresFromReport(report).length, 0);
+    assert.equal(report.patches[0].status, "already-applied");
+    assert.equal(report.patches[0].strategies[0].strategy, "upstream-native");
+    assert.equal(fs.readFileSync(path.join(assets, "async/952782.0000000000.js"), "utf8"), nativeModelCatalogFixture());
+  }));
 });
 
 test("API-key hosts use visible CLI models instead of the desktop allowlist", () => {
@@ -319,10 +394,19 @@ const signedApp = process.env.CODEX_SIGNED_EXTRACTED_APP;
 test("official signed webview patches exactly one chunk", { skip: !signedApp }, () => {
   const { findWebviewAssetsContaining } = require("../../scripts/patches/lib/assets.js");
   const { spawnSync } = require("node:child_process");
-  const assets = findWebviewAssetsContaining(signedApp, descriptors[0].assetNeedles);
+  const assets = findWebviewAssetsContaining(signedApp, descriptors[0].assetNeedles)
+    .filter(name => descriptors[0].assetMatch(fs.readFileSync(path.join(signedApp, "webview", "assets", name), "utf8")));
   assert.equal(assets.length, 1);
   const source = fs.readFileSync(path.join(signedApp, "webview", "assets", assets[0]), "utf8");
+  drainStrategies();
   const patched = applyApiKeyModelVisibilityPatch(source);
+  const [{ strategy }] = drainStrategies();
+  assert.equal(["upstream", "upstream-native"].includes(strategy), true, strategy);
+  if (strategy === "upstream-native") {
+    // The signed helper already shows API-key hosts every non-hidden model.
+    assert.equal(patched, source);
+    return;
+  }
   assert.notEqual(patched, source);
   assert.equal(patched.split("codexLinuxApiKeyModelVisibility").length, 2);
   assert.equal(applyApiKeyModelVisibilityPatch(patched), patched);

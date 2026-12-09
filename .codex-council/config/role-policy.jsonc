@@ -1,0 +1,40 @@
+// Project Council policy. Edit role limits and automatic Workhorse write selection here.
+// quorum is the minimum eligible selection; width is the candidate limit.
+// parallel-agents is the maximum at once, from 1 through width.
+// auto-writes selects supported isolated-worktree choices and grants no access.
+{
+  "version": 1,
+  "roles": {
+    "investigator": {
+      "quorum": 1,
+      "width": 6,
+      "parallel-agents": 4
+    },
+    "planner": {
+      "quorum": 1,
+      "width": 4,
+      "parallel-agents": 4
+    },
+    "critic": {
+      "quorum": 1,
+      "width": 5,
+      "parallel-agents": 2
+    },
+    "architect": {
+      "quorum": 1,
+      "width": 4,
+      "parallel-agents": 4
+    },
+    "workhorse": {
+      "quorum": 1,
+      "width": 10,
+      "parallel-agents": 4,
+      "auto-writes": true
+    },
+    "code-reviewer": {
+      "quorum": 1,
+      "width": 5,
+      "parallel-agents": 4
+    }
+  }
+}

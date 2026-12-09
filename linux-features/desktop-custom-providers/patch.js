@@ -9,7 +9,9 @@ const { applyPickerPatch, pickerState } = require("./picker-patch.js");
 const appsUI = require("./apps-ui-patch.js");
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
+const { escapeRegExp, findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
 const IDENT = "[A-Za-z_$][\\w$]*";
+const escapeIdent = escapeRegExp;
 const ROUTING_MARKER = "codexLinuxDesktopProviderRuntimeV1";
 const RSPACK_ROUTING_MARKER = "codexLinuxDesktopProviderRspackV1";
 const RSPACK_HOME = "__codexLinuxDesktopReadHomeV1";
@@ -223,6 +225,44 @@ function applyRoutingPatch(source) {
   return patched.slice(0, -contract.exportTail.length) + generated + contract.exportTail;
 }
 
+// Official 26.1204 projects turn items through a context object that carries
+// the turn (`{turn,options,items,stream,...}`); the reasoning case no longer
+// binds the turn itself, so the hook hoists it from that context. The
+// visibility predicate still receives the turn as `conversationTurn`.
+const REASONING_TURN = "codexLinuxReasoningTurn";
+
+function rspackProjectionReasoningState(source, hooks, plainWithHoist) {
+  const hoist = `,turn:${REASONING_TURN}}=`;
+  const plain = plainWithHoist.replaceAll(hoist, "}=");
+  const heads = [...plain.matchAll(new RegExp(
+    `function\\((?<ctx>${IDENT}),(?<item>${IDENT}),(?<pos>${IDENT})\\)\\{let\\{items:${IDENT},options:\\{projectionBudget:(?<budget>${IDENT})\\},` +
+    `stream:\\{liveTailIndex:${IDENT}\\}\\}=\\k<ctx>;switch\\(\\k<item>\\.type\\)\\{`, "g"))];
+  const cases = [...plain.matchAll(new RegExp(
+    `case"reasoning":\\{let\\{index:${IDENT}\\}=(?<pos>${IDENT});if\\((?<budget>${IDENT})\\?\\.fits\\((?<item>${IDENT})\\.summary\\)===!1\\)return;` +
+    `let ${IDENT}=\\(0,(?<format>${IDENT}\\.${IDENT})\\)\\(\\k<item>\\.summary\\);`, "g"))];
+  const visibleHeads = [...plain.matchAll(new RegExp(
+    `function\\((?<item>${IDENT}),\\{conversationTurn:(?<turn>${IDENT}),isBackgroundSubagentsEnabled:${IDENT}\\}\\)\\{var (?<alias>${IDENT});return `, "g"))];
+  if (heads.length !== 1 || cases.length !== 1 || visibleHeads.length !== 1) return null;
+  const [head] = heads, [render] = cases, [visibleHead] = visibleHeads;
+  if (head.groups.item !== render.groups.item || head.groups.pos !== render.groups.pos || head.groups.budget !== render.groups.budget) return null;
+  const renderOpen = head.index + head[0].indexOf("{"), renderEnd = findMatchingBrace(plain, renderOpen);
+  if (renderEnd < 0 || render.index < renderOpen || render.index > renderEnd) return null;
+  const visibleOpen = head.index === visibleHead.index ? -1 : visibleHead.index + visibleHead[0].lastIndexOf("{var ");
+  const visibleEnd = findMatchingBrace(plain, visibleOpen);
+  if (visibleOpen < 0 || visibleEnd < 0) return null;
+  const { item: visibleItem, turn, alias } = visibleHead.groups;
+  const tails = [...plain.slice(visibleOpen, visibleEnd).matchAll(new RegExp(
+    `"reasoning"===\\(${escapeIdent(alias)}=${escapeIdent(visibleItem)}\\)\\.type\\?\\(0,(?<format>${IDENT}\\.${IDENT})\\)\\(${escapeIdent(alias)}\\.summary\\)\\.length>0:`, "g"))];
+  if (tails.length !== 1 || tails[0].groups.format !== render.groups.format || plain.split(tails[0][0]).length !== 2) return null;
+  const hook = (item, turnName) => `window.${ROUTING_MARKER}.reasoningParts(${item},${turnName})`;
+  const patched = plain
+    .replace(head[0], head[0].replace(`}=${head.groups.ctx};`, `${hoist}${head.groups.ctx};`))
+    .replace(render[0], render[0].replaceAll(`${render.groups.item}.summary`, hook(render.groups.item, REASONING_TURN)))
+    .replace(tails[0][0], tails[0][0].replace(`${alias}.summary`, hook(alias, turn)));
+  if (hooks.length === 0) return { kind: "current", patched };
+  return hooks.length === 3 && source === patched ? { kind: "patched", plain } : null;
+}
+
 function reasoningState(source) {
   if (source.includes("__webpack_modules__={")) {
     const call = new RegExp(`window\\.${ROUTING_MARKER}\\.reasoningParts\\((${IDENT}),(${IDENT})\\)`, "g");
@@ -235,6 +275,7 @@ function reasoningState(source) {
       `function(?: ${IDENT})?\\((?<item>${IDENT}),\\{conversationTurn:(?<turn>${IDENT}),(?:isAeonThread:${IDENT},)?` +
       `isBackgroundSubagentsEnabled:${IDENT}\\}\\)\\{let ${IDENT}=\\k<turn>\\.status;switch\\(\\k<item>\\.type\\)\\{` +
       `[^{}]{0,1200}case"reasoning":return\\(0,(?<format>${IDENT}\\.${IDENT})\\)\\(\\k<item>\\.summary\\)\\.length>0;`, "g"))];
+    if (render.length === 0 && visible.length === 0) return rspackProjectionReasoningState(source, hooks, plain);
     if (render.length !== 1 || visible.length !== 1 || render[0].groups.format !== visible[0].groups.format) return null;
     let patched = plain;
     for (const match of [render[0], visible[0]]) {

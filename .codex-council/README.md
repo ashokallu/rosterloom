@@ -35,7 +35,7 @@ does not currently deliver these briefs automatically.
 - `README.md` and `.gitignore` stay here, as does the generated model catalog.
 - `roles/` holds the Main policy, principles, the six role briefs and
   `references/`.
-- `config/` holds `config.jsonc`, its example, `agents.json`, the brief
+- `config/` holds `role-policy.jsonc`, `config.jsonc`, its example, `agents.json`, the brief
   baselines and the optional personal `local.jsonc`.
 - `setup/` holds the ACP install guide.
 
@@ -53,10 +53,16 @@ Review any links that used to point to the old locations.
 
 In **Manage council → Saved council**, **Save as project favourite** creates
 or updates `config/favourite-council-config.jsonc` with the current choices and
-role settings. Confirm the project folder in the native picker when saving.
+role assignments. Confirm the project folder in the native picker when saving.
 **Use favourite** loads the project file when it exists and
 uses the Desktop favourite when it is absent. A favourite fills a draft.
 Send still checks current availability and requests access for the turn.
+
+Set `quorum`, `width`, `parallel-agents` and Workhorse `auto-writes` in
+`config/role-policy.jsonc`. Both Load project council and Use favourite use
+the current project's role policy. Old limit fields in the roster, local
+override, and favourite are ignored. Use `--init --refresh-docs` to add a
+missing policy file with the built-in defaults.
 
 ## Main project policy
 

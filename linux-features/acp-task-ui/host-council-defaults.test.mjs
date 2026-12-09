@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { parseCouncilConfig as hostParse, loadProjectCouncilDefaults, projectCouncilPresence, councilPreferencesPolicy, validateCouncilPreferences, validateActiveRoleSelection, selectedCouncilRoles, createCouncilPolicyGuard } from "./host-council-defaults.mjs";
+import { parseCouncilConfig as hostParse, parseCouncilRolePolicy, loadProjectCouncilDefaults, projectCouncilPresence, councilPreferencesPolicy, validateCouncilPreferences, validateActiveRoleSelection, selectedCouncilRoles, createCouncilPolicyGuard } from "./host-council-defaults.mjs";
 
 const ROLE_NAMES = ["investigator", "planner", "critic", "architect", "workhorse", "code-reviewer"];
 
@@ -23,6 +23,39 @@ function fixture() {
   fs.mkdirSync(path.join(root, ".codex-council"));
   return root;
 }
+
+test("live Council revisions detect isolated roster, policy and favourite changes", async (t) => {
+  const root = fixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, ".codex-council", "config");
+  fs.mkdirSync(directory);
+  const replace = (name, text) => {
+    const file = path.join(directory, name), scratch = file + ".new";
+    fs.writeFileSync(scratch, text);
+    fs.renameSync(scratch, file);
+  };
+  const revisions = async () => {
+    const result = await projectCouncilPresence({ projectRoot: root, checkFiles: true });
+    assert.equal(result.present, true);
+    assert.equal(Object.hasOwn(result, "projectBranch"), false);
+    return result.councilFiles;
+  };
+  for (const [name, expected] of [
+    ["config.jsonc", "roster"], ["local.jsonc", "roster"],
+    ["role-policy.jsonc", "policy"], ["favourite-council-config.jsonc", "favourite"],
+  ]) {
+    replace(name, "{}");
+    const before = await revisions();
+    replace(name, "[]");
+    const after = await revisions();
+    assert.deepEqual(Object.keys(after).filter(key => after[key] !== before[key]), [expected]);
+    fs.unlinkSync(path.join(directory, name));
+    const removed = await revisions();
+    assert.deepEqual(Object.keys(removed).filter(key => removed[key] !== after[key]), [expected]);
+  }
+  fs.rmSync(path.dirname(directory), { recursive: true, force: true });
+  assert.deepEqual(await projectCouncilPresence({ projectRoot: root, checkFiles: true }), { present: false });
+});
 
 test('project metadata reports the checked-out branch before any council files exist', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-council-branch-'));
@@ -206,7 +239,17 @@ test('council policy guard refuses missing, malformed, replaced or changed decla
   assert.doesNotThrow(() => guard.assertCurrent());
   fs.writeFileSync(overlay, '{ invalid'); assert.throws(() => guard.assertCurrent());
   fs.rmSync(overlay); fs.writeFileSync(file, JSON.stringify(config({ planner: { quorum: 0, width: 3, seats: [] } })));
+  assert.doesNotThrow(() => guard.assertCurrent(), "old declaration limits do not change the effective policy");
+  const policyFile = path.join(directory, "config", "role-policy.jsonc");
+  fs.mkdirSync(path.dirname(policyFile));
+  const policy = { version: 1, roles: structuredClone(parseCouncilRolePolicy(null).roles) };
+  policy.roles.planner["parallel-agents"] = 2;
+  fs.writeFileSync(policyFile, JSON.stringify(policy));
+  const changed = await loadProjectCouncilDefaults({ projectRoot: root });
+  assert.equal(changed.turnPolicy.roles.planner.parallelAgents, 2);
   assert.throws(() => guard.assertCurrent());
+  fs.rmSync(policyFile);
+  assert.doesNotThrow(() => guard.assertCurrent());
   fs.writeFileSync(file, original); fs.renameSync(file, file + '.real'); fs.symlinkSync('config.jsonc.real', file);
   assert.throws(() => guard.assertCurrent());
   fs.rmSync(file); fs.renameSync(file + '.real', file); assert.doesNotThrow(() => guard.assertCurrent());
@@ -349,26 +392,34 @@ test("picker imports investigator and reports six roles without selecting a miss
 
 
 test("host and shipped parsers agree on ranked configuration and invalid limits", async () => {
-  const { parseCouncilConfig: shippedParse } = await import("../../scripts/acp/council-config.mjs");
+  const { parseCouncilConfig: shippedParse, parseCouncilRolePolicy: shippedPolicy } = await import("../../scripts/acp/council-config.mjs");
   const seat = { agent: "claude-code", model: "opus", "reasoning-effort": "high", rank: 2 };
-  const valid = config({ investigator: { quorum: 1, width: 4, "parallel-agents": 2, seats: [seat] } });
+  const valid = config({ investigator: { quorum: 99, width: "ignored", "parallel-agents": 0, seats: [seat] } });
+  const policy = { version: 1, roles: structuredClone(parseCouncilRolePolicy(null).roles) };
+  policy.roles.investigator = { quorum: 3, width: 4, "parallel-agents": 2 };
+  const rolePolicy = parseCouncilRolePolicy(JSON.stringify(policy));
+  assert.equal(rolePolicy.ok, true);
+  assert.deepEqual(rolePolicy, shippedPolicy(JSON.stringify(policy)));
   const fixtures = [valid, config()];
   for (const value of [0, -1, 1.5, null, true, "1", 2 ** 54]) {
     const bad = structuredClone(valid); bad.roles.investigator.seats[0].rank = value; fixtures.push(bad);
   }
   for (const value of [0, -1, 1.5, null, true, "2", 5, 2 ** 54]) {
-    const bad = structuredClone(valid); bad.roles.investigator["parallel-agents"] = value; fixtures.push(bad);
+    const bad = structuredClone(policy);
+    bad.roles.investigator["parallel-agents"] = value;
+    const input = JSON.stringify(bad);
+    assert.equal(parseCouncilRolePolicy(input).ok, false);
+    assert.deepEqual(parseCouncilRolePolicy(input), shippedPolicy(input));
   }
-  const quorum = structuredClone(valid); quorum.roles.investigator.quorum = 3; fixtures.push(quorum);
   const duplicate = structuredClone(valid); duplicate.roles.investigator.seats.push({ ...seat, rank: 1 }); fixtures.push(duplicate);
   for (const [index, source] of fixtures.entries()) {
-    const a = shippedParse(JSON.stringify(source)), b = hostParse(JSON.stringify(source));
-    assert.equal(a.ok, index < 2 || source === quorum, JSON.stringify(source));
-    assert.equal(b.ok, a.ok, JSON.stringify(source));
+    const options = { rolePolicy: rolePolicy.roles };
+    const a = shippedParse(JSON.stringify(source), options), b = hostParse(JSON.stringify(source), options);
+    assert.equal(a.ok, index < 2);
+    assert.equal(b.ok, a.ok);
     assert.deepEqual(b.roles, a.roles);
     if (a.ok) {
-      assert.deepEqual(a.roles, source.roles, "legacy omissions and explicit choices roundtrip unchanged");
-      assert.deepEqual(shippedParse(JSON.stringify({ version: 2, roles: a.roles })).roles, a.roles);
+      assert.deepEqual(a.roles.investigator, { ...policy.roles.investigator, seats: source.roles.investigator.seats });
     }
   }
 });
@@ -477,7 +528,7 @@ test("project favourites create, replace and read a project-local JSONC draft", 
   assert.deepEqual(await projectCouncilFavourite({ projectRoot }), { preset: null });
   const choice = { modelId: "model-one", effortId: "high", catalogRevision: "a".repeat(64),
     runtimeRevision: "b".repeat(64), trustedHost: true, projectFolder: "fixture" };
-  const preferences = { version: 1, revision: "c".repeat(64), autoApprovePlans: true,
+  const preferences = { version: 1, enabledRoles: ["planner"], revision: "c".repeat(64), autoApprovePlans: true,
     parallelAgents: Object.fromEntries(["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]
       .map(role => [role, role === "planner" ? 1 : 0])) };
   await projectCouncilFavourite({ projectRoot, preset: { version: 1, configs: [["muse", choice]], preferences } });
@@ -487,16 +538,24 @@ test("project favourites create, replace and read a project-local JSONC draft", 
   assert.equal(Object.hasOwn(initial.configs[0][1], "projectFolder"), false);
   const cli = fileURLToPath(new URL("../../scripts/acp/council-config.mjs", import.meta.url));
   execFileSync(process.execPath, [cli, "--init", projectRoot, "--no-catalog"], { stdio: "pipe" });
-  assert.equal(fs.existsSync(path.join(projectRoot, ".codex-council", "config.jsonc")), true);
+  assert.equal(fs.existsSync(path.join(projectRoot, ".codex-council", "config", "config.jsonc")), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), initial);
-  assert.equal(initial.preferences.parallelAgents.planner, 1);
+  assert.deepEqual(initial.preferences.enabledRoles, ["planner"]);
+  assert.equal(Object.hasOwn(initial.preferences, "parallelAgents"), false);
+  assert.equal(Object.hasOwn(initial.preferences, "revision"), false);
   assert.equal(Object.hasOwn(initial.preferences, "autoApprovePlans"), false);
   assert.deepEqual(await projectCouncilFavourite({ projectRoot: otherRoot }), { preset: null });
   await projectCouncilFavourite({ projectRoot,
     preset: { version: 1, configs: [["muse", { ...choice, modelId: "model-two" }]] } });
-  fs.writeFileSync(file, "// Favourite council\n" + fs.readFileSync(file, "utf8"));
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  stored.preferences = { ...initial.preferences, parallelAgents: { planner: 999 } };
+  const legacy = "// Favourite council\n" + JSON.stringify(stored);
+  fs.writeFileSync(file, legacy);
   const { preset } = await projectCouncilFavourite({ projectRoot });
   assert.equal(preset.configs[0][1].modelId, "model-two");
+  assert.deepEqual(preset.preferences.enabledRoles, ["planner"]);
+  assert.equal(Object.hasOwn(preset.preferences, "parallelAgents"), false);
+  assert.equal(fs.readFileSync(file, "utf8"), legacy);
 });
 
 test("project favourites refuse a linked settings directory without writing through it", async (t) => {

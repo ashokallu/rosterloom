@@ -327,15 +327,17 @@ function applyLinuxBrowserPagePerformancePatch(extractedDir) {
 }
 
 function layoutAnimationFlags(source) {
+  // Official 26.1204 dropped the `isPresented` tab prop; keep it optional so
+  // both the 26.1201 and current render calls resolve to the same flag.
   const currentPattern = new RegExp(
     `(?<tab>${JS_IDENT})\\.render\\(\\{disabled:\\k<tab>\\.disabled,isActive:${JS_IDENT},` +
-      `isClosable:\\k<tab>\\.isClosable,isPresented:[^,]+,isRenaming:[^,]+,` +
+      `isClosable:\\k<tab>\\.isClosable,(?:isPresented:[^,]+,)?isRenaming:[^,]+,` +
       `animateLayout:(?<expression>${JS_IDENT}),animateExit:[^,]+,animatePosition:[^,]+,animateWidth:`,
     "gu",
   );
   const patchedPattern = new RegExp(
     `(?<tab>${JS_IDENT})\\.render\\(\\{disabled:\\k<tab>\\.disabled,isActive:${JS_IDENT},` +
-      `isClosable:\\k<tab>\\.isClosable,isPresented:[^,]+,isRenaming:[^,]+,` +
+      `isClosable:\\k<tab>\\.isClosable,(?:isPresented:[^,]+,)?isRenaming:[^,]+,` +
       `animateLayout:(?<expression>!1),animateExit:[^,]+,animatePosition:[^,]+,animateWidth:`,
     "gu",
   );

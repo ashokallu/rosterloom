@@ -16,8 +16,17 @@ const LOCAL_TOOLBAR = new RegExp([
   'onOpenSubagentsPanel:[\\w$]+\\}\\)\\]\\}\\)',
 ].join(""), "g");
 
+// The local conversation page owns the side-chat tab context in every signed
+// build; 26.1204 dropped the MainContentLayout wrapper this used to prove with.
+const LOCAL_PAGE_ANCHOR = "LocalConversationSideChatTabContext";
+
+// Either layout proof identifies the local conversation page.
+function hasLocalPageAnchor(source) {
+  return source.includes(LOCAL_PAGE_ANCHOR) || source.includes("MainContentLayout");
+}
+
 function findRspackLocalToolbar(source) {
-  if (source.split(LOCAL_SUMMARY_ACTION).length !== 2 || !source.includes("MainContentLayout")) return null;
+  if (source.split(LOCAL_SUMMARY_ACTION).length !== 2 || !hasLocalPageAnchor(source)) return null;
   let owner = { start: 0, body: source };
   if (source.includes("__webpack_modules__={")) {
     const owners = rspackModules(source).filter(module => module.body.includes(LOCAL_SUMMARY_ACTION));
@@ -29,11 +38,18 @@ function findRspackLocalToolbar(source) {
   if (matches.length !== 1) return null;
   const match = matches[0];
   const { thread, preview, fullBleed, jsx, header } = match.groups;
-  if (!owner.body.includes("MainContentLayout") ||
-      !owner.body.includes(`isReadOnly:${preview},renderComposer:`) ||
-      !owner.body.includes(`${fullBleed}?"full-bleed":"thread-edge-scroll"`)) return null;
+  // The full-bleed flag either selects the MainContentLayout mode (26.1201) or
+  // hides the summary panel and selects the messaging room (26.1204).
+  const escapedFullBleed = fullBleed.replace(/\$/g, "\\$");
+  const legacyLayout = owner.body.includes("MainContentLayout") &&
+    owner.body.includes(`${fullBleed}?"full-bleed":"thread-edge-scroll"`);
+  const currentLayout = owner.body.includes(LOCAL_PAGE_ANCHOR) &&
+    owner.body.includes(`showSummaryPanel:!${preview}&&!${fullBleed}&&`) &&
+    new RegExp(`showMessagingRoom:[\\w$]+\\|\\|${escapedFullBleed},`).test(owner.body);
+  if (!(legacyLayout || currentLayout) ||
+      !owner.body.includes(`isReadOnly:${preview},renderComposer:`)) return null;
 
   return { thread, jsx, header, insertAt: owner.start + match.index + match[0].length - "]})".length };
 }
 
-module.exports = { findRspackLocalToolbar, LOCAL_SUMMARY_ACTION };
+module.exports = { findRspackLocalToolbar, hasLocalPageAnchor, LOCAL_PAGE_ANCHOR, LOCAL_SUMMARY_ACTION };

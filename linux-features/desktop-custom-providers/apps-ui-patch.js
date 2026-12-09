@@ -4,7 +4,7 @@ const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js"
 const fs = require("node:fs");
 const path = require("node:path");
 const { listWebviewScriptAssets } = require("../../scripts/patches/lib/assets.js");
-const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
+const { findMatchingBrace, braceDepthAt } = require("../../scripts/patches/lib/minified-js.js");
 const { javascriptSourceParses } = require("../../scripts/patches/lib/javascript-syntax.js");
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
 const IDENT = "[A-Za-z_$][\\w$]*";
@@ -117,19 +117,48 @@ function rspackMenu(module, jsxModule) {
   const jsxLoader = "__codexLinuxDesktopAppsMenuJsxV1";
   if (new RegExp(`\\b${jsxLoader}\\b`).test(body)) return null;
   const starts = [...body.slice(0, anchor).matchAll(/(?:async )?function [A-Za-z_$][\w$]*\(\{scope:/g)];
-  if (!starts.length) return null;
-  const start = starts.at(-1).index, open = body.indexOf("){", start) + 1;
+  // Official 26.1204 takes one props object and destructures the scope,
+  // target and surface from it, then returns the composed menu expression.
+  const propStarts = [...body.slice(0, anchor).matchAll(
+    /(?:async )?function [A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\)\{let\{scope:[\w$]+,target:([\w$]+),surface:([\w$]+),[^}]*\}=\1,\{conversationId:([\w$]+),hostId:([\w$]+),cwd:[\w$]+\}=\2/g)];
+  if (!starts.length && !propStarts.length) return null;
+  const legacy = starts.length && (!propStarts.length || starts.at(-1).index > propStarts.at(-1).index);
+  const start = legacy ? starts.at(-1).index : propStarts.at(-1).index, open = body.indexOf("){", start) + 1;
   if (open === 0) return null;
   const end = findMatchingBrace(body, open), text = body.slice(start, end + 1);
-  const target = /let\{conversationId:([\w$]+),hostId:([\w$]+),cwd:/.exec(text),
-    surface = /,surface:([\w$]+),/.exec(text), tail = /return ([\w$]+)\}$/.exec(text);
-  if (end < anchor || !target || !surface || !tail || !module.params[2]) return null;
-  const value = tail[1].replace(/[$]/g, "\\$");
-  const returns = new RegExp(`return ${value}(?=[;}])`, "g");
-  // Capture the module loader outside the menu function: its destructured
-  // parameters can reuse the loader's minified name for the actions object.
-  const hook = `window.${UI}.menuItems(${tail[1]},{id:${target[1]},hostId:${target[2]},surface:${surface[1]},jsx:${jsxLoader}()})`;
-  const patched = text.replace(returns, () => `return ${hook}`);
+  if (end < anchor || !module.params[2]) return null;
+  let patched;
+  let target, surface;
+  if (legacy) {
+    target = /let\{conversationId:([\w$]+),hostId:([\w$]+),cwd:/.exec(text);
+    surface = /,surface:([\w$]+),/.exec(text);
+    const tail = /return ([\w$]+)\}$/.exec(text);
+    if (!target || !surface || !tail) return null;
+    const value = tail[1].replace(/[$]/g, "\\$");
+    const returns = new RegExp(`return ${value}(?=[;}])`, "g");
+    // Capture the module loader outside the menu function: its destructured
+    // parameters can reuse the loader's minified name for the actions object.
+    const hook = `window.${UI}.menuItems(${tail[1]},{id:${target[1]},hostId:${target[2]},surface:${surface[1]},jsx:${jsxLoader}()})`;
+    patched = text.replace(returns, () => `return ${hook}`);
+  } else {
+    const head = propStarts.at(-1);
+    target = [null, head[4], head[5]];
+    surface = [null, head[3]];
+    // Wrap the final top-level return expression of the menu function.
+    const returns = [...text.matchAll(/(?<![\w$.])return (?=[^;])/g)]
+      .filter(match => braceDepthAt(text, open - start, match.index) === 1);
+    const last = returns.at(-1);
+    if (!last) return null;
+    // The returned expression runs to the closing brace: no further statement
+    // may follow it at the function's own depth.
+    const statementEnds = [...text.slice(last.index).matchAll(/;/g)]
+      .filter(match => braceDepthAt(text, open - start, last.index + match.index) === 1);
+    if (statementEnds.length) return null;
+    const expression = text.slice(last.index + last[0].length, -1);
+    if (!expression.trim() || expression.includes(`window.${UI}.`)) return null;
+    const hook = `window.${UI}.menuItems((${expression}),{id:${target[1]},hostId:${target[2]},surface:${surface[1]},jsx:${jsxLoader}()})`;
+    patched = text.slice(0, last.index) + `return ${hook}}`;
+  }
   if (patched === text) return null;
   const result = body.slice(0, start) + patched + body.slice(end + 1);
   return result.slice(0, -1) + `;function ${jsxLoader}(){return ${module.params[2]}(${JSON.stringify(jsxModule)}).jsx}` + result.slice(-1);

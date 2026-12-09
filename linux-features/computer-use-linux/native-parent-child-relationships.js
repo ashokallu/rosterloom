@@ -508,12 +508,27 @@ const RSPACK_DISPATCH_ANCHOR =
   "case C.pS:ee=await n6({scope:e,argumentsValue:er.arguments});break;";
 const RSPACK_WAIT_ANCHOR =
   "ee=await at({scope:e,argumentsValue:er.arguments,signal:r,sourceHostId:E,sourceThreadId:en})";
-const RSPACK_INLINE_CREATE_RESULT =
-  'return"worktree-queued"===h.kind?{clientThreadId:h.clientThreadId,hostId:c}:{..."created"===h.result.status&&"accepted"===h.result.firstTurn.status?{threadId:h.result.conversationId,projectlessOutputDirectory:h.projectlessOutputDirectory}:h.result,hostId:c}';
+// Official 26.1204 returns the creation receipt from two statements: a queued
+// worktree receipt, an optional speed guard that throws, then the created
+// receipt. Both receipts carry follow-up instructions in template literals.
+// The patch collects the receipt into one binding and records it exactly once.
+const RSPACK_INLINE_CREATION =
+  /if\("worktree-queued"===(?<source>[\w$]+)\.kind\)return\{status:"queued",clientThreadId:\k<source>\.clientThreadId,hostId:(?<host>[\w$]+),instructions:(?<queued>`[^`]*`)\};(?<guard>if\([^;]*\)throw [^;]*;)?return\{\.\.\."created"===\k<source>\.result\.status&&"accepted"===\k<source>\.result\.firstTurn\.status\?\{threadId:\k<source>\.result\.conversationId,projectlessOutputDirectory:\k<source>\.projectlessOutputDirectory,instructions:(?<created>`[^`]*`)\}:\k<source>\.result,hostId:\k<host>\}/gu;
+const RSPACK_INLINE_PATCHED_CREATION =
+  /let codexLinuxCreatedThread;if\("worktree-queued"===(?<source>[\w$]+)\.kind\)codexLinuxCreatedThread=\{status:"queued",clientThreadId:\k<source>\.clientThreadId,hostId:(?<host>[\w$]+),instructions:(?<queued>`[^`]*`)\};else\{(?<guard>if\([^;]*\)throw [^;]*;)?codexLinuxCreatedThread=\{\.\.\."created"===\k<source>\.result\.status&&"accepted"===\k<source>\.result\.firstTurn\.status\?\{threadId:\k<source>\.result\.conversationId,projectlessOutputDirectory:\k<source>\.projectlessOutputDirectory,instructions:(?<created>`[^`]*`)\}:\k<source>\.result,hostId:\k<host>\}\}return await codexLinuxRecordNativeCreatedThread\(\{scope:e,sourceHostId:s,sourceThreadId:l,result:codexLinuxCreatedThread\}\)/gu;
+function inlineCreationForms({ source, host, queued, guard = "", created }) {
+  const queuedReceipt = `{status:"queued",clientThreadId:${source}.clientThreadId,hostId:${host},instructions:${queued}}`;
+  const createdReceipt = `{..."created"===${source}.result.status&&"accepted"===${source}.result.firstTurn.status?` +
+    `{threadId:${source}.result.conversationId,projectlessOutputDirectory:${source}.projectlessOutputDirectory,instructions:${created}}:${source}.result,hostId:${host}}`;
+  return {
+    create: `if("worktree-queued"===${source}.kind)return${queuedReceipt};${guard ?? ""}return${createdReceipt}`,
+    patchedCreate: `let codexLinuxCreatedThread;if("worktree-queued"===${source}.kind)codexLinuxCreatedThread=${queuedReceipt};` +
+      `else{${guard ?? ""}codexLinuxCreatedThread=${createdReceipt}}` +
+      "return await codexLinuxRecordNativeCreatedThread({scope:e,sourceHostId:s,sourceThreadId:l,result:codexLinuxCreatedThread})",
+  };
+}
 const RSPACK_INLINE_WAIT_RESULT =
   'return codexLinuxNativeWaitThreads({scope:e,targets:s,signal:r,timeoutMs:TIMEOUT_HOLDER.timeoutMs??12e4})';
-const RSPACK_INLINE_PATCHED_CREATE_RESULT =
-  'let codexLinuxCreatedThread="worktree-queued"===h.kind?{clientThreadId:h.clientThreadId,hostId:c}:{..."created"===h.result.status&&"accepted"===h.result.firstTurn.status?{threadId:h.result.conversationId,projectlessOutputDirectory:h.projectlessOutputDirectory}:h.result,hostId:c};return await codexLinuxRecordNativeCreatedThread({scope:e,sourceHostId:s,sourceThreadId:l,result:codexLinuxCreatedThread})';
 const RSPACK_INLINE_PATCHED_WAIT_RESULT =
   'return codexLinuxNativeWaitThreads({scope:e,targets:s,signal:r,timeoutMs:TIMEOUT_HOLDER.timeoutMs??12e4}).then(codexLinuxWaitResult=>{codexLinuxUpdateNativeCreatedThreadCursors({sourceHostId:a,sourceThreadId:o,waitResult:codexLinuxWaitResult});return codexLinuxWaitResult})';
 const RSPACK_RUNTIME_SOURCE = replaceRuntimeLine(
@@ -610,7 +625,7 @@ function inlineParentContracts(chunks, patched = false) {
   const feature = SPLIT_FEATURE;
   const initial = chunks.tools.source;
   const execution = chunks.execution.source;
-  const list = uniqueMatch(initial, /(?<ns>[\w$]+)\.K7,\k<ns>\.lO,\k<ns>\.By,\k<ns>\.Th,\(0,\k<ns>\.Sj\)\(\k<ns>\.Ll,[\w$]+\),\k<ns>\.VV,\.\.\.[\w$]+\?(?:\[\]:\[\k<ns>\.O7\]|\[\k<ns>\.O7\]:\[\]),\k<ns>\.KN,\k<ns>\.CJ,\k<ns>\.gJ,\k<ns>\.yv(?:,codexLinuxNativeCreatedThreadsToolDefinition\(\))?\]/gu, "inline app-tool list", feature);
+  const list = uniqueMatch(initial, /(?<ns>[\w$]+)\.K7,(?:\k<ns>\.lO,)?\k<ns>\.By,\k<ns>\.Th,\(0,\k<ns>\.Sj\)\(\k<ns>\.Ll,[\w$]+\),\k<ns>\.VV,\.\.\.[\w$]+\?(?:\[\]:\[\k<ns>\.O7\]|\[\k<ns>\.O7\]:\[\]),\k<ns>\.KN,\k<ns>\.CJ,\k<ns>\.gJ,\k<ns>\.yv(?:,codexLinuxNativeCreatedThreadsToolDefinition\(\))?\]/gu, "inline app-tool list", feature);
   const toolList = list[0].replace(",codexLinuxNativeCreatedThreadsToolDefinition()", "");
   const patchedToolList = toolList.slice(0, -1) + ",codexLinuxNativeCreatedThreadsToolDefinition()]";
   // The dispatcher used to destructure the tool name next to the thread id.
@@ -621,14 +636,10 @@ function inlineParentContracts(chunks, patched = false) {
   if (exported.groups.fn !== dispatcher.groups.fn) throw nativeChunkError(feature, "native dispatcher export and signature disagree");
   const dispatch = uniqueMatch(execution, /case (?<ns>[\w$]+)\.pS:(?<result>[\w$]+)=await async function\(\{scope:e,argumentsValue:t\}\)\{/gu, "native dispatcher case", feature);
   if (dispatch.groups.result !== dispatcher.groups.result) throw nativeChunkError(feature, "native dispatcher result binding changed");
-  const creation = uniqueMatch(execution, patched
-    ? /let codexLinuxCreatedThread="worktree-queued"===(?<source>[\w$]+)\.kind\?\{clientThreadId:\k<source>\.clientThreadId,hostId:(?<host>[\w$]+)\}/gu
-    : /return"worktree-queued"===(?<source>[\w$]+)\.kind\?\{clientThreadId:\k<source>\.clientThreadId,hostId:(?<host>[\w$]+)\}/gu,
-  "native creation result", feature).groups;
-  const bindCreation = value => value.replace(/\b(?:h|c)\b/gu, token =>
-    token === "h" ? creation.source : creation.host);
-  const create = bindCreation(RSPACK_INLINE_CREATE_RESULT);
-  const patchedCreate = bindCreation(RSPACK_INLINE_PATCHED_CREATE_RESULT);
+  const creation = uniqueMatch(execution, patched ? RSPACK_INLINE_PATCHED_CREATION : RSPACK_INLINE_CREATION,
+    "native creation result", feature);
+  const { create, patchedCreate } = inlineCreationForms(creation.groups);
+  if (creation[0] !== (patched ? patchedCreate : create)) throw nativeChunkError(feature, "native creation result shape changed");
   // Upstream renames the minified holder of the wait timeout between releases.
   const waitCall = uniqueMatch(execution, /codexLinuxNativeWaitThreads\(\{scope:e,targets:s,signal:r,timeoutMs:(?<holder>[\w$]+)\.timeoutMs\?\?12e4\}\)/gu,
     "native wait call", feature);

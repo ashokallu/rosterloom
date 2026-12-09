@@ -60,7 +60,7 @@ Each heading gives the `agents.json` kind.
 
 - Uses the installed `agy` CLI when it supports ACP over stdio. Otherwise it
   uses `agy_acp_server.par` with `localharness_external` in the same directory.
-- Tested: server `1.5.2`, CLI `1.5.26`.
+- Tested: server `1.5.2`, CLI `1.5.27`.
 - Download server `1.5.2` for [Linux x86-64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip)
   or [Linux arm64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip).
   Verify the published SHA-256 for your archive, extract both files into one
@@ -89,24 +89,24 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.339`, adapter `0.115.1`.
+- Tested: CLI `2.1.340`, adapter `0.116.0`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.339
-npm install --global @agentclientprotocol/claude-agent-acp@0.115.1
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.340
+npm install --global @agentclientprotocol/claude-agent-acp@0.116.0
 ```
 
 ### Codex CLI: `codex-acp`
 
 - Needs both `codex` and the `codex-acp` adapter.
-- Tested: CLI `0.174.0`, adapter `2.13.0`.
+- Tested: CLI `0.175.0`, adapter `2.13.0`.
 - Vendors: [Codex CLI](https://developers.openai.com/codex/cli),
   [adapter](https://github.com/agentclientprotocol/codex-acp).
 
 ```bash
-npm install --global @openai/codex@0.174.0 @agentclientprotocol/codex-acp@2.13.0
+npm install --global @openai/codex@0.175.0 @agentclientprotocol/codex-acp@2.13.0
 ```
 
 ### DeepSeek Harness: `deepseek`
@@ -133,11 +133,11 @@ npm install --global @xai-official/grok@1.0.106
 
 - Needs `mcode`. ACP support is part of the CLI. The integration also needs
   Node.js when the CLI comes from the vendor script.
-- Tested: CLI `0.8.1`.
+- Tested: CLI `0.8.7`.
 - Vendor: [MiniMax Code](https://github.com/MiniMax-AI/minimax-code).
 
 ```bash
-npm install --global @minimax-ai/code@0.8.1
+npm install --global @minimax-ai/code@0.8.7
 ```
 
 If the vendor installer manages the existing CLI, rerun the vendor installer
@@ -176,11 +176,11 @@ npm install --global @muse-code/sdk@1.4.28
 
 - Needs `opencode`. No separate adapter. Model discovery runs the installed
   `opencode models` command as your desktop user.
-- Tested: CLI `2.4.6`.
+- Tested: CLI `2.5.0`.
 - Vendor: [OpenCode](https://opencode.ai/docs/).
 
 ```bash
-npm install --global @opencode/cli@2.4.6
+npm install --global @opencode/cli@2.5.0
 ```
 
 ### Pi: `pi`

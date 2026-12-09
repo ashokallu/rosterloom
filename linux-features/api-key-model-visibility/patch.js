@@ -8,7 +8,36 @@ const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js"
 const IDENT = "[A-Za-z_$][\\w$]*";
 const PATCH_MARKER = "codexLinuxApiKeyModelVisibility";
 const STRATEGY_GROUP = "api-key-model-visibility-ui";
-const ASSET_NEEDLES = ["useHiddenModels", "codex-auto-review", "availableAccessPrograms"];
+// Official 26.1204 dropped the `useHiddenModels` allowlist gate; the needles
+// name the per-model helper's remaining inputs and the chunk must contain it.
+const ASSET_NEEDLES = ["additionalAvailableModels:", "codex-auto-review", "availableAccessPrograms"];
+const HELPER_ASSET_PATTERN = new RegExp(
+  `\\{additionalAvailableModels:${IDENT},apiKeyDaybreakSupported:${IDENT},authMethod:${IDENT},` +
+  `(?:[^{}]*?,)?model:${IDENT}(?:,useHiddenModels:${IDENT})?\\}\\)\\{let ${IDENT}=${IDENT}\\.availableAccessPrograms\\?\\.cyber;`, "u");
+
+// Official 26.1204 removed the desktop allowlist entirely: API-key hosts see
+// every non-hidden CLI model natively, so an exact helper match is proof that
+// the feature's behavior is already upstream.
+function nativeVisibilityContracts(source) {
+  const headerPattern = new RegExp(
+    `function(?: ${IDENT})?\\(\\{additionalAvailableModels:(?<additional>${IDENT}),` +
+    `apiKeyDaybreakSupported:(?<daybreak>${IDENT}),authMethod:(?<auth>${IDENT}),model:(?<model>${IDENT})\\}\\)\\{`, "g",
+  );
+  return [...source.matchAll(headerPattern)].flatMap((header) => {
+    const { additional, daybreak, auth, model } = header.groups;
+    const open = header.index + header[0].length - 1;
+    const end = findMatchingBrace(source, open);
+    if (end < 0) return [];
+    const body = source.slice(open + 1, end);
+    const access = body.match(new RegExp(`^let (${IDENT})=`))?.[1];
+    if (!access) return [];
+    const native = `let ${access}=${model}.availableAccessPrograms?.cyber;return(` +
+      `"apikey"!==${auth}||!!${daybreak}||null==${access}||!(${access}.length>0)||` +
+      `!!${access}.includes("standard"))&&(${additional}?.has(${model}.model)===!0||` +
+      `"codex-auto-review"!==${model}.model&&!${model}.hidden)`;
+    return body === native ? [{ bodyStart: open + 1, bodyEnd: end, patched: native, state: "native" }] : [];
+  });
+}
 
 function visibilityContracts(source) {
   const headerPattern = new RegExp(
@@ -19,7 +48,8 @@ function visibilityContracts(source) {
     `useHiddenModels:(?<hidden>${IDENT})\\}\\)\\{`, "g",
   );
   const markerCount = source.split(PATCH_MARKER).length - 1;
-  return [...source.matchAll(headerPattern)].flatMap((header) => {
+  const native = markerCount === 0 ? nativeVisibilityContracts(source) : [];
+  return native.concat([...source.matchAll(headerPattern)].flatMap((header) => {
     const { additional, daybreak, auth, available, catalog, custom, model, hidden } = header.groups;
     const open = header.index + header[0].length - 1;
     const end = findMatchingBrace(source, open);
@@ -68,7 +98,7 @@ function visibilityContracts(source) {
       if (state) return [{ bodyStart: open + 1, bodyEnd: end, patched, state }];
     }
     return [];
-  });
+  }));
 }
 
 function visibilityContract(source) {
@@ -92,6 +122,10 @@ function applyApiKeyModelVisibilityPatch(source) {
     recordStrategy(STRATEGY_GROUP, "already-applied");
     return source;
   }
+  if (contract.state === "native") {
+    recordStrategy(STRATEGY_GROUP, "upstream-native");
+    return source;
+  }
   recordStrategy(STRATEGY_GROUP, "upstream");
   return source.slice(0, contract.bodyStart) + contract.patched + source.slice(contract.bodyEnd);
 }
@@ -102,6 +136,9 @@ const descriptors = [{
   order: 20550,
   ciPolicy: "optional",
   assetNeedles: ASSET_NEEDLES,
+  // Chunks that merely mention the inputs do not own the helper.
+  assetMatch: (source) => HELPER_ASSET_PATTERN.test(source),
+  allowMultipleAssets: true,
   missingDescription: "desktop model allowlist webview chunk",
   skipDescription: "API key model visibility patch",
   apply: applyApiKeyModelVisibilityPatch,
@@ -109,6 +146,7 @@ const descriptors = [{
 
 module.exports = {
   ASSET_NEEDLES,
+  HELPER_ASSET_PATTERN,
   applyApiKeyModelVisibilityPatch,
   visibilityContract,
   descriptors,

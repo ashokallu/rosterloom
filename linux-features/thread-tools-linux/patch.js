@@ -2,7 +2,7 @@
 
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
-const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
+const { findMatchingBrace, escapeRegExp } = require("../../scripts/patches/lib/minified-js.js");
 
 const THREAD_TOOLS_GATE = "2395575782";
 // Official 26.924 exposes the thread tools as a direct app-tool group and no
@@ -114,7 +114,25 @@ function isRegisteredGroupArray(source, spreadIndex) {
   return true;
 }
 
-function hasRspackNativeThreadTools(definition, group) {
+// Official 26.1204 moved some tool-name constants out of the definitions
+// module: the definition reads `name:o.D` where `o` imports a tiny module whose
+// export object carries `D:"read_thread"`. Resolve that name through the
+// definition module's own import binding; both the exporting module and the
+// import binding must be unique or the proof fails closed.
+function importedToolName(definitionSource, exportRequire, modules, tool) {
+  const owners = modules.flatMap(module => {
+    const [, exportParam, requireParam] = module.params ?? [];
+    if (!requireParam || !exportParam || !module.body.startsWith(`{${requireParam}.d(${exportParam},`)) return [];
+    const keys = [...module.body.matchAll(new RegExp(`(?<![\\w$])(${IDENT}):"${tool}"(?=[,}])`, "g"))];
+    return keys.length === 1 ? [{ id: module.id, key: keys[0][1] }] : [];
+  });
+  if (owners.length !== 1) return null;
+  const alias = uniqueCapture(definitionSource,
+    new RegExp(`(?<![\\w$])(${IDENT})=${escapeIdent(exportRequire)}\\(${escapeRegExp(JSON.stringify(owners[0].id))}\\)`, "g"));
+  return alias ? `${alias}.${owners[0].key}` : null;
+}
+
+function hasRspackNativeThreadTools(definition, group, modules = []) {
   const id = definition?.id;
   const source = definition?.body;
   const body = group?.body;
@@ -128,11 +146,16 @@ function hasRspackNativeThreadTools(definition, group) {
   const exports = source.slice(exportStart);
   const refs = {};
   for (const tool of ["create_thread", "read_thread", "send_message_to_thread", "list_projects"]) {
-    const name = uniqueCapture(source, new RegExp(`(${IDENT})="${tool}"`, "g"));
+    const literal = [...source.matchAll(new RegExp(`(${IDENT})="${tool}"`, "g"))];
+    if (literal.length > 1) return false;
+    const name = literal.length === 1 ? literal[0][1] :
+      source.includes(`"${tool}"`) ? null : importedToolName(source, exportRequire, modules, tool);
     if (!name) return false;
-    const local = uniqueCapture(source, new RegExp(`(?<![\\w$])(${IDENT})=\\{name:${escapeIdent(name)},`, "g"));
-    const inline = uniqueCapture(exports, new RegExp(`(?:\\{|,)(${IDENT}):\\{name:${escapeIdent(name)},`, "g"));
-    const exported = local && uniqueCapture(exports, new RegExp(`(?:\\{|,)(${IDENT}):${escapeIdent(local)}(?=[,}])`, "g"));
+    const local = uniqueCapture(source, new RegExp(`(?<![\\w$])(${IDENT})=\\{name:${escapeRegExp(name)},`, "g"));
+    const inline = uniqueCapture(exports, new RegExp(`(?:\\{|,)(${IDENT}):\\{name:${escapeRegExp(name)},`, "g"));
+    // The export object lists a definition either as a value (`By:N`) or, since
+    // 26.1204, as a getter (`By:()=>N`).
+    const exported = local && uniqueCapture(exports, new RegExp(`(?:\\{|,)(${IDENT}):(?:\\(\\)=>)?${escapeIdent(local)}(?=[,}])`, "g"));
     if (Boolean(inline) === Boolean(exported)) return false;
     refs[tool] = inline || exported;
   }
@@ -190,12 +213,14 @@ function inspectThreadToolsAssets(extractedDir) {
       return source.includes('"create_thread"') || source.includes("availableHandoffHosts:")
         ? rspackModules(source) : [];
     });
+    // The read_thread name may be imported (26.1204), so it does not select the
+    // definitions module; the proof below still requires it to resolve.
     const rspackDefinitions = modules.filter(module => module.body.includes('"create_thread"') &&
-      module.body.includes('"read_thread"') && module.body.includes('"list_projects"'));
+      module.body.includes('"send_message_to_thread"') && module.body.includes('"list_projects"'));
     const rspackGroups = modules.filter(module => module.body.includes("availableHandoffHosts:") &&
       module.body.includes("forkThreadEnabled:"));
     valid = rspackDefinitions.length === 1 && rspackGroups.length === 1 &&
-      hasRspackNativeThreadTools(rspackDefinitions[0], rspackGroups[0]);
+      hasRspackNativeThreadTools(rspackDefinitions[0], rspackGroups[0], modules);
   }
   recordStrategy("thread-tools-override", valid ? "upstream-native" : "none");
   return { matched: valid ? 1 : 0, changed: 0, reason: valid ? null : "native thread-tool imports and group not proved" };

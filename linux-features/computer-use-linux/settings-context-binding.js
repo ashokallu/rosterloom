@@ -597,17 +597,25 @@ function deferredRendererNavigation(source) {
     const { message, hook, hookPath, hookMessage, path: route } = match.groups;
     if (hook != null && (hookPath !== route || hookMessage !== message)) continue;
     const before = source.slice(0, match.index);
-    const handlers = [...before.matchAll(new RegExp(`(?<handler>${identifier})=async function\\(${escapeRegExp(message)}\\)\\{`, "g"))];
+    // The handler either takes the navigation message directly (26.1201) or
+    // takes a raw event and declares the message as its first local (26.1204).
+    const handlers = [...before.matchAll(new RegExp(
+      `(?<handler>${identifier})=async function\\((?<param>${identifier})\\)\\{(?<local>let ${escapeRegExp(message)},)?`, "g"))]
+      .filter(candidate => candidate.groups.param === message || candidate.groups.local != null);
     const handler = handlers.at(-1);
     if (handler == null) continue;
-    const handlerClose = findMatchingBrace(source, handler.index + handler[0].length - 1);
+    const handlerClose = findMatchingBrace(source, handler.index + handler[0].indexOf("{"));
     if (handlerClose < match.index) continue;
     const callbacks = [...source.slice(handler.index, match.index).matchAll(new RegExp(`let (?<callback>${identifier})=\\(\\)=>\\{`, "g"))];
     const callback = callbacks.at(-1);
     if (callback == null) continue;
     const callbackOpen = handler.index + callback.index + callback[0].length - 1;
     const callbackClose = findMatchingBrace(source, callbackOpen);
-    if (callbackClose < match.index || callbackClose > handlerClose) continue;
+    // The navigation options are computed either after the deferred callback
+    // (26.1201) or inside it (26.1204); the callback must still be the one the
+    // handler schedules through the host flush below.
+    const optionsInsideCallback = callbackOpen < match.index && callbackClose > match.index;
+    if ((callbackClose >= match.index && !optionsInsideCallback) || callbackClose > handlerClose) continue;
     const schedule = new RegExp(
       `\\(0,${identifier}\\.${identifier}\\)\\("navigation\\.hostFlushSync",\\(\\)=>` +
       `\\(0,${identifier}\\.flushSync\\)\\(${escapeRegExp(callback.groups.callback)}\\)\\)`, "g");

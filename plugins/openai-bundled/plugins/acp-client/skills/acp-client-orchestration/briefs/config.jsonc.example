@@ -22,29 +22,12 @@
 //    grants no access.
 //
 // BASE VS LOCAL
-// config.jsonc is the tracked project default. Optional, gitignored local.jsonc
-// replaces COMPLETE role blocks, not individual seats or fields. If a role is
-// present there, changing that role here will not change the effective council
-// until you update or remove its local override. Keep both files at version 2.
+// config.jsonc contains the tracked project roster. Optional local.jsonc
+// replaces the seats and reuse settings for any role it lists. Both files
+// stay at version 2. Set quorum, width, parallel-agents and auto-writes
+// only in .codex-council/config/role-policy.jsonc (version 1).
 //
 // ROLE FIELDS
-// quorum: minimum selected, eligible seats needed to use this role. It does not
-//   allow skipping results from other dispatched seats. Architect quorum 0
-//   disables architecture; quorum 0 does NOT disable the other roles.
-//   Below quorum, diagnose unavailable capability and use bounded fallback.
-// width: maximum ranked eligible candidates considered for this role. It is
-//   neither the required seat count nor the number to dispatch simultaneously.
-//   Workhorse width also bounds independently owned slices selected together.
-// parallel-agents: maximum seats dispatched together, between 1 and width.
-//   quorum must not exceed this value. Remaining candidates are standbys.
-//   If omitted, width is the default, except bounded planning uses at most one.
-//   Explicit parallel-agents overrides that heuristic; quorum is never lowered.
-// seats: exact agent/model/effort choices available to this role. Empty seats
-//   are valid declarations but provide no specialist capability.
-// auto-writes: optional workhorse-only boolean. true loads project defaults
-//   automatically and selects admitted isolated writers for each Send.
-//   Missing/false keeps manual one-turn write selection. It admits no route.
-//
 // reuse-from: optional other read-only producer roles allowed to reuse a healthy
 //   session on entry to this role. Only investigator/planner/architect qualify.
 //   Destination ranks still apply; this never changes permissions or allows a
@@ -73,7 +56,7 @@
 //   and effort different access, none is applied. A target of "read-only" also
 //   keeps auto-writes off that seat. Older app versions reject this field.
 //
-// EXAMPLE: width 4 and parallel-agents 2 consider the best four eligible seats
+// EXAMPLE: role-policy.jsonc with width 4 and parallel-agents 2 considers the best four eligible seats
 // and dispatch the top two. Others are standbys if bounded recovery is needed.
 // Only exact current-turn grants and admitted routes are eligible. No match
 // triggers the documented recovery/fallback workflow, never broader authority.
@@ -98,33 +81,33 @@
   "version": 2,
   "roles": {
     "investigator": {
-      "quorum": 1,
-      "width": 1,
+      "reuse-from": [
+        "planner",
+        "architect"
+      ],
       "seats": []
     },
     "planner": {
-      "quorum": 1,
-      "width": 3,
+      "reuse-from": [
+        "investigator",
+        "architect"
+      ],
       "seats": []
     },
     "critic": {
-      "quorum": 1,
-      "width": 2,
       "seats": []
     },
     "architect": {
-      "quorum": 0,
-      "width": 2,
+      "reuse-from": [
+        "investigator",
+        "planner"
+      ],
       "seats": []
     },
     "workhorse": {
-      "quorum": 1,
-      "width": 4,
       "seats": []
     },
     "code-reviewer": {
-      "quorum": 1,
-      "width": 2,
       "seats": []
     }
   }

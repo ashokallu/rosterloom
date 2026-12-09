@@ -9,8 +9,8 @@
 // OVERRIDE SEMANTICS
 // - "version" must stay 2, matching config.jsonc.
 // - A role listed under "roles" replaces that COMPLETE role block from
-//   config.jsonc. Seats and fields are not merged, so repeat quorum, width,
-//   seats and any optional field you want to keep.
+//   config.jsonc. Include seats and any reuse settings the role should keep.
+// - Role limits and auto-writes come from role-policy.jsonc in every project.
 // - A role you do not list keeps its config.jsonc block.
 // - Later config.jsonc edits to a listed role have no effect until you update
 //   or remove the override.
@@ -21,8 +21,6 @@
 // one into "roles" and use exact IDs from model-catalog.jsonc or the picker:
 //
 //   "critic": {
-//     "quorum": 1,
-//     "width": 2,
 //     "seats": [
 //       { "agent": "<agent-kind>", "model": "<exact-model-id>", "reasoning-effort": "<exact-effort-id>" }
 //     ]

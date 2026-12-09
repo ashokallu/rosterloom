@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   AGENT_KINDS, ROLES, ROLE_NAMES, MIGRATION_HINT, checkCouncilCatalog,
-  parseCouncilConfig, renderTemplate, stripJsonComments, loadCouncilDirectory, initCouncilDirectory, loadOrchestratorPolicy, councilFilePath,
+  parseCouncilConfig, parseCouncilRolePolicy, renderTemplate, stripJsonComments, loadCouncilDirectory, initCouncilDirectory, loadOrchestratorPolicy, councilFilePath,
   installedCatalogCommand, INSTALLED_APP_ROOT, INSTALLED_INIT_COMMAND,
 } from "./council-config.mjs";
 import { createCouncilPolicyGuard, loadProjectCouncilDefaults } from "../../linux-features/acp-task-ui/host-council-defaults.mjs";
@@ -71,7 +71,8 @@ test("complete config preserves exact tuples including empty effort", () => {
   source.roles.critic.seats = AGENT_KINDS.map((agent) => ({ ...seat, agent, "reasoning-effort": "" }));
   const result = parse(source);
   assert.equal(result.ok, true);
-  assert.deepEqual(result.roles, source.roles);
+  assert.deepEqual(Object.fromEntries(ROLE_NAMES.map((role) => [role, result.roles[role].seats])),
+    Object.fromEntries(ROLE_NAMES.map((role) => [role, source.roles[role].seats])));
   assert.equal(result.roles.critic.seats[0]["reasoning-effort"], "");
 });
 
@@ -102,19 +103,20 @@ test("invalid config never exposes partially valid roles", () => {
 });
 
 test("quorum and width bounds reject fractions, negative values and unsafe integers", () => {
+  const source = { version: 1, roles: structuredClone(parseCouncilRolePolicy(null).roles) };
   for (const [quorum, width] of [[-1, 1], [2, 1], [0.5, 2], [0, 0], [1, 1.5], [1, 2 ** 54]]) {
-    const source = config(); source.roles.planner = { quorum, width, seats: [] };
-    assert.equal(parse(source).ok, false);
+    source.roles.planner = { quorum, width, "parallel-agents": 1 };
+    assert.equal(parseCouncilRolePolicy(JSON.stringify(source)).ok, false);
   }
-  const source = config(); source.roles.planner = { quorum: 0, width: 1, seats: [] };
-  assert.equal(parse(source).ok, true);
+  source.roles.planner = { quorum: 0, width: 1, "parallel-agents": 1 };
+  assert.equal(parseCouncilRolePolicy(JSON.stringify(source)).ok, true);
 });
 
 test("overlay permits partial role selection but requires complete replacement blocks", () => {
   const source = { version: 2, roles: { critic: block([]) } };
   assert.equal(parse(source).ok, false);
   assert.equal(parse(source, { overlay: true }).ok, true);
-  delete source.roles.critic.width;
+  delete source.roles.critic.seats;
   assert.equal(parse(source, { overlay: true }).ok, false);
 });
 
@@ -130,12 +132,8 @@ test("templates remain valid and unavailable; catalog entries are comments only"
     }
     assert.match(text, /<council-skill-dir>\/scripts\/council-config\.mjs --check/);
     assert.doesNotMatch(text, /node scripts\/acp\/council-config\.mjs/);
-    assert.match(text, /replaces COMPLETE role blocks/);
-    assert.match(text, /quorum: minimum selected, eligible seats/);
-    assert.match(text, /width: maximum ranked eligible candidates/);
-    assert.match(text, /Workhorse width also bounds independently owned slices/);
-    assert.match(text, /Explicit parallel-agents overrides that heuristic; quorum is never lowered/);
-    assert.match(text, /Below quorum, diagnose unavailable capability and use bounded fallback/);
+    assert.match(text, /replaces the seats and reuse settings/);
+    assert.match(text, /Set quorum, width, parallel-agents and auto-writes\s+\/\/ only in \.codex-council\/config\/role-policy\.jsonc/);
     assert.match(text, /reuse-from: optional other read-only producer roles/);
     assert.match(text, /reasoning-effort: exact offered effort ID/);
     assert.match(text, /These preferences do not authorize provider use/);
@@ -153,7 +151,17 @@ test("fresh CLI init writes the canonical project config and example", (t) => {
   const example = fs.readFileSync(path.join(council, "config/config.jsonc.example"), "utf8");
   assert.equal(example, renderTemplate());
   assert.equal(fs.readFileSync(path.join(council, "config/config.jsonc"), "utf8"), example);
-  assert.equal(parseCouncilConfig(example).ok, true);
+  const policyText = fs.readFileSync(path.join(council, "config/role-policy.jsonc"), "utf8");
+  const policy = parseCouncilRolePolicy(policyText);
+  assert.equal(policy.ok, true);
+  assert.match(policyText, /preselect isolated-worktree edits/);
+  assert.ok(!Object.hasOwn(JSON.parse(stripJsonComments(example)).roles.workhorse, "auto-writes"));
+  const config = parseCouncilConfig(example, { rolePolicy: policy.roles });
+  assert.equal(config.ok, true);
+  assert.deepEqual(Object.fromEntries(ROLE_NAMES.map(role => [role, config.roles[role]["parallel-agents"]])), {
+    investigator: 4, planner: 4, critic: 2, architect: 4, workhorse: 4, "code-reviewer": 4,
+  });
+  assert.equal(config.roles.workhorse["auto-writes"], false);
   assert.equal(fs.existsSync(path.join(council, "model-catalog.jsonc")), false);
 });
 
@@ -180,13 +188,16 @@ test("project declaration checks ignore the example and model catalog", (t) => {
   assert.equal(fs.readFileSync(path.join(root, ".codex-council", "config/config.jsonc"), "utf8"), renderTemplate());
 });
 
-test("docs refresh adds a missing config example and preserves project edits", (t) => {
+test("docs refresh adds a missing config example and role policy and preserves project edits", (t) => {
   const root = project(t);
   const initialized = initCouncilDirectory(root);
   assert.equal(initialized.ok, true);
   const council = initialized.directory;
   const examplePath = path.join(council, "config/config.jsonc.example");
+  const policyPath = path.join(council, "config/role-policy.jsonc");
+  const defaultPolicy = fs.readFileSync(policyPath, "utf8");
   fs.unlinkSync(examplePath);
+  fs.unlinkSync(policyPath);
   const projectFiles = {
     "config.jsonc": `// Shared project preferences\n${initialized.configText}`,
     "local.jsonc": '// Personal overlay\n{"version": 2, "roles": {}}\n',
@@ -196,11 +207,15 @@ test("docs refresh adds a missing config example and preserves project edits", (
 
   assert.equal(cli(root, "--init", "--refresh-docs").status, 0);
   assert.equal(fs.readFileSync(examplePath, "utf8"), renderTemplate());
+  assert.equal(fs.readFileSync(policyPath, "utf8"), defaultPolicy);
 
   const editedExample = "// Project notes for this example\n";
   fs.writeFileSync(examplePath, editedExample);
+  const editedPolicy = "// Project role limits\n" + defaultPolicy;
+  fs.writeFileSync(policyPath, editedPolicy);
   assert.equal(cli(root, "--init", "--refresh-docs").status, 0);
   assert.equal(fs.readFileSync(examplePath, "utf8"), editedExample);
+  assert.equal(fs.readFileSync(policyPath, "utf8"), editedPolicy);
   for (const [name, content] of Object.entries(projectFiles)) {
     assert.equal(fs.readFileSync(councilFilePath(council, name), "utf8"), content);
   }
@@ -337,18 +352,19 @@ test("template mode emits the packaged project config example byte-for-byte", (t
 test("directory load preserves comments and replaces whole roles from local overlay", (t) => {
   const root = project(t); initCouncilDirectory(root);
   const base = '// owner note\n' + JSON.stringify(config());
-  const overlay = '// local preference\n' + JSON.stringify({ version: 2, roles: { critic: { quorum: 0, width: 1, seats: [] } } });
+  const seats = [{ agent: "claude-code", model: "opus", "reasoning-effort": "high" }];
+  const overlay = '// local preference\n' + JSON.stringify({ version: 2, roles: { critic: { quorum: "unused", width: 0, seats } } });
   write(root, "config.jsonc", base); write(root, "local.jsonc", overlay);
   const result = loadCouncilDirectory(path.join(root, ".codex-council"));
   assert.equal(result.ok, true);
   assert.equal(result.configText, base); assert.equal(result.localText, overlay);
-  assert.deepEqual(result.roles.critic, { quorum: 0, width: 1, seats: [] });
-  assert.deepEqual(result.roles.workhorse, block());
+  assert.deepEqual(result.roles.critic, { quorum: 1, width: 2, "parallel-agents": 2, seats });
+  assert.deepEqual(result.roles.workhorse, { quorum: 1, width: 4, "parallel-agents": 4, "auto-writes": false, seats: [seat] });
 });
 
 test("invalid overlay and base cannot be repaired by merging", (t) => {
   const root = project(t); initCouncilDirectory(root);
-  write(root, "local.jsonc", { version: 2, roles: { critic: { seats: [] } } });
+  write(root, "local.jsonc", { version: 2, roles: { critic: { width: 4 } } });
   let result = loadCouncilDirectory(root);
   assert.equal(result.ok, false); assert.deepEqual(result.roles, {});
   write(root, "local.jsonc", config());

@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // Declarations express preferences, never runtime eligibility or authority.
 export const COUNCIL_DIRECTORY = ".codex-council";
 export const CONFIG_BASENAME = "config.jsonc";
+const ROLE_POLICY_BASENAME = "role-policy.jsonc";
 const CONFIG_EXAMPLE = `${CONFIG_BASENAME}.example`;
 export const LEGACY_BASENAME = ".codex-council.jsonc";
 export const MIGRATION_HINT = "Migrate .codex-council.jsonc to .codex-council/config.jsonc "
@@ -83,27 +84,71 @@ function validAccess(value) {
   return isObject(value) && Object.keys(value).length === 2 &&
     ACCESS_MODES.includes(value.mode) && ACCESS_TARGETS.includes(value.target);
 }
-export function parseCouncilConfig(text, { overlay = false } = {}) {
+const ROLE_POLICY_FIELDS = ["quorum", "width", "parallel-agents", "auto-writes"];
+const DEFAULT_ROLE_POLICY = Object.fromEntries(ROLE_NAMES.map((role) => [role, {
+  quorum: 1,
+  width: role === "investigator" ? 6 : role === "critic" ? 2 : 4,
+  "parallel-agents": role === "critic" ? 2 : 4,
+  ...(role === "workhorse" ? { "auto-writes": false } : {}),
+}]));
+
+export function parseCouncilRolePolicy(text) {
+  if (text === null) return { ok: true, roles: DEFAULT_ROLE_POLICY, errors: [] };
   let parsed;
-  try {
-    const json = stripJsonComments(text);
-    parsed = JSON.parse(json);
-    // JSON.parse accepts duplicate keys. Reject them rather than hiding an
-    // earlier owner declaration behind a later value (including escaped keys).
-    const scopes = [];
-    for (const token of json.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\]]/g)) {
-      const value = token[0];
-      if (value === "{") scopes.push(new Set());
-      else if (value === "[") scopes.push(null);
-      else if (value === "}" || value === "]") scopes.pop();
-      else if (/^\s*:/.test(json.slice(token.index + value.length))) {
-        const key = JSON.parse(value);
-        const keys = scopes.at(-1);
-        if (keys.has(key)) throw new SyntaxError(`duplicate field ${JSON.stringify(key)}`);
-        keys.add(key);
-      }
+  try { parsed = parseCouncilJson(text); }
+  catch (error) { return { ok: false, roles: {}, errors: [`not valid JSONC: ${error.message}`] }; }
+  const errors = [], roles = {};
+  if (!isObject(parsed)) return { ok: false, roles, errors: ["top level must be an object"] };
+  unknownFields(parsed, ["version", "roles"], "role policy", errors);
+  if (parsed.version !== 1) errors.push("version must be 1");
+  if (!isObject(parsed.roles)) return { ok: false, roles, errors: [...errors, "roles must be an object"] };
+  unknownFields(parsed.roles, ROLE_NAMES, "roles", errors);
+  for (const name of ROLE_NAMES) {
+    const block = parsed.roles[name];
+    if (!isObject(block)) { errors.push(`${name}: role policy is required`); continue; }
+    unknownFields(block, ROLE_POLICY_FIELDS, name, errors);
+    const { width, quorum, "parallel-agents": parallel } = block;
+    if (!Number.isSafeInteger(width) || width < 1)
+      errors.push(`${name}: width must be an integer at least 1`);
+    if (!Number.isSafeInteger(quorum) || quorum < 0 || quorum > width)
+      errors.push(`${name}: quorum must be a non-negative integer no greater than width`);
+    if (!Number.isSafeInteger(parallel) || parallel < 1 || parallel > width) {
+      const current = Number.isSafeInteger(parallel) ? ` (currently ${parallel})` : "";
+      const max = Number.isSafeInteger(width) && width > 0 ? `${width} (the role width)` : "width";
+      errors.push(`${name}: parallel-agents${current} must be an integer from 1 through ${max}`);
+    }
+    if (Object.hasOwn(block, "auto-writes") && (name !== "workhorse" || typeof block["auto-writes"] !== "boolean"))
+      errors.push(`${name}: auto-writes must be a boolean on the workhorse role only`);
+    roles[name] = { quorum, width, "parallel-agents": parallel,
+      ...(name === "workhorse" ? { "auto-writes": block["auto-writes"] === true } : {}) };
+  }
+  return { ok: !errors.length, roles: errors.length ? {} : roles, errors };
+}
+
+function parseCouncilJson(text) {
+  const json = stripJsonComments(text);
+  const parsed = JSON.parse(json);
+  // JSON.parse accepts duplicate keys. Reject them rather than hiding an
+  // earlier owner declaration behind a later value (including escaped keys).
+  const scopes = [];
+  for (const token of json.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\]]/g)) {
+    const value = token[0];
+    if (value === "{") scopes.push(new Set());
+    else if (value === "[") scopes.push(null);
+    else if (value === "}" || value === "]") scopes.pop();
+    else if (/^\s*:/.test(json.slice(token.index + value.length))) {
+      const key = JSON.parse(value);
+      const keys = scopes.at(-1);
+      if (keys.has(key)) throw new SyntaxError(`duplicate field ${JSON.stringify(key)}`);
+      keys.add(key);
     }
   }
+  return parsed;
+}
+
+export function parseCouncilConfig(text, { overlay = false, rolePolicy = DEFAULT_ROLE_POLICY } = {}) {
+  let parsed;
+  try { parsed = parseCouncilJson(text); }
   catch (error) { return { ok: false, roles: {}, errors: [`not valid JSONC: ${error.message}`] }; }
   const errors = [];
   const roles = {};
@@ -120,18 +165,8 @@ export function parseCouncilConfig(text, { overlay = false } = {}) {
       }
       const block = parsed.roles[name];
       if (!isObject(block)) { errors.push(`${name}: must be an object`); continue; }
-      unknownFields(block, ["quorum", "width", "parallel-agents", "reuse-from", "auto-writes", "seats"], name, errors);
-      if (Object.hasOwn(block, "auto-writes") && (name !== "workhorse" || typeof block["auto-writes"] !== "boolean"))
-        errors.push(`${name}: auto-writes must be a boolean on the workhorse role only`);
-      if (!Number.isSafeInteger(block.width) || block.width < 1) errors.push(`${name}: width must be an integer at least 1`);
-      if (!Number.isSafeInteger(block.quorum) || block.quorum < 0 || block.quorum > block.width) {
-        errors.push(`${name}: quorum must be a non-negative integer no greater than width`);
-      }
-      if (Object.hasOwn(block, "parallel-agents")) {
-        if (!Number.isSafeInteger(block["parallel-agents"]) || block["parallel-agents"] < 1 || block["parallel-agents"] > block.width) {
-          errors.push(`${name}: parallel-agents must be an integer from 1 through width`);
-        }
-      }
+      // Obsolete policy keys can remain in owner files during manual cleanup.
+      unknownFields(block, ["reuse-from", "seats", ...ROLE_POLICY_FIELDS], name, errors);
       if (Object.hasOwn(block, "reuse-from")) {
         const producers = ["investigator", "planner", "architect"];
         if (!producers.includes(name) || !Array.isArray(block["reuse-from"]) ||
@@ -160,10 +195,8 @@ export function parseCouncilConfig(text, { overlay = false } = {}) {
         if (identities.has(identity)) errors.push(`${label}: duplicate seat cannot count toward quorum`);
         identities.add(identity);
       });
-      roles[name] = { quorum: block.quorum, width: block.width,
-        ...(Object.hasOwn(block, "auto-writes") ? { "auto-writes": block["auto-writes"] } : {}),
+      roles[name] = { ...rolePolicy[name],
         ...(Object.hasOwn(block, "reuse-from") ? { "reuse-from": block["reuse-from"] } : {}),
-        ...(Object.hasOwn(block, "parallel-agents") ? { "parallel-agents": block["parallel-agents"] } : {}),
         seats: block.seats.map((seat) => isObject(seat)
           ? { agent: seat.agent, model: seat.model, "reasoning-effort": seat["reasoning-effort"],
             ...(Object.hasOwn(seat, "rank") ? { rank: seat.rank } : {}),
@@ -184,6 +217,19 @@ export const INSTALLED_INIT_COMMAND = `${INSTALLED_APP_ROOT}/resources/cua_node/
 export function renderAgentConfigTemplate() {
   const agents = Object.fromEntries([...AGENT_KINDS].sort().map((kind) => [kind, "disabled"]));
   return JSON.stringify({ schemaVersion: 1, agents }, null, 2) + "\n";
+}
+
+function renderRolePolicy() {
+  return `// Project Council policy. Set role limits here for both project and favourite choices.
+// quorum is the minimum eligible selection for a role.
+// width is the candidate limit. parallel-agents is Maximum at once, from 1 through width.
+// Set workhorse.auto-writes to true to preselect isolated-worktree edits for eligible
+// Workhorse, Planner, Architect, and Critic choices. Explicit read-only choices stay
+// read-only. Use the picker for current-checkout edits and Trusted full host.
+// With auto-writes off, select access in the picker or load a saved choice.
+// Each Send still requires a fresh ACP grant.
+${JSON.stringify({ version: 1, roles: DEFAULT_ROLE_POLICY }, null, 2)}
+`;
 }
 
 export function renderTemplate(catalog = {}) {
@@ -239,7 +285,7 @@ function rejectLegacy(projectRoot, target) {
 // install guide in setup/. Other names, and earlier councils, use the top level.
 function councilFolder(name) {
   if (name === INSTALL_GUIDE) return "setup";
-  if ([CONFIG_BASENAME, CONFIG_EXAMPLE, "local.jsonc", "local.jsonc.example", "agents.json", BRIEF_BASELINES].includes(name)) return "config";
+  if ([CONFIG_BASENAME, CONFIG_EXAMPLE, ROLE_POLICY_BASENAME, "local.jsonc", "local.jsonc.example", "agents.json", BRIEF_BASELINES].includes(name)) return "config";
   return ROLE_GUIDANCE_FILES.includes(name) || name === "<role>.md" ? "roles" : null;
 }
 
@@ -271,13 +317,17 @@ export function loadCouncilDirectory(target = process.cwd()) {
     assertNoSymlinks(directory);
     if (!fs.statSync(directory).isDirectory()) throw new Error(`not a directory: ${directory}`);
     result.configText = readRegular(councilFilePath(directory, CONFIG_BASENAME));
-    const base = parseCouncilConfig(result.configText);
+    const policyPath = councilFilePath(directory, ROLE_POLICY_BASENAME);
+    const policyText = fs.lstatSync(policyPath, { throwIfNoEntry: false }) ? readRegular(policyPath) : null;
+    const rolePolicy = parseCouncilRolePolicy(policyText);
+    result.errors.push(...rolePolicy.errors.map((error) => `${ROLE_POLICY_BASENAME}: ${error}`));
+    const base = parseCouncilConfig(result.configText, { rolePolicy: rolePolicy.roles });
     result.errors.push(...base.errors.map((error) => `config.jsonc: ${error}`));
     let local = { ok: true, roles: {} };
     const localPath = councilFilePath(directory, "local.jsonc");
     if (fs.lstatSync(localPath, { throwIfNoEntry: false })) {
       result.localText = readRegular(localPath);
-      local = parseCouncilConfig(result.localText, { overlay: true });
+      local = parseCouncilConfig(result.localText, { overlay: true, rolePolicy: rolePolicy.roles });
       result.errors.push(...local.errors.map((error) => `local.jsonc: ${error}`));
     }
     for (const name of ROLE_NAMES) {
@@ -326,6 +376,7 @@ const ROLE_GUIDANCE_FILES = [
 function readCouncilTemplates(names) {
   return names.map((name) => {
     if (name === CONFIG_EXAMPLE) return [name, renderTemplate()];
+    if (name === ROLE_POLICY_BASENAME) return [name, renderRolePolicy()];
     const file = path.join(DEFAULT_BRIEFS, name);
     const text = name === "orchestrator.md" ? readMainPolicy(file).text : readRegular(file);
     if (!text.trim()) throw new Error(`${name}: council template must be nonempty`);
@@ -378,7 +429,7 @@ function refreshCouncilTemplates(directory, names) {
 
   for (const template of templates) {
     const { name, text, source, previous } = template;
-    if (name === CONFIG_EXAMPLE && previous !== null) continue;
+    if ((name === CONFIG_EXAMPLE || name === ROLE_POLICY_BASENAME) && previous !== null) continue;
     if (ROLE_GUIDANCE_FILES.includes(name)) {
       const incoming = templateDigest(text);
       const local = previous === null ? null : templateDigest(previous);
@@ -455,6 +506,7 @@ export function initCouncilDirectory(projectRoot = process.cwd()) {
   const roleTemplates = readOrganizedTemplates(ROLE_GUIDANCE_FILES);
   const config = renderTemplate();
   const files = [[CONFIG_BASENAME, config], [CONFIG_EXAMPLE, config],
+    [ROLE_POLICY_BASENAME, renderRolePolicy()],
     ["agents.json", renderAgentConfigTemplate()],
     [".gitignore", "/config/local.jsonc\n/model-catalog.json\n/model-catalog.jsonc\n"],
     ...readOrganizedTemplates(["README.md", INSTALL_GUIDE, "local.jsonc.example"]),
@@ -585,7 +637,7 @@ export function runCouncilConfigCli(args = process.argv.slice(2)) {
         : null;
       const existing = directory !== null && fs.existsSync(directory) && !isFavouriteOnlyCouncil(directory);
       const names = [
-        ...(flags.has("--refresh-docs") ? [INSTALL_GUIDE, CONFIG_EXAMPLE] : []),
+        ...(flags.has("--refresh-docs") ? [INSTALL_GUIDE, CONFIG_EXAMPLE, ROLE_POLICY_BASENAME] : []),
         ...(flags.has("--refresh-briefs") ? ROLE_GUIDANCE_FILES : []),
       ];
       if (existing && names.length) {

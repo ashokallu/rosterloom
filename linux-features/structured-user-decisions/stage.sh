@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-expected_upstream_version="codex-cli 0.174.0-alpha.17"
+expected_upstream_version="codex-cli 0.176.0-alpha.10"
 
 check_upstream_cli_version() {
     local cli="$1"

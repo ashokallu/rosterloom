@@ -45,8 +45,10 @@ function usesDisabledReason(source, owner) {
     if (!requireName || !module.body.includes("submitDisabledReasons:")) return false;
     const binding = new RegExp(`(?<alias>${IDENT})=${escapeRegExp(requireName)}\\(${escapeRegExp(JSON.stringify(owner.module.id))}\\)`);
     const imported = binding.exec(module.body)?.groups.alias;
+    // The composer reads the selector through the store hook directly (26.1201,
+    // `_U`) or through a memoised selector binding (26.1204, `L7((0,x.WT)(...))`).
     return imported != null && new RegExp(
-      `\\(0,${IDENT}\\._U\\)\\(${escapeRegExp(imported)}\\.${escapeRegExp(owner.match.groups.exported)},${IDENT}\\)`,
+      `\\(0,${IDENT}\\.(?:_U|WT)\\)\\(${escapeRegExp(imported)}\\.${escapeRegExp(owner.match.groups.exported)},${IDENT}\\)`,
     ).test(module.body);
   });
 }

@@ -66,9 +66,19 @@ function patchComposerModule(module, selectors) {
   const submits = [...region.matchAll(/onSubmitLocal:([A-Za-z_$][\w$]*),/g)];
   if (pairs.length !== 1 || projects.length !== 1 || submits.length !== 1) return null;
   const [task, host] = pairs[0].split(":"), submit = submits[0], submitAt = start + submit.index;
-  const getters = [...region.matchAll(/([A-Za-z_$][\w$]*)=\(0,([A-Za-z_$][\w$]*)\._U\)\(([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)/g)]
-    .filter(match => match[1] === host && match[5] === task);
+  // The host binding proves the store-read form the composer uses: a direct
+  // store hook (26.1201, `(0,x._U)(selector,args)`) or a memoised selector
+  // binding (26.1204, `(0,x.L7)((0,y.WT)(selector,args))`). The injected
+  // bindings below read their selectors through the same form.
+  const directGetters = [...region.matchAll(/([A-Za-z_$][\w$]*)=\(0,([A-Za-z_$][\w$]*)\._U\)\(([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)/g)]
+    .filter(match => match[1] === host && match[5] === task)
+    .map(match => ({ read: (selector, args) => `(0,${match[2]}._U)(${selector},${args})` }));
+  const memoGetters = [...region.matchAll(/([A-Za-z_$][\w$]*)=\(0,([A-Za-z_$][\w$]*)\.L7\)\(\(0,([A-Za-z_$][\w$]*)\.WT\)\(([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\)/g)]
+    .filter(match => match[1] === host && match[6] === task)
+    .map(match => ({ read: (selector, args) => `(0,${match[2]}.L7)((0,${match[3]}.WT)(${selector},${args}))` }));
+  const getters = [...directGetters, ...memoGetters];
   if (getters.length !== 1) return null;
+  const readStore = getters[0].read;
   const hook = source.indexOf("let{createPendingWorktree:", start);
   if (hook < 0 || hook >= submitAt) return null;
 
@@ -100,9 +110,9 @@ function patchComposerModule(module, selectors) {
   const submitTail = source.slice(submitAt, root.index);
   const submitEnd = new RegExp(`,(${escape(cache)}\\[(\\d+)\\]=${escape(submitValue)})\\):${escape(submitValue)}=${escape(cache)}\\[\\2\\]`).exec(submitTail);
   if (!submitEnd) return null;
-  const binding = `let codexLinuxAcpLocalProject=(0,${getters[0][2]}._U)(${requireAlias}(${JSON.stringify(selectors.projectModule)}).${selectors.projectExport},{selectedProject:${projects[0]},useScopedProject:${task}!=null}).activeLocalProjectCwd,` +
-    `codexLinuxAcpTaskCwd=(0,${getters[0][2]}._U)(${requireAlias}(${JSON.stringify(selectors.cwdModule)}).${selectors.cwdExport},${task}),` +
-    `codexLinuxAcpWorkspaceKind=(0,${getters[0][2]}._U)(${requireAlias}(${JSON.stringify(selectors.cwdModule)}).${selectors.workspaceKindExport},${task}),` +
+  const binding = `let codexLinuxAcpLocalProject=${readStore(`${requireAlias}(${JSON.stringify(selectors.projectModule)}).${selectors.projectExport}`, `{selectedProject:${projects[0]},useScopedProject:${task}!=null}`)}.activeLocalProjectCwd,` +
+    `codexLinuxAcpTaskCwd=${readStore(`${requireAlias}(${JSON.stringify(selectors.cwdModule)}).${selectors.cwdExport}`, task)},` +
+    `codexLinuxAcpWorkspaceKind=${readStore(`${requireAlias}(${JSON.stringify(selectors.cwdModule)}).${selectors.workspaceKindExport}`, task)},` +
     `codexLinuxAcpProjectScope=${host}==="local"&&${task}!=null?` +
     `(codexLinuxAcpWorkspaceKind==="project"||codexLinuxAcpWorkspaceKind==="projectless"?codexLinuxAcpWorkspaceKind:"pending"):null,` +
     `codexLinuxAcpProjectRoot=${host}==="local"?(${task}!=null?(codexLinuxAcpProjectScope==="project"?codexLinuxAcpTaskCwd:null):` +

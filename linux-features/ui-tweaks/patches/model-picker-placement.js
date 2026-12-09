@@ -280,7 +280,8 @@ const MEMBER_EXPR = "[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*";
 const SHARED_OWNER_PREFIX =
   `\\.${JS_IDENT},\\{submenuLabel:${MEMBER_EXPR},submenuAriaLabel:${MEMBER_EXPR},` +
   `submenuIcon:${MEMBER_EXPR},submenuTriggerRef:${MEMBER_EXPR},guide:${MEMBER_EXPR},` +
-  `align:${MEMBER_EXPR},` +
+  // Official 26.1204 passes an explicit side offset after the alignment.
+  `align:${MEMBER_EXPR},(?:sideOffset:${MEMBER_EXPR},)?` +
   `contentClassName:${MEMBER_EXPR},contentRef:${MEMBER_EXPR},` +
   `portalContainer:${MEMBER_EXPR},contentStyle:${MEMBER_EXPR},disabled:${MEMBER_EXPR},` +
   `open:${MEMBER_EXPR},triggerButton:${MEMBER_EXPR},onCloseAutoFocus:${MEMBER_EXPR},` +

@@ -43,11 +43,17 @@ function requestClient(module, patched) {
       !hasPostContract(module.body, open, close) ||
       !module.body.slice(open, close).includes("static getInstance(")) return null;
   const client = clientClass[1];
-  const exportOpening = `{${requireParam}.d(${exportsParam},{`;
-  if (!module.body.startsWith(exportOpening) || !new RegExp(
+  // The module's export call opens its body in 26.1201 and closes it in
+  // 26.1204; either way it must be the single top-level export call.
+  const exportCall = `${requireParam}.d(${exportsParam},{`;
+  const exportCalls = [];
+  for (let at = module.body.indexOf(exportCall); at >= 0; at = module.body.indexOf(exportCall, at + 1)) {
+    if (braceDepthAt(module.body, 0, at) === 1) exportCalls.push(at);
+  }
+  if (exportCalls.length !== 1 || !new RegExp(
     `[,{]${ID}:\\(\\)=>${escape(client)}(?=[,}])`,
   ).test(module.body)) return null;
-  return { module, guard, client, exportOpening };
+  return { module, guard, client, exportOpening: exportCall, exportAt: exportCalls[0] };
 }
 
 function requestSource(client) {
@@ -74,13 +80,14 @@ function adaptRspackIpcRequest(source, assetName) {
       !source.includes('dispatchMessage("cancel-fetch"')) return null;
   const candidates = rspackModules(source).map(module => requestClient(module, false)).filter(Boolean);
   if (candidates.length !== 1) return null;
-  const { module, guard, client, exportOpening } = candidates[0];
+  const { module, guard, client, exportOpening, exportAt } = candidates[0];
   if (module.body.includes(REQUEST_EXPORT)) return null;
   const [, , url] = guard;
   const ipcGuard = guard[0].replace(`!==${url})`,
     () => `!==${url}${extensionRoute(url)})`);
-  const body = module.body.replace(guard[0], () => ipcGuard)
-    .replace(exportOpening, () => `${exportOpening}${REQUEST_EXPORT}:()=>${REQUEST_EXPORT},`);
+  const exported = module.body.slice(0, exportAt + exportOpening.length) +
+    `${REQUEST_EXPORT}:()=>${REQUEST_EXPORT},` + module.body.slice(exportAt + exportOpening.length);
+  const body = exported.replace(guard[0], () => ipcGuard);
   const patched = source.slice(0, module.start) + body.slice(0, -1) + ";" + requestSource(client) + "}" + source.slice(module.end);
   validateChunkSyntax(patched, assetName);
   return { source: patched, moduleId: module.id, exportName: REQUEST_EXPORT };

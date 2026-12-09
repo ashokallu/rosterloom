@@ -119,14 +119,18 @@ closure require explicit owner authority or a separately adopted bounded rule;
 copying this directory is not that permission. No document grants writes,
 provider prompts, commits, builds, installation, restart or cleanup.
 
-`config.jsonc` holds shared role choices. `local.jsonc` is an optional ignored
-whole-role override. Catalog files are local references, not admission proofs.
+`config.jsonc` holds shared seats and reuse choices. `local.jsonc` is an optional
+ignored override for those choices. Set quorum, width, Maximum at once
+(`parallel-agents`) and Workhorse `auto-writes` in `config/role-policy.jsonc`.
+Project favourites store choices and role assignments and use the destination
+project's role policy. Old limit fields in the roster, override, or favourite
+are ignored. Catalog files are local references, not admission proofs.
 Run the loaded skill's `scripts/council-config.mjs --check <project-root>` after
 an intentional edit; declaration validation is not live runtime acceptance.
 
 Plugin and package updates leave the project council in place. For an existing
 council, follow the [documented refresh command](ACP-INSTALL.md#tested-versions)
-to add a missing `config.jsonc.example`. The refresh preserves your configs
-and any existing example. The owner may edit role instructions and their
+to add a missing `config.jsonc.example` or `config/role-policy.jsonc`. The refresh
+preserves the roster, policy, local overrides, and any existing example. The owner may edit role instructions and their
 frontmatter freely. Agents use the project files; they never read packaged role
 templates or compare project files with them.

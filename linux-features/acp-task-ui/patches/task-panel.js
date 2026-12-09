@@ -4,7 +4,7 @@
 // conversation page bundle.
 
 const { recordStrategy } = require("../../../scripts/patches/strategy-telemetry.js");
-const { findRspackLocalToolbar, LOCAL_SUMMARY_ACTION } = require("../../../scripts/patches/lib/rspack-local-toolbar.js");
+const { findRspackLocalToolbar, hasLocalPageAnchor, LOCAL_SUMMARY_ACTION } = require("../../../scripts/patches/lib/rspack-local-toolbar.js");
 const { rspackModules } = require("../../../scripts/patches/lib/rspack-modules.js");
 const { PATCH_MARKER, SHARE_ANCHOR, RSPACK_SHARE_ANCHOR, MAX_PROPS_SCAN, countOccurrences } = require("./markers.js");
 const { rendererSource } = require("../renderer/source.js");
@@ -177,7 +177,7 @@ function applyAcpTaskUiPatch(source) {
   }
 
   var hasLayoutContract =
-    source.includes("MainContentLayout") &&
+    hasLocalPageAnchor(source) &&
     source.includes("onOpenSubagentsPanel") &&
     source.includes("conversationId");
   if (!hasLayoutContract) {

@@ -7,12 +7,12 @@ import path from 'node:path';
 // The maintainer build, council inventory and launch adapters share these
 // tested versions. A runtime may report drift without blocking admission.
 export const TESTED_ACP_VERSIONS = Object.freeze({
-  agy: Object.freeze({ cli: '1.5.26', server: '1.5.2' }),
-  'claude-code': Object.freeze({ adapter: '0.115.1', cli: '2.1.339' }),
-  'codex-acp': Object.freeze({ adapter: '2.13.0', cli: '0.174.0' }),
+  agy: Object.freeze({ cli: '1.5.27', server: '1.5.2' }),
+  'claude-code': Object.freeze({ adapter: '0.116.0', cli: '2.1.340' }),
+  'codex-acp': Object.freeze({ adapter: '2.13.0', cli: '0.175.0' }),
   muse: Object.freeze({ adapter: '1.4.28', cli: '1.4.28' }),
-  opencode: Object.freeze({ cli: '2.4.6' }),
-  mcode: Object.freeze({ cli: '0.8.5' }),
+  opencode: Object.freeze({ cli: '2.5.0' }),
+  mcode: Object.freeze({ cli: '0.8.7' }),
   deepseek: Object.freeze({ cli: '0.2.2-rc.5' }),
 });
 

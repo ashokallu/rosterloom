@@ -1,7 +1,7 @@
 "use strict";
 
 const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
-const { findRspackLocalToolbar } = require("../../scripts/patches/lib/rspack-local-toolbar.js");
+const { findRspackLocalToolbar, hasLocalPageAnchor } = require("../../scripts/patches/lib/rspack-local-toolbar.js");
 const MARKER = "codexLinuxTaskListHeaderV1";
 const identifier = "[A-Za-z_$][\\w$]*";
 const dotted = identifier + "(?:\\." + identifier + ")*";
@@ -9,7 +9,7 @@ const dotted = identifier + "(?:\\." + identifier + ")*";
 // Reuse the already-installed ACP action when present; otherwise locate the
 // upstream task Share action with the same task-view and gate checks.
 function patchTaskHeader(source) {
-  if (typeof source !== "string" || !source.includes("MainContentLayout") ||
+  if (typeof source !== "string" || !hasLocalPageAnchor(source) ||
       !source.includes("onOpenSubagentsPanel") || !source.includes("conversationId")) return null;
   if (source.includes(MARKER)) return { source, changed: 0 };
   const acp = new RegExp(`\\(0,(${identifier})\\.jsx\\)\\(globalThis\\.__codexLinuxAcpTaskUi\\.Entry,\\{conversationId:(${identifier}),jsx:\\1\\.jsx,HeaderAction:(${dotted})\\.HeaderAction(?:,hideLegacyEntry:true)?\\}\\)`, "g");

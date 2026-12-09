@@ -53,8 +53,13 @@ may reject requests at runtime.
 node --test linux-features/api-key-model-visibility/test.js
 ```
 
-The fixture contains the per-model helper from the current signed upstream
-bundle, including its configured-catalog and API-key Daybreak gates. The patch
-records `upstream`, `already-applied`, or `none` only after checking the complete
-helper contract. Missing, ambiguous, forged-marker, and drifted contracts reject
-an enabled build; the retired query-name string is not used for drift detection.
+The fixtures contain the per-model helper from the signed upstream bundles. The
+26.1201 helper carries the configured-catalog, allowlist and API-key Daybreak
+gates and is patched. The 26.1204 helper dropped the desktop allowlist
+(`availableModels`, `hasConfiguredModelCatalog`, `isCustomModelProvider` and
+`useHiddenModels` are gone), so API-key hosts already see every non-hidden CLI
+model; an exact match of that helper body is recorded as `upstream-native` and
+the chunk stays byte-identical. The patch records `upstream`, `upstream-native`,
+`already-applied`, or `none` only after checking the complete helper contract.
+Missing, ambiguous, forged-marker, and drifted contracts reject an enabled
+build; the retired query-name string is not used for drift detection.

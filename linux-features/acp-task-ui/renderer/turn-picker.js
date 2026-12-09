@@ -450,6 +450,7 @@ function acpTurnPickerFactory() {
   var inventoryLastObservedAt = 0;
   var inventoryInFlight = null;
   var inventoryTimer = null;
+  var projectConfigTimer = null;
   var compositeWarmTimer = null;
   var compositeLastAttemptAt = new Map();
   var compositeUnofferedAttempts = new Map();
@@ -2013,6 +2014,7 @@ function acpTurnPickerFactory() {
   // role settings, a newer council load and Reset.
   function projectFavouriteDraft(state) {
     return JSON.stringify([councilDraftSignature(state), draftAccessSignature(state), state.councilPreferences || null,
+      Array.from(state.writePreferences || []),
       state.councilLoadSeq || 0, state.councilResetEpoch]);
   }
   async function projectFavouriteAgentStates(state, host, root) {
@@ -2029,7 +2031,7 @@ function acpTurnPickerFactory() {
   }
   // Omit agents this project does not enable. A role that loses every explicit
   // member is off unless Main owns it. The saved file is not rewritten.
-  function enabledProjectFavourite(saved, states) {
+  function enabledProjectFavourite(saved, states, portable, currentPreferences) {
     var skipped = new Set();
     function enabled(kind) {
       if (!states || states[kind] === "enabled") return true;
@@ -2038,22 +2040,46 @@ function acpTurnPickerFactory() {
     }
     var configs = saved.configs.filter(function (pair) { return enabled(pair[0]); });
     var preferences = saved.preferences ? JSON.parse(JSON.stringify(saved.preferences)) : null;
+    if (portable && preferences) {
+      // A favourite supplies role choices. The project supplies numeric limits.
+      var active = preferences.enabledRoles;
+      if (!active) {
+        var selected = COUNCIL_ROLES.filter(function (entry) {
+          return preferences.selectedMembers?.[entry[0]]?.length;
+        });
+        active = (selected.length ? selected : COUNCIL_ROLES.filter(function (entry) {
+          return currentPreferences?.parallelAgents?.[entry[0]] > 0;
+        })).map(function (entry) { return entry[0]; });
+      }
+      preferences.enabledRoles = Array.from(new Set(active.concat(preferences.mainRoles || [])));
+    }
     var members = preferences && preferences.selectedMembers;
     if (members) COUNCIL_ROLES.forEach(function (entry) {
       var role = entry[0];
       if (!members[role]?.length) return;
       members[role] = members[role].filter(function (member) { return enabled(member.kind); });
-      if (!members[role].length && !(preferences.mainRoles || []).includes(role)) preferences.parallelAgents[role] = 0;
+      if (!members[role].length && !(preferences.mainRoles || []).includes(role)) {
+        if (portable) preferences.enabledRoles = preferences.enabledRoles.filter(function (name) { return name !== role; });
+        else preferences.parallelAgents[role] = 0;
+      }
     });
     return { configs: configs, preferences: preferences, skipped: Array.from(skipped) };
   }
-  async function useProjectFavourite(state, key, save) {
+  async function useProjectFavourite(state, key, save, liveUpdate) {
     var host = bridge(), root = state.projectRoot;
     if (!root || !host || typeof host.projectCouncilFavourite !== "function" || state.projectFavouriteBusy) return;
     var settings = save ? savedTurnSettings(state) : null;
     var preset = save ? { version: 1, configs: configsWithAccess(state, Array.from(state.selected, function (kind) {
       return [kind, state.configs.get(kind)];
-    })), preferences: settings ? settings.preferences : null } : undefined;
+    })), preferences: settings ? {
+      version: 1,
+      enabledRoles: COUNCIL_ROLES.filter(function (entry) {
+        return settings.preferences.parallelAgents[entry[0]] > 0;
+      }).map(function (entry) { return entry[0]; }),
+      mainRoles: settings.preferences.mainRoles,
+      selectedMembers: settings.preferences.selectedMembers,
+      newPlanningTask: settings.preferences.newPlanningTask,
+    } : null } : undefined;
     state.projectFavouriteBusy = true;
     render(key);
     var originalDraft = projectFavouriteDraft(state);
@@ -2063,6 +2089,7 @@ function acpTurnPickerFactory() {
       if (stateFor(key) !== state || state.projectRoot !== root) return;
       if (!reply || reply.error) throw new Error(reply?.error || "Project favourite is unavailable");
       if (reply.canceled) return;
+      if (liveUpdate && reply.preset === null) throw new Error("The project favourite was removed. Your draft was kept.");
       if (save) {
         state.note = "Project favourite saved to .codex-council/config/favourite-council-config.jsonc.";
         state.noteTone = "success";
@@ -2080,7 +2107,8 @@ function acpTurnPickerFactory() {
         state.note = "No favourite council has been saved.";
         state.noteTone = "warning";
       } else {
-        var saved = enabledProjectFavourite(source, states), rows = catalog(state).rows;
+        var saved = enabledProjectFavourite(source, states, !fallback, state.councilPreferences);
+        var rows = catalog(state).rows;
         var label = fallback ? "favourite" : "project favourite";
         var skipped = saved.skipped.map(function (kind) {
           return rows.find(function (row) { return row.kind === kind; })?.label || kind;
@@ -2092,14 +2120,22 @@ function acpTurnPickerFactory() {
         }
         // The Desktop favourite keeps its own settings scope, so another
         // project's role settings are still not applied here.
-        var settings = !saved.preferences ? null : fallback
+        var settings = fallback && saved.preferences
           ? Object.assign({}, fallback.turnSettings, { preferences: saved.preferences })
-          : { projectRoot: root, preferences: saved.preferences };
+          : null;
         var restored = normalizedPreset({ savedAt: Date.now(), selected: saved.configs.map(function (pair) { return pair[0]; }),
           configs: saved.configs, turnSettings: settings }, false);
         if (!restored) throw new Error((fallback ? "Desktop" : "Project") + " favourite contains invalid choices or role settings");
+        if (!fallback) restored.projectPreferences = saved.preferences;
         if (skipped) restored.skippedNote = " Skipped agents not enabled here: " + skipped + ".";
-        fillPreset(state, key, label, restored);
+        fillPreset(state, key, label, restored, liveUpdate);
+        if (!fallback) {
+          var filledChoices = councilDraftSignature(state);
+          if (state.presetSettingsPromise) await state.presetSettingsPromise;
+          if (state.projectRoot === root && !state.presetSettingsError && state.noteTone !== "error" &&
+              filledChoices === councilDraftSignature(state))
+            rememberProjectConfigSource(state, "favourite");
+        }
       }
     } catch (error) {
       if (stateFor(key) !== state || state.projectRoot !== root) return;
@@ -2165,7 +2201,7 @@ function acpTurnPickerFactory() {
         preferences.parallelAgents[role] = 0;
     });
   }
-  function fillPreset(state, key, kind, savedPreset) {
+  function fillPreset(state, key, kind, savedPreset, liveUpdate) {
     var preset = savedPreset || readPreset(kind);
     if (!preset) return;
     var overflow = preset.configs.find(function (pair) { return choiceCount(pair[1]) > MAX_COUNCIL_CHOICES; });
@@ -2175,8 +2211,20 @@ function acpTurnPickerFactory() {
       state.noteTone = "error";
       render(key); return;
     }
+    var currentAccess = liveUpdate && splitChoiceAccess(configsWithAccess(state, Array.from(state.configs))).declared;
+    state.projectConfigSource = null;
     state.selected = new Set(preset.selected);
     var stored = splitChoiceAccess(preset.configs);
+    var heldAccess = [];
+    if (currentAccess) for (var [tuple, access] of stored.declared) {
+      if (access.mode === "sandboxed" && access.target === "read-only") continue;
+      var prior = currentAccess.get(tuple);
+      if (prior?.mode === access.mode && prior.target === access.target) continue;
+      stored.declared.delete(tuple);
+      heldAccess.push(tuple);
+    }
+    if (heldAccess.length) preset.skippedNote = (preset.skippedNote || "") +
+      " Use favourite to review changed write or full-host access.";
     state.configs = new Map(stored.configs);
     state.projectCouncilSignature = null;
     state.projectWriteDefaults = null;
@@ -2191,7 +2239,7 @@ function acpTurnPickerFactory() {
     state.deepSeekTeamworkChoices.clear();
     if (state.writePreferences) state.writePreferences.clear();
     applyChoiceAccess(state, stored.declared);
-    holdChoiceAccess(state, Array.from(stored.unsupported.keys()));
+    holdChoiceAccess(state, Array.from(stored.unsupported.keys()).concat(heldAccess));
     var unsupportedNote = stored.unsupported.size
       ? " Saved access needs a reasoning effort, so it was not applied to " +
         Array.from(stored.unsupported.values()).join(", ") + ". Choose an effort, then set access." : "";
@@ -2205,13 +2253,14 @@ function acpTurnPickerFactory() {
     if (preset.turnSettings && state.projectRoot &&
         savedProjectScopeIn(preset.turnSettings) === projectScopeOf(state.projectRoot))
       preset.turnSettings.projectRoot = state.projectRoot;
-    if (preset.turnSettings && state.projectRoot &&
+    if ((preset.turnSettings || preset.projectPreferences) && state.projectRoot &&
         !(state.councilPresenceRoot === state.projectRoot && state.councilPresence === false)) {
       var expectedDraft = councilDraftSignature(state), expectedRoot = state.projectRoot, timeout;
       var host = bridge();
       state.presetSettingsPromise = Promise.race([
         Promise.resolve().then(function () {
-          if (preset.turnSettings.projectRoot !== expectedRoot || !host || typeof host.loadCouncilDefaults !== "function")
+          if ((preset.turnSettings && preset.turnSettings.projectRoot !== expectedRoot) ||
+              !host || typeof host.loadCouncilDefaults !== "function")
             throw new Error("Saved role settings need the same project and a current policy check");
           return host.loadCouncilDefaults({ projectRoot: expectedRoot });
         }),
@@ -2219,31 +2268,36 @@ function acpTurnPickerFactory() {
       ]).then(function (result) {
         if (state.presetSettingsSeq !== settingsSeq || state.projectRoot !== expectedRoot) return;
         if (councilDraftSignature(state) !== expectedDraft) throw new Error("Draft changed during saved role policy check; load project council again");
-        // The project favourite file travels between projects and branches, so
-        // its revision only records where it was saved. Bind its choices to
-        // this project's current policy; Send rechecks that revision.
-        var portable = kind === "project favourite";
-        if (!result || result.loaded !== true || !result.turnPolicy ||
-            (!portable && result.turnPolicy.revision !== preset.turnSettings.preferences.revision))
-          throw new Error("Saved role policy changed; load project council and review this draft");
+        var portable = preset.projectPreferences;
+        if (result?.loaded !== true)
+          throw new Error(result?.error ? "Unable to load project council. " + result.error : "Desktop could not load the project council");
+        if (!validCouncilTurnPolicy(result.turnPolicy))
+          throw new Error("Desktop could not verify the project role policy. Use Load project council to refresh the settings");
+        if (!portable && result.turnPolicy.revision !== preset.turnSettings.preferences.revision)
+          throw new Error("The saved council uses a different role policy. Use Load project council to apply the current settings");
         setProjectRoleDefaults(state, result);
-        var preferences = JSON.parse(JSON.stringify(preset.turnSettings.preferences)), lowered = [];
-        if (!state.turnPolicy || !COUNCIL_ROLES.every(function (role) {
-          var count = preferences.parallelAgents[role[0]], limit = state.turnPolicy.roles[role[0]].parallelAgents;
-          if (!portable) return count <= limit;
-          // The host lets a Main-owned role keep one seat.
-          if ((preferences.mainRoles || []).includes(role[0])) limit = Math.max(1, limit);
-          if (count > limit) {
-            preferences.parallelAgents[role[0]] = limit;
-            lowered.push(role[1] + " " + count + " to " + limit);
-          }
-          return true;
-        })) throw new Error("Saved role counts exceed current project limits");
-        if (portable) preferences.revision = state.turnPolicy.revision;
+        var preferences;
+        if (portable) {
+          preferences = {
+            version: 1, revision: state.turnPolicy.revision,
+            mainRoles: portable.mainRoles, selectedMembers: portable.selectedMembers,
+            newPlanningTask: portable.newPlanningTask === true,
+            rankWorkhorses: false,
+            parallelAgents: Object.fromEntries(COUNCIL_ROLES.map(function (entry) {
+              var role = entry[0];
+              return [role, portable.enabledRoles.includes(role) ? state.turnPolicy.roles[role].parallelAgents : 0];
+            })),
+          };
+        } else {
+          preferences = JSON.parse(JSON.stringify(preset.turnSettings.preferences));
+          if (!COUNCIL_ROLES.every(function (entry) {
+            var role = entry[0];
+            return preferences.parallelAgents[role] <= state.turnPolicy.roles[role].parallelAgents;
+          })) throw new Error("Saved role counts exceed current project limits");
+        }
         state.councilPreferences = preferences;
         normalizeCouncilPreferences(state, catalog(state).rows);
         state.note = "Restored models and verified role settings. " +
-          (lowered.length ? "Lowered to this project's limits: " + lowered.join(", ") + ". " : "") +
           (stored.declared.size ? accessLoadNote(stored.declared).trim() : "Write consent remains off.") +
           (preset.skippedNote || "");
         state.noteTone = "success";
@@ -2251,7 +2305,7 @@ function acpTurnPickerFactory() {
         if (state.presetSettingsSeq !== settingsSeq || state.projectRoot !== expectedRoot) return;
         state.presetSettingsError = error.message;
         state.turnPolicy = null; state.councilPreferences = null;
-    resetRoleScope(state);
+        resetRoleScope(state);
         state.note = error.message + ". Saved models remain; no access was granted.";
         state.noteTone = "error";
       }).finally(function () {
@@ -3183,10 +3237,10 @@ function acpTurnPickerFactory() {
       addCopyRow(files, "code", file, "Copy path", "council-help-copy-file-" + focusSuffix,
         "Copy path for " + file);
     }
-    addFileRow(".codex-council/config.jsonc",
-      "config.jsonc is the editable council configuration: each role\u2019s seats pick an agent, model and reasoning effort, " +
-      "and width, quorum and parallel-agents set capacity. \u201cSet up a project council\u201d creates it; " +
-      "\u201cValidate council settings\u201d checks edits.", "config");
+    addFileRow(".codex-council/config/config.jsonc",
+      "Choose each role's agents, models and reasoning effort.", "config");
+    addFileRow(".codex-council/config/role-policy.jsonc",
+      "Set quorum, width, parallel agents and automatic Workhorse write selection for this project.", "role-policy");
     addFileRow(".codex-council/config.jsonc.example",
       "config.jsonc.example is the starter configuration kept for reference. " +
       "\u201cRefresh the ACP install guide\u201d restores it when it is missing.", "example");
@@ -3676,6 +3730,140 @@ function acpTurnPickerFactory() {
       return state && state.selected.size && Array.from(state.nodes).some(function (node) { return node.isConnected; });
     });
   }
+  function projectConfigVisible(key, state) {
+    return acpIsEnabled(key) && state?.projectRoot && !state.projectContextPending &&
+      document.visibilityState !== "hidden" && Array.from(state.nodes).some(function (node) {
+        return node.isConnected && (state.openByNode?.get(node) ?? state.councilOpen) === true;
+      });
+  }
+  function rememberProjectConfigSource(state, kind) {
+    state.projectConfigSource = { kind: kind, root: state.projectRoot, draft: projectFavouriteDraft(state) };
+  }
+  function retireProjectWriteDefaults(state, previous, current) {
+    for (var tuple of previous || []) {
+      if (current?.has(tuple) || state.projectWriteOverrides?.has(tuple)) continue;
+      state.nativeWrites?.delete(tuple);
+      state.writePreferences?.delete(tuple);
+    }
+  }
+  function applyLiveCouncilPolicy(state, result) {
+    var previous = state.turnPolicy, preferences = state.councilPreferences;
+    if (state.projectWriteRoot === state.projectRoot) {
+      var oldWrites = state.projectWriteDefaults;
+      setProjectWriteDefaults(state, result, true);
+      retireProjectWriteDefaults(state, oldWrites, state.projectWriteDefaults);
+    } else {
+      setProjectRoleDefaults(state, result);
+    }
+    if (!previous || !preferences) {
+      for (var [role] of COUNCIL_ROLES) {
+        state.councilPreferences.parallelAgents[role] = 0;
+        state.councilPreferences.selectedMembers[role] = [];
+      }
+      return;
+    }
+    if (previous.revision === state.turnPolicy.revision) return;
+    var parallel = Object.fromEntries(COUNCIL_ROLES.map(function (entry) {
+      var role = entry[0], count = preferences.parallelAgents[role];
+      var next = state.turnPolicy.roles[role].parallelAgents;
+      return [role, count === previous.roles[role].parallelAgents ? next : Math.min(count, next)];
+    }));
+    state.councilPreferences = Object.assign({}, preferences, { revision: state.turnPolicy.revision, parallelAgents: parallel });
+    normalizeCouncilPreferences(state, catalog(state).rows);
+  }
+  async function refreshProjectConfig(key, state, host) {
+    var root = state.projectRoot;
+    function available() {
+      return state.projectRoot === root && projectConfigVisible(key, state) && !state.submitting &&
+        !state.loadingCouncil && !state.projectFavouriteBusy && !state.presetSettingsPromise;
+    }
+    if (!available() || state.projectConfigProbe === root) return;
+    state.projectConfigProbe = root;
+    try {
+      var status = await host.projectCouncilPresence({ projectRoot: root, checkFiles: true });
+      if (!available() || !status || (status.present !== false && !status.councilFiles)) return;
+      var prior = state.projectConfigSnapshot;
+      if (prior?.root !== root) prior = null;
+      var files = status.councilFiles;
+      if (prior && prior.present === status.present &&
+          prior.files?.roster === files?.roster && prior.files?.policy === files?.policy &&
+          prior.files?.favourite === files?.favourite) return;
+      if (!status.present) {
+        state.projectConfigSnapshot = { root: root, present: false };
+        if (prior?.present) {
+          state.councilPresenceRoot = root; state.councilPresence = false;
+          discardMissingCouncilSettings(state);
+          retireProjectWriteDefaults(state, state.projectWriteDefaults, null);
+          state.projectWriteDefaults = null; state.projectWriteRoot = null;
+          render(key); signal();
+        }
+        return;
+      }
+      var source = state.projectConfigSource;
+      function follows(kind) {
+        return source?.kind === kind && source.root === root && source.draft === projectFavouriteDraft(state);
+      }
+      if (prior?.files && prior.files.favourite !== files.favourite && follows("favourite")) {
+        state.projectConfigSnapshot = { root: root, present: true, files: files };
+        await useProjectFavourite(state, key, false, true);
+        return;
+      }
+      if (prior?.files && prior.files.roster === files.roster && prior.files.policy === files.policy) {
+        state.projectConfigSnapshot = { root: root, present: true, files: files };
+        return;
+      }
+      var result = await host.loadCouncilDefaults({ projectRoot: root });
+      if (!available()) return;
+      state.projectConfigSnapshot = { root: root, present: true, files: files };
+      if (result?.loaded !== true || !validCouncilTurnPolicy(result.turnPolicy))
+        throw new Error(result?.error || "Desktop could not verify the project role policy");
+      state.councilPresenceRoot = root; state.councilPresence = true; state.councilPresenceError = false;
+      if (prior?.files && prior.files.roster !== files.roster && follows("project")) {
+        await loadProjectCouncil(key, false, true, result);
+        return;
+      }
+      var followed = follows("project") || follows("favourite");
+      applyLiveCouncilPolicy(state, result);
+      if (followed) rememberProjectConfigSource(state, source.kind);
+      if (state.projectConfigNotice && state.note === state.projectConfigNotice) {
+        state.note = ""; state.noteTone = "neutral";
+      }
+      state.projectConfigNotice = null;
+      render(key); signal();
+    } catch (error) {
+      if (!available()) return;
+      state.projectConfigNotice = "Unable to refresh project council. " + error.message;
+      state.note = state.projectConfigNotice;
+      state.noteTone = "error";
+      render(key); signal();
+    } finally {
+      if (state.projectConfigProbe === root) state.projectConfigProbe = null;
+    }
+  }
+  function scheduleProjectConfigRefresh() {
+    var host = bridge();
+    function states() {
+      return Array.from(taskDrafts.entries()).concat(homeNodes.size ? [[NEW_CHAT_DRAFT_KEY, drafts.get(NEW_CHAT_DRAFT_KEY)]] : []);
+    }
+    var active = typeof document !== "undefined" && host && typeof host.projectCouncilPresence === "function" &&
+      typeof host.loadCouncilDefaults === "function" && states().some(function (entry) {
+        return projectConfigVisible(entry[0], entry[1]);
+      });
+    if (!active) {
+      if (projectConfigTimer !== null) clearTimeout(projectConfigTimer);
+      projectConfigTimer = null;
+      return;
+    }
+    if (projectConfigTimer !== null) return;
+    projectConfigTimer = setTimeout(function () {
+      projectConfigTimer = null;
+      for (var [key, state] of states()) {
+        if (projectConfigVisible(key, state)) void refreshProjectConfig(key, state, host);
+      }
+      scheduleProjectConfigRefresh();
+    }, 1500);
+    projectConfigTimer?.unref?.();
+  }
   function inventoryFreshMs() {
     var states = Array.from(taskDrafts.values()).concat(Array.from(homeNodes).length ? [drafts.get(NEW_CHAT_DRAFT_KEY)] : []);
     return states.some(function (state) {
@@ -3715,6 +3903,7 @@ function acpTurnPickerFactory() {
     });
   }
   function scheduleInventoryRefresh() {
+    scheduleProjectConfigRefresh();
     if (inventoryTimer !== null) { clearTimeout(inventoryTimer); inventoryTimer = null; }
     if (!acpIsEnabled()) {
       if (compositeWarmTimer !== null) { clearTimeout(compositeWarmTimer); compositeWarmTimer = null; }
@@ -4446,10 +4635,10 @@ function acpTurnPickerFactory() {
     state.optionalRoleSettingsPromise = explicit ? null : state.presetSettingsPromise;
     render(key); signal();
   }
-  function loadProjectCouncil(key, automatic, refreshRetry) {
+  function loadProjectCouncil(key, automatic, refreshRetry, liveResult) {
     var state = stateFor(key), host = bridge();
     if (state.loadingCouncil) return;
-    if (!automatic) activateAgentProject(state, host);
+    if (!automatic && !liveResult) activateAgentProject(state, host);
     state.presetSettingsSeq = (state.presetSettingsSeq || 0) + 1;
     state.presetSettingsPromise = null; state.presetSettingsError = null;
     if (!automatic) state.pendingCustomRoleSettings = false;
@@ -4471,6 +4660,7 @@ function acpTurnPickerFactory() {
     var requestedProjectRoot = state.projectRoot;
     var loadSeq = state.councilLoadSeq = (state.councilLoadSeq || 0) + 1;
     state.councilLoadDraft = councilDraftSignature(state);
+    var liveDraft = liveResult && projectFavouriteDraft(state);
     state.councilLoadInvalidated = false;
     state.councilStartupPending = false;
     var active = true, deadline, expireLoad, cancelLoad, automaticIntent = false, waitingInventory = null, waitingModels = null,
@@ -4480,6 +4670,8 @@ function acpTurnPickerFactory() {
       if (state.projectContextPending || state.projectRoot !== requestedProjectRoot) throw new Error("the task project changed while its council was loading; load the current project council again");
       if (state.councilLoadInvalidated || state.councilLoadDraft !== councilDraftSignature(state))
         throw new Error("your council choices changed while loading; load again to replace them");
+      if (liveDraft && liveDraft !== projectFavouriteDraft(state))
+        throw new Error("Your council draft changed while refreshing. Current choices were kept");
     }
     state.loadingCouncil = true;
     state.councilLoadWarnings = null;
@@ -4487,7 +4679,7 @@ function acpTurnPickerFactory() {
     render(key);
     signal();
     state.councilLoadPromise = Promise.race([Promise.resolve().then(function () {
-      return host.loadCouncilDefaults({ projectRoot: requestedProjectRoot });
+      return liveResult || host.loadCouncilDefaults({ projectRoot: requestedProjectRoot });
     }).then(async function (result) {
       assertCurrentLoad();
       if (state.projectRoot !== requestedProjectRoot) {
@@ -4501,7 +4693,7 @@ function acpTurnPickerFactory() {
       automaticIntent = result.autoWorkhorseWrites === true;
       var defaults = result.defaults;
       if (defaults.length > 64) throw new Error("project council exceeds 64 model/effort pairs");
-      if (!defaults.length) throw new Error("The project council config.jsonc defines no agent seats");
+      if (!defaults.length && !liveResult) throw new Error("The project council config.jsonc defines no agent seats");
       var seen = new Map();
       for (var i = 0; i < defaults.length; i++) {
         var item = defaults[i];
@@ -4520,7 +4712,7 @@ function acpTurnPickerFactory() {
       });
       if (defaults.length > 64) throw new Error("project council exceeds 64 model/effort pairs");
       // An explicit inventory check owns availability until it settles.
-      if ((host.agentInventoryPending === true || host.agentInventoryReady === false) &&
+      if (!liveResult && (host.agentInventoryPending === true || host.agentInventoryReady === false) &&
           typeof host.refreshEligibleAgents === "function") {
         waitingInventory = host.refreshEligibleAgents({ waitForCompletion: true });
         await waitingInventory;
@@ -4531,12 +4723,13 @@ function acpTurnPickerFactory() {
         clearTimeout(deadline);
         deadline = setTimeout(expireLoad, 90000);
       }
-      else if (inventoryInFlight) await inventoryInFlight;
+      else if (!liveResult && inventoryInFlight) await inventoryInFlight;
       assertCurrentLoad();
       var before = catalog(state);
       var discoveryFailures = new Map();
       var discoveryKinds = new Set();
       var needsDiscovery = defaults.filter(function (item) {
+        if (liveResult) return false;
         var row = before.rows.find(function (agent) { return agent.kind === item.kind; });
         if (!row || row.eligible || !needsModelDiscovery(row) || discoveryKinds.has(item.kind)) return false;
         // A timed-out runtime check is not a missing model catalog. Keep the
@@ -4628,7 +4821,7 @@ function acpTurnPickerFactory() {
         return choice.kind + " / " + choice.modelId +
           ": access needs a reasoning effort, so it was not applied; choose an effort, then set access";
       }));
-      if (!selected.size) throw new Error("no configured choices are currently available. " + state.councilLoadWarnings.join("; "));
+      if (!selected.size && (defaults.length || !liveResult)) throw new Error("no configured choices are currently available. " + state.councilLoadWarnings.join("; "));
       // Every successful click replaces the draft with the latest project
       // declaration. Manual overrides remain possible, and clicking this
       // button again deliberately resets those overrides.
@@ -4688,6 +4881,7 @@ function acpTurnPickerFactory() {
         (conflicts.length ? " " + conflicts.length + " choice(s) have conflicting access across roles." : "") +
         (unsupported.length ? " " + unsupported.length + " choice(s) have access that needs a reasoning effort." : "");
       state.noteTone = skipped.length || conflicts.length || unsupported.length || heldAccess ? "warning" : "success";
+      rememberProjectConfigSource(state, "project");
     }), new Promise(function (_, reject) {
       expireLoad = function () {
         active = false;
@@ -4759,6 +4953,7 @@ function acpTurnPickerFactory() {
         render(key); signal();
       });
     });
+    return state.councilLoadPromise;
   }
   function createProviderUsageSection(key, state, host) {
     if (!host || typeof host.checkProviderUsage !== "function" || state.projectContextPending) return null;
@@ -6226,53 +6421,74 @@ function acpTurnPickerFactory() {
     if (!prior) {
       if (isFirstPromptChat) {
         diffGroup.setAttribute("data-acp-grant-diff-state", "no-previous-grant");
-        var noticeP = el("p", "No previous prompt grant · First prompt will establish initial access");
+        diffSummary.textContent = "Initial access";
+        diffSummary.appendChild(diffSummaryMeta);
+        setStyle(diffSummary, "cursor:pointer;font-weight:700;line-height:1.4;");
+        var noticeP = el("p", "Access takes effect when you send the first prompt.");
         noticeP.setAttribute("data-acp-diff-header", "");
         noticeP.setAttribute("role", "status");
-        setStyle(noticeP, "margin:4px 0 8px;font-weight:600;color:color-mix(in srgb,#3b82f6 85%,CanvasText);");
         diffGroup.appendChild(noticeP);
 
-        var initialList = el("ul");
-        initialList.setAttribute("data-acp-diff-initial-list", "");
-        setStyle(initialList, "margin:4px 0;padding-left:1.2rem;font-size:0.88rem;line-height:1.5;");
-
         var dTuples = extractDraftTuples(state);
-        function diffIdentity(part, value) {
-          var span = el("span", value);
-          span.setAttribute("data-acp-diff-identity", part);
-          return span;
+        var initialList = el("div");
+        initialList.setAttribute("data-acp-diff-initial-list", "");
+        function addInitialField(list, label, value, emphasis) {
+          var field = el("div");
+          var detail = el("dd", value);
+          if (emphasis) detail.setAttribute("data-acp-initial-grant-emphasis", emphasis);
+          field.append(el("dt", label), detail);
+          list.appendChild(field);
         }
+        var targetLabels = {
+          "read-only": "Read-only",
+          "isolated-worktree": "Isolated worktree",
+          "current-branch": "Current checkout"
+        };
         if (dTuples.length) {
+          var agentLists = new Map();
           dTuples.forEach(function (dt) {
-            var li = el("li");
-            li.setAttribute("data-acp-diff-initial", "");
-            var accessLabel = dt.accessMode === "trusted-full-host" ? "Trusted full host" : "Ordinary sandbox";
-            var head = el("span", "Agent: ");
-            var agentSpan = diffIdentity("agent", dt.label);
-            var modelSpan = diffIdentity("model", " (" + dt.modelId + " / " + dt.effortId + ")");
-            head.append(agentSpan, modelSpan);
-            li.appendChild(head);
-            li.appendChild(document.createTextNode(" · Target: "));
-            li.appendChild(diffIdentity("target", dt.targetMode));
-            if (dt.workspace) {
-              li.appendChild(document.createTextNode(" · Folder: "));
-              li.appendChild(diffIdentity("target", dt.workspace.path));
+            var choices = agentLists.get(dt.kind);
+            if (!choices) {
+              var provider = el("section");
+              provider.setAttribute("data-acp-initial-grant-provider", "");
+              var title = el("h4", dt.label);
+              title.setAttribute("data-acp-diff-identity", "agent");
+              choices = el("ul");
+              choices.setAttribute("aria-label", dt.label + " choices");
+              provider.append(title, choices);
+              initialList.appendChild(provider);
+              agentLists.set(dt.kind, choices);
             }
-            if (dt.outputFolder) {
-              li.appendChild(document.createTextNode(" · Writable output parent: "));
-              li.appendChild(diffIdentity("target", dt.outputFolder));
+            var choice = el("li");
+            choice.setAttribute("data-acp-diff-initial", "");
+            var model = el("div");
+            model.setAttribute("data-acp-initial-grant-model", "");
+            var name = el("strong", dt.modelId);
+            var effort = el("span", dt.effortId === "default" ? "Provider default" : dt.effortId);
+            effort.setAttribute("data-acp-diff-identity", "model");
+            model.append(name, effort);
+            var access = el("dl");
+            access.setAttribute("data-acp-initial-grant-settings", "");
+            var trusted = dt.accessMode === "trusted-full-host";
+            addInitialField(access, "Workspace", targetLabels[dt.targetMode] || dt.targetMode);
+            addInitialField(access, "Access", trusted ? "Trusted full host" : "Ordinary sandbox", trusted ? "trusted" : null);
+            addInitialField(access, "Tool network", dt.toolNetwork === "enabled" ? "Enabled" : "Disabled");
+            choice.append(model, access);
+            if (dt.workspace || dt.outputFolder) {
+              var locations = el("dl");
+              locations.setAttribute("data-acp-initial-grant-paths", "");
+              if (dt.workspace) addInitialField(locations, "Assigned folder", dt.workspace.path);
+              if (dt.outputFolder) addInitialField(locations, "Writable output parent", dt.outputFolder);
+              choice.appendChild(locations);
             }
-            li.appendChild(document.createTextNode(" · Access: "));
-            li.appendChild(diffIdentity("mode", accessLabel));
-            li.appendChild(document.createTextNode(" · Tool network: "));
-            li.appendChild(diffIdentity("mode", dt.toolNetwork));
-            initialList.appendChild(li);
+            choices.appendChild(choice);
           });
         } else {
-          var emptyLi = el("li", "Agents: No agents selected for next prompt");
-          emptyLi.setAttribute("data-acp-diff-empty", "");
-          initialList.appendChild(emptyLi);
+          var empty = el("p", "No agents selected for the first prompt.");
+          empty.setAttribute("data-acp-diff-empty", "");
+          initialList.appendChild(empty);
         }
+        diffGroup.appendChild(initialList);
 
         var enabledRoles = COUNCIL_ROLES.filter(function (r) {
           return state.councilPreferences && (state.councilPreferences.parallelAgents[r[0]] > 0 || mainOwnsRole(state, r[0]));
@@ -6280,25 +6496,27 @@ function acpTurnPickerFactory() {
           var owner = mainOwnsRole(state, r[0]) ? "Main" : "Agent";
           return r[1] + " (" + owner + ")";
         });
-        if (enabledRoles.length) {
-          initialList.appendChild(el("li", "Roles enabled: " + enabledRoles.join(", ")));
-        }
-
-        if (state.autoApproval && state.autoApproval.enabled) {
-          initialList.appendChild(el("li", "Plan auto-approval: Enabled for initial turn"));
+        var autoApproval = state.autoApproval && state.autoApproval.enabled;
+        if (enabledRoles.length || autoApproval) {
+          var councilSettings = el("dl");
+          councilSettings.setAttribute("data-acp-initial-grant-council", "");
+          if (enabledRoles.length) addInitialField(councilSettings, "Roles", enabledRoles.join(", "));
+          if (autoApproval) addInitialField(councilSettings, "Plan auto-approval", "Enabled for the first prompt");
+          diffGroup.appendChild(councilSettings);
         }
 
         var diags = (dTuples.length > 0 || enabledRoles.length > 0) ? HOST_DIAGNOSTICS.map(function (item) { return item[0]; }) : [];
         if (diags.length) {
-          var diagLi = el("li");
-          diagLi.setAttribute("data-acp-diff-diagnostics", "");
-          diagLi.appendChild(document.createTextNode("Diagnostics: "));
-          diagLi.appendChild(diffIdentity("diagnostics", diags.join(", ")));
-          initialList.appendChild(diagLi);
+          var diagnostics = el("section");
+          diagnostics.setAttribute("data-acp-diff-diagnostics", "");
+          var scopes = el("ul");
+          scopes.setAttribute("aria-label", "Host diagnostics");
+          diags.forEach(function (scope) { scopes.appendChild(el("li", scope)); });
+          diagnostics.append(el("h4", "Host diagnostics"), scopes);
+          diffGroup.appendChild(diagnostics);
         }
 
-        diffGroup.appendChild(initialList);
-        return finishDiff(dTuples.length ? " · " + dTuples.length + " draft" + (dTuples.length === 1 ? "" : "s") : " · initial draft",
+        return finishDiff(dTuples.length ? " · " + dTuples.length + " choice" + (dTuples.length === 1 ? "" : "s") : "",
           Boolean(error) || dTuples.some(function (dt) { return dt.accessMode === "trusted-full-host"; }));
       }
 
@@ -6993,6 +7211,7 @@ function acpTurnPickerFactory() {
     if (!value) state.collapsedAgentRosters?.delete(node);
     if (state.openByNode) state.openByNode.set(node, value);
     if (!workbenchCopy) state.councilOpen = value;
+    scheduleProjectConfigRefresh();
     var listener = state.openListeners && state.openListeners.get(node);
     if (typeof listener === "function") { try { listener(value); } catch (err) { } }
   }
@@ -8305,6 +8524,27 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-diff-identity=mode]{color:var(--acp-status-warning)}" +
       "[data-codex-acp-turn-picker] [data-acp-diff-identity=diagnostics]{color:var(--acp-status-warning)}" +
       "[data-codex-acp-turn-picker] [data-acp-diff-empty]{color:var(--acp-muted)}" +
+      "[data-codex-acp-turn-picker] [data-acp-grant-diff-state=no-previous-grant]>summary{position:static;color:CanvasText}" +
+      "[data-acp-grant-diff-state=no-previous-grant] [data-acp-diff-header]{margin:0 0 12px;color:var(--acp-muted);font-size:.82rem}" +
+      "[data-acp-diff-initial-list]{display:grid;gap:9px}" +
+      "[data-acp-initial-grant-provider]{min-width:0;border:var(--acp-section-outline);border-radius:8px}" +
+      "[data-acp-initial-grant-provider]>h4{margin:0;padding:7px 10px;font-size:.84rem;line-height:1.4;border-bottom:1px solid color-mix(in srgb,CanvasText 14%,transparent)}" +
+      "[data-acp-initial-grant-provider]>ul{margin:0;padding:0;list-style:none}" +
+      "[data-acp-diff-initial]{display:flex;flex-wrap:wrap;align-items:center;gap:7px 14px;padding:8px 10px;line-height:1.35}" +
+      "[data-acp-diff-initial]+[data-acp-diff-initial]{border-top:1px solid color-mix(in srgb,CanvasText 10%,transparent)}" +
+      "[data-acp-initial-grant-model]{flex:1 1 12rem;display:grid;gap:3px;min-width:0;overflow-wrap:anywhere;font-size:.84rem}" +
+      "[data-acp-initial-grant-model]>span{font-size:.77rem}" +
+      "[data-acp-initial-grant-settings],[data-acp-initial-grant-paths],[data-acp-initial-grant-council]{display:grid;gap:6px 10px;margin:0;min-width:0}" +
+      "[data-acp-initial-grant-settings]{flex:1.4 1 17rem;grid-template-columns:repeat(3,minmax(0,1fr))}" +
+      "[data-acp-initial-grant-paths]{flex:1 1 100%;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr))}" +
+      "[data-acp-initial-grant-settings] dt,[data-acp-initial-grant-paths] dt,[data-acp-initial-grant-council] dt{color:var(--acp-muted);font-size:.71rem}" +
+      "[data-acp-initial-grant-settings] dd,[data-acp-initial-grant-paths] dd,[data-acp-initial-grant-council] dd{margin:2px 0 0;font-size:.79rem;overflow-wrap:anywhere}" +
+      "[data-acp-initial-grant-emphasis=trusted]{color:var(--acp-status-warning);font-weight:650}" +
+      "[data-acp-initial-grant-paths] dd{font-family:monospace}" +
+      "[data-acp-initial-grant-council],[data-acp-grant-diff-state=no-previous-grant] [data-acp-diff-diagnostics]{margin:12px 0 0;padding-top:9px;border-top:1px solid color-mix(in srgb,CanvasText 14%,transparent)}" +
+      "[data-acp-grant-diff-state=no-previous-grant] [data-acp-diff-diagnostics]>h4{margin:0 0 6px;color:var(--acp-muted);font-size:.77rem}" +
+      "[data-acp-grant-diff-state=no-previous-grant] [data-acp-diff-diagnostics]>ul{display:flex;flex-wrap:wrap;gap:5px;margin:0;padding:0;list-style:none}" +
+      "[data-acp-grant-diff-state=no-previous-grant] [data-acp-diff-diagnostics] li{max-width:100%;padding:2px 6px;border:var(--acp-section-outline);border-radius:4px;color:var(--acp-muted);font-size:.72rem;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-granted-trusted]{font-weight:700}" +
       "[data-codex-acp-turn-picker] [data-acp-granted-attribute=mode]>small{margin:0;color:var(--acp-muted);opacity:1}" +
       "[data-codex-acp-turn-picker] [data-acp-role-roster],[data-codex-acp-turn-picker] [data-acp-autopilot-roster]{margin-top:8px}" +
@@ -8679,6 +8919,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] summary{cursor:pointer;font-size:.8rem;font-weight:600;list-style-position:inside;position:sticky;top:0;z-index:1;background:var(--acp-background);overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] details[open]>summary{top:-12px;margin:-12px -12px 0;padding:12px 12px 9px;border-radius:inherit}" +
       "[data-codex-acp-turn-picker] [data-acp-grant-diff]{border:var(--acp-section-outline);border-radius:12px;background:var(--acp-overview-bg);padding:12px 14px;max-block-size:min(38dvh,24rem);overflow-y:auto;overscroll-behavior:auto}" +
+      "[data-codex-acp-turn-picker] [data-acp-grant-diff-state=no-previous-grant]{max-block-size:none;overflow:visible}" +
       "[data-codex-acp-turn-picker] [data-acp-grant-diff] details{max-block-size:none;overflow:visible;overscroll-behavior:auto;scrollbar-gutter:auto}" +
       "[data-codex-acp-turn-picker]>details[data-acp-panel-view=default] [data-acp-advanced-view]{display:none}" +
       "[data-codex-acp-turn-picker] [data-acp-view-controls]{display:flex;align-items:center;flex-wrap:wrap;gap:8px}" +
@@ -12279,6 +12520,7 @@ function acpTurnPickerFactory() {
   }
   function refresh(key, force) {
     var state = stateFor(key), host = bridge();
+    scheduleProjectConfigRefresh();
     if (!acpIsEnabled(key)) { render(key); return; }
     if (force === true) activateAgentProject(state, host);
     var councilContext = force === true ? councilMetadataContext(state) : null;

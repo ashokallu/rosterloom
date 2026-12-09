@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
@@ -422,7 +422,8 @@ async function createCouncilPreferencesGrant(t) {
 }
 
 test("Autopilot retires the last grant's live selection after council policy changes", async t => {
-  const { commit, config, file, host, prepare, source } = await createCouncilPreferencesGrant(t);
+  const { commit, file, host, prepare, source } = await createCouncilPreferencesGrant(t);
+  const { parseCouncilRolePolicy } = await import("./host-council-defaults.mjs");
   const prepared = await prepare();
   assert.equal(prepared.ok, true);
   assert.equal((await commit(prepared.json.intentId)).json.committed, true);
@@ -435,7 +436,9 @@ test("Autopilot retires the last grant's live selection after council policy cha
   const before = host.readAutopilotMode(task);
   assert.ok(before.json.choices.length > 0);
 
-  config.roles.planner.quorum = 2; await writeFile(file, JSON.stringify(config));
+  const roles = structuredClone(parseCouncilRolePolicy(null).roles);
+  roles.planner.quorum = 2;
+  await writeFile(join(dirname(file), "role-policy.jsonc"), JSON.stringify({ version: 1, roles }));
   const after = host.readAutopilotMode(task);
   assert.equal(after.json.choices.length, 0);
   assert.notEqual(after.json.revision, before.json.revision);

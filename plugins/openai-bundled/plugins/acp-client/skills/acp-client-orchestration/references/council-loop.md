@@ -44,14 +44,13 @@ setting, or configurable fallback authority.
 
 **Quorum** is the minimum eligible selected seat count for an active role; it
 never excuses missing dispatched results or dissent. **Width** caps eligible
-candidates; **parallel-agents** caps simultaneous selection, from 1 through width
-and no smaller than quorum. Architect quorum zero disables its seat, not a
-required design decision; other active roles still need at least one seat.
+candidates. **parallel-agents** caps simultaneous selection, from 1 through width.
+Set all three in `config/role-policy.jsonc`. An Architect quorum of zero disables
+its seat while the design decision can still be required.
 
 The resolver sorts rank ascending, ties by seat order, unranked last. It takes
-up to width candidates and selects up to parallel-agents. Omitted parallelism
-defaults to width, except bounded planners default to one. These existing defaults
-can select more agents than the doctrine's one-executor default. Follow the
+up to width candidates and selects up to parallel-agents. Fresh project policy
+sets that maximum to 2 for Critic and 4 for the other roles. Follow the
 [selection and checkpoint limits](orchestrator-contract.md#supported-selection-and-checkpoint-limits):
 assess suitability and continuity, respect ceilings and actual selection, and
 report mismatches instead of changing configuration or silently skipping results.

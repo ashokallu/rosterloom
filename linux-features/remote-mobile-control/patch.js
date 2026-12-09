@@ -30,9 +30,21 @@ function deviceKeyBasePattern(flags = "u") {
       `getOrCreateMacInstallationId\\((?<macA>${DEVICE_KEY_IDENT}),(?<macB>${DEVICE_KEY_IDENT})\\)\\{let (?<macFn>${DEVICE_KEY_IDENT})=this\\.getAddon\\(\\)\\.getOrCreateMacInstallationId;if\\(null==\\k<macFn>\\)throw Error\\("Mac installation ID storage is unavailable"\\);return \\k<macFn>\\(\\k<macA>,\\k<macB>\\)\\}` +
       `signBytes\\((?<bytesKeyArg>${DEVICE_KEY_IDENT}),(?<bytesArg>${DEVICE_KEY_IDENT})\\)\\{return this\\.getAddon\\(\\)\\.signDeviceKey\\(\\k<bytesKeyArg>,\\k<bytesArg>\\)\\}` +
       `getAddon\\(\\)\\{return null==this\\.addon&&\\(this\\.addon=` +
-      `${DEVICE_KEY_IDENT}\\.parse\\(function\\((?<pathArg>${DEVICE_KEY_IDENT})\\)\\{` +
+      // 26.1201 inlines the addon path resolver; 26.1204 hoists it into a named
+      // helper that deviceKeyAddonHelperPattern proves separately.
+      `${DEVICE_KEY_IDENT}\\.parse\\((?:function\\((?<pathArg>${DEVICE_KEY_IDENT})\\)\\{` +
       `if\\(null==\\k<pathArg>\\)throw Error\\("Device keys require resourcesPath"\\);` +
-      `return ${DEVICE_KEY_IDENT}\\(\\(0,${DEVICE_KEY_IDENT}\\.join\\)\\(\\k<pathArg>,"native","remote-control-device-key\\.node"\\)\\)\\}\\(this\\.resourcesPath\\)\\)\\),this\\.addon\\}\\}`,
+      `return ${DEVICE_KEY_IDENT}\\(\\(0,${DEVICE_KEY_IDENT}\\.join\\)\\(\\k<pathArg>,"native","remote-control-device-key\\.node"\\)\\)\\}\\(this\\.resourcesPath\\)` +
+      `|(?<helper>${DEVICE_KEY_IDENT})\\(this\\.resourcesPath\\))\\)\\),this\\.addon\\}\\}`,
+    flags,
+  );
+}
+
+function deviceKeyAddonHelperPattern(helper, flags = "u") {
+  return new RegExp(
+    `function ${escapeRegExp(helper)}\\((?<pathArg>${DEVICE_KEY_IDENT})\\)\\{` +
+      `if\\(null==\\k<pathArg>\\)throw Error\\("Device keys require resourcesPath"\\);` +
+      `return ${DEVICE_KEY_IDENT}\\(\\(0,${DEVICE_KEY_IDENT}\\.join\\)\\(\\k<pathArg>,"native","remote-control-device-key\\.node"\\)\\)\\}`,
     flags,
   );
 }
@@ -258,6 +270,10 @@ function deviceKeyPatchState(source) {
     return { kind: providerMatches.length > 1 ? "ambiguous" : "partial" };
   }
   const providerMatch = providerMatches[0];
+  if (providerMatch.groups.helper != null) {
+    const helpers = [...source.matchAll(deviceKeyAddonHelperPattern(providerMatch.groups.helper, "gu"))];
+    if (helpers.length !== 1) return { kind: helpers.length > 1 ? "ambiguous" : "partial" };
+  }
   const subclassMatches = [
     ...source.matchAll(deviceKeySubclassPattern(providerMatch.groups.baseClass, "gu")),
   ];
@@ -921,8 +937,38 @@ function remoteControlOutboundTabGatePattern(flags = "u") {
   );
 }
 
+// Official 26.1204 builds the tab list in a selector: the enabled state, the
+// route-specific gate owner and the item array are declared together, the
+// "control-this-mac" tab is pushed first and the "access-other-devices" push
+// reads the same hide gate through the selected gate owner.
+function remoteControlOutboundTabGateSelectorPattern(flags = "u") {
+  const I = DEVICE_KEY_IDENT;
+  return new RegExp(
+    `(?<state>${I})=${I}&&\\(0,${I}\\.${I}\\)\\(\\{remoteControlConnectionsState:(?<getter>${I})\\(${I}\\.${I}\\),` +
+      `slingshotEnabled:\\k<getter>\\((?<gateGetter>${I})\\.${I},(?<gates>${I})\\.${I}\\)\\}\\),` +
+      `(?<owner>${I})="page"===${I}\\?\\k<gateGetter>\\.${I}:${I}\\.${I},(?<items>${I})=\\[\\];` +
+      `return \\k<state>&&\\k<items>\\.push\\("control-this-mac"\\),` +
+      `(?<tail>\\(\\k<state>\\|\\|0\\)&&!\\k<getter>\\(\\k<owner>,(?<hideGate>\\k<gates>\\.${I})\\)&&\\k<items>\\.push\\("access-other-devices"\\))`,
+    flags,
+  );
+}
+
 function applyLinuxRemoteControlOutboundTabGatePatch(source) {
   if (source.includes(REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER)) {
+    return source;
+  }
+
+  const selectorMatches = [...source.matchAll(remoteControlOutboundTabGateSelectorPattern("gu"))];
+  if (selectorMatches.length === 1) {
+    const match = selectorMatches[0];
+    const g = match.groups;
+    const tailStart = match.index + match[0].length - g.tail.length;
+    return source.slice(0, tailStart) +
+      `(${g.state}||0)&&/*${REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER}*/(typeof navigator!=\`undefined\`&&navigator.userAgent.includes(\`Linux\`)||!${g.getter}(${g.owner},${g.hideGate}))&&${g.items}.push("access-other-devices")` +
+      source.slice(match.index + match[0].length);
+  }
+  if (selectorMatches.length > 1) {
+    console.warn("WARN: Could not find unique remote-control outbound tab gate - skipping Linux outbound tab gate patch");
     return source;
   }
 
@@ -966,6 +1012,19 @@ function applyLinuxRemoteControlOutboundSettingsGatePatch(source) {
   }
 
   const gate = escapeRegExp(first.gate);
+  // Official 26.1204 derives the panel gate from the visible tab list, which
+  // the outbound tab gate above already decides for Linux: nothing to patch.
+  const derived = [...source.matchAll(new RegExp(`(?<![\\w$.])(?<memo>${I})=(?<tabs>${I})\\.includes\\("access-other-devices"\\)(?=[,;)])`, "gu"))];
+  if (derived.length === 1) {
+    const { memo } = derived[0].groups;
+    const alias = [...source.matchAll(new RegExp(`(?<![\\w$.])let ${gate}=${escapeRegExp(memo)}(?=[,;])`, "gu"))];
+    // The tab list is produced by the selector the tab gate patch owns; it is
+    // the only producer of the access-other-devices tab in the chunk.
+    const pushes = [...source.matchAll(new RegExp(`(?<![\\w$.])${I}\\.push\\("access-other-devices"\\)`, "gu"))];
+    const tabGate = source.includes(REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER);
+    if (alias.length === 1 && pushes.length === 1 && tabGate) return source;
+    return skip();
+  }
   const tabs = [...source.matchAll(new RegExp(`(?<![\\w$.])(?<visible>${I})=${gate}&&\\(${I}\\|\\|!1\\)(?=[,;])`, "gu"))];
   if (tabs.length !== 1) return skip();
   const push = new RegExp(`(?<![\\w$.])${escapeRegExp(tabs[0].groups.visible)}&&${I}\\.push\\("access-other-devices"\\)`, "gu");

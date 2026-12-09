@@ -55,8 +55,10 @@ function applyRspackAcpHomeTaskUiPatch(source) {
   const end = findMatchingBrace(source, open);
   if (end < 0 || end - open > 60000) return source;
   const component = source.slice(match.index, end + 1);
+  // Official 26.1204 adds an optional scroll-under flag between the fade and
+  // the header child; the child binding stays the anchor.
   const headers = [...component.matchAll(new RegExp(
-    `\\(0,(${id})\\.jsx\\)\\((${ref})\\.Header,\\{contentFade:!1,children:(${id})\\}\\)`, "g"))];
+    `\\(0,(${id})\\.jsx\\)\\((${ref})\\.Header,\\{contentFade:!1,(?:scrollUnder:${id},)?children:(${id})\\}\\)`, "g"))];
   if (headers.length !== 1) return source;
   const [, jsx, , child] = headers[0];
   const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

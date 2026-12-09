@@ -119,6 +119,45 @@ const RSPACK_INLINE_ARCHIVE_MUTATION =
   'let{hostId:o}=await (0,v.l)({scope:e,preferredHostId:n,requestOptions:{priority:"background",source:"tail_history",timeoutMs:15e3},threadId:i}),l=(0,r.JXB)(i);return t?(await (0,s.V)(e,o).hydrateBackgroundThreads([l]),await (0,s.V)(e,o).archiveConversation(l,{useAppServerPins:e.get(m.XF),source:"dynamic_tool"})):await (0,s.V)(e,o).unarchiveConversation(l,{useAppServerPins:e.get(m.XF)}),{threadId:i,archived:t}';
 const RSPACK_INLINE_PATCHED_ARCHIVE_MUTATION =
   'let{hostId:codexLinuxArchiveHostId}=await (0,v.l)({scope:e,preferredHostId:n,requestOptions:{priority:"background",source:"tail_history",timeoutMs:15e3},threadId:i}),codexLinuxArchiveThreadId=(0,r.JXB)(i),codexLinuxArchiveManager=(0,s.V)(e,codexLinuxArchiveHostId);t?(await codexLinuxArchiveManager.hydrateBackgroundThreads([codexLinuxArchiveThreadId]),await codexLinuxArchiveManager.archiveConversation(codexLinuxArchiveThreadId,{useAppServerPins:e.get(m.XF),source:"dynamic_tool"})):(await codexLinuxArchiveManager.unarchiveConversation(codexLinuxArchiveThreadId,{useAppServerPins:e.get(m.XF)}),codexLinuxNativeArchiveOverlayDelete(codexLinuxArchiveHostId,codexLinuxArchiveThreadId));let codexLinuxArchiveDeadline=Date.now()+5e3;for(;;){let codexLinuxArchivePresent=(await codexLinuxArchiveManager.listArchivedThreads()).some(e=>e?.id===codexLinuxArchiveThreadId||e?.threadId===codexLinuxArchiveThreadId||e?.id===i||e?.threadId===i);t&&!codexLinuxArchivePresent&&(codexLinuxArchivePresent=(await codexLinuxNativeArchiveOverlayCapture(codexLinuxArchiveManager,codexLinuxArchiveHostId,codexLinuxArchiveThreadId))!=null);if(codexLinuxArchivePresent===t)return{threadId:i,archived:t};if(Date.now()>=codexLinuxArchiveDeadline)throw Error("Archive acknowledgement did not converge to the public archived task inventory.");await new Promise(e=>setTimeout(e,250))}';
+// Official 26.1204 resolves the archive host from an optional known host id and
+// lets the minifier pick every binding, so the mutation is matched by shape and
+// both the current and the patched text are rebuilt from the captured names.
+const ID = "[\\w$]+";
+const RSPACK_KNOWN_HOST_MUTATION_HEAD = new RegExp(
+  `let (?<host>${ID})=(?<known>${ID})\\?\\?\\(await \\(0,(?<resolve>${ID}\\.${ID})\\)\\(\\{scope:e,preferredHostId:(?<preferred>${ID}),` +
+  `requestOptions:\\{priority:"background",source:"tail_history",timeoutMs:15e3\\},threadId:(?<thread>${ID})\\}\\)\\)\\.hostId,` +
+  `(?<threadId>${ID})=\\(0,(?<normalize>${ID}\\.${ID})\\)\\(\\k<thread>\\);return (?<archived>${ID})\\?\\(await \\(0,(?<manager>${ID}\\.${ID})\\)\\(e,\\k<host>\\)` +
+  `\\.hydrateBackgroundThreads\\(\\[\\k<threadId>\\]\\),await \\(0,\\k<manager>\\)\\(e,\\k<host>\\)\\.archiveConversation\\(\\k<threadId>,\\{useAppServerPins:e\\.get\\((?<pins>${ID}\\.${ID})\\),source:"dynamic_tool"\\}\\)\\)`, "gu");
+const RSPACK_KNOWN_HOST_PATCHED_MUTATION_HEAD = new RegExp(
+  `let codexLinuxArchiveHostId=(?<known>${ID})\\?\\?\\(await \\(0,(?<resolve>${ID}\\.${ID})\\)\\(\\{scope:e,preferredHostId:(?<preferred>${ID}),` +
+  `requestOptions:\\{priority:"background",source:"tail_history",timeoutMs:15e3\\},threadId:(?<thread>${ID})\\}\\)\\)\\.hostId,` +
+  `codexLinuxArchiveThreadId=\\(0,(?<normalize>${ID}\\.${ID})\\)\\(\\k<thread>\\),codexLinuxArchiveManager=\\(0,(?<manager>${ID}\\.${ID})\\)\\(e,codexLinuxArchiveHostId\\);` +
+  `(?<archived>${ID})\\?\\(await codexLinuxArchiveManager\\.hydrateBackgroundThreads\\(\\[codexLinuxArchiveThreadId\\]\\),await codexLinuxArchiveManager\\.archiveConversation\\(` +
+  `codexLinuxArchiveThreadId,\\{useAppServerPins:e\\.get\\((?<pins>${ID}\\.${ID})\\),source:"dynamic_tool"\\}\\)\\)`, "gu");
+
+function knownHostMutationForms(g) {
+  const resolve = `${g.known}??(await (0,${g.resolve})({scope:e,preferredHostId:${g.preferred},requestOptions:{priority:"background",source:"tail_history",timeoutMs:15e3},threadId:${g.thread}})).hostId`;
+  const mutation = `let ${g.host}=${resolve},${g.threadId}=(0,${g.normalize})(${g.thread});return ${g.archived}?` +
+    `(await (0,${g.manager})(e,${g.host}).hydrateBackgroundThreads([${g.threadId}]),await (0,${g.manager})(e,${g.host}).archiveConversation(${g.threadId},{useAppServerPins:e.get(${g.pins}),source:"dynamic_tool"})):` +
+    `await (0,${g.manager})(e,${g.host}).unarchiveConversation(${g.threadId},{useAppServerPins:e.get(${g.pins})}),{threadId:${g.thread},archived:${g.archived}}`;
+  const patchedMutation = `let codexLinuxArchiveHostId=${resolve},codexLinuxArchiveThreadId=(0,${g.normalize})(${g.thread}),codexLinuxArchiveManager=(0,${g.manager})(e,codexLinuxArchiveHostId);` +
+    `${g.archived}?(await codexLinuxArchiveManager.hydrateBackgroundThreads([codexLinuxArchiveThreadId]),await codexLinuxArchiveManager.archiveConversation(codexLinuxArchiveThreadId,{useAppServerPins:e.get(${g.pins}),source:"dynamic_tool"})):` +
+    `(await codexLinuxArchiveManager.unarchiveConversation(codexLinuxArchiveThreadId,{useAppServerPins:e.get(${g.pins})}),codexLinuxNativeArchiveOverlayDelete(codexLinuxArchiveHostId,codexLinuxArchiveThreadId));` +
+    "let codexLinuxArchiveDeadline=Date.now()+5e3;for(;;){let codexLinuxArchivePresent=(await codexLinuxArchiveManager.listArchivedThreads()).some(e=>e?.id===codexLinuxArchiveThreadId||e?.threadId===codexLinuxArchiveThreadId||" +
+    `e?.id===${g.thread}||e?.threadId===${g.thread});${g.archived}&&!codexLinuxArchivePresent&&(codexLinuxArchivePresent=(await codexLinuxNativeArchiveOverlayCapture(codexLinuxArchiveManager,codexLinuxArchiveHostId,codexLinuxArchiveThreadId))!=null);` +
+    `if(codexLinuxArchivePresent===${g.archived})return{threadId:${g.thread},archived:${g.archived}};if(Date.now()>=codexLinuxArchiveDeadline)throw Error("Archive acknowledgement did not converge to the public archived task inventory.");await new Promise(e=>setTimeout(e,250))}`;
+  return { mutation, patchedMutation };
+}
+
+// Returns the exact current and patched mutation text when the known-host
+// shape is present exactly once in the given state, otherwise null.
+function knownHostMutation(source, patched = false) {
+  const heads = [...source.matchAll(patched ? RSPACK_KNOWN_HOST_PATCHED_MUTATION_HEAD : RSPACK_KNOWN_HOST_MUTATION_HEAD)];
+  if (heads.length !== 1) return null;
+  const forms = knownHostMutationForms({ host: "codexLinuxArchiveHostId", threadId: "codexLinuxArchiveThreadId", ...heads[0].groups });
+  return count(source, patched ? forms.patchedMutation : forms.mutation) === 1 ? forms : null;
+}
+
 function inlineArchiveContracts(source) {
   const feature = SPLIT_FEATURE;
   const list = chunkSupport.uniqueMatch(source, /async function\(\{scope:e,hostId:t,cursor:r,limit:(?<limit>[\w$]+),archived:(?<archived>[\w$]+)\}\)\{if\(!(?<hosts>[\w$]+)\(e\)\.includes\(t\)\|\|null==e\.get\((?<host>[\w$]+)\.M4,t\)\.client\)throw Error\(`No connected Codex thread host found for hostId: \$\{t\}`\);let (?<result>[\w$]+)=await (?<query>[\w$]+)\(e,t,\{archived:\k<archived>,cursor:r\?\?null,limit:\k<limit>\}\);return\{threads:\k<result>\.threads\.map\(r=>(?<project>[\w$]+)\(e,(?<normalize>[\w$]+)\(t,r\),\k<archived>\)\),nextCursor:\k<result>\.nextCursor\}\}/gu, "active history owner", feature);
@@ -173,7 +212,9 @@ function rspackArchiveState(chunks) {
     count(chunks.execution.source, RSPACK_ARCHIVED_TOOL_ANCHOR) === 1;
   let contract;
   try { contract = inlineArchiveContracts(chunks.execution.source); } catch { /* A changed owner is drifted. */ }
-  const inlineCurrent = contract != null && count(chunks.initial.source, RSPACK_INLINE_ARCHIVE_MUTATION) === 1 &&
+  const knownHost = knownHostMutation(chunks.initial.source);
+  const inlineCurrent = contract != null &&
+    Number(count(chunks.initial.source, RSPACK_INLINE_ARCHIVE_MUTATION) === 1) + Number(knownHost != null) === 1 &&
     count(chunks.execution.source, contract.listing) === 1 &&
     count(chunks.execution.source, contract.listOwner) === 1 &&
     count(chunks.execution.source, contract.threadList) === 1;
@@ -182,7 +223,9 @@ function rspackArchiveState(chunks) {
       Number(oldCurrent) + Number(inlineCurrent) === 1) return "current";
   const oldPatched = count(chunks.initial.source, RSPACK_PATCHED_ARCHIVE_MUTATION) === 1 &&
     count(chunks.execution.source, RSPACK_ARCHIVED_TOOL) === 1;
-  const inlinePatched = count(chunks.initial.source, RSPACK_INLINE_PATCHED_ARCHIVE_MUTATION) === 1 &&
+  const inlinePatched =
+    Number(count(chunks.initial.source, RSPACK_INLINE_PATCHED_ARCHIVE_MUTATION) === 1) +
+      Number(knownHostMutation(chunks.initial.source, true) != null) === 1 &&
     count(chunks.execution.source, "codexLinuxNativeArchiveOverlayValidated") >= 1 &&
     count(chunks.execution.source, CURSOR_PREFIX) >= 1;
   let storeId;
@@ -229,10 +272,11 @@ function buildRspackArchivePatch(chunks) {
   if (state !== "current") throw chunkSupport.nativeChunkError(SPLIT_FEATURE, "partial, duplicated or drifted Rspack patch state");
 
   const { storeId } = chunkSupport.rspackPersistenceOwners(chunks.persistence?.source ?? chunks.initial.source, SPLIT_FEATURE);
-  const inline = count(chunks.initial.source, RSPACK_INLINE_ARCHIVE_MUTATION) === 1;
+  const knownHost = knownHostMutation(chunks.initial.source);
+  const inline = knownHost != null || count(chunks.initial.source, RSPACK_INLINE_ARCHIVE_MUTATION) === 1;
   const contract = inline ? inlineArchiveContracts(chunks.execution.source) : null;
-  const mutation = inline ? RSPACK_INLINE_ARCHIVE_MUTATION : RSPACK_ARCHIVE_MUTATION;
-  const patchedMutation = inline ? RSPACK_INLINE_PATCHED_ARCHIVE_MUTATION : RSPACK_PATCHED_ARCHIVE_MUTATION;
+  const mutation = knownHost?.mutation ?? (inline ? RSPACK_INLINE_ARCHIVE_MUTATION : RSPACK_ARCHIVE_MUTATION);
+  const patchedMutation = knownHost?.patchedMutation ?? (inline ? RSPACK_INLINE_PATCHED_ARCHIVE_MUTATION : RSPACK_PATCHED_ARCHIVE_MUTATION);
   const listing = inline ? contract.listing : RSPACK_ARCHIVED_TOOL_ANCHOR;
   const patchedListing = inline ? contract.patchedListing : RSPACK_ARCHIVED_TOOL;
   const managerList = rspackManagerListAnchor(chunks.initial.source);

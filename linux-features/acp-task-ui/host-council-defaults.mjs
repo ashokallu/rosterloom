@@ -17,8 +17,9 @@ import { councilMemberSelected } from "./host-council-continuity.mjs";
 const execFileAsync = promisify(execFile);
 const COUNCIL_DIRECTORY = ".codex-council";
 const CONFIG_BASENAME = "config.jsonc";
+const ROLE_POLICY_BASENAME = "role-policy.jsonc";
 const LOCAL_BASENAME = "local.jsonc";
-const SETTINGS_BASENAMES = new Set([CONFIG_BASENAME, LOCAL_BASENAME, "agents.json"]);
+const SETTINGS_BASENAMES = new Set([CONFIG_BASENAME, ROLE_POLICY_BASENAME, LOCAL_BASENAME, "agents.json"]);
 const MAX_CONFIG_BYTES = 64 * 1024;
 const ROLE_NAMES = Object.freeze([
   "investigator", "planner", "critic", "architect", "workhorse", "code-reviewer",
@@ -100,30 +101,73 @@ export function stripJsonComments(text) {
   return output;
 }
 
-export function parseCouncilConfig(text, { overlay = false } = {}) {
+const ROLE_POLICY_FIELDS = ["quorum", "width", "parallel-agents", "auto-writes"];
+const DEFAULT_ROLE_POLICY = Object.fromEntries(ROLE_NAMES.map((role) => [role, {
+  quorum: 1,
+  width: role === "investigator" ? 6 : role === "critic" ? 2 : 4,
+  "parallel-agents": role === "critic" ? 2 : 4,
+  ...(role === "workhorse" ? { "auto-writes": false } : {}),
+}]));
+
+export function parseCouncilRolePolicy(text) {
+  if (text === null) return { ok: true, roles: DEFAULT_ROLE_POLICY, errors: [] };
   let parsed;
-  try {
-    const json = stripJsonComments(text);
-    parsed = JSON.parse(json);
-    // JSON.parse accepts duplicate object keys. Reject them instead of hiding
-    // an earlier owner declaration behind a later value.
-    const scopes = [];
-    for (const token of json.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\]]/g)) {
-      const value = token[0];
-      if (value === "{") scopes.push(new Set());
-      else if (value === "[") scopes.push(null);
-      else if (value === "}" || value === "]") scopes.pop();
-      else if (/^\s*:/.test(json.slice(token.index + value.length))) {
-        const key = JSON.parse(value);
-        const keys = scopes.at(-1);
-        if (!(keys instanceof Set)) throw new SyntaxError("object field outside an object");
-        if (keys.has(key)) throw new SyntaxError(`duplicate field ${JSON.stringify(key)}`);
-        keys.add(key);
-      }
+  try { parsed = parseCouncilJson(text); }
+  catch (error) { return { ok: false, roles: {}, errors: [`not valid JSONC: ${error.message}`] }; }
+  const errors = [], roles = {};
+  if (!isObject(parsed)) return { ok: false, roles, errors: ["top level must be an object"] };
+  unknownFields(parsed, ["version", "roles"], "role policy", errors);
+  if (parsed.version !== 1) errors.push("version must be 1");
+  if (!isObject(parsed.roles)) return { ok: false, roles, errors: [...errors, "roles must be an object"] };
+  unknownFields(parsed.roles, ROLE_NAMES, "roles", errors);
+  for (const name of ROLE_NAMES) {
+    const block = parsed.roles[name];
+    if (!isObject(block)) { errors.push(`${name}: role policy is required`); continue; }
+    unknownFields(block, ROLE_POLICY_FIELDS, name, errors);
+    const { width, quorum, "parallel-agents": parallel } = block;
+    if (!Number.isSafeInteger(width) || width < 1)
+      errors.push(`${name}: width must be an integer at least 1`);
+    if (!Number.isSafeInteger(quorum) || quorum < 0 || quorum > width)
+      errors.push(`${name}: quorum must be a non-negative integer no greater than width`);
+    if (!Number.isSafeInteger(parallel) || parallel < 1 || parallel > width) {
+      const current = Number.isSafeInteger(parallel) ? ` (currently ${parallel})` : "";
+      const max = Number.isSafeInteger(width) && width > 0 ? `${width} (the role width)` : "width";
+      errors.push(`${name}: parallel-agents${current} must be an integer from 1 through ${max}`);
     }
-  } catch (error) {
-    return { ok: false, roles: {}, errors: [`not valid JSONC: ${error.message}`] };
+    if (Object.hasOwn(block, "auto-writes") && (name !== "workhorse" || typeof block["auto-writes"] !== "boolean"))
+      errors.push(`${name}: auto-writes must be a boolean on the workhorse role only`);
+    roles[name] = { quorum, width, "parallel-agents": parallel,
+      ...(name === "workhorse" ? { "auto-writes": block["auto-writes"] === true } : {}) };
   }
+  return { ok: !errors.length, roles: errors.length ? {} : roles, errors };
+}
+
+function parseCouncilJson(text) {
+  const json = stripJsonComments(text);
+  const parsed = JSON.parse(json);
+  // JSON.parse accepts duplicate object keys. Reject them instead of hiding
+  // an earlier owner declaration behind a later value.
+  const scopes = [];
+  for (const token of json.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\]]/g)) {
+    const value = token[0];
+    if (value === "{") scopes.push(new Set());
+    else if (value === "[") scopes.push(null);
+    else if (value === "}" || value === "]") scopes.pop();
+    else if (/^\s*:/.test(json.slice(token.index + value.length))) {
+      const key = JSON.parse(value);
+      const keys = scopes.at(-1);
+      if (!(keys instanceof Set)) throw new SyntaxError("object field outside an object");
+      if (keys.has(key)) throw new SyntaxError(`duplicate field ${JSON.stringify(key)}`);
+      keys.add(key);
+    }
+  }
+  return parsed;
+}
+
+export function parseCouncilConfig(text, { overlay = false, rolePolicy = DEFAULT_ROLE_POLICY } = {}) {
+  let parsed;
+  try { parsed = parseCouncilJson(text); }
+  catch (error) { return { ok: false, roles: {}, errors: [`not valid JSONC: ${error.message}`] }; }
   const errors = [];
   const roles = {};
   if (!isObject(parsed)) return { ok: false, roles, errors: ["top level must be an object"] };
@@ -139,20 +183,8 @@ export function parseCouncilConfig(text, { overlay = false } = {}) {
       }
       const block = parsed.roles[name];
       if (!isObject(block)) { errors.push(`${name}: must be an object`); continue; }
-      unknownFields(block, ["quorum", "width", "parallel-agents", "reuse-from", "auto-writes", "seats"], name, errors);
-      if (Object.hasOwn(block, "auto-writes") && (name !== "workhorse" || typeof block["auto-writes"] !== "boolean"))
-        errors.push(`${name}: auto-writes must be a boolean on the workhorse role only`);
-      if (!Number.isSafeInteger(block.width) || block.width < 1) {
-        errors.push(`${name}: width must be an integer at least 1`);
-      }
-      if (!Number.isSafeInteger(block.quorum) || block.quorum < 0 || block.quorum > block.width) {
-        errors.push(`${name}: quorum must be a non-negative integer no greater than width`);
-      }
-      if (Object.hasOwn(block, "parallel-agents")) {
-        if (!Number.isSafeInteger(block["parallel-agents"]) || block["parallel-agents"] < 1 || block["parallel-agents"] > block.width) {
-          errors.push(`${name}: parallel-agents must be an integer from 1 through width`);
-        }
-      }
+      // Obsolete policy keys can remain in owner files during manual cleanup.
+      unknownFields(block, ["reuse-from", "seats", ...ROLE_POLICY_FIELDS], name, errors);
       if (Object.hasOwn(block, "reuse-from")) {
         const producers = ["investigator", "planner", "architect"];
         if (!producers.includes(name) || !Array.isArray(block["reuse-from"]) ||
@@ -188,10 +220,8 @@ export function parseCouncilConfig(text, { overlay = false } = {}) {
           ...(Object.hasOwn(seat, "rank") ? { rank: seat.rank } : {}),
           ...(access ? { access } : {}) });
       });
-      roles[name] = { quorum: block.quorum, width: block.width,
-        ...(Object.hasOwn(block, "auto-writes") ? { "auto-writes": block["auto-writes"] } : {}),
-        ...(Object.hasOwn(block, "reuse-from") ? { "reuse-from": block["reuse-from"] } : {}),
-        ...(Object.hasOwn(block, "parallel-agents") ? { "parallel-agents": block["parallel-agents"] } : {}), seats };
+      roles[name] = { ...rolePolicy[name],
+        ...(Object.hasOwn(block, "reuse-from") ? { "reuse-from": block["reuse-from"] } : {}), seats };
     }
   }
   return { ok: errors.length === 0, roles: errors.length ? {} : roles, errors };
@@ -263,12 +293,41 @@ async function canonicalProjectRoot(projectRoot) {
 
 // Presence is advisory for the picker and does not load or create a council.
 // Unlike role-policy loading, it also works for a non-Git project directory.
-export async function projectCouncilPresence({ projectRoot } = {}) {
+async function councilFileRevisions(directory) {
+  async function statEntry(file) {
+    try { return await lstat(file, { bigint: true }); }
+    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null; throw error; }
+  }
+  const info = await statEntry(directory);
+  if (!info?.isDirectory()) return { present: false };
+  const organized = path.join(directory, "config");
+  const configInfo = await statEntry(organized);
+  // Fingerprint both supported layouts. Stat the directories before visiting
+  // children so an invalid link is noticed without following it.
+  async function revision(names) {
+    const entries = await Promise.all(names.map(async (name) => {
+      const flat = await statEntry(path.join(directory, name));
+      const nested = configInfo?.isDirectory() ? await statEntry(path.join(organized, name)) : configInfo;
+      return [flat, nested].map((file) => file ?
+        [file.dev, file.ino, file.mode, file.size, file.mtimeNs, file.ctimeNs].join(":") : "");
+    }));
+    return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+  }
+  const [roster, policy, favourite] = await Promise.all([
+    revision([CONFIG_BASENAME, LOCAL_BASENAME]),
+    revision([ROLE_POLICY_BASENAME]),
+    revision([PROJECT_FAVOURITE_FILE]),
+  ]);
+  return { present: true, councilFiles: { roster, policy, favourite } };
+}
+
+export async function projectCouncilPresence({ projectRoot, checkFiles = false } = {}) {
   if (typeof projectRoot !== "string" || !path.isAbsolute(projectRoot) ||
       projectRoot.length > 4096 || /[\0\r\n]/.test(projectRoot))
     throw new Error("an absolute project directory is required");
   const root = await assertNoSymlinks(projectRoot);
   if (await realpath(root) !== root) throw new Error("the project directory must use its canonical path");
+  if (checkFiles === true) return councilFileRevisions(path.join(root, COUNCIL_DIRECTORY));
   // Advisory picker copy only. Launch still verifies the checkout and route.
   const gitCheckout = await lstat(path.join(root, ".git"))
     .then(info => info.isDirectory() || info.isFile(), () => false);
@@ -392,15 +451,20 @@ export function createCouncilPolicyGuard(projectRoot, expectedRevision) {
       } finally { closeSync(fd); }
     };
     const base = read(CONFIG_BASENAME, false), overlay = read(LOCAL_BASENAME, true);
-    const parsed = parseCouncilConfig(base.text);
+    const policy = read(ROLE_POLICY_BASENAME, true);
+    const rolePolicy = parseCouncilRolePolicy(policy.text);
+    if (!rolePolicy.ok) throw new Error(`${ROLE_POLICY_BASENAME}: ${rolePolicy.errors[0]}`);
+    const parsed = parseCouncilConfig(base.text, { rolePolicy: rolePolicy.roles });
     if (!parsed.ok) throw new Error("Council policy is invalid");
     let roles = parsed.roles;
     if (overlay.text !== null) {
-      const local = parseCouncilConfig(overlay.text, { overlay: true });
+      const local = parseCouncilConfig(overlay.text, { overlay: true, rolePolicy: rolePolicy.roles });
       if (!local.ok) throw new Error("Council overlay is invalid");
       roles = { ...roles, ...local.roles };
     }
     if (signature(optionalStat(base.file)) !== signature(base.before) ||
+        signature(optionalStat(policy.file)) !== signature(policy.before) ||
+        path.join(directory, councilFileName(directory, ROLE_POLICY_BASENAME)) !== policy.file ||
         signature(optionalStat(overlay.file)) !== signature(overlay.before) ||
         path.join(directory, councilFileName(directory, CONFIG_BASENAME)) !== base.file ||
         path.join(directory, councilFileName(directory, LOCAL_BASENAME)) !== overlay.file ||
@@ -566,7 +630,7 @@ const PROJECT_FAVOURITE_FILE = "favourite-council-config.jsonc";
 const PROJECT_FAVOURITE_MAX_ALTERNATIVES = 9;
 const favouriteText = (value, max, empty = false) => typeof value === "string" &&
   (empty || value.length > 0) && value.length <= max && !/[\0\r\n]/.test(value);
-const favouriteRevision = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const favouriteRevision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
 function projectFavouriteChoice(value, nested = false) {
   if (!value || !favouriteText(value.modelId, 256) || !favouriteText(value.effortId, 128, true) ||
@@ -585,18 +649,17 @@ function projectFavouriteChoice(value, nested = false) {
 
 function projectFavouritePreferences(value) {
   if (value == null) return null;
-  if (value.version !== 1 || !favouriteRevision(value.revision) || !ROLE_NAMES.every(role =>
-    Number.isSafeInteger(value.parallelAgents?.[role]) && value.parallelAgents[role] >= 0 && value.parallelAgents[role] <= 64))
-    throw new Error("Project favourite contains invalid role settings");
-  const parallelAgents = Object.fromEntries(ROLE_NAMES.map(role => [role, value.parallelAgents[role]]));
-  const preferences = { version: 1, revision: value.revision, parallelAgents, rankWorkhorses: false,
-    newPlanningTask: value.newPlanningTask === true };
-  if (value.mainRoles != null) {
-    if (!Array.isArray(value.mainRoles) || new Set(value.mainRoles).size !== value.mainRoles.length ||
-        value.mainRoles.some(role => !ROLE_NAMES.includes(role) || parallelAgents[role] === 0))
-      throw new Error("Project favourite contains invalid Main roles");
-    preferences.mainRoles = value.mainRoles;
+  if (value.version !== 1) throw new Error("Project favourite contains invalid role settings");
+  const preferences = { version: 1, newPlanningTask: value.newPlanningTask === true };
+  for (const field of ["enabledRoles", "mainRoles"]) {
+    if (value[field] == null) continue;
+    const roles = value[field];
+    if (!Array.isArray(roles) || new Set(roles).size !== roles.length || roles.some(role => !ROLE_NAMES.includes(role)))
+      throw new Error(`Project favourite contains invalid ${field}`);
+    preferences[field] = roles;
   }
+  if (preferences.enabledRoles && preferences.mainRoles?.some(role => !preferences.enabledRoles.includes(role)))
+    throw new Error("Project favourite contains a Main role that is disabled");
   if (value.selectedMembers != null) {
     preferences.selectedMembers = Object.fromEntries(ROLE_NAMES.map(role => {
       const members = value.selectedMembers[role];
@@ -676,12 +739,15 @@ export async function loadProjectCouncilDefaults({ projectRoot } = {}) {
     if (error?.code === "ENOENT") throw new Error("no .codex-council/config.jsonc was found in this project");
     throw error;
   }
-  const base = parseCouncilConfig(configText);
+  const policyText = await readRegular(path.join(directory, councilFileName(directory, ROLE_POLICY_BASENAME)), { optional: true });
+  const rolePolicy = parseCouncilRolePolicy(policyText);
+  if (!rolePolicy.ok) throw new Error(`${ROLE_POLICY_BASENAME}: ${rolePolicy.errors.slice(0, 4).join("; ")}`);
+  const base = parseCouncilConfig(configText, { rolePolicy: rolePolicy.roles });
   if (!base.ok) throw new Error(`config.jsonc: ${base.errors.slice(0, 4).join("; ")}`);
   const localText = await readRegular(path.join(directory, councilFileName(directory, LOCAL_BASENAME)), { optional: true });
   let roles = base.roles;
   if (localText !== null) {
-    const local = parseCouncilConfig(localText, { overlay: true });
+    const local = parseCouncilConfig(localText, { overlay: true, rolePolicy: rolePolicy.roles });
     if (!local.ok) throw new Error(`local.jsonc: ${local.errors.slice(0, 4).join("; ")}`);
     roles = { ...roles, ...local.roles };
   }

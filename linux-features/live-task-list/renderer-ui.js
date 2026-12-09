@@ -16,7 +16,7 @@ const { taskListToolbarFactory } = require("./toolbar.js");
 const { createDraftReminders } = require("./draft-reminders.js");
 const defaultReminders = require("./default-reminders.json");
 const { patchTaskHeader } = require("./toolbar-patch.js");
-const { LOCAL_SUMMARY_ACTION } = require("../../scripts/patches/lib/rspack-local-toolbar.js");
+const { hasLocalPageAnchor, LOCAL_SUMMARY_ACTION } = require("../../scripts/patches/lib/rspack-local-toolbar.js");
 const { ROUTES } = require("./main-bridge.js");
 
 const NOTIFY_TAP_MARKER = "codexLinuxLiveTaskListNotifyTapV1";
@@ -251,13 +251,20 @@ function stageTaskListToolbarPatch(extractedDir, pending) {
   const candidates = [];
   for (const name of listWebviewScriptAssets(extractedDir)) {
     const source = pending.read(name);
-    if (!(source.includes("codex-conversation-share") || source.includes(LOCAL_SUMMARY_ACTION)) || !source.includes("MainContentLayout") ||
+    if (!(source.includes("codex-conversation-share") || source.includes(LOCAL_SUMMARY_ACTION)) || !hasLocalPageAnchor(source) ||
         !source.includes("onOpenSubagentsPanel") || !source.includes("__webpack_modules__={")) continue;
     for (const mod of rspackModules(source)) {
       if ((mod.body.includes("codex-conversation-share") || mod.body.includes(LOCAL_SUMMARY_ACTION)) &&
-          mod.body.includes("MainContentLayout") &&
+          hasLocalPageAnchor(mod.body) &&
           mod.body.includes("onOpenSubagentsPanel")) candidates.push({ name, source, mod });
     }
+  }
+  // Official 26.1204 shares the summary action and side-chat tab context with
+  // a second shell module; only the page module renders the read-only preview
+  // with its composer, so that proof selects the owner when several match.
+  if (new Set(candidates.map(item => item.mod.id)).size > 1) {
+    const pages = candidates.filter(item => /isReadOnly:[\w$]+,renderComposer:/.test(item.mod.body));
+    if (pages.length) candidates.splice(0, candidates.length, ...pages);
   }
   if (!candidates.length || new Set(candidates.map(item => item.mod.id)).size !== 1)
     return { matched: candidates.length, changed: 0, reason: "task header module was not uniquely identified" };
@@ -290,6 +297,32 @@ function stageTaskListToolbarPatch(extractedDir, pending) {
 
 const DRAFT_HANDOFF_MARKER = "/*codexLinuxDraftReminderFirstSendV1*/";
 
+// Index of the parenthesis closing the one at `openIndex`, or -1. Parameter
+// lists contain no string literals, so only bracket nesting is tracked.
+function matchingParenthesis(text, openIndex) {
+  let depth = 0;
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(" || ch === "{" || ch === "[") depth++;
+    else if (ch === ")" || ch === "}" || ch === "]") { depth--; if (depth === 0) return ch === ")" ? i : -1; }
+  }
+  return -1;
+}
+
+// Splits a parameter or argument list on the commas outside any brackets.
+function splitTopLevel(text) {
+  const parts = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(" || ch === "{" || ch === "[") depth++;
+    else if (ch === ")" || ch === "}" || ch === "]") depth--;
+    else if (ch === "," && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
 function patchDraftReminderFirstSend(source, requestSpec) {
   const candidates = rspackModules(source).filter(mod => mod.body.includes("handleSubmitLocal:async(") &&
     mod.body.includes("startWithoutFirstTurn") && mod.body.includes("artifactChatSubmitDiagnostics:"));
@@ -313,25 +346,35 @@ function patchDraftReminderFirstSend(source, requestSpec) {
     return complete ? source : null;
   }
   // Bind the snapshot to the native new-chat submit arm. Other callers of
-  // the creation function (including native retries) carry no new snapshot.
-  const entries = [...body.matchAll(/if\(([\w$]+)\.startWithoutFirstTurn\)return ([\w$]+)\(\1\.backgroundThread\?\.clientThreadId/g)];
+  // the creation function (including native retries and the no-first-turn
+  // early return) carry no new snapshot. The early return names the creation
+  // function directly (26.1201) or through the submit context (26.1204).
+  const entries = [
+    ...[...body.matchAll(/if\(([\w$]+)\.startWithoutFirstTurn\)return ([\w$]+)\(\1\.backgroundThread\?\.clientThreadId/g)].map(m => m[2]),
+    ...[...body.matchAll(/if\(([\w$]+)\.context\.startWithoutFirstTurn\)return ([\w$]+)=\1\.context,[\w$]+=\1\.featureOverrides,([\w$]+)\(\2\.backgroundThread\?\.clientThreadId/g)].map(m => m[3]),
+  ];
   if (entries.length !== 1) return null;
-  const entry = escapeRegExp(entries[0][2]);
-  const heads = [...body.matchAll(new RegExp("(?<![\\w$])" + entry + "=async\\(([^{}]+?)\\)=>\\{", "g"))];
-  if (heads.length !== 1) return null;
-  const [head, creationParams] = heads[0];
-  const from = heads[0].index + head.length;
+  const entry = escapeRegExp(entries[0]);
+  // The parameter list may destructure option objects with defaults, so it is
+  // scanned to its closing parenthesis instead of matched by a brace-free regex.
+  const headStarts = [...body.matchAll(new RegExp("(?<![\\w$])" + entry + "=async\\(", "g"))];
+  if (headStarts.length !== 1) return null;
+  const paramsOpen = headStarts[0].index + headStarts[0][0].length - 1;
+  const paramsClose = matchingParenthesis(body, paramsOpen);
+  if (paramsClose < 0 || body.slice(paramsClose, paramsClose + 4) !== ")=>{") return null;
+  const creationParams = body.slice(paramsOpen + 1, paramsClose);
+  const from = paramsClose + 4;
   const submitHead = /handleSubmitLocal:async\([^()]+\)=>\{/.exec(body.slice(from));
   if (!submitHead) return null;
   const submitStart = from + submitHead.index + submitHead[0].length;
   const submitArms = [...body.slice(submitStart).matchAll(new RegExp(
-    "case void 0:[\\w$]+=await " + entry + "\\(([\\w$]+\\.backgroundThread\\?\\.clientThreadId\\?\\?[\\w$,]+" +
-    ",void 0,\\{isCurrentAccount:[\\w$]+\\})\\)", "g"))];
+    "(?<![\\w$])(?:case void 0:)?[\\w$]+=await " + entry + "\\(([\\w$]+\\.backgroundThread\\?\\.clientThreadId\\?\\?[^(){}]*?" +
+    ",void 0,\\{isCurrentAccount:[\\w$.]+\\})\\)", "g"))];
   if (submitArms.length !== 1) return null;
   const [submitArm, submitArgs] = submitArms[0];
   // The transfer is appended as one more argument, so the arm must already fill
   // every creation parameter.
-  if (creationParams.split(",").length !== submitArgs.split(",").length) return null;
+  if (splitTopLevel(creationParams).length !== splitTopLevel(submitArgs).length) return null;
   const armAt = submitStart + submitArms[0].index;
   const creation = body.slice(from, from + submitHead.index);
   const callbacks = [...creation.matchAll(/artifactChatSubmitDiagnostics:[\w$]+\.artifactChatSubmitDiagnostics,afterConversationCreated:(null==[\w$]+\|\|null==[\w$]+\?void 0:[\w$]+=>\{[^{}]+,([\w$]+)\.threadCreationHostId\)\)\}),onMessageAdded:/g)];

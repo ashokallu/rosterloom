@@ -176,9 +176,9 @@ Keep old evidence as historical evidence, not authorization under the new rules.
 For an authorized existing-project update:
 
 1. Preserve the base and optional overlay comments, exact existing seat tuples,
-   quorum/width choices, and all customized brief bodies.
+   and all customized brief bodies. Set quorum and width in `config/role-policy.jsonc`.
 2. Set base and overlay `version` to `2`. Add the base `investigator` block
-   `{ "quorum": 1, "width": 1, "seats": [] }`. An overlay need not name it.
+   `{ "seats": [] }`. An overlay need not name it.
    Never copy a planner seat or the current grant into this new role implicitly.
 3. If an investigator instruction file is needed, create it from the owner's
    requirements. Preserve the existing customized role files as written.
@@ -247,13 +247,12 @@ preferences but cannot be dispatched. Unknown efforts are not selectable
 until discovery supplies them. Current-turn selection still controls actual
 use of every declared seat.
 
-With a supporting Desktop build, the owner may set `"auto-writes": true` in
-the effective `workhorse` role block. This loads project defaults automatically
-and restores selected, supported isolated-write choices for each Send.
-Other roles are excluded. Unchecking a writer opts
-out for one Send; every accepted prompt still requires a fresh exact-turn grant.
-Missing/false keeps manual write selection. Do not add this field to a project
-used by an older build that rejects it, and never enable it without owner intent.
+The owner sets quorum, width, maximum parallel agents and Workhorse
+`auto-writes` in `config/role-policy.jsonc`. With `auto-writes` on, Desktop loads
+project choices automatically and preselects isolated-worktree edits for
+eligible Workhorse, Planner, Architect and Critic choices. With it off,
+use the picker or load a saved access choice. Each Send still requires its
+own grant.
 
 ## Configure The Roles
 

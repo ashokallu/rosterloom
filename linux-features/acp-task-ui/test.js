@@ -4888,6 +4888,8 @@ test("renderer bridge exposes the advisory project council presence without impo
     calls.push({ route, payload });
     if (route === ROUTES.eligibleAgents) return { ok: true, json: { eligibleAgents: [], agents: [] } };
     assert.equal(route, ROUTES.projectCouncilPresence);
+    if (payload.params.checkFiles) return { ok: true, json: { present: true,
+      councilFiles: { roster: 'a'.repeat(64), policy: 'b'.repeat(64), favourite: 'c'.repeat(64) } } };
     return { ok: true, json: { present: false } };
   };
   const source = rendererBridgeSource({ initialEnabledForTests: true, requestAsset: "fake.js", requestExportName: "post" })
@@ -4898,6 +4900,9 @@ test("renderer bridge exposes the advisory project council presence without impo
   const result = await context.__codexLinuxAcpTaskUiBridge.projectCouncilPresence({ projectRoot: '/work/project' });
   assert.equal(result.present, false);
   assert.equal(calls.at(-1).payload.params.projectRoot, '/work/project');
+  const revisions = await context.__codexLinuxAcpTaskUiBridge.projectCouncilPresence({ projectRoot: '/work/project', checkFiles: true });
+  assert.equal(calls.at(-1).payload.params.checkFiles, true);
+  assert.equal(revisions.councilFiles.policy, 'b'.repeat(64));
   assert.equal(calls.some(call => call.route === ROUTES.loadCouncilDefaults), false);
   assert.match((await context.__codexLinuxAcpTaskUiBridge.projectCouncilPresence({ projectRoot: 'relative' })).error, /absolute/);
 });
@@ -13449,12 +13454,14 @@ test("a project favourite copied from another project is rebound to the current 
   const preset = { version: 1,
     configs: [['muse', { modelId: 'model', effortId: 'high', catalogRevision: exported, runtimeRevision: exported }]],
     preferences: { version: 1, revision: exported, rankWorkhorses: false, newPlanningTask: false,
-      parallelAgents: Object.fromEntries(roles.map(role => [role, role === 'investigator' ? 2 : 0])),
+      parallelAgents: Object.fromEntries(roles.map(role => [role, 0])),
       selectedMembers: Object.fromEntries(roles.map(role => [role, role === 'investigator' ? [member] : []])) } };
   let submitted, policyReads = 0;
+  const policyError = "role-policy.jsonc: critic: parallel-agents (currently 4) must be an integer from 1 through 2 (the role width)";
+  let failPolicyLoad = true;
   globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), agents: [agent], eligibleAgents: [agent], agentInventoryReady: true,
     projectCouncilFavourite: async () => ({ preset: JSON.parse(JSON.stringify(preset)) }),
-    loadCouncilDefaults: async () => { policyReads++; return { loaded: true, defaults: [],
+    loadCouncilDefaults: async () => { policyReads++; return failPolicyLoad ? { error: policyError } : { loaded: true, defaults: [],
       turnPolicy: { revision: current, roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 2, parallelAgents: 1 }])) } }; },
     prepareGrant: async params => { submitted = JSON.parse(JSON.stringify(params)); return { prepared: true, intentId: 'copied-intent' }; },
     grantCommit: async params => ({ committed: true, threadId: params.threadId, turnId: params.turnId }), abortGrant: async () => {} };
@@ -13463,15 +13470,99 @@ test("a project favourite copied from another project is rebound to the current 
   try {
     picker.Entry({ jsx: (_, props) => props, taskId: 'copied-favourite', projectRoot: '/work/destination', submitKey: () => {} }).ref(mount);
     await settlePicker(); button('Use favourite').fire('click'); await settlePicker(); await settlePicker();
+    assert.ok(mount.textContent.includes(policyError), 'the picker explains which config setting needs correction');
+    failPolicyLoad = false;
+    button('Use favourite').fire('click'); await settlePicker(); await settlePicker();
     assert.ok(policyReads > 0, 'the destination policy is read');
-    assert.match(mount.textContent, /Lowered to this project's limits: Investigator 2 to 1/);
-    assert.doesNotMatch(mount.textContent, /Saved role policy changed/);
+    assert.match(mount.textContent, /Restored models and verified role settings/);
+    assert.ok(!mount.textContent.includes(policyError), 'a successful retry clears the earlier error');
     await picker.wrap(async () => ({ threadId: 'copied-favourite', turnId: 'turn' }), 'copied-favourite')();
     assert.equal(submitted.councilPreferences.revision, current);
     assert.equal(submitted.councilPreferences.parallelAgents.investigator, 1);
     assert.deepEqual(submitted.councilPreferences.selectedMembers.investigator, [member]);
     assert.deepEqual(submitted.agentConfigs.map(config => [config.catalogRevision, config.runtimeRevision]), [[current, current]]);
   } finally { keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; }); }
+});
+
+test("an open picker follows Council files while keeping manual draft changes", async () => {
+  const keys = ['document', '__codexLinuxAcpTaskUiBridge', 'localStorage', 'setTimeout', 'clearTimeout'];
+  const saved = keys.map(key => globalThis[key]);
+  const { document, Element } = fakePickerDocument(), storage = new Map(), timers = new Map();
+  globalThis.document = document;
+  globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 1500) return saved[3](callback, delay, ...args);
+    const token = {};
+    timers.set(token, callback);
+    return token;
+  };
+  globalThis.clearTimeout = token => { if (!timers.delete(token)) saved[4](token); };
+  const tick = async () => {
+    assert.equal(timers.size, 1);
+    const [token, callback] = timers.entries().next().value;
+    timers.delete(token);
+    callback();
+    await settlePicker();
+    await settlePicker();
+  };
+  const revision = 'a'.repeat(64), role = 'investigator';
+  const roles = ['investigator', 'planner', 'architect', 'workhorse', 'critic', 'code-reviewer'];
+  const models = ['first', 'second', 'third'];
+  const agent = { kind: 'muse', label: 'Muse', eligible: true, status: 'ready',
+    catalogRevision: revision, runtimeRevision: revision,
+    modelOptions: models.map(id => ({ id, label: id, effortOptions: [{ id: 'high', label: 'High' }] })) };
+  let roster = models[0], favourite = models[0], max = 2, policyRevision = revision, submitted, reads = 0;
+  const files = { roster: '1', policy: '1', favourite: '1' };
+  globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), agents: [agent],
+    eligibleAgents: [agent], agentInventoryReady: true,
+    projectCouncilPresence: async ({ checkFiles }) => checkFiles ? { present: true, councilFiles: { ...files } } : { present: true },
+    loadCouncilDefaults: async () => { reads++; return { loaded: true,
+      defaults: [{ kind: 'muse', modelId: roster, effortId: 'high', roles: [role] }],
+      turnPolicy: { revision: policyRevision, roles: Object.fromEntries(roles.map(name => [name, { quorum: 1, width: 4, parallelAgents: max }])) } }; },
+    projectCouncilFavourite: async () => ({ preset: { version: 1, configs: [['muse', {
+      modelId: favourite, effortId: 'high', catalogRevision: revision, runtimeRevision: revision,
+    }]], preferences: { version: 1, enabledRoles: [role],
+      selectedMembers: { [role]: [{ kind: 'muse', modelId: favourite, effortId: 'high' }] } } } }),
+    prepareGrant: async params => { submitted = params; return { prepared: true, intentId: 'fixture-intent' }; },
+    grantCommit: async params => ({ committed: true, threadId: params.threadId, turnId: params.turnId }),
+    abortGrant: async () => {},
+  };
+  const picker = acpTurnPickerFactory(), mount = new Element('div'), key = 'live-council-config';
+  const button = name => findNode(mount, node => node.tagName === 'button' && node.textContent === name);
+  const selected = () => picker.getSelection(key, 'muse')?.modelId;
+  const click = async name => { button(name).fire('click'); await settlePicker(); await settlePicker(); };
+  try {
+    picker.Entry({ jsx: (_, props) => props, taskId: key, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
+    picker.setTaskPickerOpen(key, true);
+    await settlePicker();
+    await tick();
+    const firstReadCount = reads;
+    await tick();
+    assert.equal(reads, firstReadCount, 'unchanged files need no council import');
+    await click('Load project council');
+    assert.equal(selected(), models[0]);
+    roster = models[1]; files.roster = '2';
+    await tick();
+    assert.equal(selected(), models[1]);
+    await click('Use favourite');
+    assert.equal(selected(), models[0]);
+    favourite = models[2]; files.favourite = '2';
+    await tick();
+    assert.equal(selected(), models[2]);
+    max = 3; policyRevision = 'b'.repeat(64); files.policy = '2';
+    await tick();
+    assert.equal(selected(), models[2]);
+    await picker.wrap(async () => ({ threadId: key, turnId: 'fixture-turn' }), key)();
+    assert.equal(submitted.councilPreferences.revision, policyRevision);
+    assert.equal(submitted.councilPreferences.parallelAgents[role], 3);
+    await click('Reset all');
+    favourite = models[0]; files.favourite = '3';
+    await tick();
+    assert.equal(selected(), undefined, 'a manual clear stays clear after the favourite changes');
+  } finally {
+    picker.setTaskPickerOpen(key, false);
+    keys.forEach((name, index) => { if (saved[index] === undefined) delete globalThis[name]; else globalThis[name] = saved[index]; });
+  }
 });
 
 test("a project favourite omits agents the destination does not enable and keeps newer drafts", async () => {
@@ -22563,7 +22654,7 @@ test("grant diff preview highlights security boundary escalations, demotions, ro
     let diffBox = findNode(mount, n => n.getAttribute?.("data-acp-grant-diff") != null);
     assert.ok(diffBox, "grant diff fieldset rendered in turn picker");
     assert.equal(diffBox.getAttribute("data-acp-grant-diff-state"), "no-previous-grant", "first send has no-previous-grant state");
-    assert.ok(diffBox.textContent.includes("No previous prompt grant · First prompt will establish initial access"), "honest first send notice");
+    assert.ok(diffBox.textContent.includes("Access takes effect when you send the first prompt."), "honest first send notice");
 
     // 2. Authoritative previous grant: Claude read-only, ordinary access
     const previousSnapshot = {
