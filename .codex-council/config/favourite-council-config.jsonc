@@ -2,37 +2,12 @@
   "version": 1,
   "configs": [
     [
-      "muse",
-      {
-        "modelId": "muse-wonder-1.0",
-        "effortId": "high",
-        "catalogRevision": "a554d07ca4568ac8d0a7cad5b07036e2b25b106b28d32d44273a849a39df6745",
-        "runtimeRevision": "0b911dafd76353dafe0ba8834b380907ef2cee7c16e467dbec87b6619d638433",
-        "access": {
-          "mode": "trusted-full-host",
-          "target": "isolated-worktree"
-        },
-        "alternatives": [
-          {
-            "modelId": "muse-ember-1.1",
-            "effortId": "max",
-            "catalogRevision": "a554d07ca4568ac8d0a7cad5b07036e2b25b106b28d32d44273a849a39df6745",
-            "runtimeRevision": "0b911dafd76353dafe0ba8834b380907ef2cee7c16e467dbec87b6619d638433",
-            "access": {
-              "mode": "sandboxed",
-              "target": "current-branch"
-            }
-          }
-        ]
-      }
-    ],
-    [
       "codex-acp",
       {
         "modelId": "gpt-6.2-sol",
         "effortId": "xhigh",
         "catalogRevision": "2e7efdf62e334739022781d7d364b2e53822e27e2eb3627fd2c042db1fef281d",
-        "runtimeRevision": "db504297506d9578a1074d8caf0302e6948a0872cf4f32f02775a3aa9148d3a3",
+        "runtimeRevision": "f1874a31dc63a7e7ef6b2accba2fc73f35673a09d487c225c6048392b614e342",
         "access": {
           "mode": "sandboxed",
           "target": "read-only"
@@ -42,7 +17,7 @@
             "modelId": "gpt-6.2-astra",
             "effortId": "medium",
             "catalogRevision": "2e7efdf62e334739022781d7d364b2e53822e27e2eb3627fd2c042db1fef281d",
-            "runtimeRevision": "db504297506d9578a1074d8caf0302e6948a0872cf4f32f02775a3aa9148d3a3",
+            "runtimeRevision": "f1874a31dc63a7e7ef6b2accba2fc73f35673a09d487c225c6048392b614e342",
             "access": {
               "mode": "trusted-full-host",
               "target": "current-branch"
@@ -57,7 +32,7 @@
         "modelId": "sonnet",
         "effortId": "high",
         "catalogRevision": "16c53795efa82e4cf56438c077c30d4dbdb42c648a5de8642706c04f40f7d9aa",
-        "runtimeRevision": "f1749aa7c5728ea3af11e4e9dc2311ff4c9a1dd940b95a3978ce259fbd4e6289",
+        "runtimeRevision": "30d55de33d2e59cf0fb773c7874053c5f6b68760364c89181a63c54f39b8a80b",
         "access": {
           "mode": "trusted-full-host",
           "target": "isolated-worktree"
@@ -67,7 +42,7 @@
             "modelId": "opus",
             "effortId": "high",
             "catalogRevision": "16c53795efa82e4cf56438c077c30d4dbdb42c648a5de8642706c04f40f7d9aa",
-            "runtimeRevision": "f1749aa7c5728ea3af11e4e9dc2311ff4c9a1dd940b95a3978ce259fbd4e6289",
+            "runtimeRevision": "30d55de33d2e59cf0fb773c7874053c5f6b68760364c89181a63c54f39b8a80b",
             "access": {
               "mode": "sandboxed",
               "target": "current-branch"
@@ -77,7 +52,7 @@
             "modelId": "haiku",
             "effortId": "xhigh",
             "catalogRevision": "16c53795efa82e4cf56438c077c30d4dbdb42c648a5de8642706c04f40f7d9aa",
-            "runtimeRevision": "f1749aa7c5728ea3af11e4e9dc2311ff4c9a1dd940b95a3978ce259fbd4e6289",
+            "runtimeRevision": "30d55de33d2e59cf0fb773c7874053c5f6b68760364c89181a63c54f39b8a80b",
             "access": {
               "mode": "trusted-full-host",
               "target": "isolated-worktree"
@@ -87,7 +62,7 @@
             "modelId": "fable",
             "effortId": "medium",
             "catalogRevision": "16c53795efa82e4cf56438c077c30d4dbdb42c648a5de8642706c04f40f7d9aa",
-            "runtimeRevision": "f1749aa7c5728ea3af11e4e9dc2311ff4c9a1dd940b95a3978ce259fbd4e6289",
+            "runtimeRevision": "30d55de33d2e59cf0fb773c7874053c5f6b68760364c89181a63c54f39b8a80b",
             "access": {
               "mode": "trusted-full-host",
               "target": "current-branch"
@@ -102,7 +77,7 @@
         "modelId": "gemini-pro-orchestrator-neon",
         "effortId": "default",
         "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
-        "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+        "runtimeRevision": "8ff9add0f236b1432dcab62ec8a2eb3c2fc3a40a951f4eaa9fc2de38fb140c18",
         "access": {
           "mode": "sandboxed",
           "target": "current-branch"
@@ -112,7 +87,7 @@
             "modelId": "gemini-pro-orchestrator",
             "effortId": "default",
             "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
-            "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+            "runtimeRevision": "8ff9add0f236b1432dcab62ec8a2eb3c2fc3a40a951f4eaa9fc2de38fb140c18",
             "access": {
               "mode": "sandboxed",
               "target": "current-branch"
@@ -122,7 +97,7 @@
             "modelId": "gemini-4-hydrogen",
             "effortId": "high",
             "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
-            "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+            "runtimeRevision": "8ff9add0f236b1432dcab62ec8a2eb3c2fc3a40a951f4eaa9fc2de38fb140c18",
             "access": {
               "mode": "trusted-full-host",
               "target": "current-branch"
@@ -132,7 +107,7 @@
             "modelId": "gemini-4-neon",
             "effortId": "high",
             "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
-            "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+            "runtimeRevision": "8ff9add0f236b1432dcab62ec8a2eb3c2fc3a40a951f4eaa9fc2de38fb140c18",
             "access": {
               "mode": "sandboxed",
               "target": "current-branch"
@@ -142,7 +117,7 @@
             "modelId": "gemini-4-carbon",
             "effortId": "high",
             "catalogRevision": "84d1a80e098a226e21ccc584d511eb84c4f546600fb8a44ea9693100b1e899d9",
-            "runtimeRevision": "7b6cbfd37c0758438b3c389caff5e8d08d43e442dcceb988d54e50be4eedb528",
+            "runtimeRevision": "8ff9add0f236b1432dcab62ec8a2eb3c2fc3a40a951f4eaa9fc2de38fb140c18",
             "access": {
               "mode": "sandboxed",
               "target": "current-branch"
@@ -157,7 +132,7 @@
         "modelId": "grok-4.7",
         "effortId": "xhigh",
         "catalogRevision": "2f223dd953692108dd5358ceac8a79ece6e72ff5752a62eef0a5599c511dc2d5",
-        "runtimeRevision": "912c534e71759e6adf2bcb49de5f825591a376aa6792a770e7a479d3f31f4489",
+        "runtimeRevision": "8cc9c8ff21eb1a59e17b15d087845405d8472d6517e4c96d4bdc4262db42461b",
         "access": {
           "mode": "sandboxed",
           "target": "current-branch"
@@ -167,7 +142,7 @@
             "modelId": "grok-4.7-build-fast",
             "effortId": "xhigh",
             "catalogRevision": "2f223dd953692108dd5358ceac8a79ece6e72ff5752a62eef0a5599c511dc2d5",
-            "runtimeRevision": "912c534e71759e6adf2bcb49de5f825591a376aa6792a770e7a479d3f31f4489",
+            "runtimeRevision": "8cc9c8ff21eb1a59e17b15d087845405d8472d6517e4c96d4bdc4262db42461b",
             "access": {
               "mode": "sandboxed",
               "target": "current-branch"
@@ -175,19 +150,32 @@
           }
         ]
       }
+    ],
+    [
+      "deepseek",
+      {
+        "modelId": "mimo/mimo-v2.6-pro-ultraspeed",
+        "effortId": "high",
+        "catalogRevision": "0eed1613ff6957adffa2ae549f44b2f4b37eb354902d619800f741c984e43d89",
+        "runtimeRevision": "cb949006f2d2806fccc675937e9e9cff809d629127bcb2b25dcb520a35740049",
+        "access": {
+          "mode": "trusted-full-host",
+          "target": "current-branch"
+        }
+      }
     ]
   ],
   "preferences": {
     "version": 1,
+    "newPlanningTask": false,
     "enabledRoles": [
       "investigator",
       "planner",
-      "critic",
       "architect",
       "workhorse",
+      "critic",
       "code-reviewer"
     ],
-    "newPlanningTask": false,
     "mainRoles": [],
     "selectedMembers": {
       "investigator": [
@@ -207,11 +195,6 @@
           "effortId": "high"
         },
         {
-          "kind": "muse",
-          "modelId": "muse-ember-1.1",
-          "effortId": "max"
-        },
-        {
           "kind": "claude-code",
           "modelId": "fable",
           "effortId": "medium"
@@ -225,6 +208,13 @@
           "kind": "grok-build",
           "modelId": "grok-4.7-build-fast",
           "effortId": "xhigh"
+        },
+        {
+          "kind": "deepseek",
+          "modelId": "mimo/mimo-v2.6-pro-ultraspeed",
+          "effortId": "high",
+          "accessMode": "trusted-full-host",
+          "targetMode": "current-branch"
         }
       ],
       "planner": [
@@ -350,11 +340,6 @@
           "effortId": "xhigh"
         },
         {
-          "kind": "muse",
-          "modelId": "muse-ember-1.1",
-          "effortId": "max"
-        },
-        {
           "kind": "agy",
           "modelId": "gemini-4-hydrogen",
           "effortId": "high"
@@ -383,6 +368,13 @@
           "kind": "grok-build",
           "modelId": "grok-4.7",
           "effortId": "xhigh"
+        },
+        {
+          "kind": "deepseek",
+          "modelId": "mimo/mimo-v2.6-pro-ultraspeed",
+          "effortId": "high",
+          "accessMode": "trusted-full-host",
+          "targetMode": "current-branch"
         }
       ],
       "code-reviewer": [

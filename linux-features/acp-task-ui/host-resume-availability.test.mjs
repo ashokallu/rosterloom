@@ -5,6 +5,24 @@ import { mkdtemp, mkdir, realpath, rename, rm, writeFile } from 'node:fs/promise
 import os from 'node:os';
 import path from 'node:path';
 import { inspectResumeAvailability, resumeScopeBindingAccepted } from './host-child-task-service.mjs';
+
+test('saved scope follows an ordinary Git checkout across commits on the same branch', () => {
+  const recorded = {
+    writerId: 'recorded-writer', checkoutPath: '/fixture/project', rootIdentity: 'project-root',
+    gitEntryIdentity: 'git-directory', gitEntrySha256: null, linkedWorktree: false,
+    headCommit: 'saved-head', branchRef: 'refs/heads/main', checkoutIncarnation: 'checkout-instance',
+  };
+  const savedCheckout = { ...recorded, headCommit: 'earlier-head' };
+  const observed = { ...recorded, headCommit: 'later-head' };
+  const accepts = current => resumeScopeBindingAccepted({
+    recorded, observed: current, savedCheckout, accessModeUnchanged: true, scopeUnchanged: true,
+  });
+  assert.equal(accepts(observed), true);
+  assert.equal(accepts({ ...observed, branchRef: 'refs/heads/other' }), false);
+  assert.equal(accepts({ ...observed, checkoutIncarnation: 'replacement' }), false);
+  assert.equal(accepts({ ...observed, gitEntryIdentity: 'replacement' }), false);
+  assert.equal(accepts({ ...observed, linkedWorktree: true }), false);
+});
 import { inspectCurrentCheckout } from './host-current-checkout-target.mjs';
 import { trustedWorkspaceIdentity } from './host-trusted-host-access.mjs';
 import { openAgentOutputFolder } from './host-output-folder.mjs';

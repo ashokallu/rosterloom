@@ -54,6 +54,11 @@ const ACP_AGENT = /^[a-z][a-z0-9-]{0,63}$/;
 const ACP_ROLES = new Set(["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]);
 const TASK_TIME_FIELDS = ["createdAt", "updatedAt", "completedAt"];
 const ACP_TASK_FIELDS = ["acpChildId", "acpRole", "acpAgent"];
+// Only a waiting (pending), blocked or cancelled row keeps a status reason.
+const STATUS_REASON_STATUSES = new Set(["pending", "blocked", "cancelled"]);
+const MAX_STATUS_REASON_BYTES = 280;
+// Session, chat and task identifiers have no place in a displayed reason.
+const REASON_IDENTIFIER = /ct_[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/i;
 const OPERATION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const isId = value => typeof value === "string" && ID.test(value);
 const isOperationId = value => typeof value === "string" && OPERATION_ID.test(value);
@@ -110,7 +115,53 @@ function validOwner(value) {
   return validText(value, 120) && !/[\r\n]/.test(value);
 }
 
+function validStatusReason(value) {
+  return validText(value, MAX_STATUS_REASON_BYTES) && !/[\x00-\x1f\x7f]/.test(value) && !REASON_IDENTIFIER.test(value);
+}
+
+// A status reason is never written into the ledger row. Earlier readers
+// enumerate row keys strictly, so an inline reason would make a rolled-back
+// task list unreadable. It lives in an advisory sidecar beside the ledger that
+// binds each reason to one exact stored row (id, status and a digest of the
+// row) of one ledger generation. Any mismatch, including an edit by an older
+// build, silently drops the reason; nothing in the sidecar can fail a read.
+const MAX_REASON_SIDECAR_BYTES = 384 * 1024;
+const stableJson = value => Array.isArray(value) ? `[${value.map(stableJson).join(",")}]` :
+  value !== null && typeof value === "object"
+    ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`
+    : JSON.stringify(value);
+const withoutReason = ({ statusReason, ...row }) => row;
+const rowDigest = row => crypto.createHash("sha256").update(stableJson(withoutReason(row))).digest("hex");
+const reasonEntries = items => items.filter(item => item.statusReason !== undefined).map(item =>
+  ({ id: item.id, status: item.status, row: rowDigest(item), reason: item.statusReason }));
+function validReasonEntries(sidecar, generation) {
+  if (!keysOnly(sidecar, ["version", "generation", "entries"]) || sidecar.version !== 1 ||
+      sidecar.generation !== generation || !Array.isArray(sidecar.entries) ||
+      sidecar.entries.length > 2 * MAX_ITEMS) return [];
+  return sidecar.entries.filter(entry => keysOnly(entry, ["id", "status", "row", "reason"]) && isId(entry.id) &&
+    STATUS_REASON_STATUSES.has(entry.status) && typeof entry.row === "string" && /^[a-f0-9]{64}$/.test(entry.row) &&
+    validStatusReason(entry.reason));
+}
+// Attach each reason that still describes its exact stored row. The result
+// stays within the item byte limit so a reason can never make a list unreadable.
+function overlayReasons(items, entries, itemBytes) {
+  if (entries.length === 0) return items;
+  let used = taskItemBytes(items, "task-list");
+  return items.map(item => {
+    const digest = rowDigest(item);
+    const entry = entries.find(candidate => candidate.id === item.id && candidate.row === digest &&
+      candidate.status === item.status);
+    if (!entry) return item;
+    const cost = Buffer.byteLength(JSON.stringify(entry.reason)) + 16;
+    if (used + cost > itemBytes) return item;
+    used += cost;
+    return { ...item, statusReason: entry.reason };
+  });
+}
+
 function validTaskMetadata(item) {
+  if (item.statusReason !== undefined &&
+      (!STATUS_REASON_STATUSES.has(item.status) || !validStatusReason(item.statusReason))) return false;
   if (item.acpChildId !== undefined &&
       (typeof item.acpChildId !== "string" || !ACP_CHILD_ID.test(item.acpChildId))) return false;
   if (item.acpRole !== undefined && (!item.acpChildId || !ACP_ROLES.has(item.acpRole))) return false;
@@ -260,26 +311,27 @@ function normalizeOperations(operations, limits, kind = "task-list") {
     if ((operation.owner !== undefined && !validOwner(operation.owner)) ||
         (operation.acpChildId != null && (typeof operation.acpChildId !== "string" || !ACP_CHILD_ID.test(operation.acpChildId))) ||
         (operation.acpRole !== undefined && !ACP_ROLES.has(operation.acpRole)) ||
+        (operation.statusReason != null && !validStatusReason(operation.statusReason)) ||
         (operation.acpAgent !== undefined && (typeof operation.acpAgent !== "string" || !ACP_AGENT.test(operation.acpAgent))) ||
         (operation.workLocation !== undefined && !WORK_LOCATIONS.has(operation.workLocation)) ||
         (operation.commit !== undefined && (typeof operation.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(operation.commit))) ||
         (operation.completionOrigin !== undefined && !COMPLETION_ORIGINS.has(operation.completionOrigin)) ||
         (operation.handoffKind !== undefined && (!HANDOFF_KINDS.has(operation.handoffKind) || operation.owner === undefined))) fail("invalid_operations");
-    return Object.fromEntries(["owner", "workLocation", "commit", "completionOrigin", "handoffKind", ...ACP_TASK_FIELDS]
+    return Object.fromEntries(["owner", "workLocation", "commit", "completionOrigin", "handoffKind", "statusReason", ...ACP_TASK_FIELDS]
       .filter(key => operation[key] !== undefined).map(key => [key, operation[key]]));
   };
   return operations.map(operation => {
     if (!plain(operation)) fail("invalid_operations");
     switch (operation.type) {
       case "add":
-        if (!keysOnly(operation, ["type", "text", "status", "afterId", "owner", "workLocation", "commit", "completionOrigin", ...ACP_TASK_FIELDS]) || !validText(operation.text, limits.text) ||
+        if (!keysOnly(operation, ["type", "text", "status", "afterId", "owner", "workLocation", "commit", "completionOrigin", "statusReason", ...ACP_TASK_FIELDS]) || !validText(operation.text, limits.text) ||
             (operation.status !== undefined && !STATUSES.has(operation.status)) ||
             (operation.afterId !== undefined && operation.afterId !== null && !isId(operation.afterId))) fail("invalid_operations");
         return { type: "add", text: operation.text, status: operation.status ?? "pending", ...metadata(operation),
           ...(operation.afterId === undefined ? {} : { afterId: operation.afterId }) };
       case "update":
-        if (!keysOnly(operation, ["type", "itemId", "text", "status", "owner", "workLocation", "commit", "completionOrigin", "handoffKind", ...ACP_TASK_FIELDS]) || !isId(operation.itemId) ||
-            ["text", "status", "owner", "workLocation", "commit", "completionOrigin", ...ACP_TASK_FIELDS].every(key => operation[key] === undefined) ||
+        if (!keysOnly(operation, ["type", "itemId", "text", "status", "owner", "workLocation", "commit", "completionOrigin", "handoffKind", "statusReason", ...ACP_TASK_FIELDS]) || !isId(operation.itemId) ||
+            ["text", "status", "owner", "workLocation", "commit", "completionOrigin", "statusReason", ...ACP_TASK_FIELDS].every(key => operation[key] === undefined) ||
             (operation.text !== undefined && !validText(operation.text, limits.text)) ||
             (operation.status !== undefined && !STATUSES.has(operation.status))) fail("invalid_operations");
         return { type: "update", itemId: operation.itemId, ...metadata(operation),
@@ -441,6 +493,7 @@ function applyOperations(items, operations, previouslyMinted, limits, kind = "ta
       const item = { id, text: operation.text, status: operation.status };
       for (const key of ["owner", "workLocation", "commit", "completionOrigin"]) if (operation[key] !== undefined) item[key] = operation[key];
       for (const field of ACP_TASK_FIELDS) if (operation[field] != null) item[field] = operation[field];
+      if (operation.statusReason != null) item.statusReason = operation.statusReason;
       if (timestamp !== null) {
         item.createdAt = timestamp;
         item.updatedAt = timestamp;
@@ -452,8 +505,13 @@ function applyOperations(items, operations, previouslyMinted, limits, kind = "ta
       const item = next[find(operation.itemId)];
       const before = JSON.stringify(item);
       const wasCompleted = item.status === "completed";
+      const previousStatus = item.status;
+      const previousReason = item.statusReason;
       if (operation.text !== undefined) item.text = operation.text;
       if (operation.status !== undefined) item.status = operation.status;
+      // A reason describes one state: a transition drops it unless this update supplies the next one.
+      if (item.status !== previousStatus || operation.statusReason === null) delete item.statusReason;
+      if (operation.statusReason != null) item.statusReason = operation.statusReason;
       if (operation.owner !== undefined) {
         if (item.owner && item.owner !== operation.owner) {
           const handoffs = item.handoffs || [];
@@ -479,7 +537,12 @@ function applyOperations(items, operations, previouslyMinted, limits, kind = "ta
       if (timestamp !== null) {
         if (!wasCompleted && item.status === "completed") item.completedAt = timestamp;
         else if (wasCompleted && item.status !== "completed") delete item.completedAt;
-        if (JSON.stringify(item) !== before) item.updatedAt = timestamp;
+        if (JSON.stringify(item) !== before) {
+          // The ledger's row digest must change before a staged reason becomes visible.
+          const previousUpdate = Date.parse(item.updatedAt);
+          item.updatedAt = item.statusReason !== previousReason && previousUpdate >= Date.parse(timestamp)
+            ? new Date(previousUpdate + 1).toISOString() : timestamp;
+        }
       }
       if (!validTaskMetadata(item)) fail("invalid_operations");
     } else if (operation.type === "move") {
@@ -814,7 +877,7 @@ function createTaskListStore(root, { kind = "task-list", maxHistory = MAX_HISTOR
       // An owner temp can predate publication of its lock, so remove it only
       // when its own recorded process identity is demonstrably dead.
       const sweepStaleTemps = () => {
-        const pattern = new RegExp(`^${name}\\.[a-f0-9]{32}\\.(tmp|receipt-tmp|owner)$`);
+        const pattern = new RegExp(`^${name}\\.[a-f0-9]{32}\\.(tmp|receipt-tmp|owner|reasons-tmp)$`);
         let removed = false;
         for (const entry of fs.readdirSync(directory)) {
           const match = pattern.exec(entry);
@@ -971,13 +1034,71 @@ function createTaskListStore(root, { kind = "task-list", maxHistory = MAX_HISTOR
         fs.renameSync(temporary, file); temporary = null; published = true;
         fs.fsyncSync(directoryFd);
       };
+      const reasonsFile = path.join(directory, name + ".reasons");
+      let reasonsRaw = null;
+      const readReasons = record => {
+        reasonsRaw = null;
+        if (kind !== "task-list" || record === null) return [];
+        let fd;
+        try {
+          fd = fs.openSync(reasonsFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+          const info = fs.fstatSync(fd);
+          if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0 || info.nlink !== 1 ||
+              info.size > MAX_REASON_SIDECAR_BYTES) return [];
+          const raw = fs.readFileSync(fd, "utf8");
+          reasonsRaw = raw;
+          return validReasonEntries(JSON.parse(raw), record.generation);
+        } catch { return []; }
+        finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+      };
+      const writeReasons = serialized => {
+        const temp = path.join(directory, `${name}.${randomId()}.reasons-tmp`);
+        let fd, identity;
+        try {
+          fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL |
+            fs.constants.O_NOFOLLOW, 0o600);
+          identity = fs.fstatSync(fd);
+          fs.writeFileSync(fd, serialized); fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined;
+          verifyRoot(); verifyGate(); verifyOwned(lock, lockStat, false); verifyOwned(temp, identity, false);
+          fs.renameSync(temp, reasonsFile); identity = undefined;
+          fs.fsyncSync(directoryFd);
+        } finally {
+          if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+          if (identity) try { verifyOwned(temp, identity, false); fs.unlinkSync(temp); } catch {}
+        }
+      };
       try {
         checkCurrent(assertCurrent);
         sweepStaleTemps();
         const record = openPrivateRecord(file);
         const archivedReceipts = loadArchivedReceipts(record);
         if (record !== null && !validRecord(record, limits, archivedReceipts, kind)) fail("corrupt_state");
-        const value = callback(record, publish, archivedReceipts, archiveReceipts, archivedBytes);
+        const view = record === null || kind !== "task-list" ? record
+          : { ...record, items: overlayReasons(record.items, readReasons(record), limits.itemBytes) };
+        // Reasons are written before the ledger. The entries of the state being
+        // replaced are kept beside the new ones, so a ledger write that fails
+        // or never lands leaves every current reason valid; the next successful
+        // write prunes them. A reason can only bind to a row digest that exists.
+        const publishWithReasons = (next, { requireReasons = false } = {}) => {
+          if (kind !== "task-list") return publish(next);
+          const after = reasonEntries(next.items);
+          const previous = view !== null && view.generation === next.generation ? reasonEntries(view.items) : [];
+          const entries = [...after, ...previous.filter(old => !after.some(now => now.id === old.id && now.row === old.row))];
+          let serialized = JSON.stringify({ version: 1, generation: next.generation, entries });
+          if (Buffer.byteLength(serialized) > MAX_REASON_SIDECAR_BYTES)
+            serialized = JSON.stringify({ version: 1, generation: next.generation, entries: after });
+          if (!(entries.length === 0 && reasonsRaw === null) && serialized !== reasonsRaw) {
+            try { writeReasons(serialized); }
+            catch (error) {
+              if (error instanceof TaskListError) throw error;
+              // A reason the caller asked for is never dropped silently. Carried
+              // reasons are best effort so an unwritable sidecar cannot wedge updates.
+              if (requireReasons) fail("reason_unavailable");
+            }
+          }
+          publish({ ...next, items: next.items.map(withoutReason) });
+        };
+        const value = callback(view, publishWithReasons, archivedReceipts, archiveReceipts, archivedBytes);
         verifyRoot(); verifyGate();
         return value;
       } catch (error) {
@@ -1070,9 +1191,9 @@ function createTaskListStore(root, { kind = "task-list", maxHistory = MAX_HISTOR
       const end = Math.min(offset + limit, items.length);
       const rows = items.slice(offset, end).map(item => {
         if (view === "full") return { ...item };
-        const { id, text, status, owner, acpChildId, acpRole, acpAgent, createdAt, updatedAt, completedAt } = item;
+        const { id, text, status, statusReason, owner, acpChildId, acpRole, acpAgent, createdAt, updatedAt, completedAt } = item;
         const excerpt = Array.from(text).slice(0, 180).join("");
-        return { id, text: excerpt, status, owner, acpChildId, acpRole, acpAgent, createdAt, updatedAt, completedAt,
+        return { id, text: excerpt, status, statusReason, owner, acpChildId, acpRole, acpAgent, createdAt, updatedAt, completedAt,
           ...(excerpt !== text ? { textTruncated: true } : {}) };
       });
       const snapshot = { generation: record?.generation ?? null, revision: record?.revision ?? 0,
@@ -1135,7 +1256,7 @@ function createTaskListStore(root, { kind = "task-list", maxHistory = MAX_HISTOR
           receipts: [receipt], receiptArchive: archiveReceipts(record) };
       }
       if (result.manualOrder) next.manualReminderOrder = true;
-      publish(next);
+      publish(next, { requireReasons: operations.some(operation => operation.statusReason !== undefined) });
       return { generation, revision, addedIds: result.addedIds.slice(), replayed: false };
     });
   }

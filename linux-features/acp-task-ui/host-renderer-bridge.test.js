@@ -798,6 +798,22 @@ test("send forwards validated originTurnId and omits unknown or malformed origin
   }
 });
 
+test("only stored activity lists forward the opt-in fresh reader flag", async () => {
+  const requests = [];
+  const { bridge } = installBridge((route, payload) => {
+    if (route !== ROUTES.list) return { ok: false, error: "fixture route unavailable" };
+    requests.push(payload?.params ?? payload);
+    return { ok: true, json: { children: [] } };
+  });
+  const conversationId = "saved-effort-scope";
+  await bridge.list({ conversationId, freshStored: true });
+  await bridge.list({ conversationId, storedFallback: true });
+  await bridge.list({ conversationId, storedFallback: true, freshStored: true });
+  assert.deepEqual(requests.map(({ storedFallback, freshStored }) => [storedFallback, freshStored]), [
+    [undefined, undefined], [true, undefined], [true, true],
+  ]);
+});
+
 test("list and read sanitize resumeTurnIds and drop them from unresumed records", async () => {
   const { bridge } = installBridge((route) => {
     if (route === ROUTES.list) {

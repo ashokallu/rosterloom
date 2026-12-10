@@ -3359,6 +3359,7 @@ test('prompt-free resume reconciles a retained failed current-checkout follow-up
   const f = await setupIsolatedWriterSessionFixture(t, {
     agentKind: 'claude-code', modelId: 'opus', effortId: 'high', targetMode: 'current-branch',
   });
+  await writeFile(path.join(f.root, '.git/info/exclude'), 'local-cache.tmp\n');
   await f.commitTurn('direct-first');
   const first = await f.callChatAcp('direct-first', 'direct-first-call', {
     agent_kind: 'claude-code', model_id: 'opus', effort_id: 'high', target_mode: 'current-branch',
@@ -3400,6 +3401,8 @@ test('prompt-free resume reconciles a retained failed current-checkout follow-up
 
   const file = path.join(f.root, 'src/index.js');
   await writeFile(file, 'export const concurrentEdit = true;\n');
+  const cacheFile = path.join(f.root, 'local-cache.tmp');
+  await writeFile(cacheFile, 'Another process owns this ignored file.\n');
   await f.commitTurn('direct-recover');
   const preflight = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
   assert.equal(preflight.json.child.retainedFailedResumeEligible, true);
@@ -3412,6 +3415,7 @@ test('prompt-free resume reconciles a retained failed current-checkout follow-up
   assert.equal(f.stats().prompts, 2);
   assert.equal(f.calls.at(-1).sessionId, f.calls[0].sessionId);
   assert.equal(await readFile(file, 'utf8'), 'export const concurrentEdit = true;\n');
+  assert.equal(await readFile(cacheFile, 'utf8'), 'Another process owns this ignored file.\n');
 });
 
 for (const scenario of ['positive-same-scope-fenced', 'negative-changed-scope', 'negative-unrelated-fence-after', 'negative-prompt-carrying', 'negative-output-hold']) {

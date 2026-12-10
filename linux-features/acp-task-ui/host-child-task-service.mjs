@@ -1262,8 +1262,15 @@ export async function settleFailedSendIntent({ transferLedger, parentTaskId, int
 export function resumeCheckoutBindingMatches(recorded, observed) {
   if (recorded == null || observed == null) return false;
   if (typeof recorded.writerId !== "string" || recorded.writerId.length === 0) return false;
-  return ["checkoutPath", "rootIdentity", "gitEntryIdentity", "gitEntrySha256"]
-    .every(field => recorded[field] != null && recorded[field] === observed[field]);
+  if (!["checkoutPath", "rootIdentity", "gitEntryIdentity"]
+    .every(field => recorded[field] != null && recorded[field] === observed[field])) return false;
+  if (["branchRef", "checkoutIncarnation"]
+    .some(field => recorded[field] != null && recorded[field] !== observed[field])) return false;
+  if (recorded.gitEntrySha256 != null) return recorded.gitEntrySha256 === observed.gitEntrySha256;
+  // A normal checkout has a .git directory. Only a linked worktree has a
+  // .git pointer file to hash; the directory's identity was checked above.
+  return recorded.linkedWorktree === false && observed.linkedWorktree === false &&
+    recorded.gitEntrySha256 === null && observed.gitEntrySha256 === null;
 }
 
 export function resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope }) {
@@ -13596,11 +13603,16 @@ export function createAcpChildTaskHost(options = {}) {
     if (!intent?.baseline || !await isProvenSameScopeRetainedFollowUpFence(child.childId, child)) return null;
     const { proof } = await authorizeDirectBranch(adapter, request);
     if (!retainedCurrentCheckoutMatches(child, proof)) return null;
-    const inventory = await inventoryCheckout(child.target, intent.baseline, { commitsAllowed: true });
-    if (inventory.complete !== true || inventory.head !== proof.headCommit) return null;
+    // A prompt-free reopen observes the shared checkout without attributing
+    // its changes to the failed turn or expanding the original write scope.
+    const inventory = await inventoryCheckout(child.target, intent.baseline, {
+      commitsAllowed: true,
+      includeObservationDigest: true,
+    });
+    if (inventory.observationDigest == null || inventory.head !== proof.headCommit) return null;
     const { proof: verified } = await authorizeDirectBranch(adapter, request);
     if (JSON.stringify(verified) !== JSON.stringify(proof)) return null;
-    return { checkout: child.currentCheckout, inventoryDigest: inventory.digest, operation: scopeOperationReference(operation) };
+    return { checkout: child.currentCheckout, inventoryDigest: inventory.observationDigest, operation: scopeOperationReference(operation) };
   }
 
   async function settleScopedHostForResume(childId, parentTaskId, child, { manualPromptFree = false, alreadyDrainedOnly = false, allowDrain = false, retainedSameScope = false, allowUnbound = false, allowSettledTransportLoss = false, boundStartupRequest = null, normalResume = false, currentCheckoutRequest = null } = {}) {
@@ -16199,7 +16211,12 @@ export function createAcpChildTaskHost(options = {}) {
       { trustedFullHost: request.trustedHostSelection != null });
       if (request.nativeOrigin) await request.nativeOrigin.assertCheckout();
       return { proof: inspected };
-    } catch { return { error: "the authenticated current checkout changed during verification" }; }
+    } catch (error) {
+      if (error?.message === 'CURRENT_CHECKOUT_WRITABLE_ALIAS_UNSAFE') {
+        return { error: "a writable file has a hard link outside the sandboxed checkout, or its links changed during verification" };
+      }
+      return { error: "the authenticated current checkout changed during verification" };
+    }
   }
 
   function resumeCheckoutMatches(child, proof, nativeOrigin) {
@@ -16831,6 +16848,22 @@ export function createAcpChildTaskHost(options = {}) {
     return succeed({ ownerDirectToken, expiresAt: new Date(expiresAtMs).toISOString() });
   }
 
+  // The effort each dispatched prompt runs with, held for its dispatch rows.
+  // It is bound to that exact prompt, never read from the session afterwards.
+  const promptEfforts = new Map();
+  function bindPromptEffort(childId, messageId, { live, observedEffortId, requestedEffortId }) {
+    const confirmed = live?.observedSessionEffortId ?? observedEffortId ?? null;
+    const effortId = confirmed ?? requestedEffortId;
+    if (typeof effortId !== "string" || effortId === "") return;
+    promptEfforts.set(`${childId}\u0000${messageId}`,
+      { effortId, effortSource: confirmed === null ? "requested" : "confirmed" });
+    while (promptEfforts.size > 256) promptEfforts.delete(promptEfforts.keys().next().value);
+  }
+  function recordPromptInvoked(childId, messageId) {
+    return store.recordActivity({ childId, messageId, stage: "adapter-invoked",
+      ...promptEfforts.get(`${childId}\u0000${messageId}`) });
+  }
+
   // Persists adapter output under its real actor and decides terminal status.
   // A provider result that is not explicitly complete, or whose cleanup is not
   // explicitly complete, never reaches `succeeded`.
@@ -16839,7 +16872,7 @@ export function createAcpChildTaskHost(options = {}) {
       const child = (await store.read({ childId })).child;
       const latest = child.activity.filter(entry => entry.messageId === messageId).at(-1)?.stage;
       if (latest === undefined || latest === "recorded") {
-        await store.recordActivity({ childId, messageId, stage: "adapter-invoked" });
+        await recordPromptInvoked(childId, messageId);
         return true;
       }
       return latest === "adapter-invoked" || latest === "local-write-complete" ||
@@ -16910,11 +16943,11 @@ export function createAcpChildTaskHost(options = {}) {
       const observed = child.messages.slice(promptIndex + 1).some((message) => message.actor === "agent");
       const latest = child.activity.filter((event) => event.messageId === messageId).at(-1)?.stage;
       if (observed && latest === "recorded") {
-        await store.recordActivity({ childId, messageId, stage: "adapter-invoked" });
+        await recordPromptInvoked(childId, messageId);
       }
       if (observed && (latest === "recorded" || latest === "adapter-invoked" ||
           latest === "local-write-complete" || latest === "local-write-unconfirmed")) {
-        await store.recordActivity({ childId, messageId, stage: "response-observed" });
+        await store.recordActivity({ childId, messageId, stage: "response-observed", replyStored: true });
       }
       await store.recordActivity({ childId, messageId,
         stage: observed || latest === "response-observed" || latest === "failed-after-response"
@@ -17172,6 +17205,7 @@ export function createAcpChildTaskHost(options = {}) {
           messageId: message.messageId,
           actor: message.actor,
           text,
+          ...(message.actor === "agent" ? { replyToMessageId: messageId } : {}),
         });
       } catch (error) {
         return await markReconciliationRequired(
@@ -17186,7 +17220,8 @@ export function createAcpChildTaskHost(options = {}) {
     const replyObserved = verifiedEmptyReply || messages.some((message) => message.actor === "agent");
     if (replyObserved) {
       try {
-        await store.recordActivity({ childId, messageId, stage: "response-observed" });
+        await store.recordActivity({ childId, messageId, stage: "response-observed",
+          replyStored: messages.some((message) => message.actor === "agent") });
       } catch (error) {
         return await markReconciliationRequired(childId,
           "the agent response activity could not be persisted: " + errorMessage(error));
@@ -18218,7 +18253,7 @@ export function createAcpChildTaskHost(options = {}) {
       finally {await releaseDispatchFence(request,childId);if(request.laneReleaseUncertain && receipt){receipt.laneReleaseUncertain=true;receipt.laneReleaseReason=request.laneReleaseUncertain;}}
     });
     try {
-      await store.recordActivity({childId,messageId,stage:"adapter-invoked"});
+      await recordPromptInvoked(childId,messageId);
       await persistIntentPhase(request,childId,{invoked:true,delivery:"invoked-unconfirmed",childId,promptMessageId:messageId});
       publicationDone(true);
     } catch(error) {
@@ -18706,6 +18741,16 @@ export function createAcpChildTaskHost(options = {}) {
       pendingResumeEfforts.delete(childId);
   }
 
+  // An accepted follow-up records its own intent before contact, so the durable
+  // queue already lists it while its effort is applied. Only that host-built,
+  // still-dispatching row is not competing work.
+  function isOwnAcceptedAdmission(item, request, childId) {
+    const own = request.acceptedAdmission;
+    return own != null && own.childId === childId && item.childId === childId &&
+      item.messageId === own.messageId && item.intentId === own.intentId &&
+      item.state === "dispatching" && item.delivery === "invoked-unconfirmed";
+  }
+
   async function applySessionEffort(adapter, request, child, live) {
     const requested = request.sessionEffortId ?? null;
     if (requested === null && live?.sessionEffortOverride == null) return null;
@@ -18720,8 +18765,9 @@ export function createAcpChildTaskHost(options = {}) {
     if (requested !== null) {
       const queue = await inspectStartupFollowUps(child.childId);
       if (queue.error !== null || sessionEffortQueuePending(child.childId) || queue.entries.some(item =>
-        ["queued", "sending", "dispatching", "held"].includes(item.state) ||
-        ["uncertain", "invoked-unconfirmed", "local-write-unconfirmed"].includes(item.delivery)))
+        !isOwnAcceptedAdmission(item, request, child.childId) &&
+        (["queued", "sending", "dispatching", "held"].includes(item.state) ||
+         ["uncertain", "invoked-unconfirmed", "local-write-unconfirmed"].includes(item.delivery))))
         return sessionEffortBusy();
     }
     const { sessionId, jobId } = live;
@@ -19266,6 +19312,8 @@ export function createAcpChildTaskHost(options = {}) {
       const promptWriteStartedAt = Date.now();
       captureDispatchOwner(adapter, request, child.childId,
         { sessionId: binding.sessionId, connectionId: binding.connectionId, jobId: live.jobId });
+      bindPromptEffort(child.childId, messageId,
+        { live, observedEffortId: binding.observedEffortId, requestedEffortId: child.effortId });
       operation = adapter.sendMessage({
         childId: child.childId,
         verifyRuntimeUpdate: async observedRevision => {
@@ -19322,7 +19370,7 @@ export function createAcpChildTaskHost(options = {}) {
           continued: true, ...(child.label == null ? {} : { label: child.label }),
         });
       }
-      await store.recordActivity({childId:child.childId,messageId,stage:"adapter-invoked"});
+      await recordPromptInvoked(child.childId,messageId);
       result = await operation;
     } catch (error) {
       // Custody holds that race after the pre-dispatch check must still be
@@ -22046,6 +22094,8 @@ export function createAcpChildTaskHost(options = {}) {
       const promptDeliveryStartedAt = Date.now();
       captureDispatchOwner(adapter, request, childId,
         { sessionId, connectionId: trimmed(session?.connectionId), jobId });
+      bindPromptEffort(childId, created.messageId, { live: liveChildren.get(childId),
+        observedEffortId: session?.observedEffortId, requestedEffortId: request.agentConfig?.effortId });
       operation = adapter.sendMessage({
         childId,
         parentTaskId: request.parentTaskId,
@@ -22097,7 +22147,7 @@ export function createAcpChildTaskHost(options = {}) {
         isolatedStartComplete = true;
         return acknowledged;
       }
-      await store.recordActivity({childId,messageId:created.messageId,stage:"adapter-invoked"});
+      await recordPromptInvoked(childId,created.messageId);
       result = await operation;
     } catch (error) {
       let adapterFailure = false;
@@ -29293,6 +29343,7 @@ export function createAcpChildTaskHost(options = {}) {
       // In particular, saved idle progress must not become "idle now" here.
       const unobservedLive = LIVE_STATUSES.includes(child.status) && !hasLocalChildActivity(childId);
       const openCodeRetry = activePromptRequests.get(childId)?.openCodeRetry;
+      const currentEffortId = liveChildren.get(childId)?.observedSessionEffortId ?? child.currentEffortId;
       children.push({
         childId,
         parentTaskId,
@@ -29405,6 +29456,8 @@ export function createAcpChildTaskHost(options = {}) {
         followUpCapabilities: followUpCapabilities(child.agentKind),
         modelId: child.modelId ?? null,
         effortId: child.effortId ?? null,
+        ...(currentEffortId ? { currentEffortId } : {}),
+        ...(child.effortCounts ? { effortCounts: child.effortCounts } : {}),
         toolNetworkDisabled: child.toolNetworkDisabled === true,
         deepSeekTeamwork: child.deepSeekTeamwork === true,
         fastMode: child.fastMode === true,

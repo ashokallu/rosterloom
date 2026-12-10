@@ -1346,12 +1346,67 @@ function acpTaskInlineFactory() {
   function isEstimatedSpeedMethod(method) {
     return typeof method === "string" && ESTIMATED_SPEED_METHODS.includes(method);
   }
+  // The collapsed summary names the effort the provider confirmed for the
+  // newest prompt when the host has it, and the requested one otherwise.
   function requestedModelEffortText(item) {
     var model = item && typeof item.modelId === "string" && item.modelId ? item.modelId : null;
-    var effort = item && typeof item.effortId === "string" ? item.effortId : null;
+    var effort = item && typeof item.currentEffortId === "string" && item.currentEffortId ? item.currentEffortId :
+      item && typeof item.effortId === "string" ? item.effortId : null;
     if (effort) return (model || "Model not saved") + " / " + effort;
     if (effort === "") return model || "Model not saved";
     return (model || "Model not saved") + " / Effort not saved";
+  }
+  function modelEffortTitle(item) {
+    return item && item.currentEffortId ? "Model / current verified thinking effort" :
+      "Requested model / thinking effort";
+  }
+  function effortLabel(effortId) {
+    return effortId.charAt(0).toUpperCase() + effortId.slice(1);
+  }
+  // Delivered requests and their replies, counted by the effort each ran with.
+  // The host keeps the counts, so paging messages out cannot shrink them.
+  // Without counts the effort history is unknown, and the caller keeps the
+  // plain requested setting.
+  function requestedEffortNode(item) {
+    var counts = item && item.effortCounts;
+    if (!counts || typeof counts !== "object" || Array.isArray(counts)) return null;
+    var groups = Object.keys(counts).filter(function (id) {
+      return id && Number.isSafeInteger(counts[id]) && counts[id] > 0;
+    }).map(function (id) {
+      return [{ text: effortLabel(id) + " (" + counts[id] + ")", color: null }];
+    });
+    if (!groups.length) return null;
+    groups.unshift([{ text: item.modelId || "Model not saved", color: null }]);
+    return groupedNode(groups, "");
+  }
+  // A request's effort comes from its own dispatch rows, or from the reply
+  // that names it. The card remembers what it has seen, so a trimmed activity
+  // page does not unlabel a message. Nothing is inferred from the session.
+  function rememberPromptEfforts(card) {
+    var known = card.promptEfforts || (card.promptEfforts = new Map());
+    function keep(messageId, row) {
+      if (typeof messageId !== "string" || typeof row.effortId !== "string" || !row.effortId) return;
+      known.set(messageId, { effortId: row.effortId, effortSource: row.effortSource });
+    }
+    function activityRows(rows) {
+      if (Array.isArray(rows)) rows.forEach(function (row) {
+        if (row && row.effortDelivered === true) keep(row.messageId, row);
+      });
+    }
+    activityRows(card.detail && card.detail.activity);
+    (card.allHistoryEntries || []).forEach(function (entry) {
+      var body = entry && (entry.body || entry);
+      if (body) activityRows(body.activity);
+    });
+    (card.allMessages || []).forEach(function (message) {
+      if (message && message.actor === "agent") keep(message.replyToMessageId, message);
+    });
+    return known;
+  }
+  function messageEffortText(message, promptEfforts) {
+    var effort = message.actor === "agent" ? message : promptEfforts.get(message.messageId);
+    if (!effort || typeof effort.effortId !== "string" || !effort.effortId) return null;
+    return effortLabel(effort.effortId) + (effort.effortSource === "confirmed" ? "" : " (requested)");
   }
   function collapsedSessionTpsNode(item, forCostCard) {
     var spd = displayedSpeed(item);
@@ -1395,9 +1450,11 @@ function acpTaskInlineFactory() {
     status.setAttribute("data-acp-cost-session-status", "");
     sessionField.children[1].appendChild(status);
     fields.push(sessionField);
-    var modelField = infoField("Requested", (sessionItem.modelId || "Model not saved") +
+    var effortRows = requestedEffortNode(sessionItem);
+    var modelField = infoField("Requested", effortRows || (sessionItem.modelId || "Model not saved") +
       (sessionItem.effortId ? " / " + sessionItem.effortId : ""));
-    if (sessionItem.modelId) modelField.children[1].setAttribute("data-acp-cost-model-name", "");
+    if (sessionItem.modelId) (effortRows ? effortRows.children[0] : modelField.children[1])
+      .setAttribute("data-acp-cost-model-name", "");
     fields.push(modelField);
     var costText = displayCost(sessionItem);
     var costLabel = "Known cost";
@@ -1471,6 +1528,7 @@ function acpTaskInlineFactory() {
       : costCardPart("data-acp-cost-card-agent", agentLabel(agentKind));
     var modelBadge = costCardPart("data-acp-cost-card-model", requestedModelEffortText(child));
     modelBadge.setAttribute("data-acp-cost-model-name", "");
+    modelBadge.title = modelEffortTitle(child);
     var tpsBadge = collapsedSessionTpsNode(child, true);
     harnessRow.append(agentBadge, modelBadge);
     if (tpsBadge) harnessRow.appendChild(tpsBadge);
@@ -1629,7 +1687,7 @@ function acpTaskInlineFactory() {
     return [
       child.childId || "",
       canonicalAgentKind(child.agentKind),
-      child.modelId || "", child.effortId || "",
+      child.modelId || "", child.effortId || "", child.currentEffortId || "", stableText(child.effortCounts),
       roleId(child), sessionRole(child), sessionTitle(child),
       String(child.usageUsd), String(child.usageSource),
       stableText(child.usageTokens),
@@ -3485,8 +3543,10 @@ function acpTaskInlineFactory() {
     var followUpItems = getFollowUpItems(detail, card.data);
     var offset = total - inMemory;
     var renderStart = Math.max(0, start - offset);
+    var promptEfforts = rememberPromptEfforts(card);
     for (var i = renderStart; i < inMemory; i++) {
       var message = messages[i];
+      var effortText = messageEffortText(message, promptEfforts);
       var matching = activity.filter(function (entry) { return entry.messageId === message.messageId; });
       var latest = matching.length ? matching[matching.length - 1] : null;
       var followUpItem = followUpItems.find(function (item) {
@@ -3497,7 +3557,7 @@ function acpTaskInlineFactory() {
         detail.claudeUsageLimit;
       var followUpReason = claudeUsageLimit || (followUpView && followUpView.reason);
       var responseObserved = matching.some(function (entry) { return entry.stage === "response-observed"; });
-      var messageKey = JSON.stringify([message.actor, message.text, message.createdAt, card.data.agentKind,
+      var messageKey = JSON.stringify([message.actor, message.text, message.createdAt, card.data.agentKind, effortText,
         sessionRole(card.data), latest && latest.stage, latest && latest.at, latest && latest.sourceTurnId, latest && latest.sourceCallId,
         followUpView && followUpView.text, followUpView && followUpView.severity, followUpReason, responseObserved,
         followUpItem && followUpItem.queuedAt, followUpItem && followUpItem.startedAt, followUpItem && followUpItem.settledAt]);
@@ -3521,6 +3581,12 @@ function acpTaskInlineFactory() {
       if (message.actor === "agent") headingNode.append(agentNameNode(card.data.agentKind), document.createTextNode(" reply"));
       else headingNode.append(document.createTextNode((message.actor === "codex" ? "Codex request" : "Your message") + " · "),
         agentNameNode(card.data.agentKind));
+      if (effortText) {
+        var effortNode = node("span", " · " + effortText);
+        effortNode.setAttribute("data-acp-message-effort", "");
+        effortNode.title = "Thinking effort of this request and its reply";
+        headingNode.append(effortNode);
+      }
       headingNode.style.cssText = "display:block;margin-bottom:5px;font-size:.86rem;color:" +
         (message.actor === "agent" ? "color-mix(in srgb,#8b5cf6 68%,CanvasText)" : "color-mix(in srgb,#3b82f6 65%,CanvasText)");
       entry.appendChild(headingNode);
@@ -4501,6 +4567,8 @@ function acpTaskInlineFactory() {
       item.targetMode ?? null,
       item.modelId ?? null,
       item.effortId ?? null,
+      item.currentEffortId ?? null,
+      item.effortCounts ?? null,
       item.hasSessionBinding !== false,
       binding && binding.sessionId ? binding.sessionId : null,
       item.providerSessionId ?? null,
@@ -7453,7 +7521,7 @@ function acpTaskInlineFactory() {
         ? "color-mix(in srgb,#22c55e 65%,CanvasText)" : "inherit";
     var requestedModel = node("span", requestedModelEffortText(item));
     requestedModel.setAttribute("data-acp-session-model", "");
-    requestedModel.title = "Requested model / thinking effort";
+    requestedModel.title = modelEffortTitle(item);
     requestedModel.style.color = "color-mix(in srgb,#3b82f6 65%,CanvasText)";
     var tpsBadge = collapsedSessionTpsNode(item, false);
     var last = item.messageTiming || card.derivedMessageTiming;
@@ -7579,12 +7647,18 @@ function acpTaskInlineFactory() {
         (row || workspaceRow).appendChild(field);
       }
       var identityRow = sessionRow("identity", [
-        item.modelId || "", item.effortId || "",
+        item.modelId || "", item.effortId || "", stableText(item.effortCounts),
         sessionModeText(item), sessionModeColor(item), displayCost(item)
       ].join("|"), function () {
         var row = sessionRowElement("identity");
-        metadata("Requested", (item.modelId || "Model not saved") + " / " +
-          (item.effortId || "Effort not saved"), "color-mix(in srgb,#3b86f6 65%,CanvasText)", row);
+        var effortRows = requestedEffortNode(item);
+        if (effortRows) {
+          effortRows.style.color = "color-mix(in srgb,#3b86f6 65%,CanvasText)";
+          metadataNode("Requested", effortRows, row);
+        } else {
+          metadata("Requested", (item.modelId || "Model not saved") + " / " +
+            (item.effortId || "Effort not saved"), "color-mix(in srgb,#3b86f6 65%,CanvasText)", row);
+        }
         metadata("Mode", sessionModeText(item), sessionModeColor(item), row);
         metadata("Cost", displayCost(item), null, row);
         return row;
@@ -7781,7 +7855,23 @@ function acpTaskInlineFactory() {
     groups.set(groupKey, group);
     return group;
   }
-  function updateSessionGroup(group, kind, count, mode, statusLabel, statusTone) {
+  // Status pills for a role or agent group header, one per canonical status
+  // that occurs among the rows the group currently shows.
+  function sessionGroupStatusRow(statuses) {
+    var order = Object.keys(STATUS_GROUP_META);
+    var row = node("span");
+    row.setAttribute("data-acp-group-status-counts", "");
+    Array.from(statuses.values()).sort(function (left, right) {
+      return order.indexOf(left.key) - order.indexOf(right.key);
+    }).forEach(function (status) {
+      var pill = node("span", status.label + " (" + status.count + ")");
+      pill.setAttribute("data-acp-group-status-count", status.key);
+      pill.setAttribute("data-acp-timing-state", status.tone);
+      row.appendChild(pill);
+    });
+    return row;
+  }
+  function updateSessionGroup(group, kind, count, mode, statusLabel, statusTone, statuses) {
     var isRole = mode === true || mode === "role";
     var isStatus = mode === "status";
     var label;
@@ -7802,7 +7892,10 @@ function acpTaskInlineFactory() {
       group.element.setAttribute("data-acp-group-role", "");
       group.element.removeAttribute("data-acp-group-status");
     }
-    group.summary.replaceChildren(label, node("small", count + (count === 1 ? " session" : " sessions")));
+    var parts = [label, node("small", count + (count === 1 ? " session" : " sessions"))];
+    // A status group already names its one status in the title.
+    if (!isStatus && statuses && statuses.size) parts.push(sessionGroupStatusRow(statuses));
+    group.summary.replaceChildren.apply(group.summary, parts);
   }
   function updateActivityToolbar(state) {
     if (!state.activityExpandAll || !state.activityCollapseAll) return;
@@ -9462,16 +9555,23 @@ function acpTaskInlineFactory() {
     }
     var seen = new Set(), groupedCards = new Map(), visibleCards = [], cardsToRead = [];
     var placements = new Map([[state.cardsNode, []]]);
-    function groupWithin(parent, keyParts, kind, mode, label, tone) {
+    function groupWithin(parent, keyParts, kind, mode, label, tone, status) {
       var key = JSON.stringify(keyParts), entry = groupedCards.get(key);
       if (!entry) {
         var group = sessionGroupFor(state, key, false);
-        entry = { group: group, kind: kind, mode: mode, label: label, tone: tone, count: 0 };
+        entry = { group: group, kind: kind, mode: mode, label: label, tone: tone, count: 0, statuses: new Map() };
         groupedCards.set(key, entry);
         placements.get(parent).push(group.element);
         placements.set(group.body, []);
       }
       entry.count++;
+      if (status) {
+        // Saved rows share one key but keep their distinct labels.
+        var statusKey = status.key + ":" + status.label;
+        var tally = entry.statuses.get(statusKey);
+        if (tally) tally.count++;
+        else entry.statuses.set(statusKey, { key: status.key, label: status.label, tone: status.tone, count: 1 });
+      }
       return entry.group.body;
     }
     state.renderedCards = 0;
@@ -9504,20 +9604,28 @@ function acpTaskInlineFactory() {
         card.renderSignature = signature;
       }
       var parent = state.cardsNode, keyParts = [];
-      if (state.groupStatus && state.groupStatus.checked) {
-        var bucket = authoritativeStatusBucket(item, state);
+      var byStatus = !!(state.groupStatus && state.groupStatus.checked);
+      var bucket = byStatus || state.groupRole.checked || state.groupAgent.checked
+        ? authoritativeStatusBucket(item, state) : null;
+      // Header pills follow the card badge and the activity header, which call
+      // an idle or stale-idle open session waiting for follow-up.
+      var headerStatus = bucket && (bucket.key === "idle" || bucket.key === "stale") &&
+        !state.snapshotFailed && waitingForFollowUpSession(item, state)
+        ? { key: "waiting", label: STATUS_GROUP_META.waiting.label, tone: STATUS_GROUP_META.waiting.tone }
+        : bucket;
+      if (byStatus) {
         keyParts = keyParts.concat(["status", bucket.key]);
         parent = groupWithin(parent, keyParts, bucket.key, "status", bucket.label, bucket.tone);
       }
       if (state.groupRole.checked) {
         var role = roleId(item);
         keyParts = keyParts.concat(["role", role]);
-        parent = groupWithin(parent, keyParts, role, "role");
+        parent = groupWithin(parent, keyParts, role, "role", null, null, headerStatus);
       }
       if (state.groupAgent.checked) {
         var agentKind = canonicalAgentKind(item.agentKind);
         keyParts = keyParts.concat(["agent", agentKind]);
-        parent = groupWithin(parent, keyParts, agentKind, "agent");
+        parent = groupWithin(parent, keyParts, agentKind, "agent", null, null, headerStatus);
       }
       placements.get(parent).push(card.element);
       visibleCards.push(card);
@@ -9527,7 +9635,7 @@ function acpTaskInlineFactory() {
     }
     var visibleGroups = [];
     groupedCards.forEach(function (value) {
-      updateSessionGroup(value.group, value.kind, value.count, value.mode, value.label, value.tone);
+      updateSessionGroup(value.group, value.kind, value.count, value.mode, value.label, value.tone, value.statuses);
       visibleGroups.push(value.group);
     });
     placements.forEach(function (children, parent) {
@@ -10726,6 +10834,11 @@ function acpTaskInlineFactory() {
       "[data-acp-task-id] details[data-acp-session-group][open]>[data-acp-session-group-summary]{border-radius:12px 12px 0 0;border-bottom:1px solid color-mix(in srgb,CanvasText 12%,transparent)}" +
       "[data-acp-task-id] [data-acp-session-group-summary] [data-acp-agent-name],[data-acp-task-id] [data-acp-resume-agent-summary] [data-acp-agent-name]{font-size:14px;font-weight:650;min-width:0;overflow-wrap:anywhere}" +
       "[data-acp-task-id] [data-acp-session-group-summary]>small,[data-acp-task-id] [data-acp-resume-agent-summary]>small{margin-inline-start:auto;color:color-mix(in srgb,CanvasText 68%,Canvas);font-size:12px;font-variant-numeric:tabular-nums}" +
+      // The status pills take their own line under the title, past the chevron.
+      "[data-acp-task-id] [data-acp-group-status-counts]{display:flex;flex-basis:100%;flex-wrap:wrap;gap:4px 6px;min-width:0;padding-inline-start:22px;box-sizing:border-box}" +
+      "[data-acp-task-id] [data-acp-group-status-count]{display:inline-block;max-width:100%;min-width:0;box-sizing:border-box;padding:1.5px 8px;border:1px solid color-mix(in srgb,currentColor 38%,transparent);border-radius:11px;font-size:11.5px;line-height:1.35;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}" +
+      // Waiting matches the cyan of the activity header's waiting pill.
+      "[data-acp-task-id] [data-acp-session-group-summary] [data-acp-group-status-count=waiting]{color:color-mix(in srgb,#22d3ee 70%,CanvasText)}" +
       "[data-acp-task-id] [data-acp-session-group-body]{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:12px 14px 14px;min-width:0}" +
       "[data-acp-task-id] [data-acp-session-group-body]>[data-acp-session-card]{border-top:1px solid color-mix(in srgb,currentColor 12%,transparent)}" +
       "[data-acp-task-id] [data-acp-session-group-body]>[data-acp-session-group]{margin:4px 0}" +
@@ -11042,6 +11155,8 @@ function acpTaskInlineFactory() {
       "[data-acp-task-id] [data-acp-session-row=usage]{grid-template-columns:var(--acp-timing-columns)}" +
       "[data-acp-task-id] [data-acp-session-row=usage] [data-acp-usage-values]{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;max-width:100%}" +
       "[data-acp-task-id] [data-acp-session-row=usage] [data-acp-usage-value]{white-space:normal;overflow-wrap:anywhere;min-width:0;max-width:100%}" +
+      "[data-acp-task-id] [data-acp-session-field=Requested] [data-acp-usage-values]{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;max-width:100%}" +
+      "[data-acp-task-id] [data-acp-session-field=Requested] [data-acp-usage-value]{white-space:normal;overflow-wrap:anywhere;min-width:0;max-width:100%}" +
       "[data-acp-task-id] [data-acp-usage-values]{display:flex;flex-wrap:wrap;gap:4px 12px}" +
       "[data-acp-task-id] [data-acp-usage-value]{white-space:nowrap}" +
       // The request time is a list of measurements, one per line, like the
@@ -11259,7 +11374,7 @@ function acpTaskInlineFactory() {
       "}\n" +
       "[data-acp-task-id] [data-acp-cost-row]::before{content:none}\n" +
       "[data-acp-task-id] [data-acp-usage-values]>[data-acp-usage-value]+[data-acp-usage-value]{border-inline-start:1px solid color-mix(in srgb,CanvasText 16%,transparent);padding-inline-start:10px}" +
-      "[data-acp-task-id] :is([data-acp-session-row=usage],[data-acp-session-field='Request time'],[data-acp-info-field=Context],[data-acp-cost-row],[data-acp-cost-session-row],[data-acp-cost-combined-row]) [data-acp-usage-values]>[data-acp-usage-value]+[data-acp-usage-value]{border-inline-start:0;padding-inline-start:0;padding-top:3px;border-top:1px dashed color-mix(in srgb,CanvasText 11%,transparent);width:100%}" +
+      "[data-acp-task-id] :is([data-acp-session-row=usage],[data-acp-session-field=Requested],[data-acp-session-field='Request time'],[data-acp-info-field=Context],[data-acp-cost-row],[data-acp-cost-session-row],[data-acp-cost-combined-row]) [data-acp-usage-values]>[data-acp-usage-value]+[data-acp-usage-value]{border-inline-start:0;padding-inline-start:0;padding-top:3px;border-top:1px dashed color-mix(in srgb,CanvasText 11%,transparent);width:100%}" +
       "[data-acp-task-id] [data-acp-coverage-values]>[role=listitem]+[role=listitem]{padding-top:3px;border-top:1px dashed color-mix(in srgb,CanvasText 11%,transparent);width:100%}" +
       "[data-acp-task-id] [data-acp-activity-details]{border-radius:12px}" +
       "[data-acp-task-id] [data-acp-activity-details]{--acp-activity-surface:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas))}" +

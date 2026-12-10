@@ -7,7 +7,8 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
-const { taskListViewFactory, buildTaskListViewModule, TASK_VIEW_STATUSES, normalizeTaskListSnapshot } = require("./task-view.js");
+const { taskListViewFactory, buildTaskListViewModule, TASK_VIEW_STATUSES, normalizeTaskListSnapshot,
+  createLiveTaskListController } = require("./task-view.js");
 
 function findByTestId(root, selector) {
   const match = /^\[data-testid="([^"]+)"\]$/.exec(selector);
@@ -213,6 +214,213 @@ test("expanded task details contain color-coded metadata and a safe session link
     ["status", "owner", "work", "role", "agent", "session", "createdAt", "updatedAt", "completedAt"]);
   assert.match(collectText(mount).join(" "), /Workhorse.*Codex CLI.*Linked to this task/);
   assert.ok(!collectText(mount).join(" ").includes(childId));
+});
+
+test("linked task reasoning ignores superseded reads when a chat is revisited", async t => {
+  const childId = `ct_${"a".repeat(32)}`;
+  const threadA = "effort-chat-a";
+  const threadB = "effort-chat-b";
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const requests = [];
+  const controller = createLiveTaskListController({
+    threadId: threadA,
+    fetchPage: async () => ({ generation: "a".repeat(32), revision: 1, nextOffset: null, complete: true,
+      items: [{ id: "row", text: "Linked task", status: "pending", acpAgent: "claude", acpChildId: childId }] }),
+    listAcpSessions: threadId => new Promise(resolve => requests.push({ threadId, resolve })),
+  });
+  t.after(() => controller.dispose());
+  const finish = (index, currentEffortId) => requests[index].resolve({
+    children: [{ childId, agentKind: "claude-code", modelId: "sonnet", currentEffortId }],
+  });
+  const runtime = () => controller.getState().items[0].acpRuntime;
+
+  await controller.refresh();
+  controller.setThreadId(threadB);
+  await settle();
+  controller.setThreadId(threadA);
+  await settle();
+  assert.deepEqual(requests.map(request => request.threadId), [threadA, threadB, threadA]);
+  await controller.refresh();
+
+  finish(0, "low");
+  await settle();
+  assert.equal(runtime(), undefined, "the first visit cannot populate the revisited chat");
+  assert.equal(requests.length, 3, "the earlier completion cannot release the current lookup");
+  finish(2, "medium");
+  await settle();
+  assert.equal(runtime(), "Sonnet / Medium");
+  assert.equal(requests.length, 4, "a queued refresh belongs to the current visit");
+  finish(3, "high");
+  finish(1, "low");
+  await settle();
+  assert.equal(runtime(), "Sonnet / High");
+});
+
+test("linked task reasoning refreshes only while visible and linked", async t => {
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const listeners = new Map();
+  const document = {
+    hidden: false,
+    addEventListener: (type, listener) => listeners.set(type, listener),
+    removeEventListener: (type, listener) => { if (listeners.get(type) === listener) listeners.delete(type); },
+  };
+  Object.defineProperty(globalThis, "document", { configurable: true, value: document });
+  t.after(() => previousDocument ? Object.defineProperty(globalThis, "document", previousDocument) : delete globalThis.document);
+
+  const childId = `ct_${"b".repeat(32)}`;
+  const row = { id: "row", text: "Linked task", status: "pending", acpAgent: "claude" };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const timers = new Map();
+  let linked = true, reads = 0, currentEffortId = "low";
+  const controller = createLiveTaskListController({
+    threadId: "visible-effort-chat",
+    fetchPage: async () => ({ generation: "b".repeat(32), revision: 1, nextOffset: null, complete: true,
+      items: [linked ? { ...row, acpChildId: childId } : row] }),
+    listAcpSessions: async () => {
+      reads++;
+      return { children: [{ childId, agentKind: "claude-code", modelId: "sonnet", currentEffortId }] };
+    },
+    setTimeout: (fn, delay) => { const id = Symbol(); timers.set(id, { fn, delay }); return id; },
+    clearTimeout: id => timers.delete(id),
+  });
+  t.after(() => controller.dispose());
+  controller.start();
+  await settle();
+  assert.equal(reads, 1);
+  const [[id, { fn, delay }]] = timers;
+  assert.equal(delay, 15_000);
+  currentEffortId = "high";
+  timers.delete(id);
+  await fn();
+  assert.equal(reads, 2);
+  assert.equal(controller.getState().items[0].acpRuntime, "Sonnet / High");
+
+  document.hidden = true;
+  listeners.get("visibilitychange")();
+  assert.equal(timers.size, 0);
+  await controller.refresh();
+  assert.equal(reads, 2);
+  document.hidden = false;
+  listeners.get("visibilitychange")();
+  await settle();
+  assert.equal(reads, 3);
+  assert.equal(timers.size, 1);
+
+  linked = false;
+  await controller.refresh();
+  assert.equal(reads, 3);
+  assert.equal(timers.size, 0);
+
+  linked = true;
+  await controller.refresh();
+  assert.equal(timers.size, 1);
+  controller.stop();
+  assert.equal(listeners.size, 0);
+  assert.equal(timers.size, 0);
+  controller.resume();
+  await settle();
+  assert.equal(timers.size, 1);
+  controller.dispose();
+  assert.equal(listeners.size, 0);
+  assert.equal(timers.size, 0);
+});
+
+test("linked task rows add the session's model and effort to the ACP agent line from one saved read", async () => {
+  const link = letter => `ct_${letter.repeat(32)}`;
+  const row = (id, acpAgent, letter) => ({ id, text: `Row ${id}`, status: "pending", acpAgent,
+    ...(letter ? { acpChildId: link(letter) } : {}) });
+  const rows = [row("confirmed", "claude", "a"), row("saved", "grok-build", "b"), row("older", "pi", "c"),
+    row("reassigned", "muse", "d"), row("noeffort", "mcode", "e"), row("unlinked", "claude-code")];
+  const sessions = [
+    { childId: link("a"), agentKind: "claude-code", modelId: "opus", effortId: "low",
+      observedModelId: "sonnet", observedEffortId: "high", currentEffortId: "medium" },
+    { childId: link("b"), agentKind: "grok-build", modelId: "grok-4.7", effortId: "xhigh" },
+    { childId: link("c"), agentKind: "pi" },
+    { childId: link("d"), agentKind: "claude-code", modelId: "opus", effortId: "max" },
+    { childId: link("e"), agentKind: "mcode", modelId: "MiniMax-M3", effortId: "" },
+  ];
+  const expected = {
+    confirmed: "Claude · Sonnet / Medium", saved: "Grok Build · grok-4.7 / XHigh (saved)", older: "Pi",
+    reassigned: "Muse", noeffort: "MiniMax Code · MiniMax-M3", unlinked: "Claude Code",
+  };
+  const agentLines = state => {
+    const document = makeDocument();
+    const mount = document.createElement("div");
+    const render = taskListViewFactory({ document });
+    const lines = {};
+    for (const item of state.items) {
+      render(mount, { ...state, items: [item] });
+      findByTestId(mount, `[data-testid="live-task-detail-toggle-${item.id}"]`).listeners.click();
+      lines[item.id] = findAll(mount, node => node.tagName === "DD" && node.attributes["data-field"] === "agent")
+        .map(node => collectText(node).join("")).join("");
+      assert.ok(!collectText(mount).join(" ").includes("ct_"));
+    }
+    return lines;
+  };
+  const calls = [], states = [];
+  const previous = globalThis.__codexLinuxAcpTaskUiBridge;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const controller = () => createLiveTaskListController({ threadId: "thread-1",
+    fetchPage: async () => ({ generation: "a".repeat(32), revision: 1, nextOffset: null, complete: true, items: rows }),
+    onStateChange: state => states.push(state) });
+  try {
+    globalThis.__codexLinuxAcpTaskUiBridge = { list: async params => { calls.push(params); return { children: sessions }; } };
+    const linked = controller();
+    await linked.refresh();
+    await settle();
+    assert.deepEqual(calls, [{ conversationId: "thread-1", storedFallback: true, freshStored: true }], "one fresh saved read for the whole chat");
+    assert.deepEqual(agentLines(states.at(-1)), expected);
+    assert.ok(!JSON.stringify(states).includes("ct_"), "session ids are never published");
+    assert.deepEqual(states.at(-1).items.map(item => item.acpAgent), rows.map(item => item.acpAgent),
+      "grouping keys are unchanged");
+    const published = states.length;
+    await linked.refresh();
+    assert.ok(states.slice(published).filter(state => state.items.length)
+      .every(state => state.items[0].acpRuntime === "Sonnet / Medium"), "a refresh does not blank the details");
+    linked.dispose();
+
+    // ACP absent, refused or failing: every row keeps the provider alone.
+    for (const bridge of [undefined, { list: async () => ({ ok: false, error: "ACP is off" }) },
+      { list: async () => { throw new Error("unavailable"); } }]) {
+      globalThis.__codexLinuxAcpTaskUiBridge = bridge;
+      const plain = controller();
+      await plain.refresh();
+      await settle();
+      assert.ok(states.at(-1).items.every(item => item.acpRuntime === undefined));
+      assert.equal(agentLines(states.at(-1)).confirmed, "Claude");
+      plain.dispose();
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.__codexLinuxAcpTaskUiBridge;
+    else globalThis.__codexLinuxAcpTaskUiBridge = previous;
+  }
+});
+
+test("waiting, blocked and cancelled details show one plain-text reason", () => {
+  const unsafe = '<img src=x onerror="alert(1)"> needs a key';
+  const rows = [
+    { id: "waiting", status: "pending", statusReason: "Waiting for the review slot" },
+    { id: "blocked", status: "blocked", statusReason: unsafe },
+    { id: "cancelled", status: "cancelled" },
+    { id: "multiline", status: "blocked", statusReason: "two\nlines" },
+    { id: "active", status: "in_progress", statusReason: "must not show" },
+    { id: "done", status: "completed", statusReason: "must not show" },
+  ].map(row => ({ text: `Blocked because ${row.id}`, ...row }));
+  const snapshot = normalizeTaskListSnapshot({ items: rows });
+  const expected = {
+    waiting: "Waiting for the review slot", blocked: unsafe, cancelled: "Reason not recorded.",
+    multiline: "Reason not recorded.", active: "", done: "",
+  };
+  for (const item of snapshot.items) {
+    const document = makeDocument();
+    const mount = document.createElement("div");
+    taskListViewFactory({ document })(mount, { ...snapshot, items: [item] });
+    findByTestId(mount, `[data-testid="live-task-detail-toggle-${item.id}"]`).listeners.click();
+    const reasons = findAll(mount, node => node.tagName === "DD" && node.attributes["data-field"] === "reason");
+    assert.equal(reasons.map(node => collectText(node).join("")).join(""), expected[item.id], item.id);
+    assert.equal(reasons.length, expected[item.id] ? 1 : 0, item.id);
+    assert.equal(findAll(mount, node => node.tagName === "IMG").length, 0, "reasons are never parsed as markup");
+  }
 });
 
 test("every task card starts with only its title and a Details button in both placements", () => {

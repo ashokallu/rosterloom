@@ -112,6 +112,9 @@ function buildTaskListViewModule() {
     let resetRefocusPending = false;
     const STYLE_ELEMENT_ID = "codex-live-task-list-styles";
 
+    // A waiting (pending), blocked or cancelled row explains itself in its details.
+    const STATUS_REASON_STATUSES = new Set(["pending", "blocked", "cancelled"]);
+
     const STATUS_META = Object.freeze({
       pending: Object.freeze({ label: "Pending", glyph: "○", order: 2 }),
       in_progress: Object.freeze({ label: "In progress", glyph: "◐", order: 0 }),
@@ -2906,7 +2909,11 @@ function buildTaskListViewModule() {
         badge.setAttribute("class", "ctl-row-badge");
         setElementText(doc, badge, meta.label);
         dd.appendChild(badge);
-      });      if (item.owner) {
+      });
+      if (STATUS_REASON_STATUSES.has(item.status)) {
+        appendDetail("reason", "Reason", item.statusReason ?? "Reason not recorded.");
+      }
+      if (item.owner) {
         appendDetail("owner", "Owner", item.owner);
       }
       if (locationLabel) {
@@ -2916,7 +2923,8 @@ function buildTaskListViewModule() {
         appendDetail("role", "ACP role", routingLabel(item.acpRole));
       }
       if (item.acpAgent) {
-        appendDetail("agent", "ACP agent", routingLabel(item.acpAgent));
+        const agentLabel = routingLabel(item.acpAgent);
+        appendDetail("agent", "ACP agent", item.acpRuntime ? `${agentLabel} · ${item.acpRuntime}` : agentLabel);
       }
       if (item.hasLinkedSession) {
         appendDetail("session", "ACP session", "Linked to this task");
@@ -3699,6 +3707,43 @@ function buildTaskListViewModule() {
   const STATUS_META = _viewDefaults.STATUS_META;
   const TASK_LIST_CSS = _viewDefaults.TASK_LIST_CSS;
 
+  // Normalized rows never carry the linked session id. It stays in this map so
+  // the controller can look up the session's model without publishing the id.
+  const linkedSessions = new WeakMap();
+
+  const ACP_AGENT_ALIASES = new Map([
+    ["claude", "claude-code"], ["codex", "codex-acp"], ["grok", "grok-build"], ["open-code", "opencode"],
+  ]);
+  function canonicalAcpAgent(kind) { return ACP_AGENT_ALIASES.get(kind) ?? kind; }
+
+  function sessionSetting(value) {
+    return typeof value === "string" && value.trim() && value.length <= 120 && !/[\x00-\x1f\x7f]/.test(value)
+      ? value.trim() : null;
+  }
+  function settingName(value) {
+    if (value === "xhigh") return "XHigh";
+    return /^[a-z]+$/.test(value) ? value[0].toUpperCase() + value.slice(1) : value;
+  }
+  // Confirmed (observed) settings win. A saved request is marked as saved.
+  function sessionRuntimeText(session) {
+    const confirmed = sessionSetting(session.observedModelId);
+    const model = confirmed ?? sessionSetting(session.modelId);
+    if (!model) return null;
+    const observedEffort = sessionSetting(session.currentEffortId) ??
+      (confirmed ? sessionSetting(session.observedEffortId) : null);
+    const effort = observedEffort ?? sessionSetting(session.effortId);
+    if (!effort) return settingName(model);
+    return `${settingName(model)} / ${settingName(effort)}${observedEffort ? "" : " (saved)"}`;
+  }
+  // The saved-record read: scoped to one chat, with no provider contact and no
+  // session reconciliation. Absent when the ACP feature is not installed.
+  function listSavedAcpSessions(threadId) {
+    const bridge = globalThis.__codexLinuxAcpTaskUiBridge;
+    return bridge && typeof bridge.list === "function"
+      ? bridge.list({ conversationId: threadId, storedFallback: true, freshStored: true })
+      : null;
+  }
+
   function normalizeTaskListSnapshot(payload) {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       return null;
@@ -3716,7 +3761,14 @@ function buildTaskListViewModule() {
         return null;
       }
       const item = { id: raw.id, text: raw.text, status: raw.status };
-      if (typeof raw.acpChildId === "string" && /^ct_[a-f0-9]{32}$/.test(raw.acpChildId)) item.hasLinkedSession = true;
+      const reason = raw.statusReason;
+      if (typeof reason === "string" && reason.trim() && reason.length <= 280 && !/[\x00-\x1f\x7f]/.test(reason)) {
+        item.statusReason = reason.trim();
+      }
+      if (typeof raw.acpChildId === "string" && /^ct_[a-f0-9]{32}$/.test(raw.acpChildId)) {
+        item.hasLinkedSession = true;
+        linkedSessions.set(item, raw.acpChildId);
+      }
       for (const field of ["acpRole", "acpAgent"]) {
         const value = raw[field];
         if (typeof value === "string" && value.trim() && value.length <= 120 && !/[\x00-\x1f\x7f]/.test(value)) {
@@ -3941,6 +3993,82 @@ function buildTaskListViewModule() {
     function emit(next) {
       state = Object.freeze({ ...next });
       if (!disposed) onStateChange(state);
+    }
+
+    // Model and effort for linked rows. One saved-session read covers every row
+    // of the chat; the last answer is reapplied so refreshes do not flicker.
+    const listAcpSessions = typeof options.listAcpSessions === "function"
+      ? options.listAcpSessions : listSavedAcpSessions;
+    const acpDocument = typeof document !== "undefined" ? document : null;
+    let acpSessions = { threadId: null, byChild: new Map() };
+    let acpLookup = null;
+    let acpRefreshTimer = null;
+    let acpViewActive = false;
+
+    function withAcpRuntime(items, threadId) {
+      return items.map(item => {
+        const childId = linkedSessions.get(item);
+        if (!childId || !item.acpAgent) return item;
+        const session = acpSessions.threadId === threadId ? acpSessions.byChild.get(childId) : undefined;
+        // A row reassigned to another provider must not borrow the old model.
+        const runtime = session && session.agent === canonicalAcpAgent(item.acpAgent) ? session.text : undefined;
+        if (runtime === item.acpRuntime) return item;
+        const next = { ...item };
+        if (runtime === undefined) delete next.acpRuntime;
+        else next.acpRuntime = runtime;
+        linkedSessions.set(next, childId);
+        return next;
+      });
+    }
+
+    function cancelAcpRefreshTimer() {
+      if (acpRefreshTimer === null) return;
+      cancelTimer(acpRefreshTimer);
+      acpRefreshTimer = null;
+    }
+
+    function canReadAcpRuntime() {
+      return !disposed && !suspended && !acpDocument?.hidden && activeThreadId &&
+        state.items?.some(item => item.acpAgent && linkedSessions.has(item));
+    }
+
+    function onAcpVisibilityChange() {
+      if (acpDocument.hidden) cancelAcpRefreshTimer();
+      else void refreshAcpRuntime();
+    }
+
+    async function refreshAcpRuntime() {
+      cancelAcpRefreshTimer();
+      if (!canReadAcpRuntime()) return;
+      if (acpLookup) { acpLookup.again = true; return; }
+      const threadId = activeThreadId;
+      const lookup = { again: false };
+      acpLookup = lookup;
+      let bridgePresent = true;
+      try {
+        const result = await listAcpSessions(threadId);
+        bridgePresent = result != null;
+        if (acpLookup !== lookup || !canReadAcpRuntime() || !Array.isArray(result?.children)) return;
+        const byChild = new Map();
+        for (const child of result.children) {
+          const text = child && typeof child.childId === "string" ? sessionRuntimeText(child) : null;
+          if (text) byChild.set(child.childId, { agent: canonicalAcpAgent(child.agentKind), text });
+        }
+        acpSessions = { threadId, byChild };
+        const items = withAcpRuntime(state.items, threadId);
+        if (items.some((item, index) => item !== state.items[index])) emit({ ...state, items });
+      } catch {
+        // These details are optional: rows keep the provider alone.
+      } finally {
+        if (acpLookup === lookup) {
+          acpLookup = null;
+          if (lookup.again) void refreshAcpRuntime();
+          else if (acpViewActive && acpDocument && bridgePresent && canReadAcpRuntime()) {
+            // The saved activity bridge has no direct child-settlement notification.
+            acpRefreshTimer = scheduleTimer(refreshAcpRuntime, 15_000);
+          }
+        }
+      }
     }
 
     function cancelPendingTimer() {
@@ -4343,7 +4471,7 @@ function buildTaskListViewModule() {
         emit({
           status: snap.items.length > 0 ? "ready" : "empty",
           threadId: targetThreadId,
-          items: snap.items,
+          items: withAcpRuntime(snap.items, targetThreadId),
           generation: snap.generation,
           revision: snap.revision,
           complete: snap.complete,
@@ -4353,6 +4481,7 @@ function buildTaskListViewModule() {
           error: null,
           reminders,
         });
+        void refreshAcpRuntime();
         return state;
       } catch (error) {
         if (disposed || seq !== requestSeq || targetThreadId !== activeThreadId) {
@@ -4411,6 +4540,9 @@ function buildTaskListViewModule() {
         : null;
       if (normalized === activeThreadId) return;
       mutationEpoch += 1;
+      cancelAcpRefreshTimer();
+      acpLookup = null;
+      acpSessions = { threadId: null, byChild: new Map() };
       activeThreadId = normalized;
       refresh({ clearBeforeLoad: true });
     }
@@ -4424,6 +4556,8 @@ function buildTaskListViewModule() {
     function start() {
       if (disposed) return;
       suspended = false;
+      acpViewActive = true;
+      acpDocument?.addEventListener?.("visibilitychange", onAcpVisibilityChange);
       if (!unsubscribe && subscribeNotifications) {
         unsubscribe = subscribeNotifications(handleNotification);
       }
@@ -4437,6 +4571,10 @@ function buildTaskListViewModule() {
       // state, because the next remount would paint that error (Add disabled)
       // before its fresh read settles. Resume starts a new refresh.
       suspended = true;
+      acpViewActive = false;
+      acpDocument?.removeEventListener?.("visibilitychange", onAcpVisibilityChange);
+      cancelAcpRefreshTimer();
+      acpLookup = null;
       requestSeq += 1;
       mutationEpoch += 1;
       if (state.reminders && state.reminders.busy &&
@@ -4457,6 +4595,8 @@ function buildTaskListViewModule() {
     function resume() {
       if (disposed) return;
       suspended = false;
+      acpViewActive = true;
+      acpDocument?.addEventListener?.("visibilitychange", onAcpVisibilityChange);
       if (!unsubscribe && subscribeNotifications) {
         unsubscribe = subscribeNotifications(handleNotification);
       }
@@ -4466,6 +4606,9 @@ function buildTaskListViewModule() {
     function dispose() {
       if (disposed) return;
       disposed = true;
+      acpDocument?.removeEventListener?.("visibilitychange", onAcpVisibilityChange);
+      cancelAcpRefreshTimer();
+      acpLookup = null;
       requestSeq += 1;
       mutationEpoch += 1;
       cancelPendingTimer();

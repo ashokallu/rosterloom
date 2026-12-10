@@ -56,6 +56,44 @@ const MAX_MESSAGES = 2048;
 const MAX_ACTIVITY = 8192;
 const TASK_SCAN_TIMEOUT_MS = 30_000;
 const ACTIVITY_STAGES = new Set(["recorded", "steered", "adapter-invoked", "write-denied", "local-write-complete", "local-write-unconfirmed", "response-observed", "complete", "failed-unconfirmed", "failed-after-response"]);
+// A prompt's reasoning effort is recorded on its own dispatch rows, so a later
+// effort switch never relabels it. Counts are cumulative on those rows: they
+// stay exact after older messages leave the projection.
+const EFFORT_SOURCES = new Set(["confirmed", "requested"]);
+const EFFORT_DELIVERY_STAGES = new Set(["local-write-complete", "response-observed", "steered"]);
+const MAX_EFFORT_COUNT_KEYS = 16;
+const latestEffortCounts = (activity) => (activity ?? []).findLast((entry) => entry.effortCounts)?.effortCounts;
+const carriedEffortCounts = (activity) => {
+  const counts = latestEffortCounts(activity);
+  return counts === undefined ? {} : { effortCounts: { ...counts } };
+};
+const promptEffort = (activity, messageId) =>
+  (activity ?? []).findLast((entry) => entry.messageId === messageId && entry.effortId !== undefined);
+const validEffortId = (value) => typeof value === "string" && value.length > 0 && value.length <= 256;
+const validEffortCounts = (value) => value !== null && typeof value === "object" && !Array.isArray(value) &&
+  Object.keys(value).length <= MAX_EFFORT_COUNT_KEYS &&
+  Object.entries(value).every(([key, count]) => validEffortId(key) && Number.isSafeInteger(count) && count > 0);
+
+// The measurements a summary and a detail read both publish: the counts, and
+// the effort the provider confirmed for the newest dispatched prompt.
+function effortSummary(record) {
+  const counts = latestEffortCounts(record.activity);
+  const latest = (record.activity ?? []).findLast((entry) => entry.effortId !== undefined);
+  return {
+    ...(counts === undefined ? {} : { effortCounts: { ...counts } }),
+    ...(latest?.effortSource === "confirmed" ? { currentEffortId: latest.effortId } : {}),
+  };
+}
+
+function observedSessionConfig(binding) {
+  if (binding?.observedModelId === undefined) return {};
+  return {
+    observedModelId: binding.observedModelId,
+    observedEffortId: binding.observedEffortId,
+    observedConfigSource: binding.observedConfigSource,
+    observedConfigAt: binding.observedConfigAt,
+  };
+}
 // The activity stage that says the agent's reply was observed for that prompt.
 const PROMPT_REPLY_STAGE = "response-observed";
 const REFUSED_PATH_CLASSES = new Set([
@@ -559,6 +597,12 @@ function requireActivity(value, messageIds) {
       fail("STORE_CORRUPT", "steering activity has an invalid target");
     }
     if (entry.sourceTurnId !== undefined) requireId(entry.sourceTurnId, "activity.sourceTurnId", PARENT_ID_RE);
+    if ((entry.effortId === undefined) !== (entry.effortSource === undefined) ||
+        entry.effortId !== undefined && (!validEffortId(entry.effortId) || !EFFORT_SOURCES.has(entry.effortSource)) ||
+        entry.effortDelivered !== undefined && (entry.effortDelivered !== true || entry.effortId === undefined) ||
+        entry.effortCounts !== undefined && !validEffortCounts(entry.effortCounts)) {
+      fail("STORE_CORRUPT", "activity effort attribution is malformed");
+    }
     if (entry.stage === "local-write-complete" &&
         (!Number.isSafeInteger(entry.transportRequestId) || entry.transportRequestId < 0 ||
          typeof entry.transportObservedAt !== "string" || !Number.isFinite(Date.parse(entry.transportObservedAt)))) {
@@ -600,8 +644,9 @@ function requireActivity(value, messageIds) {
 
 function activityEvent(record, entry, messagesById) {
   const message = messagesById?.get(entry.messageId) ?? record.messages.find((item) => item.messageId === entry.messageId);
+  const { effortCounts, ...row } = entry;
   return {
-    ...entry,
+    ...row,
     actor: message.actor,
     method: "session/prompt",
     agent: record.agentKind,
@@ -1037,6 +1082,8 @@ function childSummary(record) {
     ...(record.usageLive === undefined ? {} : { usageLive: visibleUsageLive(record) }),
     ...(record.progress === undefined ? {} : { progress: { ...record.progress } }),
     lastActivity: lastActivity(record),
+    ...observedSessionConfig(record.binding),
+    ...effortSummary(record),
   };
 }
 
@@ -1105,6 +1152,7 @@ function snapshot(record, { includeMessages = true } = {}) {
       activity: (record.activity ?? []).map((entry) => activityEvent(record, entry, messagesById)),
     } : {}),
     lastActivity: lastActivity(record),
+    ...effortSummary(record),
   };
   // The request durations the host's own journal holds. It is derived from the
   // stored messages and activity, so it is never a second record of the same
@@ -1116,12 +1164,7 @@ function snapshot(record, { includeMessages = true } = {}) {
   const context = contextWindow(record);
   if (context !== null) child.contextWindow = context;
   if (record.binding !== undefined) child.binding = { ...record.binding };
-  if (record.binding?.observedModelId !== undefined) {
-    child.observedModelId = record.binding.observedModelId;
-    child.observedEffortId = record.binding.observedEffortId;
-    child.observedConfigSource = record.binding.observedConfigSource;
-    child.observedConfigAt = record.binding.observedConfigAt;
-  }
+  Object.assign(child, observedSessionConfig(record.binding));
   for (const [key, value] of Object.entries(visibleUsageCost(record))) if (value !== undefined) child[key] = value;
   if (record.usageTokens !== undefined) child.usageTokens = { ...record.usageTokens };
   const speed = visibleUsageSpeed(record);
@@ -1661,12 +1704,17 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
     });
   }
 
-  async function appendMessage({ childId, messageId, actor, text, sourceTurnId, sourceCallId, councilAssignment, currentPurpose }) {
+  async function appendMessage({ childId, messageId, actor, text, sourceTurnId, sourceCallId, councilAssignment, currentPurpose,
+    replyToMessageId }) {
     return serialize(async () => {
       requireId(childId, "childId");
       requireId(messageId, "messageId");
       requireActor(actor);
       requireText(text);
+      if (replyToMessageId !== undefined) {
+        requireId(replyToMessageId, "replyToMessageId");
+        if (actor !== "agent") fail("INVALID_INPUT", "only an agent reply can answer a prompt");
+      }
       const normalizedPurpose = requireOptionalLabel(currentPurpose, "currentPurpose");
       if (actor === "agent" && normalizedPurpose !== undefined) fail("INVALID_INPUT", "agent cannot set a current purpose");
       if (sourceTurnId !== undefined) requireId(sourceTurnId, "sourceTurnId", PARENT_ID_RE);
@@ -1685,11 +1733,16 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
       if (actor === "agent" && councilAssignment) fail("INVALID_INPUT", "agent cannot assign a council role");
       const continuity = nextContinuity(record.continuity, councilAssignment, { childId, messageId, turnId: sourceTurnId, at: createdAt });
       if (continuity) record.continuity = continuity;
-      record.messages.push({ messageId, actor, text, createdAt });
+      // The reply keeps the effort of the exact prompt it answers. A prompt
+      // with no recorded effort leaves its reply unlabeled.
+      const answered = replyToMessageId === undefined ? undefined : promptEffort(record.activity, replyToMessageId);
+      record.messages.push({ messageId, actor, text, createdAt,
+        ...(replyToMessageId === undefined ? {} : { replyToMessageId }),
+        ...(answered === undefined ? {} : { effortId: answered.effortId, effortSource: answered.effortSource }) });
       if (actor !== "agent") {
         if (normalizedPurpose !== undefined) record.currentPurpose = normalizedPurpose;
         record.activity ??= [];
-        record.activity.push({ messageId, stage: "recorded", at: createdAt,
+        record.activity.push({ messageId, stage: "recorded", at: createdAt, ...carriedEffortCounts(record.activity),
           ...(sourceTurnId === undefined ? {} : { sourceTurnId }),
           ...(sourceCallId === undefined ? {} : { sourceCallId }) });
         if (record.activity.length > MAX_ACTIVITY) record.activity.shift();
@@ -1775,7 +1828,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         record.messages.push({ messageId, actor, text, createdAt });
         if (actor !== "agent") {
           record.activity ??= [];
-          record.activity.push({ messageId, stage: "recorded", at: createdAt,
+          record.activity.push({ messageId, stage: "recorded", at: createdAt, ...carriedEffortCounts(record.activity),
             ...(sourceTurnId === undefined ? {} : { sourceTurnId }),
             ...(sourceCallId === undefined ? {} : { sourceCallId }) });
           if (record.activity.length > MAX_ACTIVITY) record.activity.shift();
@@ -1973,7 +2026,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
   }
 
   async function recordActivity({ childId, messageId, stage, transportRequestId, transportObservedAt,
-    transportResult, refusedPathClass, prelaunchInterrupted, steeredTurnMessageId }) {
+    transportResult, refusedPathClass, prelaunchInterrupted, steeredTurnMessageId, effortId, effortSource, replyStored }) {
     return serialize(async () => {
       requireId(childId, "childId");
       requireId(messageId, "messageId");
@@ -2003,6 +2056,12 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
       } else if (refusedPathClass !== undefined) {
         fail("INVALID_INPUT", "refused path class only belongs to denied write activity");
       }
+      if (effortId !== undefined || effortSource !== undefined) {
+        if (stage !== "adapter-invoked" || !validEffortId(effortId) || !EFFORT_SOURCES.has(effortSource))
+          fail("INVALID_INPUT", "effort attribution only belongs to a dispatch with a known source");
+      }
+      if (replyStored !== undefined && (stage !== "response-observed" || typeof replyStored !== "boolean"))
+        fail("INVALID_INPUT", "reply evidence only belongs to an observed response");
       const record = await load(childId);
       const message = record.messages.find((item) => item.messageId === messageId);
       if (message == null || message.actor === "agent") fail("INVALID_INPUT", "activity requires an owner prompt message");
@@ -2041,7 +2100,27 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
           (stage === "failed-unconfirmed" && prior?.stage === "response-observed")) {
         fail("CONFLICT", "message activity cannot skip dispatch evidence");
       }
+      // A steered prompt joins a running turn, so it runs at that turn's effort.
+      const attributed = effortId !== undefined ? { effortId, effortSource }
+        : stage === "steered" ? promptEffort(record.activity, steeredTurnMessageId)
+          : promptEffort(record.activity, messageId);
+      const counts = { ...latestEffortCounts(record.activity) };
+      let delivered = prior?.effortDelivered === true;
+      // The request counts once, at its first delivery evidence. Its reply
+      // counts once, when the response is observed; fragments add nothing.
+      let added = 0;
+      if (attributed !== undefined && !delivered && EFFORT_DELIVERY_STAGES.has(stage)) {
+        delivered = true;
+        added += 1;
+      }
+      if (attributed !== undefined && replyStored === true) added += 1;
+      if (added > 0 && (Object.hasOwn(counts, attributed.effortId) || Object.keys(counts).length < MAX_EFFORT_COUNT_KEYS)) {
+        counts[attributed.effortId] = (Object.hasOwn(counts, attributed.effortId) ? counts[attributed.effortId] : 0) + added;
+      }
       record.activity.push({ messageId, stage, at: new Date().toISOString(),
+        ...(attributed === undefined ? {} : { effortId: attributed.effortId, effortSource: attributed.effortSource }),
+        ...(delivered ? { effortDelivered: true } : {}),
+        ...(Object.keys(counts).length === 0 ? {} : { effortCounts: counts }),
         ...(steeredTurnMessageId === undefined ? {} : { steeredTurnMessageId }),
         ...(prelaunchInterrupted === true ? { prelaunchInterrupted: true } : {}),
         ...(["local-write-complete", "local-write-unconfirmed"].includes(stage) ? {

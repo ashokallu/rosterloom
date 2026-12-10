@@ -23,6 +23,7 @@ const taskMetadata = {
   acpChildId: { anyOf: [{ type: "string", pattern: "^ct_[a-f0-9]{32}$" }, { type: "null" }] },
   acpRole: { type: "string", enum: ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"] },
   acpAgent: { type: "string", pattern: "^[a-z][a-z0-9-]{0,63}$" },
+  statusReason: { anyOf: [{ type: "string", minLength: 1, maxLength: 280 }, { type: "null" }] },
 };
 const nullableId = { anyOf: [id, { type: "null" }] };
 const operation = (type, properties, required) => ({ type: "object", additionalProperties: false,
@@ -53,7 +54,7 @@ const definitions = [
       + "Before the first task row, load and apply the default Desktop reminders if the reminder list is pristine. The host enforces initialization before adding rows. "
       + "Create or refresh the row before work. Record Main-owned work as in_progress before it starts, and delegated work as pending before dispatch. Record verified starts, handoffs, blockers, failures, and completion before the next routine wait or progress report. Keep queued or unconfirmed starts pending. "
       + "Adds return host-minted IDs; use those IDs to edit, move or remove rows. Record the current owner, work location and completion origin when known. "
-      + "Set acpChildId, acpAgent and acpRole from a verified assignment. Omit the link to preserve it or pass null to clear it. The link grants no session access. The host sets timestamps. "
+      + "Set acpChildId, acpAgent and acpRole from a verified assignment. Omit the link to preserve it or pass null to clear it. The link grants no session access. The host sets timestamps. For a pending (shown as Waiting), blocked or cancelled row, set statusReason to why, in one line of at most 280 UTF-8 bytes without identifiers; null clears it, and a status change drops it unless the same update supplies a new one. "
       + "Changing an owner records a handoff; use handoffKind takeover when Main takes over. A committed location requires its exact commit hash. "
       + "These are caller reports, not independent verification. Text is limited to 2,048 UTF-8 bytes. For add, omit afterId to append or use null to insert first. "
       + "Give each logical update a stable operationId. On an unknown result reconcile before retrying; a repeated identical operation returns its receipt. "

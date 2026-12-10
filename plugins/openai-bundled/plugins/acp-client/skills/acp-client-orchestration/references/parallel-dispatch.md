@@ -107,6 +107,10 @@ follow-ups. The host reserves it before provider contact. If a missing intent is
 explicitly refused as not dispatched,
 correct that field once; ambiguous delivery still requires reconciliation.
 
+Use `effort_id` to identify the selected grant. Add `session_effort_id` when
+choosing a supported effort in that grant for the assignment. See
+[Choose reasoning effort for the task](../SKILL.md#choose-reasoning-effort-for-the-task).
+
 ```js
 // @exec: {"yield_time_ms":1000,"max_output_tokens":1000}
 const receipt = await tools.mcp__codex_app__acp_send_child_task({

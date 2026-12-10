@@ -11,6 +11,7 @@
 // back to the confined launcher, and a confined launch never becomes a host one.
 
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
+import { isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -553,6 +554,8 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
       ...(preparedInputs ? { preparedInputs } : {}) }, hostAccess ? trustedHost : null);
     if ((hostAccess ? !trustedHostStarted(launched) : launched?.confined !== true) ||
         typeof launched?.transport?.reap !== "function") {
+      if (hostAccess && launched?.transport == null && isBeforeTransportRefusal(launched?.startupError))
+        throw launched.startupError;
       try { await launched?.transport?.reap?.(); } catch {}
       if (hostAccess) {
         const reason = typeof launched?.reason === "string" && launched.reason ? `: ${launched.reason}` : "";

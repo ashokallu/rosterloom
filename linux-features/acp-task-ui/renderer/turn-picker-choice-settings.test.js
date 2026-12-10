@@ -2210,3 +2210,133 @@ test("distinct access choices survive a project favourite with the same starting
     entry.modelId, entry.effortId, entry.accessMode, entry.targetMode ?? "read-only",
   ]), keys);
 });
+
+// Reachable means no ancestor up to the root is hidden.
+function reachable(root, match) {
+  if (root.hidden) return null;
+  if (match(root)) return root;
+  for (const child of root.children || []) {
+    const found = reachable(child, match);
+    if (found) return found;
+  }
+  return null;
+}
+
+function trustedRoute(overrides = {}) {
+  return {
+    routeId: "codex-trusted-host", agentKind: "codex-acp", accessModes: ["trusted-full-host"],
+    selectable: true, targetModes: ["read-only", "isolated-worktree", "current-branch"],
+    runtimeDigest: "a".repeat(64), launchState: "ready", launchReason: "ready", ...overrides,
+  };
+}
+
+function routeInventory(routes = [trustedRoute()], checkingAgents = []) {
+  return { launchState: "ready", launchReason: "ready", checkingAgents, routes };
+}
+
+async function trustedView(trustedHostRoutes) {
+  const f = fixture({ host: {
+    projectCouncilPresence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example" }),
+    trustedHostRoutes,
+  } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const card = () => cardsIn(f.mount)[0];
+  const node = (name, value) => find(card(), n => n.getAttribute?.(name) === value);
+  return {
+    f, card, node,
+    workspaceToggle: () => reachable(card(), n => n.hasAttribute?.("data-acp-workspace-toggle")),
+    collapse: mode => node("data-acp-mode-collapse", mode).fire("click"),
+    choose: value => {
+      const radio = node("data-acp-trusted-host-choice", value);
+      radio.checked = true;
+      radio.fire("change");
+    },
+    refreshButton: () => find(card(), n => n.tagName === "BUTTON" &&
+      /^Refresh(ing)? trusted-host routes/.test(n.textContent)),
+    refreshStatus: () => find(card(), hasAttr("data-acp-trusted-host-refresh-status")),
+  };
+}
+
+test("collapsed access details never hide Show workspace and writes", async () => {
+  const view = await trustedView(async () => routeInventory());
+  // Open then collapse the unselected Trusted card, so its collapsed state is
+  // remembered when it becomes the selected one.
+  view.collapse("trusted-full-host");
+  view.collapse("trusted-full-host");
+  view.choose("codex-trusted-host");
+  await view.f.settle();
+  assert.equal(view.node("data-acp-mode-card", "trusted-full-host").getAttribute("data-acp-mode-expanded"), "false");
+  assert.ok(view.workspaceToggle(), "trusted selection keeps the workspace toggle");
+  view.workspaceToggle().fire("click");
+  await view.f.settle();
+  assert.equal(view.workspaceToggle().getAttribute("aria-expanded"), "true");
+  assert.ok(reachable(view.card(), hasAttr("data-acp-sandbox-options")), "write options are reachable");
+
+  view.choose("read-only");
+  view.collapse("sandboxed");
+  await view.f.settle();
+  assert.ok(view.workspaceToggle(), "a collapsed Sandboxed card keeps the toggle");
+});
+
+test("an unconfirmed trusted route keeps workspace settings visible and holds Send", async () => {
+  let inventory = routeInventory();
+  const view = await trustedView(async () => inventory);
+  view.choose("codex-trusted-host");
+  view.collapse("trusted-full-host");
+  inventory = routeInventory([], ["codex-acp"]);
+  view.refreshButton().fire("click");
+  await view.f.settle();
+
+  assert.ok(view.workspaceToggle());
+  view.workspaceToggle().fire("click");
+  await view.f.settle();
+  const options = reachable(view.card(), hasAttr("data-acp-sandbox-options"));
+  assert.equal(options.getAttribute("data-acp-sandbox-mode"), "trusted-full-host-unavailable");
+  assert.match(view.card().textContent, /readiness is still being checked/);
+  assert.match(view.card().textContent, /Send is held/);
+  assert.doesNotMatch(view.card().textContent, /not available for this target/);
+  assert.match(view.refreshStatus().textContent, /still being checked/);
+
+  view.choose("read-only");
+  await view.f.settle();
+  assert.ok(view.workspaceToggle(), "returning to Sandboxed keeps the toggle");
+});
+
+test("refreshing trusted-host routes reports start and outcome without a second request", async () => {
+  const refreshes = [];
+  const view = await trustedView(request => {
+    if (!request.refresh) return Promise.resolve(routeInventory());
+    return new Promise((resolve, reject) => refreshes.push({ resolve, reject }));
+  });
+  const status = view.refreshStatus();
+  assert.equal(status.getAttribute("role"), "status");
+  assert.equal(status.textContent, "");
+
+  const first = view.refreshButton();
+  first.fire("click");
+  first.fire("click");
+  view.refreshButton().fire("click");
+  await view.f.settle();
+  assert.equal(refreshes.length, 1);
+  assert.equal(view.refreshButton().getAttribute("aria-busy"), "true");
+  assert.equal(view.refreshButton().getAttribute("aria-disabled"), "true");
+  assert.match(view.refreshStatus().textContent, /Refresh started/);
+  assert.equal(view.refreshStatus(), status, "the live region survives a render");
+
+  refreshes[0].resolve(routeInventory());
+  await view.f.settle();
+  assert.equal(view.refreshStatus().getAttribute("data-acp-refresh-outcome"), "succeeded");
+  assert.match(view.refreshStatus().textContent, /refreshed.*A route is ready/);
+  assert.equal(view.refreshButton().getAttribute("aria-busy"), null);
+
+  view.refreshButton().fire("click");
+  await view.f.settle();
+  refreshes[1].reject(new Error("host went away"));
+  await view.f.settle();
+  assert.equal(view.refreshStatus().getAttribute("data-acp-refresh-outcome"), "failed");
+  assert.match(view.refreshStatus().textContent, /Refresh failed: host went away.*last checked routes/);
+  assert.equal(view.refreshButton().disabled, false);
+});

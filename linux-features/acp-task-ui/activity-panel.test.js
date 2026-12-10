@@ -4746,6 +4746,80 @@ test("Group by status uses authoritative status buckets alongside Role and Agent
   assert.match(summary.textContent, /Grouped by status/);
 });
 
+test("role and agent group headers total the statuses of the sessions they currently show", async () => {
+  const nowIso = new Date().toISOString();
+  const waiting = { status: "running", activityState: "unknown", progress: { status: "idle" }, activityObservedAt: nowIso };
+  const rows = [
+    { agentKind: "muse", ...waiting },
+    { agentKind: "muse", status: "running", activityState: "working", activityObservedAt: nowIso },
+    { agentKind: "muse", ...waiting },
+    { agentKind: "muse", status: "succeeded" },
+    { agentKind: "mcode", status: "running", activityState: "working", activityObservedAt: nowIso },
+    { agentKind: "mcode", status: "running", activityState: "idle", activityObservedAt: nowIso },
+    { agentKind: "mcode", status: "running", activityState: "idle",
+      activityObservedAt: new Date(Date.now() - 120000).toISOString() },
+  ];
+  const f = fixture({ childCount: rows.length, turnStatus: "inProgress",
+    childData: (index, record) => ({ ...record, label: "[workhorse] Session " + index, ...rows[index - 1] }) });
+  await flush();
+  const header = (group) => group.children[0];
+  const groupFor = (kind) => sessionGroups(f.mount).find((group) => {
+    const key = JSON.parse(group.getAttribute("data-acp-session-group"));
+    return key[key.length - 1] === kind;
+  });
+  const pills = (group) => findAll(header(group),
+    (n) => n.getAttribute && n.getAttribute("data-acp-group-status-count") !== null);
+  const totals = (kind) => pills(groupFor(kind)).map((pill) => pill.textContent);
+  const sessionCount = (kind) => header(groupFor(kind)).children.find((n) => n.tagName === "small").textContent;
+  const toggle = async (name, checked) => {
+    const choice = groupChoice(f.mount, name);
+    choice.checked = checked; choice.fire("change");
+    await flush();
+  };
+  const press = async (label) => {
+    find(f.mount, (n) => n.tagName === "button" && label.test(n.textContent)).fire("click");
+    await flush();
+  };
+
+  await toggle("agent", true);
+  assert.deepEqual(totals("muse"), ["Working / open (1)", "Waiting for follow-up (2)"],
+    "canonical labels and order, without zero or filtered-out statuses");
+  assert.deepEqual(pills(groupFor("muse")).map((pill) => pill.getAttribute("data-acp-timing-state")),
+    ["working", "idle"], "pills carry the canonical status tones");
+  assert.equal(sessionCount("muse"), "3 sessions");
+  assert.deepEqual(totals("mcode"), ["Working / open (1)", "Waiting for follow-up (2)"],
+    "fresh and stale idle sessions count as their cards describe them");
+  assert.ok(find(f.mount, (n) => n.getAttribute && n.getAttribute("data-acp-summary-kind") === "waiting" &&
+    n.textContent === "4 waiting for follow-up"), "group totals add up to the activity header");
+
+  const collapsed = groupFor("muse");
+  collapsed.open = false; collapsed.fire("toggle");
+  await press(/^Show closed \/ unavailable/);
+  assert.equal(groupFor("muse"), collapsed);
+  assert.equal(collapsed.open, false, "new totals do not reopen a collapsed group");
+  assert.deepEqual(totals("muse"), ["Working / open (1)", "Waiting for follow-up (2)", "Completed (1)"]);
+  assert.equal(sessionCount("muse"), "4 sessions");
+
+  await press(/^Waiting for follow-up \(/);
+  assert.deepEqual(totals("muse"), ["Waiting for follow-up (2)"]);
+  assert.equal(sessionCount("muse"), "2 sessions");
+  assert.deepEqual(totals("mcode"), ["Waiting for follow-up (2)"]);
+  await press(/^Waiting for follow-up \(/);
+
+  await toggle("agent", false);
+  await toggle("role", true);
+  assert.deepEqual(totals("workhorse"), ["Working / open (2)", "Waiting for follow-up (4)", "Completed (1)"]);
+
+  await toggle("role", false);
+  await toggle("agent", true);
+  await toggle("status", true);
+  for (const group of sessionGroups(f.mount)) {
+    const key = JSON.parse(group.getAttribute("data-acp-session-group"));
+    assert.equal(pills(group).length, key[key.length - 2] === "status" ? 0 : 1,
+      "a status header names its status once; its agent headers still total it");
+  }
+});
+
 test("Session shortcuts explains what links jump to", async () => {
   const f = fixture({
     childCount: 7,

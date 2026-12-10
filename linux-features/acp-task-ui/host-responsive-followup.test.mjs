@@ -23,6 +23,7 @@ test('a no-contact refusal cannot settle an intent after contact becomes possibl
     { code: 'CONFLICT' });
 });
 import { dispatchNative } from "./host-native-dispatch.mjs";
+import { digest as journalDigest } from "./child-task-journal.mjs";
 
 const { coreIngress, mcpIngress, observeMcpSource } = createRequire(import.meta.url)("./host-native-origin.js");
 
@@ -35,7 +36,7 @@ const { coreIngress, mcpIngress, observeMcpSource } = createRequire(import.meta.
 //     before dispatch and a queued message is never replayed.
 
 const modelOptions = [{ id: "test-model", label: "Test model",
-  effortOptions: [{ id: "high", label: "High" }] }];
+  effortOptions: [{ id: "high", label: "High" }, { id: "low", label: "Low" }] }];
 const config = { kind: "test-agent", modelId: "test-model", effortId: "high",
   catalogRevision: createHash("sha256").update(JSON.stringify(modelOptions)).digest("hex"),
   runtimeRevision: "d".repeat(64) };
@@ -72,7 +73,7 @@ async function fixture(t, { steering = false, journal = false, localWriteFirst =
   diagnostics = null, ackTimeoutMs = null, failTexts = [], instantTexts = [], localWriteDelayMs = 0,
   rejectTranscriptText = null, automaticResumeClock = null, recoverableFailTexts = [], preWriteRefuseTexts = [],
   readAcpControlState = undefined, sharedRoot = null, steeringGate = null, wrapStore = null,
-  afterContinueMessageAppended = undefined } = {}) {
+  afterContinueMessageAppended = undefined, grantConfig = config, effortChanges = null } = {}) {
   const rootDir = sharedRoot ?? await fs.mkdtemp(path.join(os.tmpdir(), "acp-responsive-followup-"));
   const baseStoreFactory = journal ? createJournalChildTaskStore : createChildTaskStore;
   let capturedStore = null;
@@ -189,9 +190,16 @@ async function fixture(t, { steering = false, journal = false, localWriteFirst =
     cancel: async (request) => ({ cancelled: true, reconciled: true,
       jobId: request.jobId, descendants: [] }),
     shutdown: async () => ({ confirmedEmpty: true }),
+    ...(effortChanges === null ? {} : {
+      setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+        if (!authorize()) return { outcome: "authority-changed" };
+        effortChanges.push({ sessionId, effortId, promptsBefore: promptCalls });
+        return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId ?? config.effortId };
+      },
+    }),
   });
   const threadId = "parent-thread";
-  const selection = { conversationId: threadId, agentKinds: ["test-agent"], agentConfigs: [config],
+  const selection = { conversationId: threadId, agentKinds: ["test-agent"], agentConfigs: [grantConfig],
     ...(diagnostics === null ? {} : { diagnostics }) };
   const prepared = await host.prepareGrant(selection);
   assert.equal(prepared.ok, true, prepared.error);
@@ -3635,3 +3643,85 @@ test('an intent-backed queued follow-up edits and deletes before dispatch and re
   assert.equal(lateDelete.code, 'follow_up_not_queued');
   f.release(1);
 });
+
+async function idleEffortSession(t, options = {}) {
+  const effortChanges = [];
+  const f = await fixture(t, { ...options, effortChanges,
+    grantConfig: { ...config, allowedReasoningEfforts: ["low"] } });
+  const first = f.send({ message: "initial" });
+  await waitFor(() => f.turns.length === 1, "the initial prompt was not observed");
+  f.release(0);
+  const started = await first;
+  assert.equal(started.ok, true, started.error);
+  const { childId } = started.json;
+  const { binding } = (await f.store.read({ childId })).child;
+  return { f, effortChanges, childId, binding };
+}
+
+test("an idle accepted follow-up changes effort past its own admission and prompts once", async t => {
+  const { f, effortChanges, childId, binding } = await idleEffortSession(t);
+  const send = () => f.send({ childId, message: "lower effort", completion: "accepted",
+    sessionEffortId: "low", sourceCallId: "effort-follow-up" });
+  const followed = await send();
+  assert.equal(followed.ok, true, followed.code);
+  assert.equal(followed.json.completion, "accepted");
+  await waitFor(() => f.turns.length === 2, "the follow-up prompt was not dispatched");
+  assert.deepEqual(effortChanges,
+    [{ sessionId: binding.sessionId, effortId: "low", promptsBefore: 1 }]);
+  const current = (await f.store.read({ childId })).child.binding;
+  assert.equal(current.sessionId, binding.sessionId);
+  assert.equal(current.connectionId, binding.connectionId);
+  // A second effort change while this one is in flight is competing work.
+  assert.equal((await send()).code, "session_effort_busy");
+  f.release(1);
+  await waitFor(async () => (await f.read(childId)).json.followUps?.recent?.some(row =>
+    row.messageId === followed.json.messageId && row.state === "delivered"),
+  "the follow-up turn did not settle");
+  assert.equal(effortChanges.length, 1);
+  assert.deepEqual(f.turns.map(turn => turn.text), ["initial", "lower effort"]);
+});
+
+for (const competitor of ["a queued sibling", "another unsettled durable row"]) {
+  test(`an accepted effort change still yields to ${competitor}`, async t => {
+    let compete = null;
+    const { f, effortChanges, childId } = await idleEffortSession(t, {
+      afterContinueMessageAppended: async event => {
+        const run = compete;
+        compete = null;
+        await run?.(event);
+      },
+    });
+    let sibling = null;
+    compete = competitor === "a queued sibling"
+      ? async () => {
+        sibling = await f.send({ childId, message: "sibling", completion: "accepted" });
+      }
+      : async ({ messageId }) => {
+        const directory = path.join(f.rootDir, "follow-up-queues", childId);
+        const { integrity, ...own } = JSON.parse(
+          await fs.readFile(path.join(directory, `${messageId}.json`), "utf8"));
+        const body = { ...own, messageId: "foreign-row", intentId: null };
+        await fs.writeFile(path.join(directory, "foreign-row.json"),
+          JSON.stringify({ ...body, integrity: journalDigest(JSON.stringify(body)) }));
+      };
+    const send = () => f.send({ childId, message: "lower effort", completion: "accepted",
+      sessionEffortId: "low", sourceCallId: "effort-follow-up" });
+    const refused = await send();
+    assert.equal(compete, null, "the competitor was not introduced");
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "session_effort_busy");
+    assert.equal(refused.delivery, "not-dispatched");
+    // Proven pre-contact refusal leaves no admission for recovery to replay.
+    await assert.rejects(fs.access(path.join(f.rootDir, "follow-up-queues", childId,
+      `${refused.messageId}.json`)), { code: "ENOENT" });
+    assert.equal((await send()).code, "session_effort_busy");
+    if (sibling !== null) {
+      assert.equal(sibling.ok, true, sibling.json?.code);
+      await waitFor(() => f.turns.length === 2, "the sibling was not dispatched");
+      f.release(1);
+    }
+    assert.deepEqual(effortChanges, []);
+    assert.deepEqual(f.turns.map(turn => turn.text),
+      sibling === null ? ["initial"] : ["initial", "sibling"]);
+  });
+}

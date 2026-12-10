@@ -8,6 +8,7 @@ import { copyFile, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } fr
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { beforeTransportRefusal, isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { fileURLToPath } from "node:url";
 
 import { createInMemoryTransportPair } from "../../scripts/acp/in-memory-transport.mjs";
@@ -133,6 +134,14 @@ test("a Claude host selection never falls back to the confined launcher", async 
 
   await assert.rejects(adapter.createSession({ ...base, childId: "no-selection", trustedHost: {} }),
     /selection or host launcher is unavailable/u);
+
+  const unproven = Object.assign(new Error("workspace overlap"), { code: "ACP_TRUSTED_HOST_CONCURRENCY_REFUSED" });
+  hostResults.push({ ok: false, reason: "concurrency-refused", startupError: unproven });
+  await assert.rejects(adapter.createSession({ ...base, childId: "unproven-refusal" }), (error) =>
+    error.code === "CLAUDE_TRUSTED_HOST_LAUNCH_REFUSED" && !isBeforeTransportRefusal(error));
+  const proven = beforeTransportRefusal(unproven);
+  hostResults.push({ ok: false, reason: "concurrency-refused", startupError: proven });
+  await assert.rejects(adapter.createSession({ ...base, childId: "prelaunch-refusal" }), (error) => error === proven);
 
   hostResults.push({ ok: false, reason: "selection-expired", detail: null, plan: null });
   await assert.rejects(adapter.createSession({ ...base, childId: "refused" }), (error) =>

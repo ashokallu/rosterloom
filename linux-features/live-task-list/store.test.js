@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -1077,4 +1078,254 @@ test("task-list capacity rejects a new row without evicting history or blocking 
   assert.deepEqual(readBack.capacity, { used: 256, limit: 256 });
   assert.deepEqual(readBack.items.map(row => row.id), ids.slice(0, 2));
   assert.equal(readBack.items[0].status, "completed");
+});
+
+test("a status reason follows its waiting, blocked or cancelled state", t => {
+  const { root, store, scope } = fixture(t);
+  const first = store.update(scope, live, add("reason-rows", "Older row"));
+  let revision = first.revision, serial = 0;
+  const apply = operations => {
+    const result = store.update(scope, live, { expectedGeneration: first.generation, expectedRevision: revision,
+      operationId: `reason-${serial += 1}`, operations });
+    revision = result.revision;
+    return result;
+  };
+  const [older] = first.addedIds;
+  const [itemId] = apply([{ type: "add", text: "Ship it", status: "blocked", statusReason: "Needs a signing key" }]).addedIds;
+  const row = () => createTaskListStore(root).read(scope, live).items.find(item => item.id === itemId);
+  const update = fields => apply([{ type: "update", itemId, ...fields }]);
+  assert.equal(row().statusReason, "Needs a signing key", "the reason is persisted");
+  assert.equal(store.read(scope, live, { view: "summary" }).items.find(item => item.id === itemId).statusReason,
+    "Needs a signing key");
+  assert.equal(store.read(scope, live).items.find(item => item.id === older).statusReason, undefined,
+    "rows without a reason stay valid");
+
+  update({ statusReason: "Key requested from the owner" });
+  assert.equal(row().statusReason, "Key requested from the owner");
+  update({ status: "blocked", text: "Ship the release" });
+  assert.equal(row().statusReason, "Key requested from the owner", "the same state keeps its reason");
+  update({ status: "pending" });
+  assert.equal(row().statusReason, undefined, "a transition drops the previous reason");
+  update({ status: "cancelled", statusReason: "Superseded by the new plan" });
+  assert.equal(row().statusReason, "Superseded by the new plan");
+  update({ statusReason: null });
+  assert.equal(row().statusReason, undefined, "null clears");
+  update({ statusReason: null });
+  update({ status: "blocked", statusReason: "é".repeat(140) });
+  update({ status: "completed" });
+  assert.equal(row().statusReason, undefined);
+
+  const rejected = fields => assert.throws(() => update(fields), code("invalid_operations"));
+  rejected({ statusReason: "Done is not a waiting state" });
+  rejected({ status: "in_progress", statusReason: "Neither is in progress" });
+  for (const statusReason of ["", "  ", "two\nlines", "é".repeat(141), 7,
+    `waiting on ct_${"a".repeat(32)}`, "waiting on 12345678-1234-1234-1234-123456789abc"]) {
+    rejected({ status: "pending", statusReason });
+  }
+  assert.throws(() => apply([{ type: "add", text: "Started", status: "in_progress", statusReason: "no" }]),
+    code("invalid_operations"));
+  assert.equal(row().status, "completed", "rejected updates change nothing");
+});
+
+// Status reasons live in a sidecar beside the ledger. Older readers enumerate
+// ledger row keys strictly, so a reason inside a row would make a rolled-back
+// task list unreadable; these tests pin the on-disk contract and the ways an
+// older build or a damaged sidecar can disagree with it.
+const crypto = require("node:crypto");
+const LEGACY_ROW_KEYS = ["id", "text", "status", "owner", "workLocation", "commit", "completionOrigin", "handoffs",
+  "acpChildId", "acpRole", "acpAgent", "createdAt", "updatedAt", "completedAt"];
+const LEGACY_LEDGER_KEYS = ["version", "generation", "revision", "items", "key", "receipts", "receiptArchive", "manualReminderOrder"];
+const ledgerName = scope => crypto.createHash("sha256").update(JSON.stringify([scope.profile, scope.rootTask])).digest("hex");
+const ledgerPath = (root, scope) => path.join(root, ledgerName(scope) + ".json");
+const sidecarPath = (root, scope) => path.join(root, ledgerName(scope) + ".reasons");
+const readLedger = (root, scope) => JSON.parse(fs.readFileSync(ledgerPath(root, scope), "utf8"));
+// Stand-in for an older build: the same row semantics, but it neither reads nor
+// writes the reason sidecar, so whatever it leaves behind is what a rollback sees.
+function olderBuildUpdate(root, scope, operations) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  const sidecar = sidecarPath(root, scope);
+  const kept = fs.existsSync(sidecar) ? fs.readFileSync(sidecar) : null;
+  const snapshot = createTaskListStore(root).read(scope, live, { limit: 1 });
+  createTaskListStore(root).update(scope, live, { expectedGeneration: snapshot.generation, expectedRevision: snapshot.revision,
+    operationId: `older-${crypto.randomBytes(8).toString("hex")}`, operations });
+  if (kept === null) fs.rmSync(sidecar, { force: true }); else fs.writeFileSync(sidecar, kept, { mode: 0o600 });
+}
+function reasonFixture(t, ...rows) {
+  const context = fixture(t);
+  const { store, scope } = context;
+  const first = store.update(scope, live, { expectedGeneration: null, expectedRevision: 0, operationId: "seed",
+    operations: rows.map(([text, status, statusReason]) => ({ type: "add", text, status, ...(statusReason ? { statusReason } : {}) })) });
+  const ids = Object.fromEntries(store.read(scope, live).items.map(item => [item.text, item.id]));
+  let serial = 0;
+  const revision = () => store.read(scope, live, { limit: 1 }).revision;
+  const apply = (operations, options = store) => options.update(scope, live, { expectedGeneration: first.generation,
+    expectedRevision: revision(), operationId: `reason-fixture-${serial += 1}`, operations });
+  const reasons = (reader = store) => Object.fromEntries(reader.read(scope, live).items.map(item => [item.text, item.statusReason]));
+  return { ...context, ids, apply, reasons, generation: first.generation, revision };
+}
+
+test("a status reason never enters the ledger an older reader enumerates", t => {
+  const { root, scope, reasons, ids } = reasonFixture(t, ["Blocked row", "blocked", "Needs the signing key"],
+    ["Waiting row", "pending", "Queued behind the review"], ["Cancelled row", "cancelled", "Replaced by the new plan"], ["Plain row", "in_progress"]);
+  assert.deepEqual(reasons(), { "Blocked row": "Needs the signing key", "Waiting row": "Queued behind the review",
+    "Cancelled row": "Replaced by the new plan", "Plain row": undefined });
+  const ledger = readLedger(root, scope);
+  assert.ok(Object.keys(ledger).every(key => LEGACY_LEDGER_KEYS.includes(key)));
+  for (const row of ledger.items) assert.ok(Object.keys(row).every(key => LEGACY_ROW_KEYS.includes(key)), "no row carries a reason");
+  assert.ok(!JSON.stringify(ledger).includes("signing key"), "the ledger text holds no reason");
+  assert.equal((fs.statSync(sidecarPath(root, scope)).mode & 0o777), 0o600);
+  const sidecar = JSON.parse(fs.readFileSync(sidecarPath(root, scope), "utf8"));
+  assert.equal(sidecar.generation, ledger.generation);
+  assert.ok(sidecar.entries.every(entry => ids[Object.keys(ids).find(text => ids[text] === entry.id)] === entry.id));
+  assert.deepEqual(fs.readdirSync(root).filter(entry => entry.startsWith(ledgerName(scope))).map(entry => entry.slice(64)).sort()
+    .filter(suffix => ![".json", ".lock", ".flock", ".reasons"].includes(suffix)), [], "no stray files beside the ledger");
+});
+
+test("a reason is dropped when an older build changes its row, state or generation, and never returns", t => {
+  const { root, store, scope, reasons, ids, apply } = reasonFixture(t, ["Edited", "blocked", "Waiting on the key"],
+    ["Flipped", "pending", "Queued behind the review"], ["Removed", "cancelled", "Superseded"], ["Untouched", "blocked", "Waiting on the owner"]);
+  olderBuildUpdate(root, scope, [
+    { type: "update", itemId: ids.Edited, text: "Edited by an older build" },
+    { type: "update", itemId: ids.Flipped, status: "completed" },
+    { type: "remove", itemId: ids.Removed },
+    { type: "add", text: "Added by an older build", status: "blocked" }]);
+  assert.deepEqual(reasons(), { "Edited by an older build": undefined, Flipped: undefined, Untouched: "Waiting on the owner",
+    "Added by an older build": undefined }, "only the untouched row keeps its reason");
+  olderBuildUpdate(root, scope, [{ type: "update", itemId: ids.Flipped, status: "pending" }]);
+  assert.equal(reasons().Flipped, undefined, "returning to the earlier state does not revive the reason");
+  // the new build still works, and rewriting prunes what no longer applies
+  apply([{ type: "update", itemId: ids.Flipped, statusReason: "Queued again" }]);
+  assert.equal(reasons().Flipped, "Queued again");
+  const pruned = JSON.parse(fs.readFileSync(sidecarPath(root, scope), "utf8")).entries;
+  assert.ok(!pruned.some(entry => entry.id === ids.Removed || entry.id === ids.Edited));
+  // A sidecar from another ledger generation never applies.
+  const forged = JSON.parse(fs.readFileSync(sidecarPath(root, scope), "utf8"));
+  fs.writeFileSync(sidecarPath(root, scope), JSON.stringify({ ...forged, generation: "c".repeat(32) }), { mode: 0o600 });
+  assert.equal(reasons().Flipped, undefined);
+  assert.equal(reasons().Untouched, undefined);
+  assert.equal(store.read(scope, live).items.length, 4, "no task is lost");
+});
+
+test("an invalid or hostile reason sidecar never makes the task list unreadable", t => {
+  const { root, store, scope, ids, apply, generation } = reasonFixture(t, ["Row", "blocked", "A genuine reason"], ["Other", "pending"]);
+  const genuine = fs.readFileSync(sidecarPath(root, scope));
+  const entry = (over = {}) => ({ id: ids.Row, status: "blocked", row: "0".repeat(64), reason: "x", ...over });
+  const document = over => Buffer.from(JSON.stringify({ version: 1, generation, entries: [], ...over }));
+  const damaged = {
+    garbage: Buffer.from("not json {{{"), truncated: genuine.subarray(0, 20), empty: Buffer.alloc(0), nullJson: Buffer.from("null"),
+    wrongVersion: document({ version: 2 }), wrongGeneration: document({ generation: "a".repeat(32), entries: [entry()] }),
+    extraKey: document({ note: "x" }), notArray: document({ entries: "nope" }),
+    foreignRow: document({ entries: [entry({ id: "f".repeat(32), reason: "Not here" })] }),
+    badDigest: document({ entries: [entry({ row: "xyz" })] }),
+    ineligibleState: document({ entries: [entry({ status: "completed" })] }),
+    identifier: document({ entries: [entry({ reason: `see ct_${"a".repeat(32)}` })] }),
+    control: document({ entries: [entry({ reason: "two\nlines" })] }), long: document({ entries: [entry({ reason: "é".repeat(200) })] }),
+    many: document({ entries: Array.from({ length: 600 }, () => entry()) }), oversized: Buffer.alloc(400 * 1024, 0x20),
+  };
+  for (const [label, bytes] of Object.entries(damaged)) {
+    fs.writeFileSync(sidecarPath(root, scope), bytes, { mode: 0o600 });
+    assert.deepEqual(store.read(scope, live).items.map(item => [item.text, item.statusReason]), [["Row", undefined], ["Other", undefined]], label);
+    assert.deepEqual(createTaskListStore(root).read(scope, live, { view: "summary" }).items.map(item => item.statusReason), [undefined, undefined], label);
+    apply([{ type: "update", itemId: ids.Other, text: "Other" }]);
+  }
+  // permissions, links and a directory in the sidecar slot
+  fs.writeFileSync(sidecarPath(root, scope), genuine, { mode: 0o600 });
+  fs.chmodSync(sidecarPath(root, scope), 0o644);
+  assert.equal(store.read(scope, live).items[0].statusReason, undefined, "a sidecar others can write is not trusted");
+  fs.rmSync(sidecarPath(root, scope));
+  fs.symlinkSync(path.join(root, "elsewhere"), sidecarPath(root, scope));
+  assert.equal(store.read(scope, live).items[0].statusReason, undefined);
+  fs.rmSync(sidecarPath(root, scope));
+  fs.mkdirSync(sidecarPath(root, scope), { mode: 0o700 });
+  assert.equal(store.read(scope, live).items[0].statusReason, undefined);
+  apply([{ type: "update", itemId: ids.Other, text: "Plain update still works" }]);
+  assert.equal(store.read(scope, live).items.length, 2);
+});
+
+test("an unwritable sidecar fails only a requested reason, leaving the list untouched", t => {
+  const { root, store, scope, ids, apply, revision } = reasonFixture(t, ["Row", "blocked", "A genuine reason"]);
+  fs.rmSync(sidecarPath(root, scope));
+  fs.mkdirSync(path.join(sidecarPath(root, scope), "occupied"), { recursive: true, mode: 0o700 });
+  const before = JSON.stringify(readLedger(root, scope));
+  assert.throws(() => apply([{ type: "update", itemId: ids.Row, statusReason: "Cannot be stored" }]), code("reason_unavailable"));
+  assert.throws(() => apply([{ type: "add", text: "New", status: "pending", statusReason: "Cannot be stored either" }]), code("reason_unavailable"));
+  assert.equal(JSON.stringify(readLedger(root, scope)), before, "a failed reason changes no ledger byte");
+  assert.equal(store.read(scope, live).items.length, 1);
+  apply([{ type: "update", itemId: ids.Row, text: "A plain edit is not blocked" }]);
+  assert.equal(store.read(scope, live).items[0].text, "A plain edit is not blocked");
+  assert.ok(revision() > 1);
+});
+
+test("an unreadable FIFO reason sidecar cannot block the task list", { skip: process.platform !== "linux" }, t => {
+  const { root, scope } = reasonFixture(t, ["Row", "blocked", "First reason"]);
+  const sidecar = sidecarPath(root, scope);
+  fs.unlinkSync(sidecar);
+  execFileSync("mkfifo", ["-m", "600", sidecar], { timeout: 2_000, stdio: "ignore" });
+  assert.ok(fs.lstatSync(sidecar).isFIFO());
+  const result = spawnSync(process.execPath, ["-e", `
+    const { createTaskListStore } = require("./store.js");
+    const items = createTaskListStore(process.argv[1]).read(JSON.parse(process.argv[2]), () => {}).items;
+    if (items.length !== 1 || items[0].statusReason !== undefined) process.exitCode = 1;
+  `, root, JSON.stringify(scope)], { cwd: __dirname, timeout: 3_000, killSignal: "SIGKILL", stdio: "ignore" });
+  assert.equal(result.error?.code, undefined, "the Task list read must finish with no FIFO writer");
+  assert.equal(result.status, 0);
+});
+
+test("same-tick reason replacement and clear publish only with the ledger", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2030-10-02T00:00:00Z") });
+  const { store, scope, ids, revision, generation } = reasonFixture(t, ["Row", "blocked", "First reason"]);
+  const read = () => store.read(scope, live).items[0];
+  const before = read().updatedAt;
+  const setReason = (operationId, statusReason, authority = live) => store.update(scope, authority, {
+    expectedGeneration: generation, expectedRevision: revision(), operationId,
+    operations: [{ type: "update", itemId: ids.Row, statusReason }],
+  });
+  const refusePublish = phase => phase === "before_publish" ? false : undefined;
+  assert.throws(() => setReason("refused-replacement", "Second reason", refusePublish), code("invalid_authority"));
+  assert.equal(read().statusReason, "First reason");
+  assert.equal(read().updatedAt, before);
+
+  setReason("published-replacement", "Second reason");
+  const replaced = read();
+  assert.equal(replaced.statusReason, "Second reason");
+  assert.ok(replaced.updatedAt > before);
+  assert.throws(() => setReason("refused-clear", null, refusePublish), code("invalid_authority"));
+  assert.equal(read().statusReason, "Second reason");
+  assert.equal(read().updatedAt, replaced.updatedAt);
+
+  setReason("published-clear", null);
+  assert.equal(read().statusReason, undefined);
+  assert.ok(read().updatedAt > replaced.updatedAt);
+});
+
+test("a ledger write that fails after a reason was staged leaves every current reason valid", t => {
+  const { root, store, scope, ids, revision, generation } = reasonFixture(t, ["Row", "blocked", "First reason"]);
+  const expectedRevision = revision();
+  const stage = (operationId, operations) => store.update(scope, phase => (phase === "before_publish" ? false : undefined),
+    { expectedGeneration: generation, expectedRevision, operationId, operations });
+  assert.throws(() => stage("never-lands", [{ type: "update", itemId: ids.Row, text: "Edited", statusReason: "Second reason" }]),
+    code("invalid_authority"));
+  assert.deepEqual(store.read(scope, live).items.map(item => [item.text, item.statusReason]), [["Row", "First reason"]],
+    "the unchanged row keeps its reason and the failed edit left no trace");
+  const retry = store.update(scope, live, { expectedGeneration: generation, expectedRevision, operationId: "never-lands",
+    operations: [{ type: "update", itemId: ids.Row, text: "Edited", statusReason: "Second reason" }] });
+  assert.equal(retry.replayed, false);
+  assert.deepEqual(store.read(scope, live).items.map(item => [item.text, item.statusReason]), [["Edited", "Second reason"]]);
+  const replay = store.update(scope, live, { expectedGeneration: generation, expectedRevision, operationId: "never-lands",
+    operations: [{ type: "update", itemId: ids.Row, text: "Edited", statusReason: "Second reason" }] });
+  assert.equal(replay.replayed, true, "an idempotent retry is replayed, not reapplied");
+  const sidecarBefore = fs.readFileSync(sidecarPath(root, scope), "utf8");
+  store.read(scope, live);
+  assert.equal(fs.readFileSync(sidecarPath(root, scope), "utf8"), sidecarBefore, "reads never rewrite the sidecar");
+});
+
+test("an abandoned sidecar staging file is reclaimed for its own scope only", t => {
+  const { root, scope, ids, apply } = reasonFixture(t, ["Row", "blocked", "A genuine reason"]);
+  const ours = path.join(root, `${ledgerName(scope)}.${"a".repeat(32)}.reasons-tmp`);
+  const other = path.join(root, `${ledgerName({ profile: "profile-b", rootTask: "root-b" })}.${"a".repeat(32)}.reasons-tmp`);
+  fs.writeFileSync(ours, "{}", { mode: 0o600 });
+  fs.writeFileSync(other, "{}", { mode: 0o600 });
+  apply([{ type: "update", itemId: ids.Row, text: "Row" }]);
+  assert.equal(fs.existsSync(ours), false, "the abandoned staging file is reclaimed");
+  assert.equal(fs.existsSync(other), true, "another scope's file is left alone");
 });

@@ -881,6 +881,7 @@ export async function createStoredAcpActivityReader({ featureDir = path.dirname(
   const fields = ["childId", "parentTaskId", "agentKind", "targetMode", "accessMode", "status", "label",
     "currentPurpose", "reopenedFromChildId", "resumedFromChildId", "resumeSuccessorConsumesSource",
     "createdAt", "messageTiming", "originTurnId", "turnIds", "continuity", "modelId", "effortId",
+    "observedModelId", "observedEffortId", "currentEffortId", "effortCounts",
     "branch", "usageUsd", "usageSource", "usageObservedAt", "usageTokens", "usageSpeed", "progress", "lastActivity",
     "historyHead", "hostMessages", "agentReplies"];
   function savedChild(child, detail = false) {

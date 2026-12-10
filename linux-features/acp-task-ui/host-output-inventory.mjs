@@ -159,7 +159,9 @@ export async function captureBaseline(root,{inputDigests={},ignoredPrefixes=[],p
       ignoredPaths,ignoredCoverage:'complete',rootIdentity:opened.identity};
   } finally {await opened.handle.close();}
 }
-export async function inventoryCheckout(root,baseline,{scopePrefixes=null,writerActive=false,commitsAllowed=false,incomingHead=null}={}) {
+export async function inventoryCheckout(root,baseline,{
+  scopePrefixes=null,writerActive=false,commitsAllowed=false,incomingHead=null,includeObservationDigest=false,
+}={}) {
   if(baseline?.schema!==1 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseline.head??''))return {ok:false,complete:false,reason:'invalid-baseline'};
   const opened=await openVerifiedRoot(root);
   try {
@@ -243,8 +245,16 @@ export async function inventoryCheckout(root,baseline,{scopePrefixes=null,writer
       ...(incomingHead === null ? [] : ['^' + incomingHead])])).trim().split('\n').filter(Boolean);
     const outside=commitsAllowed?[]:[...commits];
     if(scopePrefixes)for(const commit of commits){const paths=splitZ(await git(root,['diff-tree','--root','--no-commit-id','--name-only','-r','-z',commit]));if(paths.some(name=>!scoped(name,scopePrefixes))){if(!outside.includes(commit))outside.push(commit);}}
-    const complete=!unstable && unsupported.length===0 && outside.length===0 && outsidePaths.length===0;
+    const stable=!unstable && unsupported.length===0;
+    const complete=stable && outside.length===0 && outsidePaths.length===0;
+    const snapshot={base:baseline.head,head,scope:scopePrefixes,ignoredPrefixes:baseline.ignoredPrefixes??[],commits,changes};
+    const digest=complete?hash(JSON.stringify(snapshot)):null;
+    // Record shared-checkout observations separately from write-scope acceptance.
+    const observationDigest=includeObservationDigest && stable
+      ? (digest??hash(JSON.stringify({...snapshot,outsideEffectCeiling:outside,outsideScope:outsidePaths})))
+      : null;
     return {ok:true,complete,unstable,acceptanceSnapshot:complete,head,baseHead:baseline.head,commits,outsideEffectCeiling:outside,
-      scope:{prefixes:scopePrefixes??["."],ignoredPrefixes:baseline.ignoredPrefixes??[]},changes,unsupported,outsideScope:outsidePaths,digest:complete?hash(JSON.stringify({base:baseline.head,head,scope:scopePrefixes,ignoredPrefixes:baseline.ignoredPrefixes??[],commits,changes})):null,nonempty:changes.length>0||commits.length>0};
+      scope:{prefixes:scopePrefixes??["."],ignoredPrefixes:baseline.ignoredPrefixes??[]},changes,unsupported,outsideScope:outsidePaths,digest,
+      ...(includeObservationDigest?{observationDigest}:{}),nonempty:changes.length>0||commits.length>0};
   } finally {await opened.handle.close();}
 }

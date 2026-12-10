@@ -5832,7 +5832,7 @@ function acpTurnPickerFactory() {
       var focusId = agent.kind + ":choice:" + index + (agent.kind === "opencode" ? ":provider" : ":model");
       focusInOwner(owner, [focusId, agent.kind + ":choice:" + index + ":remove", agent.kind + ":select-agent"]);
     });
-    row.appendChild(add);
+    return add;
   }
   var trustedHostRouteCache = { attempted: false, pending: null, needsRefresh: false, queuedRuntimeRefresh: null, observedInventoryAt: 0,
     checkingAgents: [], recheckTimer: null, snapshotFailures: 0,
@@ -8953,6 +8953,11 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-role-readiness] [data-acp-role-blockers]>li{min-width:0;margin:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-role-selection-error]{color:var(--acp-status-error);font-weight:600}" +
       "[data-codex-acp-turn-picker] [data-acp-member-role] ol{list-style:none;margin:0;padding:0;display:grid;gap:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-group-control]{display:inline-flex;align-items:center;gap:6px;align-self:start;font-size:.76rem;margin:6px 0}" +
+      "[data-codex-acp-turn-picker] [data-acp-edit-members]+[data-acp-role-group-control]{margin-inline-start:10px}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-agent-group]{border-top:1px solid var(--acp-border);padding-top:6px;margin-top:6px}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-agent-group]>h4{margin:0 0 2px;font-size:.76rem;color:var(--acp-muted)}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-footer]{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}" +
       "[data-codex-acp-turn-picker] [data-acp-council-roles]{display:grid;gap:8px;min-width:0;margin:10px 2px;padding:12px 14px;border:var(--acp-section-outline);border-radius:12px;background:var(--acp-overview-bg);font-size:.75rem;line-height:1.45}" +
       "[data-codex-acp-turn-picker] [data-acp-selection-scope]{display:grid;gap:8px;min-width:0;padding-bottom:8px;border-bottom:1px solid color-mix(in srgb,var(--acp-border) 65%,transparent);font-size:.75rem;line-height:1.4}" +
       "[data-codex-acp-turn-picker] [data-acp-council-scope-controls]{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;min-width:0}" +
@@ -9450,7 +9455,8 @@ function acpTurnPickerFactory() {
           return other.modelId === choice.modelId && other.effortId === choice.effortId;
         }).length > 1;
         var accessLabel = member.accessMode === "trusted-full-host" ? "Trusted full host" : "Sandboxed";
-        members.push({ ...member, agentLabel: agent.label, modelLabel: repeated ? label + " · " + accessLabel + " · " + member.targetMode : label,
+        members.push({ ...member, agentLabel: agent.label, modelSortLabel: label,
+          modelLabel: repeated ? label + " · " + accessLabel + " · " + member.targetMode : label,
           effortLabel: reasoning.id === "acp-effort-unavailable" ? "" : reasoning.label || reasoning.id,
           label: (selected.label || selected.id) + " / " + (reasoning.label || reasoning.id) });
       });
@@ -10137,6 +10143,8 @@ function acpTurnPickerFactory() {
         return route.agentKind === tuple.agentKind && route.accessModes.includes("trusted-full-host") &&
           (tuple.agentKind !== "deepseek" || (route.routeId === "deepseek-teamwork-trusted-host") === state.deepSeekTeamworkChoices.has(tupleKey));
       });
+      var routeChecking = trustedHostRouteCache.checkingAgents.includes(tuple.agentKind) ||
+        trustedHostRouteCache.pending !== null && !matching.length;
       var chosenRoute = state.trustedHostChoices.get(tuple.key) || null;
       if (chosenRoute && tuple.agentKind === "deepseek") chosenRoute = state.deepSeekTeamworkChoices.has(tupleKey)
         ? "deepseek-teamwork-trusted-host" : "deepseek-trusted-host";
@@ -10259,18 +10267,22 @@ function acpTurnPickerFactory() {
         unavailableRadio.disabled = true;
         unavailableRadio.setAttribute("data-acp-trusted-host-choice", "unavailable");
         unavailableLabel.appendChild(unavailableRadio);
-        unavailableLabel.appendChild(el("span", "Trusted full host · unavailable"));
+        unavailableLabel.appendChild(el("span", routeChecking ? "Trusted full host · checking readiness" : "Trusted full host · unavailable"));
         trustedCard.setAttribute("data-acp-mode-unavailable", "true");
         trustedParts.radioList.appendChild(unavailableLabel);
-        trustedParts.details.appendChild(el("small", "No trusted-host route is currently available for this agent."));
+        trustedParts.details.appendChild(el("small", routeChecking ? "Trusted-host readiness is still being checked for this agent."
+          : "No trusted-host route is currently available for this agent."));
       }
       if (chosenRoute && !trustedRouteUsable) {
         trustedHostBox.setAttribute("data-acp-execution-mode", "trusted-full-host-unavailable");
         trustedCard.setAttribute("data-acp-mode-unavailable", "true");
-        modeBadge.textContent = "Trusted full host is selected but not available for this target";
+        modeBadge.textContent = routeChecking ? "Trusted full host is selected; readiness is still being checked"
+          : "Trusted full host is selected but not available for this target";
         modeBadge.setAttribute("data-acp-severity", "error");
         trustedCard.appendChild(modeBadge);
-        var held = el("small", "The selected trusted-host route is unavailable for this target. Choose sandboxed access, change the target, or refresh routes.");
+        var held = el("small", routeChecking
+          ? "Send is held until the selected trusted-host route is confirmed. Choose sandboxed access to continue without it."
+          : "The selected trusted-host route is unavailable for this target. Choose sandboxed access, change the target, or refresh routes.");
         held.setAttribute("data-acp-severity", "error");
         trustedCard.appendChild(held);
         selectedRouteCopies.forEach(function (copy) { trustedCard.appendChild(copy); });
@@ -10320,16 +10332,78 @@ function acpTurnPickerFactory() {
       trustedParts.content.appendChild(trustedParts.details);
       sandboxCard.appendChild(sandboxParts.content);
       trustedCard.appendChild(trustedParts.content);
-      var trustedHostRefresh = el("button", "Refresh trusted-host routes"); trustedHostRefresh.type = "button";
-      trustedHostRefresh.disabled = state.submitting === true || trustedHostRouteCache.pending !== null;
+      var refreshAttempt = state.trustedHostRefresh || null;
+      var refreshRunning = refreshAttempt?.status === "started";
+      var ownRefresh = refreshRunning && refreshAttempt.key === tuple.key;
+      var trustedHostRefresh = el("button", ownRefresh ? "Refreshing trusted-host routes…" : "Refresh trusted-host routes");
+      trustedHostRefresh.type = "button";
+      // The clicked button stays focusable while it works; the click guard
+      // below, not `disabled`, stops a second refresh from it.
+      trustedHostRefresh.disabled = state.submitting === true ||
+        !ownRefresh && (refreshRunning || trustedHostRouteCache.pending !== null);
+      if (ownRefresh) {
+        trustedHostRefresh.setAttribute("aria-disabled", "true");
+        trustedHostRefresh.setAttribute("aria-busy", "true");
+      }
       trustedHostRefresh.setAttribute("data-acp-focus", "refresh-trusted-host-routes-" + tuple.key);
+      // One live region per choice, kept across renders so that a change in
+      // it is announced.
+      state.trustedHostRefreshRegions = state.trustedHostRefreshRegions || new Map();
+      var refreshStatus = state.trustedHostRefreshRegions.get(tuple.key);
+      if (!refreshStatus) {
+        refreshStatus = el("small");
+        refreshStatus.setAttribute("data-acp-trusted-host-refresh-status", "");
+        refreshStatus.setAttribute("role", "status");
+        refreshStatus.setAttribute("aria-live", "polite");
+        refreshStatus.setAttribute("aria-atomic", "true");
+        state.trustedHostRefreshRegions.set(tuple.key, refreshStatus);
+      }
+      var refreshMessage = "", refreshOutcome = "";
+      // An outcome describes one inventory; a later check retires it.
+      if (refreshAttempt?.key === tuple.key && (refreshRunning ||
+          refreshAttempt.routes === trustedHostRouteCache.routes && refreshAttempt.error === trustedHostRouteCache.error)) {
+        refreshOutcome = refreshAttempt.status;
+        if (refreshRunning) refreshMessage = "Refresh started. Checking trusted-host routes…";
+        else if (refreshOutcome === "failed") refreshMessage = "Refresh failed: " + refreshAttempt.error +
+          (trustedHostRouteCache.routes.length ? ". Showing the last checked routes." : ".");
+        else refreshMessage = "Trusted-host routes refreshed. " + (routeChecking
+          ? "This agent’s runtime is still being checked."
+          : matching.some(function (route) {
+            return route.selectable && route.launchState === "ready" && routeSupportsTarget(route, hostTarget);
+          }) ? "A route is ready for this choice." : "No route is ready for this choice.");
+      }
+      refreshStatus.textContent = refreshMessage;
+      refreshStatus.setAttribute("data-acp-refresh-outcome", refreshOutcome);
+      if (refreshOutcome === "failed") refreshStatus.setAttribute("data-acp-severity", "error");
+      else refreshStatus.removeAttribute("data-acp-severity");
       trustedHostRefresh.addEventListener("click", function () {
-        refreshTrustedHostRoutes(true, { refresh: true, kind: tuple.agentKind, projectRoot: state.projectRoot })
-          .then(function () { render(key); signal(); });
+        if (state.submitting === true || state.trustedHostRefresh?.status === "started") return;
+        var attempt = state.trustedHostRefresh = { key: tuple.key, status: "started" };
+        var run = refreshTrustedHostRoutes(true, { refresh: true, kind: tuple.agentKind, projectRoot: state.projectRoot });
+        function showRefresh() {
+          render(key);
+          // Set the text again now that the region is back in the document.
+          var region = state.trustedHostRefreshRegions.get(tuple.key);
+          applyLayoutAnnouncement(region, region.textContent);
+          signal();
+        }
+        showRefresh();
+        // A check that was already running resolves first and then starts
+        // the queued runtime refresh, so wait for that one too.
+        run.then(function follow() {
+          var next = trustedHostRouteCache.pending;
+          return next ? next.then(follow) : null;
+        }).then(function () {
+          attempt.status = trustedHostRouteCache.error ? "failed" : "succeeded";
+          attempt.routes = trustedHostRouteCache.routes;
+          attempt.error = trustedHostRouteCache.error;
+          showRefresh();
+        });
       });
       var trustedHostActions = el("div");
       trustedHostActions.setAttribute("data-acp-trusted-host-actions", "");
       trustedHostActions.appendChild(trustedHostRefresh);
+      trustedHostActions.appendChild(refreshStatus);
       if (choice?.collapseFromFooter) {
         var collapseChoice = el("button", "Collapse");
         collapseChoice.type = "button";
@@ -10869,8 +10943,36 @@ function acpTurnPickerFactory() {
           });
           roleBody.appendChild(editMembers);
         }
-        var roster = el("ol");
-        entries.filter(function (choice) { return !projectView || editingMembers || roleMemberSelected(state, role, choice); }).forEach(function (choice) {
+        var visibleMembers = entries.filter(function (choice) {
+          return !projectView || editingMembers || roleMemberSelected(state, role, choice);
+        });
+        var groupedByAgent = !!state.roleGroupsByAgent?.has(role);
+        if (visibleMembers.length) {
+          var groupLabel = el("label"), groupCheckbox = el("input");
+          groupLabel.setAttribute("data-acp-role-group-control", "");
+          groupCheckbox.type = "checkbox"; groupCheckbox.checked = groupedByAgent;
+          groupCheckbox.setAttribute("data-acp-focus", "role-group-by-agent-" + role);
+          groupCheckbox.addEventListener("change", function (event) {
+            var owner = Array.from(state.nodes).find(function (node) { return node.contains(event.currentTarget); });
+            state.roleGroupsByAgent = state.roleGroupsByAgent || new Set();
+            if (event.currentTarget.checked) state.roleGroupsByAgent.add(role);
+            else state.roleGroupsByAgent.delete(role);
+            render(key);
+            focusInOwner(owner, ["role-group-by-agent-" + role]);
+          });
+          groupLabel.appendChild(groupCheckbox); groupLabel.appendChild(el("span", "Group by agent"));
+          roleBody.appendChild(groupLabel);
+        }
+        var roster = el("ol"), agentRosters = new Map();
+        if (!groupedByAgent || !visibleMembers.length) roleBody.appendChild(roster);
+        function compareRoleLabels(a, b) {
+          return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+        }
+        visibleMembers.sort(function (a, b) {
+          return (groupedByAgent ? compareRoleLabels(a.agentLabel, b.agentLabel) : 0) ||
+            compareRoleLabels(a.modelSortLabel || a.modelLabel, b.modelSortLabel || b.modelLabel) ||
+            compareRoleLabels(a.effortLabel, b.effortLabel) || compareRoleLabels(a.modelLabel, b.modelLabel);
+        }).forEach(function (choice) {
           var chip = el("li");
           chip.setAttribute("data-acp-model-chip", "");
           chip.setAttribute("data-acp-model-color", String(modelColors.get(choice.modelId)));
@@ -10898,7 +11000,9 @@ function acpTurnPickerFactory() {
           if (choice.effortLabel) {
             var effortName = el("span", " / " + choice.effortLabel); effortName.setAttribute("data-acp-member-effort", ""); content.appendChild(effortName);
           }
-          var agentName = el("span", choice.agentLabel); agentName.setAttribute("data-acp-member-agent", ""); content.appendChild(agentName);
+          if (!groupedByAgent) {
+            var agentName = el("span", choice.agentLabel); agentName.setAttribute("data-acp-member-agent", ""); content.appendChild(agentName);
+          }
           chip.appendChild(content);
           if (policy && state.councilPreferences) {
             var memberInfo = el("button", "ⓘ"); memberInfo.type = "button";
@@ -10921,9 +11025,14 @@ function acpTurnPickerFactory() {
             writeStatus.setAttribute("data-acp-severity", !memberAllowed ? "neutral" : writeState === "selected" ? "success" : "warning");
             chip.appendChild(writeStatus);
           }
-          roster.appendChild(chip);
+          if (groupedByAgent && !agentRosters.has(choice.kind)) {
+            var section = el("section"), agentRoster = el("ol");
+            section.setAttribute("data-acp-role-agent-group", "");
+            section.appendChild(el("h4", choice.agentLabel)); section.appendChild(agentRoster);
+            roleBody.appendChild(section); agentRosters.set(choice.kind, agentRoster);
+          }
+          (groupedByAgent ? agentRosters.get(choice.kind) : roster).appendChild(chip);
         });
-        roleBody.appendChild(roster);
         if (!entries.some(function (entry) { return roleMemberSelected(state, role, entry); })) { var empty = el("span", "No selected members"); empty.setAttribute("data-acp-member-empty", ""); roleBody.appendChild(empty); }
         if (mainOwnsRole(state, role)) {
           box.setAttribute('data-acp-role-owner', 'main');
@@ -12090,8 +12199,8 @@ function acpTurnPickerFactory() {
         choices[0].body.appendChild(el("small", checkingAgent ? "Saved choice; checking this agent before it can be used." :
           "Saved choice, not currently callable. Refresh models or resolve this agent's status; Send will recheck its runtime."));
       }
-      if (state.selected.has(agent.kind))
-        renderAlternativeChoices(state, key, agent, currentConfig(state, agent), agentBody, choices, modelColors);
+      var addChoice = state.selected.has(agent.kind)
+        ? renderAlternativeChoices(state, key, agent, currentConfig(state, agent), agentBody, choices, modelColors) : null;
       if (state.selected.has(agent.kind) && !noModelChoices) {
         var writeChoice = currentConfig(state, agent);
         state.nativeWrites = state.nativeWrites || new Map();
@@ -12403,9 +12512,10 @@ function acpTurnPickerFactory() {
                 findSelectedCard(child);
               }
             })(trustedBox);
-            var modeContent = modeCard && Array.from(modeCard.children).find(function (child) { return child.hasAttribute("data-acp-mode-content"); });
-            if (modeContent) modeContent.appendChild(workspaceAccordion);
-            else trustedBox.appendChild(workspaceAccordion);
+            // On the card, not in its collapsible content: collapsing the access
+          // details must not hide Show workspace and writes.
+          if (modeCard) modeCard.appendChild(workspaceAccordion);
+          else trustedBox.appendChild(workspaceAccordion);
           } else {
             tupleBody.appendChild(workspaceAccordion);
           }
@@ -12414,6 +12524,19 @@ function acpTurnPickerFactory() {
             agent.capabilities && agent.capabilities.isolatedWorktree ? "Writes are available after this agent becomes ready."
               : "This adapter does not currently provide a writable route."));
         }
+      }
+      if (addChoice) {
+        var choiceFooter = el("div"), hideSettings = el("button", "Hide settings");
+        choiceFooter.setAttribute("data-acp-choice-footer", "");
+        hideSettings.type = "button";
+        hideSettings.setAttribute("aria-label", "Hide " + agent.label + " settings");
+        hideSettings.setAttribute("aria-controls", settingsId);
+        hideSettings.addEventListener("click", (function (kind, toggle) { return function (event) {
+          var owner = Array.from(state.nodes).find(function (node) { return node.contains(event.currentTarget); });
+          toggle.click();
+          focusInOwner(owner, [kind + ":settings-toggle"]);
+        }; })(agent.kind, agentToggle));
+        choiceFooter.appendChild(addChoice); choiceFooter.appendChild(hideSettings); agentBody.appendChild(choiceFooter);
       }
       body.appendChild(row);
       // The choice descriptors hold the block, actions, body, fields, summary,

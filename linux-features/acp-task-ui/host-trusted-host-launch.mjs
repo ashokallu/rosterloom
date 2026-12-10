@@ -27,6 +27,7 @@ import {
   isTrustedHostAuthorization, isTrustedHostSelection, isTrustedHostSession,
   TRUSTED_HOST_LAUNCH_READY, trustedHostCheckoutClaimForLaunch,
 } from "./host-trusted-host-access.mjs";
+import { beforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { DEFAULT_PROC_ROOT, parseProcStat } from "./host-writer-release-producer.mjs";
 
 export const LAUNCH_SCHEMA = 1;
@@ -88,6 +89,23 @@ export function isHostRetainedRuntime(value) {
 
 function refuse(reason, detail) {
   return { ok: false, reason, detail: detail ?? null, plan: null };
+}
+
+function refuseLaunchAdmission(result, activeSessions) {
+  const blocking = result.blocking ?? [];
+  const refusal = { ...refuse(result.reason, result.detail), blocking };
+  if (result.reason !== "concurrency-refused") return refusal;
+  const cleanupHeld = blocking.some(conflict => activeSessions.some(session =>
+    session.sessionId === conflict.sessionId && session.state === "cleanup-unconfirmed"));
+  let detail = "Desktop could not verify that the trusted-host workspace reservations are separate.";
+  if (cleanupHeld) detail = "A conflicting trusted-host reservation is waiting for process cleanup to be verified.";
+  else if (blocking.some(conflict => conflict.reason === "session-already-active"))
+    detail = "This session already holds a trusted-host reservation.";
+  else if (blocking.some(conflict => conflict.reason === "workspace-overlap"))
+    detail = "Another trusted-host session holds an overlapping workspace reservation.";
+  // Both admission checks precede scope creation and the transport constructor.
+  const error = Object.assign(new Error(detail), { code: "ACP_TRUSTED_HOST_CONCURRENCY_REFUSED" });
+  return { ...refusal, startupError: beforeTransportRefusal(error) };
 }
 
 function validateLaunchFields({ command, args, cwd, env }) {
@@ -525,6 +543,8 @@ export async function createTrustedHostTransportForSelection({
   };
   // Authorization and the registry reservation run back to back with no await,
   // so a concurrent launch cannot be admitted between the check and the claim.
+  const active = [...(Array.isArray(activeSessions) ? activeSessions : []),
+    ...(activeRegistry?.list?.() ?? [])];
   const authorized = authorizeTrustedHost({
     selection: liveSelection,
     session: liveSession,
@@ -535,19 +555,16 @@ export async function createTrustedHostTransportForSelection({
     },
     routes,
     now,
-    activeSessions: [...(Array.isArray(activeSessions) ? activeSessions : []),
-      ...(activeRegistry?.list?.() ?? [])],
+    activeSessions: active,
     hostAdmission,
   });
-  if (!authorized.ok) return { ...refuse(authorized.reason, authorized.detail),
-    blocking: authorized.blocking ?? [] };
+  if (!authorized.ok) return refuseLaunchAdmission(authorized, active);
   let lease = null;
   if (activeRegistry !== null) {
     if (typeof activeRegistry.reserve !== "function") return refuse("active-registry-unavailable");
     const reserved = activeRegistry.reserve({ sessionId, workspaceClaim,
       routeId: selected.routeId, agentKind: selected.agentKind, modelId: selected.modelId });
-    if (!reserved.ok) return { ...refuse(reserved.reason, reserved.detail),
-      blocking: reserved.blocking ?? [] };
+    if (!reserved.ok) return refuseLaunchAdmission(reserved, active);
     lease = reserved.lease;
   }
   // Nothing has spawned until the stdio launcher says so; a refusal before then

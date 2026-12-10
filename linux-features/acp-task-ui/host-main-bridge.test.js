@@ -61,9 +61,23 @@ test("current host fetch route refuses ambiguous ownership", () => {
 test("the ACP-off host loads only the stored activity reader", async t => {
   const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-off-host-"));
   t.after(() => fs.rm(feature, { recursive: true, force: true }));
-  await fs.writeFile(path.join(feature, "host-runtime.mjs"),
-    'export async function createStoredAcpActivityReader(){return {list:async p=>({ok:true,json:{children:[{parentTaskId:p.conversationId}],storedOnly:true}}),read:async p=>({ok:true,json:{child:{childId:p.childId},storedOnly:true}})}};' +
-    'export async function createAcpChildTaskRouter(){throw Error("router must not start")};');
+  const effortFile = path.join(feature, "saved-effort");
+  await fs.writeFile(effortFile, "low");
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"), `
+    import { readFile } from "node:fs/promises";
+    export async function createStoredAcpActivityReader() {
+      let currentEffortId;
+      return {
+        list: async params => {
+          if (currentEffortId === undefined || params.freshStored === true)
+            currentEffortId = await readFile(new URL("saved-effort", import.meta.url), "utf8");
+          return { ok: true, json: { children: [{ parentTaskId: params.conversationId, currentEffortId }], storedOnly: true } };
+        },
+        read: async params => ({ ok: true, json: { child: { childId: params.childId }, storedOnly: true } }),
+      };
+    }
+    export async function createAcpChildTaskRouter() { throw Error("router must not start"); }
+  `);
   const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
     require(name) {
       if (name === "electron") return { app: { on() {}, quit() {} } };
@@ -79,6 +93,16 @@ test("the ACP-off host loads only the stored activity reader", async t => {
   assert.equal(result.ok, true);
   assert.equal(result.json.storedOnly, true);
   assert.equal(result.json.children[0].parentTaskId, "task");
+  assert.equal(result.json.children[0].currentEffortId, "low");
+  await fs.writeFile(effortFile, "high");
+  const storedScope = { conversationId: "task", storedFallback: true };
+  const fresh = await route("list", { ...storedScope, freshStored: true });
+  assert.equal(fresh.json.storedOnly, true);
+  assert.equal(fresh.json.children[0].currentEffortId, "high");
+  const cached = await route("list", storedScope);
+  assert.equal(cached.json.children[0].currentEffortId, "high", "Activity callers reuse the refreshed reader");
+  assert.equal((await route("list", { conversationId: "task", freshStored: true })).json.children[0].currentEffortId, "high");
+  assert.equal((await route("list", { ...storedScope, freshStored: true, grantOnly: true })).ok, false);
   assert.equal((await route("read", { conversationId: "task", childId: "child" })).json.storedOnly, true);
   assert.equal((await route("list", { conversationId: "task", grantOnly: true })).ok, false);
   assert.equal((await route("send", { conversationId: "task" })).ok, false);

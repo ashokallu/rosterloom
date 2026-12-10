@@ -519,15 +519,16 @@ explainPlanApproval:function(params){return typeof globalThis.__codexLinuxAcpExp
 })().catch(function(error){pending=null;return refuse("the ACP child-task host runtime failed to load: "+describe(error));});
 return pending;
 }
-function loadStoredActivity(){
-if(storedActivityPending!==null)return storedActivityPending;
-storedActivityPending=(async function(){
+async function createStoredActivity(){
 var nodePath=require("node:path"),nodeUrl=require("node:url"),dir=stagedFeatureDir();
 if(dir===null)throw Error("the ACP activity store is not staged");
 var runtime=await import(nodeUrl.pathToFileURL(nodePath.join(dir,${JSON.stringify(RUNTIME_MODULE)})).href);
 if(!runtime||typeof runtime.createStoredAcpActivityReader!=="function")throw Error("the ACP activity reader is unavailable");
-return await runtime.createStoredAcpActivityReader({featureDir:dir});
-})().catch(function(error){storedActivityPending=null;throw error;});
+return runtime.createStoredAcpActivityReader({featureDir:dir});
+}
+function loadStoredActivity(){
+if(storedActivityPending!==null)return storedActivityPending;
+storedActivityPending=createStoredActivity().catch(function(error){storedActivityPending=null;throw error;});
 return storedActivityPending;
 }
 if(electronApp&&typeof electronApp.on==="function"&&typeof electronApp.quit==="function"){

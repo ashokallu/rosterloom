@@ -614,14 +614,17 @@ export function validateCouncilPreferences(value, roles, eligibleSelectedConfigs
     selectedMembers = Object.fromEntries(ROLE_NAMES.map(role => {
       const members = value.selectedMembers[role], seen = new Set();
       if (!Array.isArray(members) || members.length > 64) throw new Error(`${role}: invalid member selection`);
-      return [role, members.map(member => {
+      return [role, members.map((member, index) => {
         if (!isObject(member) || Object.keys(member).some(key => ![
               "kind", "modelId", "effortId", "accessMode", "targetMode", "projectFolder", "workspace",
             ].includes(key)) || !validCouncilMemberScope(member) ||
             !AGENT_KINDS.includes(member.kind) || typeof member.modelId !== "string" ||
             member.modelId.length < 1 || member.modelId.length > 256 || /[\0\r\n]/.test(member.modelId) ||
             typeof member.effortId !== "string" || member.effortId.length > 64 || /[\0\r\n]/.test(member.effortId))
-          throw new Error(`${role}: invalid member selection`);
+          throw new Error(`${role}, choice ${index + 1}: invalid saved member. Remove and reselect this choice in Council roles.`);
+        const name = `${member.kind} ${member.modelId} / ${member.effortId || "provider default"}`;
+        const scope = member.accessMode === undefined ? "" : ` (${member.accessMode}, ${member.targetMode})`;
+        const choiceName = `${role}, choice ${index + 1}: ${name}${scope}`;
         // Saved members of an inactive role are preferences, not seats in this
         // turn. Recheck their current grant when that role becomes active.
         const dormant = value.parallelAgents[role] === 0 ||
@@ -629,12 +632,17 @@ export function validateCouncilPreferences(value, roles, eligibleSelectedConfigs
         const legacy = member.accessMode === undefined;
         if (!dormant && !(eligibleSelectedConfigs.some(config => councilMemberMatches(member, config)) ||
             legacy && roles[role].seats.some(seat => seat.agent === member.kind && seat.model === member.modelId &&
-              seat["reasoning-effort"] === member.effortId)))
-          throw new Error(`${role}: member is outside the project roster and exact selected grant`);
+              seat["reasoning-effort"] === member.effortId))) {
+          const sameModelAndEffort = eligibleSelectedConfigs.some(config =>
+            config.kind === member.kind && config.modelId === member.modelId && config.effortId === member.effortId);
+          const reason = sameModelAndEffort ? "is selected with different access or workspace settings"
+            : "is unavailable in this turn’s agent selection";
+          throw new Error(`${choiceName} ${reason}. Select the matching choice in Agent cards or remove it from Council roles.`);
+        }
         const normalized = { kind: member.kind, modelId: member.modelId, effortId: member.effortId,
           ...(legacy ? {} : councilChoiceScope(member)) };
         const key = JSON.stringify(normalized);
-        if (seen.has(key)) throw new Error(`${role}: duplicate member selection`);
+        if (seen.has(key)) throw new Error(`${choiceName} is assigned twice. Remove the duplicate from Council roles.`);
         seen.add(key);
         return normalized;
       })];

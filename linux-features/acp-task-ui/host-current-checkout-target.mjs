@@ -56,10 +56,19 @@ async function gitFileDigest(file, expected) {
 async function assertCheckoutAliases(checkoutPath, gitCommonDirectory) {
   // A plain directory has no Git metadata to walk; pass null to skip that walk.
   let entries = 0;
+  const metadataDirectories = new Set();
+  const writableDirectories = new Set();
+  const hardLinks = new Map();
   async function walk(directory, metadata, depth = 0) {
     if (depth > 128) throw Error('CURRENT_CHECKOUT_ALIAS_SCAN_LIMIT');
     const handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try {
+      const key = identity(await handle.stat({ bigint: true }));
+      const visited = metadata ? metadataDirectories : writableDirectories;
+      if (!metadata && metadataDirectories.has(key)) throw Error('CURRENT_CHECKOUT_GIT_ALIAS_UNSAFE');
+      // Directory aliases must not count the same directory entries twice.
+      if (visited.has(key)) return;
+      visited.add(key);
       const root = `/proc/self/fd/${handle.fd}`;
       for (const name of await readdir(root)) {
         if (!metadata && depth === 0 && name === '.git') continue;
@@ -68,13 +77,25 @@ async function assertCheckoutAliases(checkoutPath, gitCommonDirectory) {
         if (info.isSymbolicLink()) {
           if (metadata) throw Error('CURRENT_CHECKOUT_GIT_ALIAS_UNSAFE');
         } else if (info.isDirectory()) await walk(member, metadata, depth + 1);
-        else if (!metadata && info.isFile() && info.nlink !== 1n)
-          throw Error('CURRENT_CHECKOUT_WRITABLE_ALIAS_UNSAFE');
+        else if (!metadata && info.isFile() && info.nlink !== 1n) {
+          const key = identity(info);
+          const previouslySeen = hardLinks.get(key);
+          if (!previouslySeen) {
+            hardLinks.set(key, { total: info.nlink, ctime: info.ctimeNs, found: 1n });
+          } else {
+            if (previouslySeen.total !== info.nlink || previouslySeen.ctime !== info.ctimeNs)
+              throw Error('CURRENT_CHECKOUT_WRITABLE_ALIAS_UNSAFE');
+            previouslySeen.found += 1n;
+          }
+        }
       }
     } finally { await handle.close(); }
   }
-  await walk(checkoutPath, false);
   if (gitCommonDirectory !== null) await walk(gitCommonDirectory, true);
+  await walk(checkoutPath, false);
+  for (const { total, found } of hardLinks.values()) {
+    if (found !== total) throw Error('CURRENT_CHECKOUT_WRITABLE_ALIAS_UNSAFE');
+  }
 }
 
 function checkoutIncarnation(rootBirth, gitBirth) {

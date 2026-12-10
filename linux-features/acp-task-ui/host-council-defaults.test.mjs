@@ -510,10 +510,19 @@ test('dormant custom members remain saved but must be in the grant when activate
   assert.deepEqual(checked.selectedMembers.critic, [custom]);
   assert.deepEqual(selectedCouncilRoles(roles, checked).critic.seats, []);
   const active = { ...prefs, parallelAgents: { ...prefs.parallelAgents, critic: 1 } };
-  assert.throws(() => validateCouncilPreferences(active, roles), /outside the project roster/);
+  assert.throws(() => validateCouncilPreferences(active, roles), error =>
+    error.message.includes(`critic, choice 1: ${custom.kind} ${custom.modelId} / ${custom.effortId}`) &&
+    error.message.includes('unavailable in this turn’s agent selection') &&
+    error.message.includes('remove it from Council roles'));
   assert.deepEqual(validateCouncilPreferences(active, roles, [custom]).selectedMembers.critic, [custom]);
+  const saved = { ...custom, accessMode: 'trusted-full-host', targetMode: 'current-branch' };
+  const scoped = { ...active, selectedMembers: { ...active.selectedMembers, critic: [saved] } };
+  const changed = { ...custom, accessMode: 'sandboxed', targetMode: 'read-only' };
+  assert.throws(() => validateCouncilPreferences(scoped, roles, [changed]), error =>
+    error.message.includes('(trusted-full-host, current-branch)') &&
+    error.message.includes('selected with different access or workspace settings'));
   const malformed = { ...prefs, selectedMembers: { ...prefs.selectedMembers, critic: [{ ...custom, modelId: 'bad\nmodel' }] } };
-  assert.throws(() => validateCouncilPreferences(malformed, roles), /invalid member/);
+  assert.throws(() => validateCouncilPreferences(malformed, roles), /critic, choice 1: invalid saved member/);
 });
 
 test("project favourites create, replace and read a project-local JSONC draft", async (t) => {

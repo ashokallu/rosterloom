@@ -224,11 +224,13 @@ test('checkout inspection rejects an alias introduced after an earlier proof', a
   await assert.rejects(inspectCurrentCheckout(input), /WRITABLE_ALIAS_UNSAFE/);
 });
 
-test('trusted full-host checkout permits build-cache hard links while sandboxed checkout rejects them', async t => {
+test('sandboxed checkout permits all-local hard links and refuses links outside the writable tree', async t => {
   const f = await fixture(t);
   await mkdir(path.join(f.main, 'target'));
   await link(path.join(f.main, 'tracked'), path.join(f.main, 'target', 'cache-entry'));
   const input = { checkoutPath: f.main, headCommit: f.head, writerId: 'fixture' };
+  await inspectCurrentCheckout(input);
+  await link(path.join(f.main, 'tracked'), path.join(f.root, 'outside-cache-entry'));
   await assert.rejects(inspectCurrentCheckout(input), /WRITABLE_ALIAS_UNSAFE/);
   const trusted = await inspectCurrentCheckout(input, { trustedFullHost: true });
   assert.equal(trusted.headCommit, f.head);

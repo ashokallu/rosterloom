@@ -1450,7 +1450,10 @@ var sourceTurnId=validTurnId(payload&&payload.sourceTurnId);
 var request={conversationId:conversationId};
 if(sourceTurnId!==null)request.sourceTurnId=sourceTurnId;
 if(panelTiming)request.panelTiming=panelTiming;
-if(payload&&payload.storedFallback===true)request.storedFallback=true;
+if(payload&&payload.storedFallback===true){
+request.storedFallback=true;
+if(payload.freshStored===true)request.freshStored=true;
+}
 return call("list",request).then(function(result){
 if(!result.ok)return{...bridgeError(result.error),...(typeof result.code==="string"?{code:result.code}:{})};
 noteHostCapabilities(result.json);

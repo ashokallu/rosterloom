@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -1386,6 +1387,9 @@ test('selected trusted launches on disjoint workspaces coexist and overlap is re
   const overlapping = await launch('session-b', checkout('/work/wt-a'));
   assert.equal(overlapping.ok, false);
   assert.equal(overlapping.reason, 'concurrency-refused');
+  assert.equal(isBeforeTransportRefusal(overlapping.startupError), true);
+  assert.equal(overlapping.startupError.code, 'ACP_TRUSTED_HOST_CONCURRENCY_REFUSED');
+  assert.match(overlapping.startupError.message, /overlapping workspace reservation/u);
   assert.deepEqual(overlapping.blocking.map((row) => row.reason).sort(), ['workspace-overlap']);
   const undeclared = await launch('session-d', null);
   assert.equal(undeclared.reason, 'concurrency-refused');

@@ -320,6 +320,9 @@ steering, and before answering a status question, reconcile Active rows with
 current session and Main work evidence. Match the exact assignment and owner.
 If a row's work is unassigned, return it to Pending. Use Blocked for a verified
 blocker and Done only after checking that row's acceptance criteria.
+When available, use `statusReason` to record why a row is Waiting, Blocked,
+or Cancelled. Keep the reason separate from the task title and avoid copying
+session identifiers or raw diagnostics into it.
 
 An ACP session state describes the connection. A Desktop task row describes
 the assigned work. Keep the row Active through planned cancellation, closure,
@@ -490,6 +493,35 @@ A zero-seat council does not block Main's ordinary work.
 For a session lifecycle or timing task, use the current grant and tool results;
 a checkout revision or source inventory is not needed unless the owner asks
 for source-bound evidence or the actual task depends on it.
+
+### Choose reasoning effort for the task
+
+The selected effort is the starting default. For an eligible ACP agent, the
+orchestrator may choose a different effort for the first prompt. Read the exact
+choice's `allowedReasoningEfforts` from the current grant and use an effort
+the session advertises. Follow any effort the owner explicitly requests. For
+routine checks, use the lowest allowed effort that fits the task. Raise it for
+work that needs deeper investigation or independent review.
+
+- **Start a session.** Use `model_id` and `effort_id` to identify the owner's
+  selected choice. Pass `session_effort_id` to apply a different allowed effort
+  before the first prompt. For a choice selected at `high` that allows
+  `medium`, send `effort_id: "high", session_effort_id: "medium"`.
+- **Continue a session.** When the previous prompt has settled and the queue
+  is clear, send `child_id` with `session_effort_id` and the follow-up. Reuse the
+  same session when only its reasoning effort needs to change. Normally,
+  omitting the override uses the selected starting effort.
+- **Resume without a prompt.** Use `resume_child_id`, `message: ""` and
+  `session_effort_id` to set an allowed effort on the saved session. A confirmed
+  resume choice carries into its next prompt while the grant and binding are
+  current.
+
+Verify the host's observed effort on the exact session before treating the
+change as applied. If the tool reports an unsupported value, a busy session,
+or unconfirmed delivery, reconcile that attempt before another send. Keep the
+same model, access, and workspace grant when changing effort.
+
+### Send and observe
 
 For a simple unassigned batch, read the grant once for the current turn and
 selection. The host revalidates it on every send; reread it when the turn or
