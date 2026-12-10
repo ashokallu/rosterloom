@@ -2,9 +2,14 @@
 
 Rosterloom ships its own integration code. It does not install any
 provider's CLI or separately distributed adapter. Install only the agents this
-project needs. A new council lists all 13 kinds as `disabled` in `agents.json`,
+project needs. A new council lists every agent as `disabled` in `agents.json`,
 so no provider loads until you enable one. Reading this file grants no authority
 to install software, sign in or call a provider.
+
+Install or update your agents first, initialize `.codex-council/` for the project,
+then [generate `model-catalog.jsonc`](#retry-eligibility).
+Use the [project config example](../config/config.jsonc.example) to fill seats in
+`config.jsonc` with exact IDs from the catalog.
 
 ## How these instructions were checked
 
@@ -29,8 +34,9 @@ vendor only offers a rolling installer, check the installed version against
 the listed value before checking eligibility.
 
 After updating Desktop, run this from the project root to replace this guide
-with the version shipped by the installed build. Your council settings, role
-briefs and model catalog stay intact. If you track the guide in Git, review the
+with the version shipped by the installed build and add `config.jsonc.example`
+if it is missing. The refresh preserves any existing example, council settings,
+role briefs, and model catalog. If you track these files in Git, review the
 resulting diff.
 
 ```bash
@@ -44,7 +50,7 @@ still match their recorded packaged baseline. A customized file stays in place.
 If both copies changed or the project has no recorded baseline for a differing
 file, the command names the conflict and exits with status 1 after applying
 safe updates. Compare those files with the packaged templates and carry over
-the changes you want. Keep `.codex-council/.brief-baselines.json` with the
+the changes you want. Keep `.codex-council/config/.brief-baselines.json` with the
 project so subsequent checkouts can identify the packaged baseline.
 For a read-only report of installed versions and, where known, npm releases:
 
@@ -60,7 +66,7 @@ Each heading gives the `agents.json` kind.
 
 - Uses the installed `agy` CLI when it supports ACP over stdio. Otherwise it
   uses `agy_acp_server.par` with `localharness_external` in the same directory.
-- Tested: server `1.5.2`, CLI `1.5.27`.
+- Tested: server `1.5.2`, CLI `1.5.28`.
 - Download server `1.5.2` for [Linux x86-64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip)
   or [Linux arm64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip).
   Verify the published SHA-256 for your archive, extract both files into one
@@ -89,12 +95,12 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.340`, adapter `0.116.0`.
+- Tested: CLI `2.1.341`, adapter `0.116.0`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.340
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.341
 npm install --global @agentclientprotocol/claude-agent-acp@0.116.0
 ```
 
@@ -133,11 +139,11 @@ npm install --global @xai-official/grok@1.0.106
 
 - Needs `mcode`. ACP support is part of the CLI. The integration also needs
   Node.js when the CLI comes from the vendor script.
-- Tested: CLI `0.8.7`.
+- Tested: CLI `0.8.8`.
 - Vendor: [MiniMax Code](https://github.com/MiniMax-AI/minimax-code).
 
 ```bash
-npm install --global @minimax-ai/code@0.8.7
+npm install --global @minimax-ai/code@0.8.8
 ```
 
 If the vendor installer manages the existing CLI, rerun the vendor installer
@@ -176,43 +182,43 @@ npm install --global @muse-code/sdk@1.4.28
 
 - Needs `opencode`. No separate adapter. Model discovery runs the installed
   `opencode models` command as your desktop user.
-- Tested: CLI `2.5.0`.
+- Tested: CLI `2.5.1`.
 - Vendor: [OpenCode](https://opencode.ai/docs/).
 
 ```bash
-npm install --global @opencode/cli@2.5.0
+npm install --global @opencode/cli@2.5.1
 ```
 
 ### Pi: `pi`
 
 - Needs both `pi` and the `pi-acp` adapter.
-- Tested: CLI `1.8.0`, adapter `0.0.35`.
+- Tested: CLI `1.9.0`, adapter `0.0.36`.
 - Vendors: [Pi](https://github.com/earendil-works/pi),
   [adapter](https://github.com/svkozak/pi-acp).
 
 ```bash
-npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.8.0
-npm install --global pi-acp@0.0.35
+npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.9.0
+npm install --global pi-acp@0.0.36
 ```
 
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.29.7`.
+- Tested: CLI `0.29.8`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.29.7
+npm install --global @qwen-code/qwen-code@0.29.8
 ```
 
 ### Mistral Vibe: `vibe`
 
 - Needs `vibe-acp`. The Vibe package supplies both `vibe` and `vibe-acp`.
-- Tested: CLI `3.2.1`.
+- Tested: CLI `3.2.2`.
 - Vendor: [Mistral Vibe](https://github.com/mistralai/mistral-vibe).
 
 ```bash
-uv tool install 'mistral-vibe==3.2.1'
+uv tool install 'mistral-vibe==3.2.2'
 ```
 
 ## Retry eligibility
@@ -225,7 +231,7 @@ installing or repairing one:
    with `command -v <executable>`. If you changed `PATH`, the running app may
    keep the old value until you next start it.
 3. In a project, set the agent's entry to `enabled` in
-   `.codex-council/agents.json`. In a chat without a project, use
+   `.codex-council/config/agents.json`. In a chat without a project, use
    **Check eligibility** on that agent's card.
 4. Refresh the local model reference. This checks enabled agents only. It may
    query provider metadata and sends no inference prompt:

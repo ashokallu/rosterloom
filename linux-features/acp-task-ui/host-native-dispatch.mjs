@@ -7,8 +7,8 @@ export async function dispatchNative(host, origin, args, witnesses) {
     origin.tool === "acp_autopilot" ? ["action", "child_id", "message", "completion", "intent_id", "write_scope",
       "limit", "offset", "cursor", "until_ready", "wait_seconds", "complete", "prompt_message_id",
       "include_history", "history_view", "history_before_seq", "history_limit", "artifact_sha256", "artifact_bytes", "artifact_offset"] :
-    ["agent_kind", "model_id", "effort_id", "message", "purpose_label", "child_id",
-      "reopen_child_id", "recovery_first", "resume_child_id", "target_mode", "council_role", "phase_id", "source_revision",
+    ["agent_kind", "model_id", "effort_id", "session_effort_id", "message", "purpose_label", "child_id",
+      "reopen_child_id", "recovery_first", "resume_child_id", "target_mode", "access_mode", "council_role", "phase_id", "source_revision",
       "completion", "intent_id", "inputs", "write_scope", "refresh_workspace", "project_folder", "read_only_branch"];
   if (Object.keys(args).some((key) => !allowed.includes(key))) {
     const failure = { ok: false, error: "unknown native ACP argument", code: "native_argument_invalid",
@@ -143,9 +143,9 @@ export async function dispatchNative(host, origin, args, witnesses) {
   }
   const params = { conversationId: origin.threadId, sourceThreadId: origin.threadId,
     sourceTurnId: origin.turnId, sourceHostId: origin.hostId, sourceCallId: origin.callId };
-  const fields = { agent_kind: "agentKind", model_id: "modelId", effort_id: "effortId",
+  const fields = { agent_kind: "agentKind", model_id: "modelId", effort_id: "effortId", session_effort_id: "sessionEffortId",
     purpose_label: "label", child_id: "childId", reopen_child_id: "reopenChildId", recovery_first: "recoveryFirst", resume_child_id: "resumeChildId",
-    target_mode: "targetMode", council_role: "councilRole", phase_id: "phaseId",
+    target_mode: "targetMode", access_mode: "accessMode", council_role: "councilRole", phase_id: "phaseId",
     source_revision: "sourceRevision", read_only_branch: "readOnlyBranch", message: "message", completion: "completion",
     intent_id: "intentId", inputs: "inputs", write_scope: "writeScope", transfer_id: "transferId",
     refresh_workspace: "refreshWorkspace", project_folder: "projectFolder", action: "action", limit: "limit", offset: "offset", cursor: "cursor",

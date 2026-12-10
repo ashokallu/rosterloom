@@ -3,6 +3,7 @@
 // Stability posture: one long-lived agent process per child, no host deadline
 // on an ordinary turn, and no automatic re-prompt of any kind.
 
+import { createSessionEffortSetter } from "./host-agent-config.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { agentFailureShape as failureShape, classifyAgentFailure as classifyFailureText, sanitizeAgentSignals,
   agentProviderTurnSignals } from './agent-failure-signals.mjs';
@@ -215,6 +216,9 @@ export async function createMuseReadOnlyAdapter(options = {}) {
   const { AcpControlCore, appendSessionUpdate } = await import(pathToFileURL(path.join(options.featureDir, "acp/core.mjs")).href);
   const clock = { schedule: (fn, ms) => setTimeout(fn, ms), cancel: (timer) => clearTimeout(timer) };
   const sessions = new Map();
+  const setSessionEffort = createSessionEffortSetter(sessions, session => ({
+    id: "thought_level", defaultValue: session.effortId,
+  }));
   const pendingInstances = new Set();
   const pendingHostStarts = new Set();
   let cached = null, closing = false;
@@ -601,7 +605,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
               (session.direct ? containment.checkoutPath !== session.target : containment.clonePath !== session.worktree.path)) throw Error("Muse writer containment changed");
         }
         const observed = session.core.observe(jobId);
-        if (!echoed(observed, "model", session.modelId) || !echoed(observed, "thought_level", session.effortId))
+        if (!echoed(observed, "model", session.modelId) || !echoed(observed, "thought_level", session.promptEffort?.value ?? session.effortId))
           throw new Error("Muse model or effort changed before prompt");
         cursor = session.updates.length;
         if (typeof onLocalWrite === "function") session.instance.transport.onLocalWrite((event) => {
@@ -617,7 +621,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
         const providerBefore = providerSnapshot(session);
         if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
         session.instance.authorizePrompt?.();
-        session.active = session.core.prompt(jobId, text, { allowSilentCompact: text.trim() === "/compact" });
+        session.active = session.core.prompt(jobId, text, { allowSilentCompact: text.trim() === "/compact", expectedEffort: session.promptEffort });
         const terminal = await session.active;
         // Capture before host revocation can stop trailing HTTP streams.
         const providerAfter = providerSnapshot(session);
@@ -782,7 +786,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
     trustedHostTargetModes: Object.freeze(hostCapable ? ['read-only', 'isolated-worktree', 'current-branch'] : []),
     readOnlyRole: { roleId: "muse-readonly-contributor" },
     worktreeRole: { roleId: "muse-worktree-contributor" },
-    readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession, sendMessage, cancel, shutdown,
+    readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
     liveUsage,
     hasLiveChild: (childId) => sessions.has(childId) });
 }

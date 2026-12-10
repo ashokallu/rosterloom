@@ -13,6 +13,7 @@
 // receive an exact-once approval inside their separate confined service.
 // `auto_edit` and `yolo` are never selected.
 
+import { createSessionEffortSetter } from "./host-agent-config.mjs";
 import { validAcpMemoryToolArgs } from './host-memory-access.mjs';
 import { markConfinedAttemptDrained } from './host-catalog-lease.mjs';
 import { createHash, randomUUID } from "node:crypto";
@@ -167,6 +168,12 @@ function agyProjectToolArguments(raw) {
 
 const AGY_PROJECT_TOOL_PREFIX = "mcp_codex-project-tools_";
 
+function agyBoundProjectShellCwd(cwd) {
+  return typeof cwd === 'string' && /^\/(?:workspace|tmp)(?:\/|$)/.test(cwd) &&
+    !/[\x00-\x1f\x7f]/.test(cwd) && !cwd.endsWith('/') &&
+    path.posix.normalize(cwd) === cwd && !cwd.split('/').includes('.git');
+}
+
 export function agyProjectToolPermissionDecision(permission, { diagnostics = false, browser = false, toolNetworkDisabled = false, bound = false } = {}) {
   const tool = permission?.toolCall, meta = tool?._meta;
   if (permission?._meta != null || tool == null) return null;
@@ -200,10 +207,12 @@ export function agyProjectToolPermissionDecision(permission, { diagnostics = fal
     const { arguments: nested, ...flat } = tool.rawInput;
     if (!isDeepStrictEqual(nested, flat)) return null;
   }
+  // The broker checks that the directory exists inside the granted mounts
+  // and reports a missing or changed directory before launching the shell.
   const valid = toolName === 'shell'
     ? typeof args.command === 'string' && args.command.length > 0 && args.command.length <= 12288 &&
       !args.command.includes('\0') && Object.keys(args).every(key => ['command', 'cwd', 'timeout_ms'].includes(key)) &&
-      (args.cwd === undefined || args.cwd === '/workspace') &&
+      (args.cwd === undefined || args.cwd === '/workspace' || (bound && agyBoundProjectShellCwd(args.cwd))) &&
       (args.timeout_ms === undefined || Number.isInteger(args.timeout_ms) && args.timeout_ms >= 1 && args.timeout_ms <= 120000)
     : toolName === 'web_search'
       ? typeof args.query === 'string' && args.query.length > 0 && args.query.length <= 512 && Object.keys(args).join() === 'query'
@@ -843,6 +852,9 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
     throw new TypeError("Antigravity adapter requires an absolute owner home");
   }
   const sessions = new Map();
+  const setSessionEffort = createSessionEffortSetter(sessions, session => ({
+    id: session.effortConfigId, defaultValue: session.effectiveEffortId,
+  }));
   const ownedTransports = new Set();
   const pendingLaunches = new Set();
   let catalog = null;
@@ -1334,7 +1346,7 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
         const observed = session.core.observe(jobId);
         const effortMatches = session.effortConfigId === null
           ? thinkingSelector(observed) === null
-          : exactSelected(observed, session.effortConfigId, session.effectiveEffortId);
+          : exactSelected(observed, session.effortConfigId, session.promptEffort?.value ?? session.effectiveEffortId);
         if (!exactSelected(observed, session.modeConfigId, catalog.modeId) ||
             !exactSelected(observed, session.modelConfigId, session.modelId) ||
             !effortMatches) {
@@ -1356,7 +1368,7 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
           });
         }
         if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
-        session.active = session.core.prompt(jobId, text, { allowSilentCompact: true });
+        session.active = session.core.prompt(jobId, text, { allowSilentCompact: true, expectedEffort: session.promptEffort });
         const terminal = await session.active;
         const originalTerminalJson = JSON.stringify(terminal);
         session.active = null;
@@ -1562,7 +1574,7 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
     trustedHostTargetModes: typeof createTrustedHostTransport === "function"
       ? ["read-only", "isolated-worktree", "current-branch"] : [],
     readOnlyRole: runtimeRole, readinessCheck, discoverModelOptions, resolveTarget,
-    createSession, resumeSession, sendMessage, cancel, shutdown,
+    createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
     ...(typeof inspectConfinedRestartCleanup === "function" ? {
       inspectConfinedRestartCleanup: request => sessions.has(request?.childId) ? false : inspectConfinedRestartCleanup(request),
     } : {}),

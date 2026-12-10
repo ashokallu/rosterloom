@@ -39,16 +39,80 @@ export function summarizeSessionContinuation(child, now = Date.now()) {
   };
 }
 
-// Claude Code appends this notice to the reply before returning a prompt error.
-// Keep only the notice at the end of the output. The core "You've hit your
-// ... limit" phrase is distinctive; the reset suffix below covers the
-// supported time-of-day and dated forms plus trailing punctuation, without
-// matching generic limit mentions.
-const CLAUDE_USAGE_LIMIT_NOTICE = /You['’]ve hit your (?:[1-9]\d?-hour |daily |weekly |session |usage )?limit(?: · resets (?:(?:[1-9]|1[0-2])(?::[0-5]\d)?(?:am|pm)(?: \([A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*\))?|(?:on\s+)?(?:Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?)\b|\d{4}-\d{2}-\d{2}\b|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}\b|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|in\s+\d+\s+(?:minute|hour|day)s?\b))?[.!]?\s*$/u;
+// Claude Code appends this notice to the reply before returning a prompt
+// error and states the same notice inside its JSON-RPC error envelope.
+// Feature-local mirror of scripts/acp/claude-usage-limit-policy.mjs (staged
+// with the core files); host-recovery-policy.test.mjs fails when the two
+// diverge. Keep only the notice at the end of the output. The core "You've
+// hit your ... limit" phrase is distinctive; the reset suffix below covers
+// the supported time-of-day and dated forms plus trailing punctuation,
+// without matching generic limit mentions. The displayed notice is
+// constructed from validated fields only: an unrecognized timezone suffix is
+// dropped before construction and never written to progress or a receipt.
+const CLAUDE_USAGE_LIMIT_NOTICE = /You(['’])ve hit your (?:([1-9]\d?)-hour |(daily|weekly|session|usage) )?limit(?: · resets (?:((?:[1-9]|1[0-2])(?::[0-5]\d)?(?:am|pm))(?: \(([A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*)\))?|((?:on\s+)?(?:Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?)\b)|(\d{4}-\d{2}-\d{2}\b)|((?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}\b)|(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b)|(in\s+\d+\s+(?:minute|hour|day)s?\b)))?([.!]?)\s*$/u;
 
+// A timezone-shaped suffix is kept only when it names a zone the platform
+// recognizes. Anything else is dropped before construction, never displayed.
+function recognizedTimeZone(zone) {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Returns the notice constructed from validated fields only: the fixed
+// phrase with its bounded window, the provider's stated reset when its form
+// validates, and a recognized timezone when one was stated. Trailing
+// punctuation is a validated enum and is preserved.
 export function claudeUsageLimitNotice(output) {
   if (typeof output !== 'string') return null;
-  return output.trimEnd().slice(-120).match(CLAUDE_USAGE_LIMIT_NOTICE)?.[0] ?? null;
+  const match = output.trimEnd().slice(-120).match(CLAUDE_USAGE_LIMIT_NOTICE);
+  if (!match) return null;
+  const [, apostrophe, hours, word, time, zone, weekday, isoDate, monthDay,
+    numericDate, relative, punctuation] = match;
+  const window = hours ? `${hours}-hour ` : word ? `${word} ` : '';
+  const reset = time
+    ? `resets ${time}${zone && recognizedTimeZone(zone) ? ` (${zone})` : ''}`
+    : weekday ? `resets ${weekday}`
+    : isoDate ? `resets ${isoDate}`
+    : monthDay ? `resets ${monthDay}`
+    : numericDate ? `resets ${numericDate}`
+    : relative ? `resets ${relative}`
+    : null;
+  return `You${apostrophe}ve hit your ${window}limit${reset ? ` · ${reset}` : ''}${punctuation ?? ''}`;
+}
+
+// Explicit provider limit evidence on a failure envelope is typed, bounded
+// wire evidence captured at the JSON-RPC boundary and is preferred over the
+// message scrape below, which only serves host-composed errors that still
+// carry an explicit notice. The notice matcher stays the reliability gate:
+// only a complete explicit notice, including the provider's validated reset
+// suffix when it states one, is preserved as bounded evidence. A generic
+// remote error carries no notice and must never be inferred as rate limiting.
+export function claudeUsageLimitNoticeFromError(error) {
+  const typed = claudeUsageLimitNotice(error?.failure?.claudeUsageLimit);
+  if (typed) return typed;
+  const message = error instanceof Error && typeof error.message === 'string'
+    ? error.message
+    : typeof error === 'string' ? error : null;
+  return claudeUsageLimitNotice(message);
+}
+
+// A JSON-RPC code carried on the failure envelope is bounded wire evidence.
+// Its fixed protocol meaning may name the failure; a provider cause is never
+// inferred from the code alone.
+export function acpRemoteErrorLabel(remoteCode) {
+  if (!Number.isSafeInteger(remoteCode) || remoteCode < -2147483648 || remoteCode > 2147483647) return null;
+  const protocol = new Map([
+    [-32700, 'ACP parse error'],
+    [-32600, 'ACP invalid request'],
+    [-32601, 'ACP method not found'],
+    [-32602, 'ACP invalid params'],
+    [-32603, 'ACP internal error'],
+  ]);
+  return `${protocol.get(remoteCode) ?? 'ACP error'} (rpc ${remoteCode})`;
 }
 
 export function storedClaudeUsageLimitNotice(child, promptMessageId = child?.lastFailure?.promptMessageId) {

@@ -1,4 +1,5 @@
 // Grok Build native ACP adapter.
+import { createSessionEffortSetter } from "./host-agent-config.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
@@ -469,6 +470,9 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
   const clock = { schedule: (fn, ms) => setTimeout(fn, ms),
     cancel: (id) => clearTimeout(id) };
   const sessions = new Map();
+  const setSessionEffort = createSessionEffortSetter(sessions, session => ({
+    id: "reasoning_effort", defaultValue: session.selection.effortId,
+  }));
   const pendingCleanup = new Set();
   const pendingLaunches = new Set();
   // Transports that came from the host launcher. Their cleanup is judged by the
@@ -925,7 +929,7 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
         }
       }
       if (!exactSessionConfig(session.core.observe(jobId), session.selection.modelId,
-        session.selection.effortId)) {
+        session.promptEffort?.value ?? session.selection.effortId)) {
         throw new Error("Grok model or effort changed before prompt");
       }
       if (session.currentCheckoutProof) {
@@ -936,7 +940,7 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
       if (session.cancelIntent) throw new Error("Grok child was cancelled before prompt");
       if (typeof onLocalWrite === "function") session.transport.onLocalWrite(onLocalWrite);
       if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
-      session.active = session.core.prompt(jobId, text);
+      session.active = session.core.prompt(jobId, text, { expectedEffort: session.promptEffort });
       let terminal;
       try { terminal = await session.active; }
       finally { session.active = null; session.transport.onLocalWrite(null); }
@@ -1097,5 +1101,5 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
     trustedHost: hostCapable,
     trustedHostTargetModes: hostCapable ? ["read-only", "isolated-worktree", "current-branch"] : [],
     readOnlyRole: { roleId: "grok-readonly-contributor" }, worktreeRole: { roleId: "grok-worktree-contributor" }, readinessCheck, discoverModelOptions,
-    resolveTarget, createSession, resumeSession, sendMessage, cancel, shutdown });
+    resolveTarget, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown });
 }

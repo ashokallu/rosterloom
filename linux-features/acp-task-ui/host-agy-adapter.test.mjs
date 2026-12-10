@@ -408,6 +408,31 @@ test("AGY project shell correlates sparse permission requests with the observed 
   assert.equal(ask(nativeCall), null);
 });
 
+test('AGY bound project shell delegates cwd validation to the sandbox broker', () => {
+  const owner = { jobId: 'fixture-job', sessionId: 'fixture-session' };
+  const job = { ...owner, phase: 'TURN_ACTIVE', stopIntent: 'NONE' };
+  const options = [{ optionId: 'fixture-allow', kind: 'allow_once' }];
+  const controller = createAgyWorktreePermissionController(null, { projectTools: true, toolNetworkDisabled: true });
+
+  function decide(cwd, { offered = options, requestedCwd = cwd } = {}) {
+    const rawInput = { command: 'git --no-pager show --format= --name-only HEAD', cwd };
+    const toolCall = { toolCallId: `fixture-call-${cwd}`, name: 'mcp_codex-project-tools_shell',
+      kind: 'other', status: 'pending', rawInput };
+    controller.observe({ sessionUpdate: 'tool_call', ...toolCall }, owner);
+    return controller.decide({ sessionId: owner.sessionId, options: offered,
+      toolCall: { toolCallId: toolCall.toolCallId, rawInput: { ...rawInput, cwd: requestedCwd } } }, job);
+  }
+
+  assert.equal(decide('/workspace/scripts'), options[0].optionId);
+  assert.equal(decide('/tmp'), options[0].optionId);
+  assert.equal(decide('/workspace/missing'), options[0].optionId);
+  assert.equal(decide('/etc'), null);
+  assert.equal(decide('/workspace/../tmp'), null);
+  assert.equal(decide('/workspace/.git'), null);
+  assert.equal(decide('/workspace/docs', { requestedCwd: '/tmp' }), null);
+  assert.equal(decide('/workspace/tests', { offered: [{ optionId: 'fixture-deny', kind: 'reject_once' }] }), null);
+});
+
 test('AGY core permission wire approves writers and refuses readers and cancelled turns', async t => {
   const { AcpControlCore } = await import('../../scripts/acp/core.mjs');
   const { createInMemoryTransportPair } = await import('../../scripts/acp/in-memory-transport.mjs');

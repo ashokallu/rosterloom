@@ -2004,9 +2004,11 @@ function acpTaskUiFactory() {
       // instead of another confirmation; mirror that so the panel does not
       // block a grant-confirmed continuation.
       if (childId === null || !loadedChild || !Array.isArray(grantedAgents)) return false;
+      var childAccess = loadedChild.accessMode === "trusted-full-host" ? "trusted-full-host" : "ordinary";
       return grantedAgents.some(function (agent) {
         return agent.kind === loadedChild.agentKind && agent.modelId === loadedChild.modelId &&
           agent.effortId === loadedChild.effortId && agent.targetMode === "current-branch" &&
+          (agent.accessMode === undefined || agent.accessMode === childAccess) &&
           grantedCheckoutMatches(agent, loadedChild.target);
       });
     }

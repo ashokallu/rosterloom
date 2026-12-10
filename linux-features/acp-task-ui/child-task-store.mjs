@@ -26,6 +26,7 @@
 // main-process writer. Mutations are serialized and persisted atomically
 // (tmp file + fsync + rename). Crash recovery deletes stale *.tmp files and never
 // fabricates completed work: a record keeps its last fully persisted status.
+import { validAllowedReasoningEfforts } from "./host-agent-config.mjs";
 import { validateContinuity, nextContinuity, councilAssignments } from "./host-council-continuity.mjs";
 import { RECONCILIATION_PROGRESS, isAppRestartReconciliation, isResumeClaimAwaitingRetirement } from "./host-reconciliation-progress.mjs";
 import { CLAUDE_USAGE_METHOD, MCODE_USAGE_METHOD, MCODE_SPEED_METHOD, MCODE_REQUEST_DURATION_SPEED_METHOD, QWEN_SPEED_METHOD, QWEN_REQUEST_DURATION_SPEED_METHOD, PI_SPEED_METHOD, AGY_SPEED_METHOD, MUSE_SPEED_METHOD, MIMO_SPEED_METHOD, CODEX_SPEED_METHOD, VIBE_SPEED_METHOD, USAGE_SPEED_METHODS, agentReportedUsageMeaning, mergeUsageSpeed, mergeUsageTokens, USAGE_TOKEN_NUMERIC_FIELDS, USAGE_TOKEN_SOURCES } from "./host-usage-tokens.mjs";
@@ -1022,6 +1023,7 @@ function childSummary(record) {
     councilAssignments: councilAssignments(record),
     ...(record.modelId === undefined ? {} : {
       modelId: record.modelId, effortId: record.effortId,
+      ...(record.allowedReasoningEfforts === undefined ? {} : { allowedReasoningEfforts: record.allowedReasoningEfforts.slice() }),
       catalogRevision: record.catalogRevision, runtimeRevision: record.runtimeRevision,
     }),
     ...(record.branch === undefined ? {} : { branch: record.branch }),
@@ -1088,6 +1090,7 @@ function snapshot(record, { includeMessages = true } = {}) {
     ...(record.modelId === undefined ? {} : {
       modelId: record.modelId,
       effortId: record.effortId,
+      ...(record.allowedReasoningEfforts === undefined ? {} : { allowedReasoningEfforts: record.allowedReasoningEfforts.slice() }),
       catalogRevision: record.catalogRevision,
       runtimeRevision: record.runtimeRevision,
     }),
@@ -1159,6 +1162,7 @@ function validateRecord(value) {
     fail("STORE_CORRUPT", "record.toolNetworkDisabled is malformed");
   if (value.deepSeekTeamwork !== undefined && (value.deepSeekTeamwork !== true || value.agentKind !== "deepseek"))
     fail("STORE_CORRUPT", "record.deepSeekTeamwork is malformed");
+  if (!validAllowedReasoningEfforts(value.allowedReasoningEfforts)) fail("STORE_CORRUPT", "invalid reasoning effort allowlist");
   if (value.fastMode !== undefined && (value.fastMode !== true || value.agentKind !== "codex-acp"))
     fail("STORE_CORRUPT", "record.fastMode is malformed");
   requireOptionalLabel(value.label, "record.label");
@@ -1544,7 +1548,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
   }
 
   async function create({ parentTaskId, agentKind, targetMode, accessMode, trustedHostRouteId, target, label, assignmentSummary, reopenedFromChildId, resumedFromChildId, sessionHomeChildId, branch, originTurnId, originCallId,
-    modelId, effortId, catalogRevision, runtimeRevision, projectRoot, currentCheckout, trustedWorkspaceIdentity, toolNetworkDisabled, deepSeekTeamwork, fastMode, actor, text, councilAssignment, priorContinuity,
+    modelId, effortId, allowedReasoningEfforts, catalogRevision, runtimeRevision, projectRoot, currentCheckout, trustedWorkspaceIdentity, toolNetworkDisabled, deepSeekTeamwork, fastMode, actor, text, councilAssignment, priorContinuity,
     reservedChildId, reservedMessageId, assignedWorkspace, projectFolder, readOnlyBranch }) {
     return serialize(async () => {
       await ensureReady();
@@ -1595,6 +1599,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
       if (originCallId !== undefined && (typeof originCallId !== "string" || originCallId.length === 0 ||
           originCallId.length > 256 || originCallId.includes("\u0000"))) fail("INVALID_INPUT", "originCallId is malformed");
       requireAgentConfig({ modelId, effortId, catalogRevision, runtimeRevision });
+      if (!validAllowedReasoningEfforts(allowedReasoningEfforts)) fail("INVALID_INPUT", "invalid reasoning effort allowlist");
       requireText(text);
       if (reservedChildId !== undefined) requireId(reservedChildId, "reservedChildId");
       if (reservedMessageId !== undefined) requireId(reservedMessageId, "reservedMessageId");
@@ -1642,6 +1647,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         } }),
         ...(originTurnId === undefined ? {} : { originTurnId }),
         ...(modelId === undefined ? {} : { modelId, effortId, catalogRevision, runtimeRevision }),
+        ...(allowedReasoningEfforts?.length ? { allowedReasoningEfforts: allowedReasoningEfforts.slice() } : {}),
         status: "starting",
         messages: [{ messageId, actor, text, createdAt }],
         activity: actor === "agent" ? [] : [{ messageId, stage: "recorded", at: createdAt,

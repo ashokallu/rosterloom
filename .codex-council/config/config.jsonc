@@ -1,10 +1,10 @@
 // Project ACP council configuration (JSONC: // comments are allowed).
 //
-// CREATING A COUNCIL (installed Rosterloom with acp-task-ui)
+// CREATING A COUNCIL (installed ChatGPT Community with acp-task-ui)
 // Run this from the project root only when the project has no .codex-council/
 // directory. It refuses to overwrite one, so it is not an update or repair step:
-//   /opt/rosterloom/resources/cua_node/bin/node \
-//     /opt/rosterloom/resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-config.mjs \
+//   /opt/codex-desktop/resources/cua_node/bin/node \
+//     /opt/codex-desktop/resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-config.mjs \
 //     --init "$PWD"
 // A first successful run also runs codex-desktop-acp council-catalog for the
 // project. Append --no-catalog to skip it. Every agent starts disabled in
@@ -28,22 +28,9 @@
 // until you update or remove its local override. Keep both files at version 2.
 //
 // ROLE FIELDS
-// quorum: minimum selected, eligible seats needed to use this role. It does not
-//   allow skipping results from other dispatched seats. Architect quorum 0
-//   disables architecture; quorum 0 does NOT disable the other roles.
-//   Below quorum, diagnose unavailable capability and use bounded fallback.
-// width: maximum ranked eligible candidates considered for this role. It is
-//   neither the required seat count nor the number to dispatch simultaneously.
-//   Workhorse width also bounds independently owned slices selected together.
-// parallel-agents: maximum seats dispatched together, between 1 and width.
-//   quorum must not exceed this value. Remaining candidates are standbys.
-//   If omitted, width is the default, except bounded planning uses at most one.
-//   Explicit parallel-agents overrides that heuristic; quorum is never lowered.
+// Set quorum, width, parallel-agents and auto-writes in role-policy.jsonc.
 // seats: exact agent/model/effort choices available to this role. Empty seats
 //   are valid declarations but provide no specialist capability.
-// auto-writes: optional workhorse-only boolean. true loads project defaults
-//   automatically and selects admitted isolated writers for each Send.
-//   Missing/false keeps manual one-turn write selection. It admits no route.
 //
 // reuse-from: optional other read-only producer roles allowed to reuse a healthy
 //   session on entry to this role. Only investigator/planner/architect qualify.
@@ -52,8 +39,8 @@
 //
 // SEAT FIELDS
 // agent: harness ID from the supported list:
-//   agy, claude-code, codex-acp, deepseek,
-//   grok-build, mcode, qwen-code, mimo, muse, opencode, pi, vibe. This identifies the harness, not the model provider.
+//   agy, claude-code, codex-acp, cursor,
+//   deepseek, grok-build, mcode, qwen-code, mimo, muse, opencode, pi, vibe. This identifies the harness, not the model provider.
 // model: exact model ID, including any provider prefix or suffix (for example
 //   openai/gpt-6-astra or opus). Preserve it exactly as the host offers it.
 // reasoning-effort: exact offered effort ID. high, medium, low, none, default,
@@ -61,7 +48,7 @@
 // rank: positive integer priority; lower wins. Equal ranks use seat order.
 //   Omitted ranks sort last. Ranks express owner preference, not measured health.
 //
-// EXAMPLE: width 4 and parallel-agents 2 consider the best four eligible seats
+// EXAMPLE: role-policy.jsonc with width 4 and parallel-agents 2 considers the best four eligible seats
 // and dispatch the top two. Others are standbys if bounded recovery is needed.
 // Only exact current-turn grants and admitted routes are eligible. No match
 // triggers the documented recovery/fallback workflow, never broader authority.
@@ -91,8 +78,6 @@
         "planner",
         "architect"
       ],
-      "quorum": 1,
-      "width": 6,
       "seats": [
         {
           "agent": "muse",
@@ -118,8 +103,7 @@
           "reasoning-effort": "max",
           "rank": 50
         }
-      ],
-      "parallel-agents": 4
+      ]
     },
     // Turns findings into a bounded plan; the critic reviews that plan.
     "planner": {
@@ -127,8 +111,6 @@
         "investigator",
         "architect"
       ],
-      "quorum": 1,
-      "width": 4,
       "seats": [
         {
           "agent": "claude-code",
@@ -148,13 +130,10 @@
           "reasoning-effort": "medium",
           "rank": 40
         }
-      ],
-      "parallel-agents": 4
+      ]
     },
     // Judges investigations, plans and architecture; does not implement them.
     "critic": {
-      "quorum": 1,
-      "width": 5,
       "seats": [
         {
           "agent": "agy",
@@ -168,8 +147,7 @@
           "reasoning-effort": "medium",
           "rank": 30
         }
-      ],
-      "parallel-agents": 2
+      ]
     },
     // Resolves design decisions when required; quorum 0 disables this phase.
     "architect": {
@@ -177,8 +155,6 @@
         "investigator",
         "planner"
       ],
-      "quorum": 1,
-      "width": 4,
       "seats": [
         {
           "agent": "claude-code",
@@ -198,13 +174,10 @@
           "reasoning-effort": "high",
           "rank": 40
         }
-      ],
-      "parallel-agents": 4
+      ]
     },
     // Implements assigned slices through an admitted write route.
     "workhorse": {
-      "quorum": 1,
-      "width": 10,
       "seats": [
         {
           "agent": "claude-code",
@@ -242,13 +215,10 @@
           "reasoning-effort": "max",
           "rank": 60
         }
-      ],
-      "parallel-agents": 4
+      ]
     },
     // Reviews the implemented diff and verification evidence independently.
     "code-reviewer": {
-      "quorum": 1,
-      "width": 5,
       "seats": [
         {
           "agent": "codex-acp",
@@ -262,8 +232,7 @@
           "reasoning-effort": "high",
           "rank": 30
         }
-      ],
-      "parallel-agents": 4
+      ]
     }
   }
 }

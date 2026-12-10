@@ -4,7 +4,7 @@
     "agy": "enabled",
     "claude-code": "enabled",
     "codex-acp": "enabled",
-    "deepseek": "disabled",
+    "deepseek": "enabled",
     "grok-build": "enabled",
     "mcode": "disabled",
     "mimo": "disabled",

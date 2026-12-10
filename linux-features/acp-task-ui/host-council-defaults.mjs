@@ -1,3 +1,4 @@
+import { validAllowedReasoningEfforts } from "./host-agent-config.mjs";
 "use strict";
 
 // Read project council preferences for the owner-facing ACP picker. This is a
@@ -499,6 +500,40 @@ export function selectedCouncilRoles(roles, preferences) {
 // Validate only the active turn, after the exact selected tuples are known.
 // Off roles and Main-owned roles deliberately pause their saved ACP members.
 // Saved seats whose model is not selected are dormant as well.
+export function councilChoiceScope(choice) {
+  const folder = choice?.projectFolder;
+  const relative = typeof folder === "string" ? folder : folder?.relativePath;
+  const workspace = choice?.assignedWorkspace ?? choice?.workspace;
+  return {
+    accessMode: choice?.accessMode === "trusted-full-host" ? "trusted-full-host" : "sandboxed",
+    targetMode: choice?.targetMode ?? "read-only",
+    ...(relative == null ? {} : { projectFolder: relative }),
+    ...(workspace?.path == null ? {} : { workspace: { path: workspace.path, access: workspace.access } }),
+  };
+}
+
+export function councilMemberMatches(member, choice) {
+  if (!choice || member.kind !== choice.kind || member.modelId !== choice.modelId || member.effortId !== choice.effortId) return false;
+  if (member.accessMode === undefined && member.targetMode === undefined) return true;
+  const scope = councilChoiceScope(choice);
+  return member.accessMode === scope.accessMode && member.targetMode === scope.targetMode &&
+    member.projectFolder === scope.projectFolder &&
+    member.workspace?.path === scope.workspace?.path && member.workspace?.access === scope.workspace?.access;
+}
+
+function validCouncilMemberScope(member) {
+  if (member.accessMode === undefined && member.targetMode === undefined)
+    return member.projectFolder === undefined && member.workspace === undefined;
+  if (!["sandboxed", "trusted-full-host"].includes(member.accessMode) ||
+      !["read-only", "isolated-worktree", "current-branch"].includes(member.targetMode)) return false;
+  if (member.projectFolder !== undefined && (typeof member.projectFolder !== "string" ||
+      member.projectFolder.length === 0 || member.projectFolder.length > 4096 || /[\0\r\n]/.test(member.projectFolder))) return false;
+  return member.workspace === undefined || member.projectFolder === undefined && isObject(member.workspace) &&
+    Object.keys(member.workspace).length === 2 && typeof member.workspace.path === "string" &&
+    member.workspace.path.length > 0 && member.workspace.path.length <= 4096 && !/[\0\r\n]/.test(member.workspace.path) &&
+    ["read-only", "read-write"].includes(member.workspace.access);
+}
+
 export function validateActiveRoleSelection(preferences, roles, selectedConfigs) {
   if (preferences === null) return { ok: true, blockers: [] };
   if (!isObject(preferences) || !isObject(preferences.parallelAgents) || !isObject(roles) ||
@@ -508,8 +543,13 @@ export function validateActiveRoleSelection(preferences, roles, selectedConfigs)
       selectedConfigs.some(config => !isObject(config) || !['kind', 'modelId', 'effortId'].every(key =>
         typeof config[key] === 'string' && config[key].length > 0)))
     throw new TypeError('active council selection is invalid');
-  const configByKey = new Map(selectedConfigs.map(config => [JSON.stringify([config.kind, config.modelId, config.effortId]), config]));
-  const keys = new Set(configByKey.keys());
+  const configsByKey = new Map();
+  for (const config of selectedConfigs) {
+    const key = JSON.stringify([config.kind, config.modelId, config.effortId]);
+    const list = configsByKey.get(key);
+    if (list) list.push(config);
+    else configsByKey.set(key, [config]);
+  }
   const blockers = [];
   for (const role of ROLE_NAMES) {
     if (!Number.isSafeInteger(preferences.parallelAgents[role]) || preferences.parallelAgents[role] < 0)
@@ -522,9 +562,17 @@ export function validateActiveRoleSelection(preferences, roles, selectedConfigs)
     if (!Array.isArray(members) || members.some(member => !isObject(member) ||
         !['kind', 'modelId', 'effortId'].every(key => typeof member[key] === 'string' && member[key].length > 0)))
       throw new TypeError(`${role}: invalid member selection`);
-    const selectedConfigsForRole = members
-      .filter(member => keys.has(JSON.stringify([member.kind, member.modelId, member.effortId])))
-      .map(member => configByKey.get(JSON.stringify([member.kind, member.modelId, member.effortId])));
+    const isWritable = (cfg) => ["isolated-worktree", "current-branch"].includes(cfg?.targetMode) ||
+      cfg?.assignedWorkspace?.access === "read-write";
+    const selectedConfigsForRole = [];
+    for (const member of members) {
+      const choices = (configsByKey.get(JSON.stringify([member.kind, member.modelId, member.effortId])) ?? [])
+        .filter(config => councilMemberMatches(member, config));
+      if (choices.length === 1) selectedConfigsForRole.push(choices[0]);
+      else if (enabled && choices.length > 1)
+        blockers.push({ code: "council_role_choice_ambiguous", role,
+          message: `${role}: the model and effort identify multiple access choices; select an exact choice` });
+    }
     const selected = selectedConfigsForRole.length > 0;
     if (enabled && !selected) blockers.push({ code: 'council_role_model_required', role,
       message: `${role}: this role is enabled but no model is selected for it; select a model or turn the role off` });
@@ -533,8 +581,6 @@ export function validateActiveRoleSelection(preferences, roles, selectedConfigs)
     // grant or change permissions automatically. A mixed selection with any
     // read-only Workhorse is itself flagged, even when quorum is met.
     if (enabled && role === "workhorse" && selected) {
-      const isWritable = (cfg) => ["isolated-worktree", "current-branch"].includes(cfg?.targetMode) ||
-        cfg?.assignedWorkspace?.access === "read-write";
       const writable = selectedConfigsForRole.filter(isWritable);
       const nonWritable = selectedConfigsForRole.filter((cfg) => !isWritable(cfg));
       const required = Math.max(1, Number.isSafeInteger(roles?.[role]?.quorum) ? roles[role].quorum : 1);
@@ -569,7 +615,9 @@ export function validateCouncilPreferences(value, roles, eligibleSelectedConfigs
       const members = value.selectedMembers[role], seen = new Set();
       if (!Array.isArray(members) || members.length > 64) throw new Error(`${role}: invalid member selection`);
       return [role, members.map(member => {
-        if (!isObject(member) || Object.keys(member).length !== 3 ||
+        if (!isObject(member) || Object.keys(member).some(key => ![
+              "kind", "modelId", "effortId", "accessMode", "targetMode", "projectFolder", "workspace",
+            ].includes(key)) || !validCouncilMemberScope(member) ||
             !AGENT_KINDS.includes(member.kind) || typeof member.modelId !== "string" ||
             member.modelId.length < 1 || member.modelId.length > 256 || /[\0\r\n]/.test(member.modelId) ||
             typeof member.effortId !== "string" || member.effortId.length > 64 || /[\0\r\n]/.test(member.effortId))
@@ -578,14 +626,17 @@ export function validateCouncilPreferences(value, roles, eligibleSelectedConfigs
         // turn. Recheck their current grant when that role becomes active.
         const dormant = value.parallelAgents[role] === 0 ||
           Array.isArray(value.mainRoles) && value.mainRoles.includes(role);
-        if (!dormant && !(roles[role].seats.some(seat => seat.agent === member.kind && seat.model === member.modelId &&
-              seat["reasoning-effort"] === member.effortId) || eligibleSelectedConfigs.some(config =>
-                config.kind === member.kind && config.modelId === member.modelId && config.effortId === member.effortId)))
+        const legacy = member.accessMode === undefined;
+        if (!dormant && !(eligibleSelectedConfigs.some(config => councilMemberMatches(member, config)) ||
+            legacy && roles[role].seats.some(seat => seat.agent === member.kind && seat.model === member.modelId &&
+              seat["reasoning-effort"] === member.effortId)))
           throw new Error(`${role}: member is outside the project roster and exact selected grant`);
-        const key = JSON.stringify([member.kind, member.modelId, member.effortId]);
+        const normalized = { kind: member.kind, modelId: member.modelId, effortId: member.effortId,
+          ...(legacy ? {} : councilChoiceScope(member)) };
+        const key = JSON.stringify(normalized);
         if (seen.has(key)) throw new Error(`${role}: duplicate member selection`);
         seen.add(key);
-        return { kind: member.kind, modelId: member.modelId, effortId: member.effortId };
+        return normalized;
       })];
     }));
   }
@@ -632,9 +683,23 @@ const favouriteText = (value, max, empty = false) => typeof value === "string" &
   (empty || value.length > 0) && value.length <= max && !/[\0\r\n]/.test(value);
 const favouriteRevision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
+function portableFavouriteEfforts(value, access) {
+  if (!access || !value.allowedReasoningEfforts?.length || typeof value.effortAccess !== "string" ||
+      value.effortAccess.length > 384) return {};
+  let scope;
+  try { scope = JSON.parse(value.effortAccess); } catch { return {}; }
+  if (!Array.isArray(scope) || scope.length !== 5 || scope[1] !== access.target ||
+      scope[2] !== null || scope[3] !== null || scope[4] !== false) return {};
+  const routeId = scope[0];
+  if (access.mode === "sandboxed" ? routeId !== null
+      : typeof routeId !== "string" || !/^[-a-z0-9]{1,128}$/i.test(routeId)) return {};
+  return { allowedReasoningEfforts: value.allowedReasoningEfforts.slice(), effortAccess: JSON.stringify(scope) };
+}
+
 function projectFavouriteChoice(value, nested = false) {
   if (!value || !favouriteText(value.modelId, 256) || !favouriteText(value.effortId, 128, true) ||
       !favouriteRevision(value.catalogRevision) || !favouriteRevision(value.runtimeRevision) ||
+      !validAllowedReasoningEfforts(value.allowedReasoningEfforts) ||
       (value.providerId != null && !favouriteText(value.providerId, 64, true)) ||
       (value.alternatives != null && (nested || !Array.isArray(value.alternatives) || value.alternatives.length > PROJECT_FAVOURITE_MAX_ALTERNATIVES)))
     throw new Error("Project favourite contains an invalid model choice");
@@ -644,6 +709,7 @@ function projectFavouriteChoice(value, nested = false) {
   return { modelId, effortId, catalogRevision, runtimeRevision,
     ...(providerId ? { providerId } : {}), ...(fastMode === true ? { fastMode: true } : {}),
     ...(access ? { access } : {}),
+    ...portableFavouriteEfforts(value, access),
     ...(alternatives?.length ? { alternatives: alternatives.map(choice => projectFavouriteChoice(choice, true)) } : {}) };
 }
 
@@ -664,9 +730,13 @@ function projectFavouritePreferences(value) {
     preferences.selectedMembers = Object.fromEntries(ROLE_NAMES.map(role => {
       const members = value.selectedMembers[role];
       if (!Array.isArray(members) || members.length > 64 || members.some(member => !member ||
-          !favouriteText(member.kind, 64) || !favouriteText(member.modelId, 256) || !favouriteText(member.effortId, 128)))
+          !favouriteText(member.kind, 64) || !favouriteText(member.modelId, 256) || !favouriteText(member.effortId, 128) ||
+          !validCouncilMemberScope(member)))
         throw new Error("Project favourite contains invalid role members");
-      return [role, members.map(({ kind, modelId, effortId }) => ({ kind, modelId, effortId }))];
+      return [role, members.filter(member => member.workspace === undefined).map(member => ({
+        kind: member.kind, modelId: member.modelId, effortId: member.effortId,
+        ...(member.accessMode === undefined ? {} : councilChoiceScope(member)),
+      }))];
     }));
   }
   return preferences;

@@ -23,6 +23,7 @@ import { createAgyReadOnlyAdapter, canAgySessionSidecarRelocate, createAgySessio
 import { AGY_ROLE_ID, agyCredentialHome } from './host-agy-runtime.mjs';
 import { createIsolatedWorktree } from './host-isolated-worktree.mjs';
 import { RECONCILIATION_PROGRESS } from './host-reconciliation-progress.mjs';
+import { isSettledRetainedProviderFailure, storedClaudeUsageLimitNotice } from './host-recovery-policy.mjs';
 
 const { coreIngress, mcpIngress, observeMcpSource } = createRequire(import.meta.url)('./host-native-origin.js');
 
@@ -1872,6 +1873,7 @@ async function setupIsolatedWriterSessionFixture(t, {
   deferFirstResumeDrain = false,
   steering = false,
   wireProgram,
+  targetMode = 'isolated-worktree',
   storeFactory = createChildTaskStore,
   wrapScopes = scopes => scopes,
 } = {}) {
@@ -1897,7 +1899,10 @@ async function setupIsolatedWriterSessionFixture(t, {
   git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
   const initialHead = git(root, 'rev-parse', 'HEAD');
 
-  const rootDir = path.join(root, 'state');
+  const rootDir = targetMode === 'current-branch'
+    ? await realpath(await mkdtemp(path.join(os.tmpdir(), 'acp-current-recovery-')))
+    : path.join(root, 'state');
+  if (targetMode === 'current-branch') t.after(() => rm(rootDir, { recursive: true, force: true, maxRetries: 3 }));
   const scopes = await createTrustedHostScopeManager({ rootDir });
   assert.ok(scopes, 'this integration check requires a systemd user scope');
   const executable = await realpath(process.execPath);
@@ -1919,7 +1924,7 @@ async function setupIsolatedWriterSessionFixture(t, {
   const agentConfig = {
     kind: agentKind, modelId, effortId,
     catalogRevision: createHash('sha256').update(JSON.stringify(models)).digest('hex'),
-    runtimeRevision: 'b'.repeat(64), targetMode: 'isolated-worktree',
+    runtimeRevision: 'b'.repeat(64), targetMode,
   };
   let registry = createTrustedHostActiveRegistry();
   const transports = new Map();
@@ -1969,7 +1974,8 @@ async function setupIsolatedWriterSessionFixture(t, {
   let host = makeHost();
   const adapter = {
     kind: agentKind, label: agentKind, admission: role, readOnlyRole: role, worktreeRole: role,
-    trustedHost: true, trustedHostTargetModes: ['read-only', 'isolated-worktree'],
+    trustedHost: true, trustedHostTargetModes: ['read-only', targetMode],
+    ...(targetMode === 'current-branch' ? { nativeCurrentBranchRole: role } : {}),
     resumeReconstructedWorkspace: true,
     ...(steering ? {
       steering: true,
@@ -2061,7 +2067,13 @@ async function setupIsolatedWriterSessionFixture(t, {
       return { confirmedEmpty: true };
     },
   };
-  host.registerAgentAdapter(adapter);
+  const registerWriterAdapter = () => {
+    host.registerAgentAdapter(adapter);
+    if (targetMode === 'current-branch') host.registerCheckoutWriterProver(agentKind, async ({ checkout }) => ({
+      verified: true, writerId: 'fixture-writer', checkoutPath: root, headCommit: checkout.head,
+    }));
+  };
+  registerWriterAdapter();
   shutdownFixture = async () => {
     if (automaticResumeClock) {
       for (const transport of transports.values()) transport.close();
@@ -2142,7 +2154,7 @@ async function setupIsolatedWriterSessionFixture(t, {
       }
       await rm(path.join(rootDir, 'follow-up-queue-owner.json'), { force: true });
       host = makeHost();
-      host.registerAgentAdapter(adapter);
+      registerWriterAdapter();
       return host;
     },
     stats: () => ({ starts, resumes, prompts }),
@@ -2998,6 +3010,247 @@ test('same-scope retained failure does not fence while changed-scope retained fa
   assert.equal(changedScope.child.recoveryFence?.reason, 'IN_PROCESS_RECONCILIATION');
 });
 
+test('Claude remote-error envelope keeps explicit usage-limit evidence and the reconciliation write hold', async t => {
+  const notice = "You've hit your 5-hour limit · resets 2:50pm (Asia/Kolkata)";
+  const runEnvelopeCase = async (providerMessage, suffix, remoteCode = -32000) => {
+    const f = await setupIsolatedWriterSessionFixture(t, { agentKind: 'claude-code', modelId: 'opus', effortId: 'high' });
+    await f.commitTurn(`turn-1-${suffix}`);
+    const p1 = await f.callChatAcp(`turn-1-${suffix}`, `call-1-${suffix}`, {
+      agent_kind: 'claude-code', model_id: 'opus', effort_id: 'high',
+      target_mode: 'isolated-worktree', council_role: 'workhorse', phase_id: 'implement',
+      source_revision: f.initialHead, purpose_label: 'Envelope evidence regression',
+      write_scope: { prefixes: ['src'] }, intent_id: `intent_e1_${suffix}`,
+      message: 'Turn 1',
+    });
+    const childId = p1.json.childId;
+    assert.equal(p1.json.status, 'running');
+
+    // The provider surfaces the failure through the error envelope only; no
+    // agent text accompanies it. The prompt write still happened, so the
+    // delivery is genuinely uncertain.
+    f.setSendBehavior(async ({ onLocalWrite }) => {
+      await onLocalWrite?.({ method: 'session/prompt', completed: true, requestId: 2, observedAt: new Date().toISOString() });
+      throw Object.assign(new Error(`session/prompt failed (${remoteCode}): ${providerMessage}`), {
+        code: 'REMOTE_ERROR',
+        remoteCode,
+        failure: { code: 'REMOTE_ERROR', remoteCode, method: 'session/prompt', sessionKnown: null, replaySafe: false },
+      });
+    });
+    await f.commitTurn(`turn-2-${suffix}`);
+    const followUp = await f.callChatAcp(`turn-2-${suffix}`, `call-2-${suffix}`, {
+      agent_kind: 'claude-code', model_id: 'opus', effort_id: 'high',
+      target_mode: 'isolated-worktree', child_id: childId,
+      write_scope: { prefixes: ['src'] }, intent_id: `intent_e2_${suffix}`,
+      message: 'Follow-up turn',
+    });
+    return { f, childId, followUp, child: (await f.store.read({ childId })).child };
+  };
+
+  const evidenced = await runEnvelopeCase(notice, 'limit_1');
+  assert.equal(evidenced.followUp.json.ok, false);
+  assert.equal(evidenced.followUp.json.status, 'reconciliation-required');
+  assert.equal(evidenced.followUp.json.delivery, 'uncertain');
+  // The bounded provider notice, including its stated reset, replaces the
+  // generic fallback while the safety hold is preserved.
+  assert.equal(evidenced.followUp.json.error, notice);
+  assert.equal(evidenced.child.status, 'reconciliation-required');
+  assert.equal(evidenced.child.recoveryFence?.reason, 'IN_PROCESS_RECONCILIATION');
+  assert.equal(evidenced.child.progress?.title, notice);
+  assert.equal(evidenced.f.stats().prompts, 2);
+  assert.match(evidenced.child.lastFailure?.diagnostic?.detail ?? '', /(?:^|; )refusal=claude-usage-limit(?:;|$)/);
+  assert.equal(storedClaudeUsageLimitNotice(evidenced.child), notice);
+
+  const generic = await runEnvelopeCase('upstream unavailable', 'limit_2');
+  assert.equal(generic.followUp.json.ok, false);
+  assert.equal(generic.followUp.json.status, 'reconciliation-required');
+  assert.equal(generic.followUp.json.delivery, 'uncertain');
+  // A generic remote error is never inferred as rate limiting, and the same
+  // holds survive without any notice.
+  assert.equal(generic.followUp.json.error.includes('limit'), false);
+  assert.equal(generic.followUp.json.error.includes('resets'), false);
+  assert.equal(generic.child.lastFailure?.diagnostic?.detail?.includes('refusal=claude-usage-limit') ?? false, false);
+  assert.equal(storedClaudeUsageLimitNotice(generic.child), null);
+  assert.equal(generic.child.status, 'reconciliation-required');
+  assert.equal(generic.child.recoveryFence?.reason, 'IN_PROCESS_RECONCILIATION');
+
+  // A bare -32603 with no provider limit text keeps the same hold and is
+  // described by its bounded protocol code; no five-hour limit is inferred
+  // and the hold is never replaced by retry authority.
+  const bare = await runEnvelopeCase('internal error', 'limit_3', -32603);
+  assert.equal(bare.followUp.json.ok, false);
+  assert.equal(bare.followUp.json.status, 'reconciliation-required');
+  assert.equal(bare.followUp.json.delivery, 'uncertain');
+  assert.equal(bare.child.status, 'reconciliation-required');
+  assert.equal(bare.child.recoveryFence?.reason, 'IN_PROCESS_RECONCILIATION');
+  assert.equal(bare.f.stats().prompts, 2);
+  assert.ok(bare.followUp.json.error.includes('ACP internal error'));
+  assert.ok(bare.followUp.json.error.includes('-32603'));
+  assert.equal(bare.followUp.json.error.includes('limit'), false);
+  assert.equal(bare.followUp.json.error.includes('resets'), false);
+  // The bounded code stays exposed on the existing diagnostic route.
+  assert.match(bare.child.lastFailure?.diagnostic?.detail ?? '', /(?:^|; )rpc=-32603(?:;|$)/);
+  assert.equal(bare.child.lastFailure?.diagnostic?.detail?.includes('refusal=claude-usage-limit') ?? false, false);
+  assert.equal(storedClaudeUsageLimitNotice(bare.child), null);
+});
+
+
+// A provider-free JSON-RPC agent: usage-limit evidence arrives only in the
+// session/prompt error envelope on the wire, never in streamed text.
+const claudeLimitWireProgram = String.raw`
+const readline = require('node:readline');
+const sessionId = 'fixture-provider-session';
+const write = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
+const update = (sessionUpdate, text) => write({ method: 'session/update', params: {
+  sessionId, update: { sessionUpdate, content: { type: 'text', text } },
+} });
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  const reply = result => write({ id, result });
+  if (method === 'initialize') {
+    reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+  } else if (method === 'session/new') {
+    reply({ sessionId });
+  } else if (method === 'session/resume' && params.sessionId === sessionId) {
+    reply({});
+  } else if (method === 'session/prompt' && params.sessionId === sessionId) {
+    const text = params.prompt[0].text;
+    if (text === 'fail with explicit limit') {
+      write({ id, error: { code: -32603,
+        message: "You've hit your 5-hour limit \u00b7 resets 2:50pm (Asia/Kolkata)" } });
+    } else if (text === 'fail with bare code') {
+      write({ id, error: { code: -32603, message: 'internal error' } });
+    } else if (text === 'fail with unusable code') {
+      // A malformed code outside the int32 wire range: the envelope survives
+      // validation but exposes no usable code while retaining raw text.
+      write({ id, error: { code: 4294967296,
+        message: 'hostile provider text; never for display' } });
+    } else if (text === 'fail with schema-invalid code') {
+      // A non-integer code is not a JSON-RPC error at all.
+      write({ id, error: { code: 'BOGUS-CODE',
+        message: 'hostile provider text; never for display' } });
+    } else {
+      update('agent_message_chunk', 'Authorized reply.');
+      reply({ stopReason: 'end_turn' });
+    }
+  }
+});`;
+
+test('provider-free JSON-RPC wire failures keep validated limit evidence and hold every case identically', async t => {
+  const notice = "You've hit your 5-hour limit \u00b7 resets 2:50pm (Asia/Kolkata)";
+  const hostile = 'hostile provider text; never for display';
+  const runWireCase = async (suffix, promptText) => {
+    const f = await setupIsolatedWriterSessionFixture(t, {
+      agentKind: 'claude-code', modelId: 'opus', effortId: 'high',
+      wireProgram: claudeLimitWireProgram,
+    });
+    await f.commitTurn(`wire-1-${suffix}`);
+    const p1 = await f.callChatAcp(`wire-1-${suffix}`, `wire-call-1-${suffix}`, {
+      agent_kind: 'claude-code', model_id: 'opus', effort_id: 'high',
+      target_mode: 'isolated-worktree', council_role: 'workhorse', phase_id: 'implement',
+      source_revision: f.initialHead, purpose_label: 'Wire envelope evidence regression',
+      write_scope: { prefixes: ['src'] }, intent_id: `intent_wire1_${suffix}`,
+      message: 'Turn 1',
+    });
+    const childId = p1.json.childId;
+    assert.equal(p1.json.status, 'running');
+    // The failure arrives only as a JSON-RPC error frame: the send runs the
+    // real core prompt over stdio and reports the retained shape the real
+    // adapter uses after a provider failure, so the wire terminal's bounded
+    // failure envelope is the only failure evidence.
+    f.setSendBehavior(async (_ctx, _transport, _emit, sendWirePrompt) => {
+      const result = await sendWirePrompt();
+      return { ...result, sessionRetained: true, sessionClosed: false,
+        cleanupComplete: false, nextJobId: `job-wire-${suffix}` };
+    });
+    await f.commitTurn(`wire-2-${suffix}`);
+    const followUp = await f.callChatAcp(`wire-2-${suffix}`, `wire-call-2-${suffix}`, {
+      agent_kind: 'claude-code', model_id: 'opus', effort_id: 'high',
+      target_mode: 'isolated-worktree', child_id: childId,
+      write_scope: { prefixes: ['src'] }, intent_id: `intent_wire2_${suffix}`,
+      message: promptText,
+    });
+    const child = (await f.store.read({ childId })).child;
+    const intent = await f.ledger.readSendIntent(f.taskId, `intent_wire2_${suffix}`);
+    return { f, childId, followUp, child, intent };
+  };
+
+  const limit = await runWireCase('limit', 'fail with explicit limit');
+  const bare = await runWireCase('bare', 'fail with bare code');
+  const unusable = await runWireCase('unusable', 'fail with unusable code');
+  const invalid = await runWireCase('invalid', 'fail with schema-invalid code');
+
+  // The explicit provider notice survives the wire path as bounded evidence,
+  // with its stated reset, and becomes the visible message and progress.
+  assert.equal(limit.followUp.json.error, notice);
+  assert.equal(limit.child.progress?.title, notice);
+  assert.equal(storedClaudeUsageLimitNotice(limit.child), notice);
+  assert.match(limit.child.lastFailure?.diagnostic?.detail ?? '', /(?:^|; )refusal=claude-usage-limit(?:;|$)/);
+
+  // A bare -32603 is described only by its bounded protocol label. No limit
+  // is inferred from the code alone and no provider text is displayed.
+  assert.ok(bare.followUp.json.error.includes('ACP internal error (rpc -32603)'));
+  assert.equal(bare.followUp.json.error.includes('limit'), false);
+  assert.equal(bare.followUp.json.error.includes('resets'), false);
+  assert.equal(bare.child.progress?.title.includes('limit') ?? false, false);
+  assert.match(bare.child.lastFailure?.diagnostic?.detail ?? '', /(?:^|; )rpc=-32603(?:;|$)/);
+  assert.equal(bare.child.lastFailure?.diagnostic?.detail?.includes('refusal=claude-usage-limit') ?? false, false);
+  assert.equal(storedClaudeUsageLimitNotice(bare.child), null);
+
+  // A code-less remote failure (malformed out-of-range code) gets the fixed
+  // bounded description; the raw provider text its exception retains is
+  // never displayed and no limit is inferred.
+  assert.ok(unusable.followUp.json.error.includes('an unclassified ACP failure'));
+  assert.equal(unusable.followUp.json.error.includes(hostile), false);
+  assert.equal(unusable.followUp.json.error.includes('limit'), false);
+  assert.equal(unusable.child.progress?.title.includes(hostile), false);
+  assert.equal(unusable.child.lastFailure?.diagnostic?.detail?.includes('hostile'), false);
+  assert.equal(unusable.child.lastFailure?.diagnostic?.detail?.includes('rpc='), false);
+  assert.equal(storedClaudeUsageLimitNotice(unusable.child), null);
+
+  // A schema-invalid code is not a JSON-RPC error: the bounded protocol
+  // fault description replaces it, and the provider text is never displayed.
+  assert.match(invalid.followUp.json.error, /reason [A-Z][A-Z0-9_]+/);
+  assert.equal(invalid.followUp.json.error.includes(hostile), false);
+  assert.equal(invalid.followUp.json.error.includes('limit'), false);
+  assert.equal(invalid.child.progress?.title.includes(hostile), false);
+  assert.equal(invalid.child.lastFailure?.diagnostic?.detail?.includes('hostile'), false);
+  assert.equal(storedClaudeUsageLimitNotice(invalid.child), null);
+
+  // The three remote-error cases keep the incident diagnostic shape.
+  for (const c of [limit, bare, unusable]) {
+    const diagnostic = c.child.lastFailure?.diagnostic;
+    assert.equal(diagnostic?.outcome, 'FAILED');
+    assert.equal(diagnostic?.completeness, 'INCOMPLETE');
+    assert.equal(diagnostic?.reason, 'REMOTE_ERROR');
+    assert.equal(diagnostic?.sessionClosed, false);
+    assert.equal(diagnostic?.cleanupComplete, false);
+    assert.equal(diagnostic?.sessionRetained, true);
+    assert.match(diagnostic?.detail ?? '', /; phase=session\/prompt;/);
+    assert.match(diagnostic?.detail ?? '', /replay=unsafe/);
+  }
+
+  // Every case keeps the same holds: delivery stays uncertain, the write
+  // intent stays held, the prompt write still happened, and the retained
+  // failure is never settled evidence for a reconnect or replay.
+  for (const c of [limit, bare, unusable, invalid]) {
+    assert.equal(c.followUp.json.ok, false);
+    assert.equal(c.followUp.json.delivery, 'uncertain');
+    assert.equal(c.f.stats().prompts, 2);
+    assert.equal(c.intent?.held, true);
+    assert.equal(c.child.status, 'running');
+    assert.equal(isSettledRetainedProviderFailure(c.child.lastFailure?.diagnostic), false);
+  }
+  // The hold decisions are identical across cases; only the bounded
+  // diagnostic text differs.
+  const holds = c => ({ ok: c.followUp.json.ok, status: c.followUp.json.status,
+    delivery: c.followUp.json.delivery, prompts: c.f.stats().prompts,
+    intentHeld: c.intent?.held ?? null, intentDelivery: c.intent?.delivery ?? null,
+    childStatus: c.child.status, fence: c.child.recoveryFence?.reason ?? null });
+  assert.deepEqual(holds(bare), holds(limit));
+  assert.deepEqual(holds(unusable), holds(limit));
+  assert.deepEqual(holds(invalid), holds(limit));
+});
+
 test('normal prompt-free resume proves a stale bound scope but holds live or mismatched scope state', async t => {
   let interruptJournal = false;
   let interruptDrain = false;
@@ -3100,6 +3353,65 @@ test('normal prompt-free resume proves a stale bound scope but holds live or mis
   assert.equal(reopened.json.childId, childId);
   assert.equal(f.stats().resumes, 1);
   assert.equal(f.stats().prompts, before.prompts);
+});
+
+test('prompt-free resume reconciles a retained failed current-checkout follow-up', async t => {
+  const f = await setupIsolatedWriterSessionFixture(t, {
+    agentKind: 'claude-code', modelId: 'opus', effortId: 'high', targetMode: 'current-branch',
+  });
+  await f.commitTurn('direct-first');
+  const first = await f.callChatAcp('direct-first', 'direct-first-call', {
+    agent_kind: 'claude-code', model_id: 'opus', effort_id: 'high', target_mode: 'current-branch',
+    council_role: 'workhorse', phase_id: 'implement', source_revision: f.initialHead,
+    write_scope: { prefixes: ['src'] }, intent_id: 'direct-first-intent', message: 'First prompt',
+  });
+  assert.equal(first.raw.success, true, first.json.error);
+  const childId = first.json.childId;
+  f.setSendBehavior(async () => ({
+    turnComplete: false, sessionClosed: false, sessionRetained: true, nextJobId: 'retained-failure-job',
+    terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR' },
+  }));
+  await f.commitTurn('direct-failed');
+  const failed = await f.callChatAcp('direct-failed', 'direct-failed-call', {
+    child_id: childId, target_mode: 'current-branch', write_scope: { prefixes: ['src'] },
+    intent_id: 'direct-failed-intent', message: 'Fail after reaching the provider',
+  });
+  assert.equal(failed.raw.success, false);
+  assert.equal((await f.store.read({ childId })).child.status, 'reconciliation-required');
+  await f.recreateHost({ abandonBoundScopeForChild: childId });
+
+  await f.commitTurn('direct-prompt-refused');
+  const promptCarrying = await f.callChatAcp('direct-prompt-refused', 'direct-prompt-call', {
+    resume_child_id: childId, message: 'Must not be sent during recovery',
+  });
+  assert.equal(promptCarrying.json.code, 'resume_not_prompt_free');
+  assert.equal((await f.scopes.inspectState(childId)).state, 'bound');
+
+  execFileSync('git', ['-C', f.root, 'switch', '-q', '-c', 'other']);
+  await f.commitTurn('direct-other-branch');
+  const branchChanged = await f.callChatAcp('direct-other-branch', 'direct-branch-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(branchChanged.raw.success, false);
+  assert.equal((await f.scopes.inspectState(childId)).state, 'bound');
+  assert.equal(f.stats().resumes, 0);
+  assert.equal(f.stats().prompts, 2);
+  execFileSync('git', ['-C', f.root, 'switch', '-q', 'main']);
+
+  const file = path.join(f.root, 'src/index.js');
+  await writeFile(file, 'export const concurrentEdit = true;\n');
+  await f.commitTurn('direct-recover');
+  const preflight = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
+  assert.equal(preflight.json.child.retainedFailedResumeEligible, true);
+  assert.equal((await f.scopes.inspectState(childId)).state, 'bound');
+  const reopened = await f.callChatAcp('direct-recover', 'direct-recover-call', { resume_child_id: childId, message: '' });
+  assert.equal(reopened.raw.success, true, reopened.json.error);
+  assert.equal(reopened.json.childId, childId);
+  assert.equal(reopened.json.promptFree, true);
+  assert.equal(f.stats().resumes, 1);
+  assert.equal(f.stats().prompts, 2);
+  assert.equal(f.calls.at(-1).sessionId, f.calls[0].sessionId);
+  assert.equal(await readFile(file, 'utf8'), 'export const concurrentEdit = true;\n');
 });
 
 for (const scenario of ['positive-same-scope-fenced', 'negative-changed-scope', 'negative-unrelated-fence-after', 'negative-prompt-carrying', 'negative-output-hold']) {

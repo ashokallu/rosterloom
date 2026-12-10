@@ -645,3 +645,27 @@ test("the version 1 project favourite keeps portable access on choices and alter
     for (const directory of [root, otherRoot]) fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("distinct access choices bind council roles to the exact access, target and folder", async () => {
+  const { councilMemberSelected } = await import("./host-council-continuity.mjs");
+  const roleNames = ["investigator", "planner", "critic", "architect", "workhorse", "code-reviewer"];
+  const roles = Object.fromEntries(roleNames.map(role => [role, { quorum: 1, seats: [] }]));
+  const base = { kind: "codex-acp", modelId: "same-model", effortId: "high" };
+  const sandbox = { ...base, accessMode: "sandboxed", targetMode: "read-only" };
+  const trusted = { ...base, accessMode: "trusted-full-host", targetMode: "current-branch", projectFolder: "packages/tools" };
+  const preferences = member => ({
+    parallelAgents: Object.fromEntries(roleNames.map(role => [role, role === "workhorse" ? 1 : 0])),
+    selectedMembers: Object.fromEntries(roleNames.map(role => [role, role === "workhorse" ? [member] : []])),
+  });
+  const choices = [sandbox, trusted];
+  const ambiguous = validateActiveRoleSelection(preferences(base), roles, choices);
+  assert.equal(ambiguous.blockers.some(blocker => blocker.code === "council_role_choice_ambiguous"), true);
+  assert.equal(validateActiveRoleSelection(preferences(sandbox), roles, choices).blockers
+    .some(blocker => blocker.code === "workhorse_write_access_required"), true);
+  assert.equal(validateActiveRoleSelection(preferences(trusted), roles, choices).ok, true);
+  assert.equal(validateActiveRoleSelection(preferences(base), roles, [trusted]).ok, true);
+  assert.equal(councilMemberSelected(preferences(trusted), "workhorse", trusted), true);
+  assert.equal(councilMemberSelected(preferences(trusted), "workhorse", { ...trusted, accessMode: "sandboxed" }), false);
+  assert.equal(councilMemberSelected(preferences(trusted), "workhorse", { ...trusted, targetMode: "isolated-worktree" }), false);
+  assert.equal(councilMemberSelected(preferences(trusted), "workhorse", { ...trusted, projectFolder: "packages/other" }), false);
+});

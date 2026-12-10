@@ -22,7 +22,8 @@ const { coreIngress } = createRequire(import.meta.url)("./host-native-origin.js"
 
 const modelOptions = [
   { id: "test-model", label: "Test model",
-    effortOptions: [{ id: "high", label: "High" }, { id: "low", label: "Low" }] },
+    effortOptions: [{ id: "high", label: "High" }, { id: "low", label: "Low" },
+      { id: "max", label: "Fable Max" }, { id: "ultra", label: "Astra Ultra" }] },
   { id: "other-model", label: "Other model",
     effortOptions: [{ id: "high", label: "High" }] },
 ];
@@ -171,7 +172,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
   resumeNeedsSessionHome = true, resumeUnsupported = false, automaticResumeClock, failedTurn = null,
   hostCleanupOnly = false, failFirstOnly = false, failedReply = true, networkIsolation = false, providerProbe = null, readiness = null, discovery = null,
   fixtureKind = "test-agent", readAcpControlState, memoryReader = null, onMemoryAccess = () => {},
-  onSendMessage = null, turnControlAdapter = null, confinedRestartCleanup = null, onSessionProjectRoot = null } = {}) {
+  onSendMessage = null, turnControlAdapter = null, hostOptions = {}, confinedRestartCleanup = null, onSessionProjectRoot = null } = {}) {
   const storeFactory = storeKind === "v2" ? createChildTaskStoreV2 : createChildTaskStore;
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-resume-skeleton-"));
   const store = storeFactory({ rootDir });
@@ -238,7 +239,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
     hostStore = wrapped;
     return wrapped;
   };
-  const host = createAcpChildTaskHost({ rootDir, storeFactory: hostStoreFactory, automaticResumeClock, readAcpControlState, memoryReader });
+  const host = createAcpChildTaskHost({ rootDir, storeFactory: hostStoreFactory, automaticResumeClock, readAcpControlState, memoryReader, ...hostOptions });
   t.after(async () => { await host.shutdown(); await fs.rm(rootDir, { recursive: true, force: true }); });
   const creates = [];
   const selections = [];
@@ -336,7 +337,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
     parentTaskId = "parent", agentKind = "test-agent", targetMode = "read-only",
     target = "/workspace", projectRoot, modelId = "test-model", effortId = "high",
     childRuntimeRevision = runtimeRevision, childCatalogRevision = catalogRevision,
-    status = "failed", binding = true, worktree = null, accessMode, homeIdentity = true,
+    status = "failed", binding = true, worktree = null, accessMode, homeIdentity = true, allowedReasoningEfforts,
     councilAssignment, originTurnId, toolNetworkDisabled, deepSeekTeamwork, fastMode,
   } = {}) {
     const created = await store.create({
@@ -346,7 +347,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
       ...(deepSeekTeamwork === undefined ? {} : { deepSeekTeamwork }),
       ...(fastMode === undefined ? {} : { fastMode }),
       ...(projectRoot === undefined ? {} : { projectRoot }),
-      modelId, effortId, catalogRevision: childCatalogRevision, runtimeRevision: childRuntimeRevision,
+      modelId, effortId, allowedReasoningEfforts, catalogRevision: childCatalogRevision, runtimeRevision: childRuntimeRevision,
       actor: councilAssignment ? "codex" : "user", text: "Investigate",
       ...(councilAssignment ? { councilAssignment, originTurnId } : {}),
     });
@@ -584,9 +585,9 @@ function recoveryClock() {
   async fire() { const item = pending.shift(); assert.ok(item && !item.cancelled); await item.fn(); return item.delay; } };
 }
 
-async function sendInitial(f) {
+async function sendInitial(f, config = agentConfig) {
   const request = { conversationId: 'parent', agentKind: 'test-agent', targetMode: 'read-only',
-    agentConfig, message: 'Do the work' };
+    agentConfig: config, message: 'Do the work' };
   const grant = await f.host.commitOwnerDirectSend(request);
   assert.equal(grant.ok, true, grant.error);
   return f.host.send({ ...request, ownerDirectToken: grant.json.ownerDirectToken });
@@ -6516,3 +6517,384 @@ for (const followUp of [false, true]) {
     assert.equal(cancelled.at(-1), "job_advanced");
   });
 }
+
+const effortChoice = { ...agentConfig, allowedReasoningEfforts: [lowEffortConfig.effortId] };
+
+async function grantSessionEfforts(f, conversationId, agentConfigs, turnId = "effort-test-turn") {
+  const choice = { conversationId, agentKinds: [agentConfig.kind], agentConfigs };
+  const prepared = await f.host.prepareGrant(choice);
+  assert.equal(prepared.ok, true, prepared.error);
+  const granted = await f.host.grantCommit({ ...choice, threadId: conversationId,
+    turnId, intentId: prepared.json.intentId });
+  assert.equal(granted.ok, true, granted.error);
+}
+
+test("same-session effort changes before an idle follow-up and omission restores the saved effort", async t => {
+  const writes = [];
+  const changes = [];
+  const f = await fixture(t, {
+    onSendMessage: () => { writes.push(changes.length); },
+    turnControlAdapter: {
+      setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+        assert.equal(authorize(), true);
+        changes.push({ sessionId, effortId });
+        return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId ?? agentConfig.effortId };
+      },
+    },
+  });
+  const started = await sendInitial(f, effortChoice);
+  assert.equal(started.ok, true, started.error);
+  const bound = (await f.store.read({ childId: started.json.childId })).child;
+  const scope = { conversationId: bound.parentTaskId, childId: bound.childId };
+  await grantSessionEfforts(f, scope.conversationId, [effortChoice]);
+  const changed = await f.host.sendGrantedFollowUp({ ...scope, message: "Use the authorized effort.",
+    sessionEffortId: lowEffortConfig.effortId, idempotencyKey: "set-effort" });
+  assert.equal(changed.ok, true, changed.error);
+  assert.equal(changed.json.observedEffortId, lowEffortConfig.effortId);
+  assert.equal(changes[0].sessionId === bound.binding.sessionId, true);
+  assert.equal((await f.store.read({ childId: bound.childId })).child.binding.sessionId === bound.binding.sessionId, true);
+  const omitted = await f.host.sendGrantedFollowUp({ ...scope, message: "Use the original effort.", idempotencyKey: "omit-effort" });
+  assert.equal(omitted.ok, true, omitted.error);
+  assert.equal(omitted.json.observedEffortId, agentConfig.effortId);
+  assert.deepEqual(changes.map(({ effortId }) => effortId), [lowEffortConfig.effortId, null]);
+  assert.deepEqual(writes, [0, 1, 2]);
+  assert.equal(f.creates.length, 1);
+});
+
+test("same-session effort on prompt-free resume uses the reopened provider session", async t => {
+  const changes = [];
+  const f = await fixture(t, { turnControlAdapter: {
+    setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+      assert.equal(authorize(), true);
+      changes.push({ sessionId, effortId });
+      return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+    },
+  } });
+  const childId = await f.seedPrior({ allowedReasoningEfforts: effortChoice.allowedReasoningEfforts });
+  const prior = (await f.store.read({ childId })).child;
+  await grantSessionEfforts(f, prior.parentTaskId, [effortChoice]);
+  const reopened = await f.attemptResume({ resumeChildId: childId, message: "", sessionEffortId: lowEffortConfig.effortId });
+  assert.equal(reopened.ok, true, reopened.error);
+  assert.equal(reopened.json.promptFree, true);
+  assert.equal(reopened.json.observedEffortId, lowEffortConfig.effortId);
+  const after = (await f.store.read({ childId })).child;
+  assert.equal(after.binding.sessionId === prior.binding.sessionId, true);
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].sessionId === prior.binding.sessionId, true);
+  assert.equal(f.resumeCalls.length, 1);
+  assert.equal(f.prompts.length, 0);
+});
+
+for (const scenario of ["ungranted", "different-access", "legacy", "max", "ultra", "unsupported", "unconfirmed"]) {
+  test(`same-session effort refuses ${scenario} changes before a prompt`, async t => {
+    let setterCalls = 0;
+    const f = await fixture(t, { networkIsolation: true, turnControlAdapter: {
+      setSessionEffort: async () => {
+        setterCalls += 1;
+        return { outcome: scenario };
+      },
+    } });
+    const started = await sendInitial(f, scenario === "legacy" ? agentConfig : effortChoice);
+    assert.equal(started.ok, true, started.error);
+    const child = (await f.store.read({ childId: started.json.childId })).child;
+    const scope = { conversationId: child.parentTaskId, childId: child.childId };
+    const grant = scenario === "different-access"
+      ? { ...effortChoice, toolNetworkDisabled: true, allowedReasoningEfforts: ["low", "max"] }
+      : effortChoice;
+    await grantSessionEfforts(f, scope.conversationId, [scenario === "ungranted" ? agentConfig : grant]);
+    const result = await f.host.sendGrantedFollowUp({ ...scope, message: "Do not dispatch this prompt.",
+      sessionEffortId: ["max", "ultra"].includes(scenario) ? scenario : lowEffortConfig.effortId, idempotencyKey: "refuse-effort" });
+    assert.equal(result.ok, false);
+    assert.equal(result.delivery, "not-dispatched");
+    const preflightRefused = !["unsupported", "unconfirmed"].includes(scenario);
+    assert.equal(setterCalls, preflightRefused ? 0 : 1);
+    assert.equal(result.code, preflightRefused ? "session_effort_not_granted" : `session_effort_${scenario}`);
+    assert.equal(f.prompts.length, 1);
+    if (scenario === "unconfirmed") {
+      const next = await f.host.sendGrantedFollowUp({ ...scope, message: "This is also held.", idempotencyKey: "held-effort" });
+      assert.equal(next.ok, false);
+      assert.equal(f.prompts.length, 1);
+    }
+  });
+}
+
+test("same-session effort is reachable through the orchestrator send entry point", async t => {
+  let observedSessionId;
+  const f = await fixture(t, { turnControlAdapter: {
+    setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+      assert.equal(authorize(), true);
+      observedSessionId = sessionId;
+      return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+    },
+  } });
+  const started = await sendInitial(f, effortChoice);
+  assert.equal(started.ok, true, started.error);
+  const child = (await f.store.read({ childId: started.json.childId })).child;
+  const conversationId = child.parentTaskId;
+  await grantSessionEfforts(f, conversationId, [effortChoice]);
+  const sent = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "effort-test-turn", sourceHostId: "local", sourceCallId: "effort-test-call",
+    agentKind: agentConfig.kind, childId: child.childId, message: "Use the explicit effort.",
+    sessionEffortId: lowEffortConfig.effortId });
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal(sent.json.observedEffortId, lowEffortConfig.effortId);
+  assert.equal(observedSessionId === child.binding.sessionId, true);
+  assert.equal(f.creates.length, 1);
+  assert.equal(f.prompts.length, 2);
+});
+
+test("reasoning effort allowlist validates grants and reports the starting effort for old selections", async t => {
+  const f = await fixture(t, { turnControlAdapter: { setSessionEffort: async () => {
+    assert.fail("grant validation must finish before contacting the session setter");
+  } } });
+  const started = await sendInitial(f);
+  assert.equal(started.ok, true, started.error);
+  const child = (await f.store.read({ childId: started.json.childId })).child;
+  const conversationId = child.parentTaskId;
+  for (const allowedReasoningEfforts of [["not-advertised"], ["low", "low"]]) {
+    const prepared = await f.host.prepareGrant({ conversationId, agentKinds: [agentConfig.kind],
+      agentConfigs: [{ ...agentConfig, allowedReasoningEfforts }] });
+    assert.equal(prepared.ok, false);
+  }
+  await grantSessionEfforts(f, conversationId, [agentConfig]);
+  const grant = await f.host.codexGrant({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "effort-test-turn", sourceHostId: "local" });
+  assert.equal(grant.ok, true, grant.error);
+  assert.deepEqual(grant.json.agents[0].allowedReasoningEfforts, [agentConfig.effortId]);
+});
+
+test("reasoning effort allowlist keeps two same-model access choices separate", async t => {
+  const applied = [];
+  const f = await fixture(t, { networkIsolation: true, turnControlAdapter: {
+    setSessionEffort: async ({ childId, sessionId, jobId, effortId, authorize }) => {
+      assert.equal(authorize(), true);
+      applied.push({ childId, effortId });
+      return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+    },
+  } });
+  const networkOff = { ...agentConfig, toolNetworkDisabled: true, allowedReasoningEfforts: ["max"] };
+  const ordinary = await sendInitial(f, effortChoice);
+  const restricted = await sendInitial(f, networkOff);
+  assert.equal(ordinary.ok, true, ordinary.error);
+  assert.equal(restricted.ok, true, restricted.error);
+  const first = (await f.store.read({ childId: ordinary.json.childId })).child;
+  const second = (await f.store.read({ childId: restricted.json.childId })).child;
+  assert.equal(first.modelId === second.modelId && first.effortId === second.effortId, true);
+  assert.equal(first.toolNetworkDisabled !== second.toolNetworkDisabled, true);
+  const conversationId = first.parentTaskId;
+  await grantSessionEfforts(f, conversationId, [networkOff]);
+  const blocked = await f.host.sendGrantedFollowUp({ conversationId, childId: first.childId, message: "Do not send.",
+    sessionEffortId: "max", idempotencyKey: "other-access" });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.delivery, "not-dispatched");
+  const permitted = await f.host.sendGrantedFollowUp({ conversationId, childId: second.childId, message: "Send to this choice.",
+    sessionEffortId: "max", idempotencyKey: "exact-access" });
+  assert.equal(permitted.ok, true, permitted.error);
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].childId === second.childId, true);
+  assert.equal(applied[0].effortId, "max");
+});
+
+async function sendFirstWithEffort(f, effortId) {
+  const saved = await f.seedPrior();
+  const conversationId = (await f.store.read({ childId: saved })).child.parentTaskId;
+  await grantSessionEfforts(f, conversationId, [effortChoice]);
+  return f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "effort-test-turn", sourceHostId: "local", sourceCallId: "first-effort-call",
+    agentKind: agentConfig.kind, modelId: agentConfig.modelId, effortId: agentConfig.effortId,
+    sessionEffortId: effortId, targetMode: "read-only", message: "First prompt.", label: "First effort" });
+}
+
+test("same-session effort verifies the override before the first wire prompt", async t => {
+  const events = [];
+  let configured;
+  const f = await fixture(t, {
+    onSendMessage: args => {
+      assert.equal(configured?.sessionId === args.sessionId, true);
+      assert.equal(configured?.effortId, lowEffortConfig.effortId);
+      events.push("prompt");
+    },
+    turnControlAdapter: { setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+      assert.equal(authorize(), true);
+      configured = { sessionId, effortId };
+      events.push("effort");
+      return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+    } },
+  });
+  const sent = await sendFirstWithEffort(f, lowEffortConfig.effortId);
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal(sent.json.observedEffortId, lowEffortConfig.effortId);
+  assert.deepEqual(events, ["effort", "prompt"]);
+  assert.equal(f.creates.length, 1);
+  assert.equal(f.selections[0].effortId, agentConfig.effortId);
+});
+
+test("same-session effort refuses a disallowed initial override before adapter contact", async t => {
+  const f = await fixture(t, { turnControlAdapter: { setSessionEffort: async () => {
+    assert.fail("an unchecked effort cannot reach the setter");
+  } } });
+  const refused = await sendFirstWithEffort(f, "max");
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "session_effort_not_granted");
+  assert.equal(refused.delivery, "not-dispatched");
+  assert.equal(f.creates.length, 0);
+  assert.equal(f.prompts.length, 0);
+});
+
+for (const grantChange of ["none", "revoked", "replaced"]) {
+  test(`same-session effort preserves a resumed next prompt with grant state ${grantChange}`, async t => {
+    const applied = [];
+    const atPrompt = [];
+    let configured;
+    const f = await fixture(t, {
+      onSendMessage: args => {
+        assert.equal(configured?.sessionId === args.sessionId, true);
+        atPrompt.push(configured.effortId);
+      },
+      turnControlAdapter: { setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+        assert.equal(authorize(), true);
+        configured = { sessionId, effortId: effortId ?? agentConfig.effortId };
+        applied.push(configured.effortId);
+        return { outcome: "confirmed", sessionId, jobId, observedEffortId: configured.effortId };
+      } },
+    });
+    const childId = await f.seedPrior({ allowedReasoningEfforts: effortChoice.allowedReasoningEfforts });
+    const prior = (await f.store.read({ childId })).child;
+    const conversationId = prior.parentTaskId;
+    await grantSessionEfforts(f, conversationId, [effortChoice]);
+    const reopened = await f.attemptResume({ resumeChildId: childId, message: "",
+      sessionEffortId: lowEffortConfig.effortId });
+    assert.equal(reopened.ok, true, reopened.error);
+    assert.equal(f.prompts.length, 0);
+    if (grantChange === "revoked")
+      await f.host.revokeGrant({ conversationId, threadId: conversationId, turnId: "effort-test-turn" });
+    if (grantChange === "replaced")
+      await grantSessionEfforts(f, conversationId, [effortChoice], "effort-replacement-turn");
+    const sent = await f.host.sendGrantedFollowUp({ conversationId, childId, message: "Next prompt.",
+      idempotencyKey: "after-effort-resume" });
+    if (grantChange === "none") {
+      assert.equal(sent.ok, true, sent.error);
+      assert.equal(sent.json.observedEffortId, lowEffortConfig.effortId);
+      assert.deepEqual(atPrompt, [lowEffortConfig.effortId]);
+      assert.equal(f.prompts.length, 1);
+    } else {
+      assert.equal(sent.ok, false);
+      assert.equal(sent.delivery, "not-dispatched");
+      assert.equal(f.prompts.length, 0);
+    }
+    assert.deepEqual(applied, [lowEffortConfig.effortId]);
+    const current = (await f.store.read({ childId })).child;
+    assert.equal(current.binding.sessionId === prior.binding.sessionId, true);
+    if (grantChange === "none") {
+      const subsequent = await f.host.sendGrantedFollowUp({ conversationId, childId, message: "Later prompt.",
+        idempotencyKey: "after-resume-effort-consumed" });
+      assert.equal(subsequent.ok, true, subsequent.error);
+      assert.deepEqual(atPrompt, [lowEffortConfig.effortId, agentConfig.effortId]);
+    }
+    if (grantChange === "replaced") {
+      const explicit = await f.host.sendGrantedFollowUp({ conversationId, childId, message: "Use the starting effort.",
+        sessionEffortId: agentConfig.effortId, idempotencyKey: "explicit-after-grant-change" });
+      assert.equal(explicit.ok, true, explicit.error);
+      assert.deepEqual(atPrompt, [agentConfig.effortId]);
+    }
+  });
+}
+
+test("same-session effort does not carry a pending resume choice onto another connection", async t => {
+  const f = await fixture(t, { turnControlAdapter: {
+    setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+      assert.equal(authorize(), true);
+      return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+    },
+  } });
+  const childId = await f.seedPrior({ allowedReasoningEfforts: effortChoice.allowedReasoningEfforts });
+  const { parentTaskId: conversationId } = (await f.store.read({ childId })).child;
+  await grantSessionEfforts(f, conversationId, [effortChoice]);
+  const reopened = await f.attemptResume({ resumeChildId: childId, message: "",
+    sessionEffortId: lowEffortConfig.effortId });
+  assert.equal(reopened.ok, true, reopened.error);
+  const closed = await f.host.cancel({ conversationId, childId });
+  assert.equal(closed.ok, true, closed.error);
+  const implicit = await f.attemptResume({ resumeChildId: childId, message: "" });
+  assert.equal(implicit.ok, false);
+  assert.equal(implicit.code, "session_effort_not_granted");
+  assert.equal(implicit.delivery, "not-dispatched");
+  assert.equal(f.resumeCalls.length, 1);
+  assert.equal(f.prompts.length, 0);
+});
+
+test("distinct access choices grant separately and dispatch only their own reasoning efforts", async t => {
+  const trustedHostRoutes = createTrustedHostRoutes();
+  const routeId = "test-agent-trusted-host";
+  const runtimeDigest = "d".repeat(64);
+  trustedHostRoutes.register(agentConfig.kind, {
+    routeId, runtimeDigest, runtimeDescriptor: { runtimeDigest }, accessModes: ["trusted-full-host"], launchReady: true,
+  });
+  const configured = [];
+  const f = await fixture(t, {
+    hostOptions: { trustedHostRoutes, isTrustedHostRouteCurrent: async (_kind, route) => route.runtimeDigest === runtimeDigest },
+    turnControlAdapter: {
+      trustedHost: true,
+      setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+        assert.equal(authorize(), true);
+        configured.push(effortId);
+        return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+      },
+    },
+  });
+  const priorId = await f.seedPrior();
+  const prior = (await f.store.read({ childId: priorId })).child;
+  const conversationId = prior.parentTaskId;
+  const sandboxed = { ...agentConfig, accessMode: "sandboxed", allowedReasoningEfforts: ["low"] };
+  const trusted = { ...agentConfig, accessMode: "trusted-full-host", allowedReasoningEfforts: ["max"] };
+  const trustedHosts = [{ agentKind: agentConfig.kind, modelId: agentConfig.modelId, effortId: agentConfig.effortId,
+    accessMode: "trusted-full-host", routeId }];
+  const choice = { conversationId, projectRoot: f.rootDir, agentKinds: [agentConfig.kind], trustedHosts };
+  for (const accessMode of ["sandboxed", "ordinary"]) {
+    const contradictory = await f.host.prepareGrant({ ...choice, agentConfigs: [{ ...sandboxed, accessMode }] });
+    assert.equal(contradictory.ok, false);
+  }
+  const duplicate = await f.host.prepareGrant({ ...choice, trustedHosts: [], agentConfigs: [sandboxed, { ...sandboxed }] });
+  assert.equal(duplicate.ok, false);
+  const tuple = ({ kind, modelId, effortId }) => ({ kind, modelId, effortId });
+  const selection = { ...choice, agentConfigs: [sandboxed, trusted, otherModelConfig],
+    selectionGroups: [{ id: "sandbox-fallback", members: [tuple(sandboxed), tuple(otherModelConfig)] }] };
+  const prepared = await f.host.prepareGrant(selection);
+  assert.equal(prepared.ok, true, prepared.error);
+  const turnId = "distinct-choice-effort-turn";
+  const committed = await f.host.grantCommit({ ...selection, threadId: conversationId, turnId,
+    intentId: prepared.json.intentId });
+  assert.equal(committed.ok, true, committed.error);
+  const source = { conversationId, sourceThreadId: conversationId, sourceTurnId: turnId, sourceHostId: "local",
+    agentKind: agentConfig.kind, modelId: agentConfig.modelId, effortId: agentConfig.effortId,
+    targetMode: "read-only", message: "Combined effort and access choice.", label: "Combined choice" };
+  const grant = await f.host.codexGrant(source);
+  assert.equal(grant.ok, true, grant.error);
+  const granted = Object.fromEntries(grant.json.agents.filter(choice => choice.modelId === agentConfig.modelId)
+    .map(choice => [choice.accessMode, choice.allowedReasoningEfforts]));
+  assert.deepEqual(granted, { ordinary: ["high", "low"], "trusted-full-host": ["high", "max"] });
+  const ambiguous = await f.host.codexSend({ ...source, sourceCallId: "select-access-ambiguity" });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.code, "grant_tuple_ambiguous");
+  const denied = await f.host.codexSend({ ...source, sourceCallId: "select-unchecked-effort",
+    accessMode: "sandboxed", sessionEffortId: "max" });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, "session_effort_not_granted");
+  assert.equal(f.creates.length, 0);
+  const allowed = await f.host.codexSend({ ...source, sourceCallId: "select-allowed-effort",
+    accessMode: "sandboxed", sessionEffortId: "low" });
+  assert.equal(allowed.ok, true, allowed.error);
+  assert.equal(allowed.json.observedEffortId, "low");
+  assert.deepEqual(configured, ["low"]);
+  assert.equal(f.creates.length, 1);
+  assert.equal(f.prompts.length, 1);
+  const child = (await f.store.read({ childId: allowed.json.childId })).child;
+  assert.equal(child.accessMode, undefined);
+  assert.deepEqual(child.allowedReasoningEfforts, ["low"]);
+  const wrongAccess = await f.host.codexSend({ ...source, sourceCallId: "wrong-retained-access",
+    childId: child.childId, accessMode: "trusted-full-host" });
+  assert.equal(wrongAccess.ok, false);
+  assert.equal(wrongAccess.code, "process_access_mismatch");
+  assert.equal(wrongAccess.delivery, "not-dispatched");
+  assert.equal(f.prompts.length, 1);
+});

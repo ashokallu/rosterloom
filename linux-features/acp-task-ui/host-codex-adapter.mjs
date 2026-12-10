@@ -1,5 +1,6 @@
 // Codex ACP adapter. Runtime readiness and selected target access
 // remain separate host decisions; this module's presence alone admits neither.
+import { createSessionEffortSetter } from "./host-agent-config.mjs";
 import { validAcpMemoryToolArgs } from './host-memory-access.mjs';
 import { isCodexSessionInUse, markCodexResumeScope } from './host-catalog-lease.mjs';
 import { createHash, randomUUID } from "node:crypto";
@@ -241,6 +242,9 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
     import(pathToFileURL(path.join(coreDir, "codex-notification-transport.mjs")).href),
   ]);
   const sessions = new Map();
+  const setSessionEffort = createSessionEffortSetter(sessions, session => ({
+    id: session.effortConfigId, defaultValue: session.effortId,
+  }));
   const ownedTransports = new Set();
   const pendingLaunches = new Set();
   const openingProfileHomes = new Set();
@@ -955,7 +959,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
         if (!proof) throw new Error("Codex ACP runtime changed before prompt");
         const observed = session.core.observe(jobId);
         if (!exactSelected(observed, session.modelConfigId, session.modelId) ||
-            !exactSelected(observed, session.effortConfigId, session.effortId) ||
+            !exactSelected(observed, session.effortConfigId, session.promptEffort?.value ?? session.effortId) ||
             !exactSelected(observed, session.modeConfigId, session.modeValue) ||
             (session.fastModeConfigId != null && !exactSelected(observed, session.fastModeConfigId, session.fastModeId))) {
           throw new Error("Codex ACP model, effort, or mode changed before prompt");
@@ -976,7 +980,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
           });
         }
         if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
-        session.active = session.core.prompt(jobId, text, { allowSilentCompact: true });
+        session.active = session.core.prompt(jobId, text, { allowSilentCompact: true, expectedEffort: session.promptEffort });
         const terminal = await session.active;
         const originalTerminalJson = JSON.stringify(terminal);
         session.active = null;
@@ -1246,5 +1250,5 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       ? ["read-only", "isolated-worktree", "current-branch"] : [],
     preparedInputs: true,
     readOnlyRole: runtimeRole, readinessCheck, discoverModelOptions, resolveTarget,
-    createSession, resumeSession, forkSession, listNativeSessions, sendMessage, turnControls, steerMessage, cancelTurn, cancel, shutdown });
+    createSession, resumeSession, forkSession, listNativeSessions, sendMessage, setSessionEffort, turnControls, steerMessage, cancelTurn, cancel, shutdown });
 }

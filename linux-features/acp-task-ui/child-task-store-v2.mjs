@@ -34,7 +34,7 @@ const MAX_SCOPE_GATES = 128;
 const GATE_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const CONTRACT_KINDS = ['dispatch-operation', 'input-manifest', 'result-edition', 'target-binding', 'release-record'];
 const metadataKeys = ['childId','parentTaskId','agentKind','targetMode','accessMode','trustedHostRouteId','target','projectRoot','label','assignmentSummary',
-  'reopenedFromChildId','originTurnId','statusTurnIds','restartStampTurnId','modelId','effortId','catalogRevision','runtimeRevision','admissionRevision','toolNetworkDisabled','deepSeekTeamwork','fastMode',
+  'reopenedFromChildId','originTurnId','statusTurnIds','restartStampTurnId','modelId','effortId','allowedReasoningEfforts','catalogRevision','runtimeRevision','admissionRevision','toolNetworkDisabled','deepSeekTeamwork','fastMode',
   'continuity','progress','branch','readOnlyBranch','currentCheckout','assignedWorkspace','projectFolder','outputFolder','worktree','status','binding','resumeState','retiredResumeAttemptId','autoBoundResumeKey','resumeOpened','resumeTurnIds','usageUsd','usageSource','usageObservedAt','usageTokens','usageSpeed','usageLive','messageTiming'];
 const projectedOutput = (output) => {
   if (!output || output.pending === undefined) return output;
@@ -741,7 +741,11 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
           ? recovery.bindingDigest === null
           : /^[a-f0-9]{64}$/u.test(recovery?.bindingDigest ?? '');
         if (!recovery || recovery.schema !== 1 || !bindingValid ||
-            !/^[a-f0-9]{64}$/u.test(recovery.scopeDigest ?? '') || body.meta?.status !== 'failed')
+            !/^[a-f0-9]{64}$/u.test(recovery.scopeDigest ?? '') ||
+            ((recovery.checkoutInventoryDigest !== undefined || recovery.checkoutScopeOperation !== undefined) &&
+              (body.meta?.targetMode !== 'current-branch' || !/^[a-f0-9]{64}$/u.test(recovery.checkoutInventoryDigest ?? '') ||
+                !validScopeOperation(recovery.checkoutScopeOperation))) ||
+            body.meta?.status !== 'failed')
           throw journalError('STORE_CORRUPT', 'Invalid trusted-host scope recovery');
         state.recoveryFence = undefined;
       }
@@ -1331,7 +1335,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         record.resumeState === undefined &&
         (record.status === previous.record.resumeState?.previousStatus ||
           (options?.settleResumeForReplacement === options.restoreRebaseline && record.status === 'failed'));
-      for (const key of ['parentTaskId','agentKind','targetMode','projectRoot','currentCheckout','modelId','effortId','originTurnId','toolNetworkDisabled','deepSeekTeamwork','fastMode','trustedHostRouteId']) {
+      for (const key of ['parentTaskId','agentKind','targetMode','projectRoot','currentCheckout','modelId','effortId','allowedReasoningEfforts','originTurnId','toolNetworkDisabled','deepSeekTeamwork','fastMode','trustedHostRouteId']) {
         if (JSON.stringify(previous.record[key]) === JSON.stringify(record[key])) continue;
         // Same-session reauthorization/rebaseline: allow currentCheckout and
         // projectRoot to be replaced in the same journal entry as the resume
@@ -2716,9 +2720,17 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     if (scopeOperation === undefined && state.record.targetMode !== 'current-branch') return null;
     const later = [];
     let anchor = null;
+    let checkoutSettlement = null;
     for await (const { body } of scopeProofFrames(childId, state)) {
+      if (allowHeldResponseObserved && scopeOperation === undefined && later.length === 0 &&
+          checkoutSettlement === null && body.hostScopeRecovery?.checkoutScopeOperation != null)
+        checkoutSettlement = body.hostScopeRecovery.checkoutScopeOperation;
       if (body.kind !== 'dispatch-operation') continue;
       const operation = boundDispatchOperation(state, body);
+      if (later.length === 0 && checkoutSettlement !== null && operation.state === 'held' &&
+          sameScopeOperation(operation, checkoutSettlement) &&
+          await scopeProofHeadMatches({ childId, head: state.head }))
+        return { operation, refusals: [], head: state.head, heldCheckoutReconciled: true };
       if (operation.state === 'settled' &&
           (scopeOperation === undefined || sameScopeOperation(operation, scopeOperation))) {
         anchor = operation;
@@ -3048,7 +3060,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   // An authenticated scope receipt proves only process cleanup for the exact
   // saved connection. Keep uncertain delivery and partial output in history;
   // this transition does not send or replay any prompt.
-  api.settleTrustedHostScope = locked(async ({ childId, parentTaskId, expectedHistoryHead, proof, manualRecoveryPromptId, provenNotDispatchedPromptIds, retainedSameScopeVerified = false, allowUnbound = false, boundStartupResume = false }) => {
+  api.settleTrustedHostScope = locked(async ({ childId, parentTaskId, expectedHistoryHead, proof, manualRecoveryPromptId, provenNotDispatchedPromptIds, retainedSameScopeVerified = false, currentCheckoutRecovery = null, allowUnbound = false, boundStartupResume = false }) => {
     requireId(childId, 'childId');
     const notDispatchedSet = validateProvenNotDispatchedPromptIds(provenNotDispatchedPromptIds);
     const unboundSettlement = allowUnbound === true && proof?.bindingDigest === null;
@@ -3090,8 +3102,15 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       state.failure?.diagnostic?.sessionRetained !== true &&
       state.failure?.diagnostic?.outputInvalidated !== true &&
       settlementDelivery === 'not-dispatched';
+    const checkoutReconciled = record.targetMode === 'current-branch' && !unboundSettlement &&
+      retainedSameScopeVerified === true && retainedFailureFence && matchedPrompt && settlementDelivery === 'observed' &&
+      record.currentCheckout != null && currentCheckoutRecovery != null &&
+      JSON.stringify(currentCheckoutRecovery.checkout) === JSON.stringify(record.currentCheckout) &&
+      validScopeOperation(currentCheckoutRecovery.operation) &&
+      currentCheckoutRecovery.operation.promptMessageId === manualRecoveryPromptId &&
+      /^[a-f0-9]{64}$/u.test(currentCheckoutRecovery.inventoryDigest ?? '');
     if (record.targetMode === 'current-branch' && record.checkoutWriteEffectsReconciled !== true &&
-        settlementDelivery !== 'not-dispatched')
+        settlementDelivery !== 'not-dispatched' && !checkoutReconciled)
       throw journalError('CHECKOUT_WRITE_EFFECTS_UNRECONCILED',
         'Current-branch checkout write effects are not reconciled');
     const settledUnboundPrePrompt = Boolean(
@@ -3133,6 +3152,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         observedAt: new Date().toISOString() } }, messages: [], activity: [],
       hostScopeRecovery: { schema: 1, bindingDigest: unboundSettlement ? null : proof.bindingDigest,
         ...(unboundSettlement ? { unbound: true } : {}),
+        ...(checkoutReconciled ? { checkoutInventoryDigest: currentCheckoutRecovery.inventoryDigest,
+          checkoutScopeOperation: currentCheckoutRecovery.operation } : {}),
         scopeDigest: digest(JSON.stringify([proof.unit, proof.invocationId, proof.bootId, proof.controlGroup])) } };
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });

@@ -5,6 +5,7 @@ import { AcpControlCore, withAcpStartupProfiler } from "./core.mjs";
 import { createInMemoryTransportPair } from "./in-memory-transport.mjs";
 import { ScriptedAgent } from "./lab/scripted-agent.mjs";
 import { rpcNotification } from "./protocol-v1.mjs";
+import { createSessionEffortSetter } from "../../linux-features/acp-task-ui/host-agent-config.mjs";
 
 const clock = {
   schedule(callback, delayMs) {
@@ -445,4 +446,53 @@ test("an explicitly smaller evidence bound still refuses continuation", async ()
   await core.release(job.jobId);
   core.shutdown();
   agent.assertHealthy();
+});
+
+test("same-session effort drift before prompt prevents a wire write", async () => {
+  const pair = createInMemoryTransportPair();
+  const configOptions = currentValue => [{
+    id: "effort", type: "select", name: "Effort", category: "thought_level", currentValue,
+    options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }],
+  }];
+  const sessionId = "effort-core-fixture";
+  let promptWrites = 0;
+  const agent = new ScriptedAgent(pair.agent, { handlers: {
+    "session/new": (frame, peer) => peer.sendResult(frame.id, { sessionId, configOptions: configOptions("high") }),
+    "session/set_config_option": (frame, peer) => {
+      assert.equal(frame.params.sessionId === sessionId, true);
+      peer.sendResult(frame.id, { configOptions: configOptions(frame.params.value) });
+    },
+    "session/prompt": (frame, peer) => {
+      promptWrites += 1;
+      peer.sendResult(frame.id, { stopReason: "end_turn" });
+    },
+  } });
+  const core = new AcpControlCore({ transport: pair.client, clock,
+    connectionId: "effort-core-connection", coreInstanceId: "effort-core-instance" });
+  let job;
+  try {
+    await core.initialize();
+    job = await core.createSession({ cwd: "/workspace" });
+    const childId = "effort-core-child";
+    const session = { core, sessionId: job.sessionId, jobId: job.jobId };
+    const setSessionEffort = createSessionEffortSetter(new Map([[childId, session]]),
+      () => ({ id: "effort", defaultValue: "high" }));
+    const result = await setSessionEffort({ childId, sessionId: job.sessionId, jobId: job.jobId,
+      effortId: "low", authorize: () => true });
+    assert.equal(result.outcome, "confirmed");
+    assert.equal(result.sessionId === job.sessionId, true);
+    assert.equal(core.observe(job.jobId).configSelections[0].currentValue, "low");
+
+    agent.sendNotification("session/update", { sessionId, update: {
+      sessionUpdate: "config_option_update", configOptions: configOptions("high"),
+    } });
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(core.prompt(job.jobId, "Should remain local.", { expectedEffort: session.promptEffort }),
+      { code: "PROMPT_PRE_WRITE_REFUSED" });
+    assert.equal(promptWrites, 0);
+    assert.equal(core.observe(job.jobId).phase, "BOUND");
+  } finally {
+    if (job) await core.release(job.jobId);
+    core.shutdown();
+  }
 });

@@ -2,6 +2,7 @@
 
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
 const { escapeRegExp } = require("../../scripts/patches/lib/minified-js.js");
+const { patchRemoteConnectionsLoader } = require("../../scripts/patches/lib/remote-connections-loader.js");
 
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 
@@ -33,6 +34,16 @@ function boundRemoteConnectionsGate(source) {
 }
 
 function applyRemoteConnectionsVisibilityPatch(source) {
+  const loaderPatch = patchRemoteConnectionsLoader(source);
+  if (loaderPatch === null) {
+    recordStrategy("remote-connections-visibility", "none");
+    warn("Could not find remote connections Statsig gate", "remote control UI remote connections visibility patch");
+    return source;
+  }
+  if (loaderPatch != null) {
+    recordStrategy("remote-connections-visibility", loaderPatch === source ? "already-applied" : "upstream");
+    return loaderPatch;
+  }
   const bound = boundRemoteConnectionsGate(source);
   if (bound) {
     recordStrategy("remote-connections-visibility", bound.patched ? "already-applied" : "upstream");
@@ -169,7 +180,7 @@ module.exports = {
       order: 20500,
       ciPolicy: "optional",
       assetNeedles: ['"4114442250"', '"features.remote_connections"'],
-      assetMatch: source => boundRemoteConnectionsGate(source) != null ||
+      assetMatch: source => patchRemoteConnectionsLoader(source) != null || boundRemoteConnectionsGate(source) != null ||
         [...source.matchAll(REMOTE_CONNECTIONS_GATE_PATTERN)].length > 0 || source.includes(PATCHED_REMOTE_CONNECTIONS_GATE),
       allowMultipleAssets: true,
       missingDescription: "remote connection visibility bundle",

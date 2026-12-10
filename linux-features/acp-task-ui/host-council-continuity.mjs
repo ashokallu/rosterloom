@@ -1,3 +1,4 @@
+import { councilMemberMatches } from "./host-council-defaults.mjs";
 import {classifyDeclaredCouncil} from "./host-council-demand.mjs";
 import { classifyDeliveryProof, isOutputInvalidatedFailure, isPreWritePromptRefusalFailure,
   latestSubmittedPrompt } from "./host-recovery-policy.mjs";
@@ -43,8 +44,7 @@ export function purposeLabelRole(label) {
 // list holds that role; it never turns a populated council into Main work.
 export function councilMemberSelected(preferences, role, config) {
   return preferences?.selectedMembers === undefined ||
-    (Array.isArray(preferences.selectedMembers?.[role]) && preferences.selectedMembers[role].some(member =>
-      member.kind === config?.kind && member.modelId === config?.modelId && member.effortId === config?.effortId));
+    (Array.isArray(preferences.selectedMembers?.[role]) && preferences.selectedMembers[role].some(member => councilMemberMatches(member, config)));
 }
 
 export function evaluateOwnerRoleIntent({ role = undefined, preferences = null, label = null, config = null,
@@ -62,8 +62,7 @@ export function evaluateOwnerRoleIntent({ role = undefined, preferences = null, 
     // role still cannot be bypassed by omitting the role.
     const members = preferences?.selectedMembers ?? legacyRoleMembers;
     const memberOfOwnedRole = members && [...intent.enabledRoles, ...(intent.mainRoles ?? [])].some(role =>
-      Array.isArray(members[role]) && members[role].some(member => member.kind === config?.kind &&
-        member.modelId === config?.modelId && member.effortId === config?.effortId));
+      Array.isArray(members[role]) && members[role].some(member => councilMemberMatches(member, config)));
     if (config && members && intent.mode === "roles-enabled" &&
         memberOfOwnedRole) {
       return { ok: false, code: "council_role_intent_required",

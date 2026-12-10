@@ -4,7 +4,9 @@ import { buildRecoveryCheckpoint, verifyRecoveryCheckpoint,
   chooseRecovery, recoveryContext, isResumable, RESUMABLE_REASONS,
   latestSubmittedPrompt, assessLinkedReplacementPrompt,
   classifyFailedTurnRecovery, summarizeSessionContinuation,
+  claudeUsageLimitNotice, claudeUsageLimitNoticeFromError, acpRemoteErrorLabel,
   isCleanlyClosedTransportFailure, isSettledRetainedProviderFailure, supportsSameSessionReconnect } from './host-recovery-policy.mjs';
+import { claudeUsageLimitNotice as canonicalClaudeUsageLimitNotice } from '../../scripts/acp/claude-usage-limit-policy.mjs';
 import { RECONCILIATION_PROGRESS } from './host-reconciliation-progress.mjs';
 
 test('session continuation reports the strict 48-hour age, durable usage and host reuse mode', () => {
@@ -409,4 +411,113 @@ test('follow-up reconnect accepts only a finished provider failure on a retained
     { reason: 'AGENT_REFUSAL' }, { reason: 'MAX_TOKENS' }, { reason: 'TRANSPORT_LOST' },
     { reason: 'REMOTE_ERROR', agentSignals: { rpc: { completion: 'unproved' } } }])
     assert.equal(isSettledRetainedProviderFailure({ ...settled, ...change }), false);
+});
+
+test('Claude error envelopes keep explicit usage-limit evidence and never infer it from generic remote errors', () => {
+  const notice = "You've hit your 5-hour limit · resets 2:50pm (Asia/Kolkata)";
+  // The envelope wraps provider text in a host message. The explicit notice,
+  // including its reset suffix when the provider states one, survives as
+  // bounded evidence.
+  assert.equal(claudeUsageLimitNoticeFromError(Object.assign(
+    new Error(`session/prompt failed (-32000): ${notice}`), { code: 'REMOTE_ERROR' })), notice);
+  assert.equal(claudeUsageLimitNoticeFromError(notice), notice);
+  // The reset is preserved when stated and optional when not.
+  assert.equal(claudeUsageLimitNoticeFromError("You've hit your daily limit."),
+    "You've hit your daily limit.");
+  // A generic remote error carries no provider evidence and must never be
+  // inferred as rate limiting.
+  assert.equal(claudeUsageLimitNoticeFromError(Object.assign(
+    new Error('session/prompt failed (-32000): upstream unavailable'), { code: 'REMOTE_ERROR' })), null);
+  assert.equal(claudeUsageLimitNoticeFromError('You may have hit a limit'), null);
+  assert.equal(claudeUsageLimitNoticeFromError(null), null);
+  assert.equal(claudeUsageLimitNoticeFromError({ message: notice }), null);
+});
+
+test('bounded remote codes describe ACP failures without inferring a provider cause', () => {
+  // -32603 is the JSON-RPC reserved Internal error code.
+  assert.equal(acpRemoteErrorLabel(-32603), 'ACP internal error (rpc -32603)');
+  assert.equal(acpRemoteErrorLabel(-32700), 'ACP parse error (rpc -32700)');
+  // Unknown codes are reported only by their bounded number.
+  assert.equal(acpRemoteErrorLabel(-32001), 'ACP error (rpc -32001)');
+  assert.equal(acpRemoteErrorLabel(0), 'ACP error (rpc 0)');
+  // No exposed code, no label and no invented meaning.
+  assert.equal(acpRemoteErrorLabel(null), null);
+  assert.equal(acpRemoteErrorLabel('REMOTE_ERROR'), null);
+  assert.equal(acpRemoteErrorLabel(1.5), null);
+});
+
+test('the constructed notice is built from validated fields and never shows an unrecognized timezone suffix', () => {
+  // A recognized timezone is preserved with the provider's stated reset.
+  assert.equal(claudeUsageLimitNotice("You've hit your 5-hour limit · resets 2:50pm (Asia/Kolkata)"),
+    "You've hit your 5-hour limit · resets 2:50pm (Asia/Kolkata)");
+  // Negative case: an unrecognized timezone-shaped suffix is dropped before
+  // construction, while the validated reset is preserved. The suffix text
+  // must never reach progress, a receipt or any visible message.
+  const sanitized = claudeUsageLimitNotice("You've hit your 5-hour limit · resets 2:50pm (Bogus/Zone)");
+  assert.equal(sanitized, "You've hit your 5-hour limit · resets 2:50pm");
+  assert.equal(sanitized.includes('Bogus'), false);
+  assert.equal(sanitized.includes('Zone'), false);
+  // Negative case: a reset the supported forms cannot validate means the
+  // whole notice is unverified; nothing is inferred from it.
+  assert.equal(claudeUsageLimitNotice("You've hit your 5-hour limit · resets eventually"), null);
+  assert.equal(claudeUsageLimitNotice("You've hit your 5-hour limit · resets 2:50pm (Bogus/Zone) eventually"), null);
+  // Window, reset-form, apostrophe and trailing punctuation variants survive
+  // construction exactly as validated.
+  assert.equal(claudeUsageLimitNotice("You've hit your limit"), "You've hit your limit");
+  assert.equal(claudeUsageLimitNotice("You\u2019ve hit your daily limit."), "You\u2019ve hit your daily limit.");
+  assert.equal(claudeUsageLimitNotice("You've hit your weekly limit · resets on Friday"),
+    "You've hit your weekly limit · resets on Friday");
+  assert.equal(claudeUsageLimitNotice("You've hit your usage limit · resets 2026-01-02"),
+    "You've hit your usage limit · resets 2026-01-02");
+  assert.equal(claudeUsageLimitNotice("You've hit your session limit · resets in 2 days"),
+    "You've hit your session limit · resets in 2 days");
+  // A trailing notice inside provider envelope text is still recognized, and
+  // malformed inputs produce nothing.
+  assert.equal(claudeUsageLimitNotice(null), null);
+  assert.equal(claudeUsageLimitNotice('limit'), null);
+});
+
+test('typed envelope evidence is preferred over scraping composed error text', () => {
+  const notice = "You've hit your 5-hour limit · resets 2:50pm (Asia/Kolkata)";
+  // The typed field captured at the JSON-RPC boundary is the exact provider
+  // record and wins even when a host message carries different text.
+  assert.equal(claudeUsageLimitNoticeFromError(Object.assign(
+    new Error('session/prompt failed (-32603): unrelated host text'), {
+      code: 'REMOTE_ERROR', failure: { code: 'REMOTE_ERROR', claudeUsageLimit: notice } })), notice);
+  // Typed evidence still passes the reliability gate: unvalidated payloads
+  // are rejected and the message scrape is the only remaining channel.
+  assert.equal(claudeUsageLimitNoticeFromError(Object.assign(
+    new Error('session/prompt failed (-32603): unrelated host text'), {
+      code: 'REMOTE_ERROR', failure: { code: 'REMOTE_ERROR', claudeUsageLimit: 'DROP TABLE users' } })), null);
+  assert.equal(claudeUsageLimitNoticeFromError(Object.assign(
+    new Error(`session/prompt failed (-32603): ${notice}`), {
+      code: 'REMOTE_ERROR', failure: { code: 'REMOTE_ERROR', claudeUsageLimit: null } })), notice);
+});
+
+test('the feature mirror and the canonical wire policy construct identical notices', () => {
+  const samples = [
+    "You've hit your 5-hour limit · resets 2:50pm (Asia/Kolkata)",
+    "You've hit your 5-hour limit · resets 2:50pm (Bogus/Zone)",
+    "Work\nYou've hit your 5-hour limit · resets 12:50am (Asia/Kolkata)",
+    "You've hit your daily limit.",
+    "You've hit your limit",
+    'session/prompt failed (-32603): ' + "You've hit your 5-hour limit · resets 2:50pm (Asia/Kolkata)",
+    'You may have hit a limit',
+    "You've hit your 5-hour limit · resets eventually",
+    "You've hit your 5-hour limit · resets Monday",
+    "You've hit your 5-hour limit · resets on Tuesday",
+    "You've hit your 5-hour limit · resets in 2 hours",
+    "You've hit your 5-hour limit · resets 2026-01-02",
+    "You've hit your 5-hour limit · resets Jan 2",
+    "You've hit your 5-hour limit · resets 1/2/26",
+    "You've hit your 99-hour limit · resets 12:59am (Etc/GMT+5)",
+    "You've hit your 100-hour limit · resets 2:50pm",
+  ];
+  for (const sample of samples) {
+    assert.equal(claudeUsageLimitNotice(sample), canonicalClaudeUsageLimitNotice(sample), sample);
+    assert.equal(typeof claudeUsageLimitNotice(sample) === 'string',
+      typeof canonicalClaudeUsageLimitNotice(sample) === 'string', sample);
+  }
+  for (const non of [null, undefined, 42, {}, []])
+    assert.equal(claudeUsageLimitNotice(non), canonicalClaudeUsageLimitNotice(non));
 });

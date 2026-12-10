@@ -12,6 +12,7 @@
 // The child record store is the separately owned passive store
 // (`createChildTaskStore({rootDir})`); this file never reimplements it.
 
+import { effectiveReasoningEfforts, validAllowedReasoningEfforts } from "./host-agent-config.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -65,7 +66,7 @@ import { CLAUDE_USAGE_METHOD, MCODE_USAGE_METHOD, PI_SPEED_METHOD, AGY_SPEED_MET
 
 import { findNativeSessionsForAdapter, nativeSessionHomeInUse, recordedSessionHome } from "./host-native-sessions.mjs";
 import { createOutputSink } from "./host-output-sink.mjs";
-import { isCleanlyClosedTransportFailure, isSettledClosedEmptyReply, isSettledRetainedProviderFailure, isSettledTransportLoss, supportsSameSessionReconnect } from "./host-recovery-policy.mjs";
+import { acpRemoteErrorLabel, claudeUsageLimitNoticeFromError, isCleanlyClosedTransportFailure, isSettledClosedEmptyReply, isSettledRetainedProviderFailure, isSettledTransportLoss, supportsSameSessionReconnect } from "./host-recovery-policy.mjs";
 import { inspectAgentOutputParent, openAgentOutputFolder, withAgentOutputFolder } from "./host-output-folder.mjs";
 import { sessionHomeIdentity, withResumeHomeGuard } from "./host-session-home.mjs";
 import { assessLinkedReplacementPrompt, buildRecoveryCheckpoint, claudeUsageLimitNotice, recoveryContext, classifyDeliveryProof, classifyFailedTurnRecovery, isBoundExceededCleanupFailure, isBoundStartupRecoveryCandidate, isBoundStartupRecoveryHold, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isProvenUnboundPrePromptFailure, isReopenablePromptFailure, isResumable, latestSubmittedPrompt, storedClaudeUsageLimitNotice, summarizeSessionContinuation } from "./host-recovery-policy.mjs";
@@ -505,9 +506,14 @@ function adapterFailureCode(error) {
 
 function terminalCodes(result) {
   const terminal = result?.terminalSummary;
+  // A remote failure names its bounded protocol label, or the fixed
+  // description when no code is usable. Never provider text and never a
+  // cause inferred from the code alone.
+  const remoteIdentity = terminal?.reason === "REMOTE_ERROR"
+    ? `; ${acpRemoteErrorLabel(terminal?.failure?.remoteCode) ?? "an unclassified ACP failure"}` : "";
   return `outcome ${diagnosticCode(terminal?.outcome, TERMINAL_OUTCOMES)}, ` +
     `completeness ${diagnosticCode(terminal?.completeness, TERMINAL_COMPLETENESS)}, ` +
-    `reason ${diagnosticCode(terminal?.reason, TERMINAL_REASONS)}; ` +
+    `reason ${diagnosticCode(terminal?.reason, TERMINAL_REASONS)}${remoteIdentity}; ` +
     `session ${result?.sessionClosed === true ? "closed" : "open"}; ` +
     `cleanup ${result?.cleanupComplete === true ? "complete" : "unproven"}${formatAcpFailureDetail(terminal?.failure)}`;
 }
@@ -695,10 +701,54 @@ function isNonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+// One turn may select the same agent, model and effort more than once with a
+// different effective access or write target. A tuple selected once keeps its
+// plain key and shape. A repeated tuple is stored per choice, so a lookup that
+// cannot say which choice it means finds nothing instead of inheriting one.
+const TRUSTED_ACCESS = "trusted-full-host";
+const SANDBOXED_ACCESS = "sandboxed";
+function choiceTupleKey(kind, modelId, effortId) {
+  return JSON.stringify([kind, modelId, effortId]);
+}
+function choiceIdentityKey(config) {
+  return JSON.stringify([config.kind, config.modelId, config.effortId,
+    config.accessMode ?? SANDBOXED_ACCESS, config.targetMode ?? "read-only"]);
+}
+function grantedChoices(configs, kind, modelId, effortId) {
+  return [...(configs?.values?.() ?? [])].filter((config) =>
+    config.kind === kind && config.modelId === modelId && config.effortId === effortId);
+}
+// Selectors only narrow a repeated tuple. The caller still checks a lone
+// choice's target and access exactly as it did before.
+function grantedChoice(configs, kind, modelId, effortId, { targetMode = null, accessMode = null } = {}) {
+  const matches = grantedChoices(configs, kind, modelId, effortId).filter((config) =>
+    (targetMode === null || (config.targetMode ?? "read-only") === targetMode) &&
+    (accessMode === null || config.accessMode === undefined || config.accessMode === accessMode));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+// An existing child continues only on the access and target it was bound to.
+function childChoice(child) {
+  return { targetMode: child.targetMode ?? "read-only",
+    accessMode: child.accessMode === TRUSTED_ACCESS ? TRUSTED_ACCESS : SANDBOXED_ACCESS };
+}
+function requestChoice(request) {
+  return { targetMode: request.targetMode ?? request.agentConfig?.targetMode ?? null,
+    accessMode: request.agentConfig?.accessMode ??
+      (request.trustedHostSelection != null ? TRUSTED_ACCESS : null) };
+}
+function configAccessMode(grant, config) {
+  if (config?.accessMode === TRUSTED_ACCESS) return TRUSTED_ACCESS;
+  if (config?.accessMode === SANDBOXED_ACCESS) return SANDBOXED_ACCESS;
+  return grant?.trustedHosts?.has?.(choiceTupleKey(config?.kind, config?.modelId, config?.effortId))
+    ? TRUSTED_ACCESS : SANDBOXED_ACCESS;
+}
+
 function validTaskCouncilConfig(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const allowed = new Set(["kind", "modelId", "effortId", "catalogRevision", "runtimeRevision", "targetMode", "fastMode", "toolNetworkDisabled", "deepSeekTeamwork"]);
+  const allowed = new Set(["kind", "modelId", "effortId", "allowedReasoningEfforts", "catalogRevision", "runtimeRevision", "targetMode", "fastMode", "toolNetworkDisabled", "deepSeekTeamwork", "accessMode"]);
+  if (!validAllowedReasoningEfforts(value.allowedReasoningEfforts)) return false;
   if (Object.keys(value).some((key) => !allowed.has(key))) return false;
+  if (value.accessMode !== undefined && ![SANDBOXED_ACCESS, TRUSTED_ACCESS].includes(value.accessMode)) return false;
   if (typeof value.kind !== "string" || !KIND_PATTERN.test(value.kind) ||
       typeof value.modelId !== "string" || value.modelId.length === 0 || value.modelId.length > 256 ||
       typeof value.effortId !== "string" || value.effortId.length === 0 || value.effortId.length > 256 ||
@@ -1246,17 +1296,19 @@ export function resumeScopeDispatchProven(operation, intent, { parentTaskId, chi
 // exact same child, prompt and checkout scope, the intent is still held with
 // contact possible and no pending scope publication, and its receipt records
 // a failure. A verified empty reply can give that failure observed delivery.
-export function heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope }) {
+export function heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope, checkoutReconciled = false }) {
   const contract = readVersionedRecord('dispatch-operation', operation);
+  const observedDelivery = operation?.delivery === 'response-observed' ||
+    (checkoutReconciled && operation?.delivery === 'invoked-unconfirmed');
   if (!operation || !intent || !contract.ok || contract.reason !== undefined || operation.tombstone === true ||
-      operation.state !== 'held' || operation.delivery !== 'response-observed' ||
+      operation.state !== 'held' || !observedDelivery ||
       operation.parentTaskId !== parentTaskId || operation.childId !== childId ||
       intent.childId !== childId || intent.intentId !== operation.intentId ||
       intent.operationId !== operation.operationId || intent.requestDigest !== operation.requestDigest ||
       !operation.promptMessageId || intent.promptMessageId !== operation.promptMessageId ||
       (intent.inputsDigest ?? null) !== (operation.inputsDigest ?? null) ||
       intent.state !== 'held' || intent.held !== true || intent.executable !== false ||
-      intent.delivery !== 'response-observed' || intent.noTransportRefusal === true ||
+      intent.delivery !== operation.delivery || intent.noTransportRefusal === true ||
       intent.contactPossible !== true || intent.fenceHold === true ||
       intent.scopePublicationPending !== false ||
       !intent.fieldDigests || requestDigest(intent.fieldDigests) !== intent.requestDigest ||
@@ -1677,6 +1729,7 @@ function normalizeAdapter(descriptor) {
     steerMessage: typeof descriptor.steerMessage === "function" ? descriptor.steerMessage : null,
     turnControls: typeof descriptor.turnControls === "function" ? descriptor.turnControls : null,
     cancelTurn: typeof descriptor.cancelTurn === "function" ? descriptor.cancelTurn : null,
+    setSessionEffort: typeof descriptor.setSessionEffort === "function" ? descriptor.setSessionEffort : null,
     // Optional live-measurement seam. A route that measures the provider
     // request itself can report the rate it has observed while the turn is
     // still running, because the child's own store records token counts but
@@ -1721,8 +1774,9 @@ function normalizeSelectionGroups(value, configs) {
       const kind = trimmed(member.kind);
       const modelId = trimmed(member.modelId);
       const effortId = trimmed(member.effortId);
-      const key = JSON.stringify([kind, modelId, effortId]);
-      const config = configs.get(key);
+      const key = choiceTupleKey(kind, modelId, effortId);
+      const config = grantedChoice(configs, kind, modelId, effortId,
+        { targetMode: "read-only", accessMode: SANDBOXED_ACCESS });
       if (kind === null || modelId === null || effortId === null || !config || seen.has(key)) {
         throw new TypeError(`selectionGroups[${index}].members[${memberIndex}] is not an authorized exact tuple`);
       }
@@ -2076,8 +2130,9 @@ export function createAcpChildTaskHost(options = {}) {
     if (!group) return fail("the owner did not bind this selection group into the current grant", {
       code: "selection_group_not_granted", delivery: "not-dispatched",
     });
-    const configs = group.members.map(member => grant.agentConfigs.get(
-      JSON.stringify([member.kind, member.modelId, member.effortId]))).filter(Boolean);
+    const configs = group.members.map(member => grantedChoice(grant.agentConfigs,
+      member.kind, member.modelId, member.effortId, { targetMode: "read-only", accessMode: SANDBOXED_ACCESS }))
+      .filter(config => config && configAccessMode(grant, config) === SANDBOXED_ACCESS);
     if (configs.length !== group.members.length) return fail("the owner-bound selection group is no longer fully authorized", {
       code: "selection_group_not_granted", delivery: "not-dispatched",
     });
@@ -2182,7 +2237,8 @@ export function createAcpChildTaskHost(options = {}) {
         { code: 'ACP_PROMPT_AUTHORITY_REVOKED' });
     }
     if (request.dispatchAckExpired === true || draining || startup?.cancelRequested === true || cancellingChildren.has(childId) ||
-        reconciliationRequired.has(childId) || !codexDispatchAllowed(request)) {
+        reconciliationRequired.has(childId) || !codexDispatchAllowed(request) ||
+        (requestedSessionEffort(request) != null && !sessionEffortAuthorized(request, request.sessionEffortChild))) {
       throw Object.assign(new Error('ACP prompt authority changed before dispatch'),
         { code: 'ACP_PROMPT_AUTHORITY_REVOKED' });
     }
@@ -2346,9 +2402,32 @@ export function createAcpChildTaskHost(options = {}) {
     return null;
   }
 
+  // The shared browser is named by tuple, so it cannot pick between two
+  // sandboxed choices of that tuple.
+  function validateBrowserChoices(browserAgents, parsed) {
+    for (const entry of browserAgents) {
+      if (grantedChoices(parsed?.configs, entry.kind, entry.modelId, entry.effortId)
+        .filter(config => config.accessMode === SANDBOXED_ACCESS).length > 1)
+        return 'shared browser access is ambiguous: this model and effort has more than one sandboxed choice';
+    }
+    return null;
+  }
+
   function validateTrustedHostChoices(requests, parsed) {
-    for (const request of requests) {
-      const config = parsed?.configs?.get(JSON.stringify([request.agentKind, request.modelId, request.effortId]));
+    const requestedTuples = new Set(requests.map(request =>
+      choiceTupleKey(request.agentKind, request.modelId, request.effortId)));
+    if ([...(parsed?.configs?.values() ?? [])].some(config => config.accessMode === TRUSTED_ACCESS &&
+        !requestedTuples.has(choiceTupleKey(config.kind, config.modelId, config.effortId))))
+      return 'a trusted full host choice has no matching trusted-host selection';
+    // One route covers every trusted choice of a tuple; check each of them.
+    const choices = requests.flatMap(request => {
+      const only = parsed?.configs?.get(choiceTupleKey(request.agentKind, request.modelId, request.effortId));
+      const matches = only !== undefined ? (only.accessMode === SANDBOXED_ACCESS ? [] : [only])
+        : grantedChoices(parsed?.configs, request.agentKind, request.modelId, request.effortId)
+          .filter(config => config.accessMode === TRUSTED_ACCESS);
+      return matches.length ? matches.map(config => ({ request, config })) : [{ request, config: null }];
+    });
+    for (const { request, config } of choices) {
       if (!config) return 'a trusted-host selection does not match an exact selected model and effort';
       if (config.outputFolder) return 'separate output folders require sandboxed access';
       if (config.kind === 'deepseek' && (request.routeId === 'deepseek-teamwork-trusted-host') !== (config.deepSeekTeamwork === true))
@@ -3282,6 +3361,10 @@ export function createAcpChildTaskHost(options = {}) {
     discardOutputSink(childId, sink);
   }
   const liveChildren = new Map();
+  // A verified resume choice belongs to one live binding and grant. Retain
+  // the marker across transport loss so a reconnect cannot silently use it
+  // or dispatch the next prompt at a different effort.
+  const pendingResumeEfforts = new Map();
   // The session slash menu keeps one command catalog per live session; it is
   // discarded with the session and rebound with its binding.
   const slashCommandCatalog = createSlashCommandCatalog();
@@ -4466,7 +4549,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (!grant || grant.revoked === true || !currentCouncilPolicy(grant)) return false;
     if (pendingIntentByThread.has(threadId)) return false;
     if (!grant.agentKinds.has(child.agentKind)) return false;
-    const selected = grant.agentConfigs.get(JSON.stringify([child.agentKind, child.modelId, child.effortId]));
+    const selected = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child));
     if (!selected) return false;
     if ((grant.projectRoot ?? null) !== (child.projectRoot ?? null) &&
         child.targetMode !== "read-only") return false;
@@ -4497,8 +4580,8 @@ export function createAcpChildTaskHost(options = {}) {
       if (item) {
         const activeKey2 = activeTurnByThread.get(params.conversationId);
         const currentGrant = activeKey2 == null ? null : turnGrants.get(activeKey2);
-        const key = JSON.stringify([item.request.agentKind, item.request.agentConfig?.modelId, item.request.agentConfig?.effortId]);
-        const config = currentGrant?.agentConfigs.get(key) ?? null;
+        const config = grantedChoice(currentGrant?.agentConfigs, item.request.agentKind,
+          item.request.agentConfig?.modelId, item.request.agentConfig?.effortId, requestChoice(item.request)) ?? null;
         if (config === null) {
           return fail("the current selection no longer authors this queued follow-up; it was not changed",
             { childId: child.childId, code: "follow_up_authority_revoked" });
@@ -4557,8 +4640,8 @@ export function createAcpChildTaskHost(options = {}) {
     const activeKey = activeTurnByThread.get(child.parentTaskId);
     const grant = activeKey == null ? null : turnGrants.get(activeKey);
     if (grant == null || grant.revoked === true || grant.superseded === true) return null;
-    const key = JSON.stringify([tuple.agentKind, tuple.modelId, tuple.effortId]);
-    const config = grant.agentConfigs.get(key) ?? null;
+    const config = grantedChoice(grant.agentConfigs, tuple.agentKind, tuple.modelId, tuple.effortId,
+      { targetMode: tuple.targetMode ?? null, accessMode: trusted ? TRUSTED_ACCESS : SANDBOXED_ACCESS }) ?? null;
     const childTrusted = child.accessMode === "trusted-full-host";
     if (config === null) {
       if (trusted || childTrusted) {
@@ -5113,6 +5196,7 @@ export function createAcpChildTaskHost(options = {}) {
     }
   }
   async function enqueueFollowUp(request) {
+    if (request.sessionEffortId != null) return sessionEffortBusy();
     const receipt = await enqueueFollowUpAdmission(request);
     if (!request.sendIntent || request.followUpEffectStarted || receipt?.ok !== false)
       return receipt;
@@ -5511,7 +5595,8 @@ export function createAcpChildTaskHost(options = {}) {
         JSON.stringify(live.authorizedWriteScope ?? null);
     if (!stillCurrent()) return false;
     const selected = fork?.kind === "prompt-fork" ? fork.config :
-      currentGrant.agentConfigs.get(JSON.stringify([request.agentKind, request.agentConfig?.modelId, request.agentConfig?.effortId]));
+      grantedChoice(currentGrant.agentConfigs, request.agentKind, request.agentConfig?.modelId,
+        request.agentConfig?.effortId, requestChoice(request));
     if (!selected || JSON.stringify(selected) !== JSON.stringify(request.agentConfig)) return false;
     let child;
     try { child = (await store.read({ childId: item.childId })).child; } catch { return false; }
@@ -6333,7 +6418,8 @@ export function createAcpChildTaskHost(options = {}) {
     let trustedHostSelection = null;
     let ownerResumeAuthority = null;
     if (child.accessMode === 'trusted-full-host') {
-      trustedHostSelection = turnGrant == null ? null : trustedHostForConfig(turnGrant, agentConfig);
+      trustedHostSelection = turnGrant == null ? null
+        : trustedHostForConfig(turnGrant, { ...agentConfig, ...childChoice(child) });
       if (trustedHostSelection !== null && child.trustedHostRouteId !== undefined &&
           trustedHostSelection.snapshot?.().routeId !== child.trustedHostRouteId)
         return { scheduled: false, reason: 'trusted-route-mismatch', occupancy, decision };
@@ -6348,9 +6434,9 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     const activeGrantConfig = turnGrant
-      ? [...turnGrant.agentConfigs.values()].find((x) => x.kind === child.agentKind &&
-          x.modelId === child.modelId && x.effortId === child.effortId)
+      ? grantedChoice(turnGrant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child))
       : null;
+    if (activeGrantConfig?.accessMode !== undefined) agentConfig.accessMode = activeGrantConfig.accessMode;
     const grantImplicit = child.targetMode === 'current-branch' &&
       grantConfirmsChildCheckout(turnGrant, activeGrantConfig, child);
     // Evidence identity stays the measured sample. The recorded percent is
@@ -6410,7 +6496,8 @@ export function createAcpChildTaskHost(options = {}) {
     let trustedHostSelection = null;
     let ownerResumeAuthority = null;
     if (child.accessMode === 'trusted-full-host') {
-      trustedHostSelection = turnGrant == null ? null : trustedHostForConfig(turnGrant, agentConfig);
+      trustedHostSelection = turnGrant == null ? null
+        : trustedHostForConfig(turnGrant, { ...agentConfig, ...childChoice(child) });
       if (trustedHostSelection !== null && child.trustedHostRouteId !== undefined &&
           trustedHostSelection.snapshot?.().routeId !== child.trustedHostRouteId)
         return { scheduled: false, reason: 'trusted-route-mismatch', occupancy, decision };
@@ -6425,9 +6512,9 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     const activeGrantConfig = turnGrant
-      ? [...turnGrant.agentConfigs.values()].find((x) => x.kind === child.agentKind &&
-          x.modelId === child.modelId && x.effortId === child.effortId)
+      ? grantedChoice(turnGrant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child))
       : null;
+    if (activeGrantConfig?.accessMode !== undefined) agentConfig.accessMode = activeGrantConfig.accessMode;
     const grantImplicit = child.targetMode === 'current-branch' &&
       grantConfirmsChildCheckout(turnGrant, activeGrantConfig, child);
     const receipt2 = await enqueueCompactFollowUp({
@@ -6734,6 +6821,12 @@ export function createAcpChildTaskHost(options = {}) {
   async function admitFollowUp(request) {
     const childId = request.childId;
     if (draining) return { handled: true, receipt: refuseWhileDraining() };
+    if (request.sessionEffortId != null &&
+        (childPromptActive(childId) || sendingChildren.has(childId) || followUpClaims.has(childId) ||
+         followUpSteering.has(childId) || compactGapFences.has(childId) ||
+         sessionEffortQueuePending(childId) || recoveryInProgress(childId))) {
+      return { handled: true, receipt: sessionEffortBusy() };
+    }
     // Refuse rather than queue: the connection is between sessions.
     if (!request.automaticEmptyAttempt && followUpReconnects.get(childId)?.parentTaskId === request.parentTaskId) {
       return { handled: true, receipt: fail("the session is reconnecting after a failed follow-up; the message was not sent",
@@ -7127,7 +7220,9 @@ export function createAcpChildTaskHost(options = {}) {
 
   async function scheduleEmptyResultFollowUp(childId, messageId, request) {
     let live = liveChildren.get(childId);
-    if (!request || request.automaticResumeGuard || request.workspaceRepairCheck ||
+    // An explicit config change and its next prompt are a single owner
+    // operation. Empty-result recovery must not send that prompt again.
+    if (!request || requestedSessionEffort(request) != null || request.automaticResumeGuard || request.workspaceRepairCheck ||
         isCompactMessage(request.message) || !live && !isReconnectableFollowUp(request) || draining ||
         (followUpQueues.get(childId)?.length ?? 0) > 0) return false;
     const closed = !live;
@@ -7135,8 +7230,8 @@ export function createAcpChildTaskHost(options = {}) {
     let generation = request.promptOperationGeneration;
     const activeKey = activeTurnByThread.get(parentTaskId);
     const grant = turnGrants.get(activeKey);
-    const configKey = JSON.stringify([request.agentKind, agentConfig?.modelId, agentConfig?.effortId]);
-    const selected = grant?.agentConfigs.get(configKey);
+    const selected = grantedChoice(grant?.agentConfigs, request.agentKind, agentConfig?.modelId,
+      agentConfig?.effortId, requestChoice({ ...request, agentConfig }));
     if (!selected || JSON.stringify(selected) !== JSON.stringify(agentConfig)) return false;
     // A read-only session has no write scope to normalize, and the normalizer
     // rejects null. Reconnectable follow-ups also support read-only sessions.
@@ -7400,6 +7495,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (result?.terminalSummary?.reason === "EMPTY_RESULT") { hold("empty-result-closed"); return; }
     if (!request || draining || request.automaticResumeGuard || result?.cancelled === true || result?.turnComplete === true ||
         result?.terminalSummary?.claudeUsageLimit ||
+        result?.terminalSummary?.failure?.claudeUsageLimit ||
         result?.sessionClosed !== true || result?.cleanupComplete !== true ||
         !["FAILED", "BLOCKED"].includes(result?.terminalSummary?.outcome) || !samePromptOperation()) return;
     const adapter = adapters.get(request.agentKind);
@@ -8097,7 +8193,8 @@ export function createAcpChildTaskHost(options = {}) {
 
   function configIsOffered(modelOptions, config) {
     const model = modelOptions?.find((entry) => entry.id === config?.modelId);
-    return model != null && model.effortOptions.some((entry) => entry.id === config.effortId);
+    return model != null && validAllowedReasoningEfforts(config.allowedReasoningEfforts) &&
+      effectiveReasoningEfforts(config).every(id => model.effortOptions.some(entry => entry.id === id));
   }
 
   // The exact live choices a request may bind. A resumed session keeps its
@@ -8473,6 +8570,7 @@ export function createAcpChildTaskHost(options = {}) {
       return { error: "agentConfigs must contain at most 64 exact model and effort selections", timings };
     }
     const configs = new Map();
+    const rows = [], seenChoices = new Set();
     let configIndex = 0;
     for (const item of params.agentConfigs) {
       const agentIndex = configIndex++;
@@ -8483,9 +8581,17 @@ export function createAcpChildTaskHost(options = {}) {
       const selectedRuntimeRevision = trimmed(item?.runtimeRevision);
       if (kind === null || modelId === null || effortId === null ||
           !/^[0-9a-f]{64}$/.test(selectedCatalogRevision ?? "") ||
-          !/^[0-9a-f]{64}$/.test(selectedRuntimeRevision ?? "") || configs.has(JSON.stringify([kind, modelId, effortId]))) {
+          !/^[0-9a-f]{64}$/.test(selectedRuntimeRevision ?? "")) {
         return { error: "agentConfigs contains an incomplete or duplicate selection", timings };
       }
+      if (item?.accessMode != null && ![SANDBOXED_ACCESS, TRUSTED_ACCESS, "ordinary"].includes(item.accessMode))
+        return { error: "invalid ACP access mode", timings };
+      const accessMode = item?.accessMode === "ordinary" ? SANDBOXED_ACCESS : item?.accessMode ?? undefined;
+      const choiceKey = choiceIdentityKey({ kind, modelId, effortId, accessMode,
+        targetMode: item?.targetMode ?? undefined });
+      if (seenChoices.has(choiceKey))
+        return { error: "agentConfigs contains an incomplete or duplicate selection", timings };
+      seenChoices.add(choiceKey);
       const writable = ["isolated-worktree", "current-branch"].includes(item?.targetMode);
       if (item?.targetMode != null && !["read-only", "isolated-worktree", "current-branch"].includes(item.targetMode))
         return { error: "invalid ACP target ceiling", timings };
@@ -8523,7 +8629,14 @@ export function createAcpChildTaskHost(options = {}) {
         try { outputFolder = inspectAgentOutputParent(item.outputFolder.path); }
         catch { return { error: 'the selected output parent is unavailable or changed; choose an existing canonical folder', timings }; }
       }
-      configs.set(JSON.stringify([kind, modelId, effortId]), { kind, modelId, effortId,
+      if (!validAllowedReasoningEfforts(item.allowedReasoningEfforts))
+        return { error: "invalid reasoning effort allowlist", timings };
+      const allowedReasoningEfforts = (item.allowedReasoningEfforts ?? []).filter(id => id !== effortId).sort();
+      if (allowedReasoningEfforts.length > 0 && adapters.get(kind)?.setSessionEffort == null)
+        return { error: "this adapter does not support additional reasoning efforts", timings };
+      rows.push({ kind, modelId, effortId,
+        ...(accessMode === undefined ? {} : { accessMode }),
+        ...(allowedReasoningEfforts.length === 0 ? {} : { allowedReasoningEfforts }),
         catalogRevision: selectedCatalogRevision, runtimeRevision: selectedRuntimeRevision,
         ...(item?.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
         ...(item?.deepSeekTeamwork === true ? { deepSeekTeamwork: true } : {}),
@@ -8532,6 +8645,17 @@ export function createAcpChildTaskHost(options = {}) {
         ...(workspace === null ? {} : { assignedWorkspace: workspace.binding }),
         ...(projectFolder === null ? {} : { projectFolder: projectFolder.binding }),
         ...(outputFolder === null ? {} : { outputFolder }) });
+    }
+    const perTuple = new Map();
+    for (const row of rows) {
+      const tuple = choiceTupleKey(row.kind, row.modelId, row.effortId);
+      perTuple.set(tuple, (perTuple.get(tuple) ?? 0) + 1);
+    }
+    for (const row of rows) {
+      const tuple = choiceTupleKey(row.kind, row.modelId, row.effortId);
+      if (perTuple.get(tuple) === 1) { configs.set(tuple, row); continue; }
+      const explicit = { ...row, accessMode: row.accessMode ?? SANDBOXED_ACCESS };
+      configs.set(choiceIdentityKey(explicit), explicit);
     }
     const selected = new Set();
     for (const value of params.agentKinds) {
@@ -8830,7 +8954,8 @@ export function createAcpChildTaskHost(options = {}) {
       parsed.code === 'council_role_selection_invalid' ? { code: parsed.code, blockers: parsed.blockers } : undefined); }
     const trustedHostError = validateTrustedHostChoice(trustedHostRequest.value, parsed);
     if (trustedHostError !== null) { forgetIntent(intentId); return fail(trustedHostError); }
-    const trustedHostsError = validateTrustedHostChoices(trustedHostRequests.value, parsed);
+    const trustedHostsError = validateTrustedHostChoices(trustedHostRequests.value, parsed) ??
+      validateBrowserChoices(requestedBrowserAgents.value, parsed);
     if (trustedHostsError !== null) { forgetIntent(intentId); return fail(trustedHostsError); }
     if (trustedHostRequest.value !== null) {
       const config = [...parsed.configs.values()][0];
@@ -9044,7 +9169,8 @@ export function createAcpChildTaskHost(options = {}) {
     if (parsed.error != null) return consumed(parsed.error);
     const trustedHostError = validateTrustedHostChoice(trustedHostRequest.value, parsed);
     if (trustedHostError !== null) return consumed(trustedHostError);
-    const trustedHostsError = validateTrustedHostChoices(trustedHostRequests.value, parsed);
+    const trustedHostsError = validateTrustedHostChoices(trustedHostRequests.value, parsed) ??
+      validateBrowserChoices(committedBrowserAgents.value, parsed);
     if (trustedHostsError !== null) return consumed(trustedHostsError);
     for (const selectedRoute of [intent.trustedHost, ...intent.trustedHosts].filter(Boolean)) {
       const current = trustedHostRoutes.get(selectedRoute.routeId);
@@ -9175,11 +9301,13 @@ export function createAcpChildTaskHost(options = {}) {
         taskId: identity.threadId,
         turnId: identity.turnId,
         ownerEpoch,
-        agentConfigs: [...configs.values()].map(config => ({ kind: config.kind, modelId: config.modelId, effortId: config.effortId })),
+        agentConfigs: [...configs.values()].map(config => ({ kind: config.kind, modelId: config.modelId, effortId: config.effortId,
+          ...(config.accessMode === undefined ? {} : { accessMode: config.accessMode, targetMode: config.targetMode ?? 'read-only' }) })),
       };
       for (const requested of requestedHostRoutes) {
         const key = JSON.stringify([requested.agentKind, requested.modelId, requested.effortId]);
-        const config = grantSnapshot.agentConfigs.find(value => JSON.stringify([value.kind, value.modelId, value.effortId]) === key);
+        const config = grantSnapshot.agentConfigs.find(value => JSON.stringify([value.kind, value.modelId, value.effortId]) === key &&
+          value.accessMode !== SANDBOXED_ACCESS);
         const selectionResult = createTrustedHostSelection({
           currentGrant: () => ({ ...grantSnapshot,
             active: grantInstalled ? turnGrants.get(identity.key) === committedGrant : true }),
@@ -9449,7 +9577,12 @@ export function createAcpChildTaskHost(options = {}) {
 
   function trustedHostForConfig(grant, config) {
     if (!grant || !config) return null;
-    const key = JSON.stringify([config.kind, config.modelId, config.effortId]);
+    const key = choiceTupleKey(config.kind, config.modelId, config.effortId);
+    // A repeated tuple's route belongs only to a granted trusted choice for
+    // this target; a config that does not say which choice it is gets none.
+    if (config.accessMode === SANDBOXED_ACCESS) return null;
+    if (grant.agentConfigs?.has?.(key) === false &&
+        (config.accessMode !== TRUSTED_ACCESS || !grant.agentConfigs.has(choiceIdentityKey(config)))) return null;
     return grant.trustedHosts?.get(key) ?? null;
   }
 
@@ -9470,7 +9603,8 @@ export function createAcpChildTaskHost(options = {}) {
         kind: config.kind, modelId: config.modelId, effortId: config.effortId,
         targetMode: config.targetMode ?? 'read-only',
         accessMode: trustedHostForConfig(grant, config) !== null ||
-          grant.historicalTrustedTuples?.includes(JSON.stringify([config.kind, config.modelId, config.effortId]))
+          (config.accessMode !== SANDBOXED_ACCESS &&
+            grant.historicalTrustedTuples?.includes(JSON.stringify([config.kind, config.modelId, config.effortId])))
           ? 'trusted-full-host' : 'ordinary',
         workspace: config.assignedWorkspace ? { path: config.assignedWorkspace.path, access: config.assignedWorkspace.access } : null,
         projectFolder: config.projectFolder ? { relativePath: config.projectFolder.relativePath, schema: config.projectFolder.schema } : null,
@@ -9585,11 +9719,15 @@ export function createAcpChildTaskHost(options = {}) {
     const effortId = trimmed(params?.effortId ?? params?.agent?.effortId ?? params?.agentConfig?.effortId) ?? activeTarget?.effortId ?? null;
     let targetMode = trimmed(params?.targetMode) ?? activeTarget?.targetMode ?? null;
     let accessMode = trimmed(params?.accessMode) ?? activeTarget?.accessMode ?? null;
+    const readinessChoice = grant && agentKind && modelId && effortId
+      ? grantedChoice(grant.agentConfigs, agentKind, modelId, effortId, { targetMode,
+        accessMode: accessMode === TRUSTED_ACCESS ? TRUSTED_ACCESS
+          : (accessMode === 'ordinary' || accessMode === SANDBOXED_ACCESS) ? SANDBOXED_ACCESS : null })
+      : undefined;
     const exactTrustedSelection = grant && agentKind && modelId && effortId
-      ? trustedHostForConfig(grant, { kind: agentKind, modelId, effortId }) : null;
+      ? trustedHostForConfig(grant, readinessChoice ?? { kind: agentKind, modelId, effortId }) : null;
     if (grant && agentKind && modelId && effortId) {
-      const grantKey = JSON.stringify([agentKind, modelId, effortId]);
-      const grantedConfig = grant.agentConfigs?.get?.(grantKey);
+      const grantedConfig = readinessChoice;
       if (!targetMode && grantedConfig?.targetMode) {
         targetMode = grantedConfig.targetMode;
       }
@@ -9623,12 +9761,12 @@ export function createAcpChildTaskHost(options = {}) {
     // observation is the current verified catalog hash, not a stale cache.
     const expectedRuntimeRevision = (workflow === 'start' || (!workflow && !childId && !resumeChildId))
       ? (agentKind && modelId && effortId
-        ? (grant?.agentConfigs?.get?.(JSON.stringify([agentKind, modelId, effortId]))?.runtimeRevision ?? null)
+        ? (readinessChoice?.runtimeRevision ?? null)
         : null)
       : (activeTarget?.runtimeRevision ?? null);
     const expectedCatalogRevision = (workflow === 'start' || (!workflow && !childId && !resumeChildId))
       ? (agentKind && modelId && effortId
-        ? (grant?.agentConfigs?.get?.(JSON.stringify([agentKind, modelId, effortId]))?.catalogRevision ?? null)
+        ? (readinessChoice?.catalogRevision ?? null)
         : null)
       : (activeTarget?.catalogRevision ?? null);
     const observedRuntimeRevision = agentKind != null
@@ -9994,7 +10132,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (workflow === 'start' || (!workflow && !childId && !resumeChildId)) {
       const grantKey = agentKind && modelId && effortId ? JSON.stringify([agentKind, modelId, effortId]) : null;
       const tupleGranted = grant?.agentConfigs instanceof Map
-        ? (grantKey != null && grant.agentConfigs.has(grantKey))
+        ? (grantKey != null && (grant.agentConfigs.has(grantKey) || readinessChoice !== undefined))
         : Boolean(agentKind && (!grant?.agentKinds || grant.agentKinds.has(agentKind)));
       startPrerequisitesVerified = Boolean(
         threadId &&
@@ -10067,7 +10205,7 @@ export function createAcpChildTaskHost(options = {}) {
     // startDirectBranchConfirmation). The per-send flag is read only as an explicit boolean.
     const directBranchConfirmation = workflow === 'start' && targetMode === 'current-branch' &&
       agentKind !== null && modelId !== null && effortId !== null && threadId !== null
-      ? await startDirectBranchConfirmation({ threadId, turnId, agentKind, modelId, effortId,
+      ? await startDirectBranchConfirmation({ threadId, turnId, agentKind, modelId, effortId, accessMode,
           acknowledged: params?.acknowledgedDirectBranch === true })
       : undefined;
     // Discard any caller-supplied parameter spreading.
@@ -10204,8 +10342,8 @@ export function createAcpChildTaskHost(options = {}) {
         (request.actor === 'codex' && activeKey !== `${request.parentTaskId}\u0000${request.originTurnId}`) ||
         (grant.projectRoot ?? null) !== (grantProjectRoot ?? null) ||
         !grant.agentKinds.has(request.agentKind)) return null;
-    const key = JSON.stringify([request.agentKind, request.agentConfig?.modelId, request.agentConfig?.effortId]);
-    const config = grant.agentConfigs.get(key);
+    const config = grantedChoice(grant.agentConfigs, request.agentKind, request.agentConfig?.modelId,
+      request.agentConfig?.effortId, requestChoice(request));
     if (!config || JSON.stringify(config) !== JSON.stringify(request.agentConfig)) return null;
     const selection = trustedHostForConfig(grant, config);
     if (!selection) return null;
@@ -10261,8 +10399,8 @@ export function createAcpChildTaskHost(options = {}) {
       }
       return ownerResume.selection;
     }
-    const configKey = JSON.stringify([request.agentKind, request.agentConfig?.modelId, request.agentConfig?.effortId]);
-    const config = grant?.agentConfigs.get(configKey);
+    const config = grantedChoice(grant?.agentConfigs, request.agentKind, request.agentConfig?.modelId,
+      request.agentConfig?.effortId, { ...requestChoice(request), accessMode: TRUSTED_ACCESS });
     // The launch request is captured for the life of the transport. After a
     // prompt-free owner resume it carries the panel's omitted grant root
     // (null), so a later follow-up under the current turn grant must be
@@ -10397,8 +10535,9 @@ export function createAcpChildTaskHost(options = {}) {
       // Ordinary saved sessions resume without trusted authority.
       if (prior?.accessMode !== 'trusted-full-host') return { selection: null };
       const grantRoot = grant?.projectRoot ?? null;
-      const grantConfig = grant?.agentConfigs.get(JSON.stringify(
-        [request.agentKind, request.agentConfig?.modelId, request.agentConfig?.effortId]));
+      const grantConfig = grantedChoice(grant?.agentConfigs, request.agentKind,
+        request.agentConfig?.modelId, request.agentConfig?.effortId, childChoice(prior));
+      if (grantConfig?.accessMode !== undefined) selection = trustedHostForConfig(grant, grantConfig);
       if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
           !grantProjectMatchesSavedSession(prior, grantRoot, grantConfig) ||
           ((request.grantProjectRoot ?? null) !== null && request.grantProjectRoot !== grantRoot)) {
@@ -10709,8 +10848,7 @@ export function createAcpChildTaskHost(options = {}) {
     const grant = turnGrants.get(grantKey), control = readAcpControlState(origin.threadId);
     if (!control.enabled || activeTurnByThread.get(origin.threadId) !== grantKey ||
         grant?.revoked !== false || grant.superseded === true || grant.councilSelectionScope !== "prompt") return;
-    const key = JSON.stringify([live.agentKind, live.modelId, live.effortId]);
-    const config = grant.agentConfigs.get(key);
+    const config = grantedChoice(grant.agentConfigs, live.agentKind, live.modelId, live.effortId, childChoice(live));
     if (!config || live.projectRoot !== (grant.projectRoot ?? null) ||
         live.targetMode !== (config.targetMode ?? "read-only")) return;
     const trustedSnapshot = request.trustedHostSelection?.snapshot() ?? null;
@@ -10912,7 +11050,8 @@ export function createAcpChildTaskHost(options = {}) {
     const configKey = JSON.stringify([request.agentKind, request.agentConfig.modelId, request.agentConfig.effortId]);
     const grantHolds = () => {
       const grant = turnGrants.get(grantKey);
-      const selected = grant?.agentConfigs.get(configKey);
+      const selected = grantedChoice(grant?.agentConfigs, request.agentKind,
+        request.agentConfig.modelId, request.agentConfig.effortId, requestChoice(request));
       return selected !== undefined && JSON.stringify(selected) === JSON.stringify(request.agentConfig) &&
         trustedHostForConfig(grant, selected) === request.trustedHostSelection && codexDispatchAllowed(request)
         ? selected : null;
@@ -10996,7 +11135,8 @@ export function createAcpChildTaskHost(options = {}) {
     const key = `${request.parentTaskId}\u0000${request.originTurnId}`;
     const grant = turnGrants.get(key);
     if (!currentCouncilPolicy(grant)) return false;
-    const selected = grant?.agentConfigs.get(JSON.stringify([request.agentKind, request.agentConfig?.modelId, request.agentConfig?.effortId]));
+    const selected = grantedChoice(grant?.agentConfigs, request.agentKind, request.agentConfig?.modelId,
+      request.agentConfig?.effortId, requestChoice(request));
     const selectionMatchesGrant = selected !== undefined &&
       (JSON.stringify(selected) === JSON.stringify(request.agentConfig) ||
         grantedConfigMatchesAdoptedRuntime(request.resumeCompactSource ?? request, selected, key));
@@ -11040,8 +11180,8 @@ export function createAcpChildTaskHost(options = {}) {
     if (identity.error != null || !child || activeTurnByThread.get(identity.threadId) !== identity.key) return false;
     const grant = turnGrants.get(identity.key);
     if (!grant || grant.revoked === true || grant.superseded === true) return false;
-    const key = JSON.stringify([child.agentKind, child.modelId, child.effortId]);
-    const config = grant.agentConfigs?.get?.(key) ?? null;
+    const config = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+      childChoice(child)) ?? null;
     // A writer saved for the whole project is wider than a folder-only grant, so
     // that grant cannot continue it. A saved folder child keeps its own saved
     // scope, which can only be narrower, and a read-only child never writes.
@@ -11598,7 +11738,7 @@ export function createAcpChildTaskHost(options = {}) {
             toolNetworkPolicyPending: adapter.toolNetworkIsolation === true &&
               readiness.status === "model-discovery-required" && readiness.runtimeVerified === true,
             autoCompact: autoCompactInventory(adapter.kind, projection.modelOptions),
-            followUpQueue: true, followUpSteering: adapter.steering === true },
+            followUpQueue: true, followUpSteering: adapter.steering === true, sessionEffort: adapter.setSessionEffort !== null },
           credentialExpiry: deadline,
           modelOptions: projection.modelOptions,
           pausedModelOptions: projection.pausedModels,
@@ -11644,7 +11784,7 @@ export function createAcpChildTaskHost(options = {}) {
           nativeCurrentBranch: adapter.nativeCurrentBranchRole !== null,
           toolNetworkIsolation: adapter.toolNetworkIsolation,
           autoCompact: autoCompactInventory(adapter.kind, projection.modelOptions),
-          followUpQueue: true, followUpSteering: adapter.steering === true },
+          followUpQueue: true, followUpSteering: adapter.steering === true, sessionEffort: adapter.setSessionEffort !== null },
       },
     };
   }
@@ -12389,8 +12529,12 @@ export function createAcpChildTaskHost(options = {}) {
   // widening, no subsequent fence/dispatch, and a verifiable scope chain).
   async function isProvenSameScopeRetainedFollowUpFence(childId, durable) {
     try {
-      if (durable?.accessMode !== "trusted-full-host" || durable.targetMode !== "isolated-worktree" ||
-          !isNonEmptyString(durable.worktree?.path) ||
+      const currentCheckout = durable?.targetMode === "current-branch";
+      if (durable?.accessMode !== "trusted-full-host" ||
+          (currentCheckout ? (!isNonEmptyString(durable.currentCheckout?.branchRef) ||
+            !isNonEmptyString(durable.currentCheckout?.checkoutIncarnation) || durable.projectFolder != null ||
+            durable.assignedWorkspace != null)
+            : (durable.targetMode !== "isolated-worktree" || !isNonEmptyString(durable.worktree?.path))) ||
           durable.recoveryFence?.reason !== "IN_PROCESS_RECONCILIATION" ||
           durable.outputReconciliation || durable.durableOutput?.invalidated === true ||
           durable.durableOutput?.invalidationUnverified === true ||
@@ -12470,7 +12614,7 @@ export function createAcpChildTaskHost(options = {}) {
           followUpIntent.state !== "held" || followUpIntent.scopePublication != null || followUpIntent.fenceHold === true ||
           receiptObj?.ok !== false || receiptObj.status !== "reconciliation-required" ||
           receiptObj.error !== "follow-up scope delivery is unconfirmed" ||
-          followUpIntent.targetReceipt?.mode !== "isolated-worktree" || followUpIntent.targetReceipt?.writeScope == null ||
+          followUpIntent.targetReceipt?.mode !== durable.targetMode || followUpIntent.targetReceipt?.writeScope == null ||
           !followUpIntent.fieldDigests || requestDigest(followUpIntent.fieldDigests) !== followUpIntent.requestDigest ||
           followUpIntent.fieldDigests.writeScope !==
             declaredFieldDigests({ writeScope: followUpIntent.targetReceipt.writeScope }).writeScope) {
@@ -12479,6 +12623,18 @@ export function createAcpChildTaskHost(options = {}) {
       const followUpScope = normalizeWriteScope(followUpIntent.targetReceipt.writeScope);
       if (!followUpScope) return false;
       const followUpScopeDigest = sha256(JSON.stringify(followUpScope));
+      if (currentCheckout) {
+        const submittedCheckout = followUpIntent.targetReceipt.currentCheckout;
+        const baseline = followUpIntent.baseline;
+        const lastOperation = await store.readContract({ childId, kind: "dispatch-operation" });
+        return classifyDeliveryProof(durable, failurePromptFor(durable)) === "observed" &&
+          retainedCurrentCheckoutMatches(durable, submittedCheckout) &&
+          baseline?.schema === 1 && baseline.head === submittedCheckout.headCommit &&
+          baseline.rootIdentity === submittedCheckout.rootIdentity &&
+          JSON.stringify(normalizeWriteScope(baseline.writeScope)) === JSON.stringify(followUpScope) &&
+          lastOperation?.state === "held" && lastOperation.evidenceId === seenHeldOp.evidenceId &&
+          scopeOperationMatches(lastOperation, scopeOperationReference(seenHeldOp));
+      }
       const creatorChildId = durable.worktree.creatorChildId ?? childId;
       const ownerEpoch = durable.worktree.ownerEpoch ?? 1;
       const checkoutLock = await transferLedger.readCheckoutOwnership({
@@ -12566,8 +12722,13 @@ export function createAcpChildTaskHost(options = {}) {
           ? { ...durable, worktreeVerification: child.worktreeVerification }
           : await verifyLoadedWorktreeInspectionOnly(durable));
       if (isolatedVerificationBlocked(verifiedWorktree)) return { eligible: false, reason: "checkout-unavailable" };
-      if (request === null && !await proveTrustedResumeDrain(verifiedWorktree, sameScopeFollowUpFence))
-        return { eligible: false, reason: "cleanup-unconfirmed" };
+      if (request === null && !await proveTrustedResumeDrain(verifiedWorktree, sameScopeFollowUpFence)) {
+        const scope = sameScopeFollowUpFence && durable.targetMode === "current-branch"
+          ? await options.trustedHostScopes?.inspectState?.(childId, durable.binding).catch(() => null) : null;
+        if (scope?.bindingMatches !== true || scope.state !== "bound" ||
+            typeof options.trustedHostScopes?.withDrainedProof !== "function")
+          return { eligible: false, reason: "cleanup-unconfirmed" };
+      }
       return { eligible: true, scope: "trusted-full-host", ...(sameScopeFollowUpFence ? { sameScopeFollowUpFence: true } : {}) };
     }
     // An ordinary session is only reopened while its durable status is still
@@ -12821,8 +12982,8 @@ export function createAcpChildTaskHost(options = {}) {
         request.actor === 'user' && request.linkedReplacementSourceHeld && request.derivedGrantKey &&
         derivedGrantStillCurrent(request)) {
       const grant = turnGrants.get(request.derivedGrantKey);
-      const tuple = JSON.stringify([request.agentKind, request.agentConfig.modelId, request.agentConfig.effortId]);
-      const config = grant?.agentConfigs.get(tuple);
+      const config = grantedChoice(grant?.agentConfigs, request.agentKind, request.agentConfig.modelId,
+        request.agentConfig.effortId, requestChoice(request));
       const role = child.continuity?.history?.at(-1)?.role;
       const defaultScopeAllowed = child.continuity == null ||
         ['workhorse', 'planner', 'architect', 'critic'].includes(role);
@@ -13429,10 +13590,26 @@ export function createAcpChildTaskHost(options = {}) {
     } catch { return false; }
   }
 
-  async function settleScopedHostForResume(childId, parentTaskId, child, { manualPromptFree = false, alreadyDrainedOnly = false, allowDrain = false, retainedSameScope = false, allowUnbound = false, allowSettledTransportLoss = false, boundStartupRequest = null, normalResume = false } = {}) {
+  async function reconcileRetainedCurrentCheckout(child, adapter, request) {
+    const operation = await store.readContract({ childId: child.childId, kind: "dispatch-operation" });
+    const intent = operation && await transferLedger.readSendIntent(child.parentTaskId, operation.intentId);
+    if (!intent?.baseline || !await isProvenSameScopeRetainedFollowUpFence(child.childId, child)) return null;
+    const { proof } = await authorizeDirectBranch(adapter, request);
+    if (!retainedCurrentCheckoutMatches(child, proof)) return null;
+    const inventory = await inventoryCheckout(child.target, intent.baseline, { commitsAllowed: true });
+    if (inventory.complete !== true || inventory.head !== proof.headCommit) return null;
+    const { proof: verified } = await authorizeDirectBranch(adapter, request);
+    if (JSON.stringify(verified) !== JSON.stringify(proof)) return null;
+    return { checkout: child.currentCheckout, inventoryDigest: inventory.digest, operation: scopeOperationReference(operation) };
+  }
+
+  async function settleScopedHostForResume(childId, parentTaskId, child, { manualPromptFree = false, alreadyDrainedOnly = false, allowDrain = false, retainedSameScope = false, allowUnbound = false, allowSettledTransportLoss = false, boundStartupRequest = null, normalResume = false, currentCheckoutRequest = null } = {}) {
     const recoveryPromptId = manualPromptFree ? manualRecoveryPromptId(child, allowSettledTransportLoss) : null;
     const scopes = options.trustedHostScopes;
-    const proveDrained = (normalResume || alreadyDrainedOnly || boundStartupRequest !== null) ? scopes?.withAlreadyDrainedProof
+    const retireCurrentScope = currentCheckoutRequest !== null && manualPromptFree && retainedSameScope &&
+      child?.targetMode === "current-branch" && recoveryPromptId !== null;
+    const proveDrained = retireCurrentScope ? scopes?.withDrainedProof
+      : (normalResume || alreadyDrainedOnly || boundStartupRequest !== null) ? scopes?.withAlreadyDrainedProof
       : (recoveryPromptId === null || allowDrain) ? scopes?.withDrainedProof : scopes?.withAlreadyDrainedProof;
     const expectedBindingDigest = trustedHostBindingDigest(child?.binding);
     const unboundSettlement = allowUnbound === true && expectedBindingDigest === null;
@@ -13442,6 +13619,15 @@ export function createAcpChildTaskHost(options = {}) {
         typeof store.settleTrustedHostScope !== 'function') return null;
     const allowStaleBound = normalResume && manualPromptFree && mayReadStaleBoundScopeForResume(child, retainedSameScope);
     try {
+      if (retireCurrentScope) {
+        // Retire only the recorded process scope, after taking this desktop's
+        // queue ownership and rechecking that the selected route is still exact.
+        const ownership = await ensureQueueOwnership();
+        if (!ownership.owner || startupRecoveryBusy(childId) ||
+            retainedFailureRouteProof(child, currentCheckoutRequest) !== null) return null;
+        const { proof } = await authorizeDirectBranch(adapters.get(child.agentKind), currentCheckoutRequest);
+        if (!retainedCurrentCheckoutMatches(child, proof) || startupRecoveryBusy(childId)) return null;
+      }
       return await proveDrained.call(scopes, childId, async proof => {
         const proofMatches = unboundSettlement
           ? (proof?.bindingDigest === null && trustedHostUnboundScopeDigest(proof, childId) !== null)
@@ -13473,6 +13659,9 @@ export function createAcpChildTaskHost(options = {}) {
             if (!await nativeWriteAllowed(boundStartupRequest)) return null;
           }
           if (retainedSameScope === true && !await isProvenSameScopeRetainedFollowUpFence(childId, current)) return null;
+          const currentCheckoutRecovery = retireCurrentScope
+            ? await reconcileRetainedCurrentCheckout(current, adapters.get(current.agentKind), currentCheckoutRequest) : null;
+          if (retireCurrentScope && (currentCheckoutRecovery === null || startupRecoveryBusy(childId))) return null;
           let provenNotDispatchedPromptIds = [];
           if (recoveryPromptId !== null) {
             if (manualRecoveryPromptId(current, allowSettledTransportLoss) !== recoveryPromptId) return null;
@@ -13492,6 +13681,7 @@ export function createAcpChildTaskHost(options = {}) {
             ...(boundStartupRequest !== null ? { boundStartupResume: true } : {}),
             ...(provenNotDispatchedPromptIds.length ? { provenNotDispatchedPromptIds } : {}),
             ...(retainedSameScope ? { retainedSameScopeVerified: true } : {}),
+            ...(currentCheckoutRecovery ? { currentCheckoutRecovery } : {}),
             ...(unboundSettlement ? { allowUnbound: true } : {}),
           });
           if (boundStartupRequest === null) await commitSettlement();
@@ -13756,7 +13946,7 @@ export function createAcpChildTaskHost(options = {}) {
             routeAvailable = false;
           }
         }
-        const sel = grantActive ? trustedHostForConfig(grant, cfg) : null;
+        const sel = grantActive ? trustedHostForConfig(grant, { ...cfg, ...childChoice(child) }) : null;
         if (grant != null && !grantActive) {
           // A revoked or superseded grant has no trusted-host selection. The
           // host refuses a prompt-free resume for a trusted child here (an
@@ -13780,7 +13970,8 @@ export function createAcpChildTaskHost(options = {}) {
             ownerResumeBlocked = true;
           }
         }
-      } else if (grantActive && trustedHostForConfig(grant, cfg) !== null) {
+      } else if (grantActive && trustedHostForConfig(grant,
+          grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child)) ?? cfg) !== null) {
         authorityMatches = false;
         authorityReason = "The current grant selects trusted-host access instead of this sandboxed session.";
       }
@@ -13793,7 +13984,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (boundStartupHold) {
       const grant = turnGrants.get(activeTurnByThread.get(parentTaskId));
       if (grant) {
-        const config = grant.agentConfigs.get(JSON.stringify([child.agentKind, child.modelId, child.effortId]));
+        const config = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child));
         if (config?.targetMode !== child.targetMode ||
             !grantProjectMatchesSavedSession(child, grant.projectRoot ?? null, config))
           ownerResumeBlocked = true;
@@ -13907,14 +14098,16 @@ export function createAcpChildTaskHost(options = {}) {
       }
       if (grant == null) return false;
       if (!grantActive) return true;
-      const grantConfig = grant.agentConfigs.get(JSON.stringify([child.agentKind, child.modelId, child.effortId]));
+      const grantConfig = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+        childChoice(child));
       if (!grantConfig || (grantConfig.targetMode ?? "read-only") !== child.targetMode ||
           !grantProjectMatchesSavedSession(child, grant.projectRoot ?? null, grantConfig)) return true;
-      const sel = trustedHostForConfig(grant, cfg);
+      const sel = trustedHostForConfig(grant, { ...cfg, ...childChoice(child) });
       if (sel === null) return true;
       return child.trustedHostRouteId !== undefined && sel.snapshot?.().routeId !== child.trustedHostRouteId;
     }
-    return Boolean(grantActive && trustedHostForConfig(grant, cfg) !== null);
+    return Boolean(grantActive && trustedHostForConfig(grant,
+      grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child)) ?? cfg) !== null);
   }
 
   function grantProjectMatchesSavedSession(child, grantRoot, grantConfig) {
@@ -14044,7 +14237,7 @@ export function createAcpChildTaskHost(options = {}) {
     } finally { orphanSettlements.delete(childId); }
   }
 
-  async function markReconciliationRequired(childId, why, progressCode = null, { scopeCleanupOnly = false, scopeOperation } = {}) {
+  async function markReconciliationRequired(childId, why, progressCode = null, { scopeCleanupOnly = false, scopeOperation, progressTitle } = {}) {
     // Set synchronously before the store write is queued: either the pending
     // send sees the fence or this write is serialized after its status write.
     reconciliationRequired.add(childId);
@@ -14058,7 +14251,7 @@ export function createAcpChildTaskHost(options = {}) {
           ...(scopeCleanupOnly ? { reason: "TRUSTED_HOST_SCOPE_CLEANUP" } : {}),
           ...(scopeOperation ? { scopeOperation } : {}) });
       else await store.setStatus({ childId, status: STATUS_RECONCILIATION_REQUIRED, progress: {
-        kind: "status", title: RECONCILIATION_PROGRESS[progressCode] ?? RECONCILIATION_PROGRESS.UNCLASSIFIED_RECONCILIATION,
+        kind: "status", title: progressTitle ?? RECONCILIATION_PROGRESS[progressCode] ?? RECONCILIATION_PROGRESS.UNCLASSIFIED_RECONCILIATION,
         status: "failed",
         observedAt: new Date().toISOString(),
       } });
@@ -14073,7 +14266,7 @@ export function createAcpChildTaskHost(options = {}) {
     }
     try {
       await store.setProgress({ childId, progress: {
-        kind: "status", title: RECONCILIATION_PROGRESS[progressCode] ?? RECONCILIATION_PROGRESS.UNCLASSIFIED_RECONCILIATION,
+        kind: "status", title: progressTitle ?? RECONCILIATION_PROGRESS[progressCode] ?? RECONCILIATION_PROGRESS.UNCLASSIFIED_RECONCILIATION,
         status: "failed",
         observedAt: new Date().toISOString(),
       } });
@@ -15722,8 +15915,8 @@ export function createAcpChildTaskHost(options = {}) {
     const proposed = request.projectFolder;
     const activeKey = activeTurnByThread.get(request.parentTaskId);
     const grant = activeKey == null ? null : turnGrants.get(activeKey);
-    const config = grant?.agentConfigs?.get(JSON.stringify([request.agentKind,
-      request.agentConfig?.modelId, request.agentConfig?.effortId])) ?? null;
+    const config = grantedChoice(grant?.agentConfigs, request.agentKind,
+      request.agentConfig?.modelId, request.agentConfig?.effortId, requestChoice(request)) ?? null;
     const grantBinding = config?.projectFolder ?? null;
     const grantRoot = grant?.projectRoot ?? request.grantProjectRoot ?? request.projectRoot ?? null;
     // Existing sessions keep their exact working directory and mount scope.
@@ -16230,8 +16423,8 @@ export function createAcpChildTaskHost(options = {}) {
       const key = activeTurnByThread.get(parentTaskId);
       const grant = key == null ? null : turnGrants.get(key);
       if (grant != null && grant.revoked !== true && grant.superseded !== true) {
-        const granted = [...grant.agentConfigs.values()].find((entry) => entry.kind === agentKind &&
-          entry.modelId === config.modelId && entry.effortId === config.effortId);
+        const granted = grantedChoice(grant.agentConfigs, agentKind, config.modelId, config.effortId,
+        { targetMode: config.targetMode ?? null, accessMode: config.accessMode ?? null });
         if (granted?.targetMode === "current-branch") {
           const linkedId = trimmed(params?.childId) ?? trimmed(params?.reopenChildId) ??
             trimmed(params?.resumeChildId);
@@ -16269,11 +16462,14 @@ export function createAcpChildTaskHost(options = {}) {
   // explicit route applies, and only the owner's boolean per-send acknowledgement can
   // confirm it. Returns 'grant', 'explicit' or null. Caller-supplied roots, proofs and
   // confirmation fields are never read here.
-  async function startDirectBranchConfirmation({ threadId, turnId, agentKind, modelId, effortId, acknowledged }) {
+  async function startDirectBranchConfirmation({ threadId, turnId, agentKind, modelId, effortId, accessMode = null, acknowledged }) {
     const activeKey = activeTurnByThread.get(threadId);
     const grant = activeKey == null ? null : turnGrants.get(activeKey);
-    const recorded = grant == null ? null : [...grant.agentConfigs.values()].find((entry) =>
-      entry.kind === agentKind && entry.modelId === modelId && entry.effortId === effortId) ?? null;
+    const normalizedAccess = accessMode === TRUSTED_ACCESS ? TRUSTED_ACCESS
+      : (accessMode === 'ordinary' || accessMode === SANDBOXED_ACCESS) ? SANDBOXED_ACCESS : null;
+    const recorded = grant == null ? null
+      : grantedChoice(grant.agentConfigs, agentKind, modelId, effortId,
+          { targetMode: "current-branch", accessMode: normalizedAccess }) ?? null;
     if (recorded === null) return acknowledged === true ? 'explicit' : null;
     return (await grantConfirmsStart({ threadId, turnId, activeKey, grant, agentKind, modelId, effortId, recorded }))
       ? 'grant' : null;
@@ -16354,6 +16550,14 @@ export function createAcpChildTaskHost(options = {}) {
     }
     const resumeWithoutPrompt = typeof params?.message === "string" && resumeChildId !== null && message.trim().length === 0;
     if (!resumeWithoutPrompt && message.trim().length === 0) return { error: "a message is required" };
+    const sessionEffortId = normalizeSessionEffort(params?.sessionEffortId);
+    if (sessionEffortId === undefined ||
+        (sessionEffortId !== null && (reopenChildId !== null || (resumeChildId !== null && !resumeWithoutPrompt) ||
+          (childId === null && resumeChildId === null && actor !== "codex") ||
+          params?.steerTurnMessageId != null || isCompactMessage(message)))) {
+      return { error: "session effort requires a granted start, idle child send, or prompt-free resume",
+        code: "session_effort_invalid", delivery: "not-dispatched" };
+    }
     const label = params?.label == null ? null : trimmed(params.label);
     if (params?.label != null && (label === null || label.length > 160 || /[\r\n]/.test(params.label))) {
       return { error: "label must be a single-line string of at most 160 characters" };
@@ -16425,6 +16629,7 @@ export function createAcpChildTaskHost(options = {}) {
         reopenChildId,
         resumeChildId,
         resumeWithoutPrompt,
+        sessionEffortId,
         label,
         nativeOrigin: nativeRequests.get(params),
         readOnlyBranch: readOnlyBranchRequests.get(params) ?? null,
@@ -16487,6 +16692,7 @@ export function createAcpChildTaskHost(options = {}) {
       reopenChildId: request.reopenChildId,
       resumeChildId: request.resumeChildId,
       derivedGrantKey: request.derivedGrantKey ?? null,
+      ...(request.sessionEffortId == null ? {} : { sessionEffortId: request.sessionEffortId }),
       writeScope: request.writeScope ?? null,
       label: request.label,
       acknowledgedDirectBranch: request.acknowledgedDirectBranch,
@@ -16495,6 +16701,8 @@ export function createAcpChildTaskHost(options = {}) {
       projectFolderScope: projectFolderScopeIdentity(request.projectFolder),
       modelId: trimmed(config?.modelId),
       effortId: trimmed(config?.effortId),
+      ...(config?.accessMode === undefined ? {} : { accessMode: config.accessMode }),
+      ...(config?.allowedReasoningEfforts === undefined ? {} : { allowedReasoningEfforts: config.allowedReasoningEfforts }),
       catalogRevision: trimmed(config?.catalogRevision),
       runtimeRevision: trimmed(config?.runtimeRevision),
       toolNetworkDisabled: config?.toolNetworkDisabled === true,
@@ -16542,6 +16750,8 @@ export function createAcpChildTaskHost(options = {}) {
         recordRouteTiming(rootDir, "send", "attempt-child-bound", 0, commitTimingContext);
       }
     }
+    if (request.childId !== null && request.sessionEffortId != null &&
+        !sessionEffortAuthorized(request, continuedChild)) return sessionEffortGrantFailure();
     let readiness = continuedChild === null ? null : reusableSessionReadiness(continuedChild, request, adapter);
     if (readiness !== null) {
       recordRouteTiming(rootDir, "send", "admission-readiness-reused", 0, commitTimingContext);
@@ -16724,12 +16934,19 @@ export function createAcpChildTaskHost(options = {}) {
         const cleanupComplete = await confirmedFailureCleanup(childId, child, adapterError);
         const sessionClosed = adapterError.sessionClosed === true ||
           (unboundCreateFailure && cleanupComplete === true && adapterError.sessionRetained !== true);
+        // Explicit provider limit evidence in the failure envelope is kept
+        // only as the fixed token below, never as free-form provider text; a
+        // generic remote error stays codes-only and yields no notice.
+        const limitNotice = ['REMOTE_ERROR', 'ADAPTER_REJECTED'].includes(mappedReason) &&
+          child.agentKind === 'claude-code' ? claudeUsageLimitNoticeFromError(adapterError) : null;
         const acknowledgement = await store.appendEvidence({ childId, kind: "turn-failure", promptMessageId: messageId,
           jobId: liveChildren.get(childId)?.jobId ?? null,
           diagnostic: { outcome: "FAILED", completeness: "INCOMPLETE",
             reason: mappedReason,
             sessionClosed, cleanupComplete,
-            detail: formatAcpFailureDetail(adapterError.failure),
+            detail: formatAcpFailureDetail(limitNotice
+              ? { ...(adapterError.failure ?? {}), refusal: "claude-usage-limit" }
+              : adapterError.failure),
             ...(adapterError.failureSignals
               ? { agentSignals: sanitizeAgentSignals(adapterError.failureSignals) } : {}) } });
         if (!durableEvidenceReceipt(acknowledgement)) recorded = false;
@@ -16850,8 +17067,12 @@ export function createAcpChildTaskHost(options = {}) {
     }
     adoptReturnedJobIdentity(childId, result, request);
     const adapterReportedCancellation = result.cancelled === true;
+    // Typed usage-limit evidence captured at the JSON-RPC boundary is the
+    // exact provider record and is preferred over the adapter's reply-text
+    // notice; the notice matcher revalidates either channel before display.
     const claudeUsageLimit = request?.agentKind === "claude-code"
-      ? claudeUsageLimitNotice(result.terminalSummary?.claudeUsageLimit) : null;
+      ? claudeUsageLimitNotice(result.terminalSummary?.failure?.claudeUsageLimit) ??
+          claudeUsageLimitNotice(result.terminalSummary?.claudeUsageLimit) : null;
     // Reserve recovery before the first asynchronous read. Cancellation can
     // then retire this settled turn without calling an already-closed job.
     const recoveryPreparation = request && !request.automaticResumeGuard && !claudeUsageLimit &&
@@ -17174,8 +17395,14 @@ export function createAcpChildTaskHost(options = {}) {
         status: status === STATUS_RUNNING ? "idle" : status === STATUS_SUCCEEDED ? "completed" : "failed",
         observedAt: new Date().toISOString(),
       } });
-      if (reconciliationRequired.has(childId)) return await markReconciliationRequired(childId,
-        "the child task needs reconciliation before its result can be settled");
+      if (reconciliationRequired.has(childId)) {
+        const remoteLabel = claudeUsageLimit ? null
+          : acpRemoteErrorLabel(result?.terminalSummary?.failure?.remoteCode);
+        return await markReconciliationRequired(childId,
+          claudeUsageLimit ?? ("the child task needs reconciliation before its result can be settled" +
+            (remoteLabel ? "; " + remoteLabel : "")), null,
+          claudeUsageLimit && status !== STATUS_CANCELLED ? { progressTitle: claudeUsageLimit } : {});
+      }
       await store.setStatus({
         childId,
         status,
@@ -17700,8 +17927,20 @@ export function createAcpChildTaskHost(options = {}) {
       request.scopeRecoveryEligible = recorded && progressFlushed && invocationDurable && adapterFailure === error &&
         request.trustedHostSelection != null && SCOPE_RECOVERABLE_FAILURES.has(adapterFailureCode(error)) &&
         !cancellingChildren.has(childId);
-      const why=await markReconciliationRequired(childId,"prompt settlement needs reconciliation: "+errorMessage(error), null,
-        { scopeCleanupOnly: request.scopeRecoveryEligible, scopeOperation });
+      // Explicit provider limit evidence is surfaced as the bounded notice
+      // (with its reset suffix when the provider states one). The
+      // reconciliation, uncertain-delivery and write holds below are
+      // unchanged; a generic remote error keeps the generic reason.
+      const limitNotice = request?.agentKind === "claude-code" ? claudeUsageLimitNoticeFromError(error) : null;
+      // A bare remote error keeps codes-only description: its bounded
+      // protocol code names the failure; free-form provider text is dropped
+      // and no provider cause is inferred from the code alone. A code-less
+      // failure gets the fixed bounded description, never the raw error text.
+      const remoteLabel = limitNotice ? null
+        : acpRemoteErrorLabel(error?.failure?.remoteCode ?? error?.remoteCode);
+      const why=await markReconciliationRequired(childId, limitNotice ?? ("prompt settlement needs reconciliation: "+(remoteLabel ?? "an unclassified ACP failure")), null,
+        { scopeCleanupOnly: request.scopeRecoveryEligible, scopeOperation,
+          ...(limitNotice ? { progressTitle: limitNotice } : {}) });
       request.pendingHostCleanupError = error;
       receipt=fail(why,{childId,status:STATUS_RECONCILIATION_REQUIRED,delivery:"uncertain",intentId:request.intentId});
       try {
@@ -17739,9 +17978,13 @@ export function createAcpChildTaskHost(options = {}) {
       request.scopeRecoveryEligible = recorded && progressFlushed && adapterFailure === error &&
         request.trustedHostSelection != null && SCOPE_RECOVERABLE_FAILURES.has(adapterFailureCode(error)) &&
         !cancellingChildren.has(childId);
+      const limitNotice = request?.agentKind === "claude-code" ? claudeUsageLimitNoticeFromError(error) : null;
+      const remoteLabel = limitNotice ? null
+        : acpRemoteErrorLabel(error?.failure?.remoteCode ?? error?.remoteCode);
       const why = await markReconciliationRequired(childId,
-        "prompt settlement needs reconciliation: " + errorMessage(error), null,
-        { scopeCleanupOnly: request.scopeRecoveryEligible });
+        limitNotice ?? ("prompt settlement needs reconciliation: " + (remoteLabel ?? "an unclassified ACP failure")), null,
+        { scopeCleanupOnly: request.scopeRecoveryEligible,
+          ...(limitNotice ? { progressTitle: limitNotice } : {}) });
       request.pendingHostCleanupError = error;
       return fail(why, { childId, status: STATUS_RECONCILIATION_REQUIRED,
         delivery: "uncertain", ...extras });
@@ -18056,6 +18299,9 @@ export function createAcpChildTaskHost(options = {}) {
       targetMode: request.targetMode, agentKind: request.agentKind,
       ...(request.declaresReadOnlyBranch ? { readOnlyBranch: request.readOnlyBranch } : {}),
       ...(request.refreshWorkspace ? { refreshWorkspace: true } : {}),
+      ...(request.sessionEffortId == null ? {} : { sessionEffortId: request.sessionEffortId }),
+      ...(request.agentConfig?.accessMode === undefined ? {} : { accessMode: request.agentConfig.accessMode }),
+      ...(request.agentConfig?.allowedReasoningEfforts?.length ? { allowedReasoningEfforts: request.agentConfig.allowedReasoningEfforts } : {}),
       ...(request.projectFolder == null ? {} : { projectFolderScope: projectFolderScopeIdentity(request.projectFolder) }),
       ...(request.agentConfig?.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
       ...(request.agentConfig?.deepSeekTeamwork === true ? { deepSeekTeamwork: true } : {}),
@@ -18364,6 +18610,148 @@ export function createAcpChildTaskHost(options = {}) {
     if ((scopeWitness.scopeOperation || scopeWitness.legacyCreation) && !durableEvidenceReceipt(acknowledgement))
       throw new Error("effective scope binding lacks a durable acknowledgement");
     return acknowledgement;
+  }
+
+  function normalizeSessionEffort(value) {
+    if (value === undefined) return null;
+    return typeof value === "string" && value.length > 0 && value.length <= 256 &&
+      value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value) ? value : undefined;
+  }
+
+  function sessionEffortBusy() {
+    return fail("Reasoning effort can change only during an idle operation with no pending follow-up.",
+      { code: "session_effort_busy", delivery: "not-dispatched" });
+  }
+
+  function sessionEffortQueuePending(childId) {
+    return followUpDraining.has(childId) || recoveredFollowUpWork.has(childId) ||
+      (followUpQueues.get(childId)?.length ?? 0) > 0;
+  }
+
+  function requestedSessionEffort(request) {
+    return request.sessionEffortId ?? request.inheritedResumeEffort?.effortId ?? null;
+  }
+
+  function sessionEffortAuthorized(request, child) {
+    const effortId = requestedSessionEffort(request);
+    const key = activeTurnByThread.get(request.parentTaskId);
+    const grant = key == null ? null : turnGrants.get(key);
+    const starting = !child && request.actor === "codex" && request.childId === null &&
+      request.resumeChildId === null && request.reopenChildId === null;
+    if ((!child && !starting) || !grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
+        (child && child.parentTaskId !== request.parentTaskId) || pendingIntentByThread.has(request.parentTaskId) ||
+        (request.originTurnId != null && key !== `${request.parentTaskId}\u0000${request.originTurnId}`) ||
+        (request.sessionEffortGrant != null && request.sessionEffortGrant !== grant) ||
+        request.autopilotCapability != null || request.ownerResumeAuthority != null ||
+        !codexDispatchAllowed(request)) return false;
+    const choice = child ?? request.agentConfig;
+    const agentKind = child?.agentKind ?? request.agentKind;
+    const base = grantedChoice(grant.agentConfigs, agentKind, choice?.modelId, choice?.effortId,
+      child ? childChoice(child) : requestChoice(request));
+    if (!base || (child && (!grantProjectMatchesSavedSession(child, grant.projectRoot ?? null, base) ||
+          JSON.stringify(projectFolderScopeIdentity(base.projectFolder)) !==
+            JSON.stringify(projectFolderScopeIdentity(child.projectFolder)))) ||
+        (base.targetMode ?? "read-only") !== (child?.targetMode ?? request.targetMode) ||
+        !effectiveReasoningEfforts(choice).includes(effortId) ||
+        !effectiveReasoningEfforts(base).includes(effortId)) return false;
+    const role = (child?.councilAssignments?.findLast(row => row.current === true) ??
+      child?.councilAssignments?.at(-1))?.role ?? request.councilAssignment?.role;
+    if (request.councilAssignment?.role != null && request.councilAssignment.role !== role) return false;
+    if (!evaluateOwnerRoleIntent({ role, preferences: grant.councilPreferences,
+      legacyRoleMembers: grant.legacyRoleMembers, config: base }).ok) return false;
+    const selection = trustedHostForConfig(grant, base);
+    const trusted = child ? child.accessMode === "trusted-full-host" : request.trustedHostSelection != null;
+    if ((selection != null) !== trusted ||
+        (base.toolNetworkDisabled === true) !== (choice.toolNetworkDisabled === true)) return false;
+    if (selection != null) {
+      try {
+        selection.assertCurrent();
+        const snapshot = selection.snapshot();
+        const routeId = child ? child.trustedHostRouteId : request.trustedHostSelection.snapshot().routeId;
+        if (snapshot.routeId !== routeId || snapshot.launchState !== "ready") return false;
+      } catch { return false; }
+    }
+    if (request.inheritedResumeEffort && !resumeEffortStillBound(child, request.inheritedResumeEffort)) return false;
+    if (routePauseStatus(agentKind, choice.modelId, effortId).state !== "unpaused") return false;
+    request.sessionEffortGrant = grant;
+    request.sessionEffortChild = child;
+    return true;
+  }
+
+  function sessionEffortGrantFailure() {
+    return fail("The current grant does not authorize this effort for the exact session and access.",
+      { code: "session_effort_not_granted", delivery: "not-dispatched" });
+  }
+
+  function resumeEffortStillBound(child, pending) {
+    const live = liveChildren.get(child.childId);
+    return pendingResumeEfforts.get(child.childId) === pending && live?.sessionId === pending.sessionId &&
+      live.connectionId === pending.connectionId && live.jobId === pending.jobId &&
+      child.binding?.sessionId === pending.sessionId && child.binding?.connectionId === pending.connectionId;
+  }
+
+  function inheritResumeEffort(request, child) {
+    if (!child || request.sessionEffortId != null) return null;
+    const pending = pendingResumeEfforts.get(child.childId);
+    if (!pending) return null;
+    request.inheritedResumeEffort = pending;
+    request.sessionEffortGrant = pending.grant;
+    if (!sessionEffortAuthorized(request, child)) return sessionEffortGrantFailure();
+    request.observedSessionEffortId = pending.effortId;
+    return null;
+  }
+
+  function finishResumeEffort(childId, request) {
+    if (request.inheritedResumeEffort && pendingResumeEfforts.get(childId) === request.inheritedResumeEffort)
+      pendingResumeEfforts.delete(childId);
+  }
+
+  async function applySessionEffort(adapter, request, child, live) {
+    const requested = request.sessionEffortId ?? null;
+    if (requested === null && live?.sessionEffortOverride == null) return null;
+    if (!live || (requested !== null && sessionEffortQueuePending(child.childId))) return sessionEffortBusy();
+    const current = () => !draining && liveChildren.get(child.childId) === live &&
+      !cancellingChildren.has(child.childId) && !reconciliationRequired.has(child.childId) &&
+      !startingChildren.get(child.childId)?.cancelRequested && codexDispatchAllowed(request) &&
+      (requested === null || sessionEffortAuthorized(request, child));
+    if (!current() || !await nativeWriteAllowed(request)) return sessionEffortGrantFailure();
+    if (adapter.setSessionEffort == null) return fail("This adapter does not expose same-session reasoning effort.",
+      { code: "session_effort_unsupported", delivery: "not-dispatched" });
+    if (requested !== null) {
+      const queue = await inspectStartupFollowUps(child.childId);
+      if (queue.error !== null || sessionEffortQueuePending(child.childId) || queue.entries.some(item =>
+        ["queued", "sending", "dispatching", "held"].includes(item.state) ||
+        ["uncertain", "invoked-unconfirmed", "local-write-unconfirmed"].includes(item.delivery)))
+        return sessionEffortBusy();
+    }
+    const { sessionId, jobId } = live;
+    if (child.binding?.sessionId !== sessionId || child.binding?.connectionId !== live.connectionId)
+      return sessionEffortBusy();
+    let result;
+    try {
+      result = await adapter.setSessionEffort({ childId: child.childId, sessionId, jobId,
+        effortId: requested, authorize: current });
+    } catch {
+      result = { outcome: "unconfirmed" };
+    }
+    if (result?.outcome === "authority-changed") return sessionEffortGrantFailure();
+    if (result?.outcome === "not-idle") return sessionEffortBusy();
+    if (result?.outcome === "unsupported") return fail("The session does not advertise the requested reasoning effort.",
+      { code: "session_effort_unsupported", delivery: "not-dispatched" });
+    if (result?.outcome !== "confirmed" || result.sessionId !== sessionId || result.jobId !== jobId ||
+        live.jobId !== jobId || live.sessionId !== sessionId ||
+        (requested !== null && result.observedEffortId !== requested)) {
+      const why = await markReconciliationRequired(child.childId,
+        "The session effort change could not be confirmed. No prompt was dispatched.", "SESSION_EFFORT_UNCONFIRMED");
+      return fail(why, { code: "session_effort_unconfirmed", status: STATUS_RECONCILIATION_REQUIRED,
+        delivery: "not-dispatched" });
+    }
+    live.sessionEffortOverride = requested;
+    live.observedSessionEffortId = result.observedEffortId;
+    live.observedSessionEffortAt = new Date().toISOString();
+    request.observedSessionEffortId = result.observedEffortId;
+    notifyObservation(child.childId);
+    return current() ? null : sessionEffortGrantFailure();
   }
 
   async function continueChild(adapter, request) {
@@ -18867,6 +19255,13 @@ export function createAcpChildTaskHost(options = {}) {
           { code: "follow_up_authority_revoked", delivery: "not-dispatched" });
       }
       if (request.workspaceRepairContact) await request.workspaceRepairContact();
+      if (request.inheritedResumeEffort) {
+        if (!sessionEffortAuthorized(request, child)) return await refusePrecontact(sessionEffortGrantFailure());
+      } else if (request.sessionEffortId != null || live.sessionEffortOverride != null) {
+        const effortFailure = await applySessionEffort(adapter, request, child, live);
+        if (effortFailure) return await refusePrecontact(effortFailure);
+        if (request.sessionEffortId != null) pendingResumeEfforts.delete(child.childId);
+      }
       request.dispatchState.attempted = true;
       const promptWriteStartedAt = Date.now();
       captureDispatchOwner(adapter, request, child.childId,
@@ -18897,12 +19292,19 @@ export function createAcpChildTaskHost(options = {}) {
             recordRouteTiming(rootDir, "send", "prompt-write", Date.now() - promptWriteStartedAt,
               routeTimingContext(request, child.childId));
           }
-          if (event?.method === "session/prompt" && event.completed === true) request.followUpTransportObserved = true;
+          if (event?.method === "session/prompt" && event.completed === true) {
+            request.followUpTransportObserved = true;
+            finishResumeEffort(child.childId, request);
+          }
           await recordLocalPromptWrite(child.childId, messageId, event);
           if (request.scopedFollowUp && event?.method === "session/prompt" && event.completed === true)
             request.scopedFollowUp.localWrite = true;
         },
         captureUsageArtifact: readChildUsageArtifactBounded,
+      });
+      if (request.inheritedResumeEffort) operation = Promise.resolve(operation).then(result => {
+        if (result?.turnComplete === true) finishResumeEffort(child.childId, request);
+        return result;
       });
       // The turn is in flight, so the host can read the child's own artifact
       // and publish the measurement it holds so far.
@@ -19460,6 +19862,7 @@ export function createAcpChildTaskHost(options = {}) {
           ...(request.agentConfig.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
           ...(request.agentConfig.deepSeekTeamwork === true ? { deepSeekTeamwork: true } : {}),
           ...(request.agentConfig.fastMode === true ? { fastMode: true } : {}),
+          allowedReasoningEfforts: request.agentConfig.allowedReasoningEfforts,
           target: resolvedTarget,
           ...(request.projectRoot === null ? {} : { projectRoot: request.projectRoot }),
           ...(trustedIdentity === null ? {} : { trustedWorkspaceIdentity: trustedIdentity }),
@@ -20526,6 +20929,10 @@ export function createAcpChildTaskHost(options = {}) {
         }
       }
       const startAdapterSession = async () => {
+        if (request.sessionEffortId != null &&
+            (!sessionEffortAuthorized(request, request.resumePrior ?? null) || sessionEffortQueuePending(childId)))
+          throw Object.assign(new Error("The requested effort is no longer authorized for this session."),
+            { code: "session_effort_not_granted" });
         await assertNativeCheckoutForSend(request);
         let writerScopeAuthority = null;
         if (request.targetMode === "isolated-worktree") {
@@ -20718,6 +21125,9 @@ export function createAcpChildTaskHost(options = {}) {
           // marker. Marking first would defeat the pre-contact rollback
           // for an attempt that was never authorized to contact.
           const invokeCheckedSync = () => {
+            if (request.sessionEffortId != null && !sessionEffortAuthorized(request, request.resumePrior ?? null))
+              throw Object.assign(new Error("the requested effort lost its grant before adapter invocation"),
+                { code: "session_effort_not_granted" });
             if (draining || startup.cancelRequested || cancellingChildren.has(childId) ||
                 reconciliationRequired.has(childId) || !codexDispatchAllowed(request))
               throw Object.assign(new Error("authorization retired before adapter invocation"), { code: "ACP_STARTUP_RETIRED" });
@@ -21339,6 +21749,14 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
 
+    if (request.sessionEffortId != null) {
+      const bound = (await store.read({ childId })).child;
+      const effortFailure = await applySessionEffort(adapter, request, bound, liveChildren.get(childId));
+      if (effortFailure) {
+        const settled = await settleInterruptedStart(adapter, request, childId, session, effortFailure.error, false);
+        return { ...settled, code: effortFailure.code, delivery: "not-dispatched" };
+      }
+    }
     if (request.resumeWithoutPrompt) {
       // Publish turn attribution only at final fenced success for this exact
       // attempt. A cancellation or grant revocation after session creation
@@ -21385,6 +21803,16 @@ export function createAcpChildTaskHost(options = {}) {
       isolatedStartComplete = true;
       request.resumeOpenedWithoutPrompt = true;
       recordStartupPhase(rootDir, childId, "session-open");
+      if (request.sessionEffortId != null) {
+        const live = liveChildren.get(childId);
+        if (!live || !sessionEffortAuthorized(request, request.sessionEffortChild))
+          return await settleInterruptedStart(adapter, request, childId, session,
+            "the verified resume effort lost its grant before resume finished", true);
+        pendingResumeEfforts.set(childId, {
+          effortId: request.sessionEffortId, grant: request.sessionEffortGrant,
+          sessionId: live.sessionId, connectionId: live.connectionId, jobId: live.jobId,
+        });
+      }
       // P0-Y: Re-arm held custody rows for this verified prompt-free
       // same-child reopen. Only succeeds when the reopen proved a strictly
       // newer ownerEpoch with unchanged scope, checkout and retained state.
@@ -21396,13 +21824,15 @@ export function createAcpChildTaskHost(options = {}) {
       // Ordinary resume refinement: queue /compact as the first new
       // follow-up only when the retained reading qualifies. Resume success
       // stays independent of any later compaction error.
-      if (!request.automaticResumeGuard && !workspaceReconstructed && !request.boundStartupRecovery) {
+      if (request.sessionEffortId == null && !request.automaticResumeGuard && !workspaceReconstructed &&
+          !request.boundStartupRecovery) {
         try {
           const resumedChild = (await store.read({ childId }).catch(() => null))?.child ?? null;
           if (resumedChild) await maybeScheduleResumeCompact(childId, resumedChild, liveUsageValues.get(childId) ?? null);
         } catch {}
       }
       return succeed({ childId, status: STATUS_RUNNING, continued: true, resumed: true,
+        ...(request.observedSessionEffortId === undefined ? {} : { observedEffortId: request.observedSessionEffortId }),
         promptFree: request.resumeWorkspaceConflict == null, ...(request.resumeWorkspaceConflict ? { workspaceRepaired: true } : {}), label: childLabel,
         ...(workspaceReconstructed ? { workspaceReconstructed: true } : {}),
         ...(request.workspaceMigration ? {
@@ -21581,7 +22011,8 @@ export function createAcpChildTaskHost(options = {}) {
       if (draining || startup.cancelRequested || reconciliationRequired.has(childId) ||
           cancellingChildren.has(childId) || liveChildren.get(childId)?.sessionId !== sessionId ||
           (compactClaim?.request === request && compactGapFences.get(childId) !== compactClaim) ||
-          !checkoutConfirmed || !nativeAllowed || !codexDispatchAllowed(request)) {
+          !checkoutConfirmed || !nativeAllowed || !codexDispatchAllowed(request) ||
+          (request.sessionEffortId != null && !sessionEffortAuthorized(request, request.sessionEffortChild))) {
         await flushOutput(childId);
         return await settleInterruptedStart(adapter, request, childId, session,
           "authorization changed during output setup; no prompt was sent", true);
@@ -21974,6 +22405,8 @@ export function createAcpChildTaskHost(options = {}) {
   async function sendAdmittedInner(request) {
     const admissionStartedAt = Date.now();
     if (draining) return refuseWhileDraining();
+    if (request.resumeChildId !== null && request.sessionEffortId == null &&
+        pendingResumeEfforts.has(request.resumeChildId)) return sessionEffortGrantFailure();
     // A host-derived one-click request is authorized by one exact turn grant
     // generation. That grant may have been revoked or superseded during the
     // admission awaits of the derivation or of an earlier admission pass.
@@ -22169,8 +22602,9 @@ export function createAcpChildTaskHost(options = {}) {
         const grantKey = activeTurnByThread.get(request.parentTaskId);
         const grant = grantKey == null ? null : turnGrants.get(grantKey);
         const config = grantKey != null && grant != null && grant.revoked !== true && grant.superseded !== true
-          ? [...grant.agentConfigs.values()].find(candidate => candidate.kind === request.agentKind &&
-            candidate.modelId === request.agentConfig?.modelId && candidate.effortId === request.agentConfig?.effortId)
+          ? grantedChoice(grant.agentConfigs, request.agentKind, request.agentConfig?.modelId,
+            request.agentConfig?.effortId, { targetMode: request.targetMode,
+              accessMode: childChoice(prior.child).accessMode }) ?? null
           : null;
         if (config == null || (config.targetMode ?? "read-only") !== request.targetMode ||
             (grant.projectRoot ?? null) !== (prior.child.projectRoot ?? null))
@@ -22464,6 +22898,7 @@ export function createAcpChildTaskHost(options = {}) {
               manualPromptFree,
               normalResume: true,
               retainedSameScope: retained.sameScopeFollowUpFence === true,
+              currentCheckoutRequest: request,
             })
           : (manualPromptFree ? await settleConfinedDrainedFailure(request.resumeChildId, request.parentTaskId, prior.child) : null);
         if (!recovered && orphanConsumingResume && prior.child.accessMode !== "trusted-full-host") {
@@ -22581,8 +23016,9 @@ export function createAcpChildTaskHost(options = {}) {
                 (request.trustedHostSelection != null);
               const scopeUnchanged = request.writeScope == null ||
                 declaredFieldDigests({ writeScope: request.writeScope }).writeScope === intent?.fieldDigests?.writeScope;
-              const dispatchProven = chain.heldResponseObserved === true
-                ? heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope: candidate })
+              const dispatchProven = chain.heldResponseObserved === true || chain.heldCheckoutReconciled === true
+                ? heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope: candidate,
+                  checkoutReconciled: chain.heldCheckoutReconciled === true })
                 : resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope: candidate });
               if (dispatchProven &&
                   receipt?.mode === 'current-branch' && priorCheckout?.checkoutPath === prior.child.target) {
@@ -23017,6 +23453,15 @@ export function createAcpChildTaskHost(options = {}) {
           };
         }
       }
+      if (request.sessionEffortId == null && pendingResumeEfforts.has(prior.child.childId))
+        return sessionEffortGrantFailure();
+      if (request.sessionEffortId != null) {
+        if (adapter.setSessionEffort == null)
+          return fail("This adapter does not expose same-session reasoning effort.",
+            { code: "session_effort_unsupported", delivery: "not-dispatched" });
+        if (!sessionEffortAuthorized(request, prior.child)) return sessionEffortGrantFailure();
+        if (sessionEffortQueuePending(prior.child.childId)) return sessionEffortBusy();
+      }
       request.resumePrior = prior.child;
       request.readOnlyBranch ??= prior.child.readOnlyBranch ?? null;
       request.resumeSessionId = prior.child.binding.sessionId;
@@ -23078,6 +23523,13 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     const readinessContext = adapter.kind === "opencode" ? { modelId: request.agentConfig.modelId } : undefined;
+    const inheritedFailure = inheritResumeEffort(request, continuedChild);
+    if (inheritedFailure) return inheritedFailure;
+    if (request.sessionEffortId != null && request.resumeChildId === null) {
+      if (!sessionEffortAuthorized(request, continuedChild)) return sessionEffortGrantFailure();
+      if (adapter.setSessionEffort == null) return fail("This adapter does not expose same-session reasoning effort.",
+        { code: "session_effort_unsupported", delivery: "not-dispatched" });
+    }
     let readiness = continuedChild === null ? null : reusableSessionReadiness(continuedChild, request, adapter);
     const readinessReused = readiness !== null;
     if (readinessReused) {
@@ -23152,8 +23604,8 @@ export function createAcpChildTaskHost(options = {}) {
           // every later boundary.
           const grantKey = `${request.parentTaskId}\u0000${request.originTurnId}`;
           const grant = turnGrants.get(grantKey);
-          const selected = grant?.agentConfigs?.get(JSON.stringify(
-            [request.agentKind, request.agentConfig.modelId, request.agentConfig.effortId]));
+          const selected = grantedChoice(grant?.agentConfigs, request.agentKind,
+            request.agentConfig.modelId, request.agentConfig.effortId, requestChoice(request));
           if (grant == null || selected === undefined ||
               typeof request.agentConfig.runtimeRevision !== "string" ||
               typeof request.agentConfig.catalogRevision !== "string" ||
@@ -23342,6 +23794,8 @@ export function createAcpChildTaskHost(options = {}) {
       request.routeChildStartedAt = Date.now();
       try {
         sendResult = await continueChild(adapter, request);
+        if (sendResult?.ok === true && request.observedSessionEffortId !== undefined)
+          sendResult = { ...sendResult, json: { ...sendResult.json, observedEffortId: request.observedSessionEffortId } };
         if (request.workspaceRepairSourceHead != null && sendResult?.ok === false &&
             !workspaceFollowUpHeld(sendResult) && !dispatchState.attempted &&
             request.sendIntent?.contactPossible !== true && sendResult.delivery !== "uncertain")
@@ -23368,6 +23822,8 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     sendResult = await startChild(adapter, request);
+    if (sendResult?.ok === true && request.observedSessionEffortId !== undefined)
+      sendResult = { ...sendResult, json: { ...sendResult.json, observedEffortId: request.observedSessionEffortId } };
     const drainedReopen = sendResult.code === 'resume_reopen_failed' && request.resumeDrainVerified === true;
     if (sendResult.ok === false &&
         (drainedReopen || request.automaticBoundResume?.retryBoundRecovery && request.resumeStartupFailure)) {
@@ -23523,16 +23979,29 @@ export function createAcpChildTaskHost(options = {}) {
   // contact.
   function derivedTupleDigest(grant, agentKind, modelId, effortId) {
     const key = JSON.stringify([agentKind, modelId, effortId]);
-    const config = grant?.agentConfigs?.get(key) ?? null;
-    const selection = config ? trustedHostForConfig(grant, config) : null;
+    const only = grant?.agentConfigs?.get(key) ?? null;
+    // A repeated tuple is digested across all matching choices, so changing
+    // any choice or its route still changes the digest.
+    const repeated = only === null ? grantedChoices(grant?.agentConfigs, agentKind, modelId, effortId) : [];
+    const entryDigest = (entry) => {
+      const selection = entry ? trustedHostForConfig(grant, entry) : null;
+      return {
+        targetMode: entry?.targetMode ?? null,
+        workspace: entry?.assignedWorkspace ?? null,
+        ...(entry?.projectFolder == null ? {} : { projectFolderScope: projectFolderScopeIdentity(entry.projectFolder) }),
+        accessMode: selection !== null ? "trusted-full-host" : "ordinary",
+        ...(entry?.allowedReasoningEfforts == null ? {} : { allowedReasoningEfforts: entry.allowedReasoningEfforts }),
+        routeId: selection?.snapshot?.().routeId ?? null,
+      };
+    };
+    if (only === null && repeated.length > 0) {
+      const choices = repeated.map(entryDigest).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+      return sha256(JSON.stringify({ present: true, choices, projectRoot: grant?.projectRoot ?? null }));
+    }
     return sha256(JSON.stringify({
-      present: config !== null,
-      targetMode: config?.targetMode ?? null,
-      workspace: config?.assignedWorkspace ?? null,
-      ...(config?.projectFolder == null ? {} : { projectFolderScope: projectFolderScopeIdentity(config.projectFolder) }),
+      present: only !== null,
+      ...entryDigest(only),
       projectRoot: grant?.projectRoot ?? null,
-      accessMode: selection !== null ? "trusted-full-host" : "ordinary",
-      routeId: selection?.snapshot?.().routeId ?? null,
     }));
   }
   // Digest of the whole committed selection, used to bind an idempotency
@@ -23544,7 +24013,7 @@ export function createAcpChildTaskHost(options = {}) {
     const rows = [...grant.agentConfigs.values()].map((config) => {
       const selection = trustedHostForConfig(grant, config);
       return [config.kind, config.modelId, config.effortId, config.targetMode ?? "read-only",
-        config.assignedWorkspace ?? null,
+        config.allowedReasoningEfforts ?? null, config.assignedWorkspace ?? null,
         projectFolderScopeIdentity(config.projectFolder),
         selection === null ? "ordinary" : (selection.snapshot?.().routeId ?? "trusted-full-host")];
     }).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
@@ -23781,12 +24250,24 @@ export function createAcpChildTaskHost(options = {}) {
     }
     const modelId = trimmed(params?.modelId);
     const effortId = trimmed(params?.effortId);
+    const requestedTargetMode = params?.targetMode == null ? null : trimmed(params.targetMode);
+    if (params?.targetMode != null && (requestedTargetMode === null || !TARGET_MODES.includes(requestedTargetMode))) {
+      return fail("targetMode is invalid", { code: "target_mode_invalid", delivery: "not-dispatched" });
+    }
+    const rawAccessMode = params?.accessMode == null ? null : trimmed(params.accessMode);
+    if (params?.accessMode != null && !["ordinary", SANDBOXED_ACCESS, TRUSTED_ACCESS].includes(rawAccessMode)) {
+      return fail("accessMode is invalid", { code: "access_mode_invalid", delivery: "not-dispatched" });
+    }
+    const requestedAccessMode = rawAccessMode === null ? null
+      : rawAccessMode === TRUSTED_ACCESS ? TRUSTED_ACCESS : SANDBOXED_ACCESS;
     // The fingerprint binds the caller key to the host derivation as well:
     // the committed selection it was computed from is part of its identity.
     const fingerprintGrantKey = activeTurnByThread.get(conversationId);
     const fingerprintGrant = fingerprintGrantKey == null ? null : turnGrants.get(fingerprintGrantKey);
     const idempotencyFingerprint = derivedIdempotencyFingerprint("start", {
       conversationId, agentKind, modelId, effortId, message, label,
+      ...(requestedTargetMode === null ? {} : { targetMode: requestedTargetMode }),
+      ...(requestedAccessMode === null ? {} : { accessMode: requestedAccessMode }),
       selection: committedSelectionDigest(fingerprintGrant),
     });
     const replayed = replayDerivedIdempotent("start", conversationId, idempotencyKey,
@@ -23824,13 +24305,16 @@ export function createAcpChildTaskHost(options = {}) {
     // still come from the grant. Without a selection an ambiguous agent fails
     // closed instead of picking a tuple.
     const candidates = [...grant.agentConfigs.values()].filter((config) =>
-      config.kind === agentKind && (modelId === null ||
-        (config.modelId === modelId && config.effortId === effortId)));
+      config.kind === agentKind &&
+      (modelId === null || (config.modelId === modelId && config.effortId === effortId)) &&
+      (requestedTargetMode === null || (config.targetMode ?? "read-only") === requestedTargetMode) &&
+      (requestedAccessMode === null || configAccessMode(grant, config) === requestedAccessMode));
     if (candidates.length !== 1) {
       return fail(candidates.length === 0
         ? (modelId === null ? "this ACP agent has no granted model and effort for the current turn"
           : "this exact model and effort was not granted for this agent in the current turn")
-        : "multiple model and effort pairs are granted for this agent; supply modelId and effortId",
+        : (modelId === null ? "multiple model and effort pairs are granted for this agent; supply modelId and effortId"
+          : "multiple access or target choices are granted for this model and effort; supply targetMode and accessMode"),
         { code: candidates.length === 0 ? "grant_tuple_missing" : "grant_tuple_ambiguous",
           delivery: "not-dispatched" });
     }
@@ -23947,6 +24431,9 @@ export function createAcpChildTaskHost(options = {}) {
         (idempotencyKey === null || !DERIVED_IDEMPOTENCY_PATTERN.test(idempotencyKey))) {
       return fail("idempotencyKey must be a bounded opaque token", { code: "idempotency_key_invalid", delivery: "not-dispatched" });
     }
+    const sessionEffortId = normalizeSessionEffort(params?.sessionEffortId);
+    if (sessionEffortId === undefined || (sessionEffortId !== null && (isCommandCompact || steerTurnMessageId !== null)))
+      return fail("session effort requires an idle follow-up", { code: "session_effort_invalid", delivery: "not-dispatched" });
     const fingerprintGrantKey = activeTurnByThread.get(conversationId);
     const fingerprintGrant = fingerprintGrantKey == null ? null : turnGrants.get(fingerprintGrantKey);
     const idempotencyFingerprint = derivedIdempotencyFingerprint("follow-up", {
@@ -23959,6 +24446,7 @@ export function createAcpChildTaskHost(options = {}) {
       ...(queueCompact ? { queueCompact: true } : {}),
       ...(compactNow ? { compactNow: true } : {}),
       ...(steerTurnMessageId === null ? {} : { steerTurnMessageId }),
+      ...(sessionEffortId === null ? {} : { sessionEffortId }),
     });
     const replayed = replayDerivedIdempotent("follow-up", conversationId, idempotencyKey,
       idempotencyFingerprint);
@@ -24024,7 +24512,11 @@ export function createAcpChildTaskHost(options = {}) {
     const grantKey = activeTurnByThread.get(conversationId);
     const grant = grantKey == null ? null : turnGrants.get(grantKey);
     const grantActive = grant != null && grant.revoked !== true && grant.superseded !== true;
-    let trustedHost = grantActive ? trustedHostForConfig(grant, agentConfig) : null;
+    const grantConfig = grantActive
+      ? grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child)) ?? null
+      : null;
+    if (grantConfig?.accessMode !== undefined) agentConfig.accessMode = grantConfig.accessMode;
+    let trustedHost = grantActive ? trustedHostForConfig(grant, grantConfig ?? agentConfig) : null;
     const savedTrustedHost = child.accessMode === "trusted-full-host";
     // A prompt-free owner Resume retains the exact saved trusted-host route.
     // Reuse it only while this conversation has no current turn grant at all.
@@ -24059,10 +24551,6 @@ export function createAcpChildTaskHost(options = {}) {
     // same current-checkout tuple; without it, the renderer must pass the
     // explicit per-send confirmation. The dispatch path rechecks the checkout
     // proof either way.
-    const grantConfig = grantActive
-      ? [...grant.agentConfigs.values()].find((config) => config.kind === child.agentKind &&
-        config.modelId === child.modelId && config.effortId === child.effortId)
-      : null;
     const grantConfirmsDirectBranch = targetMode === "current-branch" &&
       grantConfirmsChildCheckout(grant, grantConfig, child);
     const acknowledgedDirectBranch = targetMode === "current-branch" &&
@@ -24095,6 +24583,7 @@ export function createAcpChildTaskHost(options = {}) {
       compactNow: compactNow === true,
       queueCompact: queueCompact === true,
       steerTurnMessageId,
+      ...(sessionEffortId === null ? {} : { sessionEffortId }),
     };
     agentConfig.derivedGrantDigest = derivedTupleDigest(grantActive ? grant : null,
       child.agentKind, child.modelId, child.effortId);
@@ -24307,9 +24796,8 @@ export function createAcpChildTaskHost(options = {}) {
             { action: "reselect-grant", recoveryLabel: "Select the original agent again", assessment });
         }
         grantActive = true;
-        grantConfig = [...activeGrant.agentConfigs.values()].find(config =>
-          config.kind === source.agentKind && config.modelId === source.modelId &&
-          config.effortId === source.effortId) ?? null;
+        grantConfig = grantedChoice(activeGrant.agentConfigs, source.agentKind, source.modelId,
+          source.effortId, { targetMode, accessMode: childChoice(source).accessMode }) ?? null;
         if (grantConfig == null) {
           return stop("replacement_grant_tuple_missing",
             "The current grant does not include the original model and effort. Select that exact tuple again.",
@@ -24333,9 +24821,8 @@ export function createAcpChildTaskHost(options = {}) {
         activeGrant = grantKey == null ? null : turnGrants.get(grantKey);
         grantActive = activeGrant != null && activeGrant.revoked !== true && activeGrant.superseded !== true &&
           (activeGrant.agentKinds?.size ?? 0) > 0;
-        grantConfig = grantActive ? [...activeGrant.agentConfigs.values()].find(config =>
-          config.kind === source.agentKind && config.modelId === source.modelId &&
-          config.effortId === source.effortId) ?? null : null;
+        grantConfig = grantActive ? grantedChoice(activeGrant.agentConfigs, source.agentKind, source.modelId,
+          source.effortId, { targetMode, accessMode: childChoice(source).accessMode }) ?? null : null;
         if (grantActive && grantConfig == null) grantActive = false;
         if (source.continuity?.lineageId && (!grantActive || grantConfig == null ||
             (grantConfig.targetMode ?? "read-only") !== targetMode ||
@@ -25334,6 +25821,14 @@ export function createAcpChildTaskHost(options = {}) {
   async function codexSend(params, nativeOrigin = null, autopilot = null) {
     const call = codexCallIdentity(params);
     if (call.error != null) return fail(call.error);
+    if (params?.sessionEffortId !== undefined && (normalizeSessionEffort(params.sessionEffortId) === undefined ||
+        (params.childId == null && params.resumeChildId == null &&
+          (trimmed(params.modelId) === null || trimmed(params.effortId) === null)) ||
+        params.reopenChildId != null || params.selectionGroupId != null || params.recoveryFirst === true ||
+        (params.resumeChildId != null && trimmed(params.message) !== null))) {
+      return fail("session effort requires an exact starting choice, idle child send, or prompt-free resume",
+        { code: "session_effort_invalid", delivery: "not-dispatched" });
+    }
     if (params?.projectFolder != null && (nativeOrigin?.tool !== "acp_send_child_task" || autopilot)) {
       return fail("project folder proposals require the native ACP send route",
         { code: "unattested_source", delivery: "not-dispatched" });
@@ -25354,6 +25849,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     if (autopilot) {
+      if (params.sessionEffortId !== undefined) return sessionEffortGrantFailure();
       try { autopilot.assertCurrent(); } catch { return fail('ACP live session access changed', { delivery: 'not-dispatched' }); }
       if (params.childId !== autopilot.childId || params.reopenChildId != null || params.resumeChildId != null ||
           params.refreshWorkspace === true || params.inputs?.length)
@@ -25384,7 +25880,7 @@ export function createAcpChildTaskHost(options = {}) {
       attemptId: 'at_' + randomUUID().replaceAll('-', ''), childRef: null,
       startedAt: Date.now(), phaseSince: Date.now(), phase: "grant-check",
       agentKind: safeRequestedTuple(params?.agentKind), modelId: safeRequestedTuple(params?.modelId),
-      effortId: safeRequestedTuple(params?.effortId) };
+      effortId: safeRequestedTuple(params?.sessionEffortId ?? params?.effortId) };
     const pendingContext = () => ({ attemptId: pending.attemptId, agentKind: pending.agentKind, childRef: pending.childRef });
     const flushPendingPhase = () => recordRouteTiming(rootDir, 'send', `attempt-${pending.phase}`,
       Date.now() - pending.phaseSince, pendingContext());
@@ -25421,6 +25917,18 @@ export function createAcpChildTaskHost(options = {}) {
       const requestedTargetMode = trimmed(params?.targetMode);
       if (params?.targetMode != null && requestedTargetMode === null) {
         return fail("target_mode must be a non-empty string", { code: "native_argument_invalid", delivery: "not-dispatched" });
+      }
+      const rawAccessMode = trimmed(params?.accessMode);
+      if (params?.accessMode != null && !["ordinary", SANDBOXED_ACCESS, TRUSTED_ACCESS].includes(rawAccessMode)) {
+        return fail("access_mode must be ordinary, sandboxed, or trusted-full-host",
+          { code: "native_argument_invalid", delivery: "not-dispatched" });
+      }
+      const requestedAccessMode = rawAccessMode === null ? null
+        : rawAccessMode === TRUSTED_ACCESS ? TRUSTED_ACCESS : SANDBOXED_ACCESS;
+      if (linkedChild !== null && !isReopen && requestedAccessMode !== null &&
+          requestedAccessMode !== childChoice(linkedChild).accessMode) {
+        return fail("this child task is bound to a different process access mode",
+          { code: "process_access_mismatch", delivery: "not-dispatched" });
       }
       // A start that omits target_mode derives the owner's granted target after
       // the exact tuple is resolved; read-only stays the default only when the
@@ -25503,14 +26011,25 @@ export function createAcpChildTaskHost(options = {}) {
         ? modelId : (linkedChild?.modelId ?? modelId);
       const wantedEffort = isReopen && linkedChild?.targetMode === "isolated-worktree" && effortId !== null
         ? effortId : (linkedChild?.effortId ?? effortId);
-      const candidates = groupSelection === null
+      const effectiveTargetFilter = targetMode ?? (selectionGroupId !== null ? "read-only" : null);
+      const tupleMatchesList = groupSelection === null
         ? [...selected.agentConfigs.values()].filter((config) =>
-          config.kind === agentKind && (wantedModel === null ||
-            (config.modelId === wantedModel && config.effortId === wantedEffort)))
+          config.kind === agentKind &&
+          (wantedModel === null || (config.modelId === wantedModel && config.effortId === wantedEffort)) &&
+          (effectiveTargetFilter === null || (config.targetMode ?? "read-only") === effectiveTargetFilter))
         : [groupSelection.config];
+      const candidates = requestedAccessMode !== null
+        ? tupleMatchesList.filter((config) => configAccessMode(selected.grant, config) === requestedAccessMode)
+        : (tupleMatchesList.length > 1 && linkedChild !== null
+          ? tupleMatchesList.filter((config) => configAccessMode(selected.grant, config) === childChoice(linkedChild).accessMode)
+          : tupleMatchesList);
       if (candidates.length !== 1) {
-        return fail(candidates.length === 0 ? "this exact model and effort was not selected by the owner for this turn" :
-          "multiple model and effort pairs are granted for this agent; supply modelId and effortId");
+        return fail(candidates.length === 0 ? "this exact model and effort was not selected by the owner for this turn"
+          : (wantedModel === null
+            ? "multiple model and effort pairs are granted for this agent; supply modelId and effortId"
+            : "multiple access or target choices are granted for this model and effort; supply target_mode and access_mode"),
+          { code: candidates.length === 0 ? "grant_tuple_missing" : "grant_tuple_ambiguous",
+            delivery: "not-dispatched" });
       }
       // The one-click start derives the run target from the selected granted
       // tuple. The owner-send path still rechecks the exact access, workspace
@@ -25755,7 +26274,8 @@ export function createAcpChildTaskHost(options = {}) {
           const tupleMatches = linkedChild !== null &&
             candidates[0]?.kind === linkedChild.agentKind &&
             candidates[0]?.modelId === linkedChild.modelId &&
-            candidates[0]?.effortId === linkedChild.effortId;
+            candidates[0]?.effortId === linkedChild.effortId &&
+            configAccessMode(selected.grant, candidates[0]) === childChoice(linkedChild).accessMode;
           const busyFollowUp = linkedChild !== null && params.reopenChildId == null &&
             params.resumeChildId == null && params.childId != null &&
             childPromptActive(linkedChildId) && currentRole != null &&
@@ -25830,6 +26350,7 @@ export function createAcpChildTaskHost(options = {}) {
         message: params.message,
         childId: params.childId,
         refreshWorkspace: params.refreshWorkspace,
+        sessionEffortId: params.sessionEffortId,
         reopenChildId: params.reopenChildId,
         resumeChildId: params.resumeChildId,
         label: params.label,
@@ -26004,8 +26525,8 @@ export function createAcpChildTaskHost(options = {}) {
     const block = selectedCouncilRoles(council.roles, selected.councilPreferences)[assignment.role];
     if (!block || !Array.isArray(block.seats) || block.quorum === 0)
       return fail("the source council role is no longer configured");
-    const sourceConfig = selected.agentConfigs.get(JSON.stringify([
-      source.agentKind, source.modelId, source.effortId]));
+    const sourceConfig = grantedChoice(selected.agentConfigs, source.agentKind, source.modelId, source.effortId,
+      childChoice(source));
     let sourceRouteUsable = false;
     if (sourceConfig && councilMemberSelected(selected.councilPreferences, assignment.role, sourceConfig)) {
       const sourceAdapter = adapters.get(source.agentKind);
@@ -26041,8 +26562,11 @@ export function createAcpChildTaskHost(options = {}) {
           seat["reasoning-effort"] === source.effortId) {
         skipped.push({ agent: seat.agent, reason: "source exact route needs replacement" }); continue;
       }
-      const config = selected.agentConfigs.get(JSON.stringify([seat.agent, seat.model, seat["reasoning-effort"]]));
-      if (!config) { skipped.push({ agent: seat.agent, reason: "exact tuple is not in this turn's grant" }); continue; }
+      const matches = grantedChoices(selected.agentConfigs, seat.agent, seat.model, seat["reasoning-effort"])
+        .filter(config => (config.targetMode ?? "read-only") === source.targetMode &&
+          councilMemberSelected(selected.councilPreferences, assignment.role, config));
+      const config = matches.length === 1 ? matches[0] : null;
+      if (!config) { skipped.push({ agent: seat.agent, reason: "destination choice is missing or ambiguous in this turn's grant" }); continue; }
       if (source.targetMode === "isolated-worktree" && config.targetMode !== "isolated-worktree") {
         skipped.push({ agent: seat.agent, reason: "exact tuple is not granted for isolated-worktree writes" }); continue;
       }
@@ -26174,7 +26698,10 @@ export function createAcpChildTaskHost(options = {}) {
       selection: trustedHostForConfig(selected.grant,
       { kind: destination.agentKind, modelId: destination.modelId, effortId: destination.effortId }) });
     if (trustedHostHold !== null) return trustedHostHold;
-    const transferConfig = selected.agentConfigs.get(JSON.stringify([record.manifest.destination.agentKind, record.manifest.destination.modelId, record.manifest.destination.effortId]));
+    const destinationChoice = record.manifest.destination;
+    const transferConfig = grantedChoice(selected.agentConfigs, destinationChoice.agentKind, destinationChoice.modelId, destinationChoice.effortId,
+      { targetMode: destinationChoice.targetMode ?? record.manifest.targetMode,
+        accessMode: destinationChoice.trustedHostRoute ? TRUSTED_ACCESS : SANDBOXED_ACCESS });
     const ownerRoleIntent = evaluateOwnerRoleIntent({ role: record.manifest.role,
       preferences: selected.councilPreferences,
       config: transferConfig ?? { kind: record.manifest.destination.agentKind,
@@ -26204,7 +26731,8 @@ export function createAcpChildTaskHost(options = {}) {
     }
     const manifest = record.manifest;
     const tuple = manifest.destination;
-    const current = selected.agentConfigs.get(JSON.stringify([tuple.agentKind, tuple.modelId, tuple.effortId]));
+    const current = grantedChoice(selected.agentConfigs, tuple.agentKind, tuple.modelId, tuple.effortId,
+      { targetMode: tuple.targetMode, accessMode: tuple.trustedHostRoute ? TRUSTED_ACCESS : SANDBOXED_ACCESS });
     const selectedHost = trustedHostForConfig(selected.grant, current)?.snapshot?.() ?? null;
     const currentHostRoute = selectedHost ? { routeId: selectedHost.routeId, runtimeDigest: selectedHost.runtimeDigest } : null;
     if (JSON.stringify(tuple.trustedHostRoute ?? null) !== JSON.stringify(currentHostRoute))
@@ -27605,6 +28133,7 @@ export function createAcpChildTaskHost(options = {}) {
         const pauseStatus = routePauseStatus(config.kind, config.modelId, config.effortId);
         const hostAccess = trustedHostForConfig(finalGrant, config)?.snapshot?.() ?? null;
         return { kind: config.kind, modelId: config.modelId, effortId: config.effortId,
+          allowedReasoningEfforts: effectiveReasoningEfforts(config),
           recommendedWaitSeconds: modelWaitPreferences.recommended(config.kind, config.modelId),
           catalogRevision: config.catalogRevision,
           runtimeRevision: config.runtimeRevision, targetMode: config.targetMode ?? "read-only",
@@ -28116,6 +28645,12 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   function sendBoundLiveFollowUp(params, origin, scope) {
+    if (params.sessionEffortId !== undefined) return sessionEffortGrantFailure();
+    const access = params.accessMode === "ordinary" ? SANDBOXED_ACCESS : params.accessMode;
+    if (access != null && access !== childChoice(scope.child).accessMode)
+      return fail("The requested process access does not match the retained session", {
+        code: "process_access_mismatch", delivery: "not-dispatched",
+      });
     const childId = scope.childId;
     if (typeof params.message !== "string" || !params.message.trim())
       return fail("A follow-up message is required", { delivery: "not-dispatched" });
@@ -28274,6 +28809,7 @@ export function createAcpChildTaskHost(options = {}) {
         child: {
           childId: child.childId, label: reportLine(child.label, 120), status: child.status,
           agentKind: child.agentKind, modelId: child.modelId, effortId: child.effortId,
+          allowedReasoningEfforts: effectiveReasoningEfforts(child),
           targetMode: child.targetMode, accessMode: child.accessMode, councilRole: assignment?.role ?? null,
           observationRevision: child.observationRevision,
         },
@@ -28495,7 +29031,8 @@ export function createAcpChildTaskHost(options = {}) {
             ...(config.fastMode === true ? { fastMode: true } : {}),
             ...(config.kind === 'deepseek' ? { deepSeekTeamwork: config.deepSeekTeamwork === true } : {}),
             accessMode: trustedHostForConfig(selectedGrant, config) !== null ||
-              selectedGrant.historicalTrustedTuples?.includes(JSON.stringify([config.kind, config.modelId, config.effortId]))
+              (config.accessMode !== SANDBOXED_ACCESS &&
+                selectedGrant.historicalTrustedTuples?.includes(JSON.stringify([config.kind, config.modelId, config.effortId])))
               ? 'trusted-full-host' : 'ordinary' })) };
       };
       // A no-agent prompt or a revoked grant must not erase the previous
@@ -28872,9 +29409,10 @@ export function createAcpChildTaskHost(options = {}) {
         deepSeekTeamwork: child.deepSeekTeamwork === true,
         fastMode: child.fastMode === true,
         observedModelId: child.observedModelId ?? null,
-        observedEffortId: child.observedEffortId ?? null,
-        observedConfigSource: child.observedConfigSource ?? null,
-        observedConfigAt: child.observedConfigAt ?? null,
+        observedEffortId: liveChildren.get(child.childId)?.observedSessionEffortId ?? child.observedEffortId ?? null,
+        observedConfigSource: liveChildren.get(child.childId)?.observedSessionEffortAt == null
+          ? child.observedConfigSource ?? null : "acp-session-config-echo",
+        observedConfigAt: liveChildren.get(child.childId)?.observedSessionEffortAt ?? child.observedConfigAt ?? null,
         ...(liveIdleNudgeEligible ? { liveIdleNudgeEligible: true } : {}),
       });
     }
@@ -30811,8 +31349,8 @@ export function createAcpChildTaskHost(options = {}) {
     // caller's trusted thread/turn identity and enforces revocation.
     const selected = await grantedKindsForSource(params, { allowRevoked: false });
     if (selected.error != null) return fail(selected.error);
-    const tupleKey = JSON.stringify([bound.child.agentKind, bound.child.modelId, bound.child.effortId]);
-    if (!selected.agentConfigs.has(tupleKey)) {
+    if (grantedChoice(selected.agentConfigs, bound.child.agentKind, bound.child.modelId, bound.child.effortId,
+      childChoice(bound.child)) === undefined) {
       return succeed({ ok: false, status: 'denied', reason: 'agent-not-selected', operation });
     }
     if (diagnosticsRevoked(selected.diagnosticsGeneration, identity.key)) {

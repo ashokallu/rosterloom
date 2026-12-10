@@ -329,23 +329,16 @@ function applyLinuxBrowserPagePerformancePatch(extractedDir) {
 function layoutAnimationFlags(source) {
   // Official 26.1204 dropped the `isPresented` tab prop; keep it optional so
   // both the 26.1201 and current render calls resolve to the same flag.
-  const currentPattern = new RegExp(
-    `(?<tab>${JS_IDENT})\\.render\\(\\{disabled:\\k<tab>\\.disabled,isActive:${JS_IDENT},` +
+  const pattern = new RegExp(
+    `(?<prefix>(?<tab>${JS_IDENT})\\.render\\(\\{disabled:\\k<tab>\\.disabled,isActive:${JS_IDENT},` +
       `isClosable:\\k<tab>\\.isClosable,(?:isPresented:[^,]+,)?isRenaming:[^,]+,` +
-      `animateLayout:(?<expression>${JS_IDENT}),animateExit:[^,]+,animatePosition:[^,]+,animateWidth:`,
+      `animateLayout:)(?<expression>${JS_IDENT}|!1),animateExit:[^,]+,animatePosition:[^,]+,animateWidth:`,
     "gu",
   );
-  const patchedPattern = new RegExp(
-    `(?<tab>${JS_IDENT})\\.render\\(\\{disabled:\\k<tab>\\.disabled,isActive:${JS_IDENT},` +
-      `isClosable:\\k<tab>\\.isClosable,(?:isPresented:[^,]+,)?isRenaming:[^,]+,` +
-      `animateLayout:(?<expression>!1),animateExit:[^,]+,animatePosition:[^,]+,animateWidth:`,
-    "gu",
-  );
-  return [...source.matchAll(currentPattern), ...source.matchAll(patchedPattern)].map((match) => ({
-    start: match.index + match[0].indexOf(match.groups.expression),
-    end: match.index + match[0].indexOf(match.groups.expression) + match.groups.expression.length,
-    patched: match.groups.expression === "!1",
-  }));
+  return [...source.matchAll(pattern)].map((match) => {
+    const start = match.index + match.groups.prefix.length;
+    return { start, end: start + match.groups.expression.length, patched: match.groups.expression === "!1" };
+  });
 }
 
 function matchesLinuxAppShellTabLayoutPerformanceContract(source) {

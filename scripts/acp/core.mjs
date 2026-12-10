@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { normalizeEvidence } from "./evidence.mjs";
+import { claudeUsageLimitNotice } from "./claude-usage-limit-policy.mjs";
 import { isMuseApprovalRejectCode, isMuseApprovalRejectDetail } from "./muse-approval-policy.mjs";
 import {
   ACP_PROTOCOL_VERSION,
@@ -1145,6 +1146,11 @@ export class AcpControlCore {
     if (job.phase !== "BOUND") {
       throw new AcpCoreError("INVALID_TRANSITION", `cannot prompt job from ${job.phase}`);
     }
+    const requiredEffort = options?.expectedEffort;
+    if (requiredEffort && !job.configSelections.some(option =>
+      option.id === requiredEffort.id && option.currentValue === requiredEffort.value)) {
+      throw new AcpCoreError("PROMPT_PRE_WRITE_REFUSED", "reasoning effort changed before prompt dispatch");
+    }
     const content = promptContent(prompt);
     // Per-prompt opt-in for silent completion of exact /compact only.
     // Never fabricated provider text; the bypass is limited to the two
@@ -1788,6 +1794,11 @@ export class AcpControlCore {
     if (Object.hasOwn(frame, "error")) {
       const code = isRecord(frame.error) ? frame.error.code : "UNKNOWN";
       const message = isRecord(frame.error) ? frame.error.message : "malformed JSON-RPC error";
+      // Explicit provider usage-limit evidence stated in the envelope's own
+      // message is validated and bounded at this wire boundary. The
+      // constructed notice is the only provider-derived text that may cross
+      // it into the failure envelope; free-form message text stays out.
+      const usageLimit = claudeUsageLimitNotice(typeof message === "string" ? message : null);
       const job = this.#jobs.get(pending.jobId);
       if (pending.method === AGENT_METHODS.session_prompt && job?.phase === "TURN_ACTIVE" && !job.terminal) {
         const data = isRecord(frame.error.data) ? frame.error.data : {};
@@ -1806,20 +1817,25 @@ export class AcpControlCore {
           ...(Object.hasOwn(data, "reasonCode") && Object.hasOwn(data, "reasonDetail") &&
             isMuseApprovalRejectDetail(data.reasonCode, data.reasonDetail) ? { reasonDetail: data.reasonDetail } : {}),
           completion: Object.hasOwn(data, "completion") && ["failed", "unproved"].includes(data.completion) ? data.completion : null,
-          sessionRetained: Object.hasOwn(data, "sessionRetained") && typeof data.sessionRetained === "boolean" ? data.sessionRetained : null };
+          sessionRetained: Object.hasOwn(data, "sessionRetained") && typeof data.sessionRetained === "boolean" ? data.sessionRetained : null,
+          // Typed, bounded notice evidence captured at the wire boundary so
+          // the terminal can carry it to the host without another text scrape.
+          ...(usageLimit ? { claudeUsageLimit: usageLimit } : {}) };
       }
       const remoteCode = Number.isSafeInteger(code) && code >= -2147483648 && code <= 2147483647 ? code : null;
       const sessionKnown = isRecord(frame.error.data) && frame.error.data.sessionKnown === false ? false : null;
       pending.reject(new AcpCoreError("REMOTE_ERROR", `${pending.method} failed (${String(code)}): ${String(message)}`, {
         remoteCode,
         ...(sessionKnown === false ? { sessionKnown: false } : {}),
-        // Bounded shape for host diagnostics. Free-form provider text stays out.
+        // Bounded shape for host diagnostics. Free-form provider text stays
+        // out; validated usage-limit notice evidence is the one exception.
         failure: {
           code: "REMOTE_ERROR",
           remoteCode,
           method: pending.method,
           sessionKnown,
           replaySafe: false,
+          ...(usageLimit ? { claudeUsageLimit: usageLimit } : {}),
         },
       }));
       return;

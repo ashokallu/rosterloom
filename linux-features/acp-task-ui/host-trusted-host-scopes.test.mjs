@@ -197,6 +197,10 @@ test('a user scope drains a detached child and produces a durable exact-child re
   assert.equal(await manager.withDrainedProof('child-fixture', () => {
     assert.fail('a mismatched force-close must not invoke settlement');
   }, { allowCurrentOwner: true, forceAfterStop: true, expectedBindingDigest: '0'.repeat(64) }), null);
+  assert.equal(await manager.withDrainedProof('child-fixture', () => {
+    assert.fail('a mismatched graceful drain must not invoke settlement');
+  }, { allowCurrentOwner: true, expectedBindingDigest: '0'.repeat(64) }), null);
+  assert.doesNotThrow(() => process.kill(detached, 0));
   await assert.rejects(manager.attachBinding('child-fixture', { ...binding, connectionId: 'other' }), /not bound/u);
   assert.equal(await manager.recover('child-fixture'), null, 'another host cannot drain a live owner');
   assert.equal(await manager.withAlreadyDrainedProof('child-fixture', () => true), null,

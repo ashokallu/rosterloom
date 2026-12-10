@@ -42,7 +42,7 @@ const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const OPERATIONS = new Set(["reserved", "preparing", "contact-possible", "prompt-invoked", "settling", "settled", "held", "expired"]);
 const DELIVERIES = new Set(["not-dispatched", "invoked-unconfirmed", "local-write-complete", "response-observed"]);
 const DIGEST_FIELDS = Object.freeze([
-  "message", "targetMode", "agentKind", "modelId", "effortId", "councilRole", "phaseId",
+  "message", "targetMode", "accessMode", "agentKind", "modelId", "effortId", "allowedReasoningEfforts", "sessionEffortId", "councilRole", "phaseId",
   "sourceRevision", "childId", "reopenChildId", "resumeChildId", "sourceCheckout", "inputDeclarations", "inputBytes",
   "completion", "sourceBaseHead", "catalogRevision", "runtimeRevision",
   "configurationDigest", "briefRevision", "writeScope", "purposeLabel", "toolNetworkDisabled", "deepSeekTeamwork", "refreshWorkspace", "projectFolderScope", "readOnlyBranch",

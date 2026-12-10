@@ -535,7 +535,8 @@ export async function createTrustedHostScopeManager({ rootDir, env = process.env
             record.bindingDigest != null ||
             record.drainedPriorBindingDigest !== trustedHostBindingDigest(resumeAttempt.binding) ||
             resumeAttempt.isCurrent() !== true)) return null;
-      if (forceAfterStop && (expectedBindingDigest === null || record.bindingDigest !== expectedBindingDigest))
+      if ((forceAfterStop && expectedBindingDigest === null) ||
+          (expectedBindingDigest !== null && record.bindingDigest !== expectedBindingDigest))
         return null;
       const allowOwner = allowCurrentOwner && await ownedByCurrentProcess(record) &&
         ['bound', 'drained'].includes(record.state);

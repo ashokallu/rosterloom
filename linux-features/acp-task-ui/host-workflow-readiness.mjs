@@ -197,32 +197,77 @@ function checkAgentAuthorized(grant, agent, input = {}) {
 
   // 4. Exact tuple lookup [kind, modelId, effortId]
   const tupleKey = JSON.stringify([kind, modelId, effortId]);
+  const requestedTargetMode = normalizeString(input.targetMode ?? agent?.targetMode);
+  const explicitAccessMode = normalizeString(input.accessMode ?? agent?.accessMode);
+  const normalizedExplicitAccess = !explicitAccessMode ? null
+    : (explicitAccessMode === 'trusted-full-host' ? 'trusted-full-host' : 'ordinary');
+  const tupleTrusted = grant.trustedHosts instanceof Map && grant.trustedHosts.has(tupleKey);
+  const configAccess = (cfg) => {
+    if (cfg?.accessMode === 'trusted-full-host') return 'trusted-full-host';
+    if (cfg?.accessMode === 'sandboxed') return 'ordinary';
+    return tupleTrusted ? 'trusted-full-host' : 'ordinary';
+  };
   let matchedConfig = null;
-  if (grant.agentConfigs instanceof Map) {
+  if (grant.agentConfigs instanceof Map && grant.agentConfigs.has(tupleKey)) {
     matchedConfig = grant.agentConfigs.get(tupleKey) ?? null;
   }
   if (!matchedConfig) {
-    const found = configsForKind.find(c =>
-      c.key === tupleKey ||
-      (c.config.modelId === modelId && c.config.effortId === effortId)
+    let matching = configsForKind.filter(c =>
+      c.key === tupleKey || (c.config.modelId === modelId && c.config.effortId === effortId)
     );
-    matchedConfig = found?.config ?? null;
-  }
-
-  if (!matchedConfig) {
-    const modelMatch = configsForKind.some(c => c.config.modelId === modelId);
-    if (!modelMatch) {
-      return { ok: false, reason: `Model "${modelId}" does not match granted model for agent "${kind}"` };
+    // Deduplicate identical choice identities (e.g. legacy maps keyed by both tupleKey and kind).
+    const seenMatching = new Set();
+    matching = matching.filter(c => {
+      const id = JSON.stringify([
+        c.config.kind ?? kind, c.config.modelId, c.config.effortId,
+        configAccess(c.config), normalizeString(c.config.targetMode) ?? 'read-only',
+      ]);
+      if (seenMatching.has(id)) return false;
+      seenMatching.add(id);
+      return true;
+    });
+    if (matching.length === 0) {
+      const modelMatch = configsForKind.some(c => c.config.modelId === modelId);
+      if (!modelMatch) {
+        return { ok: false, reason: `Model "${modelId}" does not match granted model for agent "${kind}"` };
+      }
+      return {
+        ok: false,
+        reason: `Reasoning effort "${effortId}" is not authorized for agent "${kind}" and model "${modelId}" under the current grant`,
+      };
     }
-    return {
-      ok: false,
-      reason: `Reasoning effort "${effortId}" is not authorized for agent "${kind}" and model "${modelId}" under the current grant`,
-    };
+    if (matching.length > 1) {
+      if (requestedTargetMode) {
+        matching = matching.filter(c => (normalizeString(c.config.targetMode) ?? 'read-only') === requestedTargetMode);
+        if (matching.length === 0) {
+          return {
+            ok: false,
+            reason: `Requested target mode "${requestedTargetMode}" is not granted for agent "${kind}", model "${modelId}", and effort "${effortId}"`,
+          };
+        }
+      }
+      if (normalizedExplicitAccess) {
+        matching = matching.filter(c => configAccess(c.config) === normalizedExplicitAccess);
+        if (matching.length === 0) {
+          return {
+            ok: false,
+            reason: `Requested access mode "${explicitAccessMode}" is not granted for agent "${kind}", model "${modelId}", and effort "${effortId}"`,
+          };
+        }
+      }
+      if (matching.length > 1) {
+        return {
+          ok: false,
+          incomplete: true,
+          reason: `Multiple access or target choices are granted for agent "${kind}", model "${modelId}", and effort "${effortId}"; supply targetMode and accessMode`,
+        };
+      }
+    }
+    matchedConfig = matching[0].config;
   }
 
   // 5. Target Mode check
   const grantedTargetMode = normalizeString(matchedConfig.targetMode) ?? 'read-only';
-  const requestedTargetMode = normalizeString(input.targetMode ?? agent?.targetMode);
   if (requestedTargetMode && requestedTargetMode !== grantedTargetMode) {
     return {
       ok: false,
@@ -233,15 +278,12 @@ function checkAgentAuthorized(grant, agent, input = {}) {
   // 6. Access Mode check
   // Dispatch binds trusted-host access to the exact model and effort tuple.
   // A different selection for the same agent kind is not evidence of access.
-  const grantedAccessMode = grant.trustedHosts instanceof Map && grant.trustedHosts.has(tupleKey)
-    ? 'trusted-full-host' : 'ordinary';
+  const grantedAccessMode = configAccess(matchedConfig);
 
   const requestedAccessMode = resolveAccessMode(input);
-  const explicitAccessMode = normalizeString(input.accessMode ?? agent?.accessMode);
 
   if (explicitAccessMode) {
-    const normExplicit = (explicitAccessMode === 'trusted-full-host') ? 'trusted-full-host' : 'ordinary';
-    if (normExplicit !== grantedAccessMode) {
+    if (normalizedExplicitAccess !== grantedAccessMode) {
       return {
         ok: false,
         reason: `Requested access mode "${explicitAccessMode}" does not match granted access mode "${grantedAccessMode}" for agent "${kind}"`,

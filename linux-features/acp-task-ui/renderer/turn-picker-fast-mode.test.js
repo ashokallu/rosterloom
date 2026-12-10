@@ -122,6 +122,7 @@ function makeAgent(overrides = {}) {
   return {
     kind: "codex-acp",
     label: "Codex",
+    capabilities: { sessionEffort: true },
     eligible: true,
     status: "ready",
     catalogRevision: REVISION,
@@ -133,7 +134,7 @@ function makeAgent(overrides = {}) {
         label: "GPT Fast",
         supportsFastMode: true,
         fastModeOptions: [{ id: "off", label: "Off" }, { id: "on", label: "On" }],
-        effortOptions: [{ id: "medium", label: "Medium" }, { id: "high", label: "High" }],
+        effortOptions: [{ id: "medium", label: "Medium" }, { id: "high", label: "High" } , { id: "max", label: "Fable Max" }, { id: "ultra", label: "Astra Ultra" }],
       },
       {
         id: "gpt-fast-options-only",
@@ -345,4 +346,44 @@ test("prepared council grant drops stale fastMode for unsupported Codex models a
       assert.equal(Object.hasOwn(alt, "fastMode"), false);
     }
   }
+});
+
+test("reasoning effort allowlist uses advertised labels and applies only to the edited choice", async () => {
+  const f = pickerFixture();
+  await f.settle();
+  const agent = find(f.mount, node => node.tagName === "INPUT" && node.value === "codex-acp");
+  agent.checked = true;
+  agent.fire("change");
+  const select = async (token, value) => {
+    const field = f.byFocus(token);
+    assert.ok(field);
+    field.value = value;
+    field.fire("change");
+    await f.settle();
+  };
+  await select("codex-acp:model", "gpt-fast");
+  await select("codex-acp:effort", "medium");
+  const max = f.byFocus("codex-acp:allowed-effort:max");
+  const ultra = f.byFocus("codex-acp:allowed-effort:ultra");
+  assert.equal(max?.parentElement.textContent, "Fable Max");
+  assert.equal(ultra?.parentElement.textContent, "Astra Ultra");
+  assert.equal(max.checked, false);
+  assert.equal(ultra.checked, false);
+  assert.equal(f.byFocus("codex-acp:allowed-effort:medium"), null);
+  const high = f.byFocus("codex-acp:allowed-effort:high");
+  high.checked = true;
+  high.fire("change");
+  f.byFocus("codex-acp:add-choice").click();
+  await f.settle();
+  await select("codex-acp:choice:0:model", "gpt-fast-options-only");
+  await select("codex-acp:choice:0:effort", "low");
+  assert.equal(f.byFocus("codex-acp:choice:0:allowed-effort:high").checked, false);
+  await f.submit();
+  assert.equal(JSON.stringify(f.prepared[0].agentConfigs[0].allowedReasoningEfforts), '["high"]');
+  assert.equal(f.prepared[0].agentConfigs[1].allowedReasoningEfforts, undefined);
+  await select("codex-acp:model", "gpt-standard");
+  await select("codex-acp:effort", "medium");
+  assert.equal(f.byFocus("codex-acp:allowed-effort:high").checked, false);
+  await f.submit();
+  assert.equal(f.prepared[1].agentConfigs[0].allowedReasoningEfforts, undefined);
 });

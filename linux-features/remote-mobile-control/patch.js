@@ -7,6 +7,7 @@ const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js"
 const fs = require("node:fs");
 const path = require("node:path");
 const { listWebviewScriptAssets } = require("../../scripts/patches/lib/assets.js");
+const { patchRemoteConnectionsLoader } = require("../../scripts/patches/lib/remote-connections-loader.js");
 const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
 
 const DEVICE_KEY_CLIENT_MARKER = "codexLinuxRemoteControlDeviceKeyClient";
@@ -719,6 +720,16 @@ function matchesLinuxRemoteControlLoadGateContract(source) {
 }
 
 function applyLinuxRemoteControlLoadGatePatch(source) {
+  const loaderPatch = patchRemoteConnectionsLoader(source);
+  if (loaderPatch === null) {
+    recordStrategy("linux-remote-control-load-gate", "none");
+    console.warn("WARN: Could not find unique remote-control loader rollout gate - skipping Linux remote-control load gate patch");
+    return source;
+  }
+  if (loaderPatch != null) {
+    recordStrategy("linux-remote-control-load-gate", loaderPatch === source ? "already-applied" : "upstream");
+    return loaderPatch;
+  }
   const bound = boundRemoteControlLoadGate(source);
   if (bound) {
     const helper = `function ${REMOTE_CONTROL_LOAD_GATE_MARKER}(){return"undefined"!=typeof navigator&&navigator.userAgent.includes("Linux")}`;
@@ -1773,8 +1784,8 @@ module.exports = [
   {
     id: "linux-remote-control-load-gate",
     phase: "webview-asset",
-    assetNeedles: ['"1042620455"', '"features.remote_connections"'],
-    assetMatch: matchesLinuxRemoteControlLoadGateContract,
+    assetNeedles: ['"features.remote_connections"'],
+    assetMatch: source => matchesLinuxRemoteControlLoadGateContract(source) || patchRemoteConnectionsLoader(source) != null,
     allowMultipleAssets: true,
     order: 20_118,
     ciPolicy: "optional",

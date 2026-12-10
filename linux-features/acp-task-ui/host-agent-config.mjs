@@ -73,3 +73,50 @@ export async function readProjectAgentSettings(projectRoot, { requireFile = fals
 export async function readProjectAgentConfig(projectRoot, options) {
   return (await readProjectAgentSettings(projectRoot, options)).agentStates;
 }
+
+/** Bind a config update to the exact idle job already owned by an adapter. */
+export function createSessionEffortSetter(sessions, effortConfig) {
+  return async ({ childId, sessionId, jobId, effortId, authorize }) => {
+    const session = sessions.get(childId);
+    const current = () => sessions.get(childId) === session &&
+      session.sessionId === sessionId && session.jobId === jobId && !session.cancelIntent;
+    if (!session || !current()) return { outcome: "not-idle" };
+    const before = session.core.observe(jobId);
+    if (before.phase !== "BOUND" || before.sessionId !== sessionId || before.jobId !== jobId)
+      return { outcome: "not-idle" };
+    const { id, defaultValue } = effortConfig(session);
+    const value = effortId ?? defaultValue;
+    const options = before.configSelections.filter(option => option.id === id && option.type === "select");
+    if (options.length !== 1 || !options[0].options.some(option => option.value === value))
+      return { outcome: "unsupported" };
+    const otherSelections = job => JSON.stringify(job.configSelections
+      .filter(option => option.id !== id)
+      .map(option => [option.id, option.currentValue])
+      .sort(([left], [right]) => left.localeCompare(right)));
+    if (!authorize()) return { outcome: "authority-changed" };
+    let after;
+    try {
+      after = options[0].currentValue === value ? before
+        : await session.core.setConfigOption(jobId, id, value, { settleTimeoutMs: 1_000 });
+    } catch {
+      return { outcome: "unconfirmed" };
+    }
+    if (!current() || after.phase !== "BOUND" || after.sessionId !== sessionId || after.jobId !== jobId ||
+        !after.configSelections.some(option => option.id === id && option.currentValue === value) ||
+        otherSelections(after) !== otherSelections(before)) return { outcome: "unconfirmed" };
+    session.promptEffort = { id, value };
+    return { outcome: "confirmed", sessionId, jobId, observedEffortId: value };
+  };
+}
+
+/** Optional V1 list of additional choices. The starting effort is implicit. */
+export function validAllowedReasoningEfforts(value) {
+  return value === undefined || Array.isArray(value) && value.length <= 32 &&
+    new Set(value).size === value.length && value.every(id => typeof id === "string" &&
+      id.length > 0 && id.length <= 256 && id.trim() === id && !/[\u0000-\u001f\u007f]/u.test(id));
+}
+
+export function effectiveReasoningEfforts(config) {
+  const extras = validAllowedReasoningEfforts(config.allowedReasoningEfforts) ? config.allowedReasoningEfforts ?? [] : [];
+  return [config.effortId, ...extras.filter(id => id !== config.effortId)];
+}

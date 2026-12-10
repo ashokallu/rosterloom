@@ -179,16 +179,14 @@
   ],
   "preferences": {
     "version": 1,
-    "revision": "c465c1944b2857bb92b36dc69673de6652b52deb3dc75750846d8e6bae36f76d",
-    "parallelAgents": {
-      "investigator": 4,
-      "planner": 4,
-      "critic": 2,
-      "architect": 4,
-      "workhorse": 4,
-      "code-reviewer": 4
-    },
-    "rankWorkhorses": false,
+    "enabledRoles": [
+      "investigator",
+      "planner",
+      "critic",
+      "architect",
+      "workhorse",
+      "code-reviewer"
+    ],
     "newPlanningTask": false,
     "mainRoles": [],
     "selectedMembers": {

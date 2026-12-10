@@ -730,7 +730,16 @@ function acpTurnPickerFactory() {
     return value && (!value.alternatives || (!nested && Array.isArray(value.alternatives) &&
       value.alternatives.length <= MAX_COUNCIL_CHOICES + 3 && value.alternatives.every(function (entry) { return validSavedConfig(entry, true); }))) && typeof value.modelId === "string" && value.modelId.length <= 256 &&
       typeof value.effortId === "string" && value.effortId.length <= 128 &&
+      (value.allowedReasoningEfforts === undefined || Array.isArray(value.allowedReasoningEfforts) &&
+        value.allowedReasoningEfforts.length <= 32 &&
+        new Set(value.allowedReasoningEfforts).size === value.allowedReasoningEfforts.length &&
+        value.allowedReasoningEfforts.every(function (id) {
+          return typeof id === "string" && id.length > 0 && id.length <= 256 &&
+            id.trim() === id && !/[\u0000-\u001f\u007f]/.test(id);
+        })) &&
+      (value.effortAccess === undefined || typeof value.effortAccess === "string" && value.effortAccess.length <= 8192) &&
       (!value.providerId || (typeof value.providerId === "string" && value.providerId.length <= 64)) &&
+      (!value.choiceId || (typeof value.choiceId === "string" && value.choiceId.length <= 64 && !/[\0\r\n]/.test(value.choiceId))) &&
       /^[0-9a-f]{64}$/.test(value.catalogRevision || "") &&
       /^[0-9a-f]{64}$/.test(value.runtimeRevision || "");
   }
@@ -738,20 +747,46 @@ function acpTurnPickerFactory() {
     return !!(kind === "codex-acp" && model &&
       (model.supportsFastMode === true || (Array.isArray(model.fastModeOptions) && model.fastModeOptions.length > 0)));
   }
+  var choiceIdSequence = 0;
+  function nextChoiceId() { return "c" + (++choiceIdSequence); }
+  function choiceStateKey(kind, choice) {
+    if (!choice) return "";
+    return choice.choiceId
+      ? JSON.stringify([kind, choice.modelId || "", choice.effortId || "", choice.choiceId])
+      : JSON.stringify([kind, choice.modelId || "", choice.effortId || ""]);
+  }
+  function ensureDistinctChoiceId(configs, kind, entry, selfIndex) {
+    if (!entry || typeof entry !== "object") return entry;
+    if (!entry.modelId) { delete entry.choiceId; return entry; }
+    var existing = configs && configs.get(kind);
+    var peers = existing ? [existing].concat(existing.alternatives || []).filter(function (_, idx) {
+      return idx !== (selfIndex + 1);
+    }) : [];
+    var hasSameTuple = peers.some(function (peer) {
+      return peer && peer.modelId === entry.modelId && (peer.effortId || "") === (entry.effortId || "");
+    });
+    if (!hasSameTuple) { delete entry.choiceId; return entry; }
+    var usedKeys = new Set(peers.map(function (peer) { return choiceStateKey(kind, peer); }));
+    while (usedKeys.has(choiceStateKey(kind, entry))) entry.choiceId = nextChoiceId();
+    return entry;
+  }
   function choiceCount(config) { return config && !config.noChoices ? 1 + (config.alternatives || []).length : 0; }
-  function hasDuplicateChoice(config) {
+  function hasDuplicateChoice(config, state, kind) {
     if (!config) return false;
     var seen = new Set();
     return [config].concat(config.alternatives || []).some(function (entry) {
       if (!entry.modelId) return false;
-      var key = JSON.stringify([entry.modelId, entry.effortId]);
+      var accessKey = state && kind ? choiceStateKey(kind, entry) : "";
+      var accessMode = state && accessKey && state.trustedHostChoices?.has(accessKey) ? "trusted-full-host" : "sandboxed";
+      var targetMode = state && accessKey ? trustedHostTarget(state, accessKey) : "read-only";
+      var key = JSON.stringify([entry.modelId, entry.effortId, accessMode, targetMode]);
       if (seen.has(key)) return true;
       seen.add(key); return false;
     });
   }
   function clearWriteChoice(state, kind, config) {
     if (!config) return;
-    var key = JSON.stringify([kind, config.modelId, config.effortId]);
+    var key = choiceStateKey(kind, config);
     if (state.nativeWrites) state.nativeWrites.delete(key);
     if (state.toolNetworkDisabled) state.toolNetworkDisabled.delete(key);
     // Clean up after replacing the config so a matching choice keeps its opt-in.
@@ -1199,7 +1234,7 @@ function acpTurnPickerFactory() {
           typeof pair[1] !== "boolean") return false;
       try {
         var tuple = JSON.parse(pair[0]);
-        return Array.isArray(tuple) && tuple.length === 3 && JSON.stringify(tuple) === pair[0] &&
+        return Array.isArray(tuple) && (tuple.length === 3 || tuple.length === 4) && JSON.stringify(tuple) === pair[0] &&
           tuple.every(function (part) { return typeof part === "string" && part.length > 0 && part.length <= 256; });
       } catch (_) { return false; }
     }) : [];
@@ -1210,7 +1245,7 @@ function acpTurnPickerFactory() {
           !allowedValue(pair[1])) return false;
       try {
         var tuple = JSON.parse(pair[0]);
-        return Array.isArray(tuple) && tuple.length === 3 && JSON.stringify(tuple) === pair[0] &&
+        return Array.isArray(tuple) && (tuple.length === 3 || tuple.length === 4) && JSON.stringify(tuple) === pair[0] &&
           typeof tuple[0] === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(tuple[0]) &&
           tuple.slice(1).every(function (part) { return typeof part === "string" && part.length > 0 &&
             part.length <= 256 && !/[\0\r\n]/.test(part); });
@@ -1228,7 +1263,7 @@ function acpTurnPickerFactory() {
           (pair[1].access !== "read-only" && pair[1].access !== "read-write")) return false;
       try {
         var tuple = JSON.parse(pair[0]);
-        return Array.isArray(tuple) && tuple.length === 3 && JSON.stringify(tuple) === pair[0];
+        return Array.isArray(tuple) && (tuple.length === 3 || tuple.length === 4) && JSON.stringify(tuple) === pair[0];
       } catch (_) { return false; }
     }).map(function (pair) { return [pair[0], { path: pair[1].path, access: pair[1].access }]; }) : [];
   }
@@ -1265,9 +1300,9 @@ function acpTurnPickerFactory() {
     return projectFolderCurrent(state, entry)
       ? { rel: entry.rel, path: entry.root.replace(/\/$/, "") + "/" + entry.rel } : null;
   }
-  // Folder choice for one tuple: a grant config carries the exact path and access.
-  function withAssignedFolder(state, config) {
-    var tupleKey = JSON.stringify([config.kind, config.modelId, config.effortId]);
+  // Folder choice for one choice card: a grant config carries the exact path and access.
+  function withAssignedFolder(state, config, tupleKeyOverride) {
+    var tupleKey = tupleKeyOverride || choiceStateKey(config.kind, config);
     var assigned = assignedFolderFor(state, tupleKey);
     if (assigned === null) {
       // An alternative to an external folder: the normalized relative scope only.
@@ -1390,7 +1425,7 @@ function acpTurnPickerFactory() {
       var tuple = JSON.parse(pair[0]), agent = rows.find(function (row) { return row.kind === tuple[0]; });
       var config = agent && state.selected.has(agent.kind) && state.configs.get(agent.kind);
       var choice = config && [config].concat(config.alternatives || []).find(function (item) {
-        return item.modelId === tuple[1] && item.effortId === tuple[2] &&
+        return choiceStateKey(agent.kind, item) === pair[0] &&
           item.catalogRevision === agent.catalogRevision && item.runtimeRevision === agent.runtimeRevision;
       });
       if (pair[1] === true && agent && agent.eligible && agent.capabilities &&
@@ -1406,7 +1441,7 @@ function acpTurnPickerFactory() {
       var parts = JSON.parse(writeKey), agent = rows.find(function (row) { return row.kind === parts[0]; });
       var config = agent && state.selected.has(agent.kind) && state.configs.get(agent.kind);
       var choice = config && [config].concat(config.alternatives || []).find(function (entry) {
-        return entry.modelId === parts[1] && entry.effortId === parts[2] &&
+        return choiceStateKey(agent.kind, entry) === writeKey &&
           entry.catalogRevision === agent.catalogRevision && entry.runtimeRevision === agent.runtimeRevision;
       });
       if (agent && agent.eligible && agent.capabilities && agent.capabilities.isolatedWorktree && choice) {
@@ -1436,8 +1471,9 @@ function acpTurnPickerFactory() {
   }
   function configsWithAccess(state, pairs) {
     return mapPresetChoices(pairs, function (kind, choice) {
-      var copy = Object.assign({}, choice), tupleKey = JSON.stringify([kind, choice.modelId, choice.effortId]);
+      var copy = Object.assign({}, choice), tupleKey = choiceStateKey(kind, choice);
       delete copy.access;
+      delete copy.choiceId;
       // A folder choice is a local path, so that choice saves no access at all.
       if (optId(choice.modelId) && optId(choice.effortId) && assignedFolderFor(state, tupleKey) === null &&
           !projectFolderEntry(state, tupleKey) && !state.workspaceFolderDrafts?.has(tupleKey) &&
@@ -1455,11 +1491,17 @@ function acpTurnPickerFactory() {
   }
   // Draft configs never carry access; the per-choice access controls own it.
   function splitChoiceAccess(pairs) {
-    var declared = new Map(), unsupported = new Map();
+    var declared = new Map(), unsupported = new Map(), seenTuples = new Set();
     var configs = mapPresetChoices(pairs, function (kind, choice) {
       var copy = Object.assign({}, choice);
+      delete copy.choiceId;
+      if (optId(copy.modelId)) {
+        var baseKey = JSON.stringify([kind, copy.modelId, copy.effortId || ""]);
+        if (seenTuples.has(baseKey)) copy.choiceId = nextChoiceId();
+        else seenTuples.add(baseKey);
+      }
       if (optId(copy.modelId) && typeof copy.effortId === "string" && validChoiceAccess(copy.access)) {
-        var tupleKey = JSON.stringify([kind, copy.modelId, copy.effortId]);
+        var tupleKey = choiceStateKey(kind, copy);
         if (accessNeedsEffort(copy.effortId, copy.access)) unsupported.set(tupleKey, kind + " / " + copy.modelId);
         else declared.set(tupleKey, copy.access);
       }
@@ -1536,7 +1578,7 @@ function acpTurnPickerFactory() {
       var routes = trustedHostRouteCache.routes.filter(function (route) {
         return route.agentKind === tuple.agentKind && route.accessModes.includes("trusted-full-host") &&
           (tuple.agentKind !== "deepseek" ||
-            (route.routeId === "deepseek-teamwork-trusted-host") === state.deepSeekTeamworkChoices.has(tuple.key));
+            (route.routeId === "deepseek-teamwork-trusted-host") === state.deepSeekTeamworkChoices.has(tuple.tupleKey || tuple.key));
       });
       var ready = routes.filter(function (route) {
         return route.selectable === true && route.launchState === "ready" &&
@@ -1612,31 +1654,54 @@ function acpTurnPickerFactory() {
         return { kind: seat.kind, modelId: seat.modelId, effortId: seat.effortId };
       })]; }));
   }
+  function roleMemberForChoice(state, kind, choice) {
+    var key = choiceStateKey(kind, choice), folder = assignedFolderFor(state, key), scope = projectScopeLine(state, key);
+    return { kind: kind, modelId: choice.modelId, effortId: choice.effortId,
+      accessMode: state.trustedHostChoices?.has(key) ? "trusted-full-host" : "sandboxed",
+      targetMode: trustedHostTarget(state, key),
+      ...(folder ? { workspace: { path: folder.path, access: folder.access } } : {}),
+      ...(!folder && scope ? { projectFolder: scope.rel } : {}) };
+  }
+  function roleMemberKey(member) {
+    return JSON.stringify([member.kind, member.modelId, member.effortId, member.accessMode, member.targetMode,
+      member.projectFolder, member.workspace?.path, member.workspace?.access]);
+  }
+  function sameRoleModel(member, choice) {
+    return member.kind === choice.kind && member.modelId === choice.modelId && member.effortId === choice.effortId;
+  }
+  function roleMemberMatches(member, choice) {
+    return sameRoleModel(member, choice) &&
+      (member.accessMode === undefined || roleMemberKey(member) === roleMemberKey(choice));
+  }
   function roleMemberSelected(state, role, choice) {
     var members = state.councilPreferences && state.councilPreferences.selectedMembers;
-    return !state.councilPreferences || members === undefined || !!(members[role] && members[role].some(function (member) {
-      return member.kind === choice.kind && member.modelId === choice.modelId && member.effortId === choice.effortId;
-    }));
+    if (!state.councilPreferences || members === undefined) return true;
+    var config = state.configs.get(choice.kind);
+    var legacyUnique = !config || [config].concat(config.alternatives || []).filter(function (entry) {
+      return entry.modelId === choice.modelId && entry.effortId === choice.effortId;
+    }).length <= 1;
+    return !!members[role]?.some(function (member) {
+      return (member.accessMode !== undefined || legacyUnique) && roleMemberMatches(member, choice);
+    });
   }
   function turnConfigForSend(state, kind, config) {
     var preferences = state.councilPreferences, members = preferences && preferences.selectedMembers;
     if (!config || !members) return config;
-    var assigned = new Set(), active = new Set();
+    var assigned = [], active = [];
     COUNCIL_ROLES.forEach(function (entry) {
       var role = entry[0];
-      (members[role] || []).forEach(function (member) {
-        var id = JSON.stringify([member.kind, member.modelId, member.effortId]);
-        assigned.add(id);
-        if (preferences.parallelAgents[role] > 0 && !mainOwnsRole(state, role)) active.add(id);
-      });
+      var selected = members[role] || [];
+      assigned.push(...selected);
+      if (preferences.parallelAgents[role] > 0 && !mainOwnsRole(state, role)) active.push(...selected);
     });
     var kept = [config].concat(config.alternatives || []).filter(function (choice) {
       if (!choice.modelId || !choice.effortId) return true;
       // A checked agent's primary choice is independently selected in the
       // agent picker, even when the same tuple is saved for a dormant role.
       if (choice === config && catalog(state).allowed.has(kind)) return true;
-      var id = JSON.stringify([kind, choice.modelId, choice.effortId]);
-      return !assigned.has(id) || active.has(id);
+      var member = roleMemberForChoice(state, kind, choice);
+      return !assigned.some(function (entry) { return roleMemberMatches(entry, member); }) ||
+        active.some(function (entry) { return roleMemberMatches(entry, member); });
     });
     if (!kept.length) return null;
     return Object.assign({}, kept[0], { alternatives: kept.slice(1) });
@@ -1654,14 +1719,14 @@ function acpTurnPickerFactory() {
       return !config || !!turnConfigForSend(state, kind, config);
     });
   }
-  function turnTupleKeys(state, states) {
+  function turnChoiceKeys(state, states) {
     var keys = new Set();
     turnAgentKinds(state, states).forEach(function (kind) {
       var config = turnConfigForSend(state, kind, state.configs.get(kind));
       if (!config) return;
       [config].concat(config.alternatives || []).forEach(function (choice) {
         if (optId(choice.modelId) && optId(choice.effortId))
-          keys.add(JSON.stringify([kind, choice.modelId, choice.effortId]));
+          keys.add(choiceStateKey(kind, choice));
       });
     });
     return keys;
@@ -1723,10 +1788,15 @@ function acpTurnPickerFactory() {
   }
   function clearModelRoleSelections(state, kind, choice) {
     if (!state.councilPreferences || !choice) return;
+    var latest = state.configs.get(kind);
+    var matchingCount = latest ? [latest].concat(latest.alternatives || []).filter(function (entry) {
+      return entry && entry.modelId === choice.modelId && entry.effortId === choice.effortId;
+    }).length : 0;
+    var exact = roleMemberForChoice(state, kind, choice);
     if (!state.councilPreferences.selectedMembers) state.councilPreferences.selectedMembers = defaultCouncilMembers(state);
     COUNCIL_ROLES.forEach(function (role) {
       state.councilPreferences.selectedMembers[role[0]] = state.councilPreferences.selectedMembers[role[0]].filter(function (member) {
-        return member.kind !== kind || member.modelId !== choice.modelId || member.effortId !== choice.effortId;
+        return (member.accessMode === undefined && matchingCount > 1) || !roleMemberMatches(member, exact);
       });
     });
   }
@@ -1856,7 +1926,7 @@ function acpTurnPickerFactory() {
     var supported = agent && agent.eligible && agent.capabilities && agent.capabilities.isolatedWorktree &&
       choice.catalogRevision === agent.catalogRevision && choice.runtimeRevision === agent.runtimeRevision;
     if (!supported) return "unavailable";
-    return state.nativeWrites && state.nativeWrites.get(JSON.stringify([agent.kind, choice.modelId, choice.effortId])) === true
+    return state.nativeWrites && state.nativeWrites.get(choiceStateKey(agent.kind, choice)) === true
       ? "selected" : "not-selected";
   }
   function validSavedTurnPreferences(value) {
@@ -1874,10 +1944,22 @@ function acpTurnPickerFactory() {
         Object.keys(value.selectedMembers).length === COUNCIL_ROLES.length && COUNCIL_ROLES.every(function (role) {
           var members = value.selectedMembers[role[0]], keys = new Set();
           return Array.isArray(members) && members.length <= 64 && members.every(function (member) {
-            if (!member || Object.keys(member).length !== 3 || !["kind", "modelId", "effortId"].every(function (field) {
+            if (!member || Object.keys(member).some(function (key) {
+              return !["kind", "modelId", "effortId", "accessMode", "targetMode", "projectFolder", "workspace"].includes(key);
+            }) || !["kind", "modelId", "effortId"].every(function (field) {
               return typeof member[field] === "string" && member[field].length > 0 && member[field].length <= 256;
             })) return false;
-            var key = JSON.stringify([member.kind, member.modelId, member.effortId]);
+            var legacy = member.accessMode === undefined && member.targetMode === undefined;
+            if (legacy ? member.projectFolder !== undefined || member.workspace !== undefined
+              : !["sandboxed", "trusted-full-host"].includes(member.accessMode) ||
+                !["read-only", "isolated-worktree", "current-branch"].includes(member.targetMode)) return false;
+            if (member.projectFolder !== undefined && (typeof member.projectFolder !== "string" ||
+                !member.projectFolder.length || member.projectFolder.length > 4096 || /[\0\r\n]/.test(member.projectFolder))) return false;
+            if (member.workspace !== undefined && (member.projectFolder !== undefined || !member.workspace ||
+                Object.keys(member.workspace).length !== 2 || typeof member.workspace.path !== "string" ||
+                !member.workspace.path.length || member.workspace.path.length > 4096 || /[\0\r\n]/.test(member.workspace.path) ||
+                !["read-only", "read-write"].includes(member.workspace.access))) return false;
+            var key = roleMemberKey(member);
             if (keys.has(key)) return false; keys.add(key); return true;
           });
         })) &&
@@ -1995,7 +2077,7 @@ function acpTurnPickerFactory() {
     state.selected.forEach(function (kind) {
       var config = state.configs.get(kind);
       if (config) [config].concat(config.alternatives || []).forEach(function (choice) {
-        keys.push(JSON.stringify([kind, choice.modelId, choice.effortId]));
+        keys.push(choiceStateKey(kind, choice));
       });
     });
     return keys;
@@ -2039,6 +2121,12 @@ function acpTurnPickerFactory() {
       return false;
     }
     var configs = saved.configs.filter(function (pair) { return enabled(pair[0]); });
+    if (portable) configs = mapPresetChoices(configs, function (_, choice) {
+      var copy = Object.assign({}, choice);
+      delete copy.allowedReasoningEfforts;
+      delete copy.effortAccess;
+      return copy;
+    });
     var preferences = saved.preferences ? JSON.parse(JSON.stringify(saved.preferences)) : null;
     if (portable && preferences) {
       // A favourite supplies role choices. The project supplies numeric limits.
@@ -2211,15 +2299,26 @@ function acpTurnPickerFactory() {
       state.noteTone = "error";
       render(key); return;
     }
-    var currentAccess = liveUpdate && splitChoiceAccess(configsWithAccess(state, Array.from(state.configs))).declared;
+    var currentAccessChoices = liveUpdate ? new Set() : null;
+    if (liveUpdate) {
+      configsWithAccess(state, Array.from(state.configs)).forEach(function (pair) {
+        if (!pair[1]) return;
+        [pair[1]].concat(pair[1].alternatives || []).forEach(function (choice) {
+          if (choice && validChoiceAccess(choice.access))
+            currentAccessChoices.add(JSON.stringify([pair[0], choice.modelId, choice.effortId,
+              choice.access.mode, choice.access.target]));
+        });
+      });
+    }
     state.projectConfigSource = null;
     state.selected = new Set(preset.selected);
     var stored = splitChoiceAccess(preset.configs);
     var heldAccess = [];
-    if (currentAccess) for (var [tuple, access] of stored.declared) {
+    if (currentAccessChoices) for (var [tuple, access] of stored.declared) {
       if (access.mode === "sandboxed" && access.target === "read-only") continue;
-      var prior = currentAccess.get(tuple);
-      if (prior?.mode === access.mode && prior.target === access.target) continue;
+      var parsedTuple = JSON.parse(tuple);
+      if (currentAccessChoices.has(JSON.stringify([parsedTuple[0], parsedTuple[1], parsedTuple[2],
+          access.mode, access.target]))) continue;
       stored.declared.delete(tuple);
       heldAccess.push(tuple);
     }
@@ -3711,6 +3810,17 @@ function acpTurnPickerFactory() {
         modelOptions: [], availableModelCatalog: [], availableProviderCatalog: [],
         capabilities: null, credentialExpiry: null, authRefresh: null });
     }
+    if (state) rows.forEach(function (agent) {
+      var config = state.configs.get(agent.kind);
+      if (!config || !agent.eligible || !agent.modelOptions.length) return;
+      [config].concat(config.alternatives || []).forEach(function (choice) {
+        if (!Array.isArray(choice.allowedReasoningEfforts)) return;
+        var model = agent.modelOptions.find(function (item) { return item.id === choice.modelId; });
+        var retained = choice.effortAccess === reasoningEffortAccess(state, agent.kind, choice)
+          ? advertisedAdditionalEfforts(agent, model, choice) : [];
+        if (retained.length !== choice.allowedReasoningEfforts.length) choice.allowedReasoningEfforts = retained;
+      });
+    });
     return { rows: rows, allowed: new Set(rows.filter(function (row) { return row.eligible; }).map(function (row) { return row.kind; })),
       host: host, agentStates: scoped ? snapshot && snapshot.agentStates : host && host.agentStates,
       inventoryReady: scoped ? !!(snapshot && snapshot.ready) : host && host.agentInventoryReady,
@@ -5313,6 +5423,59 @@ function acpTurnPickerFactory() {
     }
     return model.effortOptions.slice().sort(function (a, b) { return rank(a) - rank(b); });
   }
+  function reasoningEffortAccess(state, kind, choice) {
+    var key = choiceStateKey(kind, choice);
+    var folder = assignedFolderFor(state, key);
+    return JSON.stringify([
+      state.trustedHostChoices?.get(key) || null, trustedHostTarget(state, key),
+      folder ? [folder.path, folder.access] : null, projectScopeLine(state, key)?.rel || null,
+      state.toolNetworkDisabled?.get(key) === true,
+    ]);
+  }
+
+  function advertisedAdditionalEfforts(agent, model, choice) {
+    if (agent.capabilities?.sessionEffort !== true || !model || !Array.isArray(choice.allowedReasoningEfforts)) return [];
+    return model.effortOptions.filter(function (option) {
+      return option.id !== choice.effortId && choice.allowedReasoningEfforts.includes(option.id);
+    }).map(function (option) { return option.id; });
+  }
+
+  function effortGrantFields(agent, model, choice) {
+    var allowed = advertisedAdditionalEfforts(agent, model, choice);
+    return allowed.length ? { allowedReasoningEfforts: allowed } : {};
+  }
+
+  function renderAllowedReasoningEfforts(parent, agent, model, choice, focusKey, onChange) {
+    if (agent.capabilities?.sessionEffort !== true || !model ||
+        !model.effortOptions.some(function (option) { return option.id === choice.effortId; })) return;
+    var options = displayReasoningEfforts(agent, model).filter(function (option) { return option.id !== choice.effortId; });
+    if (!options.length) return;
+    var field = el("fieldset");
+    field.setAttribute("data-acp-effort-allowlist", "");
+    field.appendChild(el("legend", "Allowed reasoning efforts"));
+    field.appendChild(el("small", "The starting effort is set above. Check any additional efforts the orchestrator can use."));
+    var list = el("div");
+    var allowed = new Set(advertisedAdditionalEfforts(agent, model, choice));
+    options.forEach(function (option) {
+      var label = el("label");
+      var input = el("input");
+      input.type = "checkbox";
+      input.value = option.id;
+      input.checked = allowed.has(option.id);
+      input.disabled = !agent.eligible;
+      input.setAttribute("data-acp-focus", focusKey + ":allowed-effort:" + option.id);
+      input.addEventListener("change", function () {
+        if (input.checked) allowed.add(option.id);
+        else allowed.delete(option.id);
+        onChange(options.filter(function (item) { return allowed.has(item.id); }).map(function (item) { return item.id; }));
+      });
+      label.append(input, el("span", option.label || option.id));
+      list.appendChild(label);
+    });
+    field.appendChild(list);
+    parent.appendChild(field);
+  }
+
   function createChoiceBlock(state, key, agent, index, tuple, modelColors) {
     var collapsedKey = agent.kind + ":" + index;
     var display = choiceDisplayLabels(agent, tuple);
@@ -5425,9 +5588,9 @@ function acpTurnPickerFactory() {
       recovery.setAttribute("data-acp-severity", "error");
       row.appendChild(recovery);
     }
-    if (hasDuplicateChoice(current)) {
-      var duplicate = el("small", "Duplicate model and reasoning effort for " + agent.label +
-        ". Edit or remove the repeated choice before Send.");
+    if (hasDuplicateChoice(current, state, agent.kind)) {
+      var duplicate = el("small", "Duplicate model and reasoning effort with the same access for " + agent.label +
+        ". Edit, change access, or remove the repeated choice before Send.");
       // The Send error uses the live alert; this inline hint stays navigable
       // without repeating a screen-reader announcement on each redraw.
       duplicate.setAttribute("data-acp-severity", "error");
@@ -5463,11 +5626,16 @@ function acpTurnPickerFactory() {
       if (!latest || !Array.isArray(latest.alternatives) || !latest.alternatives[index]) return;
       var next = latest.alternatives.slice();
       var previous = next[index];
-      clearModelRoleSelections(state, agent.kind, previous);
+      var policyOnly = Array.isArray(changes.allowedReasoningEfforts);
+      if (!policyOnly) clearModelRoleSelections(state, agent.kind, previous);
       next[index] = Object.assign({}, previous, changes, {
         catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision });
+      if (next[index].modelId !== previous.modelId) delete next[index].allowedReasoningEfforts;
+      else if (next[index].effortId !== previous.effortId && Array.isArray(previous.allowedReasoningEfforts))
+        next[index].allowedReasoningEfforts = previous.allowedReasoningEfforts.filter(function (id) { return id !== next[index].effortId; });
+      ensureDistinctChoiceId(state.configs, agent.kind, next[index], index);
       state.configs.set(agent.kind, Object.assign({}, latest, { alternatives: next }));
-      clearWriteChoice(state, agent.kind, previous);
+      if (!policyOnly) clearWriteChoice(state, agent.kind, previous);
       state.note = ""; state.noteTone = "neutral";
       render(key, null, forceFocusedModel); signal();
     }
@@ -5568,6 +5736,10 @@ function acpTurnPickerFactory() {
       effortSelect.disabled = !agent.eligible || !selectedModel;
       effortSelect.addEventListener("change", function (event) { update(index, { effortId: event.currentTarget.value }, true); });
       effortField.appendChild(effortSelect); fields.appendChild(effortField);
+      renderAllowedReasoningEfforts(fields, agent, selectedModel, entry, agent.kind + ":choice:" + index,
+        function (allowed) {
+          update(index, { allowedReasoningEfforts: allowed, effortAccess: reasoningEffortAccess(state, agent.kind, entry) }, false);
+        });
       if (agent.kind === "codex-acp" && selectedModel) {
         var fastSup = fastModeSupported(selectedModel);
         if (fastSup) {
@@ -5744,7 +5916,8 @@ function acpTurnPickerFactory() {
       [config].concat(config.alternatives || []).forEach(function (choice) {
         if (optId(choice.modelId) && optId(choice.effortId)) tuples.push({ agentKind: kind,
           modelId: choice.modelId, effortId: choice.effortId,
-          key: JSON.stringify([kind, choice.modelId, choice.effortId]) });
+          tupleKey: JSON.stringify([kind, choice.modelId, choice.effortId]),
+          key: choiceStateKey(kind, choice) });
       });
     });
     return tuples;
@@ -5884,13 +6057,14 @@ function acpTurnPickerFactory() {
     resolveTrustedHostRoutes(state);
     var tuples = trustedHostTuples(state).filter(function (tuple) {
       return !allowedTuples || allowedTuples.has(tuple.key);
-    }), selected = [], invalid = [];
+    }), selectedByTuple = new Map(), invalid = [];
     var keys = new Set(tuples.map(function (tuple) { return tuple.key; }));
     if (!state.trustedHostChoices) state.trustedHostChoices = new Map();
     for (var entry of Array.from(state.trustedHostChoices.entries())) {
       if (!keys.has(entry[0])) continue;
       var tuple = tuples.find(function (item) { return item.key === entry[0]; });
-      var desiredRoute = tuple.agentKind === "deepseek" ? (state.deepSeekTeamworkChoices.has(tuple.key)
+      var tupleKey = tuple.tupleKey || tuple.key;
+      var desiredRoute = tuple.agentKind === "deepseek" ? (state.deepSeekTeamworkChoices.has(tupleKey)
         ? "deepseek-teamwork-trusted-host" : "deepseek-trusted-host") : entry[1];
       var route = trustedHostRouteCache.routes.find(function (item) {
         return item.routeId === desiredRoute && item.agentKind === tuple.agentKind &&
@@ -5898,10 +6072,15 @@ function acpTurnPickerFactory() {
           routeSupportsTarget(item, trustedHostTarget(state, tuple.key));
       });
       if (!route) { invalid.push(tuple); continue; }
-      selected.push({ agentKind: tuple.agentKind, modelId: tuple.modelId, effortId: tuple.effortId,
+      var existing = selectedByTuple.get(tupleKey);
+      if (existing) {
+        if (existing.routeId !== route.routeId) invalid.push(tuple);
+        continue;
+      }
+      selectedByTuple.set(tupleKey, { agentKind: tuple.agentKind, modelId: tuple.modelId, effortId: tuple.effortId,
         accessMode: "trusted-full-host", routeId: route.routeId });
     }
-    return { selected: selected, invalid: invalid };
+    return { selected: Array.from(selectedByTuple.values()), invalid: invalid };
   }
   function routeCopyText(route) {
     if (!route || typeof route !== "object") return "Trusted-host route state is unavailable.";
@@ -6277,14 +6456,18 @@ function acpTurnPickerFactory() {
         var choice = s.configs && s.configs.get(kind);
         var mId = (choice && choice.modelId) || "default";
         var eId = (choice && choice.effortId) || "medium";
-        var list = [{ modelId: mId, effortId: eId }];
+        var list = [{ modelId: mId, effortId: eId, choiceId: choice && choice.choiceId }];
         if (choice && Array.isArray(choice.alternatives)) {
           choice.alternatives.forEach(function (alt) {
-            if (alt && alt.modelId && alt.effortId) list.push({ modelId: alt.modelId, effortId: alt.effortId });
+            if (alt && alt.modelId && alt.effortId)
+              list.push({ modelId: alt.modelId, effortId: alt.effortId, choiceId: alt.choiceId });
           });
         }
         list.forEach(function (item) {
-          var writeKey = JSON.stringify([kind, item.modelId, item.effortId]);
+          var writeKey = item.modelId === "default" && (!choice || !choice.modelId)
+            ? JSON.stringify([kind, item.modelId, item.effortId])
+            : choiceStateKey(kind, item);
+          var tupleKey = JSON.stringify([kind, item.modelId, item.effortId]);
           var assigned = assignedFolderFor(s, writeKey);
           var target = trustedHostTarget(s, writeKey);
           var isTrusted = s.trustedHostChoices && s.trustedHostChoices.has(writeKey);
@@ -6299,7 +6482,7 @@ function acpTurnPickerFactory() {
             outputFolder: s.outputFolders && s.outputFolders.get(writeKey) || null,
             accessMode: isTrusted ? "trusted-full-host" : "ordinary",
             toolNetwork: isNetOff ? "disabled" : "enabled",
-            teamwork: kind === "deepseek" ? (s.deepSeekTeamworkChoices.has(writeKey) ? "enabled" : "standard") : null,
+            teamwork: kind === "deepseek" ? (s.deepSeekTeamworkChoices.has(tupleKey) ? "enabled" : "standard") : null,
             key: kind + " / " + item.modelId + " / " + item.effortId
           });
         });
@@ -6343,9 +6526,10 @@ function acpTurnPickerFactory() {
         var mId = ag.modelId || null, eId = ag.effortId || null;
         var label = agentLabel(ag.kind);
         var hasTrustedHostField = ag.accessMode !== undefined || p.trustedHosts !== undefined;
-        var isTrusted = ag.accessMode === "trusted-full-host" || trustedHosts.some(function (th) {
-          return th && th.agentKind === ag.kind && (!th.modelId || th.modelId === mId) && (!th.effortId || th.effortId === eId);
-        });
+        var isTrusted = ag.accessMode !== undefined ? ag.accessMode === "trusted-full-host"
+          : trustedHosts.some(function (th) {
+            return th && th.agentKind === ag.kind && (!th.modelId || th.modelId === mId) && (!th.effortId || th.effortId === eId);
+          });
         var accessMode = hasTrustedHostField ? (isTrusted ? "trusted-full-host" : "ordinary") : null;
         if (ag.targetMode === undefined && unrec) unrec.push("target mode for " + label);
         if (accessMode === null && unrec) unrec.push("process access for " + label);
@@ -6552,12 +6736,31 @@ function acpTurnPickerFactory() {
     var priorTuplesList = extractPriorTuples(prior, unrecordedFields);
     var draftAgentKinds = new Set(draftTuplesList.map(function (tuple) { return tuple.kind; }));
     var priorAgentKinds = new Set(priorTuplesList.map(function (tuple) { return tuple.kind; }));
+    var tupleDiffCounts = new Map();
+    draftTuplesList.concat(priorTuplesList).forEach(function (t) {
+      var base = t.kind + " / " + (t.modelId || "default") + " / " + (t.effortId || "medium");
+      tupleDiffCounts.set(base, (tupleDiffCounts.get(base) || 0) + 1);
+    });
+    var draftBaseCounts = new Map();
+    draftTuplesList.forEach(function (t) {
+      draftBaseCounts.set(t.key, (draftBaseCounts.get(t.key) || 0) + 1);
+    });
+    var priorBaseCounts = new Map();
+    priorTuplesList.forEach(function (t) {
+      priorBaseCounts.set(t.key, (priorBaseCounts.get(t.key) || 0) + 1);
+    });
+    function diffChoiceKey(t) {
+      if ((draftBaseCounts.get(t.key) || 0) <= 1 && (priorBaseCounts.get(t.key) || 0) <= 1) return t.key;
+      return JSON.stringify([t.key, t.accessMode || null, t.targetMode || null]);
+    }
 
     var draftMap = new Map();
-    draftTuplesList.forEach(function (dt) { draftMap.set(dt.key, dt); });
+    draftTuplesList.forEach(function (dt) { dt = Object.assign({}, dt, { key: diffChoiceKey(dt) }); draftMap.set(dt.key, dt); });
+    draftTuplesList = Array.from(draftMap.values());
 
     var priorMap = new Map();
-    priorTuplesList.forEach(function (pt) { priorMap.set(pt.key, pt); });
+    priorTuplesList.forEach(function (pt) { pt = Object.assign({}, pt, { key: diffChoiceKey(pt) }); priorMap.set(pt.key, pt); });
+    priorTuplesList = Array.from(priorMap.values());
 
     // Tuples added
     draftTuplesList.forEach(function (dt) {
@@ -8994,6 +9197,21 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-config]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:9px 0}" +
       "[data-codex-acp-turn-picker] [data-acp-field]{display:grid;gap:4px;min-width:0;align-content:start;font-size:.78rem}" +
       "[data-codex-acp-turn-picker] [data-acp-field] select{box-sizing:border-box;width:100%;min-width:0;height:36px}" +
+      "[data-acp-effort-allowlist]{grid-column:1/-1;min-width:0;margin:0;padding:8px 10px;border:1px solid var(--acp-border,rgba(127,127,127,.45));border-radius:8px;font-size:.78rem}" +
+      "[data-acp-effort-allowlist] legend{padding:0 4px;font-weight:600}" +
+      "[data-acp-effort-allowlist] small{display:block;margin-block:2px 8px}" +
+      "[data-acp-effort-allowlist]>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,95px),1fr));gap:8px;max-inline-size:462px}" +
+      "[data-acp-effort-allowlist] label{--acp-effort-color:var(--acp-accent,#8cb6ff);box-sizing:border-box;display:inline-flex;align-items:center;gap:8px;min-width:0;min-height:36px;padding:6px 10px;border-radius:8px;overflow-wrap:anywhere;cursor:pointer;font-weight:600}" +
+      "[data-acp-effort-allowlist] label:has(:is([value='minimal'],[value='low'])){--acp-effort-color:#56dbea}" +
+      "[data-acp-effort-allowlist] label:has([value='medium']){--acp-effort-color:#8cb6ff}" +
+      "[data-acp-effort-allowlist] label:has(:is([value='high'],[value='xhigh'])){--acp-effort-color:#d4adff}" +
+      "[data-acp-effort-allowlist] label:has(:is([value='max'],[value='ultra'])){--acp-effort-color:#ffd469}" +
+      "[data-acp-effort-allowlist] label{border:1px solid var(--acp-effort-color);background:color-mix(in srgb,var(--acp-effort-color) 6%,transparent);color:var(--acp-effort-color)}" +
+      "[data-acp-effort-allowlist] label:has(:checked){border-color:var(--acp-accent,#75b3ff);background:color-mix(in srgb,var(--acp-accent,#75b3ff) 14%,transparent)}" +
+      "[data-acp-effort-allowlist] label:has(:focus-visible){outline:2px solid var(--acp-accent,#75b3ff);outline-offset:2px}" +
+      "[data-acp-effort-allowlist] label:has(:disabled){cursor:default;opacity:.58}" +
+      "[data-acp-effort-allowlist] input{flex:none;margin:0}" +
+      "[data-acp-effort-allowlist] input:focus-visible{outline:none}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-field]{grid-column:1/-1}" +
       "[data-codex-acp-turn-picker] [data-acp-presets]{position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 2px 12px;padding:0 0 12px;border-bottom:1px solid var(--acp-border);min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-presets] [data-acp-preset-action]{width:auto;height:auto;box-sizing:border-box}" +
@@ -9215,7 +9433,7 @@ function acpTurnPickerFactory() {
       // Role candidates follow the picker even while another slot is unfinished
       // or a saved assignment is paused. Only Send uses the filtered config.
       var offered = new Set();
-      function tupleKey(choice) { return JSON.stringify([choice.modelId, choice.effortId]); }
+      function tupleKey(choice) { return roleMemberKey(roleMemberForChoice(state, kind, choice)); }
       [config].concat(config.alternatives || []).forEach(function (choice) {
         var selected = agent.modelOptions.find(function (entry) { return entry.id === choice.modelId; });
         var reasoning = selected && selected.effortOptions.find(function (entry) { return entry.id === choice.effortId; });
@@ -9227,12 +9445,17 @@ function acpTurnPickerFactory() {
         var provider = selected.id.split("/")[0];
         if ((kind === "opencode" || kind === "pi") && label.startsWith(provider + "/")) label = label.slice(provider.length + 1);
         if (!modelColors.has(selected.id)) modelColors.set(selected.id, modelColors.size % MODEL_ACCENTS.length);
-        members.push({ agentLabel: agent.label, kind: kind, modelId: selected.id, effortId: reasoning.id, modelLabel: label,
+        var member = roleMemberForChoice(state, kind, choice);
+        var repeated = [config].concat(config.alternatives || []).filter(function (other) {
+          return other.modelId === choice.modelId && other.effortId === choice.effortId;
+        }).length > 1;
+        var accessLabel = member.accessMode === "trusted-full-host" ? "Trusted full host" : "Sandboxed";
+        members.push({ ...member, agentLabel: agent.label, modelLabel: repeated ? label + " · " + accessLabel + " · " + member.targetMode : label,
           effortLabel: reasoning.id === "acp-effort-unavailable" ? "" : reasoning.label || reasoning.id,
           label: (selected.label || selected.id) + " / " + (reasoning.label || reasoning.id) });
       });
       var send = turnConfigForSend(state, kind, config);
-      if (!send || choiceCount(send) > MAX_COUNCIL_CHOICES || hasDuplicateChoice(send) ||
+      if (!send || choiceCount(send) > MAX_COUNCIL_CHOICES || hasDuplicateChoice(send, state, kind) ||
           ![send].concat(send.alternatives || []).every(function (choice) {
             return choice.catalogRevision === agent.catalogRevision && choice.runtimeRevision === agent.runtimeRevision &&
               offered.has(tupleKey(choice));
@@ -9307,7 +9530,7 @@ function acpTurnPickerFactory() {
           if (!choice.modelId || !choice.effortId) return;
           var roles = AUTHOR_ROLES.filter(function (role) {
             if (state.councilPreferences && (mainOwnsRole(state, role) || state.councilPreferences.parallelAgents[role] === 0 ||
-                !roleMemberSelected(state, role, { kind: agent.kind, modelId: choice.modelId, effortId: choice.effortId }))) return false;
+                !roleMemberSelected(state, role, roleMemberForChoice(state, agent.kind, choice)))) return false;
             return state.projectRoleSeats.some(function (seat) { return seat.role === role && seat.kind === agent.kind &&
               seat.modelId === choice.modelId && seat.effortId === choice.effortId; });
           });
@@ -9909,12 +10132,13 @@ function acpTurnPickerFactory() {
         trustedHostError.setAttribute("data-acp-severity", "error");
         trustedHostBox.appendChild(trustedHostError);
       }
+      var tupleKey = tuple.tupleKey || tuple.key;
       var matching = trustedHostRouteCache.routes.filter(function (route) {
         return route.agentKind === tuple.agentKind && route.accessModes.includes("trusted-full-host") &&
-          (tuple.agentKind !== "deepseek" || (route.routeId === "deepseek-teamwork-trusted-host") === state.deepSeekTeamworkChoices.has(tuple.key));
+          (tuple.agentKind !== "deepseek" || (route.routeId === "deepseek-teamwork-trusted-host") === state.deepSeekTeamworkChoices.has(tupleKey));
       });
       var chosenRoute = state.trustedHostChoices.get(tuple.key) || null;
-      if (chosenRoute && tuple.agentKind === "deepseek") chosenRoute = state.deepSeekTeamworkChoices.has(tuple.key)
+      if (chosenRoute && tuple.agentKind === "deepseek") chosenRoute = state.deepSeekTeamworkChoices.has(tupleKey)
         ? "deepseek-teamwork-trusted-host" : "deepseek-trusted-host";
       var hostTarget = trustedHostTarget(state, tuple.key);
       var name = "codex-acp-trusted-host-" + (++writerTargetSequence);
@@ -10362,7 +10586,7 @@ function acpTurnPickerFactory() {
         choiceList.appendChild(roleIntent);
       }
       var roleSeats = state.projectRoleRoot === state.projectRoot && Array.isArray(state.projectRoleSeats) ? state.projectRoleSeats.slice() : [];
-      function memberKey(member) { return JSON.stringify([member.kind, member.modelId, member.effortId]); }
+      function memberKey(member) { return roleMemberKey(member); }
       var assignedKeys = new Set();
       COUNCIL_ROLES.forEach(function (role) {
         ((state.councilPreferences && state.councilPreferences.selectedMembers || {})[role[0]] || []).forEach(function (member) {
@@ -10417,13 +10641,19 @@ function acpTurnPickerFactory() {
         bulkBody.appendChild(enableRoles);
       }
       var bulkList = el('div'); bulkList.setAttribute('data-acp-unassigned-models', '');
+      function persistedRoleMember(choice) {
+        return { kind: choice.kind, modelId: choice.modelId, effortId: choice.effortId,
+          accessMode: choice.accessMode, targetMode: choice.targetMode,
+          ...(choice.projectFolder === undefined ? {} : { projectFolder: choice.projectFolder }),
+          ...(choice.workspace === undefined ? {} : { workspace: { ...choice.workspace } }) };
+      }
       function assignAllRoles(choice, unassigned) {
         if (!state.councilPreferences || !state.turnPolicy) return;
         if (!state.councilPreferences.selectedMembers) state.councilPreferences.selectedMembers = defaultCouncilMembers(state);
         COUNCIL_ROLES.forEach(function (role) {
-          var selected = state.councilPreferences.selectedMembers[role[0]].filter(function (member) { return memberKey(member) !== memberKey(choice); });
+          var selected = state.councilPreferences.selectedMembers[role[0]].filter(function (member) { return !roleMemberMatches(member, choice); });
           if (!unassigned) {
-            selected.push({ kind: choice.kind, modelId: choice.modelId, effortId: choice.effortId });
+            selected.push(persistedRoleMember(choice));
             if (!state.councilPreferences.parallelAgents[role[0]]) state.councilPreferences.parallelAgents[role[0]] = 1;
           }
           state.councilPreferences.selectedMembers[role[0]] = selected;
@@ -10446,11 +10676,14 @@ function acpTurnPickerFactory() {
         identity.appendChild(el('small', count ? 'Selected in ' + count + (count === 1 ? ' role' : ' roles') : 'Unassigned'));
         var writerAgent = list.rows.find(function (agent) { return agent.kind === choice.kind; });
         var writerConfig = writerAgent && currentConfig(state, writerAgent);
-        var writerChoice = writerConfig && [writerConfig].concat(writerConfig.alternatives || []).find(function (entry) {
+        var writerMatches = writerConfig ? [writerConfig].concat(writerConfig.alternatives || []).filter(function (entry) {
           return entry.modelId === choice.modelId && entry.effortId === choice.effortId;
-        });
+        }) : [];
+        var writerChoice = writerMatches.find(function (entry) {
+          return authorWriteState(state, writerAgent, entry) === "selected";
+        }) || writerMatches[0];
         var writeState = writerChoice ? authorWriteState(state, writerAgent, writerChoice) : 'unavailable';
-        var writeStatus = el('small', writeState === 'selected' ? (writerTargetFor(state, memberKey(choice)) === 'current-branch' ? 'Writes enabled · current checkout' : 'Writes enabled · isolated checkout') :
+        var writeStatus = el('small', writeState === 'selected' ? (writerTargetFor(state, choiceStateKey(choice.kind, writerChoice)) === 'current-branch' ? 'Writes enabled · current checkout' : 'Writes enabled · isolated checkout') :
           writeState === 'not-selected' ? 'Write available · read-only this turn' : 'Read-only');
         writeStatus.setAttribute('data-acp-unassigned-write-state', writeState);
         writeStatus.setAttribute('data-acp-severity', writeState === 'selected' ? 'success' : 'neutral');
@@ -10508,9 +10741,12 @@ function acpTurnPickerFactory() {
             if (!state.selected.has(seat.kind) || !roleMemberSelected(state, role, seat)) return;
             var agent = list.rows.find(function (agent) { return agent.kind === seat.kind; });
             var config = agent ? currentConfig(state, agent) : state.configs.get(seat.kind);
-            var choice = config && [config].concat(config.alternatives || []).find(function (choice) {
+            var matchingChoices = config ? [config].concat(config.alternatives || []).filter(function (choice) {
               return choice.modelId === seat.modelId && choice.effortId === seat.effortId;
-            });
+            }) : [];
+            var choice = matchingChoices.find(function (entry) {
+              return agent && authorWriteState(state, agent, entry) === "selected";
+            }) || matchingChoices[0];
             if (!choice) return;
             selectedCount++;
             var model = agent && agent.modelOptions.find(function (model) { return model.id === seat.modelId; });
@@ -10649,9 +10885,9 @@ function acpTurnPickerFactory() {
             memberToggle.addEventListener("change", function () {
               if (!state.councilPreferences.selectedMembers) state.councilPreferences.selectedMembers = defaultCouncilMembers(state);
               var selected = state.councilPreferences.selectedMembers[role].filter(function (member) {
-                return memberKey(member) !== memberKey(choice);
+                return !roleMemberMatches(member, choice);
               });
-              if (memberToggle.checked) selected.push({ kind: choice.kind, modelId: choice.modelId, effortId: choice.effortId });
+              if (memberToggle.checked) selected.push(persistedRoleMember(choice));
               state.councilPreferences.selectedMembers[role] = selected;
               render(key); signal();
             });
@@ -11640,8 +11876,10 @@ function acpTurnPickerFactory() {
           providerSelect.addEventListener("change", (function (agent) { return function (event) {
             var kind = agent.kind, providerId = event.currentTarget.value;
             var previous = state.configs.get(kind) || {};
-            state.configs.set(kind, Object.assign({}, previous, { providerId: providerId, modelId: "", effortId: "",
-              catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision }));
+            var nextPrimary = Object.assign({}, previous, { providerId: providerId, modelId: "", effortId: "",
+              catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision });
+            delete nextPrimary.choiceId;
+            state.configs.set(kind, nextPrimary);
             clearWriteChoice(state, kind, previous);
             state.note = ""; state.noteTone = "neutral";
             render(key, null, true);
@@ -11699,7 +11937,10 @@ function acpTurnPickerFactory() {
             typeof picked.effortOptions[0].id === "string" ? picked.effortOptions[0].id : "";
           var previous = state.configs.get(kind) || {};
           clearModelRoleSelections(state, kind, previous);
-          state.configs.set(kind, Object.assign({}, previous, { providerId: providerId, modelId: event.currentTarget.value, effortId: sole, catalogRevision: catalogRevision, runtimeRevision: runtimeRevision }));
+          var nextPrimary = Object.assign({}, previous, { providerId: providerId, modelId: event.currentTarget.value, effortId: sole, catalogRevision: catalogRevision, runtimeRevision: runtimeRevision });
+          if (nextPrimary.modelId !== previous.modelId) delete nextPrimary.allowedReasoningEfforts;
+          ensureDistinctChoiceId(state.configs, kind, nextPrimary, -1);
+          state.configs.set(kind, nextPrimary);
           clearWriteChoice(state, kind, previous);
           state.note = ""; state.noteTone = "neutral";
           render(key, null, true);
@@ -11728,7 +11969,11 @@ function acpTurnPickerFactory() {
         effortSelect.addEventListener("change", (function (kind, providerId, modelId, catalogRevision, runtimeRevision) { return function (event) {
           var previous = state.configs.get(kind) || {};
           clearModelRoleSelections(state, kind, previous);
-          state.configs.set(kind, Object.assign({}, previous, { providerId: providerId, modelId: modelId, effortId: event.currentTarget.value, catalogRevision: catalogRevision, runtimeRevision: runtimeRevision }));
+          var nextPrimary = Object.assign({}, previous, { providerId: providerId, modelId: modelId, effortId: event.currentTarget.value, catalogRevision: catalogRevision, runtimeRevision: runtimeRevision });
+          if (Array.isArray(nextPrimary.allowedReasoningEfforts))
+            nextPrimary.allowedReasoningEfforts = nextPrimary.allowedReasoningEfforts.filter(function (id) { return id !== nextPrimary.effortId; });
+          ensureDistinctChoiceId(state.configs, kind, nextPrimary, -1);
+          state.configs.set(kind, nextPrimary);
           clearWriteChoice(state, kind, previous);
           state.note = ""; state.noteTone = "neutral";
           render(key, null, true);
@@ -11738,6 +11983,15 @@ function acpTurnPickerFactory() {
         effortField.setAttribute("data-acp-field", "");
         effortField.appendChild(effortSelect);
         configRow.appendChild(effortField);
+        renderAllowedReasoningEfforts(configRow, agent, selectedModel, current, agent.kind,
+          (function (kind) { return function (allowed) {
+            var previous = state.configs.get(kind);
+            if (!previous) return;
+            state.configs.set(kind, Object.assign({}, previous, {
+              allowedReasoningEfforts: allowed, effortAccess: reasoningEffortAccess(state, kind, previous),
+            }));
+            signal();
+          }; })(agent.kind));
        if (agent.kind === "codex-acp") {
           var fastSupportedPrimary = !!(selectedModel && (selectedModel.supportsFastMode === true || (Array.isArray(selectedModel.fastModeOptions) && selectedModel.fastModeOptions.length > 0)));
           if (fastSupportedPrimary) {
@@ -11851,7 +12105,8 @@ function acpTurnPickerFactory() {
           // the mount undecided. A settled agent keeps whatever it has.
           var writesSettled = state.projectContextPending !== true && agent.eligible === true &&
             checkingAgent !== true;
-          var writeKey = JSON.stringify([agent.kind, writeTuple.modelId, writeTuple.effortId]);
+          var writeKey = choiceStateKey(agent.kind, writeTuple);
+          var rawTupleKey = JSON.stringify([agent.kind, writeTuple.modelId, writeTuple.effortId]);
           // The process access choice decides whether a sandbox applies at
           // all, so it is resolved first. The workspace and write options are
           // then titled for the mode this choice actually runs in, and never
@@ -11882,7 +12137,7 @@ function acpTurnPickerFactory() {
           }
           if (trustedBox) tupleBody.appendChild(trustedBox);
           if (agent.kind === "deepseek" && choices[writeIndex] && optId(writeTuple.modelId) && optId(writeTuple.effortId))
-            tupleBody.appendChild(renderDeepSeekTeamwork(state, key, agent, writeKey, writeIndex + 1));
+            tupleBody.appendChild(renderDeepSeekTeamwork(state, key, agent, rawTupleKey, writeIndex + 1));
           var sandboxBox = el("fieldset");
           sandboxBox.setAttribute("data-acp-sandbox-options", "");
           sandboxBox.setAttribute("data-acp-sandbox-options-key", writeKey);
@@ -12699,7 +12954,7 @@ function acpTurnPickerFactory() {
         // consent. The owner may explicitly re-check it in this task.
         state.autoApproval.enabled = false; state.autoApproval.recheckNotice = true; render(key); signal();
       }
-      var allowedTurnTuples = turnTupleKeys(state, agentStatesForSend);
+      var allowedTurnChoices = turnChoiceKeys(state, agentStatesForSend);
       // Each Send grants the complete diagnostic set. Legacy saved subsets do
       // not silently suppress visibility after the selector is removed.
       var submittedDiagnostics = HOST_DIAGNOSTICS.map(function (item) { return item[0]; });
@@ -12707,7 +12962,7 @@ function acpTurnPickerFactory() {
       var selectedAgentNeedsInventory = function (kind) {
         return !list.allowed.has(kind) || !list.rows.some(function (agent) { return agent.kind === kind; });
       };
-      var trustedHostDraft = selectedTrustedHosts(state, allowedTurnTuples);
+      var trustedHostDraft = selectedTrustedHosts(state, allowedTurnChoices);
       if (trustedHostDraft.invalid.length && !chosen.some(selectedAgentNeedsInventory)) {
         state.note = "Trusted full host is no longer available for a selected model. Choose ordinary access or refresh trusted-host routes.";
         state.noteTone = "error"; render(key);
@@ -12880,15 +13135,20 @@ function acpTurnPickerFactory() {
           render(key);
           throw new Error(state.note);
         }
-        if (choiceCount(choice) > MAX_COUNCIL_CHOICES || hasDuplicateChoice(choice)) {
-          state.note = "ACP selection for " + agent.kind + " exceeds ten choices or repeats an exact model and effort. Remove or edit choices before Send.";
+        if (choiceCount(choice) > MAX_COUNCIL_CHOICES || hasDuplicateChoice(choice, state, agent.kind)) {
+          state.note = "ACP selection for " + agent.kind + " exceeds ten choices or repeats an exact model and effort with the same access. Remove, change access, or edit choices before Send.";
           state.noteTone = "error";
           render(key); throw new Error(state.note);
         }
         var primaryFastMode = choice.fastMode === true && modelSupportsFastMode(agent.kind, model);
-        agentConfigs.push(withAssignedFolder(state, { kind: agent.kind, modelId: choice.modelId, effortId: choice.effortId,
+        var sendChoiceKeys = sendChoiceKeys || new Map();
+        var primaryKey = choiceStateKey(agent.kind, choice);
+        var primarySent = withAssignedFolder(state, { kind: agent.kind, modelId: choice.modelId, effortId: choice.effortId,
+          ...effortGrantFields(agent, model, choice),
           catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision,
-          ...(primaryFastMode ? { fastMode: true } : {}) }));
+          ...(primaryFastMode ? { fastMode: true } : {}) }, primaryKey);
+        sendChoiceKeys.set(primarySent, primaryKey);
+        agentConfigs.push(primarySent);
         for (var extra of choice.alternatives || []) {
           var extraModel = agent.modelOptions.find(function (entry) { return entry.id === extra.modelId; });
           if (!extraModel || !extraModel.effortOptions.some(function (entry) { return entry.id === extra.effortId; }) ||
@@ -12900,24 +13160,34 @@ function acpTurnPickerFactory() {
             render(key); throw new Error(state.note);
           }
           var extraFastMode = extra.fastMode === true && modelSupportsFastMode(agent.kind, extraModel);
-          agentConfigs.push(withAssignedFolder(state, { kind: agent.kind, modelId: extra.modelId, effortId: extra.effortId,
+          var extraKey = choiceStateKey(agent.kind, extra);
+          var extraSent = withAssignedFolder(state, { kind: agent.kind, modelId: extra.modelId, effortId: extra.effortId,
+            ...effortGrantFields(agent, extraModel, extra),
             catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision,
-            ...(extraFastMode ? { fastMode: true } : {}) }));
+            ...(extraFastMode ? { fastMode: true } : {}) }, extraKey);
+          sendChoiceKeys.set(extraSent, extraKey);
+          agentConfigs.push(extraSent);
         }
-        var savedAlternatives = (choice.alternatives || []).map(function (extra) {
+        var savedChoice = configsWithAccess(state, [[agent.kind, choice]])[0][1];
+        var savedAlternatives = (savedChoice.alternatives || []).map(function (extra) {
           var extraModel = agent.modelOptions.find(function (entry) { return entry.id === extra.modelId; });
+          var cleaned = Object.assign({}, extra);
+          delete cleaned.choiceId;
           if (extra.fastMode === true && !modelSupportsFastMode(agent.kind, extraModel)) {
-            var cleaned = Object.assign({}, extra); delete cleaned.fastMode; return cleaned;
+            delete cleaned.fastMode;
           }
-          return extra;
+          return cleaned;
         });
         presetConfigs.push([agent.kind, { alternatives: savedAlternatives, providerId: choice.providerId || "",
           modelId: choice.modelId, effortId: choice.effortId,
+          ...(savedChoice.access === undefined ? {} : { access: savedChoice.access }),
+          ...effortGrantFields(agent, model, choice),
+          ...(choice.effortAccess === undefined ? {} : { effortAccess: choice.effortAccess }),
           ...(primaryFastMode ? { fastMode: true } : {}),
           catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision }]);
       }
       var heldConfig = agentConfigs.find(function (config) {
-        return folderChoiceRequired(state, JSON.stringify([config.kind, config.modelId, config.effortId]));
+        return folderChoiceRequired(state, (sendChoiceKeys && sendChoiceKeys.get(config)) || choiceStateKey(config.kind, config));
       });
       if (heldConfig) {
         state.note = heldConfig.kind + " / " + heldConfig.modelId + " / " + heldConfig.effortId +
@@ -12932,7 +13202,7 @@ function acpTurnPickerFactory() {
         state.noteTone = "error"; state.submitting = false; state.preparingCouncil = false;
         render(key); throw new Error(state.note);
       }
-      var currentTrustedHosts = selectedTrustedHosts(state, turnTupleKeys(state, agentStatesForSend));
+      var currentTrustedHosts = selectedTrustedHosts(state, turnChoiceKeys(state, agentStatesForSend));
       if (currentTrustedHosts.invalid.length) {
         state.note = "Trusted full host is no longer available for a selected model and target. Choose ordinary access or refresh trusted-host routes.";
         state.noteTone = "error"; state.submitting = false; state.preparingCouncil = false;
@@ -12941,8 +13211,15 @@ function acpTurnPickerFactory() {
       // A route can become ready while inventory is refreshed. Bind the
       // still-current explicit choice, never the earlier incomplete draft.
       submittedTrustedHosts = currentTrustedHosts.selected;
+      var sendTupleCounts = new Map();
+      agentConfigs.forEach(function (config) {
+        var tKey = JSON.stringify([config.kind, config.modelId, config.effortId]);
+        sendTupleCounts.set(tKey, (sendTupleCounts.get(tKey) || 0) + 1);
+      });
       agentConfigs = agentConfigs.map(function (config) {
-        var writeKey = JSON.stringify([config.kind, config.modelId, config.effortId]);
+        var writeKey = (sendChoiceKeys && sendChoiceKeys.get(config)) || JSON.stringify([config.kind, config.modelId, config.effortId]);
+        var tupleKey = JSON.stringify([config.kind, config.modelId, config.effortId]);
+        var repeatedTuple = (sendTupleCounts.get(tupleKey) || 0) > 1;
         var agent = list.rows.find(function (row) { return row.kind === config.kind; });
         var labels = choiceDisplayLabels(agent, config);
         function rejectChoice(message) {
@@ -12950,6 +13227,8 @@ function acpTurnPickerFactory() {
           state.noteTone = "error"; render(key); throw new Error(state.note);
         }
         var trusted = state.trustedHostChoices?.has(writeKey) === true;
+        var accessFields = trusted ? { accessMode: "trusted-full-host" }
+          : (repeatedTuple ? { accessMode: "sandboxed" } : {});
         if (!state.projectRoot && state.workspaceFolderDrafts?.has(writeKey) && !config.workspace) {
           rejectChoice("Enter an existing workspace folder or choose the private workspace before Send.");
         }
@@ -12975,7 +13254,7 @@ function acpTurnPickerFactory() {
         if (folderNeedsValidation) {
           rejectChoice("Finish or cancel the folder choice before Send.");
         }
-        if (config.kind === "deepseek" && state.deepSeekTeamworkChoices.has(writeKey))
+        if (config.kind === "deepseek" && state.deepSeekTeamworkChoices.has(tupleKey))
           config = Object.assign({}, config, { deepSeekTeamwork: true });
         if (state.toolNetworkDisabled && state.toolNetworkDisabled.get(writeKey) === true) {
           if (!agent || !agent.capabilities || !agent.capabilities.toolNetworkIsolation ||
@@ -12987,14 +13266,14 @@ function acpTurnPickerFactory() {
         }
         if (config.workspace) {
           if (outputPath) rejectChoice("Separate output folders require the default workspace. Clear the output folder or remove the workspace override.");
-          return config;
+          return Object.assign({}, config, accessFields);
         }
         var wantsWrite = state.nativeWrites && state.nativeWrites.get(writeKey) === true ||
           state.writePreferences && state.writePreferences.get(writeKey) === true;
         if (!wantsWrite) {
-          if (!outputPath) return config;
+          if (!outputPath) return Object.assign({}, config, accessFields);
           if (!state.projectRoot) rejectChoice("Select the sandboxed read-only project checkout or clear the separate output folder before Send.");
-          return Object.assign({}, config, { outputFolder: { path: outputPath } });
+          return Object.assign({}, config, accessFields, { outputFolder: { path: outputPath } });
         }
         var targetMode = writerTargetFor(state, writeKey);
         if (!agent || !agent.eligible || !agent.capabilities || !agent.capabilities.isolatedWorktree ||
@@ -13004,7 +13283,7 @@ function acpTurnPickerFactory() {
         if (outputPath && targetMode !== "isolated-worktree") {
           rejectChoice("Switch to sandboxed read-only or an isolated worktree to use the separate report folder.");
         }
-        return Object.assign({}, config, { targetMode: targetMode }, outputPath ? { outputFolder: { path: outputPath } } : {});
+        return Object.assign({}, config, accessFields, { targetMode: targetMode }, outputPath ? { outputFolder: { path: outputPath } } : {});
       });
       if (submittedTrustedHosts.some(function (item) { return !agentConfigs.some(function (config) {
         return config.kind === item.agentKind && config.modelId === item.modelId && config.effortId === item.effortId;
@@ -13469,16 +13748,25 @@ function acpTurnPickerFactory() {
           diagnostics: submittedDiagnostics.slice(),
           trustedHost: grant.trustedHost || null,
           trustedHosts: grant.trustedHosts || [],
-          agents: agentConfigs.map(function (config) { return { kind: config.kind, modelId: config.modelId,
-            effortId: config.effortId, targetMode: config.targetMode || "read-only",
-            accessMode: submittedTrustedHosts.some(function (item) { return item.agentKind === config.kind && item.modelId === config.modelId && item.effortId === config.effortId; }) ? "trusted-full-host" : "ordinary" }; }) };
+          agents: agentConfigs.map(function (config) {
+            var isTrusted = config.accessMode !== undefined
+              ? config.accessMode === "trusted-full-host"
+              : submittedTrustedHosts.some(function (item) {
+                return item.agentKind === config.kind && item.modelId === config.modelId && item.effortId === config.effortId;
+              });
+            return { kind: config.kind, modelId: config.modelId,
+              effortId: config.effortId, targetMode: config.targetMode || "read-only",
+              accessMode: isTrusted ? "trusted-full-host" : "ordinary" };
+          }) };
         // The panel has not been redrawn from this grant yet, so the status the
         // DOM still shows is not this one: the next poll has to redraw.
         grantState.grantedAccessSignature = null;
         var committedTuples = agentConfigs.map(function (config) {
-          var isTrusted = submittedTrustedHosts.some(function (item) {
-            return item.agentKind === config.kind && item.modelId === config.modelId && item.effortId === config.effortId;
-          });
+          var isTrusted = config.accessMode !== undefined
+            ? config.accessMode === "trusted-full-host"
+            : submittedTrustedHosts.some(function (item) {
+              return item.agentKind === config.kind && item.modelId === config.modelId && item.effortId === config.effortId;
+            });
           var isNetOff = config.toolNetworkDisabled === true;
           return {
             kind: config.kind,
@@ -13986,7 +14274,7 @@ function acpTurnPickerFactory() {
     var choices = [];
     [config].concat(config.alternatives || []).forEach(function (entry) {
       if (!entry || typeof entry.modelId !== "string" || typeof entry.effortId !== "string") return;
-      if (folderChoiceRequired(state, JSON.stringify([kind, entry.modelId, entry.effortId]))) return;
+      if (folderChoiceRequired(state, choiceStateKey(kind, entry))) return;
       var key = JSON.stringify([entry.modelId, entry.effortId]);
       if (seen.has(key)) return;
       var model = agent.modelOptions.find(function (option) { return option.id === entry.modelId; });
@@ -14001,6 +14289,7 @@ function acpTurnPickerFactory() {
         var cleared = Object.assign({}, entry); delete cleared.fastMode; entry = cleared;
       }
       choices.push({ kind: kind, modelId: entry.modelId, effortId: entry.effortId,
+        ...effortGrantFields(agent, model, entry),
         catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision,
         ...(entry.fastMode === true && fastSupported ? { fastMode: true } : {}) });
     });
@@ -14028,6 +14317,7 @@ function acpTurnPickerFactory() {
     var supportsFast = !!(kind === "codex-acp" && model && (model.supportsFastMode === true || (Array.isArray(model.fastModeOptions) && model.fastModeOptions.length > 0)));
     if (fastMode === true && !supportsFast) fastMode = undefined;
     return { kind: kind, modelId: choice.modelId, effortId: choice.effortId,
+      ...effortGrantFields(agent, model, choice),
       catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision,
       ...(fastMode === true ? { fastMode: true } : {}) };
   }

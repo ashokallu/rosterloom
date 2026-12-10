@@ -53,6 +53,7 @@ council-catalog-worker.mjs
 council-agents.mjs
 muse-acp-agent.mjs
 muse-model-policy.mjs
+claude-usage-limit-policy.mjs
 muse-approval-policy.mjs
 muse-provider-broker.mjs
 muse-credential.mjs

@@ -10,6 +10,7 @@
 // refused launch or unadvertised host mode fails the session; it never falls
 // back to the confined launcher, and a confined launch never becomes a host one.
 
+import { createSessionEffortSetter } from "./host-agent-config.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -217,7 +218,7 @@ function selectionFailure(session, job) {
   if (!exactSelected(job, session.selection.modelConfigId, session.selection.modelId)) return 'CLAUDE_MODEL_SELECTION_CHANGED';
   if (!exactSelected(job, session.selection.modeConfigId, session.selection.permissionMode)) return 'CLAUDE_MODE_SELECTION_CHANGED';
   if (sessionAgentValue(job) !== session.selection.agentValue) return 'CLAUDE_AGENT_SELECTION_CHANGED';
-  if (!grantIntact(job, session.selection)) return 'CLAUDE_EFFORT_OR_FAST_MODE_CHANGED';
+  if (!grantIntact(job, { ...session.selection, effortId: session.promptEffort?.value ?? session.selection.effortId })) return 'CLAUDE_EFFORT_OR_FAST_MODE_CHANGED';
   return null;
 }
 
@@ -345,6 +346,9 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
   }
 
   const sessions = new Map();
+  const setSessionEffort = createSessionEffortSetter(sessions, session => ({
+    id: session.selection.effortConfigId, defaultValue: session.selection.effortId,
+  }));
   const ownedTransports = new Set();
   const pendingLaunches = new Set();
   let shuttingDown = false;
@@ -885,7 +889,7 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
       session.transport.onLocalWrite(observeWrite);
     }
     if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
-    session.active = session.core.prompt(jobId, text);
+    session.active = session.core.prompt(jobId, text, { expectedEffort: session.promptEffort });
     let terminal;
     let promptError;
     try {
@@ -1292,6 +1296,7 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     createSession,
     resumeSession,
     sendMessage,
+    setSessionEffort,
     turnControls,
     steerMessage,
     cancelTurn,

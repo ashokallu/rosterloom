@@ -2153,3 +2153,60 @@ test("seat access on an empty reasoning effort is reported instead of silently d
   await f.picker.wrap(async () => {}, TASK_ID)().catch(() => {});
   assert.equal(prepared, 0);
 });
+
+test("distinct access choices survive a project favourite with the same starting effort", async () => {
+  let saved;
+  const storage = memoryStorage();
+  const hostReadOnly = { mode: "trusted-full-host", target: "read-only" };
+  const sandboxReadOnly = { mode: "sandboxed", target: "read-only" };
+  const f = fixture({
+    agents: [accessAgent()], projectRoot: ROOT, globals: { localStorage: storage },
+    host: {
+      ...accessHost([accessRoute]),
+      async projectCouncilFavourite({ preset } = {}) {
+        if (preset) { saved = JSON.parse(JSON.stringify(preset)); return { preset: saved }; }
+        return { preset: { version: 1, configs: [
+          ["codex-acp", { ...savedChoice("medium", hostReadOnly), alternatives: [
+            savedChoice("medium", sandboxReadOnly), savedChoice("medium", sandboxWorktree),
+          ] }],
+        ] } };
+      },
+    },
+  });
+  await f.settle();
+  f.byFocus("use-favourite").fire("click");
+  await f.settle();
+  f.byFocus("save-project-favourite").fire("click");
+  await f.settle();
+  assert.ok(saved);
+  const choice = saved.configs[0][1];
+  assert.deepEqual([choice.access, ...choice.alternatives.map(entry => entry.access)], [
+    hostReadOnly, sandboxReadOnly, sandboxWorktree,
+  ]);
+  let prepared;
+  f.bridge.prepareGrant = async params => {
+    prepared = params;
+    return { prepared: true, intentId: "distinct-choice-preview" };
+  };
+  await f.picker.wrap(async () => ({ threadId: TASK_ID, turnId: "distinct-choice-send" }), TASK_ID)();
+  const keys = JSON.parse(JSON.stringify(prepared.agentConfigs)).map(entry => [entry.modelId, entry.effortId, entry.accessMode, entry.targetMode ?? "read-only"]);
+  assert.equal(new Set(keys.map(key => JSON.stringify(key.slice(0, 2)))).size, 1);
+  assert.deepEqual(keys.map(key => key.slice(2)), [
+    ["trusted-full-host", "read-only"], ["sandboxed", "read-only"], ["sandboxed", "isolated-worktree"],
+  ]);
+  const key = "codex-linux-acp-council-presets-v1";
+  const raw = storage.getItem(key);
+  const previous = JSON.parse(raw).previous.configs[0][1];
+  assert.deepEqual([previous.access, ...previous.alternatives.map(entry => entry.access)], [
+    hostReadOnly, sandboxReadOnly, sandboxWorktree,
+  ]);
+  const next = fixture({ agents: [accessAgent()], projectRoot: ROOT,
+    host: accessHost([accessRoute]), globals: { localStorage: memoryStorage({ [key]: raw }) } });
+  await next.settle();
+  next.byFocus("fill-previous").fire("click");
+  await next.settle();
+  const restored = JSON.parse(await sendGrant(next));
+  assert.deepEqual(restored.agentConfigs.map(entry => [
+    entry.modelId, entry.effortId, entry.accessMode, entry.targetMode ?? "read-only",
+  ]), keys);
+});
