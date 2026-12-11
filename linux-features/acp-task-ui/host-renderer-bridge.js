@@ -311,7 +311,7 @@ return json?.conversationId===conversationId&&typeof json.enabled==="boolean"&&(
 function call(action,params){
 var storedRead=action==="turnHistory"||(!acpStartupEnabled&&acpGlobalStartupPending()===null&&
   (action==="read"||(action==="list"&&params?.grantOnly!==true)));
-if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence"].includes(action))
+if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence","rebindCheckout"].includes(action))
 return Promise.resolve({ok:false,error:"ACP is off; enable it to use the council"});
 var preparing=action==="prepareGrant";
 if(preparing)foregroundGrantRequests++;
@@ -1953,6 +1953,26 @@ return call("inspectWorkflowReadiness",request).then(function(result){
 if(!result.ok)return bridgeError(result.error);
 return result.json;
 });
+},
+rebindCheckout:function(payload){
+if(payload===null||typeof payload!=="object"||Array.isArray(payload))return Promise.resolve({ok:false,error:"A valid checkout rebind request is required"});
+if(payload.hostId!==undefined&&payload.hostId!=="local")return Promise.resolve({ok:false,error:"Only local conversations can be rebound"});
+var threadId=payload.threadId;
+if(typeof threadId!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(threadId))return Promise.resolve({ok:false,error:"An exact local conversation is required"});
+var previousProjectRoot=payload.previousProjectRoot;
+if(typeof previousProjectRoot!=="string"||previousProjectRoot.length===0||previousProjectRoot.length>4096||previousProjectRoot.charAt(0)!=="/"||/[\\0\\r\\n]/.test(previousProjectRoot)||(previousProjectRoot.length>1&&previousProjectRoot.endsWith("/")))return Promise.resolve({ok:false,error:"The previous checkout path is invalid"});
+var projectRoot=payload.projectRoot;
+if(typeof projectRoot!=="string"||projectRoot.length===0||projectRoot.length>4096||projectRoot.charAt(0)!=="/"||/[\\0\\r\\n]/.test(projectRoot)||(projectRoot.length>1&&projectRoot.endsWith("/")))return Promise.resolve({ok:false,error:"The target checkout must be a canonical absolute directory"});
+if(previousProjectRoot===projectRoot)return Promise.resolve({ok:false,error:"Choose a different checkout directory to rebind this conversation"});
+if(typeof ROUTES.rebindCheckout!=="string")return Promise.resolve({ok:false,error:"Checkout rebinding is unavailable in this host"});
+return call("rebindCheckout",{threadId:threadId,previousProjectRoot:previousProjectRoot,projectRoot:projectRoot}).then(function(result){
+if(!result||result.ok!==true)return{ok:false,error:firstText(result&&result.error)||"Checkout rebind failed"};
+var confirmed=result.json&&result.json.projectRoot;
+if(typeof confirmed!=="string"||confirmed.length===0||confirmed.length>4096||confirmed.charAt(0)!=="/"||/[\\0\\r\\n]/.test(confirmed)||confirmed!==projectRoot)return{ok:false,error:"The host did not confirm the updated checkout binding"};
+projectInventories.delete(previousProjectRoot);
+if(agentProjectRoot===previousProjectRoot)bridge.setAgentProjectRoot(confirmed);
+return{ok:true,projectRoot:confirmed};
+},function(){return{ok:false,error:"Checkout rebind request failed"};});
 }
 };
 // Background auth changes need only a tiny metadata read, not another full

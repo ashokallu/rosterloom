@@ -6,7 +6,15 @@ const vm = require("node:vm");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { applyAcpHostMainBridgePatch, readAcpTurnHistory, ROUTES } = require("./host-main-bridge.js");
+const { execFileSync } = require("node:child_process");
+const {
+  applyAcpHostMainBridgePatch,
+  readAcpTurnHistory,
+  rebindAcpCheckout,
+  REBIND_CHECKOUT_GLOBAL,
+  ROUTES,
+} = require("./host-main-bridge.js");
+const { adaptConnection } = require("./connection-shape.js");
 const { applyAgentWorkspaceMainBridgePatch } = require("../agent-workspace/patch.js");
 
 const source = [
@@ -690,4 +698,430 @@ test("project favourite load accepts a direct local thread reply and rejects mis
   const matched = await route("projectCouncilFavourite", { projectRoot: project, conversationId: "local-chat" }, owner);
   assert.equal(matched.ok, true);
   assert.equal((await fs.stat(path.join(project, "write-observed"))).isFile(), true);
+});
+
+async function makeRebindFixture(t, { status = "idle", materializeRollout = true } = {}) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "acp-rebind-")));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const oldCheckout = path.join(root, "repo-old");
+  const newCheckout = path.join(root, "repo-new");
+  await fs.mkdir(oldCheckout, { recursive: true });
+  execFileSync("/usr/bin/git", ["init", "-q"], { cwd: oldCheckout });
+  await fs.rename(oldCheckout, newCheckout);
+
+  const threadId = "019a0000-0000-7000-8000-000000000001";
+  const rolloutPath = path.join(root, `rollout-${threadId}.jsonl`);
+  if (materializeRollout) {
+    await fs.writeFile(
+      rolloutPath,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: threadId, cwd: oldCheckout },
+      }) + "\n",
+      "utf8",
+    );
+  }
+  return { root, oldCheckout, newCheckout, threadId, rolloutPath };
+}
+
+function makeFakeLocalFacade({
+  threadId,
+  oldCheckout,
+  cwd = oldCheckout,
+  rolloutPath,
+  status = "idle",
+  ephemeral = false,
+  parentThreadId = null,
+  attachedToThreadId = null,
+  isLocal = true,
+  hostId = "local",
+  persistRollout = true,
+  emitNotification = true,
+  updateLiveCwd = true,
+  settleDelayMs = 15,
+  resumeStatus = "idle",
+  resumeCwd = null,
+  onSettingsUpdate = null,
+} = {}) {
+  const handlers = new Set();
+  const requests = [];
+  const resumes = [];
+  let state = {
+    id: threadId,
+    cwd,
+    path: rolloutPath,
+    ephemeral,
+    parentThreadId,
+    attachedToThreadId,
+    status: { type: status },
+  };
+  let connectionState = "connected";
+  let generation = 1;
+  const emit = (event) => {
+    for (const handler of [...handlers]) handler(event);
+  };
+  const facade = {
+    hostId,
+    hostConfig: { kind: isLocal ? "local" : "ssh" },
+    isLocal,
+    getConnectionState: () => connectionState,
+    captureRequestLifetime: () => {
+      const captured = generation;
+      return () => {
+        if (connectionState !== "connected" || generation !== captured) {
+          const err = new Error("App-server request source retired");
+          err.name = "AbortError";
+          throw err;
+        }
+      };
+    },
+    registerInternalNotificationHandler: (handler) => {
+      handlers.add(handler);
+      return () => handlers.delete(handler);
+    },
+    readThread: async (id, options) => {
+      assert.equal(options?.includeTurns, false);
+      if (id !== state.id) return { thread: null };
+      return { thread: { ...state, status: { ...state.status } } };
+    },
+    resumeThread: async (id, options) => {
+      resumes.push({ id, options });
+      if (id !== state.id) throw new Error("thread not found");
+      state = {
+        ...state,
+        cwd: resumeCwd ?? state.cwd,
+        status: { type: resumeStatus },
+      };
+      return { thread: { ...state, status: { ...state.status } }, cwd: state.cwd };
+    },
+    sendAppServerRequest: async (method, params) => {
+      requests.push({ method, params });
+      if (method === "thread/settings/update") {
+        if (typeof onSettingsUpdate === "function") {
+          await onSettingsUpdate({ params, emit, getState: () => state, setState: next => { state = next; } });
+        }
+        // Mirror Codex 0.171.0: immediate RPC reply is `{}` while `thread/read`
+        // can still return the old cwd until `thread/settings/updated` settles.
+        const settle = async () => {
+          if (updateLiveCwd) state = { ...state, cwd: params.cwd };
+          if (persistRollout && rolloutPath) {
+            await fs.appendFile(
+              rolloutPath,
+              JSON.stringify({
+                type: "event_msg",
+                payload: {
+                  type: "thread_settings_applied",
+                  thread_id: params.threadId,
+                  thread_settings: { cwd: params.cwd },
+                },
+              }) + "\n",
+              "utf8",
+            );
+          }
+          if (emitNotification) {
+            emit({
+              method: "thread/settings/updated",
+              params: { threadId: params.threadId, threadSettings: { cwd: params.cwd } },
+            });
+          }
+        };
+        setTimeout(() => { settle().catch(() => {}); }, settleDelayMs);
+        return {};
+      }
+      throw new Error(`unexpected app-server method: ${method}`);
+    },
+  };
+  return {
+    facade,
+    owner: {
+      hostId,
+      appServerConnectionRegistry: { getMaybeConnection: id => (id === "local" ? facade : null) },
+    },
+    requests,
+    resumes,
+    emit,
+    handlers,
+    disconnect: () => { connectionState = "disconnected"; generation++; },
+    setState: (patch) => { state = { ...state, ...patch }; },
+    getState: () => state,
+  };
+}
+
+test("rebindAcpCheckout uses dedicated thread/settings/update without unsubscribe, handles async settle, and loads notLoaded cleanly", async (t) => {
+  const prevShape = globalThis.__codexLinuxAcpConnectionShapeV1;
+  globalThis.__codexLinuxAcpConnectionShapeV1 = { adaptConnection };
+  t.after(() => { globalThis.__codexLinuxAcpConnectionShapeV1 = prevShape; });
+
+  // 1. Loaded idle thread whose old directory was renamed away: direct thread/settings/update,
+  //    no unsubscribe, no resume, immediate `{}` reply followed by async notification + readback.
+  const idleFix = await makeRebindFixture(t, { status: "idle" });
+  const idleHarness = makeFakeLocalFacade({ ...idleFix, settleDelayMs: 20 });
+  const idleResult = await rebindAcpCheckout(idleHarness.owner, {
+    threadId: idleFix.threadId,
+    previousProjectRoot: idleFix.oldCheckout,
+    projectRoot: idleFix.newCheckout,
+  });
+  assert.deepEqual(idleResult, { ok: true, json: { projectRoot: idleFix.newCheckout } });
+  assert.equal(idleHarness.resumes.length, 0, "loaded idle thread does not call resumeThread");
+  assert.deepEqual(idleHarness.requests, [
+    { method: "thread/settings/update", params: { threadId: idleFix.threadId, cwd: idleFix.newCheckout } },
+  ]);
+  assert.equal(idleHarness.handlers.size, 0, "notification handler is cleaned up");
+
+  // 2. Unloaded (notLoaded) thread: resumes same id without cwd override or prompt,
+  //    revalidates exact old root/idle, then sends dedicated thread/settings/update.
+  const coldFix = await makeRebindFixture(t, { status: "notLoaded" });
+  const coldHarness = makeFakeLocalFacade({ ...coldFix, status: "notLoaded", settleDelayMs: 10 });
+  const coldResult = await rebindAcpCheckout(coldHarness.owner, {
+    threadId: coldFix.threadId,
+    previousProjectRoot: coldFix.oldCheckout,
+    projectRoot: coldFix.newCheckout,
+  });
+  assert.deepEqual(coldResult, { ok: true, json: { projectRoot: coldFix.newCheckout } });
+  assert.equal(coldHarness.resumes.length, 1);
+  assert.equal(coldHarness.resumes[0].id, coldFix.threadId);
+  assert.equal(coldHarness.resumes[0].options, undefined, "notLoaded resume never sends a cwd override or prompt");
+  assert.deepEqual(coldHarness.requests, [
+    { method: "thread/settings/update", params: { threadId: coldFix.threadId, cwd: coldFix.newCheckout } },
+  ]);
+
+  // 3. notLoaded thread whose binding changed or became active while loading fails closed before update.
+  const driftFix = await makeRebindFixture(t, { status: "notLoaded" });
+  const driftHarness = makeFakeLocalFacade({
+    ...driftFix,
+    status: "notLoaded",
+    resumeCwd: path.join(driftFix.root, "unexpected-cwd"),
+  });
+  assert.equal((await rebindAcpCheckout(driftHarness.owner, {
+    threadId: driftFix.threadId,
+    previousProjectRoot: driftFix.oldCheckout,
+    projectRoot: driftFix.newCheckout,
+  })).ok, false);
+  assert.equal(driftHarness.requests.length, 0, "stale cwd after resume stops before settings update");
+
+  const activeOnResumeHarness = makeFakeLocalFacade({
+    ...driftFix,
+    status: "notLoaded",
+    resumeStatus: "active",
+  });
+  assert.equal((await rebindAcpCheckout(activeOnResumeHarness.owner, {
+    threadId: driftFix.threadId,
+    previousProjectRoot: driftFix.oldCheckout,
+    projectRoot: driftFix.newCheckout,
+  })).ok, false);
+  assert.equal(activeOnResumeHarness.requests.length, 0, "active thread after resume stops before settings update");
+
+  // 4. Patched main bundle routes ROUTES.rebindCheckout directly even when ACP is off
+  //    and a saved ACP snapshot exists while the native thread is genuinely idle.
+  const patched = applyAcpHostMainBridgePatch(source);
+  const sandbox = {
+    exports: {},
+    process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: __dirname } },
+    Buffer,
+    console: { error() {}, warn() {} },
+    setTimeout,
+    clearTimeout,
+    setImmediate,
+    require(name) {
+      if (name === "electron") return { app: { on() {}, quit() {} } };
+      if (name === "node:module") return {};
+      return require(name);
+    },
+  };
+  sandbox.require.cache = {};
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(patched, sandbox);
+  const vmFix = await makeRebindFixture(t, { status: "idle" });
+  const vmHarness = makeFakeLocalFacade({ ...vmFix, settleDelayMs: 10 });
+  const reply = await sandbox[REBIND_CHECKOUT_GLOBAL]("rebindCheckout", {
+    threadId: vmFix.threadId,
+    previousProjectRoot: vmFix.oldCheckout,
+    projectRoot: vmFix.newCheckout,
+  }, vmHarness.owner);
+  assert.deepEqual(JSON.parse(JSON.stringify(reply)), { ok: true, json: { projectRoot: vmFix.newCheckout } });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(sandbox.__codexLinuxHostRoutesV1[ROUTES.rebindCheckout])),
+    { global: REBIND_CHECKOUT_GLOBAL, action: "rebindCheckout" },
+  );
+  assert.equal(
+    applyAcpHostMainBridgePatch(source + `;globalThis.${REBIND_CHECKOUT_GLOBAL}=()=>{};`),
+    source + `;globalThis.${REBIND_CHECKOUT_GLOBAL}=()=>{};`,
+    "partial bridge marker with REBIND_CHECKOUT_GLOBAL fails closed",
+  );
+});
+
+test("rebindAcpCheckout rejects invalid, symlink, ambient, stale, remote, non-persisted, and running targets without mutating", async (t) => {
+  const prevShape = globalThis.__codexLinuxAcpConnectionShapeV1;
+  globalThis.__codexLinuxAcpConnectionShapeV1 = { adaptConnection };
+  t.after(() => { globalThis.__codexLinuxAcpConnectionShapeV1 = prevShape; });
+
+  const fix = await makeRebindFixture(t, { status: "idle" });
+  const nonGit = path.join(fix.root, "not-a-repo");
+  await fs.mkdir(nonGit, { recursive: true });
+  const subDir = path.join(fix.newCheckout, "nested");
+  await fs.mkdir(subDir, { recursive: true });
+  const symlinkRepo = path.join(fix.root, "repo-link");
+  await fs.symlink(fix.newCheckout, symlinkRepo);
+  const symlinkParent = path.join(fix.root, "parent-link");
+  await fs.symlink(fix.root, symlinkParent);
+  const underSymlinkParent = path.join(symlinkParent, "repo-new");
+  const symlinkGitRepo = path.join(fix.root, "symlink-dotgit");
+  await fs.mkdir(symlinkGitRepo, { recursive: true });
+  await fs.symlink(path.join(fix.newCheckout, ".git"), path.join(symlinkGitRepo, ".git"));
+
+  const harness = makeFakeLocalFacade(fix);
+  const invalidCases = [
+    null,
+    { threadId: "../bad", previousProjectRoot: fix.oldCheckout, projectRoot: fix.newCheckout },
+    { threadId: fix.threadId, previousProjectRoot: "relative/old", projectRoot: fix.newCheckout },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: "relative/new" },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: `${fix.newCheckout}/` },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: fix.oldCheckout },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: "/tmp" },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: os.homedir() },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: path.join(fix.root, "missing") },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: nonGit },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: subDir },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: symlinkRepo },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: underSymlinkParent },
+    { threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: symlinkGitRepo },
+    { threadId: fix.threadId, hostId: "remote-1", previousProjectRoot: fix.oldCheckout, projectRoot: fix.newCheckout },
+  ];
+  for (const input of invalidCases) {
+    const res = await rebindAcpCheckout(harness.owner, input);
+    assert.equal(res.ok, false);
+    assert.equal(typeof res.error, "string");
+  }
+  assert.equal(harness.requests.length, 0, "invalid inputs never reach settings update");
+  assert.equal(harness.resumes.length, 0, "invalid inputs never resume");
+
+  // Remote owner and non-local facade
+  const remoteHarness = makeFakeLocalFacade({ ...fix, isLocal: false, hostId: "ssh-1" });
+  assert.equal((await rebindAcpCheckout(remoteHarness.owner, {
+    threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: fix.newCheckout,
+  })).ok, false);
+  assert.equal((await rebindAcpCheckout({ ...harness.owner, hostId: "ssh-1" }, {
+    threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: fix.newCheckout,
+  })).ok, false);
+  assert.equal(remoteHarness.requests.length, 0);
+
+  // Stale previousProjectRoot binding
+  assert.equal((await rebindAcpCheckout(harness.owner, {
+    threadId: fix.threadId, previousProjectRoot: path.join(fix.root, "different-old"), projectRoot: fix.newCheckout,
+  })).ok, false);
+  assert.equal(harness.requests.length, 0);
+
+  // Running thread
+  const runningHarness = makeFakeLocalFacade({ ...fix, status: "active" });
+  const runningRes = await rebindAcpCheckout(runningHarness.owner, {
+    threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: fix.newCheckout,
+  });
+  assert.equal(runningRes.ok, false);
+  assert.match(runningRes.error, /running/i);
+  assert.equal(runningHarness.requests.length, 0);
+  assert.equal(runningHarness.resumes.length, 0);
+
+  // Ephemeral, subagent, and unmaterialized draft threads
+  const ephemeralHarness = makeFakeLocalFacade({ ...fix, ephemeral: true });
+  assert.equal((await rebindAcpCheckout(ephemeralHarness.owner, {
+    threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: fix.newCheckout,
+  })).ok, false);
+  assert.equal(ephemeralHarness.requests.length, 0);
+  const subagentHarness = makeFakeLocalFacade({ ...fix, parentThreadId: "parent-1" });
+  assert.equal((await rebindAcpCheckout(subagentHarness.owner, {
+    threadId: fix.threadId, previousProjectRoot: fix.oldCheckout, projectRoot: fix.newCheckout,
+  })).ok, false);
+  assert.equal(subagentHarness.requests.length, 0);
+  const unmatFix = await makeRebindFixture(t, { materializeRollout: false });
+  const unmatHarness = makeFakeLocalFacade(unmatFix);
+  assert.equal((await rebindAcpCheckout(unmatHarness.owner, {
+    threadId: unmatFix.threadId, previousProjectRoot: unmatFix.oldCheckout, projectRoot: unmatFix.newCheckout,
+  })).ok, false);
+  assert.equal(unmatHarness.requests.length, 0);
+});
+
+test("rebindAcpCheckout fails closed on idle race, non-persistent override, missing notification, disconnect, and preserves old-authority boundaries", async (t) => {
+  const prevShape = globalThis.__codexLinuxAcpConnectionShapeV1;
+  globalThis.__codexLinuxAcpConnectionShapeV1 = { adaptConnection };
+  t.after(() => { globalThis.__codexLinuxAcpConnectionShapeV1 = prevShape; });
+
+  // 1. Idle race: turn/started fires while thread/settings/update is settling.
+  const raceFix = await makeRebindFixture(t, { status: "idle" });
+  const raceHarness = makeFakeLocalFacade({
+    ...raceFix,
+    settleDelayMs: 25,
+    onSettingsUpdate: ({ emit, params }) => {
+      emit({ method: "turn/started", params: { threadId: params.threadId, turn: { id: "turn-1" } } });
+    },
+  });
+  const raceRes = await rebindAcpCheckout(raceHarness.owner, {
+    threadId: raceFix.threadId, previousProjectRoot: raceFix.oldCheckout, projectRoot: raceFix.newCheckout,
+  });
+  assert.equal(raceRes.ok, false);
+  assert.match(raceRes.error, /active/i);
+  assert.equal(raceHarness.handlers.size, 0);
+
+  // 2. Non-persistent override: notification + thread/read report new cwd, but rollout lacks thread_settings_applied.
+  const nonPersistFix = await makeRebindFixture(t, { status: "idle" });
+  const nonPersistHarness = makeFakeLocalFacade({ ...nonPersistFix, persistRollout: false, settleDelayMs: 5 });
+  const nonPersistRes = await rebindAcpCheckout(
+    nonPersistHarness.owner,
+    { threadId: nonPersistFix.threadId, previousProjectRoot: nonPersistFix.oldCheckout, projectRoot: nonPersistFix.newCheckout },
+    { maxReadbackAttempts: 2, readbackDelayMs: 5 },
+  );
+  assert.equal(nonPersistRes.ok, false);
+  assert.match(nonPersistRes.error, /persisted/i);
+
+  // 3. Missing / timed-out thread/settings/updated notification fails closed.
+  const silentFix = await makeRebindFixture(t, { status: "idle" });
+  const silentHarness = makeFakeLocalFacade({ ...silentFix, emitNotification: false, settleDelayMs: 5 });
+  const silentRes = await rebindAcpCheckout(
+    silentHarness.owner,
+    { threadId: silentFix.threadId, previousProjectRoot: silentFix.oldCheckout, projectRoot: silentFix.newCheckout },
+    { notificationTimeoutMs: 25 },
+  );
+  assert.equal(silentRes.ok, false);
+  assert.match(silentRes.error, /confirm/i);
+
+  // 4. Connection disconnects mid-rebind.
+  const dropFix = await makeRebindFixture(t, { status: "idle" });
+  const dropHarness = makeFakeLocalFacade({
+    ...dropFix,
+    onSettingsUpdate: () => { dropHarness.disconnect(); },
+  });
+  const dropRes = await rebindAcpCheckout(dropHarness.owner, {
+    threadId: dropFix.threadId, previousProjectRoot: dropFix.oldCheckout, projectRoot: dropFix.newCheckout,
+  });
+  assert.equal(dropRes.ok, false);
+  assert.match(dropRes.error, /connection/i);
+
+  // 5. Concurrent rebind on the same threadId is rejected; actionable retry succeeds after lock release.
+  const lockFix = await makeRebindFixture(t, { status: "idle" });
+  let releaseFirst;
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  const lockHarness = makeFakeLocalFacade({
+    ...lockFix,
+    settleDelayMs: 5,
+    onSettingsUpdate: async () => { await gate; },
+  });
+  const firstPromise = rebindAcpCheckout(lockHarness.owner, {
+    threadId: lockFix.threadId, previousProjectRoot: lockFix.oldCheckout, projectRoot: lockFix.newCheckout,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const secondRes = await rebindAcpCheckout(lockHarness.owner, {
+    threadId: lockFix.threadId, previousProjectRoot: lockFix.oldCheckout, projectRoot: lockFix.newCheckout,
+  });
+  assert.equal(secondRes.ok, false);
+  assert.match(secondRes.error, /already in progress/i);
+  releaseFirst();
+  assert.equal((await firstPromise).ok, true);
+
+  // 6. Existing ACP root/policy validation continues to bind the new canonical root
+  //    and reject the old missing directory and symlink aliases.
+  const { validateProjectRoot } = await import("./host-project-context.mjs");
+  const alias = path.join(lockFix.root, "alias-new");
+  await fs.symlink(lockFix.newCheckout, alias);
+  assert.equal(await validateProjectRoot(lockFix.newCheckout), lockFix.newCheckout);
+  await assert.rejects(() => validateProjectRoot(lockFix.oldCheckout));
+  await assert.rejects(() => validateProjectRoot(alias));
 });

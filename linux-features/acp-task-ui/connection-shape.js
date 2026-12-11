@@ -18,8 +18,10 @@
 //   disposed                          true once the host is gone
 //   connection                        transport identity, replaced on reconnect
 //   captureRequestLifetime()          lease that throws once the transport retires
-//   registerInternalNotificationHandler(handler)
+//   registerInternalNotificationHandler(handler, options)
 //   readThread(id, options)
+//   resumeThread(id, options, beforeSendRequest)
+//   sendAppServerRequest(method, params, beforeSendRequest, options)
 //   listThreadTurns(id, options)      only when the facade exposes it
 //
 // The adapter is idempotent: an already adapted connection is returned as is,
@@ -79,9 +81,15 @@ function adaptFacade(facade) {
       return transport;
     },
     captureRequestLifetime: () => facade.captureRequestLifetime(),
-    registerInternalNotificationHandler: handler => facade.registerInternalNotificationHandler(handler),
+    registerInternalNotificationHandler: (handler, options) => facade.registerInternalNotificationHandler(handler, options),
     readThread: typeof facade.readThread === "function"
       ? (id, options) => facade.readThread(id, options)
+      : undefined,
+    resumeThread: typeof facade.resumeThread === "function"
+      ? (id, options, beforeSendRequest) => facade.resumeThread(id, options, beforeSendRequest)
+      : undefined,
+    sendAppServerRequest: typeof facade.sendAppServerRequest === "function"
+      ? (method, params, beforeSendRequest, options) => facade.sendAppServerRequest(method, params, beforeSendRequest, options)
       : undefined,
     listThreadTurns: typeof facade.listThreadTurns === "function"
       ? (id, options) => facade.listThreadTurns(id, options)

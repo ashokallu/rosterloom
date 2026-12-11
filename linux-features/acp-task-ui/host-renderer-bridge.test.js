@@ -1162,3 +1162,117 @@ test("chooseFolder forwards exact scope and returns only validated picks", async
   assert.match(malformed.error, /workspace or report/);
   assert.equal(calls.filter(call => call.route === ROUTES.chooseFolder).length, 4);
 });
+
+test("rebindCheckout exposes flat ok/error UI contract, works with ACP off, validates replies, and never starts or sends", async () => {
+  // 1. Works when ACP is OFF (startup disabled) and preserves flat {ok, projectRoot} / {ok, error}.
+  const offSource = rendererBridgeSource({
+    requestAsset: "request-fixture.js",
+    requestExportName: "createHostRequest",
+    requestModuleId: "request-fixture-module",
+    requestChunkId: 0,
+    requireName: "__fixtureRequire",
+    initialEnabledForTests: false,
+  });
+  assert.doesNotThrow(() => new vm.Script(offSource));
+  const offCalls = [];
+  let hostMode = "ok";
+  const offSandbox = {
+    console: { warn() {}, error() {}, log() {} },
+    document: { addEventListener() {}, dispatchEvent() {} },
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: () => ({ unref() {} }),
+    clearInterval() {},
+    Event: class { constructor(type) { this.type = type; } },
+    __fixtureRequire: () => ({
+      createHostRequest: (route, options) => {
+        offCalls.push({ route, params: options.params });
+        if (route === ROUTES.acpStartupStatus) {
+          return Promise.resolve({ ok: true, json: { enabled: false, defaultEnabled: false, revision: 1, chats: {} } });
+        }
+        if (route === ROUTES.rebindCheckout) {
+          if (hostMode === "ok") {
+            return Promise.resolve({ ok: true, json: { projectRoot: options.params.projectRoot } });
+          }
+          if (hostMode === "mismatch") {
+            return Promise.resolve({ ok: true, json: { projectRoot: "/different-repo" } });
+          }
+          if (hostMode === "empty") {
+            return Promise.resolve({ ok: true, json: {} });
+          }
+          if (hostMode === "refuse") {
+            return Promise.resolve({ ok: false, error: "Cannot rebind checkout while the conversation is running" });
+          }
+          return Promise.reject(new Error("transport failed"));
+        }
+        return Promise.resolve({ ok: false, error: "unexpected fixture route" });
+      },
+    }),
+  };
+  offSandbox.__fixtureRequire.e = () => Promise.resolve();
+  offSandbox.globalThis = offSandbox;
+  vm.runInNewContext(offSource, offSandbox);
+  const offBridge = offSandbox.__codexLinuxAcpTaskUiBridge;
+  assert.equal(typeof offBridge.rebindCheckout, "function");
+
+  const validReq = {
+    threadId: "019a0000-0000-7000-8000-000000000001",
+    previousProjectRoot: "/work/old-checkout",
+    projectRoot: "/work/new-checkout",
+  };
+  offBridge.setAgentProjectRoot(validReq.previousProjectRoot);
+  assert.equal(offBridge.agentProjectRoot, validReq.previousProjectRoot);
+  const okResult = await offBridge.rebindCheckout(validReq);
+  assert.deepEqual(JSON.parse(JSON.stringify(okResult)), { ok: true, projectRoot: "/work/new-checkout" });
+  assert.equal(offBridge.agentProjectRoot, "/work/new-checkout", "renderer bridge updates active projectRoot on confirmed rebind");
+  const sentRebinds = offCalls.filter(call => call.route === ROUTES.rebindCheckout);
+  assert.equal(sentRebinds.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(sentRebinds[0].params)), validReq);
+
+  // 2. Client-side validation rejects malformed/remote/same-root/padded inputs without calling host.
+  const badInputs = [
+    null,
+    { ...validReq, hostId: "remote-1" },
+    { ...validReq, threadId: "../bad" },
+    { ...validReq, previousProjectRoot: "relative/old" },
+    { ...validReq, projectRoot: "relative/new" },
+    { ...validReq, projectRoot: "/work/new-checkout/" },
+    { ...validReq, projectRoot: " /work/new-checkout " },
+    { ...validReq, projectRoot: validReq.previousProjectRoot },
+  ];
+  for (const bad of badInputs) {
+    const res = JSON.parse(JSON.stringify(await offBridge.rebindCheckout(bad)));
+    assert.equal(res.ok, false);
+    assert.equal(typeof res.error, "string");
+  }
+  assert.equal(offCalls.filter(call => call.route === ROUTES.rebindCheckout).length, 1);
+
+  // 3. Host refusal, mismatched readback, missing readback, and transport error all resolve to flat {ok:false,error}.
+  for (const [mode, pattern] of [
+    ["refuse", /running/i],
+    ["mismatch", /confirm/i],
+    ["empty", /confirm/i],
+    ["reject", /transport failed|request failed/i],
+  ]) {
+    hostMode = mode;
+    const res = JSON.parse(JSON.stringify(await offBridge.rebindCheckout(validReq)));
+    assert.equal(res.ok, false);
+    assert.match(res.error, pattern);
+  }
+
+  // 4. Actionable state is preserved after failures: subsequent valid request succeeds.
+  hostMode = "ok";
+  const retryResult = await offBridge.rebindCheckout(validReq);
+  assert.deepEqual(JSON.parse(JSON.stringify(retryResult)), { ok: true, projectRoot: "/work/new-checkout" });
+
+  // 5. Never touches Start/Send/grant routes.
+  const forbidden = [
+    ROUTES.prepareGrant,
+    ROUTES.grantCommit,
+    ROUTES.commitOwnerDirectSend,
+    ROUTES.send,
+    ROUTES.startGrantedChild,
+    ROUTES.sendGrantedFollowUp,
+  ];
+  assert.deepEqual(offCalls.filter(call => forbidden.includes(call.route)), []);
+});

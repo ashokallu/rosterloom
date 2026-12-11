@@ -37,6 +37,9 @@ const {
 
 // Turn history is read through the app server owner instead of the router.
 const TURN_HISTORY_GLOBAL = "__codexLinuxAcpTurnHistoryRouteV1";
+// Checkout rebinding runs through the local app-server owner directly, never
+// touching the ACP router, grants, or child sessions.
+const REBIND_CHECKOUT_GLOBAL = "__codexLinuxAcpRebindCheckoutRouteV1";
 
 // Bridge action -> host request route.
 const ROUTES = Object.freeze({
@@ -77,6 +80,7 @@ const ROUTES = Object.freeze({
   deleteQueuedFollowUp: `${ROUTE_PREFIX}-queued-follow-up-delete`,
   validateFolder: `${ROUTE_PREFIX}-folder-validate`,
   chooseFolder: `${ROUTE_PREFIX}-folder-choose`,
+  rebindCheckout: `${ROUTE_PREFIX}-rebind-checkout`,
   prepareGrant: `${ROUTE_PREFIX}-grant-prepare`,
   abortGrant: `${ROUTE_PREFIX}-grant-abort`,
   grantCommit: `${ROUTE_PREFIX}-grant-commit`,
@@ -767,14 +771,447 @@ async function readAcpTurnHistory(owner, params) {
   }
 }
 
+// Rebind an existing idle local conversation's working directory through the
+// dedicated native `thread/settings/update` route:
+//   1. `thread/read` precheck (exact id, persisted local rollout, old cwd match,
+//      truly idle — allowing saved ACP snapshots while the native turn is idle),
+//   2. for `notLoaded` only, resume the exact same `threadId` without cwd
+//      override or prompt, then revalidate exact old binding and idle state,
+//   3. `thread/settings/update({ threadId, cwd: canonical })` without
+//      unsubscribing loaded threads or mutating Desktop workspace storage
+//      manually (native Desktop handles `thread/settings/updated`),
+//   4. wait for the matching `thread/settings/updated` signal and confirm both
+//      `thread/read` and durable rollout `thread_settings_applied` readback.
+// Never edits SQLite/rollouts directly, starts a turn, copies ACP grants, or
+// touches child sessions.
+async function rebindAcpCheckout(owner, params, deps) {
+  const nodePath = require("node:path");
+  const nodeOs = require("node:os");
+  const nodeFs = require("node:fs");
+  const fsPromises = require("node:fs/promises");
+  const { execFile } = require("node:child_process");
+  const { promisify } = require("node:util");
+  const execFileAsync = promisify(execFile);
+
+  if (params === null || typeof params !== "object" || Array.isArray(params)) {
+    return { ok: false, error: "A valid checkout rebind request is required" };
+  }
+  if (params.hostId !== undefined && params.hostId !== "local") {
+    return { ok: false, error: "Only local conversations can be rebound" };
+  }
+  const threadId = params.threadId;
+  if (typeof threadId !== "string" || !/^[A-Za-z0-9:._-]{1,256}$/.test(threadId)) {
+    return { ok: false, error: "An exact local conversation is required" };
+  }
+  const isCleanAbsolute = value =>
+    typeof value === "string" && value.length > 0 && value.length <= 4096 &&
+    nodePath.isAbsolute(value) && !/[\0\r\n]/.test(value) && nodePath.normalize(value) === value;
+  const previousProjectRoot = params.previousProjectRoot;
+  const projectRoot = params.projectRoot;
+  if (!isCleanAbsolute(previousProjectRoot)) {
+    return { ok: false, error: "The previous checkout path is invalid" };
+  }
+  if (!isCleanAbsolute(projectRoot)) {
+    return { ok: false, error: "The target checkout must be a canonical absolute directory" };
+  }
+  if (previousProjectRoot === projectRoot) {
+    return { ok: false, error: "Choose a different checkout directory to rebind this conversation" };
+  }
+
+  const ambientRoots = new Set(["/", "/home", "/tmp", "/var", "/usr", "/etc", nodeOs.homedir()]);
+  if (ambientRoots.has(projectRoot)) {
+    return { ok: false, error: "Target checkout must be a project repository, not a system or home directory" };
+  }
+
+  // Walk every path segment so symlinked ancestors are rejected even before
+  // touching Git or the app server.
+  let rootInfo;
+  try {
+    const parts = projectRoot.split(nodePath.sep).filter(Boolean);
+    let cursor = nodePath.sep;
+    for (const part of parts) {
+      cursor = nodePath.join(cursor, part);
+      const step = await fsPromises.lstat(cursor, { bigint: true });
+      if (step.isSymbolicLink()) {
+        return { ok: false, error: "Target checkout must use its canonical path without symlink aliases" };
+      }
+      if (!step.isDirectory()) {
+        return { ok: false, error: "Target checkout must be a real directory" };
+      }
+      rootInfo = step;
+    }
+  } catch (error) {
+    if (error && error.code === "ENOENT") {
+      return { ok: false, error: "The target checkout directory does not exist" };
+    }
+    return { ok: false, error: "The target checkout directory could not be verified" };
+  }
+  if (!rootInfo || !rootInfo.isDirectory() || rootInfo.isSymbolicLink()) {
+    return { ok: false, error: "Target checkout must be a canonical directory" };
+  }
+  let canonical;
+  try {
+    canonical = await fsPromises.realpath(projectRoot);
+  } catch {
+    return { ok: false, error: "The target checkout directory could not be resolved" };
+  }
+  if (canonical !== projectRoot) {
+    return { ok: false, error: "Target checkout must use its canonical path without symlink aliases" };
+  }
+
+  const dotGit = nodePath.join(canonical, ".git");
+  let gitEntry;
+  try {
+    gitEntry = await fsPromises.lstat(dotGit, { bigint: true });
+  } catch {
+    return { ok: false, error: "Target checkout must be the top level of a Git repository" };
+  }
+  if (gitEntry.isSymbolicLink() || !(gitEntry.isDirectory() || gitEntry.isFile()) ||
+      (gitEntry.isFile() && (gitEntry.nlink !== 1n || gitEntry.size === 0n || gitEntry.size > 16384n))) {
+    return { ok: false, error: "Target checkout does not have a valid Git metadata entry" };
+  }
+
+  const runGit = typeof deps?.runGit === "function"
+    ? deps.runGit
+    : async (cwd, args) => {
+      const { stdout } = await execFileAsync("/usr/bin/git", ["-C", cwd, ...args], {
+        encoding: "utf8",
+        timeout: 5000,
+        maxBuffer: 16 * 1024,
+        windowsHide: true,
+        env: {
+          PATH: "/usr/bin:/bin",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_OPTIONAL_LOCKS: "0",
+          GIT_NO_REPLACE_OBJECTS: "1",
+        },
+      });
+      return stdout;
+    };
+
+  let gitLines;
+  try {
+    const stdout = await runGit(canonical, ["rev-parse", "--show-toplevel", "--is-inside-work-tree", "--absolute-git-dir"]);
+    gitLines = String(stdout).replace(/\r\n/g, "\n").trim().split("\n");
+  } catch {
+    return { ok: false, error: "Target checkout is not a readable Git repository" };
+  }
+  if (gitLines.length !== 3 || gitLines[1] !== "true" ||
+      !nodePath.isAbsolute(gitLines[0]) || !nodePath.isAbsolute(gitLines[2])) {
+    return { ok: false, error: "Target checkout must be the top level of a Git work tree" };
+  }
+  try {
+    if (await fsPromises.realpath(gitLines[0]) !== canonical) {
+      return { ok: false, error: "Target checkout must be the repository top level" };
+    }
+    const resolvedGitDir = await fsPromises.realpath(gitLines[2]);
+    if (!(await fsPromises.lstat(resolvedGitDir)).isDirectory()) {
+      return { ok: false, error: "Target checkout Git directory is invalid" };
+    }
+  } catch {
+    return { ok: false, error: "Target checkout Git repository could not be verified" };
+  }
+
+  const rootIdentity = `${rootInfo.dev}:${rootInfo.ino}`;
+  const gitEntryIdentity = `${gitEntry.dev}:${gitEntry.ino}`;
+
+  if (owner?.hostId != null && owner.hostId !== "local") {
+    return { ok: false, error: "Only local conversations can be rebound" };
+  }
+  const registry = owner?.appServerConnectionRegistry;
+  const registered = registry?.getMaybeConnection?.("local");
+  const shape = globalThis.__codexLinuxAcpConnectionShapeV1;
+  const connection = shape && registered && typeof shape.adaptConnection === "function"
+    ? shape.adaptConnection(registered)
+    : registered;
+  if (!connection || connection.hostId !== "local" ||
+      typeof connection.isLocalAppServerConnection !== "function" ||
+      connection.isLocalAppServerConnection() !== true ||
+      !connection.connection || connection.disposed ||
+      typeof connection.readThread !== "function" ||
+      typeof connection.sendAppServerRequest !== "function" ||
+      typeof connection.registerInternalNotificationHandler !== "function") {
+    return { ok: false, error: "The local app-server connection is unavailable for checkout rebinding" };
+  }
+  const transport = connection.connection;
+  let lifetime = null;
+  if (typeof connection.captureRequestLifetime === "function") {
+    try {
+      lifetime = connection.captureRequestLifetime();
+    } catch {
+      return { ok: false, error: "The local app-server connection is not ready" };
+    }
+  }
+  const assertConnectionCurrent = () => {
+    if (registry.getMaybeConnection("local") !== registered ||
+        connection.disposed || connection.connection !== transport ||
+        connection.hostId !== "local" || connection.isLocalAppServerConnection() !== true) {
+      throw new Error("CONNECTION_CHANGED");
+    }
+    if (typeof lifetime === "function") lifetime();
+  };
+
+  const inFlight = globalThis.__codexLinuxAcpRebindInFlightV1 ||
+    (globalThis.__codexLinuxAcpRebindInFlightV1 = new Set());
+  if (inFlight.has(threadId)) {
+    return { ok: false, error: "A checkout rebind is already in progress for this conversation" };
+  }
+  inFlight.add(threadId);
+
+  const readDurableRolloutCwd = async (rolloutPath) => {
+    const info = await fsPromises.lstat(rolloutPath);
+    if (info.isSymbolicLink() || !info.isFile()) return null;
+    if (await fsPromises.realpath(rolloutPath) !== rolloutPath) return null;
+    const flags = nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW || 0);
+    const handle = await fsPromises.open(rolloutPath, flags);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size === 0) return null;
+      const tailLimit = 512 * 1024;
+      const start = Math.max(0, stat.size - tailLimit);
+      const length = stat.size - start;
+      const buffer = Buffer.alloc(length);
+      let offset = 0;
+      while (offset < length) {
+        const { bytesRead } = await handle.read(buffer, offset, length - offset, start + offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      let text = buffer.subarray(0, offset).toString("utf8");
+      if (start > 0) {
+        const firstNewline = text.indexOf("\n");
+        if (firstNewline === -1) return null;
+        text = text.slice(firstNewline + 1);
+      }
+      const lines = text.split("\n");
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        let record;
+        try { record = JSON.parse(line); } catch { continue; }
+        if (record && record.type === "event_msg" &&
+            record.payload && record.payload.type === "thread_settings_applied" &&
+            record.payload.thread_id === threadId &&
+            record.payload.thread_settings &&
+            typeof record.payload.thread_settings.cwd === "string") {
+          return record.payload.thread_settings.cwd;
+        }
+      }
+      return null;
+    } finally {
+      await handle.close();
+    }
+  };
+
+  let unsubscribe = null;
+  try {
+    assertConnectionCurrent();
+    const beforeReply = await connection.readThread(threadId, { includeTurns: false });
+    assertConnectionCurrent();
+    const beforeThread = beforeReply?.thread ?? beforeReply;
+    if (!beforeThread || typeof beforeThread !== "object" || beforeThread.id !== threadId) {
+      return { ok: false, error: "The existing local conversation could not be found" };
+    }
+    if (beforeThread.ephemeral === true) {
+      return { ok: false, error: "Only persisted local conversations can be rebound" };
+    }
+    if (beforeThread.parentThreadId != null || beforeThread.attachedToThreadId != null) {
+      return { ok: false, error: "Only top-level local conversations can be rebound" };
+    }
+    if (typeof beforeThread.cwd !== "string" || beforeThread.cwd !== previousProjectRoot) {
+      return { ok: false, error: "The conversation's saved checkout no longer matches the previous binding" };
+    }
+    const statusType = beforeThread.status?.type;
+    if (statusType === "active") {
+      return { ok: false, error: "Cannot rebind checkout while the conversation is running" };
+    }
+    if (statusType !== "idle" && statusType !== "notLoaded") {
+      return { ok: false, error: "Only an idle local conversation can be rebound" };
+    }
+    const rolloutPath = beforeThread.path;
+    if (!isCleanAbsolute(rolloutPath)) {
+      return { ok: false, error: "The conversation does not have a persisted local history to rebind" };
+    }
+    try {
+      const rolloutInfo = await fsPromises.lstat(rolloutPath);
+      if (rolloutInfo.isSymbolicLink() || !rolloutInfo.isFile() ||
+          await fsPromises.realpath(rolloutPath) !== rolloutPath) {
+        return { ok: false, error: "The conversation's persisted history file is invalid" };
+      }
+    } catch {
+      return { ok: false, error: "The conversation does not have a persisted local history to rebind" };
+    }
+
+    let idleRace = false;
+    let observedSettingsCwd = null;
+    let settingsConfirmed = false;
+    let wakeWaiter = null;
+    unsubscribe = connection.registerInternalNotificationHandler((event) => {
+      const evParams = event?.params;
+      if (!evParams || evParams.threadId !== threadId) return;
+      if (event.method === "turn/started" ||
+          (event.method === "thread/status/changed" && evParams.status?.type === "active")) {
+        idleRace = true;
+        wakeWaiter?.();
+        return;
+      }
+      if (event.method === "thread/settings/updated") {
+        const updatedCwd = evParams.threadSettings?.cwd;
+        if (typeof updatedCwd === "string") {
+          observedSettingsCwd = updatedCwd;
+          if (updatedCwd === canonical) {
+            settingsConfirmed = true;
+            wakeWaiter?.();
+          }
+        }
+      }
+    });
+
+    // Re-verify target checkout identity immediately before mutating.
+    try {
+      const recheckRoot = await fsPromises.lstat(canonical, { bigint: true });
+      const recheckGit = await fsPromises.lstat(dotGit, { bigint: true });
+      if (recheckRoot.isSymbolicLink() || !recheckRoot.isDirectory() ||
+          `${recheckRoot.dev}:${recheckRoot.ino}` !== rootIdentity ||
+          await fsPromises.realpath(canonical) !== canonical ||
+          recheckGit.isSymbolicLink() || !(recheckGit.isDirectory() || recheckGit.isFile()) ||
+          `${recheckGit.dev}:${recheckGit.ino}` !== gitEntryIdentity) {
+        return { ok: false, error: "The target checkout changed before rebinding" };
+      }
+    } catch {
+      return { ok: false, error: "The target checkout is no longer available" };
+    }
+
+    assertConnectionCurrent();
+    if (idleRace) {
+      return { ok: false, error: "Conversation became active during checkout rebind" };
+    }
+
+    // For an unloaded thread, load the exact same threadId without cwd override
+    // or prompt and revalidate exact old binding and idle state before updating.
+    if (statusType === "notLoaded") {
+      const resumed = typeof connection.resumeThread === "function"
+        ? await connection.resumeThread(threadId)
+        : await connection.sendAppServerRequest("thread/resume", { threadId, excludeTurns: true });
+      assertConnectionCurrent();
+      if (idleRace) {
+        return { ok: false, error: "Conversation became active during checkout rebind" };
+      }
+      const resumedThread = resumed?.thread ?? resumed;
+      if (!resumedThread || resumedThread.id !== threadId || resumedThread.ephemeral === true) {
+        return { ok: false, error: "The local conversation could not be loaded for rebinding" };
+      }
+      if (resumedThread.status?.type === "active") {
+        return { ok: false, error: "Cannot rebind checkout while the conversation is running" };
+      }
+      if (resumedThread.status?.type !== "idle") {
+        return { ok: false, error: "Only an idle local conversation can be rebound" };
+      }
+      if (resumedThread.cwd !== previousProjectRoot) {
+        return { ok: false, error: "The conversation's saved checkout changed while loading" };
+      }
+      if (resumedThread.path != null && resumedThread.path !== rolloutPath) {
+        return { ok: false, error: "The conversation history path changed unexpectedly while loading" };
+      }
+    }
+
+    assertConnectionCurrent();
+    if (idleRace) {
+      return { ok: false, error: "Conversation became active during checkout rebind" };
+    }
+
+    // Apply dedicated native `thread/settings/update` without unsubscribing.
+    // The immediate RPC reply is `{}` and `thread/read` can still return the
+    // old cwd until `thread/settings/updated` settles; wait for that signal and
+    // then confirm both live `thread/read` and durable rollout persistence.
+    await connection.sendAppServerRequest("thread/settings/update", { threadId, cwd: canonical });
+    assertConnectionCurrent();
+    if (idleRace) {
+      return { ok: false, error: "Conversation became active during checkout rebind" };
+    }
+
+    const notificationTimeoutMs = typeof deps?.notificationTimeoutMs === "number" && deps.notificationTimeoutMs > 0
+      ? deps.notificationTimeoutMs
+      : 5000;
+    if (!settingsConfirmed && !idleRace) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => { wakeWaiter = null; resolve(); }, notificationTimeoutMs);
+        wakeWaiter = () => { clearTimeout(timer); wakeWaiter = null; resolve(); };
+      });
+    }
+    assertConnectionCurrent();
+    if (idleRace) {
+      return { ok: false, error: "Conversation became active during checkout rebind" };
+    }
+    if (observedSettingsCwd !== canonical) {
+      return { ok: false, error: "The app server did not confirm the live working directory update" };
+    }
+
+    const maxReadbackAttempts = typeof deps?.maxReadbackAttempts === "number" && deps.maxReadbackAttempts >= 1
+      ? deps.maxReadbackAttempts
+      : 6;
+    const readbackDelayMs = typeof deps?.readbackDelayMs === "number" && deps.readbackDelayMs >= 0
+      ? deps.readbackDelayMs
+      : 40;
+    for (let attempt = 0; attempt < maxReadbackAttempts; attempt++) {
+      assertConnectionCurrent();
+      if (idleRace) {
+        return { ok: false, error: "Conversation became active during checkout rebind" };
+      }
+      const afterReply = await connection.readThread(threadId, { includeTurns: false });
+      assertConnectionCurrent();
+      if (idleRace) {
+        return { ok: false, error: "Conversation became active during checkout rebind" };
+      }
+      const afterThread = afterReply?.thread ?? afterReply;
+      if (afterThread?.status?.type === "active") {
+        return { ok: false, error: "Conversation became active during checkout rebind" };
+      }
+      if (afterThread && afterThread.id === threadId && afterThread.ephemeral !== true &&
+          afterThread.status?.type === "idle" && afterThread.cwd === canonical &&
+          afterThread.path === rolloutPath) {
+        const durableCwd = await readDurableRolloutCwd(rolloutPath);
+        assertConnectionCurrent();
+        if (idleRace) {
+          return { ok: false, error: "Conversation became active during checkout rebind" };
+        }
+        if (durableCwd === canonical) {
+          return { ok: true, json: { projectRoot: canonical } };
+        }
+      }
+      if (attempt + 1 < maxReadbackAttempts && readbackDelayMs > 0) {
+        await new Promise((resolve) => { setTimeout(resolve, readbackDelayMs); });
+      }
+    }
+    return { ok: false, error: "The updated checkout could not be confirmed as both live and persisted" };
+  } catch (error) {
+    if (error && (error.message === "CONNECTION_CHANGED" || error.name === "AbortError")) {
+      return { ok: false, error: "The local app-server connection changed during checkout rebind" };
+    }
+    return { ok: false, error: "The local conversation checkout could not be rebound" };
+  } finally {
+    if (typeof unsubscribe === "function") {
+      try { unsubscribe(); } catch {}
+    }
+    inFlight.delete(threadId);
+  }
+}
+
 // One registration statement for the shared Linux host request bridge. The
 // dispatcher reads the registry at request time and forwards the owning
 // message handler to the router.
 function hostRouteRegistrationSource() {
   const routes = Object.fromEntries(Object.entries(ROUTES).map(([action, route]) => [route,
-    action === "turnHistory" ? { global: TURN_HISTORY_GLOBAL, action } : { global: ROUTE_GLOBAL, action }]));
+    action === "turnHistory"
+      ? { global: TURN_HISTORY_GLOBAL, action }
+      : action === "rebindCheckout"
+        ? { global: REBIND_CHECKOUT_GLOBAL, action }
+        : { global: ROUTE_GLOBAL, action }]));
   return `\n;var codexLinuxAcpReadTurnHistory=${readAcpTurnHistory.toString()};` +
     `\n;globalThis.${TURN_HISTORY_GLOBAL}=async function(action,params,owner){return await codexLinuxAcpReadTurnHistory(owner,params)};` +
+    `\n;var codexLinuxAcpRebindCheckout=${rebindAcpCheckout.toString()};` +
+    `\n;globalThis.${REBIND_CHECKOUT_GLOBAL}=async function(action,params,owner){return await codexLinuxAcpRebindCheckout(owner,params)};` +
     registerHostRoutesSource(routes);
 }
 
@@ -793,7 +1230,8 @@ function applyAcpHostMainBridgePatch(source) {
     }
     return source;
   }
-  if (source.includes("codexLinuxAcpReadTurnHistory") || source.includes(TURN_HISTORY_GLOBAL)) {
+  if (source.includes("codexLinuxAcpReadTurnHistory") || source.includes(TURN_HISTORY_GLOBAL) ||
+      source.includes("codexLinuxAcpRebindCheckout") || source.includes(REBIND_CHECKOUT_GLOBAL)) {
     recordStrategy("acp-task-host-main-bridge", "none");
     warn("Existing ACP child-task host bridge is incomplete");
     return source;
@@ -828,6 +1266,8 @@ const descriptors = [
 module.exports = {
   HOST_MARKER,
   ROUTE_GLOBAL,
+  TURN_HISTORY_GLOBAL,
+  REBIND_CHECKOUT_GLOBAL,
   ROUTE_PREFIX,
   ROUTES,
   FEATURE_DIR_ENV,
@@ -838,6 +1278,7 @@ module.exports = {
   createLoadWitness,
   hostRouteRegistrationSource,
   readAcpTurnHistory,
+  rebindAcpCheckout,
   applyAcpHostMainBridgePatch,
   descriptors,
 };

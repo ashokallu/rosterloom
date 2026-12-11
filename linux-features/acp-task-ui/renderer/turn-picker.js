@@ -368,7 +368,23 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-new-indicator]{display:inline-flex;align-items:center;box-sizing:border-box;min-height:28px;padding:3px 10px;border-radius:999px;border:1.2px solid var(--acp-agent-card-border);background:light-dark(#fdf8ea,#211c10);color:light-dark(#7c520d,#ead086);font-size:11px;font-weight:650;line-height:1.25;white-space:nowrap}" +
       "[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-classic\"]{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:3px 10px;border-radius:999px;border:1.2px solid var(--acp-overview-subborder);background:var(--acp-overview-subbg);color:var(--acp-ink,CanvasText);font:inherit;font-size:11.5px;font-weight:600;line-height:1.25;white-space:nowrap;cursor:pointer}" +
       "[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-classic\"]:not(:disabled):hover{border-color:light-dark(#2563eb,#60a5fa);color:light-dark(#1d4ed8,#bfdbfe)}" +
-      "@media (prefers-reduced-motion:reduce){[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-ledger\"]{transition:none}}";
+      "@media (prefers-reduced-motion:reduce){[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-ledger\"]{transition:none}}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind]{display:grid;gap:6px;justify-items:start;box-sizing:border-box;min-width:0;margin:6px 0;padding:8px 12px;border:1.2px solid light-dark(#b4c0d0,rgb(255 255 255 / 30%));border-radius:12px;font-size:.75rem;line-height:1.4}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind][hidden]{display:none}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind][data-acp-rebind-entry]{display:flex;justify-content:flex-end;margin:2px 0;padding:0;border:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind][data-acp-rebind-entry][hidden]{display:none}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind-missing]{border-color:light-dark(#b45309,#fbbf24)}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind] :is(code,[data-acp-rebind-path],output,small){min-width:0;max-width:100%;margin:0;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind] label{display:grid;gap:4px;justify-self:stretch;font-weight:600}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind] input{box-sizing:border-box;width:100%;min-height:30px;padding:4px 8px;border:1.2px solid light-dark(#64748b,rgb(255 255 255 / 50%));border-radius:8px;background:Canvas;color:CanvasText;font:inherit;font-weight:400}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind-actions]{display:flex;flex-wrap:wrap;gap:6px}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind] button{min-height:28px;padding:3px 12px;border:1.2px solid light-dark(#64748b,rgb(255 255 255 / 45%));border-radius:999px;background:transparent;color:inherit;font:inherit;font-weight:600;cursor:pointer}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind] button[data-acp-focus=\"rebind:confirm\"]{border-color:light-dark(#1d4ed8,#7dd3fc);color:light-dark(#1d4ed8,#93c5fd)}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind] button:disabled{opacity:.55;cursor:default}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind] :is(button,input):focus-visible{outline:2px solid light-dark(#1d4ed8,#7dd3fc);outline-offset:2px}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind-status=error]{color:light-dark(#b4233c,#ff6b7a)}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind-status=warning]{color:light-dark(#92400e,#fbbf24)}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind] output:empty{display:none}";
   }
   var COUNCIL_CONFIG_COMMAND = "/opt/rosterloom/resources/cua_node/bin/node " +
     "/opt/rosterloom/resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-config.mjs";
@@ -3865,7 +3881,7 @@ function acpTurnPickerFactory() {
     var inactiveKept = 0;
     for (var entry of Array.from(taskDrafts.entries()).reverse()) {
       var state = entry[1];
-      if (state.nodes.size || state.composerNodes.size || state.inFlight || state.pendingDetach || state.preSubmitFlight || state.preSendApprovalRead ||
+      if (state.nodes.size || state.composerNodes.size || state.inFlight || state.pendingDetach || state.preSubmitFlight || state.preSendApprovalRead || state.rebind?.pending ||
           state.autoApproval.pending || state.autoApproval.loadPromise || state.autoApproval.enablePromise || state.autopilot.pending ||
           state.autoApproval.revocationUnconfirmed && state.autoApproval.touched ||
           state.pendingFirstSend && state.pendingFirstSend.inFlight > 0 || (state.grant && !state.grant.revoked)) continue;
@@ -4727,6 +4743,278 @@ function acpTurnPickerFactory() {
     // host answer replaces it, so a moved or detached HEAD never resurfaces stale.
     if (result.branchState !== "unavailable") projectBranchCache.set(root, state.projectBranch);
   }
+  // Rebind checkout: recovery for a local chat whose saved folder was renamed or
+  // moved. The renderer never infers the new folder or sends the prompt, and only
+  // a host-confirmed path replaces the chat's checkout.
+  var reboundCheckouts = new Map();
+  function checkoutPath(value) {
+    return typeof value === "string" && value.charAt(0) === "/" && value.length <= 4096 && !/[\0\r\n]/.test(value);
+  }
+  function trimCheckoutPath(value) { return value.trim().replace(/(.)\/+$/, "$1"); }
+  // Until the composer reports the rebound path it can still pass the old one.
+  function reboundRoot(taskId, reported) {
+    var rebound = taskId ? reboundCheckouts.get(taskId) : null;
+    if (!rebound || reported === null) return reported;
+    if (rebound.from.has(reported)) return rebound.to;
+    reboundCheckouts.delete(taskId);
+    return reported;
+  }
+  function rebindEligible(state) {
+    return state.localProjectChat === true && !!state.projectRoot && !state.projectContextPending;
+  }
+  function checkoutMissing(state) {
+    return rebindEligible(state) && state.checkoutMissingRoot === state.projectRoot;
+  }
+  // Only the host's own "this exact folder is gone" answer offers recovery. A
+  // symlink, permission or timeout refusal is not a missing checkout.
+  function noteCheckoutStatus(state, root, result) {
+    if (state.projectRoot !== root || !result) return false;
+    if (typeof result.present === "boolean") state.checkoutMissingRoot = null;
+    else if (typeof result.error === "string" && /\b(ENOENT|ENOTDIR)\b/.test(result.error) &&
+        result.error.includes("'" + trimCheckoutPath(root) + "'")) state.checkoutMissingRoot = root;
+    return state.checkoutMissingRoot === root;
+  }
+  async function confirmCheckoutMissing(state) {
+    var host = bridge(), root = state.projectRoot;
+    if (!rebindEligible(state) || typeof host?.projectCouncilPresence !== "function") return false;
+    try {
+      var result = await boundedPlanApproval(function () { return host.projectCouncilPresence({ projectRoot: root }); },
+        "Checkout check timed out", 8000);
+      return noteCheckoutStatus(state, root, result);
+    } catch (_) { return false; }
+  }
+  // Replaces a failed or blocked Send's generic error when the folder is gone.
+  async function missingCheckoutSendError(key, state) {
+    if (!await confirmCheckoutMissing(state)) return null;
+    state.note = "Prompt not submitted. This chat's checkout folder was not found. Use Rebind checkout, then Send again.";
+    state.noteTone = "error"; state.noteDiagnostic = null;
+    render(key); signal();
+    return new Error(state.note);
+  }
+  // Only work this renderer knows is in flight blocks here. A saved access
+  // snapshot can outlive its turn, so the host decides whether one is active.
+  function rebindBlocker(state) {
+    if (state.submitting || state.preSubmitFlight || state.inFlight > 0 ||
+        state.pendingFirstSend && state.pendingFirstSend.inFlight > 0)
+      return "Wait for the current Send to finish, then rebind.";
+    if (state.autoApproval.pending) return "Wait for the automatic approval check to finish, then rebind.";
+    return "";
+  }
+  function announceRebind(key, message) {
+    for (var node of stateFor(key).nodes) if (message && node.isConnected) applyLayoutAnnouncement(announcerForNode(node), message);
+  }
+  function setRebindMessage(key, flow, message, tone) {
+    flow.message = message; flow.tone = tone;
+    render(key, undefined, true); announceRebind(key, message); signal();
+  }
+  function focusRebindControl(owner, id) {
+    var control = Array.from(owner?.querySelectorAll?.("[data-acp-focus]") || []).find(function (item) {
+      return item.getAttribute("data-acp-focus") === id;
+    });
+    control?.focus?.({ preventScroll: true });
+  }
+  function openRebind(key) {
+    var state = stateFor(key);
+    if (state.rebind?.pending) return;
+    state.rebind = { step: "edit", from: state.projectRoot, value: "", message: "", tone: "neutral" };
+    render(key, undefined, true); signal();
+  }
+  function closeRebind(key) {
+    var state = stateFor(key);
+    if (state.rebind?.pending) return;
+    state.rebind = null;
+    render(key, undefined, true); signal();
+  }
+  function reviewRebind(key) {
+    var state = stateFor(key), flow = state.rebind;
+    if (!flow || flow.pending || flow.choosing) return;
+    var value = trimCheckoutPath(flow.value);
+    if (!checkoutPath(value)) return setRebindMessage(key, flow, "Enter the new folder's full path, starting with /.", "error");
+    if (value === trimCheckoutPath(state.projectRoot || ""))
+      return setRebindMessage(key, flow, "That is the saved folder. Enter the renamed or moved folder.", "error");
+    flow.value = value; flow.from = state.projectRoot; flow.step = "confirm";
+    setRebindMessage(key, flow, "", "neutral");
+  }
+  function chooseRebindFolder(key) {
+    var state = stateFor(key), flow = state.rebind, host = bridge(), root = state.projectRoot;
+    if (!flow || flow.pending || flow.choosing) return;
+    if (typeof host?.chooseFolder !== "function")
+      return setRebindMessage(key, flow, "The folder picker is unavailable. Type the full path instead.", "warning");
+    flow.choosing = true;
+    setRebindMessage(key, flow, "Waiting for the folder choice…", "neutral");
+    Promise.resolve().then(function () {
+      return host.chooseFolder({ conversationId: key, kind: "workspace", workspace: null, projectRoot: null,
+        defaultPath: trimCheckoutPath(root).replace(/\/[^/]*$/, "") || "/" });
+    }).catch(function () { return null; }).then(function (reply) {
+      if (stateFor(key).rebind !== flow || state.projectRoot !== root) return;
+      flow.choosing = false;
+      if (reply && reply.canceled === true) return setRebindMessage(key, flow, "Folder choice canceled.", "neutral");
+      if (reply && reply.canceled === false && reply.valid === true && checkoutPath(reply.path)) {
+        flow.value = reply.path;
+        return reviewRebind(key);
+      }
+      setRebindMessage(key, flow, (reply && typeof reply.error === "string" && reply.error ||
+        "The folder picker could not use that folder") + ". You can type the full path instead.", "warning");
+    });
+  }
+  // Access shown for the previous checkout must not follow the chat, including a
+  // status read that was already on its way. The next read asks the host again.
+  function forgetCheckoutAccess(state) {
+    state.grant = null; state.grantedAccess = null; state.grantedAccessSignature = null;
+    state.grantStatusSeq = (state.grantStatusSeq || 0) + 1;
+    state.grantStatusPending = false; state.grantStatusAt = 0; state.grantStatusError = null;
+    if (state.grantStatusTimer) clearTimeout(state.grantStatusTimer);
+    state.grantStatusTimer = null;
+  }
+  function applyRebind(key, from, to) {
+    var state = stateFor(key);
+    // Another project change won while the host was working: leave it alone.
+    if (state.projectRoot !== from && state.projectRoot !== to) { state.rebind = null; render(key, undefined, true); return; }
+    var earlier = reboundCheckouts.get(key), stale = new Set(earlier ? earlier.from : []);
+    stale.add(from); stale.delete(to);
+    reboundCheckouts.set(key, { from: stale, to: to });
+    state.cancelCouncilLoad?.();
+    if (state.projectRoot === from) resetForProjectChange(key, key, state, to, false, false);
+    // Folder choices made for the previous checkout are never carried over.
+    state.assignedFolders?.clear(); state.folderValidations?.clear(); state.workspaceFolderDrafts?.clear();
+    if (state.startupRestore) state.startupRestore.projectRoot = "";
+    forgetCheckoutAccess(state);
+    state.projectContextPending = false; state.checkoutMissingRoot = null;
+    state.note = ""; state.noteTone = "neutral"; state.noteDiagnostic = null;
+    state.rebind = { done: true, tone: "success", message: "Checkout rebound to " + to +
+      ". Your draft was not changed or sent. Review council and access choices, then Send." };
+    var host = bridge();
+    if (typeof host?.setAgentProjectRoot === "function") host.setAgentProjectRoot(to);
+    persistTaskDrafts();
+    checkProjectBranch(key, true);
+    if (acpIsEnabled(key)) { checkProjectCouncilPresence(key, true); refresh(key, true); }
+    render(key, undefined, true); announceRebind(key, state.rebind.message); signal();
+  }
+  function confirmRebind(key) {
+    var state = stateFor(key), flow = state.rebind, host = bridge();
+    if (!flow || flow.pending || flow.step !== "confirm" || !rebindEligible(state)) return;
+    var from = state.projectRoot, to = flow.value;
+    if (flow.from !== from) {
+      flow.step = "edit";
+      return setRebindMessage(key, flow, "This chat's folder changed. Review the new folder again.", "warning");
+    }
+    var blocker = rebindBlocker(state);
+    if (blocker) return setRebindMessage(key, flow, blocker, "warning");
+    if (typeof host?.rebindCheckout !== "function")
+      return setRebindMessage(key, flow, "Rebinding is unavailable in this Desktop runtime. The chat was not changed.", "error");
+    flow.pending = true;
+    setRebindMessage(key, flow, "Rebinding… Send is paused until the host confirms.", "neutral");
+    var request = Promise.resolve().then(function () {
+      return host.rebindCheckout({ threadId: key, previousProjectRoot: from, projectRoot: to });
+    });
+    function confirmed(reply) { return !!reply && reply.ok === true && checkoutPath(reply.projectRoot); }
+    function failed(reason) {
+      flow.pending = false;
+      setRebindMessage(key, flow, "Rebind not confirmed: " + reason, "error");
+      // The disabled Confirm button dropped focus; return it unless the owner moved on.
+      var active = typeof document !== "undefined" ? document.activeElement : null;
+      if (!active || active === document.body)
+        for (var node of stateFor(key).nodes) focusRebindControl(node, "rebind:confirm");
+    }
+    boundedPlanApproval(function () { return request; }, "timed out", 120000).then(function (reply) {
+      if (confirmed(reply)) return applyRebind(key, from, reply.projectRoot);
+      failed(reply && typeof reply.error === "string" && reply.error.trim()
+        ? reply.error.replace(/\s+/g, " ").slice(0, 400) : "the host did not confirm the new folder.");
+    }, function () {
+      failed("the host did not answer. Check this chat's folder before retrying.");
+      request.then(function (late) {
+        if (confirmed(late) && stateFor(key).projectRoot === from) applyRebind(key, from, late.projectRoot);
+      }, function () {});
+    }).catch(function () { failed("this chat could not be refreshed. Reopen it before sending."); });
+  }
+  // Quiet entry while the council is open; always shown for a missing folder or a
+  // rebind in progress.
+  function rebindPanel(key, state, councilOpen) {
+    var flow = state.rebind, missing = checkoutMissing(state);
+    if (typeof key !== "string" || !flow && !rebindEligible(state)) return null;
+    var box = el("div");
+    box.setAttribute("data-acp-rebind", "");
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-label", "Rebind checkout");
+    function button(label, id, action, disabled) {
+      var control = el("button", label);
+      control.type = "button";
+      control.setAttribute("data-acp-focus", "rebind:" + id);
+      control.disabled = disabled === true;
+      control.addEventListener("click", function (event) {
+        event?.preventDefault?.(); event?.stopPropagation?.();
+        if (control.disabled) return;
+        var owner = box.parentNode;
+        action();
+        var next = id === "open" || id === "back" ? "checkout-path" : id === "review" ? "confirm" : id === "cancel" ? "open" : null;
+        if (next) focusRebindControl(owner, "rebind:" + next);
+      });
+      return control;
+    }
+    function pathLine(label, value) {
+      var line = el("span");
+      line.setAttribute("data-acp-rebind-path", label);
+      line.appendChild(el("strong", label + " "));
+      line.appendChild(el("code", value));
+      return line;
+    }
+    if (missing) {
+      box.setAttribute("data-acp-rebind-missing", "");
+      box.appendChild(el("strong", "Checkout folder not found"));
+      box.appendChild(el("code", state.projectRoot));
+      box.appendChild(el("small", "If it was renamed or moved, rebind this chat to the new folder. Your draft stays."));
+    }
+    if (!flow) {
+      if (!missing) { box.setAttribute("data-acp-rebind-entry", ""); box.hidden = !councilOpen; }
+      box.appendChild(button("Rebind checkout", "open", function () { openRebind(key); }));
+      return box;
+    }
+    var actions = el("div");
+    actions.setAttribute("data-acp-rebind-actions", "");
+    var busy = flow.pending === true || flow.choosing === true;
+    if (!flow.done && flow.step === "edit") {
+      if (!missing) box.appendChild(pathLine("Saved folder", state.projectRoot));
+      var label = el("label", "New checkout folder");
+      var input = el("input");
+      input.type = "text";
+      input.value = flow.value;
+      input.placeholder = "/full/path/to/checkout";
+      input.spellcheck = false;
+      input.disabled = busy;
+      input.setAttribute("data-acp-focus", "rebind:checkout-path");
+      input.addEventListener("input", function () { flow.value = input.value; });
+      input.addEventListener("keydown", function (event) {
+        if (event.key !== "Enter" && event.key !== "Escape") return;
+        // This field sits inside the composer: Enter must never send.
+        event.preventDefault?.(); event.stopPropagation?.();
+        var owner = box.parentNode;
+        if (event.key === "Enter") reviewRebind(key); else closeRebind(key);
+        focusRebindControl(owner, event.key === "Escape" ? "rebind:open" : flow.step === "confirm" ? "rebind:confirm" : "rebind:checkout-path");
+      });
+      label.appendChild(input);
+      box.appendChild(label);
+      actions.append(button("Choose folder…", "choose", function () { chooseRebindFolder(key); }, busy),
+        button("Review change", "review", function () { reviewRebind(key); }, busy),
+        button("Cancel", "cancel", function () { closeRebind(key); }));
+      box.appendChild(actions);
+    } else if (!flow.done) {
+      box.appendChild(pathLine("From", flow.from));
+      box.appendChild(pathLine("To", flow.value));
+      box.appendChild(el("small", "Only this chat is rebound. Nothing is sent, and earlier access is not reapplied."));
+      actions.append(button("Confirm rebind", "confirm", function () { confirmRebind(key); }, busy),
+        button("Back", "back", function () {
+          flow.step = "edit"; setRebindMessage(key, flow, "", "neutral");
+        }, busy),
+        button("Cancel", "cancel", function () { closeRebind(key); }, busy));
+      box.appendChild(actions);
+    }
+    var status = el("output", flow.message);
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "off");
+    status.setAttribute("data-acp-rebind-status", flow.tone);
+    box.appendChild(status);
+    return box;
+  }
   function checkProjectBranch(key, force) {
     var state = stateFor(key), host = bridge(), root = state.projectRoot;
     if (!root || state.projectContextPending || !host || typeof host.projectCouncilPresence !== "function") return;
@@ -4754,6 +5042,7 @@ function acpTurnPickerFactory() {
     }
     if (typeof setTimeout === "function") timer = setTimeout(failed, 8000);
     Promise.resolve().then(function () { return host.projectCouncilPresence({ projectRoot: root }); }).then(function (result) {
+      noteCheckoutStatus(state, root, result);
       if (!result || typeof result.present !== "boolean") throw new Error("Project branch could not be checked");
       finish(function () { applyProjectBranch(state, root, result); });
     }).catch(failed);
@@ -4769,6 +5058,7 @@ function acpTurnPickerFactory() {
     Promise.resolve().then(function () { return host.projectCouncilPresence({ projectRoot: root }); }).then(function (result) {
       if (state.councilPresenceSeq !== seq || state.projectRoot !== root) return;
       if (state.projectContextPending) { state.councilPresenceRoot = null; return; }
+      noteCheckoutStatus(state, root, result);
       if (!result || typeof result.present !== 'boolean') throw new Error('Council presence could not be checked');
       state.councilPresence = result.present;
       applyProjectBranch(state, root, result);
@@ -7586,6 +7876,8 @@ function acpTurnPickerFactory() {
       "@container (max-width:560px){[data-codex-acp-turn-picker] [data-acp-startup-off]{border-radius:16px;padding:8px 12px}}" +
       layoutSwitchCss());
     var isChat = typeof key === "string";
+    var offState = stateFor(key);
+    var offRebind = checkoutMissing(offState) || offState.rebind ? rebindPanel(key, offState, false) : null;
     var row = el("div");
     row.setAttribute("data-acp-startup-off", "");
     row.setAttribute("role", "group");
@@ -7652,10 +7944,10 @@ function acpTurnPickerFactory() {
         offErr.append(error, errorCopyButton(startupError));
         surface.appendChild(offErr);
       }
-      node.replaceChildren(style, surface, announcer);
+      node.replaceChildren.apply(node, [style, offRebind, surface, announcer].filter(Boolean));
     } else {
-      if (error) node.replaceChildren(style, row, error, errorCopyButton(startupError), announcer);
-      else node.replaceChildren(style, row, announcer);
+      if (error) node.replaceChildren.apply(node, [style, offRebind, row, error, errorCopyButton(startupError), announcer].filter(Boolean));
+      else node.replaceChildren.apply(node, [style, offRebind, row, announcer].filter(Boolean));
     }
     applyLayoutAnnouncement(announcer, announcement);
     var restoreKey = restoreSwitchFocus ? "acp-layout-switch" : focused;
@@ -7694,6 +7986,8 @@ function acpTurnPickerFactory() {
     if (!value) state.collapsedAgentRosters?.delete(node);
     if (state.openByNode) state.openByNode.set(node, value);
     if (!workbenchCopy) state.councilOpen = value;
+    var rebindEntry = node.querySelector?.("[data-acp-rebind-entry]");
+    if (rebindEntry) rebindEntry.hidden = !value;
     scheduleProjectConfigRefresh();
     var listener = state.openListeners && state.openListeners.get(node);
     if (typeof listener === "function") { try { listener(value); } catch (err) { } }
@@ -8799,7 +9093,7 @@ function acpTurnPickerFactory() {
     // workspace field loses focus before replacing it. Explicit selection
     // changes still render immediately to update dependent controls.
     var editingPickerControl = focused && (String(activeControl.tagName).toLowerCase() === "select" ||
-      /:(workspace|output)-path$/.test(focused));
+      /:(workspace|output|checkout)-path$/.test(focused));
     if (!forceFocusedModel && editingPickerControl) {
       if (!activeControl.__acpDeferredRender) {
         activeControl.__acpDeferredRender = true;
@@ -12993,6 +13287,7 @@ function acpTurnPickerFactory() {
     // right; expanded header already has it inside summary.
     var searchRoot = node;
     var scroller = null;
+    var rebind = rebindPanel(key, state, details.open);
     if (layout === "ledger") {
       var grantedListWrites = accessState === "active" && granted && Array.isArray(granted.agents)
         ? granted.agents.filter(function (agent) { return agent.targetMode === "isolated-worktree" || agent.targetMode === "current-branch"; }).length
@@ -13100,14 +13395,15 @@ function acpTurnPickerFactory() {
         diffGroup: diffGroup,
         startupGroup: startupGroup
       });
-      node.replaceChildren(style, ledgerView, announcer);
+      node.replaceChildren.apply(node, [style, rebind, ledgerView, announcer].filter(Boolean));
       scroller = ledgerView.querySelector?.("[data-acp-ledger-scroll]") || ledgerView;
       searchRoot = ledgerView;
     } else {
       if (details.open && classicHeader) {
-        node.replaceChildren(style, classicSummaryActions, details, openPanel, announcer);
-      } else if (details.open || !workbenchAction) node.replaceChildren(style, details, openPanel, announcer);
-      else node.replaceChildren(style, details, openPanel, workbenchAction, announcer);
+        node.replaceChildren.apply(node, [style, rebind, classicSummaryActions, details, openPanel, announcer].filter(Boolean));
+      } else if (details.open || !workbenchAction)
+        node.replaceChildren.apply(node, [style, rebind, details, openPanel, announcer].filter(Boolean));
+      else node.replaceChildren.apply(node, [style, rebind, details, openPanel, workbenchAction, announcer].filter(Boolean));
       scroller = workbenchScroller || details;
       searchRoot = details;
     }
@@ -13251,6 +13547,10 @@ function acpTurnPickerFactory() {
     if (prior && prior.key === key) return prior.wrapped;
     var wrapped = async function () {
       var sendStartedAt = Date.now();
+      var rebinding = typeof key === "string" ? taskDrafts.get(key) : null;
+      if (rebinding?.rebind?.pending)
+        throw new Error("The checkout rebind is still in progress. Your prompt was not submitted; Send again when it finishes.");
+      if (rebinding?.rebind?.done) rebinding.rebind = null;
       if (!acpIsEnabled(key)) {
         var startupHost = bridge();
         if (startupHost && typeof startupHost.syncAcpEnabled === "function") {
@@ -13305,6 +13605,11 @@ function acpTurnPickerFactory() {
       state.autoApproval.observationSeq = (state.autoApproval.observationSeq || 0) + 1;
       try {
       assertSendOrderingCurrent();
+      if (checkoutMissing(state) && (state.selected.size || hasMainRoles(state))) {
+        var stillMissing = await waitPreflight(missingCheckoutSendError(key, state));
+        assertSendOrderingCurrent();
+        if (stillMissing) throw stillMissing;
+      }
       if (state.optionalRoleSettingsPromise && state.presetSettingsPromise === state.optionalRoleSettingsPromise) {
         state.presetSettingsSeq = (state.presetSettingsSeq || 0) + 1;
         state.presetSettingsPromise = null; state.optionalRoleSettingsPromise = null;
@@ -13425,9 +13730,16 @@ function acpTurnPickerFactory() {
       state.preparingCouncil = hasCouncilSelection;
       state.inFlight += 1;
       preflightActive = false;
+      } catch (preflightError) {
+        if (state.preSubmitFlight === preSubmitToken && rebindEligible(state)) {
+          var preflightMissing = await missingCheckoutSendError(key, state);
+          if (preflightMissing) throw preflightMissing;
+        }
+        throw preflightError;
       } finally { if (state.preSubmitFlight === preSubmitToken) state.preSubmitFlight = null; }
       var intentId = null;
       var openCodeSendChecks = new Map();
+      var nativeSubmitStarted = false;
       function recheckOpenCodeForSend(modelIds) {
         var key = JSON.stringify(modelIds.slice().sort());
         if (!openCodeSendChecks.has(key)) {
@@ -13900,10 +14212,14 @@ function acpTurnPickerFactory() {
         Array.from(state.nodes).some(function (node) { return node.isConnected && node.hasAttribute?.("data-codex-acp-workbench"); })
         ? state.workbenchDraftId : null;
       var submitStartedAt = Date.now();
+      nativeSubmitStarted = true;
       try { result = await submit.apply(this, arguments); }
       catch (error) {
+        var submitMissing = rebindEligible(state) && await confirmCheckoutMissing(state);
         if (submissionGeneration === state.submissionGeneration) {
-          state.note = "Prompt submission failed; no ACP grant was created. Your model and effort choices remain selected.";
+          state.note = submitMissing
+            ? "Prompt submission failed; no ACP grant was created. This chat's checkout folder was not found. Use Rebind checkout, then Send again."
+            : "Prompt submission failed; no ACP grant was created. Your model and effort choices remain selected.";
           state.noteTone = "error";
           render(key);
         }
@@ -14297,6 +14613,10 @@ function acpTurnPickerFactory() {
       render(key);
       return result;
       } catch (error) {
+        if (!nativeSubmitStarted && submissionGeneration === state.submissionGeneration && rebindEligible(state)) {
+          var prepareMissing = await missingCheckoutSendError(key, state);
+          if (prepareMissing) throw prepareMissing;
+        }
         if (result && typeof result.threadId === "string" && state.pendingFirstSendTarget && intentId !== null) {
           state.note = "Prompt sent, but ACP access could not be confirmed. Send a new prompt to retry the council selection.";
           state.noteTone = "error"; renderSubmissionNote();
@@ -14343,12 +14663,50 @@ function acpTurnPickerFactory() {
     wrappers.set(submit, { key: key, wrapped: wrapped });
     return wrapped;
   }
+  // A chat that moves to another checkout drops everything bound to the old one.
+  function resetForProjectChange(key, taskId, state, projectRoot, removedHomeProject, confirmedProjectless) {
+    if (!taskId && state.workbenchDraftId) {
+      clearDraftWorkbenchId(state);
+    }
+    if ((removedHomeProject || confirmedProjectless) && typeof state.cancelCouncilLoad === "function") state.cancelCouncilLoad();
+    state.councilLoadInvalidated = true; state.councilStartupPending = false;
+    state.councilPresenceSeq = (state.councilPresenceSeq || 0) + 1;
+    state.councilPresenceRoot = null; state.councilPresence = null; state.councilPresenceError = false;
+    state.branchSeq = (state.branchSeq || 0) + 1; state.branchRoot = null; state.branchStatus = null;
+    state.branchStale = false; state.branchLookupPending = false; state.projectBranch = null; state.projectGitCheckout = false;
+    if (state.projectRoot !== null) state.pendingCustomRoleSettings = false;
+    state.presetSettingsSeq = (state.presetSettingsSeq || 0) + 1;
+    state.presetSettingsPromise = null; state.optionalRoleSettingsPromise = null; clearRoleSettingsError(state);
+    state.projectWriteDefaults = null; state.projectWriteRoot = null;
+    state.projectRoleSeats = null; state.projectRoleRoot = null;
+    state.projectCouncilSignature = null; state.councilLoadWarnings = null;
+    state.turnPolicy = null; state.councilPreferences = null;
+    state.roleParallelCounts = null; state.councilSelectionScope = "task"; state.taskCouncilPreferences = null;
+    state.projectWriteOverrides = new Set();
+    if (state.nativeWrites) state.nativeWrites.clear();
+    if (state.toolNetworkDisabled) state.toolNetworkDisabled.clear();
+    if (state.deepSeekTeamworkChoices.size) state.trustedHostEpoch += 1;
+    state.deepSeekTeamworkChoices.clear();
+    if (state.writerTargets) state.writerTargets.clear();
+    if (state.outputFolders) state.outputFolders.clear();
+    if (state.writePreferences) state.writePreferences.clear();
+    if (state.trustedHostChoices && state.trustedHostChoices.size) {
+      state.trustedHostChoices.clear();
+      state.trustedHostEpoch += 1;
+    }
+    if (removedHomeProject) {
+      state.selected.clear(); state.configs.clear(); state.startupRestore = null;
+      state.blockHomeAdoption = true; state.armedAt = 0; state.councilResetEpoch += 1;
+      state.note = ""; state.noteTone = "neutral";
+    }
+    state.projectRoot = projectRoot;
+  }
   function Entry(props) {
     if (!props || typeof props.jsx !== "function" || typeof props.submitKey !== "function") return null;
     var taskId = typeof props.taskId === "string" && props.taskId ? props.taskId : null;
     var key = taskId || NEW_CHAT_DRAFT_KEY;
     var confirmedProjectless = taskId !== null && props.projectScope === "projectless";
-    var projectRoot = !confirmedProjectless && props.projectScope !== "pending" &&
+    var reportedRoot = !confirmedProjectless && props.projectScope !== "pending" &&
       typeof props.projectRoot === "string" && props.projectRoot.charAt(0) === "/" &&
       props.projectRoot.length <= 4096 && !/[\0\r\n]/.test(props.projectRoot) ? props.projectRoot : null;
     var mounted = null;
@@ -14374,6 +14732,7 @@ function acpTurnPickerFactory() {
         scheduleInventoryRefresh();
         return;
       }
+      var projectRoot = reboundRoot(taskId, reportedRoot);
       // A missing CWD during hydration does not clear a known project. An
       // explicit projectless scope clears even a previously cached project root.
       var removedHomeProject = taskId === null && projectRoot === null && state.projectRoot !== null;
@@ -14389,45 +14748,12 @@ function acpTurnPickerFactory() {
       }
       var projectChanged = foreignSavedProject ||
         state.projectRoot !== projectRoot && (projectRoot !== null || taskId === null || confirmedProjectless);
-      if (projectChanged) {
-        if (!taskId && state.workbenchDraftId) {
-          clearDraftWorkbenchId(state);
-        }
-        if ((removedHomeProject || confirmedProjectless) && typeof state.cancelCouncilLoad === "function") state.cancelCouncilLoad();
-        state.councilLoadInvalidated = true; state.councilStartupPending = false;
-        state.councilPresenceSeq = (state.councilPresenceSeq || 0) + 1;
-        state.councilPresenceRoot = null; state.councilPresence = null; state.councilPresenceError = false;
-        state.branchSeq = (state.branchSeq || 0) + 1; state.branchRoot = null; state.branchStatus = null;
-        state.branchStale = false; state.branchLookupPending = false; state.projectBranch = null; state.projectGitCheckout = false;
-        if (state.projectRoot !== null) state.pendingCustomRoleSettings = false;
-        state.presetSettingsSeq = (state.presetSettingsSeq || 0) + 1;
-        state.presetSettingsPromise = null; state.optionalRoleSettingsPromise = null; clearRoleSettingsError(state);
-        state.projectWriteDefaults = null; state.projectWriteRoot = null;
-        state.projectRoleSeats = null; state.projectRoleRoot = null;
-        state.projectCouncilSignature = null; state.councilLoadWarnings = null;
-        state.turnPolicy = null; state.councilPreferences = null;
-        state.roleParallelCounts = null; state.councilSelectionScope = "task"; state.taskCouncilPreferences = null;
-        state.projectWriteOverrides = new Set();
-        if (state.nativeWrites) state.nativeWrites.clear();
-        if (state.toolNetworkDisabled) state.toolNetworkDisabled.clear();
-        if (state.deepSeekTeamworkChoices.size) state.trustedHostEpoch += 1;
-        state.deepSeekTeamworkChoices.clear();
-        if (state.writerTargets) state.writerTargets.clear();
-        if (state.outputFolders) state.outputFolders.clear();
-        if (state.writePreferences) state.writePreferences.clear();
-        if (state.trustedHostChoices && state.trustedHostChoices.size) {
-          state.trustedHostChoices.clear();
-          state.trustedHostEpoch += 1;
-        }
-        if (removedHomeProject) {
-          state.selected.clear(); state.configs.clear(); state.startupRestore = null;
-          state.blockHomeAdoption = true; state.armedAt = 0; state.councilResetEpoch += 1;
-          state.note = ""; state.noteTone = "neutral";
-        }
-        state.projectRoot = projectRoot;
-      }
+      if (projectChanged) resetForProjectChange(key, taskId, state, projectRoot, removedHomeProject, confirmedProjectless);
       if ((projectRoot !== null || taskId === null || confirmedProjectless) && bridge() && typeof bridge().setAgentProjectRoot === 'function')
         bridge().setAgentProjectRoot(projectRoot);
+      // Only a saved local project chat can be rebound; remote and projectless cannot.
+      if (taskId && props.projectScope === "project" && projectRoot !== null) state.localProjectChat = true;
+      else if (props.projectScope !== "project" && props.projectScope !== "pending") state.localProjectChat = false;
       var drawn = renderedKeys.get(node);
       state.projectContextPending = !confirmedProjectless && projectRoot === null &&
         (state.projectRoot !== null || !!state.savedProjectScope || props.projectScope === "project" || props.projectScope === "pending");
@@ -14438,7 +14764,7 @@ function acpTurnPickerFactory() {
       if (taskId) state.composerNodes.add(node);
       else homeNodes.add(node);
       if (projectRoot !== null) checkProjectBranch(key, false);
-      if (acpIsEnabled(key) && projectRoot !== null) checkProjectCouncilPresence(key, false);
+      if (projectRoot !== null && (acpIsEnabled(key) || rebindEligible(state))) checkProjectCouncilPresence(key, false);
       if (!initialized) {
         // A node that was already drawing this picker under another key has the
         // catalog; re-fetching it only makes the accordion flicker.
