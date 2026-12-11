@@ -9,16 +9,21 @@ const vm = require("node:vm");
 const { applyAppsFetchRoutePatch, APPS_CHANNEL_URL } = require("./apps-fetch-route.js");
 const { createDesktopAppsControl } = require("./apps-control.js");
 
-// A minimal stand-in for the request entry point: the dictation check comes first and
-// any other URL is refused.
+const { applyHostBridge, hostRouteRegistrationSource, HOST_REQUEST_TYPE, HOST_RESPONSE_TYPE } =
+  require("../../scripts/patches/lib/rspack-host-bridge.js");
+
+// A minimal stand-in for the signed window message handler that owns the bridge.
 const bundle = `"use strict";
-class Manager {
-  constructor(options){this.options=options}
-  async handleRequest(webContents,request){if("/codex/dictation-stream-connect-info"===request.url)return void await this.handleDictationStreamConnectInfoRequest(webContents,request);throw Error("unsupported route")}
-  async handleDictationStreamConnectInfoRequest(webContents,request){return this.options.chunkedMessageSender.sendInlineMessageForView(webContents,{type:"fetch-response",responseType:"success",requestId:request.requestId,status:200})}
+class Manager{
+  globalState;chunkedMessageSender;
+  constructor(sender){this.chunkedMessageSender=sender}
+  async handleMessage(webContents,message){switch(message.type){case"log-message":break;default:throw Error("unsupported message")}}
 }
 module.exports = { Manager };
 `;
+
+const request = (requestId, body, url = APPS_CHANNEL_URL) =>
+  ({ type: HOST_REQUEST_TYPE, requestId, method: "POST", url, body });
 
 // Runs a patched source with a fake main-process runtime whose store is `serve`.
 function load(source, serve) {
@@ -31,7 +36,11 @@ function load(source, serve) {
     },
   };
   vm.runInNewContext(source, sandbox);
-  return sandbox.module.exports.Manager;
+  const sent = [];
+  const manager = new sandbox.module.exports.Manager({
+    sendInlineMessageForView: (webContents, message) => sent.push({ webContents, message }),
+  });
+  return { manager, sent };
 }
 
 test("the Apps route is added once, and a second application changes nothing", () => {
@@ -40,71 +49,68 @@ test("the Apps route is added once, and a second application changes nothing", (
   assert.equal(applyAppsFetchRoutePatch(once), once);
 });
 
-test("the injected route answers an Apps request from the main store through the view sender", async () => {
+test("the registered route answers the sending view from the main store", async () => {
   const served = [];
-  const Manager = load(applyAppsFetchRoutePatch(bundle), body => {
+  const { manager, sent } = load(applyAppsFetchRoutePatch(bundle), body => {
     served.push(body);
     return { status: "kept", record: null };
   });
-  const sent = [];
-  const manager = new Manager({ chunkedMessageSender: { sendInlineMessageForView: (webContents, message) => {
-    sent.push({ webContents, message });
-  } } });
-  await manager.handleRequest("view-1", { url: APPS_CHANNEL_URL, requestId: "r1", body: JSON.stringify({ op: "get", task: null }) });
+  await manager.handleMessage("view-1", request("r1", JSON.stringify({ op: "get", task: null })));
   // The body is parsed inside the sandbox, so compare its serialized form.
   assert.equal(JSON.stringify(served), JSON.stringify([{ op: "get", task: null }]));
   assert.equal(sent.length, 1);
   assert.equal(sent[0].webContents, "view-1");
-  assert.equal(sent[0].message.type, "fetch-response");
+  assert.equal(sent[0].message.type, HOST_RESPONSE_TYPE);
   assert.equal(sent[0].message.responseType, "success");
   assert.equal(sent[0].message.requestId, "r1");
-  assert.equal(sent[0].message.status, 200);
   assert.deepEqual(JSON.parse(sent[0].message.bodyJsonString), { status: "kept", record: null });
 });
 
-test("a refused Apps request answers with an error, and other routes are unchanged", async () => {
-  const Manager = load(applyAppsFetchRoutePatch(bundle), () => {
+test("refused, malformed and unregistered requests never reach the store as successes", async () => {
+  let calls = 0;
+  const { manager, sent } = load(applyAppsFetchRoutePatch(bundle), () => {
+    calls += 1;
     throw Error("Invalid Desktop Apps request.");
   });
-  const sent = [];
-  const manager = new Manager({ chunkedMessageSender: { sendInlineMessageForView: (webContents, message) => sent.push(message) } });
-  await manager.handleRequest("view-1", { url: APPS_CHANNEL_URL, requestId: "r2", body: "not json" });
-  assert.equal(sent[0].type, "fetch-response");
-  assert.equal(sent[0].responseType, "error");
-  assert.equal(sent[0].status, 500);
-  assert.equal(sent[0].requestId, "r2");
-  await manager.handleRequest("view-1", { url: "/codex/dictation-stream-connect-info", requestId: "r3" });
-  assert.equal(sent[1].requestId, "r3");
-  assert.equal(sent[1].responseType, "success");
-  await assert.rejects(manager.handleRequest("view-1", { url: "/other", requestId: "r4" }), /unsupported route/);
+  await manager.handleMessage("view-1", request("r2", "{}"));
+  await manager.handleMessage("view-1", request("r3", "not json"));
+  await manager.handleMessage("view-1", request("r4", "{}", `${APPS_CHANNEL_URL}-other`));
+  await manager.handleMessage("view-1", request("r5", "{}", "https://example.invalid/codex-linux-desktop-apps"));
+  await manager.handleMessage("view-1", request("x".repeat(129), "{}"));
+  assert.deepEqual(sent.map(entry => [entry.message.requestId, entry.message.status]),
+    [["r2", 500], ["r3", 400], ["r4", 404], ["r5", 400]]);
+  assert.equal(calls, 1);
+  await assert.rejects(manager.handleMessage("view-1", { type: "other" }), /unsupported message/);
 });
 
-test("another feature's route statement in front of the dictation check does not block the Apps route", async () => {
-  const other = bundle.replace('if("/codex/dictation-stream-connect-info"',
-    '/*codex-linux-read-aloud-route*/if("/codex/read-aloud"===request.url)return void await this.handleDictationStreamConnectInfoRequest(webContents,request);if("/codex/dictation-stream-connect-info"');
+test("the route shares a bridge another feature installed", async () => {
+  const other = applyHostBridge(bundle) +
+    hostRouteRegistrationSource({ "linux-other": { global: "__other", action: "read" } });
   const patched = applyAppsFetchRoutePatch(other);
   assert.notEqual(patched, other);
-  const Manager = load(patched, () => ({ status: "kept", record: null }));
-  const sent = [];
-  const manager = new Manager({ chunkedMessageSender: { sendInlineMessageForView: (webContents, message) => sent.push(message) } });
-  await manager.handleRequest("view-1", { url: APPS_CHANNEL_URL, requestId: "r5", body: "{}" });
-  assert.equal(sent[0].requestId, "r5");
-  assert.equal(sent[0].responseType, "success");
+  assert.equal(patched.split("async function codexLinuxHostBridge(").length, 2);
+  const { manager, sent } = load(patched, () => ({ status: "kept", record: null }));
+  await manager.handleMessage("view-1", request("r6", "{}"));
+  assert.equal(sent[0].message.responseType, "success");
 });
 
-test("a source without a unique request entry or response sender is left unchanged", () => {
-  const twoEntries = bundle + bundle.replace('"use strict";', "");
-  assert.equal(applyAppsFetchRoutePatch(twoEntries), twoEntries);
-  const noSender = bundle.replace("sendInlineMessageForView(webContents,{type", "sendInlineMessageForView(other,{type");
-  assert.equal(applyAppsFetchRoutePatch(noSender), noSender);
-  assert.equal(applyAppsFetchRoutePatch("module.exports = {};"), "module.exports = {};");
+test("an unproved handler or a partial patch is left unchanged", () => {
+  const patched = applyAppsFetchRoutePatch(bundle);
+  for (const source of [
+    "module.exports = {};",
+    bundle + bundle.replace('"use strict";', ""),
+    bundle.replace("globalState;chunkedMessageSender;", "globalState;"),
+    patched.replace('if(action!=="serve")', 'if(action!=="put")'),
+  ]) {
+    assert.equal(applyAppsFetchRoutePatch(source), source);
+  }
 });
 
 test("the renderer posts to the URL the main route answers", () => {
   assert.ok(createDesktopAppsControl.toString().includes(`"${APPS_CHANNEL_URL}"`));
 });
 
-test("the real Apps fetch route stores a renderer choice through main-runtime", async () => {
+test("the real Apps route stores a renderer choice through main-runtime", async () => {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "apps-route-"));
   const featureDir = path.join(root, ".codex-linux", "features");
   fs.mkdirSync(featureDir, { recursive: true });
@@ -123,9 +129,8 @@ test("the real Apps fetch route stores a renderer choice through main-runtime", 
     const source = applyAppsFetchRoutePatch(bundle);
     const sandbox = { module: { exports: {} }, exports: {}, process, require, console };
     vm.runInNewContext(source, sandbox, { filename: "apps-production-route.js" });
-    const Manager = sandbox.module.exports.Manager;
     const sent = [];
-    const manager = new Manager({ chunkedMessageSender: { sendInlineMessageForView: (_view, message) => { sent.push(message); } } });
+    const manager = new sandbox.module.exports.Manager({ sendInlineMessageForView: (_view, message) => { sent.push(message); } });
     const values = new Map();
     const storage = {
       get length() { return values.size; },
@@ -134,11 +139,7 @@ test("the real Apps fetch route stores a renderer choice through main-runtime", 
       setItem: (key, value) => values.set(key, String(value)),
     };
     const renderer = createDesktopAppsControl({ storage, document: null, channel: async body => {
-      const payload = { type: "fetch", hostId: "local", requestId: "bridge-1", method: "POST", url: APPS_CHANNEL_URL, body: JSON.stringify(body) };
-      assert.equal(payload.type, "fetch");
-      assert.equal(payload.hostId, "local");
-      assert.equal(payload.method, "POST");
-      await manager.handleRequest("view-1", payload);
+      await manager.handleMessage("view-1", request("bridge-1", JSON.stringify(body)));
       const message = sent.at(-1);
       if (message?.responseType !== "success") throw Error("Apps route failed");
       return JSON.parse(message.bodyJsonString);
@@ -148,7 +149,7 @@ test("the real Apps fetch route stores a renderer choice through main-runtime", 
     const main = require(runtimeFile).getRuntime();
     assert.equal(main.appsControl.desired("example-task"), false);
     assert.equal(JSON.parse(storage.getItem("codex-linux-desktop-apps-v1:thread:example-task")).delivered, true);
-    assert.equal(sent[0].type, "fetch-response");
+    assert.equal(sent[0].type, HOST_RESPONSE_TYPE);
     assert.equal(sent[0].requestId, "bridge-1");
   } finally {
     if (previousApp === undefined) delete process.env.CODEX_LINUX_APP_DIR;

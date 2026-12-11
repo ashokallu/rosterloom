@@ -17,6 +17,14 @@ const {
   findReactWebviewModuleId,
 } = require("./renderer-ui.js");
 const { patchBreaksJavaScriptSyntax } = require("../../scripts/patches/lib/javascript-syntax.js");
+const {
+  transportModule, consumerModule, hostMessageEntry, transportChunk,
+} = require("../../tests/fixtures/rspack-ipc-request.cjs");
+// The renderer transport chunk that carries the host request bridge, and the
+// entry chunk that defines the signed host-message singleton.
+const transportAsset = () => transportChunk(897228, transportModule(), consumerModule());
+const entryAsset = (assetsDir) => fs.writeFileSync(
+  path.join(path.basename(assetsDir) === "async" ? path.dirname(assetsDir) : assetsDir, "entry.js"), hostMessageEntry());
 
 // Chunks shaped like the upstream webview bundle: a request module that carries the notification
 // tap, and a chat tool-renderer registry that the retired chat-card patch used to rewrite.
@@ -58,9 +66,12 @@ test("applyTaskListWebviewUiPatch taps host notifications and leaves chat tool c
     fs.mkdirSync(asyncDir, { recursive: true });
     fs.writeFileSync(path.join(asyncDir, "10.js"), REQUEST_CHUNK, "utf8");
     fs.writeFileSync(path.join(asyncDir, "30.js"), TOOL_REGISTRY_CHUNK, "utf8");
+    fs.writeFileSync(path.join(asyncDir, "3.js"), transportAsset(), "utf8");
+    entryAsset(asyncDir);
 
     const first = applyTaskListWebviewUiPatch(root);
-    assert.equal(first.changed, 1);
+    // The notification tap and the host request bridge on the transport chunk.
+    assert.equal(first.changed, 2);
     assert.equal(first.tapChanged, 1);
     assert.equal(first.assetName, "async/10.js");
     assert.equal(fs.readFileSync(path.join(asyncDir, "30.js"), "utf8"), TOOL_REGISTRY_CHUNK,
@@ -83,6 +94,8 @@ test("applyTaskListWebviewUiPatch writes nothing when two webview chunks carry t
     const duplicate = wrapChunk(40, 'Other(e){if("mcp-notification"===e.type)return void(t=>{return t})(e)}');
     fs.writeFileSync(path.join(asyncDir, "10.js"), REQUEST_CHUNK, "utf8");
     fs.writeFileSync(path.join(asyncDir, "40.js"), duplicate, "utf8");
+    fs.writeFileSync(path.join(asyncDir, "3.js"), transportAsset());
+    entryAsset(asyncDir);
 
     const refused = applyTaskListWebviewUiPatch(root);
     assert.equal(refused.changed, 0);
@@ -91,7 +104,7 @@ test("applyTaskListWebviewUiPatch writes nothing when two webview chunks carry t
     assert.equal(fs.readFileSync(path.join(asyncDir, "40.js"), "utf8"), duplicate);
 
     fs.rmSync(path.join(asyncDir, "40.js"));
-    assert.equal(applyTaskListWebviewUiPatch(root).changed, 1);
+    assert.equal(applyTaskListWebviewUiPatch(root).changed, 2);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -108,14 +121,18 @@ test("renderer-ui descriptors keep the notification tap and the Tasks-panel head
   assert.ok(rendererDescriptors[1].order > rendererDescriptors[0].order);
 });
 
+// The current package keeps the conversation creation function and the submit
+// handler in one module: the handler's startWithoutFirstTurn guard names the
+// creation function, and the handler awaits it once with every argument.
 const DRAFT_SUBMIT_CHUNK = [
   "export const __rspack_esm_ids=[11];export const __webpack_modules__={abc(e,t,n){",
-  "let create=async(k,o,options,account)=>{let target={threadCreationHostId:o.host},a=null,b=null,result;",
+  "let create=async(k,o,options,account,extra)=>{let target={threadCreationHostId:o.host},a=null,b=null,result;",
   "return open({artifactChatSubmitDiagnostics:o.artifactChatSubmitDiagnostics,",
   "afterConversationCreated:null==a||null==b?void 0:e=>{result=prepare(a,resolve(e,b,target.threadCreationHostId))},",
   "onMessageAdded:null});};",
-  "globalThis.submit={handleSubmitLocal:async(o)=>{let result,key=null,current=()=>!0;if(o.startWithoutFirstTurn)return create(o.backgroundThread?.clientThreadId,o);",
-  "switch(o.kind){case void 0:result=await create(o.backgroundThread?.clientThreadId??key,o,void 0,{isCurrentAccount:current})}return result}};}};",
+  "globalThis.submit={handleSubmitLocal:async(o,l,signal,{backgroundSubmitTabs:c}={})=>{var h,g;let D={context:o,featureOverrides:null};",
+  "if(D.context.startWithoutFirstTurn)return h=D.context,g=D.featureOverrides,create(client(h),h,g,o,void 0);",
+  "let result;switch(o.kind){case void 0:result=await create(o.backgroundThread?.clientThreadId??null,o,null,void 0,{isCurrentAccount:current})}return result}};}};",
 ].join("");
 
 test("the draft Reminders launcher loads beside the ACP composer without the chat toolbar", t => {
@@ -127,10 +144,12 @@ test("the draft Reminders launcher loads beside the ACP composer without the cha
   const unrelated = path.join(assets, "unrelated.js");
   const submit = path.join(assets, "native-submit.js");
   fs.writeFileSync(path.join(assets, "10.js"), REQUEST_CHUNK);
+  fs.writeFileSync(path.join(assets, "3.js"), transportAsset());
+  entryAsset(assets);
   fs.writeFileSync(submit, DRAFT_SUBMIT_CHUNK);
   fs.writeFileSync(composer, "/*codexLinuxAcpTurnPickerV1*/void 0;");
   fs.writeFileSync(unrelated, "void 1;");
-  assert.deepEqual(applyTaskListDraftLauncherPatch(root), { matched: 1, changed: 2 });
+  assert.deepEqual(applyTaskListDraftLauncherPatch(root), { matched: 1, changed: 3 });
   assert.deepEqual(applyTaskListDraftLauncherPatch(root), { matched: 1, changed: 0 });
   const scope = {};
   vm.runInNewContext(fs.readFileSync(composer, "utf8"), scope);
@@ -150,8 +169,10 @@ test("the draft reminder handoff blocks first Send until the exact new chat is s
   assert.equal(patchDraftReminderFirstSend(patched, {}), null);
   // The transfer is positional: a submit arm that leaves any creation parameter
   // unfilled, or fills them differently, must not be guessed at.
-  for (const drifted of [DRAFT_SUBMIT_CHUNK.replace(",o,void 0,{isCurrentAccount:current})}", ",o)}"),
-    DRAFT_SUBMIT_CHUNK.replace("(k,o,options,account)=>", "(k,o,options,account,extra)=>")]) {
+  for (const drifted of [DRAFT_SUBMIT_CHUNK.replace(",null,void 0,{isCurrentAccount:current})}", ",null)}"),
+    DRAFT_SUBMIT_CHUNK.replace("(k,o,options,account,extra)=>", "(k,o,options,account,extra,more)=>"),
+    DRAFT_SUBMIT_CHUNK.replace("if(D.context.startWithoutFirstTurn)return h=D.context,g=D.featureOverrides,create(", "if(D.context.startWithoutFirstTurn)return h=D.context,g=D.featureOverrides,other("),
+    DRAFT_SUBMIT_CHUNK.replace("target.threadCreationHostId))},", "target.otherHostId))},")]) {
     assert.notEqual(drifted, DRAFT_SUBMIT_CHUNK);
     assert.equal(patchDraftReminderFirstSend(drifted, requestSpec), null);
   }
@@ -170,6 +191,8 @@ test("the draft reminder handoff blocks first Send until the exact new chat is s
   const rootScope = { profile: "test-profile", rootTask: "new-chat" };
   const live = () => {};
   const scope = {
+    client: context => context.backgroundThread?.clientThreadId,
+    current: () => true,
     __codexLinuxLiveTaskListDraftV1: draft,
     __codexLinuxLiveTaskListHostRequestV1: async (route, { params }) => {
       assert.equal(params.threadId, rootScope.rootTask);
@@ -336,21 +359,20 @@ test("the installed Codex Desktop webview changes only the notification-tap chun
 });
 
 test("Neon failed notification tap leaves a staged IPC request chunk byte-identical", t => {
-  const { ipcChunk } = require("../../tests/fixtures/rspack-ipc-request.cjs");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "task-list-ipc-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const assets = path.join(root, "webview", "assets");
   fs.mkdirSync(assets, { recursive: true });
   const request = path.join(assets, "ipc.js");
-  fs.writeFileSync(request, ipcChunk);
+  fs.writeFileSync(request, transportAsset());
+  entryAsset(assets);
   const result = applyTaskListWebviewUiPatch(root);
   assert.equal(result.changed, 0);
   assert.match(result.reason, /notification tap asset missing/);
-  assert.equal(fs.readFileSync(request, "utf8"), ipcChunk);
+  assert.equal(fs.readFileSync(request, "utf8"), transportAsset());
 });
 
 test("Terra F-001 counts an adapter-only task-list repair in the archive repack decision", t => {
-  const { ipcChunk } = require("../../tests/fixtures/rspack-ipc-request.cjs");
   const { findCodexRequestWebviewAsset } = require("../../scripts/patches/lib/assets.js");
   const { applyExtractedAppPatchDescriptors } = require("../../scripts/patches/engine.js");
   const { createPatchReport, enabledFeatureFailuresFromReport, reportHasPatchChanges } =
@@ -360,7 +382,8 @@ test("Terra F-001 counts an adapter-only task-list repair in the archive repack 
   const assets = path.join(root, "webview", "assets");
   fs.mkdirSync(assets, { recursive: true });
   const request = path.join(assets, "ipc.js");
-  fs.writeFileSync(request, ipcChunk);
+  fs.writeFileSync(request, transportAsset());
+  entryAsset(assets);
   const descriptor = rendererDescriptors.find(item => item.id === "live-task-list-renderer-ui");
   let patch;
   const run = () => {
@@ -379,7 +402,7 @@ test("Terra F-001 counts an adapter-only task-list repair in the archive repack 
   assert.equal(refused.patches[0].status, "skipped-optional");
   assert.equal(enabledFeatureFailuresFromReport(refused).length, 1);
   assert.equal(reportHasPatchChanges(refused), false);
-  assert.equal(fs.readFileSync(request, "utf8"), ipcChunk);
+  assert.equal(fs.readFileSync(request, "utf8"), transportAsset());
 
   const notify = path.join(assets, "notify.js");
   const upstreamTap = 'function notify(e){if("mcp-notification"===e.type)return void(t=>{globalThis.fixture=t})(e)}';
@@ -404,7 +427,6 @@ test("Terra F-001 counts an adapter-only task-list repair in the archive repack 
 });
 
 test("Neon guarded toolbar and draft handoff share one transaction and verify the repeat", t => {
-  const { ipcChunk } = require("../../tests/fixtures/rspack-ipc-request.cjs");
   const { applyExtractedAppPatchDescriptors } = require("../../scripts/patches/engine.js");
   const { createPatchReport, enabledFeatureFailuresFromReport } = require("../../scripts/lib/patch-report.js");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "task-list-transaction-"));
@@ -420,9 +442,10 @@ test("Neon guarded toolbar and draft handoff share one transaction and verify th
   const header = "export const __rspack_esm_id=18;export const __webpack_modules__={Header(e,t,n){" +
     'const React=n("FixtureReact");function hooks(){React.useEffect();React.useState();React.useRef()}' +
     toolbarSource + "}};";
-  const files = { "ipc.js": ipcChunk, "header.js": header,
+  const files = { "ipc.js": transportAsset(), "header.js": header,
     "composer.js": "/*codexLinuxAcpTurnPickerV1*/let composer=1;" };
   for (const [name, source] of Object.entries(files)) fs.writeFileSync(path.join(assets, name), source);
+  entryAsset(assets);
   const toolbar = rendererDescriptors.find(item => item.id === "live-task-list-toolbar");
   const run = () => {
     const report = createPatchReport();

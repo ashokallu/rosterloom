@@ -15,7 +15,7 @@ const featureDir = __dirname;
 const repoDir = path.resolve(featureDir, "../..");
 const patchPath = path.join(featureDir, "codex-0.171.0.patch");
 const candidateVersion = "codex-cli 0.171.0";
-const upstreamVersion = "codex-cli 0.176.0-alpha.10";
+const upstreamVersion = "codex-cli 0.177.0-alpha.2.1";
 
 function run(command, args, options = {}) {
   return spawnSync(command, args, { encoding: "utf8", ...options });
@@ -299,6 +299,7 @@ for (const [name,fixtureUpstreamVersion,fixtureCandidateVersion] of [
   ["superseded 26.1016 upstream", "codex-cli 0.163.0-alpha.11", "codex-cli 0.171.0"],
   ["superseded 26.1021 upstream", "codex-cli 0.164.0-alpha.11.1", "codex-cli 0.171.0"],
   ["previous signed upstream", "codex-cli 0.166.0-alpha.6", "codex-cli 0.171.0"],
+  ["superseded 26.1204 upstream", "codex-cli 0.176.0-alpha.10", "codex-cli 0.171.0"],
   ["superseded signed upstream", "codex-cli 0.167.0-alpha.4.1", candidateVersion],
   ["previous candidate", upstreamVersion, "codex-cli 0.166.0-alpha.6"],
   ["wrong candidate", upstreamVersion, "codex-cli 0.159.2"],

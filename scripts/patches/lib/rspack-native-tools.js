@@ -28,8 +28,9 @@ function consumeAwaitingWrapper(step, block) {
     `\\(0,${ID}\\.${ID}\\)\\(${escape(scope)},\\k<owner>,"codex_artifacts","tool_call_started",\\k<facts>\\);`);
   if (!started) return false;
   const { outcome, handled, owner } = started.groups;
-  return Boolean(step(`try\\{return ${escape(handled)}=await ${invoke}\\((?<result>${ID})=>` +
-      `\\{${escape(outcome)}=\\k<result>\\.success\\?"succeeded":"failed"\\},${escape(owner)}\\)\\}` +
+  return Boolean(step(`try\\{let (?<value>${ID})=await ${invoke}\\((?<result>${ID})=>` +
+      `\\{${escape(outcome)}=\\k<result>\\.success\\?"succeeded":"failed"\\},${escape(owner)}\\);` +
+      `return ${escape(handled)}=null!=\\k<value>,\\k<value>\\}` +
       `catch\\(${ID}\\)\\{`) && block() && step("finally\\{") && block() && step("\\}"));
 }
 
@@ -58,7 +59,7 @@ function claimContinuationLoadsDispatcher({ module, match }, executionId) {
     at = close + 1;
     return true;
   };
-  const cancel = step(`\\|\\|${escape(guard[1])}\\?\\.aborted\\)return!1;let (${ID})=async\\(\\)=>\\{`);
+  const cancel = step(`\\|\\|${escape(guard[1])}\\?\\.aborted\\)return null;let (${ID})=async\\(\\)=>\\{`);
   if (!cancel || !block()) return false;
   if (!consumeAwaitingWrapper(step, block)) return false;
   const callback = step(`\\(\\{[^{};]{0,600}isCancelled:${escape(cancel[1])}\\},async\\((${ID}),(${ID})\\)=>\\{`);
@@ -68,7 +69,7 @@ function claimContinuationLoadsDispatcher({ module, match }, executionId) {
     `Promise\\.all\\(\\[${chunk}(?:,${chunk})*\\]\\)\\.then\\(\\(\\)=>` +
     `${escape(loader)}\\(${escape(JSON.stringify(executionId))}\\)\\)\\)\\}catch\\(${ID}\\)\\{`);
   if (!load || [callback[1], callback[2], load[1]].includes(loader) || !block()) return false;
-  return Boolean(step(`return!await ${escape(cancel[1])}\\(\\)&&${escape(load[1])}\\(${ID},\\{`) &&
+  return Boolean(step(`return await ${escape(cancel[1])}\\(\\)\\?null:${escape(load[1])}\\(${ID},\\{`) &&
     block() && step(`\\)\\}\\)`));
 }
 
@@ -113,15 +114,21 @@ function patchRspackNativeTools(extractedDir, api) {
   if (already.some(Boolean) && !already.every(Boolean))
     return { matched: 0, changed: 0, reason: "partial native agent tools patch" };
   const initialRef = `${initialAlias}.${schemaExport}`, terminalRef = `${execAlias}.${nameExport}`;
-  const eager = all(initial.body, /([A-Za-z_$][\w$]*)=new Set\(\[([^\]]{0,8000})\]\)/g)
-    .filter(match => match[2].split(",").includes(`${initialRef}.name`));
+  // The eager names are the Set that the tool-list builder receives as
+  // eagerToolNames. The terminal tool is no longer one of its members, so the
+  // consumer names the set instead of a member proving it.
+  const eagerRefs = all(initial.body, new RegExp(`eagerToolNames:(${ID})(?=[,}])`, "g"));
+  const eager = eagerRefs.length === 1 ? all(initial.body, new RegExp(
+    `(?<![\\w$.])(${escape(eagerRefs[0][1])})=new Set\\(\\[([^\\]]{0,8000})\\]\\)`, "g")) : [];
   const allow = all(execution.body, /([A-Za-z_$][\w$]*)=new Set\(\[([^\]]{0,8000})\]\)/g)
     .filter(match => match[2].split(",").includes(terminalRef));
-  // The dispatcher used to destructure the tool name next to the thread id.
-  // Upstream now reads the tool off the request params, so the tool binding
-  // is optional and the dispatch switch is identified by the terminal tool
+  // The dispatcher receives the server request params directly and reads the
+  // tool off them, so the dispatch switch is identified by the terminal tool
   // case it contains instead of by the variable it switches on.
-  const dispatcher = all(execution.body, /async function (?<name>[A-Za-z_$][\w$]*)\(\{scope:(?<scope>[A-Za-z_$][\w$]*),serverRequest:(?<request>[A-Za-z_$][\w$]*),hostId:(?<host>[A-Za-z_$][\w$]*),queryClient:[A-Za-z_$][\w$]*,signal:(?<signal>[A-Za-z_$][\w$]*),transport:[A-Za-z_$][\w$]*(?:,callerSource:[A-Za-z_$][\w$]*=["`][^"`]+["`])?\}(?:,\{[^{}()]{0,600}\})?\)\{let (?:[A-Za-z_$][\w$]*,)*\{id:[A-Za-z_$][\w$]*,params:(?<params>[A-Za-z_$][\w$]*)\}=\k<request>,\{threadId:(?<thread>[A-Za-z_$][\w$]*)(?:,tool:[A-Za-z_$][\w$]*)?\}=\k<params>[,;]/g);
+  const dispatcher = all(execution.body, new RegExp(
+    `async function (?<name>${ID})\\(\\{scope:(?<scope>${ID}),params:(?<params>${ID}),hostId:(?<host>${ID}),` +
+    `queryClient:${ID},signal:(?<signal>${ID}),transport:${ID}(?:,callerSource:${ID}=["\`][^"\`]+["\`])?\\}` +
+    `(?:,\\{[^{}()]{0,600}\\})?\\)\\{let (?:${ID},)*\\{threadId:(?<thread>${ID})\\}=\\k<params>[,;]`, "g"));
   const cases = all(execution.body, new RegExp(`case ${escape(terminalRef)}:\\{(?:var ${ID}(?:,${ID})*;)?let ${ID}=\\(0,${ID}\\.${ID}\\)\\((${ID})\\);(${ID})=await`, "g"));
   if (eager.length !== 1 || allow.length !== 1 || dispatcher.length !== 1 || cases.length !== 1 ||
       cases[0][1] !== dispatcher[0].groups.thread ||

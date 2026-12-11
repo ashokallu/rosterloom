@@ -10,6 +10,7 @@ import { isDeepSeekSelectionId } from './host-deepseek-broker.mjs';
 import { deepSeekCustomModelId } from './host-deepseek-custom-providers.mjs';
 import { isTrustedHostSelection } from './host-trusted-host-access.mjs';
 import { beforeTransportRefusal } from './host-catalog-lease.mjs';
+import { createSessionEffortSetter } from './host-agent-config.mjs';
 
 const DEEPSEEK_PROVIDER = 'deepseek-official';
 
@@ -142,6 +143,25 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
   const { AcpControlCore, appendSessionUpdate } = await import(pathToFileURL(path.join(coreDir, 'core.mjs')).href);
   const sessions = new Map(), pending = new Set();
   let catalog = null, closing = false, lastModelDiscoveryFailed = false;
+  const setWireSessionEffort = createSessionEffortSetter(sessions, session => ({
+    id: session.effortWireValues ? 'reasoning_effort' : null,
+    defaultValue: session.effortWireValues?.[session.selection.effortId],
+  }));
+  async function setSessionEffort(params) {
+    const session = sessions.get(params.childId);
+    const idle = () => !closing && !session?.active && !session?.cancelling;
+    if (!idle()) return { outcome: 'not-idle' };
+    const requested = params.effortId ?? session?.selection.effortId;
+    const choices = session?.effortWireValues;
+    // A stale session or job is classified by the shared setter (not-idle)
+    // before the effort is judged, as for every other adapter.
+    const current = session && session.sessionId === params.sessionId && session.jobId === params.jobId &&
+      !session.cancelIntent;
+    if (current && (!choices || !Object.hasOwn(choices, requested))) return { outcome: 'unsupported' };
+    const result = await setWireSessionEffort({ ...params, effortId: choices?.[requested],
+      authorize: () => idle() && params.authorize() });
+    return result.outcome === 'confirmed' ? { ...result, observedEffortId: requested } : result;
+  }
   async function proof(fresh = true) {
     const p = await runtime.verifyRuntime({ fresh });
     if (!p.eligible) throw Error('DeepSeek runtime is unavailable');
@@ -568,6 +588,7 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
         // The child's own home on the host. It is the only place the host may
         // look for this child's DeepSeek usage artifact.
         usageHome: typeof session.usageHome === 'string' ? session.usageHome : null });
+      session.effortWireValues = chosen.hasEffortSelector ? chosen.effortWireValues : null;
       sessions.set(childId, session);
       const usageArtifact = deepSeekUsageLocator(session, job.sessionId);
       return { sessionId: job.sessionId, jobId: job.jobId, connectionId: session.connectionId,
@@ -713,6 +734,7 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
         assertTargetCurrent: hostMode ? assertTargetCurrent : null,
         currentCheckoutProof: targetMode === 'current-branch' ? checkoutWriterProof : null,
         usageHome: typeof session.usageHome === 'string' ? session.usageHome : null });
+      session.effortWireValues = chosen.hasEffortSelector ? chosen.effortWireValues : null;
       sessions.set(childId, session);
       const usageArtifact = deepSeekUsageLocator(session, job.sessionId);
       return { sessionId: job.sessionId, jobId: job.jobId, connectionId: session.connectionId,
@@ -739,7 +761,7 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
         session.assertTargetCurrent?.();
         const model = catalog.modelOptions.find(x => x.id === session.selection.modelId);
         if (!model || !selected(current, 'model', model.wireValue) ||
-            model.hasEffortSelector && !selected(current, 'reasoning_effort', model.effortWireValues[session.selection.effortId]) ||
+            model.hasEffortSelector && !selected(current, 'reasoning_effort', session.promptEffort?.value ?? model.effortWireValues[session.selection.effortId]) ||
             !model.hasEffortSelector && selector(current, 'reasoning_effort')) throw Error('DeepSeek selection changed before prompt');
         if (session.currentCheckoutProof) {
           const { assertCurrentCheckoutPrompt } = await import('./host-project-context.mjs');
@@ -764,7 +786,7 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
           if (closing || session.cancelling) throw Error('DeepSeek prompt retired before invocation');
           if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
           session.promptActive = true; session.promptStarted = true;
-          terminal = await session.core.prompt(jobId, text);
+          terminal = await session.core.prompt(jobId, text, { expectedEffort: session.promptEffort });
         } finally { session.promptActive = false; await session.endPrompt(promptScope); }
         const originalTerminalJson = JSON.stringify(terminal);
         session.transport.onLocalWrite?.(null); await Promise.all(writes);
@@ -891,6 +913,6 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
       if (targetMode === 'current-branch' && path.isAbsolute(checkoutWriterProof?.checkoutPath ?? '')) return { target: checkoutWriterProof.checkoutPath };
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('DeepSeek target mode is unsupported');
       return { target: '/workspace' };
-    }, createSession, resumeSession, sendMessage, cancel, shutdown,
+    }, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
   });
 }

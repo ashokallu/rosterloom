@@ -1143,8 +1143,12 @@ function applyMultiTerminalRspackAssets(extractedDir) {
     ...inlineRunners.map(match => match.groups.exportName)];
   const summaryExport = exports.length === 1 ? exports[0] : null;
   if (!summaryAlias || !summaryExport) return fail("Rspack primary-window runner import unavailable");
-  const eager = uniqueMatches(initial.body, /([A-Za-z_$][\w$]*)=new Set\(\[([^\]]{0,8000})\]\)/g)
-    .filter(match => match[2].split(",").includes(`${initialRef}.name`));
+  // The eager names are the Set that the tool-list builder receives as
+  // eagerToolNames. The terminal tool is no longer one of its members, so the
+  // consumer names the set instead of a member proving it.
+  const eagerRefs = uniqueMatches(initial.body, new RegExp(`eagerToolNames:(${RSPACK_IDENT})(?=[,}])`, "g"));
+  const eager = eagerRefs.length === 1 ? uniqueMatches(initial.body, new RegExp(
+    `(?<![\\w$.])(${escapeRegExp(eagerRefs[0][1])})=new Set\\(\\[([^\\]]{0,8000})\\]\\)`, "g")) : [];
   const allow = uniqueMatches(execution.body, /([A-Za-z_$][\w$]*)=new Set\(\[([^\]]{0,8000})\]\)/g)
     .filter(match => match[2].split(",").includes(terminalRef));
   if (eager.length !== 1 || allow.length !== 1) return fail("Rspack terminal allowlists unavailable");

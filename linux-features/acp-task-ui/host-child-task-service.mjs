@@ -742,6 +742,20 @@ function configAccessMode(grant, config) {
   return grant?.trustedHosts?.has?.(choiceTupleKey(config?.kind, config?.modelId, config?.effortId))
     ? TRUSTED_ACCESS : SANDBOXED_ACCESS;
 }
+// Use the same model, effort, and target filter for orchestrator Send and preflight.
+function exactTupleMatches(configs, { agentKind, modelId, effortId, targetMode }) {
+  return [...configs.values()].filter((config) =>
+    config.kind === agentKind &&
+    (modelId === null || (config.modelId === modelId && config.effortId === effortId)) &&
+    (targetMode === null || (config.targetMode ?? "read-only") === targetMode));
+}
+function exactAccessChoices(grant, tupleMatches, { accessMode, linkedChild }) {
+  return accessMode !== null
+    ? tupleMatches.filter((config) => configAccessMode(grant, config) === accessMode)
+    : (tupleMatches.length > 1 && linkedChild !== null
+      ? tupleMatches.filter((config) => configAccessMode(grant, config) === childChoice(linkedChild).accessMode)
+      : tupleMatches);
+}
 
 function validTaskCouncilConfig(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -8224,16 +8238,9 @@ export function createAcpChildTaskHost(options = {}) {
     }
     const catalogMatches = readiness.catalogRevision === config.catalogRevision ||
       (adapter.kind === "opencode" && openCodeCatalogLease().permits(config, readiness));
-    if (!catalogMatches) {
-      if (resuming && allowCatalogChange) {
-        // Verified current catalog still offers the exact saved tuple; adopt its
-        // revision at dispatch. Only a truly missing tuple above is a refusal.
-      } else {
-        return resuming
-          ? "the ACP model catalog changed since this session was saved, so the saved selection cannot be verified; start a linked replacement"
-          : "the ACP model catalog changed; select the model and effort again from the current catalog";
-      }
-    }
+    if (!catalogMatches && !allowCatalogChange) return resuming
+      ? "the ACP model catalog changed since this session was saved, so the saved selection cannot be verified; start a linked replacement"
+      : "the ACP model catalog changed; select the model and effort again from the current catalog";
     if (readiness.runtimeRevision === config.runtimeRevision || allowRuntimeChange) return null;
     return resuming
       ? "the ACP runtime changed since this session was saved; this resume route cannot adopt the current runtime"
@@ -11086,6 +11093,11 @@ export function createAcpChildTaskHost(options = {}) {
     return null;
   }
 
+  function codexStartsNewRuntime(request) {
+    return request.actor === "codex" && request.childId === null &&
+      request.resumeChildId === null && !request.autopilotCapability;
+  }
+
   function grantedConfigMatchesAdoptedRuntime(request, selected, key) {
     const rollover = request.runtimeRollover;
     if (rollover !== undefined) {
@@ -11094,7 +11106,7 @@ export function createAcpChildTaskHost(options = {}) {
         (request.trustedHostSelection === rollover.selection || request.trustedHostSelection === rollover.parent) &&
         JSON.stringify(selected) === rollover.from && JSON.stringify(request.agentConfig) === rollover.to;
     }
-    if (request.resumeChildId == null || selected == null ||
+    if ((request.resumeChildId == null && !codexStartsNewRuntime(request)) || selected == null ||
         request.agentConfig === null || typeof request.agentConfig !== "object") return false;
     if (request.adoptedGrantKey !== key) return false;
     const adopted = request.adoptedRuntimeRevision;
@@ -11196,6 +11208,56 @@ export function createAcpChildTaskHost(options = {}) {
         child.targetMode !== "read-only") return false;
     return grant.agentKinds?.has?.(child.agentKind) === true && config != null &&
       (config.targetMode ?? "read-only") === child.targetMode;
+  }
+  // An orchestrator continues an existing child through its retained session
+  // authorization or through the current grant's exact choice, filtered exactly
+  // as dispatch filters it. Returns the hold dispatch would hit, or null. It
+  // reads only recorded state: no probe, no provider call, no new access.
+  async function orchestratorContinuationHold(params, child) {
+    if (!currentGrantCoversChild(params, child) &&
+        promptForksForSource(params).some(([id]) => id === child.childId)) return null;
+    const selected = await grantedKindsForSource(params);
+    if (selected.error != null) {
+      return { mode: "held", reason: selected.error, code: selected.code ?? null, delivery: "not-dispatched" };
+    }
+    const tupleMatches = exactTupleMatches(selected.agentConfigs, { agentKind: child.agentKind,
+      modelId: child.modelId, effortId: child.effortId, targetMode: child.targetMode ?? null });
+    const candidates = selected.agentKinds.has(child.agentKind)
+      ? exactAccessChoices(selected.grant, tupleMatches, { accessMode: null, linkedChild: child }) : [];
+    if (candidates.length === 1) return null;
+    const code = candidates.length === 0 ? "grant_tuple_missing" : "grant_tuple_ambiguous";
+    const sessionChoice = childChoice(child);
+    const tupleConfigs = selected.agentKinds.has(child.agentKind)
+      ? grantedChoices(selected.agentConfigs, child.agentKind, child.modelId, child.effortId)
+      : [];
+    const grantedForTuple = tupleConfigs.map((config) => ({ accessMode: configAccessMode(selected.grant, config),
+      targetMode: config.targetMode ?? "read-only" }));
+    const names = ({ accessMode, targetMode }, workspace) => {
+      const trusted = accessMode === TRUSTED_ACCESS;
+      const projectless = workspace.projectRoot === null;
+      const checkout = isNonEmptyString(workspace.branch) || isNonEmptyString(workspace.readOnlyBranch?.branch);
+      let target;
+      if (workspace.assignedWorkspace) {
+        target = "Existing folder" + (trusted ? "" : workspace.assignedWorkspace.access === "read-write"
+          ? " · Read and write" : " · Read-only (investigate)");
+      } else if (targetMode === "current-branch") target = trusted ? "Request edits in the current checkout" : "Edit current checkout";
+      else if (targetMode === "isolated-worktree") target = trusted ? "Request edits in an isolated worktree" :
+        projectless ? "Create files in a private workspace" : "Edit in an isolated worktree";
+      else if (trusted) target = projectless ? "Private starting folder" : "Project folder as working directory";
+      else target = projectless ? "Review or discuss" : checkout ? "Current checkout · Read-only" : "Project files · Read-only";
+      return `${trusted ? "Trusted full host" : "Sandboxed"} · ${target}`;
+    };
+    const tuple = `${child.agentKind} ${child.modelId} / ${child.effortId}`;
+    const sessionLabel = names(sessionChoice, child);
+    const grantedLabels = grantedForTuple.map((choice, index) => names(choice,
+      { ...tupleConfigs[index], projectRoot: selected.projectRoot }));
+    const reason = candidates.length > 1
+      ? `The current Council grant has multiple choices for ${tuple}. This session uses ${sessionLabel}. Select its exact choice to continue.`
+      : grantedForTuple.length > 0
+        ? `This session uses ${sessionLabel}. The current Council grant selects ${tuple} as ` +
+          `${grantedLabels.join(" or ")}. Select ${sessionLabel} for this session.`
+        : `This session uses ${sessionLabel}. Select the matching choice for ${tuple} in the current Council grant to continue.`;
+    return { mode: "held", reason, code, delivery: "not-dispatched", sessionChoice, grantedChoices: grantedForTuple };
   }
   async function grantedKindsForSource(params, { allowRevoked = false, allowEmpty = false } = {}) {
     const identity = sourceIdentity(params);
@@ -16947,7 +17009,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
       if (observed && (latest === "recorded" || latest === "adapter-invoked" ||
           latest === "local-write-complete" || latest === "local-write-unconfirmed")) {
-        await store.recordActivity({ childId, messageId, stage: "response-observed", replyStored: true });
+        await store.recordActivity({ childId, messageId, stage: "response-observed" });
       }
       await store.recordActivity({ childId, messageId,
         stage: observed || latest === "response-observed" || latest === "failed-after-response"
@@ -17220,8 +17282,7 @@ export function createAcpChildTaskHost(options = {}) {
     const replyObserved = verifiedEmptyReply || messages.some((message) => message.actor === "agent");
     if (replyObserved) {
       try {
-        await store.recordActivity({ childId, messageId, stage: "response-observed",
-          replyStored: messages.some((message) => message.actor === "agent") });
+        await store.recordActivity({ childId, messageId, stage: "response-observed" });
       } catch (error) {
         return await markReconciliationRequired(childId,
           "the agent response activity could not be persisted: " + errorMessage(error));
@@ -23593,7 +23654,7 @@ export function createAcpChildTaskHost(options = {}) {
     }
     if (draining) return refuseWhileDraining();
     // Only an already-authorized send may refresh an expired catalog. The
-    // selected revision is checked again below; a changed catalog fails closed.
+    // current catalog must still offer the exact approved model and effort.
     if (!readinessReused &&
         (readiness.status === "model-discovery-required" || readiness.modelDiscoveryRequired === true)) {
       if (!await nativeWriteAllowed(request, { requireCheckoutProof: false }) || !codexDispatchAllowed(request)) {
@@ -23619,11 +23680,11 @@ export function createAcpChildTaskHost(options = {}) {
     }
     // New launches, and follow-ups to a session already started on the updated
     // runtime. A session started before the update never matches here.
-    if (request.actor === "codex" &&
-        (continuedChild === null ? request.childId === null
-          : continuedChild.runtimeRevision === readiness.runtimeRevision) &&
-        request.resumeChildId === null && request.reopenChildId === null &&
-        !request.autopilotCapability && request.trustedHostSelection != null &&
+    const newCodexRuntime = codexStartsNewRuntime(request);
+    const alreadyUpdatedChild = continuedChild !== null && request.actor === "codex" &&
+      request.resumeChildId === null && request.reopenChildId === null && !request.autopilotCapability &&
+      continuedChild.runtimeRevision === readiness.runtimeRevision;
+    if ((newCodexRuntime || alreadyUpdatedChild) && request.trustedHostSelection != null &&
         readiness.runtimeRevision !== request.agentConfig.runtimeRevision &&
         selectionReadinessRefusal(adapter, request, readiness,
           { allowRuntimeChange: true, allowCatalogChange: true }) === null) {
@@ -23632,20 +23693,21 @@ export function createAcpChildTaskHost(options = {}) {
       if (rolloverError !== null) return rolloverError;
     }
     if (continuedChild === null) {
-      // An owner-panel or Codex-tool resume may adopt changed catalog/runtime
-      // revisions for the exact saved session. The saved model and effort never
-      // change here: the verified current catalog must still offer them, and
-      // the resume gates above already authorized this exact session reopen.
-      const adoptRuntimeRevision = request.resumeChildId !== null && !request.automaticBoundResume &&
+      // Fresh orchestrator launches and explicit resumes use verified current
+      // metadata for the exact approved choice. A trusted-host launch may
+      // change executable only through the verified route rollover above.
+      const explicitResume = request.resumeChildId !== null && !request.automaticBoundResume &&
         (request.actor === "user" || request.actor === "codex");
+      const adoptCatalogRevision = explicitResume || newCodexRuntime;
+      const adoptRuntimeRevision = explicitResume || (newCodexRuntime && request.trustedHostSelection == null);
       const refusal = selectionReadinessRefusal(adapter, request, readiness,
-        { allowRuntimeChange: adoptRuntimeRevision, allowCatalogChange: adoptRuntimeRevision });
+        { allowRuntimeChange: adoptRuntimeRevision, allowCatalogChange: adoptCatalogRevision });
       if (refusal != null) return fail(refusal + "; no provider call was made", {
         code: "selection_readiness_refused", delivery: "not-dispatched",
       });
       const needsRuntimeAdoption = readiness.runtimeRevision !== request.agentConfig.runtimeRevision;
       const needsCatalogAdoption = readiness.catalogRevision !== request.agentConfig.catalogRevision;
-      if (adoptRuntimeRevision && (needsRuntimeAdoption || needsCatalogAdoption)) {
+      if ((adoptRuntimeRevision && needsRuntimeAdoption) || (adoptCatalogRevision && needsCatalogAdoption)) {
         if (request.actor === "codex") {
           // The Codex route takes its config from the active turn grant. Adopt
           // only when that grant still differs from the request in the runtime
@@ -23677,10 +23739,7 @@ export function createAcpChildTaskHost(options = {}) {
           }
           request.adoptedGrantKey = grantKey;
         }
-        // Bind the verified current runtime and catalog; claimResume and
-        // setBinding persist these revisions with the resumed attempt so
-        // later follow-ups reuse them. No substitution: tuples were verified
-        // above via configIsOffered against the verified current catalog.
+        // Bind the current runtime to this attempt without changing the grant.
         request.agentConfig = { ...request.agentConfig,
           catalogRevision: readiness.catalogRevision, runtimeRevision: readiness.runtimeRevision };
       }
@@ -26063,16 +26122,11 @@ export function createAcpChildTaskHost(options = {}) {
         ? effortId : (linkedChild?.effortId ?? effortId);
       const effectiveTargetFilter = targetMode ?? (selectionGroupId !== null ? "read-only" : null);
       const tupleMatchesList = groupSelection === null
-        ? [...selected.agentConfigs.values()].filter((config) =>
-          config.kind === agentKind &&
-          (wantedModel === null || (config.modelId === wantedModel && config.effortId === wantedEffort)) &&
-          (effectiveTargetFilter === null || (config.targetMode ?? "read-only") === effectiveTargetFilter))
+        ? exactTupleMatches(selected.agentConfigs, { agentKind, modelId: wantedModel, effortId: wantedEffort,
+          targetMode: effectiveTargetFilter })
         : [groupSelection.config];
-      const candidates = requestedAccessMode !== null
-        ? tupleMatchesList.filter((config) => configAccessMode(selected.grant, config) === requestedAccessMode)
-        : (tupleMatchesList.length > 1 && linkedChild !== null
-          ? tupleMatchesList.filter((config) => configAccessMode(selected.grant, config) === childChoice(linkedChild).accessMode)
-          : tupleMatchesList);
+      const candidates = exactAccessChoices(selected.grant, tupleMatchesList,
+        { accessMode: requestedAccessMode, linkedChild });
       if (candidates.length !== 1) {
         return fail(candidates.length === 0 ? "this exact model and effort was not selected by the owner for this turn"
           : (wantedModel === null
@@ -28854,6 +28908,9 @@ export function createAcpChildTaskHost(options = {}) {
     const sessionContinuation = child.recoveryDecision ? summarizeSessionContinuation(child) : null;
     if (params?.sessionPreflight === true) {
       const assignment = child.councilAssignments?.findLast(row => row.current === true) ?? child.councilAssignments?.at(-1);
+      // A session-ready continuation is still held when dispatch would refuse it.
+      const dispatchHold = sessionContinuation === null || sessionContinuation.mode === "held"
+        ? null : await orchestratorContinuationHold(params, bound.child);
       return succeed({
         sessionPreflight: true,
         child: {
@@ -28863,7 +28920,7 @@ export function createAcpChildTaskHost(options = {}) {
           targetMode: child.targetMode, accessMode: child.accessMode, councilRole: assignment?.role ?? null,
           observationRevision: child.observationRevision,
         },
-        sessionContinuation,
+        sessionContinuation: dispatchHold === null ? sessionContinuation : { ...sessionContinuation, ...dispatchHold },
       });
     }
     return succeed({
@@ -29457,7 +29514,8 @@ export function createAcpChildTaskHost(options = {}) {
         modelId: child.modelId ?? null,
         effortId: child.effortId ?? null,
         ...(currentEffortId ? { currentEffortId } : {}),
-        ...(child.effortCounts ? { effortCounts: child.effortCounts } : {}),
+        ...(child.effortCounts ? { effortCounts: child.effortCounts,
+          ...(child.effortCountsLowerBound === true ? { effortCountsLowerBound: true } : {}) } : {}),
         toolNetworkDisabled: child.toolNetworkDisabled === true,
         deepSeekTeamwork: child.deepSeekTeamwork === true,
         fastMode: child.fastMode === true,
@@ -30912,10 +30970,12 @@ export function createAcpChildTaskHost(options = {}) {
     if (problem !== null) return fail(problem);
     const chosen = [...selected.agentConfigs.values()].filter(config => config.kind === kind);
     const modelIds = [...new Set(chosen.map(config => config.modelId))];
-    const result = await refreshAgentModels({ kind,
+    const result = await refreshAgentModels({ kind, projectRoot: selected.projectRoot,
       ...(kind === 'opencode' && modelIds.length > 0 && modelIds.length <= 16 ? { modelIds } : {}) });
+    const requiresTrustedHost = chosen.some(config => config.accessMode === TRUSTED_ACCESS ||
+      trustedHostForConfig(selected.grant, config) != null);
     let routeRefresh = null;
-    if (result.ok && typeof options.refreshTrustedHostRouteForModel === 'function') {
+    if (result.ok && requiresTrustedHost && typeof options.refreshTrustedHostRouteForModel === 'function') {
       try { routeRefresh = await options.refreshTrustedHostRouteForModel(kind, selected.projectRoot); }
       catch { routeRefresh = { ok: false }; }
     }
@@ -30926,27 +30986,33 @@ export function createAcpChildTaskHost(options = {}) {
       return fail('The ACP grant changed during model refresh', { code: 'council_turn_changed' });
     if (!result.ok) return result;
     const data = result.json;
-    let trustedRouteUnavailable = false;
+    let trustedHostRouteReady = true;
     const selections = chosen.map(config => {
-      const trusted = selected.grant.trustedHosts?.get(JSON.stringify([config.kind, config.modelId, config.effortId]));
-      let routeMatches = true;
+      const trusted = trustedHostForConfig(selected.grant, config);
+      const runtimeChanged = config.runtimeRevision !== data.runtimeRevision;
+      const catalogChanged = config.catalogRevision !== data.catalogRevision;
+      const offered = configIsOffered(data.modelOptions, config);
+      let routeMatches = config.accessMode !== TRUSTED_ACCESS || trusted != null;
       if (trusted) {
         try {
           const saved = trusted.snapshot();
           const current = trustedHostRoutes.get(saved.routeId);
-          trustedRouteUnavailable ||= current?.launchReady !== true;
-          try { trusted.assertCurrent(); } catch { routeMatches = false; }
-          routeMatches &&= current?.launchReady === true && current.runtimeDigest === saved.runtimeDigest;
-        } catch { trustedRouteUnavailable = true; routeMatches = false; }
+          trusted.assertCurrent();
+          routeMatches = routeRefresh?.ok !== false && current?.launchReady === true && (runtimeChanged
+            ? isTrustedHostRuntimeUpdate({ routes: trustedHostRoutes, routeId: saved.routeId,
+              fromDigest: saved.runtimeDigest, fromRevision: config.runtimeRevision, toRevision: data.runtimeRevision })
+            : current.runtimeDigest === saved.runtimeDigest);
+        } catch { routeMatches = false; }
       }
+      trustedHostRouteReady &&= routeMatches;
+      // One tuple may be granted once per access and target, so each row names
+      // its exact choice in the vocabulary of the grant read.
       return { modelId: config.modelId, effortId: config.effortId,
-        offered: configIsOffered(data.modelOptions, config),
-        grantMatches: config.catalogRevision === data.catalogRevision && config.runtimeRevision === data.runtimeRevision && routeMatches };
+        accessMode: config.accessMode === TRUSTED_ACCESS || trusted != null ? TRUSTED_ACCESS : 'ordinary',
+        targetMode: config.targetMode ?? 'read-only',
+        offered, grantMatches: offered && routeMatches, runtimeChanged, catalogChanged };
     });
-    const requiresTrustedHost = chosen.some(config => selected.grant.trustedHosts?.has(
-      JSON.stringify([config.kind, config.modelId, config.effortId])));
-    const grantMatches = selections.length > 0 && selections.every(item => item.offered && item.grantMatches);
-    const trustedHostRouteReady = !trustedRouteUnavailable && routeRefresh?.ok !== false;
+    const grantMatches = selections.length > 0 && selections.every(item => item.grantMatches);
     return succeed({ kind, refreshed: true, selections,
       grantMatches,
       ...(requiresTrustedHost ? { trustedHostRouteReady } : {}),

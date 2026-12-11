@@ -11,9 +11,14 @@ const { descriptors } = require("./apps-ui-patch.js");
 const chunk = (id, body) => `export const __rspack_esm_id=${id};export const __webpack_modules__={${body}};`;
 const setup = chunk(1, 'S(e,t,n){var J=n("jsx"),R=n("react");function Setup(e){let x,{selection:s,registerOpenCommand:rc,presentation:p,onLocalSelected:on,disabled:d,hideExecutionSelector:h}=e;' +
   '(0,R.useState)(0);let label={id:"composer.newTask.thisComputer"},value=(0,J.jsxs)("div",{children:[label]});return x=0,value}n.d(t,{setup:()=>Setup})}');
+// Mirrors the signed task menu: a lazy `read` closure builds and decorates the
+// list, while another module's pending-worktree menu also has an archive item.
 const menu = chunk(2, 'J(e,t,n){var a=n("jsx");function f(){return(0,a.jsx)("span",{})}},' +
-  'M(e,t,n){"use strict";var j=n("jsx");async function Menu({scope:s,target:t,surface:surface,extra:extra,actions:n}){let{conversationId:id,hostId:host,cwd:cwd}=t;' +
-  'let items=[{id:"archive-thread",onSelect:()=>{}},{id:"lifecycle",items:[]}];if(s.early)return items;return items}n.d(t,{menu:()=>Menu,strict:()=>()=>function(){return this}()===undefined})}');
+  'W(e,t,n){function Pending({onArchive:h}){return[{id:"archive-thread",onSelect:h}]}},' +
+  'M(e,t,n){"use strict";var j=n("jsx");function Menu(e){let{scope:s,target:t,surface:o}=e,{conversationId:w,hostId:N,cwd:V}=t,mark=item=>item;' +
+  'return{read:()=>(function(e,t,n){let r,{scope:i,target:o,surface:d,onShare:u}=e,{conversationId:P,hostId:E}=o,{extra:X}=t;' +
+  'r=[{id:"archive-thread",onSelect:e.onArchive},...X];let eL=r.map(mark);return X.length&&eL.forEach(item=>{item.seen=!0;}),eL})(e,{extra:s.extra??[]},o)}}' +
+  'n.d(t,{menu:()=>Menu,strict:()=>()=>function(){return this}()===undefined})}');
 
 test("rspack Apps controls attach to the local selector and task menu", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "provider-apps-")), assets = path.join(root, "webview", "assets", "async");
@@ -43,12 +48,12 @@ test("rspack Apps controls attach to the local selector and task menu", async t 
   render({ selection: { kind: "local" }, presentation: "inline", disabled: false, hideExecutionSelector: false });
   assert.equal(calls[0][1].selection.kind, "local");
   const target = { conversationId: "task", hostId: "local", cwd: "/repo" };
-  const actions = { archive() {} };
-  await getMenu({ scope: { early: true }, target, surface: "header", actions });
-  await getMenu({ scope: {}, target, surface: "header", actions });
-  assert.equal(calls.filter(call => call[0] === "menu").length, 2);
+  const built = getMenu({ scope: {}, target, surface: "header", onArchive() {} });
+  assert.equal(calls.length, 1, "the control is added when the list is read, not when the menu is declared");
+  assert.deepEqual([...built.read()].map(item => item.id), ["archive-thread"]);
   assert.equal(calls[1][1].id, "task");
   assert.equal(calls[1][1].hostId, "local");
+  assert.equal(calls[1][1].surface, "header");
 });
 
 test("rspack Apps menu preserves dollar-bearing return identifiers", async t => {
@@ -56,8 +61,8 @@ test("rspack Apps menu preserves dollar-bearing return identifiers", async t => 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(assets, { recursive: true });
   fs.writeFileSync(path.join(assets, "1.abc.js"), setup);
-  fs.writeFileSync(path.join(assets, "2.abc.js"), menu.replace("let items=[", () => "let $$=[")
-    .replace(/return items/g, () => "return $$"));
+  fs.writeFileSync(path.join(assets, "2.abc.js"), menu.replace("let eL=r.map(mark);", () => "let $$=r.map(mark);")
+    .replace("eL.forEach(", () => "$$.forEach(").replace(",eL})(", () => ",$$})("));
   for (const descriptor of descriptors) {
     assert.equal(descriptor.apply(root).changed, 1);
     assert.equal(descriptor.apply(root).changed, 0);
@@ -71,7 +76,25 @@ test("rspack Apps menu preserves dollar-bearing return identifiers", async t => 
   const exports = {}, requireModule = () => ({ jsx() {} });
   requireModule.d = (target, entries) => Object.entries(entries).forEach(([key, get]) => Object.defineProperty(target, key, { get }));
   context.modules.M({}, exports, requireModule);
-  const items = await exports.menu({ scope: {}, target: { conversationId: "task", hostId: "local" }, surface: "header", actions: {} });
+  const items = exports.menu({ scope: { extra: [{ id: "other" }] },
+    target: { conversationId: "task", hostId: "local" }, surface: "header", onArchive() {} }).read();
   assert.equal(items.length, 2);
   assert.equal(calls[0].id, "task");
+});
+
+test("rspack Apps menu fails closed when the lazy list contract changes", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "provider-apps-drift-")), assets = path.join(root, "webview", "assets", "async");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(assets, { recursive: true });
+  const task = descriptors.find(entry => entry.id === "desktop-apps-task-menu"), file = path.join(assets, "2.abc.js");
+  for (const drifted of [
+    menu.replace("onSelect:e.onArchive", "onSelect:e.onRemove"),
+    menu.replace(",eL})(", ",r})("),
+    menu.replace("let eL=r.map(mark);", "let eL=r.slice();"),
+  ]) {
+    assert.notEqual(drifted, menu);
+    fs.writeFileSync(file, drifted);
+    assert.equal(task.apply(root).changed, 0);
+    assert.equal(fs.readFileSync(file, "utf8"), drifted);
+  }
 });

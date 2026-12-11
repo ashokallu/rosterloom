@@ -755,17 +755,24 @@ function acpTurnPickerFactory() {
       ? JSON.stringify([kind, choice.modelId || "", choice.effortId || "", choice.choiceId])
       : JSON.stringify([kind, choice.modelId || "", choice.effortId || ""]);
   }
-  function ensureDistinctChoiceId(configs, kind, entry, selfIndex) {
+  function ensureDistinctChoiceId(state, kind, entry, selfIndex) {
     if (!entry || typeof entry !== "object") return entry;
     if (!entry.modelId) { delete entry.choiceId; return entry; }
-    var existing = configs && configs.get(kind);
-    var peers = existing ? [existing].concat(existing.alternatives || []).filter(function (_, idx) {
+    var existing = state.configs.get(kind);
+    var choices = existing ? [existing].concat(existing.alternatives || []) : [];
+    var peers = choices.filter(function (_, idx) {
       return idx !== (selfIndex + 1);
-    }) : [];
-    var hasSameTuple = peers.some(function (peer) {
-      return peer && peer.modelId === entry.modelId && (peer.effortId || "") === (entry.effortId || "");
     });
-    if (!hasSameTuple) { delete entry.choiceId; return entry; }
+    var sameTuple = function (peer) {
+      return peer && peer.modelId === entry.modelId && (peer.effortId || "") === (entry.effortId || "");
+    };
+    var original = peers.find(sameTuple);
+    if (!original) { delete entry.choiceId; return entry; }
+    if (choices.filter(sameTuple).length === 1) {
+      // Bind a legacy seat to its existing, unique choice before adding a peer.
+      var member = roleMemberForChoice(state, kind, original);
+      rebindRoleChoice(state, member, member, true);
+    }
     var usedKeys = new Set(peers.map(function (peer) { return choiceStateKey(kind, peer); }));
     while (usedKeys.has(choiceStateKey(kind, entry))) entry.choiceId = nextChoiceId();
     return entry;
@@ -837,16 +844,17 @@ function acpTurnPickerFactory() {
     if (unavailableReason) hint.setAttribute("data-acp-folder-disabled-reason", "");
     var clearValidation = renderFolderValidation(state, key, box, input, tupleKey, "workspace",
       function (value) {
-        state.assignedFolders = state.assignedFolders || new Map();
-        if (!value) { state.assignedFolders.delete(tupleKey); state.workspaceFolderDrafts?.delete(tupleKey); }
-        else {
-          var current = assignedFolderFor(state, tupleKey);
-          state.assignedFolders.set(tupleKey, { path: value, access: current ? current.access : "read-only" });
-          if (state.projectFolders) state.projectFolders.delete(tupleKey);
-          // The Existing folder replaces any project subfolder choice, so its
-          // status (and a still-pending project pick) must not survive it.
-          if (state.folderValidations) state.folderValidations.delete("project:" + tupleKey);
-        }
+        editRoleChoiceAccess(state, tupleKey, function () {
+          state.assignedFolders = state.assignedFolders || new Map();
+          if (!value) { state.assignedFolders.delete(tupleKey); state.workspaceFolderDrafts?.delete(tupleKey); }
+          else {
+            var current = assignedFolderFor(state, tupleKey);
+            state.assignedFolders.set(tupleKey, { path: value, access: current ? current.access : "read-only" });
+            if (state.projectFolders) state.projectFolders.delete(tupleKey);
+            // Existing folder replaces the project subfolder and its validation.
+            if (state.folderValidations) state.folderValidations.delete("project:" + tupleKey);
+          }
+        });
       }, render, signal);
     if (assigned) {
       var group = el("div");
@@ -862,7 +870,9 @@ function acpTurnPickerFactory() {
           radio.setAttribute("data-acp-assigned-access", option[0]);
           radio.addEventListener("change", function () {
             if (radio.disabled || !radio.checked) return;
-            state.assignedFolders.set(tupleKey, { path: assigned.path, access: option[0] });
+            editRoleChoiceAccess(state, tupleKey, function () {
+              state.assignedFolders.set(tupleKey, { path: assigned.path, access: option[0] });
+            });
             render(key); signal();
           });
           label2.appendChild(radio); label2.appendChild(el("span", option[1])); group.appendChild(label2);
@@ -1157,10 +1167,12 @@ function acpTurnPickerFactory() {
             pending.message = "Choose a folder inside this project. The previous selection was kept.";
             pending.tone = "error";
           } else {
-            state.projectFolders = state.projectFolders || new Map();
-            state.projectFolders.set(tupleKey, { root: root, rel: rel });
-            if (state.assignedFolders) state.assignedFolders.delete(tupleKey);
-            state.workspaceFolderDrafts?.delete(tupleKey);
+            editRoleChoiceAccess(state, tupleKey, function () {
+              state.projectFolders = state.projectFolders || new Map();
+              state.projectFolders.set(tupleKey, { root: root, rel: rel });
+              if (state.assignedFolders) state.assignedFolders.delete(tupleKey);
+              state.workspaceFolderDrafts?.delete(tupleKey);
+            });
             state.folderValidations.delete("workspace:" + tupleKey);
             pending.message = "Project folder selected."; pending.tone = "success";
           }
@@ -1173,7 +1185,9 @@ function acpTurnPickerFactory() {
     });
     clearButton.addEventListener("click", function () {
       if (clearButton.disabled) return;
-      if (state.projectFolders) state.projectFolders.delete(tupleKey);
+      editRoleChoiceAccess(state, tupleKey, function () {
+        if (state.projectFolders) state.projectFolders.delete(tupleKey);
+      });
       state.folderValidations.delete(validationKey);
       if (state.withheldFolders) state.withheldFolders = state.withheldFolders.filter(function (held) { return held !== tupleKey; });
       render(key); signal();
@@ -1658,12 +1672,15 @@ function acpTurnPickerFactory() {
     var key = choiceStateKey(kind, choice), folder = assignedFolderFor(state, key), scope = projectScopeLine(state, key);
     return { kind: kind, modelId: choice.modelId, effortId: choice.effortId,
       accessMode: state.trustedHostChoices?.has(key) ? "trusted-full-host" : "sandboxed",
-      targetMode: trustedHostTarget(state, key),
+      // An explicit folder grants its own access. The host's checkout target
+      // defaults to read-only when that separate workspace is supplied.
+      targetMode: folder ? "read-only" : trustedHostTarget(state, key),
       ...(folder ? { workspace: { path: folder.path, access: folder.access } } : {}),
       ...(!folder && scope ? { projectFolder: scope.rel } : {}) };
   }
   function roleMemberKey(member) {
-    return JSON.stringify([member.kind, member.modelId, member.effortId, member.accessMode, member.targetMode,
+    return JSON.stringify([member.kind, member.modelId, member.effortId, member.accessMode,
+      member.workspace ? "read-only" : member.targetMode,
       member.projectFolder, member.workspace?.path, member.workspace?.access]);
   }
   function sameRoleModel(member, choice) {
@@ -1672,6 +1689,40 @@ function acpTurnPickerFactory() {
   function roleMemberMatches(member, choice) {
     return sameRoleModel(member, choice) &&
       (member.accessMode === undefined || roleMemberKey(member) === roleMemberKey(choice));
+  }
+  function rebindRoleChoice(state, before, after, legacyUnique) {
+    var preferences = state.councilPreferences;
+    if (!preferences) return;
+    var roles = preferences.selectedMembers || defaultCouncilMembers(state);
+    COUNCIL_ROLES.forEach(function (entry) {
+      var role = entry[0], members = roles[role] || [];
+      if (!members.some(matches)) return;
+      var seen = new Set();
+      roles[role] = members.map(function (member) { return matches(member) ? after : member; }).filter(function (member) {
+        var id = roleMemberKey(member);
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      preferences.selectedMembers = roles;
+    });
+    function matches(member) {
+      return (member.accessMode !== undefined || legacyUnique) && roleMemberMatches(member, before);
+    }
+  }
+  function editRoleChoiceAccess(state, key, edit) {
+    for (var [kind, config] of state.configs) {
+      var choices = [config].concat(config.alternatives || []);
+      var choice = choices.find(function (entry) { return choiceStateKey(kind, entry) === key; });
+      if (!choice) continue;
+      var before = roleMemberForChoice(state, kind, choice);
+      edit();
+      var after = roleMemberForChoice(state, kind, choice);
+      if (roleMemberKey(before) !== roleMemberKey(after)) rebindRoleChoice(state, before, after,
+        choices.filter(function (entry) { return entry.modelId === choice.modelId && entry.effortId === choice.effortId; }).length === 1);
+      return;
+    }
+    edit();
   }
   function roleMemberSelected(state, role, choice) {
     var members = state.councilPreferences && state.councilPreferences.selectedMembers;
@@ -2236,11 +2287,11 @@ function acpTurnPickerFactory() {
     }
   }
 
-  // The exact kind/model/effort tuples a Send would grant, or null while the
+  // The exact access and workspace choices a Send would grant, or null while the
   // inventory or a selected agent's choices are still loading. Null means
   // unknown: nothing may be retired or hidden on that basis.
   function exactSelectedTuples(state) {
-    var list = catalog(state), states = list.agentStates, tuples = new Set();
+    var list = catalog(state), states = list.agentStates, tuples = new Map();
     // Unknown or still-loading inventory keeps every saved member: a partial
     // agentStates map must never read as "these agents are disabled".
     var settled = list.inventoryReady === true && list.inventoryInitializing !== true &&
@@ -2257,7 +2308,9 @@ function acpTurnPickerFactory() {
       var config = turnConfigForSend(state, kind, raw);
       if (!config) return;
       [config].concat(config.alternatives || []).forEach(function (choice) {
-        tuples.add(JSON.stringify([kind, choice.modelId, choice.effortId]));
+        var key = JSON.stringify([kind, choice.modelId, choice.effortId]);
+        if (!tuples.has(key)) tuples.set(key, []);
+        tuples.get(key).push(roleMemberForChoice(state, kind, choice));
       });
     });
     return settled ? tuples : null;
@@ -2269,8 +2322,17 @@ function acpTurnPickerFactory() {
     var members = state.councilPreferences && state.councilPreferences.selectedMembers &&
       state.councilPreferences.selectedMembers[role] || [];
     tuples = tuples === undefined ? exactSelectedTuples(state) : tuples;
-    return !tuples ? members : members.filter(function (member) {
-      return tuples.has(JSON.stringify([member.kind, member.modelId, member.effortId]));
+    if (!tuples) return members;
+    var seen = new Set();
+    return members.flatMap(function (member) {
+      var choices = tuples.get(JSON.stringify([member.kind, member.modelId, member.effortId])) || [];
+      var exact = member.accessMode === undefined ? (choices.length === 1 ? choices[0] : null) :
+        choices.find(function (choice) { return roleMemberMatches(member, choice); });
+      if (!exact) return [];
+      var id = roleMemberKey(exact);
+      if (seen.has(id)) return [];
+      seen.add(id);
+      return [exact];
     });
   }
   // Trim stale members from the Send projection so the host sees only exact
@@ -2283,10 +2345,45 @@ function acpTurnPickerFactory() {
       var role = entry[0], list = members[role];
       if (!Array.isArray(list) || !list.length) return;
       var live = liveRoleMembers(state, role, tuples);
-      if (live.length === list.length) return;
       members[role] = live;
       if (!live.length && !(preferences.mainRoles || []).includes(role) && preferences.parallelAgents)
         preferences.parallelAgents[role] = 0;
+    });
+  }
+  function staleRoleChoiceNotices(state) {
+    var preferences = state.councilPreferences;
+    if (!preferences?.selectedMembers || !state.turnPolicy) return [];
+    var tuples = exactSelectedTuples(state);
+    if (!tuples) return [];
+    var agents = catalog(state).rows;
+    function accessLabel(member) {
+      var trusted = member.accessMode === "trusted-full-host";
+      var target = member.targetMode === "current-branch" ? (trusted ? "Request edits in the current checkout" : "Edit current checkout") :
+        member.targetMode === "isolated-worktree" ? (trusted ? "Request edits in an isolated worktree" :
+          state.projectRoot ? "Edit in an isolated worktree" : "Create files in a private workspace") :
+        trusted ? (state.projectRoot ? "Project folder as working directory" : "Private starting folder") :
+          state.projectRoot ? projectCheckoutReadLabel(state) : "Review or discuss";
+      if (member.workspace) target = "Existing folder" + (trusted ? "" : member.workspace.access === "read-write"
+        ? " · Read and write" : " · Read-only (investigate)");
+      var folder = member.projectFolder || member.workspace?.path;
+      return (trusted ? "Trusted full host" : "Sandboxed") + " · " + target + (folder ? " · " + folder : "");
+    }
+    return COUNCIL_ROLES.flatMap(function (entry) {
+      var role = entry[0];
+      if (mainOwnsRole(state, role) || !preferences.parallelAgents[role]) return [];
+      return (preferences.selectedMembers[role] || []).flatMap(function (member) {
+        var choices = tuples.get(JSON.stringify([member.kind, member.modelId, member.effortId]));
+        if (!choices || (member.accessMode === undefined ? choices.length === 1 :
+          choices.some(function (choice) { return roleMemberMatches(member, choice); }))) return [];
+        var agent = agents.find(function (row) { return row.kind === member.kind; });
+        var model = agent?.modelOptions?.find(function (option) { return option.id === member.modelId; });
+        var effort = model?.effortOptions?.find(function (option) { return option.id === member.effortId; });
+        var headline = entry[1] + " · " + (agent?.label || member.kind) + " · " +
+          (model?.label || member.modelId) + " / " + (effort?.label || member.effortId);
+        var saved = member.accessMode === undefined ? " has no saved access mode" : " was saved as " + accessLabel(member);
+        return [headline + saved + ". Available: " + choices.map(accessLabel).join(" or ") +
+          ". Select an exact choice in Council roles to include this assignment on Send."];
+      });
     });
   }
   function fillPreset(state, key, kind, savedPreset, liveUpdate) {
@@ -5067,7 +5164,7 @@ function acpTurnPickerFactory() {
   }
   function createProviderUsageSection(key, state, host) {
     if (!host || typeof host.checkProviderUsage !== "function" || state.projectContextPending) return null;
-    var providers = [["claude-code", "Claude Code"], ["agy", "Antigravity CLI"], ["muse", "Muse Code"], ["grok-build", "Grok Build"]];
+    var providers = [["claude-code", "Claude Code"], ["agy", "Antigravity CLI"], ["muse", "Muse Code"], ["grok-build", "Grok Build"], ["mcode", "MiniMax Code"]];
     var agentStates = catalog(state).agentStates;
     if (state.projectRoot || agentStates) {
       providers = providers.filter(function (provider) { return agentStates?.[provider[0]] === "enabled"; });
@@ -5633,7 +5730,7 @@ function acpTurnPickerFactory() {
       if (next[index].modelId !== previous.modelId) delete next[index].allowedReasoningEfforts;
       else if (next[index].effortId !== previous.effortId && Array.isArray(previous.allowedReasoningEfforts))
         next[index].allowedReasoningEfforts = previous.allowedReasoningEfforts.filter(function (id) { return id !== next[index].effortId; });
-      ensureDistinctChoiceId(state.configs, agent.kind, next[index], index);
+      ensureDistinctChoiceId(state, agent.kind, next[index], index);
       state.configs.set(agent.kind, Object.assign({}, latest, { alternatives: next }));
       if (!policyOnly) clearWriteChoice(state, agent.kind, previous);
       state.note = ""; state.noteTone = "neutral";
@@ -8862,6 +8959,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=agy]{--acp-quota-accent:light-dark(#394bb3,#a8b7ff)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=muse]{--acp-quota-accent:light-dark(#21674f,#8ed8b7)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=grok-build]{--acp-quota-accent:light-dark(#525252,#e5e5e5)}" +
+      "[data-codex-acp-turn-picker] [data-acp-provider-usage-row=mcode]{--acp-quota-accent:light-dark(#701a75,#f5d0fe)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-header]{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage-header] strong,[data-codex-acp-turn-picker] [data-acp-quota-details] strong{color:var(--acp-quota-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-usage] [data-acp-provider-usage-header] button{min-height:30px;padding:4px 9px;font-size:12px}" +
@@ -9486,8 +9584,10 @@ function acpTurnPickerFactory() {
       addConcern("Your council choices are retained. You can send once the project is ready.", "warning");
     if (inventoryError || list.unavailable) addConcern("Council check failed. Expand to see the check result.", "error");
     if (state.rolePersistenceError) addConcern("Role choices could not be saved. Free local storage or reset choices in an older chat, then try again.", "error");
-    if (!state.councilStartupPending && !state.loadingCouncil)
+    if (!state.councilStartupPending && !state.loadingCouncil) {
       activeRoleSelectionProblems(state).forEach(function (problem) { addConcern(problem.message, "error"); });
+      staleRoleChoiceNotices(state).forEach(function (notice) { addConcern(notice, "warning"); });
+    }
     var now = Date.now();
     unavailableSelected.filter(function (kind) {
       return !list.rows.some(function (agent) { return agent.kind === kind; });
@@ -10238,11 +10338,12 @@ function acpTurnPickerFactory() {
         radio.setAttribute("data-acp-focus", "trusted-host-" + tuple.key + "-" + (route ? route.routeId : "default"));
         radio.addEventListener("change", function () {
           if (radio.disabled || !radio.checked) return;
-          if (route) {
-            state.trustedHostChoices.set(tuple.key, route.routeId);
-            if (state.toolNetworkDisabled) state.toolNetworkDisabled.delete(tuple.key);
-          }
-          else state.trustedHostChoices.delete(tuple.key);
+          editRoleChoiceAccess(state, tuple.key, function () {
+            if (route) {
+              state.trustedHostChoices.set(tuple.key, route.routeId);
+              if (state.toolNetworkDisabled) state.toolNetworkDisabled.delete(tuple.key);
+            } else state.trustedHostChoices.delete(tuple.key);
+          });
           state.trustedHostEpoch += 1; render(key, null, true); signal();
         });
         label.appendChild(radio); label.appendChild(el("span", option.label));
@@ -10986,8 +11087,13 @@ function acpTurnPickerFactory() {
             memberToggle.checked = roleMemberSelected(state, role, choice); memberToggle.disabled = state.submitting === true || mainOwnsRole(state, role);
             memberToggle.addEventListener("change", function () {
               if (!state.councilPreferences.selectedMembers) state.councilPreferences.selectedMembers = defaultCouncilMembers(state);
+              var config = state.configs.get(choice.kind);
+              var current = config ? [config].concat(config.alternatives || []) : [];
               var selected = state.councilPreferences.selectedMembers[role].filter(function (member) {
-                return !roleMemberMatches(member, choice);
+                if (roleMemberMatches(member, choice)) return false;
+                return !memberToggle.checked || !sameRoleModel(member, choice) || current.some(function (entry) {
+                  return roleMemberMatches(member, roleMemberForChoice(state, choice.kind, entry));
+                });
               });
               if (memberToggle.checked) selected.push(persistedRoleMember(choice));
               state.councilPreferences.selectedMembers[role] = selected;
@@ -12048,7 +12154,7 @@ function acpTurnPickerFactory() {
           clearModelRoleSelections(state, kind, previous);
           var nextPrimary = Object.assign({}, previous, { providerId: providerId, modelId: event.currentTarget.value, effortId: sole, catalogRevision: catalogRevision, runtimeRevision: runtimeRevision });
           if (nextPrimary.modelId !== previous.modelId) delete nextPrimary.allowedReasoningEfforts;
-          ensureDistinctChoiceId(state.configs, kind, nextPrimary, -1);
+          ensureDistinctChoiceId(state, kind, nextPrimary, -1);
           state.configs.set(kind, nextPrimary);
           clearWriteChoice(state, kind, previous);
           state.note = ""; state.noteTone = "neutral";
@@ -12081,7 +12187,7 @@ function acpTurnPickerFactory() {
           var nextPrimary = Object.assign({}, previous, { providerId: providerId, modelId: modelId, effortId: event.currentTarget.value, catalogRevision: catalogRevision, runtimeRevision: runtimeRevision });
           if (Array.isArray(nextPrimary.allowedReasoningEfforts))
             nextPrimary.allowedReasoningEfforts = nextPrimary.allowedReasoningEfforts.filter(function (id) { return id !== nextPrimary.effortId; });
-          ensureDistinctChoiceId(state.configs, kind, nextPrimary, -1);
+          ensureDistinctChoiceId(state, kind, nextPrimary, -1);
           state.configs.set(kind, nextPrimary);
           clearWriteChoice(state, kind, previous);
           state.note = ""; state.noteTone = "neutral";
@@ -12326,33 +12432,37 @@ function acpTurnPickerFactory() {
               if (input.disabled || !input.checked) return;
               if (target === "existing-folder") {
                 var owner = Array.from(state.nodes).find(function (node) { return node.contains(input); });
-                state.workspaceFolderDrafts = state.workspaceFolderDrafts || new Set();
-                state.workspaceFolderDrafts.add(tupleKey);
-                if (state.projectFolders) state.projectFolders.delete(tupleKey);
+                editRoleChoiceAccess(state, tupleKey, function () {
+                  state.workspaceFolderDrafts = state.workspaceFolderDrafts || new Set();
+                  state.workspaceFolderDrafts.add(tupleKey);
+                  if (state.projectFolders) state.projectFolders.delete(tupleKey);
+                });
                 render(key, null, true);
                 focusInOwner(owner, [tupleKey + ":workspace-path"]);
                 signal();
                 return;
               }
-              if (!state.projectRoot) {
-                state.workspaceFolderDrafts?.delete(tupleKey);
-                state.assignedFolders?.delete(tupleKey);
-              }
-              if (target === "read-only") state.nativeWrites.delete(tupleKey);
-              else {
-                if (assignedFolderFor(state, tupleKey) !== null) {
-                  state.assignedFolders.delete(tupleKey);
-                  if (state.writerTargets) state.writerTargets.delete(tupleKey);
+              editRoleChoiceAccess(state, tupleKey, function () {
+                if (!state.projectRoot) {
+                  state.workspaceFolderDrafts?.delete(tupleKey);
+                  state.assignedFolders?.delete(tupleKey);
                 }
-                state.nativeWrites.set(tupleKey, true);
-                state.writerTargets = state.writerTargets || new Map();
-                if (target === "current-branch") state.writerTargets.set(tupleKey, target);
-                else state.writerTargets.delete(tupleKey);
-              }
-              state.writePreferences = state.writePreferences || new Map();
-              state.writePreferences.set(tupleKey, target !== "read-only");
-              state.projectWriteOverrides = state.projectWriteOverrides || new Set();
-              state.projectWriteOverrides.add(tupleKey);
+                if (target === "read-only") state.nativeWrites.delete(tupleKey);
+                else {
+                  if (assignedFolderFor(state, tupleKey) !== null) {
+                    state.assignedFolders.delete(tupleKey);
+                    if (state.writerTargets) state.writerTargets.delete(tupleKey);
+                  }
+                  state.nativeWrites.set(tupleKey, true);
+                  state.writerTargets = state.writerTargets || new Map();
+                  if (target === "current-branch") state.writerTargets.set(tupleKey, target);
+                  else state.writerTargets.delete(tupleKey);
+                }
+                state.writePreferences = state.writePreferences || new Map();
+                state.writePreferences.set(tupleKey, target !== "read-only");
+                state.projectWriteOverrides = state.projectWriteOverrides || new Set();
+                state.projectWriteOverrides.add(tupleKey);
+              });
               render(key, null, true);
               signal();
             }; })(writeKey, value, radio));

@@ -10,13 +10,21 @@ command help and report each result at the level actually exercised.
   before preflight. Verify installed versions and reconcile the source pins
   and install guide on the exact build checkout.
 - When Structured user decisions or Project Codex skills only is enabled,
-  preflight extracts just the bundled Codex CLI from the verified package.
-  Compare its version with the shared staging pin before app extraction and
-  ASAR inspection. A mismatch stops readiness with both versions. Refresh
-  the pin and run the provider-free native compatibility check against the
-  exact signed binaries and archives before retrying. Staging verifies the
-  same version as it preserves the upstream rollback copy.
+  verify the two Codex CLI inputs separately before app extraction or ASAR
+  inspection. Extract the bundled CLI from the verified signed package and run
+  `linux-features/structured-user-decisions/stage.sh --check-upstream BUNDLED_CODEX`.
+  This checks the allowed upstream rollback CLI. Verify the patched replacement
+  against the source pin and provenance from
+  `linux-features/structured-user-decisions/build-source.sh`. These inputs can
+  have different versions. Before announcing a blocker or starting a port,
+  identify which check failed and report that check's expected and observed
+  values. Run the provider-free native compatibility check on the exact
+  bundled and patched binaries before retrying a genuine mismatch.
 - Use a clean committed source revision and the selected feature configuration.
+- Confirm the planned Debian package name and installation root match the
+  distribution, and that the package verifier expects that identity. If an
+  identity check fails, inspect the artifact with `dpkg-deb -f PACKAGE Package`
+  and identify the failing expectation before reporting a packaging defect.
 - Verify the official stable package through the pinned InRelease key,
   Packages metadata and package SHA-256. Never execute upstream maintainer
   scripts or treat a `latest` URL as a trust root.

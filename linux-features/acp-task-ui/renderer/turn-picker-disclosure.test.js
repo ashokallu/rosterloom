@@ -239,6 +239,32 @@ function fixture(options = {}) {
   };
 }
 
+test("MiniMax Code usage appears and checks only when enabled for the project", async () => {
+  const calls = [];
+  for (const status of ["enabled", "disabled"]) {
+    const f = fixture({ approvalBridge: {
+      agentStates: { mcode: status },
+      async checkProviderUsage({ kind }) {
+        calls.push(kind);
+        return { ok: true, json: { limits: [{ label: "Weekly", usedPercent: 25 }] } };
+      },
+    } });
+    f.summaryOf(f.disclosure()).click();
+    f.flushToggles();
+    await f.settle();
+    const card = () => find(f.mount, item => item.getAttribute?.("data-acp-provider-usage-row") === "mcode");
+    if (status === "disabled") {
+      assert.equal(card(), null);
+      continue;
+    }
+    assert.match(card().textContent, /MiniMax Code/);
+    find(card(), item => item.getAttribute?.("aria-label") === "Check MiniMax Code usage limits now").click();
+    await f.settle();
+    assert.match(card().textContent, /Weekly.*75% left/s);
+  }
+  assert.deepEqual(calls, ["mcode"]);
+});
+
 test("round-plan approval is visible without project council roles", async () => {
   for (const projectRoot of [null, "/proj"]) {
     const f = fixture({

@@ -35,7 +35,7 @@ async function deliver(store, childId, messageId, effortId) {
     await store.appendMessage({ childId, messageId: `${messageId}_reply_${part}`, actor: "agent",
       text: `reply ${part}`, replyToMessageId: messageId });
   }
-  await store.recordActivity({ childId, messageId, stage: "response-observed", replyStored: true });
+  await store.recordActivity({ childId, messageId, stage: "response-observed" });
 }
 
 const prompt = (store, childId, messageId) =>
@@ -58,7 +58,7 @@ for (const [name, createStore] of [["v1", createStoreV1], ["v2", createStoreV2]]
     await store.recordActivity({ childId, messageId: "m_refused", stage: "failed-unconfirmed" });
 
     const { child } = await createStore({ rootDir }).read({ childId });
-    assert.deepEqual(child.effortCounts, { low: 2, medium: 2 });
+    assert.deepEqual(child.effortCounts, { low: 1, medium: 1 });
     assert.equal(child.effortId, "low");
     const replies = child.messages.filter((message) => message.actor === "agent");
     assert.deepEqual(replies.map((message) => [message.replyToMessageId, message.effortId]),
@@ -66,7 +66,7 @@ for (const [name, createStore] of [["v1", createStoreV1], ["v2", createStoreV2]]
     const delivered = child.activity.filter((row) => row.effortDelivered && row.stage === "response-observed");
     assert.deepEqual(delivered.map((row) => [row.messageId, row.effortId]), [[first, "low"], ["m_second", "medium"]]);
     const [listed] = (await store.list({ parentTaskId: PARENT })).children;
-    assert.deepEqual(listed.effortCounts, { low: 2, medium: 2 });
+    assert.deepEqual(listed.effortCounts, { low: 1, medium: 1 });
   }));
 
   test(`${name}: a prompt without recorded effort stays unlabeled`, () => withRoot(async (rootDir) => {
@@ -75,7 +75,7 @@ for (const [name, createStore] of [["v1", createStoreV1], ["v2", createStoreV2]]
     await store.recordActivity({ childId, messageId, stage: "adapter-invoked" });
     await store.appendMessage({ childId, messageId: "m_old_reply", actor: "agent", text: "old",
       replyToMessageId: messageId });
-    await store.recordActivity({ childId, messageId, stage: "response-observed", replyStored: true });
+    await store.recordActivity({ childId, messageId, stage: "response-observed" });
     const { child } = await store.read({ childId });
     assert.equal(child.effortCounts, undefined);
     assert.equal(child.currentEffortId, undefined);
@@ -96,6 +96,87 @@ for (const [name, createStore] of [["v1", createStoreV1], ["v2", createStoreV2]]
     }));
 }
 
+test("legacy reply-inclusive totals are replaced by counts of sent prompts", () => withRoot(async (rootDir) => {
+  const store = createStoreV1({ rootDir });
+  const { childId, messageId } = await createChild(store);
+  await deliver(store, childId, messageId, "low");
+  await prompt(store, childId, "m_legacy_second");
+  await deliver(store, childId, "m_legacy_second", "low");
+  const file = path.join(rootDir, "children", `${childId}.json`);
+  const legacy = JSON.parse(await fs.readFile(file, "utf8"));
+  for (const entry of legacy.activity) {
+    delete entry.promptEffortCounts;
+  }
+  legacy.activity.at(-1).effortCounts = { low: 4 };
+  await fs.writeFile(file, JSON.stringify(legacy));
+
+  const reopened = createStoreV1({ rootDir });
+  assert.deepEqual((await reopened.read({ childId })).child.effortCounts, { low: 2 });
+  await prompt(reopened, childId, "m_legacy_third");
+  await deliver(reopened, childId, "m_legacy_third", "low");
+  const { child } = await reopened.read({ childId });
+  assert.deepEqual(child.effortCounts, { low: 3 });
+  assert.equal(child.effortCountsLowerBound, undefined, "complete legacy history stays exact");
+}));
+
+// Writes a single-file record whose rows carry only the old reply-inclusive
+// totals, as a host before sent-prompt counting saved it.
+async function legacyRecord(rootDir, prompts, activityRows = 0) {
+  const store = createStoreV1({ rootDir });
+  const { childId, messageId } = await createChild(store);
+  await deliver(store, childId, messageId, "low");
+  for (let turn = 1; turn < prompts; turn += 1) {
+    await prompt(store, childId, `m_legacy_${turn}`);
+    await deliver(store, childId, `m_legacy_${turn}`, "low");
+  }
+  const file = path.join(rootDir, "children", `${childId}.json`);
+  const legacy = JSON.parse(await fs.readFile(file, "utf8"));
+  for (const entry of legacy.activity) {
+    delete entry.promptEffortCounts;
+    if (entry.effortDelivered) entry.effortCounts = { low: prompts * 3 };
+  }
+  // Older rows left at the activity cap: the record no longer holds them all.
+  const filler = { messageId, stage: "recorded", at: legacy.activity[0].at };
+  legacy.activity.unshift(...Array.from({ length: Math.max(0, activityRows - legacy.activity.length) },
+    () => ({ ...filler })));
+  await fs.writeFile(file, JSON.stringify(legacy));
+  return childId;
+}
+
+test("legacy counts recovered from pruned history stay a lower bound in later prompt counts", () => withRoot(async (rootDir) => {
+  // Single-file record at the activity cap.
+  const capped = await legacyRecord(path.join(rootDir, "v1"), 2, 8192);
+  const v1 = createStoreV1({ rootDir: path.join(rootDir, "v1") });
+  let { child } = await v1.read({ childId: capped });
+  assert.deepEqual([child.effortCounts, child.effortCountsLowerBound], [{ low: 2 }, true]);
+  const [listed] = (await v1.list({ parentTaskId: PARENT })).children;
+  assert.deepEqual([listed.effortCounts, listed.effortCountsLowerBound], [{ low: 2 }, true]);
+  await prompt(v1, capped, "m_after_cap");
+  await deliver(v1, capped, "m_after_cap", "low");
+  ({ child } = await createStoreV1({ rootDir: path.join(rootDir, "v1") }).read({ childId: capped }));
+  assert.deepEqual([child.effortCounts, child.effortCountsLowerBound], [{ low: 3 }, true],
+    "a later sent prompt keeps the lower-bound status");
+
+  // Journal projection of a migrated legacy record that no longer holds every
+  // delivered prompt; and a small one that does, which stays exact.
+  const projected = await legacyRecord(path.join(rootDir, "v2"), 18);
+  const complete = await legacyRecord(path.join(rootDir, "v2-small"), 2);
+  const v2 = createStoreV2({ rootDir: path.join(rootDir, "v2") });
+  ({ child } = await v2.read({ childId: projected }));
+  assert.equal(child.effortCountsLowerBound, true);
+  const recovered = child.effortCounts.low;
+  assert.ok(recovered > 0 && recovered < 18, `recovered ${recovered} of 18 sent prompts`);
+  await prompt(v2, projected, "m_after_projection");
+  await deliver(v2, projected, "m_after_projection", "low");
+  ({ child } = await createStoreV2({ rootDir: path.join(rootDir, "v2") }).read({ childId: projected }));
+  assert.deepEqual([child.effortCounts, child.effortCountsLowerBound], [{ low: recovered + 1 }, true]);
+  const [summary] = (await v2.list({ parentTaskId: PARENT })).children;
+  assert.deepEqual([summary.effortCounts, summary.effortCountsLowerBound], [{ low: recovered + 1 }, true]);
+
+  ({ child } = await createStoreV2({ rootDir: path.join(rootDir, "v2-small") }).read({ childId: complete }));
+  assert.deepEqual([child.effortCounts, child.effortCountsLowerBound], [{ low: 2 }, undefined]);
+}));
+
 test("v2: counts and attribution survive messages leaving the projection", () => withRoot(async (rootDir) => {
   const store = createStoreV2({ rootDir });
   const { childId, messageId: first } = await createChild(store);
@@ -107,7 +188,7 @@ test("v2: counts and attribution survive messages leaving the projection", () =>
   const reopened = createStoreV2({ rootDir });
   const { child } = await reopened.read({ childId });
   assert.ok(!child.messages.some((message) => message.messageId === first), "the first prompt was paged out");
-  assert.deepEqual(child.effortCounts, { low: 14, medium: 12 });
+  assert.deepEqual(child.effortCounts, { low: 7, medium: 6 });
   assert.equal(child.currentEffortId, "low");
 
   // The durable history pages still carry the old exchange's attribution.
@@ -127,7 +208,7 @@ test("v2: counts and attribution survive messages leaving the projection", () =>
 }));
 
 // A minimal host with one synthetic adapter that can switch effort in session.
-test("service: two delivered turns at different efforts show Low (2) and Medium (2)", () => withRoot(async (rootDir) => {
+test("service: two delivered turns at different efforts show Low (1) and Medium (1)", () => withRoot(async (rootDir) => {
   const modelOptions = [{ id: "test-model", label: "Test model",
     effortOptions: [{ id: "low", label: "Low" }, { id: "medium", label: "Medium" }] }];
   const config = { kind: "test-agent", modelId: "test-model", effortId: "low",
@@ -184,16 +265,16 @@ test("service: two delivered turns at different efforts show Low (2) and Medium 
 
     const read = async () => (await createStoreV2({ rootDir }).read({ childId: scope.childId })).child;
     let child = await read();
-    assert.deepEqual(child.effortCounts, { low: 2, medium: 2 });
+    assert.deepEqual(child.effortCounts, { low: 1, medium: 1 });
     assert.equal(child.currentEffortId, "medium");
     const listed = await host.list({ conversationId: scope.conversationId });
     const summary = listed.json.children.find((item) => item.childId === scope.childId);
-    assert.deepEqual(summary.effortCounts, { low: 2, medium: 2 });
+    assert.deepEqual(summary.effortCounts, { low: 1, medium: 1 });
     assert.equal(summary.currentEffortId, "medium");
     const stored = await storedReader.list({ conversationId: scope.conversationId, freshStored: true });
     const savedSummary = stored.json.children.find((item) => item.childId === scope.childId);
     assert.notEqual(savedSummary.currentEffortId, beforeSummary.currentEffortId);
-    assert.deepEqual(savedSummary.effortCounts, { low: 2, medium: 2 });
+    assert.deepEqual(savedSummary.effortCounts, { low: 1, medium: 1 });
     assert.equal(savedSummary.currentEffortId, "medium");
     assert.equal(savedSummary.observedModelId, child.observedModelId);
     assert.deepEqual(child.messages.map((message) => message.actor === "agent" ? message.effortId
@@ -205,7 +286,7 @@ test("service: two delivered turns at different efforts show Low (2) and Medium 
     const restored = await host.sendGrantedFollowUp({ ...scope, message: "Third request", idempotencyKey: "restore" });
     assert.equal(restored.ok, true, restored.error);
     child = await read();
-    assert.deepEqual(child.effortCounts, { low: 4, medium: 2 });
+    assert.deepEqual(child.effortCounts, { low: 2, medium: 1 });
     assert.equal(child.currentEffortId, "low");
     assert.equal(child.messages.filter((message) => message.effortId === "medium").length, 1);
   } finally {

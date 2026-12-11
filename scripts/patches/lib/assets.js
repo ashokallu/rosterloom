@@ -5,7 +5,7 @@ const path = require("node:path");
 const { findMatchingBrace } = require("./minified-js.js");
 const { patchBreaksJavaScriptSyntax } = require("./javascript-syntax.js");
 const { rspackModules } = require("./rspack-modules.js");
-const { adaptRspackIpcRequest, verifyRspackIpcRequest, REQUEST_EXPORT } = require("./rspack-ipc-request.js");
+const { TRANSPORT_ERROR, findHostMessageModuleId, patchTransportModule, REQUEST_EXPORT } = require("./rspack-ipc-request.js");
 
 function readDirectoryNames(dir) {
   if (!fs.existsSync(dir)) {
@@ -256,71 +256,6 @@ function findRequiredWebviewAsset(webviewAssetsDir, filenamePattern, marker, des
   return matches[0];
 }
 
-// The rspack webview wraps `vscode://codex/<method>` requests in a module such as
-//   M8aW(e,t,n){n.d(t,{vF:()=>"vscode",Xb:()=>s,IF:()=>a});...
-//     async function s(...e){let[t,n]=e,{params:r,select:i,signal:a,source:l,responsePriority:u}=n??{};
-//       return o(t,r,i,a,l,u)}
-//     async function o(e,t,n,a,s,o){let l=(await i._n.getInstance().post(`vscode://codex/${e}`,...
-// Newer bundles inline `o` as an immediately invoked anonymous async function.
-// There are no ESM exports between app chunks any more: injected code reaches
-// the wrapper through the webpack require of a module factory, as
-// `require(moduleId)[exportName]`, after loading `chunkId` when needed.
-function findCodexRequestExportName(source) {
-  const ID = "[A-Za-z_$][\\w$]*";
-  const escape = (value) => value.replace(/\$/g, "\\$");
-  const matches = [];
-  for (const { id: moduleId, params, body } of rspackModules(source)) {
-    const [, exportsParam, requireParam] = params;
-    if (requireParam == null || !body.includes("vscode://codex/${")) continue;
-    const raw = [...body.matchAll(new RegExp(
-      `async function (${ID})\\(${ID}(?:,${ID})*\\)\\{let ${ID}=\\(await ${ID}(?:\\.${ID})*\\.getInstance\\(\\)\\.post\\(\`vscode://codex/\\$\\{`,
-      "gu",
-    ))];
-    if (raw.length > 1) continue;
-    const wrapperPrefix =
-      `async function (${ID})\\(\\.\\.\\.(${ID})\\)\\{let\\[(${ID}),(${ID})\\]=\\2,` +
-        `\\{params:(${ID}),select:(${ID}),signal:(${ID}),source:(${ID})(?:,responsePriority:(${ID}))?\\}=\\4\\?\\?\\{\\};` +
-        "return ";
-    const wrappers = raw.length === 1 ? [...body.matchAll(new RegExp(
-      `${wrapperPrefix}${escape(raw[0][1])}\\(\\3,\\5,\\6,\\7,\\8(?:,\\9)?\\)\\}`,
-      "gu",
-    ))] : [];
-    const inline = [...body.matchAll(new RegExp(
-      `${wrapperPrefix}async function\\((${ID}(?:,${ID})*)\\)\\{`, "gu",
-    ))].filter((match) => {
-      const open = match.index + match[0].length - 1;
-      const close = findMatchingBrace(body, open);
-      if (close < 0) return false;
-      const args = [match[3], match[5], match[6], match[7], match[8]];
-      if (match[9] != null) args.push(match[9]);
-      if (!body.startsWith(`(${args.join(",")})}`, close + 1)) return false;
-      const params = match[10].split(",");
-      if (params.length !== args.length || new Set(params).size !== params.length) return false;
-      const inlineBody = body.slice(open + 1, close).replace(/;$/, "");
-      const post = new RegExp(
-        `^let (${ID})=\\(await ${ID}(?:\\.${ID})*\\.getInstance\\(\\)\\.post\\(\`vscode://codex/\\$\\{${escape(params[0])}\\}\`,JSON\\.stringify\\(${escape(params[1])}\\),`,
-        "u",
-      ).exec(inlineBody);
-      if (post == null) return false;
-      const priority = params[5] == null ? "" : `,${params[5]}`;
-      const tail = `,${params[3]}${priority})).body;return ${params[2]}?${params[2]}(${post[1]}):${post[1]}`;
-      if (!inlineBody.endsWith(tail)) return false;
-      const sourceArg = inlineBody.slice(post[0].length, inlineBody.length - tail.length);
-      return sourceArg === params[4] || sourceArg.endsWith(`(${params[4]})`);
-    });
-    if (raw.length !== 0 && inline.length !== 0) continue;
-    wrappers.push(...inline);
-    if (wrappers.length !== 1) continue;
-    const exportNames = [...body.matchAll(new RegExp(
-      `(?<![\\w$.])${escape(requireParam)}\\.d\\(${escape(exportsParam)},\\{(?:[^{}]*?,)?(${ID}):\\(\\)=>${escape(wrappers[0][1])}(?=[,}])`,
-      "gu",
-    ))];
-    if (exportNames.length !== 1) continue;
-    matches.push({ moduleId, exportName: exportNames[0][1] });
-  }
-  return matches.length === 1 ? matches[0] : null;
-}
-
 function findRspackChunkId(source) {
   const scalar = [...source.matchAll(/(?:^|[;\n])export const __rspack_esm_id=(\d+)(?=;)/g)];
   const arrays = [...source.matchAll(/(?:^|[;\n])export const __rspack_esm_ids=\[([^\]]*)\](?=;)/g)];
@@ -341,48 +276,34 @@ function resolveCodexRequestWebviewAsset(webviewAssetsDir, edits = null) {
   }
 
   const candidates = listWebviewScriptAssets(path.dirname(path.dirname(webviewAssetsDir)));
-  const matches = [];
-  const compatible = [];
-  for (const candidate of candidates) {
-    const source = edits ? edits.read(candidate) : readWebviewAsset(webviewAssetsDir, candidate);
-    if (!source.includes("vscode://codex/${")) {
-      if (edits && source.includes('"/codex/dictation-stream-connect-info"')) {
-        const adapter = adaptRspackIpcRequest(source, candidate);
-        const chunkId = adapter && findRspackChunkId(source);
-        if (chunkId != null && adapter) compatible.push({ assetName: candidate, chunkId, original: source, ...adapter });
-      }
-      continue;
-    }
-    const requestModule = findCodexRequestExportName(source);
-    const chunkId = findRspackChunkId(source);
-    if (requestModule != null && chunkId != null) {
-      if (requestModule.exportName === REQUEST_EXPORT && !verifyRspackIpcRequest(source, requestModule.moduleId)) {
-        throw new Error(`Incomplete Codex IPC request adapter in ${candidate}`);
-      }
-      matches.push({ assetName: candidate, chunkId, ...requestModule,
-        ...(requestModule.exportName === REQUEST_EXPORT ? { ipcAdapter: true } : {}) });
-    }
-  }
+  const sources = candidates.map((name) => ({
+    name,
+    source: edits ? edits.read(name) : readWebviewAsset(webviewAssetsDir, name),
+  }));
+  const transports = sources
+    .filter(({ source }) => source.includes(TRANSPORT_ERROR) && source.includes("__webpack_modules__={"))
+    .map(({ name, source }) => ({ name, source, chunkId: findRspackChunkId(source) }))
+    .filter(({ chunkId }) => chunkId != null);
 
-  if (matches.length > 1) {
+  if (transports.length > 1) {
     throw new Error(
-      `Found multiple Codex request API assets (${matches.map(({ assetName }) => assetName).join(", ")})`,
+      `Found multiple Codex request transport assets (${transports.map(({ name }) => name).join(", ")})`,
     );
   }
-
-  if (matches.length === 1) {
-    return matches[0];
+  if (transports.length === 0) {
+    const error = new Error(`Could not find Codex request API asset in ${webviewAssetsDir}`);
+    error.code = "CODEX_REQUEST_ASSET_NOT_FOUND";
+    throw error;
   }
 
-  if (compatible.length === 1) {
-    const { source, original, ...request } = compatible[0];
-    edits.stage(request.assetName, original, source);
-    return { ...request, ipcAdapter: true };
-  }
-  if (compatible.length > 1) throw new Error("Found multiple Codex IPC request clients");
-  const error = new Error(`Could not find Codex request API asset in ${webviewAssetsDir}`);
-  error.code = "CODEX_REQUEST_ASSET_NOT_FOUND";
-  throw error;
+  // Isolate the host-message owner only once a current transport exists, so a
+  // bundle without one still reports CODEX_REQUEST_ASSET_NOT_FOUND to callers
+  // that keep a legacy request lookup.
+  const hostMessageModuleId = findHostMessageModuleId(sources);
+  const [{ name, source, chunkId }] = transports;
+  const patched = patchTransportModule(source, name, hostMessageModuleId);
+  if (edits) edits.stage(name, source, patched.source);
+  return { assetName: name, chunkId, moduleId: patched.moduleId, exportName: patched.exportName, ipcAdapter: true };
 }
 
 function findCodexRequestWebviewAsset(webviewAssetsDir) {

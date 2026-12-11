@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { createHostTaskContextResolver } from "./host-task-context-resolver.mjs";
 
 const require = createRequire(import.meta.url);
-const { applyAcpHostMainBridgePatch, HANDLER_MAP_ANCHOR, HOST_MARKER, ROUTES } =
+const { applyAcpHostMainBridgePatch, HOST_MARKER, ROUTES, hostRouteRegistrationSource } =
   require("./host-main-bridge.js");
 const parentTaskId = "123e4567-e89b-42d3-a456-426614174000";
 const sourceCallId = "call-1";
@@ -114,19 +114,38 @@ test("rejects invalid Git root, invalid HEAD, and source-call drift", async () =
   await assert.rejects(driftingCall({ ...call }), /changed during resolution/);
 });
 
-test("host bridge patches one unique handler anchor and refuses drift", () => {
-  const source = `const host={handlers={${HANDLER_MAP_ANCHOR}}};`;
-  const patched = applyAcpHostMainBridgePatch(source);
-  assert.notEqual(patched, source);
+test("host bridge patches one unique message route and refuses drift", () => {
+  const owner = 'class Handler{chunkedMessageSender;globalState;other=1;async handleMessage(e,t){switch(t.type){case"log-message":break;case"other":break}}}';
+  const patched = applyAcpHostMainBridgePatch(owner);
+  assert.notEqual(patched, owner);
   assert.equal(patched.split(HOST_MARKER).length - 1, 1);
-  for (const route of Object.values(ROUTES)) {
-    assert.equal(patched.split(`"${route}":async(__codexAcpParams)=>`).length - 1, 1);
-  }
+  assert.equal(patched.split(hostRouteRegistrationSource()).length - 1, 1);
   assert.equal(applyAcpHostMainBridgePatch(patched), patched);
-  for (const drifted of [source + source, "const host={handlers={}};"]) {
+  for (const drifted of [owner.replace('case"log-message":', 'case"log":'), owner.replace("chunkedMessageSender;", ""), owner + owner]) {
     const previous = console.warn;
     console.warn = () => {};
     try { assert.equal(applyAcpHostMainBridgePatch(drifted), drifted); }
     finally { console.warn = previous; }
+  }
+});
+
+test("ACP host bridge marker over an incomplete shared host bridge is reported, not accepted", () => {
+  const owner = 'class Handler{chunkedMessageSender;globalState;other=1;async handleMessage(e,t){switch(t.type){case"log-message":break;case"other":break}}}';
+  const { hostBridgeCaseSource, hostBridgeSource, findHostBridgeClause } =
+    require("../../scripts/patches/lib/rspack-host-bridge.js");
+  const patched = applyAcpHostMainBridgePatch(owner);
+  const clause = hostBridgeCaseSource(findHostBridgeClause(patched));
+  assert.equal(patched.split(clause).length - 1, 1);
+  const partials = [patched.replace(clause, ""), patched.replace(hostBridgeSource(), "")];
+  for (const partial of partials) {
+    assert.notEqual(partial, patched);
+    assert.ok(partial.includes(HOST_MARKER) && partial.includes(hostRouteRegistrationSource()));
+    const warnings = [];
+    const previous = console.warn;
+    console.warn = (message) => warnings.push(String(message));
+    try { assert.equal(applyAcpHostMainBridgePatch(partial), partial); }
+    finally { console.warn = previous; }
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Existing ACP child-task host bridge is incomplete/);
   }
 });

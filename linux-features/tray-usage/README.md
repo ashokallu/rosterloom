@@ -3,15 +3,16 @@
 This optional feature shows the same rate-limit windows already used by the
 profile menu and exposes the existing running-task count through the Linux
 system tray. It does not make a second request or move account credentials into
-the Electron main process: the renderer's existing
-`tray-menu-threads-changed` message already carries both surfaces.
+the Electron main process: the renderer's existing tray-thread snapshot already
+carries both surfaces and reaches the native tray manager through its
+`setThreads` update.
 
 On Linux, the tray menu includes a disabled `Codex: N active task(s)` row, the
 tooltip repeats that count where the desktop exposes it, the existing Running
-menu remains the detailed task view. The official live
-`electron-set-badge-count` event remains the sole owner of
+menu remains the detailed task view. The official live `setBadgeCount` handler
+entry remains the sole owner of
 the upstream unread count on non-Linux platforms. On Linux, each live
-`tray-menu-threads-changed` snapshot is the sole badge writer and reconciles
+tray-thread snapshot is the sole badge writer and reconciles
 `app.setBadgeCount` from the exact `runningThreads` length, including the
 initial and final zero states. This avoids a race between unread and active
 counts and produces the intended `0 -> N -> 0` lifecycle. The feature also

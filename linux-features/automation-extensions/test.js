@@ -161,44 +161,6 @@ test("automation status mapper accepts signed Linux 26.908.40834 native status a
 // Official 26.915 shapes. The automation tool handler and its response helper
 // live in the main bundle; the structured result schema and the conversation
 // projection live in the app-initial webview asset.
-function officialAutomationMainFixture(overrides = {}) {
-  const {
-    response = "xP",
-    failure = "wP",
-    args = "a",
-    namespace = "n",
-    readById = "xr",
-  } = overrides;
-  return (
-    "var __store=new Map();" +
-    `var ${namespace}={Ef:class{},${readById}:e=>__store.get(e)??null,br:()=>\`deleted\`,Gr:()=>{}};` +
-    "var bP={safeParse:e=>({success:!0,data:e})};" +
-    "var uMe=e=>`failed:${e}`;" +
-    `function ${response}(e){return{contentItems:[{type:\`inputText\`,text:e==null?` +
-    "`Rendered automation card in the app.`:e.mode===`create`?`Created automation in the app.`:" +
-    "e.mode===`update`?`Updated automation in the app.`:e.deleteStatus===`not_found`?" +
-    "`Automation already does not exist in the app.`:`Deleted automation in the app.`}," +
-    "...e==null?[]:[{type:`inputText`,text:JSON.stringify(e)}]],success:!0}}" +
-    `async function lMe(e,{threadId:t,argumentsValue:n},r){let i=bP.safeParse(n);` +
-    `if(!i.success)return ${failure}(\`invalid\`);let ${args}=i.data;` +
-    `if(${args}.mode===\`create\`){let{item:n}=await e.create(${args});` +
-    `return{response:${response}({automationId:n.id,mode:\`create\`,status:n.status}),` +
-    "mutation:{mode:`create`,item:n}}}" +
-    `if(${args}.mode===\`delete\`){let t=${args}.id??\`\`;` +
-    "let{item:n,status:r,success:i}=await e.delete({id:t});" +
-    `return{response:i?${response}({automationId:t,mode:\`delete\`,` +
-    "deleteStatus:r===`not_found`?`not_found`:`deleted`," +
-    `snapshot:n==null?null:{kind:n.kind,name:n.name,rrule:n.rrule}}):${failure}(uMe(r)).response,` +
-    "mutation:{mode:`delete`,id:t,item:n,status:r}}}" +
-    `return{response:${response}()}}` +
-    `function ${failure}(e){return{response:{contentItems:[{type:\`inputText\`,text:e}],success:!1}}}` +
-    `var dMe=class extends ${namespace}.Ef{async delete({id:e}){return this.#n(e,null)}` +
-    `async#n(e,t){t?.assertCurrent();let r=${namespace}.${readById}(e),i=${namespace}.br(e),` +
-    "a=i===`deleted`||i===`not_found`;return{item:r,success:a,status:i}}};" +
-    `module.exports={lMe,response:${response},store:__store};`
-  );
-}
-
 function officialAutomationAssetFixture(overrides = {}) {
   const {
     schema = "RAn",
@@ -224,86 +186,41 @@ function officialAutomationAssetFixture(overrides = {}) {
   );
 }
 
+// Mirrors the current signed main chunk: a webpack module exports the argument
+// schema and response builder, and the guarded class method calls both through
+// one module import.
+function automationMainFixture() {
+  return (
+    "var __store=new Map(),__reads=0,__broken={value:!1};" +
+    "var __modules={" +
+    '76027(e,t,r){Object.assign(t,{yW:{safeParse:e=>({success:!0,data:e})},wP:function(e){return null==e?{contentItems:[{type:"inputText",text:"Rendered automation card in the app."}],success:!0}:{contentItems:[{type:"inputText",text:"create"===e.mode?e.item.isRetainedLegacy?"Created a device-only automation.":"Created automation in the app. Cost is $$5 and $&.":"delete"===e.mode?"not_found"===e.deleteStatus?"Automation already does not exist in the app.":"Deleted automation in the app.":"Updated automation in the app."},{type:"inputText",text:JSON.stringify("delete"===e.mode?e:{automationId:e.item.id,mode:e.mode,status:e.item.status})}],success:!0}}})}' +
+    "};" +
+    "var r=id=>{let t={};return __modules[id]({},t,r),t};" +
+    "var etK=r(76027);" +
+    "var i3={_:{automations:{getAutomation:async e=>{__reads++;if(__broken.value)throw Error('private path');return __store.get(e)??null},deleteAutomation:async()=>'deleted'}}};" +
+    'class etZ extends Error{}function etG(e){return{response:{contentItems:[{type:"inputText",text:e}],success:!1}}}' +
+    "class Handler extends Object{" +
+    'async create(){return{item:{id:"created",status:"ACTIVE"}}}' +
+    "async delete({id:e}){return this.#n(e,null)}" +
+    "async #n(e,t){t?.assertCurrent();let{item:r,status:n}=this.habitatAutomationsService?" +
+    "await this.habitatAutomationsService.delete(e):{item:await i3._.automations.getAutomation(e),status:await i3._.automations.deleteAutomation(e)}," +
+    'i="deleted"===n||"not_found"===n;return{item:r,status:n,success:i}}' +
+    "executeUpdateTool(e){return this.#re(e,this)}" +
+    '#re(e,t){return"local"!==e.hostId?Promise.resolve({response:{success:!1,contentItems:[{type:"inputText",text:"Automations are only supported for local threads."}]}}):' +
+    'this.habitatAutomationsService?.isLocalMigrationActive()?Promise.resolve({response:{success:!1,contentItems:[{type:"inputText",text:null!=this.habitatAutomationsService.getMigrationOwner()?"Sync complete":"Sync pending"}]}}):' +
+    'async function(e,{threadId:t,argumentsValue:r},i){let n=etK.yW.safeParse(r);if(!n.success)return etG("invalid");let s=n.data;' +
+    'if("create"===s.mode){let{item:t}=await e.create(s);return{response:(0,etK.wP)({mode:"create",item:t})}}' +
+    'if("delete"===s.mode){let t=s.id??"";let{item:r,status:i,success:n}=await e.delete({id:t});' +
+    'return{response:n?(0,etK.wP)({automationId:t,mode:"delete",deleteStatus:i,snapshot:null}):etG("failed").response}}' +
+    "return{response:(0,etK.wP)()}}(t,e,e=>e instanceof etZ?e.message:null)}}" +
+    "module.exports={service:new Handler(),store:__store,broken:__broken,readCount:()=>__reads};"
+  );
+}
+
 function loadFixtureModule(source) {
   const loaded = { exports: {} };
   vm.runInNewContext(source, { module: loaded, exports: loaded.exports });
   return loaded.exports;
-}
-
-// The current upstream bundle writes double-quoted strings, compares the
-// constant first, inverts null checks and reaches its store through a
-// namespace member call. These fixtures mirror that shape.
-function currentAutomationMainFixture(overrides = {}) {
-  const {
-    response = "LZ",
-    failure = "L2",
-    args = "s",
-    namespace = "em",
-    readById = "OeD",
-  } = overrides;
-  return (
-    "var __store=new Map();" +
-    `var ${namespace}={Ef:class{},${readById}:e=>__store.get(e)??null,lgR:()=>\`deleted\`,vT4:()=>{}};` +
-    "var bP={safeParse:e=>({success:!0,data:e})};" +
-    "var uMe=e=>`failed:${e}`;" +
-    `function ${response}(e){return{contentItems:[{type:"inputText",` +
-    'text:null==e?"Rendered automation card in the app.":"create"===e.mode?' +
-    '"Created automation in the app.":"update"===e.mode?"Updated automation in the app.":' +
-    '"not_found"!==e.deleteStatus?"Deleted automation in the app.":' +
-    '"Automation already does not exist in the app."},' +
-    "...null==e?[]:[{type:\"inputText\",text:JSON.stringify(e)}]],success:!0}}" +
-    `async function lMe(e,{threadId:t,argumentsValue:n},r){let i=bP.safeParse(n);` +
-    `if(!i.success)return ${failure}("invalid");let ${args}=i.data;` +
-    `if("create"===${args}.mode){let{item:n}=await e.create(${args});` +
-    `return{response:${response}({automationId:n.id,mode:"create",status:n.status}),` +
-    'mutation:{mode:"create",item:n}}}' +
-    `if("delete"===${args}.mode){let t=${args}.id??"";` +
-    "let{item:n,status:r,success:i}=await e.delete({id:t});" +
-    `return{response:i?${response}({automationId:t,mode:"delete",` +
-    'deleteStatus:"not_found"===r?"not_found":"deleted",' +
-    "snapshot:null==n?null:{kind:n.kind,name:n.name,rrule:n.rrule}}):" +
-    `${failure}(uMe(r)).response,mutation:{mode:"delete",id:t,item:n,status:r}}}` +
-    `return{response:${response}()}}` +
-    `function ${failure}(e){return{response:{contentItems:[{type:"inputText",text:e}],success:!1}}}` +
-    `var dMe=class extends ${namespace}.Ef{async delete({id:e}){return this.#n(e,null)}` +
-    `async #n(e,t){t?.assertCurrent();let{item:r,status:n}=this.habitatAutomationsService?` +
-    `await this.habitatAutomationsService.delete(e):{item:(0,${namespace}.${readById})(e),` +
-    `status:(0,${namespace}.lgR)(e)},i="deleted"===n||"not_found"===n;` +
-    "return{item:r,success:i,status:n}}};" +
-    `module.exports={lMe,response:${response},store:__store};`
-  );
-}
-
-// 26.1103 executes the validated tool handler as an IIFE inside a local-only,
-// migration-guarded method; the failure helper precedes the class.
-function inlineAutomationMainFixture() {
-  return (
-    "var __store=new Map(),__reads=0;" +
-    'var em={Ef:class{},OeD:e=>(__reads++,__store.get(e)??null),lgR:()=>"deleted"};' +
-    "var bP={safeParse:e=>({success:!0,data:e})};class Zv extends Error{}" +
-    'function LZ(e){return{contentItems:[{type:"inputText",' +
-    'text:null==e?"Rendered automation card in the app.":"create"===e.mode?' +
-    '"Created automation in the app.":"update"===e.mode?"Updated automation in the app.":' +
-    '"not_found"!==e.deleteStatus?"Deleted automation in the app.":' +
-    '"Automation already does not exist in the app."},' +
-    '...null==e?[]:[{type:"inputText",text:JSON.stringify(e)}]],success:!0}}' +
-    'function L2(e){return{response:{contentItems:[{type:"inputText",text:e}],success:!1}}}' +
-    'class Handler extends em.Ef{' +
-    'async create(){return{item:{id:"created",status:"ACTIVE"}}}' +
-    'async delete({id:e}){return this.#n(e,null)}' +
-    'async #n(e,t){t?.assertCurrent();let{item:r,status:n}=this.habitatAutomationsService?' +
-    'await this.habitatAutomationsService.delete(e):{item:(0,em.OeD)(e),status:(0,em.lgR)(e)},' +
-    'i="deleted"===n||"not_found"===n;return{item:r,status:n,success:i}}' +
-    'executeUpdateTool(e){return this.#re(e,this)}' +
-    '#re(e,t){return"local"!==e.hostId?Promise.resolve({response:{success:!1,contentItems:[{type:"inputText",text:"Automations are only supported for local threads."}]}}):' +
-    'this.habitatAutomationsService?.isLocalMigrationActive()?Promise.resolve({response:{success:!1,contentItems:[{type:"inputText",text:null!=this.habitatAutomationsService.getMigrationOwner()?"Sync complete":"Sync pending"}]}}):' +
-    'async function(e,{threadId:t,argumentsValue:r},n){let i=bP.safeParse(r);if(!i.success)return L2("invalid");let s=i.data;' +
-    'if("create"===s.mode){let{item:t}=await e.create(s);return{response:LZ({automationId:t.id,mode:"create",status:t.status})}}' +
-    'if("delete"===s.mode){let t=s.id??"";let{item:r,status:n,success:i}=await e.delete({id:t});' +
-    'return{response:i?LZ({automationId:t,mode:"delete",deleteStatus:n,snapshot:null}):L2("failed").response}}' +
-    'return{response:LZ()}}(t,e,e=>e instanceof Zv?e.message:null)}}' +
-    'module.exports={service:new Handler(),store:__store,readCount:()=>__reads};'
-  );
 }
 
 function currentAutomationAssetFixture(overrides = {}) {
@@ -360,126 +277,93 @@ function currentStatusMapperFixture(functionName = "U") {
     "model:e.model,reasoningEffort:e.reasoningEffort,notificationPolicy:e.notificationPolicy??null,rrule:e.rrule}}";
 }
 
-const automationHostStub = {
-  create: async () => ({ item: { id: "created", status: "ACTIVE" } }),
-  update: async () => ({ item: { id: "updated", status: "ACTIVE" } }),
-  delete: async ({ id }) => ({ item: null, status: "not_found", success: true, id }),
-};
-
-const automationToolCall = (argumentsValue) => [
-  automationHostStub,
-  { threadId: null, argumentsValue },
-  () => null,
-];
-
-test("automation read view handler makes mode=view functional on official Linux 26.915", async () => {
-  const fixture = officialAutomationMainFixture();
+test("automation read view returns secret-safe state through the upstream response builder", async () => {
+  const fixture = automationMainFixture();
   assert.equal(matchesAutomationReadViewContract(fixture), true);
   const patched = applyAutomationReadViewPatch(fixture);
   assert.notEqual(patched, fixture);
   assert.equal(patched.split(AUTOMATION_READ_VIEW_MARKER).length - 1, 1);
   assert.equal(matchesAutomationReadViewContract(patched), true);
   assert.equal(applyAutomationReadViewPatch(patched), patched);
+  assert.ok(patched.includes("Cost is $$5 and $&."), "upstream create prose changed");
 
-  // Upstream accepts mode=view but returns no structured result for it.
-  const official = loadFixtureModule(fixture);
-  const ignored = await official.lMe(...automationToolCall({ mode: "view", id: "a1" }));
-  assert.equal(ignored.response.contentItems.length, 1);
+  const call = (loaded, argumentsValue, hostId = "local") =>
+    loaded.service.executeUpdateTool({ hostId, threadId: null, argumentsValue });
+  const ignored = await call(loadFixtureModule(fixture), { mode: "view", id: "a1" });
   assert.equal(ignored.response.contentItems[0].text, "Rendered automation card in the app.");
 
   const linux = loadFixtureModule(patched);
   linux.store.set("a1", {
-    id: "a1",
-    kind: "cron",
-    name: "Nightly digest",
-    status: "ACTIVE",
-    rrule: "FREQ=DAILY;BYHOUR=9",
-    nextRunAt: 1_764_000_000_000,
-    prompt: "confidential prompt body",
-    cwds: ["/home/sandbox/private-checkout"],
-    targetThreadId: "thread-2f9c",
-    localEnvironmentConfigPath: "/home/sandbox/private-checkout/.codex/env.toml",
+    id: "a1", kind: "cron", name: "Nightly digest", status: "PAUSED",
+    rrule: "FREQ=DAILY", nextRunAt: null, prompt: "private prompt",
+    cwds: ["/private"], targetThreadId: "private-thread",
+    localEnvironmentConfigPath: "/private/.codex/env.toml",
   });
-
-  const read = await linux.lMe(...automationToolCall({ mode: "view", id: "a1" }));
+  const read = await call(linux, { mode: "view", id: "a1" });
   assert.equal(read.response.contentItems[0].text, "Read automation state from the app.");
   const payload = read.response.contentItems[1].text;
   assert.deepEqual(JSON.parse(payload), {
-    automationId: "a1",
-    mode: "view",
-    exists: true,
-    kind: "cron",
-    name: "Nightly digest",
-    status: "ACTIVE",
-    rrule: "FREQ=DAILY;BYHOUR=9",
-    hasNextRun: true,
-    snapshot: { kind: "cron", name: "Nightly digest", rrule: "FREQ=DAILY;BYHOUR=9" },
+    automationId: "a1", mode: "view", exists: true, kind: "cron", name: "Nightly digest",
+    status: "PAUSED", rrule: "FREQ=DAILY", hasNextRun: false,
+    snapshot: { kind: "cron", name: "Nightly digest", rrule: "FREQ=DAILY" },
   });
   // The read stays secret-safe: no prompt, no paths, no thread identity.
-  for (const secret of [
-    "confidential prompt body",
-    "/home/sandbox/private-checkout",
-    "thread-2f9c",
-    "env.toml",
-  ]) {
-    assert.equal(payload.includes(secret), false, `read leaked ${secret}`);
+  for (const secret of ["private prompt", "/private", "private-thread", "env.toml"]) {
+    assert.equal(payload.includes(secret), false, "read leaked a private field");
   }
 
-  const missing = await linux.lMe(...automationToolCall({ mode: "view", id: "gone" }));
+  const missing = await call(linux, { mode: "view", id: "gone" });
   assert.equal(missing.response.contentItems[0].text, "Automation does not exist in the app.");
   assert.deepEqual(JSON.parse(missing.response.contentItems[1].text), {
-    automationId: "gone",
-    mode: "view",
-    exists: false,
-    snapshot: null,
+    automationId: "gone", mode: "view", exists: false, snapshot: null,
   });
+
+  const created = await call(linux, { mode: "create" });
+  assert.match(created.response.contentItems[0].text, /^Created automation in the app\./);
+  assert.equal(JSON.parse(created.response.contentItems[1].text).automationId, "created");
+  const deleted = await call(linux, { mode: "delete", id: "a1" });
+  assert.equal(deleted.response.contentItems[0].text, "Deleted automation in the app.");
+
+  linux.broken.value = true;
+  const failed = await call(linux, { mode: "view", id: "a1" });
+  assert.equal(failed.response.success, false);
+  assert.doesNotMatch(failed.response.contentItems[0].text, /private/);
 });
 
-test("automation read view handler leaves the upstream create and delete modes intact", async () => {
-  const patched = applyAutomationReadViewPatch(officialAutomationMainFixture());
-  const linux = loadFixtureModule(patched);
-
-  const created = await linux.lMe(...automationToolCall({ mode: "create", kind: "cron" }));
-  assert.equal(created.response.contentItems[0].text, "Created automation in the app.");
-  assert.equal(created.mutation.mode, "create");
-
-  const deleted = await linux.lMe(...automationToolCall({ mode: "delete", id: "a1" }));
-  assert.equal(
-    deleted.response.contentItems[0].text,
-    "Automation already does not exist in the app.",
-  );
-  assert.equal(deleted.mutation.mode, "delete");
-
-  const rendered = await linux.lMe(...automationToolCall({ mode: "suggested_create" }));
-  assert.equal(rendered.response.contentItems[0].text, "Rendered automation card in the app.");
-  assert.equal(rendered.response.contentItems.length, 1);
+test("automation read view stays inside the upstream host and migration guards", async () => {
+  const linux = loadFixtureModule(applyAutomationReadViewPatch(automationMainFixture()));
+  const call = (hostId) =>
+    linux.service.executeUpdateTool({ hostId, threadId: null, argumentsValue: { mode: "view", id: "a1" } });
+  assert.equal((await call("remote")).response.success, false);
+  linux.service.habitatAutomationsService = { isLocalMigrationActive: () => true, getMigrationOwner: () => null };
+  assert.equal((await call("local")).response.success, false);
+  assert.equal(linux.readCount(), 0);
 });
 
-test("automation read view handler tolerates upstream identifier churn", () => {
-  const renamed = officialAutomationMainFixture({
-    response: "qQ7",
-    failure: "zB2",
-    args: "u",
-    namespace: "m$",
-    readById: "gk",
-  });
-  assert.equal(matchesAutomationReadViewContract(renamed), true);
-  const patched = applyAutomationReadViewPatch(renamed);
-  assert.notEqual(patched, renamed);
-  assert.match(patched, /return m\$\.gk\(e\)\?\?null/u);
-  assert.match(patched, /if\(u\.mode===`view`\)\{/u);
-});
-
-test("automation read view handler fails closed on missing, duplicate, and partial contracts", () => {
-  const fixture = officialAutomationMainFixture();
-  const noStore = fixture.replace("async#n(e,t){t?.assertCurrent();", "async#n(e,t){");
-  const noFallthrough = fixture.replace("return{response:xP()}}function wP(e){", "return null}function wP(e){");
-  const noResponse = fixture.replace("`Rendered automation card in the app.`", "`Rendered the automation card.`");
-  const duplicateArgs = `${fixture}if(a.mode===\`delete\`){}`;
-  const partial = `${fixture}/*${AUTOMATION_READ_VIEW_MARKER}*/`;
-  for (const drifted of [noStore, noFallthrough, noResponse, duplicateArgs, partial]) {
-    assert.equal(matchesAutomationReadViewContract(drifted), false);
-    assert.equal(applyAutomationReadViewPatch(drifted), drifted);
+test("automation read view handler fails closed for changed guards, scope, and partial patches", () => {
+  const fixture = automationMainFixture();
+  const patched = applyAutomationReadViewPatch(fixture);
+  const drifted = [
+    fixture.replace("isLocalMigrationActive", "migrationGuardChanged"),
+    fixture.replace('return"local"!==e.hostId?', "return e.hostId!==zz.n?"),
+    fixture.replace("async #n(e,t){t?.assertCurrent();", "async #n(e,t){"),
+    fixture.replace("let s=n.data;", "let i3={},s=n.data;"),
+    fixture.replace("executeUpdateTool(e){", "}class OtherHandler{executeUpdateTool(e){"),
+    fixture.replace('if("delete"===s.mode)', 'if("delete"===other.mode)'),
+    fixture.replace("e=>e instanceof etZ?e.message:null", "e=>e.message"),
+    fixture.replace("var etK=r(76027);", "var etK=r(1);"),
+    fixture.replace("{yW:{", "{zz:{"),
+    fixture.replace('"Rendered automation card in the app."', '"Rendered the automation card."'),
+    fixture.replace("status:e.item.status})", "status:e.item.state})"),
+    fixture + fixture,
+    `${fixture}/*${AUTOMATION_READ_VIEW_MARKER}*/`,
+    patched.replace("Read automation state from the app.", "Changed response."),
+    patched.replace("kind:codexLinuxAutomationItem.kind", "kind:null"),
+  ];
+  for (const [index, source] of drifted.entries()) {
+    assert.notEqual(source, index >= 13 ? patched : fixture, `drift ${index} did not change the fixture`);
+    assert.equal(matchesAutomationReadViewContract(source), false, `drift ${index} matched`);
+    assert.equal(applyAutomationReadViewPatch(source), source, `drift ${index} was patched`);
   }
 });
 
@@ -577,140 +461,6 @@ test("paused-create patch accepts the signed native contract in a bootstrap chun
     target: path.join(".vite", "build", "bootstrap-signed.js"),
   });
   assert.equal(fs.readFileSync(target, "utf8"), source);
-});
-
-test("automation read view handler makes mode=view functional on the current bundle shape", async () => {
-  const fixture = currentAutomationMainFixture();
-  assert.equal(matchesAutomationReadViewContract(fixture), true);
-  const patched = applyAutomationReadViewPatch(fixture);
-  assert.notEqual(patched, fixture);
-  assert.equal(patched.split(AUTOMATION_READ_VIEW_MARKER).length - 1, 1);
-  assert.equal(matchesAutomationReadViewContract(patched), true);
-  assert.equal(applyAutomationReadViewPatch(patched), patched);
-  assert.match(patched, /if\("view"===s\.mode\)\{/u);
-  assert.match(patched, /try\{return\(0,em\.OeD\)\(e\)\?\?null\}catch\{return null\}/u);
-
-  const official = loadFixtureModule(fixture);
-  const ignored = await official.lMe(...automationToolCall({ mode: "view", id: "a1" }));
-  assert.equal(ignored.response.contentItems[0].text, "Rendered automation card in the app.");
-
-  const linux = loadFixtureModule(patched);
-  linux.store.set("a1", {
-    id: "a1",
-    kind: "cron",
-    name: "Nightly digest",
-    status: "PAUSED",
-    rrule: "FREQ=DAILY;BYHOUR=9",
-    nextRunAt: null,
-    prompt: "confidential prompt body",
-    cwds: ["/home/sandbox/private-checkout"],
-    targetThreadId: "thread-2f9c",
-  });
-
-  const read = await linux.lMe(...automationToolCall({ mode: "view", id: "a1" }));
-  assert.equal(read.response.contentItems[0].text, "Read automation state from the app.");
-  const payload = read.response.contentItems[1].text;
-  assert.deepEqual(JSON.parse(payload), {
-    automationId: "a1",
-    mode: "view",
-    exists: true,
-    kind: "cron",
-    name: "Nightly digest",
-    status: "PAUSED",
-    rrule: "FREQ=DAILY;BYHOUR=9",
-    hasNextRun: false,
-    snapshot: { kind: "cron", name: "Nightly digest", rrule: "FREQ=DAILY;BYHOUR=9" },
-  });
-  for (const secret of ["confidential prompt body", "/home/sandbox/private-checkout", "thread-2f9c"]) {
-    assert.equal(payload.includes(secret), false, `read leaked ${secret}`);
-  }
-
-  const missing = await linux.lMe(...automationToolCall({ mode: "view", id: "gone" }));
-  assert.equal(missing.response.contentItems[0].text, "Automation does not exist in the app.");
-  assert.deepEqual(JSON.parse(missing.response.contentItems[1].text), {
-    automationId: "gone",
-    mode: "view",
-    exists: false,
-    snapshot: null,
-  });
-
-  const created = await linux.lMe(...automationToolCall({ mode: "create", kind: "cron" }));
-  assert.equal(created.response.contentItems[0].text, "Created automation in the app.");
-  const deleted = await linux.lMe(...automationToolCall({ mode: "delete", id: "a1" }));
-  assert.equal(deleted.response.contentItems[0].text, "Automation already does not exist in the app.");
-});
-
-test("automation read view handler fails closed on drifted current bundle contracts", () => {
-  const fixture = currentAutomationMainFixture();
-  const drifted = [
-    fixture.replace('async #n(e,t){t?.assertCurrent();', "async #n(e,t){"),
-    fixture.replace('return{response:LZ()}}function L2(e){', "return null}function L2(e){"),
-    fixture.replace('"Rendered automation card in the app."', '"Rendered the automation card."'),
-    fixture.replace('if("delete"===s.mode){', 'if(s.mode==="delete"){'),
-    `${fixture}/*${AUTOMATION_READ_VIEW_MARKER}*/`,
-  ];
-  for (const source of drifted) {
-    assert.equal(matchesAutomationReadViewContract(source), false);
-    assert.equal(applyAutomationReadViewPatch(source), source);
-  }
-});
-
-test("inline automation view reads remain inside the upstream host and migration guards", async () => {
-  const fixture = inlineAutomationMainFixture();
-  assert.equal(matchesAutomationReadViewContract(fixture), true);
-  const patched = applyAutomationReadViewPatch(fixture);
-  assert.notEqual(patched, fixture);
-  assert.equal(matchesAutomationReadViewContract(patched), true);
-  assert.equal(applyAutomationReadViewPatch(patched), patched);
-
-  const linux = loadFixtureModule(patched);
-  linux.store.set("a1", {
-    id: "a1", kind: "cron", name: "Nightly digest", status: "PAUSED",
-    rrule: "FREQ=DAILY", nextRunAt: null, prompt: "private prompt", cwds: ["/private"],
-  });
-  const call = (hostId, argumentsValue) => linux.service.executeUpdateTool({ hostId, threadId: null, argumentsValue });
-  const read = await call("local", { mode: "view", id: "a1" });
-  assert.equal(read.response.contentItems[0].text, "Read automation state from the app.");
-  const payload = read.response.contentItems[1].text;
-  assert.deepEqual(JSON.parse(payload), {
-    automationId: "a1", mode: "view", exists: true, kind: "cron", name: "Nightly digest",
-    status: "PAUSED", rrule: "FREQ=DAILY", hasNextRun: false,
-    snapshot: { kind: "cron", name: "Nightly digest", rrule: "FREQ=DAILY" },
-  });
-  assert.doesNotMatch(payload, /private prompt|\/private/);
-  const missing = await call("local", { mode: "view", id: "missing" });
-  assert.equal(missing.response.contentItems[0].text, "Automation does not exist in the app.");
-  assert.deepEqual(JSON.parse(missing.response.contentItems[1].text), {
-    automationId: "missing", mode: "view", exists: false, snapshot: null,
-  });
-  assert.equal((await call("local", { mode: "create" })).response.contentItems[0].text, "Created automation in the app.");
-  assert.equal((await call("local", { mode: "delete", id: "a1" })).response.contentItems[0].text, "Deleted automation in the app.");
-
-  const readsBeforeGuard = linux.readCount();
-  assert.equal((await call("remote", { mode: "view", id: "a1" })).response.success, false);
-  linux.service.habitatAutomationsService = { isLocalMigrationActive: () => true, getMigrationOwner: () => null };
-  assert.equal((await call("local", { mode: "view", id: "a1" })).response.success, false);
-  assert.equal(linux.readCount(), readsBeforeGuard);
-});
-
-test("inline automation view fails closed for changed guards, scope, and partial patches", () => {
-  const fixture = inlineAutomationMainFixture();
-  const patched = applyAutomationReadViewPatch(fixture);
-  const drifted = [
-    fixture.replace("isLocalMigrationActive", "migrationGuardChanged"),
-    fixture.replace("let s=i.data;", "let em={},s=i.data;"),
-    fixture.replace("let s=i.data;", "let {em}=globalThis,s=i.data;"),
-    fixture.replace("executeUpdateTool(e){", "}class OtherHandler{executeUpdateTool(e){"),
-    fixture.replace("if(\"delete\"===s.mode)", "if(\"delete\"===other.mode)"),
-    fixture.replace("e=>e instanceof Zv?e.message:null", "e=>e.message"),
-    fixture + fixture,
-    patched.replace("Read automation state from the app.", "Changed response."),
-    patched.replace("kind:codexLinuxAutomationItem.kind", "kind:null"),
-  ];
-  for (const source of drifted) {
-    assert.equal(matchesAutomationReadViewContract(source), false);
-    assert.equal(applyAutomationReadViewPatch(source), source);
-  }
 });
 
 test("automation read projection widens the result schema on the current bundle shape", () => {
@@ -849,21 +599,6 @@ test("retired flagged dynamic tool catalog is rejected byte-identically", () => 
   assert.equal(applyAutomationUpdateEagerToolPatch(source), source);
 });
 
-test("retired inline host and migration guard spellings are rejected byte-identically", () => {
-  const fixture = inlineAutomationMainFixture();
-  const retiredHost = fixture.replace('#re(e,t){return"local"!==e.hostId?', "#re(e,t){return e.hostId!==zz.n?");
-  assert.notEqual(retiredHost, fixture);
-  assert.equal(matchesAutomationReadViewContract(retiredHost), false);
-  assert.equal(applyAutomationReadViewPatch(retiredHost), retiredHost);
-  const retiredMigration = fixture.replace(
-    'text:null!=this.habitatAutomationsService.getMigrationOwner()?"Sync complete":"Sync pending"',
-    'text:"Local automation changes must use the Automations app after migration consent."',
-  );
-  assert.notEqual(retiredMigration, fixture);
-  assert.equal(matchesAutomationReadViewContract(retiredMigration), false);
-  assert.equal(applyAutomationReadViewPatch(retiredMigration), retiredMigration);
-});
-
 test("duplicate or changed dynamic tool catalogs are left unchanged", () => {
   for (const source of [
     chunk(DYNAMIC_TOOLS, DYNAMIC_TOOLS.replace("mjAH", "mjAI")),
@@ -961,25 +696,4 @@ test("signed official webview has one schedule owner and one dynamic tool catalo
     .filter((assetName) => eager.assetMatch(read(assetName)));
   assert.equal(catalogs.length, 1);
   assert.match(eager.apply(read(catalogs[0])), /\.name!=="automation_update"&&/u);
-});
-
-test("Neon automation response preserves extended prose and dollar-bearing identifiers", () => {
-  const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
-  const original = inlineAutomationMainFixture();
-  const start = original.indexOf("function LZ(e){");
-  const open = original.indexOf("{", start);
-  const end = findMatchingBrace(original, open) + 1;
-  const prose = "Created automation in the app. Cost is $$5 and $&.";
-  assert.ok(start >= 0 && end > open);
-  const helper = original.slice(start, end)
-    .replace(/\be\b/g, () => "$$")
-    .replace("Created automation in the app.", () => prose);
-  const source = original.slice(0, start) + helper + original.slice(end);
-  const patched = applyAutomationReadViewPatch(source);
-  assert.notEqual(patched, source);
-  assert.equal(applyAutomationReadViewPatch(patched), patched);
-  assert.ok(patched.includes(JSON.stringify(prose)));
-  assert.ok(patched.includes('"view"===$$.mode'));
-  const drifted = source.replace(prose, "Unexpected create acknowledgement.");
-  assert.equal(applyAutomationReadViewPatch(drifted), drifted);
 });

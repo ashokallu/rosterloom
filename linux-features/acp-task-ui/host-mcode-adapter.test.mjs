@@ -10,9 +10,9 @@ const coreDir = path.resolve(featureDir, '../../scripts/acp');
 const revision = 'a'.repeat(64);
 const runtimeDigest = 'b'.repeat(64);
 const MODEL = 'minimax/MiniMax-M3.1-Flash';
-const WIRE_VALUE = 'm:minimax:MiniMax-M3.1-Flash:v:thinking';
+const WIRE_VALUE = 'minimax/MiniMax-M3.1-Flash';
 const OTHER_MODEL = 'minimax/MiniMax-M3';
-const OTHER_WIRE = 'm:minimax:MiniMax-M3:v:thinking';
+const OTHER_WIRE = 'minimax/MiniMax-M3#thinking';
 const USAGE_HOME = '/host/mcode-usage-home';
 
 function fixture({ stopReason = 'end_turn', liveUsageHome = null } = {}) {
@@ -20,7 +20,7 @@ function fixture({ stopReason = 'end_turn', liveUsageHome = null } = {}) {
   let model = WIRE_VALUE, effort = 'max', prompts = 0;
   const runtime = {
     verifyRuntime: async () => ({ eligible: true, runtimeIdentityVerified: true, sandboxConfigured: true,
-      cliVersion: '0.7.6', runtimeDigest,
+      cliVersion: '0.8.8', runtimeDigest,
       runtimeRevision: revision }),
     createConfinedTransport: async () => {
       const pair = createInMemoryTransportPair();
@@ -29,9 +29,9 @@ function fixture({ stopReason = 'end_turn', liveUsageHome = null } = {}) {
       peers.push({ agent: pair.agent, sessionId });
       const options = () => [
         { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model,
-          options: [{ value: 'm:minimax:MiniMax-M3:v:', name: 'MiniMax M3' },
+          options: [{ value: 'minimax/MiniMax-M3#none-thinking', name: 'MiniMax M3' },
             { value: OTHER_WIRE, name: 'MiniMax M3 thinking' }, { value: WIRE_VALUE, name: MODEL }] },
-        ...(model === OTHER_WIRE || model === 'm:minimax:MiniMax-M3:v:' ? [] :
+        ...(model.startsWith('minimax/MiniMax-M3#') ? [] :
           [{ id: 'thinkingEffort', name: 'Effort', category: 'thought_level', type: 'select',
             currentValue: effort, options: [{ value: 'high', name: 'High' }, { value: 'max', name: 'Max' }] }]),
       ];
@@ -91,6 +91,26 @@ test('Mcode keeps discovered models available across the normal cache window', a
   const expired = await adapter.readinessCheck();
   assert.equal(expired.eligible, false);
   assert.equal(expired.confinementVerified, true);
+});
+
+test('MiniMax Code changes and resets effort on one advertised ACP session', async t => {
+  const { f, adapter, selection } = await prepared();
+  t.after(() => adapter.shutdown());
+  const childId = 'mcode-effort-fixture';
+  const session = await adapter.createSession({ childId, targetMode: 'read-only', target: '/workspace', selection });
+  const control = { childId, sessionId: session.sessionId, jobId: session.jobId, authorize: () => true };
+  const denied = await adapter.setSessionEffort({ ...control, effortId: 'high', authorize: () => false });
+  assert.equal(denied.outcome, 'authority-changed');
+  const changed = await adapter.setSessionEffort({ ...control, effortId: 'high' });
+  assert.equal(changed.outcome, 'confirmed');
+  assert.equal(changed.observedEffortId, 'high');
+  const result = await adapter.sendMessage({ ...control, text: 'Fixture continuation' });
+  assert.equal(result.turnComplete, true);
+  const reset = await adapter.setSessionEffort({ ...control, jobId: result.nextJobId, effortId: null });
+  assert.equal(reset.observedEffortId, 'max');
+  assert.equal(reset.sessionId, session.sessionId);
+  assert.equal(f.calls.filter(call => call.method === 'session/new').length, 2);
+  assert.equal(f.prompts, 1);
 });
 
 test('the native catalog offers multiple models and advertised efforts', async () => {

@@ -571,10 +571,10 @@ routing. Requests that do not configure a task are left untouched.
 
 The main process's store is the one persisted choice for each task and for the
 new-chat default. The renderer keeps a mirror of it, plus any change it has not
-yet delivered, and reaches the main process over the desktop fetch route
-`vscode://codex/codex-linux-desktop-apps`. The main process answers that route in
-its request entry point, beside the dictation route, and the app-server never
-sees it. A toggle is sent to the main process immediately. Until it is
+yet delivered, and reaches the main process over the shared Linux host request
+bridge, on the route `vscode://codex/codex-linux-desktop-apps`. The bridge sits
+behind upstream's trusted-IPC check, runs only registered routes and answers only
+the sending view; the app-server never sees the request. A toggle is sent to the main process immediately. Until it is
 acknowledged, the control shows that it is saving or has not been saved yet;
 undelivered changes are retried when the renderer starts or next reads its
 record. A main-only request cannot see an undelivered change. A user choice beats a
@@ -595,10 +595,9 @@ two seconds per task. If the route does not answer, the renderer backs off
 starting at 60 seconds; during that cooldown it defers to main instead of
 forwarding a previously delivered, potentially stale choice.
 
-Compatibility limits: the route is injected as text into upstream's request entry
-point and shares that entry's anchors with read-aloud's route. Fixtures cover the
-injection, not the packaged bundle. The message shape mirrors read-aloud's view
-client. The explicit `config.features.apps` flag still travels on task requests,
+Compatibility limits: the bridge case is injected as text into upstream's window
+message handler, and an unproved handler leaves the route unregistered. The
+injection has been exercised against the signed bundle outside the app. The explicit `config.features.apps` flag still travels on task requests,
 as it always has. A build and a live check are needed before this path is relied on.
 
 The current upstream app-server ignores configuration overrides when resuming

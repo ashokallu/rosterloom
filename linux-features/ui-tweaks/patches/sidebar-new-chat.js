@@ -15,7 +15,10 @@ const ASSET_NEEDLES = [
 const MARKER = "codexLinuxProjectlessNewChat";
 const SELECT_FLAG = "codexLinuxSelectChat";
 const CLICK_HANDLER = /\(([\w$]+)=\(\)=>\{("chat"!==[\w$]+\|\|\(0,[\w$]+\.[\w$]+\)\([\w$]+\)\?)([\w$]+)\(\)(:\(0,[\w$]+\.[\w$]+\)\([\w$]+,[\w$]+\))\}/g;
-const TARGET_HELPER = /(\(([\w$]+)=([\w$]+)=>\{let [\w$]+=null==\3)(;\(0,[\w$]+\.[\w$]+\)\([\w$]+,\{canStartProjectlessChat:)/g;
+// The target helper still derives selectChat from the absence of a target, but
+// official 26.1209 hands the resolver the sidebar mode and the two start
+// callbacks instead of the projectless-chat capability query.
+const TARGET_HELPER = /(\(([\w$]+)=([\w$]+)=>\{let [\w$]+=null==\3)(;\(0,[\w$]+\.[\w$]+\)\([\w$]+,\{sidebarMode:)/g;
 const BUTTON = /(animatedIcon:"sidebar-new-chat",excludeFromNavigation:!0,icon:[\w$]+\.[\w$]+,isActive:[\w$]+,label:[\w$]+,onClick:)([\w$]+)(,interactiveTrailing:)/g;
 // Dropping content on the same button previews and forwards a resolved target.
 const DROP_ROUTE = /(\.get,\{canStartProjectlessChat:[\w$]+\([\w$]+\.[\w$]+\),currentThreadKey:[\w$]+\([\w$]+\.[\w$]+\),localProjectActionsEnabled:[\w$]+\([\w$]+\.[\w$]+\))(,projectless:!0)?(\}\):null;switch\([\w$]+\?\.kind\)\{case"group":)/g;

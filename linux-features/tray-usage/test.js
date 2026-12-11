@@ -36,16 +36,21 @@ function countOnlyFixture(runningAlias = "r") {
   ].join("");
 }
 
-function officialActivityFixture({ badgeFirst = true, dispatch = "switch" } = {}) {
-  const badge =
-    "switch(t.type){case`electron-set-badge-count`:this.windowManager.setAppBadgeCount(e,t.count);break}";
-  // Official 26.915 dispatches the single tray message with an if instead of
-  // a switch; the handler body is identical.
-  const body = "this.trayMenuThreads=e.trayMenuThreads,this.refreshMenu();return}}refreshMenu(){}};";
-  const handler = dispatch === "switch"
-    ? "var C=class{async handleMessage(e){switch(e.type){case`tray-menu-threads-changed`:" + body
-    : "var C=class{async handleMessage(e){if(e.type===`tray-menu-threads-changed`){" + body;
-  return (badgeFirst ? [badge, handler] : [handler, badge]).join("");
+// The signed 26.1209 main process updates tray threads through the native tray
+// manager's setThreads method and routes badge requests through a setBadgeCount
+// handler entry. Aliases are parameters so renamed minifiers stay covered.
+function officialActivityFixture({
+  badgeFirst = true,
+  message = "e",
+  badge = "t",
+  contents = "e",
+} = {}) {
+  const badgeEntry =
+    `var H={setBadgeCount:${badge}=>{this.windowManager.setAppBadgeCount(${contents},${badge}.count)}};`;
+  const handler =
+    `var C=class{setThreads(${message}){this.trayMenuThreads=${message}.trayMenuThreads,this.refreshMenu()}` +
+    "refreshMenu(){}};";
+  return (badgeFirst ? [badgeEntry, handler] : [handler, badgeEntry]).join("");
 }
 
 function rspackChunk(body) {
@@ -117,20 +122,23 @@ test("task-activity patch binds the tray update and preserves syntax in either a
     assert.match(patched, /codexLinuxTrayActivityUpdate\(this,e\)/);
     assert.match(
       patched,
-      /case`electron-set-badge-count`:process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount\(e,t\.count\);break/,
+      /setBadgeCount:t=>\{process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount\(e,t\.count\)\}/,
     );
     assert.doesNotThrow(() => new vm.Script(patched));
     assert.equal(applyTrayActivityMainPatch(patched), patched);
   }
 });
 
-test("task-activity patch recognizes current Rspack tray and badge handlers", () => {
-  const source = officialActivityFixture({ dispatch: "if" })
-    .replace('e.type===`tray-menu-threads-changed`', '"tray-menu-threads-changed"===e.type')
-    .replace('case`electron-set-badge-count`:', 'case"electron-set-badge-count":');
+test("task-activity patch recognizes renamed Rspack tray and badge aliases", () => {
+  const source = officialActivityFixture({ message: "r", badge: "n", contents: "i" });
   assert.equal(trayActivityMainContract(source), "current");
   const patched = applyTrayActivityMainPatch(source);
   assert.equal(trayActivityMainContract(patched), "patched");
+  assert.match(patched, /codexLinuxTrayActivityUpdate\(this,r\)/);
+  assert.match(
+    patched,
+    /setBadgeCount:n=>\{process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount\(i,n\.count\)\}/,
+  );
   assert.equal(applyTrayActivityMainPatch(patched), patched);
 });
 
@@ -225,9 +233,12 @@ test("task-activity runtime baselines, counts, focuses, and notifies without tas
 test("task-activity snapshot is the sole Linux active-task badge owner", () => {
   const source = officialActivityFixture();
   const patched = applyTrayActivityMainPatch(source);
-  assert.match(patched, /process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount\(e,t\.count\)/);
-  assert.equal((patched.match(/setBadgeCount/g) ?? []).length, 1);
-  assert.equal((patched.match(/setAppBadgeCount/g) ?? []).length, 1);
+  assert.match(
+    patched,
+    /setBadgeCount:t=>\{process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount\(e,t\.count\)\}/,
+  );
+  assert.equal((patched.match(/this\.windowManager\.setAppBadgeCount/g) ?? []).length, 1);
+  assert.equal((patched.match(/codexLinuxTrayActivityUpdate\(this,/g) ?? []).length, 1);
   assert.match(codexLinuxTrayActivityUpdate.toString(), /setBadgeCount/);
 });
 
@@ -453,14 +464,30 @@ test("drifted, duplicate, and mixed contracts remain byte-identical", () => {
   }
 });
 
-test("the tray activity patch accepts the if-dispatched handler of official 26.915", () => {
-  const source = officialActivityFixture({ dispatch: "if" });
-  const { value, warnings } = captureWarnings(() => applyTrayActivityMainPatch(source));
-  assert.notEqual(value, source);
-  assert.deepEqual(warnings, []);
-  assert.match(value, /if\(e\.type===`tray-menu-threads-changed`\)\{this\.trayMenuThreads=e\.trayMenuThreads,codexLinuxTrayActivityUpdate\(this,e\),this\.refreshMenu\(\)/);
-  assert.match(value, /process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount/);
-  assert.equal(applyTrayActivityMainPatch(value), value);
+test("the tray activity patch leaves the retired message-dispatched handler alone", () => {
+  // The signed 26.1209 main process has no tray-menu-threads-changed message
+  // and no switch/if badge case; a bundle that still carries only those
+  // retired forms must not be patched.
+  const retired =
+    "var C=class{async handleMessage(e){switch(e.type){case`tray-menu-threads-changed`:" +
+    "this.trayMenuThreads=e.trayMenuThreads,this.refreshMenu();return}}refreshMenu(){}};" +
+    "switch(t.type){case`electron-set-badge-count`:this.windowManager.setAppBadgeCount(e,t.count);break}";
+  assert.equal(trayActivityMainContract(retired), "drifted");
+  const { value, warnings } = captureWarnings(() => applyTrayActivityMainPatch(retired));
+  assert.equal(value, retired);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /tray-activity contracts/);
+});
+
+test("the tray activity patch does not touch the macOS status-item thread setter", () => {
+  const source = officialActivityFixture() +
+    "var M=class{setThreads(e){this.trayMenuThreads=e.trayMenuThreads," +
+    "this.displayedThreadPaths=new Set([...e.trayMenuThreads.pinnedThreads]),this.refreshMenu()}};";
+  assert.equal(trayActivityMainContract(source), "current");
+  const patched = applyTrayActivityMainPatch(source);
+  assert.equal(trayActivityMainContract(patched), "patched");
+  assert.equal((patched.match(/codexLinuxTrayActivityUpdate\(this,/g) ?? []).length, 1);
+  assert.doesNotMatch(patched, /displayedThreadPaths=new Set\([^)]*\),codexLinuxTrayActivityUpdate/);
 });
 
 test("main-process patch applies only to the rspack chunk that owns the tray menu", () => {
@@ -488,5 +515,26 @@ test(
     assert.deepEqual(patched.warnings, []);
     assert.equal(trayUsageMainContract(patched.value), "patched");
     assert.equal(applyTrayUsageMainPatch(patched.value), patched.value);
+  },
+);
+
+test(
+  "task-activity patch matches exactly one current signed main-process chunk",
+  { skip: process.env.CODEX_SIGNED_EXTRACTED_APP == null },
+  () => {
+    const buildDir = path.join(process.env.CODEX_SIGNED_EXTRACTED_APP, ".vite", "build");
+    const chunks = fs.readdirSync(buildDir).filter((name) => /^early-bootstrap(?:-\d+-[0-9a-f]{16})?\.js$/.test(name));
+    assert.ok(chunks.length > 0);
+    const owners = chunks.filter((name) => {
+      const source = fs.readFileSync(path.join(buildDir, name), "utf8");
+      return trayActivityMainContract(source) === "current";
+    });
+    assert.equal(owners.length, 1);
+    const source = fs.readFileSync(path.join(buildDir, owners[0]), "utf8");
+    const patched = captureWarnings(() => applyTrayActivityMainPatch(source));
+    assert.deepEqual(patched.warnings, []);
+    assert.equal(trayActivityMainContract(patched.value), "patched");
+    assert.doesNotThrow(() => new vm.Script(patched.value));
+    assert.equal(applyTrayActivityMainPatch(patched.value), patched.value);
   },
 );

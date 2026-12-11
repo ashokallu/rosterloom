@@ -572,7 +572,7 @@ test("the main process serves its record and keeps the newest one", () => {
   }
 });
 
-test("the default bridge sends a fetch request to the Apps route and stores the answer", async () => {
+test("the default bridge sends a host request to the Apps route and stores the answer", async () => {
   const listeners = [], sent = [];
   const realWindow = globalThis.window, realBridge = globalThis.electronBridge;
   globalThis.window = { addEventListener: (type, listener) => listeners.push(listener), dispatchEvent: () => true };
@@ -580,7 +580,7 @@ test("the default bridge sends a fetch request to the Apps route and stores the 
     sent.push(payload);
     const put = JSON.parse(payload.body);
     for (const listener of listeners) {
-      listener({ data: { type: "fetch-response", responseType: "success", requestId: payload.requestId, status: 200,
+      listener({ data: { type: "codex-linux-host-response", responseType: "success", requestId: payload.requestId, status: 200,
         bodyJsonString: JSON.stringify({ status: "stored", record: put.record }) } });
     }
   } };
@@ -589,8 +589,7 @@ test("the default bridge sends a fetch request to the Apps route and stores the 
     createDesktopAppsControl({ storage, document: null }).save("example-task", false);
     await SETTLE();
     assert.equal(sent.length, 1);
-    assert.equal(sent[0].type, "fetch");
-    assert.equal(sent[0].hostId, "local");
+    assert.equal(sent[0].type, "codex-linux-host-request");
     assert.equal(sent[0].method, "POST");
     assert.equal(sent[0].url, "vscode://codex/codex-linux-desktop-apps");
     assert.equal(JSON.parse(storage.getItem(CHOICE_KEY)).delivered, true);

@@ -80,6 +80,18 @@ function questionContracts(source) {
   return { header, guard, stop, start };
 }
 
+// The signed renderer reaches the main process through the host message bus
+// (`<alias>.O1`). The badge count now goes through an app service, so the bus
+// is proved from the module's other dispatches and its single import.
+function hostMessageBus(source, requireName) {
+  const aliases = new Set([...source.matchAll(new RegExp(`(?<![\\w$.])(${ID})\\.O1\\.dispatchMessage\\(`, "gu"))]
+    .map(match => match[1]));
+  if (aliases.size !== 1) return null;
+  const [alias] = aliases;
+  const imported = unique(source, `(?<![\\w$])${escape(alias)}=${escape(requireName)}\\("[^"\\\\]+"\\)`);
+  return imported ? `${alias}.O1` : null;
+}
+
 // Newer upstream builds route turn outcomes through a shared suppression
 // function and no longer contain the remote-task unread notification producer.
 // Match that complete shape separately: if any old remote producer remains,
@@ -99,10 +111,10 @@ function patchCurrentService(source, requireName) {
   const question = unique(source, `\\((?<request>${ID}),(?<thread>${ID})\\)=>\\{var ${ID};if\\((?<guard>${ID})\\(\\k<request>\\.conversationId\\)\\)return void ${ID}(?:\\.${ID})*\\.debug\\("\\[desktop-notifications\\] suppressed question"`);
   const stop = unique(source, `(?<request>${ID})=>\\{for\\(let ${ID} of\\["approval","question"\\]\\)`);
   const questionCall = unique(source, `\\(0,(?<alias>${ID})\\.(?<export>${ID})\\)\\(\\{scope:(?<scope>${ID}),hostId:(?<host>${ID}),shouldSuppress:(?<guard>${ID}),getNavigation:(?<nav>${ID}),showNotification:(?<show>${ID})\\}\\)`);
-  const badge = unique(source, `(${ID}(?:\\.${ID})*)\\.dispatchMessage\\("electron-set-badge-count",\\{count:`);
+  const bus = hostMessageBus(source, requireName);
   const subscribe = unique(source, `event:"turn-completed",listener:(?<listener>${ID})\\}`);
   const localField = unique(source, `id:\x60turn-\\$\\{JSON\\.stringify\\(\\[[^\\]]{1,500},(?<event>${ID})\\.conversationId,\\k<event>\\.turnId\\]\\)\\}\\x60,deduplicate:!0,kind:"turn-complete",`);
-  if (![intro, turn, hard, quiet, quietDefinition, hidden, approval, question, stop, questionCall, badge, subscribe, localField].every(Boolean) ||
+  if (![intro, turn, hard, quiet, quietDefinition, hidden, approval, question, stop, questionCall, bus, subscribe, localField].every(Boolean) ||
       approval.groups.guard !== question.groups.guard || question.groups.guard !== questionCall.groups.guard ||
       questionCall.groups.host !== intro.groups.host || localField.groups.event !== turn.groups.event) return null;
   const quietOpen = quietDefinition.index + quietDefinition[0].length - 1;
@@ -144,7 +156,7 @@ function patchCurrentService(source, requireName) {
     if (patched === null) return null;
   }
   const runtime = `/*${SERVICE_MARKER}*/${REMOTE_HELPERS}${COMPACTION_HELPER}` +
-    `function codexLinuxAttentionDispatchMessage(e,t){${badge[1]}.dispatchMessage(e,t)}`;
+    `function codexLinuxAttentionDispatchMessage(e,t){${bus}.dispatchMessage(e,t)}`;
   return { body: patched.slice(0, -1) + `;${runtime}}`, questionModuleId: importMatch.groups.id };
 }
 

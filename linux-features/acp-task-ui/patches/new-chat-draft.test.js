@@ -16,6 +16,7 @@ test("ACP draft resets before a prepared New chat navigation commits", () => {
   assert.ok(descriptor.assetMatch(source));
   const patched = descriptor.apply(source);
   assert.notEqual(patched, source);
+  assert.ok(descriptor.assetMatch(patched));
   assert.equal(descriptor.apply(patched), patched);
   const events = [];
   const context = { __codexLinuxAcpTurnPicker: { beginNewChatDraft: () => events.push("reset") } };
@@ -29,6 +30,12 @@ test("ACP draft resets before a prepared New chat navigation commits", () => {
 test("ACP draft reset skips ambiguous navigation matches", t => {
   const warn = t.mock.method(console, "warn", () => {});
   const ambiguous = source + source;
+  assert.equal(descriptor.assetMatch(ambiguous), false);
   assert.equal(descriptor.apply(ambiguous), ambiguous);
   assert.equal(warn.mock.callCount(), 1);
+});
+
+test("ACP draft reset ignores assets that only reference the navigation helpers", () => {
+  const references = 'globalThis.entry={onFreshChatDraftCreated:noop,startNewConversation:noop};';
+  assert.equal(descriptor.assetMatch(references), false);
 });

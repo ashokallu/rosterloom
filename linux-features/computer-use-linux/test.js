@@ -527,21 +527,51 @@ test("settings context reissues the same source binding after its TTL", async (t
   );
 });
 
-test("settings main patch strips renderer authority and is idempotent", () => {
-  const source = '"use strict";async function h(t,s){if(s.type===`show-settings`){a.hide();let e=await g();if(!e)return;e.isMinimized()&&e.restore(),e.show(),e.focus(),O(e,`/settings/${s.section}`,s.state);return}}';
+// The signed `showSettings` app-service method, after `openInNewWindow`.
+const SHOW_SETTINGS_SERVICE_FIXTURE = '"use strict";function make(l,d,v,u,ok,x){return{openInNewWindow:async e=>{ok(e.path)&&await u(e.path,x.BrowserWindow.fromWebContents(l)??void 0)},showSettings:async e=>{let t=await d();t&&(t.isMinimized()&&t.restore(),t.show(),t.focus(),v(t,`/settings/${e.section}`,e.state))}}}';
+
+test("settings main patch strips renderer authority and is idempotent", async () => {
+  const source = SHOW_SETTINGS_SERVICE_FIXTURE;
   assert.equal(settingsContextContract(source), "current");
   const patched = applySettingsContextBindingPatch(source);
   assert.notEqual(patched, source);
   assert.equal(settingsContextContract(patched), "patched");
-  assert.match(patched, /codexLinuxSettingsContextState\(t\.sender,e,s\.state\)/);
+  assert.match(patched, /codexLinuxSettingsContextState\(l,t,e\.state\)/);
   assert.match(patched, /delete clean\.codexLinuxSettingsBinding/);
   assert.equal(applySettingsContextBindingPatch(patched), patched);
-  const rspack = source.replace('s.type===`show-settings`', '"show-settings"===s.type');
-  assert.equal(settingsContextContract(rspack), "current");
-  const current = applySettingsContextBindingPatch(rspack);
-  assert.notEqual(current, rspack);
-  assert.equal(settingsContextContract(current), "patched");
-  assert.equal(applySettingsContextBindingPatch(current), current);
+  for (const [name, changed] of Object.entries({
+    duplicate: source + source,
+    otherSender: source.replace("fromWebContents(l)??void 0", "getFocusedWindow()??void 0"),
+    otherState: source.replace(",e.state))}", ",e.other))}"),
+    mixed: source + patched,
+  })) {
+    assert.equal(settingsContextContract(changed), "drifted", name);
+    assert.equal(applySettingsContextBindingPatch(changed), changed, name);
+  }
+
+  const navigations = [];
+  const steps = [];
+  const window = {
+    isMinimized: () => true,
+    restore: () => steps.push("restore"),
+    show: () => steps.push("show"),
+    focus: () => steps.push("focus"),
+    webContents: { id: 2 },
+  };
+  const context = vm.createContext({ console, require: () => ({}) });
+  vm.runInContext(`${patched};globalThis.make=make;`, context);
+  const service = (target) => context.make({ id: 1 }, async () => target,
+    (target_, route, state) => navigations.push({ route, state }), async () => {}, () => true, {});
+  await service(null).showSettings({ section: "computer-use", state: {} });
+  assert.equal(navigations.length, 0);
+  await service(window).showSettings({
+    section: "computer-use",
+    state: { kept: true, codexLinuxSettingsBinding: { forged: true } },
+  });
+  assert.deepEqual(steps, ["restore", "show", "focus"]);
+  assert.equal(navigations[0].route, "/settings/computer-use");
+  assert.equal(navigations[0].state.kept, true);
+  assert.equal(navigations[0].state.codexLinuxSettingsBinding?.forged, undefined);
 });
 
 test("settings entry routing patches the split primary renderer bundle", () => {
@@ -637,10 +667,11 @@ test("combined main patches preserve cross-feature ownership", () => {
     '"use strict";',
     "var FO=new Map;function HO(e,t){let n=FO.get(e);n!=null&&(n.windowManager.sendInlineMessageForView(n.origin,{requestId:e,type:`computer-use-capture-updated`,update:t}),done(e,n))}",
     "var handlers={\"computer-use-frontmost-window\":async({origin:e,signal:t})=>process.platform===`win32`?bridge(e,t):process.platform===`darwin`?Xo():null,\"computer-use-start-capture\":async({animationDestination:e,animationPresentationStyle:s,bundleIdentifier:t,origin:n,requestId:r,signal:i})=>{if(process.platform!==`darwin`&&process.platform!==`win32`)return null;let a=GO({backgroundColor:e.backgroundColor,webContents:n});return a}};",
-    "switch(t.type){case`electron-set-badge-count`:this.windowManager.setAppBadgeCount(e,t.count);break}",
-    "var C=class{async handleMessage(e){switch(e.type){case`tray-menu-threads-changed`:this.trayMenuThreads=e.trayMenuThreads,this.refreshMenu();return}}refreshMenu(){}};",
+    "var H={setBadgeCount:t=>{this.windowManager.setAppBadgeCount(e,t.count)}};",
+    "var C=class{setThreads(e){this.trayMenuThreads=e.trayMenuThreads,this.refreshMenu()}refreshMenu(){}};",
+    "var W=class{async handleMessage(e,t){switch(t.type){case\"log-message\":case\"view-focused\":break;case\"persisted-atom-reset\":break}}};",
     "var N=class{removeNotification(e){let t=this.notifications.get(e);}showNotification(e,t,n,r){if(!this.isSupported()){return}let a=this.notifications.get(e.id);a!=null&&(this.removeNotification(a.id),a.notification.close?.());let i=new Notification(e);i.on(`click`,()=>{let a=n({notificationId:e.id,type:`click`});});i.on(`action`,(t,r)=>{let a=o[r??-1];});i.on(`reply`,(t,r)=>{n({notificationId:e.id,type:`reply`,reply:r});});i.show()}};",
-    "async function h(t,s){if(s.type===`show-settings`){a.hide();let e=await g();if(!e)return;e.isMinimized()&&e.restore(),e.show(),e.focus(),O(e,`/settings/${s.section}`,s.state);return}}",
+    SHOW_SETTINGS_SERVICE_FIXTURE.replace('"use strict";', ""),
   ].join("");
   for (const patch of [
     applyLinuxAppshotMainProcessPatch,
@@ -649,14 +680,14 @@ test("combined main patches preserve cross-feature ownership", () => {
     applyAttentionNotificationSoundPatch,
   ]) {
     const next = patch(main);
-    assert.notEqual(next, main);
+    assert.notEqual(next, main, patch.name);
     main = next;
   }
-  assert.equal((main.match(/setBadgeCount/g) ?? []).length, 1);
+  assert.equal((main.match(/setBadgeCount:t=>/g) ?? []).length, 1);
   assert.equal((main.match(/setAppBadgeCount/g) ?? []).length, 1);
   assert.match(main, /process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount/);
   assert.match(main, /case`codex-linux-task-outcome`/);
-  assert.match(main, /codexLinuxSettingsContextState\(t\.sender,e,s\.state\)/);
+  assert.match(main, /codexLinuxSettingsContextState\(l,t,e\.state\)/);
   assert.match(main, /function codexLinuxAppshotStartCapture/);
   assert.doesNotThrow(() => new vm.Script(main));
 

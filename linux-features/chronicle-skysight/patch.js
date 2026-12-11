@@ -2,6 +2,7 @@
 
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
+const { applyHostBridge, HOST_ROUTES_GLOBAL } = require("../../scripts/patches/lib/rspack-host-bridge.js");
 const { applyChronicleSkysightTrayControlsPatch } = require("./tray-controls.js");
 
 const CHRONICLE_MODULE_EXPRESSIONS = Object.freeze({
@@ -10,44 +11,26 @@ const CHRONICLE_MODULE_EXPRESSIONS = Object.freeze({
   pathVar: 'require("node:path")',
 });
 const IDENTIFIER = "[A-Za-z_$][\\w$]*";
-// Since 26.1029 the desktop main process no longer serves `vscode://codex/<method>`
-// webview fetches from a handler map: the fetch wrapper's `handleRequest` keeps
-// only the dictation route and throws for everything else. The Linux bridge
-// handlers live in one module-scope object and are routed from that request
-// entry point; replies use the same inline view-message sender as dictation.
-// Other Linux routes (read-aloud) may already sit in front of the dictation
-// route, so the entry tolerates `/*codex-linux-<id>-route*/` prefixes.
-const FETCH_ROUTE_MARKER = "/*codex-linux-chronicle-skysight-route*/";
+// The signed main process no longer serves `vscode://codex/<method>` webview
+// fetches. The Linux bridge handlers live in one module-scope object, and each
+// is registered on the shared Linux host request bridge in the signed window
+// message handler, which keeps the official trusted IPC entry and reply path.
+// Record & Replay registers its handlers in the same object and anchors on the
+// route marker, so both names must stay stable.
+const ROUTE_MARKER = "/*codex-linux-chronicle-skysight-route*/";
+const ROUTE_GLOBAL = "__codexLinuxChronicleRouteV1";
 const BRIDGE_HANDLERS_NAME = "codexLinuxChronicleBridgeHandlers";
 const BRIDGE_HANDLERS_END_MARKER = "/*codex-linux-chronicle-bridge-handlers-end*/";
-const VIEW_RESPONSE_SENDER = "this.options.chunkedMessageSender.sendInlineMessageForView(";
-const FETCH_REQUEST_ENTRY = new RegExp(
-  `async handleRequest\\((${IDENTIFIER}),(${IDENTIFIER})\\)\\{(?=((?:\\/\\*codex-linux-[a-z-]+-route\\*\\/[^\\n]{0,4000}?)?)if\\("\\/codex\\/dictation-stream-connect-info"===\\2\\.url\\)return void await this\\.handleDictationStreamConnectInfoRequest\\(\\1,\\2\\);throw Error\\("HTTP requests must use the HTTP fetch service\\."\\)\\})`,
-  "g",
-);
-const DICTATION_RESPONSE_METHOD = new RegExp(
-  `async handleDictationStreamConnectInfoRequest\\((${IDENTIFIER}),${IDENTIFIER}\\)\\{`,
-  "g",
-);
 
-// Returns the unique desktop fetch request entry, or null when it drifted.
-function findFetchRequestEntry(source) {
-  const entries = matchAll(source, FETCH_REQUEST_ENTRY);
-  const responders = matchAll(source, DICTATION_RESPONSE_METHOD);
-  if (entries.length !== 1 || responders.length !== 1) return null;
-  const responderBody = source.slice(responders[0].index, responders[0].index + 1500);
-  if (!responderBody.includes(`${VIEW_RESPONSE_SENDER}${responders[0][1]},{type:"fetch-response"`)) return null;
-  const [text, webContentsVar, requestVar, routePrefix] = entries[0];
-  return {
-    insertAt: entries[0].index + text.length,
-    webContentsVar,
-    requestVar,
-    routePrefix,
-  };
-}
-
-function fetchRouteSource(webContentsVar, requestVar) {
-  return `${FETCH_ROUTE_MARKER}if(codexLinuxChronicleFetchHandler(${requestVar}?.url))return void await codexLinuxChronicleFetch(${requestVar},codexLinuxChronicleMessage=>${VIEW_RESPONSE_SENDER}${webContentsVar},codexLinuxChronicleMessage));`;
+// Appended at the end of the main chunk, after every handler registration, so
+// the route list is read from the finished handler object.
+function chronicleSkysightRouteSource() {
+  return `\n;${ROUTE_MARKER}globalThis.${ROUTE_GLOBAL}=async function(codexLinuxAction,codexLinuxParams){` +
+    `if(!Object.prototype.hasOwnProperty.call(${BRIDGE_HANDLERS_NAME},codexLinuxAction))throw Error("Unsupported Linux bridge method");` +
+    `return ${BRIDGE_HANDLERS_NAME}[codexLinuxAction](codexLinuxParams&&typeof codexLinuxParams==="object"&&!Array.isArray(codexLinuxParams)?codexLinuxParams:{})};` +
+    `Object.assign(globalThis.${HOST_ROUTES_GLOBAL}||(globalThis.${HOST_ROUTES_GLOBAL}={}),` +
+    `Object.fromEntries(Object.keys(${BRIDGE_HANDLERS_NAME}).map(codexLinuxRoute=>` +
+    `[codexLinuxRoute,{global:${JSON.stringify(ROUTE_GLOBAL)},action:codexLinuxRoute}])));`;
 }
 
 function warn(message, patchName) {
@@ -120,11 +103,6 @@ function chronicleSkysightBridgeSource() {
 // directly after BRIDGE_HANDLERS_END_MARKER, so keep the marker last.
 function chronicleSkysightBridgeHandlersSource() {
   return `const ${BRIDGE_HANDLERS_NAME}={${chronicleSkysightBridgeSource()}};${BRIDGE_HANDLERS_END_MARKER}`;
-}
-
-function chronicleSkysightFetchHelperSource() {
-  return `function codexLinuxChronicleFetchHandler(e){if(typeof e!=="string"||!e.startsWith("vscode://codex/"))return null;let t=e.slice(15);return Object.prototype.hasOwnProperty.call(${BRIDGE_HANDLERS_NAME},t)&&typeof ${BRIDGE_HANDLERS_NAME}[t]==="function"?${BRIDGE_HANDLERS_NAME}[t]:null}
-async function codexLinuxChronicleFetch(e,t){let n=e?.requestId;try{let r=codexLinuxChronicleFetchHandler(e?.url);if(!r)throw Error("Unsupported Linux bridge method");let a;try{a=typeof e?.body==="string"&&e.body.length>0?JSON.parse(e.body):e?.body??{}}catch{throw Error("Invalid Linux bridge request")}let o=await r(a&&typeof a==="object"&&!Array.isArray(a)?a:{});t({type:"fetch-response",responseType:"success",requestId:n,status:200,headers:{"content-type":"application/json"},bodyJsonString:JSON.stringify(o??null)})}catch(r){t({type:"fetch-response",responseType:"error",requestId:n,status:500,error:r instanceof Error?r.message:String(r)})}}`;
 }
 
 function recordReplayRuntimeHelperSource({ childProcessVar, fsVar, pathVar }) {
@@ -339,10 +317,9 @@ function chronicleControllerContract(source) {
     serviceGates: chronicleServiceGateMatches(source),
   };
   const helperParts = chronicleMainHelperParts();
-  const entry = findFetchRequestEntry(source);
-  const routeMarkerCount = countOccurrences(source, FETCH_ROUTE_MARKER);
-  const routeInEntry = entry != null
-    && entry.routePrefix.includes(fetchRouteSource(entry.webContentsVar, entry.requestVar));
+  const bridged = applyHostBridge(source);
+  const routeMarkerCount = countOccurrences(source, ROUTE_MARKER);
+  const routeCount = countOccurrences(source, chronicleSkysightRouteSource());
   const currentCoherent = coherentContract(source, current);
   const patchedCoherent = coherentContract(source, patched);
   const helperCounts = helperParts.map((part) => countOccurrences(source, part));
@@ -359,7 +336,8 @@ function chronicleControllerContract(source) {
     && helperMarkerCount === 0
     && handlersCount === 0
     && routeMarkerCount === 0
-    && entry != null
+    && !source.includes(ROUTE_GLOBAL)
+    && bridged != null
   ) return "current";
   if (
     patchedCoherent
@@ -371,7 +349,8 @@ function chronicleControllerContract(source) {
     && helperMarkerCount === 1
     && handlersCount === 1
     && routeMarkerCount === 1
-    && routeInEntry
+    && routeCount === 1
+    && bridged === source
   ) return "patched";
   return "drifted";
 }
@@ -380,7 +359,6 @@ function chronicleMainHelperParts() {
   return [
     recordReplayRuntimeHelperSource(CHRONICLE_MODULE_EXPRESSIONS),
     chronicleSkysightBridgeHandlersSource(),
-    chronicleSkysightFetchHelperSource(),
   ];
 }
 
@@ -407,7 +385,6 @@ function applyChronicleSkysightMainBridgePatch(currentSource) {
     return currentSource;
   }
 
-  const entry = findFetchRequestEntry(currentSource);
   const init = chronicleControllerInitMatches(currentSource, false)[0];
   const archiveDependency = chronicleArchiveDependencyMatches(currentSource, false)[0];
   const getter = chronicleControllerGetterMatches(currentSource, false)[0];
@@ -415,12 +392,11 @@ function applyChronicleSkysightMainBridgePatch(currentSource) {
   const initReplacement = `(${init[1]}||${linux})&&(${init[2]}=new ${init[3]}({request:${linux}?codexLinuxChronicleRequest:${init[4]}.requestComputerUseWorker,reconcileComputerHistoryPluginInstallation:${linux}?()=>{}:`;
   const archiveDependencyReplacement = `archiveLegacyChronicleSkill:${linux}?async()=>{}:`;
   const getterReplacement = `getSkysightRecorderController:()=>${linux}||(0,${getter[1]})().skysight?${getter[2]}:null,artifactSessionHostLifecycle:`;
-  const routed = `${currentSource.slice(0, entry.insertAt)}${fetchRouteSource(entry.webContentsVar, entry.requestVar)}${currentSource.slice(entry.insertAt)}`;
-  let patched = routed
+  let patched = applyHostBridge(currentSource)
     .replace(init[0], () => initReplacement)
     .replace(archiveDependency[0], () => archiveDependencyReplacement)
     .replace(getter[0], () => getterReplacement);
-  patched = insertModuleHelper(patched, chronicleMainHelperSource());
+  patched = `${insertModuleHelper(patched, chronicleMainHelperSource())}${chronicleSkysightRouteSource()}`;
   if (chronicleControllerContract(patched) !== "patched") {
     recordStrategy("linux-chronicle-skysight-main-bridge", "none");
     warn("Chronicle controller contract changed while patching", patchName);
@@ -460,7 +436,7 @@ module.exports = {
   chronicleControllerContract,
   chronicleSkysightBridgeHandlersSource,
   chronicleSkysightBridgeSource,
-  chronicleSkysightFetchHelperSource,
+  chronicleSkysightRouteSource,
   chronicleSkysightHelperSource,
   descriptors,
   recordReplayRuntimeHelperSource,

@@ -693,6 +693,13 @@ Honor an explicit request to omit receipts. Receipts grant no authority.
 
 ## Dispatch, Observe, And Join
 
+When a selected agent's runtime or model catalog has changed, call
+`acp_refresh_agent_models` for that agent. This sends no child prompt. A ready
+result means an approved choice can launch on the verified current runtime
+with its original model, effort, access, and target. Check the exact choice's
+result when the agent has several selections. Resolve an uncertain prior send
+before retrying it, even after a successful refresh.
+
 ### Track each new child through startup
 
 For parallel starts, use [one early-yield call per child](references/parallel-dispatch.md#one-send-per-cell)

@@ -315,7 +315,14 @@ if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["inter
 return Promise.resolve({ok:false,error:"ACP is off; enable it to use the council"});
 var preparing=action==="prepareGrant";
 if(preparing)foregroundGrantRequests++;
-var request=hostRequest().then(function(post){return post(ROUTES[action],{params:params===null||typeof params!=="object"?{}:params});}).then(normalize,function(error){requestPending=null;return{ok:false,error:describe(error),transportFailure:true};});
+// Only grant preparation opts in to reply expiry: Send abandons it after at most
+// 120 s yet keeps listening so a late intent can be aborted, and the host stops
+// preparing after its 70 s preparation deadline. A lost reply must not hold the
+// foreground counter forever. Sends, observation waits, sign-in and discovery
+// stay unbounded here.
+var options={params:params===null||typeof params!=="object"?{}:params};
+if(preparing)options.replyTimeoutMs=300000;
+var request=hostRequest().then(function(post){return post(ROUTES[action],options);}).then(normalize,function(error){requestPending=null;return{ok:false,error:describe(error),transportFailure:true};});
 return preparing?request.finally(function(){
 if(--foregroundGrantRequests===0)scheduleStartupCatalogs([]);
 }):request;
@@ -1123,7 +1130,7 @@ return modelRefreshes[kind];
 },
 checkProviderUsage:function(payload){
 var kind=firstText(payload&&payload.kind);
-if(!["claude-code","agy","muse","grok-build"].includes(kind)||typeof ROUTES.checkProviderUsage!=="string")return Promise.resolve(bridgeError("Usage limits are unavailable"));
+if(!["claude-code","agy","muse","grok-build","mcode"].includes(kind)||typeof ROUTES.checkProviderUsage!=="string")return Promise.resolve(bridgeError("Usage limits are unavailable"));
 return call("checkProviderUsage",{kind:kind});
 },
 openClaudeSignIn:function(){

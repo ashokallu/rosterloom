@@ -297,7 +297,7 @@ function createDesktopAppsControl({ storage = null, document: doc = globalThis.d
         window.addEventListener("message", onChannelMessage);
         channelState.listening = true;
       }
-      const payload = { type: "fetch", hostId: "local", requestId, method: "POST", url: CHANNEL_URL, body: JSON.stringify(body) };
+      const payload = { type: "codex-linux-host-request", requestId, method: "POST", url: CHANNEL_URL, body: JSON.stringify(body) };
       try {
         const CustomEventClass = typeof CustomEvent === "function"
           ? CustomEvent
@@ -319,7 +319,7 @@ function createDesktopAppsControl({ storage = null, document: doc = globalThis.d
   }
   function onChannelMessage(event) {
     const data = event?.data;
-    if (data?.type !== "fetch-response") return;
+    if (data?.type !== "codex-linux-host-response") return;
     const waiting = channelState.pending.get(data.requestId);
     if (!waiting) return;
     channelState.pending.delete(data.requestId);

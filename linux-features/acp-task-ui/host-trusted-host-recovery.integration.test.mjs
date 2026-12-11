@@ -3355,7 +3355,7 @@ test('normal prompt-free resume proves a stale bound scope but holds live or mis
   assert.equal(f.stats().prompts, before.prompts);
 });
 
-test('prompt-free resume reconciles a retained failed current-checkout follow-up', async t => {
+test('prompt-free resume reconciles a retained failed current-checkout follow-up after HEAD advances', async t => {
   const f = await setupIsolatedWriterSessionFixture(t, {
     agentKind: 'claude-code', modelId: 'opus', effortId: 'high', targetMode: 'current-branch',
   });
@@ -3398,6 +3398,9 @@ test('prompt-free resume reconciles a retained failed current-checkout follow-up
   assert.equal(f.stats().resumes, 0);
   assert.equal(f.stats().prompts, 2);
   execFileSync('git', ['-C', f.root, 'switch', '-q', 'main']);
+  execFileSync('git', ['-C', f.root, 'commit', '-q', '--allow-empty', '-m', 'Advance the saved branch']);
+  const resumedHead = execFileSync('git', ['-C', f.root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.notEqual(resumedHead, f.initialHead);
 
   const file = path.join(f.root, 'src/index.js');
   await writeFile(file, 'export const concurrentEdit = true;\n');
@@ -3414,6 +3417,9 @@ test('prompt-free resume reconciles a retained failed current-checkout follow-up
   assert.equal(f.stats().resumes, 1);
   assert.equal(f.stats().prompts, 2);
   assert.equal(f.calls.at(-1).sessionId, f.calls[0].sessionId);
+  const { child: resumed } = await f.store.read({ childId });
+  assert.equal(resumed.currentCheckout.headCommit, resumedHead);
+  assert.equal(resumed.currentCheckout.branchRef, 'refs/heads/main');
   assert.equal(await readFile(file, 'utf8'), 'export const concurrentEdit = true;\n');
   assert.equal(await readFile(cacheFile, 'utf8'), 'Another process owns this ignored file.\n');
 });

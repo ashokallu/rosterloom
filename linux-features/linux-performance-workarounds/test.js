@@ -47,7 +47,7 @@ function currentAppShellTabLayoutFixture() {
 }
 
 function currentSidebarFixture() {
-  return '(0,r.jsxs)("div",{...pi.rW.sidebarScroll,className:(0,o.A)("relative isolate flex min-h-0 flex-1 flex-col gap-(--sidebar-section-gap) overflow-x-hidden overflow-y-auto contain-pane-overscroll scroll-pb-[var(--padding-row-x)] pt-(--sidebar-scroll-content-top-padding) pb-row-x [--radius-token-row:10px] [contain:layout_paint]",pL.A.threadScroller,pL.A.headerFadeMask,pL.A.withoutFooterFade,null!=O&&"[--sidebar-scroll-content-top-padding:var(--spacing-nav-row-gap)]",U&&pL.A.stickySectionHeaders),ref:P,onScroll:e=>{if(P.current!==e.currentTarget)return;let t=Q.current;(null==t||e.timeStamp-t>=250)&&((0,lZ.e)(),Q.current=e.timeStamp),(0,pR.yg)();let{scrollTop:n}=e.currentTarget;K||(Y.current.revealCanceledByScroll=!0,j?.(n>0),_(n))},children:[]})';
+  return '(0,r.jsxs)("div",{...pi.rW.sidebarScroll,className:(0,o.A)("relative isolate flex min-h-0 flex-1 flex-col gap-(--sidebar-section-gap) overflow-x-hidden overflow-y-auto contain-pane-overscroll scroll-pb-[var(--padding-row-x)] pt-(--sidebar-scroll-content-top-padding) pb-row-x [--radius-token-row:10px] [contain:layout_paint]",pL.A.threadScroller,Z?pL.A.footerFadeMask:[pL.A.headerFadeMask,pL.A.withoutFooterFade],null!=O?"pt-nav-row-gap":"pt-(--sidebar-scroll-content-top-padding)",U&&pL.A.stickySectionHeaders),ref:P,onScroll:e=>{if(P.current!==e.currentTarget)return;let t=Q.current;(null==t||e.timeStamp-t>=250)&&((0,lZ.e)(),Q.current=e.timeStamp),(0,pR.yg)();let{scrollTop:n}=e.currentTarget;j?.(n>0),K||(Y.current.skipRepeatReveal=!0,_(n))},children:[]})';
 }
 
 // A bundle that an earlier release of this workaround already patched, before
@@ -274,7 +274,10 @@ test("sidebar workaround fails closed for duplicate or drifted containers", () =
     source.replace("P.current!==e.currentTarget", "P.current!==other.currentTarget"),
     source.replace("}=e.currentTarget;", "}=other.currentTarget;"),
     source.replace("[contain:layout_paint]", "[contain:paint]"),
-    source.replace("Y.current.revealCanceledByScroll=!0,", ""),
+    source.replace("Y.current.skipRepeatReveal=!0,", ""),
+    // 26.1204-shaped handler and class list are no longer accepted.
+    source.replace("skipRepeatReveal=!0", "revealCanceledByScroll=!0"),
+    source.replace("Z?pL.A.footerFadeMask:[pL.A.headerFadeMask,pL.A.withoutFooterFade]", "pL.A.headerFadeMask,pL.A.withoutFooterFade"),
   ]) {
     assert.equal(descriptors[0].assetMatch(drifted), false);
     const result = captureWarnings(() => descriptors[0].apply(drifted));

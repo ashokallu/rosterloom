@@ -122,7 +122,7 @@ function installBridge(post, setInterval = () => ({ unref() {} })) {
     initialEnabledForTests: true,
   });
   assert.doesNotThrow(() => new vm.Script(source), "the generated bridge parses");
-  const calls = [];
+  const calls = [], requestOptions = [];
   const sandbox = {
     console: { warn() {}, error() {}, log() {} },
     document: { addEventListener() {}, dispatchEvent() {} },
@@ -137,8 +137,10 @@ function installBridge(post, setInterval = () => ({ unref() {} })) {
   sandbox.__fixtureRequire = (id) => {
     assert.equal(id, "request-fixture-module", "the bridge loads one host request module");
     return {
-      createHostRequest: (route, { params }) => {
+      createHostRequest: (route, options) => {
+        const { params } = options;
         calls.push({ route, params });
+        requestOptions.push({ route, options });
         return Promise.resolve(post(route, params));
       },
     };
@@ -147,8 +149,22 @@ function installBridge(post, setInterval = () => ({ unref() {} })) {
   vm.runInNewContext(source, sandbox);
   const bridge = sandbox.__codexLinuxAcpTaskUiBridge;
   assert.ok(bridge && typeof bridge.send === "function", "the bridge installs a send route");
-  return { bridge, calls };
+  return { bridge, calls, requestOptions, source };
 }
+
+test("only grant preparation opts in to host reply expiry", async () => {
+  const { bridge, requestOptions, source } = installBridge(() => ({ ok: false, error: "fixture stop" }));
+  await bridge.prepareGrant({ conversationId: "fixture-thread", agentKinds: [], agentConfigs: [] });
+  await bridge.loadCouncilDefaults({ projectRoot: "/fixture/project" });
+  const prepare = requestOptions.find(entry => entry.route === ROUTES.prepareGrant);
+  const other = requestOptions.find(entry => entry.route === ROUTES.loadCouncilDefaults);
+  assert.equal(prepare?.options.replyTimeoutMs, 300000);
+  assert.equal(Object.hasOwn(other?.options ?? {}, "replyTimeoutMs"), false);
+  // Sends, observation waits, sign-in and discovery share call() and must stay
+  // unbounded: the generated bridge opts in at exactly one place.
+  assert.equal(source.split("replyTimeoutMs").length - 1, 1);
+  assert.match(source, /if\(preparing\)options\.replyTimeoutMs=300000;/);
+});
 
 test("project Council access survives the generated renderer bridge", async () => {
   let mode = "trusted-full-host";
@@ -1066,23 +1082,25 @@ test("findNativeSessions rejects entries without an exact checkout", async () =>
   assert.equal(typeof result.error, "string");
 });
 
-test("Terra F-002 keeps and repairs the IPC adapter when it shares the composer chunk", t => {
+test("the renderer bridge keeps the host request bridge when it shares the composer chunk", t => {
   const fs = require("node:fs");
   const os = require("node:os");
   const path = require("node:path");
-  const { ipcModule } = require("../../tests/fixtures/rspack-ipc-request.cjs");
+  const {
+    transportModule, consumerModule, hostMessageEntry, transportChunk,
+  } = require("../../tests/fixtures/rspack-ipc-request.cjs");
   const { findCodexRequestWebviewAsset } = require("../../scripts/patches/lib/assets.js");
-  const { rspackModules } = require("./rspack-utils.js");
   const { applyAcpHostRendererBridgePatch } = require("./host-renderer-bridge.js");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "composer-adapter-repair-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "composer-bridge-repair-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const assets = path.join(root, "webview", "assets");
   fs.mkdirSync(assets, { recursive: true });
   fs.writeFileSync(path.join(assets, "panel.js"), "/*codexLinuxAcpTaskUiV1*/");
+  fs.writeFileSync(path.join(assets, "entry.js"), hostMessageEntry());
   const shared = path.join(assets, "shared.js");
-  const chunk = parameters => "export const __rspack_esm_id=17;export const __webpack_modules__={" + ipcModule +
-    ",Composer(" + parameters + "){/*codexLinuxAcpTurnPickerV1*/" +
-    "let f={CodexComposerAdapter:()=>__codexLinuxAcpTurnPicker.Entry};}};";
+  const chunk = parameters => transportChunk(897228, transportModule(), consumerModule(),
+    "Composer(" + parameters + "){/*codexLinuxAcpTurnPickerV1*/" +
+    "let f={CodexComposerAdapter:()=>__codexLinuxAcpTurnPicker.Entry};}");
 
   const drifted = chunk("e,t");
   fs.writeFileSync(shared, drifted);
@@ -1098,19 +1116,20 @@ test("Terra F-002 keeps and repairs the IPC adapter when it shares the composer 
   assert.match(applied, /codexLinuxAcpTaskUiHostBridgeV1/);
   assert.equal(findCodexRequestWebviewAsset(assets).ipcAdapter, true);
 
-  const locateIpc = source => rspackModules(source).find(module => module.id === "Ipc");
-  const previous = locateIpc(pristine);
-  const current = locateIpc(applied);
-  assert.ok(previous && current);
-  const withoutAdapter = applied.slice(0, current.start) + previous.body + applied.slice(current.end);
-  fs.writeFileSync(shared, withoutAdapter);
-  assert.throws(() => findCodexRequestWebviewAsset(assets), /Could not find Codex request API asset/);
-  assert.equal(applyAcpHostRendererBridgePatch(root).changed, 1);
-  assert.equal(fs.readFileSync(shared, "utf8"), applied);
-  assert.equal(findCodexRequestWebviewAsset(assets).ipcAdapter, true);
+  // A bridge whose export entry is lost is refused, never silently repaired.
+  const damaged = applied.replace("codexDesktopLinuxRequest:()=>codexDesktopLinuxRequest", "");
+  assert.notEqual(damaged, applied);
+  fs.writeFileSync(shared, damaged);
+  assert.throws(() => findCodexRequestWebviewAsset(assets), /Incomplete Codex host request bridge/);
+  const refusedAgain = applyAcpHostRendererBridgePatch(root);
+  assert.equal(refusedAgain.changed, 0);
+  assert.match(refusedAgain.reason, /host request module not isolated/);
+  assert.equal(fs.readFileSync(shared, "utf8"), damaged);
 
+  fs.writeFileSync(shared, applied);
   assert.equal(applyAcpHostRendererBridgePatch(root).changed, 0);
   assert.equal(fs.readFileSync(shared, "utf8"), applied);
+  assert.equal(findCodexRequestWebviewAsset(assets).ipcAdapter, true);
 });
 
 test("chooseFolder forwards exact scope and returns only validated picks", async () => {

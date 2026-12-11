@@ -111,70 +111,51 @@ function rspackJsxModule(modules) {
   return ids.size === 1 ? [...ids][0] : null;
 }
 
+// The task menu builds its items lazily: the module's `read` closure assembles
+// the groups, maps them through the caller's decorator and returns the list.
+// The closure is found by the objects it destructures and its archive action;
+// other modules with an archive item (pending worktrees) do not match.
+function rspackMenuOwners(body) {
+  const head = /function\(([\w$]+),[\w$]+,[\w$]+\)\{let [\w$]+,\{scope:[\w$]+,target:([\w$]+),surface:([\w$]+)[^{}]*\}=\1,\{conversationId:([\w$]+),hostId:([\w$]+)\}=\2,/g;
+  return [...body.matchAll(head)].flatMap(match => {
+    const [, props, , surface, id, hostId] = match;
+    const open = body.indexOf("){", match.index) + 1, end = findMatchingBrace(body, open);
+    if (end < 0) return [];
+    const text = body.slice(open, end + 1);
+    return text.includes(`{id:"archive-thread",onSelect:${props}.onArchive}`)
+      ? [{ open, end, text, surface, id, hostId }] : [];
+  });
+}
+
 function rspackMenu(module, jsxModule) {
-  const body = module.body, anchor = body.indexOf('id:"archive-thread",onSelect:');
-  if (anchor < 0 || !body.includes('id:"lifecycle",items:') || !jsxModule) return null;
+  const body = module.body, owners = rspackMenuOwners(body);
   const jsxLoader = "__codexLinuxDesktopAppsMenuJsxV1";
-  if (new RegExp(`\\b${jsxLoader}\\b`).test(body)) return null;
-  const starts = [...body.slice(0, anchor).matchAll(/(?:async )?function [A-Za-z_$][\w$]*\(\{scope:/g)];
-  // Official 26.1204 takes one props object and destructures the scope,
-  // target and surface from it, then returns the composed menu expression.
-  const propStarts = [...body.slice(0, anchor).matchAll(
-    /(?:async )?function [A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\)\{let\{scope:[\w$]+,target:([\w$]+),surface:([\w$]+),[^}]*\}=\1,\{conversationId:([\w$]+),hostId:([\w$]+),cwd:[\w$]+\}=\2/g)];
-  if (!starts.length && !propStarts.length) return null;
-  const legacy = starts.length && (!propStarts.length || starts.at(-1).index > propStarts.at(-1).index);
-  const start = legacy ? starts.at(-1).index : propStarts.at(-1).index, open = body.indexOf("){", start) + 1;
-  if (open === 0) return null;
-  const end = findMatchingBrace(body, open), text = body.slice(start, end + 1);
-  if (end < anchor || !module.params[2]) return null;
-  let patched;
-  let target, surface;
-  if (legacy) {
-    target = /let\{conversationId:([\w$]+),hostId:([\w$]+),cwd:/.exec(text);
-    surface = /,surface:([\w$]+),/.exec(text);
-    const tail = /return ([\w$]+)\}$/.exec(text);
-    if (!target || !surface || !tail) return null;
-    const value = tail[1].replace(/[$]/g, "\\$");
-    const returns = new RegExp(`return ${value}(?=[;}])`, "g");
-    // Capture the module loader outside the menu function: its destructured
-    // parameters can reuse the loader's minified name for the actions object.
-    const hook = `window.${UI}.menuItems(${tail[1]},{id:${target[1]},hostId:${target[2]},surface:${surface[1]},jsx:${jsxLoader}()})`;
-    patched = text.replace(returns, () => `return ${hook}`);
-  } else {
-    const head = propStarts.at(-1);
-    target = [null, head[4], head[5]];
-    surface = [null, head[3]];
-    // Wrap the final top-level return expression of the menu function.
-    const returns = [...text.matchAll(/(?<![\w$.])return (?=[^;])/g)]
-      .filter(match => braceDepthAt(text, open - start, match.index) === 1);
-    const last = returns.at(-1);
-    if (!last) return null;
-    // The returned expression runs to the closing brace: no further statement
-    // may follow it at the function's own depth.
-    const statementEnds = [...text.slice(last.index).matchAll(/;/g)]
-      .filter(match => braceDepthAt(text, open - start, last.index + match.index) === 1);
-    if (statementEnds.length) return null;
-    const expression = text.slice(last.index + last[0].length, -1);
-    if (!expression.trim() || expression.includes(`window.${UI}.`)) return null;
-    const hook = `window.${UI}.menuItems((${expression}),{id:${target[1]},hostId:${target[2]},surface:${surface[1]},jsx:${jsxLoader}()})`;
-    patched = text.slice(0, last.index) + `return ${hook}}`;
-  }
-  if (patched === text) return null;
-  const result = body.slice(0, start) + patched + body.slice(end + 1);
+  if (owners.length !== 1 || !jsxModule || !module.params[2] || body.includes(jsxLoader)) return null;
+  const { open, end, text, surface, id, hostId } = owners[0];
+  const lists = [...text.matchAll(new RegExp(`let (${IDENT})=${IDENT}\\.map\\(${IDENT}\\);return `, "g"))];
+  if (lists.length !== 1) return null;
+  const [statement, items] = lists[0], returned = lists[0].index + statement.length;
+  // The closure must end by returning that exact list.
+  if (braceDepthAt(text, 0, lists[0].index) !== 1 || !text.endsWith(`,${items}}`) ||
+      [...text.slice(returned).matchAll(/;/g)].some(match => braceDepthAt(text, 0, returned + match.index) === 1)) return null;
+  const hook = `window.${UI}.menuItems(${items},{id:${id},hostId:${hostId},surface:${surface},jsx:${jsxLoader}()})`;
+  const patched = text.slice(0, -(items.length + 1)) + `${hook}}`;
+  const result = body.slice(0, open) + patched + body.slice(end + 1);
+  // Declared at module scope: the closure's parameters shadow the loader name.
   return result.slice(0, -1) + `;function ${jsxLoader}(){return ${module.params[2]}(${JSON.stringify(jsxModule)}).jsx}` + result.slice(-1);
 }
 
 function patchAssets(extractedDir, pattern, contract, rspackKind) {
   const root = path.join(extractedDir, "webview", "assets"), names = listWebviewScriptAssets(extractedDir);
   const assets = names.map(name => ({ name, file: path.join(root, name), source: fs.readFileSync(path.join(root, name), "utf8") }));
-  const needle = rspackKind === "setup" ? 'id:"composer.newTask.thisComputer"' : 'id:"lifecycle",items:';
+  const needle = rspackKind === "setup" ? 'id:"composer.newTask.thisComputer"' : 'id:"archive-thread",onSelect:';
   const candidates = assets.filter(asset => asset.source.includes("__webpack_modules__={") && asset.source.includes(needle));
   if (candidates.length) {
     const writes = [], existing = [];
     for (const asset of candidates) {
       const modules = rspackModules(asset.source), jsx = rspackKind === "menu" ? rspackJsxModule(modules) : null;
       const owners = modules.filter(module => rspackKind === "setup" ? module.body.includes(needle) && module.body.includes("onLocalSelected:")
-        : module.body.includes(needle) && module.body.includes('id:"archive-thread",onSelect:'));
+        : module.body.includes(needle) && rspackMenuOwners(module.body).length > 0);
       for (const module of owners) {
         const marker = `window.${UI}.${rspackKind === "setup" ? "setupElement" : "menuItems"}(`;
         if (module.body.includes(marker)) { existing.push(module.id); continue; }

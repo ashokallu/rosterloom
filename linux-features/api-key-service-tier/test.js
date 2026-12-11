@@ -42,13 +42,13 @@ function applyPatchTwice(patchFn, source) {
   return once;
 }
 
-// Fixtures below are the current official rspack/SWC shapes.
+// Fixtures below are the current official rspack/SWC shapes (signed 26.1209).
 function currentGateFixture() {
   return 'function gate(e){let t,n,c,d=(0,i.c)(10),u=(0,o.Ul)(r.Dc),p=e?.hostId??u,m=(0,s.tn)(p),g=m?.authMethod==="chatgpt"||m?.authMethod==="personalAccessToken"||m?.authMethod==="amazonBedrock",h=m?.authMethod??null;d[0]!==p||d[1]!==h?(t={authMethod:h,hostId:p},d[0]=p,d[1]=h,d[2]=t):t=d[2];let{data:f,isPending:b}=(0,o._U)(l.b9,t),x=!!m?.isLoading||g&&b;d[3]!==f||d[4]!==x||d[5]!==g?(n=g&&!x&&null!=f?(0,a.W6)(f):null,d[3]=f,d[4]=x,d[5]=g,d[6]=n):n=d[6];let v=n;return d[7]!==x||d[8]!==v?(c={serviceTierAccess:v,isLoading:x},d[7]=x,d[8]=v,d[9]=c):c=d[9],c}';
 }
 
 function currentModelFixture() {
-  return 'function i({additionalAvailableModels:e,apiKeyDaybreakSupported:t=!1,authMethod:n,enabledReasoningEfforts:i,includeUltraReasoningEffort:a,models:s}){let o=[],l=null,u=s.some(e=>e.supportedReasoningEfforts.some(({reasoningEffort:e})=>"max"===e)),d=a&&s.some(e=>e.supportedReasoningEfforts.some(({reasoningEffort:e})=>"ultra"===e));return s.forEach(s=>{if(function({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:r}){let i=r.availableAccessPrograms?.cyber;return("apikey"!==n||!!t||null==i||!(i.length>0)||!!i.includes("standard"))&&(e?.has(r.model)===!0||"codex-auto-review"!==r.model&&!r.hidden)}({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:s})){let e=a?s.supportedReasoningEfforts:s.supportedReasoningEfforts.filter(({reasoningEffort:e})=>"ultra"!==e),t=("copilot"===n?[e.find(e=>"medium"===e.reasoningEffort)??{reasoningEffort:"medium",description:"medium effort"}]:e).filter(({reasoningEffort:e})=>(0,r.eE)(e)&&i.has(e)),u={...s,supportedReasoningEfforts:t};o.push(u),s.isDefault&&(l=u)}}),{models:o,defaultModel:l??o[0]??null,hasModelSupportingMaxReasoningEffort:u,hasModelSupportingUltraReasoningEffort:d}}';
+  return 'function i({additionalAvailableModels:e,apiKeyDaybreakSupported:t=!1,authMethod:n,autoModesEnabled:i=!1,enabledReasoningEfforts:a,includeUltraReasoningEffort:s,models:o}){let l=[],u=null,d=o.some(e=>e.supportedReasoningEfforts.some(({reasoningEffort:e})=>"max"===e)),c=s&&o.some(e=>e.supportedReasoningEfforts.some(({reasoningEffort:e})=>"ultra"===e));return o.forEach(o=>{if(function({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:r}){let i=r.availableAccessPrograms?.cyber;return("apikey"!==n||!!t||null==i||!(i.length>0)||!!i.includes("standard"))&&(e?.has(r.model)===!0||"codex-auto-review"!==r.model&&!r.hidden)}({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:o})){let e=s?o.supportedReasoningEfforts:o.supportedReasoningEfforts.filter(({reasoningEffort:e})=>"ultra"!==e),t=("copilot"===n?[e.find(e=>"medium"===e.reasoningEffort)??{reasoningEffort:"medium",description:"medium effort"}]:e).filter(({reasoningEffort:e})=>(0,r.eE)(e)&&(i&&"auto"===o.model||a.has(e))),d={...o,supportedReasoningEfforts:t};l.push(d),o.isDefault&&(u=d)}}),{models:l,defaultModel:u??l[0]??null,hasModelSupportingMaxReasoningEffort:d,hasModelSupportingUltraReasoningEffort:c}}';
 }
 
 function currentResolverFixture() {
@@ -56,7 +56,7 @@ function currentResolverFixture() {
 }
 
 function currentOptionsFixture() {
-  return 'let o={description:"Standard",iconKind:null,label:"Standard",speedMultiplier:null,tier:null,value:null};function l(e){return"fast"===(0,r.Pg)(e)}function u(e){return d(e?.model,e?.serviceTiers)}function d(e,t){return[o,...(t??[]).map(e=>{let t=(0,r.Pg)(e.id,e.name),n="fast"===t?1.5:null;return{description:function(e,t){switch((0,r.Pg)(e?.id??null,e?.name)){case"fast":return"fast";case"ultrafast":return e?.description||"ultrafast";case null:return e?.description??"standard"}}(e,n),iconKind:t,label:function(e){switch((0,r.Pg)(e?.id??null,e?.name)){case"fast":return"Fast";case"ultrafast":return"Ultrafast";case null:return e?.name??"Standard"}}(e),speedMultiplier:n,tier:e,value:e.id}})]}';
+  return 'let o={description:"Standard",iconKind:null,label:"Standard",speedMultiplier:null,tier:null,value:null};function l(e){return"fast"===(0,r.Pg)(e)}function u(e){return d(e?.model,e?.serviceTiers)}function d(e,t){return[o,...(t??[]).map(t=>p(e,t))]}function p(e,t){let n,i;if(null==t)return o;let a=(0,r.Pg)(t.id,t.name),l=null;switch(a){case"fast":l=1.5,n="Fast",i="fast";break;case"ultrafast":n="Ultrafast",i=t.description||"ultrafast";break;case null:n=t.name??"Standard",i=t.description??"standard"}return{description:i,iconKind:a,label:n,speedMultiplier:l,tier:t,value:t.id}}';
 }
 
 function exportedModelFixture() {
@@ -160,12 +160,19 @@ test("descriptors find their owners by content needles, not chunk names", () => 
     "api-key-service-tier-gate": currentGateFixture(),
     "api-key-service-tier-model": currentModelFixture(),
     "api-key-service-tier-resolver": currentResolverFixture() + "supportsIndependentSpeedModes",
-    "api-key-service-tier-fallback": currentResolverFixture() + "supportsIndependentSpeedModes",
+    "api-key-service-tier-fallback": currentOptionsFixture(),
   };
   for (const descriptor of descriptors) {
     assert.equal(descriptor.pattern, undefined);
     assert.equal(descriptor.assetPattern, undefined);
-    assert.equal(descriptor.assetMatch, undefined);
+    // The fallback owner lives in an asset that shares its needles with other
+    // speed-control chunks, so it is the only descriptor that selects its
+    // unique asset with assetMatch.
+    if (descriptor.id === "api-key-service-tier-fallback") {
+      assert.equal(typeof descriptor.assetMatch, "function", descriptor.id);
+    } else {
+      assert.equal(descriptor.assetMatch, undefined, descriptor.id);
+    }
     assert.ok(descriptor.assetNeedles.length >= 2);
     for (const needle of descriptor.assetNeedles) {
       assert.equal(fixtures[descriptor.id].includes(needle), true, `${descriptor.id}: ${needle}`);
@@ -243,7 +250,7 @@ test("model list entries are marked only when loaded for API-key hosts", () => {
   const patched = applyPatchTwice(applyApiKeyModelMarkerPatch, currentModelFixture());
   assert.match(
     patched,
-    /u=\{\.\.\.s,supportedReasoningEfforts:t,codexLinuxApiKeyServiceTierModel:"apikey"===n\}/,
+    /d=\{\.\.\.o,supportedReasoningEfforts:t,codexLinuxApiKeyServiceTierModel:"apikey"===n\}/,
   );
   const catalog = Function("r", `${patched};return i;`)({ eE: () => true });
   const run = (authMethod, apiKeyDaybreakSupported = false) => catalog({
@@ -272,15 +279,33 @@ test("model list marker rejects the superseded pre-Daybreak signature byte-ident
   }), ["WARN: Could not find model list mapping - skipping API key model service tier marker patch"]);
 });
 
+test("model list marker refuses the superseded 26.1201 and 26.1204 signatures byte-identically", () => {
+  const current = "authMethod:n,autoModesEnabled:i=!1,enabledReasoningEfforts:a,includeUltraReasoningEffort:s,models:o}";
+  const superseded = {
+    "26.1204": "authMethod:n,enabledReasoningEfforts:a,includeUltraReasoningEffort:s,models:o}",
+    "26.1201": "authMethod:n,availableModels:v,defaultModel:w,enabledReasoningEfforts:a,hasConfiguredModelCatalog:x," +
+      "includeUltraReasoningEffort:s,isCustomModelProvider:y=!1,models:o,useHiddenModels:z}",
+    "26.1209 with a 26.1201 field": "authMethod:n,autoModesEnabled:i=!1,availableModels:v,defaultModel:w," +
+      "enabledReasoningEfforts:a,includeUltraReasoningEffort:s,models:o}",
+  };
+  assert.ok(currentModelFixture().includes(current));
+  for (const [label, header] of Object.entries(superseded)) {
+    const source = currentModelFixture().replace(current, header);
+    assert.notEqual(source, currentModelFixture(), label);
+    assert.deepEqual(captureWarnings(() => {
+      assert.equal(applyApiKeyModelMarkerPatch(source), source, label);
+    }), ["WARN: Could not find model list mapping - skipping API key model service tier marker patch"], label);
+  }
+});
+
 test("anonymous model export marks API-key models and rejects ambiguous or partial markers", () => {
   const source = exportedModelFixture();
   const patched = applyPatchTwice(applyApiKeyModelMarkerPatch, source);
   const catalog = Function("r", `let t={},n={d:(target,unused,values)=>Object.assign(target,values)};${patched};return t.a;`)({ eE: () => true });
   const run = (authMethod) => catalog({
-    authMethod, availableModels: new Set(["gpt-5"]), defaultModel: "gpt-5",
+    authMethod, autoModesEnabled: false,
     enabledReasoningEfforts: new Set(), includeUltraReasoningEffort: false,
     models: [{ model: "gpt-5", hidden: false, isDefault: true, supportedReasoningEfforts: [] }],
-    useHiddenModels: false,
   });
   assert.equal(run("apikey").models[0].codexLinuxApiKeyServiceTierModel, true);
   assert.equal(run("chatgpt").models[0].codexLinuxApiKeyServiceTierModel, false);
@@ -340,7 +365,7 @@ test("resolver and option patches reject ambiguous, partial and near-miss owners
   const options = currentOptionsFixture();
   const patchedOptions = applyFallbackFastTierPatch(options);
   const partialOptions = patchedOptions.replace(/function codexLinuxApiKeyFastTier\(e\)\{[^}]*\}\}/, "");
-  const nearMiss = options.replace("tier:e,value:e.id", "value:e.id");
+  const nearMiss = options.replace("tier:t,value:t.id", "value:t.id");
   for (const source of [options + options, partialOptions, nearMiss]) {
     assert.equal(captureWarnings(() => {
       assert.equal(applyFallbackFastTierPatch(source), source);
@@ -381,7 +406,7 @@ test("rspack chunks patch every gate copy and report a drifted owner separately"
       const entries = reportEntries(report);
       assert.equal(entries["api-key-service-tier-gate"]?.status, "applied");
       assert.equal(entries["api-key-service-tier-model"]?.status, "applied");
-      assert.equal(entries["api-key-service-tier-fallback"]?.status, "skipped-optional");
+      assert.equal(entries["api-key-service-tier-fallback"]?.status, "applied");
       assert.equal(entries["api-key-service-tier-resolver"]?.status, "skipped-optional");
       assert.ok(warnings.some((warning) => warning.includes("Could not find service tier resolver")));
       for (const name of ["11.aaaa.js", "12.bbbb.js"]) {
@@ -439,6 +464,6 @@ test("official signed webview owners patch once, idempotently, and still parse",
   }
   assert.equal(counts["api-key-service-tier-model"], 1);
   assert.equal(counts["api-key-service-tier-resolver"], 1);
-  assert.equal(counts["api-key-service-tier-fallback"], 0);
+  assert.equal(counts["api-key-service-tier-fallback"], 1);
   assert.ok(counts["api-key-service-tier-gate"] >= 1);
 });

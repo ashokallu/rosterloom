@@ -11,14 +11,13 @@ const { applyAgentWorkspaceMainBridgePatch } = require("../agent-workspace/patch
 
 const source = [
   'exports.ids=[45],exports.modules={35575(e,t,r){"use strict";r.d(t,{V:()=>ViewMessageHandler});',
-  "class ViewMessageHandler{hostId;windowManager;chunkedMessageSender;fetchWrapper;globalState;",
-  "constructor(e,t,r){this.fetchWrapper=e,this.globalState=t,this.chunkedMessageSender=r}",
-  'async handleMessage(e,t){switch(t.type){case"fetch":await this.fetchWrapper.handleRequest(e,t);break;',
-  'case"cancel-fetch":this.fetchWrapper.cancelRequest(e,t);break}}}',
+  "class ViewMessageHandler{hostId;windowManager;chunkedMessageSender;globalState;",
+  "constructor(e,t,r){this.globalState=e,this.chunkedMessageSender=r}",
+  'async handleMessage(e,t){switch(t.type){case"log-message":break;case"other":break}}}',
   "}};\n//# sourceMappingURL=early-bootstrap-45.js.map",
 ].join("");
 
-test("current host fetch route dispatches ACP requests and forwards other requests", async () => {
+test("the host message route dispatches ACP requests and refuses unrelated routes", async () => {
   const patched = applyAcpHostMainBridgePatch(source);
   assert.notEqual(patched, source);
   assert.equal(applyAcpHostMainBridgePatch(patched), patched);
@@ -32,25 +31,26 @@ test("current host fetch route dispatches ACP requests and forwards other reques
     },
   };
   vm.runInNewContext(patched + ';this.Handler=(()=>{let t={};exports.modules[35575]({},t,{d:(e,g)=>Object.entries(g).forEach(([k,f])=>Object.defineProperty(e,k,{get:f}))});return t.V})();', sandbox);
-  const calls = [], replies = [], forwarded = [];
+  const calls = [], replies = [];
   sandbox.__codexLinuxAcpHostRouteV1 = async (action, params) => { calls.push([action, params]); return { ok: true, json: { received: params } }; };
-  const host = new sandbox.Handler({ handleRequest: async (_view, message) => forwarded.push(message.url) }, {},
-    { sendInlineMessageForView: (_view, message) => replies.push(message) });
+  const host = new sandbox.Handler({}, {}, { sendInlineMessageForView: (_view, message) => replies.push(message) });
   const connection = { hostId: 'local', connection: {}, isLocalAppServerConnection: () => true,
     async listThreadTurns() { return { data: [{ id: 'turn', status: 'completed', items: [] }], nextCursor: null }; } };
   host.appServerConnectionRegistry = { getMaybeConnection: () => connection };
   const view = { id: 7 };
-  await host.handleMessage(view, { type: "fetch", requestId: "1", url: `vscode://codex/${ROUTES.list}`, body: '{"taskId":"task"}' });
-  await host.handleMessage(view, { type: "fetch", requestId: "2", url: `vscode://codex/${ROUTES.list}`, body: "{" });
-  await host.handleMessage(view, { type: "fetch", requestId: "3", url: "vscode://codex/other", body: "{}" });
-  await host.handleMessage(view, { type: "fetch", requestId: "4", url: `vscode://codex/${ROUTES.turnHistory}`, body: '{"conversationId":"task"}' });
+  const request = (requestId, url, body) => host.handleMessage(view, { type: "codex-linux-host-request", requestId, url, body });
+  await request("1", `vscode://codex/${ROUTES.list}`, '{"taskId":"task"}');
+  await request("2", `vscode://codex/${ROUTES.list}`, "{");
+  await request("3", "vscode://codex/other", "{}");
+  await request("4", `vscode://codex/${ROUTES.turnHistory}`, '{"conversationId":"task"}');
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "list");
   assert.equal(calls[0][1].taskId, "task");
+  assert.equal(replies[0].type, "codex-linux-host-response");
   assert.deepEqual(JSON.parse(replies[0].bodyJsonString), { ok: true, json: { received: { taskId: "task" } } });
   assert.equal(replies[1].responseType, "error");
-  assert.deepEqual(JSON.parse(replies[2].bodyJsonString), { ok: true, json: { turns: [{ turnId: 'turn', status: 'completed' }], nextCursor: null } });
-  assert.deepEqual(forwarded, ["vscode://codex/other"]);
+  assert.equal(replies[2].status, 404);
+  assert.deepEqual(JSON.parse(replies[3].bodyJsonString), { ok: true, json: { turns: [{ turnId: 'turn', status: 'completed' }], nextCursor: null } });
 });
 
 test("current host fetch route refuses ambiguous ownership", () => {
@@ -347,17 +347,28 @@ test('turn history reads through the public app-server client facade', async () 
   }
 });
 
-test("ACP and Agent Workspaces fetch routes compose in either order", () => {
-  for (const [first, second] of [
-    [applyAcpHostMainBridgePatch, applyAgentWorkspaceMainBridgePatch],
-    [applyAgentWorkspaceMainBridgePatch, applyAcpHostMainBridgePatch],
-  ]) {
-    const patched = second(first(source));
-    assert.match(patched, /codex-linux-acp-fetch-route/);
-    assert.match(patched, /codex-linux-agent-workspace-route/);
-    assert.equal(second(first(patched)), patched);
-    assert.doesNotThrow(() => new vm.Script(patched));
+test("the ACP host bridge composes in either order with a main-bundle patch that cannot apply", () => {
+  // The agent-workspace main bridge still targets the removed fetch message
+  // route, so it must leave the signed handler untouched. The ACP bridge is
+  // installed exactly once whichever patch runs first.
+  const warnings = [];
+  const previous = console.warn;
+  console.warn = message => warnings.push(String(message));
+  try {
+    for (const [first, second] of [
+      [applyAcpHostMainBridgePatch, applyAgentWorkspaceMainBridgePatch],
+      [applyAgentWorkspaceMainBridgePatch, applyAcpHostMainBridgePatch],
+    ]) {
+      const patched = second(first(source));
+      assert.match(patched, /case"codex-linux-host-request":/);
+      assert.equal(patched.split("async function codexLinuxHostBridge(").length, 2);
+      assert.equal(second(first(patched)), patched);
+      assert.doesNotThrow(() => new vm.Script(patched));
+    }
+  } finally {
+    console.warn = previous;
   }
+  assert.ok(warnings.some(message => /agent workspace main bridge patch/.test(message)));
 });
 
 test("host main bridge defaults council layout to classic and persists durable writes with ACP off", async (t) => {

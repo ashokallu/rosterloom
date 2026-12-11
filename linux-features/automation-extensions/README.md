@@ -25,6 +25,10 @@ two patch phases:
   `.strip()` and reach the thread.
 
 Both sides derive their anchors structurally rather than by minified name.
+The view result goes through the handler's own exported response builder, which
+gains a `view` acknowledgement and returns the whole secret-safe result as its
+structured item. A failed store read returns the tool's normal failure shape.
+
 The current main-bundle handler runs inside the same class as the automation
 store accessor, behind upstream's local-host and migration guards. The view
 branch keeps those guards in force. Bundle shapes that do not prove the expected

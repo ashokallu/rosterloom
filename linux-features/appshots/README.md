@@ -21,7 +21,10 @@ This feature is disabled by default. Enable it before building:
 The feature is self-contained. It patches the optional AppShots webview
 availability gate and the Electron main-process `appshotCapture` service, which
 upstream builds only for macOS and Windows. On Linux the frontmost-window and
-capture methods route to the feature helper. The availability contract supports
+capture methods route to the feature helper. Capture updates go back to the
+renderer through the service's `onUpdate` RPC callback, which the helper
+retains (`dup()`) until the capture completes, fails, or the service is
+disposed. The availability contract supports
 the current single owner and the older paired owners; Linux can become eligible
 without depending on the macOS/Windows rollout flag while managed host
 `allowAppshots: false` still disables capture. Non-Linux rollout and Windows

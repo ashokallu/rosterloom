@@ -11,20 +11,20 @@ const { patchRspackNativeTools } = require("./rspack-native-tools.js");
 
 const chunk = (id, modules) => `export const __rspack_esm_id=${id};export const __rspack_esm_ids=[${id}];export const __webpack_modules__={${modules}};`;
 const initial = chunk(1,
-  'T(e,t,n){let z="read_thread_terminal";n.d(t,{},{handler:async function(){return{sensitive:{tool:z}}},def:{name:z,description:"Read the current app terminal output",inputSchema:{}},id:z})},' +
-  'I(e,t,n){var x=n("T");let eager=new Set([x.def.name]);function getTools(){return [0,x.def,...[]]}n.d(t,{getTools:()=>getTools,eager:()=>eager})},' +
+  'T(e,t,n){let z="read_thread_terminal";n.d(t,{},{handler:async function(){return{sensitive:{tool:z}}},def:{name:z,description:"Read the current app terminal output",inputSchema:{}},id:z,other:{name:"other_tool"}})},' +
+  'I(e,t,n){var x=n("T");let g=new Set([x.other.name]);function getTools(){return{tools:[0,x.def,...[]],eagerToolNames:g}}n.d(t,{getTools:()=>getTools,eager:()=>g})},' +
   'Claim(e,t,n){async function run(e){if(y?.aborted||null!=p.appServices.dynamicToolCalls&&' +
-  '!await p.appServices.dynamicToolCalls.tryClaimExecution({callId:p.callId,hostId:h,threadId:th,turnId:p.turnId})||y?.aborted)return!1;' +
+  '!await p.appServices.dynamicToolCalls.tryClaimExecution({callId:p.callId,hostId:h,threadId:th,turnId:p.turnId})||y?.aborted)return null;' +
   'let k=async()=>{return!1};return await async function({isCancelled:r},i){return await i()}' +
   '({isCancelled:k},async(t,r)=>{let a;try{({executeDynamicToolCallRequest:a}=await ' +
   'Promise.all([n.e(5)]).then(()=>n("D")))}catch(e){return!1}' +
-  'return!await k()&&a(e,{onToolResult:t,installedBundleVersion:r})})}},' +
+  'return await k()?null:a(e,{onToolResult:t,installedBundleVersion:r})})}},' +
   'Req(e,t,n){n.d(t,{post:()=>s});var i=n("fetch");async function s(...e){let[t,n]=e,{params:r,select:i,signal:a,source:l,responsePriority:u}=n??{};return o(t,r,i,a,l,u)}' +
   'async function o(e,t,n,a,s,o){let l=(await i._n.getInstance().post(`vscode://codex/${e}`,JSON.stringify(t),a,o)).body;return n?n(l):l}}');
 const execution = chunk(5,
   'D(e,t,n){n.d(t,{executeDynamicToolCallRequest:()=>dispatch});var v=n("T"),req=n("Req"),i=n("normalize");let allowed=new Set([v.id]);' +
-  'async function dispatch({scope:s,serverRequest:q,hostId:h,queryClient:j,signal:signal,transport:z,callerSource:c="codex"},{onToolResult:o}){' +
-  'let result,{id:k,params:p}=q,{threadId:thread,tool:tool}=p;if(!allowed.has(tool))return "unavailable";' +
+  'async function dispatch({scope:s,params:p,hostId:h,queryClient:j,signal:signal,transport:z,callerSource:c="codex"},{onToolResult:o}){' +
+  'let result,{threadId:thread}=p,tool=p.tool;if(!allowed.has(tool))return "unavailable";' +
   'switch(tool){case v.id:{let x=(0,i.f)(thread);result=await Promise.resolve("terminal");break}default:result="unknown"}return result}}');
 
 function fixture(t) {
@@ -92,22 +92,22 @@ test("independent native-tool contributions compose and remain idempotent", asyn
   assert.deepEqual(patchRspackNativeTools(root, b), { matched: 2, changed: 0 });
   const initialModules = rspackModules(fs.readFileSync(path.join(assets, "1.js"), "utf8"));
   const executionModule = rspackModules(fs.readFileSync(path.join(assets, "5.js"), "utf8"))[0];
-  const requireModule = id => ({ T: { def: { name: "read_thread_terminal" }, id: "read_thread_terminal" },
-    Req: { post() {} }, normalize: { f: value => value } })[id];
+  const requireModule = id => ({ T: { def: { name: "read_thread_terminal" }, id: "read_thread_terminal",
+    other: { name: "other_tool" } }, Req: { post() {} }, normalize: { f: value => value } })[id];
   requireModule.d = (target, getters, values) => {
     for (const [key, get] of Object.entries(getters ?? {})) Object.defineProperty(target, key, { get });
     Object.assign(target, values ?? {});
   };
   const run = module => { const exports = {}; vm.runInNewContext(`(function(e,t,n)${module.body})`)({}, exports, requireModule); return exports; };
   const advertised = run(initialModules.find(module => module.id === "I"));
-  assert.deepEqual(Array.from(advertised.getTools(), value => value?.name).filter(Boolean),
+  assert.deepEqual(Array.from(advertised.getTools().tools, value => value?.name).filter(Boolean),
     ["read_thread_terminal", "fixture_alpha", "fixture_beta"]);
   assert.equal(advertised.eager.has("fixture_alpha") && advertised.eager.has("fixture_beta"), true);
   const dispatch = run(executionModule).executeDynamicToolCallRequest;
   const signal = new AbortController().signal;
   for (const tool of ["fixture_alpha", "fixture_beta"]) {
-    const result = await dispatch({ scope: {}, serverRequest: { id: 1, params: { threadId: "task", turnId: "turn",
-      callId: "call", tool, arguments: {} } }, hostId: "local", queryClient: {}, signal, transport: "dynamic" }, {});
+    const result = await dispatch({ scope: {}, params: { threadId: "task", turnId: "turn",
+      callId: "call", tool, arguments: {} }, hostId: "local", queryClient: {}, signal, transport: "dynamic" }, {});
     assert.equal(result.success, true);
     assert.equal(result.origin.threadId, "task");
     assert.equal(result.origin.turnId, "turn");
@@ -122,7 +122,8 @@ test("native tool patch preserves dollar-bearing upstream identifiers", t => {
   assert.deepEqual(patchRspackNativeTools(root, api), { matched: 2, changed: 2 });
   const initialOutput = fs.readFileSync(first, "utf8");
   const executionOutput = fs.readFileSync(second, "utf8");
-  assert.ok(initialOutput.includes("$$.def.name"));
+  assert.ok(initialOutput.includes(",$$.def,..."));
+  assert.ok(initialOutput.includes("eagerToolNames:g") && initialOutput.includes("g=new Set([$$.other.name"));
   assert.ok(executionOutput.includes("case $$.id:"));
   assert.ok(executionOutput.includes("new Set([$$.id,"));
   assert.deepEqual(patchRspackNativeTools(root, api), { matched: 2, changed: 0 });
@@ -220,10 +221,10 @@ for (const [label, rewrite] of [
   ["a foreign module require", withLoad(({ chunkId, id }) => `Promise.all([n.e(${chunkId})]).then(()=>other(${id}))`)],
   ["a shadowed loader", withText("async(t,r)=>{let a;", "async(n,r)=>{let a;")],
   ["an unenforced claim result", withText("&&!await p.", "&&await p.")],
-  ["a claim failure that continues", withText("||y?.aborted)return!1;", "||y?.aborted)log();")],
+  ["a claim failure that continues", withText("||y?.aborted)return null;", "||y?.aborted)log();")],
   ["a wrapper that never awaits the callback", withText("return await i()", "return!0")],
   ["a callback detached from the cancel probe", withText("({isCancelled:k},async", "({isCancelled:other},async")],
-  ["an executor called without the cancel check", withText("return!await k()&&a(e,", "return a(e,")],
+  ["an executor called without the cancel check", withText("return await k()?null:a(e,", "return a(e,")],
 ]) {
   test(`dispatcher claim refuses ${label} without changing assets`, t => {
     const { root, assets } = fixture(t);
@@ -239,13 +240,13 @@ const directWrapper = "async function({isCancelled:r},i){return await i()}";
 const telemetryWrapper = 'async function({scope:e,hostId:t,tool:n,isCancelled:r},i){if(null==n)return i(()=>{});' +
   'let a={tool:n,artifact_backing:"pages"},s=performance.now(),o="not_completed",l=!1,u=(0,m.h)(t);' +
   '(0,m.q)(e,u,"codex_artifacts","tool_call_started",a);' +
-  'try{return l=await i(e=>{o=e.success?"succeeded":"failed"},u)}catch(e){throw o="failed",e}' +
+  'try{let v=await i(e=>{o=e.success?"succeeded":"failed"},u);return l=null!=v,v}catch(e){throw o="failed",e}' +
   'finally{try{!l&&await r()&&(o="canceled")}catch{}(0,m.q)(e,u,"codex_artifacts","tool_call_result",{...a,outcome:o})}}';
 const withTelemetry = (from, to) => ({ source }) => {
   const wrapper = from ? replaceOnce(telemetryWrapper, from, to) : telemetryWrapper;
   return replaceOnce(source, directWrapper, wrapper);
 };
-const signedCall = 'try{return l=await i(e=>{o=e.success?"succeeded":"failed"},u)}';
+const signedCall = 'try{let v=await i(e=>{o=e.success?"succeeded":"failed"},u);return l=null!=v,v}';
 
 test("dispatcher wrapper accepts the signed awaited telemetry path", t => {
   const { root, assets } = fixture(t), api = contribution("Beta", "fixture_alpha");
@@ -263,7 +264,7 @@ for (const [label, rewrite] of [
   ["a hoisted override of the callback", withText("{return await i()}", "{return await i();function i(){}}")],
   ["a signed path replaced by a nested shadow",
     withTelemetry(signedCall, "try{async function unused(i){return await i()}return!0}")],
-  ["a signed path that awaits another binding", withTelemetry("return l=await i(", "return l=await other(")],
+  ["a signed path that awaits another binding", withTelemetry("let v=await i(", "let v=await other(")],
   ["a signed path with an earlier exit", withTelemetry(signedCall, "if(r)return!0;" + signedCall)],
   ["a signed wrapper with a hoisted override",
     withTelemetry('{...a,outcome:o})}}', '{...a,outcome:o})}function i(){}}')],

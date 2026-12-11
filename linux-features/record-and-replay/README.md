@@ -89,9 +89,11 @@ Minimum report data:
 ## Bridge
 
 The feature registers allowlisted bridge methods in the Chronicle / Skysight
-bridge registry; the webview reaches them with `fetch` messages for
-`vscode://codex/<method>`, which the Chronicle route in the desktop fetch
-wrapper answers. The `linux-record-replay-skysight-*` methods come from
+bridge registry, and Chronicle / Skysight registers every registry method as a
+route on the shared Linux host request bridge. The webview reaches them with
+`codex-linux-host-request` view messages for `vscode://codex/<method>`, which
+that bridge answers in the desktop window message handler with
+`codex-linux-host-response` messages. The `linux-record-replay-skysight-*` methods come from
 Chronicle / Skysight itself:
 
 - `linux-record-replay-doctor`

@@ -217,6 +217,33 @@ test('DeepSeek drains pending output before closing an incomplete turn', async t
   assert.equal(result.sessionClosed, true);
 });
 
+test('DeepSeek changes and resets effort on one advertised ACP session', async t => {
+  const { f, adapter, selection } = await prepared();
+  t.after(() => adapter.shutdown());
+  const childId = 'deepseek-effort-fixture';
+  const session = await adapter.createSession({ childId, targetMode: 'read-only', target: '/workspace', selection });
+  const control = { childId, sessionId: session.sessionId, jobId: session.jobId, authorize: () => true };
+  // Stale identity is reported before the requested effort is judged.
+  for (const stale of [{ sessionId: 'stale-session' }, { jobId: 'stale-job' }]) {
+    for (const effortId of ['unavailable', 'max']) {
+      const refused = await adapter.setSessionEffort({ ...control, ...stale, effortId });
+      assert.equal(refused.outcome, 'not-idle', JSON.stringify({ ...stale, effortId }));
+    }
+  }
+  const unsupported = await adapter.setSessionEffort({ ...control, effortId: 'unavailable' });
+  assert.equal(unsupported.outcome, 'unsupported');
+  const changed = await adapter.setSessionEffort({ ...control, effortId: 'max' });
+  assert.equal(changed.outcome, 'confirmed');
+  assert.equal(changed.observedEffortId, 'max');
+  const result = await adapter.sendMessage({ ...control, text: 'Fixture continuation' });
+  assert.equal(result.turnComplete, true);
+  const reset = await adapter.setSessionEffort({ ...control, jobId: result.nextJobId, effortId: null });
+  assert.equal(reset.observedEffortId, 'high');
+  assert.equal(reset.sessionId, session.sessionId);
+  assert.equal(f.calls.filter(call => call.method === 'session/new').length, 2);
+  assert.equal(f.prompts, 1);
+});
+
 test('discovery uses the native selectors and never submits a prompt', async () => {
   const { f, adapter } = await prepared();
   try {
@@ -248,6 +275,15 @@ test('custom models with the same name select their own provider and native defa
       assert.equal(launch.upstreamModelId, 'same-model');
       assert.equal(launch.providerId, session.provider);
       assert.equal(launch.providerConfigDigest, (index ? '2' : '1').repeat(64));
+      const control = { childId, sessionId: session.sessionId, jobId: session.jobId, authorize: () => true };
+      const switched = await adapter.setSessionEffort({ ...control, effortId: 'high' });
+      if (index === 0) {
+        assert.equal(switched.observedEffortId, 'high');
+        const reset = await adapter.setSessionEffort({ ...control, effortId: null });
+        assert.equal(reset.observedEffortId, 'provider-default');
+      } else {
+        assert.equal(switched.outcome, 'unsupported');
+      }
       assert.equal((await adapter.sendMessage({ childId, ...session, text: 'fixture' })).turnComplete, true);
       await adapter.cancel({ childId, ...session });
     }

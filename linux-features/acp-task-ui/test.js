@@ -5463,7 +5463,9 @@ test("native ACP usage checks send the chosen provider and current-turn identity
   };`).runInContext(context);
   const definitions = new vm.Script('codexLinuxAcpToolDefinitions()').runInContext(context);
   const usage = definitions.find(entry => entry.name === 'acp_check_provider_usage');
-  assert.deepEqual(Array.from(usage.inputSchema.properties.agent_kind.enum), ['claude-code', 'agy']);
+  assert.deepEqual(Array.from(usage.inputSchema.properties.agent_kind.enum),
+    ['claude-code', 'agy', 'muse', 'grok-build', 'mcode']);
+  assert.match(usage.description, /Grok Build, or MiniMax Code provider/);
   const result = await new vm.Script(`codexLinuxAcpToolCall('codexProviderUsage', {
     agent_kind: 'claude-code'
   }, { hostId: 'local', threadId: 'thread', turnId: 'turn', callId: 'call' })`).runInContext(context);
@@ -27653,5 +27655,346 @@ test("Last activity filters by semantic recorded times at exact boundaries acros
   } finally {
     Date.now = realNow;
     await f.release();
+  }
+});
+
+// A saved role member names one exact access/target choice of a model and
+// effort. These cases drive the picker's own role, access and write-target
+// controls, then judge each prepared grant with the host's role validator.
+const ASSIGNED_ROLE_NAMES = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+
+async function withAssignedRolePicker(taskId, defaults, exercise) {
+  const { validateActiveRoleSelection } = await import("./host-council-defaults.mjs");
+  const keys = ["document", "__codexLinuxAcpTaskUiBridge", "localStorage"], saved = keys.map(key => globalThis[key]);
+  const { document, Element } = fakePickerDocument(), storage = new Map();
+  globalThis.document = document;
+  globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key) };
+  const revision = "a".repeat(64);
+  const agent = { kind: "muse", label: "Muse", eligible: true, status: "ready",
+    catalogRevision: revision, runtimeRevision: revision,
+    capabilities: { readOnly: true, isolatedWorktree: true, nativeCurrentBranch: true },
+    modelOptions: [{ id: "wonder", label: "Wonder", effortOptions: [{ id: "max", label: "Max" }] }] };
+  const policy = { revision, roles: Object.fromEntries(ASSIGNED_ROLE_NAMES.map(role =>
+    [role, { quorum: 1, width: 4, parallelAgents: 3 }])) };
+  const sends = [];
+  globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), agents: [agent], eligibleAgents: [agent],
+    agentInventoryReady: true, agentStates: { muse: "enabled" }, refreshEligibleAgents: async () => {},
+    trustedHostRoutes: async () => ({ launchState: "ready", launchReason: "fixture",
+      routes: [readyTrustedRoute("muse", "muse-host", ["read-only", "isolated-worktree", "current-branch"])] }),
+    loadCouncilDefaults: async () => ({ loaded: true, defaults, turnPolicy: policy }),
+    prepareGrant: async params => { sends.push(structuredClone(params)); return { prepared: true, intentId: "intent-" + sends.length }; },
+    grantCommit: async params => ({ committed: true, threadId: params.threadId, turnId: params.turnId }),
+    abortGrant: async () => {} };
+  let mount, entry;
+  const attribute = (name, value) => node => node.attributes?.[name] === value;
+  const find = (predicate, root = mount) => findNode(root, predicate);
+  const change = (node, values) => { Object.assign(node, values); node.fire("change"); };
+  const ui = {
+    storage,
+    async selectAgent() {
+      change(find(attribute("data-acp-focus", "muse:select-agent")), { checked: true });
+      await settlePicker();
+    },
+    async loadProjectCouncil() {
+      find(node => node.tagName === "button" && node.textContent === "Load project council").fire("click");
+      await settlePicker();
+    },
+    enableRole(label) {
+      const input = find(attribute("aria-label", "Use " + label + " role"));
+      assert.ok(input, "the " + label + " role control is available");
+      if (!input.checked) change(input, { checked: true });
+    },
+    // `variant` is empty while the model has one choice. With several, the
+    // picker names each as "<process access> · <write target>".
+    // A loaded project roster hides unchecked candidates until "Edit members".
+    memberBox(label, variant = "") {
+      const edit = find(attribute("aria-label", "Edit " + label + " members"));
+      if (edit) edit.fire("click");
+      const name = "Allow Wonder" + (variant ? " · " + variant : "") + " / Max as " + label;
+      return find(attribute("aria-label", name));
+    },
+    async addSameModelChoice() {
+      find(attribute("aria-label", "Add Muse model choice")).fire("click");
+      await settlePicker();
+      change(find(attribute("aria-label", "Muse choice 2 model")), { value: "wonder" });
+      await settlePicker();
+      const effort = find(attribute("aria-label", "Muse choice 2 reasoning effort"));
+      if (effort) change(effort, { value: "max" });
+      await settlePicker();
+    },
+    async setWriteTarget(target, card) {
+      const root = card ? find(attribute("data-acp-model-choice", String(card))) : mount;
+      const radio = find(attribute("data-acp-writer-target-choice", target), root);
+      assert.ok(radio && !radio.disabled, "the " + target + " write target is selectable");
+      // The picker hides the whole group while a project chat has a chosen folder.
+      let group = radio;
+      while (group && group.attributes?.["data-acp-writer-target"] === undefined) group = group.parentNode;
+      assert.notEqual(group?.hidden, true, "the " + target + " write target is visible");
+      change(radio, { checked: true });
+      await settlePicker();
+    },
+    async chooseFolder(path) {
+      globalThis.__codexLinuxAcpTaskUiBridge.chooseFolder = async ({ kind }) => ({ canceled: false, valid: true, kind, path });
+      const button = find(attribute("aria-label", "Choose workspace folder for Muse"));
+      assert.ok(button && !button.disabled, "the workspace folder picker is available");
+      button.fire("click");
+      await settlePicker();
+    },
+    async clearFolder() {
+      const button = find(attribute("aria-label", "Clear workspace folder for Muse"));
+      assert.ok(button && !button.disabled, "the chosen workspace folder can be cleared");
+      button.fire("click");
+      await settlePicker();
+    },
+    async setProcessAccess(routeId, card) {
+      const root = card ? find(attribute("data-acp-model-choice", String(card))) : mount;
+      const radio = find(attribute("data-acp-trusted-host-choice", routeId), root);
+      assert.ok(radio && !radio.disabled, "the " + routeId + " process access is selectable");
+      change(radio, { checked: true });
+      await settlePicker();
+    },
+    async send(turnId) {
+      const before = sends.length;
+      await ui.picker.wrap(async () => ({ threadId: taskId, turnId }), taskId)();
+      assert.equal(sends.length, before + 1, "Send prepares exactly one grant");
+      return sends.at(-1);
+    },
+    // The host's own rule for which granted choice a saved member names.
+    ambiguousRoles(params) {
+      const preferences = params.councilPreferences;
+      const choices = params.agentConfigs.map(config => ({ kind: config.agentKind ?? config.kind,
+        modelId: config.modelId, effortId: config.effortId,
+        accessMode: config.accessMode ?? "sandboxed", targetMode: config.targetMode ?? "read-only" }));
+      return validateActiveRoleSelection(preferences, {}, choices).blockers
+        .filter(blocker => blocker.code === "council_role_choice_ambiguous").map(blocker => blocker.role);
+    },
+  };
+  ui.open = async () => {
+    entry?.ref(null);
+    mount = new Element("div");
+    ui.picker = acpTurnPickerFactory();
+    entry = ui.picker.Entry({ jsx: (_, props) => props, taskId, projectRoot: "/work/project", submitKey: () => {} });
+    entry.ref(mount);
+    await settlePicker();
+  };
+  try {
+    await ui.open();
+    await exercise(ui);
+  } finally {
+    entry?.ref(null);
+    keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; });
+  }
+}
+
+const memberScope = member => ({ kind: member.kind, modelId: member.modelId, effortId: member.effortId,
+  accessMode: member.accessMode, targetMode: member.targetMode,
+  ...(member.workspace ? { workspace: member.workspace } : {}) });
+const wonderMember = (accessMode, targetMode, workspace) =>
+  ({ kind: "muse", modelId: "wonder", effortId: "max", accessMode, targetMode,
+    ...(workspace ? { workspace } : {}) });
+
+test("an assigned role follows its choice through process access and write target edits", async () => {
+  await withAssignedRolePicker("assigned-role-access-edits", [], async ui => {
+    await ui.selectAgent();
+    ui.enableRole("Investigator");
+    const box = () => ui.memberBox("Investigator");
+    if (!box().checked) { box().checked = true; box().fire("change"); }
+
+    async function expectBound(step, accessMode, targetMode, workspace) {
+      assert.equal(box()?.checked, true, step + ": the Investigator checkbox stays checked");
+      const sent = await ui.send(step);
+      assert.deepEqual(sent.councilPreferences.selectedMembers.investigator.map(memberScope),
+        [wonderMember(accessMode, targetMode, workspace)], step + ": prepareGrant receives the updated exact choice");
+      for (const role of ASSIGNED_ROLE_NAMES.filter(name => name !== "investigator"))
+        assert.equal(sent.councilPreferences.selectedMembers[role].length, 0, step + ": " + role + " gains no member");
+      assert.equal(sent.agentConfigs.length, 1, step + ": the edit does not add a choice");
+      assert.equal(sent.agentConfigs[0].targetMode ?? "read-only", targetMode, step + ": the grant target matches the role");
+      assert.equal(sent.agentConfigs[0].workspace?.path, workspace?.path, step + ": the grant folder matches the role");
+      assert.equal((sent.trustedHosts ?? []).length, accessMode === "trusted-full-host" ? 1 : 0,
+        step + ": the grant process access matches the role");
+    }
+
+    await expectBound("initial", "sandboxed", "read-only");
+    await ui.setWriteTarget("current-branch");
+    await expectBound("sandboxed-current-checkout", "sandboxed", "current-branch");
+    await ui.setProcessAccess("muse-host");
+    await expectBound("trusted-current-checkout", "trusted-full-host", "current-branch");
+    await ui.setWriteTarget("read-only");
+    await expectBound("trusted-read-only", "trusted-full-host", "read-only");
+    await ui.setProcessAccess("read-only");
+    await expectBound("sandboxed-read-only", "sandboxed", "read-only");
+    await ui.chooseFolder("/work/other");
+    await expectBound("sandboxed-existing-folder", "sandboxed", "read-only", { path: "/work/other", access: "read-only" });
+    await ui.clearFolder();
+    await expectBound("folder-cleared", "sandboxed", "read-only");
+    await ui.setWriteTarget("current-branch");
+    await expectBound("checkout-after-folder", "sandboxed", "current-branch");
+  });
+});
+
+test("a second access choice at the same model and effort leaves assigned roles on the original choice", async () => {
+  // Workhorse starts as a project seat, saved without access fields.
+  // Investigator is assigned with the checkbox, saved with exact fields.
+  const seats = [{ kind: "muse", modelId: "wonder", effortId: "max", roles: ["workhorse"] }];
+  await withAssignedRolePicker("assigned-role-second-choice", seats, async ui => {
+    await ui.selectAgent();
+    await ui.loadProjectCouncil();
+    await ui.setWriteTarget("current-branch");
+    ui.enableRole("Investigator");
+    const investigator = ui.memberBox("Investigator");
+    if (!investigator.checked) { investigator.checked = true; investigator.fire("change"); }
+    assert.equal(ui.memberBox("Workhorse").checked, true, "the project seat starts assigned to the only choice");
+
+    await ui.addSameModelChoice();
+    await ui.setProcessAccess("muse-host", 2);
+
+    const original = "Sandboxed · current-branch";
+    for (const label of ["Workhorse", "Investigator"]) {
+      assert.equal(ui.memberBox(label, original)?.checked, true, label + " stays on the original choice");
+    }
+    const added = ["Trusted full host · read-only", "Trusted full host · current-branch"]
+      .map(variant => ui.memberBox("Workhorse", variant)).find(Boolean);
+    assert.ok(added, "the added choice is listed separately");
+    assert.equal(added.checked, false, "the added choice does not inherit the Workhorse seat");
+
+    const sent = await ui.send("two-choices");
+    assert.equal(sent.agentConfigs.length, 2, "both choices are granted");
+    assert.deepEqual(ui.ambiguousRoles(sent), [], "the host can bind every role member to one choice");
+    for (const role of ["workhorse", "investigator"])
+      assert.deepEqual(sent.councilPreferences.selectedMembers[role].map(memberScope),
+        [wonderMember("sandboxed", "current-branch")], role + " is sent as the original exact choice");
+  });
+});
+
+test("an ambiguous or stale saved role choice neither blocks Send nor is guessed into a role", async () => {
+  await withAssignedRolePicker("assigned-role-ambiguous", [], async ui => {
+    await ui.selectAgent();
+    await ui.addSameModelChoice();
+    await ui.setWriteTarget("current-branch", 2);
+    ui.enableRole("Investigator");
+    const exact = ui.memberBox("Investigator", "Sandboxed · read-only");
+    if (!exact.checked) { exact.checked = true; exact.fire("change"); }
+    await ui.send("before-reload");
+
+    // Settings saved by an older picker: one member without access fields that
+    // now fits both choices, and one naming a choice that no longer exists.
+    // Edit the durable role record and the short-lived draft, which both hold them.
+    const roleKey = "codex-linux-acp-role-preferences-v1:assigned-role-ambiguous";
+    const draftKey = "codex-linux-acp-turn-picker-drafts-v1";
+    const roleRecord = JSON.parse(ui.storage.get(roleKey)), drafts = JSON.parse(ui.storage.get(draftKey));
+    for (const record of [roleRecord, drafts["assigned-role-ambiguous"]]) {
+      for (const preferences of [record.councilPreferences, record.taskCouncilPreferences].filter(Boolean)) {
+        preferences.selectedMembers.workhorse = [{ kind: "muse", modelId: "wonder", effortId: "max" }];
+        preferences.selectedMembers.critic = [wonderMember("trusted-full-host", "isolated-worktree")];
+        preferences.parallelAgents.workhorse = 1;
+        preferences.parallelAgents.critic = 1;
+      }
+    }
+    ui.storage.set(roleKey, JSON.stringify(roleRecord));
+    ui.storage.set(draftKey, JSON.stringify(drafts));
+    await ui.open();
+
+    for (const variant of ["Sandboxed · read-only", "Sandboxed · current-branch"]) {
+      for (const label of ["Workhorse", "Critic"])
+        assert.notEqual(ui.memberBox(label, variant)?.checked, true, label + " is not guessed onto " + variant);
+    }
+    const sent = await ui.send("after-reload");
+    assert.equal(sent.agentConfigs.length, 2, "both valid choices are still granted");
+    assert.deepEqual(ui.ambiguousRoles(sent), [], "the host receives no member that fits two choices");
+    assert.deepEqual(sent.councilPreferences.selectedMembers.investigator.map(memberScope),
+      [wonderMember("sandboxed", "read-only")], "the valid assignment is still sent");
+    for (const role of ["workhorse", "critic"]) {
+      assert.equal(sent.councilPreferences.selectedMembers[role].length, 0, role + " receives no guessed member");
+      assert.equal(sent.councilPreferences.parallelAgents[role], 0, role + " is off for this Send");
+    }
+  });
+});
+
+test("ACP session and cost cards name process access and the workspace target in plain words", async () => {
+  const { document, Element } = fakePickerDocument(), create = document.createElement;
+  document.createElement = tag => Object.assign(create(tag), { style: {} });
+  Element.prototype.insertBefore = function (child, before) {
+    child.remove(); const index = before ? this.children.indexOf(before) : this.children.length;
+    this.children.splice(index, 0, child); child.parentNode = this;
+  };
+  Element.prototype.remove = function () {
+    if (this.parentNode) { this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
+  };
+  document.addEventListener = () => {}; document.removeEventListener = () => {};
+  document.visibilityState = "visible";
+  const keys = ["document", "__codexLinuxAcpTaskUiBridge", "setInterval", "clearInterval", "setTimeout", "clearTimeout"];
+  const saved = keys.map(key => globalThis[key]), originalNow = Date.now;
+  Date.now = () => Date.parse("2026-10-15T08:00:00Z");
+  globalThis.document = document;
+  globalThis.setInterval = () => 1; globalThis.clearInterval = () => {};
+  globalThis.setTimeout = () => 0; globalThis.clearTimeout = () => {};
+  // The durable store omits accessMode for sandboxed sessions. Only a branch
+  // the host retained names the current checkout; a project folder alone keeps
+  // the picker's project wording, and a projectless session reviews or discusses.
+  const rows = [
+    { childId: "sandbox-read", role: "investigator", roleName: "Investigator", targetMode: "read-only",
+      branch: "main", mode: "Sandboxed · Current checkout · Read-only" },
+    { childId: "sandbox-files", role: "architect", roleName: "Architect", targetMode: "read-only",
+      mode: "Sandboxed · Project files · Read-only" },
+    { childId: "sandbox-discuss", role: "code-reviewer", roleName: "Code reviewer", targetMode: "read-only",
+      projectRoot: null, mode: "Sandboxed · Review or discuss" },
+    { childId: "sandbox-edit", role: "workhorse", roleName: "Workhorse", targetMode: "current-branch",
+      mode: "Sandboxed · Edit current checkout" },
+    { childId: "host-edit", role: "planner", roleName: "Planner", accessMode: "trusted-full-host",
+      targetMode: "current-branch", mode: "Trusted full host · Request edits in the current checkout" },
+    { childId: "host-read", role: "critic", roleName: "Critic", accessMode: "trusted-full-host",
+      targetMode: "read-only", mode: "Trusted full host · Project folder as working directory" },
+  ];
+  const children = rows.map(row => ({ parentTaskId: "activity-task", childId: row.childId, agentKind: "pi",
+    modelId: "model-" + row.childId, effortId: "high", label: "[" + row.role + "] " + row.childId,
+    catalogRevision: "a".repeat(64), runtimeRevision: "b".repeat(64), targetMode: row.targetMode,
+    projectRoot: row.projectRoot === undefined ? "/work/project" : row.projectRoot,
+    ...(row.branch ? { branch: row.branch } : {}),
+    ...(row.accessMode ? { accessMode: row.accessMode } : {}),
+    status: "running", activityState: "idle", originTurnId: "older-turn", turnIds: ["current"],
+    activityObservedAt: "2026-10-15T08:00:00Z", progress: { status: "idle", observedAt: "2026-10-15T07:55:00Z" },
+    council: { version: 1, assignments: [{ role: row.role, turnId: "current", current: true }] } }));
+  globalThis.__codexLinuxAcpTaskUiBridge = { list: async () => ({ children }),
+    read: async ({ childId }) => ({ child: { ...children.find(child => child.childId === childId), messages: [] } }),
+    send: () => new Promise(() => {}) };
+  const root = new Element("div"); root.style = {};
+  let entry;
+  try {
+    const flush = () => new Promise(setImmediate);
+    entry = acpTaskInlineFactory().Entry({ conversationId: "activity-task",
+      entries: [{ turn: { turnId: "current", status: "inProgress" } }], jsx: (_, props) => props });
+    entry.ref(root);
+    groupCostByAgent(root);
+    openCostDetails(root);
+    for (let i = 0; i < 5; i++) await flush();
+    openSessionCards(root);
+    for (let i = 0; i < 5; i++) await flush();
+
+    const field = (card, attribute) => findNode(card, node => node.getAttribute?.(attribute) === "Mode")
+      ?.children[1].textContent.trim();
+    for (const row of rows) {
+      const session = findNode(root, node => node.getAttribute?.("data-acp-session-card") === row.childId);
+      assert.ok(session, row.childId + ": the session card renders");
+      const cost = findNode(root, node => node.getAttribute?.("data-acp-cost-session-row") === "" &&
+        node.getAttribute("data-acp-cost-session-id") === row.childId);
+      assert.ok(cost, row.childId + ": the cost card renders");
+      assert.equal(field(session, "data-acp-session-field"), row.mode, row.childId + ": session card mode");
+      assert.equal(field(cost, "data-acp-info-field"), row.mode, row.childId + ": cost card mode");
+      // The role is in the cost card's summary, outside its body row.
+      let costCard = cost;
+      while (costCard && costCard.getAttribute?.("data-acp-cost-card") !== "") costCard = costCard.parentNode;
+      assert.ok(costCard, row.childId + ": the cost row sits inside its own card");
+      for (const [name, card] of [["session card", session], ["cost card", costCard]]) {
+        assert.ok(card.textContent.includes(row.roleName), row.childId + ": the " + name + " keeps the role");
+        assert.ok(card.textContent.includes("model-" + row.childId), row.childId + ": the " + name + " keeps the model");
+        for (const other of rows.filter(entry => entry !== row))
+          assert.ok(!card.textContent.includes("model-" + other.childId), row.childId + ": the " + name + " is one session");
+      }
+    }
+  } finally {
+    entry?.ref(null);
+    Date.now = originalNow;
+    keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; });
   }
 });

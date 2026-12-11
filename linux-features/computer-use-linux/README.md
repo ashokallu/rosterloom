@@ -494,12 +494,12 @@ ancestry validate.
 
 The exact `/settings` route family may retain the last canonical task identity
 as `task-settings`, updating when the one active sidebar identity changes. A
-main-process `show-settings` request carries only that validated canonical
-identity after validating a fresh exact marker claim attached by the renderer
-that dispatches the authenticated `show-settings` IPC message. The claim is
-shape-checked, expires after five seconds, must describe a ready canonical
-task, and is accepted only after the IPC sender, focused surface, and target
-window pass the existing ownership topology gate. It carries no task content.
+renderer's `show-settings` request reaches the main process as the `showSettings`
+app-service method, which carries only that validated canonical identity after
+validating a fresh exact marker claim attached by the dispatching renderer. The
+claim is shape-checked, expires after five seconds, must describe a ready
+canonical task, and is accepted only after the calling web contents, focused
+surface, and target window pass the existing ownership topology gate. It carries no task content.
 If the renderer does not supply a claim, the main process retains a fail-closed
 fallback that searches for exactly one ready desktop-context marker among the
 IPC sender, outer target, focused surface, and WebContents proven to share either

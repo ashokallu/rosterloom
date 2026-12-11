@@ -76,6 +76,10 @@ export async function retryTrustedHostMcpStartupCleanup({ registry, scopes, chil
 }
 
 const STORE_MODULE = "child-task-store-v2.mjs";
+// Providers whose desktop CLI usage the grant-gated native
+// acp_check_provider_usage tool may read. Keep in step with that tool's
+// agent_kind enum and the renderer usage route.
+export const CODEX_PROVIDER_USAGE_KINDS = Object.freeze(['claude-code', 'agy', 'muse', 'grok-build', 'mcode']);
 // These adapters implement checkout-bound native execution. The host checks
 // the actual checkout and the owner's selected mode at dispatch time.
 const CURRENT_CHECKOUT_SOURCE_KINDS = new Set(['agy', 'claude-code', 'codex-acp', 'deepseek',
@@ -3115,8 +3119,8 @@ export async function createAcpChildTaskRouter(options = {}) {
           return { ok: false, error: 'Provider account controls are unavailable.' };
         const kind = action === 'checkClaudeSignIn' ? 'claude-sign-in' : params?.kind ?? params?.agentKind;
         if (action === 'codexProviderUsage') {
-          if (!['agy', 'claude-code', 'muse', 'grok-build'].includes(kind))
-            return { ok: false, error: 'Choose Antigravity CLI, Claude Code, Muse Code, or Grok Build for the usage check.' };
+          if (!CODEX_PROVIDER_USAGE_KINDS.includes(kind))
+            return { ok: false, error: 'Choose Antigravity CLI, Claude Code, Muse Code, Grok Build, or MiniMax Code for the usage check.' };
           const current = await host.codexGrant(params);
           if (current?.ok !== true || current.json?.acpEnabled === false ||
               !current.json?.agents?.some(agent => agent.kind === kind))

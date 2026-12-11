@@ -330,11 +330,10 @@ test("fresh renderer sync reflects durably persisted per-chat choices", async ()
 
 const source = [
   'exports.ids=[45],exports.modules={35575(e,t,r){"use strict";r.d(t,{V:()=>ViewMessageHandler});',
-  "class ViewMessageHandler{hostId;windowManager;chunkedMessageSender;fetchWrapper;globalState;",
-  "constructor(e,t,r){this.fetchWrapper=e,this.globalState=t,this.chunkedMessageSender=r}",
-  'async handleMessage(e,t){switch(t.type){case"fetch":await this.fetchWrapper.handleRequest(e,t);break;',
-  'case"cancel-fetch":this.fetchWrapper.cancelRequest(e,t);break}}}',
-  "}};\n//# sourceMappingURL=early-bootstrap-45.js.map",
+  "class ViewMessageHandler{hostId;windowManager;chunkedMessageSender;globalState;",
+  "constructor(e,t,r){this.globalState=e,this.chunkedMessageSender=r}",
+  'async handleMessage(e,t){switch(t.type){case"log-message":break;case"other":break}}}',
+  "}};",
 ].join("");
 
 // Records Autopilot kills and serves grants/reads; persists grants in a

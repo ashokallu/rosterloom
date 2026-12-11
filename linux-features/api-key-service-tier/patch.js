@@ -110,14 +110,14 @@ function applyApiKeyServiceTierGatePatch(source) {
 function modelListPattern(patched = false) {
   const marker = patched ? `,${MODEL_MARKER}:"apikey"===\\2` : "";
   return new RegExp(
-    // Official 26.1204 removed the available-models allowlist, configured
-    // catalog, custom-provider and hidden-model parameters from the model list
-    // mapping; those header fields are optional so 26.1201 still resolves.
+    // Only the signed 26.1209 model list mapping is supported: the auto-modes
+    // flag sits between the auth method and the reasoning-effort parameters.
+    // The superseded 26.1201/26.1204 headers (with or without the
+    // available-models allowlist, configured catalog, custom-provider and
+    // hidden-model parameters, or without the auto-modes flag) fail closed.
     `(function(?: ${JS_IDENT})?\\(\\{additionalAvailableModels:${JS_IDENT},apiKeyDaybreakSupported:${JS_IDENT}=!1,` +
-      `authMethod:(${JS_IDENT}),(?:availableModels:${JS_IDENT},defaultModel:${JS_IDENT},)?` +
-      `enabledReasoningEfforts:${JS_IDENT},(?:hasConfiguredModelCatalog:${JS_IDENT},)?` +
-      `includeUltraReasoningEffort:${JS_IDENT},(?:isCustomModelProvider:${JS_IDENT}=!1,)?` +
-      `models:${JS_IDENT}(?:,useHiddenModels:${JS_IDENT})?\\}\\)` +
+      `authMethod:(${JS_IDENT}),autoModesEnabled:${JS_IDENT}=!1,` +
+      `enabledReasoningEfforts:${JS_IDENT},includeUltraReasoningEffort:${JS_IDENT},models:${JS_IDENT}\\}\\)` +
       `\\{[\\s\\S]{0,2400}?[,;]${JS_IDENT}=\\{\\.\\.\\.${JS_IDENT},supportedReasoningEfforts:${JS_IDENT}${marker})(\\})` +
       `(?=[\\s\\S]{0,1200}?hasModelSupportingUltraReasoningEffort)`,
     "g",
@@ -229,12 +229,15 @@ function fallbackOptionsPattern() {
 }
 
 function optionsOwner(source, optionsVar) {
-  // The option builder prepends the Standard option, maps every advertised
-  // tier into a picker option and keeps the tier object as `tier`.
+  // The option builder prepends the Standard option and maps every advertised
+  // tier into a picker option that keeps the tier object as `tier`. Official
+  // 26.1209 moved that option object out of the map callback into a separate
+  // item builder, so the item builder is part of the contract.
   const pattern = new RegExp(
     `function ${escapeRegExp(optionsVar)}\\(${JS_IDENT},(${JS_IDENT})\\)\\{return\\[${JS_IDENT},` +
-      `\\.\\.\\.\\(\\1\\?\\?\\[\\]\\)\\.map\\((${JS_IDENT})=>\\{[\\s\\S]{0,1500}?` +
-      `iconKind:${JS_IDENT},label:[\\s\\S]{0,300}?tier:\\2,value:\\2\\.id\\}\\}\\)\\]\\}`,
+      `\\.\\.\\.\\(\\1\\?\\?\\[\\]\\)\\.map\\((${JS_IDENT})=>(${JS_IDENT})\\(${JS_IDENT},\\2\\)\\)\\]\\}` +
+      `[\\s\\S]{0,600}?function \\3\\(${JS_IDENT},(${JS_IDENT})\\)\\{[\\s\\S]{0,1600}?` +
+      `iconKind:${JS_IDENT},label:[\\s\\S]{0,400}?tier:\\4,value:\\4\\.id\\}\\}`,
     "g",
   );
   const matches = [...source.matchAll(pattern)];

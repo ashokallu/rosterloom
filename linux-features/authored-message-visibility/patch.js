@@ -74,8 +74,12 @@ function applyAuthoredMessageVisibilityPatch(source) {
     }
     if (existingInline === 0 && inline.length === 1 && source.includes("isPersistentDynamicTool:")) {
       const { prefix, predicate, item } = inline[0].groups;
-      const expected = ["steeringStatus", "followsInterruptedFinalAnswer", "isHistoricalSteering",
-        "questionReplies", "codexDelegation", "wasInHistoryPreview", "deliveryStatus", "hookFeedback"];
+      // Every item key the current upstream user-message persistence rule
+      // reads. Upstream dropped `isHistoricalSteering` from the accepted
+      // steering clause, so a package whose predicate reads a different set
+      // is not this contract: stay byte-identical and warn instead.
+      const expected = ["steeringStatus", "followsInterruptedFinalAnswer", "questionReplies",
+        "codexDelegation", "isToolOutput", "wasInHistoryPreview", "deliveryStatus", "hookFeedback"];
       if (predicate != null && expected.every(key => predicate.includes(`${item}.${key}`))) {
         recordStrategy("persistent-messages", "upstream");
         return source.replace(inline[0][0], () =>

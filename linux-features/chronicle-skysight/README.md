@@ -29,11 +29,11 @@ Linux `codex-record-replay-linux skysight` backend while leaving the macOS-only
 Chronicle settings service gated. It also adds a module-scope bridge registry
 (`chronicle-permissions`, sidecar state, and the
 `linux-record-replay-skysight-*` controls). The desktop main process no longer
-serves `vscode://codex/<method>` fetches from a handler map, so the bridge is
-routed from the desktop fetch wrapper's request entry: a webview `fetch`
-message for `vscode://codex/<bridge method>` is answered with a
-`fetch-response` through the inline view-message sender. Unknown methods fall
-through to the upstream handling. Record & Replay registers its own methods in
+serves `vscode://codex/<method>` fetches, so each registry method is registered
+on the shared Linux host request bridge in the signed window message handler: a
+`codex-linux-host-request` message for `vscode://codex/<bridge method>` is
+answered with a `codex-linux-host-response` through the signed reply sender.
+Unregistered methods are refused. Record & Replay registers its own methods in
 the same registry.
 
 ## Tray controls

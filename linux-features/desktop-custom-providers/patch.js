@@ -3,7 +3,9 @@
 const { createDesktopProviderRuntime } = require("./runtime.js");
 const { createDesktopAppsControl } = require("./apps-control.js");
 const { SESSION_CACHE_PROVIDERS } = require("./session-cache-profiles.js");
-const { applyDesktopProviderMainRouting } = require("./main-patch.js");
+const {
+  CLOUD_PREWARM, PREWARM, PREWARM_GUARD, applyDesktopProviderMainRouting, skipLocalPrewarm,
+} = require("./main-patch.js");
 const { applyAppsFetchRoutePatch } = require("./apps-fetch-route.js");
 const { applyPickerPatch, pickerState } = require("./picker-patch.js");
 const appsUI = require("./apps-ui-patch.js");
@@ -77,7 +79,7 @@ async function readProviderFile(method, input, client) {
   const path = input.params.path;
   let file;
   try {
-    file = await client.enqueueRequest("fs/readFile", { path });
+    file = await client.enqueueRequest("fs/readFile", { path }, {});
   } catch (error) {
     for (let entryPath = path; entryPath.startsWith("/") && entryPath !== "/";) {
       const split = entryPath.lastIndexOf("/");
@@ -85,7 +87,7 @@ async function readProviderFile(method, input, client) {
       const parent = entryPath.slice(0, split) || "/";
       let listing;
       try {
-        listing = await client.enqueueRequest("fs/readDirectory", { path: parent });
+        listing = await client.enqueueRequest("fs/readDirectory", { path: parent }, {});
       } catch {
         entryPath = parent;
         continue;
@@ -114,29 +116,30 @@ function rspackRoutingState(source) {
     return source.split(RSPACK_ROUTING_MARKER).length === 2 &&
       source.includes(`window.${RSPACK_HOME}=`) && source.includes("async sendAppServerExtensionRequest(") &&
       source.split(`window.${ROUTING_MARKER}.route(`).length === 3 &&
+      source.split(PREWARM_GUARD).length === 3 &&
       source.includes(`window.${ROUTING_MARKER}.mergeConfigPreferences(`) &&
       source.includes(`window.${ROUTING_MARKER}.saveModelPreferences(`) &&
       source.includes(`window.${ROUTING_MARKER}.saveServiceTierPreference(`)
       ? { kind: "patched" } : null;
   }
   const modules = rspackModules(source);
-  const sendPattern = /async sendRequest\((?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)(?:,(?<context>[\w$]+))?\)\{if\(null==this\.dispatchMessage\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);return"config\/read"===\k<method>(?<contextGuard>&&null==\k<context>)?\?this\.sendConfigReadRequest\(\k<params>,\k<options>\):this\.enqueueRequest\(/g;
-  const extensionPattern = /(?:async )?sendAppServerExtensionRequest\(\.\.\.\[(?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)\]\)\{if\(null==this\.dispatchMessage\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);if\("thread\/start"===\k<method>\)\{let (?<request>[\w$]+)=\{\.\.\.\k<params>\.request,daybreakProgramPropagationEnrolled:\k<params>\.daybreakProgramPropagationEnrolled\};return this\.enqueueRequest\(\k<method>,\k<request>,\k<options>\)\}/g;
-  const flattenedExtensionPattern = /(?:async )?sendAppServerExtensionRequest\(\.\.\.\[(?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)\]\)\{if\(null==this\.dispatchMessage\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);if\("turn\/addUserMessage"!==\k<method>\)\{let\{request:(?<request>[\w$]+),\.\.\.(?<rest>[\w$]+)\}=\k<params>;return this\.enqueueRequest\(\k<method>,\{\.\.\.\k<request>,\.\.\.\k<rest>\},\k<options>\)\}/g;
-  const prewarmPattern = /prewarmConversation\((?<input>[\w$]+),(?<factory>[\w$]+)\)\{let [\w$]+=this\.getRequestedThreadHistoryMode\("default"\);if\(this\.params\.prewarmedThreadManager\.hasPrewarmedThread\(/g;
+  const sendPattern = /async sendRequest\((?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)(?:,(?<context>[\w$]+))?\)\{if\(null==this\.transport\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);let (?<resolved>[\w$]+)=\k<options>\?\?[\w$]+;return"config\/read"===\k<method>(?<contextGuard>&&null==\k<context>)?\?this\.sendConfigReadRequest\(\k<params>,\k<resolved>\):this\.enqueueRequest\(/g;
+  const extensionPattern = /async sendAppServerExtensionRequest\(\.\.\.\[(?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)\]\)\{if\(null==this\.transport\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);if\("turn\/addUserMessage"!==\k<method>\)\{let\{request:(?<request>[\w$]+),\.\.\.(?<rest>[\w$]+)\}=\k<params>;return this\.enqueueRequest\(\k<method>,\{\.\.\.\k<request>,\.\.\.\k<rest>\},\k<options>\?\?(?<fallback>[\w$]+)\)\}/g;
   const modelPattern = /writeModel:\((?<model>[\w$]+),(?<effort>[\w$]+),(?<profile>[\w$]+)\)=>(?<client>[\w$]+)\.sendRequest\("config\/batchWrite",\(0,[\w$]+\.[\w$]+\)\(\k<model>,\k<effort>,\k<profile>\)\)/g;
   const tierPattern = /(?<client>[\w$]+)\.sendRequest\("config\/batchWrite",\{edits:\[\{keyPath:null==(?<profile>[\w$]+)\?"service_tier":`profiles\.\$\{\k<profile>\}\.service_tier`,value:(?<tier>[\w$]+)\?\?"default",mergeStrategy:"upsert"\}\],filePath:null,expectedVersion:null,reloadUserConfig:!0\}\)/g;
   const homePattern = /async function (?<home>[\w$]+)\((?<host>[\w$]+)\)\{if\([\w$]+\.appServices\?\.executionPaths!=null\)return\(0,[\w$]+\.[\w$]+\)\([\w$]+\.appServices\.executionPaths\.readCodexHome\(\k<host>\)\);throw Error\("Execution paths are unavailable"\)\}/g;
   const collect = pattern => modules.flatMap(module => [...module.body.matchAll(pattern)].map(match => ({ module, match })));
-  const sends = collect(sendPattern), extensions = [...collect(extensionPattern), ...collect(flattenedExtensionPattern)], prewarms = collect(prewarmPattern), models = collect(modelPattern),
+  const sends = collect(sendPattern), extensions = collect(extensionPattern), prewarms = collect(PREWARM),
+    cloudPrewarms = collect(CLOUD_PREWARM), models = collect(modelPattern),
     tiers = collect(tierPattern), homes = collect(homePattern);
-  if ([sends, extensions, prewarms, models, tiers, homes].some(entries => entries.length !== 1) ||
+  if ([sends, extensions, prewarms, cloudPrewarms, models, tiers, homes].some(entries => entries.length !== 1) ||
+      source.includes(PREWARM_GUARD) || cloudPrewarms[0].module !== prewarms[0].module ||
       Boolean(sends[0].match.groups.context) !== Boolean(sends[0].match.groups.contextGuard) ||
       sends[0].module !== extensions[0].module ||
       models[0].match.groups.client !== tiers[0].match.groups.client || models[0].module !== tiers[0].module ||
       models[0].module !== prewarms[0].module ||
       tiers[0].module.body.lastIndexOf("async writeServiceTier(", tiers[0].match.index) < 0) return null;
-  return { kind: "current", sends, extensions, prewarms, models, tiers, homes };
+  return { kind: "current", sends, extensions, prewarms, cloudPrewarms, models, tiers, homes };
 }
 
 function applyRspackRoutingPatch(source, state) {
@@ -146,7 +149,7 @@ function applyRspackRoutingPatch(source, state) {
     edits.set(module, body.replace(before, () => after));
   };
   const { module: sendModule, match: send } = state.sends[0], sg = send.groups;
-  const read = `this.sendConfigReadRequest(${sg.params},${sg.options})`;
+  const read = `this.sendConfigReadRequest(${sg.params},${sg.resolved})`;
   const sendHook = `${sg.params}=await window.${ROUTING_MARKER}.route(${sg.method},${sg.params},this.hostId,this);`;
   add(sendModule, send[0], send[0].replace(";return", `;${sendHook}return`)
     .replace(read, `window.${ROUTING_MARKER}.mergeConfigPreferences(await ${read},this.hostId)`));
@@ -154,15 +157,12 @@ function applyRspackRoutingPatch(source, state) {
   // The runtime owns the list of task methods, so the seam cannot drift from
   // it. A creation method the seam skipped would keep upstream's own task
   // configuration and would record no choice for the task.
-  const extensionHook = `if(window.${ROUTING_MARKER}.routes(${eg.method}))${eg.request}=await window.${ROUTING_MARKER}.route(${eg.method},${eg.request},this.hostId,this);`;
-  const extensionBody = eg.rest
-    ? extension[0].replace(`return this.enqueueRequest(${eg.method},{...${eg.request},...${eg.rest}},${eg.options})`,
-      `let codexLinuxExtensionRequest={...${eg.request},...${eg.rest}};if(window.${ROUTING_MARKER}.routes(${eg.method}))codexLinuxExtensionRequest=await window.${ROUTING_MARKER}.route(${eg.method},codexLinuxExtensionRequest,this.hostId,this);return this.enqueueRequest(${eg.method},codexLinuxExtensionRequest,${eg.options})`)
-    : extension[0].replace(`return this.enqueueRequest(${eg.method},${eg.request},${eg.options})`, `${extensionHook}return this.enqueueRequest(${eg.method},${eg.request},${eg.options})`);
-  add(extensionModule, extension[0], extensionBody.replace(/^(?:async )?sendAppServerExtensionRequest\(/, "async sendAppServerExtensionRequest("));
-  const { module: prewarmModule, match: prewarm } = state.prewarms[0];
-  add(prewarmModule, prewarm[0], prewarm[0].replace("{let ",
-    `{if(this.params.requestClient.hostId==="local")return ${prewarm.groups.factory}[Symbol.dispose]?.(),Promise.resolve(null);let `));
+  const flattened = `{...${eg.request},...${eg.rest}}`;
+  const extensionBody = extension[0].replace(`return this.enqueueRequest(${eg.method},${flattened},${eg.options}??${eg.fallback})`,
+    `let codexLinuxExtensionRequest=${flattened};if(window.${ROUTING_MARKER}.routes(${eg.method}))codexLinuxExtensionRequest=await window.${ROUTING_MARKER}.route(${eg.method},codexLinuxExtensionRequest,this.hostId,this);return this.enqueueRequest(${eg.method},codexLinuxExtensionRequest,${eg.options}??${eg.fallback})`);
+  add(extensionModule, extension[0], extensionBody);
+  for (const { module, match } of [state.prewarms[0], state.cloudPrewarms[0]])
+    add(module, match[0], skipLocalPrewarm(match));
   const { module: modelModule, match: model } = state.models[0], mg = model.groups;
   const originalCall = model[0].slice(model[0].indexOf("=>") + 2);
   add(modelModule, model[0], `writeModel:(${mg.model},${mg.effort},${mg.profile})=>${mg.client}.getHostId()==="local"?` +

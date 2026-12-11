@@ -568,16 +568,19 @@ function applyLinuxAppshotHotkeyPatch(source) {
 }
 
 // The rspack main process exposes AppShots capture as an `appshotCapture`
-// app service class with `getFrontmostWindow()` and `start()` methods, built
-// only for macOS and Windows. Linux constructs the same service and routes both
-// methods to the self-contained helper appended to the owning chunk.
+// app service class with `getFrontmostWindow()` and `start(params, onUpdate)`
+// methods, built only for macOS and Windows. Capture updates flow back to the
+// renderer through the `onUpdate` RPC callback (no view message). Linux
+// constructs the same service and routes both methods to the self-contained
+// helper appended to the owning chunk; the helper keeps a dup of the callback
+// until the capture completes or fails.
 const APPSHOT_FRONTMOST_CURRENT =
-  /(async getFrontmostWindow\(\)\{return this\.abortController\.signal\.aborted\?null:)(?="win32"===process\.platform\?)/g;
+  /(async getFrontmostWindow\(\)\{return this\.abortController\.signal\.aborted\|\|this\.options\.origin\.isDestroyed\(\)\|\|this\.options\.windowManager\.accountWindows\.isCovered\(this\.options\.origin\)\?null:)(?="win32"===process\.platform\?)/g;
 const APPSHOT_FRONTMOST_PATCHED =
-  /async getFrontmostWindow\(\)\{return this\.abortController\.signal\.aborted\?null:"linux"===process\.platform\?codexLinuxAppshotFrontmostWindow\(\):"win32"===process\.platform\?/g;
+  /async getFrontmostWindow\(\)\{return this\.abortController\.signal\.aborted\|\|this\.options\.origin\.isDestroyed\(\)\|\|this\.options\.windowManager\.accountWindows\.isCovered\(this\.options\.origin\)\?null:"linux"===process\.platform\?codexLinuxAppshotFrontmostWindow\(\):"win32"===process\.platform\?/g;
 const APPSHOT_START_CURRENT = new RegExp(
-  String.raw`async start\(\{(?<params>[^{}]*)\}\)\{let\{(?<options>[^{}]*)\}=this\.options;if\(this\.abortController\.signal\.aborted\)return null;` +
-    String.raw`(?<linux>if\("linux"===process\.platform\)return codexLinuxAppshotStartCapture\(\{origin:(?<linuxOrigin>${IDENT}),requestId:(?<linuxRequest>${IDENT}),bundleIdentifier:(?<linuxBundle>${IDENT}),windowManager:(?<linuxWindowManager>${IDENT})\}\);)?`,
+  String.raw`async start\(\{(?<params>[^{}]*)\},(?<onUpdate>${IDENT})\)\{let\{(?<options>[^{}]*)\}=this\.options;if\(this\.abortController\.signal\.aborted\|\|(?<guardOrigin>${IDENT})\.isDestroyed\(\)\|\|(?<guardWindowManager>${IDENT})\.accountWindows\.isCovered\(\k<guardOrigin>\)\)return null;` +
+    String.raw`(?<linux>if\("linux"===process\.platform\)return codexLinuxAppshotStartCapture\(\{origin:(?<linuxOrigin>${IDENT}),requestId:(?<linuxRequest>${IDENT}),bundleIdentifier:(?<linuxBundle>${IDENT}),onUpdate:(?<linuxUpdate>${IDENT}),signal:this\.abortController\.signal\}\);)?`,
   "g",
 );
 const APPSHOT_FACTORY_GUARD =
@@ -598,7 +601,7 @@ function appshotMainProcessState(source) {
   const factoryCurrent = source.split(APPSHOT_FACTORY_CURRENT).length - 1;
   const factoryPatched = source.split(APPSHOT_FACTORY_PATCHED).length - 1;
   const helperCount = source.split(`function ${APPSHOT_HELPER_MARKER}(`).length - 1;
-  if (starts.length !== 1 || !source.includes(".sendInlineMessageForView(")) {
+  if (starts.length !== 1 || !/onUpdate:[A-Za-z_$][\w$]*\.dup\(\),/.test(source)) {
     return { kind: "invalid" };
   }
   const [start] = starts;
@@ -607,8 +610,11 @@ function appshotMainProcessState(source) {
     requestId: destructuredBinding(start.groups.params, "requestId"),
     origin: destructuredBinding(start.groups.options, "origin"),
     windowManager: destructuredBinding(start.groups.options, "windowManager"),
+    onUpdate: start.groups.onUpdate,
   };
-  if (Object.values(binding).some((value) => value == null)) {
+  if (Object.values(binding).some((value) => value == null) ||
+      start.groups.guardOrigin !== binding.origin ||
+      start.groups.guardWindowManager !== binding.windowManager) {
     return { kind: "invalid" };
   }
   if (frontmostCurrent.length === 1 && frontmostPatched.length === 0 &&
@@ -622,7 +628,7 @@ function appshotMainProcessState(source) {
       start.groups.linuxOrigin === binding.origin &&
       start.groups.linuxRequest === binding.requestId &&
       start.groups.linuxBundle === binding.bundleIdentifier &&
-      start.groups.linuxWindowManager === binding.windowManager) {
+      start.groups.linuxUpdate === binding.onUpdate) {
     return { kind: "patched" };
   }
   return { kind: "invalid" };
@@ -638,90 +644,38 @@ function applyLinuxAppshotMainProcessPatch(currentSource) {
     recordStrategy("linux-appshots-main-process", "already-applied");
     return currentSource;
   }
-  if (state.kind === "current") {
-    const { frontmost, start, binding } = state;
-    const startEnd = start.index + start[0].length;
-    const linuxStart =
-      `if("linux"===process.platform)return codexLinuxAppshotStartCapture({origin:${binding.origin},` +
-      `requestId:${binding.requestId},bundleIdentifier:${binding.bundleIdentifier},` +
-      `windowManager:${binding.windowManager}});`;
-    const frontmostEnd = frontmost.index + frontmost[0].length;
-    const edits = [
-      { index: startEnd, text: linuxStart },
-      { index: frontmostEnd, text: '"linux"===process.platform?codexLinuxAppshotFrontmostWindow():' },
-      {
-        index: currentSource.indexOf(APPSHOT_FACTORY_CURRENT) + "appshotCapture:".length,
-        text: '"linux"===process.platform||',
-      },
-    ].sort((left, right) => right.index - left.index);
-    let patchedSource = currentSource;
-    for (const { index, text } of edits) {
-      patchedSource = patchedSource.slice(0, index) + text + patchedSource.slice(index);
-    }
-    patchedSource = appendLinuxAppshotHelper(patchedSource);
-    if (appshotMainProcessState(patchedSource).kind === "patched") {
-      recordStrategy("linux-appshots-main-process", "upstream");
-      return patchedSource;
-    }
+  if (state.kind !== "current") {
     recordStrategy("linux-appshots-main-process", "none");
+    // The rspack main process spans several chunks; only one owns AppShots.
+    warn("Could not find the AppShots capture service", "Linux AppShots main-process patch");
     return currentSource;
   }
-
-  // Older signed builds exposed the same capture service with a narrower
-  // destructuring shape, or used host RPCs for the two operations.
-  if (currentSource.includes(APPSHOT_HELPER_MARKER)) {
-    recordStrategy("linux-appshots-main-process", "none");
-    warn("Could not prove the patched AppShots capture service", "Linux AppShots main-process patch");
-    return currentSource;
+  const { frontmost, start, binding } = state;
+  const startEnd = start.index + start[0].length;
+  const linuxStart =
+    `if("linux"===process.platform)return codexLinuxAppshotStartCapture({origin:${binding.origin},` +
+    `requestId:${binding.requestId},bundleIdentifier:${binding.bundleIdentifier},` +
+    `onUpdate:${binding.onUpdate},signal:this.abortController.signal});`;
+  const frontmostEnd = frontmost.index + frontmost[0].length;
+  const edits = [
+    { index: startEnd, text: linuxStart },
+    { index: frontmostEnd, text: '"linux"===process.platform?codexLinuxAppshotFrontmostWindow():' },
+    {
+      index: currentSource.indexOf(APPSHOT_FACTORY_CURRENT) + "appshotCapture:".length,
+      text: '"linux"===process.platform||',
+    },
+  ].sort((left, right) => right.index - left.index);
+  let patchedSource = currentSource;
+  for (const { index, text } of edits) {
+    patchedSource = patchedSource.slice(0, index) + text + patchedSource.slice(index);
   }
-
-  if (!currentSource.includes(".sendInlineMessageForView(")) {
-    recordStrategy("linux-appshots-main-process", "none");
-    warn("Could not find inline renderer message sender", "Linux AppShots main-process patch");
-    return currentSource;
-  }
-
-  // The signed service now owns capture lifetime instead of legacy host RPCs.
-  // Bind both Linux branches to that service's abort check and options.
-  const serviceFront = /async getFrontmostWindow\(\)\{return this\.abortController\.signal\.aborted\?null:(?=process\.platform===`win32`)/g;
-  const serviceStart = /async start\(\{animationDestination:([\w$]+),animationPresentationStyle:[\w$]+,bundleIdentifier:([\w$]+),requestId:([\w$]+)\}\)\{let\{origin:([\w$]+),settings:[\w$]+,windowManager:([\w$]+),requestComputerUseCaptureWorker:[\w$]+,subscribeComputerUseCaptureWorkerEvent:[\w$]+,windowsCaptureNativeBridge:[\w$]+\}=this\.options;if\(this\.abortController\.signal\.aborted\)return null;/g;
-  const fronts = [...currentSource.matchAll(serviceFront)], starts = [...currentSource.matchAll(serviceStart)];
-  const factoryCount = currentSource.split(APPSHOT_FACTORY_CURRENT).length - 1;
-  if (fronts.length !== 0 || starts.length !== 0) {
-    if (fronts.length !== 1 || starts.length !== 1 || factoryCount !== 1) {
-      recordStrategy("linux-appshots-main-process", "none");
-      warn("AppShots capture service owners are incomplete or duplicated", "Linux AppShots main-process patch");
-      return currentSource;
-    }
-    let patched = currentSource.replace(serviceFront, match =>
-      match + "process.platform===`linux`?codexLinuxAppshotFrontmostWindow():");
-    patched = patched.replace(serviceStart, (match, _animation, bundle, request, origin, manager) =>
-      match + `if(process.platform===\`linux\`)return codexLinuxAppshotStartCapture({origin:${origin},requestId:${request},bundleIdentifier:${bundle},windowManager:${manager}});`);
+  patchedSource = appendLinuxAppshotHelper(patchedSource);
+  if (appshotMainProcessState(patchedSource).kind === "patched") {
     recordStrategy("linux-appshots-main-process", "upstream");
-    return appendLinuxAppshotHelper(patched);
+    return patchedSource;
   }
-
-  const frontmostPattern = /("computer-use-frontmost-window":async\(\{origin:[A-Za-z_$][\w$]*,signal:[A-Za-z_$][\w$]*\}\)=>)(?=process\.platform===`win32`)/g;
-  const capturePattern = /("computer-use-start-capture":async\(\{animationDestination:([A-Za-z_$][\w$]*),animationPresentationStyle:[A-Za-z_$][\w$]*,bundleIdentifier:([A-Za-z_$][\w$]*),origin:([A-Za-z_$][\w$]*),requestId:([A-Za-z_$][\w$]*),signal:[A-Za-z_$][\w$]*\}\)=>\{)if\(process\.platform!==`darwin`&&process\.platform!==`win32`\)return null;/g;
-  const frontmostMatches = [...currentSource.matchAll(frontmostPattern)];
-  const captureMatches = [...currentSource.matchAll(capturePattern)];
-  if (frontmostMatches.length !== 1 || captureMatches.length !== 1) {
-    recordStrategy("linux-appshots-main-process", "none");
-    warn("Could not find the AppShots capture service handlers", "Linux AppShots main-process patch");
-    return currentSource;
-  }
-  let patchedSource = currentSource.replace(
-    frontmostPattern,
-    "$1process.platform===`linux`?codexLinuxAppshotFrontmostWindow():",
-  );
-  patchedSource = patchedSource.replace(
-    capturePattern,
-    (_match, prefix, _animationDestinationVar, bundleIdentifierVar, originVar, requestIdVar) =>
-      `${prefix}if(process.platform===\`linux\`)return codexLinuxAppshotStartCapture({origin:${originVar},requestId:${requestIdVar},bundleIdentifier:${bundleIdentifierVar},windowManager:this.windowManager});if(process.platform!==\`darwin\`&&process.platform!==\`win32\`)return null;`,
-  );
-
-  recordStrategy("linux-appshots-main-process", "upstream");
-  return appendLinuxAppshotHelper(patchedSource);
+  recordStrategy("linux-appshots-main-process", "none");
+  return currentSource;
 }
 
 async function codexLinuxAppshotResumeShortcut(binding) {
@@ -839,10 +793,11 @@ async function codexLinuxAppshotResolvedWindow(e){let t=codexLinuxAppshotFocused
 function codexLinuxAppshotSelfWindow(e){let t=codexLinuxAppshotFocusedWindowFromReport(e),n=t.focusedWindow;if(!codexLinuxAppshotExactOwnWindow(n))throw Error(\`The current ChatGPT Community window is not the exact focused capture target\`);return{...t,focusedWindow:n,returnWindow:n,selfCapture:!0}}
 async function codexLinuxAppshotFocusedWindow(e=!1,t=!1){let n=await codexLinuxAppshotBackendJson([\`windows\`],5000);if(t)return codexLinuxAppshotSelfWindow(n);let r=codexLinuxAppshotFocusedWindowFromReport(n),i=r.windows.find(e=>e?.focused&&codexLinuxAppshotValidReturnWindow(e))??r.windows.find(e=>codexLinuxAppshotValidReturnWindow(e))??null,a=r.backend===\`hyprland\`&&codexLinuxAppshotHyprlandPicker()!=null&&codexLinuxAppshotHyprlandPickerData(r.windows).windowsById.size>0;if(a){if(!e)return{...r,focusedWindow:null,picker:!0,returnWindow:i};if(i==null)throw Error(\`No ChatGPT window available for AppShots restoration\`);r.focusedWindow=await codexLinuxAppshotHyprlandPickWindow(r.windows);return{...r,picker:!0,returnWindow:i}}return{...await codexLinuxAppshotResolvedWindow(n),returnWindow:i}}
 async function codexLinuxAppshotFrontmostWindow(){if(process.platform!==\`linux\`)return null;try{let e=await codexLinuxAppshotFocusedWindow();return e.picker?codexLinuxAppshotPickerWindowForRenderer():codexLinuxAppshotWindowForRenderer(e.focusedWindow)}catch{return null}}
-function codexLinuxAppshotSend(e,t,n,r){try{e.sendInlineMessageForView(t,{requestId:n,type:\`computer-use-capture-updated\`,update:r})}catch{}}
+function codexLinuxAppshotSend(e,t){try{e(t)}catch{}}
 let codexLinuxAppshotCaptureQueue=Promise.resolve();
-function codexLinuxAppshotStartCapture({origin:e,requestId:t,bundleIdentifier:n,windowManager:r}){if(process.platform!==\`linux\`)return null;setTimeout(()=>{let i=()=>codexLinuxAppshotCapture({origin:e,requestId:t,bundleIdentifier:n,windowManager:r});codexLinuxAppshotCaptureQueue=codexLinuxAppshotCaptureQueue.then(i,i).catch(n=>{codexLinuxAppshotWarn(\`capture-failed\`,{requestId:t,message:n instanceof Error?n.message:String(n)}),codexLinuxAppshotSend(r,e,t,{type:\`failed\`,failureReason:\`linux_capture_failed\`})})},0);return{animationDuration:0,transitionSnapshotHeight:140,transitionSpringDampingFraction:1,transitionSpringResponse:0}}
-async function codexLinuxAppshotCapture({origin:e,requestId:t,bundleIdentifier:n,windowManager:r}){let i=await codexLinuxAppshotFocusedWindow(!0,n===\`codex-linux-appshot-self\`),a=i.focusedWindow,o=i.returnWindow,y=i.selfCapture===!0,v=!y&&codexLinuxAppshotManagedCapture(i.backend)&&a!=null,s=!y&&v&&(i.backend===\`hyprland\`||a.focused!==!0),b=i.backend,g=!y&&b===\`gnome-shell-extension\`&&a!=null&&a.focused!==!0,c=null,l=null,u=null,d=!s;try{c=codexLinuxAppshotWindowForRenderer(a);if(c==null)throw Error(\`No selected Linux AppShot window\`);if(g){let[e,t]=await Promise.all([codexLinuxAppshotAccessibilityNodes(a,c.bundleIdentifier),codexLinuxAppshotNativeGnomeCapture(a,o)]);l=codexLinuxAppshotAccessibilityText(a,e.nodes,e.error);a=t.window,c=codexLinuxAppshotWindowForRenderer(a);if(c==null)throw Error(\`Native GNOME AppShot returned no selected window\`);u=t,d=t.focusRestored}else{i=y?i:await codexLinuxAppshotPrepareWindowForCapture(i),a=i.focusedWindow,c=codexLinuxAppshotWindowForRenderer(a);if(c==null)throw Error(\`No selected Linux AppShot window\`);let[e,t]=await Promise.all([codexLinuxAppshotAccessibilityNodes(a,c.bundleIdentifier),codexLinuxAppshotScreenshot(a,i.windows)]);if(t==null||typeof t.dataURL!=\`string\`||t.dataURL.length===0)throw Error(\`Linux AppShot screenshot was empty\`);(v||y)&&await codexLinuxAppshotVerifyCapturedWindow(a,codexLinuxAppshotBoundsKey(a),b),l=codexLinuxAppshotAccessibilityText(a,e.nodes,e.error),u=t}}finally{if(s){if(o==null||!await codexLinuxAppshotRestoreWindow(o,b)){codexLinuxAppshotWarn(\`appshot-restore-focus-failed\`,{windowId:o?.window_id});throw Error(\`Could not verify ChatGPT focus restoration\`)}d=!0}}if(!d)throw Error(\`ChatGPT focus restoration was not verified\`);codexLinuxAppshotSend(r,e,t,{type:\`metadata\`,app:{bundleIdentifier:c.bundleIdentifier,name:c.name,windowTitle:c.windowTitle,iconSmallDataURL:null}}),typeof l==\`string\`&&l.length>0&&codexLinuxAppshotSend(r,e,t,{type:\`axText\`,text:l}),codexLinuxAppshotSend(r,e,t,{type:\`screenshot\`,screenshotDataURL:u.dataURL}),codexLinuxAppshotSend(r,e,t,{type:\`completed\`,transitionSnapshotDataURL:u.dataURL})}
+function codexLinuxAppshotUpdateSink(e,t){let n=e.dup(),r=!1,i=()=>{if(r)return;r=!0;try{n[Symbol.dispose]()}catch{}};t?.addEventListener?.(\`abort\`,i,{once:!0});return a=>{if(r)return;try{Promise.resolve(n(a)).catch(()=>{})}catch{}(a?.type===\`completed\`||a?.type===\`failed\`)&&i()}}
+function codexLinuxAppshotStartCapture({origin:e,requestId:t,bundleIdentifier:n,onUpdate:o,signal:s}){if(process.platform!==\`linux\`||o==null||s?.aborted)return null;let r=codexLinuxAppshotUpdateSink(o,s);setTimeout(()=>{let i=()=>codexLinuxAppshotCapture({origin:e,requestId:t,bundleIdentifier:n,emit:r});codexLinuxAppshotCaptureQueue=codexLinuxAppshotCaptureQueue.then(i,i).catch(n=>{codexLinuxAppshotWarn(\`capture-failed\`,{requestId:t,message:n instanceof Error?n.message:String(n)}),codexLinuxAppshotSend(r,{type:\`failed\`,failureReason:\`linux_capture_failed\`})})},0);return{animationDuration:0,transitionSnapshotHeight:140,transitionSpringDampingFraction:1,transitionSpringResponse:0}}
+async function codexLinuxAppshotCapture({origin:e,requestId:t,bundleIdentifier:n,emit:r}){let i=await codexLinuxAppshotFocusedWindow(!0,n===\`codex-linux-appshot-self\`),a=i.focusedWindow,o=i.returnWindow,y=i.selfCapture===!0,v=!y&&codexLinuxAppshotManagedCapture(i.backend)&&a!=null,s=!y&&v&&(i.backend===\`hyprland\`||a.focused!==!0),b=i.backend,g=!y&&b===\`gnome-shell-extension\`&&a!=null&&a.focused!==!0,c=null,l=null,u=null,d=!s;try{c=codexLinuxAppshotWindowForRenderer(a);if(c==null)throw Error(\`No selected Linux AppShot window\`);if(g){let[e,t]=await Promise.all([codexLinuxAppshotAccessibilityNodes(a,c.bundleIdentifier),codexLinuxAppshotNativeGnomeCapture(a,o)]);l=codexLinuxAppshotAccessibilityText(a,e.nodes,e.error);a=t.window,c=codexLinuxAppshotWindowForRenderer(a);if(c==null)throw Error(\`Native GNOME AppShot returned no selected window\`);u=t,d=t.focusRestored}else{i=y?i:await codexLinuxAppshotPrepareWindowForCapture(i),a=i.focusedWindow,c=codexLinuxAppshotWindowForRenderer(a);if(c==null)throw Error(\`No selected Linux AppShot window\`);let[e,t]=await Promise.all([codexLinuxAppshotAccessibilityNodes(a,c.bundleIdentifier),codexLinuxAppshotScreenshot(a,i.windows)]);if(t==null||typeof t.dataURL!=\`string\`||t.dataURL.length===0)throw Error(\`Linux AppShot screenshot was empty\`);(v||y)&&await codexLinuxAppshotVerifyCapturedWindow(a,codexLinuxAppshotBoundsKey(a),b),l=codexLinuxAppshotAccessibilityText(a,e.nodes,e.error),u=t}}finally{if(s){if(o==null||!await codexLinuxAppshotRestoreWindow(o,b)){codexLinuxAppshotWarn(\`appshot-restore-focus-failed\`,{windowId:o?.window_id});throw Error(\`Could not verify ChatGPT focus restoration\`)}d=!0}}if(!d)throw Error(\`ChatGPT focus restoration was not verified\`);codexLinuxAppshotSend(r,{type:\`metadata\`,app:{bundleIdentifier:c.bundleIdentifier,name:c.name,windowTitle:c.windowTitle,iconSmallDataURL:null}}),typeof l==\`string\`&&l.length>0&&codexLinuxAppshotSend(r,{type:\`axText\`,text:l}),codexLinuxAppshotSend(r,{type:\`screenshot\`,screenshotDataURL:u.dataURL}),codexLinuxAppshotSend(r,{type:\`completed\`,transitionSnapshotDataURL:u.dataURL})}
 async function codexLinuxAppshotAccessibilityNodes(e,t){let n=[],r=new Set,a=o=>{let s=codexLinuxAppshotFirstString(o);s!=null&&!r.has(s)&&(r.add(s),n.push(s))};a(t),a(e?.app_id),a(e?.wm_class),a(e?.title);let o=null;for(let e of n){try{let t=await codexLinuxAppshotBackendJson(e.startsWith(\`-\`)?[\`state\`,\`--\`,e]:[\`state\`,e],10000);if(Array.isArray(t)&&t.length>0)return{nodes:t,candidate:e,error:null}}catch(e){o=e}}return{nodes:[],candidate:null,error:o instanceof Error?o.message:String(o||\`\`)}}
 function codexLinuxAppshotWindowScopedNodes(window,nodes){
 if(!Array.isArray(nodes)||nodes.length===0)return{nodes,error:null};

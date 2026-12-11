@@ -8,24 +8,14 @@ const vm = require("node:vm");
 const MARKER = "codexLinuxSettingsContextBindingV1";
 const RENDERER_MARKER = "codexLinuxSettingsContextRendererV1";
 const ENTRY_ROUTING_MARKER = "codexLinuxSettingsEntryRoutingV1";
-const SPLIT_SHOW_SETTINGS_PATTERN = new RegExp([
-  'if\\("open-in-new-window"===(?<message>[\\w$]+)\\.type\\)\\{',
-  'if\\(![\\w$]+\\(\\k<message>\\.path\\)\\)return;await [\\w$]+\\(\\k<message>\\.path,',
-  '[\\w$]+\\.BrowserWindow\\.fromWebContents\\((?<event>[\\w$]+)\\.sender\\)\\?\\?void 0\\);return\\}',
-  'if\\("show-settings"===\\k<message>\\.type\\)\\{let (?<window>[\\w$]+)=await [\\w$]+\\(\\);',
-  'if\\(!\\k<window>\\)return;\\k<window>\\.isMinimized\\(\\)&&\\k<window>\\.restore\\(\\),',
-  '\\k<window>\\.show\\(\\),\\k<window>\\.focus\\(\\),[\\w$]+\\(\\k<window>,',
-  '`\\/settings\\/\\$\\{\\k<message>\\.section\\}`,\\k<message>\\.state\\);return\\}',
-].join(""), "g");
-const SHOW_SETTINGS_PATTERN = /if\(([A-Za-z_$][\w$]*)\.type===`show-settings`\)\{([A-Za-z_$][\w$]*)\.hide\(\);let ([A-Za-z_$][\w$]*)=await ([A-Za-z_$][\w$]*)\(\);if\(!\3\)return;\3\.isMinimized\(\)&&\3\.restore\(\),\3\.show\(\),\3\.focus\(\),([A-Za-z_$][\w$]*)\(\3,`\/settings\/\$\{\1\.section\}`,\1\.state\);return\}/gu;
-const RSPACK_SHOW_SETTINGS_PATTERN = /if\("show-settings"===([A-Za-z_$][\w$]*)\.type\)\{([A-Za-z_$][\w$]*)\.hide\(\);let ([A-Za-z_$][\w$]*)=await ([A-Za-z_$][\w$]*)\(\);if\(!\3\)return;\3\.isMinimized\(\)&&\3\.restore\(\),\3\.show\(\),\3\.focus\(\),([A-Za-z_$][\w$]*)\(\3,`\/settings\/\$\{\1\.section\}`,\1\.state\);return\}/gu;
-const RENDERER_NAVIGATE_PATTERN = /\(0,([A-Za-z_$][\w$]*)\.flushSync\)\(\(\)=>\{([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\.path,\{replace:\3\.replace,state:\3\.state\}\)\}\)/gu;
-const RENDERER_NAVIGATE_MODERN_PATTERN =
-  /\(0,([A-Za-z_$][\w$]*)\.flushSync\)\(\(\)=>\{([A-Za-z_$][\w$]*)\.path!==`\/cloud-environments\/new`/gu;
-const RENDERER_NAVIGATE_RSPACK_PATTERN =
-  /\(0,([A-Za-z_$][\w$]*)\.flushSync\)\(\(\)=>\{if\("\/cloud-environments\/new"!==([A-Za-z_$][\w$]*)\.path/gu;
-const RENDERER_NAVIGATE_DEFERRED_PATTERN = /let (?<cloud>[A-Za-z_$][\w$]*)="\/cloud-environments\/new"===(?<path>[A-Za-z_$][\w$]*)\?\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\)\([A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\):void 0;(?<hook>codexLinuxSettingsContextNavigation\(\{path:(?<hookPath>[A-Za-z_$][\w$]*),state:(?<hookMessage>[A-Za-z_$][\w$]*)\.state\}\);)?(?<navigate>[A-Za-z_$][\w$]*)\(\k<path>,\{replace:null==\k<cloud>&&(?<message>[A-Za-z_$][\w$]*)\.replace,state:"\/cloud-environments\/new"===\k<path>\?\k<cloud>:\k<message>\.state\}\)/gu;
-const RENDERER_NAVIGATE_OPTIONS_PATTERN = /let (?<cloud>[\w$]+)="\/cloud-environments\/new"===(?<path>[\w$]+)\?\(0,[\w$]+\.[\w$]+\)\([\w$]+,[\w$]+\):void 0,[\w$]+=\{replace:null==\k<cloud>&&(?<message>[\w$]+)\.replace,state:"\/cloud-environments\/new"===\k<path>\?\k<cloud>:\k<message>\.state\};/gu;
+// The renderer opens Settings in a window through the `showSettings`
+// app-service method. The method before it shows the sender web contents.
+const SHOW_SETTINGS_PATTERN = /(?<head>openInNewWindow:async (?<request>[\w$]+)=>\{[\w$]+\(\k<request>\.path\)&&await [\w$]+\(\k<request>\.path,[\w$]+\.BrowserWindow\.fromWebContents\((?<sender>[\w$]+)\)\?\?void 0\)\},showSettings:async (?<event>[\w$]+)=>\{let (?<window>[\w$]+)=await [\w$]+\(\);)\k<window>&&\(\k<window>\.isMinimized\(\)&&\k<window>\.restore\(\),\k<window>\.show\(\),\k<window>\.focus\(\),(?<navigate>[\w$]+)\(\k<window>,`\/settings\/\$\{\k<event>\.section\}`,\k<event>\.state\)\)\}/g;
+const PATCHED_SHOW_SETTINGS_PATTERN =
+  /codexLinuxSettingsState=await codexLinuxSettingsContextState\([\w$]+,[\w$]+,[\w$]+\.state\)/g;
+// The `navigate-to-route` handler builds its navigation options inside the
+// callback it schedules through the host flush.
+const RENDERER_NAVIGATE_OPTIONS_PATTERN = /let (?<options>[\w$]+)=\{replace:(?<message>[\w$]+)\.replace,state:\k<message>\.state\};if\("\/cloud-environments\/new"===(?<path>[\w$]+)\?\(\k<options>\.state=\(0,[\w$]+\.[\w$]+\)\([\w$]+,[\w$]+\),null!=\k<options>\.state&&\(\k<options>\.replace=!1\)\):/g;
 const PROFILE_SETTINGS_ENTRY_PATTERN = /([A-Za-z_$][\w$]*)\(`\/settings\/profile`,\{state:([A-Za-z_$][\w$]*)\}\)/gu;
 const GENERAL_SETTINGS_ENTRY_PATTERN = /([A-Za-z_$][\w$]*)\(`\/settings\/`\+([A-Za-z_$][\w$]*),\{state:([A-Za-z_$][\w$]*)\}\)/gu;
 const FOOTER_SETTINGS_ENTRY_PATTERN = /([A-Za-z_$][\w$]*)\(`\/settings\/`\+([A-Za-z_$][\w$]*)\)/gu;
@@ -578,11 +568,8 @@ function applySettingsEntryRoutingPatch(source) {
 function settingsContextContract(source) {
   if (typeof source !== "string") return "drifted";
   const markerCount = source.split(MARKER).length - 1;
-  SHOW_SETTINGS_PATTERN.lastIndex = 0;
-  RSPACK_SHOW_SETTINGS_PATTERN.lastIndex = 0;
-  const currentCount = [...source.matchAll(SHOW_SETTINGS_PATTERN)].length +
-    [...source.matchAll(RSPACK_SHOW_SETTINGS_PATTERN)].length + [...source.matchAll(SPLIT_SHOW_SETTINGS_PATTERN)].length;
-  const patchedCount = (source.match(/codexLinuxSettingsContextState\([\w$]+\.sender,[A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\.state\)/g) ?? []).length;
+  const currentCount = [...source.matchAll(SHOW_SETTINGS_PATTERN)].length;
+  const patchedCount = [...source.matchAll(PATCHED_SHOW_SETTINGS_PATTERN)].length;
   if (markerCount === 0 && currentCount === 1 && patchedCount === 0) return "current";
   if (markerCount === 1 && currentCount === 0 && patchedCount === 1) return "patched";
   return "drifted";
@@ -591,17 +578,14 @@ function settingsContextContract(source) {
 function deferredRendererNavigation(source) {
   const identifier = "[A-Za-z_$][\\w$]*";
   const results = [];
-  const candidates = [...source.matchAll(RENDERER_NAVIGATE_DEFERRED_PATTERN), ...source.matchAll(RENDERER_NAVIGATE_OPTIONS_PATTERN)];
+  const candidates = [...source.matchAll(RENDERER_NAVIGATE_OPTIONS_PATTERN)];
   if (candidates.length !== 1) return results;
   for (const match of candidates) {
-    const { message, hook, hookPath, hookMessage, path: route } = match.groups;
-    if (hook != null && (hookPath !== route || hookMessage !== message)) continue;
+    const { message } = match.groups;
     const before = source.slice(0, match.index);
-    // The handler either takes the navigation message directly (26.1201) or
-    // takes a raw event and declares the message as its first local (26.1204).
+    // The handler takes a raw event and declares the message as its first local.
     const handlers = [...before.matchAll(new RegExp(
-      `(?<handler>${identifier})=async function\\((?<param>${identifier})\\)\\{(?<local>let ${escapeRegExp(message)},)?`, "g"))]
-      .filter(candidate => candidate.groups.param === message || candidate.groups.local != null);
+      `(?<handler>${identifier})=async function\\(${identifier}\\)\\{let ${escapeRegExp(message)},`, "g"))];
     const handler = handlers.at(-1);
     if (handler == null) continue;
     const handlerClose = findMatchingBrace(source, handler.index + handler[0].indexOf("{"));
@@ -611,11 +595,7 @@ function deferredRendererNavigation(source) {
     if (callback == null) continue;
     const callbackOpen = handler.index + callback.index + callback[0].length - 1;
     const callbackClose = findMatchingBrace(source, callbackOpen);
-    // The navigation options are computed either after the deferred callback
-    // (26.1201) or inside it (26.1204); the callback must still be the one the
-    // handler schedules through the host flush below.
-    const optionsInsideCallback = callbackOpen < match.index && callbackClose > match.index;
-    if ((callbackClose >= match.index && !optionsInsideCallback) || callbackClose > handlerClose) continue;
+    if (callbackClose < match.index || callbackClose > handlerClose) continue;
     const schedule = new RegExp(
       `\\(0,${identifier}\\.${identifier}\\)\\("navigation\\.hostFlushSync",\\(\\)=>` +
       `\\(0,${identifier}\\.flushSync\\)\\(${escapeRegExp(callback.groups.callback)}\\)\\)`, "g");
@@ -630,29 +610,19 @@ function deferredRendererNavigation(source) {
   return results;
 }
 
+function rendererNavigationHook({ message, path }) {
+  return `codexLinuxSettingsContextNavigation({path:${path},state:${message}.state});`;
+}
+
 function settingsContextRendererContract(source) {
   if (typeof source !== "string") return "drifted";
+  const [match, ...others] = deferredRendererNavigation(source);
+  if (match == null || others.length !== 0) return "drifted";
   const markerCount = source.split(RENDERER_MARKER).length - 1;
-  RENDERER_NAVIGATE_PATTERN.lastIndex = 0;
-  RENDERER_NAVIGATE_MODERN_PATTERN.lastIndex = 0;
-  RENDERER_NAVIGATE_RSPACK_PATTERN.lastIndex = 0;
-  const directCount = [...source.matchAll(RENDERER_NAVIGATE_PATTERN)].length;
-  const modernCount = [...source.matchAll(RENDERER_NAVIGATE_MODERN_PATTERN)].length;
-  const rspackCount = [...source.matchAll(RENDERER_NAVIGATE_RSPACK_PATTERN)].length;
-  const deferredCount = deferredRendererNavigation(source).length;
-  const deferredCandidates = [...source.matchAll(RENDERER_NAVIGATE_DEFERRED_PATTERN), ...source.matchAll(RENDERER_NAVIGATE_OPTIONS_PATTERN)];
-  if (deferredCandidates.length !== deferredCount) return "drifted";
-  // Current upstream also has a direct flushSync for an early home-only
-  // return. Settings goes through the Rspack handler below it.
-  const currentCount = (rspackCount === 1 && deferredCount === 0 || deferredCount === 1 && rspackCount === 0) &&
-    modernCount === 0 && directCount <= 1 ? 1 : directCount + modernCount + rspackCount + deferredCount;
-  const patchedCount = (source.match(
-    /codexLinuxSettingsContextNavigation\([A-Za-z_$][\w$]*\);\(0,[A-Za-z_$][\w$]*\.flushSync\)/g,
-  ) ?? []).length + (source.match(
-    /codexLinuxSettingsContextNavigation\(\{path:[A-Za-z_$][\w$]*,state:[A-Za-z_$][\w$]*\.state\}\);/g,
-  ) ?? []).length;
-  if (markerCount === 0 && currentCount === 1 && patchedCount === 0) return "current";
-  if (markerCount === 1 && currentCount === 1 && patchedCount === 1) return "patched";
+  const hookCount = source.split("codexLinuxSettingsContextNavigation({").length - 1;
+  if (markerCount === 0 && hookCount === 0) return "current";
+  if (markerCount === 1 && hookCount === 1 &&
+      source.slice(0, match.index).endsWith(rendererNavigationHook(match.groups))) return "patched";
   return "drifted";
 }
 
@@ -666,26 +636,13 @@ function applySettingsContextBindingPatch(source) {
     recordStrategy("settings-context-binding", "none");
     return source;
   }
-  SHOW_SETTINGS_PATTERN.lastIndex = 0;
-  RSPACK_SHOW_SETTINGS_PATTERN.lastIndex = 0;
-  const pattern = SHOW_SETTINGS_PATTERN.test(source) ? SHOW_SETTINGS_PATTERN : RSPACK_SHOW_SETTINGS_PATTERN;
-  pattern.lastIndex = 0;
-  let patchedHandler = source.replace(
-    pattern,
-    (match, messageVar, trayVar, windowVar, getWindowVar, navigateVar) =>
-      `if(${messageVar}.type===\`show-settings\`){${trayVar}.hide();let ${windowVar}=await ${getWindowVar}();` +
-      `if(!${windowVar})return;let codexLinuxSettingsState=await codexLinuxSettingsContextState(` +
-      `t.sender,${windowVar},${messageVar}.state);${windowVar}.isMinimized()&&${windowVar}.restore(),` +
-      `${windowVar}.show(),${windowVar}.focus(),${navigateVar}(${windowVar},` +
-      `\`/settings/\${${messageVar}.section}\`,codexLinuxSettingsState);return}`,
-  );
-  if (patchedHandler === source) {
-    patchedHandler = source.replace(SPLIT_SHOW_SETTINGS_PATTERN, (handler, ...captures) => {
-      const { message, event, window } = captures.at(-1);
-      const state = `${message}.state`;
-      return handler.replace(state, `await codexLinuxSettingsContextState(${event}.sender,${window},${state})`);
-    });
-  }
+  const patchedHandler = source.replace(SHOW_SETTINGS_PATTERN, (...args) => {
+    const { head, sender, event, window, navigate } = args.at(-1);
+    return `${head}if(${window}){let codexLinuxSettingsState=await codexLinuxSettingsContextState(` +
+      `${sender},${window},${event}.state);${window}.isMinimized()&&${window}.restore(),` +
+      `${window}.show(),${window}.focus(),${navigate}(${window},` +
+      `\`/settings/\${${event}.section}\`,codexLinuxSettingsState)}}`;
+  });
   const strict = patchedHandler.startsWith('"use strict";') ? '"use strict";'.length : 0;
   const patched = patchedHandler.slice(0, strict) + `/*${MARKER}*/` +
     codexLinuxSettingsContextState.toString() + patchedHandler.slice(strict);
@@ -713,37 +670,9 @@ function applySettingsContextRendererPatch(source) {
     recordStrategy("settings-context-renderer", "none");
     return source;
   }
-  const deferred = deferredRendererNavigation(source);
-  let patchedHandler = source;
-  if (deferred.length === 1) {
-    const match = deferred[0];
-    const at = match.index + (match.groups.navigate
-      ? match[0].lastIndexOf(`${match.groups.navigate}(`) : match[0].length);
-    patchedHandler = source.slice(0, at) +
-      `codexLinuxSettingsContextNavigation({path:${match.groups.path},state:${match.groups.message}.state});` +
-      source.slice(at);
-  }
-  RENDERER_NAVIGATE_RSPACK_PATTERN.lastIndex = 0;
-  if (patchedHandler === source) patchedHandler = source.replace(
-    RENDERER_NAVIGATE_RSPACK_PATTERN,
-    (match, _flushModule, messageVar) =>
-      `codexLinuxSettingsContextNavigation(${messageVar});${match}`,
-  );
-  RENDERER_NAVIGATE_PATTERN.lastIndex = 0;
-  if (patchedHandler === source) patchedHandler = source.replace(
-    RENDERER_NAVIGATE_PATTERN,
-    (match, flushModule, navigateVar, messageVar) =>
-      `codexLinuxSettingsContextNavigation(${messageVar});` +
-      `(0,${flushModule}.flushSync)(()=>{${navigateVar}(${messageVar}.path,` +
-      `{replace:${messageVar}.replace,state:${messageVar}.state})})`,
-  );
-  if (patchedHandler === source) {
-    patchedHandler = source.replace(
-      RENDERER_NAVIGATE_MODERN_PATTERN,
-      (match, _flushModule, messageVar) =>
-        `codexLinuxSettingsContextNavigation(${messageVar});${match}`,
-    );
-  }
+  const [match] = deferredRendererNavigation(source);
+  const patchedHandler = source.slice(0, match.index) + rendererNavigationHook(match.groups) +
+    source.slice(match.index);
   const strict = patchedHandler.startsWith('"use strict";') ? '"use strict";'.length : 0;
   const patched = patchedHandler.slice(0, strict) + `/*${RENDERER_MARKER}*/` +
     codexLinuxSettingsContextNavigation.toString() + patchedHandler.slice(strict);

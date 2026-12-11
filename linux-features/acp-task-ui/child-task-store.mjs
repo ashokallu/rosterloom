@@ -62,10 +62,42 @@ const ACTIVITY_STAGES = new Set(["recorded", "steered", "adapter-invoked", "writ
 const EFFORT_SOURCES = new Set(["confirmed", "requested"]);
 const EFFORT_DELIVERY_STAGES = new Set(["local-write-complete", "response-observed", "steered"]);
 const MAX_EFFORT_COUNT_KEYS = 16;
-const latestEffortCounts = (activity) => (activity ?? []).findLast((entry) => entry.effortCounts)?.effortCounts;
-const carriedEffortCounts = (activity) => {
-  const counts = latestEffortCounts(activity);
-  return counts === undefined ? {} : { effortCounts: { ...counts } };
+// A record whose older activity rows are gone: the capped single-file record,
+// or a journal projection that its holder marks. Nothing here is persisted.
+const partialActivityRecords = new WeakSet();
+export function markPartialActivityHistory(record) {
+  if (record !== null && typeof record === "object") partialActivityRecords.add(record);
+  return record;
+}
+function effortCountState(record) {
+  const activity = record?.activity ?? [];
+  const latest = activity.findLast((entry) =>
+    entry.promptEffortCounts !== undefined || entry.promptEffortCountsLowerBound === true);
+  if (latest !== undefined) {
+    return { counts: latest.promptEffortCounts, lowerBound: latest.promptEffortCountsLowerBound === true };
+  }
+
+  // Old cumulative counts included replies. Recover sent prompts from the
+  // retained delivery evidence, at most once per request. The journal keeps no
+  // other per-effort total, so when older legacy rows are gone the recovered
+  // counts are only a lower bound, and later rows say so.
+  const seen = new Set();
+  const counts = new Map();
+  for (const entry of activity) {
+    if (entry.effortDelivered !== true || seen.has(entry.messageId)) continue;
+    seen.add(entry.messageId);
+    if (counts.has(entry.effortId) || counts.size < MAX_EFFORT_COUNT_KEYS) {
+      counts.set(entry.effortId, (counts.get(entry.effortId) ?? 0) + 1);
+    }
+  }
+  const lowerBound = (partialActivityRecords.has(record) || activity.length >= MAX_ACTIVITY) &&
+    activity.some((entry) => entry.effortCounts !== undefined);
+  return { counts: counts.size === 0 ? undefined : Object.fromEntries(counts), lowerBound };
+}
+const carriedEffortCounts = (record) => {
+  const { counts, lowerBound } = effortCountState(record);
+  return { ...(counts === undefined ? {} : { promptEffortCounts: { ...counts } }),
+    ...(lowerBound ? { promptEffortCountsLowerBound: true } : {}) };
 };
 const promptEffort = (activity, messageId) =>
   (activity ?? []).findLast((entry) => entry.messageId === messageId && entry.effortId !== undefined);
@@ -77,10 +109,10 @@ const validEffortCounts = (value) => value !== null && typeof value === "object"
 // The measurements a summary and a detail read both publish: the counts, and
 // the effort the provider confirmed for the newest dispatched prompt.
 function effortSummary(record) {
-  const counts = latestEffortCounts(record.activity);
+  const { counts, lowerBound } = effortCountState(record);
   const latest = (record.activity ?? []).findLast((entry) => entry.effortId !== undefined);
   return {
-    ...(counts === undefined ? {} : { effortCounts: { ...counts } }),
+    ...(counts === undefined ? {} : { effortCounts: { ...counts }, ...(lowerBound ? { effortCountsLowerBound: true } : {}) }),
     ...(latest?.effortSource === "confirmed" ? { currentEffortId: latest.effortId } : {}),
   };
 }
@@ -427,6 +459,15 @@ function requireBranch(value) {
   }
 }
 
+function hasGitCheckoutProofFields(proof) {
+  return proof != null && typeof proof === "object" && !Array.isArray(proof) &&
+    Object.keys(proof).filter(key => key !== "branchRef" && key !== "checkoutIncarnation").sort().join(",") ===
+      "checkoutPath,gitCommonDirectory,gitCommonIdentity,gitDirectory,gitDirectoryIdentity,gitEntryIdentity,gitEntrySha256,headCommit,linkedWorktree,rootIdentity,writerId" &&
+    (proof.branchRef == null || (typeof proof.branchRef === "string" && /^refs\/heads\/[^\x00-\x20\x7f]+$/u.test(proof.branchRef))) &&
+    (proof.checkoutIncarnation == null || (typeof proof.checkoutIncarnation === "string" &&
+      /^[1-9][0-9]*:[1-9][0-9]*$/.test(proof.checkoutIncarnation)));
+}
+
 function requireWorktree(value, label = "record.worktree") {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     fail("STORE_CORRUPT", `${label} must be an object when present`);
@@ -600,7 +641,9 @@ function requireActivity(value, messageIds) {
     if ((entry.effortId === undefined) !== (entry.effortSource === undefined) ||
         entry.effortId !== undefined && (!validEffortId(entry.effortId) || !EFFORT_SOURCES.has(entry.effortSource)) ||
         entry.effortDelivered !== undefined && (entry.effortDelivered !== true || entry.effortId === undefined) ||
-        entry.effortCounts !== undefined && !validEffortCounts(entry.effortCounts)) {
+        entry.effortCounts !== undefined && !validEffortCounts(entry.effortCounts) ||
+        entry.promptEffortCounts !== undefined && !validEffortCounts(entry.promptEffortCounts) ||
+        entry.promptEffortCountsLowerBound !== undefined && entry.promptEffortCountsLowerBound !== true) {
       fail("STORE_CORRUPT", "activity effort attribution is malformed");
     }
     if (entry.stage === "local-write-complete" &&
@@ -644,7 +687,7 @@ function requireActivity(value, messageIds) {
 
 function activityEvent(record, entry, messagesById) {
   const message = messagesById?.get(entry.messageId) ?? record.messages.find((item) => item.messageId === entry.messageId);
-  const { effortCounts, ...row } = entry;
+  const { effortCounts, promptEffortCounts, promptEffortCountsLowerBound, ...row } = entry;
   return {
     ...row,
     actor: message.actor,
@@ -1232,12 +1275,7 @@ function validateRecord(value) {
   }
   requireBranch(value.branch);
   if (value.currentCheckout !== undefined && !(value.targetMode === "current-branch" && value.projectFolder !== undefined) &&
-      (value.targetMode !== "current-branch" || !value.currentCheckout ||
-       Object.keys(value.currentCheckout).filter(key => key !== "branchRef" && key !== "checkoutIncarnation").sort().join(",") !== "checkoutPath,gitCommonDirectory,gitCommonIdentity,gitDirectory,gitDirectoryIdentity,gitEntryIdentity,gitEntrySha256,headCommit,linkedWorktree,rootIdentity,writerId" ||
-       (value.currentCheckout.branchRef != null && (typeof value.currentCheckout.branchRef !== "string" ||
-         !/^refs\/heads\/[^\x00-\x20\x7f]+$/u.test(value.currentCheckout.branchRef))) ||
-       (value.currentCheckout.checkoutIncarnation != null && (typeof value.currentCheckout.checkoutIncarnation !== "string" ||
-         !/^[1-9][0-9]*:[1-9][0-9]*$/.test(value.currentCheckout.checkoutIncarnation))) ||
+      (value.targetMode !== "current-branch" || !hasGitCheckoutProofFields(value.currentCheckout) ||
        value.currentCheckout.checkoutPath !== value.target || value.currentCheckout.checkoutPath !== value.projectRoot ||
        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.currentCheckout.headCommit ?? "") ||
        !/^[0-9]+:[0-9]+$/.test(value.currentCheckout.rootIdentity ?? "") ||
@@ -1300,8 +1338,7 @@ function validateRecord(value) {
     }
     if (resume.priorCurrentCheckout !== undefined && resume.priorCurrentCheckout !== null) {
       const prior = resume.priorCurrentCheckout;
-      if (!prior || typeof prior !== "object" || Array.isArray(prior) ||
-          Object.keys(prior).sort().join(",") !== "checkoutPath,gitCommonDirectory,gitCommonIdentity,gitDirectory,gitDirectoryIdentity,gitEntryIdentity,gitEntrySha256,headCommit,linkedWorktree,rootIdentity,writerId" ||
+      if (!hasGitCheckoutProofFields(prior) ||
           typeof prior.checkoutPath !== "string" || !path.isAbsolute(prior.checkoutPath) ||
           !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(prior.headCommit ?? "") ||
           typeof prior.writerId !== "string" || !prior.writerId || prior.writerId.length > 256)
@@ -1742,7 +1779,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
       if (actor !== "agent") {
         if (normalizedPurpose !== undefined) record.currentPurpose = normalizedPurpose;
         record.activity ??= [];
-        record.activity.push({ messageId, stage: "recorded", at: createdAt, ...carriedEffortCounts(record.activity),
+        record.activity.push({ messageId, stage: "recorded", at: createdAt, ...carriedEffortCounts(record),
           ...(sourceTurnId === undefined ? {} : { sourceTurnId }),
           ...(sourceCallId === undefined ? {} : { sourceCallId }) });
         if (record.activity.length > MAX_ACTIVITY) record.activity.shift();
@@ -1807,9 +1844,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         { ...record.currentCheckout };
       const priorProjectRoot = record.projectRoot === undefined ? null : record.projectRoot;
       if (newCurrentCheckout !== undefined) {
-        if (record.targetMode !== "current-branch" || !newCurrentCheckout ||
-            typeof newCurrentCheckout !== "object" || Array.isArray(newCurrentCheckout) ||
-            Object.keys(newCurrentCheckout).sort().join(",") !== "checkoutPath,gitCommonDirectory,gitCommonIdentity,gitDirectory,gitDirectoryIdentity,gitEntryIdentity,gitEntrySha256,headCommit,linkedWorktree,rootIdentity,writerId" ||
+        if (record.targetMode !== "current-branch" || !hasGitCheckoutProofFields(newCurrentCheckout) ||
             newCurrentCheckout.checkoutPath !== record.target)
           fail("INVALID_INPUT", "current-checkout rebaseline is malformed");
         record.currentCheckout = { ...newCurrentCheckout };
@@ -1828,7 +1863,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         record.messages.push({ messageId, actor, text, createdAt });
         if (actor !== "agent") {
           record.activity ??= [];
-          record.activity.push({ messageId, stage: "recorded", at: createdAt, ...carriedEffortCounts(record.activity),
+          record.activity.push({ messageId, stage: "recorded", at: createdAt, ...carriedEffortCounts(record),
             ...(sourceTurnId === undefined ? {} : { sourceTurnId }),
             ...(sourceCallId === undefined ? {} : { sourceCallId }) });
           if (record.activity.length > MAX_ACTIVITY) record.activity.shift();
@@ -2026,7 +2061,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
   }
 
   async function recordActivity({ childId, messageId, stage, transportRequestId, transportObservedAt,
-    transportResult, refusedPathClass, prelaunchInterrupted, steeredTurnMessageId, effortId, effortSource, replyStored }) {
+    transportResult, refusedPathClass, prelaunchInterrupted, steeredTurnMessageId, effortId, effortSource }) {
     return serialize(async () => {
       requireId(childId, "childId");
       requireId(messageId, "messageId");
@@ -2060,8 +2095,6 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         if (stage !== "adapter-invoked" || !validEffortId(effortId) || !EFFORT_SOURCES.has(effortSource))
           fail("INVALID_INPUT", "effort attribution only belongs to a dispatch with a known source");
       }
-      if (replyStored !== undefined && (stage !== "response-observed" || typeof replyStored !== "boolean"))
-        fail("INVALID_INPUT", "reply evidence only belongs to an observed response");
       const record = await load(childId);
       const message = record.messages.find((item) => item.messageId === messageId);
       if (message == null || message.actor === "agent") fail("INVALID_INPUT", "activity requires an owner prompt message");
@@ -2104,23 +2137,22 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
       const attributed = effortId !== undefined ? { effortId, effortSource }
         : stage === "steered" ? promptEffort(record.activity, steeredTurnMessageId)
           : promptEffort(record.activity, messageId);
-      const counts = { ...latestEffortCounts(record.activity) };
+      const countState = effortCountState(record);
+      let counts = countState.counts ?? {};
       let delivered = prior?.effortDelivered === true;
-      // The request counts once, at its first delivery evidence. Its reply
-      // counts once, when the response is observed; fragments add nothing.
-      let added = 0;
+      // Count each outgoing prompt once, at its first delivery evidence.
       if (attributed !== undefined && !delivered && EFFORT_DELIVERY_STAGES.has(stage)) {
         delivered = true;
-        added += 1;
-      }
-      if (attributed !== undefined && replyStored === true) added += 1;
-      if (added > 0 && (Object.hasOwn(counts, attributed.effortId) || Object.keys(counts).length < MAX_EFFORT_COUNT_KEYS)) {
-        counts[attributed.effortId] = (Object.hasOwn(counts, attributed.effortId) ? counts[attributed.effortId] : 0) + added;
+        const effort = attributed.effortId;
+        if (Object.hasOwn(counts, effort) || Object.keys(counts).length < MAX_EFFORT_COUNT_KEYS) {
+          counts = { ...counts, [effort]: (Object.hasOwn(counts, effort) ? counts[effort] : 0) + 1 };
+        }
       }
       record.activity.push({ messageId, stage, at: new Date().toISOString(),
         ...(attributed === undefined ? {} : { effortId: attributed.effortId, effortSource: attributed.effortSource }),
         ...(delivered ? { effortDelivered: true } : {}),
-        ...(Object.keys(counts).length === 0 ? {} : { effortCounts: counts }),
+        ...(Object.keys(counts).length === 0 ? {} : { promptEffortCounts: counts }),
+        ...(countState.lowerBound ? { promptEffortCountsLowerBound: true } : {}),
         ...(steeredTurnMessageId === undefined ? {} : { steeredTurnMessageId }),
         ...(prelaunchInterrupted === true ? { prelaunchInterrupted: true } : {}),
         ...(["local-write-complete", "local-write-unconfirmed"].includes(stage) ? {

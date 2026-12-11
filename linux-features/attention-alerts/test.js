@@ -271,7 +271,7 @@ function runInputAcknowledgementSequence({
 }
 
 function officialNotificationFixture() {
-  return '"use strict";switch(t.type){case`electron-set-badge-count`:this.windowManager.setAppBadgeCount(e,t.count);break}var N=class{removeNotification(e){let t=this.notifications.get(e);}showNotification(e,t,n,r){if(!this.isSupported()){return}let a=this.notifications.get(e.id);a!=null&&(this.removeNotification(a.id),a.notification.close?.());let i=new Notification(e);i.on(`click`,()=>{let a=n({notificationId:e.id,type:`click`});});i.on(`action`,(t,r)=>{let a=o[r??-1];});i.on(`reply`,(t,r)=>{n({notificationId:e.id,type:`reply`,reply:r});});i.show()}}';
+  return '"use strict";var H=class{async handleMessage(e,t){switch(t.type){case"log-message":case"set-telemetry-user":case"view-focused":break;case"persisted-atom-reset":break}}};var N=class{removeNotification(e){let t=this.notifications.get(e);}showNotification(e,t,n,r){if(!this.isSupported()){return}let a=this.notifications.get(e.id);a!=null&&(this.removeNotification(a.id),a.notification.close?.());let i=new Notification(e);i.on(`click`,()=>{let a=n({notificationId:e.id,type:`click`});});i.on(`action`,(t,r)=>{let a=o[r??-1];});i.on(`reply`,(t,r)=>{n({notificationId:e.id,type:`reply`,reply:r});});i.show()}}';
 }
 
 function officialAutoResolutionFixture() {
@@ -289,7 +289,6 @@ test("notification sound patch preserves the fifth upstream notification argumen
 
 test("notification sound patch recognizes the current Rspack notification handler", () => {
   const source = officialNotificationFixture()
-    .replace('case`electron-set-badge-count`:', 'case"electron-set-badge-count":')
     .replace('showNotification(e,t,n,r){', 'showNotification(e,t,n,r,i,s){let a,o,l=!1,c=!1,d=e=>{l||c||(c=!0,s?.(e))};')
     .replace('a!=null&&', 'null!=a&&')
     .replaceAll('`click`', '"click"').replaceAll('`action`', '"action"').replaceAll('`reply`', '"reply"');
@@ -371,19 +370,66 @@ test("notification patch plays the bundled sound for questions and approvals", (
   assert.equal(applyAttentionNotificationSoundPatch(patched), patched);
 });
 
-test("notification patch preserves the Linux active-badge ownership guard", () => {
-  const source = officialNotificationFixture().replace(
-    "case`electron-set-badge-count`:this.windowManager.setAppBadgeCount(e,t.count);break",
-    "case`electron-set-badge-count`:process.platform!==`linux`&&this.windowManager.setAppBadgeCount(e,t.count);break",
-  );
-  assert.equal(notificationSoundContract(source), "current");
-  const patched = applyAttentionNotificationSoundPatch(source);
-  assert.notEqual(patched, source);
+test("attention messages follow the signed handler's ignored types and leave the badge owner alone", async () => {
+  const badge = ";var B={setBadgeCount:t=>{this.windowManager.setAppBadgeCount(e,t.count)}};";
+  const patched = applyAttentionNotificationSoundPatch(officialNotificationFixture() + badge);
   assert.equal(notificationSoundContract(patched), "patched");
-  assert.match(
-    patched,
-    /case`electron-set-badge-count`:process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount\(e,t\.count\);break/,
-  );
+  assert.ok(patched.includes(badge));
+  assert.match(patched, /case"view-focused":break;case`codex-linux-attention-event`:\{/u);
+
+  const calls = [];
+  const context = vm.createContext({ calls, process: { platform: "linux" } });
+  vm.runInContext(`${patched};codexLinuxAttentionAlertPlay=(...a)=>calls.push(["play",...a]);` +
+    'codexLinuxAttentionAlertStop=a=>calls.push(["stop",a]);globalThis.handler=new H;', context);
+  for (const message of [
+    { type: "codex-linux-attention-event", action: "start", kind: "question", transitionId: "q-1", conversationId: "c" },
+    { type: "codex-linux-attention-event", action: "stop", transitionId: "q-1" },
+    { type: "codex-linux-task-outcome", status: "completed", transitionId: "t-1", conversationId: "c" },
+    { type: "codex-linux-task-outcome", status: "completed", transitionId: "x".repeat(257) },
+    { type: "codex-linux-attention-event", action: "start", transitionId: "" },
+    { type: "view-focused" },
+  ]) await context.handler.handleMessage({}, message);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ["play", "question", null, "q-1", "c"],
+    ["stop", "q-1"],
+    ["play", "turn-complete", "completed", "t-1", "c"],
+  ]);
+});
+
+test("attention message cases coexist with the shared host request bridge", () => {
+  const { applyHostBridge } = require("../../scripts/patches/lib/rspack-host-bridge.js");
+  const owner = officialNotificationFixture().replace("var H=class{",
+    "var H=class H{globalState;chunkedMessageSender;");
+  const bridged = applyHostBridge(owner);
+  assert.ok(bridged);
+  const patched = applyAttentionNotificationSoundPatch(bridged);
+  assert.equal(notificationSoundContract(patched), "patched");
+  assert.equal(applyHostBridge(patched), patched);
+  const attentionFirst = applyHostBridge(applyAttentionNotificationSoundPatch(owner));
+  assert.ok(attentionFirst);
+  assert.equal(notificationSoundContract(attentionFirst), "patched");
+});
+
+test("attention message cases compose with opt-in Linux route cases at the switch head", () => {
+  const { applyHostBridge } = require("../../scripts/patches/lib/rspack-host-bridge.js");
+  // The shape opt-in features (start minimized to tray, agent workspaces) add.
+  const routeCase = '/*codex-linux-optin-feature-route*/case"codex-linux-optin-feature-request":' +
+    "globalThis.optin(t,m=>this.chunkedMessageSender.sendInlineMessageForView(e,m));break;";
+  const withRoute = source => source.replace("switch(t.type){", "switch(t.type){" + routeCase);
+  const owner = officialNotificationFixture().replace("var H=class{",
+    "var H=class H{globalState;chunkedMessageSender;");
+  for (const [name, source] of [
+    ["route before both", applyHostBridge(withRoute(owner))],
+    ["route after both", withRoute(applyAttentionNotificationSoundPatch(applyHostBridge(owner)))],
+  ]) {
+    const patched = applyAttentionNotificationSoundPatch(source);
+    assert.equal(notificationSoundContract(patched), "patched", name);
+    assert.equal(applyAttentionNotificationSoundPatch(patched), patched, name);
+    assert.equal(applyHostBridge(patched), patched, name);
+  }
+  const upstreamCase = owner.replace("switch(t.type){", 'switch(t.type){case"upstream-new":break;');
+  assert.equal(applyAttentionNotificationSoundPatch(upstreamCase), upstreamCase,
+    "an upstream case at the switch head still reads as drift");
 });
 
 test("notification patch rejects drifted duplicate and mixed contracts", () => {
@@ -394,6 +440,7 @@ test("notification patch rejects drifted duplicate and mixed contracts", () => {
     patched + patched,
     current + patched,
     current.replace("!this.isSupported()", "!this.supported()"),
+    current.replace('case"log-message":', 'case"other-message":'),
   ]) {
     const result = captureWarnings(() => applyAttentionNotificationSoundPatch(source));
     assert.equal(result.value, source);
@@ -737,3 +784,39 @@ test("Neon host input timeout forwards the numeric timeout and refuses a drifted
   const drifted = source.replace("trackRequest(t,e.id", "trackRequest(t,e.other");
   assert.equal(applyAttentionUserInputAutoResolutionPatch(drifted), drifted);
 });
+
+test("signed main process and webview take both attention patches once",
+  { skip: !process.env.CODEX_SIGNED_EXTRACTED_APP }, (t) => {
+    const app = process.env.CODEX_SIGNED_EXTRACTED_APP;
+    const build = path.join(app, ".vite", "build");
+    const changed = fs.readdirSync(build)
+      .filter((name) => /^early-bootstrap(?:-\d+-[0-9a-f]{16})?\.js$/.test(name))
+      .filter((name) => {
+        const source = fs.readFileSync(path.join(build, name), "utf8");
+        const patched = captureWarnings(() => applyAttentionNotificationSoundPatch(source)).value;
+        if (patched === source) return false;
+        assert.equal(notificationSoundContract(patched), "patched", name);
+        assert.equal(applyAttentionNotificationSoundPatch(patched), patched, name);
+        assert.doesNotThrow(() => new vm.Script(patched, { filename: name }), name);
+        return true;
+      });
+    assert.equal(changed.length, 1, changed.join(","));
+
+    // Only the notification owners are copied; the producer step ignores the rest.
+    const assets = path.join(app, "webview", "assets", "async");
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "attention-signed-"));
+    t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    const target = path.join(scratch, "webview", "assets", "async");
+    fs.mkdirSync(target, { recursive: true });
+    for (const name of fs.readdirSync(assets).filter((name) => name.endsWith(".js"))) {
+      const source = fs.readFileSync(path.join(assets, name), "utf8");
+      if (source.includes("[desktop-notifications] service starting") ||
+          source.includes("notifications.asyncQuestion") && source.includes("shouldSuppress:")) {
+        fs.writeFileSync(path.join(target, name), source);
+      }
+    }
+    const outcome = descriptors.find(({ id }) => id === "task-outcome-status");
+    const first = outcome.apply(scratch);
+    assert.equal(outcome.status(first).status, "applied", first.reason);
+    assert.equal(outcome.status(outcome.apply(scratch)).status, "already-applied");
+  });

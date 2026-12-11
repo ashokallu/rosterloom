@@ -17,8 +17,12 @@ function projectSelectors(assets) {
     for (const module of rspackModules(asset.source)) {
       const body = module.body, [,, requireName] = module.params, exportsName = module.params[1];
       if (!requireName || !exportsName) continue;
+      // The current package derives the project selector through the store's
+      // derived-atom factory: `(0,store.Q8)(family.PR,(scope,{selectedProject,
+      // useScopedProject},{get,scope})=>scope.derived$(null,()=>{...}))`.
       const projects = [...body.matchAll(new RegExp(
-        `(${ID})=\\(0,${ID}\\.i1\\)\\(${ID}(?:\\.${ID})?,\\(\\{selectedProject:${ID},useScopedProject:${ID}\\},\\{get:${ID},scope:${ID}\\}\\)=>\\{`, "g"))]
+        `(${ID})=\\(0,${ID}\\.${ID}\\)\\(${ID}\\.${ID},\\(${ID},\\{selectedProject:${ID},useScopedProject:${ID}\\},` +
+        `\\{get:${ID},scope:${ID}\\}\\)=>${ID}\\.${ID}\\(null,\\(\\)=>\\{`, "g"))]
         .filter(match => body.slice(match.index, match.index + 1200).includes("activeLocalProjectCwd:"));
       const cwd = [...body.matchAll(new RegExp(`localConversationCwd:${ID}\\?\\.cwd\\?\\?${ID}\\((${ID})\\.(${ID}),${ID}\\)`, "g"))];
       if (projects.length !== 1 || cwd.length !== 1) continue;
@@ -37,7 +41,7 @@ function projectSelectors(assets) {
     for (const { id, body } of rspackModules(asset.source)) {
       if (id !== selectors.cwdModule) continue;
       const definitions = [...body.matchAll(new RegExp(
-        `(${ID})=${ID}\\(\\(\\{summary:(${ID})\\}\\)=>\\2\\.workspaceKind\\)`, "g"))];
+        `(${ID})=\\(0,${ID}\\.${ID}\\)\\(\\(\\{summary:(${ID})\\}\\)=>\\2\\.workspaceKind\\)`, "g"))];
       if (definitions.length !== 1) continue;
       const exports = [...body.matchAll(new RegExp(`(?:\\{|,)(${ID}):\\(\\)=>${escape(definitions[0][1])}(?=[,}])`, "g"))];
       if (exports.length === 1) workspaceKindExports.add(exports[0][1]);

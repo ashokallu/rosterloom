@@ -40,7 +40,7 @@ function run(root, binary, args) {
 
 function startupConfig(root, binary, expectedVersion, invalidConfig = false) {
   const result = spawnSync("/usr/bin/bwrap", sandbox(root, binary, ["app-server", "--print-startup-config",
-    "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1204.51411" })]), {
+    "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.21633" })]), {
     encoding: "utf8", timeout: 30000, maxBuffer: 1024 * 1024,
   });
   assert.ifError(result.error);
@@ -202,10 +202,10 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-cli-compat-"));
   try {
     const startupResults = [];
-    for (const [name, version] of [["candidate", "0.171.0"], ["upstream", "0.176.0-alpha.10"]]) {
+    for (const [name, version] of [["candidate", "0.171.0"], ["upstream", "0.177.0-alpha.2.1"]]) {
       assert.equal(run(root, inputs[name].path, ["--version"]), `codex-cli ${version}`);
       const startupHelp = run(root, inputs[name].path, ["app-server", "--print-startup-config",
-        "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1204.51411" }), "--help"]);
+        "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.21633" }), "--help"]);
       for (const flag of ["--print-startup-config", "--startup-client-info", "--startup-sign-out"])
         assert.ok(startupHelp.includes(flag), `${name} lacks signed Desktop startup option ${flag}`);
       const home = path.join(root, `${name}-startup-home`);
@@ -265,7 +265,7 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const initialization = JSON.parse(JSON.stringify(buildInitialization.call({
     options: {
       hostId: "local",
-      clientInfo: { name: "codex_desktop", title: "Codex Desktop", version: "26.1204.51411" },
+      clientInfo: { name: "codex_desktop", title: "Codex Desktop", version: "26.1209.21633" },
       supportsOpenAIFormElicitation: true,
       isMcpAppsDilEnabled: () => true,
       supportsAttestationRequests: () => true,

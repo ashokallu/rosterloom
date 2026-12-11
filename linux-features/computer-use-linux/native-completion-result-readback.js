@@ -179,7 +179,12 @@ const RSPACK_PROJECTION_FALLBACK =
 const RSPACK_TERMINAL_TURN =
   "\"inProgress\"===e.latestTurn.status||t&&nb(e)?null:{reason:\"turnCompleted\",turnId:e.latestTurn.id}";
 const RSPACK_NOTIFICATION_METHODS = "[\"turn/completed\",\"thread/status/changed\"]";
-const RSPACK_NOTIFICATION_REDUCER = "(this.notificationReductionContext,e,t,n,i,r)}onRequest(e){";
+// The dispatched-turn notification reducer call. Signed 26.1209 runs one more
+// comma operand (`a&&this.savedHistory?.reset(!0)`) between that call and the
+// end of the enclosing method, so anchor on the call's own argument list and
+// append the tap as the next comma operand instead of anchoring on the closing
+// brace that follows it.
+const RSPACK_NOTIFICATION_REDUCER = "(this.notificationReductionContext,e,t,n,i,r),";
 const RSPACK_FOLLOW_UP_START =
   "if(0===u.prompt.trim().length)throw Error(\"Cannot send an empty follow-up message.\");let d=(0,a.Ax)(e),c=!1,p=null;try{";
 const RSPACK_FOLLOW_UP_SEND =
@@ -442,7 +447,7 @@ function buildRspackCompletionPatch(chunks) {
   const readResult = rspackReadResultPatches(chunks);
   const initialPatches = [
     [RSPACK_NOTIFICATION_REDUCER,
-      `(this.notificationReductionContext,e,t,n,i,r),globalThis.codexLinuxObserveDispatchedTurnNotification(this.hostId,e,t)}onRequest(e){`],
+      `${RSPACK_NOTIFICATION_REDUCER}globalThis.codexLinuxObserveDispatchedTurnNotification(this.hostId,e,t),`],
     [start, patchedStart],
     [attempt, patchedAttempt],
     [send, patchedSend],

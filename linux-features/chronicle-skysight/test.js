@@ -13,6 +13,7 @@ const {
   applyChronicleSkysightPluginGatePatch,
   chronicleControllerContract,
   chronicleSkysightBridgeSource,
+  chronicleSkysightRouteSource,
   descriptors,
   recordReplayRuntimeHelperSource,
 } = require("./patch.js");
@@ -34,8 +35,9 @@ function captureWarns(fn) {
   }
 }
 
-// Current desktop fetch wrapper: only the dictation route remains upstream.
-const FETCH_WRAPPER_FIXTURE = "class FetchWrapper{constructor(){this.options={chunkedMessageSender:{sendInlineMessageForView:(e,t)=>{(globalThis.viewMessages??=[]).push({view:e,message:t})}}}}async handleRequest(e,t){if(\"/codex/dictation-stream-connect-info\"===t.url)return void await this.handleDictationStreamConnectInfoRequest(e,t);throw Error(\"HTTP requests must use the HTTP fetch service.\")}async handleDictationStreamConnectInfoRequest(e,t){try{this.options.chunkedMessageSender.sendInlineMessageForView(e,{type:\"fetch-response\",responseType:\"success\",requestId:t.requestId,status:200,headers:{\"content-type\":\"application/json\"},bodyJsonString:\"{}\"})}catch(r){this.options.chunkedMessageSender.sendInlineMessageForView(e,{type:\"fetch-response\",responseType:\"error\",requestId:t.requestId,status:432,error:\"failed\"})}}}var fetchWrapper=new FetchWrapper;";
+// Current signed window message handler: the one trusted IPC entry that owns
+// the chunked reply sender. The shared host bridge adds its case here.
+const HOST_HANDLER_FIXTURE = "class MessageHandler{globalState;chunkedMessageSender;constructor(){this.chunkedMessageSender={sendInlineMessageForView:(e,t)=>{(globalThis.viewMessages??=[]).push({view:e,message:t})}}}async handleMessage(e,t){switch(t.type){case\"log-message\":break}}}var messageHandler=new MessageHandler;";
 
 // Previous Vite/rolldown minifier shape (template literals, `x==null`, `var X=class`).
 function retiredMinifierChronicleMainFixture() {
@@ -50,7 +52,7 @@ function retiredMinifierChronicleMainFixture() {
     "var appOptions={getSkysightRecorderController:()=>Cr().skysight?xe:null,artifactSessionHostLifecycle:null};",
     "var connection={enableSkysightChronicle:()=>xe.enable(),resumeChronicle:()=>xe.resume()};",
     "var Host=class{constructor(){this.options=appOptions;let i=connection;this.services={chronicle:process.platform===`darwin`&&this.options.getSkysightRecorderController!=null?new $O(i,this.options.getSkysightRecorderController,()=>Cr().skysight,()=>globalThis.applications,e=>globalThis.resolvedApplications,{list:()=>globalThis.history,listSuggestions:()=>globalThis.historySuggestions,listSummaryIntervals:e=>[e]}):void 0}}};var host=new Host;",
-    FETCH_WRAPPER_FIXTURE,
+    HOST_HANDLER_FIXTURE,
   ].join("");
 }
 
@@ -67,7 +69,7 @@ function currentChronicleMainFixture() {
     "var appOptions={getSkysightRecorderController:()=>(0,Fl.Cr)().skysight?xe:null,artifactSessionHostLifecycle:null};",
     "var connection={enableSkysightChronicle:()=>xe.enable(),resumeChronicle:()=>xe.resume()};",
     "class Host{constructor(){this.options=appOptions;let i=connection;this.services={chronicle:\"darwin\"===process.platform&&null!=this.options.getSkysightRecorderController?new $O(i,this.options.getSkysightRecorderController,()=>(0,Fl.Cr)().skysight,()=>globalThis.applications,e=>globalThis.resolvedApplications,{list:()=>globalThis.history,listSuggestions:()=>globalThis.historySuggestions,listSummaryIntervals:e=>[e]}):void 0}}}var host=new Host;",
-    FETCH_WRAPPER_FIXTURE,
+    HOST_HANDLER_FIXTURE,
   ].join("");
 }
 
@@ -257,10 +259,8 @@ test("chronicle-skysight owns the activity-memory bridge", () => {
   assert.match(patched, /"chronicle-permissions":async/);
   assert.match(patched, /"linux-record-replay-skysight-start":async/);
   assert.match(patched, /const codexLinuxChronicleBridgeHandlers=\{/);
-  assert.match(
-    patched,
-    /async handleRequest\(e,t\)\{\/\*codex-linux-chronicle-skysight-route\*\/if\(codexLinuxChronicleFetchHandler\(t\?\.url\)\)return void await codexLinuxChronicleFetch\(t,codexLinuxChronicleMessage=>this\.options\.chunkedMessageSender\.sendInlineMessageForView\(e,codexLinuxChronicleMessage\)\);if\("\/codex\/dictation-stream-connect-info"===t\.url\)/,
-  );
+  assert.equal(patched.split("case\"codex-linux-host-request\":").length, 2);
+  assert.equal(patched.split(chronicleSkysightRouteSource()).length, 2);
   assert.doesNotMatch(patched, /set-remote-wsl-connections-enabled/);
   assert.match(patched, /\(N\|\|"linux"===process\.platform\)&&\(xe=new Hse\(/);
   assert.match(patched, /request:"linux"===process\.platform\?codexLinuxChronicleRequest:/);
@@ -280,7 +280,7 @@ test("chronicle-skysight bridge rejects the obsolete plain accessor shape", () =
   assert.equal(chronicleControllerContract(patched), "patched");
   assert.equal(applyChronicleSkysightMainBridgePatch(patched), patched);
   const plain = source.replaceAll(
-    "()=>(0,zz.ab)().skysight",
+    "()=>(0,Fl.Cr)().skysight",
     "()=>Cr().skysight",
   );
   assert.notEqual(plain, source);
@@ -289,12 +289,38 @@ test("chronicle-skysight bridge rejects the obsolete plain accessor shape", () =
   assert.equal(result.value, plain);
   assert.equal(result.warnings.length, 1);
   const mixed = source.replace(
-    "()=>(0,zz.ab)().skysight?xe:null",
+    "()=>(0,Fl.Cr)().skysight?xe:null",
     "()=>Cr().skysight?xe:null",
   );
   assert.equal(chronicleControllerContract(mixed), "drifted");
   assert.equal(applyChronicleSkysightMainBridgePatch(mixed), mixed);
   assert.doesNotMatch(patched, /"linux-record-replay-draft-skill":async/);
+});
+
+test("chronicle-skysight composes with Linux view-message route cases at the switch head", () => {
+  // Opt-in features (start minimized to tray, agent workspaces) add their own
+  // marked cases right after the switch head, before or after this bridge.
+  const otherCase = '/*codex-linux-other-feature-route*/case"codex-linux-other-feature-request":globalThis.other(t);break;';
+  const laterCase = '/*codex-linux-later-feature-route*/case"codex-linux-later-feature-request":await globalThis.later.call(this,t,m=>this.chunkedMessageSender.sendInlineMessageForView(e,m));break;';
+  const source = currentChronicleMainFixture()
+    .replace("switch(t.type){", `switch(t.type){${otherCase}`);
+  const patched = applyChronicleSkysightMainBridgePatch(source);
+  assert.equal(chronicleControllerContract(source), "current");
+  assert.equal(chronicleControllerContract(patched), "patched");
+  assert.equal(applyChronicleSkysightMainBridgePatch(patched), patched);
+  assert.ok(patched.includes(`switch(t.type){${otherCase}case"codex-linux-host-request":`));
+  const later = patched.replace("switch(t.type){", `switch(t.type){${laterCase}`);
+  assert.equal(chronicleControllerContract(later), "patched");
+  assert.equal(applyChronicleSkysightMainBridgePatch(later), later);
+  const upstreamCase = currentChronicleMainFixture()
+    .replace("switch(t.type){", 'switch(t.type){case"upstream-new":break;');
+  assert.equal(chronicleControllerContract(upstreamCase), "drifted");
+  const linuxCaseThenUpstream = currentChronicleMainFixture()
+    .replace("switch(t.type){", `switch(t.type){${otherCase}case"upstream-new":break;`);
+  assert.equal(chronicleControllerContract(linuxCaseThenUpstream), "drifted");
+  const prefixBeforeSwitch = currentChronicleMainFixture()
+    .replace("switch(t.type){", '/*codex-linux-prefix-feature-route*/if("codex-linux-prefix-feature-request"===t?.type)return;switch(t.type){');
+  assert.equal(chronicleControllerContract(prefixBeforeSwitch), "drifted");
 });
 
 test("chronicle-skysight patches exactly one signed main-process chunk", { skip: !process.env.CODEX_SIGNED_EXTRACTED_APP }, () => {
@@ -360,24 +386,12 @@ test("chronicle-skysight fails closed for missing duplicate ambiguous mixed and 
   const variants = {
     retiredMinifier: retiredMinifierChronicleMainFixture(),
     retiredDirectFeatureFlagCall: current.replaceAll("(0,Fl.Cr)()", "Cr()"),
-    missingFetchEntry: current.replace(
-      '"/codex/dictation-stream-connect-info"===t.url',
-      '"/codex/other-route"===t.url',
-    ),
-    retiredFetchEntry: current.replace(
-      'throw Error("HTTP requests must use the HTTP fetch service.")',
-      "return this.handleLegacyRequest(e,t)",
-    ),
-    duplicateFetchEntry: `${current}class OtherFetchWrapper{async handleRequest(e,t){if("/codex/dictation-stream-connect-info"===t.url)return void await this.handleDictationStreamConnectInfoRequest(e,t);throw Error("HTTP requests must use the HTTP fetch service.")}}`,
-    missingViewResponder: current.replaceAll(
-      "this.options.chunkedMessageSender.sendInlineMessageForView(e,{type:\"fetch-response\"",
-      "this.options.sender.send(e,{type:\"fetch-response\"",
-    ),
+    missingHostHandler: current.replace('case"log-message":', 'case"other-message":'),
+    missingReplySender: current.replace("globalState;chunkedMessageSender;constructor", "globalState;constructor"),
+    duplicateHostHandler: `${current}class OtherHandler{globalState;chunkedMessageSender;async handleMessage(e,t){switch(t.type){case"log-message":break}}}`,
     missingRoute: patched.replace("/*codex-linux-chronicle-skysight-route*/", ""),
-    alteredRoute: patched.replace(
-      /\/\*codex-linux-chronicle-skysight-route\*\/[^;]+\)\);/,
-      (route) => `;${route.replace("return void await ", "")}`,
-    ),
+    alteredRoute: patched.replace('throw Error("Unsupported Linux bridge method")', "return null"),
+    missingHostBridgeCase: patched.replace(/case"codex-linux-host-request":\/\*codexLinuxHostBridgeV1\*\/[^;]+;break;/, ""),
     missingRegistry: patched.replace("const codexLinuxChronicleBridgeHandlers={", "const codexLinuxChronicleHandlers={"),
     missing: current.replace('this.request("skysightStatus")', 'this.request("statusChanged")'),
     missingRollback: current.replace("Failed to enable Chronicle and stop the recorder during rollback", "Failed"),
@@ -460,7 +474,7 @@ test("chronicle-skysight drives recorder controls without exposing the unsupport
   };
 
   require("node:vm").runInNewContext(
-    `${patched};globalThis.chronicle=host.services.chronicle;globalThis.controller=xe;globalThis.bridge=codexLinuxChronicleBridgeHandlers;globalThis.fetchWrapper=fetchWrapper;`,
+    `${patched};globalThis.chronicle=host.services.chronicle;globalThis.controller=xe;globalThis.bridge=codexLinuxChronicleBridgeHandlers;globalThis.messageHandler=messageHandler;globalThis.routes=globalThis.__codexLinuxHostRoutesV1;`,
     context,
   );
   assert.equal(context.globalThis.chronicle, undefined);
@@ -513,35 +527,22 @@ test("chronicle-skysight drives recorder controls without exposing the unsupport
     ["skysight", "update-exclusion", "--kind", "app", "--value", "secret-app", "--reason", "private", "--remove"],
   ]);
 
-  // Webview fetches reach the bridge through the desktop fetch wrapper.
-  const fetchWrapper = context.globalThis.fetchWrapper;
-  await fetchWrapper.handleRequest("view", {
-    requestId: "status-1",
-    url: "vscode://codex/linux-record-replay-skysight-status",
-    body: "{}",
-  });
-  await fetchWrapper.handleRequest("view", {
-    requestId: "bad-body",
-    url: "vscode://codex/linux-record-replay-skysight-status",
-    body: "{",
-  });
-  await fetchWrapper.handleRequest("view", { requestId: "dictation", url: "/codex/dictation-stream-connect-info" });
-  await assert.rejects(
-    fetchWrapper.handleRequest("view", { requestId: "proto", url: "vscode://codex/__proto__", body: "{}" }),
-    /HTTP requests must use the HTTP fetch service/,
-  );
-  await assert.rejects(
-    fetchWrapper.handleRequest("view", { requestId: "other", url: "vscode://codex/linux-record-replay-start", body: "{}" }),
-    /HTTP requests must use the HTTP fetch service/,
-  );
+  // Renderer requests reach the bridge through the signed window message handler.
+  const send = (requestId, route, body) => context.globalThis.messageHandler.handleMessage("view",
+    { type: "codex-linux-host-request", requestId, url: `vscode://codex/${route}`, body });
+  await send("status-1", "linux-record-replay-skysight-status", "{}");
+  await send("bad-body", "linux-record-replay-skysight-status", "{");
+  await send("proto", "__proto__", "{}");
+  await send("other", "linux-record-replay-start", "{}");
+  await assert.rejects(context.globalThis.__codexLinuxChronicleRouteV1("toString", {}), /Unsupported Linux bridge method/);
   const messages = JSON.parse(JSON.stringify(context.globalThis.viewMessages));
-  assert.deepEqual(messages.map(({ view, message }) => [view, message.requestId, message.responseType, message.status]), [
-    ["view", "status-1", "success", 200],
-    ["view", "bad-body", "error", 500],
-    ["view", "dictation", "success", 200],
+  assert.deepEqual(messages.map(({ view, message }) => [view, message.type, message.requestId, message.responseType, message.status]), [
+    ["view", "codex-linux-host-response", "status-1", "success", 200],
+    ["view", "codex-linux-host-response", "bad-body", "error", 400],
+    ["view", "codex-linux-host-response", "proto", "error", 404],
+    ["view", "codex-linux-host-response", "other", "error", 404],
   ]);
   assert.equal(JSON.parse(messages[0].message.bodyJsonString).json.state, "running");
-  assert.match(messages[1].message.error, /Invalid Linux bridge request/);
   assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), ["skysight", "status"]);
 });
 

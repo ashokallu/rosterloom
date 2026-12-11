@@ -95,7 +95,12 @@ function discoverRspackChunks(root, feature) {
   for (const name of names) {
     const source = fs.readFileSync(path.join(asyncRoot, name), "utf8");
     if (!source.includes("export const __webpack_modules__={")) continue;
-    if (source.includes('"codex:persisted-atom:"')) persistenceNames.push(name);
+    // Only the chunk that owns the persisted-atom store module counts. The
+    // signed 26.1209 webview also ships a consumer that reads the same
+    // localStorage prefix inline (`localStorage.getItem("codex:persisted-atom:"+key)`),
+    // so the bare prefix is no longer unique; the store binds the prefix to a
+    // local binding and owns the exports the patch rewrites.
+    if (/(?:let|var|const)\s+[A-Za-z_$][\w$]*\s*=\s*"codex:persisted-atom:"/u.test(source)) persistenceNames.push(name);
     // The signed upstream removed the manager's `listArchivedThreads()`, so the
     // initial chunk is identified by the archived-thread scan it still owns.
     if (count(source, "Cannot send an empty follow-up message.") > 0 &&
@@ -122,6 +127,13 @@ function discoverRspackChunks(root, feature) {
     .filter(module => module.body.includes("executeDynamicToolCallRequest:()=>"));
   const executionId = executionName.split(".", 1)[0];
   const loaders = [...initialSource.matchAll(/Promise\.all\(\[(?<imports>(?<runtime>[A-Za-z_$][\w$]*)\.e\(\d+\)(?:,\k<runtime>\.e\(\d+\)){1,7})\]\)\.then\(\(\)=>\k<runtime>\("(?<module>[A-Za-z0-9_$]+)"\)\)/gu)]
+    // The completion readback patch adds its own lazy execution loader through
+    // `export const __rspack_esm_runtime=`. Discovery must keep resolving the
+    // upstream loader, so an already-patched app still reads as patched
+    // instead of reporting two owners.
+    .filter((match) => !initialSource
+      .slice(Math.max(0, match.index - 200), match.index)
+      .includes("codexLinuxNativeLoadExecution"))
     .map(({ groups }) => ({ moduleId: groups.module,
       chunkIds: [...groups.imports.matchAll(/\.e\((\d+)\)/g)].map(match => match[1]) }))
     .filter(loader => executionOwner.length === 1 && loader.moduleId === executionOwner[0].id &&
@@ -628,10 +640,10 @@ function inlineParentContracts(chunks, patched = false) {
   const list = uniqueMatch(initial, /(?<ns>[\w$]+)\.K7,(?:\k<ns>\.lO,)?\k<ns>\.By,\k<ns>\.Th,\(0,\k<ns>\.Sj\)\(\k<ns>\.Ll,[\w$]+\),\k<ns>\.VV,\.\.\.[\w$]+\?(?:\[\]:\[\k<ns>\.O7\]|\[\k<ns>\.O7\]:\[\]),\k<ns>\.KN,\k<ns>\.CJ,\k<ns>\.gJ,\k<ns>\.yv(?:,codexLinuxNativeCreatedThreadsToolDefinition\(\))?\]/gu, "inline app-tool list", feature);
   const toolList = list[0].replace(",codexLinuxNativeCreatedThreadsToolDefinition()", "");
   const patchedToolList = toolList.slice(0, -1) + ",codexLinuxNativeCreatedThreadsToolDefinition()]";
-  // The dispatcher used to destructure the tool name next to the thread id.
-  // Upstream now reads the tool off the request params, so the tool binding
-  // is optional and the thread id is destructured on its own.
-  const dispatcher = uniqueMatch(execution, /async function (?<fn>[\w$]+)\(\{scope:e,serverRequest:t,hostId:(?<host>[\w$]+),queryClient:[\w$]+,signal:(?<signal>[\w$]+),transport:[\w$]+,callerSource:[^}]+\},\{onToolResult:[^}]+\}\)\{let (?<result>[\w$]+),\{id:[\w$]+,params:(?<args>[\w$]+)\}=t,\{threadId:(?<thread>[\w$]+)(?:,tool:[\w$]+)?\}=\k<args>/gu, "native dispatcher signature", feature);
+  // Signed 26.1209 hands the dispatcher the tool params directly: the first
+  // argument binds `params` instead of a `serverRequest` envelope, and the
+  // thread id is destructured straight off that params binding.
+  const dispatcher = uniqueMatch(execution, /async function (?<fn>[\w$]+)\(\{scope:e,params:(?<args>[\w$]+),hostId:(?<host>[\w$]+),queryClient:[\w$]+,signal:(?<signal>[\w$]+),transport:[\w$]+,callerSource:[^}]+\},\{onToolResult:[^}]+\}\)\{let (?<result>[\w$]+),\{threadId:(?<thread>[\w$]+)\}=\k<args>/gu, "native dispatcher signature", feature);
   const exported = uniqueMatch(execution, /executeDynamicToolCallRequest:\(\)=>(?<fn>[\w$]+)/gu, "native dispatcher export", feature);
   if (exported.groups.fn !== dispatcher.groups.fn) throw nativeChunkError(feature, "native dispatcher export and signature disagree");
   const dispatch = uniqueMatch(execution, /case (?<ns>[\w$]+)\.pS:(?<result>[\w$]+)=await async function\(\{scope:e,argumentsValue:t\}\)\{/gu, "native dispatcher case", feature);

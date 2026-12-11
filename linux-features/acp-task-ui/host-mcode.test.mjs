@@ -76,10 +76,12 @@ test('MiniMax runtime keeps the owner credential path independent of the install
   assert.equal(files.credential, '/owner/.minimax/auth/prod/en/mcode-public/auth.json');
 });
 test('MiniMax wire values identify native models without a model allowlist', () => {
+  assert.equal(mcodeModelValue('minimax/MiniMax-M4'), 'minimax/MiniMax-M4');
+  assert.equal(mcodeModelValue('minimax/MiniMax-M3#thinking'), 'minimax/MiniMax-M3');
   assert.equal(mcodeModelValue('m:minimax:MiniMax-M3.1-Flash:v:thinking'), 'minimax/MiniMax-M3.1-Flash');
   assert.equal(mcodeModelValue('m:minimax:MiniMax-M3:v:'), 'minimax/MiniMax-M3');
   assert.equal(mcodeModelValue('m:minimax:New.Model-4:v:thinking'), 'minimax/New.Model-4');
-  for (const value of ['minimax/MiniMax-M3', 'm:other:MiniMax-M3:v:thinking', 'm:minimax:bad/name:v:thinking'])
+  for (const value of ['minimax/bad/name', 'other/MiniMax-M3', 'm:other:MiniMax-M3:v:thinking', 'm:minimax:bad/name:v:thinking'])
     assert.equal(mcodeModelValue(value), null);
 });
 test('generated profile and sandbox keep owner files and network out of the guest', () => {

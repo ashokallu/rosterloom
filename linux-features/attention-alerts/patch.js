@@ -9,6 +9,7 @@ const {
   COMPACTION_HELPER,
 } = require("./modern-producer.js");
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
+const { LINUX_ROUTE_CASES } = require("../../scripts/patches/lib/rspack-host-bridge.js");
 
 const {
   extractedAppPatch,
@@ -39,29 +40,20 @@ const PATCHED_NOTIFICATION_SHOW_PATTERN = new RegExp(
     `!this\\.isSupported\\(\\)\\)`,
   "gu",
 );
-const CURRENT_TASK_SOUND_MESSAGE_PATTERN = new RegExp(
-  `case(?:\\x60electron-set-badge-count\\x60|"electron-set-badge-count"):` +
-    `((?:process\\.platform!==\\x60linux\\x60&&)?)` +
-    `this\\.windowManager\\.setAppBadgeCount\\((${IDENTIFIER}),(${IDENTIFIER})\\.count\\);break`,
-  "gu",
-);
-const PATCHED_TASK_SOUND_MESSAGE_PATTERN = new RegExp(
-  `case\\x60codex-linux-task-outcome\\x60:\\{let (${IDENTIFIER})=(${IDENTIFIER})\\.status\\?\\?null,` +
-    `(${IDENTIFIER})=\\2\\.transitionId;if\\(typeof \\3===\\x60string\\x60&&` +
-    `\\3\\.length>0&&\\3\\.length<=256\\)${ATTENTION_SOUND_MARKER}\\(` +
-    `\\x60turn-complete\\x60,\\1,\\3,\\2\\.conversationId\\);break\\}case\\x60electron-set-badge-count\\x60:` +
-    `((?:process\\.platform!==\\x60linux\\x60&&)?)` +
-    `this\\.windowManager\\.setAppBadgeCount\\((${IDENTIFIER}),\\2\\.count\\);break`,
+// The signed window message handler groups the message types it ignores first.
+// The Linux message cases follow that group, so the shared host request bridge
+// can still add its own case ahead of it, after any opt-in Linux route cases.
+const MESSAGE_HANDLER_ANCHOR =
+  `async handleMessage\\((${IDENTIFIER}),(${IDENTIFIER})\\)\\{switch\\(\\2\\.type\\)\\{${LINUX_ROUTE_CASES}` +
+  `(?:case"codex-linux-host-request":[^;]*;break;)?case"log-message":(?:case"[a-z-]+":)*break;`;
+const MESSAGE_HANDLER_PATTERN = new RegExp(MESSAGE_HANDLER_ANCHOR, "gu");
+const PATCHED_ATTENTION_MESSAGE_PATTERN = new RegExp(
+  `${MESSAGE_HANDLER_ANCHOR}case\\x60${ATTENTION_EVENT_MESSAGE_MARKER}\\x60:[^;]+;` +
+    `[^}]+${ATTENTION_SOUND_MARKER}\\([^;]+${ATTENTION_SOUND_STOP_MARKER}\\([^;]+;break\\}` +
+    `case\\x60codex-linux-task-outcome\\x60:[^}]+${ATTENTION_SOUND_MARKER}\\(\\x60turn-complete\\x60,[^;]+;break\\}`,
   "gu",
 );
 
-const PATCHED_ATTENTION_MESSAGE_PATTERN = new RegExp(
-  `case\\x60${ATTENTION_EVENT_MESSAGE_MARKER}\\x60:[^;]+${ATTENTION_SOUND_MARKER}\\([^;]+` +
-    `${ATTENTION_SOUND_STOP_MARKER}\\([^;]+;break\\}case\\x60codex-linux-task-outcome\\x60:` +
-    `[^;]+${ATTENTION_SOUND_MARKER}\\(\\x60turn-complete\\x60,[^;]+;break\\}` +
-    `case\\x60electron-set-badge-count\\x60:`,
-  "gu",
-);
 const CURRENT_NOTIFICATION_REMOVE_PATTERN = new RegExp(
   `removeNotification\\((${IDENTIFIER})\\)\\{let (${IDENTIFIER})=this\\.notifications\\.get\\(\\1\\);`,
   "gu",
@@ -309,9 +301,9 @@ function notificationSoundContract(source) {
   const currentCount = countMatches(source, CURRENT_NOTIFICATION_SHOW_PATTERN);
   const patchedCount = countMatches(source, PATCHED_NOTIFICATION_SHOW_PATTERN);
   const helperCount = source.split(`function ${ATTENTION_SOUND_MARKER}(`).length - 1;
-  const currentMessageCount = (source.match(/case(?:`electron-set-badge-count`|"electron-set-badge-count"):/g) ?? []).length;
+  const currentMessageCount = countMatches(source, MESSAGE_HANDLER_PATTERN);
   const patchedMessageCount = source.split("case`codex-linux-task-outcome`:").length - 1;
-  const attentionMessageCount = source.split(`case\`${ATTENTION_EVENT_MESSAGE_MARKER}\`:`).length - 1;
+  const attentionMessageCount = countMatches(source, PATCHED_ATTENTION_MESSAGE_PATTERN);
   const currentRemoveCount = countMatches(source, CURRENT_NOTIFICATION_REMOVE_PATTERN);
   const patchedRemoveCount = countMatches(source, PATCHED_NOTIFICATION_REMOVE_PATTERN);
   const currentReplaceCount = countMatches(source, CURRENT_NOTIFICATION_REPLACE_PATTERN) +
@@ -361,10 +353,10 @@ function applyAttentionNotificationSoundPatch(source) {
       `(${notificationVar}.kind,${notificationVar}.codexLinuxTaskStatus,${notificationVar}.id,${notificationVar}.conversationId),` +
       `!this.isSupported())`,
   );
-  CURRENT_TASK_SOUND_MESSAGE_PATTERN.lastIndex = 0;
+  MESSAGE_HANDLER_PATTERN.lastIndex = 0;
   const patchedMessage = patchedShow.replace(
-    CURRENT_TASK_SOUND_MESSAGE_PATTERN,
-    (match, linuxBadgeGuard, originVar, messageVar) =>
+    MESSAGE_HANDLER_PATTERN,
+    (match, _contentsVar, messageVar) => match +
       `case\`${ATTENTION_EVENT_MESSAGE_MARKER}\`:{let codexLinuxAttentionAction=${messageVar}.action??null,` +
       `codexLinuxAttentionKind=${messageVar}.kind??null,codexLinuxAttentionTransitionId=${messageVar}.transitionId;` +
       `if(typeof codexLinuxAttentionTransitionId===\`string\`&&codexLinuxAttentionTransitionId.length>0&&` +
@@ -374,8 +366,7 @@ function applyAttentionNotificationSoundPatch(source) {
       `case\`codex-linux-task-outcome\`:{let codexLinuxTaskStatus=${messageVar}.status??null,` +
       `codexLinuxTaskTransitionId=${messageVar}.transitionId;if(typeof codexLinuxTaskTransitionId===\`string\`&&` +
       `codexLinuxTaskTransitionId.length>0&&codexLinuxTaskTransitionId.length<=256)` +
-      `${ATTENTION_SOUND_MARKER}(\`turn-complete\`,codexLinuxTaskStatus,codexLinuxTaskTransitionId,${messageVar}.conversationId);break}` +
-      `case\`electron-set-badge-count\`:${linuxBadgeGuard}this.windowManager.setAppBadgeCount(${originVar},${messageVar}.count);break`,
+      `${ATTENTION_SOUND_MARKER}(\`turn-complete\`,codexLinuxTaskStatus,codexLinuxTaskTransitionId,${messageVar}.conversationId);break}`,
   );
   CURRENT_NOTIFICATION_CLICK_PATTERN.lastIndex = 0;
   const clickMatches = [...patchedMessage.matchAll(CURRENT_NOTIFICATION_CLICK_PATTERN)];

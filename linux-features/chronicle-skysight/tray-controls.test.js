@@ -20,14 +20,14 @@ function trayFixture() {
   return [
     BRIDGE,
     "class Tray{constructor(e){this.tray=e,this.pendingLinuxMenuUpdate=null,",
-    'this.nativeIntl={formatMessage:({defaultMessage:e})=>e},this.trayMenuThreads={pinnedThreads:[],recentThreads:[],runningThreads:[],unreadThreads:[],usageLimits:[{label:"Example limit"}]},this.refreshMenu()}',
+    'this.nativeIntl={formatMessage:({defaultMessage:e})=>e},this.trayMenuThreads={pinnedThreads:[],recentThreads:[],runningThreads:[],unreadThreads:[]},this.refreshMenu()}',
     "destroy(){null!=this.pendingLinuxMenuUpdate&&clearImmediate(this.pendingLinuxMenuUpdate),this.tray.destroy()}",
-    'async handleMessage(e){if("tray-menu-threads-changed"===e.type){this.trayMenuThreads=e.trayMenuThreads,this.refreshMenu();return}}',
+    'setThreads(e){this.trayMenuThreads=e.trayMenuThreads,this.refreshMenu()}',
     'refreshMenu(){"linux"===process.platform&&(this.cachedMenu={menu:this.getNativeTrayMenuItems()},"linux"===process.platform&&this.tray.setContextMenu(this.cachedMenu.menu))}',
-    "getNativeTrayMenuItems(){let{pinnedThreads:e,recentThreads:t,runningThreads:r,unreadThreads:n,usageLimits:i}=this.trayMenuThreads,",
-    'o=[[{label:"Example section",enabled:!1}],"darwin"!==process.platform||0===i.length?[]:[{label:"Usage",enabled:!1},...i.map(({label:e})=>({label:e,enabled:!1}))]].filter(e=>e.length>0).flatMap((e,t)=>0===t?e:[{type:"separator"},...e]);',
+    "getNativeTrayMenuItems(){let{pinnedThreads:e,recentThreads:t,runningThreads:r,unreadThreads:n}=this.trayMenuThreads,",
+    'o=[[{label:"Example section",enabled:!1}]].filter(e=>e.length>0).flatMap((e,t)=>0===t?e:[{type:"separator"},...e]);',
     `return[...o,...o.length>0?[{type:"separator"}]:[],${NEW_CHAT},{type:"separator"},{label:"Quit"}]}}`,
-    'function badge(a,b){switch(b.type){case"electron-set-badge-count":this.windowManager.setAppBadgeCount(a,b.count);break}}',
+    'function badgeOwner(a){return{setBadgeCount:b=>{this.windowManager.setAppBadgeCount(a,b.count)}}}',
     "globalThis.Tray=Tray;",
   ].join("");
 }

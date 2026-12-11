@@ -1253,3 +1253,52 @@ test('a queued follow-up rejected for a route mismatch settles its reserved inte
   release();
   await started;
 });
+
+test('session preflight holds a follow-up the current grant selects only on another target', async t => {
+  const { service, base, controls } = await fixture(t);
+  const grant = async (turnId, agentConfigs) => {
+    const draft = { ...base, agentConfigs };
+    const prepared = await service.prepareGrant(draft);
+    assert.equal(prepared.ok, true, prepared.error);
+    const committed = await service.grantCommit({ ...draft, threadId: 'task', turnId, intentId: prepared.json.intentId });
+    assert.equal(committed.ok, true, committed.error);
+  };
+  const call = (turnId, callId, extra) => ({ conversationId: 'task', sourceThreadId: 'task', sourceTurnId: turnId,
+    sourceHostId: 'local', sourceCallId: callId, ...extra });
+  const preflight = async (turnId, callId, childId) => {
+    const read = await service.codexRead(call(turnId, callId, { childId, sessionPreflight: true }));
+    assert.equal(read.ok, true, read.error);
+    return read.json.sessionContinuation;
+  };
+  await grant('turn-1', [config('first')]);
+  const started = await service.codexSend(call('turn-1', 'start', { agentKind: 'test-agent', modelId: 'first',
+    effortId: 'high', targetMode: 'read-only', message: 'fixture request' }));
+  assert.equal(started.ok, true, started.error);
+  const { childId } = started.json;
+  assert.equal((await preflight('turn-1', 'exact-preflight', childId)).mode, 'follow-up');
+
+  // The same live tuple granted only on another target: dispatch refuses, so
+  // the preflight holds and names both exact choices.
+  await grant('turn-2', [config('first', 'current-branch')]);
+  const prompts = controls.prompts.length;
+  const held = await preflight('turn-2', 'moved-preflight', childId);
+  assert.equal(held.mode, 'held');
+  assert.equal(held.code, 'grant_tuple_missing');
+  assert.equal(held.delivery, 'not-dispatched');
+  assert.deepEqual(held.sessionChoice, { accessMode: 'sandboxed', targetMode: 'read-only' });
+  assert.deepEqual(held.grantedChoices, [{ accessMode: 'sandboxed', targetMode: 'current-branch' }]);
+  assert.match(held.reason, /This session uses Sandboxed · Project files · Read-only\./);
+  assert.match(held.reason, /selects test-agent first \/ high as Sandboxed · Edit current checkout\./);
+  const refused = await service.codexSend(call('turn-2', 'moved-follow', { childId, message: 'follow-up' }));
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, held.code);
+  assert.equal(refused.delivery, 'not-dispatched');
+  assert.equal(controls.prompts.length, prompts, 'neither the preflight nor the refused send reaches the provider');
+
+  // The exact session choice granted beside the other target stays ready.
+  await grant('turn-3', [config('first'), config('first', 'current-branch')]);
+  assert.equal((await preflight('turn-3', 'repeated-preflight', childId)).mode, 'follow-up');
+  const followed = await service.codexSend(call('turn-3', 'repeated-follow', { childId, message: 'follow-up' }));
+  assert.equal(followed.ok, true, followed.error);
+  assert.equal(controls.prompts.length, prompts + 1);
+});

@@ -44,8 +44,8 @@ test("patched bundle plus decoder route a tool call from Connection to store", a
   process.env.CODEX_LINUX_TASK_LIST_FEATURE_DIR = staged;
   // Isolate the default state root and supply the actual Desktop profile.
   process.env.XDG_STATE_HOME = path.join(base, "xdg-state");
-  // Main bundle: handler-map anchor + loader.
-  const mainSource = 'const handlers={"set-remote-wsl-connections-enabled":async({enabled:a})=>{}};';
+  // Main bundle: the signed window message handler plus the loader.
+  const mainSource = 'class Handler{chunkedMessageSender;globalState;async handleMessage(e,t){switch(t.type){case"log-message":break}}}';
   const patchedMain = applyTaskListMainBridgePatch(mainSource);
   assert.notEqual(patchedMain, mainSource);
   assert.ok(patchedMain.includes(HOST_MARKER));

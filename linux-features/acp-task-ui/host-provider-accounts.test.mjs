@@ -3,6 +3,58 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { checkClaudeSignIn, checkProviderUsage, openClaudeSignIn, parseGrokUsage } from './host-provider-accounts.mjs';
 
+test('MiniMax Code reads the current sign-in’s personal quota without launching an agent', async () => {
+  const calls = [];
+  const accountToken = 'fixture-account-token';
+  const result = await checkProviderUsage('mcode', {
+    readMcodeDesktopCredential: async () => ({ key: accountToken }),
+    execute: () => assert.fail('usage should not launch a CLI'),
+    request: async (url, options) => {
+      const target = new URL(url);
+      calls.push(target.pathname);
+      assert.equal(options.headers.Authorization, `Bearer ${accountToken}`);
+      assert.equal(options.redirect, 'error');
+      if (target.pathname.endsWith('/user/info')) {
+        assert.equal(target.origin, 'https://agent.minimax.io');
+        return Response.json({ data: { user_info: { real_user_id: 'personal-account' } } });
+      }
+      if (target.pathname.endsWith('/get_user_extra_info')) {
+        assert.equal(target.origin, 'https://agent.minimax.io');
+        assert.equal(options.method, 'POST');
+        assert.equal(target.searchParams.get('user_id'), 'personal-account');
+        return Response.json({ data: { workspaces: [ { workspace_type: 1, op_group_id: 'team' },
+          { workspace_type: 0, op_group_id: 'personal' } ] } });
+      }
+      assert.equal(target.origin, 'https://platform.minimax.io');
+      assert.equal(options.headers['X-Group-Id'], 'personal');
+      return Response.json({ base_resp: { status_code: 0 }, model_remains: [{
+        current_interval_remaining_percent: 86, end_time: 1796947200000,
+        current_weekly_usage_count: 75, current_weekly_total_count: 100, weekly_end_time: 1797552000000,
+      }] });
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, ['/v1/api/user/info', '/matrix/api/v1/user/get_user_extra_info', '/v1/api/openplatform/coding_plan/remains']);
+  assert.deepEqual(result.json.limits, [
+    { label: '5-hour', usedPercent: 14, resetAt: new Date(1796947200000).toISOString() },
+    { label: 'Weekly', usedPercent: 25, resetAt: new Date(1797552000000).toISOString() },
+  ]);
+});
+
+test('MiniMax Code handles stale credentials and masks provider diagnostics', async () => {
+  const result = await checkProviderUsage('mcode', {
+    readMcodeDesktopCredential: async () => ({ key: 'fixture-account-token' }),
+    request: async () => { throw Error('unexpected provider detail'); },
+  });
+  assert.deepEqual(result, { ok: false, error: 'Could not read usage limits from the MiniMax Code sign-in on this desktop.' });
+  const expired = await checkProviderUsage('mcode', {
+    readMcodeDesktopCredential: async () => { throw Object.assign(Error(), { code: 'MCODE_AUTH_EXPIRED_REFRESH_NEEDED' }); },
+    request: async () => assert.fail('an expired credential should not be sent'),
+  });
+  assert.equal(expired.ok, false);
+  assert.match(expired.error, /Refresh the MiniMax Code session/);
+});
+
 test('Antigravity uses the explicit quota command and returns only safe limit fields', async () => {
   const result = await checkProviderUsage('agy', {
     resolve: async (name) => `/opt/local/${name}`,

@@ -20,7 +20,7 @@
 
 export const VIBE_ACP_KIND = 'vibe';
 export const VIBE_ACP_LABEL = 'Mistral Vibe';
-export const VIBE_ACP_CLI_VERSION = '3.2.2';
+export const VIBE_ACP_CLI_VERSION = '3.2.3';
 export const VIBE_CATALOG_MAX_AGE_MS = 5 * 60 * 60_000;
 
 // Legacy location retained for migration and retained-session compatibility.

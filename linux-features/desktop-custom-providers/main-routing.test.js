@@ -34,9 +34,12 @@ class Client {
   async sendAppServerExtensionRequest(...[e,t,r]){if("thread/start"===e){let n={...t.request,daybreakProgramPropagationEnrolled:t.daybreakProgramPropagationEnrolled};return this.sendRequest(e,n,r)}return await this.send(this.createExtensionRequest(e,t,r?.trace),r,!1,!0)}
 }
 class Prewarm {
-  constructor(host) { this.params = {requestClient:{hostId:host},prewarmedThreadManager:{hasPrewarmedThread:()=>false}}; }
+  constructor(host) { this.upstream = []; this.params = {hostId:host,prewarmedThreadManager:{
+    getPrewarmedThreadPromise:()=>{this.upstream.push("local");return Promise.resolve({response:"upstream"})},
+    prewarmCloudThread:()=>{this.upstream.push("cloud");return Promise.resolve("upstream")}}}; }
   getRequestedThreadHistoryMode() { return "default"; }
-  prewarmConversation(e,t){let r=this.getRequestedThreadHistoryMode("default");if(this.params.prewarmedThreadManager.hasPrewarmedThread(e.cwd))return null;return Promise.resolve("upstream")}
+  async prewarmConversation(e,t,r){let s=async()=>({...e,personality:await r()}),i="local"===this.params.hostId&&"project"===e.workspaceKind?s:await s(),a=this.getRequestedThreadHistoryMode("default"),o=this.params.prewarmedThreadManager,l=o.getPrewarmedThreadPromise(e.cwd,a);if(null!=l)return(await l)?.response??null;return null}
+  prewarmCloudConversation(e,t,r){let s=this.getRequestedThreadHistoryMode("default");return this.params.prewarmedThreadManager.prewarmCloudThread(e.cwd,s,r,t)}
 }
 function preferences(e) {
   let i=null; function noop(){}; const vF={pd:(...args)=>args};
@@ -97,8 +100,12 @@ test("main manager routes selected and default models without writing CLI prefer
     assert.equal(result.params.modelProvider, "openai");
     assert.equal((await client.sendRequest("config/read", {})).config.model, "gpt-6.1-terra");
     assert.equal((await client.sendRequest("turn/start", { threadId: "id", model: "MiniMax-M3.1-Flash" })).params.model, "MiniMax-M3.1-Flash");
-    assert.equal(await new context.Prewarm("local").prewarmConversation({}, () => {}), null);
-    assert.equal(await new context.Prewarm("remote").prewarmConversation({}, () => {}), "upstream");
+    for (const [host, expected, upstream] of [["local", null, []], ["remote", "upstream", ["local", "cloud"]]]) {
+      const prewarm = new context.Prewarm(host), input = {}, factory = () => {};
+      assert.equal(await prewarm.prewarmConversation(input, factory, async () => null), expected);
+      assert.equal(await prewarm.prewarmCloudConversation(input, factory, null), expected);
+      assert.deepEqual([...prewarm.upstream], upstream);
+    }
     const remote = new context.Client("remote");
     await context.preferences(remote).writeModel("remote-model", "high", null);
     assert.equal(remote.calls[0].method, "config/batchWrite");
@@ -110,6 +117,12 @@ test("main manager routes selected and default models without writing CLI prefer
 test("main patch refuses an incomplete or ambiguous manager contract", () => {
   const missing = source.replace('"thread/startAeon"', '"different"');
   assert.equal(applyMainRoutingPatch(missing.replace("writeModel:", "writeOther:")), missing.replace("writeModel:", "writeOther:"));
+  for (const drifted of [source.replace("prewarmCloudThread(", "otherCloudThread("),
+    source.replace('"local"===this.params.hostId&&', '"local"===this.params.host&&')]) {
+    // Both prewarm owners must be proved; one alone would leave an unrouted start.
+    assert.notEqual(drifted, source);
+    assert.equal(applyMainRoutingPatch(drifted), drifted);
+  }
   const duplicated = source + source;
   assert.equal(applyMainRoutingPatch(duplicated), duplicated);
 });

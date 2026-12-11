@@ -12,9 +12,9 @@ const { rendererBridgeSource, applyAcpHostRendererBridgePatch } = require("./hos
 
 const chunk = (id, body) => `export const __rspack_esm_id=${id};export const __rspack_esm_ids=[${id}];export const __webpack_modules__={${body}};`;
 const project = chunk(1, 'P(e,t,n){n.d(t,{sel:()=>p});var i=n("cwd"),r=n("atom"),d=n("state");' +
-  'let p=(0,r.i1)(d.PR,({selectedProject:e,useScopedProject:t},{get:n,scope:o})=>{return{activeLocalProjectCwd:e}});' +
+  'let p=(0,r.Q8)(d.PR,(e,{selectedProject:t,useScopedProject:n},{get:o,scope:a})=>e.derived$(null,()=>{return{activeLocalProjectCwd:t}},{equals:l()}));' +
   'function f(T,t,o){return{localConversationCwd:T?.cwd??t(i.JN,o)}}}');
-const workspaceKind = chunk(8, 'cwd(e,t,n){n.d(t,{EL:()=>k});let k=select(({summary:s})=>s.workspaceKind)}');
+const workspaceKind = chunk(8, 'cwd(e,t,n){n.d(t,{EL:()=>k});let k=(0,A.mj)(({summary:s})=>s.workspaceKind)}');
 const selectorAssets = [{ source: project }, { source: workspaceKind }];
 
 const composer = chunk(2, 'C(e,t,n){n.d(t,{CodexComposerAdapter:()=>Composer});var Q=n("jsx"),C=n("cache"),U=n("hook"),H=n("host");' +
@@ -38,9 +38,8 @@ const refComposer = chunk(2, 'C(e,t,n){n.d(t,{CodexComposerAdapter:()=>Composer}
   'cache[2]!==placement.kind||cache[3]!==cls||cache[4]!==ref||cache[5]!==a||cache[6]!==b||cache[7]!==display?' +
   '(result=(0,Q.jsxs)("div",{className:cls,ref:ref,"data-codex-composer-root":"","data-composer-placement":placementKind,children:[a,b,display]}),' +
   'cache[2]=placement.kind,cache[3]=cls,cache[4]=ref,cache[5]=a,cache[6]=b,cache[7]=display,cache[8]=result):result=cache[8],result}}');
-const request = chunk(3, 'M(e,t,n){n.d(t,{post:()=>s});var i=n("fetch");' +
-  'async function s(...e){let[t,n]=e,{params:r,select:i,signal:a,source:l,responsePriority:u}=n??{};return o(t,r,i,a,l,u)}' +
-  'async function o(e,t,n,a,s,o){let l=(await i._n.getInstance().post(`vscode://codex/${e}`,JSON.stringify(t),a,o)).body;return n?n(l):l}}');
+const { transportModule, consumerModule, hostMessageEntry, transportChunk } = require("../../tests/fixtures/rspack-ipc-request.cjs");
+const request = transportChunk(897228, transportModule(), consumerModule());
 
 for (const [variant, composerSource] of [["direct placement", composer], ["aliased placement", aliasedComposer],
   ["root ref prop", refComposer]]) test(`rspack composer tracks task and checkout across cached renders: ${variant}`, () => {
@@ -111,16 +110,20 @@ test("both rspack composer copies and their host bridge are patched together", t
   fs.writeFileSync(path.join(assets, "2.abc.js"), composer);
   fs.writeFileSync(path.join(assets, "4.abc.js"), composer.replace("__rspack_esm_id=2", "__rspack_esm_id=4"));
   fs.writeFileSync(path.join(assets, "3.abc.js"), request);
+  fs.writeFileSync(path.join(path.dirname(assets), "entry.js"), hostMessageEntry());
   fs.writeFileSync(path.join(assets, "5.abc.js"), 'const marker="codexLinuxAcpTaskUiV1";');
   const renderer = () => '\n;/*codexLinuxAcpTurnPickerV1*/;if(!globalThis.__codexLinuxAcpTurnPicker)globalThis.__codexLinuxAcpTurnPicker={};';
   assert.deepEqual(patchRspackComposerAssets(root, renderer), { matched: 2, changed: 2 });
   assert.deepEqual(patchRspackComposerAssets(root, renderer), { matched: 2, changed: 0 });
-  assert.deepEqual(applyAcpHostRendererBridgePatch(root), { matched: 2, changed: 2 });
+  // The two composer copies and the transport module carrying the host request bridge.
+  assert.deepEqual(applyAcpHostRendererBridgePatch(root), { matched: 2, changed: 3 });
   assert.deepEqual(applyAcpHostRendererBridgePatch(root), { matched: 2, changed: 0 });
   for (const name of ["2.abc.js", "4.abc.js"]) {
     const source = fs.readFileSync(path.join(assets, name), "utf8");
-    assert.match(source, /n\.e\(3\)\.then\(function\(\)\{return n\("M"\);\}\)/);
+    assert.match(source, /n\.e\(897228\)\.then\(function\(\)\{return n\("oOly"\);\}\)/);
   }
+  assert.ok(fs.readFileSync(path.join(assets, "3.abc.js"), "utf8")
+    .includes("codexDesktopLinuxRequest:()=>codexDesktopLinuxRequest"));
 });
 
 test("rspack bridge loads the request module through the chunk runtime", async () => {

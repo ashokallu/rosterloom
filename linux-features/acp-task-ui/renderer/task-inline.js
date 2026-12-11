@@ -1329,9 +1329,24 @@ function acpTaskInlineFactory() {
   // of an agent with a single session carry the same fields in the same
   // order, so the two can never disagree about one session.
   function sessionModeText(item) {
-    return (item.accessMode === "trusted-full-host"
-      ? "trusted-full-host / " + item.targetMode : item.targetMode || "Mode not saved") +
-      (item.deepSeekTeamwork === true ? " · Agent teamwork" : "");
+    // The durable store records trusted full host explicitly and omits the
+    // access field for sandboxed sessions.
+    var trusted = item.accessMode === "trusted-full-host";
+    var access = trusted ? "Trusted full host" : "Sandboxed";
+    // Only a branch the host retained establishes a Git checkout. A project
+    // folder alone may not be one, so it keeps the picker's project wording.
+    var projectCheckout = !!(item.branch || item.readOnlyBranch);
+    var readOnly = trusted ? (item.projectRoot === null ? "Private starting folder" : "Project folder as working directory") :
+      item.projectRoot === null ? "Review or discuss" : projectCheckout ? "Current checkout · Read-only" : "Project files · Read-only";
+    var target = {
+      "read-only": readOnly,
+      "current-branch": trusted ? "Request edits in the current checkout" : "Edit current checkout",
+      "isolated-worktree": trusted ? "Request edits in an isolated worktree" :
+        item.projectRoot === null ? "Create files in a private workspace" : "Edit in an isolated worktree"
+    }[item.targetMode] || "Workspace target not saved";
+    if (item.assignedWorkspace) target = "Existing folder" + (trusted ? "" : item.assignedWorkspace.access === "read-write"
+      ? " · Read and write" : " · Read-only (investigate)");
+    return access + " · " + target + (item.deepSeekTeamwork === true ? " · Agent teamwork" : "");
   }
   function sessionModeColor(item) {
     return item.accessMode === "trusted-full-host" || item.targetMode !== "read-only"
@@ -1363,21 +1378,28 @@ function acpTaskInlineFactory() {
   function effortLabel(effortId) {
     return effortId.charAt(0).toUpperCase() + effortId.slice(1);
   }
-  // Delivered requests and their replies, counted by the effort each ran with.
-  // The host keeps the counts, so paging messages out cannot shrink them.
-  // Without counts the effort history is unknown, and the caller keeps the
-  // plain requested setting.
+  // Sent prompts, counted by the effort each ran with. The host keeps the
+  // counts, so paging messages out cannot shrink them. Counts recovered from
+  // an older session whose delivery history was pruned are a lower bound and
+  // say so. Without counts the effort history is unknown, and the caller keeps
+  // the plain requested setting.
   function requestedEffortNode(item) {
     var counts = item && item.effortCounts;
     if (!counts || typeof counts !== "object" || Array.isArray(counts)) return null;
+    var lowerBound = item.effortCountsLowerBound === true;
     var groups = Object.keys(counts).filter(function (id) {
       return id && Number.isSafeInteger(counts[id]) && counts[id] > 0;
     }).map(function (id) {
-      return [{ text: effortLabel(id) + " (" + counts[id] + ")", color: null }];
+      return [{ text: effortLabel(id) + " (" + (lowerBound ? "at least " : "") + counts[id] + ")", color: null }];
     });
     if (!groups.length) return null;
     groups.unshift([{ text: item.modelId || "Model not saved", color: null }]);
-    return groupedNode(groups, "");
+    var wrap = groupedNode(groups, "");
+    if (lowerBound) {
+      wrap.setAttribute("data-acp-effort-counts-lower-bound", "");
+      wrap.title = "Older delivery history was pruned, so these counts are a lower bound.";
+    }
+    return wrap;
   }
   // A request's effort comes from its own dispatch rows, or from the reply
   // that names it. The card remembers what it has seen, so a trimmed activity
@@ -1688,6 +1710,7 @@ function acpTaskInlineFactory() {
       child.childId || "",
       canonicalAgentKind(child.agentKind),
       child.modelId || "", child.effortId || "", child.currentEffortId || "", stableText(child.effortCounts),
+      child.effortCountsLowerBound === true ? "lower-bound" : "",
       roleId(child), sessionRole(child), sessionTitle(child),
       String(child.usageUsd), String(child.usageSource),
       stableText(child.usageTokens),
@@ -4569,6 +4592,7 @@ function acpTaskInlineFactory() {
       item.effortId ?? null,
       item.currentEffortId ?? null,
       item.effortCounts ?? null,
+      item.effortCountsLowerBound === true,
       item.hasSessionBinding !== false,
       binding && binding.sessionId ? binding.sessionId : null,
       item.providerSessionId ?? null,
@@ -7648,6 +7672,7 @@ function acpTaskInlineFactory() {
       }
       var identityRow = sessionRow("identity", [
         item.modelId || "", item.effortId || "", stableText(item.effortCounts),
+        item.effortCountsLowerBound === true ? "lower-bound" : "",
         sessionModeText(item), sessionModeColor(item), displayCost(item)
       ].join("|"), function () {
         var row = sessionRowElement("identity");

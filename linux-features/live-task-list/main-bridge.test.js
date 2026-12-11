@@ -11,9 +11,10 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const {
-  HOST_MARKER, ROUTES, HANDLER_MAP_ANCHOR, hostLoaderSource, hostRouteEntriesSource, hostFetchSource,
-  applyTaskListMainBridgePatch, descriptors, READ_DECLINE_ERROR,
+  HOST_MARKER, ROUTES, hostLoaderSource, hostRouteRegistrationSource,
+  applyTaskListMainBridgePatch, descriptors,
 } = require("./main-bridge.js");
+const { applyHostBridge, hostBridgeSource } = require("../../scripts/patches/lib/rspack-host-bridge.js");
 const { createTaskListStore } = require("./store.js");
 
 test("main bridge descriptor loads as main-bundle after the ACP bridge", () => {
@@ -24,21 +25,47 @@ test("main bridge descriptor loads as main-bundle after the ACP bridge", () => {
   assert.equal(typeof descriptors[0].apply, "function");
 });
 
-test("handler-map patch registers view routes and is idempotent without clobbering ACP", () => {
-  const source = 'const handlers={"set-remote-wsl-connections-enabled":async({enabled:a})=>{}};';
-  const patched = applyTaskListMainBridgePatch(source);
-  assert.notEqual(patched, source);
+const owner = 'class Handler{chunkedMessageSender;globalState;other=1;async handleMessage(e,t){switch(t.type){case"log-message":break;case"other":break}}}';
+test("message-route patch registers routes on the shared host bridge and is idempotent", () => {
+  const patched = applyTaskListMainBridgePatch(owner);
+  assert.notEqual(patched, owner);
   assert.equal(applyTaskListMainBridgePatch(patched), patched);
-  // The generator and the verifier must agree: the exact generated entries
-  // appear once. The view (read) entry declines explicitly; the status entry
-  // keeps forwarding (it needs no owner).
-  assert.equal(patched.split(hostRouteEntriesSource()).length, 2);
-  assert.ok(patched.includes(READ_DECLINE_ERROR));
-  assert.ok(patched.includes(`"${ROUTES.read}":async(__codexTaskListParams)=>{return{ok:!1,error:"${READ_DECLINE_ERROR}"}}`));
-  assert.ok(patched.includes(`"${ROUTES.status}":async(__codexTaskListParams)=>`));
-  assert.ok(patched.includes(HOST_MARKER));
-  // Existing handler-map content is preserved.
-  assert.ok(patched.includes('"set-remote-wsl-connections-enabled":async({enabled:a})=>{}'));
+  assert.equal(patched.split(HOST_MARKER).length, 2);
+  assert.equal(patched.split(hostRouteRegistrationSource()).length, 2);
+  assert.equal(patched.split(hostBridgeSource()).length, 2);
+  assert.match(patched, /case"codex-linux-host-request":\/\*codexLinuxHostBridgeV1\*\/await codexLinuxHostBridge\(this,e,t\);break;case"log-message":/);
+  // The ACP bridge patches the same chunk first; the shared dispatcher stays single.
+  const acp = require("../acp-task-ui/host-main-bridge.js");
+  const both = applyTaskListMainBridgePatch(acp.applyAcpHostMainBridgePatch(owner));
+  assert.equal(both.split("async function codexLinuxHostBridge(").length, 2);
+  assert.equal(both.split(hostRouteRegistrationSource()).length, 2);
+  assert.equal(both.split(acp.hostRouteRegistrationSource()).length, 2);
+  assert.equal(applyTaskListMainBridgePatch(both), both);
+  assert.equal(applyHostBridge(both), both);
+  for (const drifted of [owner.replace('case"log-message":', 'case"log":'), owner.replace("chunkedMessageSender;", ""), owner + owner]) {
+    const previous = console.warn;
+    console.warn = () => {};
+    try { assert.equal(applyTaskListMainBridgePatch(drifted), drifted); }
+    finally { console.warn = previous; }
+  }
+});
+
+test("task-list marker over an incomplete shared host bridge is reported, not accepted", () => {
+  const { hostBridgeCaseSource, findHostBridgeClause } = require("../../scripts/patches/lib/rspack-host-bridge.js");
+  const patched = applyTaskListMainBridgePatch(owner);
+  const clause = hostBridgeCaseSource(findHostBridgeClause(patched));
+  assert.equal(patched.split(clause).length - 1, 1);
+  for (const partial of [patched.replace(clause, ""), patched.replace(hostBridgeSource(), "")]) {
+    assert.notEqual(partial, patched);
+    assert.ok(partial.includes(HOST_MARKER) && partial.includes(hostRouteRegistrationSource()));
+    const warnings = [];
+    const previous = console.warn;
+    console.warn = (message) => warnings.push(String(message));
+    try { assert.equal(applyTaskListMainBridgePatch(partial), partial); }
+    finally { console.warn = previous; }
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Existing task-list host bridge is incomplete/);
+  }
 });
 
 const signedAsar = process.env.CODEX_TASK_LIST_INSTALLED_ASAR;
@@ -59,8 +86,7 @@ test("task-list main bridge patches the selected app's main bundle", { skip: !si
     const buffer = Buffer.alloc(entry.size);
     assert.equal(fs.readSync(fd, buffer, 0, buffer.length, base + offset), buffer.length);
     const text = buffer.toString("utf8");
-    if (text.includes(HANDLER_MAP_ANCHOR) ||
-        text.includes("this.fetchWrapper.handleRequest(") && text.includes('case"cancel-fetch":')) owners.push(text);
+    if (text.includes('case"log-message":') && text.includes("chunkedMessageSender;")) owners.push(text);
   }
   assert.equal(owners.length, 1, "the selected app has one task-list main-bridge owner");
   const patched = applyTaskListMainBridgePatch(owners[0]);
@@ -68,39 +94,37 @@ test("task-list main bridge patches the selected app's main bundle", { skip: !si
   assert.doesNotThrow(() => new vm.Script(patched));
   assert.equal(applyTaskListMainBridgePatch(patched), patched);
   assert.ok(patched.includes(HOST_MARKER));
-  if (owners[0].includes(HANDLER_MAP_ANCHOR)) assert.ok(patched.includes(READ_DECLINE_ERROR));
-  else {
-    assert.ok(patched.includes(hostFetchSource()));
-    assert.match(patched, /codexLinuxLiveTaskListFetch\([\w$]+,message=>this\.chunkedMessageSender\.sendInlineMessageForView\([\w$]+,message\),this\)\)break;/);
-  }
+  assert.ok(patched.includes(hostBridgeSource()));
+  assert.equal(patched.split(hostRouteRegistrationSource()).length, 2);
 });
 
-test("fetch sources expose the host fetch route and per-request owner handoff", () => {
-  const fetch = require("./main-bridge.js").hostFetchSource();
-  assert.ok(fetch.includes("codexLinuxLiveTaskListFetch"));
-  assert.ok(fetch.includes("vscode://codex/"));
-  assert.ok(fetch.includes("linux-live-task-list-read"));
-  assert.ok(fetch.includes("linux-live-task-list-status"));
-  // The fetch clause refuses unrelated routes (returns false).
-  assert.ok(fetch.includes("hasOwnProperty.call"));
-});
-
-test("view fetch forwards the actual per-request owner and leaves unrelated routes alone", async () => {
-  const calls = [], owner = { appServerConnectionRegistry: {} };
+test("the shared host bridge forwards the per-request owner and refuses unrelated routes", async () => {
+  const calls = [], replies = [];
+  const handler = { chunkedMessageSender: { sendInlineMessageForView: (webContents, message) => replies.push({ webContents, message }) } };
   const context = { globalThis: { __codexLinuxLiveTaskListRouteV1: async (action, params, source) => {
     calls.push({ action, threadId: params.threadId, source });
     return { ok: true, json: { items: [{ text: "Bridge task" }] } };
   } } };
-  const fetch = vm.runInNewContext(`${hostFetchSource()}\ncodexLinuxLiveTaskListFetch`, context);
-  let response;
-  assert.equal(await fetch({ url: `vscode://codex/${ROUTES.read}`, requestId: "request",
-    body: JSON.stringify({ threadId: "root" }) }, value => { response = value; }, owner), true);
-  assert.equal(calls.length, 1); assert.equal(calls[0].source, owner);
+  vm.runInNewContext(`${hostBridgeSource()}\n${hostRouteRegistrationSource()}\nglobalThis.codexLinuxHostBridge=codexLinuxHostBridge;`, context);
+  const send = (requestId, url, body) => context.codexLinuxHostBridge(handler, "view",
+    { type: "codex-linux-host-request", requestId, url, body });
+  await send("request", `vscode://codex/${ROUTES.read}`, JSON.stringify({ threadId: "root" }));
+  assert.equal(calls.length, 1); assert.equal(calls[0].source, handler);
   assert.equal(calls[0].action, "read"); assert.equal(calls[0].threadId, "root");
-  assert.equal(JSON.parse(response.bodyJsonString).json.items[0].text, "Bridge task");
-  assert.equal(await fetch({ url: "vscode://codex/other", requestId: "other" }, () => {
-    throw Error("unrelated route was intercepted");
-  }, owner), false);
+  const reply = replies.at(-1).message;
+  assert.equal(reply.type, "codex-linux-host-response"); assert.equal(reply.requestId, "request");
+  assert.equal(JSON.parse(reply.bodyJsonString).json.items[0].text, "Bridge task");
+  await send("other", "vscode://codex/other", "{}");
+  assert.equal(replies.at(-1).message.status, 404);
+  await send("http", "https://example.com/", "{}");
+  assert.equal(replies.at(-1).message.status, 400);
+  await send("broken", `vscode://codex/${ROUTES.status}`, "{oops");
+  assert.equal(replies.at(-1).message.status, 400);
+  const before = replies.length;
+  await context.codexLinuxHostBridge(handler, "view", { type: "codex-linux-host-request", url: `vscode://codex/${ROUTES.status}`, body: "{}" });
+  await context.codexLinuxHostBridge(handler, "view", { type: "codex-linux-host-request", requestId: "x".repeat(129), url: `vscode://codex/${ROUTES.status}`, body: "{}" });
+  assert.equal(replies.length, before, "a malformed request id is never answered");
+  assert.equal(calls.length, 1);
 });
 
 test("installed loader serves status and a scope-bound view read through the staged host", async t => {
@@ -153,7 +177,6 @@ test("installed loader serves status and a scope-bound view read through the sta
   assert.equal(view.items[0].text, "Bridge task");
   assert.equal(view.complete, true);
   void hostLoaderSource;
-  void hostRouteEntriesSource;
 });
 
 // The Desktop registry hands out the public app-server client facade, which
@@ -227,14 +250,11 @@ test("the view route serves the task list through the public app-server client f
   assert.equal(refused.error, "The local app-server connection is unavailable");
 });
 
-test("handler-map execution declines the view explicitly and serves status through the owning connection", async t => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "codex-task-handler-"));
+test("the shared host bridge serves task-list status through the staged loader", async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "codex-task-bridge-route-"));
   t.after(() => {
     assert.equal(path.dirname(base), os.tmpdir());
     fs.rmSync(base, { recursive: true, force: true });
-    delete globalThis.__codexLinuxLiveTaskListIngressV1;
-    delete globalThis.__codexLinuxLiveTaskListBindPipeV1;
-    delete globalThis.__codexLinuxLiveTaskListRouteV1;
     delete process.env.CODEX_LINUX_TASK_LIST_FEATURE_DIR;
     delete process.env.XDG_STATE_HOME;
   });
@@ -246,54 +266,20 @@ test("handler-map execution declines the view explicitly and serves status throu
   }
   process.env.CODEX_LINUX_TASK_LIST_FEATURE_DIR = staged;
   process.env.XDG_STATE_HOME = path.join(base, "xdg-state");
-  const source = 'const handlers={"set-remote-wsl-connections-enabled":async({enabled:a})=>{}};';
-  const patched = applyTaskListMainBridgePatch(source);
-  assert.notEqual(patched, source);
-  // Evaluate the patched bundle with a real staged loader and capture the
-  // handlers object exactly as the main bundle defines it.
   const realRequire = require;
   const shimRequire = id => id === "electron" ? { app: { getPath: () => path.join(base, "profile") } } : realRequire(id);
-  const evaluate = new Function("require", "process", "module", "exports",
-    patched + "\nreturn handlers;");
-  const handlers = evaluate(shimRequire, process, { exports: {} }, {});
-  assert.ok(handlers && typeof handlers === "object");
-  assert.equal(typeof globalThis.__codexLinuxLiveTaskListRouteV1, "function");
-  // Owning connection: the object that owns the app-server registry, like
-  // the fetch route's `this` (handleMessage owner).
-  const connection = { hostId: "local", connection: {}, disposed: false,
-    isLocalAppServerConnection: () => true,
-    captureRequestLifetime: () => () => {},
-    registerInternalNotificationHandler: () => () => {},
-    async readThread(threadId) { return { id: threadId, sessionId: threadId,
-      parentThreadId: null, source: "vscode", threadSource: null }; },
-  };
-  const owner = { appServerConnectionRegistry: { getMaybeConnection: name => name === "local" ? connection : null } };
-  // The handler map is dispatched as handlers[route](params) (receiver is the
-  // handlers object), as .call(owner, params), and as an extracted function.
-  // None of these may be assumed to carry the owner: the view declines
-  // explicitly in every shape instead of assuming `this` is the connection
-  // or failing as "connection unavailable".
-  const readHandler = handlers[ROUTES.read];
-  assert.equal(typeof readHandler, "function");
-  const shapes = [
-    ["method-call", () => handlers[ROUTES.read]({ threadId: "root" })],
-    ["call(owner)", () => readHandler.call(owner, { threadId: "root" })],
-    ["extracted", () => readHandler({ threadId: "root" })],
-  ];
-  for (const [label, run] of shapes) {
-    const result = await run();
-    assert.deepEqual(result, { ok: false, error: READ_DECLINE_ERROR },
-      `read via handler map must decline explicitly (${label})`);
-    assert.notEqual(result.error, "The local app-server connection is unavailable");
-  }
-  // Status needs no owner, so it still serves through the handler map with
-  // the real staged loader, regardless of `this`.
-  const statusHandler = handlers[ROUTES.status];
-  assert.equal(typeof statusHandler, "function");
-  const status = await statusHandler({});
-  assert.deepEqual(status, { ok: true, json: { installed: true, policyHeld: false, reason: "origin_and_feature_authority" } });
-  const statusViaOwner = await statusHandler.call(owner, {});
-  assert.deepEqual(statusViaOwner, status);
+  const scope = {};
+  const bridge = new Function("require", "process", "globalThis",
+    `${hostBridgeSource()}\n${hostRouteRegistrationSource()}\n${hostLoaderSource()}\nreturn codexLinuxHostBridge;`)(shimRequire, process, scope);
+  const replies = [];
+  const handler = { chunkedMessageSender: { sendInlineMessageForView: (webContents, message) => replies.push(message) } };
+  await bridge(handler, "view", { type: "codex-linux-host-request", requestId: "status", url: `vscode://codex/${ROUTES.status}`, body: "{}" });
+  assert.equal(replies.at(-1).responseType, "success");
+  assert.deepEqual(JSON.parse(replies.at(-1).bodyJsonString),
+    { ok: true, json: { installed: true, policyHeld: false, reason: "origin_and_feature_authority" } });
+  await bridge(handler, "view", { type: "codex-linux-host-request", requestId: "view", url: `vscode://codex/${ROUTES.read}`, body: JSON.stringify({ threadId: "root" }) });
+  const view = JSON.parse(replies.at(-1).bodyJsonString);
+  assert.equal(view.ok, false, "a view read without a local connection is refused, not served");
 });
 
 test("the staged memory feature is loaded into the authenticated Desktop ingress", async t => {

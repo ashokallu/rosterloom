@@ -13,7 +13,7 @@ import { RECONCILIATION_PROGRESS, isResumeClaimAwaitingRetirement } from './host
 import { nativeSessionHomeInUse, recordedSessionHome } from './host-native-sessions.mjs';
 import { classifyDeliveryProof, isBoundStartupRecoveryHold, isBoundExceededCleanupFailure, isDrainedFailureSettlementReason, isLegacyTrustedHostPreWriteRefusal, isManualPromptFreeRecoveryFailure, isPreWritePromptRefusalFailure, isProvenUnboundPrePromptFailure } from './host-recovery-policy.mjs';
 import { createLockHoldRecorder } from './journal-lock-holds.mjs';
-import { createChildTaskStore as createLegacyStore, validateRecord, childSummary, hasDurableResume, messageTiming, requireId, snapshot } from './child-task-store.mjs';
+import { createChildTaskStore as createLegacyStore, validateRecord, childSummary, hasDurableResume, messageTiming, requireId, snapshot, markPartialActivityHistory } from './child-task-store.mjs';
 import { createChildJournal, withJournalLock, journalQueueDepth, withJournalSharedLock, journalLockHeldInContext, journalSharedLockHeldInContext, publishFile, safeDirectory, syncDirectory,
   readFileBounded, digest, journalError } from './child-task-journal.mjs';
 const MAX_PROJECTION_BYTES = 512 * 1024;
@@ -121,6 +121,12 @@ function currentPromptSummary(state) {
       ? { cancelled: true } : {}),
     durableBytes: Number.isSafeInteger(durable?.bytes) ? durable.bytes : 0 };
 }
+// The projection keeps only recent activity; the journal keeps the rest. A
+// projection missing rows is marked so counts recovered from its legacy rows
+// are published as a lower bound.
+const countedRecord = (state, record = state.record) =>
+  Number.isSafeInteger(state.totalActivity) && state.totalActivity <= (record?.activity?.length ?? 0)
+    ? record : markPartialActivityHistory(record);
 const projectionValue = (state, { includeOutputReconciliation = false } = {}) => {
   const output = projectedOutput(state.output);
   return { record: state.record, totalMessages: state.totalMessages, totalActivity: state.totalActivity, createdAt: state.createdAt, ...(state.objective ? { objective: state.objective } : {}), ...(output ? { output } : {}), ...(includeOutputReconciliation && state.outputReconciliation ? { outputReconciliation: state.outputReconciliation } : {}), ...(state.checkpoint ? { checkpoint: state.checkpoint } : {}), ...(state.failure ? { failure: state.failure } : {}), ...(state.scopeGates ? { scopeGates: state.scopeGates } : {}), ...(state.legacyDigest ? { legacyDigest: state.legacyDigest } : {}) };
@@ -1399,7 +1405,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     await indexMessages(id, frame); await publishProjection(candidate); remember(id, candidate);
   }
   const legacy = createLegacyStore({ rootDir: root, storageBackend: {
-    load: async (id) => structuredClone((await loadState(id)).record), save,
+    load: async (id) => { const state = await loadState(id); return countedRecord(state, structuredClone(state.record)); }, save,
   } });
   // Every store operation takes the same root lock. A reader can report how
   // long it waited, but only the holder knows it held the lock, so each
@@ -1746,7 +1752,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const head = { seq: state.seq, hash: state.hash };
     const output = await outputView(args.childId, state, { head });
     const reconciliation = await reconciliationView(args.childId, state);
-    const child = snapshot(state.record, { includeMessages: !metadataOnly });
+    const child = snapshot(countedRecord(state), { includeMessages: !metadataOnly });
     const resumeBinding = await readResumeBinding(args.childId, { cacheable: true, committedHeadSeq: head.seq });
     const messagePositions = metadataOnly ? undefined : await resolveMessagePositions(args.childId, state);
     return buildReadPayload(state, { head, child, resumeBinding, output, reconciliation, metadataOnly, messagePositions });
@@ -1803,7 +1809,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       const head = { seq: state.seq, hash: state.hash };
       const output = await outputView(childId, state, { head, expectedHead: head, allowWalk: true });
       const reconciliation = await reconciliationView(childId, state, { expectedHead: head, allowWalk: true });
-      const child = snapshot(state.record, { includeMessages: !metadataOnly });
+      const child = snapshot(countedRecord(state), { includeMessages: !metadataOnly });
       const resumeBinding = await readResumeBinding(childId, { cacheable: true, committedHeadSeq: head.seq });
       const messagePositions = metadataOnly ? undefined : await resolveMessagePositions(childId, state);
       const after = await observeReadState(childId);
@@ -1904,7 +1910,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         derived += 1;
         const binding = await readResumeBinding(id, { cacheable: !verifyBindingsFresh,
           committedHeadSeq: projection?.headSeq ?? null });
-        const summary = { ...childSummary(state.record), ...binding, createdAt: state.createdAt,
+        const summary = { ...childSummary(countedRecord(state)), ...binding, createdAt: state.createdAt,
           ...(hasDurableResume(state.record, binding) ? { resumed: true } : {}),
           totalMessages: state.totalMessages,
           ...(Number.isSafeInteger(state.hostMessages) ? { hostMessages: state.hostMessages } : {}),
@@ -2404,7 +2410,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const state = cache.get(childId);
     if (!state?.record) throw journalError('PEEK_NOT_CACHED', 'The child snapshot is not cached in this host');
     const output = pendingOutputView(state) ?? publicOutput(state.output);
-    return { child: { ...snapshot(state.record), totalMessages: state.totalMessages,
+    return { child: { ...snapshot(countedRecord(state)), totalMessages: state.totalMessages,
       ...(Number.isSafeInteger(state.hostMessages) ? { hostMessages: state.hostMessages } : {}),
       ...(Number.isSafeInteger(state.agentReplies) ? { agentReplies: state.agentReplies } : {}),
       totalActivity: state.totalActivity, historyHead: { seq: state.seq, hash: state.hash },

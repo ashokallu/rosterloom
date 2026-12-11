@@ -28,7 +28,7 @@ const LEGACY_SIDEBAR_STYLES = [
   '{animationName:"none",animationTimeline:"auto","--bottom-fade":"calc(var(--spacing) * 10)"}',
 ];
 
-const SIDEBAR_ASSET_NEEDLES = [".sidebarScroll,className:", "revealCanceledByScroll", "[contain:layout_paint]"];
+const SIDEBAR_ASSET_NEEDLES = [".sidebarScroll,className:", "skipRepeatReveal", "[contain:layout_paint]"];
 const TAB_ASSET_NEEDLES = [".render({disabled:", "animateLayout:", "animatePosition:"];
 const MARKDOWN_STYLESHEET_NEEDLES = ["[data-markdown-animated]", ".FadeListDecoration-", ".ImageEnter-"];
 const WEBVIEW_STYLESHEET_DIRECTORIES = ["", "async"];
@@ -368,17 +368,20 @@ function sidebarContainers(source) {
     const props = tail.match(/\)(?:,style:(\{[^{}]*\}))?,ref:([A-Za-z_$][\w$]*),onScroll:([A-Za-z_$][\w$]*)=>\{/u);
     if (props?.index == null) continue;
     const className = tail.slice(0, props.index + 1);
-    const hasScrollEffect = className.includes("vertical-scroll-fade-mask") ||
-      (className.includes("contain-pane-overscroll") && className.includes(".threadScroller"));
-    if (!hasScrollEffect || !className.includes("[contain:layout_paint]") || !className.includes(".headerFadeMask")) continue;
+    if (!className.includes("contain-pane-overscroll") || !className.includes("[contain:layout_paint]") ||
+        !className.includes(".threadScroller") || !className.includes(".footerFadeMask") ||
+        !className.includes(".headerFadeMask") || !className.includes(".withoutFooterFade")) continue;
     const open = anchor.index + props.index + props[0].lastIndexOf("{");
     const close = findMatchingBrace(source, open);
     if (close === -1) continue;
     const handler = source.slice(open, close + 1);
     const guard = handler.match(/if\(([A-Za-z_$][\w$]*)\.current!==([A-Za-z_$][\w$]*)\.currentTarget\)return;/u);
     const scroll = handler.match(/let\{scrollTop:[A-Za-z_$][\w$]*\}=([A-Za-z_$][\w$]*)\.currentTarget;/u);
+    // Official 26.1209 renamed the scroll-driven reveal suppression flag from
+    // `revealCanceledByScroll` to `skipRepeatReveal`; the handler still has to
+    // set it for this to be the nav scroll container.
     if (guard?.[1] !== props[2] || guard[2] !== props[3] || scroll?.[1] !== props[3] ||
-        !/\.revealCanceledByScroll=!0/u.test(handler)) continue;
+        !/\.skipRepeatReveal=!0/u.test(handler)) continue;
     const style = props[1] ?? null;
     const styleStart = style == null ? -1 : anchor.index + props.index + props[0].indexOf(",style:");
     const styleEnd = style == null ? -1 : styleStart + ",style:".length + style.length;

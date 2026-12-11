@@ -7,7 +7,7 @@ const { countBindingUses } = require("./unified.js");
 const MARKER = "/* linux-native-applications */";
 // The rspack main process initializes the fetch handler's metadata service with
 // an inline factory expression in a class field.
-const FACTORY_BODY = String.raw`(?<patched>\/\* linux-native-applications \*\/if\("linux"===process\.platform\)return codexLinuxNativeApplications\(\);)?(?<original>if\("darwin"===process\.platform\|\|"win32"===process\.platform\)return\{getByBundleId:async (?<id>[\w$]+)=>await [\w$]+\(\k<id>\)\?\?await (?:\(0,[\w$.]+\)|[\w$.]+)\(\k<id>\),list:[\w$.]+,getIcon:async\(\{appPath:(?<app>[\w$]+),size:(?<size>[\w$]+)\}\)=>"medium"===\k<size>\?\{iconSmall:null,iconMedium:await [\w$]+\(\k<app>\)\}:\{iconSmall:await [\w$]+\(\k<app>\)\}\})`;
+const FACTORY_BODY = String.raw`(?<patched>\/\* linux-native-applications \*\/if\("linux"===process\.platform\)return codexLinuxNativeApplications\(\);)?(?<original>if\("darwin"===process\.platform\|\|"win32"===process\.platform\)return\{getByBundleId:async (?<id>[\w$]+)=>await (?:\(0,[\w$.]+\)|[\w$.]+)\(\k<id>\)\?\?await (?:\(0,[\w$.]+\)|[\w$.]+)\(\k<id>\),list:[\w$.]+,getIcon:async\(\{appPath:(?<app>[\w$]+),size:(?<size>[\w$]+)\}\)=>"medium"===\k<size>\?\{iconSmall:null,iconMedium:await [\w$]+\(\k<app>\)\}:\{iconSmall:await [\w$]+\(\k<app>\)\}\})`;
 const LEGACY_FACTORY = new RegExp(`nativeApplications=\\(function\\(\\)\\{${FACTORY_BODY}\\}\\)\\(\\)`, "g");
 const DESKTOP_FACTORY = new RegExp(`(?<variable>[\\w$]+)=function\\(\\)\\{${FACTORY_BODY}\\}\\(\\)`, "g");
 // Chunk files are CommonJS modules, so the injected runtime uses Node's require.

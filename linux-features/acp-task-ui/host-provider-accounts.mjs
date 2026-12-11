@@ -1,9 +1,12 @@
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveSystemExecutable } from './host-system-runtime.mjs';
+import { MCODE_CREDENTIAL_ERRORS, readMcodeCredential } from './host-mcode-credential.mjs';
+import { mcodeInstallPaths } from './host-mcode-runtime.mjs';
 
 const run = promisify(execFile);
 const outputLimit = 128 * 1024;
@@ -226,10 +229,99 @@ async function checkGrokUsage(resolve, execute) {
   }
 }
 
-export async function checkProviderUsage(kind, { resolve = resolveSystemExecutable, execute = run } = {}) {
+// MiniMax Code's published account client uses the global signed-in account's
+// personal workspace group to query Token Plan quota. This is account data,
+// so there is no ACP session, model prompt, or credential renewal here.
+const mcodeHash = (value) => createHash('md5').update(value).digest('hex');
+
+function mcodeAccountRequest(pathname, key, userId, payload) {
+  const url = new URL(pathname, 'https://agent.minimax.io');
+  const now = Date.now();
+  const timestamp = String(Math.floor(now / 1000));
+  url.search = new URLSearchParams({ device_platform: 'mcode', biz_id: '3', app_id: '3001',
+    version_code: '22201', unix: String(now), timezone_offset: String(-60 * new Date(now).getTimezoneOffset()),
+    sys_language: 'en', lang: 'en', device_id: '0', os_name: process.platform, browser_name: 'mcode',
+    user_id: userId, client: 'mcode' }).toString();
+  const body = payload === undefined ? undefined : JSON.stringify(payload);
+  // Public client attribution constants from MiniMax's account protocol.
+  return [url, { method: body === undefined ? 'GET' : 'POST', body, headers: {
+    Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'MiniMaxCode',
+    Authorization: `Bearer ${key}`,
+    yy: mcodeHash(`${encodeURIComponent(url.pathname + url.search)}_${body ?? '{}'}${mcodeHash(String(now))}ooui`),
+    'x-timestamp': timestamp, 'x-signature': mcodeHash(`${timestamp}I*7Cf%WZ#S&%1RlZJ&C2${body ?? ''}`),
+  } }];
+}
+
+async function readMcodeAccountResponse(request, url, options, signal) {
+  const response = await request(url, { ...options, signal, redirect: 'error' });
+  if (response.status === 401 || response.status === 403) throw Error('mcode-sign-in');
+  if (!response.ok || !response.body) throw Error('mcode-usage-unavailable');
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of response.body) {
+    bytes += chunk.byteLength;
+    if (bytes > outputLimit) throw Error('mcode-usage-unavailable');
+    chunks.push(chunk);
+  }
+  const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (value?.statusInfo?.code === 1_000_048) throw Error('mcode-sign-in');
+  if (!value || (value.statusInfo?.code ?? 0) !== 0 || (value.base_resp?.status_code ?? 0) !== 0)
+    throw Error('mcode-usage-unavailable');
+  return value;
+}
+
+function parseMcodeUsage(value) {
+  const allowance = Array.isArray(value.model_remains) ? value.model_remains[0] : null;
+  if (!allowance) return [];
+  return [['interval', '5-hour', 'end_time'], ['weekly', 'Weekly', 'weekly_end_time']].flatMap(([window, label, reset]) => {
+    const field = `current_${window}`;
+    if (allowance[`${field}_status`] === 3) return [];
+    const direct = allowance[`${field}_remaining_percent`];
+    const count = allowance[`${field}_usage_count`];
+    const total = allowance[`${field}_total_count`];
+    // MiniMax's legacy usage_count denotes remaining allowance.
+    const remaining = safePercent(direct) ? direct : Number.isFinite(count) && Number.isFinite(total) && total > 0
+      ? 100 * count / total : null;
+    return safePercent(remaining) ? [{ label, usedPercent: 100 - remaining, resetAt: resetDate(allowance[reset]) }] : [];
+  });
+}
+
+async function checkMcodeUsage(request, readCredential) {
+  try {
+    const { key } = await readCredential();
+    const signal = AbortSignal.timeout(10_000);
+    const query = (url, options) => readMcodeAccountResponse(request, url, options, signal);
+    const identity = await query(...mcodeAccountRequest('/v1/api/user/info', key, '0'));
+    const user = identity.data?.userInfo ?? identity.data?.user_info ?? identity.userInfo ?? identity.user_info;
+    const userId = user?.realUserID ?? user?.real_user_id;
+    if (typeof userId !== 'string' || !userId.trim()) throw Error('mcode-usage-unavailable');
+    const account = await query(...mcodeAccountRequest('/matrix/api/v1/user/get_user_extra_info', key, userId, {}));
+    const workspaces = account.workspaces ?? account.data?.workspaces;
+    const personal = Array.isArray(workspaces) ? workspaces.find(workspace => workspace?.workspace_type === 0) : null;
+    const group = personal?.op_group_id ?? personal?.data?.op_group_id;
+    if (typeof group !== 'string' || !/^[\w-]{1,128}$/.test(group))
+      return { ok: false, error: 'Could not verify the personal MiniMax Code Token Plan for this sign-in.' };
+    const allowance = await query('https://platform.minimax.io/v1/api/openplatform/coding_plan/remains', {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${key}`, 'X-Group-Id': group },
+    });
+    const limits = parseMcodeUsage(allowance);
+    return limits.length ? { ok: true, json: { limits, checkedAt: new Date().toISOString(), accountScope: 'desktop-cli' } } :
+      { ok: false, error: 'MiniMax Code returned no metered Token Plan limits.' };
+  } catch (error) {
+    if (error?.code === MCODE_CREDENTIAL_ERRORS.expired)
+      return { ok: false, error: 'Refresh the MiniMax Code session, then check again.' };
+    if (error?.code === 'ENOENT' || error?.code === MCODE_CREDENTIAL_ERRORS.unavailable || error?.message === 'mcode-sign-in')
+      return { ok: false, error: 'Sign in to MiniMax Code with a global account, then check again.' };
+    return { ok: false, error: 'Could not read usage limits from the MiniMax Code sign-in on this desktop.' };
+  }
+}
+
+export async function checkProviderUsage(kind, { resolve = resolveSystemExecutable, execute = run, request = fetch,
+  readMcodeDesktopCredential = () => readMcodeCredential(mcodeInstallPaths()) } = {}) {
   if (kind === 'claude-code') return checkClaudeUsage(resolve, execute);
   if (kind === 'muse') return checkMuseUsage(resolve, execute);
   if (kind === 'grok-build') return checkGrokUsage(resolve, execute);
+  if (kind === 'mcode') return checkMcodeUsage(request, readMcodeDesktopCredential);
   if (kind !== 'agy') return { ok: false, error: 'Usage limits are unavailable for this agent.' };
   try {
     const cli = await resolve('agy');

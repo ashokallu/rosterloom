@@ -19,52 +19,11 @@ const MEMBER = "[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*";
 // derived structurally: the minified identifiers around them have been renamed
 // by every upstream release so far, while the surrounding shapes have not.
 
-// --- main bundle: automation tool response helper ---------------------------
-const RESPONSE_HELPER_PATTERN = new RegExp(
-  `text:(${ID})==null\\?\`Rendered automation card in the app\\.\`:` +
-    "\\1\\.mode===`create`\\?`Created automation in the app\\.`:" +
-    "\\1\\.mode===`update`\\?`Updated automation in the app\\.`:" +
-    "\\1\\.deleteStatus===`not_found`\\?`Automation already does not exist in the app\\.`:" +
-    "`Deleted automation in the app\\.`",
-  "g",
-);
-
-// --- main bundle: unhandled-mode fall-through, pinned to the failure helper
-// that upstream declares immediately after the tool handler closes. Anchoring
-// both keeps the injected reader at the handler's own scope, where the store
-// namespace is visible and not shadowed by the handler's own parameters.
-const TOOL_FALLTHROUGH_PATTERN = new RegExp(
-  `return\\{response:(${ID})\\(\\)\\}\\}function (${ID})\\((${ID})\\)\\{` +
-    "return\\{response:\\{contentItems:\\[\\{type:`inputText`,text:\\3\\}\\],success:!1\\}\\}\\}",
-  "g",
-);
-
-// --- main bundle: the handler's validated-arguments identifier -------------
-const TOOL_ARGUMENTS_PATTERN = new RegExp(`if\\((${ID})\\.mode===\`delete\`\\)\\{`, "g");
-
-// --- current bundle style -------------------------------------------------
-// Upstream changed its minifier conventions after 26.915: strings are
-// double-quoted, comparisons put the constant first, and null checks are
-// inverted. Each contract below is the current-bundle spelling of the same
-// shape; a bundle that matches neither spelling is left untouched.
-const RESPONSE_HELPER_PATTERN_QUOTED = new RegExp(
-  `text:null==(${ID})\\?"Rendered automation card in the app\\.":` +
-    '"create"===\\1\\.mode\\?"Created automation in the app\\.":' +
-    '"update"===\\1\\.mode\\?"Updated automation in the app\\.":' +
-    '"not_found"!==\\1\\.deleteStatus\\?"Deleted automation in the app\\.":' +
-    '"Automation already does not exist in the app\\."',
-  "g",
-);
-const TOOL_FALLTHROUGH_PATTERN_QUOTED = new RegExp(
-  `return\\{response:(${ID})\\(\\)\\}\\}function (${ID})\\((${ID})\\)\\{` +
-    'return\\{response:\\{contentItems:\\[\\{type:"inputText",text:\\3\\}\\],success:!1\\}\\}\\}',
-  "g",
-);
-const TOOL_ARGUMENTS_PATTERN_QUOTED = new RegExp(`if\\("delete"===(${ID})\\.mode\\)\\{`, "g");
-// The current handler is an immediately invoked function inside the guarded
+// --- main bundle: automation tool handler ---------------------------------
+// The handler is an immediately invoked function inside the guarded
 // local-automation method. Keep both upstream host and migration guards ahead
 // of the injected view branch.
-const TOOL_INLINE_HEADER_PATTERN_QUOTED = new RegExp(
+const TOOL_INLINE_HEADER_PATTERN = new RegExp(
   `#(${ID})\\((${ID}),(${ID})\\)\\{return"local"!==\\2\\.hostId\\?` +
     'Promise\\.resolve\\(\\{response:\\{success:!1,contentItems:\\[\\{type:"inputText",text:"Automations are only supported for local threads\\."\\}\\]\\}\\}\\):' +
     'this\\.habitatAutomationsService\\?\\.isLocalMigrationActive\\(\\)\\?' +
@@ -72,18 +31,16 @@ const TOOL_INLINE_HEADER_PATTERN_QUOTED = new RegExp(
     `async function\\((${ID}),\\{threadId:(${ID}),argumentsValue:(${ID})\\},(${ID})\\)\\{`,
   "g",
 );
-const TOOL_FAILURE_HELPER_PATTERN_QUOTED = new RegExp(
+const TOOL_ARGUMENTS_PATTERN = new RegExp(`if\\("delete"===(${ID})\\.mode\\)\\{`, "g");
+const TOOL_FAILURE_HELPER_PATTERN = new RegExp(
   `function (${ID})\\((${ID})\\)\\{return\\{response:\\{contentItems:\\[\\{type:"inputText",text:\\2\\}\\],success:!1\\}\\}\\}`,
   "g",
 );
-const STORE_READ_PATTERN_QUOTED = new RegExp(
-  `async\\s*#(${ID})\\((${ID}),(${ID})\\)\\{\\3\\?\\.assertCurrent\\(\\);` +
-    `let\\{item:(${ID}),status:(${ID})\\}=this\\.habitatAutomationsService\\?` +
-    `await this\\.habitatAutomationsService\\.delete\\(\\2\\):` +
-    `\\{item:\\(0,(${ID})\\.(${ID})\\)\\(\\2\\),status:\\(0,(${ID})\\.(${ID})\\)\\(\\2\\)\\},`,
-  "g",
-);
-const STORE_READ_RPC_PATTERN = new RegExp(
+
+// --- main bundle: the store accessor and its public get-by-id --------------
+// Read off the automation service's delete path, which reads the item by id
+// before removing it.
+const STORE_READ_PATTERN = new RegExp(
   `async\\s*#(${ID})\\((${ID}),(${ID})\\)\\{\\3\\?\\.assertCurrent\\(\\);` +
     `let\\{item:(${ID}),status:(${ID})\\}=this\\.habitatAutomationsService\\?` +
     `await this\\.habitatAutomationsService\\.delete\\(\\2\\):` +
@@ -91,23 +48,33 @@ const STORE_READ_RPC_PATTERN = new RegExp(
   "g",
 );
 
-// --- main bundle: the store namespace and its public get-by-id -------------
-// Read off the automation service's delete path, which reads the item by id
-// before removing it and classifies the removal status.
-const STORE_READ_PATTERN = new RegExp(
-  `async#(${ID})\\((${ID}),(${ID})\\)\\{\\3\\?\\.assertCurrent\\(\\);` +
-    `let (${ID})=(${ID})\\.(${ID})\\(\\2\\),(${ID})=\\5\\.(${ID})\\(\\2\\),` +
-    "(" + ID + ")=\\7===`deleted`",
-  "g",
-);
-const STORE_READ_PATTERN_V2 = new RegExp(
-  `async#(${ID})\\((${ID}),(${ID})\\)\\{\\3\\?\\.assertCurrent\\(\\);` +
-    `let\\{item:(${ID}),status:(${ID})\\}=this\\.habitatAutomationsService\\?` +
-    `await this\\.habitatAutomationsService\\.delete\\(\\2\\):` +
-    `\\{item:(${ID})\\.(${ID})\\(\\2\\),status:\\6\\.(${ID})\\(\\2\\)\\},` +
-    `(${ID})=\\5===\\x60deleted\\x60`,
-  "g",
-);
+// --- main bundle: the exported automation tool response builder ------------
+// The create prose changes between releases, so the builder is pinned by its
+// card head and by its delete/update tail rather than by the whole body.
+function responseHeadPattern(exportName) {
+  return new RegExp(
+    `[{,]${escapeRegExp(exportName)}:function\\((${ID})\\)\\{return null==\\1\\?` +
+      '\\{contentItems:\\[\\{type:"inputText",text:"Rendered automation card in the app\\."\\}\\],success:!0\\}:' +
+      '\\{contentItems:\\[\\{type:"inputText",text:',
+    "g",
+  );
+}
+
+function responseTail(value) {
+  return (
+    `"delete"===${value}.mode?"not_found"===${value}.deleteStatus?` +
+    '"Automation already does not exist in the app.":"Deleted automation in the app.":' +
+    '"Updated automation in the app."},'
+  );
+}
+
+function responsePayload(value, wholeResultModes) {
+  const whole = wholeResultModes.map((mode) => `"${mode}"===${value}.mode`).join("||");
+  return (
+    `{type:"inputText",text:JSON.stringify(${whole}?${value}:` +
+    `{automationId:${value}.item.id,mode:${value}.mode,status:${value}.item.status})}],success:!0}}`
+  );
+}
 
 // --- webview asset: structured result schema ------------------------------
 function resultSchemaPattern(patched) {
@@ -309,67 +276,6 @@ function templateReadProjectionPoints(source, patched = false) {
   ];
 }
 
-function templateReadViewPoints(source, patched = false) {
-  const oldStore = uniqueMatch(source, STORE_READ_PATTERN);
-  const newStore = uniqueMatch(source, STORE_READ_PATTERN_V2);
-  if (oldStore != null && newStore != null) return null;
-  const store = oldStore ?? newStore;
-  if (store == null) return null;
-  const args = uniqueMatch(source, TOOL_ARGUMENTS_PATTERN);
-  if (args == null) return null;
-  const response = uniqueMatch(source, RESPONSE_HELPER_PATTERN);
-  const fallthrough = uniqueMatch(source, TOOL_FALLTHROUGH_PATTERN);
-  if (patched) {
-    if (response != null || fallthrough != null) return null;
-  } else if (response == null || fallthrough == null) {
-    return null;
-  }
-
-  const namespace = oldStore != null ? store[5] : store[6];
-  const readById = oldStore != null ? store[6] : store[7];
-  const argumentsVar = args[1];
-
-  const responseVar = patched ? null : response[1];
-  const responseBefore = patched ? null : response[0];
-  const responseAfter = patched
-    ? null
-    : `text:${responseVar}==null?\`Rendered automation card in the app.\`:` +
-      `${responseVar}.mode===\`view\`?${responseVar}.exists===!1?` +
-      "`Automation does not exist in the app.`:`Read automation state from the app.`:" +
-      `${responseVar}.mode===\`create\`?\`Created automation in the app.\`:` +
-      `${responseVar}.mode===\`update\`?\`Updated automation in the app.\`:` +
-      `${responseVar}.deleteStatus===\`not_found\`?\`Automation already does not exist in the app.\`:` +
-      "`Deleted automation in the app.`";
-
-  const fallthroughBefore = patched ? null : fallthrough[0];
-  const responseHelper = patched ? null : fallthrough[1];
-  const failureHelper = patched ? null : fallthrough[2];
-  const failureParam = patched ? null : fallthrough[3];
-  const fallthroughAfter = patched
-    ? null
-    : `if(${argumentsVar}.mode===\`view\`){` +
-      `let ${AUTOMATION_READ_ITEM}=${AUTOMATION_READ_HELPER}(${argumentsVar}.id??\`\`);` +
-      `return{response:${responseHelper}(${AUTOMATION_READ_ITEM}==null?` +
-      `{automationId:${argumentsVar}.id??\`\`,mode:\`view\`,exists:!1,snapshot:null}:` +
-      `{automationId:${AUTOMATION_READ_ITEM}.id??${argumentsVar}.id??\`\`,mode:\`view\`,exists:!0,` +
-      `kind:${AUTOMATION_READ_ITEM}.kind,name:${AUTOMATION_READ_ITEM}.name,` +
-      `status:${AUTOMATION_READ_ITEM}.status,rrule:${AUTOMATION_READ_ITEM}.rrule,` +
-      `hasNextRun:${AUTOMATION_READ_ITEM}.nextRunAt!=null,` +
-      `snapshot:{kind:${AUTOMATION_READ_ITEM}.kind,name:${AUTOMATION_READ_ITEM}.name,` +
-      `rrule:${AUTOMATION_READ_ITEM}.rrule}})}}` +
-      `return{response:${responseHelper}()}}` +
-      `function ${AUTOMATION_READ_HELPER}(e){try{return ${namespace}.${readById}(e)??null}catch{return null}}` +
-      `/*${AUTOMATION_READ_VIEW_MARKER}*/` +
-      `function ${failureHelper}(${failureParam}){` +
-      `return{response:{contentItems:[{type:\`inputText\`,text:${failureParam}}],success:!1}}}`;
-
-  if (patched) return [];
-  return [
-    ["response helper", responseBefore, responseAfter],
-    ["view handler", fallthroughBefore, fallthroughAfter],
-  ];
-}
-
 function quotedReadProjectionPoints(source, patched = false) {
   const schema = uniqueMatch(source, resultSchemaPatternQuoted(patched));
   if (schema == null) return null;
@@ -420,79 +326,16 @@ function quotedReadProjectionPoints(source, patched = false) {
   ];
 }
 
-function quotedReadViewPoints(source, patched = false) {
-  const store = uniqueMatch(source, STORE_READ_PATTERN_QUOTED);
-  if (store == null) return null;
-  const args = uniqueMatch(source, TOOL_ARGUMENTS_PATTERN_QUOTED);
-  if (args == null) return null;
-  const response = uniqueMatch(source, RESPONSE_HELPER_PATTERN_QUOTED);
-  const fallthrough = uniqueMatch(source, TOOL_FALLTHROUGH_PATTERN_QUOTED);
-  if (patched) {
-    if (response != null || fallthrough != null || !source.includes(`/*${AUTOMATION_READ_VIEW_MARKER}*/function `)) return null;
-  } else if (response == null || fallthrough == null) {
-    return null;
-  }
-
-  const namespace = store[6];
-  const readById = store[7];
-  const argumentsVar = args[1];
-
-  const responseVar = patched ? null : response[1];
-  const responseBefore = patched ? null : response[0];
-  const responseAfter = patched
-    ? null
-    : `text:null==${responseVar}?"Rendered automation card in the app.":` +
-      `"view"===${responseVar}.mode?(${responseVar}.exists===!1?` +
-      '"Automation does not exist in the app.":"Read automation state from the app."):' +
-      `"create"===${responseVar}.mode?"Created automation in the app.":` +
-      `"update"===${responseVar}.mode?"Updated automation in the app.":` +
-      `"not_found"!==${responseVar}.deleteStatus?"Deleted automation in the app.":` +
-      '"Automation already does not exist in the app."';
-
-  const fallthroughBefore = patched ? null : fallthrough[0];
-  const responseHelper = patched ? null : fallthrough[1];
-  const failureHelper = patched ? null : fallthrough[2];
-  const failureParam = patched ? null : fallthrough[3];
-  const fallthroughAfter = patched
-    ? null
-    : `if("view"===${argumentsVar}.mode){` +
-      `let ${AUTOMATION_READ_ITEM}=${AUTOMATION_READ_HELPER}(${argumentsVar}.id??"");` +
-      `return{response:${responseHelper}(${AUTOMATION_READ_ITEM}==null?` +
-      `{automationId:${argumentsVar}.id??"",mode:"view",exists:!1,snapshot:null}:` +
-      `{automationId:${AUTOMATION_READ_ITEM}.id??${argumentsVar}.id??"",mode:"view",exists:!0,` +
-      `kind:${AUTOMATION_READ_ITEM}.kind,name:${AUTOMATION_READ_ITEM}.name,` +
-      `status:${AUTOMATION_READ_ITEM}.status,rrule:${AUTOMATION_READ_ITEM}.rrule,` +
-      `hasNextRun:${AUTOMATION_READ_ITEM}.nextRunAt!=null,` +
-      `snapshot:{kind:${AUTOMATION_READ_ITEM}.kind,name:${AUTOMATION_READ_ITEM}.name,` +
-      `rrule:${AUTOMATION_READ_ITEM}.rrule}})}}` +
-      `return{response:${responseHelper}()}}` +
-      `function ${AUTOMATION_READ_HELPER}(e){try{return(0,${namespace}.${readById})(e)??null}catch{return null}}` +
-      `/*${AUTOMATION_READ_VIEW_MARKER}*/` +
-      `function ${failureHelper}(${failureParam}){` +
-      `return{response:{contentItems:[{type:"inputText",text:${failureParam}}],success:!1}}}`;
-
-  if (patched) return [];
-  return [
-    ["response helper", responseBefore, responseAfter],
-    ["view handler", fallthroughBefore, fallthroughAfter],
-  ];
-}
-
-function quotedInlineReadViewPoints(source, patched = false) {
-  const legacyStores = [...source.matchAll(STORE_READ_PATTERN_QUOTED)];
-  const rpcStores = [...source.matchAll(STORE_READ_RPC_PATTERN)];
-  const stores = [...legacyStores, ...rpcStores];
-  const store = stores.length === 1 ? stores[0] : null;
-  const rpc = rpcStores.length === 1;
-  const args = uniqueMatch(source, TOOL_ARGUMENTS_PATTERN_QUOTED);
-  const header = uniqueMatch(source, TOOL_INLINE_HEADER_PATTERN_QUOTED);
-  const failure = uniqueMatch(source, TOOL_FAILURE_HELPER_PATTERN_QUOTED);
+function automationReadViewPoints(source, patched = false) {
+  const store = uniqueMatch(source, STORE_READ_PATTERN);
+  const args = uniqueMatch(source, TOOL_ARGUMENTS_PATTERN);
+  const header = uniqueMatch(source, TOOL_INLINE_HEADER_PATTERN);
+  const failure = uniqueMatch(source, TOOL_FAILURE_HELPER_PATTERN);
   if (store == null || args == null || header == null || failure == null) return null;
 
   const namespace = store[6];
   const readById = store[7];
   const argumentsVar = args[1];
-  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   let enclosingClass = null;
   for (const match of source.matchAll(new RegExp(`\\bclass (${ID}) extends ${MEMBER}\\{`, "g"))) {
     if (match.index > Math.min(store.index, header.index)) break;
@@ -508,14 +351,15 @@ function quotedInlineReadViewPoints(source, patched = false) {
   if (close === -1) return null;
   const body = source.slice(open + 1, close);
   const parse = new RegExp(
-    `^let (${ID})=(${MEMBER})\\.safeParse\\(${escape(header[6])}\\);if\\(!\\1\\.success\\)return (${ID})\\(`,
+    `^let (${ID})=(${ID})\\.(${ID})\\.safeParse\\(${escapeRegExp(header[6])}\\);` +
+      `if\\(!\\1\\.success\\)return ${escapeRegExp(failure[1])}\\(`,
   ).exec(body);
   // The namespace must be inherited from the delete method's module scope.
   // Reject any existing use in the IIFE, including a destructuring binding;
   // after patching it occurs exactly once in our generated helper.
-  const namespaceUses = [...body.matchAll(new RegExp(`(?:^|[^\\w$])${escape(namespace)}(?![\\w$])`, "g"))].length;
+  const namespaceUses = [...body.matchAll(new RegExp(`(?:^|[^\\w$])${escapeRegExp(namespace)}(?![\\w$])`, "g"))].length;
   if (
-    parse == null || parse[3] !== failure[1] ||
+    parse == null ||
     countOccurrences(body, `let ${argumentsVar}=${parse[1]}.data;`) !== 1 ||
     countOccurrences(body, args[0]) !== 1 ||
     ["e", header[2], header[3], header[4], header[5], header[6], header[7], parse[1], argumentsVar].includes(namespace) ||
@@ -523,80 +367,82 @@ function quotedInlineReadViewPoints(source, patched = false) {
   ) return null;
 
   const suffix = new RegExp(
-    `^\\(${escape(header[3])},${escape(header[2])},(${ID})=>\\1 instanceof ${ID}\\?\\1\\.message:null\\)`,
+    `^\\(${escapeRegExp(header[3])},${escapeRegExp(header[2])},(${ID})=>\\1 instanceof ${ID}\\?\\1\\.message:null\\)`,
   ).exec(source.slice(close + 1));
   const methodOpen = source.indexOf("{", header.index);
   if (suffix == null || findMatchingBrace(source, methodOpen) !== close + 1 + suffix[0].length) return null;
 
-  const endPattern = patched
-    ? new RegExp(`return/\\*${AUTOMATION_READ_VIEW_MARKER}\\*/\\{response:(${ID})\\(\\)\\}$`)
-    : new RegExp(`return\\{response:(${ID})\\(\\)\\}$`);
-  const end = endPattern.exec(body);
+  // The fall-through calls the response builder through the same module
+  // import that provides the argument schema. Prove that import's module owns
+  // both exports before editing the builder.
+  const [, , toolModule, schemaName] = parse;
+  const toolImport = escapeRegExp(toolModule);
+  const marker = patched ? `/\\*${AUTOMATION_READ_VIEW_MARKER}\\*/` : "";
+  const end = new RegExp(`return${marker}\\{response:\\(0,${toolImport}\\.(${ID})\\)\\(\\)\\}$`).exec(body);
   if (end == null) return null;
-  const responseHelper = end[1];
-  const responseHead = uniqueMatch(
-    source,
-    new RegExp(`function ${escape(responseHelper)}\\((${ID})\\)\\{return\\{contentItems:\\[\\{type:"inputText",`, "g"),
-  );
-  if (responseHead == null) return null;
-  const responseVar = responseHead[1];
-  const responseStart = responseHead.index + responseHead[0].length;
-  const responseText = source.slice(responseStart, responseStart + 1600);
-  const createBranch = `"create"===${responseVar}.mode?`;
-  const viewBranch = `"view"===${responseVar}.mode?(${responseVar}.exists===!1?` +
+  const exportName = end[1];
+  const imported = uniqueMatch(source, new RegExp(`(?<![\\w$.])${toolImport}=${ID}\\((\\d+)\\)`, "g"));
+  if (imported == null) return null;
+  const moduleHead = uniqueMatch(source, new RegExp(`[{,]${imported[1]}\\(${ID},${ID},${ID}\\)\\{`, "g"));
+  if (moduleHead == null) return null;
+  const moduleOpen = moduleHead.index + moduleHead[0].length - 1;
+  const moduleClose = findMatchingBrace(source, moduleOpen);
+  const head = uniqueMatch(source, responseHeadPattern(exportName));
+  if (moduleClose === -1 || head == null || head.index < moduleOpen || head.index > moduleClose) return null;
+  const moduleSource = source.slice(moduleOpen, moduleClose);
+  if (!new RegExp(`[{,]${escapeRegExp(schemaName)}:`).test(moduleSource)) return null;
+
+  const value = head[1];
+  const viewText = `"view"===${value}.mode?(!1===${value}.exists?` +
     '"Automation does not exist in the app.":"Read automation state from the app."):';
-  const responsePattern = new RegExp("^" + RESPONSE_HELPER_PATTERN_QUOTED.source.replace(
-    "Created automation in the app\\.", 'Created automation in the app\\.(?: [^"\\r\\n]{1,600})?',
-  ));
-  const unpatchedResponse = patched ? responseText.replace(viewBranch, "") : responseText;
-  const response = responsePattern.exec(unpatchedResponse);
-  if (response == null || response[1] !== responseVar) return null;
-  const responseAfter = response[0].replace(createBranch, () => viewBranch + createBranch);
-  const helper = rpc
-    ? `async function ${AUTOMATION_READ_HELPER}(e){return(await ${namespace}.${readById}.automations.getAutomation(e))??null}`
-    : `function ${AUTOMATION_READ_HELPER}(e){try{return(0,${namespace}.${readById})(e)??null}catch{return null}}`;
-  const read = `${rpc ? "await " : ""}${AUTOMATION_READ_HELPER}(${argumentsVar}.id??"")`;
-  const viewOpen = rpc ? "try{" : "";
-  const viewClose = rpc ? `}catch{return ${failure[1]}("Could not read automation state from the app.")}` : "";
+  const createCondition = `"create"===${value}.mode?`;
+  const headBefore = head[0] + createCondition;
+  const headAfter = head[0] + viewText + createCondition;
+  const tailBefore = responseTail(value) + responsePayload(value, ["delete"]);
+  const tailAfter = responseTail(value) + responsePayload(value, ["delete", "view"]);
+  // Both edits must land inside the one proved builder body.
+  const bodyOpen = source.indexOf("{", head.index + 1);
+  const bodyClose = findMatchingBrace(source, bodyOpen);
+  const builder = source.slice(head.index, bodyClose + 1);
+  if (bodyClose === -1 || countOccurrences(builder, patched ? tailAfter : tailBefore) !== 1) return null;
+
+  const helper =
+    `async function ${AUTOMATION_READ_HELPER}(e){return(await ${namespace}.${readById}.automations.getAutomation(e))??null}`;
+  const respond = `(0,${toolModule}.${exportName})`;
   const branch =
-    `if("view"===${argumentsVar}.mode){${viewOpen}` +
-    `let ${AUTOMATION_READ_ITEM}=${read};` +
-    `return{response:${responseHelper}(${AUTOMATION_READ_ITEM}==null?` +
+    `if("view"===${argumentsVar}.mode){try{` +
+    `let ${AUTOMATION_READ_ITEM}=await ${AUTOMATION_READ_HELPER}(${argumentsVar}.id??"");` +
+    `return{response:${respond}(${AUTOMATION_READ_ITEM}==null?` +
     `{automationId:${argumentsVar}.id??"",mode:"view",exists:!1,snapshot:null}:` +
     `{automationId:${AUTOMATION_READ_ITEM}.id??${argumentsVar}.id??"",mode:"view",exists:!0,` +
     `kind:${AUTOMATION_READ_ITEM}.kind,name:${AUTOMATION_READ_ITEM}.name,` +
     `status:${AUTOMATION_READ_ITEM}.status,rrule:${AUTOMATION_READ_ITEM}.rrule,` +
     `hasNextRun:${AUTOMATION_READ_ITEM}.nextRunAt!=null,` +
     `snapshot:{kind:${AUTOMATION_READ_ITEM}.kind,name:${AUTOMATION_READ_ITEM}.name,` +
-    `rrule:${AUTOMATION_READ_ITEM}.rrule}})}${viewClose}}`;
-  const fallthroughBefore = `return{response:${responseHelper}()}}${suffix[0]}`;
-  const fallthroughAfter = `${helper}${branch}return/*${AUTOMATION_READ_VIEW_MARKER}*/{response:${responseHelper}()}}${suffix[0]}`;
+    `rrule:${AUTOMATION_READ_ITEM}.rrule}})}` +
+    `}catch{return ${failure[1]}("Could not read automation state from the app.")}}`;
+  const fallthroughBefore = `return{response:${respond}()}}${suffix[0]}`;
+  const fallthroughAfter =
+    `${helper}${branch}return/*${AUTOMATION_READ_VIEW_MARKER}*/{response:${respond}()}}${suffix[0]}`;
 
   if (patched) {
-    if (countOccurrences(source, responseAfter) !== 1 ||
-        !source.startsWith(responseAfter, responseStart) ||
+    if (countOccurrences(source, headAfter) !== 1 ||
+        countOccurrences(source, tailAfter) !== 1 ||
         countOccurrences(source, fallthroughAfter) !== 1) return null;
     return [];
   }
   return [
-    ["response helper", response[0], responseAfter],
-    ["inline view handler", fallthroughBefore, fallthroughAfter],
+    ["response text", headBefore, headAfter],
+    ["response payload", tailBefore, tailAfter],
+    ["view handler", fallthroughBefore, fallthroughAfter],
   ];
 }
 
 const READ_PROJECTION_STYLES = [templateReadProjectionPoints, quotedReadProjectionPoints];
-const READ_VIEW_STYLES = [templateReadViewPoints, quotedReadViewPoints, quotedInlineReadViewPoints];
+
 
 function automationReadProjectionPoints(source, patched = false) {
   for (const style of READ_PROJECTION_STYLES) {
-    const points = style(source, patched);
-    if (points != null) return points;
-  }
-  return null;
-}
-
-function automationReadViewPoints(source, patched = false) {
-  for (const style of READ_VIEW_STYLES) {
     const points = style(source, patched);
     if (points != null) return points;
   }

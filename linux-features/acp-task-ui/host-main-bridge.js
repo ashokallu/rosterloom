@@ -14,9 +14,9 @@ function recordStrategy(group, strategy) {
 //      the upstream source-map comment cannot swallow it. It lazily imports
 //      the staged `host-runtime.mjs` from
 //      `<appDir>/.codex-linux/features/acp-task-ui/` and memoizes the router.
-//   2. ACP requests are connected to the host's webview fetch route. Older
-//      bundles use a handler map; current bundles dispatch fetch messages
-//      through the view-message handler.
+//   2. ACP routes are registered on the shared Linux host request bridge in
+//      the signed window message handler, which forwards the owning handler
+//      to the router.
 //
 // Every handler answers with an error when the loader is absent, so a partial
 // or drifted patch can never look like a working bridge.
@@ -30,12 +30,13 @@ const RUNTIME_MODULE = "host-runtime.mjs";
 const COUNCIL_DEFAULTS_MODULE = "host-council-defaults.mjs";
 const CONNECTION_SHAPE_MODULE = "connection-shape.js";
 
-// Anchor: the host request handler map already exposed to the renderer. It is
-// the same entry point `agent-workspace` uses, so drift here is shared and
-// loud rather than silent.
-const HANDLER_MAP_ANCHOR = '"set-remote-wsl-connections-enabled":async({enabled:';
-const FETCH_ROUTE_MARKER = "/*codex-linux-acp-fetch-route*/";
-const FETCH_HELPER_MARKER = "async function codexLinuxAcpFetch(";
+const {
+  applyHostBridge,
+  hostRouteRegistrationSource: registerHostRoutesSource,
+} = require("../../scripts/patches/lib/rspack-host-bridge.js");
+
+// Turn history is read through the app server owner instead of the router.
+const TURN_HISTORY_GLOBAL = "__codexLinuxAcpTurnHistoryRouteV1";
 
 // Bridge action -> host request route.
 const ROUTES = Object.freeze({
@@ -723,25 +724,6 @@ return result;
 `;
 }
 
-// One-line handler entries. Each refuses on its own when the loader is absent
-// rather than throwing into the host request dispatcher.
-function hostRouteEntriesSource() {
-  return Object.entries(ROUTES)
-    .map(([action, route]) => {
-      const refusal = `{ok:!1,error:"the ACP child-task host bridge is not installed"}`;
-      if (action === "turnHistory") {
-        return `"${route}":async(__codexAcpParams)=>({ok:!1,error:"Turn history is unavailable on this host bridge"})`;
-      }
-      return (
-        `"${route}":async(__codexAcpParams)=>` +
-        `typeof globalThis.${ROUTE_GLOBAL}==="function"` +
-        `?globalThis.${ROUTE_GLOBAL}(${JSON.stringify(action)},__codexAcpParams??{})` +
-        `:${refusal}`
-      );
-    })
-    .join(",");
-}
-
 // The app server owns turn order. Request only bounded turn metadata; never
 // fetch message bodies just to populate the ACP activity filters.
 async function readAcpTurnHistory(owner, params) {
@@ -785,48 +767,25 @@ async function readAcpTurnHistory(owner, params) {
   }
 }
 
-// Since 26.1029 the host forwards webview fetches instead of exposing the
-// old handler map. Answer only our routes and leave other fetches untouched.
-function hostFetchSource() {
-  const actions = Object.fromEntries(Object.entries(ROUTES).map(([action, route]) => [route, action]));
-  return `var codexLinuxAcpReadTurnHistory=${readAcpTurnHistory.toString()};${FETCH_HELPER_MARKER}request,reply,owner){` +
-    `let actions=${JSON.stringify(actions)},url=request?.url,prefix="vscode://codex/";` +
-    `if(typeof url!=="string"||!url.startsWith(prefix))return!1;` +
-    `let route=url.slice(prefix.length);if(!Object.prototype.hasOwnProperty.call(actions,route))return!1;` +
-    `try{let body=request.body,params=typeof body==="string"&&body.length?JSON.parse(body):body??{};` +
-    `let result=actions[route]==="turnHistory"?await codexLinuxAcpReadTurnHistory(owner,params):typeof globalThis.${ROUTE_GLOBAL}==="function"?await globalThis.${ROUTE_GLOBAL}(actions[route],params,owner):{ok:!1,error:"the ACP child-task host bridge is not installed"};` +
-    `reply({type:"fetch-response",responseType:"success",requestId:request.requestId,status:200,headers:{"content-type":"application/json"},bodyJsonString:JSON.stringify(result??null)})}` +
-    `catch(error){reply({type:"fetch-response",responseType:"error",requestId:request.requestId,status:500,error:error instanceof Error?error.message:String(error)})}return!0}`;
-}
-
-function findHostFetchClause(source) {
-  const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
-  const forwards = [...source.matchAll(/await this\.fetchWrapper\.handleRequest\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\);break;case"cancel-fetch":/g)];
-  if (forwards.length !== 1) return null;
-  const [forward] = forwards, [, webContents, request] = forward;
-  const caseIndex = source.lastIndexOf('case"fetch":', forward.index);
-  if (caseIndex < 0) return null;
-  const between = source.slice(caseIndex + 'case"fetch":'.length, forward.index);
-  if (between && !between.startsWith("/*codex-linux-")) return null;
-  const owners = [...source.slice(0, caseIndex).matchAll(/class [A-Za-z_$][\w$]*(?: extends [A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)?\{/g)]
-    .map(match => match.index + match[0].length - 1)
-    .filter(open => {
-      const fields = source.slice(open, open + 1000).split(/[(=]/, 1)[0];
-      return ["fetchWrapper;", "globalState;", "chunkedMessageSender;"].every(field => fields.includes(field));
-    });
-  if (owners.length !== 1 || findMatchingBrace(source, owners[0]) < forward.index ||
-      source.lastIndexOf(`async handleMessage(${webContents},${request}){`, caseIndex) < owners[0]) return null;
-  return { index: caseIndex + 'case"fetch":'.length, webContents, request };
+// One registration statement for the shared Linux host request bridge. The
+// dispatcher reads the registry at request time and forwards the owning
+// message handler to the router.
+function hostRouteRegistrationSource() {
+  const routes = Object.fromEntries(Object.entries(ROUTES).map(([action, route]) => [route,
+    action === "turnHistory" ? { global: TURN_HISTORY_GLOBAL, action } : { global: ROUTE_GLOBAL, action }]));
+  return `\n;var codexLinuxAcpReadTurnHistory=${readAcpTurnHistory.toString()};` +
+    `\n;globalThis.${TURN_HISTORY_GLOBAL}=async function(action,params,owner){return await codexLinuxAcpReadTurnHistory(owner,params)};` +
+    registerHostRoutesSource(routes);
 }
 
 function applyAcpHostMainBridgePatch(source) {
   if (source.indexOf(HOST_MARKER) !== -1) {
-    const mapComplete = Object.values(ROUTES).every(
-      (route) => countOccurrences(source, `"${route}":async(__codexAcpParams)=>`) === 1,
-    );
-    const fetchComplete = countOccurrences(source, FETCH_ROUTE_MARKER) === 1 &&
-      countOccurrences(source, FETCH_HELPER_MARKER) === 1 && source.includes(hostFetchSource());
-    if (countOccurrences(source, HOST_MARKER) !== 1 || (!mapComplete && !fetchComplete)) {
+    // The registered routes are reachable only through a complete shared host
+    // bridge (message-route case plus dispatcher), so verify that too.
+    const complete = countOccurrences(source, HOST_MARKER) === 1 &&
+      source.includes(hostLoaderSource()) && source.includes(hostRouteRegistrationSource()) &&
+      applyHostBridge(source) === source;
+    if (!complete) {
       recordStrategy("acp-task-host-main-bridge", "none");
       warn("Existing ACP child-task host bridge is incomplete");
     } else {
@@ -834,60 +793,22 @@ function applyAcpHostMainBridgePatch(source) {
     }
     return source;
   }
-  if (source.includes(FETCH_ROUTE_MARKER) || source.includes(FETCH_HELPER_MARKER)) {
+  if (source.includes("codexLinuxAcpReadTurnHistory") || source.includes(TURN_HISTORY_GLOBAL)) {
     recordStrategy("acp-task-host-main-bridge", "none");
     warn("Existing ACP child-task host bridge is incomplete");
     return source;
   }
-  if (countOccurrences(source, HANDLER_MAP_ANCHOR) === 0) {
-    const clause = findHostFetchClause(source);
-    if (!clause) {
-      recordStrategy("acp-task-host-main-bridge", "none");
-      warn("Could not isolate the host request fetch route");
-      return source;
-    }
-    const route = `${FETCH_ROUTE_MARKER}if(await codexLinuxAcpFetch(${clause.request},` +
-      `message=>this.chunkedMessageSender.sendInlineMessageForView(${clause.webContents},message),this))break;`;
-    const patched = source.slice(0, clause.index) + route + source.slice(clause.index) +
-      "\n" + hostFetchSource() + hostLoaderSource();
-    recordStrategy("acp-task-host-main-bridge", "upstream");
-    return patched;
-  }
-  if (countOccurrences(source, HANDLER_MAP_ANCHOR) !== 1) {
+  const bridged = applyHostBridge(source);
+  if (bridged === null) {
     recordStrategy("acp-task-host-main-bridge", "none");
-    warn("Could not isolate the host request handler map");
+    warn("Could not isolate the host request message route");
     return source;
   }
-  for (const route of Object.values(ROUTES)) {
-    if (source.indexOf(`"${route}"`) !== -1) {
-      recordStrategy("acp-task-host-main-bridge", "none");
-      warn(`Host request route '${route}' already exists upstream`);
-      return source;
-    }
-  }
-
-  const patched =
-    // Function replacer: the spliced source is inserted verbatim and can
-    // never be reinterpreted as a `$` replacement pattern.
-    source.replace(HANDLER_MAP_ANCHOR, () => `${hostRouteEntriesSource()},${HANDLER_MAP_ANCHOR}`) +
-    hostLoaderSource();
-
-  if (countOccurrences(patched, HANDLER_MAP_ANCHOR) !== 1) {
-    recordStrategy("acp-task-host-main-bridge", "none");
-    warn("ACP child-task host bridge patch disturbed the handler map anchor");
-    return source;
-  }
-  if (countOccurrences(patched, HOST_MARKER) !== 1) {
+  const patched = bridged + hostLoaderSource() + hostRouteRegistrationSource();
+  if (countOccurrences(patched, HOST_MARKER) !== 1 || !patched.includes(hostRouteRegistrationSource())) {
     recordStrategy("acp-task-host-main-bridge", "none");
     warn("Could not verify the ACP child-task host bridge result");
     return source;
-  }
-  for (const route of Object.values(ROUTES)) {
-    if (countOccurrences(patched, `"${route}":async(__codexAcpParams)=>`) !== 1) {
-      recordStrategy("acp-task-host-main-bridge", "none");
-      warn(`Could not verify the '${route}' host request route`);
-      return source;
-    }
   }
   recordStrategy("acp-task-host-main-bridge", "upstream");
   return patched;
@@ -909,14 +830,13 @@ module.exports = {
   ROUTE_GLOBAL,
   ROUTE_PREFIX,
   ROUTES,
-  HANDLER_MAP_ANCHOR,
   FEATURE_DIR_ENV,
   STAGED_FEATURE_RELATIVE_DIR,
   RUNTIME_MODULE,
   COUNCIL_DEFAULTS_MODULE,
   hostLoaderSource,
   createLoadWitness,
-  hostRouteEntriesSource,
+  hostRouteRegistrationSource,
   readAcpTurnHistory,
   applyAcpHostMainBridgePatch,
   descriptors,

@@ -14,16 +14,20 @@ const TRAY_COUNT_ANCHOR =
 const TRAY_USAGE_RETURN_BOUNDARY = ";return[";
 const TRAY_ACTIVITY_MARKER = "codexLinuxTrayActivityPatchV1";
 const TRAY_COUNT_MENU_MARKER = "codexLinuxTrayCountMenuPatchV1";
-// The signed tray handler dispatches on the message type with a switch
-// (through 26.911) or an if (official 26.915). Its body is identical in both
-// forms and only that body is rewritten, so accept either dispatch and keep
-// requiring the exact single-message handler.
+// The signed 26.1209 main process no longer routes tray threads through a
+// `tray-menu-threads-changed` message on the tray manager. The native tray
+// manager now updates its thread lists through `setThreads(message)`, and the
+// renderer badge request arrives through the `setBadgeCount` entry of the
+// window message handler map. Only those two bodies are rewritten, so keep
+// requiring exactly one current form of each.
 const TRAY_ACTIVITY_HANDLER_ANCHOR =
-  /async handleMessage\(([A-Za-z_$][\w$]*)\)\{(?:switch\(\1\.type\)\{case`tray-menu-threads-changed`:|if\((?:\1\.type===`tray-menu-threads-changed`|"tray-menu-threads-changed"===\1\.type)\)\{)this\.trayMenuThreads=\1\.trayMenuThreads,this\.refreshMenu\(\);return\}\}/g;
+  /setThreads\(([A-Za-z_$][\w$]*)\)\{this\.trayMenuThreads=\1\.trayMenuThreads,this\.refreshMenu\(\)\}/g;
+const PATCHED_ACTIVITY_HANDLER_ANCHOR =
+  /setThreads\(([A-Za-z_$][\w$]*)\)\{this\.trayMenuThreads=\1\.trayMenuThreads,codexLinuxTrayActivityUpdate\(this,\1\),this\.refreshMenu\(\)\}/g;
 const OFFICIAL_BADGE_HANDLER =
-  /case(?:`electron-set-badge-count`|"electron-set-badge-count"):this\.windowManager\.setAppBadgeCount\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\.count\);break/g;
+  /setBadgeCount:([A-Za-z_$][\w$]*)=>\{this\.windowManager\.setAppBadgeCount\(([A-Za-z_$][\w$]*),\1\.count\)\}/g;
 const LINUX_ACTIVE_BADGE_HANDLER =
-  /case(?:`electron-set-badge-count`|"electron-set-badge-count"):process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\.count\);break/g;
+  /setBadgeCount:([A-Za-z_$][\w$]*)=>\{process\.platform!==`linux`&&this\.windowManager\.setAppBadgeCount\(([A-Za-z_$][\w$]*),\1\.count\)\}/g;
 
 const codexLinuxTrayActivityStates = new WeakMap();
 
@@ -179,9 +183,8 @@ function trayActivityMainContract(source) {
   const markerCount = source.split(TRAY_ACTIVITY_MARKER).length - 1;
   TRAY_ACTIVITY_HANDLER_ANCHOR.lastIndex = 0;
   const currentHandlers = [...source.matchAll(TRAY_ACTIVITY_HANDLER_ANCHOR)].length;
-  const patchedHandlers = (
-    source.match(/codexLinuxTrayActivityUpdate\(this,[A-Za-z_$][\w$]*\),this\.refreshMenu\(\)/g) ?? []
-  ).length;
+  PATCHED_ACTIVITY_HANDLER_ANCHOR.lastIndex = 0;
+  const patchedHandlers = [...source.matchAll(PATCHED_ACTIVITY_HANDLER_ANCHOR)].length;
   OFFICIAL_BADGE_HANDLER.lastIndex = 0;
   LINUX_ACTIVE_BADGE_HANDLER.lastIndex = 0;
   const currentBadges = [...source.matchAll(OFFICIAL_BADGE_HANDLER)].length;

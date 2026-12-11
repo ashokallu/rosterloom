@@ -48,6 +48,9 @@ function currentServiceFixture() {
   const start = service.indexOf("function remote(");
   const end = service.indexOf("globalThis.exposed=", start);
   return (service.slice(0, start) + service.slice(end))
+    // The signed module imports the host message bus and no longer sends the badge through it.
+    .replace('t0={O1:globalThis.bridge}', 't0=n("host")')
+    .replace('"electron-set-badge-count",{count:0}', '"view-focused",{}')
     .replace('let turn=(a,i)=>{var s,r,o;if(r=a,o=i,o?.originator==="blocked"||r.hasPendingContinuation||f())',
       'function hard(a,i){return!!i?.blocked||!!a.hasPendingContinuation||f()}' +
       'function quiet(e){if("DONT_NOTIFY"===e.automationNotificationDecision)return null;return e.lastAgentMessage}' +
@@ -76,6 +79,9 @@ test("current shared turn guard preserves suppression and permits focused alerts
   assert.deepEqual(events.map(event => event.name), ["codex-linux-task-outcome"]);
   assert.equal(events[0].payload.conversationId, turn.conversationId);
   for (const drift of [source + source, source + '/* has_unread_turn */',
+    source.replace('t0=n("host")', 't0={O1:globalThis.bridge}'),
+    source.replace('"view-focused",{}', '"view-focused",{});other.O1.dispatchMessage("view-focused",{}'),
+    source.replace('t0.O1.dispatchMessage(', 't0.O2.dispatchMessage('),
     source.replace('!!a.hasPendingContinuation', '!!a.other'),
     source.replace('if(hard(a,i))', 'if(hard(a,other))')]) {
     assert.equal(patchService(drift, "n"), null);
@@ -85,7 +91,7 @@ test("current shared turn guard preserves suppression and permits focused alerts
 function evaluate(body) {
   const events = [];
   const context = { bridge: { dispatchMessage: (name, payload) => events.push({ name, payload }) },
-    hK() {}, n: () => ({ d: options => options }) };
+    hK() {}, n: id => id === "host" ? { O1: context.bridge } : { d: options => options } };
   vm.runInNewContext(`(function(n)${body})(n)`, context);
   return { context, events };
 }

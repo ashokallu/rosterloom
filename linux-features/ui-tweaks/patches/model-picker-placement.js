@@ -153,20 +153,26 @@ const EXPLICIT_SIDE_APPLIED = new RegExp(
   `(?<target>${JS_IDENT})=/\\*${OVERLAY_PRECEDENCE_MARKER}\\*/(?<explicit>${JS_IDENT})\\?\\?(?<overlay>${JS_IDENT})\\?\\?(?<measured>${JS_IDENT})\\?\\.side`,
   "g",
 );
+// Official 26.1209 ships two copies of the dropdown owner. One measures the
+// gap through an imported helper and double-quoted literals, the other through
+// a directly bound helper and template literals, so the call shape and the
+// literal quoting are both part of the contract.
 const OVERLAY_OFFSET_CURRENT = new RegExp(
-  `(?<callee>\\(\\d+,${JS_IDENT}\\.[A-Za-z_$][\\w$]*\\))` +
-    `\\((?<trigger>${JS_IDENT}),(?<overlay>${JS_IDENT})\\?\\?(?<explicit>${JS_IDENT})\\?\\?"bottom",`,
+  `(?<callee>(?:\\(\\d+,${JS_IDENT}\\.[A-Za-z_$][\\w$]*\\)|${JS_IDENT}))` +
+    `\\((?<trigger>${JS_IDENT}),(?<overlay>${JS_IDENT})\\?\\?(?<explicit>${JS_IDENT})\\?\\?` +
+    `(?<fallback>"bottom"|\`bottom\`),`,
   "g",
 );
 const OVERLAY_OFFSET_APPLIED = new RegExp(
-  `(?<callee>\\(\\d+,${JS_IDENT}\\.[A-Za-z_$][\\w$]*\\))` +
-    `\\((?<trigger>${JS_IDENT}),/\\*${OVERLAY_PRECEDENCE_MARKER}\\*/(?<explicit>${JS_IDENT})\\?\\?(?<overlay>${JS_IDENT})\\?\\?"bottom",`,
+  `(?<callee>(?:\\(\\d+,${JS_IDENT}\\.[A-Za-z_$][\\w$]*\\)|${JS_IDENT}))` +
+    `\\((?<trigger>${JS_IDENT}),/\\*${OVERLAY_PRECEDENCE_MARKER}\\*/(?<explicit>${JS_IDENT})\\?\\?(?<overlay>${JS_IDENT})\\?\\?` +
+    `(?<fallback>"bottom"|\`bottom\`),`,
   "g",
 );
 
-// The precedence owner exists exactly once in the design-system bundle. A
-// bundle that carries the patcher's marker but not the complete owner
-// contract was only partially rewritten and must not be treated as ours.
+// The precedence owner exists exactly once per design-system bundle. A bundle
+// that carries the patcher's marker but not the complete owner contract was
+// only partially rewritten and must not be treated as ours.
 function overlayPrecedenceState(source) {
   const current = [...source.matchAll(EXPLICIT_SIDE_CURRENT)];
   const applied = [...source.matchAll(EXPLICIT_SIDE_APPLIED)];
@@ -241,7 +247,7 @@ function applyOverlayPrecedencePatch(source, context = {}) {
       {
         start: state.offset.index,
         end: state.offset.index + state.offset[0].length,
-        text: `${offset.callee}(${offset.trigger},/*${OVERLAY_PRECEDENCE_MARKER}*/${offset.explicit}??${offset.overlay}??"bottom",`,
+        text: `${offset.callee}(${offset.trigger},/*${OVERLAY_PRECEDENCE_MARKER}*/${offset.explicit}??${offset.overlay}??${offset.fallback},`,
       },
     ].sort((left, right) => right.start - left.start);
     let patched = source;
@@ -396,9 +402,9 @@ const descriptors = [
     phase: "webview-asset",
     order: 20_798.6,
     ciPolicy: "optional",
-    // The design system lives in one shared bundle and carries one copy of the
-    // side-resolution contract. Patch it there and fail closed on a bundle
-    // whose contract is ambiguous or partially patched.
+    // The design system ships one copy of the side-resolution contract per
+    // bundle that carries the dropdown owner. Patch each of them and fail
+    // closed on a bundle whose contract is ambiguous or partially patched.
     pattern: /\.js$/,
     assetNeedles: ["data-dropdown-overlay-side", "?.side??"],
     assetMatch: (source) => hasOverlayPrecedenceOwner(source),

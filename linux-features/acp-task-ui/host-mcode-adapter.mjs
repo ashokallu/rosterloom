@@ -10,6 +10,7 @@ import { MCODE_CLI_VERSION, mcodeTrustedHostDataDir } from './host-mcode-runtime
 import { usageTokensFromObservation } from './host-usage-tokens.mjs';
 import { isTrustedHostSelection } from './host-trusted-host-access.mjs';
 import { MCODE_XIAOMI_MODEL_IDS } from './host-mcode-xiaomi.mjs';
+import { createSessionEffortSetter } from './host-agent-config.mjs';
 
 const MCODE_PROVIDER = 'mcode-official';
 const RUNTIME_DIGEST = /^[a-f0-9]{64}$/u;
@@ -86,10 +87,13 @@ const selector = (job, id) => {
 const selected = (job, id, value) => selector(job, id)?.currentValue === value;
 export function mcodeModelValue(value, xiaomiProfile = null) {
   if (typeof value !== 'string') return null;
-  const match = /^m:minimax:([A-Za-z0-9][A-Za-z0-9._-]{0,127}):v:[A-Za-z0-9._-]*$/u.exec(value);
+  // Mcode 0.8.3 switched the model selector from encoded keys to model IDs.
+  const match = /^minimax\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(?:#[A-Za-z0-9._-]{1,128})?$/u.exec(value) ??
+    /^m:minimax:([A-Za-z0-9][A-Za-z0-9._-]{0,127}):v:[A-Za-z0-9._-]*$/u.exec(value);
   if (match) return `minimax/${match[1]}`;
   if (!xiaomiProfile) return null;
-  const custom = /^m:custom_provider%3A([a-z0-9-]+):([a-z0-9.-]+):v:[A-Za-z0-9._-]*$/u.exec(value);
+  const custom = /^custom_provider:([a-z0-9-]+)\/([a-z0-9.-]+)(?:#[A-Za-z0-9._-]{1,128})?$/u.exec(value) ??
+    /^m:custom_provider%3A([a-z0-9-]+):([a-z0-9.-]+):v:[A-Za-z0-9._-]*$/u.exec(value);
   return custom && custom[1] === xiaomiProfile.id && xiaomiProfile.models.includes(custom[2])
     ? `xiaomi-token-plan-sgp/${custom[2]}` : null;
 }
@@ -164,6 +168,15 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
   // left no detached descendants. Retain that obligation across drain calls.
   const unconfirmedHostChildren = new Set();
   let catalog = null, closing = false;
+  const setWireSessionEffort = createSessionEffortSetter(sessions, session => ({
+    id: session.supportsEffort ? 'thinkingEffort' : null, defaultValue: session.selection.effortId,
+  }));
+  function setSessionEffort(params) {
+    const session = sessions.get(params.childId);
+    const idle = () => !closing && !session?.active && !session?.cancelling;
+    if (!idle()) return { outcome: 'not-idle' };
+    return setWireSessionEffort({ ...params, authorize: () => idle() && params.authorize() });
+  }
   async function proof(fresh = true) {
     const p = await runtime.verifyRuntime({ fresh });
     if (!p.eligible) throw Error('Mcode runtime is unavailable');
@@ -365,7 +378,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       const byModel = new Map();
       for (const option of models.options) {
         const id = mcodeModelValue(option.value, p.xiaomiProfile);
-        if (id && (!byModel.has(id) || option.value.endsWith(':thinking'))) byModel.set(id, option);
+        if (id && (!byModel.has(id) || /[:#]thinking$/.test(option.value))) byModel.set(id, option);
       }
       const modelOptions = [];
       for (const [id, option] of byModel) {
@@ -483,6 +496,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
         // A host session's accounting lives in the owner's own store, which
         // holds every session the owner has run.
         sharedUsageHome: session.sharedUsageHome === true });
+      session.supportsEffort = chosen.supportsEffort;
       sessions.set(childId, session);
       const usageArtifact = mcodeUsageLocator(session, job.sessionId);
       return { sessionId: job.sessionId, jobId: job.jobId, connectionId: session.connectionId,
@@ -569,6 +583,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
         // A host session's accounting lives in the owner's own store, which
         // holds every session the owner has run.
         sharedUsageHome: session.sharedUsageHome === true });
+      session.supportsEffort = chosen.supportsEffort;
       sessions.set(childId, session);
       const usageArtifact = mcodeUsageLocator(session, job.sessionId);
       return { sessionId: job.sessionId, jobId: job.jobId, connectionId: session.connectionId,
@@ -598,8 +613,8 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
         session.assertTargetCurrent?.();
         const current = session.core.observe(jobId);
         const model = catalog.modelOptions.find(x => x.id === session.selection.modelId);
-        if (!selected(current, 'model', model.wireValue) ||
-            (model.supportsEffort && !selected(current, 'thinkingEffort', session.selection.effortId))) throw Error('Mcode selection changed before prompt');
+        if (!model || !selected(current, 'model', model.wireValue) ||
+            (model.supportsEffort && !selected(current, 'thinkingEffort', session.promptEffort?.value ?? session.selection.effortId))) throw Error('Mcode selection changed before prompt');
         if (session.currentCheckoutProof) {
           const { assertCurrentCheckoutPrompt } = await import('./host-project-context.mjs');
           await assertCurrentCheckoutPrompt(session.currentCheckoutProof, verifyCurrentCheckout);
@@ -625,7 +640,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
           if (closing || session.cancelling) throw Error('Mcode prompt retired before invocation');
           if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
           session.promptActive = true; session.promptStarted = true;
-          terminal = await session.core.prompt(jobId, text);
+          terminal = await session.core.prompt(jobId, text, { expectedEffort: session.promptEffort });
         } finally { session.promptActive = false; await session.endPrompt(promptScope); }
         const originalTerminalJson = JSON.stringify(terminal);
         session.transport.onLocalWrite?.(null); await Promise.all(writes);
@@ -785,6 +800,6 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       if (targetMode === 'current-branch' && path.isAbsolute(checkoutWriterProof?.checkoutPath ?? '')) return { target: checkoutWriterProof.checkoutPath };
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('Mcode target mode is unsupported');
       return { target: '/workspace' };
-    }, createSession, resumeSession, sendMessage, cancel, shutdown, liveUsage,
+    }, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown, liveUsage,
   });
 }

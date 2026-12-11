@@ -6,10 +6,14 @@ const vm = require("node:vm");
 
 const patch = require("./patch.js").descriptors.find(({ id }) => id === "sidebar-new-chat");
 
+// Reduced model of the current signed sidebar New chat routes. Official 26.1209
+// hands the target resolver the sidebar mode and the start callbacks instead of
+// the projectless-chat capability query, so the resolver call opens with
+// `sidebarMode`.
 const sidebar = [
   'const label = {id:"sidebarElectron.workNewChatNavLink"};',
   'function component(c){let send,handle;',
-  'c[0]!==store?(send=target=>{let select=null==target;(0,dispatch.run)(store,{canStartProjectlessChat:true,selectChat:select,target})},c[0]=store,c[1]=send):send=c[1];let open=(0,hooks.stable)(send);' +
+  'c[0]!==store?(send=target=>{let select=null==target;(0,dispatch.run)(store,{sidebarMode:mode,selectChat:select,target})},c[0]=store,c[1]=send):send=c[1];let open=(0,hooks.stable)(send);' +
     'c[2]!==open?(handle=()=>{"chat"!==mode||(0,support.available)(store)?open():(0,support.openChat)(store,preview)},c[2]=open,c[3]=handle):handle=c[3];let press=(0,hooks.stable)(handle);',
   'const item = {animatedIcon:"sidebar-new-chat",excludeFromNavigation:!0,icon:icons.chat,isActive:active,label:title,onClick:press,interactiveTrailing:trailing};',
   'return {click:event=>item.onClick(event),shortcut:()=>press(),project:()=>send(project)}}',

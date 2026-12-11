@@ -8,7 +8,7 @@ const {
   listWebviewScriptAssets,
 } = require("../../scripts/patches/lib/assets.js");
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
-const { escapeRegExp } = require("../../scripts/patches/lib/minified-js.js");
+const { escapeRegExp, findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
 const { patchBreaksJavaScriptSyntax } = require("../../scripts/patches/lib/javascript-syntax.js");
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 const { buildTaskListViewModule } = require("./task-view.js");
@@ -323,6 +323,12 @@ function splitTopLevel(text) {
   return parts;
 }
 
+// The current package keeps the conversation creation function and the submit
+// handler in one module. The handler's startWithoutFirstTurn guard names the
+// creation function, the handler awaits it once with every creation argument,
+// and the creation function owns the afterConversationCreated callback. The
+// draft transfer rides as one more creation argument and runs after the
+// original callback only for a local conversation.
 function patchDraftReminderFirstSend(source, requestSpec) {
   const candidates = rspackModules(source).filter(mod => mod.body.includes("handleSubmitLocal:async(") &&
     mod.body.includes("startWithoutFirstTurn") && mod.body.includes("artifactChatSubmitDiagnostics:"));
@@ -345,18 +351,10 @@ function patchDraftReminderFirstSend(source, requestSpec) {
       body.includes(hostRequest);
     return complete ? source : null;
   }
-  // Bind the snapshot to the native new-chat submit arm. Other callers of
-  // the creation function (including native retries and the no-first-turn
-  // early return) carry no new snapshot. The early return names the creation
-  // function directly (26.1201) or through the submit context (26.1204).
-  const entries = [
-    ...[...body.matchAll(/if\(([\w$]+)\.startWithoutFirstTurn\)return ([\w$]+)\(\1\.backgroundThread\?\.clientThreadId/g)].map(m => m[2]),
-    ...[...body.matchAll(/if\(([\w$]+)\.context\.startWithoutFirstTurn\)return ([\w$]+)=\1\.context,[\w$]+=\1\.featureOverrides,([\w$]+)\(\2\.backgroundThread\?\.clientThreadId/g)].map(m => m[3]),
-  ];
+  const entries = [...body.matchAll(/if\(([\w$]+)\.context\.startWithoutFirstTurn\)return ([\w$]+)=\1\.context,([\w$]+)=\1\.featureOverrides,([\w$]+)\(/g)]
+    .map(match => match[4]);
   if (entries.length !== 1) return null;
   const entry = escapeRegExp(entries[0]);
-  // The parameter list may destructure option objects with defaults, so it is
-  // scanned to its closing parenthesis instead of matched by a brace-free regex.
   const headStarts = [...body.matchAll(new RegExp("(?<![\\w$])" + entry + "=async\\(", "g"))];
   if (headStarts.length !== 1) return null;
   const paramsOpen = headStarts[0].index + headStarts[0][0].length - 1;
@@ -364,19 +362,28 @@ function patchDraftReminderFirstSend(source, requestSpec) {
   if (paramsClose < 0 || body.slice(paramsClose, paramsClose + 4) !== ")=>{") return null;
   const creationParams = body.slice(paramsOpen + 1, paramsClose);
   const from = paramsClose + 4;
-  const submitHead = /handleSubmitLocal:async\([^()]+\)=>\{/.exec(body.slice(from));
-  if (!submitHead) return null;
-  const submitStart = from + submitHead.index + submitHead[0].length;
-  const submitArms = [...body.slice(submitStart).matchAll(new RegExp(
-    "(?<![\\w$])(?:case void 0:)?[\\w$]+=await " + entry + "\\(([\\w$]+\\.backgroundThread\\?\\.clientThreadId\\?\\?[^(){}]*?" +
-    ",void 0,\\{isCurrentAccount:[\\w$.]+\\})\\)", "g"))];
-  if (submitArms.length !== 1) return null;
-  const [submitArm, submitArgs] = submitArms[0];
-  // The transfer is appended as one more argument, so the arm must already fill
-  // every creation parameter.
-  if (splitTopLevel(creationParams).length !== splitTopLevel(submitArgs).length) return null;
-  const armAt = submitStart + submitArms[0].index;
-  const creation = body.slice(from, from + submitHead.index);
+  const creationClose = findMatchingBrace(body, from - 1);
+  if (creationClose < 0) return null;
+  // The submit handler destructures an options object with a default, so its
+  // parameter list is scanned to its closing parenthesis.
+  const submitHeads = [...body.matchAll(/handleSubmitLocal:async\(/g)];
+  if (submitHeads.length !== 1 || submitHeads[0].index < from) return null;
+  const submitParamsOpen = submitHeads[0].index + submitHeads[0][0].length - 1;
+  const submitParamsClose = matchingParenthesis(body, submitParamsOpen);
+  if (submitParamsClose < 0 || body.slice(submitParamsClose, submitParamsClose + 4) !== ")=>{") return null;
+  const submitStart = submitParamsClose + 4;
+  // The arm must already fill every creation parameter and pass the account
+  // assertion in its trailing options object.
+  const arms = [...body.slice(submitStart).matchAll(new RegExp("(?<![\\w$])[\\w$]+=await " + entry + "\\(", "g"))];
+  if (arms.length !== 1) return null;
+  const armOpen = submitStart + arms[0].index + arms[0][0].length - 1;
+  const armClose = matchingParenthesis(body, armOpen);
+  if (armClose < 0) return null;
+  const submitArgs = splitTopLevel(body.slice(armOpen + 1, armClose));
+  if (submitArgs.length !== splitTopLevel(creationParams).length ||
+      submitArgs[submitArgs.length - 2] !== "void 0" ||
+      !/^\{isCurrentAccount:[\w$.]+(?:,[^{}]*)?\}$/.test(submitArgs[submitArgs.length - 1])) return null;
+  const creation = body.slice(from, creationClose);
   const callbacks = [...creation.matchAll(/artifactChatSubmitDiagnostics:[\w$]+\.artifactChatSubmitDiagnostics,afterConversationCreated:(null==[\w$]+\|\|null==[\w$]+\?void 0:[\w$]+=>\{[^{}]+,([\w$]+)\.threadCreationHostId\)\)\}),onMessageAdded:/g)];
   if (callbacks.length !== 1) return null;
   const [anchor, callback, destination] = callbacks[0];
@@ -386,9 +393,8 @@ function patchDraftReminderFirstSend(source, requestSpec) {
     "await codexDraftReminderTransfer(threadId," + hostRequest + ")}:(" + callback + "))";
   const patched = body.slice(0, from - 4) + ",codexDraftReminderTransfer)=>{" + DRAFT_HANDOFF_MARKER +
     body.slice(from, target) + anchor.replace(callback, chained) +
-    body.slice(target + anchor.length, submitStart) + capture + body.slice(submitStart, armAt) +
-    submitArm.slice(0, -1) + ",codexDraftReminderTransfer)" +
-    body.slice(armAt + submitArm.length);
+    body.slice(target + anchor.length, submitStart) + capture + body.slice(submitStart, armOpen) +
+    body.slice(armOpen, armClose) + ",codexDraftReminderTransfer)" + body.slice(armClose + 1);
   return source.slice(0, start) + patched + source.slice(end);
 }
 

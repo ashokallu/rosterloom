@@ -6,7 +6,7 @@ import { assertSandboxRootExcludesHome, resolveSystemExecutable, systemFileDiges
 import { systemCodexAdapterTreeDigest } from './host-codex-system.mjs';
 
 export const PI_TESTED_ADAPTER_VERSION = '0.0.36';
-export const PI_TESTED_CLI_VERSION = '1.9.0';
+export const PI_TESTED_CLI_VERSION = '1.9.1';
 
 export function systemPiIdentityDigest(system) {
   if (!system || typeof system !== 'object') throw TypeError('Pi system identity is required');

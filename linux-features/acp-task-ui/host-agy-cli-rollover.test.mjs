@@ -148,6 +148,7 @@ async function fixture(t, { updateAnchor = 'c'.repeat(64) } = {}) {
   };
   const child = async childId => (await service.codexRead({ ...source(`read-${++calls}`), childId })).json.child;
   return { root, command, routes, install, register, send, replied, child, launches: () => launches,
+    refresh: () => service.codexRefreshAgentModels({ ...source(`refresh-${++calls}`), kind: 'agy' }),
     stage: descriptor => { pending = descriptor; },
     unverifiable: result => { unverifiable = result; },
     duringRefresh: hook => { duringRefresh = hook; },
@@ -196,6 +197,11 @@ test('a live AGY session continues on its own process after an in-place CLI upda
 test('a new AGY launch follows a verified in-place CLI update under the same grant', { skip: !linux }, async t => {
   const f = await fixture(t);
   f.stage(await f.install('two'));
+  const refreshed = await f.refresh();
+  assert.equal(refreshed.ok, true, refreshed.error);
+  assert.equal(refreshed.json.nextAction, 'ready');
+  assert.equal(refreshed.json.selections[0].runtimeChanged, true);
+  assert.equal(f.launches(), 0);
   for (let attempt = 0; attempt < 2; attempt++) {
     const sent = await f.send();
     assert.equal(sent.ok, true, sent.error);
@@ -207,6 +213,10 @@ test('a new AGY launch follows a verified in-place CLI update under the same gra
 test('a trusted route without an update anchor requires a fresh grant after runtime drift', { skip: !linux }, async t => {
   const f = await fixture(t, { updateAnchor: null });
   f.stage(await f.install('two'));
+  const refreshed = await f.refresh();
+  assert.equal(refreshed.ok, true, refreshed.error);
+  assert.equal(refreshed.json.nextAction, 'trusted-host-route-unavailable');
+  assert.equal(refreshed.json.grantMatches, false);
   const refused = await f.send();
   assert.equal(refused.ok, false);
   assert.match(refused.error, /runtime changed.*refresh the agent selection/u);

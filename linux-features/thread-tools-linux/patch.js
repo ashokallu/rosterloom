@@ -95,7 +95,10 @@ function isRegisteredGroupArray(source, spreadIndex) {
   const refs = [...usage.matchAll(new RegExp(`(?<![\\w$.])${escapeIdent(name)}(?![\\w$])`, "g"))].length;
   const pushes = [...usage.matchAll(new RegExp(`(?<![\\w$.])${escapeIdent(name)}\\.push\\(`, "g"))].length;
   const tools = [...usage.matchAll(new RegExp(`(?<![\\w$.])tools:${escapeIdent(name)}(?=[,}])`, "g"))];
-  if (pushes > 2 || tools.length !== 1 || refs !== 1 + pushes + tools.length) return false;
+  // Every reference must be the declaration, a `.push(...)` call or the `tools`
+  // option; the current package appends four conditional entries before it
+  // registers the array, so the exact accounting proves the binding on its own.
+  if (tools.length !== 1 || refs !== 1 + pushes + tools.length) return false;
   const toolsAt = fnOpen + 1 + tools[0].index;
   let objOpen = -1;
   for (let i = toolsAt - 1; i > fnOpen && objOpen < 0; i -= 1) {

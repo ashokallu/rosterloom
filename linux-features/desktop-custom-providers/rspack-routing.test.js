@@ -10,12 +10,13 @@ const { SESSION_CACHE_PROVIDERS } = require("./session-cache-profiles.js");
 const example = require("./desktop-model-providers.example.json");
 
 const source = 'export const __rspack_esm_id=1;export const __webpack_modules__={' +
-  'A(e,t,n){class Client{constructor(host){this.hostId=host;this.dispatchMessage={}}getHostId(){return this.hostId}' +
-  'async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");return"config/read"===e?this.sendConfigReadRequest(t,n):this.enqueueRequest(e,t,n)}' +
-  'sendAppServerExtensionRequest(...[e,t,n]){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");if("thread/start"===e){let r={...t.request,daybreakProgramPropagationEnrolled:t.daybreakProgramPropagationEnrolled};return this.enqueueRequest(e,r,n)}return this.enqueueRequest(e,t,n)}' +
+  'A(e,t,n){var L={};class Client{constructor(host){this.hostId=host;this.transport={}}getHostId(){return this.hostId}' +
+  'async sendRequest(e,t,n,r){if(null==this.transport)throw Error("AppServerRequestClient is missing a message dispatcher");let i=n??L;return"config/read"===e&&null==r?this.sendConfigReadRequest(t,i):this.enqueueRequest(e,t,i)}' +
+  'async sendAppServerExtensionRequest(...[e,t,n]){if(null==this.transport)throw Error("AppServerRequestClient is missing a message dispatcher");if("turn/addUserMessage"!==e){let{request:r,...i}=t;return this.enqueueRequest(e,{...r,...i},n??L)}return this.enqueueRequest(e,t,n)}' +
   'async sendConfigReadRequest(){return {config:{},origins:{}}}enqueueRequest(e,t){return {method:e,params:t}}}n.d(t,{Client:()=>Client})},' +
-  'B(e,t,n){var iH=n("prefs");class Prewarm{constructor(host){this.params={requestClient:{hostId:host},prewarmedThreadManager:{hasPrewarmedThread:()=>!1}}}getRequestedThreadHistoryMode(){return "default"}' +
-  'prewarmConversation(e,t){let n=this.getRequestedThreadHistoryMode("default");if(this.params.prewarmedThreadManager.hasPrewarmedThread(e.cwd,e.workspaceRoots,e.serviceName,n))return t[Symbol.dispose]?.(),Promise.resolve(null);return Promise.resolve("upstream")}}' +
+  'B(e,t,n){var iH=n("prefs");class Prewarm{constructor(host){this.params={hostId:host,prewarmedThreadManager:{getPrewarmedThreadPromise:()=>Promise.resolve({response:"upstream"}),prewarmCloudThread:()=>Promise.resolve("upstream")}}}getRequestedThreadHistoryMode(){return "default"}' +
+  'async prewarmConversation(e,t,r){let s=async()=>({...e,personality:await r()}),i="local"===this.params.hostId&&"project"===e.workspaceKind?s:await s(),a=this.getRequestedThreadHistoryMode("default"),o=this.params.prewarmedThreadManager,l=o.getPrewarmedThreadPromise(e.cwd,a);if(null!=l)return(await l)?.response??null;return null}' +
+  'prewarmCloudConversation(e,t,r){let s=this.getRequestedThreadHistoryMode("default");return this.params.prewarmedThreadManager.prewarmCloudThread(e.cwd,s,r,t)}}' +
   'function preferences(e){let i=null;function noop(){}return {async writeServiceTier(t,a){let s=i,o=(async()=>(await s?.catch(()=>void 0),noop(),e.sendRequest("config/batchWrite",{edits:[{keyPath:null==a?"service_tier":`profiles.${a}.service_tier`,value:t??"default",mergeStrategy:"upsert"}],filePath:null,expectedVersion:null,reloadUserConfig:!0})))();i=o;try{return await o}finally{i===o&&(i=null,noop())}},writeModel:(t,n,r)=>e.sendRequest("config/batchWrite",(0,iH.pd)(t,n,r))}}n.d(t,{Prewarm:()=>Prewarm,preferences:()=>preferences})},' +
   'C(e,t,n){var A=n("apps"),S=n("wrapper");async function home(e){if(A.appServices?.executionPaths!=null)return(0,S.P)(A.appServices.executionPaths.readCodexHome(e));throw Error("Execution paths are unavailable")}n.d(t,{home:()=>home})}};';
 
@@ -60,8 +61,10 @@ test("rspack routing preserves local and remote request and preference behavior"
   const writes = preferences(client);
   assert.equal(await writes.writeModel("model", "high", null), "model-saved");
   assert.equal(await writes.writeServiceTier("priority", null), "tier-saved");
-  assert.equal(await new Prewarm("local").prewarmConversation({}, () => {}), null);
-  assert.equal(await new Prewarm("remote").prewarmConversation({}, () => {}), "upstream");
+  for (const [host, expected] of [["local", null], ["remote", "upstream"]]) {
+    assert.equal(await new Prewarm(host).prewarmConversation({}, () => {}, async () => null), expected);
+    assert.equal(await new Prewarm(host).prewarmCloudConversation({}, () => {}, null), expected);
+  }
   assert.ok(calls.some(call => call[0] === "model"));
   const values = new Map(), storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
   const realRuntime = createDesktopProviderRuntime({ storage, sessionCacheProviders: SESSION_CACHE_PROVIDERS, rpc: async method => method === "codex-home"
@@ -89,21 +92,9 @@ test("rspack routing preserves local and remote request and preference behavior"
   assert.ok(configuredDefault.params.config.model_providers.minimax);
 });
 
-test("rspack routing accepts an already-async extension request method", () => {
-  const upstream = source.replace("sendAppServerExtensionRequest(...[", "async sendAppServerExtensionRequest(...[");
-  const patched = applyRoutingPatch(upstream);
-  assert.notEqual(patched, upstream);
-  assert.doesNotMatch(patched, /async async sendAppServerExtensionRequest/);
-  assert.equal(applyRoutingPatch(patched), patched);
-  assert.doesNotThrow(() => new vm.Script(patched.replaceAll("export const", "const")));
-});
-
-test("rspack routing preserves the newer flattened extension request contract", async () => {
-  const oldMethod = 'sendAppServerExtensionRequest(...[e,t,n]){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");if("thread/start"===e){let r={...t.request,daybreakProgramPropagationEnrolled:t.daybreakProgramPropagationEnrolled};return this.enqueueRequest(e,r,n)}return this.enqueueRequest(e,t,n)}';
-  const newMethod = 'async sendAppServerExtensionRequest(...[e,t,n]){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");if("turn/addUserMessage"!==e){let{request:r,...i}=t;return this.enqueueRequest(e,{...r,...i},n)}return this.enqueueRequest(e,t,n)}';
-  assert.ok(source.includes(oldMethod));
-  const upstream = source.replace(oldMethod, newMethod), patched = applyRoutingPatch(upstream);
-  assert.notEqual(patched, upstream);
+test("rspack routing preserves the flattened extension request contract", async () => {
+  const patched = applyRoutingPatch(source);
+  assert.notEqual(patched, source);
   assert.equal(applyRoutingPatch(patched), patched);
   const context = { window: {}, URL, TextDecoder, Uint8Array, console };
   vm.runInNewContext(patched.replaceAll("export const", "const") + ';globalThis.modules=__webpack_modules__;', context);
@@ -152,10 +143,8 @@ function menuItem(apps, id) {
 }
 
 test("the patched flattened extension client carries the disabled Apps choice for every creation route", async () => {
-  const oldMethod = 'sendAppServerExtensionRequest(...[e,t,n]){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");if("thread/start"===e){let r={...t.request,daybreakProgramPropagationEnrolled:t.daybreakProgramPropagationEnrolled};return this.enqueueRequest(e,r,n)}return this.enqueueRequest(e,t,n)}';
-  const newMethod = 'async sendAppServerExtensionRequest(...[e,t,n]){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");if("turn/addUserMessage"!==e){let{request:r,...i}=t;return this.enqueueRequest(e,{...r,...i},n)}return this.enqueueRequest(e,t,n)}';
-  const upstream = source.replace(oldMethod, newMethod), patched = applyRoutingPatch(upstream);
-  assert.notEqual(patched, upstream);
+  const patched = applyRoutingPatch(source);
+  assert.notEqual(patched, source);
   assert.equal(applyRoutingPatch(patched), patched);
 
   const values = new Map();
@@ -167,7 +156,7 @@ test("the patched flattened extension client carries the disabled Apps choice fo
   const bridge = {
     sendMessageFromView: async payload => {
       queueMicrotask(() => {
-        const reply = { type: "fetch-response", requestId: payload.requestId, responseType: "success",
+        const reply = { type: "codex-linux-host-response", requestId: payload.requestId, responseType: "success",
           bodyJsonString: "null" };
         context.window.onmessage?.({ data: reply });
       });

@@ -62,7 +62,7 @@ function appPageFixture() {
 function featureSyncFixture() {
   return [
     'function sync(){let u=(0,ed.Zj)("2425897452"),m=(0,ed.Zj)("2716206584");',
-    't0.O1.dispatchMessage("electron-desktop-features-changed",{ambientSuggestions:u&&"enabled"===m.status,appshotsEnabled:m})}',
+    '(0,nI.r)(t0.appServices?.desktopApplication?.setFeatures({ambientSuggestions:u&&"enabled"===m.status,appshotsEnabled:m}))}',
   ].join("");
 }
 
@@ -262,7 +262,7 @@ test("main patch rejects incomplete, duplicate, and mixed contracts byte-identic
   const sources = [
     current.replace("ambientSuggestionsStaleTimeMs", "ambientSuggestionStaleTimeMs"),
     // The retired plain feature-state accessor call is no longer accepted.
-    current.replace("computerUse:i}=(0,tq.Ms)();", "computerUse:i}=br();"),
+    current.replace("computerUse:i}=(0,br.Ms)();", "computerUse:i}=br();"),
     current.replace("ambientSuggestionsFeatureDiscovery", "ambientSuggestionFeatureDiscovery"),
     current.replace("computerUseAvailable:i", "computerUseAvailable:n"),
     current.replace("featureDiscoveryEnabled:n", "featureDiscoveryEnabled:i"),

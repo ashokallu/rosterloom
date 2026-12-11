@@ -7,13 +7,16 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const { applyMultiTerminalToolsLinuxAssets, rspackReverseWriteProved } = require("./patch.js");
+const {
+  transportModule, consumerModule, hostMessageEntry, transportChunk,
+} = require("../../tests/fixtures/rspack-ipc-request.cjs");
 const { applyLinuxComputerUseDesktopContextMarkerPatch } = require("../../scripts/patches/impl/computer-use.js");
 const { applyAcpNativeAgentToolsPatch } = require("../acp-task-ui/host-agent-tools.js");
 const { applyNativeToolsPatch: applyTaskListToolsPatch } = require("../live-task-list/native-tools.js");
 
 const base = `export const __webpack_modules__={
-ugrQ(e,t,n){let i="read_thread_terminal";n.d(t,{},{QO:async function(){return{sensitive:{tool:i}}},kq:{name:i,description:"Read the current app terminal output",inputSchema:{}},mI:i})},
-DbKI(e,t,n){let eq=n("ugrQ");let eager=new Set([eq.kq.name]);function tools(){return [0,eq.kq,...[]]}},
+ugrQ(e,t,n){let i="read_thread_terminal";n.d(t,{},{QO:async function(){return{sensitive:{tool:i}}},kq:{name:i,description:"Read the current app terminal output",inputSchema:{}},mI:i,other:{name:"other_tool"}})},
+DbKI(e,t,n){let eq=n("ugrQ");let eager=new Set([eq.other.name]);function tools(){return{tools:[0,eq.kq,...[]],eagerToolNames:eager}}},
 V3rO(e,t,n){n.d(t,{oB:()=>z,Tl:()=>L});let z={},L={};function bind(e,n,t,i,D){let x=e.get(D).get(i),u=i??x?.z,p=F(x,u)?.clientThreadId===n||null==u&&x?.byHost!=null&&null!=H(e.get,t,n);if(e.get(L,n)===t&&p)return;let C={clientThreadId:n,hostId:u};(0,X.run)(e,()=>{!function(e,t,n){let{clientThreadId:r,hostId:i}=n,o=1;e.set(L,r,t)}(e,t,C)})}},
 sa2M(e,t,n){n.d(t,{A:()=>g});function h(e){if(e.length<=16e3)return e;let t=e.slice(-16e3);return e.length<=32e3?t:structuredClone(t)}let g=new class{
 sessionSnapshots;conversationSessions;activeSessionId;sessionIds;tabTitlesBySessionId;cwdBySessionId;attachedSessionIds;
@@ -36,25 +39,23 @@ const inlineExecution = execution.replace(`${namedRunner}r.d(t,{u:()=>i})`,
   `r.d(t,{},{u:${namedRunner.replace("function i(", "function(")}})`);
 
 test("terminal, ACP and task-list tool families compose without changing existing dispatch", t => {
-  const request = 'Req(e,t,n){n.d(t,{post:()=>s});var i=n("fetch");async function s(...e){let[t,n]=e,' +
-    '{params:r,select:i,signal:a,source:l,responsePriority:u}=n??{};return o(t,r,i,a,l,u)}' +
-    'async function o(e,t,n,a,s,o){let l=(await i._n.getInstance().post(`vscode://codex/${e}`,JSON.stringify(t),a,o)).body;return n?n(l):l}}';
   // Current signed claim: guarded tryClaimExecution, cancel closure, wrapper call, then the
   // callback whose head loads the dispatcher through its own chunk and id.
   const claim = 'Claim(e,t,n){async function run(e){if(y?.aborted||null!=d.appServices.dynamicToolCalls&&' +
-    '!await d.appServices.dynamicToolCalls.tryClaimExecution({callId:p.callId,hostId:h,threadId:th,turnId:p.turnId})||y?.aborted)return!1;' +
+    '!await d.appServices.dynamicToolCalls.tryClaimExecution({callId:p.callId,hostId:h,threadId:th,turnId:p.turnId})||y?.aborted)return null;' +
     'let k=async()=>{return!1};return await async function({isCancelled:r},i){return await i()}' +
     '({isCancelled:k},async(t,r)=>{let a;try{({executeDynamicToolCallRequest:a}=await ' +
     'Promise.all([n.e(2)]).then(()=>n("rUmy")))}catch(e){return!1}' +
-    'return!await k()&&a(e,{onToolResult:t,installedBundleVersion:r})})}}';
-  const combinedBase = 'export const __rspack_esm_id=1;export const __rspack_esm_ids=[1];' + base.slice(0, -2) + `,${claim},${request}};`;
-  const combinedExecution = execution.replace('var M=r("ugrQ"),', 'var req=r("Req"),M=r("ugrQ"),')
-    .replace('async function aW({scope:e,serverRequest:t}){let ee,{params:er}=t,',
-      'async function aW({scope:e,serverRequest:t,hostId:H,queryClient:Q,signal:S,transport:Z,callerSource:C="codex"},{onToolResult:O}){let ee,{id:k,params:er}=t,');
+    'return await k()?null:a(e,{onToolResult:t,installedBundleVersion:r})})}}';
+  const combinedBase = 'export const __rspack_esm_id=1;export const __rspack_esm_ids=[1];' + base.slice(0, -2) + `,${claim}};`;
+  const combinedExecution = execution
+    .replace('async function aW({scope:e,serverRequest:t}){let ee,{params:er}=t,{threadId:en,tool:ea}=er;',
+      'async function aW({scope:e,params:er,hostId:H,queryClient:Q,signal:S,transport:Z,callerSource:C="codex"},{onToolResult:O}){let ee,{threadId:en}=er,ea=er.tool;');
   const { root, dir } = fixture(t, combinedBase, combinedExecution);
   assert.equal(applyMultiTerminalToolsLinuxAssets(root).changed, 2);
   const acpResult = applyAcpNativeAgentToolsPatch(root);
-  assert.equal(acpResult.changed, 2, acpResult.reason);
+  // The ACP family also installs the host request bridge on the transport chunk.
+  assert.equal(acpResult.changed, 3, acpResult.reason);
   assert.equal(applyTaskListToolsPatch(root).changed, 2);
   assert.equal(applyMultiTerminalToolsLinuxAssets(root).changed, 0);
   assert.deepEqual(applyAcpNativeAgentToolsPatch(root), { matched: 2, changed: 0 });
@@ -71,6 +72,8 @@ function fixture(t, source = base, executionSource = execution) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "1.abc.js"), source);
   fs.writeFileSync(path.join(dir, "2.def.js"), executionSource);
+  fs.writeFileSync(path.join(dir, "3.ghi.js"), transportChunk(897228, transportModule(), consumerModule()));
+  fs.writeFileSync(path.join(root, "webview", "assets", "entry.js"), hostMessageEntry());
   return { root, dir };
 }
 
@@ -204,7 +207,7 @@ test("Rspack reverse write rejects a write split away from the holder-invoked fu
 });
 
 test("Rspack patch rejects missing or ambiguous top-level terminal exports", t => {
-  for (const altered of [base.replace(",mI:i})", "})"), base.replace(",mI:i})", ",extra:i,mI:i})"),
+  for (const altered of [base.replace(",mI:i,other:", ",other:"), base.replace(",mI:i,other:", ",extra:i,mI:i,other:"),
     base.replace("n.d(t,{},{QO", "other.n.d(t,{},{QO")]) {
     const { root, dir } = fixture(t, altered);
     const result = applyMultiTerminalToolsLinuxAssets(root);

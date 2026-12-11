@@ -9,11 +9,15 @@ const assetNeedles = ["onFreshChatDraftCreated:", "startNewConversation:"];
 // Its guard also covers the case where the router declines the navigation.
 const navigation = /\.prepareNavigation\(\(0,[\w$]+\.[\w$]+\)\("\/"\),[\w$]+\);\([\w$]+\|\|null!=[\w$]+\)&&\(\([\w$]+\?\.\(\),(?=[\w$]+\?\.codexAppMode!=null\)\?)/g;
 
-function apply(source) {
-  if (source.includes(hook)) return source;
-  const matches = [...source.matchAll(navigation)].filter(({ index }) =>
+function navigationMatches(source) {
+  return [...source.matchAll(navigation)].filter(({ index }) =>
     source.slice(Math.max(0, index - 1000), index).includes("onFreshChatDraftCreated:") &&
     source.slice(index, index + 2300).includes("startNewConversation:"));
+}
+
+function apply(source) {
+  if (source.includes(hook)) return source;
+  const matches = navigationMatches(source);
   if (matches.length !== 1) {
     console.warn("WARN: Could not uniquely locate the new conversation navigation - skipping ACP draft reset");
     recordStrategy(id, "none");
@@ -30,7 +34,8 @@ const descriptor = {
   order: 20757,
   ciPolicy: "optional",
   assetNeedles,
-  assetMatch: source => assetNeedles.every(needle => source.includes(needle)),
+  assetMatch: source => assetNeedles.every(needle => source.includes(needle)) &&
+    (source.includes(hook) || navigationMatches(source).length === 1),
   missingDescription: "native new conversation navigation",
   skipDescription: "ACP draft reset on New chat",
   apply,
