@@ -45,6 +45,11 @@ function createDom() {
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
     hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name); }
     removeAttribute(name) { delete this.attributes[name]; }
+    toggleAttribute(name, force = !this.hasAttribute(name)) {
+      if (force) this.setAttribute(name, "");
+      else this.removeAttribute(name);
+      return !!force;
+    }
     addEventListener(name, handler) { this.listeners.set(name, handler); }
     removeEventListener(name, handler) { if (this.listeners.get(name) === handler) this.listeners.delete(name); }
     appendChild(child) {
@@ -643,10 +648,8 @@ test("complete choices place the preview before the controls in one header row",
     "a leading preview shares its row and wraps only when the controls no longer fit");
   assert.match(style.textContent, /@container \(min-width:621px\)\{[^}]*\[data-acp-model-choice-header\]:has\(> \[data-acp-model-choice-summary\]:first-child\)\{display:grid;grid-template-columns:50% minmax\(0,1fr\)/,
     "at desktop widths the preview takes half of the card's content width");
-  assert.match(style.textContent, /\[data-acp-choice-settings-summary\]\{grid-area:2\/1\}/,
-    "settings sit directly below the preview in the same track");
-  assert.match(style.textContent, /\[data-acp-choice-access-workspace\] \+ \[data-acp-choice-settings-summary\]\{width:100%\}/,
-    "settings match the adjacent preview's width");
+  assert.ok(hasAttr("data-acp-choice-settings-summary")(preview.children[1]),
+    "the settings badges share the preview heading row");
   assert.doesNotMatch(style.textContent, /\[data-acp-choice-access-workspace\]\{[^}]*max-width:\d/, "no fixed cap narrows the preview");
 });
 
@@ -717,17 +720,18 @@ test("Antigravity Auth help links each topic and keeps its disclosures and comma
     connect + " --trusted-host", "node scripts/acp/agy-owner-connect.mjs --terminal-login"]);
 });
 
-test("the expanded card hides the collapsed summary through CSS", async () => {
+test("settings badges stay in the preview header, with no second settings panel", async () => {
   const f = fixture();
   await f.settle();
   await selectCodexModel(f, "gpt-fast");
   const primary = cardsIn(f.mount)[0];
   setExpanded(primary, true);
   await f.settle();
-  assert.ok(chip(primary, "fast"), "the summary is built, so collapsing needs no extra render");
+  const preview = find(cardsIn(f.mount)[0], hasAttr("data-acp-choice-access-workspace"));
+  assert.ok(chip(preview, "fast"), "the badge is part of the preview");
   const style = find(f.mount, node => node.tagName === "STYLE");
-  assert.ok(style && style.textContent.includes("[data-acp-choice-card][data-acp-expanded=true] [data-acp-choice-settings-summary]{display:none}"),
-    "the expanded card hides the summary");
+  assert.ok(!style.textContent.includes("[data-acp-choice-settings-summary]{display:none}"), "expanding keeps the badges");
+  assert.ok(!find(f.mount, hasAttr("data-acp-choice-settings-label")));
 });
 
 test("selecting a CLI-listed OpenCode provider checks its exact route and enables its models", async () => {
@@ -2339,4 +2343,275 @@ test("refreshing trusted-host routes reports start and outcome without a second 
   assert.equal(view.refreshStatus().getAttribute("data-acp-refresh-outcome"), "failed");
   assert.match(view.refreshStatus().textContent, /Refresh failed: host went away.*last checked routes/);
   assert.equal(view.refreshButton().disabled, false);
+});
+
+const offersIn = root => findAll(root, hasAttr("data-acp-choice-twin"));
+const offerModes = f => cardsIn(f.mount).map(card => offersIn(card)[0]?.getAttribute("data-acp-choice-twin") ?? null);
+const trustedChecked = card => find(card, node => node.getAttribute?.("data-acp-trusted-host-choice") === "codex-trusted-host").checked === true;
+async function takeOffer(f, index) {
+  const input = find(offersIn(cardsIn(f.mount)[index])[0], node => node.tagName === "INPUT");
+  input.checked = true;
+  input.fire("change");
+  await f.settle();
+}
+
+test("a sandboxed draft offers one matching trusted choice and then stops offering it", async () => {
+  const view = await trustedView(async () => routeInventory());
+  const f = view.f;
+  assert.deepEqual(offerModes(f), ["trusted-full-host"]);
+  assert.equal(trustedChecked(cardsIn(f.mount)[0]), false, "showing the offer selects nothing");
+  await takeOffer(f, 0);
+  const cards = cardsIn(f.mount);
+  assert.equal(cards.length, 2);
+  assert.equal(trustedChecked(cards[0]), false, "the source choice stays sandboxed");
+  assert.equal(trustedChecked(cards[1]), true);
+  assert.equal(f.byFocus("codex-acp:choice:0:model").value, "gpt-fast");
+  assert.equal(f.byFocus("codex-acp:choice:0:effort").value, "high");
+  assert.deepEqual(offerModes(f), [null, null], "neither card offers a duplicate");
+  const live = find(f.mount, hasAttr("data-acp-layout-live"));
+  assert.match(live.textContent, /Added a Trusted full host choice .* Nothing is granted until you Send\./);
+  f.byFocus("codex-acp:choice:1:remove").fire("click");
+  await f.settle();
+  assert.deepEqual(offerModes(f), ["trusted-full-host"], "removing the copy offers it again");
+});
+
+test("a trusted draft offers the sandboxed choice", async () => {
+  const view = await trustedView(async () => routeInventory());
+  view.choose("codex-trusted-host");
+  await view.f.settle();
+  assert.deepEqual(offerModes(view.f), ["sandboxed"]);
+  await takeOffer(view.f, 0);
+  const cards = cardsIn(view.f.mount);
+  assert.equal(trustedChecked(cards[0]), true);
+  assert.equal(trustedChecked(cards[1]), false);
+  assert.deepEqual(offerModes(view.f), [null, null]);
+});
+
+test("several ready routes leave the offered trusted choice unresolved until one is picked", async () => {
+  const second = "codex-trusted-host-2";
+  const view = await trustedView(async () => routeInventory([trustedRoute(), trustedRoute({ routeId: second })]));
+  const f = view.f;
+  await takeOffer(f, 0);
+  const picked = () => findAll(cardsIn(f.mount)[1], node =>
+    node.hasAttribute?.("data-acp-trusted-host-choice") && node.checked === true);
+  assert.equal(picked().length, 0);
+  await assert.rejects(sendGrant(f), /Send did not prepare a grant/);
+  setExpanded(cardsIn(f.mount)[1], true);
+  await f.settle();
+  const route = find(cardsIn(f.mount)[1], node => node.getAttribute?.("data-acp-trusted-host-choice") === second);
+  route.checked = true;
+  route.fire("change");
+  await f.settle();
+  const prepared = JSON.parse(await sendGrant(f));
+  assert.deepEqual(prepared.agentConfigs.map(config => config.accessMode ?? "sandboxed"),
+    ["sandboxed", "trusted-full-host"]);
+});
+
+test("a project subfolder choice and its offered twin both reach Send with their scope", async () => {
+  const v = await projectFolderView([{ canceled: false, path: "/proj/packages/app", kind: "workspace", valid: true }]);
+  await v.mode("read-only");
+  await v.press("data-acp-project-folder-choose");
+  assert.equal(v.shown(), "packages/app");
+  assert.deepEqual(offerModes(v.f), ["sandboxed"], "a finished pick does not hold the offer back");
+  await takeOffer(v.f, 0);
+  const prepared = JSON.parse(await sendGrant(v.f));
+  assert.deepEqual(prepared.agentConfigs.map(config => [config.accessMode ?? "sandboxed", config.projectFolder]),
+    [["trusted-full-host", "packages/app"], ["sandboxed", "packages/app"]]);
+  // Folder scope is not part of a choice's identity. Two choices with one
+  // access mode and target are refused even when their folders differ, so no
+  // offer is made for that pair.
+  setExpanded(cardsIn(v.f.mount)[1], true);
+  await v.f.settle();
+  const scope = () => find(cardsIn(v.f.mount)[1], hasAttr("data-acp-project-folder"));
+  find(scope(), hasAttr("data-acp-project-folder-clear")).fire("click");
+  await v.f.settle();
+  assert.deepEqual(offerModes(v.f), [null, null]);
+  const route = find(cardsIn(v.f.mount)[1], node => node.getAttribute?.("data-acp-trusted-host-choice") === "codex-trusted-host");
+  route.checked = true;
+  route.fire("change");
+  await v.f.settle();
+  await assert.rejects(sendGrant(v.f), /Send did not prepare a grant/);
+  assert.match(v.f.mount.textContent, /repeats an exact model and effort with the same access/);
+});
+
+test("an offered trusted choice reuses the route already picked for its model and effort", async () => {
+  const second = "codex-trusted-host-2";
+  let routes = [trustedRoute(), trustedRoute({ routeId: second })];
+  const f = fixture({ agents: [codexAgent({ capabilities: { isolatedWorktree: true, nativeCurrentBranch: true } })], host: {
+    projectCouncilPresence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example" }),
+    trustedHostRoutes: async () => routeInventory(routes),
+  } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  async function check(index, attribute, value) {
+    setExpanded(cardsIn(f.mount)[index], true);
+    await f.settle();
+    const radio = find(cardsIn(f.mount)[index], node => node.getAttribute?.(attribute) === value);
+    radio.checked = true;
+    radio.fire("change");
+    await f.settle();
+  }
+  await check(0, "data-acp-trusted-host-choice", second);
+  await takeOffer(f, 0);
+  await check(1, "data-acp-writer-target-choice", "isolated-worktree");
+  await takeOffer(f, 1);
+  assert.equal(cardsIn(f.mount).length, 3);
+  const prepared = JSON.parse(await sendGrant(f));
+  assert.deepEqual(prepared.trustedHosts.map(host => host.routeId), [second]);
+});
+
+test("an assigned-folder choice and its offered twin reach Send with the same folder and extra efforts", async () => {
+  let answer;
+  const chosen = { canceled: false, path: "/example/chosen", kind: "workspace", valid: true };
+  const replies = [chosen, new Promise(resolve => { answer = resolve; }), { canceled: true }];
+  const f = fixture({ agents: [codexAgent({ capabilities: { readOnly: true, sessionEffort: true } })], host: {
+    chooseFolder: async () => replies.shift(),
+    projectCouncilPresence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example" }),
+    trustedHostRoutes: async () => routeInventory(),
+  } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-fast", "high");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const reveal = find(cardsIn(f.mount)[0], node => node.textContent === "Show workspace and writes");
+  if (reveal) { reveal.fire("click"); await f.settle(); }
+  const box = find(f.mount, hasAttr("data-acp-assigned-folder"));
+  find(box, hasAttr("data-acp-folder-choose")).fire("click");
+  await f.settle();
+  const extra = find(cardsIn(f.mount)[0], node =>
+    node.getAttribute?.("data-acp-focus")?.endsWith(":allowed-effort:medium"));
+  extra.checked = true;
+  extra.fire("change");
+  await f.settle();
+  assert.deepEqual(offerModes(f), ["trusted-full-host"]);
+  async function chooseAgain() {
+    find(find(f.mount, hasAttr("data-acp-assigned-folder")), hasAttr("data-acp-folder-choose")).fire("click");
+    await f.settle();
+  }
+  await chooseAgain();
+  await takeOffer(f, 0);
+  assert.equal(cardsIn(f.mount).length, 1, "an offer taken while the chooser is open adds nothing");
+  assert.deepEqual(offerModes(f), [null]);
+  answer({ error: "The folder could not be selected." });
+  await f.settle();
+  assert.deepEqual(offerModes(f), [null], "a failed pick is settled on its own card first");
+  await chooseAgain();
+  assert.deepEqual(offerModes(f), ["trusted-full-host"], "canceling keeps the folder already chosen");
+  await takeOffer(f, 0);
+  const prepared = JSON.parse(await sendGrant(f));
+  assert.deepEqual(prepared.agentConfigs.map(config =>
+    [config.accessMode ?? "sandboxed", config.workspace, config.allowedReasoningEfforts]), [
+    ["sandboxed", { path: "/example/chosen", access: "read-only" }, ["medium"]],
+    ["trusted-full-host", { path: "/example/chosen", access: "read-only" }, ["medium"]],
+  ]);
+});
+
+test("no trusted offer without a ready route or room for another choice", async () => {
+  const held = await trustedView(async () => routeInventory([trustedRoute({ launchState: "held", launchReason: "held" })]));
+  assert.deepEqual(offerModes(held.f), [null]);
+  const full = await trustedView(async () => routeInventory());
+  for (let count = 1; count < 10; count += 1) {
+    full.f.byFocus("codex-acp:add-choice").click();
+    await full.f.settle();
+  }
+  assert.equal(cardsIn(full.f.mount).length, 10);
+  assert.equal(offersIn(full.f.mount).length, 0);
+});
+
+test("passive renewal retires an earlier signed-out or expired verdict, and nothing else", async () => {
+  const past = "2000-01-01T00:00:00.000Z", future = "2099-01-01T00:00:00.000Z";
+  let reply;
+  const claude = codexAgent({ kind: "claude-code", label: "Claude Code",
+    credentialExpiry: { expiresAt: past, entries: [] } });
+  const f = fixture({ agents: [claude], host: {
+    openClaudeSignIn: async () => ({ ok: true, json: { opened: true } }),
+    checkClaudeSignIn: async () => reply,
+  } });
+  await f.settle();
+  async function select(checked) {
+    const toggle = find(f.mount, node => node.tagName === "INPUT" && node.value === "claude-code");
+    toggle.checked = checked;
+    toggle.fire("change");
+    await f.settle();
+  }
+  async function repaint(expiresAt) {
+    claude.credentialExpiry = { expiresAt, entries: [] };
+    await select(false);
+    await select(true);
+  }
+  async function press(name) { f.byFocus("claude-code:" + name).fire("click"); await f.settle(); }
+  const phase = () => find(f.mount, hasAttr("data-acp-claude-sign-in-status"))
+    ?.getAttribute("data-acp-claude-sign-in-status") ?? null;
+  await select(true);
+  for (const [json, verdict] of [
+    [{ loggedIn: false }, "signed-out"],
+    [{ loggedIn: true, loginExpiresAt: past }, "expired"],
+  ]) {
+    reply = { ok: true, json };
+    await repaint(past);
+    await press("check-sign-in");
+    await repaint(past);
+    assert.equal(phase(), verdict, "the same deadline proves nothing new");
+    await repaint(future);
+    assert.equal(phase(), null);
+    // A verdict given while the deadline was already ahead outranks it.
+    await press("check-sign-in");
+    await repaint(future);
+    assert.equal(phase(), verdict);
+  }
+  await repaint(past);
+  await press("refresh-sign-in");
+  await repaint(future);
+  assert.equal(phase(), "opened", "a launch request is not retired or promoted");
+  reply = { ok: false };
+  await repaint(past);
+  await press("check-sign-in");
+  await repaint(future);
+  assert.equal(phase(), "check-failed");
+});
+
+test("Refresh sign-in acknowledges at once and only Check sign-in reports an account state", async () => {
+  let openResult, checkResult;
+  const claude = codexAgent({ kind: "claude-code", label: "Claude Code" });
+  const f = fixture({ agents: [claude], host: {
+    openClaudeSignIn: () => new Promise(resolve => { openResult = resolve; }),
+    checkClaudeSignIn: () => new Promise(resolve => { checkResult = resolve; }),
+  } });
+  await f.settle();
+  const toggle = find(f.mount, node => node.tagName === "INPUT" && node.value === "claude-code");
+  toggle.checked = true;
+  toggle.fire("change");
+  await f.settle();
+  const status = () => find(f.mount, hasAttr("data-acp-claude-sign-in-status"));
+  const live = () => find(f.mount, hasAttr("data-acp-layout-live")).textContent;
+  const refresh = () => f.byFocus("claude-code:refresh-sign-in");
+  refresh().fire("click");
+  assert.equal(status().getAttribute("data-acp-claude-sign-in-status"), "opening");
+  assert.equal(refresh().disabled, true);
+  assert.equal(live(), status().textContent);
+  await f.settle();
+  openResult({ ok: true, json: { opened: true } });
+  await f.settle();
+  assert.equal(status().getAttribute("data-acp-claude-sign-in-status"), "opened");
+  assert.match(status().textContent, /Not verified yet/);
+  assert.equal(refresh().disabled, false);
+  refresh().fire("click");
+  await f.settle();
+  openResult({ ok: false, error: "Could not open a terminal. Run claude auth login." });
+  await f.settle();
+  assert.equal(status().getAttribute("data-acp-severity"), "error");
+  assert.equal(live(), "Could not open a terminal. Run claude auth login.");
+  for (const [reply, phase] of [
+    [{ ok: true, json: { loggedIn: true, loginExpiresAt: null } }, "signed-in"],
+    [{ ok: true, json: { loggedIn: true, loginExpiresAt: "2000-01-01T00:00:00.000Z" } }, "expired"],
+    [{ ok: true, json: { loggedIn: false } }, "signed-out"],
+    [{ ok: false }, "check-failed"],
+  ]) {
+    f.byFocus("claude-code:check-sign-in").fire("click");
+    await f.settle();
+    checkResult(reply);
+    await f.settle();
+    assert.equal(status().getAttribute("data-acp-claude-sign-in-status"), phase);
+    assert.equal(live(), status().textContent);
+  }
 });

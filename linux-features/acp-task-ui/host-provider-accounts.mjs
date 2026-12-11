@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { resolveSystemExecutable } from './host-system-runtime.mjs';
+import { resolveSystemExecutable, resolveSystemTerminal } from './host-system-runtime.mjs';
 import { MCODE_CREDENTIAL_ERRORS, readMcodeCredential } from './host-mcode-credential.mjs';
 import { mcodeInstallPaths } from './host-mcode-runtime.mjs';
 
@@ -115,15 +115,33 @@ async function checkClaudeUsage(resolve, execute) {
   }
 }
 
-async function openClaudeTerminal(args, { resolve, launch }) {
+// Overrides that change what a script terminal and its helpers load. The display,
+// session bus, HOME and PATH stay, so the CLI signs in as it normally does.
+const INTERPRETER_OVERRIDE = /^(?:LD_|PYTHON|PERL|RUBY|BASH_FUNC_|(?:BASH_ENV|ENV|SHELLOPTS|BASHOPTS|NODE_OPTIONS|NODE_PATH|GI_TYPELIB_PATH)$)/;
+const terminalEnv = (env) => ({
+  ...Object.fromEntries(Object.entries(env).filter(([name]) => !INTERPRETER_OVERRIDE.test(name))),
+  PYTHONNOUSERSITE: '1',
+});
+
+// Resolves true when the launch request was taken. It cannot observe the
+// terminal window, the browser or the sign-in.
+async function openClaudeTerminal(args, { cli, terminal, env, launch }) {
   try {
-    const [cli, terminal] = await Promise.all([resolve('claude'), resolve('x-terminal-emulator', { trustedSystem: true })]);
     return await new Promise((done) => {
-      const child = launch(terminal, ['-e', cli, ...args], {
-        cwd: os.homedir(), detached: true, stdio: 'ignore',
+      const child = launch(terminal.file, [...terminal.commandArgs, cli, ...args], {
+        cwd: os.homedir(), detached: true, stdio: 'ignore', env: terminalEnv(env),
       });
-      child.once('error', () => done(false));
-      child.once('spawn', () => { child.unref(); done(true); });
+      let launchCheck, settled = false;
+      function finish(requested) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(launchCheck);
+        child.unref();
+        done(requested);
+      }
+      child.on('error', () => finish(false));
+      child.once('exit', (code) => finish(code === 0));
+      child.once('spawn', () => { if (!settled) launchCheck = setTimeout(() => finish(true), 300); });
     });
   } catch {
     return false;
@@ -345,10 +363,14 @@ export async function checkProviderUsage(kind, { resolve = resolveSystemExecutab
   }
 }
 
-export async function openClaudeSignIn({ resolve = resolveSystemExecutable, launch = spawn } = {}) {
-  const opened = await openClaudeTerminal(['auth', 'login'], { resolve, launch });
-  return opened ? { ok: true, json: { opened: true } } :
-    { ok: false, error: 'Could not open a terminal. Run claude auth login.' };
+export async function openClaudeSignIn({ resolve = resolveSystemExecutable,
+  resolveTerminal = resolveSystemTerminal, launch = spawn, env = process.env } = {}) {
+  const manual = (reason) => ({ ok: false, error: `${reason} Run claude auth login in a terminal.` });
+  let cli, terminal;
+  try { cli = await resolve('claude'); } catch { return manual('Claude Code was not found.'); }
+  try { terminal = await resolveTerminal(); } catch { return manual('No supported system terminal was found.'); }
+  return await openClaudeTerminal(['auth', 'login'], { cli, terminal, env, launch }) ?
+    { ok: true, json: { opened: true } } : manual('Could not open a terminal.');
 }
 
 export async function checkClaudeSignIn({ resolve = resolveSystemExecutable, execute = run } = {}) {

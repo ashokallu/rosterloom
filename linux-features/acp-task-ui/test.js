@@ -12493,6 +12493,129 @@ test("renderer bridge keeps current Pi provider names and omits removed login de
   assert.deepEqual(Array.from(row.credentialExpiry.entries, entry => entry.label), ["New.Provider", "Other.Provider"]);
 });
 
+test("an unchanged Claude deadline still repaints at the warning and expired thresholds", async () => {
+  let now = Date.parse("2030-01-01T00:00:00.000Z");
+  const expiresAt = new Date(now + 45 * 60_000).toISOString();
+  const agent = { kind: "claude-code", label: "Claude Code", eligible: true,
+    capabilities: { readOnly: true }, modelOptions: [], credentialExpiry: { expiresAt, reason: null } };
+  const timers = new Map(), calls = [];
+  let repaints = 0;
+  const post = async (route) => {
+    calls.push(route);
+    if (route === ROUTES.eligibleAgents) return { ok: true, json: { agents: [agent], eligibleAgents: [agent] } };
+    if (route === ROUTES.readAgentAuthStatus) return { ok: true, json: { entries: [
+      { kind: "claude-code", credentialExpiry: { expiresAt, reason: null } },
+    ] } };
+    throw new Error("unexpected bridge call");
+  };
+  const source = rendererBridgeSource({ initialEnabledForTests: true, requestAsset: "fake.js", requestExportName: "post" })
+    .replace('import("./fake.js")', "Promise.resolve({post:post})");
+  const context = { post, setTimeout, clearTimeout, setInterval(fn, ms) { timers.set(ms, fn); },
+    Date: class extends Date { static now() { return now; } },
+    Event: class { constructor(type) { this.type = type; } },
+    document: { visibilityState: "visible", dispatchEvent() { repaints += 1; } } };
+  vm.runInNewContext(source, context);
+  const bridge = context.__codexLinuxAcpTaskUiBridge;
+  await bridge.refreshEligibleAgents();
+  async function poll() {
+    repaints = 0; calls.length = 0;
+    timers.get(60_000)();
+    await bridge.refreshAgentAuthStatus();
+    assert.deepEqual(calls, [ROUTES.readAgentAuthStatus], "only the local metadata read");
+    return repaints;
+  }
+  assert.equal(await poll(), 0, "same side of both thresholds");
+  now += 16 * 60_000;
+  assert.equal(await poll(), 1, "entered the warning window");
+  assert.equal(await poll(), 0);
+  now += 60_000;
+  assert.equal(await poll(), 1, "the warning countdown moved");
+  now += 30 * 60_000;
+  assert.equal(await poll(), 1, "expired");
+  assert.equal(await poll(), 0);
+});
+
+test("the focus auth poll follows the ACP switch set in another surface", async () => {
+  const agent = { kind: "claude-code", label: "Claude Code", eligible: true,
+    capabilities: { readOnly: true }, modelOptions: [], credentialExpiry: { expiresAt: null, reason: null } };
+  let enabled = true, revision = 1;
+  const calls = [], listeners = new Map();
+  const post = async (route) => {
+    calls.push(route);
+    if (route === ROUTES.eligibleAgents) return { ok: true, json: { agents: [agent], eligibleAgents: [agent] } };
+    if (route === ROUTES.acpStartupStatus) return { ok: true, json: { enabled, revision, chats: {} } };
+    if (route === ROUTES.readAgentAuthStatus) return { ok: true, json: { entries: [] } };
+    return { ok: false, error: "not used here" };
+  };
+  const source = rendererBridgeSource({ initialEnabledForTests: true, requestAsset: "fake.js", requestExportName: "post" })
+    .replace('import("./fake.js")', "Promise.resolve({post:post})");
+  const context = { post, setTimeout, clearTimeout, setInterval() {},
+    addEventListener(type, listener) { listeners.set(type, listener); } };
+  vm.runInNewContext(source, context);
+  await context.__codexLinuxAcpTaskUiBridge.refreshEligibleAgents();
+  async function focus(next) {
+    enabled = next; revision += 1; calls.length = 0;
+    listeners.get("focus")();
+    for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve));
+    return calls.filter(route => route === ROUTES.acpStartupStatus || route === ROUTES.readAgentAuthStatus);
+  }
+  assert.deepEqual(await focus(false), [ROUTES.acpStartupStatus], "switched off elsewhere: no stale poll");
+  // Switching back on reloads the whole inventory, which carries fresh deadlines.
+  await focus(true);
+  assert.deepEqual(await focus(true), [ROUTES.acpStartupStatus, ROUTES.readAgentAuthStatus],
+    "still on: the local read follows the confirmed state");
+});
+
+test("renderer bridge detects renewed Claude credentials through the passive auth status timer", async () => {
+  const oldExpiry = "2026-01-01T00:00:00.000Z";
+  const renewedExpiry = "2030-01-01T00:00:00.000Z";
+  let expiry = renewedExpiry, delayRead = false, finishRead;
+  const agent = { kind: "claude-code", label: "Claude Code", eligible: true,
+    capabilities: { readOnly: true }, modelOptions: [],
+    credentialExpiry: { expiresAt: oldExpiry, reason: null } };
+  const timers = new Map();
+  const calls = [];
+  const post = async (route) => {
+    calls.push(route);
+    if (route === ROUTES.eligibleAgents) return { ok: true, json: { agents: [agent], eligibleAgents: [agent] } };
+    if (route === ROUTES.readAgentAuthStatus) {
+      const result = { ok: true, json: { entries: [
+        { kind: "claude-code", credentialExpiry: { expiresAt: expiry, reason: null } },
+      ] } };
+      if (!delayRead) return result;
+      delayRead = false;
+      return new Promise(resolve => { finishRead = () => resolve(result); });
+    }
+    if (route === ROUTES.checkClaudeSignIn) return { ok: true, json: { loggedIn: true } };
+    throw new Error("unexpected bridge call");
+  };
+  const source = rendererBridgeSource({ initialEnabledForTests: true, requestAsset: "fake.js", requestExportName: "post" })
+    .replace('import("./fake.js")', "Promise.resolve({post:post})");
+  const context = { post, setTimeout, clearTimeout, setInterval(fn, ms) { timers.set(ms, fn); } };
+  vm.runInNewContext(source, context);
+  const bridge = context.__codexLinuxAcpTaskUiBridge;
+  await bridge.refreshEligibleAgents();
+  assert.equal(bridge.agents[0].credentialExpiry.expiresAt, oldExpiry);
+  calls.length = 0;
+  timers.get(60_000)();
+  await bridge.refreshAgentAuthStatus();
+  assert.deepEqual(calls, [ROUTES.readAgentAuthStatus]);
+  assert.equal(bridge.agents[0].credentialExpiry.expiresAt, renewedExpiry);
+
+  calls.length = 0;
+  delayRead = true;
+  const beforeLogin = bridge.refreshAgentAuthStatus();
+  await new Promise(resolve => setImmediate(resolve));
+  expiry = "2030-01-02T00:00:00.000Z";
+  const check = bridge.checkClaudeSignIn();
+  await new Promise(resolve => setImmediate(resolve));
+  finishRead();
+  await beforeLogin;
+  assert.equal((await check).json.loggedIn, true);
+  assert.deepEqual(calls, [ROUTES.readAgentAuthStatus, ROUTES.checkClaudeSignIn, ROUTES.readAgentAuthStatus]);
+  assert.equal(bridge.agents[0].credentialExpiry.expiresAt, expiry);
+});
+
 test("renderer bridge refreshes an unfinished Pi inventory until its routes settle", async () => {
   const timers = new Map();
   let nextTimer = 0, calls = 0;

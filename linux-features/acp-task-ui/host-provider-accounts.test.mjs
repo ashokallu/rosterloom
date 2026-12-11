@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { checkClaudeSignIn, checkProviderUsage, openClaudeSignIn, parseGrokUsage } from './host-provider-accounts.mjs';
+import { isTrustedSystemExecutable, resolveSystemTerminal } from './host-system-runtime.mjs';
 
 test('MiniMax Code reads the current sign-in’s personal quota without launching an agent', async () => {
   const calls = [];
@@ -143,16 +144,36 @@ test('Claude sign-in status exposes only the vendor login deadline and owner sig
     loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: '2026-12-31T00:00:00Z', privateData: 'ignored',
   }) }) });
   assert.deepEqual(status, { ok: true, json: { loggedIn: true, loginExpiresAt: '2026-12-31T00:00:00.000Z' } });
+  const resolveTerminal = async () => ({ file: '/usr/bin/xterm', commandArgs: ['-e'] });
   const launch = (file, args) => {
-    assert.equal(file, '/opt/local/x-terminal-emulator');
+    assert.equal(file, '/usr/bin/xterm');
     assert.deepEqual(args, ['-e', '/opt/local/claude', 'auth', 'login']);
     const child = new EventEmitter();
     child.unref = () => {};
     queueMicrotask(() => child.emit('spawn'));
     return child;
   };
-  assert.deepEqual(await openClaudeSignIn({ resolve, launch }), { ok: true, json: { opened: true } });
+  assert.deepEqual(await openClaudeSignIn({ resolve, resolveTerminal, launch }), { ok: true, json: { opened: true } });
 });
+
+test('Claude sign-in reports a terminal that exits with an error before opening', async () => {
+  const result = await openClaudeSignIn({
+    resolve: async (name) => `/mock/bin/${name}`,
+    resolveTerminal: async () => ({ file: '/usr/bin/xterm', commandArgs: ['-e'] }),
+    launch() {
+      const child = new EventEmitter();
+      child.unref = () => {};
+      queueMicrotask(() => {
+        child.emit('spawn');
+        child.emit('exit', 2);
+      });
+      return child;
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /claude auth login/);
+});
+
 test('Muse usage reads only the current window and weekly CLI allowance', async () => {
   const result = await checkProviderUsage('muse', {
     resolve: async (name) => {
@@ -252,4 +273,120 @@ test('Muse usage leaves missing allowance unknown without a second command', asy
   });
   assert.equal(result.ok, false);
   assert.equal(calls, 1);
+});
+
+// A system tree held in memory, so trust is tested without root or a desktop.
+function systemFiles(files = {}, links = {}) {
+  const entry = (file) => Object.hasOwn(files, file) ? files[file] : undefined;
+  const known = (file) => file === '/' || entry(file) !== undefined ||
+    Object.keys(files).some((name) => name.startsWith(`${file}/`));
+  return {
+    async realpath(file) {
+      let current = file;
+      while (links[current]) current = links[current];
+      if (!known(current)) throw Object.assign(Error('ENOENT'), { code: 'ENOENT' });
+      return current;
+    },
+    async stat(file) {
+      const isFile = entry(file)?.head !== undefined;
+      return { uid: 0, mode: 0o755, ...entry(file), isFile: () => isFile, isDirectory: () => !isFile };
+    },
+    async open(file) {
+      return { read: async (buffer) => ({ bytesRead: buffer.write(entry(file).head, 'latin1') }),
+        close: async () => {} };
+    },
+  };
+}
+const elf = { head: '\x7fELF' };
+const script = (interpreter) => ({ head: `#!${interpreter}\nbody\n` });
+const python = { '/usr/bin/python3.12': elf };
+const pythonLink = { '/usr/bin/python3': '/usr/bin/python3.12' };
+const alternative = (target) => ({ '/usr/bin/x-terminal-emulator': target, ...pythonLink });
+
+test('each supported system terminal gets its own argument convention', async () => {
+  for (const [names, commandArgs] of [
+    [['gnome-terminal', 'gnome-terminal.real', 'ptyxis', 'kgx'], ['--']],
+    [['konsole', 'alacritty', 'kitty', 'xterm', 'uxterm', 'lxterm', 'koi8rxterm'], ['-e']],
+    [['xfce4-terminal', 'mate-terminal', 'terminator', 'sakura'], ['-x']],
+    [['wezterm'], ['start', '--']],
+  ]) for (const name of names) {
+    const fs = systemFiles({ [`/usr/bin/${name}`]: elf }, alternative(`/usr/bin/${name}`));
+    assert.deepEqual(await resolveSystemTerminal({ fs }), { file: `/usr/bin/${name}`, commandArgs }, name);
+  }
+});
+
+test('a script terminal needs a root-owned system interpreter, and wrappers are bypassed', async () => {
+  const terminator = systemFiles({ ...python, '/usr/bin/terminator': script('/usr/bin/python3') },
+    alternative('/usr/bin/terminator'));
+  assert.deepEqual(await resolveSystemTerminal({ fs: terminator }),
+    { file: '/usr/bin/terminator', commandArgs: ['-x'] });
+  const wrapped = systemFiles({ '/usr/bin/gnome-terminal.wrapper': script('/usr/bin/perl -w'),
+    '/usr/bin/gnome-terminal': elf }, alternative('/usr/bin/gnome-terminal.wrapper'));
+  assert.deepEqual(await resolveSystemTerminal({ fs: wrapped }),
+    { file: '/usr/bin/gnome-terminal', commandArgs: ['--'] });
+  const wezterm = systemFiles({ '/usr/bin/open-wezterm-here': script('/bin/sh'), '/usr/bin/wezterm': elf },
+    alternative('/usr/bin/open-wezterm-here'));
+  assert.deepEqual(await resolveSystemTerminal({ fs: wezterm }),
+    { file: '/usr/bin/wezterm', commandArgs: ['start', '--'] });
+  const socat = systemFiles({ ...python, '/usr/bin/socat': script('/usr/bin/python3') }, pythonLink);
+  assert.equal(await isTrustedSystemExecutable('/usr/bin/socat', { fs: socat }), false);
+  assert.equal(await isTrustedSystemExecutable('/usr/bin/terminator', { fs: terminator }), false,
+    'scripts stay rejected unless the terminal resolver asks');
+});
+
+test('untrusted or unsupported terminals fall back to an installed one, then to manual sign-in', async () => {
+  const user = { uid: 1000 };
+  const rejected = [
+    ['unsupported emulator', { '/usr/bin/tilix': elf }, '/usr/bin/tilix'],
+    ['user-owned launcher', { '/usr/bin/terminator': { ...elf, ...user } }, '/usr/bin/terminator'],
+    ['writable launcher', { '/usr/bin/terminator': { ...elf, mode: 0o775 } }, '/usr/bin/terminator'],
+    ['user directory', { '/home/u/bin/terminator': elf, '/home/u': user }, '/home/u/bin/terminator'],
+    ['env interpreter', { '/usr/bin/terminator': script('/usr/bin/env python3'), '/usr/bin/env': elf },
+      '/usr/bin/terminator'],
+    ['relative interpreter', { '/usr/bin/terminator': script('python3') }, '/usr/bin/terminator'],
+    ['user interpreter', { '/usr/bin/terminator': script('/home/u/python3'), '/home/u/python3': elf },
+      '/usr/bin/terminator'],
+    ['user-owned interpreter', { '/usr/bin/terminator': script('/usr/bin/python3'),
+      '/usr/bin/python3.12': { ...elf, ...user } }, '/usr/bin/terminator'],
+    ['script interpreter', { '/usr/bin/terminator': script('/usr/bin/python3'),
+      '/usr/bin/python3.12': script('/usr/bin/sh') }, '/usr/bin/terminator'],
+  ];
+  for (const [reason, files, target] of rejected) {
+    const links = alternative(target);
+    await assert.rejects(resolveSystemTerminal({ fs: systemFiles(files, links) }),
+      /SYSTEM_TERMINAL_UNSUPPORTED/, reason);
+    const fallback = systemFiles({ ...files, '/usr/bin/xterm': elf }, links);
+    assert.equal((await resolveSystemTerminal({ fs: fallback })).file, '/usr/bin/xterm', reason);
+  }
+  const looked = [], system = systemFiles({ '/usr/bin/xterm': elf });
+  await resolveSystemTerminal({ fs: { ...system, realpath: (file) => (looked.push(file), system.realpath(file)) } });
+  assert.ok(looked.every((file) => file.startsWith('/usr/bin/')), 'PATH and home launchers are never consulted');
+  assert.deepEqual(await openClaudeSignIn({
+    resolve: async () => '/mock/claude',
+    resolveTerminal: () => resolveSystemTerminal({ fs: systemFiles() }),
+    launch: () => assert.fail('nothing to launch'),
+  }), { ok: false, error: 'No supported system terminal was found. Run claude auth login in a terminal.' });
+});
+
+test('the terminal launch drops interpreter overrides and settles once', async () => {
+  let launched, unrefs = 0;
+  const kept = { HOME: '/home/u', PATH: '/usr/bin', DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus', XDG_RUNTIME_DIR: '/run/user/1000' };
+  const child = new EventEmitter();
+  child.unref = () => { unrefs += 1; };
+  const result = await openClaudeSignIn({
+    resolve: async () => '/mock/Claude CLI/claude',
+    resolveTerminal: async () => ({ file: '/usr/bin/terminator', commandArgs: ['-x'] }),
+    env: { ...kept, LD_PRELOAD: 'x', PYTHONPATH: 'x', PERL5LIB: 'x', RUBYOPT: 'x', BASH_ENV: 'x', ENV: 'x',
+      NODE_OPTIONS: 'x', GI_TYPELIB_PATH: 'x' },
+    launch(file, args, options) {
+      launched = { file, args, env: options.env };
+      queueMicrotask(() => { child.emit('spawn'); child.emit('exit', 0); child.emit('error', Error('late')); });
+      return child;
+    },
+  });
+  assert.deepEqual(result, { ok: true, json: { opened: true } });
+  assert.deepEqual(launched, { file: '/usr/bin/terminator',
+    args: ['-x', '/mock/Claude CLI/claude', 'auth', 'login'], env: { ...kept, PYTHONNOUSERSITE: '1' } });
+  assert.equal(unrefs, 1);
 });

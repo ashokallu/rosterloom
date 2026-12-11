@@ -359,7 +359,7 @@ inventory=inventory.map(update);admitted=admitted.map(update);signalInventory();
 }
 function agyConnectPhase(value){var phase=value&&typeof value==="object"&&typeof value.phase==="string"?value.phase:"";return /^[a-z][a-z-]{0,31}$/.test(phase)?phase:"unavailable";}
 var agentRefreshPromise=null;
-var inventoryFlight=null,operationSequence=0,modelOperations=Object.create(null),authVersions=Object.create(null),authChoices=Object.create(null);
+var inventoryFlight=null,authStatusFlight=null,operationSequence=0,modelOperations=Object.create(null),authVersions=Object.create(null),authChoices=Object.create(null);
 var agentLoaded=false,agentStartupPending=false,hostStartupPending=false,startupReadinessManaged=false,startupRefreshTimer=null,startupRefreshDelayMs=1000,slowPiPolls=0,piInventoryFlight=null,pausePolicyRevision=null,pausePolicyPoll=null;
 var agentProjectRoot=null,agentStates=null,projectInventories=new Map();
 function projectInventorySnapshot(){return{agentStates:agentStates,agents:inventory.slice(),eligibleAgents:admitted.slice(),
@@ -431,7 +431,13 @@ scheduleStartupCatalogs(inventory);
 });})(entry);
 }
 }
+// What the clock changes about each stored deadline: the expired side, and the
+// countdown minute inside the 30-minute warning window. A passive poll that
+// reads the same deadline signals nothing, so the clock has to repaint it.
+var signaledExpiryClock="";
+function expiryClock(){var now=Date.now();return inventory.map(function(row){var left=Date.parse(row.credentialExpiry?.expiresAt??"")-now;return Number.isFinite(left)?row.kind+":"+(left<=0?"expired":left<=1800000?"soon"+Math.ceil(left/60000):"ok"):"";}).join("|");}
 function signalInventory(){
+signaledExpiryClock=expiryClock();
 if(typeof document==="undefined"||!document||typeof document.dispatchEvent!=="function"||typeof Event!=="function")return;
 try{document.dispatchEvent(new Event("codex-acp-inventory-change"));}catch(_){/* A detached renderer has no listeners. */}
 }
@@ -605,7 +611,7 @@ admitted=inventory.filter(function(row){return row.eligible===true;}).map(functi
 updateStartupPending(json,inventory);
 signalInventory();scheduleStartupCatalogs([normalized.row]);return true;
 }
-function applyAgentRefresh(json,kind){
+function applyAgentRefresh(json,kind,authVersion){
 var eligibleAgent=json&&json.eligibleAgent,rawAgent=json&&json.agent;
 if(eligibleAgent===null||typeof eligibleAgent!=="object"||firstText(eligibleAgent.kind)!==kind||firstText(eligibleAgent.label)===null)return false;
 var normalized=normalizeAgent(rawAgent,true);
@@ -614,6 +620,11 @@ var prior=inventory.findIndex(function(agent){return agent.kind===kind;});
 // Model discovery returns a partial agent: auth state belongs to the host's
 // separate maintenance service and must survive replacement of the row.
 if(prior!==-1&&!Object.prototype.hasOwnProperty.call(rawAgent,"authRefresh"))normalized.row.authRefresh=inventory[prior].authRefresh;
+if(kind==="claude-code"){
+var currentAuthVersion=authVersions[kind]||0;
+if(prior!==-1&&(authVersion!==currentAuthVersion||normalized.row.credentialExpiry===null))normalized.row.credentialExpiry=inventory[prior].credentialExpiry;
+else if(normalized.row.credentialExpiry!==null)authVersions[kind]=currentAuthVersion+1;
+}
 if(prior===-1)inventory.push(normalized.row);else inventory.splice(prior,1,normalized.row);
 var eligibleRow={kind:normalized.row.kind,label:normalized.row.label,capabilities:normalized.row.capabilities};
 var priorEligible=admitted.findIndex(function(agent){return agent.kind===kind;});
@@ -772,7 +783,7 @@ agentStates=null;projectInventories.clear();
 trustedHostRoutesRevision=0;
 if(startupRefreshTimer!==null&&typeof clearTimeout==="function")clearTimeout(startupRefreshTimer);startupRefreshTimer=null;
 if(inventoryFlight&&typeof inventoryFlight.retire==="function")inventoryFlight.retire();
-inventoryFlight=null;agentRefreshPromise=null;piInventoryFlight=null;
+inventoryFlight=null;authStatusFlight=null;agentRefreshPromise=null;piInventoryFlight=null;
 Object.keys(modelOperations).forEach(function(kind){modelOperations[kind]=++operationSequence;});
 modelRefreshes=Object.create(null);modelRefreshKeys=Object.create(null);modelRefreshModes=Object.create(null);selectedStartupFlights=Object.create(null);
 Object.keys(authVersions).forEach(function(kind){authVersions[kind]++;});
@@ -1086,7 +1097,7 @@ if(modelRefreshes[kind]&&(kind!=="opencode"||modelRefreshKeys[kind]===refreshKey
 // A success timestamp is reusable only while its checked catalog is still offered.
 var usableCatalog=inventory.some(function(row){return row.kind===kind&&row.eligible===true&&true;});
 if(payload?.automatic===true&&payload.startup!==true&&!exactOpenCode&&usableCatalog&&inQuietWindow(modelSuccessAt[kind]))return Promise.resolve({cached:true,fresh:true,kind:kind});
-var operation=++operationSequence,epoch=acpStartupEpoch;
+var operation=++operationSequence,epoch=acpStartupEpoch,authVersion=authVersions[kind]||0;
 modelOperations[kind]=operation;
 function modelFailure(reason){
 if(epoch!==acpStartupEpoch||!acpStartupEnabled||modelOperations[kind]!==operation)return{superseded:true,kind:kind};
@@ -1122,7 +1133,7 @@ if(epoch!==acpStartupEpoch||!acpStartupEnabled||modelOperations[kind]!==operatio
 if(!result.ok)return modelFailure(result.error);
 if(result.json.retryAfterMs>0)return{retryAfterMs:result.json.retryAfterMs,kind:kind};
 if(result.json.refreshed!==true||firstText(result.json.kind)!==kind)return modelFailure("the host did not confirm model discovery for this agent");
-if(!applyAgentRefresh(result.json,kind))return modelFailure("the host did not return a usable model catalog for this agent");
+if(!applyAgentRefresh(result.json,kind,authVersion))return modelFailure("the host did not return a usable model catalog for this agent");
 return{refreshed:true,kind:kind};
 }).then(function(outcome){if(modelRefreshes[kind]===pending){delete modelRefreshes[kind];delete modelRefreshKeys[kind];delete modelRefreshModes[kind];}return outcome;},function(error){if(modelRefreshes[kind]===pending){delete modelRefreshes[kind];delete modelRefreshKeys[kind];delete modelRefreshModes[kind];}var outcome=modelFailure(describe(error));return outcome;});
 modelRefreshes[kind]=pending;modelRefreshKeys[kind]=refreshKey;modelRefreshModes[kind]=background?"background":automaticRefresh?"automatic":"manual";
@@ -1139,7 +1150,10 @@ return call("openClaudeSignIn",{});
 },
 checkClaudeSignIn:function(){
 if(typeof ROUTES.checkClaudeSignIn!=="string")return Promise.resolve(bridgeError("Claude sign-in status is unavailable"));
-return call("checkClaudeSignIn",{});
+return call("checkClaudeSignIn",{}).then(async function(result){
+if(result.ok)await bridge.refreshAgentAuthStatus({afterCurrent:true}).catch(function(){});
+return result;
+});
 },
 refreshAgentAuth:function(payload){
 var kind=firstText(payload&&payload.kind);
@@ -1177,12 +1191,33 @@ if(!authState(result.json.authRefresh))return bridgeError("host did not confirm 
 if(authChoices[kind]===operation)updateAuth(kind,result.json.authRefresh);return{configured:true,authRefresh:authState(result.json.authRefresh)};
 });
 },
-refreshAgentAuthStatus:function(){
-var authSnapshot=Object.assign({},authVersions);
-return call("readAgentAuthStatus",{}).then(function(result){
-if(result.ok&&Array.isArray(result.json.entries))result.json.entries.slice(0,2).forEach(function(row){if(["grok-build","mcode"].includes(row.kind)&&authState(row.authRefresh)&&(authVersions[row.kind]||0)===(authSnapshot[row.kind]||0)){var current=inventory.find(function(item){return item.kind===row.kind;});if(row.agent&&(!current||!current.eligible||current.catalogRevision!==row.agent.catalogRevision))applyAgentRefresh(row,row.kind);updateAuth(row.kind,row.authRefresh,row.credentialExpiry);}});
-return result.ok;
+refreshAgentAuthStatus:function(options){
+if(!acpStartupEnabled)return Promise.resolve(false);
+var epoch=acpStartupEpoch;
+if(authStatusFlight){
+if(options?.afterCurrent!==true)return authStatusFlight;
+return authStatusFlight.catch(function(){}).then(function(){
+return epoch===acpStartupEpoch&&bridge.refreshAgentAuthStatus();
 });
+}
+var authSnapshot=Object.assign({},authVersions),flight=call("readAgentAuthStatus",{}).then(function(result){
+if(epoch!==acpStartupEpoch||!acpStartupEnabled)return false;
+if(result.ok&&Array.isArray(result.json.entries))result.json.entries.slice(0,3).forEach(function(row){
+if((authVersions[row.kind]||0)!==(authSnapshot[row.kind]||0))return;
+var current=inventory.find(function(item){return item.kind===row.kind;});
+if(row.kind==="claude-code"){
+var expiry=row.credentialExpiry;
+if(current&&expiry&&((expiry.expiresAt??null)!==(current.credentialExpiry?.expiresAt??null)||(expiry.reason??null)!==(current.credentialExpiry?.reason??null)))updateAuth(row.kind,current.authRefresh,expiry);
+return;
+}
+if(!["grok-build","mcode"].includes(row.kind)||!authState(row.authRefresh))return;
+if(row.agent&&(!current||!current.eligible||current.catalogRevision!==row.agent.catalogRevision))applyAgentRefresh(row,row.kind);
+updateAuth(row.kind,row.authRefresh,row.credentialExpiry);
+});
+return result.ok;
+}).finally(function(){if(authStatusFlight===flight)authStatusFlight=null;});
+authStatusFlight=flight;
+return flight;
 },
 trustedHostRoutes:function(options){
 if(typeof ROUTES.trustedHostRoutes!=="string")return Promise.resolve(bridgeError("trusted-host route inventory is unavailable in this host"));
@@ -1923,14 +1958,18 @@ return result.json;
 // Background auth changes need only a tiny metadata read, not another full
 // model discovery or writer verification campaign.
 if(typeof setInterval==="function"){
-var authStatusTimer=setInterval(function(){if(inventory.some(function(row){return row.kind==="grok-build"||row.kind==="mcode";}))bridge.refreshAgentAuthStatus().catch(function(){});},60000);
+function checkAgentAuthStatus(){
+if(acpStartupEnabled&&expiryClock()!==signaledExpiryClock)signalInventory();
+if(inventory.some(function(row){return ["grok-build","mcode","claude-code"].includes(row.kind);}))bridge.refreshAgentAuthStatus().catch(function(){});
+}
+var authStatusTimer=setInterval(checkAgentAuthStatus,60000);
 var pausePolicyTimer=setInterval(checkPausePolicy,15000);
 var projectAgentSettingsTimer=setInterval(checkProjectAgentSettings,2000);
 if(authStatusTimer&&typeof authStatusTimer.unref==="function")authStatusTimer.unref();
 if(pausePolicyTimer&&typeof pausePolicyTimer.unref==="function")pausePolicyTimer.unref();
 if(projectAgentSettingsTimer&&typeof projectAgentSettingsTimer.unref==="function")projectAgentSettingsTimer.unref();
 if(typeof globalThis.addEventListener==="function"){
-globalThis.addEventListener("focus",function(){syncAcpEnabled().then(checkPausePolicy);checkProjectAgentSettings();});
+globalThis.addEventListener("focus",function(){syncAcpEnabled().then(function(){checkPausePolicy();checkAgentAuthStatus();});checkProjectAgentSettings();});
 globalThis.addEventListener("pagehide",function(){clearInterval(authStatusTimer);clearInterval(pausePolicyTimer);clearInterval(projectAgentSettingsTimer);},{once:true});
 }
 }

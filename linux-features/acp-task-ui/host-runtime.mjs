@@ -3421,10 +3421,17 @@ export async function createAcpChildTaskRouter(options = {}) {
       }
       if (action === "setAgentAuthAutomatic") return authRefresh
         ? authRefresh.setAutomatic(params?.kind, params?.enabled) : { ok: false, error: 'AUTH_REFRESH_UNAVAILABLE' };
-      if (action === "readAgentAuthStatus") return { ok: true, json: { entries: authRefresh
-        ? await Promise.all(['grok-build', 'mcode'].map(async kind => ({ kind,
-          ...authRefresh.catalog(kind), authRefresh: authRefresh.snapshot(kind),
-          credentialExpiry: await readCredentialExpiry(kind) }))) : [] } };
+      if (action === "readAgentAuthStatus") {
+        if (options.enableAuthRefresh !== true || options.readOnlyDiagnostics === true || startupDraining)
+          return { ok: true, json: { entries: [] } };
+        const kinds = authRefresh ? ['grok-build', 'mcode', 'claude-code'] : ['claude-code'];
+        const entries = await Promise.all(kinds.map(async kind => ({
+          kind,
+          ...(kind === 'claude-code' ? {} : { ...authRefresh.catalog(kind), authRefresh: authRefresh.snapshot(kind) }),
+          credentialExpiry: await readCredentialExpiry(kind).catch(() => null),
+        })));
+        return { ok: true, json: { entries } };
+      }
       if (action === "refreshAgentModels" && params?.kind === "pi") {
         startupTiming('models-begin', 'pi');
         const result = await refreshPiModels(params);

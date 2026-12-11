@@ -1187,7 +1187,7 @@ test("Six UI polish fixes: choice/roster dotted dividers, badge states, Current 
   await flushMicrotasks();
 
   const css = env.composerNode.querySelector("style").textContent;
-  assert.match(css, /\[data-acp-choice-card\] \[data-acp-model-choice-summary\] > span \+ span\{[^}]*border-top:1px dotted/);
+  assert.match(css, /\[data-acp-choice-access-workspace\]\) > :is\(span,\[data-acp-choice-heading\]\) \+ span\{[^}]*border-top:1px dotted/);
   assert.match(css, /\[data-acp-choice-card\]\[data-acp-expanded=true\] \[data-acp-model-choice-body\]\{[^}]*border-top:1px dotted/);
   assert.match(css, /\[data-acp-member-role\] ol > \[data-acp-model-chip\] \+ \[data-acp-model-chip\]\{[^}]*border-top:1px dotted/);
   assert.match(css, /\[data-acp-ledger-section\] button\[data-acp-member-info\]\{[^}]*width:20px;min-width:20px;height:20px;min-height:20px/);

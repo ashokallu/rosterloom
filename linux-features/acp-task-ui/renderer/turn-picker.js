@@ -2647,7 +2647,7 @@ function acpTurnPickerFactory() {
   function slowModelSelected(agent, modelId) {
     return modelWaitState.models.some(function (item) { return item.kind === agent.kind && item.modelId === modelId; });
   }
-  // Compact On/Off summary for a choice card. A row appears only where the
+  // Compact On/Off badges for a choice card. A badge appears only where the
   // expanded card renders the same setting, with the same gates and values.
   function choiceSettingsSummary(agent, entry) {
     var host = bridge();
@@ -2673,9 +2673,8 @@ function acpTurnPickerFactory() {
     if (!items.length) return null;
     var wrap = el("span");
     wrap.setAttribute("data-acp-choice-settings-summary", "");
-    var settingsLabel = el("strong", "Model settings");
-    settingsLabel.setAttribute("data-acp-choice-settings-label", "");
-    wrap.appendChild(settingsLabel);
+    wrap.setAttribute("role", "group");
+    wrap.setAttribute("aria-label", "Model settings");
     items.forEach(function (item) {
       var chip = el("span", item.label + " " + item.value);
       chip.setAttribute("data-acp-choice-setting", item.key);
@@ -5629,11 +5628,14 @@ function acpTurnPickerFactory() {
     workspace.setAttribute("data-acp-choice-summary-workspace", "");
     var workspaceSummary = el("span");
     workspaceSummary.setAttribute("data-acp-choice-access-workspace", "");
-    if (display.hasEffort) workspaceSummary.appendChild(heading);
+    var settingsSummary = choiceSettingsSummary(agent, tuple);
+    if (display.hasEffort) {
+      workspaceSummary.appendChild(heading);
+      if (settingsSummary) workspaceSummary.appendChild(settingsSummary);
+    }
     workspaceSummary.append(access, workspace);
     if (display.hasEffort) summary.appendChild(workspaceSummary);
-    var settingsSummary = choiceSettingsSummary(agent, tuple);
-    if (settingsSummary) summary.appendChild(settingsSummary);
+    else if (settingsSummary) summary.appendChild(settingsSummary);
     summary.setAttribute("data-acp-model-choice-summary", "");
     // A complete choice leads with its preview beside the controls; an
     // incomplete one keeps its heading there and has no preview.
@@ -5673,6 +5675,187 @@ function acpTurnPickerFactory() {
   function isHiddenModelOption(agent, modelId, savedModelId) {
     return agent.kind === "claude-code" && modelId === "claude-fable-5" && modelId !== savedModelId;
   }
+  // What an extra choice in the other access mode would be: the same model,
+  // effort and workspace setting. Null when that exact choice already exists,
+  // the list is full, or the other mode could not run this setting.
+  // A folder pick leaves its status line behind. Only one still waiting for the
+  // chooser, or one that failed, is unfinished.
+  function folderPickUnsettled(state, validationKey) {
+    var pick = state.folderValidations?.get(validationKey);
+    return !!pick && (pick.pending === true || pick.tone === "error");
+  }
+
+  function oppositeAccessPlan(state, agent, config, source) {
+    if (!agent.eligible || state.submitting === true || state.projectContextPending === true ||
+        !config || config.noChoices || choiceCount(config) >= MAX_COUNCIL_CHOICES) return null;
+    var model = (agent.modelOptions || []).find(function (item) { return item.id === source.modelId; });
+    if (!model || !(model.effortOptions || []).some(function (option) { return option.id === source.effortId; })) return null;
+    var key = choiceStateKey(agent.kind, source);
+    var assigned = assignedFolderFor(state, key);
+    var scope = projectFolderEntry(state, key);
+    // A half-made or rejected folder setting is settled on its own card first.
+    if (folderChoiceRequired(state, key) || assigned === null && state.workspaceFolderDrafts?.has(key) ||
+        folderPickUnsettled(state, "workspace:" + key) || folderPickUnsettled(state, "project:" + key) ||
+        scope && !projectFolderCurrent(state, scope)) return null;
+    var trusted = !state.trustedHostChoices?.has(key);
+    var target = trustedHostTarget(state, key);
+    var capabilities = agent.capabilities || {};
+    if (assigned !== null) {
+      if ((assigned.access === "read-write" ? capabilities.assignedFolderWriter : capabilities.readOnly) !== true) return null;
+    } else if (!trusted && target === "read-only" && capabilities.readOnly === false ||
+        target !== "read-only" && capabilities.isolatedWorktree !== true ||
+        target === "current-branch" && capabilities.nativeCurrentBranch !== true) return null;
+    var exists = [config].concat(config.alternatives || []).some(function (entry) {
+      if (entry.modelId !== source.modelId || entry.effortId !== source.effortId) return false;
+      var peer = choiceStateKey(agent.kind, entry);
+      return !!state.trustedHostChoices?.has(peer) === trusted && trustedHostTarget(state, peer) === target;
+    });
+    if (exists) return null;
+    var route = null;
+    if (trusted) {
+      var teamwork = !!state.deepSeekTeamworkChoices?.has(JSON.stringify([agent.kind, source.modelId, source.effortId]));
+      var ready = trustedHostRouteCache.routes.filter(function (item) {
+        return item.agentKind === agent.kind && item.accessModes.includes("trusted-full-host") &&
+          (agent.kind !== "deepseek" || (item.routeId === "deepseek-teamwork-trusted-host") === teamwork) &&
+          item.selectable === true && item.launchState === "ready" && routeSupportsTarget(item, target);
+      });
+      if (!ready.length) return null;
+      // Send binds one trusted route to a model and effort, whatever the target,
+      // so a route already picked for this pair is the only one that can join it.
+      var held = agent.kind === "deepseek" ? null : [config].concat(config.alternatives || []).map(function (entry) {
+        if (entry.modelId !== source.modelId || entry.effortId !== source.effortId) return null;
+        var picked = state.trustedHostChoices?.get(choiceStateKey(agent.kind, entry));
+        return picked === UNRESOLVED_TRUSTED_ROUTE ? null : picked;
+      }).find(Boolean);
+      if (held) ready = ready.filter(function (item) { return item.routeId === held; });
+      if (!ready.length) return null;
+      // Several ready routes stay unresolved so the owner picks one.
+      if (ready.length === 1) route = ready[0].routeId;
+    }
+    return { trusted: trusted, target: target, route: route, model: model };
+  }
+
+  // One new draft choice. It gets its own identity, so saved Council roles stay
+  // on the choice they name, and nothing is granted before Send.
+  function addOppositeAccessChoice(state, agent, sourceKey) {
+    var latest = state.configs.get(agent.kind);
+    var source = latest && [latest].concat(latest.alternatives || []).find(function (entry) {
+      return choiceStateKey(agent.kind, entry) === sourceKey;
+    });
+    var plan = source && oppositeAccessPlan(state, agent, latest, source);
+    if (!plan) return null;
+    var assigned = assignedFolderFor(state, sourceKey);
+    var scope = projectFolderEntry(state, sourceKey);
+    var entry = { providerId: source.providerId || "", modelId: source.modelId, effortId: source.effortId,
+      catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision };
+    if (source.fastMode === true) entry.fastMode = true;
+    var index = (latest.alternatives || []).length;
+    ensureDistinctChoiceId(state, agent.kind, entry, index);
+    state.configs.set(agent.kind, Object.assign({}, latest, { alternatives: (latest.alternatives || []).concat([entry]) }));
+    var key = choiceStateKey(agent.kind, entry);
+    // An assigned folder owns its own access, so it sets no default write target.
+    applyChoiceAccess(state, new Map([[key, { mode: plan.trusted ? "trusted-full-host" : "sandboxed",
+      target: assigned ? "read-only" : plan.target }]]));
+    if (assigned) state.assignedFolders.set(key, Object.assign({}, assigned));
+    if (scope) state.projectFolders.set(key, Object.assign({}, scope));
+    if (plan.route) state.trustedHostChoices.set(key, plan.route);
+    if (source.effortAccess === reasoningEffortAccess(state, agent.kind, source)) {
+      var allowed = advertisedAdditionalEfforts(agent, plan.model, source);
+      if (allowed.length) {
+        entry.allowedReasoningEfforts = allowed;
+        entry.effortAccess = reasoningEffortAccess(state, agent.kind, entry);
+      }
+    }
+    return { index: index, plan: plan };
+  }
+
+  function renderOppositeAccessOffer(state, key, agent, source, cardIndex, choiceLabel) {
+    var plan = oppositeAccessPlan(state, agent, state.configs.get(agent.kind), source);
+    if (!plan) return null;
+    var sourceKey = choiceStateKey(agent.kind, source);
+    var mode = plan.trusted ? "Trusted full host" : "Sandboxed";
+    var box = el("span");
+    box.setAttribute("data-acp-choice-twin", plan.trusted ? "trusted-full-host" : "sandboxed");
+    var label = el("label"), input = el("input");
+    input.type = "checkbox";
+    input.setAttribute("aria-label", "Also add a " + mode + " choice matching " + choiceLabel);
+    input.setAttribute("data-acp-focus", agent.kind + ":choice:" + cardIndex + ":twin");
+    label.append(input, el("span", "Also add a " + mode + " choice"));
+    var left = [];
+    if (state.outputFolders?.get(sourceKey)) left.push("separate report folder");
+    if (state.toolNetworkDisabled?.get(sourceKey) === true) left.push("network setting");
+    var hint = el("small", "Same model, effort and workspace setting. " +
+      (plan.trusted ? "Runs outside the sandbox with your desktop account’s permissions. " : "Runs inside the sandbox. ") +
+      (plan.trusted && !plan.route ? "Pick its route on the new card. " : "") +
+      (left.length ? "Not copied: " + left.join(", ") + ". " : "") +
+      "Nothing is granted until you Send.");
+    hint.id = pickerDisclosureId("codex-acp-choice-twin", ++choiceBlockSerial);
+    input.setAttribute("aria-describedby", hint.id);
+    input.addEventListener("change", function (event) {
+      if (!input.checked) return;
+      var owner = Array.from(state.nodes).find(function (node) { return node.contains(event.currentTarget); });
+      var added = addOppositeAccessChoice(state, agent, sourceKey);
+      if (!added) { render(key, null, true); return; }
+      state.note = ""; state.noteTone = "neutral";
+      render(key, null, true); signal();
+      focusInOwner(owner, [agent.kind + ":choice:" + (added.index + 1) + ":toggle",
+        agent.kind + ":choice:" + added.index + ":model"]);
+      applyLayoutAnnouncement(announcerForNode(owner), "Added a " + mode + " choice matching " + choiceLabel +
+        ". Nothing is granted until you Send.");
+    });
+    box.append(label, hint);
+    return box;
+  }
+
+  // Refresh sign-in only opens a terminal. Only Check sign-in reports whether
+  // the account is signed in.
+  function claudeSignInMessage(status) {
+    switch (status.phase) {
+      case "opening": return { text: "Opening Claude Code sign-in…" };
+      case "opened": return { tone: "warning",
+        text: "Terminal requested for Claude Code sign-in. Not verified yet: finish there, then select Check sign-in. If no terminal appeared, run claude auth login." };
+      case "open-failed": return { tone: "error", text: status.error || "Could not open Claude Code sign-in." };
+      case "checking": return { text: "Checking Claude Code sign-in…" };
+      case "signed-in": return { tone: "success", text: status.loginExpiresAt
+        ? "Sign-in valid until " + new Date(status.loginExpiresAt).toLocaleString() : "Signed in" };
+      case "signed-out": return { tone: "warning", text: "Sign-in needed" };
+      case "expired": return { tone: "warning",
+        text: "Sign-in expired " + new Date(status.loginExpiresAt).toLocaleString() };
+      default: return { tone: "error", text: "Could not check Claude Code sign-in." };
+    }
+  }
+
+  // A signed-out or expired verdict is as old as its check. A local deadline
+  // that later moves forward and is still ahead (passive renewal) retires it.
+  // It does not prove a sign-in, so nothing replaces it.
+  function dropSupersededClaudeSignIn(state, expiry) {
+    var status = state.claudeSignInStatus;
+    if (status?.phase !== "signed-out" && status?.phase !== "expired") return;
+    var deadline = Date.parse(expiry?.expiresAt || "");
+    if (status.deadlineAtCheck === undefined) status.deadlineAtCheck = deadline || 0;
+    else if (deadline > Date.now() && deadline > status.deadlineAtCheck) state.claudeSignInStatus = null;
+  }
+
+  function runClaudeSignInAction(state, key, button, pendingPhase, call, settle) {
+    if (state.loadingAuth.has("claude-code")) return;
+    var owner = Array.from(state.nodes).find(function (node) { return node.contains(button); });
+    var focusId = button.getAttribute("data-acp-focus");
+    function show(status) {
+      state.claudeSignInStatus = status;
+      render(key, null, true);
+      applyLayoutAnnouncement(announcerForNode(owner), claudeSignInMessage(status).text);
+    }
+    state.loadingAuth.add("claude-code");
+    show({ phase: pendingPhase });
+    Promise.resolve().then(call).then(settle).catch(function () { return settle(null); }).then(function (status) {
+      state.loadingAuth.delete("claude-code");
+      show(status);
+      // The pressed button was disabled while it ran. Give focus back unless
+      // the owner has moved on.
+      if (!document.activeElement || document.activeElement === document.body) focusInOwner(owner, [focusId]);
+    });
+  }
+
   function renderAlternativeChoices(state, key, agent, current, row, choices, modelColors) {
     var hadConfig = !!current;
     current = current || { modelId: "", effortId: "", alternatives: [] };
@@ -7652,7 +7835,6 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-agent-card][data-acp-agent-selected=true]{background:light-dark(#fffdf6,#1a1914);box-shadow:none}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-choice-card]{box-sizing:border-box;border:var(--acp-settings-outline);border-radius:9px;background:var(--acp-v2-overview-bg);min-width:0;max-width:100%}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-choice-setting]:not([data-acp-choice-setting-state=on]){border-color:var(--acp-v2-overview-subborder);background:var(--acp-v2-ctrl-bg);color:var(--acp-v2-ink)}" +
-      "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-choice-card][data-acp-expanded=true] [data-acp-choice-settings-summary]{display:none}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] :is([data-acp-slow-model][data-acp-slow-selected=true],[data-acp-auto-compact][data-acp-auto-compact-selected=true]){box-shadow:none}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-self-review]{border:1.2px solid color-mix(in srgb,var(--acp-v2-amber) 45%,var(--acp-v2-overview-subborder));border-radius:9px;background:color-mix(in srgb,var(--acp-v2-amber) 6%,var(--acp-v2-overview-subbg))}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-trusted-host] small[data-acp-trusted-host-warning]{border-inline-start-width:1.2px}" +
@@ -9108,13 +9290,10 @@ function acpTurnPickerFactory() {
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) > [data-acp-model-choice-summary]{display:contents}" +
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) > [data-acp-model-choice-actions]{grid-area:1/2;justify-self:end}" +
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) [data-acp-choice-access-workspace]{grid-area:1/1}" +
-        "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) [data-acp-choice-settings-summary]{grid-area:2/1}" +
-      "}" +
-      "[data-codex-acp-turn-picker] [data-acp-choice-card] [data-acp-model-choice-summary] > [data-acp-choice-settings-summary]{box-sizing:border-box;width:fit-content;max-width:100%;padding:9px 12px;border:1px solid var(--acp-agent-card-border);border-radius:8px}" +
-      "[data-codex-acp-turn-picker] [data-acp-model-choice-summary] > [data-acp-choice-access-workspace] + [data-acp-choice-settings-summary]{width:100%}" +
-      "[data-codex-acp-turn-picker] [data-acp-choice-settings-label]{color:var(--acp-muted);margin-inline-end:3px}" +
+              "}" +
       "[data-codex-acp-turn-picker] :is([data-acp-checkout-meta],[data-acp-choice-access-workspace]) > span{display:block;padding:3px 0}" +
-      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-heading]{display:block;padding:3px 0;font-size:.94rem}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > :is([data-acp-choice-summary-access],[data-acp-choice-summary-workspace],[data-acp-choice-summary-path]){box-sizing:border-box;min-block-size:1.75rem;align-content:center}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-heading]{display:block;box-sizing:border-box;min-block-size:1.75rem;align-content:center;padding:3px 0;font-size:.94rem}" +
       "[data-codex-acp-turn-picker] :is([data-acp-checkout-meta],[data-acp-choice-access-workspace]) > :is(span,[data-acp-choice-heading]) + span{border-top:1px dotted var(--acp-border)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-path]{overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-path] > span{display:block}" +
@@ -9127,7 +9306,16 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-choice-setting=auto-compact]{--acp-setting-color:light-dark(#1e40af,#9dc9ff)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-setting][data-acp-choice-setting-state=on]{border-color:color-mix(in srgb,var(--acp-setting-color) 47%,Canvas);background:color-mix(in srgb,var(--acp-setting-color) 12%,Canvas);color:var(--acp-setting-color);font-weight:600}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-setting][data-acp-choice-setting-state=unavailable]{border-style:dashed;color:color-mix(in srgb,CanvasText 70%,Canvas)}" +
-      "[data-codex-acp-turn-picker] [data-acp-choice-card][data-acp-expanded=true] [data-acp-choice-settings-summary]{display:none}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace]:has(> [data-acp-choice-settings-summary]){display:flex;flex-wrap:wrap;align-content:flex-start;align-items:center;column-gap:10px}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-access-workspace]:has(> [data-acp-choice-settings-summary]) > span:not([data-acp-choice-settings-summary]){flex:0 0 100%;min-width:0}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-access-workspace]:has(> [data-acp-choice-settings-summary]) > [data-acp-choice-heading]{flex:1 1 9rem;min-width:0;overflow-wrap:anywhere}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-settings-summary]{display:flex;flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;gap:4px 6px;max-width:100%;min-width:0;margin-inline-start:auto;padding:3px 0}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-heading] + [data-acp-choice-settings-summary]{border-top:0}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-twin] label{display:flex;align-items:flex-start;gap:7px;margin:0;min-width:0;cursor:pointer;color:CanvasText;font-weight:600}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-twin] label > :is(input,span){flex:0 0 auto;margin:0}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-twin] label > input{margin-top:.15em}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-twin] label > span{flex:1 1 0;min-width:0;overflow-wrap:anywhere}" +
+"[data-codex-acp-turn-picker] [data-acp-choice-twin] small{display:block;margin:2px 0 0;opacity:1;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-access][data-acp-choice-summary-state=trusted-full-host]{color:var(--acp-status-warning);font-weight:600}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-access][data-acp-choice-summary-state=unavailable]{color:var(--acp-status-error);font-weight:600}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-access][data-acp-choice-summary-state=pending]{color:var(--acp-status-warning);font-weight:600}" +
@@ -9303,8 +9491,8 @@ function acpTurnPickerFactory() {
       "[data-acp-effort-allowlist]{grid-column:1/-1;min-width:0;margin:0;padding:8px 10px;border:1px solid var(--acp-border,rgba(127,127,127,.45));border-radius:8px;font-size:.78rem}" +
       "[data-acp-effort-allowlist] legend{padding:0 4px;font-weight:600}" +
       "[data-acp-effort-allowlist] small{display:block;margin-block:2px 8px}" +
-      "[data-acp-effort-allowlist]>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,95px),1fr));gap:8px;max-inline-size:462px}" +
-      "[data-acp-effort-allowlist] label{--acp-effort-color:var(--acp-accent,#8cb6ff);box-sizing:border-box;display:inline-flex;align-items:center;gap:8px;min-width:0;min-height:36px;padding:6px 10px;border-radius:8px;overflow-wrap:anywhere;cursor:pointer;font-weight:600}" +
+      "[data-acp-effort-allowlist]>div{display:grid;grid-template-columns:repeat(auto-fill,min(100%,12em));grid-auto-rows:1fr;gap:8px}" +
+      "[data-acp-effort-allowlist] label{--acp-effort-color:var(--acp-accent,#8cb6ff);box-sizing:border-box;display:flex;align-items:center;gap:6px;min-width:0;min-height:32px;padding:4px 8px;border-radius:8px;overflow-wrap:anywhere;cursor:pointer;font-weight:600}" +
       "[data-acp-effort-allowlist] label:has(:is([value='minimal'],[value='low'])){--acp-effort-color:#56dbea}" +
       "[data-acp-effort-allowlist] label:has([value='medium']){--acp-effort-color:#8cb6ff}" +
       "[data-acp-effort-allowlist] label:has(:is([value='high'],[value='xhigh'])){--acp-effort-color:#d4adff}" +
@@ -11946,56 +12134,48 @@ function acpTurnPickerFactory() {
         agentBody.appendChild(piProviders);
       }
       if (agent.kind === "claude-code" && typeof list.host?.openClaudeSignIn === "function") {
-        var claudeSignIn = el("button", "Refresh sign-in");
+        var claudeSignIn = el("button", state.claudeSignInStatus?.phase === "opening" ? "Opening sign-in…" : "Refresh sign-in");
         claudeSignIn.type = "button";
         claudeSignIn.disabled = state.loadingAuth.has("claude-code");
         claudeSignIn.setAttribute("data-acp-focus", "claude-code:refresh-sign-in");
         claudeSignIn.setAttribute("data-acp-agent-action", "session");
         explainCouncilControl(claudeSignIn, "Opens Claude Code’s sign-in in a terminal. Complete OAuth there, then check eligibility again.");
-        claudeSignIn.addEventListener("click", function () {
-          if (state.loadingAuth.has("claude-code")) return;
-          state.loadingAuth.add("claude-code");
-          Promise.resolve().then(function () { return list.host.openClaudeSignIn(); }).then(function (result) {
-            state.note = result?.ok === true ? "Complete Claude Code sign-in in the terminal, then check sign-in." :
-              result?.error || "Could not open Claude Code sign-in.";
-            state.noteTone = result?.ok === true ? "neutral" : "error";
-          }, function () {
-            state.note = "Could not open Claude Code sign-in."; state.noteTone = "error";
-          }).finally(function () {
-            state.loadingAuth.delete("claude-code"); render(key, null, true);
-          });
+        claudeSignIn.addEventListener("click", function (event) {
+          runClaudeSignInAction(state, key, event.currentTarget, "opening",
+            function () { return list.host.openClaudeSignIn(); },
+            function (result) {
+              return result?.ok === true ? { phase: "opened" } : { phase: "open-failed", error: result?.error };
+            });
         });
         agentActions.appendChild(claudeSignIn);
         if (typeof list.host.checkClaudeSignIn === "function") {
-          var checkClaude = el("button", "Check sign-in");
+          var checkClaude = el("button", state.claudeSignInStatus?.phase === "checking" ? "Checking sign-in…" : "Check sign-in");
           checkClaude.type = "button";
           checkClaude.disabled = state.loadingAuth.has("claude-code");
           checkClaude.setAttribute("data-acp-focus", "claude-code:check-sign-in");
           checkClaude.setAttribute("data-acp-agent-action", "session");
-          checkClaude.addEventListener("click", function () {
-            if (state.loadingAuth.has("claude-code")) return;
-            state.loadingAuth.add("claude-code");
-            render(key, null, true);
-            Promise.resolve().then(function () { return list.host.checkClaudeSignIn(); }).then(function (result) {
-              if (result?.ok !== true) throw new Error("Could not check Claude Code sign-in.");
-              state.claudeSignInStatus = result.json || { loggedIn: false };
-            }, function () {
-              state.claudeSignInStatus = { error: "Could not check Claude Code sign-in." };
-            }).catch(function () {
-              state.claudeSignInStatus = { error: "Could not check Claude Code sign-in." };
-            }).finally(function () {
-              state.loadingAuth.delete("claude-code"); render(key, null, true);
-            });
+          checkClaude.addEventListener("click", function (event) {
+            runClaudeSignInAction(state, key, event.currentTarget, "checking",
+              function () { return list.host.checkClaudeSignIn(); },
+              function (result) {
+                if (result?.ok !== true) return { phase: "check-failed" };
+                var account = result.json || { loggedIn: false };
+                if (!account.loggedIn) return { phase: "signed-out" };
+                var expired = account.loginExpiresAt && Date.parse(account.loginExpiresAt) <= Date.now();
+                return { phase: expired ? "expired" : "signed-in", loginExpiresAt: account.loginExpiresAt };
+              });
           });
           agentActions.appendChild(checkClaude);
-          if (state.claudeSignInStatus) {
-            var result = state.claudeSignInStatus;
-            var signInSummary = result.error || (result.loggedIn ? (result.loginExpiresAt ?
-              "Sign-in valid until " + new Date(result.loginExpiresAt).toLocaleString() : "Signed in") : "Sign-in needed");
-            var signInNote = el("small", signInSummary);
-            signInNote.setAttribute("role", "status");
-            agentBody.appendChild(signInNote);
-          }
+        }
+        dropSupersededClaudeSignIn(state, agent.credentialExpiry);
+        if (state.claudeSignInStatus) {
+          // The picker's persistent live region announces each change, so this
+          // visible copy is not a second live region.
+          var signIn = claudeSignInMessage(state.claudeSignInStatus);
+          var signInNote = el("small", signIn.text);
+          signInNote.setAttribute("data-acp-claude-sign-in-status", state.claudeSignInStatus.phase);
+          if (signIn.tone) signInNote.setAttribute("data-acp-severity", signIn.tone);
+          agentBody.appendChild(signInNote);
         }
       }
       if (["grok-build", "mcode"].indexOf(agent.kind) >= 0 && list.host && typeof list.host.refreshAgentAuth === "function" &&
@@ -12372,6 +12552,8 @@ function acpTurnPickerFactory() {
             appendWorkspacePaths(renderedChoice.workspaceSummary, assignedWriteFolder?.path,
               separateOutputAvailable ? savedOutputPath : null, "checkout-copy-" + writeKey,
               projectScopeLine(state, writeKey));
+            var oppositeOffer = renderOppositeAccessOffer(state, key, agent, writeTuple, writeIndex, renderedChoice.ariaLabel);
+            if (oppositeOffer) renderedChoice.workspaceSummary.appendChild(oppositeOffer);
           }
           var editBox = el("fieldset");
           editBox.setAttribute("data-acp-file-edits", "");

@@ -60,25 +60,63 @@ export async function assertSandboxRootExcludesHome(root, home, label) {
 // Unlike an agent CLI, the program providing the sandbox is itself a trust
 // boundary. A user-writable PATH entry must not be able to impersonate it.
 // Accept any version installed in root-owned, non-writable system paths.
-export async function isTrustedSystemExecutable(file) {
+export async function isTrustedSystemExecutable(file, { allowScript = false, fs = { realpath, stat, open } } = {}) {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
   try {
-    if (await realpath(file) !== file) return false;
+    if (await fs.realpath(file) !== file) return false;
     let current = file;
     while (true) {
-      const info = await stat(current);
+      const info = await fs.stat(current);
       if (info.uid !== 0 || (info.mode & 0o022) !== 0 ||
           (current === file ? !info.isFile() || !(info.mode & 0o111) : !info.isDirectory())) return false;
       const parent = path.dirname(current);
       if (parent === current) break;
       current = parent;
     }
-    const handle = await open(file, 'r');
+    const handle = await fs.open(file, 'r');
+    let head;
     try {
-      const bytes = Buffer.alloc(4), result = await handle.read(bytes, 0, bytes.length, 0);
-      return result.bytesRead === 4 && bytes.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+      const bytes = Buffer.alloc(256), result = await handle.read(bytes, 0, bytes.length, 0);
+      head = bytes.subarray(0, result.bytesRead);
     } finally { await handle.close(); }
+    if (head.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) return true;
+    if (!allowScript) return false;
+    // A script is only as trusted as its interpreter: a fixed system path to a
+    // root-owned binary. `env` would pick one from the user's PATH.
+    const interpreter = /^#![ \t]*(\/(?:usr\/)?bin\/[^/ \t\r\n]+)(?:[ \t][^\n]*)?\n/.exec(head.toString('latin1'))?.[1];
+    if (!interpreter) return false;
+    const resolved = await fs.realpath(interpreter);
+    return path.basename(resolved) !== 'env' && await isTrustedSystemExecutable(resolved, { fs });
   } catch { return false; }
+}
+
+// What each supported emulator takes before a command given as an argument list.
+const TERMINAL_COMMAND_ARGS = new Map([
+  ...['gnome-terminal', 'gnome-terminal.real', 'ptyxis', 'kgx'].map(name => [name, ['--']]),
+  ...['konsole', 'alacritty', 'kitty', 'xterm', 'uxterm', 'lxterm', 'koi8rxterm'].map(name => [name, ['-e']]),
+  ...['xfce4-terminal', 'mate-terminal', 'terminator', 'sakura'].map(name => [name, ['-x']]),
+  ['wezterm', ['start', '--']],
+]);
+const SYSTEM_TERMINALS = Object.freeze(['x-terminal-emulator', 'ptyxis', 'gnome-terminal', 'kgx',
+  'konsole', 'xfce4-terminal', 'mate-terminal', 'terminator', 'xterm']);
+
+// The one launcher allowed to be a script. It comes from /usr/bin, never PATH:
+// the system's terminal alternative first, then an installed emulator.
+export async function resolveSystemTerminal({ fs = { realpath, stat, open } } = {}) {
+  for (const name of SYSTEM_TERMINALS) {
+    try {
+      let file = await fs.realpath(`/usr/bin/${name}`);
+      // Compatibility wrappers translate arguments and may look the emulator up
+      // on PATH, so launch the emulator behind them.
+      const wrapped = file.endsWith('.wrapper') ? path.basename(file, '.wrapper') :
+        path.basename(file) === 'open-wezterm-here' ? 'wezterm' : null;
+      if (wrapped) file = await fs.realpath(`/usr/bin/${wrapped}`);
+      const commandArgs = TERMINAL_COMMAND_ARGS.get(path.basename(file));
+      if (commandArgs && await isTrustedSystemExecutable(file, { allowScript: true, fs }))
+        return { file, commandArgs };
+    } catch { /* Try the next installed terminal. */ }
+  }
+  throw Error('SYSTEM_TERMINAL_UNSUPPORTED');
 }
 
 export async function isTrustedSystemBubblewrap(file) {
