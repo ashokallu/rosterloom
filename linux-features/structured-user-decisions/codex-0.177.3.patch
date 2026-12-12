@@ -1802,8 +1802,39 @@ index b8d708fcad34cdf43630f9e822be13d2787d2685..92834601649ba90bc9bbfd164799e409
          Ok(Self {
              permissions: permissions.clone(),
              settings: session.thread_settings_snapshot().await,
+diff --git a/codex-rs/core/src/tools/handlers/dynamic.rs b/codex-rs/core/src/tools/handlers/dynamic.rs
+index 9c52a16fe16675c525528bf4bd7274a2aa74d821..9cb86fb89c88dca0512201c62ded7a31e95fdab0 100644
+--- a/codex-rs/core/src/tools/handlers/dynamic.rs
++++ b/codex-rs/core/src/tools/handlers/dynamic.rs
+@@ -295,6 +295,26 @@ impl CoreToolRuntime for DynamicToolHandler {
+     clippy::await_holding_invalid_type,
+     reason = "active turn checks and dynamic tool response registration must remain atomic"
+ )]
++// Only native tool dispatch calls this internal host check; it is not
++// advertised in the model's dynamic tool catalog.
++pub(crate) async fn desktop_work_ready(invocation: &ToolInvocation) -> bool {
++    let cancellation = invocation.cancellation_token.child_token();
++    let reply = tokio::time::timeout(
++        std::time::Duration::from_secs(10),
++        request_dynamic_tool(
++            &invocation.session,
++            &invocation.turn,
++            format!("desktop-work-preflight-{}", uuid::Uuid::new_v4()),
++            ToolName::namespaced("codex_app", "desktop_work_preflight"),
++            serde_json::json!({}),
++            cancellation.clone(),
++        ),
++    )
++    .await;
++    cancellation.cancel();
++    reply.ok().flatten().is_some_and(|output| output.success_for_logging())
++}
++
+ async fn request_dynamic_tool(
+     session: &Session,
+     turn_context: &TurnContext,
 diff --git a/codex-rs/core/src/tools/handlers/mod.rs b/codex-rs/core/src/tools/handlers/mod.rs
-index 564712a1fe28d64b53037b5b0213cb1abf295e10..66b2dc50f17099d848384f0a225fc48bd16fa4ad 100644
+index 564712a1fe28d64b53037b5b0213cb1abf295e10..ad61d1ee7d81b56e2694c59a32c54c367d03ff8a 100644
 --- a/codex-rs/core/src/tools/handlers/mod.rs
 +++ b/codex-rs/core/src/tools/handlers/mod.rs
 @@ -24,12 +24,15 @@ pub(crate) mod plan_spec;
@@ -1822,7 +1853,15 @@ index 564712a1fe28d64b53037b5b0213cb1abf295e10..66b2dc50f17099d848384f0a225fc48b
  mod test_sync;
  pub(crate) mod test_sync_spec;
  mod tool_search;
-@@ -79,6 +82,7 @@ pub use plan::PlanHandler;
+@@ -66,6 +69,7 @@ use codex_protocol::protocol::AskForApproval;
+ pub(crate) use config::ConfigTool;
+ pub use current_time::CurrentTimeHandler;
+ pub use dynamic::DynamicToolHandler;
++pub(crate) use dynamic::desktop_work_ready;
+ pub(crate) use environment_info::EnvironmentInfoHandler;
+ pub use get_context_remaining::GetContextRemainingHandler;
+ pub use list_available_plugins_to_install::ListAvailablePluginsToInstallHandler;
+@@ -79,6 +83,7 @@ pub use plan::PlanHandler;
  pub(crate) use request_permissions::PreparedPermissionRequest;
  pub use request_permissions::RequestPermissionsHandler;
  pub use request_plugin_install::RequestPluginInstallHandler;
@@ -3727,7 +3766,7 @@ index 0000000000000000000000000000000000000000..b20b72abf9f39fd1667bfbb2fa3b3954
 +    }
 +}
 diff --git a/codex-rs/core/src/tools/registry.rs b/codex-rs/core/src/tools/registry.rs
-index ab9d982a5e0fabc133a5395d47f5090b08c21f82..9d0b5478f52a1dff34e2887036f88f9c3a3b88b5 100644
+index ab9d982a5e0fabc133a5395d47f5090b08c21f82..27793112c2100e988945104e5031a1e4952f9e18 100644
 --- a/codex-rs/core/src/tools/registry.rs
 +++ b/codex-rs/core/src/tools/registry.rs
 @@ -1,3 +1,4 @@
@@ -3789,7 +3828,7 @@ index ab9d982a5e0fabc133a5395d47f5090b08c21f82..9d0b5478f52a1dff34e2887036f88f9c
      #[cfg(test)]
      pub(crate) fn tool_names_for_test(&self) -> Vec<ToolName> {
          let mut names = self.tools.keys().cloned().collect::<Vec<_>>();
-@@ -794,6 +828,9 @@ impl ToolRegistry {
+@@ -794,7 +828,20 @@ impl ToolRegistry {
              &standalone
          };
          let cancellation_token = invocation.cancellation_token.clone();
@@ -3797,9 +3836,20 @@ index ab9d982a5e0fabc133a5395d47f5090b08c21f82..9d0b5478f52a1dff34e2887036f88f9c
 +            invocation.tool_name = self.resolve_flattened_mcp_tool_name(&invocation.tool_name);
 +        }
          let tool_name = invocation.tool_name.clone();
++        if matches!(tool_name.name.as_str(), "exec_command" | "shell" | "shell_command" | "apply_patch" | "write_stdin")
++            && !invocation.turn.session_source.is_non_root_agent()
++            && self.tools.keys().any(|tool| tool.namespace.as_deref() == Some("codex_app")
++                && tool.name == "desktop_reminders_read")
++            && !crate::tools::handlers::desktop_work_ready(&invocation).await
++        {
++            return Err(FunctionCallError::RespondToModel(
++                "Desktop work intake is required before using shell or patch tools. Read all active reminders with desktop_reminders_read, read desktop_task_list_read, then record this work as in progress with desktop_task_list_update. Retry after those calls succeed.".to_owned(),
++            ));
++        }
          let call_id_owned = invocation.call_id.clone();
          let otel = invocation
-@@ -1043,7 +1080,12 @@ impl ToolRegistry {
+             .step_context
+@@ -1043,7 +1090,12 @@ impl ToolRegistry {
              tool_result_tags.push(("command_category", category));
          }
  
@@ -3813,7 +3863,7 @@ index ab9d982a5e0fabc133a5395d47f5090b08c21f82..9d0b5478f52a1dff34e2887036f88f9c
  
          let handler_started_at = Instant::now();
          let mut result = otel
-@@ -1056,7 +1098,11 @@ impl ToolRegistry {
+@@ -1056,7 +1108,11 @@ impl ToolRegistry {
                  || handle_any_tool(registered_tool, invocation.clone(), call_state.as_deref()),
                  |result| {
                      (

@@ -18,7 +18,7 @@ test("task-list ingress refuses a missing or relative replay root at constructio
 });
 
 function fixture(t, resolver, authenticateMcp = null, authorizePolicy = async () => ({ assertCurrent() {} }), workerFactory = null,
-  memoryReader = null) {
+  memoryReader = null, withReminders = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-task-ingress-test-"));
   t.after(() => {
     assert.equal(path.dirname(root), os.tmpdir());
@@ -27,8 +27,12 @@ function fixture(t, resolver, authenticateMcp = null, authorizePolicy = async ()
   });
   const store = createTaskListStore(root);
   const coordinator = createTaskListCoordinator({ root, ...(workerFactory ? { workerFactory } : {}) });
+  const remindersRoot = path.join(root, "reminders");
+  if (withReminders) fs.mkdirSync(remindersRoot, { mode: 0o700 });
+  const remindersCoordinator = withReminders
+    ? createTaskListCoordinator({ root: remindersRoot, storeKind: "reminders" }) : null;
   const ingress = createTaskListIngress({ coordinator, replayRoot: root, resolveScope: resolver ??
-    (origin => ({ profile: "profile", rootTask: origin.threadId })), authenticateMcp, authorizePolicy, memoryReader });
+    (origin => ({ profile: "profile", rootTask: origin.threadId })), authenticateMcp, authorizePolicy, memoryReader, remindersCoordinator });
   const listeners = new Set(), sent = [];
   const connection = { hostId: "local", connection: {}, disposed: false,
     isLocalAppServerConnection: () => true,
@@ -46,6 +50,29 @@ function fixture(t, resolver, authenticateMcp = null, authorizePolicy = async ()
 const payload = result => JSON.parse(result.contentItems[0].text);
 const update = text => ({ expectedGeneration: null, expectedRevision: 0, operationId: "op-1",
   operations: [{ type: "add", text }] });
+
+test("Desktop work intake requires a full reminder read and a recorded active task in each turn", async t => {
+  const { ingress, connection, request, start } = fixture(t, undefined, null, undefined, null, null, true);
+  let sequence = 0;
+  const call = async (name, args, turn) => ingress.handle(connection, request(++sequence, name, args, undefined, turn));
+  const gate = () => call("desktop_work_preflight");
+  start();
+  assert.equal(payload(await gate()).code, "desktop_work_intake_required");
+  assert.equal((await call("desktop_task_list_read")).success, true);
+  assert.equal(payload(await call("desktop_reminders_read", { limit: 1 })).complete, false);
+  assert.equal(payload(await gate()).code, "desktop_work_intake_required");
+  assert.equal((await call("desktop_reminders_read")).success, true);
+  assert.equal(payload(await gate()).code, "desktop_work_intake_required");
+  assert.equal((await call("desktop_task_list_read")).success, true);
+  assert.equal(payload(await gate()).code, "desktop_work_intake_required");
+  const state = update("Reorganize project files");
+  state.operations[0].status = "in_progress";
+  assert.equal((await call("desktop_task_list_update", state)).success, true);
+  assert.equal((await gate()).success, true);
+  const nextTurn = "next-intake";
+  start(undefined, nextTurn);
+  assert.equal(payload(await call("desktop_work_preflight", {}, nextTurn)).code, "desktop_work_intake_required");
+});
 
 test("memory tools use the same live origin and are absent when the feature is disabled", async t => {
   let calls = 0;

@@ -91,10 +91,10 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-cli-compat-"));
   try {
     const startupResults = [];
-    for (const [name, version] of [["candidate", "0.177.3"], ["upstream", "0.177.1"]]) {
+    for (const [name, version] of [["candidate", "0.177.3"], ["upstream", "0.177.3"]]) {
       assert.equal(run(root, inputs[name].path, ["--version"]), `codex-cli ${version}`);
       const startupHelp = run(root, inputs[name].path, ["app-server", "--print-startup-config",
-        "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.22210" }), "--help"]);
+        "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.32027" }), "--help"]);
       for (const flag of ["--print-startup-config", "--startup-client-info", "--startup-sign-out"])
         assert.ok(startupHelp.includes(flag), `${name} lacks signed Desktop startup option ${flag}`);
       const home = path.join(root, `${name}-startup-home`);
@@ -173,7 +173,7 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const initialization = JSON.parse(JSON.stringify(buildInitialization.call({
     options: {
       hostId: "local",
-      clientInfo: { name: "codex_desktop", title: "Codex Desktop", version: "26.1209.22210" },
+      clientInfo: { name: "codex_desktop", title: "Codex Desktop", version: "26.1209.32027" },
       supportsOpenAIFormElicitation: true,
       isMcpAppsDilEnabled: () => true,
       supportsAttestationRequests: () => true,

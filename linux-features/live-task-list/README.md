@@ -202,6 +202,15 @@ reminder write before submitting the task-list update. An initialized list
 keeps its existing edits and resets. Reminder reads remain read-only. A failed
 or unconfirmed initialization leaves the attempted task rows unwritten.
 
+When Desktop runs the composed Codex CLI and advertises this feature's native
+reminder tools, native shell, patch, and shell-input calls in the root turn
+check in with the authenticated task-list host before executing. The host
+requires a complete active-reminders read, a subsequent task-list read, and a
+committed task-list operation that records an in-progress item in that turn.
+The agent can reuse a task by updating it. A fresh turn or connection needs
+fresh intake. A denied check returns instructions to the agent before the
+work tool runs. Chat-only turns can reply without creating a task.
+
 Per-prompt context: no patch in this feature intercepts how the Desktop
 builds the next prompt — the core hook only observes `turn/started` after
 the prompt exists — and `turn/start` carries no non-user context field, so
@@ -209,8 +218,8 @@ direct reminder injection is not wired and is not claimed. What the feature
 does guarantee: the `desktop_reminders_read` catalog description (advertised
 by this feature's own native-tools descriptor at 20771, independent of ACP
 enablement) carries a first-tool-call-of-every-turn instruction, and the
-read is durable across compaction and restart, so a compliant Main reads the
-current list on every turn and again mid-turn. `prompt-context.js` formats the
+read is durable across compaction and restart. The composed CLI enforces the
+read for the work tools described above. `prompt-context.js` formats the
 same snapshot into a bounded payload (header + rows + guardrails, 4 KiB cap)
 for a future seam. Full automatic injection would require a supported
 app-server channel for non-user turn context (or an upstream protocol

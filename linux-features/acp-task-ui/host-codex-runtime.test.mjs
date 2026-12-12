@@ -158,6 +158,34 @@ test("Codex compatibility changes only the unique turn policy and rejects upstre
   assert.throws(() => codexExternalSandboxSource("different upstream"), /anchor differs/);
   assert.throws(() => codexExternalSandboxSource(anchor + anchor), /anchor differs/);
 });
+
+test("Codex current-checkout compatibility preserves file locations and rejects ambiguous evidence anchors", () => {
+  const sandbox = "sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories),";
+  const started = "      status: toToolStatus(item.status),\n";
+  const locations = "      ...fileChangeLocations(item.changes),\n";
+  const result = "      result: diffs";
+  const approval = "      toolCallId: params.itemId,\n      title: FILE_CHANGE_TITLE,";
+  const shell = "input: { command: action.command, cwd },";
+  const source = (start, request = approval, command = shell) => [sandbox, start, request, command].join("\n");
+
+  for (const locationFields of ["", locations]) {
+    const prepared = codexCurrentCheckoutSource(source(started + locationFields + result));
+    assert.ok(prepared.includes(started + locationFields + "      input: { nativeFileChanges: item.changes },\n" + result));
+    assert.ok(prepared.includes("input: { nativeFileChanges: item?.changes },"));
+    assert.ok(prepared.includes("input: { command: stripShellPrefix(action.command), cwd },"));
+  }
+
+  const bothLayouts = started + result + "\n" + started + locations + result;
+  assert.throws(() => codexCurrentCheckoutSource(source(bothLayouts)), {
+    code: "CODEX_CURRENT_CHECKOUT_INPUT_ANCHOR_CHANGED", message: /file-change start/,
+  });
+  assert.throws(() => codexCurrentCheckoutSource(source(started + result, "changed approval")), {
+    code: "CODEX_CURRENT_CHECKOUT_INPUT_ANCHOR_CHANGED", message: /file-change approval/,
+  });
+  assert.throws(() => codexCurrentCheckoutSource(source(started + result, approval, shell.repeat(2))), {
+    code: "CODEX_CURRENT_CHECKOUT_INPUT_ANCHOR_CHANGED", message: /shell command input/,
+  });
+});
 test("Codex external confinement keeps read workspace immutable and nested namespaces disabled", () => {
   const args = codexSandboxArgs({ root: "/pin", node: "/node", codex: '/codex', socat: '/socat', auth: "/auth" }, ["/bin/true"], "/bridge-root");
   assert.ok(args.includes("--disable-userns"));

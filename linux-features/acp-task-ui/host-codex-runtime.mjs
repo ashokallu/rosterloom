@@ -187,16 +187,23 @@ export function codexExternalSandboxSource(source) {
 // policy. Current-checkout evidence must describe the runtime actually used.
 export function codexCurrentCheckoutSource(source) {
   const changes = [
-    ['      status: toToolStatus(item.status),\n      result: diffs',
-      '      status: toToolStatus(item.status),\n      input: { nativeFileChanges: item.changes },\n      result: diffs'],
-    ['      toolCallId: params.itemId,\n      title: FILE_CHANGE_TITLE,',
-      '      toolCallId: params.itemId,\n      input: { nativeFileChanges: item?.changes },\n      title: FILE_CHANGE_TITLE,'],
-    ['input: { command: action.command, cwd },', 'input: { command: stripShellPrefix(action.command), cwd },'],
+    ["file-change start", [
+      "      status: toToolStatus(item.status),\n      result: diffs",
+      "      status: toToolStatus(item.status),\n      ...fileChangeLocations(item.changes),\n      result: diffs",
+    ], anchor => anchor.replace("      result: diffs", "      input: { nativeFileChanges: item.changes },\n      result: diffs")],
+    ["file-change approval", ["      toolCallId: params.itemId,\n      title: FILE_CHANGE_TITLE,"],
+      () => "      toolCallId: params.itemId,\n      input: { nativeFileChanges: item?.changes },\n      title: FILE_CHANGE_TITLE,"],
+    ["shell command input", ["input: { command: action.command, cwd },"],
+      () => "input: { command: stripShellPrefix(action.command), cwd },"],
   ];
   let result = codexExternalSandboxSource(source);
-  for (const [anchor, replacement] of changes) {
-    if (result.split(anchor).length !== 2) throw Error('CODEX_CURRENT_CHECKOUT_INPUT_ANCHOR_CHANGED');
-    result = result.replace(anchor, replacement);
+  for (const [label, anchors, replacement] of changes) {
+    const matches = anchors.filter(anchor => result.includes(anchor));
+    if (matches.length !== 1 || result.split(matches[0]).length !== 2) {
+      const code = "CODEX_CURRENT_CHECKOUT_INPUT_ANCHOR_CHANGED";
+      throw Object.assign(Error(`${code}: ${label}`), { code });
+    }
+    result = result.replace(matches[0], replacement(matches[0]));
   }
   return result;
 }

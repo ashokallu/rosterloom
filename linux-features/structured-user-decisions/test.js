@@ -15,7 +15,7 @@ const featureDir = __dirname;
 const repoDir = path.resolve(featureDir, "../..");
 const patchPath = path.join(featureDir, "codex-0.177.3.patch");
 const candidateVersion = "codex-cli 0.177.3";
-const upstreamVersion = "codex-cli 0.177.1";
+const upstreamVersion = "codex-cli 0.177.3";
 
 function run(command, args, options = {}) {
   return spawnSync(command, args, { encoding: "utf8", ...options });

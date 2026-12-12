@@ -45,6 +45,7 @@ function createTaskListIngress({ coordinator, resolveScope, replayRoot, authoriz
   if (remindersCoordinator !== null) {
     names.add("desktop_reminders_read");
     names.add("desktop_reminders_update");
+    names.add("desktop_work_preflight");
   }
   if (memoryReader !== null) {
     names.add("desktop_memory_search");
@@ -78,7 +79,7 @@ function createTaskListIngress({ coordinator, resolveScope, replayRoot, authoriz
       const map = namespace => ({ get: key => index.get(namespace, key),
         set: (key, value) => index.set(namespace, key, value) });
       state = { transport: connection.connection, valid: true, accountRetired: false,
-        saturated: state?.saturated ?? false, turns: new Map(),
+        saturated: state?.saturated ?? false, turns: new Map(), intake: new Map(),
         refused: state?.refused ?? new Set(),
         index, closed: set("closed"),
         // IDs remain fenced across transport replacement on this connection.
@@ -110,7 +111,7 @@ function createTaskListIngress({ coordinator, resolveScope, replayRoot, authoriz
       if (!state.valid) return;
       for (const [threadId, turnId] of state.turns)
         state.closed.add(JSON.stringify([threadId, turnId]));
-      state.valid = false; state.accountRetired = true; state.turns.clear();
+      state.valid = false; state.accountRetired = true; state.turns.clear(); state.intake.clear();
       for (const wake of [...state.waiters]) wake();
       return;
     }
@@ -125,6 +126,7 @@ function createTaskListIngress({ coordinator, resolveScope, replayRoot, authoriz
       const prior = state.turns.get(p.threadId);
       if (prior && prior !== p.turn.id) {
         state.closed.add(JSON.stringify([p.threadId, prior]));
+        state.intake.delete(p.threadId);
       }
       if (!state.turns.has(p.threadId) && state.turns.size >= 512) {
         // Retire the untracked turn permanently, even if a slot frees up.
@@ -135,6 +137,7 @@ function createTaskListIngress({ coordinator, resolveScope, replayRoot, authoriz
     } else if (event.method === "turn/completed" && id(p.turn?.id) && state.turns.get(p.threadId) === p.turn.id) {
       state.closed.add(JSON.stringify([p.threadId, p.turn.id]));
       state.turns.delete(p.threadId);
+      state.intake.delete(p.threadId);
     } else if (["item/started", "item/completed"].includes(event.method) && id(p.turnId) &&
         state.turns.get(p.threadId) === p.turnId && id(p.item?.id)) {
       const item = p.item, key = JSON.stringify([p.threadId, p.turnId, item.id]);
@@ -280,6 +283,13 @@ function createTaskListIngress({ coordinator, resolveScope, replayRoot, authoriz
         if (!policyLease || typeof policyLease.assertCurrent !== "function") return failure("policy_unavailable");
         assertCurrent();
       }
+      if (p.tool === "desktop_work_preflight") {
+        if (Object.keys(args).length !== 0) return failure("invalid_request");
+        const intake = state.intake.get(p.threadId);
+        return intake?.remindersRead && intake.taskRead && intake.workRecorded
+          ? response(true, { ok: true })
+          : failure("desktop_work_intake_required");
+      }
       if (p.tool === "desktop_memory_search" || p.tool === "desktop_memory_read") {
         const value = await memoryReader.call(p.tool, args, assertCurrent);
         assertCurrent();
@@ -319,6 +329,19 @@ function createTaskListIngress({ coordinator, resolveScope, replayRoot, authoriz
       if (!result?.ok) return failure(result?.code ?? "request_unavailable", result?.delivery ?? "not_applied");
       try { assertCurrent(); }
       catch { return result.delivery === "read" ? failure("origin_retired") : failure("publication_uncertain", "unknown"); }
+      if (remindersCoordinator !== null) {
+        let intake = state.intake.get(p.threadId);
+        if (p.tool === "desktop_reminders_read" && result.value.complete === true) {
+          intake ??= { remindersRead: true, taskRead: false, workRecorded: false };
+          state.intake.set(p.threadId, intake);
+        } else if (intake?.remindersRead && p.tool === "desktop_task_list_read") {
+          intake.taskRead = true;
+        } else if (intake?.taskRead && p.tool === "desktop_task_list_update" && result.delivery === "committed" &&
+            Array.isArray(args.operations) && args.operations.some(item =>
+              (item?.type === "add" || item?.type === "update") && item.status === "in_progress")) {
+          intake.workRecorded = true;
+        }
+      }
       return response(true, { ok: true, ...result.value });
     }).catch(error => {
       const code = typeof error?.code === "string" && /^[a-z_]{1,64}$/.test(error.code) ? error.code : "request_unavailable";
