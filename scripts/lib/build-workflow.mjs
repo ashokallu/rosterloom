@@ -125,8 +125,8 @@ export const helperSpecs = [
     'linux-features/structured-user-decisions/build-source.sh',
     'linux-features/structured-user-decisions/rust-toolchain-version',
     'linux-features/structured-user-decisions/patch-digest.sh',
-    'linux-features/structured-user-decisions/codex-0.171.0.patch',
-    'linux-features/project-codex-skills-only/codex-0.171.0.patch',
+    'linux-features/structured-user-decisions/codex-0.177.3.patch',
+    'linux-features/project-codex-skills-only/codex-0.177.3.patch',
   ] },
   // This helper is compiled by its own tracked build.sh. The per-helper record
   // binds those tracked inputs and the delivered bytes; it is comparison data,

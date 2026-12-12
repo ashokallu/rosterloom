@@ -1,8 +1,8 @@
 diff --git a/codex-rs/ext/skills/src/host_roots.rs b/codex-rs/ext/skills/src/host_roots.rs
-index 940b263db..01adc9706 100644
+index 69bdf9bc9b63e2cf40d8ac64563f285781acb958..9f96eba9b933273463e123aab8723c252bba65ec 100644
 --- a/codex-rs/ext/skills/src/host_roots.rs
 +++ b/codex-rs/ext/skills/src/host_roots.rs
-@@ -189,6 +189,19 @@ fn roots_from_layer_stack<'a>(
+@@ -190,6 +190,19 @@ fn roots_from_layer_stack<'a>(
      roots
  }
  
@@ -22,19 +22,17 @@ index 940b263db..01adc9706 100644
  async fn repo_agents_skill_roots<'a>(
      repository_fs_accessor: Option<&'a dyn EnvironmentAccess>,
      config_layer_stack: &ConfigLayerStack,
-@@ -240,11 +253,14 @@ async fn repo_agents_skill_roots<'a>(
+@@ -240,9 +253,12 @@ async fn repo_agents_skill_roots<'a>(
+         cwd,
      )
      .await;
-     let directories = dirs_between_project_root_and_cwd(cwd, &project_root);
 +    let project_skill_dir = project_skill_directory(
 +        std::env::var("CODEX_PROJECT_CODEX_SKILLS_ONLY").as_deref() == Ok("1"),
 +    );
-     let mut roots = Vec::new();
-     let mut missing = Vec::new();
-     let mut results = futures::stream::iter(directories)
-         .map(|directory| async move {
--            let agents_skills = directory.join(AGENTS_DIR_NAME).join(SKILLS_DIR_NAME);
-+            let agents_skills = directory.join(project_skill_dir).join(SKILLS_DIR_NAME);
-             let agents_skills_uri = PathUri::from_abs_path(&agents_skills);
-             let result = repository_fs_accessor
-                 .get_metadata(&agents_skills_uri, GetMetadataOptions::default())
+     let mut candidates = Vec::new();
+     for directory in cwd.ancestors() {
+-        candidates.push(directory.join(AGENTS_DIR_NAME).join(SKILLS_DIR_NAME));
++        candidates.push(directory.join(project_skill_dir).join(SKILLS_DIR_NAME));
+         if directory == project_root {
+             break;
+         }

@@ -23,7 +23,7 @@ test('standalone policy is opt-in and does not enable unrelated features', () =>
   assert.equal(hook.stdout,'env CODEX_PROJECT_CODEX_SKILLS_ONLY=1\n');
 });
 test('shared receipt binds both ordered patches', () => {
-  const files=[path.join(shared,'codex-0.171.0.patch'),path.join(__dirname,'codex-0.171.0.patch')];
+  const files=[path.join(shared,'codex-0.177.3.patch'),path.join(__dirname,'codex-0.177.3.patch')];
   const hash=crypto.createHash('sha256');
   for(const file of files) hash.update(fs.readFileSync(file));
   const actual=spawnSync('bash',[path.join(shared,'patch-digest.sh')],{encoding:'utf8'});
@@ -32,9 +32,9 @@ test('shared receipt binds both ordered patches', () => {
   assert.match(fs.readFileSync(path.join(__dirname,'stage.sh'),'utf8'), /bash "\$SCRIPT_DIR\/linux-features\/structured-user-decisions\/stage.sh"/);
 });
 test('patch affects only repository ancestor discovery with an independent runtime gate',()=>{
-  const patch=fs.readFileSync(path.join(__dirname,'codex-0.171.0.patch'),'utf8');
+  const patch=fs.readFileSync(path.join(__dirname,'codex-0.177.3.patch'),'utf8');
   const removed=patch.split('\n').filter(l=>l.startsWith('-')&&!l.startsWith('---'));
-  assert.deepEqual(removed,['-            let agents_skills = directory.join(AGENTS_DIR_NAME).join(SKILLS_DIR_NAME);']);
+  assert.deepEqual(removed,['-        candidates.push(directory.join(AGENTS_DIR_NAME).join(SKILLS_DIR_NAME));']);
   assert.match(patch,/CODEX_PROJECT_CODEX_SKILLS_ONLY/);
   assert.match(patch,/project_skill_directory\(false\), ".agents"/);
 });

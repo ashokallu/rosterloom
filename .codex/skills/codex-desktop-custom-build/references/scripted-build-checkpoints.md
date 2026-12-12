@@ -18,8 +18,13 @@ command help and report each result at the level actually exercised.
   `linux-features/structured-user-decisions/build-source.sh`. These inputs can
   have different versions. Before announcing a blocker or starting a port,
   identify which check failed and report that check's expected and observed
-  values. Run the provider-free native compatibility check on the exact
-  bundled and patched binaries before retrying a genuine mismatch.
+  values. The source builder and controller preflight both require the
+  candidate's isolated startup-configuration, Desktop stdio launch, and
+  read-only configuration and account RPC checks. On every CLI port, inspect
+  the current launch arguments and run the provider-free native compatibility
+  check with both exact binaries and signed Desktop archives. Verify the
+  existing authenticated account mode and model catalog through read-only
+  requests when validating an installed Desktop route.
 - Use a clean committed source revision and the selected feature configuration.
 - Confirm the planned Debian package name and installation root match the
   distribution, and that the package verifier expects that identity. If an

@@ -358,6 +358,10 @@ export async function main(argv) {
     writeNew(path.join(plan.run, 'initial-inventory.json'), JSON.parse(run('bash', [path.join(skill, 'scripts/inventory-build-artifacts.sh')])));
     if (plan.mode === 'strict-final') guarded(plan, 'freshness', 'js-skill-validation', process.execPath, [self, '_worker', '--plan', file, '--stage', 'freshness']);
     upstreamVerifier({ repo: repository, ...plan, architecture: plan.upstream.architecture });
+    const composedCli = plan.helpers.find(helper => helper.id === 'structured-decisions');
+    if (composedCli) guarded(plan, 'cli-launch', 'js-skill-validation', process.execPath, [
+      path.join(repository, 'linux-features/structured-user-decisions/native-launch-check.cjs'), composedCli.file,
+    ]);
     const acpSource = path.join(repository, 'linux-features/acp-task-ui');
     const acpVersions = await verifyAcpVersions(plan, acpSource, 'acp-source-versions.json');
     if (acpVersions) {
@@ -370,7 +374,8 @@ export async function main(argv) {
     const report = readJson(path.join(plan.work, 'inspection/patch-report.json'));
     if (!Array.isArray(report.patches) || report.patches.some(row => ['failed', 'error'].includes(row.status))) throw Error('BUILD_FEATURE_INSPECTION_FAILED');
     receipt(plan, 'preflight', { ok: true, acpEnabled: plan.enabled.includes('acp-task-ui'),
-      fullChainPassed: true, signedInputVerified: true, helpersVerified: true, inspectionPassed: true });
+      fullChainPassed: true, signedInputVerified: true, helpersVerified: true,
+      composedCliLaunchVerified: Boolean(composedCli), inspectionPassed: true });
   } else if (command === 'build-app') {
     checkpoint(plan, 'preflight');
     assertAbsent(plan.app);

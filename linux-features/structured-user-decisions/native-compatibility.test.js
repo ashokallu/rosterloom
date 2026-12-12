@@ -1,14 +1,13 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn, spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const readline = require("node:readline");
 const test = require("node:test");
 const vm = require("node:vm");
+const { run, startupConfig, startup } = require("./native-launch-check.cjs");
 
 const fixture = process.env.CODEX_STRUCTURED_USER_DECISIONS_NATIVE_FIXTURE;
 function digest(file) {
@@ -21,44 +20,6 @@ function digest(file) {
   } finally { fs.closeSync(fd); }
 }
 const plain = value => JSON.parse(JSON.stringify(value));
-
-function sandbox(root, binary, args) {
-  return ["--unshare-net", "--die-with-parent", "--ro-bind", "/", "/",
-    "--dev", "/dev", "--proc", "/proc", "--bind", root, root, "--chdir", root,
-    "--clearenv", "--setenv", "HOME", root, "--setenv", "CODEX_HOME", root,
-    "--setenv", "PATH", "/usr/bin:/bin", binary, ...args];
-}
-
-function run(root, binary, args) {
-  const result = spawnSync("/usr/bin/bwrap", sandbox(root, binary, args), {
-    encoding: "utf8", timeout: 30000, maxBuffer: 1024 * 1024,
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
-  return result.stdout.trim();
-}
-
-function startupConfig(root, binary, expectedVersion, invalidConfig = false) {
-  const result = spawnSync("/usr/bin/bwrap", sandbox(root, binary, ["app-server", "--print-startup-config",
-    "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.22210" })]), {
-    encoding: "utf8", timeout: 30000, maxBuffer: 1024 * 1024,
-  });
-  assert.ifError(result.error);
-  const output = JSON.parse(result.stdout.trim());
-  if (invalidConfig) {
-    assert.notEqual(result.status, 0, "Invalid startup configuration must fail closed");
-    assert.equal(typeof output.error.code, "number");
-    assert.equal(typeof output.error.message, "string");
-    assert.equal(output.configRequirements, undefined);
-  } else {
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(output.appServerVersion, expectedVersion);
-    assert.ok(output.configRequirements);
-    assert.ok(Object.hasOwn(output.configRequirements, "requirements"));
-    assert.equal(output.error, undefined);
-  }
-  return output;
-}
 
 function closingDelimiter(source, start, open, close) {
   assert.equal(source[start], open, `Signed ${open} boundary missing`);
@@ -111,78 +72,6 @@ function signedCallArgument(source, anchor, callee) {
   return source.slice(expressionStart, expressionEnd + 1);
 }
 
-async function startup(root, binary, initialize) {
-  const child = spawn("/usr/bin/bwrap", ["--info-fd", "3", ...sandbox(root, binary, ["app-server", "--stdio"])],
-    { stdio: ["pipe", "pipe", "pipe", "pipe"] });
-  const pending = new Map();
-  let nextId = 1, stderr = "", infoText = "", payloadPid, payloadStart;
-  child.stdio[3].on("data", data => {
-    infoText += data;
-    try {
-      payloadPid = JSON.parse(infoText)["child-pid"];
-      const stat = fs.readFileSync(`/proc/${payloadPid}/stat`, "utf8");
-      payloadStart = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-    } catch { /* JSON may arrive in fragments; signaling still requires identity. */ }
-  });
-  const signalPayload = signal => {
-    assert.ok(Number.isSafeInteger(payloadPid) && payloadPid > 1, "Sandbox payload identity missing");
-    assert.equal(fs.realpathSync(`/proc/${payloadPid}/exe`), fs.realpathSync(binary));
-    const stat = fs.readFileSync(`/proc/${payloadPid}/stat`, "utf8");
-    const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-    assert.ok(payloadStart, "Sandbox payload start identity missing");
-    assert.equal(start, payloadStart, "Sandbox payload PID was reused");
-    process.kill(payloadPid, signal);
-  };
-  child.stderr.on("data", data => { stderr = (stderr + data).slice(-8000); });
-  const lines = readline.createInterface({ input: child.stdout });
-  lines.on("line", line => {
-    try {
-      const frame = JSON.parse(line), request = pending.get(frame.id);
-      if (request) { pending.delete(frame.id); request.resolve(frame); }
-    } catch (error) {
-      for (const request of pending.values()) request.reject(error);
-    }
-  });
-  const exited = new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) => {
-      for (const request of pending.values()) request.reject(new Error(`App-server exited: ${code}/${signal}`));
-      resolve({ code, signal });
-    });
-  });
-  const request = async (method, params) => {
-    const id = nextId++;
-    let timer;
-    try {
-      const response = await new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        timer = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 15000);
-        child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
-      });
-      assert.equal(response.id, id);
-      assert.equal(response.error, undefined, JSON.stringify(response.error));
-      return response.result;
-    } finally { clearTimeout(timer); pending.delete(id); }
-  };
-  try {
-    assert.equal(typeof (await request("initialize", initialize)).userAgent, "string");
-    child.stdin.write(`${JSON.stringify({ method: "initialized" })}\n`);
-    assert.ok((await request("config/read", { includeLayers: false })).config);
-    assert.equal((await request("account/read", { refreshToken: false })).account, null);
-    assert.deepEqual((await request("thread/list", { limit: 1, archived: false })).data, []);
-  } finally {
-    child.stdin.end();
-    if (child.exitCode == null && child.signalCode == null) signalPayload("SIGINT");
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; signalPayload("SIGKILL"); }, 5000);
-    try {
-      const result = await exited;
-      assert.equal(timedOut, false, `App-server shutdown timed out; ${stderr}`);
-      assert.ok(result.code === 0 || result.code === 130 || result.signal === "SIGINT",
-        `Unclean app-server shutdown: ${result.code}/${result.signal}; ${stderr}`);
-    } finally { clearTimeout(timer); lines.close(); }
-  }
-}
 
 test("real pinned CLI interoperates with signed native-input and startup contracts", {
   skip: !fixture, timeout: 120000,
@@ -192,17 +81,17 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
     assert.equal(digest(inputs[name].path), inputs[name].sha256, `${name} identity changed`);
   }
   const provenance = JSON.parse(fs.readFileSync(inputs.provenance, "utf8"));
-  assert.equal(provenance.tag, "rust-v0.171.0");
-  assert.equal(provenance.commit, "ccf9be8cc458bd6b8336fe84d68d8893f2691a5e");
+  assert.equal(provenance.tag, "rust-v0.177.3");
+  assert.equal(provenance.commit, "58a34cdec07973026e933ce8ee6d436df11d22b9");
   assert.equal(provenance.sha256, inputs.candidate.sha256);
   assert.equal(provenance.patchSha256, createHash("sha256")
-    .update(fs.readFileSync(path.join(__dirname, "codex-0.171.0.patch")))
-    .update(fs.readFileSync(path.join(__dirname, "../project-codex-skills-only/codex-0.171.0.patch")))
+    .update(fs.readFileSync(path.join(__dirname, "codex-0.177.3.patch")))
+    .update(fs.readFileSync(path.join(__dirname, "../project-codex-skills-only/codex-0.177.3.patch")))
     .digest("hex"));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-cli-compat-"));
   try {
     const startupResults = [];
-    for (const [name, version] of [["candidate", "0.171.0"], ["upstream", "0.177.1"]]) {
+    for (const [name, version] of [["candidate", "0.177.3"], ["upstream", "0.177.1"]]) {
       assert.equal(run(root, inputs[name].path, ["--version"]), `codex-cli ${version}`);
       const startupHelp = run(root, inputs[name].path, ["app-server", "--print-startup-config",
         "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.22210" }), "--help"]);

@@ -1,7 +1,7 @@
 # Structured User Decisions
 
 This opt-in feature replaces the bundled Codex CLI with a locally built,
-source-pinned `0.171.0` binary that adds `request_user_decision`. The tool uses
+source-pinned `0.177.3` binary that adds `request_user_decision`. The tool uses
 the app's native blocking user-input surface for either one non-secret answer,
 an explicit `Approve`/`Decline` response, or provenance-safe steering feedback.
 `attention-alerts` is enabled as a dependency so a decision that remains open
@@ -14,10 +14,10 @@ install or update. Build the pinned binary explicitly first:
 linux-features/structured-user-decisions/build-source.sh
 ```
 
-The build script checks out official tag `rust-v0.171.0` at exact commit
-`ccf9be8cc458bd6b8336fe84d68d8893f2691a5e`, checks the tracked patch before
+The build script checks out official tag `rust-v0.177.3` at exact commit
+`58a34cdec07973026e933ce8ee6d436df11d22b9`, checks the tracked patch before
 applying it, builds `codex` in release mode, and verifies
-`codex-cli 0.171.0`. To use an existing source mirror without changing it:
+`codex-cli 0.177.3`. To use an existing source mirror without changing it:
 
 ```bash
 CODEX_STRUCTURED_USER_DECISIONS_SOURCE_DIR=/path/to/openai-codex \
@@ -59,8 +59,8 @@ the same staging contract; it never rebuilds the CLI or derives a replacement
 expected digest from mutable candidate bytes.
 
 Signed stable `26.1209.22210` bundles `codex-cli 0.177.1`. The
-opt-in composed feature candidate remains source-pinned to
-`codex-cli 0.171.0`. Staging checks those two identities independently.
+opt-in composed feature candidate is source-pinned to
+`codex-cli 0.177.3`. Staging checks those two identities independently.
 The installer checks the signed bundled version before full extraction for
 either composed policy. The staging hook shares that check and records the
 upstream backup's version and digest.
@@ -77,9 +77,13 @@ unchanged Rust inputs or changing the binary's source provenance.
 Installed compatibility of the separately pinned candidate with this package
 remains pending; input identity and staging checks alone do not establish it.
 
-Build preflight executes the candidate's current startup options before any app
-build. A candidate missing `--print-startup-config`, `--startup-client-info`, or
-`--startup-sign-out` is rejected even when its hash and source receipt match.
+The source build runs `native-launch-check.cjs` before emitting the CLI and its
+provenance. The build controller repeats the check against the exact pinned
+candidate before app inspection or assembly. It validates Desktop's startup
+options, configuration success and failure, the normal stdio launch, and
+read-only configuration and account RPCs. It uses an empty profile with
+network denied. After a port, also check the authenticated account mode and
+catalog on the intended Desktop route without sending a model prompt.
 
 The opt-in `native-compatibility.test.js` adds a separate provider-free check
 using the real candidate and signed upstream binaries and ASAR. Supply
@@ -91,8 +95,11 @@ archive) objects, each with absolute `path` and independently recorded
 guarded JavaScript validation phase with an on-disk `TMPDIR`.
 
 It checks actual protocol schemas, the current signed initialization builder,
-real stdio initialization and read-only startup RPCs in empty homes with network
-denied, and the signed frontend's blocking state and correlated answer handler.
+real stdio initialization with Desktop's code-mode host, remote control,
+analytics and secret auth storage arguments, and read-only startup RPCs in
+empty homes with network denied. Verify the startup arguments against the
+current Desktop launcher when changing the CLI pin. The test also checks the
+signed frontend's blocking state and correlated answer handler.
 The real `--print-startup-config` command must match upstream requirements JSON;
 malformed configuration must return a structured error and a failing exit code.
 Approval, decline, feedback, free text, cancellation and malformed question IDs
@@ -187,11 +194,14 @@ check these when re-pinning:
   retained answers off `history.retained_context()`; auth-bound answers are
   appended only when their originating call remains in the history snapshot.
 - Callers that must pass the revision: `guardian/prompt.rs`,
-  `guardian/review_request.rs`, `agent/control/user_authorization.rs`,
-  `codex_thread.rs`, and `ext/guardian-v2/src/async_scorer/observation.rs`.
-- `agent/control/user_authorization.rs` captures auth-bound fragments before
-  moving the root history into `RootConversationInput`; the prepared root
-  snapshot carries them as unordered trusted `UserInput` messages.
+  `guardian/review_request.rs`, `guardian/score_authorization.rs`,
+  `agent/control/guardian_root_evidence.rs`, `codex_thread.rs`, and
+  `ext/guardian-v2/src/async_scorer/observation.rs`.
+- `agent/control/guardian_root_evidence.rs` captures the authorization version
+  and the auth-bound fragments from one snapshot. Fixed and elastic root
+  candidates both include them as unordered trusted `UserInput` messages.
+  `guardian-context/src/authorization.rs` carries the credential revision
+  and decision count alongside the upstream root runtime identity.
 - The patch widens `GuardianV2Extension::auth_manager` to `pub(super)`. Upstream
   keeps that field private and already exposes `event_sink` and
   `thread_manager` the same way; the widening is required because `score_tool`

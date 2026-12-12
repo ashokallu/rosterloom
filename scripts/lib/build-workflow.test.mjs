@@ -310,8 +310,8 @@ test('structured CLI reuse binds every compiled input without borrowing staging 
   assert.deepEqual(inputs, [
     'linux-features/structured-user-decisions/build-source.sh',
     'linux-features/structured-user-decisions/patch-digest.sh',
-    'linux-features/structured-user-decisions/codex-0.171.0.patch',
-    'linux-features/project-codex-skills-only/codex-0.171.0.patch',
+    'linux-features/structured-user-decisions/codex-0.177.3.patch',
+    'linux-features/project-codex-skills-only/codex-0.177.3.patch',
   ]);
   for (const input of inputs) {
     const f = helperFixture(t, enabled);
