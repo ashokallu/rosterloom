@@ -14528,7 +14528,7 @@ export function createAcpChildTaskHost(options = {}) {
     } catch { /* Keep the exact unresolved maintenance evidence. */ }
   }
 
-  async function verifyWorkspaceRepairEffects(child, evidence, scope, after, incomingHead) {
+  async function inspectWorkspaceRepairEffects(child, evidence, scope, after, incomingHead) {
     if (evidence.backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, evidence.backup);
     await isolatedGit(child.worktree.path, ["merge-base", "--is-ancestor", evidence.checkoutHead, after.checkoutHead]);
     await isolatedGit(child.worktree.path, ["merge-base", "--is-ancestor", evidence.target, after.checkoutHead]);
@@ -14537,8 +14537,15 @@ export function createAcpChildTaskHost(options = {}) {
     const inventory = await collectInventory(child.worktree.path, baseline, {
       scopePrefixes: scope.prefixes, writerActive: false, commitsAllowed: true, incomingHead,
     });
-    return inventory.ok && inventory.complete && !inventory.unstable &&
-      !inventory.outsideScope?.length && !inventory.outsideEffectCeiling?.length && !inventory.unsupported?.length;
+    const stable = inventory.ok && !inventory.unstable && !inventory.unsupported?.length &&
+      !inventory.outsideEffectCeiling?.length;
+    const excluded = inventory.outsideScope ?? [];
+    const ignoredDirectoryDrift = stable && excluded.length > 0 && excluded.every(name => {
+      const change = inventory.changes.find(row => row.path === name);
+      return baseline.states?.[name]?.kind === 'ignored-directory' &&
+        change?.working.kind === 'ignored-directory' && !change.committed && change.index.length === 0;
+    });
+    return { verified: stable && inventory.complete && excluded.length === 0, ignoredDirectoryDrift };
   }
 
   async function proveWorkspaceRepairScope(child, lock) {
@@ -14607,11 +14614,14 @@ export function createAcpChildTaskHost(options = {}) {
     if (priorRepair?.state === 'held') {
       const evidence = priorRepair.evidence;
       const scope = request.writeScope ?? liveChildren.get(child.childId)?.authorizedWriteScope ?? evidence?.writeScope;
+      const reopenOnly = priorRepair.settled === true && evidence?.backup != null && !isScopedIsolatedRecord(worktree) &&
+        !request.transfer && !request.inputs?.length &&
+        (isExplicitPromptFreeResume(request) || isNativeSandboxedPromptFreeResume(request));
       if (evidence && scope && custody.lock.scopeDigest === evidence.scopeDigest &&
           sha256(JSON.stringify(scope)) === evidence.scopeDigest &&
           (priorRepair.settled || custody.lock.ownerEpoch > priorRepair.epoch ||
             (resumeAttemptId !== null && custody.lock.sameChildResume?.attemptId === resumeAttemptId)) &&
-          (freshness.current || evidence.scopedRefresh?.sourceHead === freshness.sourceHead) &&
+          (freshness.current || evidence.scopedRefresh?.sourceHead === freshness.sourceHead || reopenOnly) &&
           (request.actor === "user" ? ownerWorkspaceSourceCurrent(request, child) : await nativeWriteAllowed(request)) &&
           codexDispatchAllowed(request)) {
         try {
@@ -14620,7 +14630,8 @@ export function createAcpChildTaskHost(options = {}) {
             ...recordedCheckoutVerification(child), scopedRefresh,
           });
           const head = scopedRefresh?.head ?? after.sourceHead;
-          if (after.current && await verifyWorkspaceRepairEffects(child, evidence, scope, after, head)) {
+          const readback = after.current ? await inspectWorkspaceRepairEffects(child, evidence, scope, after, head) : null;
+          if (readback?.verified) {
             await transferLedger.recordCheckoutRefresh({ ...custody.key, expectedEpoch: custody.expectedEpoch,
               expectedBaseHead: custody.expectedBaseHead, expectedWriterBindingDigest: custody.expectedWriterBindingDigest,
               expectedScopeDigest: evidence.scopeDigest, resumeAttemptId, head, scopedRefresh, repairId: priorRepair.id,
@@ -14628,6 +14639,25 @@ export function createAcpChildTaskHost(options = {}) {
             request.workspaceRepairBackup = evidence.backup;
             request.workspaceRepairSourceHead = after.sourceHead;
             return await prepareRetainedWorkspace(request, child, { allowRefresh: false, resumeAttemptId });
+          }
+          if (reopenOnly) {
+            const repairReadback = readback && head === evidence.target ? readback :
+              await inspectWorkspaceRepairEffects(child, evidence, scope, after, evidence.target);
+            if (repairReadback.ignoredDirectoryDrift) {
+              const root = child.worktree.path;
+              const [target, checkout, status] = await Promise.all([
+                isolatedGit(root, ['rev-parse', '--verify', evidence.target + '^{tree}']),
+                isolatedGit(root, ['rev-parse', 'HEAD', 'HEAD^{tree}']),
+                isolatedGit(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+              ]);
+              const [checkoutHead, checkoutTree] = checkout.stdout.trim().split('\n');
+              if (checkoutHead === after.checkoutHead && target.stdout.trim() === checkoutTree && status.stdout === '') {
+                // Reconnect the idle provider only. Keep the held repair, including
+                // its original scope and backup, for the next write admission.
+                request.workspaceRepairDeferred = true;
+                return null;
+              }
+            }
           }
         } catch { /* The recorded repair remains available for reconciliation. */ }
       }
@@ -14724,8 +14754,10 @@ export function createAcpChildTaskHost(options = {}) {
     if (!plan) return conflict;
     const childId = child.childId;
     let repairStage = "authority";
+    let repairReadback;
     const held = () => fail("The original task is held. Same-session workspace repair has not been verified.", {
       code: "workspace_repair_held", delivery: "not-dispatched", beforeContact: true, childId, repairStage,
+      ...(repairReadback ? { repairReadback } : {}),
     });
     const live = liveChildren.get(childId);
     const binding = child.binding;
@@ -14830,7 +14862,11 @@ export function createAcpChildTaskHost(options = {}) {
       await check(true);
       const after = await inspect(plan.scopedRefresh ?? lock.scopedRefresh);
       if (!after.current || after.sourceHead !== plan.sourceHead) return held();
-      if (!await verifyWorkspaceRepairEffects(child, evidence, scope, after, plan.target)) return held();
+      const readback = await inspectWorkspaceRepairEffects(child, evidence, scope, after, plan.target);
+      if (!readback.verified) {
+        repairReadback = readback.ignoredDirectoryDrift ? 'ignored-directory-outside-scope' : 'workspace-effects-unverified';
+        return held();
+      }
       await check(true);
       if (backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, backup);
       await transferLedger.recordCheckoutRefresh({ ...authority, head: plan.target, scopedRefresh: plan.scopedRefresh, repairId: id });
@@ -21926,14 +21962,16 @@ export function createAcpChildTaskHost(options = {}) {
       // same-child reopen. Only succeeds when the reopen proved a strictly
       // newer ownerEpoch with unchanged scope, checkout and retained state.
       const workspaceReconstructed = request.resumePrior?.worktree?.reconstructed === true;
-      if (!workspaceReconstructed && !request.automaticBoundResume && !request.boundStartupRecovery)
+      if (!workspaceReconstructed && !request.workspaceRepairDeferred &&
+          !request.automaticBoundResume && !request.boundStartupRecovery)
         try { await reArmHeldFollowUpsForCustodyRestored(childId, { request }); } catch {}
-      if (sameRetainedResume)
+      if (sameRetainedResume && !request.workspaceRepairDeferred)
         try { await restoreWorkspaceQueueAfterResume(childId, request); } catch {}
       // Ordinary resume refinement: queue /compact as the first new
       // follow-up only when the retained reading qualifies. Resume success
       // stays independent of any later compaction error.
       if (request.sessionEffortId == null && !request.automaticResumeGuard && !workspaceReconstructed &&
+          !request.workspaceRepairDeferred &&
           !request.boundStartupRecovery) {
         try {
           const resumedChild = (await store.read({ childId }).catch(() => null))?.child ?? null;
@@ -21943,6 +21981,7 @@ export function createAcpChildTaskHost(options = {}) {
       return succeed({ childId, status: STATUS_RUNNING, continued: true, resumed: true,
         ...(request.observedSessionEffortId === undefined ? {} : { observedEffortId: request.observedSessionEffortId }),
         promptFree: request.resumeWorkspaceConflict == null, ...(request.resumeWorkspaceConflict ? { workspaceRepaired: true } : {}), label: childLabel,
+        ...(request.workspaceRepairDeferred ? { workspaceRepairPending: true } : {}),
         ...(workspaceReconstructed ? { workspaceReconstructed: true } : {}),
         ...(request.workspaceMigration ? {
           workspaceMigrated: true,

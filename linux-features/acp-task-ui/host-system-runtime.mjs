@@ -8,8 +8,8 @@ import path from 'node:path';
 // tested versions. A runtime may report drift without blocking admission.
 export const TESTED_ACP_VERSIONS = Object.freeze({
   agy: Object.freeze({ cli: '1.5.29', server: '1.5.2' }),
-  'claude-code': Object.freeze({ adapter: '0.117.0', cli: '2.1.345' }),
-  'codex-acp': Object.freeze({ adapter: '2.13.0', cli: '0.177.1' }),
+  'claude-code': Object.freeze({ adapter: '0.117.1', cli: '2.1.346' }),
+  'codex-acp': Object.freeze({ adapter: '2.14.0', cli: '0.177.3' }),
   muse: Object.freeze({ adapter: '1.4.28', cli: '1.4.28' }),
   opencode: Object.freeze({ cli: '2.5.1' }),
   mcode: Object.freeze({ cli: '0.8.8' }),

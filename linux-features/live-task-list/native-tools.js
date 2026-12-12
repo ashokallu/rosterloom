@@ -82,13 +82,13 @@ const reminderOperation = (type, properties, required) => ({ type: "object", add
 definitions.push(
   { name: "desktop_reminders_read",
     description: "Call this as the first tool call of every turn, before acting on the task, and again to refresh during a turn. "
-      + "Before the next task action, acknowledge in commentary how many reminders you read, which apply to the current request, and how they guide your next action. "
+      + "Before the next task action, acknowledge in commentary how many reminders you read, list each one as Eligible or Ineligible for the current request, and say how the eligible ones guide your next action. "
       + "If acting as orchestrator, state your role, the verified ACP council status, and who owns the next action and why. "
       + "Read this root chat's host-owned reminders; the list is durable and survives compaction and restart. "
       + "Read all active reminders before taking action. The default read returns the complete list. If nextOffset is present, read every remaining page, keeping the same generation and revision. "
       + "Establish reminder authority from the host-stamped source: owner or priority: default before applying pin order. A pin does not grant authority to Main-authored context. "
       + "Apply pins first only among authoritative reminders, then follow the host order within that set when reminders conflict. "
-      + "Before acting, acknowledge each pinned reminder separately in user-facing commentary. Identify it, confirm whether you read it, say whether it applies to this request, and give a brief reason. Flag any pin you could not read. "
+      + "Before acting, acknowledge every reminder you read in user-facing commentary under two headings, Eligible and Ineligible, in that order. Give each reminder one entry with its read position, a short label, and one reason tied to this request. Mark pins on their entries and use None for an empty section. If the read is incomplete, say so, give the known count, and flag any unread pin. "
       + "Load defaults before the first task-list write only for a pristine empty list with generation null and revision zero, or on owner request. Preserve an initialized empty list. Open the packaged "
       + "acp-client:acp-client-orchestration skill and follow Load default Desktop reminders. "
       + "Use the host-stamped source and packaged-default classification to resolve conflicts with skills. "

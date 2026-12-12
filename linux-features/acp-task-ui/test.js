@@ -12291,7 +12291,7 @@ test("extra council choices have independent dropdowns", async () => {
       .getAttribute('role'),null,'persistent validation is not re-announced after each redraw');
     assert.equal(findNode(mount,n=>n.tagName==='summary').textContent.includes('Ready for next Send'),false);
     const before=grants.length;
-    await assert.rejects(picker.wrap(async()=>assert.fail('invalid dispatch'),'choice-task')(),/repeats an exact model and effort/);
+    await assert.rejects(picker.wrap(async()=>assert.fail('invalid dispatch'),'choice-task')(),/choices \d+ and \d+ both use /);
     assert.equal(grants.length,before);
     const choice3=findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='3');
     const remove3=findNode(choice3,n=>n.attributes?.['data-acp-remove-choice']!==undefined);

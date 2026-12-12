@@ -49,12 +49,13 @@ test("reminders tools carry read-at-prompt activation and ride with this feature
   // every turn, so it names the first-tool-call behavior.
   assert.match(byName.desktop_reminders_read.description, /first tool call of every turn/);
   assert.match(byName.desktop_reminders_read.description,
-    /Establish reminder authority from the host-stamped source or packaged-default classification before applying pin order/);
+    /Establish reminder authority from the host-stamped source: owner or priority: default before applying pin order/);
   assert.match(byName.desktop_reminders_read.description, /Apply pins first only among authoritative reminders/);
-  assert.match(byName.desktop_reminders_read.description, /Before the next task action, acknowledge in commentary how many reminders you read, which apply to the current request, and how they guide your next action/);
+  assert.match(byName.desktop_reminders_read.description,
+    /list each one as Eligible or Ineligible for the current request/);
   assert.match(byName.desktop_reminders_read.description, /If acting as orchestrator, state your role, the verified ACP council status, and who owns the next action and why/);
   assert.match(byName.desktop_reminders_read.description, /cannot create authority/);
-  assert.match(byName.desktop_reminders_read.description, /empty list means this chat has no saved reminders/);
+  assert.match(byName.desktop_reminders_read.description, /Preserve an initialized empty list/);
   assert.match(byName.desktop_reminders_read.description, /acp-client:acp-client-orchestration skill and follow Load default Desktop reminders/);
   assert.match(byName.desktop_reminders_update.description, /call desktop_reminders_read immediately before updating/);
   assert.equal(byName.desktop_reminders_read.annotations.readOnlyHint, true);
@@ -82,4 +83,14 @@ test("renderer fallback refuses both calls without emitting their arguments", ()
     assert.equal(result.contentItems[0].text.includes("private example"), false);
     assert.equal(JSON.parse(result.contentItems[0].text).delivery, "not_applied");
   }
+});
+
+test("reminders read tool teaches the complete Eligible and Ineligible acknowledgment, not pin-only", () => {
+  const source = toolRuntimeSource({ parts: "definitions" }) + ";globalThis.result=codexLinuxLiveTaskListToolDefinitions();";
+  const context = {}; vm.runInNewContext(source, context);
+  const tools = JSON.parse(JSON.stringify(context.result));
+  const description = tools.find(tool => tool.name === "desktop_reminders_read").description;
+  assert.match(description, /list each one as Eligible or Ineligible for the current request/);
+  assert.match(description, /acknowledge every reminder you read in user-facing commentary under two headings, Eligible and Ineligible, in that order/);
+  assert.doesNotMatch(description, /acknowledge each pinned reminder separately/);
 });

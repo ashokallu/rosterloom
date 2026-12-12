@@ -95,24 +95,24 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.345`, adapter `0.117.0`.
+- Tested: CLI `2.1.346`, adapter `0.117.1`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.345
-npm install --global @agentclientprotocol/claude-agent-acp@0.117.0
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.346
+npm install --global @agentclientprotocol/claude-agent-acp@0.117.1
 ```
 
 ### Codex CLI: `codex-acp`
 
 - Needs both `codex` and the `codex-acp` adapter.
-- Tested: CLI `0.177.1`, adapter `2.13.0`.
+- Tested: CLI `0.177.3`, adapter `2.14.0`.
 - Vendors: [Codex CLI](https://developers.openai.com/codex/cli),
   [adapter](https://github.com/agentclientprotocol/codex-acp).
 
 ```bash
-npm install --global @openai/codex@0.177.1 @agentclientprotocol/codex-acp@2.13.0
+npm install --global @openai/codex@0.177.3 @agentclientprotocol/codex-acp@2.14.0
 ```
 
 ### DeepSeek Harness: `deepseek`
@@ -192,12 +192,12 @@ npm install --global @opencode/cli@2.5.1
 ### Pi: `pi`
 
 - Needs both `pi` and the `pi-acp` adapter.
-- Tested: CLI `1.9.1`, adapter `0.0.36`.
+- Tested: CLI `1.10.0`, adapter `0.0.36`.
 - Vendors: [Pi](https://github.com/earendil-works/pi),
   [adapter](https://github.com/svkozak/pi-acp).
 
 ```bash
-npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.9.1
+npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.10.0
 npm install --global pi-acp@0.0.36
 ```
 

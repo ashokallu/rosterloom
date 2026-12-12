@@ -27,8 +27,11 @@ campaigns, signed ACP admission records or compatibility-transition gates.
 
 Complete this workflow before every authorized maintainer build. It applies
 to the user's installed ACP adapters and CLIs, including SDKs used as
-adapters. On clean CI hosts with no owner-installed runtimes, record an
-empty inventory.
+adapters. A build request authorizes checking official releases, updating
+installed components through their existing channels, and locally committing
+the matching source pins and install guide. Proceed under that authorization
+and honor any owner exclusions. On clean CI hosts with no owner-installed
+runtimes, record an empty inventory.
 
 1. Resolve the executable and installation channel for every installed route
    from Desktop's runtime inventory. Record the installed and current
@@ -40,17 +43,17 @@ empty inventory.
    prompt-free capability and version checks for changed routes. Reconcile
    every changed version with the owning source pin and install guide.
    Record the before and after versions, channel, and verification result.
-4. Run the full-build controller preflight. It checks installed runtimes
-   against the source pins and queries their supported release channels
+   Commit the version and guide changes locally before selecting build inputs.
+4. Run the full-build controller preflight against that committed source. It
+   checks installed runtimes against the source pins and queries their release channels
    before app inspection or assembly. Resolve version drift, a broken
    installed command, or an unavailable release check before proceeding.
    Missing optional runtimes pass without a channel query. The standalone
    Antigravity server is checked against its tested, checksum-pinned archive.
    Provider prompts require separate authorization.
-4. Start build preflight after verification and pin sync. If an updater
-   changes an executable after inventory, refresh its evidence and verify
-   the source pin before retrying. Resolve failed updates or verification
-   before building, or record the owner's explicit exclusion.
+5. If an updater changes an executable after inventory, refresh its evidence
+   and verify the source pin before retrying. Resolve failures before
+   building, or record the owner's explicit exclusion.
 
 ## Adapter behavior
 

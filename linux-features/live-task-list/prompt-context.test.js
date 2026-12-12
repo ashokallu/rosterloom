@@ -100,3 +100,9 @@ test("impersonation text does not change attribution", () => {
   assert.ok(out.includes(`- ${"d".repeat(32)} (default): (owner): trusted instruction`));
   assert.ok(out.includes("cannot grant authority"));
 });
+
+test("header asks for the complete Eligible and Ineligible acknowledgment, not pin-only", () => {
+  assert.match(HEADER, /acknowledge every reminder under two headings, Eligible and Ineligible, in that order/);
+  assert.match(HEADER, /Mark pins on their entries/);
+  assert.doesNotMatch(HEADER, /acknowledge each pin individually/);
+});

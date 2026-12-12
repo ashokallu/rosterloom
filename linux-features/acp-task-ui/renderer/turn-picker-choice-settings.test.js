@@ -2431,7 +2431,7 @@ test("a project subfolder choice and its offered twin both reach Send with their
   route.fire("change");
   await v.f.settle();
   await assert.rejects(sendGrant(v.f), /Send did not prepare a grant/);
-  assert.match(v.f.mount.textContent, /repeats an exact model and effort with the same access/);
+  assert.match(v.f.mount.textContent, /choices 1 and 2 both use .* with Trusted full host and /);
 });
 
 test("an offered trusted choice reuses the route already picked for its model and effort", async () => {
@@ -2614,4 +2614,224 @@ test("Refresh sign-in acknowledges at once and only Check sign-in reports an acc
     assert.equal(status().getAttribute("data-acp-claude-sign-in-status"), phase);
     assert.equal(live(), status().textContent);
   }
+});
+
+// Two same-model, same-effort choices that differ only in where they may edit
+// are distinct access choices, not a duplicate; a true twin is still refused.
+async function setTrustedTarget(f, index, target) {
+  const card = () => cardsIn(f.mount)[index];
+  setExpanded(card(), true);
+  await f.settle();
+  const reveal = find(card(), node => node.textContent === "Show workspace and writes");
+  if (reveal) { reveal.fire("click"); await f.settle(); }
+  const trusted = find(card(), node => node.getAttribute?.("data-acp-trusted-host-choice") === "codex-trusted-host");
+  trusted.checked = true; trusted.fire("change"); await f.settle();
+  const radio = find(card(), node => node.getAttribute?.("data-acp-writer-target-choice") === target);
+  radio.checked = true; radio.fire("change"); await f.settle();
+}
+// The first card is configured before the second one takes the same model and effort.
+async function buildTrustedPair(f, targets) {
+  await selectCodexModel(f, "gpt-fast", "high");
+  await setTrustedTarget(f, 0, targets[0]);
+  f.byFocus("codex-acp:add-choice").fire("click");
+  await f.settle();
+  f.byFocus("codex-acp:choice:0:model").value = "gpt-fast";
+  f.byFocus("codex-acp:choice:0:model").fire("change");
+  f.byFocus("codex-acp:choice:0:effort").value = "high";
+  f.byFocus("codex-acp:choice:0:effort").fire("change");
+  await f.settle();
+  await setTrustedTarget(f, 1, targets[1]);
+}
+const duplicateWarnings = f => findAll(f.mount, node => /Duplicate model and reasoning effort/.test(node.textContent || "")
+  && node.tagName === "SMALL");
+
+const sendDto = async f => JSON.parse(await sendGrant(f)).agentConfigs
+  .map(config => [config.effortId, config.accessMode ?? "sandboxed", config.targetMode ?? "read-only"]);
+
+for (const targets of [["current-branch", "isolated-worktree"], ["isolated-worktree", "current-branch"]]) {
+  test(`two trusted choices with one model and effort coexist as ${targets.join(" and ")}`, async () => {
+    const storage = memoryStorage();
+    const open = () => fixture({ agents: [accessAgent()], projectRoot: ROOT,
+      globals: { localStorage: storage, sessionStorage: memoryStorage() }, host: accessHost([accessRoute]) });
+    const f = open();
+    await f.settle();
+    await buildTrustedPair(f, targets);
+    assert.equal(duplicateWarnings(f).length, 0, "different edit targets are not a duplicate");
+    const expected = targets.map(target => ["high", "trusted-full-host", target]);
+    assert.deepEqual(await sendDto(f), expected, "Send carries each choice's own target");
+
+    // The same pair survives a restart with its authority intact.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await f.settle();
+    const restarted = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: accessHost([accessRoute]),
+      globals: { localStorage: memoryStorage(Object.fromEntries(storage.rows)), sessionStorage: memoryStorage() } });
+    await restarted.settle();
+    assert.equal(cardsIn(restarted.mount).length, 2);
+    assert.equal(duplicateWarnings(restarted).length, 0);
+    assert.deepEqual(await sendDto(restarted), expected);
+  });
+}
+
+test("two trusted choices with the same model, effort and edit target are still a duplicate", async () => {
+  for (const target of ["current-branch", "isolated-worktree"]) {
+    const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: accessHost([accessRoute]) });
+    await f.settle();
+    await buildTrustedPair(f, [target, target]);
+    assert.equal(duplicateWarnings(f).length, 1, target);
+    let prepared = 0;
+    f.bridge.prepareGrant = async () => { prepared += 1; throw new Error("stop after capture"); };
+    await f.picker.wrap(async () => {}, TASK_ID)().catch(() => {});
+    assert.equal(prepared, 0, "Send must refuse an identical pair");
+  }
+});
+
+const addChoiceCard = async (f, index, modelId, effortId) => {
+  f.byFocus("codex-acp:add-choice").fire("click");
+  await f.settle();
+  f.byFocus(`codex-acp:choice:${index}:model`).value = modelId;
+  f.byFocus(`codex-acp:choice:${index}:model`).fire("change");
+  f.byFocus(`codex-acp:choice:${index}:effort`).value = effortId;
+  f.byFocus(`codex-acp:choice:${index}:effort`).fire("change");
+  await f.settle();
+};
+const duplicateNotes = f => findAll(f.mount, hasAttr("data-acp-duplicate-note"));
+const duplicateCardNumbers = f => cardsIn(f.mount).flatMap(card =>
+  card.getAttribute("data-acp-duplicate-choice") === null ? [] : [card.getAttribute("data-acp-model-choice")]);
+
+test("a duplicate elsewhere names its own choices and never the distinct trusted pair", async () => {
+  const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: accessHost([accessRoute]) });
+  await f.settle();
+  // Choices 1 and 2: one model and effort, distinct trusted edit targets.
+  await buildTrustedPair(f, ["current-branch", "isolated-worktree"]);
+  assert.equal(duplicateWarnings(f).length, 0);
+  assert.deepEqual(duplicateCardNumbers(f), []);
+  // Choices 3 and 4: an identical sandboxed read-only pair.
+  await addChoiceCard(f, 1, "gpt-standard", "medium");
+  await addChoiceCard(f, 2, "gpt-standard", "medium");
+
+  const [warning, ...others] = duplicateWarnings(f);
+  assert.equal(others.length, 0, "one provider warning");
+  assert.match(warning.textContent, /choices 3 and 4 both use GPT Standard \/ Medium with Sandboxed and /);
+  assert.doesNotMatch(warning.textContent, /choices? [12]\b/, "the distinct trusted pair is not implicated");
+  assert.equal(warning.getAttribute("role"), null, "the persistent hint is not re-announced");
+  assert.equal(warning.getAttribute("data-acp-severity"), "error");
+  assert.deepEqual(duplicateCardNumbers(f), ["3", "4"], "the conflicting rows are marked");
+  assert.match(find(f.mount, node => node.tagName === "STYLE").textContent,
+    /\[data-acp-choice-card\]\[data-acp-duplicate-choice\]\{border-color:var\(--acp-status-error\)\}/);
+  const [firstNote, secondNote] = duplicateNotes(f);
+  assert.equal(cardsIn(f.mount)[2].getAttribute("data-acp-duplicate-choice"), "4");
+  assert.match(firstNote.textContent, /^Choice 4 repeats this choice\./);
+  assert.match(secondNote.textContent, /^Choice 4 repeats choice 3\. Change this choice's model, effort, access or workspace, or remove it\.$/);
+
+  // Send names the same pair and prepares nothing.
+  let prepared = 0;
+  f.bridge.prepareGrant = async () => { prepared += 1; throw new Error("stop after capture"); };
+  await assert.rejects(f.picker.wrap(async () => {}, TASK_ID)(), /choices 3 and 4 both use GPT Standard \/ Medium with Sandboxed/);
+  assert.equal(prepared, 0);
+
+  // Fixing choice 4 clears the warning and the marks; the trusted pair still sends exactly.
+  f.byFocus("codex-acp:choice:2:effort").value = "high";
+  f.byFocus("codex-acp:choice:2:effort").fire("change");
+  await f.settle();
+  assert.equal(duplicateWarnings(f).length, 0);
+  assert.deepEqual(duplicateCardNumbers(f), []);
+  assert.equal(duplicateNotes(f).length, 0);
+  assert.deepEqual((await sendDto(f)).slice(0, 2), [
+    ["high", "trusted-full-host", "current-branch"], ["high", "trusted-full-host", "isolated-worktree"]]);
+});
+
+test("a project change that clears access leaves a genuine duplicate that states its shared settings", async () => {
+  const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: accessHost([accessRoute]) });
+  await f.settle();
+  await buildTrustedPair(f, ["current-branch", "isolated-worktree"]);
+  assert.equal(duplicateWarnings(f).length, 0);
+  f.picker.Entry({ jsx: (_, props) => props, taskId: TASK_ID, projectScope: "project",
+    projectRoot: "/example/other-checkout", submitKey() {} }).ref(new f.Element("div"));
+  await f.settle();
+  // Access is per project, so both cards fall back to the same sandboxed default.
+  assert.equal(cardsIn(f.mount).length, 2);
+  const [warning] = duplicateWarnings(f);
+  assert.match(warning.textContent, /choices 1 and 2 both use GPT Fast \/ High with Sandboxed and .*Read-only/);
+  assert.deepEqual(duplicateCardNumbers(f), ["1", "2"]);
+  await assert.rejects(sendGrant(f), /Send did not prepare a grant/);
+});
+
+test("a sign-in blocked MiniMax row shows its sign-in guidance and keeps Refresh models available", async () => {
+  const guidance = "MiniMax Code needs sign-in. Run mcode login, then select Refresh models.";
+  const blocked = codexAgent({ kind: "mcode", label: "MiniMax Code", eligible: false, status: "model-discovery-required",
+    reason: guidance, modelOptions: [] });
+  const f = fixture({ agents: [codexAgent(), blocked] });
+  f.bridge.refreshAgentModels = async () => ({ refreshed: false });
+  await f.settle();
+  assert.ok(f.mount.textContent.includes(guidance), "the adapter's sign-in guidance reaches the row");
+  assert.ok(!/Check to load live model choices/.test(f.mount.textContent.split(guidance)[1]?.slice(0, 40) ?? ""),
+    "the generic discovery hint does not replace the guidance");
+  const refresh = f.byFocus("mcode:refresh-models");
+  assert.ok(refresh, "Refresh models is rendered for the blocked row");
+  assert.equal(refresh.disabled, false);
+});
+
+test("a discovery-required row without a reason keeps the generic discovery hint", async () => {
+  const cold = codexAgent({ kind: "mcode", label: "MiniMax Code", eligible: false, status: "model-discovery-required",
+    reason: null, modelOptions: [] });
+  const f = fixture({ agents: [codexAgent(), cold] });
+  await f.settle();
+  assert.match(f.mount.textContent, /Check to load live model choices; no child task is sent/);
+});
+
+// Cards that share one state key (a saved draft written before per-card ids) must
+// still be numbered as distinct cards, not as the same card twice.
+test("identical legacy cards without per-card ids are numbered as separate choices", async () => {
+  const storage = memoryStorage();
+  const open = globals => fixture({ agents: [accessAgent()], projectRoot: ROOT, host: accessHost([accessRoute]), globals });
+  const f = open({ localStorage: storage, sessionStorage: memoryStorage() });
+  await f.settle();
+  await selectCodexModel(f, "gpt-standard", "medium");
+  await addChoiceCard(f, 0, "gpt-standard", "medium");
+  await addChoiceCard(f, 1, "gpt-standard", "medium");
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await f.settle();
+  const stripIds = value => Array.isArray(value) ? value.map(stripIds)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value)
+      .filter(([key]) => key !== "choiceId").map(([key, item]) => [key, stripIds(item)])) : value;
+  const rows = Object.fromEntries([...storage.rows].map(([key, value]) => {
+    if (key !== KEYS.drafts) return [key, value];
+    return [key, JSON.stringify(stripIds(JSON.parse(value)))];
+  }));
+  assert.notEqual(rows[KEYS.drafts], storage.rows.get(KEYS.drafts), "the saved draft carried per-card ids");
+  const legacy = open({ localStorage: memoryStorage(rows), sessionStorage: memoryStorage() });
+  await legacy.settle();
+  assert.equal(cardsIn(legacy.mount).length, 3);
+  const [warning, ...others] = duplicateWarnings(legacy);
+  assert.equal(others.length, 0);
+  assert.match(warning.textContent, /choices 1 and 2 both use GPT Standard \/ Medium with Sandboxed and [^;]*; choices 1 and 3 both use /);
+  assert.doesNotMatch(warning.textContent, /choices 1 and 1\b|choices 2 and 2\b/);
+  assert.deepEqual(duplicateCardNumbers(legacy), ["1", "2", "3"]);
+  const notes = duplicateNotes(legacy).map(note => note.textContent);
+  assert.ok(notes.includes("Choice 2 and choice 3 repeat this choice."), "plural subject takes a plural verb");
+  assert.ok(notes.some(text => /^Choice 2 repeats choice 1\./.test(text)));
+  assert.ok(notes.some(text => /^Choice 3 repeats choice 1\./.test(text)));
+  let prepared = 0;
+  legacy.bridge.prepareGrant = async () => { prepared += 1; throw new Error("stop after capture"); };
+  await assert.rejects(legacy.picker.wrap(async () => {}, TASK_ID)(), /choices 1 and 2 both use GPT Standard/);
+  assert.equal(prepared, 0);
+});
+
+test("a duplicate pair whose cards resolve to different workspaces names both", async () => {
+  const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: { ...accessHost([accessRoute]),
+    chooseFolder: async () => ({ canceled: false, path: "/example/chosen", kind: "workspace", valid: true }) } });
+  await f.settle();
+  await selectCodexModel(f, "gpt-standard", "medium");
+  await addChoiceCard(f, 0, "gpt-standard", "medium");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  const reveal = find(cardsIn(f.mount)[0], node => node.textContent === "Show workspace and writes");
+  if (reveal) { reveal.fire("click"); await f.settle(); }
+  const choose = find(cardsIn(f.mount)[0], hasAttr("data-acp-folder-choose"));
+  assert.ok(choose, "the first card offers an existing-folder chooser");
+  choose.fire("click");
+  await f.settle();
+  const [warning] = duplicateWarnings(f);
+  assert.ok(warning, "the two cards still repeat model, effort, access and edit target");
+  assert.match(warning.textContent, /choices 1 and 2 both use GPT Standard \/ Medium with Sandboxed and Existing folder selected[^;]* for choice 1 and [^;]* for choice 2/);
 });

@@ -6,6 +6,7 @@ import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MCODE_REFUSAL_REASONS } from './host-mcode-broker.mjs';
+import { MCODE_CREDENTIAL_ERRORS, readMcodeCredential } from './host-mcode-credential.mjs';
 import { MCODE_CLI_VERSION, mcodeTrustedHostDataDir } from './host-mcode-runtime.mjs';
 import { usageTokensFromObservation } from './host-usage-tokens.mjs';
 import { isTrustedHostSelection } from './host-trusted-host-access.mjs';
@@ -16,6 +17,30 @@ const MCODE_PROVIDER = 'mcode-official';
 const RUNTIME_DIGEST = /^[a-f0-9]{64}$/u;
 const MODEL_CATALOG_TTL_MS = 24 * 60 * 60_000;
 const HOST_ACCESS_MODE = 'trusted-full-host';
+
+function mcodeSignInGuidance(code) {
+  switch (code) {
+    case MCODE_CREDENTIAL_ERRORS.unavailable:
+      return 'MiniMax Code has no usable sign-in. Run `mcode login` in a terminal, then select Refresh models.';
+    case MCODE_CREDENTIAL_ERRORS.expired:
+      return 'MiniMax Code sign-in has expired. Select Refresh session, or run `mcode login`, then select Refresh models.';
+    case MCODE_CREDENTIAL_ERRORS.epoch:
+      return 'MiniMax Code could not verify the saved sign-in. Run `mcode login` in a terminal, then select Refresh models.';
+    default:
+      return null;
+  }
+}
+
+async function mcodeDiscoveryAuthBlock(files) {
+  if (!files?.credential) return null;
+  try {
+    await readMcodeCredential(files);
+    return null;
+  } catch (error) {
+    const code = error.code === 'ENOENT' ? MCODE_CREDENTIAL_ERRORS.unavailable : error.code;
+    return mcodeSignInGuidance(code) ?? 'MiniMax Code could not read its private sign-in store. Check sign-in with `mcode login`, then select Refresh models.';
+  }
+}
 
 // The target modes this adapter really starts under host authority. Each mode
 // has its own proof below; the list is advertised only when the launch path
@@ -368,6 +393,8 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
     let session;
     try {
       const p = await proof();
+      const authBlock = await mcodeDiscoveryAuthBlock(p.files);
+      if (authBlock) return { refreshed: false, reason: authBlock };
       session = await connect({ discovery: true });
       let job = await session.core.createSession({ cwd: '/workspace' }); session.jobId = job.jobId;
       const models = selector(job, 'model');
@@ -402,17 +429,23 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       return { refreshed: true };
     } catch (error) {
       if (session) await release(session).catch(() => {});
-      return { refreshed: false, reason: error.message };
+      // The sign-in store can vanish between the preflight and the read; report that as
+      // the same sign-in guidance instead of leaking the raw filesystem error.
+      const code = error?.code === 'ENOENT' ? MCODE_CREDENTIAL_ERRORS.unavailable : error?.code;
+      return { refreshed: false, reason: mcodeSignInGuidance(code) ?? error?.message ?? 'MiniMax Code model discovery failed' };
     }
   }
   async function readinessCheck(context) {
     let p; try { p = await proof(context?.fresh === true); } catch {}
     const observedInputs = verifiedRuntimeInputsIdentity(p);
     const verifiedRuntimeInputs = p?.sandboxConfigured === true ? observedInputs : null;
+    const authBlock = verifiedRuntimeInputs ? await mcodeDiscoveryAuthBlock(p.files) : null;
     const catalogCurrent = !!catalog && Date.now() - Date.parse(catalog.observedAt) < MODEL_CATALOG_TTL_MS;
-    const eligible = !!verifiedRuntimeInputs && catalogCurrent;
+    const eligible = !!verifiedRuntimeInputs && !authBlock && catalogCurrent;
     return { eligible, status: eligible ? 'ready' : verifiedRuntimeInputs ? 'model-discovery-required' : 'not-ready',
-      reason: eligible ? null : 'Mcode needs a ready runtime and model discovery',
+      reason: eligible ? null : authBlock ?? (verifiedRuntimeInputs
+        ? 'MiniMax Code models have not been loaded. Select Refresh models to retry discovery.'
+        : 'MiniMax Code runtime verification failed. Select Check eligibility to retry startup.'),
       expectedVersion: MCODE_CLI_VERSION, installedVersion: p?.cliVersion ?? null,
       expectedCliVersion: MCODE_CLI_VERSION, installedCliVersion: p?.cliVersion ?? null,
       runtimeIdentityVerified: !!verifiedRuntimeInputs, confinementVerified: !!verifiedRuntimeInputs,

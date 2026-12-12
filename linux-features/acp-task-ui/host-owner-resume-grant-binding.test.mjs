@@ -641,6 +641,67 @@ test('a conflicting owner resume sends only a repair turn to the retained provid
   assert.equal(await readFile(path.join(prior.target, 'resume-retained.txt'), 'utf8'), 'preserved resume work\n');
 });
 
+test('a settled repair with ignored directory drift allows a prompt-free same-session reopen', async t => {
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  let repairTarget;
+  let repairPrompts = 0;
+  const f = await fixture(t, { isolated: true, keepCheckout: true, repairPrompt: async request => {
+    repairPrompts++;
+    assert.ok(request.text.startsWith('Workspace repair only.'));
+    await rm(path.join(request.target, 'repair-overlap.txt'));
+    git(request.target, 'merge', '--ff-only', repairTarget);
+    await writeFile(path.join(request.target, '.remember', 'notes.md'), 'after repair\n');
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+      messages: [{ actor: 'agent', messageId: 'repair-readback-result', text: 'Repair fixture completed.' }] };
+  } });
+  const prior = (await f.store.read({ childId: f.prior.childId })).child;
+  await rm(path.join(prior.target, 'owner-edit.txt'));
+  const gitDir = git(prior.target, 'rev-parse', '--absolute-git-dir');
+  await writeFile(path.join(gitDir, 'info', 'exclude'), '.remember/\n');
+  await mkdir(path.join(prior.target, '.remember'));
+  await writeFile(path.join(prior.target, '.remember', 'notes.md'), 'before repair\n');
+  await writeFile(path.join(prior.target, 'repair-overlap.txt'), 'retained work\n');
+  await writeFile(path.join(f.root, 'repair-overlap.txt'), 'incoming work\n');
+  git(f.root, 'add', 'repair-overlap.txt');
+  git(f.root, '-c', 'user.name=ACP test', '-c', 'user.email=acp@localhost', 'commit', '-qm', 'repair target');
+  repairTarget = git(f.root, 'rev-parse', 'HEAD');
+
+  const held = await ownerResume(f.host, f.panelResume);
+  assert.equal(held.code, 'workspace_repair_held');
+  assert.equal(held.repairStage, 'readback');
+  assert.equal(held.repairReadback, 'ignored-directory-outside-scope');
+  assert.equal(repairPrompts, 1);
+  assert.equal(git(prior.target, 'status', '--porcelain'), '');
+  assert.equal(git(prior.target, 'rev-parse', 'HEAD^{tree}'), git(f.root, 'rev-parse', 'HEAD^{tree}'));
+  const ledger = createChildTransferLedger({ rootDir: f.rootDir });
+  const key = { parentTaskId: prior.parentTaskId, creatorChildId: prior.childId, worktreePath: prior.target };
+  const heldRepair = (await ledger.readCheckoutOwnership(key)).workspaceRepair;
+
+  const unexpected = path.join(prior.target, 'unverified-write.txt');
+  await writeFile(unexpected, 'outside the target tree\n');
+  const refused = await ownerResume(f.host, f.panelResume);
+  assert.equal(refused.ok, false);
+  assert.equal(repairPrompts, 1);
+  await rm(unexpected);
+
+  // The source can advance once the held repair is recorded, as it did in Opus.
+  await writeFile(path.join(f.root, 'next-source.txt'), 'next source revision\n');
+  git(f.root, 'add', 'next-source.txt');
+  git(f.root, '-c', 'user.name=ACP test', '-c', 'user.email=acp@localhost', 'commit', '-qm', 'advance after repair');
+
+  const resumed = await ownerResume(f.host, f.panelResume);
+  assert.equal(resumed.ok, true, resumed.code ?? resumed.error);
+  assert.equal(resumed.json.childId, prior.childId);
+  assert.equal(resumed.json.promptFree, true);
+  assert.equal(resumed.json.workspaceRepairPending, true);
+  assert.equal(repairPrompts, 1);
+  const current = (await f.store.read({ childId: prior.childId })).child;
+  assert.equal(current.binding.sessionId, prior.binding.sessionId);
+  assert.equal(git(prior.target, 'rev-parse', 'HEAD'), repairTarget);
+  assert.equal(await readFile(path.join(prior.target, '.remember', 'notes.md'), 'utf8'), 'after repair\n');
+  assert.deepEqual((await ledger.readCheckoutOwnership(key)).workspaceRepair, heldRepair);
+});
+
 test('a scoped owner resume refreshes only its recorded folder', async t => {
   const f = await fixture(t, { isolated: true, keepCheckout: true, scopedFolder: true });
   const prior = (await f.store.read({ childId: f.prior.childId })).child;

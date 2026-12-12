@@ -40,7 +40,7 @@ function run(root, binary, args) {
 
 function startupConfig(root, binary, expectedVersion, invalidConfig = false) {
   const result = spawnSync("/usr/bin/bwrap", sandbox(root, binary, ["app-server", "--print-startup-config",
-    "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.21633" })]), {
+    "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.22210" })]), {
     encoding: "utf8", timeout: 30000, maxBuffer: 1024 * 1024,
   });
   assert.ifError(result.error);
@@ -202,10 +202,10 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-cli-compat-"));
   try {
     const startupResults = [];
-    for (const [name, version] of [["candidate", "0.171.0"], ["upstream", "0.177.0-alpha.2.1"]]) {
+    for (const [name, version] of [["candidate", "0.171.0"], ["upstream", "0.177.1"]]) {
       assert.equal(run(root, inputs[name].path, ["--version"]), `codex-cli ${version}`);
       const startupHelp = run(root, inputs[name].path, ["app-server", "--print-startup-config",
-        "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.21633" }), "--help"]);
+        "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.22210" }), "--help"]);
       for (const flag of ["--print-startup-config", "--startup-client-info", "--startup-sign-out"])
         assert.ok(startupHelp.includes(flag), `${name} lacks signed Desktop startup option ${flag}`);
       const home = path.join(root, `${name}-startup-home`);
@@ -246,26 +246,45 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
     const initializationSource = select(initializationAnchor, inputs.asar.path, "/.vite/");
     const initializationText = signedCallArgument(initializationSource, initializationAnchor,
       "this.messageDelivery.sendMessage");
-  const uiMimeTypes = initializationText.match(/mimeTypes:\[\.\.\.([\w$]+),/);
-  const notifications = initializationText.match(/optOutNotificationMethods:\[\.\.\.([\w$]+),/);
+  const uiExtension = initializationText.match(/\[([\w$]+)\.([\w$]+)\]:\(0,\1\.([\w$]+)\)\(\{isDilEnabled:/);
+  const elicitation = initializationText.match(/\{\[([\w$]+)\.([\w$]+)\]:\{form:\{\}\}\}/);
+  const notifications = initializationText.match(/optOutNotificationMethods:\[\.\.\.([\w$]+)\.([\w$]+),/);
   const trace = initializationText.match(/\(0,([\w$]+)\.([\w$]+)\)\(\)\?\?void 0/);
   const requestId = initializationText.match(/\{id:([\w$]+),method:"initialize"/);
-  assert.ok(uiMimeTypes && notifications && trace && requestId, "Signed initialization dependencies changed");
-  assert.match(initializationText, /\{"openai\/elicitation":\{form:\{\}\}\}/);
+  assert.ok(uiExtension && elicitation && notifications && trace && requestId,
+    "Signed initialization dependencies changed");
+  // Run the signed UI-capability helper and bind the keys its module exports,
+  // so a changed key, MIME list or helper cannot pass as a stubbed value.
+  const uiCapabilityText = signedSource(initializationSource, '"text/x-dil;profile=mcp-app"');
+  const uiExport = `${uiExtension[3]}:${uiCapabilityText},${uiExtension[2]}:"io.modelcontextprotocol/ui"`;
+  const elicitationExport = `${elicitation[2]}:"openai/elicitation"`;
+  for (const signedExport of [uiExport, elicitationExport]) {
+    assert.equal(initializationSource.split(signedExport).length, 2, "Signed initialization export changed");
+  }
+  const baseMimeTypes = uiCapabilityText.match(/mimeTypes:\[\.\.\.([\w$]+),/);
+  assert.ok(baseMimeTypes, "Signed UI MIME dependency changed");
+  const baseMimeLists = [...initializationSource.matchAll(/([\w$]+)=(\["text\/html;profile=mcp-app"(?:,"[^"]+")*\])/g)]
+    .filter(([, name]) => name === baseMimeTypes[1]);
+  assert.equal(baseMimeLists.length, 1, "Signed UI MIME list changed");
 
   const optOutMethods = ["item/agentMessage/delta"];
-  const context = {
-    [uiMimeTypes[1]]: ["text/html;profile=mcp-app"],
-    [notifications[1]]: optOutMethods,
-    [trace[1]]: { [trace[2]]: () => undefined },
-    [requestId[1]]: "compat-initialize",
-  };
+  // Several exports can live on one minified module namespace identifier, so merge
+  // properties into it instead of letting a later computed key replace the object.
+  const context = {};
+  const bindExport = (namespace, property, value) => { (context[namespace] ??= {})[property] = value; };
+  bindExport(uiExtension[1], uiExtension[2], "io.modelcontextprotocol/ui");
+  bindExport(uiExtension[1], uiExtension[3], vm.runInNewContext(`(${uiCapabilityText})`,
+    { [baseMimeTypes[1]]: JSON.parse(baseMimeLists[0][2]) }));
+  bindExport(elicitation[1], elicitation[2], "openai/elicitation");
+  bindExport(notifications[1], notifications[2], optOutMethods);
+  bindExport(trace[1], trace[2], () => undefined);
+  context[requestId[1]] = "compat-initialize";
   const buildInitialization = vm.runInNewContext(
     "(function () { return " + initializationText + "; })", context);
   const initialization = JSON.parse(JSON.stringify(buildInitialization.call({
     options: {
       hostId: "local",
-      clientInfo: { name: "codex_desktop", title: "Codex Desktop", version: "26.1209.21633" },
+      clientInfo: { name: "codex_desktop", title: "Codex Desktop", version: "26.1209.22210" },
       supportsOpenAIFormElicitation: true,
       isMcpAppsDilEnabled: () => true,
       supportsAttestationRequests: () => true,
@@ -275,11 +294,13 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   assert.equal(initialization.method, "initialize");
   const capabilities = initialization.params.capabilities;
   assert.equal(capabilities.explicitGatewayOauth, true);
+  assert.equal(capabilities.experimentalApi, true);
+  assert.equal(capabilities.requiredHumanApproval, true);
   assert.equal(capabilities.mcpServerOpenaiFormElicitation, true);
   assert.equal(capabilities.requestAttestation, true);
   assert.deepEqual(capabilities.extensions, {
     "io.modelcontextprotocol/ui": {
-      mimeTypes: ["text/html;profile=mcp-app", "text/x-dil;profile=mcp-app"],
+      mimeTypes: ["text/html;profile=mcp-app", "text/html+skybridge", "text/x-dil;profile=mcp-app"],
     },
     "openai/elicitation": { form: {} },
   });

@@ -37,8 +37,9 @@ Before a maintainer build, complete the mandatory
 [ACP runtime refresh](.codex/skills/codex-desktop-custom-build/references/acp-harness-lifecycle.md#mandatory-pre-build-refresh).
 Update installed ACP adapters and CLIs through their supported channels,
 verify the executables Desktop resolves, and align the source version pins
-and install guide. Honor explicit owner exclusions and record them before
-continuing.
+and install guide. A maintainer build request authorizes this refresh and
+local commit of the matching pins and guide. Honor explicit owner exclusions
+and commit any required pin and guide changes before selecting build inputs.
 
 For an enabled composed CLI policy, check the exact bundled Codex CLI in the
 verified upstream package before application extraction. Resolve version drift

@@ -794,18 +794,72 @@ function acpTurnPickerFactory() {
     return entry;
   }
   function choiceCount(config) { return config && !config.noChoices ? 1 + (config.alternatives || []).length : 0; }
-  function hasDuplicateChoice(config, state, kind) {
-    if (!config) return false;
-    var seen = new Set();
-    return [config].concat(config.alternatives || []).some(function (entry) {
-      if (!entry.modelId) return false;
+  // Every later choice that repeats an earlier one's exact model, effort, process
+  // access and edit target. The key is the per-card identity that the displayed
+  // settings and Send already use, so distinct targets never match.
+  function duplicateChoicePairs(config, state, kind) {
+    var pairs = [];
+    if (!config) return pairs;
+    var seen = new Map();
+    [config].concat(config.alternatives || []).forEach(function (entry) {
+      if (!entry.modelId) return;
       var accessKey = state && kind ? choiceStateKey(kind, entry) : "";
       var accessMode = state && accessKey && state.trustedHostChoices?.has(accessKey) ? "trusted-full-host" : "sandboxed";
       var targetMode = state && accessKey ? trustedHostTarget(state, accessKey) : "read-only";
       var key = JSON.stringify([entry.modelId, entry.effortId, accessMode, targetMode]);
-      if (seen.has(key)) return true;
-      seen.add(key); return false;
+      if (seen.has(key)) pairs.push({ first: seen.get(key), second: entry, accessMode: accessMode, targetMode: targetMode });
+      else seen.set(key, entry);
     });
+    return pairs;
+  }
+  function hasDuplicateChoice(config, state, kind) { return duplicateChoicePairs(config, state, kind).length > 0; }
+  // The repeated pairs named by the card numbers the owner sees, with the model,
+  // effort, access and workspace they share. Numbers follow the visible cards,
+  // not the filtered list Send uses.
+  function describeDuplicateChoices(state, agent, config) {
+    var visible = state.configs.get(agent.kind) || config;
+    var cards = visible ? [visible].concat(visible.alternatives || []) : [];
+    var pairs = duplicateChoicePairs(config, state, agent.kind);
+    // Resolve each entry to its own visible card. Two cards can share one state
+    // key (a saved draft without per-card ids), so a key lookup alone would name
+    // the same card twice. Match by reference first, then take the next unused
+    // card with the same key.
+    var cardOf = new Map();
+    var usedCards = new Set();
+    pairs.forEach(function (pair) {
+      [pair.first, pair.second].forEach(function (entry) {
+        var index = cards.indexOf(entry);
+        if (index >= 0 && !usedCards.has(index)) { cardOf.set(entry, index + 1); usedCards.add(index); }
+      });
+    });
+    pairs.forEach(function (pair) {
+      [pair.first, pair.second].forEach(function (entry) {
+        if (cardOf.has(entry)) return;
+        var key = choiceStateKey(agent.kind, entry);
+        var index = cards.findIndex(function (card, i) { return !usedCards.has(i) && choiceStateKey(agent.kind, card) === key; });
+        if (index >= 0) { cardOf.set(entry, index + 1); usedCards.add(index); }
+      });
+    });
+    function numberOf(entry) { return cardOf.get(entry) || 0; }
+    var writable = !!(!state.projectContextPending && agent.eligible && agent.capabilities && agent.capabilities.isolatedWorktree);
+    return pairs.map(function (pair) {
+      var labels = choiceDisplayLabels(agent, pair.first);
+      var numbers = [numberOf(pair.first), numberOf(pair.second)];
+      // The pair shares an edit target, but each card can still resolve to a
+      // different folder label (an assigned folder against the project default).
+      var firstWorkspace = choiceWorkspaceSummary(state, choiceStateKey(agent.kind, pair.first), writable, agent.capabilities || {}).label;
+      var secondWorkspace = choiceWorkspaceSummary(state, choiceStateKey(agent.kind, pair.second), writable, agent.capabilities || {}).label;
+      var workspace = firstWorkspace === secondWorkspace ? firstWorkspace
+        : firstWorkspace + " for choice " + numbers[0] + " and " + secondWorkspace + " for choice " + numbers[1];
+      return { numbers: numbers, text: "choices " + numbers[0] + " and " + numbers[1] + " both use " + labels.modelLabel +
+        " / " + labels.effortLabel + " with " + (pair.accessMode === "trusted-full-host" ? "Trusted full host" : "Sandboxed") +
+        " and " + workspace };
+    });
+  }
+  function duplicateChoiceSummary(state, agent, config) {
+    var described = describeDuplicateChoices(state, agent, config);
+    return described.length ? agent.label + ": " + described.map(function (item) { return item.text; }).join("; ") +
+      ". Change the model, effort, access or workspace of one of them, or remove it, before Send." : "";
   }
   function clearWriteChoice(state, kind, config) {
     if (!config) return;
@@ -6158,12 +6212,19 @@ function acpTurnPickerFactory() {
       recovery.setAttribute("data-acp-severity", "error");
       row.appendChild(recovery);
     }
-    if (hasDuplicateChoice(current, state, agent.kind)) {
-      var duplicate = el("small", "Duplicate model and reasoning effort with the same access for " + agent.label +
-        ". Edit, change access, or remove the repeated choice before Send.");
+    var duplicateSummary = duplicateChoiceSummary(state, agent, current);
+    var duplicateCards = new Map();
+    describeDuplicateChoices(state, agent, current).forEach(function (item) {
+      duplicateCards.set(item.numbers[1], item.numbers[0]);
+    });
+    if (duplicateSummary) {
+      var duplicate = el("small", "Duplicate model and reasoning effort with the same access. " + duplicateSummary);
       // The Send error uses the live alert; this inline hint stays navigable
       // without repeating a screen-reader announcement on each redraw.
       duplicate.setAttribute("data-acp-severity", "error");
+      duplicate.setAttribute("data-acp-duplicate-choices", Array.from(duplicateCards).map(function (pair) {
+        return pair[1] + "," + pair[0];
+      }).join(";"));
       row.appendChild(duplicate);
     }
     if (choices[0] && !current.noChoices) {
@@ -6368,6 +6429,28 @@ function acpTurnPickerFactory() {
         ] : [agent.kind + ":add-choice", agent.kind + ":select-agent"]);
       });
       choice.actions.appendChild(remove); row.appendChild(choice.block);
+    });
+    // Name the repeating card itself, outside its collapsible body, so the row to
+    // edit is visible even when the card is collapsed.
+    var repeatedBy = new Map();
+    duplicateCards.forEach(function (firstNumber, number) {
+      repeatedBy.set(firstNumber, (repeatedBy.get(firstNumber) || []).concat([number]));
+    });
+    function noteDuplicate(number, other, text) {
+      var card = choices[number - 1];
+      if (!card) return;
+      card.block.setAttribute("data-acp-duplicate-choice", String(other));
+      var note = el("small", text);
+      note.setAttribute("data-acp-severity", "error");
+      note.setAttribute("data-acp-duplicate-note", "");
+      card.block.appendChild(note);
+    }
+    duplicateCards.forEach(function (firstNumber, number) {
+      noteDuplicate(number, firstNumber, "Choice " + number + " repeats choice " + firstNumber +
+        ". Change this choice's model, effort, access or workspace, or remove it.");
+    });
+    repeatedBy.forEach(function (numbers, firstNumber) {
+      noteDuplicate(firstNumber, numbers[0], "Choice " + numbers.join(" and choice ") + (numbers.length > 1 ? " repeat" : " repeats") + " this choice.");
     });
     if (!agent.eligible) return;
     if (current.noChoices) {
@@ -9158,6 +9241,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-expanded-council-source]{margin:4px 0 8px;color:var(--acp-muted);font-size:.8rem}" +
       "[data-codex-acp-turn-picker]{--acp-status-error:light-dark(#b43c3c,#e68a8a);--acp-status-success:light-dark(#1c6e42,#7ad39c);--acp-status-warning:light-dark(#8f5710,#e8ba62);--acp-accent:light-dark(#1d4ed8,#68adff);--acp-border:light-dark(#b4c0d0,rgba(238,242,246,.22));--acp-muted:light-dark(#4b5563,#a1aab7);--acp-background:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas));--acp-surface:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas));--acp-control:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas));--acp-tooltip:light-dark(#ffffff,#262626);--acp-agent-card-border:light-dark(#64748b,rgb(255 255 255 / 65%));--acp-overview-border:light-dark(#b4c0d0,rgba(238,242,246,.22));--acp-overview-subborder:light-dark(#a4b2c4,rgba(238,242,246,.26));--acp-overview-bg:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas));--acp-overview-subbg:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas))}" +
       "[data-codex-acp-turn-picker] [data-acp-severity=error]{color:var(--acp-status-error);border-color:color-mix(in srgb,var(--acp-status-error) 55%,transparent);background:color-mix(in srgb,var(--acp-status-error) 7%,var(--acp-background));opacity:1}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-card][data-acp-duplicate-choice]{border-color:var(--acp-status-error)}" +
       "[data-codex-acp-turn-picker] [data-acp-severity=success]{color:var(--acp-status-success);opacity:1}" +
       "[data-codex-acp-turn-picker] [data-acp-severity=warning]{color:var(--acp-status-warning);opacity:1}" +
       "[data-codex-acp-turn-picker] summary[data-acp-severity=success]{color:inherit}" +
@@ -12271,7 +12355,12 @@ function acpTurnPickerFactory() {
       if (pauseAll) parts.push(pauseInvalid ? "Pause policy unavailable; ACP routes are held" : "Paused by owner");
       else if (waitingForEligibility) parts.push(eligibilitySetupMessage);
       else if (agent.eligible) parts.push("Eligible");
-      else if (agent.status === "model-discovery-required") parts.push("Check to load live model choices; no child task is sent");
+      else if (agent.status === "model-discovery-required") {
+        // An adapter that is blocked on sign-in keeps this status so Refresh models
+        // stays available, but its reason names the actual blocker; show it.
+        parts.push(typeof agent.reason === "string" && agent.reason.trim()
+          ? agent.reason.trim() : "Check to load live model choices; no child task is sent");
+      }
       else parts.push(typeof agent.reason === "string" && agent.reason ? agent.reason : (agent.status || "Unavailable"));
       if (!pauseAll && !agent.eligible && agent.status === "ready") parts.push("Model or reasoning choices unavailable from this ACP session");
       var agyUsesCli = agent.kind === "agy" && agent.expectedCliVersion &&
@@ -13862,8 +13951,14 @@ function acpTurnPickerFactory() {
           render(key);
           throw new Error(state.note);
         }
-        if (choiceCount(choice) > MAX_COUNCIL_CHOICES || hasDuplicateChoice(choice, state, agent.kind)) {
-          state.note = "ACP selection for " + agent.kind + " exceeds ten choices or repeats an exact model and effort with the same access. Remove, change access, or edit choices before Send.";
+        if (choiceCount(choice) > MAX_COUNCIL_CHOICES) {
+          state.note = "ACP selection for " + agent.kind + " exceeds ten choices. Remove choices before Send.";
+          state.noteTone = "error";
+          render(key); throw new Error(state.note);
+        }
+        var duplicateSend = duplicateChoiceSummary(state, agent, choice);
+        if (duplicateSend) {
+          state.note = "Duplicate model and reasoning effort with the same access. " + duplicateSend;
           state.noteTone = "error";
           render(key); throw new Error(state.note);
         }

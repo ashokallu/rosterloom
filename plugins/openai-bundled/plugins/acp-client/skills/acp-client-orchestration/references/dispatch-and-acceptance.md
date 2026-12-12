@@ -8,6 +8,11 @@ pending results and dissent; refusals are not answers. Before the first send, lo
 and publish the [round timetable](orchestrator-contract.md#round-timetable);
 refresh only for material changes. Presentation grants no authority.
 
+Before preparing the exact prompt for each delegated agent, include the
+[reminder acknowledgment packet](reminder-acknowledgment.md#delegated-agents).
+The recipient classifies the reminders for its assignment. Main accounts for
+each recipient's acknowledgment separately.
+
 ## Run Independent Work Concurrently
 
 Run independent ready sessions together only for distinct questions/deliverables

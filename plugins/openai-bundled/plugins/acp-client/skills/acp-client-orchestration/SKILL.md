@@ -32,20 +32,14 @@ description: Use before routing or editing a task when ACP grant tools are avail
   Violating one is unacceptable and requires the correction above. The owner
   can unpin any reminder at any time. Respect the pin state on the latest
   complete read, including an owner decision to unpin a shipped default.
-- After reading the reminders for each user message, always acknowledge them
-  in brief user-facing commentary before routing, dispatching, or taking the
-  next task action. State how many reminders you actually read, summarize the
-  ones relevant to the current ask, and say how they inform your next concrete
-  action. Label a partial read. Say when the list is empty or none apply. If
-  reading fails or the tool is unavailable, say so and name the next action
-  under current instructions. When loading defaults for a pristine chat,
-  acknowledge the verified reminders after readback and before the first
-  task-list write. A tool-call receipt alone does not fulfill this requirement.
-- For every pinned reminder, include a separate acknowledgment in that
-  commentary. Identify it by a short label, confirm whether you read it,
-  state whether it applies to the current request, and give one brief reason
-  tied to the request. Flag any pin you could not read and withhold an
-  applicability judgment until it has been read.
+- Before routing, dispatching, or taking the next task action on each user
+  message, state how many active reminders you read and post the two sections
+  **Eligible** and **Ineligible** in user-facing commentary. List every
+  active reminder, including every pin, exactly once with a short label and
+  one reason tied to the current request. Use the current count rather than
+  assuming a fixed number. Follow the
+  [reminder acknowledgment contract](references/reminder-acknowledgment.md)
+  for partial reads, defaults, and each delegated agent's own acknowledgment.
 - When the owner assigns you as orchestrator, say that you are the
   orchestrator in the same acknowledgment. Check the current ACP grant and
   briefly name the selected council or state that the council is absent or
@@ -229,8 +223,9 @@ The remaining defaults are:
      the next wait. A loop or background script does not exempt its calls.
      Check sooner only on a completion or attention signal, a verified
      near-finish state, or an owner request.
-  5. Name the owner and why Main acts directly when applicable. Acknowledge
-     reminder reads, task-list updates, and grant changes. Name each ACP agent
+  5. Name the owner and why Main acts directly when applicable. Use the
+     Eligible and Ineligible reminder acknowledgment on each request. Report
+     task-list updates and grant changes. Name each ACP agent
      and assignment before dispatch. Report verified delivery and work
      separately from exact prompt evidence. Say when ownership changes and
      what is blocked or skipped, why, and what happens next. When Critic is
@@ -272,11 +267,11 @@ The remaining defaults are:
       in commentary, apply the owner's direction and continue monitoring the
       outstanding assignments. Hand off only on the owner's explicit request.
   13. Keep the Desktop task list current. Create or refresh the row before
-      dispatch. As soon as you verify a start, handoff, blocker, failure, or
-      completion, record the actual status and owner before the next routine
-      wait or progress report. A stale row can cause duplicate work or hide a
-      blocker. Keep work Active through planned session closes and resumes.
-      Mark the row Completed only after its acceptance checks finish.
+      dispatch. Record the assigned work's status and owner before the next
+      wait or progress report. Keep work Active through planned session
+      cancellations, closes, and resumes. Mark a smoke-test row Completed
+      only after verifying the required cycles, checks, and cleanup. Use
+      Cancelled when the assignment itself is stopped.
   14. For independent architecture, design, naming, or creative exploration,
       brief agents with the owner's goal, explicit constraints, neutral
       evidence or where to inspect it, and the requested deliverable. Leave
@@ -284,15 +279,14 @@ The remaining defaults are:
       and interpretations of earlier work unless the owner explicitly asks to
       include them. Let each agent form its own view. Compare proposals after
       the independent handoffs, and give Main's opinion only when asked.
-  15. Before reporting ACP status or handing off, check each assigned prompt
-      turn for failures across chat turns, including turns in closed sessions.
-      Run acp_check_failed_turns and reconcile uncovered turns from their exact
-      session and prompt evidence. Report a failed or unverified turn alongside
-      the session state. Let scheduled recovery run. Read held or reopened sessions and
-      use one same-session nudge or prompt-free resume when allowed.
-      Reconcile uncertain delivery and writes before sending again. If the
-      tool is unavailable, filter acp_list_child_tasks to failed-turns and
-      recovering across all turns.
+  15. Before reporting ACP progress, cancellation, resume, or completion,
+      check failed turns across all assigned sessions and turns, including
+      closed sessions. If acp_check_failed_turns is unavailable, use
+      acp_list_child_tasks with failed-turns and recovering filters, then
+      read uncovered turns. Verify each exact turn and report failures or
+      unverified outcomes separately from session state. Let scheduled
+      recovery run. Reconcile delivery and writes before nudging, resuming,
+      or retrying.
   16. ACP session lifecycle is critical. Reuse preserves context, checkout,
       delivery evidence, time, and cost. Prefer the exact existing session,
       including for review rounds. Before sending, verify its prompt state,

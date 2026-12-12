@@ -135,6 +135,8 @@ All builds verify without prompting or reading user input; see
 
 Rosterloom does not support Gentoo. The inherited ebuild targets the legacy
 community package. Using it can replace or remove an existing installation.
+The inherited ebuild accepts either `dev-libs/openssl-compat:3` or
+`dev-libs/openssl:0/3` for the upstream module's OpenSSL 3 ABI dependency.
 
 ## Native helper builds
 

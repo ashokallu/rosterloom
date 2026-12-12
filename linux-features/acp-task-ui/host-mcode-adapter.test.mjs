@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInMemoryTransportPair } from '../../scripts/acp/in-memory-transport.mjs';
@@ -79,6 +82,42 @@ async function prepared(options) {
     runtimeRevision: ready.runtimeRevision };
   return { f, adapter, selection };
 }
+
+test('Mcode discovery identifies a missing sign-in and recovers after login', async t => {
+  const authHome = await mkdtemp(path.join(os.tmpdir(), 'mcode-discovery-auth-'));
+  t.after(() => rm(authHome, { recursive: true, force: true }));
+  const credential = path.join(authHome, 'auth.json');
+  const f = fixture();
+  const verifyRuntime = f.runtime.verifyRuntime;
+  f.runtime.verifyRuntime = async () => ({ ...await verifyRuntime(), files: { authHome, credential } });
+  const adapter = await createMcodeAdapter({ featureDir, coreDir, runtime: f.runtime });
+  const missing = await adapter.readinessCheck();
+  assert.equal(missing.eligible, false);
+  assert.match(missing.reason, /mcode login/);
+
+  await writeFile(credential, JSON.stringify({ schemaVersion: 1, records: {} }), { mode: 0o600 });
+  const empty = await adapter.discoverModelOptions();
+  assert.equal(empty.refreshed, false);
+  assert.match(empty.reason, /mcode login/);
+  assert.equal(f.calls.length, 0);
+
+  const namespace = 'com.minimax.mcode.oauth.prod.en\0' + createHash('sha256')
+    .update(authHome + '\0mcode-public').digest('base64url');
+  const account = { schemaVersion: 1, clientId: 'mcode-public', audience: 'agent-backend',
+    scopes: ['agent.default'], generation: 0, tokenType: 'Bearer',
+    accessToken: 'test-access', loginEpoch: 'test-login', expiresAtMs: Date.now() + 60_000 };
+  const writeAccount = () => writeFile(credential, JSON.stringify({ schemaVersion: 1, records: { [namespace]: account } }));
+  await writeAccount();
+  assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  assert.equal((await adapter.readinessCheck()).eligible, true);
+
+  account.expiresAtMs = Date.now() - 1;
+  await writeAccount();
+  const expired = await adapter.readinessCheck();
+  assert.equal(expired.eligible, false);
+  assert.match(expired.reason, /expired.*Refresh session/);
+  assert.equal(expired.modelOptions.length, 0);
+});
 
 test('Mcode keeps discovered models available across the normal cache window', async t => {
   const { adapter } = await prepared();
@@ -462,4 +501,24 @@ test("a trusted-host Mcode session names the owner's own store as its usage arti
     { agentKind: 'mcode', root: '/child/home', sessionId: 'mvs_child' });
   // A session without a home names no artifact at all.
   assert.equal(mcodeUsageLocator({ sharedUsageHome: true }, 'mvs_child'), null);
+});
+
+test('Mcode discovery maps a vanished sign-in store to sign-in guidance instead of leaking the filesystem error', async () => {
+  const f = fixture();
+  const verifyRuntime = f.runtime.verifyRuntime;
+  let failure = null;
+  f.runtime.verifyRuntime = async (...args) => {
+    if (failure !== null) throw failure;
+    return verifyRuntime(...args);
+  };
+  const adapter = await createMcodeAdapter({ featureDir, coreDir, runtime: f.runtime });
+  failure = Object.assign(Error("ENOENT: no such file or directory, open '/private/home/auth.json'"), { code: 'ENOENT' });
+  const result = await adapter.discoverModelOptions();
+  assert.equal(result.refreshed, false);
+  assert.match(result.reason, /mcode login/);
+  assert.doesNotMatch(result.reason, /ENOENT|\/private\/home/);
+  failure = 'plain failure';
+  const odd = await adapter.discoverModelOptions();
+  assert.equal(odd.refreshed, false);
+  assert.equal(typeof odd.reason, 'string');
 });
