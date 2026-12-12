@@ -2368,8 +2368,8 @@ function setPickerCheck(input, checked) {
   input.checked = checked;
   input.fire("change");
 }
-const draftModes = f => findAll(cardsIn(f.mount)[0], hasAttr("data-acp-trusted-host"))
-  .map(box => box.getAttribute("data-acp-execution-mode"));
+const draftModes = f => findAll(cardsIn(f.mount)[0], hasAttr("data-acp-workspace-accordion"))
+  .map(box => box.getAttribute("data-acp-workspace-mode"));
 async function takeOffer(f, index) {
   const summary = findAll(f.mount, hasAttr("data-acp-choice-access-workspace"))[index];
   const button = find(offersIn(summary)[0], node => node.tagName === "BUTTON");
@@ -2490,9 +2490,12 @@ test("an offered trusted choice reuses the route already picked for its model an
   setPickerCheck(find(cardsIn(f.mount)[0], node =>
     node.getAttribute?.("data-acp-writer-target-choice") === "read-only"), false);
   await f.settle();
-  await takeOffer(f, 1);
+  assert.equal(findAll(cardsIn(f.mount)[0], node => hasAttr(node, "data-acp-choice-twin")).length, 0);
+  const trusted = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-mode") === "trusted-full-host");
+  setPickerCheck(find(trusted, node => node.getAttribute?.("data-acp-writer-target-choice") === "isolated-worktree"), true);
+  await f.settle();
   assert.equal(cardsIn(f.mount).length, 1);
-  assert.deepEqual(draftModes(f), ["trusted-full-host", "sandboxed", "trusted-full-host"]);
+  assert.deepEqual(draftModes(f), ["trusted-full-host", "trusted-full-host", "sandboxed"]);
   const prepared = JSON.parse(await sendGrant(f));
   assert.deepEqual(prepared.trustedHosts.map(host => host.routeId), [second]);
 });
@@ -2678,6 +2681,114 @@ async function setTrustedTargets(f, targets) {
   assert.ok(targets.every(target => option(target).checked));
   assert.equal(cardsIn(f.mount).length, 1);
 }
+test("one editor and one control per mode retain independent workspace settings through Send", async () => {
+  const agent = accessAgent();
+  const f = fixture({ agents: [agent], projectRoot: ROOT,
+    globals: { localStorage: memoryStorage() }, host: accessHost([accessRoute]) });
+  await f.settle();
+  await buildTrustedPair(f, ["isolated-worktree", "current-branch"]);
+  setPickerCheck(modeInput(f, false), true);
+  await f.settle();
+  const card = () => cardsIn(f.mount)[0];
+  const all = attr => findAll(card(), hasAttr(attr));
+  const workspace = label => all("data-acp-workspace-accordion").find(box =>
+    box.getAttribute("data-acp-workspace-mode") === "trusted-full-host" &&
+    find(box, hasAttr("data-acp-workspace-title"))?.textContent.includes(label));
+  const fast = label => find(workspace(label), hasAttr("data-acp-fast-mode-toggle"));
+  setPickerCheck(fast("isolated worktree"), true);
+  await f.settle();
+  assert.equal(cardsIn(f.mount).length, 1);
+  assert.equal(all("data-acp-choice-settings").length, 1);
+  assert.equal(all("data-acp-choice-caption").length, 0);
+  assert.equal(all("data-acp-mode-card").length, 2);
+  assert.equal(all("data-acp-trusted-host-choice").length, 2);
+  assert.equal(all("data-acp-workspace-accordion").length, 3);
+  const editors = findAll(card(), node => String(node.tagName).toLowerCase() === "select" &&
+    / (model|reasoning effort)$/.test(node.getAttribute("aria-label") || ""));
+  assert.equal(editors.length, 2);
+  assert.equal(fast("isolated worktree").checked, true);
+  assert.equal(fast("current checkout").checked, false);
+  for (const setting of ["slow", "auto-compact"]) {
+    assert.equal(all("data-acp-choice-setting").filter(node =>
+      node.getAttribute("data-acp-choice-setting") === setting).length, 1);
+  }
+  const sent = JSON.parse(await sendGrant(f)).agentConfigs;
+  assert.equal(sent.length, 3);
+  const trusted = sent.filter(config => config.accessMode === "trusted-full-host");
+  assert.equal(trusted.length, 2);
+  assert.equal(trusted.find(config => config.targetMode === "isolated-worktree").fastMode, true);
+  assert.notEqual(trusted.find(config => config.targetMode === "current-branch").fastMode, true);
+});
+
+test("durable roles recover a corroborated trusted checkout without overriding a newer target", async () => {
+  const agent = accessAgent(), model = agent.modelOptions[0];
+  const roles = ["investigator", "workhorse", "code-reviewer"];
+  const declaration = seat(model.effortOptions[0].id, { modelId: model.id, roles, access: hostCheckout });
+  const open = localStorage => fixture({ agents: [agent], projectRoot: ROOT,
+    globals: { localStorage, sessionStorage: memoryStorage() },
+    host: accessHost([accessRoute], {
+      projectCouncilPresence: async () => ({ present: true, gitCheckout: true }),
+      loadCouncilDefaults: async () => councilReply([declaration]),
+    }) });
+  const storage = memoryStorage();
+  const initial = open(storage);
+  await initial.settle();
+  await press(initial, "load-project-council");
+  setExpanded(cardsIn(initial.mount)[0], true);
+  await initial.settle();
+  // Project seats start as model-only selections. Adding a sibling binds
+  // them to the exact current checkout before Fast mode changes.
+  setPickerCheck(modeInput(initial, false), true);
+  await initial.settle();
+  setPickerCheck(modeInput(initial, false), false);
+  await initial.settle();
+  const fast = find(initial.mount, hasAttr("data-acp-fast-mode-toggle"));
+  setPickerCheck(fast, true);
+  await initial.settle();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const snapshot = Object.fromEntries(storage.rows);
+  const draftKey = "codex-linux-acp-turn-picker-drafts-v1";
+  const accessKey = Object.keys(snapshot).find(key => key.startsWith("codex-linux-acp-access-preferences-v1:"));
+  const access = JSON.parse(snapshot[accessKey]);
+  assert.equal(access.writerTargets.length, 1);
+  const [choiceKey, target] = access.writerTargets[0];
+  assert.equal(target, "current-branch");
+  const assertExact = async view => {
+    const prepared = JSON.parse(await sendGrant(view));
+    assert.equal(prepared.agentConfigs.length, 1);
+    assert.equal(prepared.agentConfigs[0].targetMode, "current-branch");
+    assert.equal(prepared.agentConfigs[0].accessMode, "trusted-full-host");
+    assert.equal(prepared.agentConfigs[0].fastMode, true);
+    for (const role of roles) {
+      const members = prepared.councilPreferences.selectedMembers[role];
+      assert.equal(members.length, 1);
+      assert.equal(members[0].accessMode, "trusted-full-host");
+      assert.equal(members[0].targetMode, "current-branch");
+    }
+  };
+  await assertExact(initial);
+  const durable = { ...snapshot };
+  delete durable[draftKey];
+  const restored = open(memoryStorage(durable));
+  await restored.settle();
+  await assertExact(restored);
+
+  // A current draft's explicit read-only preference beats a stale target map.
+  const drafts = JSON.parse(snapshot[draftKey]);
+  for (const draft of Object.values(drafts)) {
+    draft.savedAt = Date.now();
+    draft.writePreferences = [[choiceKey, false]];
+  }
+  const changed = open(memoryStorage({ ...snapshot, [draftKey]: JSON.stringify(drafts) }));
+  await changed.settle();
+  const workspace = view => find(cardsIn(view.mount)[0], node => hasAttr(node, "data-acp-choice-summary-workspace"));
+  assert.match(workspace(changed).textContent, /Project folder as working directory/);
+  const unconfirmed = open(memoryStorage({ ...durable,
+    [accessKey]: JSON.stringify({ ...access, writerTargets: [] }) }));
+  await unconfirmed.settle();
+  assert.match(workspace(unconfirmed).textContent, /Project folder as working directory/);
+});
+
 test("one model card checks both modes and independent workspace targets without replacing grants", async () => {
   const agent = accessAgent();
   const f = fixture({ agents: [agent], projectRoot: ROOT,

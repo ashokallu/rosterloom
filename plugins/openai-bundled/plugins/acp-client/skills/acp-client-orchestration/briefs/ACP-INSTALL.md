@@ -107,12 +107,12 @@ npm install --global @agentclientprotocol/claude-agent-acp@0.117.1
 ### Codex CLI: `codex-acp`
 
 - Needs both `codex` and the `codex-acp` adapter.
-- Tested: CLI `0.177.3`, adapter `2.14.0`.
+- Tested: CLI `0.177.3`, adapter `2.14.1`.
 - Vendors: [Codex CLI](https://developers.openai.com/codex/cli),
   [adapter](https://github.com/agentclientprotocol/codex-acp).
 
 ```bash
-npm install --global @openai/codex@0.177.3 @agentclientprotocol/codex-acp@2.14.0
+npm install --global @openai/codex@0.177.3 @agentclientprotocol/codex-acp@2.14.1
 ```
 
 ### DeepSeek Harness: `deepseek`
