@@ -697,7 +697,7 @@ export function createChildJournal({ rootDir, childId, fault = async () => {} })
       throw error;
     }
   }
-  async function current() {
+  async function current({ includeTip = false } = {}) {
     if (poisoned) throw journalError('WRITER_POISONED', 'Explicit recovery is required after an I/O failure');
     if (!state) {
       try {
@@ -717,8 +717,12 @@ export function createChildJournal({ rootDir, childId, fault = async () => {} })
     // A second process may have appended since this instance last held flock.
     try { await fs.lstat(framePath(state.seq + 1)); return recover(); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (state.seq && (await verifiedFrame(state.seq, state.seq)).frame.hash !== state.hash)
-      throw journalError('STORE_CORRUPT', 'Previously observed journal head changed');
+    if (state.seq) {
+      const { frame } = await verifiedFrame(state.seq, state.seq);
+      if (frame.hash !== state.hash)
+        throw journalError('STORE_CORRUPT', 'Previously observed journal head changed');
+      if (includeTip) return { ...state, tip: frame };
+    }
     return { ...state };
   }
   async function append(body) {
@@ -841,8 +845,10 @@ export function createChildJournal({ rootDir, childId, fault = async () => {} })
   }
   async function readEntry(seq) {
     return withJournalLock(root, async () => {
-      const head = await current();
+      const head = await current({ includeTip: true });
       if (!Number.isSafeInteger(seq) || seq < 1 || seq > head.seq) throw journalError('INVALID_INPUT', 'Journal sequence is not committed');
+      // Only reuse the tip verified under this lock. Recovery returns a head alone.
+      if (seq === head.seq && head.tip) return head.tip;
       return (await verifiedFrame(seq, head.seq)).frame;
     });
   }

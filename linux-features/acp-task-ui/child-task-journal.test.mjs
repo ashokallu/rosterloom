@@ -400,6 +400,44 @@ test('artifact content verifies length and digest; unsafe roots are refused', as
   const link = path.join(options.rootDir, 'link'); await fs.symlink(options.rootDir, link);
   await assert.rejects(withJournalLock(link, async () => {}), { code: 'INVALID_ROOT' });
 });
+test('readEntry verifies a warm tip and its predecessor once per lock', async (t) => {
+  const options = await fixture(t);
+  const journal = createChildJournal(options);
+  await journal.append({ value: 1 });
+  const ack = await journal.append({ value: 2 });
+  let frames;
+  const tip = await withJournalLock(options.rootDir, () => journal.readEntry(ack.seq), {
+    onTiming: timing => { frames = timing.frames; },
+  });
+  assert.equal(frames, 2);
+  assert.equal(tip.hash, ack.hash);
+  assert.equal(tip.body.value, 2);
+  assert.equal(Object.hasOwn(await journal.head(), 'tip'), false);
+
+  // A different writer advances the head between leases. Recover before reading.
+  const next = await createChildJournal(options).append({ value: 3 });
+  assert.equal((await journal.readEntry(next.seq)).hash, next.hash);
+  assert.equal((await journal.readEntry(ack.seq)).hash, ack.hash);
+});
+
+for (const [description, changed, requested, message] of [
+  ['a rehashed tip that disagrees with the observed head', 3, 3, /Previously observed journal head changed/],
+  ['a rehashed predecessor of a historical entry', 1, 2, /Journal chain mismatch/],
+]) {
+  test('readEntry rejects ' + description, async (t) => {
+    const options = await fixture(t);
+    const journal = createChildJournal(options);
+    for (const value of [1, 2, 3]) await journal.append({ value });
+    const file = path.join(options.rootDir, 'history', options.childId, '000000',
+      String(changed).padStart(12, '0') + '.json');
+    const payload = JSON.parse(await fs.readFile(file, 'utf8'));
+    delete payload.hash;
+    payload.body.value = 0;
+    await fs.writeFile(file, JSON.stringify({ ...payload, hash: digest(JSON.stringify(payload)) }));
+    await assert.rejects(journal.readEntry(requested), { code: 'STORE_CORRUPT', message });
+  });
+}
+
 test('paged reads reject a recomputed middle-frame hash with broken linkage', async (t) => {
   const options=await fixture(t);const journal=createChildJournal(options);
   await journal.append({text:'one'});await journal.append({text:'two'});await journal.append({text:'three'});
