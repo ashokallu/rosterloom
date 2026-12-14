@@ -42,9 +42,9 @@ Read-only is the default. A tuple explicitly granted `isolated-worktree` writes
 may contribute without a council role when it belongs to no enabled role.
 This also applies when the owner has enabled other roles for different tuples.
 Require the selected write mode and main-owned native ingress. Supply
-`target_mode: "isolated-worktree"`; a host advertising `unassignedDirect` binds
-the intent and whole-target scope if omitted. Supply a narrower `write_scope`
-when the owner limits the work. Older hosts may require both fields and a plan.
+`target_mode: "isolated-worktree"`. The host can bind an omitted intent and
+whole-target scope for unassigned writers. Supply a narrower `write_scope`
+when the owner limits the work. Follow the current ACP round-plan approval setting.
 Omit `council_role`, `phase_id` and `source_revision`, use a neutral purpose label,
 and supply no role brief. The contribution receives no role lineage or quorum
 credit. A member of an enabled role still needs that role assignment; this route
