@@ -32,6 +32,10 @@ publication approval. Release commits and remote publication are separate
 actions. Source checks, package inspection and a launch on the target desktop
 are separate evidence. Use `Pending Verification` for unproven claims.
 
+Use the [upstream sync workflow](docs/sync-rosterloom-upstream.md) to publish
+the reconciled tree with the verified upstream parent and keep private
+development history local.
+
 ## Codex Council
 
 Projects can configure the optional ACP agent panel for their selected agents.
