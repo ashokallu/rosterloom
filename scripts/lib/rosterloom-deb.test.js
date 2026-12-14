@@ -43,7 +43,8 @@ for (const withUpdater of [true, false]) {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const app = path.join(dir, "app");
     const root = path.join(dir, "root");
-    for (const file of ["start.sh", "ChatGPT", "resources/codex"]) {
+    for (const file of ["start.sh", "ChatGPT", "resources/codex",
+      "resources/codex-code-mode-host", "resources/rg"]) {
       const dest = path.join(app, file);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, "fixture", { mode: 0o755 });
@@ -110,7 +111,8 @@ for (const withUpdater of [true, false]) {
   verifyDebLayout(root, withUpdater, emptyConfig);
   const check = () => verifyDebLayout(root, withUpdater, emptyConfig);
   for (const relative of ["usr/bin/rosterloom", "opt/rosterloom/start.sh",
-    "opt/rosterloom/ChatGPT", "opt/rosterloom/resources/codex"]) {
+    "opt/rosterloom/ChatGPT", "opt/rosterloom/resources/codex",
+    "opt/rosterloom/resources/codex-code-mode-host", "opt/rosterloom/resources/rg"]) {
     const file = path.join(root, relative);
     const saved = file + ".saved";
     const mode = fs.statSync(file).mode & 0o777;
