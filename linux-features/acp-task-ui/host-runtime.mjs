@@ -1704,7 +1704,8 @@ export async function createAcpChildTaskRouter(options = {}) {
         const index = disabledCandidates.findIndex(row => row.kind === 'mcode');
         try {
           const module = await import(pathToFileURL(path.join(featureDir, 'host-mcode-runtime.mjs')).href);
-          if (authRefresh) void authRefresh.refresh('mcode', { automatic: true });
+          if (authRefresh) await authRefresh.refresh('mcode', { automatic: true });
+          if (startupDraining) return;
           mcodeRuntime = module.createMcodeRuntime({ featureDir, coreDir: options.coreDir });
           deepSeekRuntimes.push(mcodeRuntime);
           const proof = await mcodeRuntime.verifyRuntime();

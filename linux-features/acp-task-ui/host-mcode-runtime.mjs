@@ -12,7 +12,7 @@ import { createMcodePromptBudget } from './host-mcode-prompt-budget.mjs';
 import { projectReadOnlyMount, attestProjectMount, currentCheckoutMountArgs, verifyCurrentCheckoutForLaunch } from './host-project-context.mjs';
 import { assertSandboxRootExcludesHome, resolveSystemExecutable, systemFileDigest, TESTED_ACP_VERSIONS } from './host-system-runtime.mjs';
 import { mintTrustedHostRuntimeDescriptor } from './host-trusted-host-launch.mjs';
-import { readMcodeXiaomiProfile, mcodeXiaomiGuestProvider } from './host-mcode-xiaomi.mjs';
+import { readMcodeOfficialModels, readMcodeXiaomiProfile, mcodeXiaomiGuestProvider } from './host-mcode-xiaomi.mjs';
 
 export const MCODE_CLI_VERSION = TESTED_ACP_VERSIONS.mcode.cli;
 const PORT = 38131;
@@ -288,17 +288,19 @@ export async function writeMcodeGuestConfig(runRoot, options = {}) {
 
 // Use only a generated, non-secret provider config. No owner plugins, memories,
 // account files or local sessions are mounted into the guest.
-export function mcodeProfilePatch({ writable = false, maxOutputTokens = MCODE_MAX_OUTPUT_TOKENS, xiaomiProfile = null } = {}) {
+export function mcodeProfilePatch({ writable = false, maxOutputTokens = MCODE_MAX_OUTPUT_TOKENS, xiaomiProfile = null,
+  officialModels = null } = {}) {
   if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > MCODE_MAX_OUTPUT_TOKENS)
     throw Error('MCODE_OUTPUT_BOUND_INVALID');
   return { logLevel: 'error', permissionMode: writable ? 'default' : 'auto',
     memory: { enabled: false }, dataContribution: false, skipParentDeathGuard: true,
     // Keep the CLI's own MiniMax catalog. The guest sees only a placeholder
     // key and loopback bridge; the parent broker supplies the managed key.
-    minimaxModelSource: 'minimax_api_key',
+    minimaxModelSource: officialModels ? 'token_plan' : 'minimax_api_key',
     minimax_api: { apiKey: 'desktop-parent-broker-placeholder', baseURL: `http://127.0.0.1:${PORT}/v1` },
-    provider: { minimax: { options: { authMode: 'api-key', apiKey: 'desktop-parent-broker-placeholder',
-      baseURL: `http://127.0.0.1:${PORT}/v1` } } },
+    provider: { minimax: { ...(officialModels ? { models: officialModels } : {}),
+      options: { authMode: 'api-key', apiKey: 'desktop-parent-broker-placeholder',
+        baseURL: `http://127.0.0.1:${PORT}/v1` } } },
     ...(xiaomiProfile ? { custom_provider: mcodeXiaomiGuestProvider(xiaomiProfile, PORT) } : {}) };
 
 }
@@ -491,14 +493,17 @@ export function createMcodeRuntime({ featureDir, coreDir = path.join(featureDir,
       const sourceSha256 = await collectMcodeSourceIdentity({ featureDir, coreDir });
       const xiaomi = await readMcodeXiaomiProfile(home);
       const xiaomiProfile = xiaomi ? { id: xiaomi.id, models: xiaomi.models } : null;
+      // Bind the guest projection to the adapter's catalog invalidation check.
+      // Never fingerprint the raw owner config or provider credentials.
+      const officialModels = await readMcodeOfficialModels(home);
       const runtimeDigest = sha(JSON.stringify([files.cliRoot, files.cliVersion, launchDigest, ...identities, sourceSha256,
-        ...(xiaomiProfile ? [xiaomiProfile] : [])]));
+        ...(xiaomiProfile ? [xiaomiProfile] : []), ...(officialModels ? [{ officialModels }] : [])]));
       // This fingerprint describes the checked runtime inputs. It is not a
       // model qualification or a signed authority to write.
       const runtimeRevision = runtimeDigest;
       cached = { eligible: true, prerequisitesVerified: true, runtimeIdentityVerified: true,
         sandboxConfigured: true, cliVersion: files.cliVersion, runtimeDigest, nodeSha256: identities[0],
-        launchDigest, files, runtimeRevision: runtimeRevision, xiaomiProfile, reason: null };
+        launchDigest, files, runtimeRevision, xiaomiProfile, officialModels, reason: null };
     } catch (error) { cached = { eligible: false, prerequisitesVerified: false, reason: error.message }; }
     checkedAt = Date.now(); return cached;
   }
@@ -542,7 +547,8 @@ export function createMcodeRuntime({ featureDir, coreDir = path.join(featureDir,
       const sandboxHome = sessionHome ?? runRoot;
       await mkdir(path.join(sandboxHome, 'data'), { recursive: true, mode: 0o700 });
       await writeMcodeGuestConfig(sandboxHome, { writable, maxOutputTokens: outputTokens,
-        xiaomiProfile: options.discovery || xiaomi ? proof.xiaomiProfile : null });
+        xiaomiProfile: options.discovery || xiaomi ? proof.xiaomiProfile : null,
+        officialModels: proof.officialModels });
       const credential = await readMcodeCredential(files);
       // One guard owns the session's credential: it re-reads the managed record
       // per request, tells a rotation of the same login epoch from a replaced

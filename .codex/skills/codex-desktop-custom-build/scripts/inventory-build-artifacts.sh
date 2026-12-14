@@ -107,7 +107,8 @@ for output_root in "$repo/dist" "$repo/dist-next"; do
     [ -d "$output_root" ] || continue
     while IFS= read -r package_output; do
         append_artifact "$package_output" "package-output"
-    done < <(find "$output_root" -mindepth 1 -maxdepth 1 -type f -name 'rosterloom_*_*.deb' -print)
+    done < <(find "$output_root" -mindepth 1 -maxdepth 1 -type f \
+        \( -name 'rosterloom_*_*.deb' -o -name 'codex-desktop_*_*.deb' \) -print)
 done
 
 while IFS= read -r nested_target; do

@@ -3,14 +3,15 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { TESTED_ACP_VERSIONS } from "./host-system-runtime.mjs";
 import { describeCodexCandidate } from "./host-codex-candidate.mjs";
 
 test("Codex ACP candidate describes the system CLI without admitting it", async () => {
   const candidate = await describeCodexCandidate();
   assert.equal(candidate.kind, "codex-acp");
   assert.equal(candidate.eligible, false);
-  assert.equal(candidate.expectedVersion, "2.10.0");
-  assert.equal(candidate.components.cli.expectedVersion, "0.171.0");
+  assert.equal(candidate.expectedVersion, TESTED_ACP_VERSIONS["codex-acp"].adapter);
+  assert.equal(candidate.components.cli.expectedVersion, TESTED_ACP_VERSIONS["codex-acp"].cli);
   assert.equal(candidate.components.cli.source, "system");
   assert.ok(["adapter-missing", "not-ready"].includes(candidate.status), candidate.reason);
   if (candidate.status === "not-ready") {

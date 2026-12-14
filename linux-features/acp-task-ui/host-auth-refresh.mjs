@@ -23,6 +23,7 @@ export async function createHostAuthRefresh({ home = os.homedir(), coreDir,
   const states = new Map(AUTH_REFRESH_KINDS.map(kind => [kind, { status: 'unknown',
     lastCheckedAt: null, lastRefreshedAt: null, reasonCode: null, ownerLoginRequired: false }]));
   const pending = new Map();
+  const routeWanted = new Set();
   const catalogs = new Map();
   const abort = new AbortController();
   let stopped = false, timer = null, preferenceWrites = Promise.resolve(), settingsValid = true;
@@ -54,8 +55,13 @@ export async function createHostAuthRefresh({ home = os.homedir(), coreDir,
   function refresh(kind, { automatic = false, eligibilityCheck = false } = {}) {
     if (!supported(kind) || stopped) return Promise.resolve({ ok: false, error: 'AUTH_REFRESH_UNAVAILABLE' });
     const active = pending.get(kind);
-    if (active) return eligibilityCheck ? active.then(result => result.skipped === true
-      ? refresh(kind, { automatic, eligibilityCheck }) : result) : active;
+    if (active) {
+      if (automatic && !eligibilityCheck) return active;
+      // A manual request still needs its renewal and route check when it joins background work.
+      if (!automatic) routeWanted.add(kind);
+      return active.then(result => result.skipped === true
+        ? refresh(kind, { automatic, eligibilityCheck }) : result);
+    }
     const task = (async () => {
       if (automatic && (!settingsValid || !preferences[kind] || (!eligibilityCheck && !await canRefresh(kind))))
         return { ok: true, skipped: true };
@@ -77,6 +83,8 @@ export async function createHostAuthRefresh({ home = os.homedir(), coreDir,
       }
       if (automatic && previous.failedDeadline === deadlineKey &&
           (previous.ownerLoginRequired || previous.retryAtMs > now())) return { ok: true, skipped: true };
+      // An opt-out saved while the checks above were pending still applies.
+      if (automatic && !preferences[kind]) return { ok: true, skipped: true };
       states.set(kind, { ...previous, status: 'refreshing', reasonCode: null });
       let result;
       try {
@@ -87,10 +95,13 @@ export async function createHostAuthRefresh({ home = os.homedir(), coreDir,
       if (stopped) return { ok: false, error: 'AUTH_REFRESH_CANCELLED' };
       if (result.ok !== true) {
         const reasonCode = /^[A-Z_]{1,80}$/.test(result.state ?? '') ? result.state : 'AUTH_REFRESH_FAILED';
+        // The MiniMax CLI may not renew this early. Ask again on the next tick while the
+        // lease is valid; a full backoff would postpone the retry until after expiry.
+        const early = reasonCode === 'MCODE_AUTH_INSUFFICIENT_VALIDITY' && deadline > now();
         states.set(kind, { ...previous, status: result.ownerLoginRequired ? 'needs-login' : 'retry-later',
           reasonCode, ownerLoginRequired: result.ownerLoginRequired === true,
           cleanupUnconfirmed: result.cleanupUnconfirmed === true,
-          lastCheckedAt: new Date(now()).toISOString(), retryAtMs: now() + (kind === 'mcode' ? 60_000 : RETRY_MS),
+          lastCheckedAt: new Date(now()).toISOString(), retryAtMs: now() + (early ? 0 : kind === 'mcode' ? 60_000 : RETRY_MS),
           failedDeadline: deadlineKey });
         return { ok: false, error: reasonCode, json: { kind, authRefresh: snapshot(kind) } };
       }
@@ -101,7 +112,7 @@ export async function createHostAuthRefresh({ home = os.homedir(), coreDir,
         reasonCode: null, ownerLoginRequired: false, cleanupUnconfirmed: false };
       states.set(kind, current);
       let route = null;
-      if (!automatic || refreshed) try { route = await afterRefresh(kind); } catch {}
+      if (!automatic || refreshed || routeWanted.has(kind)) try { route = await afterRefresh(kind); } catch {}
       const routeReady = route?.ok !== false && route !== null;
       if (routeReady && route.json?.agent) catalogs.set(kind, route.json);
       return { ok: true, json: { ...(routeReady ? route.json : {}), kind, refreshed: true, authRefreshed: refreshed,
@@ -109,7 +120,7 @@ export async function createHostAuthRefresh({ home = os.homedir(), coreDir,
     })().catch(() => {
       states.set(kind, { ...states.get(kind), status: 'retry-later', reasonCode: 'AUTH_REFRESH_CHECK_FAILED' });
       return { ok: false, error: 'AUTH_REFRESH_CHECK_FAILED', json: { kind, authRefresh: snapshot(kind) } };
-    }).finally(() => { pending.delete(kind); });
+    }).finally(() => { pending.delete(kind); routeWanted.delete(kind); });
     pending.set(kind, task);
     return task;
   }

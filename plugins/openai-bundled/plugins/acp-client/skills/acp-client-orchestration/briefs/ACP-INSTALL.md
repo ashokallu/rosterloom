@@ -107,18 +107,19 @@ npm install --global @agentclientprotocol/claude-agent-acp@0.117.1
 ### Codex CLI: `codex-acp`
 
 - Needs both `codex` and the `codex-acp` adapter.
-- Tested: CLI `0.177.3`, adapter `2.14.1`.
+- Tested: CLI `0.177.4`, adapter `2.14.1`.
 - Vendors: [Codex CLI](https://developers.openai.com/codex/cli),
   [adapter](https://github.com/agentclientprotocol/codex-acp).
 
 ```bash
-npm install --global @openai/codex@0.177.3 @agentclientprotocol/codex-acp@2.14.1
+npm install --global @openai/codex@0.177.4 @agentclientprotocol/codex-acp@2.14.1
 ```
 
 ### DeepSeek Harness: `deepseek`
 
 - Needs `dsh`. ACP support is part of the CLI.
-- Tested: CLI `0.2.2-rc.5`.
+- Tested: CLI `0.2.2-rc.5`, for Node 24.9.0 or newer.
+- CLI `0.3.0-rc.1` needs Node 24.22.3 or newer in 24.x, or 26.13.1 or newer.
 - Vendor: [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
 ```bash
@@ -128,11 +129,11 @@ npm install --global @deepseek-ai/dsh@0.2.2-rc.5
 ### Grok Build: `grok-build`
 
 - Needs `grok`. No separate adapter.
-- Tested: CLI `1.0.106`.
+- Tested: CLI `1.0.112`.
 - Vendor: [Grok Build](https://github.com/xai-org/grok-build).
 
 ```bash
-npm install --global @xai-official/grok@1.0.106
+npm install --global @xai-official/grok@1.0.112
 ```
 
 ### MiniMax Code: `mcode`
@@ -204,11 +205,11 @@ npm install --global pi-acp@0.0.36
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.29.10`.
+- Tested: CLI `0.30.0`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.29.10
+npm install --global @qwen-code/qwen-code@0.30.0
 ```
 
 ### Mistral Vibe: `vibe`

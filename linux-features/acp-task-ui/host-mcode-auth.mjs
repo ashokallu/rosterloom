@@ -6,12 +6,14 @@ import path from 'node:path';
 import net from 'node:net';
 import { chmod, lstat, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveMcodeSystemInstall } from './host-mcode-runtime.mjs';
 import { assertSandboxRootExcludesHome, isTrustedSystemBubblewrap, isTrustedSystemExecutable } from './host-system-runtime.mjs';
 
 const DEFAULT_CORE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'acp');
 export const MIN_VALIDITY_MS = 60_000;
+const AUTH_PROJECTION_WAIT_MS = 10_000;
 
 export function safeAuthFailure(error) {
   const code = error?.code === 'MCODE_AUTH_OWNER_LOGIN_REQUIRED' ? error.code :
@@ -100,6 +102,7 @@ async function authSandbox({ home, install, connectAuth }) {
 
 export async function ensureMcodeAuth({ home = os.homedir(), coreDir = DEFAULT_CORE_DIR,
   readExpiry, signal, minValidityMs = MIN_VALIDITY_MS, resolveInstall = resolveMcodeSystemInstall,
+  projectionWaitMs = AUTH_PROJECTION_WAIT_MS,
   connectAuth = () => net.connect({ host: 'account.minimax.io', port: 443, autoSelectFamily: false }) } = {}) {
   if (signal?.aborted) throw failure('MCODE_AUTH_CANCELLED');
   if (!Number.isSafeInteger(minValidityMs) || minValidityMs < 0 || minValidityMs > 24 * 60 * 60_000)
@@ -133,6 +136,17 @@ export async function ensureMcodeAuth({ home = os.homedir(), coreDir = DEFAULT_C
       requestTimeoutMs: 20_000, clock: { schedule: setTimeout, cancel: clearTimeout } });
     await Promise.race([core.initialize(), cancelled]);
     if (signal?.aborted) throw failure('MCODE_AUTH_CANCELLED');
+    // Mcode can acknowledge initialize before its background runtime projects
+    // the renewed OAuth lease. Keep the confined process alive until that
+    // projection is observable or the maintenance window expires.
+    if (before - Date.now() < minValidityMs) {
+      const deadline = Date.now() + projectionWaitMs;
+      while (Date.now() < deadline) {
+        const expiry = Date.parse((await Promise.race([readExpiry(), cancelled]))?.expiresAt);
+        if (expiry > before && expiry - Date.now() >= minValidityMs) break;
+        await Promise.race([delay(Math.min(100, Math.max(0, deadline - Date.now()))), cancelled]);
+      }
+    }
   } catch (error) {
     operationError = error;
     throw error;

@@ -22,6 +22,7 @@ test("Rosterloom CI runs only source checks with read-only repository access", (
     "node --test scripts/lib/upstream-linux-package.test.js",
     "node --test scripts/lib/rosterloom-deb.test.js",
     "node --test scripts/lib/rosterloom-helper-records.test.mjs",
+    "node --test scripts/lib/acp-build-releases.test.mjs",
     "python3 -B scripts/feature-picker.test.py FeaturePickerModelTests.test_release_profile_seeds_picker_first_save FeaturePickerModelTests.test_release_profile_seeds_terminal_wizard_first_save",
   ]);
 });

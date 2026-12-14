@@ -771,6 +771,66 @@ function acpTurnPickerFactory() {
       ? JSON.stringify([kind, choice.modelId || "", choice.effortId || "", choice.choiceId])
       : JSON.stringify([kind, choice.modelId || "", choice.effortId || ""]);
   }
+  // An explicit null is a real pick: this model and effort have no access mode
+  // yet. Older saved choices omit the field and keep their former sandboxed
+  // meaning; a trusted-host map entry still wins for those legacy drafts.
+  function choiceAccessMode(state, kind, entry) {
+    if (!entry) return null;
+    if (entry.accessMode === null) return null;
+    if (entry.accessMode === "sandboxed" || entry.accessMode === "trusted-full-host") return entry.accessMode;
+    var key = choiceStateKey(kind, entry);
+    // A missing field is not a choice. Only a picked trusted-host route is
+    // evidence of one.
+    return state.trustedHostChoices?.has(key) ? "trusted-full-host" : null;
+  }
+  // A saved write target counts only while this draft still holds write consent.
+  function consentedWriterTarget(state, key) {
+    var saved = state.writerTargets?.get(key);
+    return saved && (saved === "read-only" || state.writePreferences?.get(key) === true ||
+      state.nativeWrites?.get(key) === true) ? saved : null;
+  }
+  // The workspace target is independent of the access mode. New choices keep an
+  // explicit null until the owner checks a workspace; legacy choices fall back
+  // to the target maps they were saved with.
+  function choiceTargetMode(state, kind, entry, mode) {
+    if (!entry) return null;
+    var key = choiceStateKey(kind, entry);
+    if (entry.targetMode === null) return null;
+    // Without an access mode there is no target either, whatever was left behind.
+    if (entry.targetMode === undefined && !mode) return null;
+    // A short-lived draft can explicitly withdraw write consent even when its
+    // durable role record still names a stale target.
+    if (state.writePreferences?.get(key) === false && entry.targetMode !== undefined) return "read-only";
+    var saved = consentedWriterTarget(state, key);
+    if (saved) return saved;
+    // A write whose consent lapsed is neither sent nor silently narrowed.
+    // An assigned folder is its own authorization and keeps its own path.
+    if (state.writerTargets?.get(key) && state.writePreferences?.get(key) !== false &&
+        assignedFolderFor(state, key) === null) return null;
+    if (entry.targetMode !== undefined) {
+      // An explicit write target with no surviving host/write map is stale.
+      // Keep only the read-only pick; never restore a write out of a record.
+      return "read-only";
+    }
+    if (!mode) return null;
+    return trustedHostTarget(state, key);
+  }
+  function withFreshChoiceAccess(entry) {
+    return Object.assign({}, entry, { accessMode: null, targetMode: null });
+  }
+  function replaceChoiceEntry(state, kind, target, next) {
+    var latest = state.configs.get(kind);
+    if (!latest || !target) return;
+    if (latest === target) {
+      state.configs.set(kind, Object.assign({}, target, next));
+      return;
+    }
+    var index = (latest.alternatives || []).indexOf(target);
+    if (index < 0) return;
+    var alternatives = latest.alternatives.slice();
+    alternatives[index] = Object.assign({}, target, next);
+    state.configs.set(kind, Object.assign({}, latest, { alternatives: alternatives }));
+  }
   function ensureDistinctChoiceId(state, kind, entry, selfIndex) {
     if (!entry || typeof entry !== "object") return entry;
     if (!entry.modelId) { delete entry.choiceId; return entry; }
@@ -803,11 +863,13 @@ function acpTurnPickerFactory() {
     var seen = new Map();
     [config].concat(config.alternatives || []).forEach(function (entry) {
       if (!entry.modelId) return;
-      var accessKey = state && kind ? choiceStateKey(kind, entry) : "";
-      var accessMode = state && accessKey && state.trustedHostChoices?.has(accessKey) ? "trusted-full-host" : "sandboxed";
-      var targetMode = state && accessKey ? trustedHostTarget(state, accessKey) : "read-only";
-      var key = JSON.stringify([entry.modelId, entry.effortId, accessMode, targetMode]);
-      if (seen.has(key)) pairs.push({ first: seen.get(key), second: entry, accessMode: accessMode, targetMode: targetMode });
+      var entryMode = state && kind ? choiceAccessMode(state, kind, entry) : "sandboxed";
+      // An entry without an access mode is not a duplicate: it is waiting for
+      // the owner to make an access choice.
+      if (entryMode === null) return;
+      var targetMode = state && kind ? choiceTargetMode(state, kind, entry, entryMode) : "read-only";
+      var key = JSON.stringify([entry.modelId, entry.effortId, entryMode, targetMode]);
+      if (seen.has(key)) pairs.push({ first: seen.get(key), second: entry, accessMode: entryMode, targetMode: targetMode });
       else seen.set(key, entry);
     });
     return pairs;
@@ -1309,8 +1371,10 @@ function acpTurnPickerFactory() {
     return box;
   }
   function writerTargetFor(state, tupleKey) {
-    return state.writerTargets && state.writerTargets.get(tupleKey) === "current-branch"
-      ? "current-branch" : "isolated-worktree";
+    var saved = state.writerTargets && state.writerTargets.get(tupleKey);
+    if (["read-only", "isolated-worktree", "current-branch"].includes(saved)) return saved;
+    // Legacy drafts used an isolated worktree whenever writes were enabled.
+    return state.writePreferences?.get(tupleKey) === true ? "isolated-worktree" : null;
   }
   function savedWritePreferences(value) {
     return Array.isArray(value) ? value.slice(0, 64).filter(function (pair) {
@@ -1337,7 +1401,9 @@ function acpTurnPickerFactory() {
     }) : [];
   }
   function savedWriterTargets(value) {
-    return savedAccessEntries(value, function (target) { return target === "current-branch"; });
+    return savedAccessEntries(value, function (target) {
+      return target === "read-only" || target === "isolated-worktree" || target === "current-branch";
+    });
   }
   function savedAssignedFolders(value) {
     return Array.isArray(value) ? value.slice(0, 64).filter(function (pair) {
@@ -1395,6 +1461,7 @@ function acpTurnPickerFactory() {
     }
     var bound = Object.assign({}, config, { workspace: { path: assigned.path, access: assigned.access } });
     if (assigned.access === "read-write") bound.targetMode = "current-branch";
+    else delete bound.targetMode;
     return bound;
   }
   function savedTrustedHostChoices(value) {
@@ -1453,6 +1520,16 @@ function acpTurnPickerFactory() {
     tupleKeys = tupleKeys.concat(outputKeys.filter(function (key) { return !tupleKeys.includes(key); }));
     state.writePreferences = state.writePreferences || new Map();
     state.projectWriteOverrides = state.projectWriteOverrides || new Set();
+    choiceEntries(state).forEach(function (item) {
+      var tupleKey = choiceStateKey(item.kind, item.entry);
+      if (!tupleKeys.includes(tupleKey)) return;
+      if (choiceAccessMode(state, item.kind, item.entry) === "trusted-full-host") {
+        item.entry.accessMode = null;
+        item.entry.targetMode = null;
+      } else if (item.entry.targetMode && item.entry.targetMode !== "read-only") {
+        item.entry.targetMode = null;
+      }
+    });
     tupleKeys.forEach(function (tupleKey) {
       if (state.writerTargets) state.writerTargets.delete(tupleKey);
       state.trustedHostChoices.delete(tupleKey);
@@ -1494,7 +1571,7 @@ function acpTurnPickerFactory() {
           return outputChoiceRequired(state, tupleKey);
         })),
         writerTargets: savedWriterTargets(Array.from(state.writerTargets || []).filter(function (pair) {
-          return state.writePreferences?.get(pair[0]) !== false;
+          return pair[1] === "read-only" || state.writePreferences?.get(pair[0]) !== false;
         })),
         trustedHostChoices: savedTrustedHostChoices(Array.from(state.trustedHostChoices || [])),
         assignedFolders: savedAssignedFolders(Array.from(state.assignedFolders || [])),
@@ -1560,12 +1637,20 @@ function acpTurnPickerFactory() {
       var copy = Object.assign({}, choice), tupleKey = choiceStateKey(kind, choice);
       delete copy.access;
       delete copy.choiceId;
+      delete copy.accessMode;
+      delete copy.targetMode;
       // A folder choice is a local path, so that choice saves no access at all.
-      if (optId(choice.modelId) && optId(choice.effortId) && assignedFolderFor(state, tupleKey) === null &&
-          !projectFolderEntry(state, tupleKey) && !state.workspaceFolderDrafts?.has(tupleKey) &&
-          !folderChoiceRequired(state, tupleKey)) {
-        copy.access = { mode: state.trustedHostChoices?.has(tupleKey) ? "trusted-full-host" : "sandboxed",
-          target: trustedHostTarget(state, tupleKey) };
+      // `access: null` records that nothing is saved. A reload leaves it, and an
+      // older record without the field, unchecked.
+      var accessMode = choiceAccessMode(state, kind, choice);
+      var accessTarget = accessMode === null ? null : choiceTargetMode(state, kind, choice, accessMode);
+      var folderScoped = assignedFolderFor(state, tupleKey) !== null || !!projectFolderEntry(state, tupleKey) ||
+        !!state.workspaceFolderDrafts?.has(tupleKey) || folderChoiceRequired(state, tupleKey);
+      if (optId(choice.modelId) && typeof choice.effortId === "string" && accessMode !== null && accessTarget &&
+          !folderScoped && !accessNeedsEffort(choice.effortId, { mode: accessMode, target: accessTarget })) {
+        copy.access = { mode: accessMode, target: accessTarget };
+      } else if (folderScoped || accessMode !== "sandboxed" || accessTarget !== "read-only") {
+        copy.access = null;
       }
       return copy;
     });
@@ -1575,11 +1660,47 @@ function acpTurnPickerFactory() {
   function accessNeedsEffort(effortId, access) {
     return effortId === "" && (access.mode !== "sandboxed" || access.target !== "read-only");
   }
+  // Loaded choices carry only the access they declare, never what an earlier draft left behind.
+  function dropUndeclaredChoiceAccess(state, declared) {
+    for (var key of Array.from(state.writerTargets?.keys() || [])) {
+      if (!declared.has(key)) state.writerTargets.delete(key);
+    }
+    for (var trustedKey of Array.from(state.trustedHostChoices?.keys() || [])) {
+      if (declared.get(trustedKey)?.mode === "trusted-full-host") continue;
+      state.trustedHostChoices.delete(trustedKey);
+      state.trustedHostEpoch += 1;
+    }
+  }
+  function choiceEntries(state) {
+    return Array.from(state.configs).flatMap(function (pair) {
+      return pair[1] ? [pair[1]].concat(pair[1].alternatives || []).map(function (entry) {
+        return { kind: pair[0], entry: entry };
+      }) : [];
+    });
+  }
+  // A reload the owner did not ask for must not select access they left unselected.
+  function unselectedChoiceAccess(state) {
+    return new Map(choiceEntries(state).filter(function (item) {
+      return item.entry.accessMode === null || item.entry.targetMode === null;
+    }).map(function (item) {
+      return [choiceStateKey(item.kind, item.entry),
+        { accessMode: item.entry.accessMode, targetMode: item.entry.targetMode }];
+    }));
+  }
+  function keepChoiceAccessUnselected(state, unselected) {
+    choiceEntries(state).forEach(function (item) {
+      var kept = unselected.get(choiceStateKey(item.kind, item.entry));
+      if (kept) Object.assign(item.entry, kept);
+    });
+  }
   // Draft configs never carry access; the per-choice access controls own it.
   function splitChoiceAccess(pairs) {
     var declared = new Map(), unsupported = new Map(), seenTuples = new Set();
     var configs = mapPresetChoices(pairs, function (kind, choice) {
-      var copy = Object.assign({}, choice);
+      // A record that names no access, older ones included, loads unchecked.
+      // Declared access is applied afterwards, so one that is withheld stays unset.
+      var copy = choice.access === undefined && choice.accessMode !== undefined
+        ? Object.assign({}, choice) : withFreshChoiceAccess(choice);
       delete copy.choiceId;
       if (optId(copy.modelId)) {
         var baseKey = JSON.stringify([kind, copy.modelId, copy.effortId || ""]);
@@ -1596,8 +1717,8 @@ function acpTurnPickerFactory() {
     });
     return { configs: configs, declared: declared, unsupported: unsupported };
   }
-  // A choice whose declared access cannot be applied keeps no writer or trusted
-  // target. It stays sandboxed read-only until the owner picks access for it.
+  // A choice whose declared access cannot be applied keeps no access or target,
+  // and holds Send until the owner picks them.
   // Returns how many choices actually lost a writer or trusted target.
   function holdChoiceAccess(state, tupleKeys) {
     if (!tupleKeys.length) return 0;
@@ -1617,6 +1738,13 @@ function acpTurnPickerFactory() {
       state.nativeWrites.delete(tupleKey);
       state.writePreferences.set(tupleKey, false);
       state.projectWriteOverrides.add(tupleKey);
+      for (var [kind, config] of state.configs) {
+        for (var entry of [config].concat(config.alternatives || [])) {
+          if (choiceStateKey(kind, entry) !== tupleKey) continue;
+          entry.accessMode = null;
+          entry.targetMode = null;
+        }
+      }
     });
     if (lost) state.trustedHostEpoch += 1;
     return lost;
@@ -1645,14 +1773,20 @@ function acpTurnPickerFactory() {
       }
       state.nativeWrites.delete(tupleKey);
       state.writePreferences.set(tupleKey, access.target !== "read-only");
-      if (access.target === "current-branch") state.writerTargets.set(tupleKey, access.target);
-      else state.writerTargets.delete(tupleKey);
+      state.writerTargets.set(tupleKey, access.target);
       state.projectWriteOverrides.add(tupleKey);
       if (!trusted) state.trustedHostChoices.delete(tupleKey);
       else {
         if (!state.trustedHostChoices.has(tupleKey)) state.trustedHostChoices.set(tupleKey, UNRESOLVED_TRUSTED_ROUTE);
         state.toolNetworkDisabled?.delete(tupleKey);
       }
+      try {
+        var kind = JSON.parse(tupleKey)[0], config = state.configs.get(kind);
+        var entry = config && [config].concat(config.alternatives || []).find(function (choice) {
+          return choiceStateKey(kind, choice) === tupleKey;
+        });
+        if (entry) { entry.accessMode = access.mode; entry.targetMode = access.target; }
+      } catch (_) { /* A key without a live entry is already handled by the maps. */ }
     });
     state.trustedHostEpoch += 1;
   }
@@ -1789,7 +1923,12 @@ function acpTurnPickerFactory() {
       if (!choice) continue;
       var before = roleMemberForChoice(state, kind, choice);
       edit();
-      var after = roleMemberForChoice(state, kind, choice);
+      // The edit may have replaced the entry object; read the live one.
+      var latest = state.configs.get(kind);
+      var live = latest && [latest].concat(latest.alternatives || []).find(function (entry) {
+        return choiceStateKey(kind, entry) === key;
+      });
+      var after = roleMemberForChoice(state, kind, live || choice);
       if (roleMemberKey(before) !== roleMemberKey(after)) rebindRoleChoice(state, before, after,
         choices.filter(function (entry) { return entry.modelId === choice.modelId && entry.effortId === choice.effortId; }).length === 1);
       return;
@@ -2483,6 +2622,7 @@ function acpTurnPickerFactory() {
         });
       });
     }
+    var unselected = liveUpdate ? unselectedChoiceAccess(state) : null;
     state.projectConfigSource = null;
     state.selected = new Set(preset.selected);
     var stored = splitChoiceAccess(preset.configs);
@@ -2510,8 +2650,10 @@ function acpTurnPickerFactory() {
     if (state.deepSeekTeamworkChoices.size) state.trustedHostEpoch += 1;
     state.deepSeekTeamworkChoices.clear();
     if (state.writePreferences) state.writePreferences.clear();
+    dropUndeclaredChoiceAccess(state, stored.declared);
     applyChoiceAccess(state, stored.declared);
     holdChoiceAccess(state, Array.from(stored.unsupported.keys()).concat(heldAccess));
+    if (unselected) keepChoiceAccessUnselected(state, unselected);
     var unsupportedNote = stored.unsupported.size
       ? " Saved access needs a reasoning effort, so it was not applied to " +
         Array.from(stored.unsupported.values()).join(", ") + ". Choose an effort, then set access." : "";
@@ -5416,8 +5558,9 @@ function acpTurnPickerFactory() {
       // declaration. Manual overrides remain possible, and clicking this
       // button again deliberately resets those overrides.
       // A refresh retry is not that click, so read the owner's access first.
-      var previous = new Set(), kept = new Map();
+      var previous = new Set(), kept = new Map(), unselected = null;
       if (refreshRetry) {
+        unselected = unselectedChoiceAccess(state);
         previous = new Set(trustedHostTuples(state).map(function (tuple) { return tuple.key; }));
         kept = splitChoiceAccess(configsWithAccess(state, Array.from(state.configs))).declared;
       }
@@ -5429,6 +5572,7 @@ function acpTurnPickerFactory() {
       if (state.nativeWrites) state.nativeWrites.clear();
       if (state.toolNetworkDisabled) state.toolNetworkDisabled.clear();
       if (!automatic && state.writePreferences) state.writePreferences.clear();
+      if (!refreshRetry) dropUndeclaredChoiceAccess(state, declared);
       if (!automatic) {
         state.councilPreferences = null; state.roleParallelCounts = null;
         resetRoleScope(state);
@@ -5460,9 +5604,14 @@ function acpTurnPickerFactory() {
       });
       state.heldChoiceAccess = new Set(unresolved);
       applyChoiceAccess(state, declared);
+      // Loading can now mirror declared access into explicit per-entry fields;
+      // that expected change is the new baseline for later refresh checks.
       holdChoiceAccess(state, held);
+      state.councilLoadDraft = councilDraftSignature(state);
+      state.projectCouncilSignature = state.councilLoadDraft;
       restoreWritePreferences(state, live.rows);
       restoreProjectWrites(state, live.rows);
+      if (unselected) keepChoiceAccessUnselected(state, unselected);
       armNewChatDraft(key, state);
       state.note = "Loaded " + selected.size + " agent choice(s) from this project's council. " +
         (skipped.length ? "Skipped " + skipped.length + " unavailable choice(s). " : "") +
@@ -5703,6 +5852,7 @@ function acpTurnPickerFactory() {
         agent.modelOptions.length === 1 &&
         agent.modelOptions[0].effortOptions.length === 1) {
       config = { modelId: agent.modelOptions[0].id, effortId: agent.modelOptions[0].effortOptions[0].id,
+        accessMode: null, targetMode: null,
         catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision };
       state.configs.set(agent.kind, config);
     }
@@ -6094,9 +6244,6 @@ function acpTurnPickerFactory() {
       collapseFromFooter: canCollapse ? function (event) { setChoiceCollapsed(true, event.currentTarget, true); } : null
     };
   }
-  function isHiddenModelOption(agent, modelId, savedModelId) {
-    return agent.kind === "claude-code" && modelId === "claude-fable-5" && modelId !== savedModelId;
-  }
   // A folder pick leaves its status line behind. Only one still waiting for the
   // chooser, or one that failed, is unfinished.
   function folderPickUnsettled(state, validationKey) {
@@ -6110,21 +6257,30 @@ function acpTurnPickerFactory() {
     [config].concat(config.alternatives || []).forEach(function (entry, index) {
       if (entry.modelId !== source.modelId || entry.effortId !== source.effortId) return;
       var key = choiceStateKey(kind, entry);
-      rows.push({ key: key, index: index, entry: entry, trusted: !!state.trustedHostChoices?.has(key),
-        target: trustedHostTarget(state, key) });
+      var mode = choiceAccessMode(state, kind, entry);
+      rows.push({ key: key, index: index, entry: entry, mode: mode,
+        trusted: mode === "trusted-full-host",
+        target: choiceTargetMode(state, kind, entry, mode) });
     });
     return rows;
   }
 
   function removeChoiceAt(state, kind, config, index) {
+    var removed = [config].concat(config.alternatives || [])[index];
+    if (!removed) return;
+    clearModelRoleSelections(state, kind, removed);
+    dropChoiceRow(state, kind, config, index);
+  }
+  // Remove one row and its own settings without touching role selections.
+  function dropChoiceRow(state, kind, config, index) {
     var entries = [config].concat(config.alternatives || []);
     var removed = entries.splice(index, 1)[0];
     if (!removed) return;
-    clearModelRoleSelections(state, kind, removed);
     shiftCollapsedChoices(state, kind, index);
     state.configs.set(kind, entries.length
       ? Object.assign({}, entries[0], { alternatives: entries.slice(1), noChoices: false })
-      : { providerId: "", modelId: "", effortId: "", alternatives: [], noChoices: true });
+      : { providerId: "", modelId: "", effortId: "", alternatives: [], noChoices: true,
+        accessMode: null, targetMode: null });
     var removedKey = choiceStateKey(kind, removed);
     if (entries.some(function (entry) { return choiceStateKey(kind, entry) === removedKey; })) return;
     clearWriteChoice(state, kind, removed);
@@ -6142,31 +6298,137 @@ function acpTurnPickerFactory() {
     if (state.withheldOutputs) state.withheldOutputs = state.withheldOutputs.filter(function (held) { return held !== removedKey; });
   }
 
+  // One model and effort share a card, and only its first row has an editor. A
+  // row with no access beside another one would be invisible yet hold Send, so
+  // drop it. It grants nothing: the other rows keep their access and roles.
+  // Returns the surviving card's index, or -1 when nothing was dropped.
+  function retireBlankRepeat(state, kind, index) {
+    var config = state.configs.get(kind);
+    var entries = config ? [config].concat(config.alternatives || []) : [];
+    var entry = entries[index];
+    if (!entry || !entry.modelId || !entry.effortId || choiceAccessMode(state, kind, entry) !== null) return -1;
+    var twin = entries.findIndex(function (other, at) {
+      return at !== index && other.modelId === entry.modelId && other.effortId === entry.effortId;
+    });
+    if (twin < 0) return -1;
+    dropChoiceRow(state, kind, config, index);
+    state.note = "That model and effort already have a card. Choose access and workspaces there.";
+    state.noteTone = "neutral";
+    return twin > index ? twin - 1 : twin;
+  }
+  // One model and effort editor serves every row on its card, so changing either
+  // drops the card's other rows with their access, folders and roles.
+  function retireCardSiblings(state, kind, index) {
+    var config = state.configs.get(kind);
+    var entries = config ? [config].concat(config.alternatives || []) : [];
+    var edited = entries[index];
+    if (!edited || !edited.modelId || !edited.effortId) return index;
+    var siblings = accessRows(state, kind, config, edited).filter(function (row) { return row.index !== index; });
+    var earlier = siblings.filter(function (row) { return row.index < index; }).length;
+    removeEntries(state, kind, siblings);
+    return index - earlier;
+  }
+  function clearEntryAccess(state, kind, entry) {
+    var key = choiceStateKey(kind, entry);
+    var config = state.configs.get(kind);
+    var live = config && [config].concat(config.alternatives || []).find(function (choice) {
+      return choiceStateKey(kind, choice) === key;
+    }) || entry;
+    live.accessMode = null;
+    live.targetMode = null;
+    state.trustedHostChoices?.delete(key);
+    state.writerTargets?.delete(key);
+    state.nativeWrites?.delete(key);
+    state.writePreferences?.set(key, false);
+    state.projectWriteOverrides?.add(key);
+    state.toolNetworkDisabled?.delete(key);
+    state.assignedFolders?.delete(key);
+    state.projectFolders?.delete(key);
+    state.outputFolders?.delete(key);
+    state.workspaceFolderDrafts?.delete(key);
+    for (var prefix of ["workspace:", "project:", "report:"]) state.folderValidations?.delete(prefix + key);
+    state.trustedHostEpoch += 1;
+  }
+  function clearEntryTarget(state, kind, entry) {
+    var key = choiceStateKey(kind, entry);
+    var config = state.configs.get(kind);
+    var live = config && [config].concat(config.alternatives || []).find(function (choice) {
+      return choiceStateKey(kind, choice) === key;
+    }) || entry;
+    live.targetMode = null;
+    state.writerTargets?.delete(key);
+    state.nativeWrites?.delete(key);
+    state.writePreferences?.set(key, false);
+    state.projectWriteOverrides?.add(key);
+    state.assignedFolders?.delete(key);
+    state.projectFolders?.delete(key);
+    state.outputFolders?.delete(key);
+    state.workspaceFolderDrafts?.delete(key);
+    for (var prefix of ["workspace:", "project:", "report:"]) state.folderValidations?.delete(prefix + key);
+    state.trustedHostEpoch += 1;
+  }
+  function removeEntries(state, kind, rows) {
+    var entries = [state.configs.get(kind)].concat(state.configs.get(kind)?.alternatives || []);
+    var indexes = rows.map(function (row) { return entries.indexOf(row.entry); })
+      .filter(function (index) { return index >= 0; }).sort(function (a, b) { return b - a; });
+    indexes.forEach(function (index) { removeChoiceAt(state, kind, state.configs.get(kind), index); });
+  }
   // Keep the original draft keys, even when removing the primary choice
   // promotes an alternative. Recheck the displayed selection before removal.
+  // Unchecking the last access mode or workspace keeps the model and effort:
+  // it clears the access instead of deleting the choice itself.
   function removeAccessRows(state, kind, selected, wholeMode) {
     var config = state.configs.get(kind);
     var first = selected[0];
-    if (!first || state.submitting) return;
+    if (!first || state.submitting || !config) return;
     var rows = accessRows(state, kind, config, first.entry);
     var matching = rows.filter(function (row) {
-      return row.trusted === first.trusted && (wholeMode || row.target === first.target);
+      return row.mode === first.mode && (wholeMode || row.target === first.target);
     });
-    if (matching.length === rows.length || matching.length !== selected.length ||
+    if (!matching.length || matching.length !== selected.length ||
         matching.some(function (row, i) { return row.key !== selected[i].key || row.target !== selected[i].target; })) return;
-    matching.reverse().forEach(function (row) {
-      removeChoiceAt(state, kind, state.configs.get(kind), row.index);
+    if (wholeMode) {
+      var otherModes = rows.filter(function (row) { return row.mode !== null && row.mode !== first.mode; });
+      if (otherModes.length) removeEntries(state, kind, matching);
+      else {
+        var keep = first.entry;
+        removeEntries(state, kind, matching.slice(1));
+        clearModelRoleSelections(state, kind, keep);
+        clearEntryAccess(state, kind, keep);
+      }
+      return;
+    }
+    var sameMode = rows.filter(function (row) { return row.mode === first.mode; });
+    var remainingTargets = sameMode.filter(function (row) {
+      return !selected.some(function (item) { return item.key === row.key; });
     });
+    if (remainingTargets.length) removeEntries(state, kind, matching);
+    else {
+      var targetKeep = first.entry;
+      removeEntries(state, kind, matching.slice(1));
+      editRoleChoiceAccess(state, choiceStateKey(kind, targetKeep), function () {
+        clearEntryTarget(state, kind, targetKeep);
+      });
+    }
   }
 
   // Add exactly one dimension at a time. A workspace action never changes
   // process access and a mode action keeps the source workspace.
-  function additionalAccessPlan(state, agent, config, source, workspace, replace) {
+  // A row with no access yet, or a checked mode still awaiting its first
+  // workspace, takes the check itself: no choice is added.
+  function accessFillsRow(rowMode, rowTarget, mode, workspace) {
+    return rowMode === null || !!workspace && rowMode === mode && rowTarget === null;
+  }
+  function additionalAccessPlan(state, agent, config, source, workspace, replace, modeTrusted) {
     if (!agent.eligible || state.submitting === true || state.projectContextPending === true ||
         !config || config.noChoices) return null;
     var rows = accessRows(state, agent.kind, config, source);
-    if (replace ? choiceCount(config) !== MAX_COUNCIL_CHOICES || rows.length !== 1
-        : choiceCount(config) >= MAX_COUNCIL_CHOICES) return null;
+    if (replace && (choiceCount(config) !== MAX_COUNCIL_CHOICES || rows.length !== 1)) return null;
+    if (!replace && choiceCount(config) >= MAX_COUNCIL_CHOICES) {
+      var filled = modeTrusted !== undefined && rows.find(function (row) { return row.entry === source; });
+      if (!filled || !accessFillsRow(filled.mode, filled.target,
+          modeTrusted === true ? "trusted-full-host" : "sandboxed", workspace)) return null;
+    }
     var model = (agent.modelOptions || []).find(function (item) { return item.id === source.modelId; });
     if (!model || !(model.effortOptions || []).some(function (option) { return option.id === source.effortId; })) return null;
     var key = choiceStateKey(agent.kind, source);
@@ -6177,25 +6439,37 @@ function acpTurnPickerFactory() {
         folderPickUnsettled(state, "workspace:" + key) || folderPickUnsettled(state, "project:" + key) ||
         scope && !projectFolderCurrent(state, scope)) return null;
     if (workspace && (!state.projectRoot || assigned || !["read-only", "isolated-worktree", "current-branch"].includes(workspace))) return null;
-    var sourceTrusted = !!state.trustedHostChoices?.has(key);
-    var trusted = workspace ? sourceTrusted : !sourceTrusted;
-    var target = workspace || trustedHostTarget(state, key);
+    var sourceMode = choiceAccessMode(state, agent.kind, source);
+    var sourceTarget = choiceTargetMode(state, agent.kind, source, sourceMode);
+    // Summary shortcuts extend a checked mode. A choice with no access takes
+    // its first one from the mode checkboxes.
+    if (modeTrusted === undefined && sourceMode === null) return null;
+    var trusted = modeTrusted === undefined
+      ? (workspace ? sourceMode === "trusted-full-host" : sourceMode !== "trusted-full-host")
+      : modeTrusted === true;
+    // The model row keeps a workspace the owner picked on it. Adding a mode
+    // beside another checked mode, from its checkbox or the shortcut, starts
+    // with no workspace and no folder.
+    var fresh = !workspace && sourceMode !== null;
+    var target = fresh ? null : workspace || sourceTarget || null;
     var capabilities = agent.capabilities || {};
-    if (assigned !== null) {
+    if (assigned !== null && !fresh) {
       if ((assigned.access === "read-write" ? capabilities.assignedFolderWriter : capabilities.readOnly) !== true) return null;
-    } else if (!trusted && target === "read-only" && capabilities.readOnly === false ||
+    } else if (target && (!trusted && target === "read-only" && capabilities.readOnly === false ||
         target !== "read-only" && capabilities.isolatedWorktree !== true ||
-        target === "current-branch" && capabilities.nativeCurrentBranch !== true) return null;
+        target === "current-branch" && capabilities.nativeCurrentBranch !== true)) return null;
     if (rows.some(function (row) {
-      return row.trusted === trusted && row.target === target;
+      return row.mode === (trusted ? "trusted-full-host" : "sandboxed") && row.target === target;
     })) return null;
     var route = null;
+    // The route is not a workspace, so it is checked and resolved without one.
     if (trusted) {
       var teamwork = !!state.deepSeekTeamworkChoices?.has(JSON.stringify([agent.kind, source.modelId, source.effortId]));
       var ready = trustedHostRouteCache.routes.filter(function (item) {
         return item.agentKind === agent.kind && item.accessModes.includes("trusted-full-host") &&
           (agent.kind !== "deepseek" || (item.routeId === "deepseek-teamwork-trusted-host") === teamwork) &&
-          item.selectable === true && item.launchState === "ready" && routeSupportsTarget(item, target);
+          item.selectable === true && item.launchState === "ready" &&
+          (!target || routeSupportsTarget(item, target));
       });
       if (!ready.length) return null;
       // Send binds one trusted route to a model and effort, whatever the target,
@@ -6206,37 +6480,67 @@ function acpTurnPickerFactory() {
       }).find(Boolean);
       if (held) {
         var compatible = ready.find(function (item) { return item.routeId === held; });
-        if (compatible) ready = [compatible];
-        else if (!replace) return null;
+        if (!compatible) return null;
+        ready = [compatible];
       }
       // Several ready routes stay unresolved so the owner picks one.
       if (ready.length === 1) route = ready[0].routeId;
     }
-    return { trusted: trusted, target: target, route: route, model: model };
+    return { trusted: trusted, target: target, route: route, model: model, fresh: fresh };
   }
 
-  function addAccessChoice(state, agent, sourceKey, workspace, offered, replace) {
+  function addAccessChoice(state, agent, sourceKey, workspace, offered, replace, modeTrusted) {
     var latest = state.configs.get(agent.kind);
     var source = latest && [latest].concat(latest.alternatives || []).find(function (entry) {
       return choiceStateKey(agent.kind, entry) === sourceKey;
     });
-    var plan = source && additionalAccessPlan(state, agent, latest, source, workspace, replace);
-    if (!plan || plan.trusted !== offered.trusted || plan.target !== offered.target || plan.route !== offered.route) return null;
-    var assigned = assignedFolderFor(state, sourceKey);
-    var scope = projectFolderEntry(state, sourceKey);
-    function applyPlan(key) {
-      // An assigned folder owns its own access, so it sets no default write target.
-      applyChoiceAccess(state, new Map([[key, { mode: plan.trusted ? "trusted-full-host" : "sandboxed",
-        target: assigned ? "read-only" : plan.target }]]));
+    var plan = source && additionalAccessPlan(state, agent, latest, source, workspace, replace, modeTrusted);
+    if (!plan || !offered || plan.trusted !== offered.trusted || plan.target !== offered.target || plan.route !== offered.route) return null;
+    var assigned = plan.fresh ? null : assignedFolderFor(state, sourceKey);
+    var scope = plan.fresh ? null : projectFolderEntry(state, sourceKey);
+    var mode = plan.trusted ? "trusted-full-host" : "sandboxed";
+    var effectiveTarget = assigned ? "read-only" : plan.target;
+    function applyPlan(key, entry) {
+      if (entry) { entry.accessMode = mode; entry.targetMode = effectiveTarget; }
+      if (effectiveTarget === null) {
+        // A mode can be checked before its first workspace is chosen. It is a
+        // real access selection but contributes no grant row until a workspace
+        // is selected and Send validates it.
+        if (plan.trusted) state.trustedHostChoices.set(key, plan.route || UNRESOLVED_TRUSTED_ROUTE);
+        else state.trustedHostChoices.delete(key);
+        state.writerTargets?.delete(key);
+        state.nativeWrites?.delete(key);
+        state.writePreferences?.set(key, false);
+        state.projectWriteOverrides?.add(key);
+        state.trustedHostEpoch += 1;
+      } else {
+        applyChoiceAccess(state, new Map([[key, { mode: mode, target: effectiveTarget }]]));
+        if (plan.trusted) state.trustedHostChoices.set(key, plan.route || UNRESOLVED_TRUSTED_ROUTE);
+      }
       if (assigned) state.assignedFolders.set(key, Object.assign({}, assigned));
       if (scope) state.projectFolders.set(key, Object.assign({}, scope));
-      if (plan.trusted) state.trustedHostChoices.set(key, plan.route || UNRESOLVED_TRUSTED_ROUTE);
     }
     if (replace) {
-      editRoleChoiceAccess(state, sourceKey, function () { applyPlan(sourceKey); });
+      editRoleChoiceAccess(state, sourceKey, function () {
+        if (plan.fresh) clearEntryTarget(state, agent.kind, source);
+        applyPlan(sourceKey, source);
+      });
       return true;
     }
+    var sourceMode = choiceAccessMode(state, agent.kind, source);
+    var sourceTarget = choiceTargetMode(state, agent.kind, source, sourceMode);
+    if (sourceMode === null || sourceMode === mode && sourceTarget === null) {
+      // The model row itself becomes the first checked mode. This preserves
+      // its choice key and keeps the shared editor on one entry.
+      var updated = Object.assign({}, source, { accessMode: mode, targetMode: effectiveTarget });
+      editRoleChoiceAccess(state, sourceKey, function () {
+        replaceChoiceEntry(state, agent.kind, source, updated);
+        applyPlan(sourceKey, updated);
+      });
+      return { index: [latest].concat(latest.alternatives || []).indexOf(source) + 1 };
+    }
     var entry = { providerId: source.providerId || "", modelId: source.modelId, effortId: source.effortId,
+      accessMode: mode, targetMode: effectiveTarget,
       catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision };
     if (source.fastMode === true) entry.fastMode = true;
     var index = (latest.alternatives || []).length;
@@ -6251,7 +6555,7 @@ function acpTurnPickerFactory() {
         if (disclosure?.has(sourceKey + suffix)) disclosure.set(key + suffix, disclosure.get(sourceKey + suffix));
       }
     }
-    applyPlan(key);
+    applyPlan(key, entry);
     if (source.effortAccess === reasoningEffortAccess(state, agent.kind, source)) {
       var allowed = advertisedAdditionalEfforts(agent, plan.model, source);
       if (allowed.length) {
@@ -6274,14 +6578,10 @@ function acpTurnPickerFactory() {
     button.type = "button";
     button.setAttribute("aria-label", action + " for " + choiceLabel);
     button.setAttribute("data-acp-focus", agent.kind + ":choice:" + cardIndex + ":twin");
-    var left = [];
-    if (state.outputFolders?.get(sourceKey)) left.push("separate report folder");
-    if (state.toolNetworkDisabled?.get(sourceKey) === true) left.push("network setting");
-    var hint = el("small", "Keeps the current mode and adds this mode for the same workspace. " +
+    var hint = el("small", "Keeps the current mode and adds this mode with no workspace or folder selected. " +
       (plan.trusted ? "Runs outside the sandbox with your desktop account’s permissions. " : "Runs inside the sandbox. ") +
       (plan.trusted && !plan.route ? "Pick its route below. " : "") +
-      (left.length ? "Not copied: " + left.join(", ") + ". " : "") +
-      "Nothing is granted until you Send.");
+      "Pick its workspace below. Nothing is granted until you Send.");
     hint.id = pickerDisclosureId("codex-acp-choice-twin", ++choiceBlockSerial);
     button.setAttribute("aria-describedby", hint.id);
     button.addEventListener("click", function (event) {
@@ -6347,7 +6647,7 @@ function acpTurnPickerFactory() {
     });
   }
 
-  function renderAlternativeChoices(state, key, agent, current, row, choices, modelColors, cards) {
+  function renderAlternativeChoices(state, key, agent, current, row, choices, modelColors, cards, cardHost) {
     var hadConfig = !!current;
     current = current || { modelId: "", effortId: "", alternatives: [] };
     var extras = current.alternatives || [];
@@ -6395,14 +6695,28 @@ function acpTurnPickerFactory() {
     }
     if (!hadConfig) return;
     function update(index, changes, forceFocusedModel) {
+      var owner = Array.from(state.nodes).find(function (node) { return node.contains(document.activeElement); });
       var latest = state.configs.get(agent.kind);
       if (!latest || !Array.isArray(latest.alternatives) || !latest.alternatives[index]) return;
       var next = latest.alternatives.slice();
       var previous = next[index];
       var policyOnly = Array.isArray(changes.allowedReasoningEfforts);
+      if (!policyOnly && ["providerId", "modelId", "effortId"].some(function (field) {
+        return Object.prototype.hasOwnProperty.call(changes, field) && changes[field] !== previous[field];
+      })) {
+        // Rows before this one can only belong to another card.
+        index = retireCardSiblings(state, agent.kind, index + 1) - 1;
+        next = state.configs.get(agent.kind).alternatives.slice();
+        previous = next[index];
+        latest = state.configs.get(agent.kind);
+      }
       if (!policyOnly) clearModelRoleSelections(state, agent.kind, previous);
       next[index] = Object.assign({}, previous, changes, {
         catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision });
+      if (!policyOnly && (next[index].modelId !== previous.modelId || next[index].effortId !== previous.effortId)) {
+        next[index].accessMode = null;
+        next[index].targetMode = null;
+      }
       if (next[index].modelId !== previous.modelId) delete next[index].allowedReasoningEfforts;
       else if (next[index].effortId !== previous.effortId && Array.isArray(previous.allowedReasoningEfforts))
         next[index].allowedReasoningEfforts = previous.allowedReasoningEfforts.filter(function (id) { return id !== next[index].effortId; });
@@ -6410,7 +6724,10 @@ function acpTurnPickerFactory() {
       state.configs.set(agent.kind, Object.assign({}, latest, { alternatives: next }));
       if (!policyOnly) clearWriteChoice(state, agent.kind, previous);
       state.note = ""; state.noteTone = "neutral";
+      var kept = next[index].modelId !== previous.modelId || next[index].effortId !== previous.effortId
+        ? retireBlankRepeat(state, agent.kind, index + 1) : -1;
       render(key, null, forceFocusedModel); signal();
+      if (kept >= 0) focusInOwner(owner, [agent.kind + ":choice:" + kept + ":toggle"]);
     }
     function renderModelEditor(choice, entry, index, number, selectedModel) {
       var fields = choice.fields;
@@ -6461,7 +6778,6 @@ function acpTurnPickerFactory() {
       })) : agent.modelOptions;
       listedModels.forEach(function (model) {
         if (!model || typeof model.id !== "string" || (agent.kind === "opencode" && model.id.split("/")[0] !== providerId)) return;
-        if (isHiddenModelOption(agent, model.id, entry.modelId)) return;
         var callable = agent.modelOptions.some(function (entry) { return entry.id === model.id; });
         var option = el("option", (model.label || model.id) + (callable ? "" : " · CLI-listed only"));
         option.value = model.id; option.disabled = !callable; modelSelect.appendChild(option);
@@ -6571,7 +6887,7 @@ function acpTurnPickerFactory() {
       });
       choice.actions.appendChild(remove);
       choice.remove = remove;
-      if (choice.firstInCard) row.appendChild(choice.block);
+      if (choice.firstInCard) (cardHost || row).appendChild(choice.block);
     });
     // Name the repeating card itself, outside its collapsible body, so the row to
     // edit is visible even when the card is collapsed.
@@ -6625,6 +6941,7 @@ function acpTurnPickerFactory() {
       }
       var index = (latest.alternatives || []).length;
       var next = (latest.alternatives || []).concat([{ providerId: "", modelId: "", effortId: "",
+        accessMode: null, targetMode: null,
         catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision }]);
       state.configs.set(agent.kind, Object.assign({}, latest, { alternatives: next }));
       state.note = ""; state.noteTone = "neutral";
@@ -6752,9 +7069,12 @@ function acpTurnPickerFactory() {
   function trustedHostTarget(state, tupleKey) {
     var assigned = assignedFolderFor(state, tupleKey);
     if (assigned !== null) return assigned.access === "read-write" ? "current-branch" : "read-only";
+    if (state.writePreferences?.get(tupleKey) === false) return "read-only";
+    var saved = consentedWriterTarget(state, tupleKey);
+    if (saved) return saved;
     var wantsWrite = state.nativeWrites && state.nativeWrites.get(tupleKey) === true ||
       state.writePreferences && state.writePreferences.get(tupleKey) === true;
-    return wantsWrite ? writerTargetFor(state, tupleKey) : "read-only";
+    return (wantsWrite ? writerTargetFor(state, tupleKey) : null) || "read-only";
   }
   function projectCheckoutReadLabel(state) {
     return state.councilPresenceRoot === state.projectRoot && !state.councilPresenceError && state.projectGitCheckout === true
@@ -9439,12 +9759,15 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-role-ownership]{color:var(--acp-muted);font-size:.75rem;line-height:1.45;margin:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-trusted-host]{display:grid;gap:6px;min-width:0;margin:10px 0;padding:8px 10px;border:1px solid var(--acp-border);border-radius:8px;background:var(--acp-surface);overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-trusted-host-model] legend{font-weight:600;max-width:100%;overflow-wrap:anywhere}" +
+      // Inner access modes always stack. Distinct model choices get the
+      // responsive columns in Workbench, never the Sandboxed/Trusted cards.
       "[data-codex-acp-turn-picker] [data-acp-mode-cards]{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:12px;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-card]{display:grid;align-content:start;gap:8px;min-width:0;padding:12px;border:1px solid var(--acp-border);border-radius:10px;background:var(--acp-surface);box-sizing:border-box}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-cards]{display:grid;grid-template-columns:minmax(0,1fr);gap:0;min-width:0}" +
       "@container (min-width:820px){" +
-        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-mode-cards]:has(>[data-acp-mode-card]+[data-acp-mode-card]){grid-template-columns:repeat(2,minmax(0,1fr))}" +
-        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-mode-card]{display:flex;flex-direction:column}" +
-        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-mode-card] > [data-acp-workspace-accordion]:last-child:not([data-acp-workspace-accordion] ~ [data-acp-workspace-accordion]){margin-block-start:auto}" +
+        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-choice-cards]{grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr));gap:12px;align-items:start}" +
+        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-choice-cards] > [data-acp-choice-card]{margin-block:0}" +
+        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-choice-cards] [data-acp-choice-access-workspace]{width:100%}" +
       "}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-card][data-acp-mode-selected=true]{border-color:var(--acp-accent);background:color-mix(in srgb,var(--acp-accent) 4%,var(--acp-surface))}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-card=trusted-full-host][data-acp-mode-selected=true]{border-color:var(--acp-status-warning);background:color-mix(in srgb,var(--acp-status-warning) 5%,var(--acp-surface))}" +
@@ -10278,9 +10601,12 @@ function acpTurnPickerFactory() {
         var repeated = [config].concat(config.alternatives || []).filter(function (other) {
           return other.modelId === choice.modelId && other.effortId === choice.effortId;
         }).length > 1;
-        var accessLabel = member.accessMode === "trusted-full-host" ? "Trusted full host" : "Sandboxed";
+        var rowMode = choiceAccessMode(state, kind, choice);
+        var accessLabel = rowMode === null ? "No access selected"
+          : (member.accessMode === "trusted-full-host" ? "Trusted full host" : "Sandboxed") + " · " +
+            (choiceTargetMode(state, kind, choice, rowMode) === null ? "No workspace selected" : member.targetMode);
         members.push({ ...member, agentLabel: agent.label, modelSortLabel: label,
-          modelLabel: repeated ? label + " · " + accessLabel + " · " + member.targetMode : label,
+          modelLabel: repeated ? label + " · " + accessLabel : label,
           effortLabel: reasoning.id === "acp-effort-unavailable" ? "" : reasoning.label || reasoning.id,
           label: (selected.label || selected.id) + " / " + (reasoning.label || reasoning.id) });
       });
@@ -10295,6 +10621,15 @@ function acpTurnPickerFactory() {
       (list.inventoryReady === false && !inventoryError);
     var councilReady = usableCouncil && !state.projectContextPending &&
       (!visibleSelected.has("pi") || (!checkingSelectedInventory && !inventoryError && !list.unavailable));
+    // Saving keeps an unset choice unset, so only the Send status asks for access.
+    var sendReady = councilReady && Array.from(visibleSelected).every(function (kind) {
+      var config = state.configs.get(kind);
+      return !config || [config].concat(config.alternatives || []).every(function (choice) {
+        if (!optId(choice.modelId) || !optId(choice.effortId)) return true;
+        var mode = choiceAccessMode(state, kind, choice);
+        return mode !== null && choiceTargetMode(state, kind, choice, mode) !== null;
+      });
+    });
     var source = visibleSelected.size === 0 ? "No council" :
       state.projectCouncilSignature && state.projectCouncilSignature === councilDraftSignature(state) ?
         "Project council" : "Custom council";
@@ -10388,7 +10723,8 @@ function acpTurnPickerFactory() {
       return state.councilPreferences.parallelAgents[role[0]] === 0;
     });
     var statusText = state.projectContextPending && state.selected.size ? "Waiting for project details" : concerns.length ? ((pendingSelected.length || pendingInventorySelected.length) && concerns.every(function (issue) { return issue.severity !== "error"; }) ? (pendingSelected.length ? "Loading models…" : "Checking agents…") : "Needs attention") : disablingCurrentApproval ? "Turning off automatic approval…" : initialApprovalReadUnavailable ? "Checking automatic approval…" : (state.loadingCouncil ? "Loading project choices…" :
-      checkingInventory && !councilReady ? "Checking agents…" : noRequestedRoles ? "No roles selected" : councilReady ? "Ready for next Send" : "Select agents");
+      checkingInventory && !councilReady ? "Checking agents…" : noRequestedRoles ? "No roles selected" : sendReady ? "Ready for next Send"
+        : councilReady ? "Choose access" : "Select agents");
     let classicSummaryTitle = null, classicSummaryPills = null;
     if (layout === "classic") {
       classicSummaryTitle = el("span");
@@ -10429,7 +10765,7 @@ function acpTurnPickerFactory() {
     if (statusText === "Ready for next Send") statusPart.setAttribute("data-acp-picker-summary-ready", "");
     var summarySeverity = inventoryError || list.unavailable || state.noteTone === "error" ||
       failedSelected.length || concerns.some(function (issue) { return issue.severity === "error"; }) ? "error" :
-      concerns.length || checkingInventory && !councilReady || state.loadingCouncil ? "warning" : councilReady && !noRequestedRoles ? "success" : "neutral";
+      concerns.length || checkingInventory && !councilReady || state.loadingCouncil ? "warning" : sendReady && !noRequestedRoles ? "success" : "neutral";
     summary.setAttribute("data-acp-severity", summarySeverity);
     if (summarySeverity === "success" && list.host && typeof list.host.recordCouncilStartupReady === "function")
       list.host.recordCouncilStartupReady({ kinds: Array.from(state.selected) });
@@ -10928,33 +11264,40 @@ function acpTurnPickerFactory() {
     // One selection per mode and one per target in that mode. Only explicit
     // checks create new drafts. Unchecking never converts a sibling's access.
     function accessCheckbox(group, trusted, target, focus, title) {
+      var mode = trusted ? "trusted-full-host" : "sandboxed";
       var selected = group.rows.filter(function (row) {
-        return row.trusted === trusted && (!target || row.target === target);
+        return row.mode === mode && (!target || row.target === target);
       });
       var source, plan, replacement;
       var atLimit = choiceCount(group.config) === MAX_COUNCIL_CHOICES;
       if (!selected.length) {
-        source = group.rows.find(function (row) {
-          if (target ? row.trusted !== trusted : row.trusted === trusted) return false;
-          plan = additionalAccessPlan(state, group.agent, group.config, row.entry, target, atLimit);
-          return plan && plan.trusted === trusted;
-        });
+        // A mode starts from the model row that has no access yet; a workspace
+        // starts from its mode row that has no workspace yet. Either update
+        // that row in place so the shared editor keeps one model/effort key.
+        var candidates = target
+          ? group.rows.filter(function (row) { return row.mode === mode && row.target === null; })
+              .concat(group.rows.filter(function (row) { return row.mode === mode && row.target !== null; }))
+          : group.rows.filter(function (row) { return row.mode === null; })
+              .concat(group.rows.filter(function (row) { return row.mode !== null; }));
+        var limited = atLimit;
+        for (var candidate of candidates) {
+          // Filling that row adds nothing, so the choice limit does not apply.
+          var full = limited && !accessFillsRow(candidate.mode, candidate.target, mode, target);
+          var offer = additionalAccessPlan(state, group.agent, group.config, candidate.entry, target, full, trusted);
+          if (offer && offer.trusted === trusted) { source = candidate; plan = offer; atLimit = full; break; }
+        }
       }
       var input = el("input");
       input.type = "checkbox";
       input.setAttribute("type", "checkbox");
       input.setAttribute("data-acp-focus", focus);
       input.checked = selected.length > 0;
-      input.disabled = state.submitting === true || (input.checked
-        ? selected.length === group.rows.length || !!target && selected.length > 1
-        : atLimit || !source);
-      if (input.checked && selected.length === group.rows.length)
-        input.title = "Keep one choice or use Remove choice to remove the last one.";
+      input.disabled = state.submitting === true || (!input.checked && (atLimit || !plan));
       function update(replace) {
         if (state.submitting || !replace && (input.disabled || input.checked === !!selected.length)) return;
         var owner = Array.from(state.nodes).find(function (node) { return node.contains(input); });
         if (replace || input.checked) {
-          if (!addAccessChoice(state, group.agent, source.key, target, plan, replace)) { render(key, null, true); return; }
+          if (!addAccessChoice(state, group.agent, source.key, target, plan, replace, trusted)) { render(key, null, true); return; }
         } else removeAccessRows(state, group.agent.kind, selected, !target);
         state.trustedHostEpoch += 1;
         state.note = ""; state.noteTone = "neutral";
@@ -10962,7 +11305,7 @@ function acpTurnPickerFactory() {
         focusInOwner(owner, [focus, group.agent.kind + ":choice:" + group.rows[0].index + ":toggle"]);
       }
       input.addEventListener("change", function () { update(false); });
-      if (atLimit && source) {
+      if (atLimit && plan) {
         replacement = el("button", "Replace with " + title);
         replacement.type = "button";
         replacement.setAttribute("data-acp-replace-access", target || (trusted ? "trusted-full-host" : "sandboxed"));
@@ -11019,21 +11362,40 @@ function acpTurnPickerFactory() {
       var matching = trustedHostRouteCache.routes.filter(matchesMode);
       var routeChecking = trustedHostRouteCache.checkingAgents.includes(tuple.agentKind) ||
         trustedHostRouteCache.pending !== null && !matching.length;
-      var chosenRoute = state.trustedHostChoices.get(tuple.key) || null;
+      var accessMode = tuple.accessMode === undefined
+        ? (state.trustedHostChoices.has(tuple.key) ? "trusted-full-host" : null)
+        : tuple.accessMode;
+      // One route serves every trusted workspace of this model and effort. A
+      // workspace not picked yet asks nothing of it.
+      var trustedRows = tuple.group.rows.filter(function (row) { return row.mode === "trusted-full-host"; });
+      var trustedRow = trustedRows[0];
+      var routeServes = function (route, rows) {
+        return rows.every(function (row) { return row.target === null || routeSupportsTarget(route, row.target); });
+      };
+      var supportsWorkspaces = function (route, rows) {
+        return route.selectable && route.launchState === "ready" && routeServes(route, rows);
+      };
+      // A picked route must serve these rows itself; an unpicked one needs a candidate.
+      var routeReady = function (routeId, rows) {
+        return routeId !== null && matching.some(function (route) {
+          return (routeId === UNRESOLVED_TRUSTED_ROUTE || route.routeId === routeId) && supportsWorkspaces(route, rows);
+        });
+      };
+      var chosenRoute = trustedRow ? (state.trustedHostChoices.get(trustedRow.key) || null) : null;
       if (chosenRoute && tuple.agentKind === "deepseek") chosenRoute = state.deepSeekTeamworkChoices.has(tupleKey)
         ? "deepseek-teamwork-trusted-host" : "deepseek-trusted-host";
-      var hostTarget = trustedHostTarget(state, tuple.key);
-      var trustedRouteUsable = chosenRoute !== null && matching.some(function (route) {
-        return route.routeId === chosenRoute && route.selectable && route.launchState === "ready" &&
-          routeSupportsTarget(route, hostTarget);
-      });
-      var executionMode = !chosenRoute ? "sandboxed" :
-        trustedRouteUsable ? "trusted-full-host" : "trusted-full-host-unavailable";
-      var modeKey = chosenRoute ? "trusted-full-host" : "sandboxed";
+      var routePending = chosenRoute === UNRESOLVED_TRUSTED_ROUTE && routeReady(chosenRoute, trustedRows);
+      var trustedRouteUsable = chosenRoute !== UNRESOLVED_TRUSTED_ROUTE && routeReady(chosenRoute, trustedRows);
+      // Each workspace reports readiness for its own target.
+      var ownRow = trustedRows.find(function (row) { return row.key === tuple.key; });
+      var ownRoute = !ownRow || tuple.agentKind === "deepseek" ? chosenRoute
+        : state.trustedHostChoices.get(ownRow.key) || null;
+      var executionMode = accessMode === null ? "none" : accessMode === "sandboxed" ? "sandboxed" :
+        routeReady(ownRoute, ownRow ? [ownRow] : trustedRows) ? "trusted-full-host" : "trusted-full-host-unavailable";
       // Additional targets share the mode control, but readiness is still
       // evaluated above for each target and shown on its own workspace.
-      if (!tuple.group.firstInMode) {
-        return { mode: executionMode, card: choice.card.modes.get(modeKey) };
+      if (choice.card.modeCards) {
+        return { mode: executionMode, card: accessMode ? choice.card.modes.get(accessMode) : null };
       }
       state.accessModeDetails = state.accessModeDetails || new Map();
       state.accessModeCardOpen = state.accessModeCardOpen || new Map();
@@ -11041,7 +11403,7 @@ function acpTurnPickerFactory() {
       var trustedDetailKey = tuple.key + ":trusted-full-host";
       var sandboxExpanded = state.accessModeDetails.get(sandboxDetailKey) === true;
       var trustedExpanded = state.accessModeDetails.get(trustedDetailKey) === true;
-      var modeCards = choice.card.modeCards || el("div"), sandboxCard = el("div"), trustedCard = el("div");
+      var modeCards = el("div"), sandboxCard = el("div"), trustedCard = el("div");
       if (choice.firstInCard) {
         choice.card.modeCards = modeCards;
         choice.card.modes = new Map();
@@ -11102,12 +11464,15 @@ function acpTurnPickerFactory() {
         card.appendChild(header);
         return { radioList: radioList, details: details, content: content };
       }
-      var sandboxParts = buildModeCard(sandboxCard, "sandboxed", "Sandboxed", chosenRoute === null, sandboxExpanded, sandboxDetailKey);
-      var trustedParts = buildModeCard(trustedCard, "trusted-full-host", "Trusted full host", chosenRoute !== null, trustedExpanded, trustedDetailKey);
-      var selectedCard = chosenRoute ? trustedCard : sandboxCard;
-      choice.card.modes.set(modeKey, selectedCard);
-      if (tuple.paired) modeCards.appendChild(selectedCard);
-      else modeCards.append(sandboxCard, trustedCard);
+      var sandboxSelected = tuple.group.rows.some(function (row) { return row.mode === "sandboxed"; });
+      var trustedSelected = tuple.group.rows.some(function (row) { return row.mode === "trusted-full-host"; });
+      var sandboxParts = buildModeCard(sandboxCard, "sandboxed", "Sandboxed", sandboxSelected, sandboxExpanded, sandboxDetailKey);
+      var trustedParts = buildModeCard(trustedCard, "trusted-full-host", "Trusted full host", trustedSelected, trustedExpanded, trustedDetailKey);
+      choice.card.modes.set("sandboxed", sandboxCard);
+      choice.card.modes.set("trusted-full-host", trustedCard);
+      // Inner access modes always stack; each carries its own checkbox so both
+      // can be selected independently and both can be cleared.
+      modeCards.append(sandboxCard, trustedCard);
       var selectedRouteCopies = [];
       function modeOption(trusted, parts, value, title) {
         var label = el("label");
@@ -11122,18 +11487,13 @@ function acpTurnPickerFactory() {
         parts.radioList.appendChild(label);
         if (control.replacement) parts.radioList.appendChild(control.replacement);
       }
-      if (!tuple.paired || !chosenRoute) modeOption(false, sandboxParts, "read-only", "Sandboxed");
-      if (!tuple.paired || chosenRoute) modeOption(true, trustedParts,
+      modeOption(false, sandboxParts, "read-only", "Sandboxed");
+      modeOption(true, trustedParts,
         matching.length === 1 ? matching[0].routeId : matching.length ? "trusted-full-host" : "unavailable",
         matching.length ? "Trusted full host" : routeChecking ? "Trusted full host · checking readiness" : "Trusted full host · unavailable");
 
       // A mode is independent of route selection. Multiple ready routes still
       // require an explicit route before Send, including restored choices.
-      var trustedRows = tuple.group.rows.filter(function (row) { return row.trusted; });
-      function supportsWorkspaces(route, rows) {
-        return route.selectable && route.launchState === "ready" &&
-          rows.every(function (row) { return routeSupportsTarget(route, row.target); });
-      }
       var sharedRoute = trustedRouteUsable && trustedRows.every(function (row) {
         return tuple.agentKind === "deepseek" || state.trustedHostChoices.get(row.key) === chosenRoute;
       }) && matching.some(function (route) {
@@ -11143,7 +11503,7 @@ function acpTurnPickerFactory() {
         var routeSelect = el("select");
         routeSelect.setAttribute("aria-label", "Trusted full host route");
         routeSelect.setAttribute("data-acp-trusted-route-select", "");
-        routeSelect.setAttribute("data-acp-focus", "trusted-route-" + tuple.key);
+        routeSelect.setAttribute("data-acp-focus", "trusted-route-" + trustedRow.key);
         routeSelect.disabled = state.submitting === true;
         var placeholder = el("option", "Choose a route");
         placeholder.value = ""; placeholder.disabled = true;
@@ -11156,13 +11516,13 @@ function acpTurnPickerFactory() {
         });
         routeSelect.value = sharedRoute ? chosenRoute : "";
         routeSelect.addEventListener("change", function () {
-          if (state.submitting || !state.trustedHostChoices.has(tuple.key)) return;
-          var current = accessRows(state, tuple.agentKind, state.configs.get(tuple.agentKind), tuple)
-            .filter(function (row) { return row.trusted; });
+          if (state.submitting || !state.trustedHostChoices.has(trustedRow.key)) return;
+          var current = accessRows(state, tuple.agentKind, state.configs.get(tuple.agentKind), trustedRow.entry)
+            .filter(function (row) { return row.mode === "trusted-full-host"; });
           var route = trustedHostRouteCache.routes.find(function (item) {
             return item.routeId === routeSelect.value && matchesMode(item) && supportsWorkspaces(item, current);
           });
-          if (!route || !current.some(function (row) { return row.key === tuple.key; })) {
+          if (!route || !current.some(function (row) { return row.key === trustedRow.key; })) {
             render(key, null, true); return;
           }
           current.forEach(function (row) {
@@ -11175,13 +11535,15 @@ function acpTurnPickerFactory() {
           "Choose one route for all trusted workspaces on this model and effort. If a route is disabled, remove unsupported workspaces or choose another ready route."));
       }
       matching.forEach(function (route) {
-        var routeCopy = el("small", route.selectable && !routeSupportsTarget(route, hostTarget)
-          ? hostTarget === "read-only" && (route.targetModes || []).some(function (mode) { return mode !== "read-only"; })
+        var unserved = (trustedRows.length ? trustedRows.map(function (row) { return row.target || "read-only"; })
+          : ["read-only"]).find(function (target) { return !routeSupportsTarget(route, target); });
+        var routeCopy = el("small", route.selectable && unserved
+          ? unserved === "read-only" && (route.targetModes || []).some(function (mode) { return mode !== "read-only"; })
             ? "This agent's trusted-host route requires writes enabled and a supported write target. Full host access can change files available to your account."
-            : "This route does not support trusted host with the selected " + hostTarget + " target."
+            : "This route does not support trusted host with the selected " + unserved + " target."
           : routeCopyText(route));
         routeCopy.setAttribute("data-acp-trusted-host-state",
-          route.selectable && routeSupportsTarget(route, hostTarget) ? route.launchState : "unavailable");
+          route.selectable && routeServes(route, trustedRows) ? route.launchState : "unavailable");
         routeCopy.title = "Retained runtime SHA-256: " + route.runtimeDigest;
         if (route.routeId === chosenRoute && !trustedRouteUsable) selectedRouteCopies.push(routeCopy);
         else trustedParts.details.appendChild(routeCopy);
@@ -11191,7 +11553,8 @@ function acpTurnPickerFactory() {
         trustedParts.details.appendChild(el("small", routeChecking ? "Trusted-host readiness is still being checked for this agent."
           : "No trusted-host route is currently available for this agent."));
       }
-      if (chosenRoute && !trustedRouteUsable) {
+      if (routePending) trustedCard.appendChild(el("small", "Choose a trusted-host route before Send."));
+      if (trustedSelected && !routePending && (!chosenRoute || !trustedRouteUsable)) {
         trustedHostBox.setAttribute("data-acp-execution-mode", "trusted-full-host-unavailable");
         trustedCard.setAttribute("data-acp-mode-unavailable", "true");
         modeBadge.textContent = routeChecking ? "Trusted full host is selected; readiness is still being checked"
@@ -11199,26 +11562,14 @@ function acpTurnPickerFactory() {
         modeBadge.setAttribute("data-acp-severity", "error");
         trustedCard.appendChild(modeBadge);
         var held = el("small", tuple.paired
-          ? "Send is held until this route is ready. Remove Trusted full host above to keep only Sandboxed for this target."
+          ? "Send is held until this route is ready. Clear Trusted full host above to keep only Sandboxed for this target."
           : routeChecking
           ? "Send is held until the selected trusted-host route is confirmed. Choose sandboxed access to continue without it."
           : "The selected trusted-host route is unavailable for this target. Choose sandboxed access, change the target, or refresh routes.");
         held.setAttribute("data-acp-severity", "error");
         trustedCard.appendChild(held);
         selectedRouteCopies.forEach(function (copy) { trustedCard.appendChild(copy); });
-      } else if (chosenRoute === null) {
-        // Ordinary access is the effective state: the agent stays inside the
-        // adapter sandbox and only its workspace mount follows the write
-        // choice.
-        trustedHostBox.setAttribute("data-acp-execution-mode", "sandboxed");
-        modeBadge.textContent = "Agent process runs inside the sandbox";
-        sandboxCard.appendChild(modeBadge);
-        var ordinarySummary = el("small", ordinaryAccessCopy(state, tuple.key, tuple.writable === true,
-          tuple.capabilities, tuple.settled === true));
-        ordinarySummary.setAttribute("data-acp-trusted-host-summary", "");
-        ordinarySummary.setAttribute("data-acp-trusted-host-mode", "ordinary");
-        sandboxParts.details.appendChild(ordinarySummary);
-      } else {
+      } else if (trustedSelected) {
         // Trusted full host leaves the sandbox. Keep its warning visible even
         // when secondary route details are collapsed.
         trustedHostBox.setAttribute("data-acp-execution-mode", "trusted-full-host");
@@ -11235,25 +11586,40 @@ function acpTurnPickerFactory() {
         trustedWarning.setAttribute("data-acp-severity", "warning");
         trustedCard.appendChild(trustedWarning);
       }
-      if (chosenRoute !== null) {
+      if (sandboxSelected) {
+        // Ordinary access is the effective state: the agent stays inside the
+        // adapter sandbox and only its workspace mount follows the write
+        // choice.
+        if (!trustedSelected) trustedHostBox.setAttribute("data-acp-execution-mode", "sandboxed");
+        var sandboxBadge = el("strong", "Agent process runs inside the sandbox");
+        sandboxBadge.setAttribute("data-acp-execution-mode-badge", "");
+        sandboxCard.appendChild(sandboxBadge);
+        var ordinarySummary = el("small", ordinaryAccessCopy(state, tuple.key, tuple.writable === true,
+          tuple.capabilities, tuple.settled === true));
+        ordinarySummary.setAttribute("data-acp-trusted-host-summary", "");
+        ordinarySummary.setAttribute("data-acp-trusted-host-mode", "ordinary");
+        sandboxParts.details.appendChild(ordinarySummary);
+      }
+      if (!sandboxSelected) {
         var inactiveOrdinary = el("small", "Not selected. If Sandboxed is selected: " +
           ordinaryAccessCopy(state, tuple.key, tuple.writable === true, tuple.capabilities, tuple.settled === true));
         inactiveOrdinary.setAttribute("data-acp-mode-description", "sandboxed");
         sandboxParts.details.appendChild(inactiveOrdinary);
       }
-      if (chosenRoute === null) {
+      if (!trustedSelected) {
         var trustedPreview = el("small", "If selected, runs outside the sandbox with your desktop account's permissions: " +
           "it can change " + trustedHostReach(state, tuple.key) + ", even with workspace writes off. " +
           "A folder or worktree is only a starting point, not a confinement boundary. It does not grant root.");
         trustedPreview.setAttribute("data-acp-mode-description", "trusted-full-host");
         trustedParts.details.appendChild(trustedPreview);
       }
+      if (!sandboxSelected && !trustedSelected) trustedHostBox.setAttribute("data-acp-execution-mode", "none");
       sandboxParts.content.appendChild(sandboxParts.details);
       trustedParts.content.appendChild(trustedParts.details);
       sandboxCard.appendChild(sandboxParts.content);
       trustedCard.appendChild(trustedParts.content);
-      if (!choice.firstInCard) return { mode: executionMode, card: selectedCard };
-      if (tuple.paired) trustedHostBox.setAttribute("data-acp-execution-mode", "both");
+      if (!choice.firstInCard) return { mode: executionMode, card: accessMode ? choice.card.modes.get(accessMode) : null };
+      if (sandboxSelected && trustedSelected) trustedHostBox.setAttribute("data-acp-execution-mode", "both");
       var refreshAttempt = state.trustedHostRefresh || null;
       var refreshRunning = refreshAttempt?.status === "started";
       var ownRefresh = refreshRunning && refreshAttempt.key === tuple.key;
@@ -11291,7 +11657,7 @@ function acpTurnPickerFactory() {
         else refreshMessage = "Trusted-host routes refreshed. " + (routeChecking
           ? "This agent’s runtime is still being checked."
           : matching.some(function (route) {
-            return route.selectable && route.launchState === "ready" && routeSupportsTarget(route, hostTarget);
+            return supportsWorkspaces(route, trustedRows);
           }) ? "A route is ready for this choice." : "No route is ready for this choice.");
       }
       refreshStatus.textContent = refreshMessage;
@@ -11336,7 +11702,7 @@ function acpTurnPickerFactory() {
         trustedHostActions.appendChild(collapseChoice);
       }
       trustedHostBox.appendChild(trustedHostActions);
-      return { mode: executionMode, card: selectedCard, box: trustedHostBox };
+      return { mode: executionMode, card: accessMode ? choice.card.modes.get(accessMode) : null, box: trustedHostBox };
     }
     if (state.turnPolicy && state.councilPreferences || typeof list.host?.readPlanAutoApproval === "function" ||
         state.autoApproval.enabled === true ||
@@ -12865,10 +13231,13 @@ function acpTurnPickerFactory() {
         }
       }
       var choices = [], cards = new Map();
+      var choiceCardsBox = el("div");
+      choiceCardsBox.setAttribute("data-acp-choice-cards", "");
       var noModelChoices = !!(state.configs.get(agent.kind) && state.configs.get(agent.kind).noChoices);
       if (state.selected.has(agent.kind) && !noModelChoices && (agent.eligible || state.configs.has(agent.kind))) {
         choices[0] = createChoiceBlock(state, key, agent, 0, currentConfig(state, agent), modelColors, cards);
-        agentBody.appendChild(choices[0].block);
+        choiceCardsBox.appendChild(choices[0].block);
+        agentBody.appendChild(choiceCardsBox);
       }
       if (agent.eligible && state.selected.has(agent.kind) && !noModelChoices) {
         var current = currentConfig(state, agent) || { modelId: "", effortId: "" };
@@ -12912,8 +13281,10 @@ function acpTurnPickerFactory() {
           providerSelect.setAttribute("data-acp-provider", "");
           providerSelect.addEventListener("change", (function (agent) { return function (event) {
             var kind = agent.kind, providerId = event.currentTarget.value;
+            retireCardSiblings(state, kind, 0);
             var previous = state.configs.get(kind) || {};
             var nextPrimary = Object.assign({}, previous, { providerId: providerId, modelId: "", effortId: "",
+              accessMode: null, targetMode: null,
               catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision });
             delete nextPrimary.choiceId;
             state.configs.set(kind, nextPrimary);
@@ -12945,7 +13316,6 @@ function acpTurnPickerFactory() {
         for (var mi = 0; mi < shownModels.length; mi++) {
           var offeredModel = shownModels[mi];
           if (!offeredModel || typeof offeredModel.id !== "string") continue;
-          if (isHiddenModelOption(agent, offeredModel.id, current.modelId)) continue;
           if (agent.kind === "opencode" && offeredModel.id.split("/")[0] !== selectedProvider) continue;
           var callableModel = callableModels.get(offeredModel.id);
           var callable = !!callableModel;
@@ -12972,16 +13342,24 @@ function acpTurnPickerFactory() {
           var picked = options.find(function (entry) { return entry.id === event.currentTarget.value; });
           var sole = picked && picked.effortOptions && picked.effortOptions.length === 1 &&
             typeof picked.effortOptions[0].id === "string" ? picked.effortOptions[0].id : "";
+          retireCardSiblings(state, kind, 0);
           var previous = state.configs.get(kind) || {};
           clearModelRoleSelections(state, kind, previous);
           var nextPrimary = Object.assign({}, previous, { providerId: providerId, modelId: event.currentTarget.value, effortId: sole, catalogRevision: catalogRevision, runtimeRevision: runtimeRevision });
-          if (nextPrimary.modelId !== previous.modelId) delete nextPrimary.allowedReasoningEfforts;
+          if (nextPrimary.modelId !== previous.modelId || nextPrimary.effortId !== previous.effortId) {
+            delete nextPrimary.allowedReasoningEfforts;
+            nextPrimary.accessMode = null;
+            nextPrimary.targetMode = null;
+          }
           ensureDistinctChoiceId(state, kind, nextPrimary, -1);
           state.configs.set(kind, nextPrimary);
           clearWriteChoice(state, kind, previous);
           state.note = ""; state.noteTone = "neutral";
+          var owner = Array.from(state.nodes).find(function (node) { return node.contains(event.currentTarget); });
+          var kept = retireBlankRepeat(state, kind, 0);
           render(key, null, true);
           signal();
+          if (kept >= 0) focusInOwner(owner, [kind + ":choice:" + kept + ":toggle"]);
         }; })(agent.kind, selectedProvider, agent.catalogRevision, agent.runtimeRevision, agent.modelOptions));
         var modelField = el("label", "Model");
         modelField.setAttribute("data-acp-field", "");
@@ -13004,17 +13382,25 @@ function acpTurnPickerFactory() {
         effortSelect.value = current.effortId;
         effortSelect.disabled = !selectedModel;
         effortSelect.addEventListener("change", (function (kind, providerId, modelId, catalogRevision, runtimeRevision) { return function (event) {
+          retireCardSiblings(state, kind, 0);
           var previous = state.configs.get(kind) || {};
           clearModelRoleSelections(state, kind, previous);
           var nextPrimary = Object.assign({}, previous, { providerId: providerId, modelId: modelId, effortId: event.currentTarget.value, catalogRevision: catalogRevision, runtimeRevision: runtimeRevision });
+          if (nextPrimary.effortId !== previous.effortId) {
+            nextPrimary.accessMode = null;
+            nextPrimary.targetMode = null;
+          }
           if (Array.isArray(nextPrimary.allowedReasoningEfforts))
             nextPrimary.allowedReasoningEfforts = nextPrimary.allowedReasoningEfforts.filter(function (id) { return id !== nextPrimary.effortId; });
           ensureDistinctChoiceId(state, kind, nextPrimary, -1);
           state.configs.set(kind, nextPrimary);
           clearWriteChoice(state, kind, previous);
           state.note = ""; state.noteTone = "neutral";
+          var owner = Array.from(state.nodes).find(function (node) { return node.contains(event.currentTarget); });
+          var kept = retireBlankRepeat(state, kind, 0);
           render(key, null, true);
           signal();
+          if (kept >= 0) focusInOwner(owner, [kind + ":choice:" + kept + ":toggle"]);
         }; })(agent.kind, selectedProvider, current.modelId, agent.catalogRevision, agent.runtimeRevision));
         var effortField = el("label", "Reasoning effort");
         effortField.setAttribute("data-acp-field", "");
@@ -13126,7 +13512,7 @@ function acpTurnPickerFactory() {
           "Saved choice, not currently callable. Refresh models or resolve this agent's status; Send will recheck its runtime."));
       }
       var addChoice = state.selected.has(agent.kind)
-        ? renderAlternativeChoices(state, key, agent, currentConfig(state, agent), agentBody, choices, modelColors, cards) : null;
+        ? renderAlternativeChoices(state, key, agent, currentConfig(state, agent), agentBody, choices, modelColors, cards, choiceCardsBox) : null;
       if (state.selected.has(agent.kind) && !noModelChoices) {
         var writeChoice = currentConfig(state, agent);
         state.nativeWrites = state.nativeWrites || new Map();
@@ -13147,34 +13533,45 @@ function acpTurnPickerFactory() {
           // then titled for the mode this choice actually runs in, and never
           // read as the process access choice itself.
           var renderedChoice = choices[writeIndex];
-          var isTrusted = !!state.trustedHostChoices?.has(writeKey);
+          var accessMode = choiceAccessMode(state, agent.kind, writeTuple);
+          var isTrusted = accessMode === "trusted-full-host";
           var rows = accessRows(state, agent.kind, writeChoice, writeTuple);
           var group = { agent: agent, rows: rows, config: writeChoice,
-            firstInMode: rows.find(function (row) { return row.trusted === isTrusted; })?.index === writeIndex };
-          var paired = rows.some(function (row) { return row.trusted !== isTrusted; });
+            firstInMode: rows.find(function (row) { return row.mode === accessMode; })?.index === writeIndex };
+          var paired = rows.some(function (row) { return row.mode !== null && row.mode !== accessMode; });
           var modeView = renderedChoice && optId(writeTuple.modelId) && optId(writeTuple.effortId)
             ? renderTrustedHostChoice({ agentKind: agent.kind, modelId: writeTuple.modelId,
               effortId: writeTuple.effortId, key: writeKey, writable: writable, paired: paired, group: group, tupleKey: rawTupleKey,
-              capabilities: agent.capabilities, settled: writesSettled,
+              accessMode: accessMode, capabilities: agent.capabilities, settled: writesSettled,
               modelColor: modelColors.get(writeTuple.modelId) }, renderedChoice)
             : null;
-          var executionMode = modeView ? modeView.mode : "sandboxed";
+          var executionMode = modeView ? modeView.mode : (accessMode || "none");
           var trustedRun = executionMode === "trusted-full-host";
           var trustedUnavailable = executionMode === "trusted-full-host-unavailable";
           if (modeView) {
-            renderedChoice.access.textContent = trustedUnavailable ? "Trusted full host unavailable"
-              : !writesSettled ? (checkingAgent || state.projectContextPending ? "Access pending" : "Access unavailable")
-              : trustedRun ? "Trusted full host · desktop-account access" : "Sandboxed";
             var readinessTone = checkingAgent || state.projectContextPending ? "pending" : "unavailable";
-            renderedChoice.access.setAttribute("data-acp-choice-summary-state", trustedUnavailable ? "unavailable"
-              : !writesSettled ? readinessTone
-              : trustedRun ? "trusted-full-host" : "ordinary");
-            var workspaceSummary = writesSettled
-              ? choiceWorkspaceSummary(state, writeKey, writable, agent.capabilities)
-              : { label: "Workspace pending or unavailable", tone: readinessTone };
+            var workspaceSummary;
+            if (accessMode === null) {
+              renderedChoice.access.textContent = "No access selected";
+              renderedChoice.access.setAttribute("data-acp-choice-summary-state", "none");
+              workspaceSummary = { label: "Choose an access mode and workspace", tone: "pending" };
+            } else {
+              renderedChoice.access.textContent = trustedUnavailable ? "Trusted full host unavailable"
+                : !writesSettled ? (checkingAgent || state.projectContextPending ? "Access pending" : "Access unavailable")
+                : trustedRun ? "Trusted full host · desktop-account access" : "Sandboxed";
+              renderedChoice.access.setAttribute("data-acp-choice-summary-state", trustedUnavailable ? "unavailable"
+                : !writesSettled ? readinessTone
+                : trustedRun ? "trusted-full-host" : "ordinary");
+              var targetMode = choiceTargetMode(state, agent.kind, writeTuple, accessMode);
+              workspaceSummary = !targetMode
+                ? { label: "Choose a workspace", tone: "pending" }
+                : writesSettled
+                  ? choiceWorkspaceSummary(state, writeKey, writable, agent.capabilities)
+                  : { label: "Workspace pending or unavailable", tone: readinessTone };
+            }
             renderedChoice.workspace.textContent = workspaceSummary.label;
             if (renderedChoice.remove && renderedChoice.block.getAttribute("data-acp-shared-choice") === "") {
-              var removal = "Remove " + (isTrusted ? "Trusted full host" : "Sandboxed");
+              var removal = "Remove " + (accessMode === null ? "choice" : isTrusted ? "Trusted full host" : "Sandboxed");
               renderedChoice.remove.textContent = removal;
               renderedChoice.remove.setAttribute("aria-label", removal + " · " + workspaceSummary.label + " · " + renderedChoice.ariaLabel);
             }
@@ -13191,10 +13588,12 @@ function acpTurnPickerFactory() {
           var assignedWriteFolder = assignedFolderFor(state, writeKey);
           var pickingExistingFolder = !state.projectRoot &&
             (assignedWriteFolder !== null || state.workspaceFolderDrafts?.has(writeKey));
-          var selectedWriterTarget = assignedWriteFolder ? "isolated-worktree" : writerTargetFor(state, writeKey);
+          var selectedWriterTarget = assignedWriteFolder ? "isolated-worktree"
+            : choiceTargetMode(state, agent.kind, writeTuple, accessMode) || writerTargetFor(state, writeKey);
           var writesOn = writable && assignedWriteFolder === null && state.nativeWrites.get(writeKey) === true;
           var savedOutputPath = state.outputFolders?.get(writeKey);
-          var separateOutputAvailable = !trustedRun && !trustedUnavailable && !pickingExistingFolder && assignedWriteFolder === null &&
+          var separateOutputAvailable = !trustedRun && !trustedUnavailable && !pickingExistingFolder &&
+            assignedWriteFolder === null &&
             (writesOn ? selectedWriterTarget === "isolated-worktree" : !!state.projectRoot && writesSettled);
           if (renderedChoice) {
             appendProjectCheckoutDetails(renderedChoice.workspaceSummary, state, "Source branch",
@@ -13266,24 +13665,35 @@ function acpTurnPickerFactory() {
               check.type = "checkbox";
               check.setAttribute("type", "checkbox");
               check.setAttribute("data-acp-focus", focus);
-              var privateTarget = isTrusted ? "read-only" : trustedHostTarget(state, writeKey);
+              var privateTarget = choiceTargetMode(state, agent.kind, writeTuple, accessMode);
               check.checked = value === (pickingExistingFolder ? "existing-folder" : privateTarget);
-              check.disabled = state.submitting === true || check.checked ||
-                (value === "isolated-worktree" && (!writesSettled || !writable));
+              check.disabled = state.submitting === true ||
+                (!check.checked && value === "isolated-worktree" && (!writesSettled || !writable));
               check.addEventListener("change", (function (tupleKey, target, input) { return function () {
-                if (input.disabled || !input.checked || state.submitting) return;
+                if (input.disabled || state.submitting) return;
                 var owner = Array.from(state.nodes).find(function (node) { return node.contains(input); });
                 editRoleChoiceAccess(state, tupleKey, function () {
+                  var latest = state.configs.get(agent.kind);
+                  var entry = latest && [latest].concat(latest.alternatives || []).find(function (choice) {
+                    return choiceStateKey(agent.kind, choice) === tupleKey;
+                  });
+                  if (!input.checked) {
+                    if (entry) clearEntryTarget(state, agent.kind, entry);
+                    return;
+                  }
                   if (target === "existing-folder") {
+                    if (entry) entry.targetMode = "read-only";
                     state.workspaceFolderDrafts = state.workspaceFolderDrafts || new Set();
                     state.workspaceFolderDrafts.add(tupleKey);
                     state.projectFolders?.delete(tupleKey);
                   } else {
+                    if (entry) entry.targetMode = target;
                     state.workspaceFolderDrafts?.delete(tupleKey);
                     state.assignedFolders?.delete(tupleKey);
                     state.folderValidations?.delete("workspace:" + tupleKey);
                     state.nativeWrites.delete(tupleKey);
-                    state.writerTargets?.delete(tupleKey);
+                    state.writerTargets = state.writerTargets || new Map();
+                    state.writerTargets.set(tupleKey, target);
                     state.writePreferences = state.writePreferences || new Map();
                     state.writePreferences.set(tupleKey, target === "isolated-worktree");
                     state.projectWriteOverrides = state.projectWriteOverrides || new Set();
@@ -13392,20 +13802,26 @@ function acpTurnPickerFactory() {
             extras.appendChild(networkGroup);
           }
           if (extras.children.length > 1) sandboxBox.appendChild(extras);
-          var nextWorkspace = choiceWorkspaceSummary(state, writeKey, writable, agent.capabilities);
+          var nextWorkspace = accessMode === null
+            ? { label: "Choose an access mode and workspace" }
+            : choiceWorkspaceSummary(state, writeKey, writable, agent.capabilities);
           var nextSend = el("div");
           nextSend.setAttribute("data-acp-workspace-plan", "");
           nextSend.setAttribute("aria-live", "polite");
           nextSend.appendChild(el("strong", "On next Send"));
-          nextSend.appendChild(el("span", trustedUnavailable
-            ? "Trusted full host is unavailable. Choose an available mode or target."
-            : (trustedRun ? "Trusted full host · " : "Sandboxed · ") + nextWorkspace.label));
+          nextSend.appendChild(el("span", accessMode === null
+            ? "Choose an access mode and workspace before Send."
+            : trustedUnavailable
+              ? "Trusted full host is unavailable. Choose an available mode or target."
+              : (trustedRun ? "Trusted full host · " : "Sandboxed · ") + nextWorkspace.label));
           appendWorkspacePaths(nextSend, assignedWriteFolder?.path, separateOutputAvailable ? savedOutputPath : null,
             undefined, projectScopeLine(state, writeKey));
-          var workspacePlanHint = el("small", trustedRun
-            ? "The process has your desktop account’s file, Git, and network access."
-            : trustedUnavailable ? "Send is held until this access choice is resolved."
-              : "The sandbox enforces this workspace choice. Git metadata stays read-only.");
+          var workspacePlanHint = el("small", accessMode === null
+            ? "No process access is selected yet."
+            : trustedRun
+              ? "The process has your desktop account’s file, Git, and network access."
+              : trustedUnavailable ? "Send is held until this access choice is resolved."
+                : "The sandbox enforces this workspace choice. Git metadata stays read-only.");
           if (!trustedRun && !trustedUnavailable) workspacePlanHint.setAttribute("data-acp-workspace-plan-hint", "");
           nextSend.appendChild(workspacePlanHint);
           sandboxBox.appendChild(nextSend);
@@ -13463,7 +13879,11 @@ function acpTurnPickerFactory() {
           workspaceBody.appendChild(sandboxBox);
           workspaceAccordion.appendChild(workspaceBody);
           // Collapsing access details must leave workspace controls reachable.
-          (modeView ? modeView.card : tupleBody).appendChild(workspaceAccordion);
+          // A lone unselected model may still configure its folder before
+          // choosing a mode; in a mixed group each selected mode owns its own
+          // scoped workspace accordion.
+          if (accessMode !== null || rows.length === 1 && rows[0].mode === null)
+            (modeView && modeView.card ? modeView.card : tupleBody).appendChild(workspaceAccordion);
           if (!writable) tupleBody.appendChild(el("small", state.projectContextPending ? "Waiting for project details before enabling writes." :
             checkingAgent ? "Write capability is being checked." :
             agent.capabilities && agent.capabilities.isolatedWorktree ? "Writes are available after this agent becomes ready."
@@ -14234,12 +14654,27 @@ function acpTurnPickerFactory() {
           state.noteTone = "error";
           render(key); throw new Error(state.note);
         }
+        [choice].concat(choice.alternatives || []).forEach(function (entry, entryIndex) {
+          var choiceLabel = agent.label + " choice " + (entryIndex + 1);
+          var entryMode = choiceAccessMode(state, agent.kind, entry);
+          if (entryMode === null) {
+            state.note = choiceLabel + " has no access mode selected. Check Sandboxed, Trusted full host, or both before Send.";
+            state.noteTone = "error"; render(key); throw new Error(state.note);
+          }
+          if (!choiceTargetMode(state, agent.kind, entry, entryMode)) {
+            state.note = choiceLabel + " has no workspace selected. Choose a workspace before Send.";
+            state.noteTone = "error"; render(key); throw new Error(state.note);
+          }
+        });
         var primaryFastMode = choice.fastMode === true && modelSupportsFastMode(agent.kind, model);
         var sendChoiceKeys = sendChoiceKeys || new Map();
         var primaryKey = choiceStateKey(agent.kind, choice);
+        var primaryMode = choiceAccessMode(state, agent.kind, choice);
+        var primaryTarget = choiceTargetMode(state, agent.kind, choice, primaryMode);
         var primarySent = withAssignedFolder(state, { kind: agent.kind, modelId: choice.modelId, effortId: choice.effortId,
           ...effortGrantFields(agent, model, choice),
           catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision,
+          ...(primaryTarget && primaryTarget !== "read-only" ? { targetMode: primaryTarget } : {}),
           ...(primaryFastMode ? { fastMode: true } : {}) }, primaryKey);
         sendChoiceKeys.set(primarySent, primaryKey);
         agentConfigs.push(primarySent);
@@ -14255,9 +14690,12 @@ function acpTurnPickerFactory() {
           }
           var extraFastMode = extra.fastMode === true && modelSupportsFastMode(agent.kind, extraModel);
           var extraKey = choiceStateKey(agent.kind, extra);
+          var extraMode = choiceAccessMode(state, agent.kind, extra);
+          var extraTarget = choiceTargetMode(state, agent.kind, extra, extraMode);
           var extraSent = withAssignedFolder(state, { kind: agent.kind, modelId: extra.modelId, effortId: extra.effortId,
             ...effortGrantFields(agent, extraModel, extra),
             catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision,
+            ...(extraTarget && extraTarget !== "read-only" ? { targetMode: extraTarget } : {}),
             ...(extraFastMode ? { fastMode: true } : {}) }, extraKey);
           sendChoiceKeys.set(extraSent, extraKey);
           agentConfigs.push(extraSent);
@@ -14320,7 +14758,14 @@ function acpTurnPickerFactory() {
           state.note = (agent?.label || config.kind) + " · " + labels.modelLabel + " / " + labels.effortLabel + " — " + message;
           state.noteTone = "error"; render(key); throw new Error(state.note);
         }
-        var trusted = state.trustedHostChoices?.has(writeKey) === true;
+        var liveConfig = state.configs.get(config.kind);
+        var liveEntry = liveConfig && [liveConfig].concat(liveConfig.alternatives || []).find(function (entry) {
+          return choiceStateKey(config.kind, entry) === writeKey;
+        });
+        var entryMode = liveEntry ? choiceAccessMode(state, config.kind, liveEntry)
+          : state.trustedHostChoices?.has(writeKey) ? "trusted-full-host" : "sandboxed";
+        var entryTarget = liveEntry ? choiceTargetMode(state, config.kind, liveEntry, entryMode) : null;
+        var trusted = entryMode === "trusted-full-host";
         var accessFields = trusted ? { accessMode: "trusted-full-host" }
           : (repeatedTuple ? { accessMode: "sandboxed" } : {});
         if (!state.projectRoot && state.workspaceFolderDrafts?.has(writeKey) && !config.workspace) {
@@ -14369,8 +14814,8 @@ function acpTurnPickerFactory() {
           if (!state.projectRoot) rejectChoice("Select the sandboxed read-only project checkout or clear the separate output folder before Send.");
           return Object.assign({}, config, accessFields, { outputFolder: { path: outputPath } });
         }
-        var targetMode = writerTargetFor(state, writeKey);
-        if (!agent || !agent.eligible || !agent.capabilities || !agent.capabilities.isolatedWorktree ||
+        var targetMode = entryTarget || writerTargetFor(state, writeKey);
+        if (!targetMode || !agent || !agent.eligible || !agent.capabilities || !agent.capabilities.isolatedWorktree ||
             targetMode === "current-branch" && !agent.capabilities.nativeCurrentBranch) {
           rejectChoice("The selected write target is unavailable. Review access before Send.");
         }
@@ -15061,6 +15506,26 @@ function acpTurnPickerFactory() {
       state.trustedHostChoices.clear();
       state.trustedHostEpoch += 1;
     }
+    // Access targets belong to the checkout that supplied them. On an actual
+    // project switch clear the per-entry mirror too; a later council load can
+    // declare its own access. The first attach keeps a restored draft's picks
+    // until its matching access preferences are applied.
+    if (state.projectRoot !== null) state.configs.forEach(function (config, kind) {
+      var entries = [config].concat(config.alternatives || []);
+      var pairs = entries.map(function (entry) {
+        return entry.modelId && entry.effortId ? JSON.stringify([entry.modelId, entry.effortId]) : null;
+      });
+      var repeats = [];
+      entries.forEach(function (entry, at) {
+        var pair = pairs[at], shared = pair !== null && pairs.indexOf(pair) !== pairs.lastIndexOf(pair);
+        // Every access pick belongs to the project being left.
+        entry.accessMode = null;
+        entry.targetMode = null;
+        if (shared && pairs.indexOf(pair) !== at) repeats.push(at);
+      });
+      // Keep one neutral card per model and effort.
+      repeats.reverse().forEach(function (at) { dropChoiceRow(state, kind, state.configs.get(kind), at); });
+    });
     if (removedHomeProject) {
       state.selected.clear(); state.configs.clear(); state.startupRestore = null;
       state.blockHomeAdoption = true; state.armedAt = 0; state.councilResetEpoch += 1;

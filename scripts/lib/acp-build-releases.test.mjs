@@ -57,3 +57,53 @@ test('a pin matching an installed runtime cannot pass against a newer channel re
   assert.equal(report.passed, false);
   assert.deepEqual(report.components.map(row => row.status), ['version-drift', 'current', 'release-unverified']);
 });
+
+test('a release that excludes the paired Node requires the newest compatible release instead', async () => {
+  const next = '^24.22.3 || >=26.13.1';
+  const versions = {
+    '0.2.2-rc.4': { engines: { node: '>=24.9.0' } },
+    '0.2.2-rc.5': { engines: { node: '>=24.9.0' } },
+    '0.2.2-rc.6': { engines: { node: '>=24.9.0' }, deprecated: 'withdrawn' },
+    '0.2.3-alpha.1': { engines: { node: '>=24.9.0' } },
+    '0.3.0-rc.1': { engines: { node: next } },
+  };
+  const check = async (installed, node, published = versions, cliVersion = installed) => {
+    const report = await inspectAcpBuildReleases('', { components: [version('deepseek', 'cli', installed)] }, {
+      readNode: async () => ({ node, cliVersion }),
+      fetchRelease: async url => ({ ok: true,
+        json: async () => {
+          assert.equal(url, 'https://registry.npmjs.org/%40deepseek-ai%2Fdsh');
+          return { 'dist-tags': { latest: '0.3.0-rc.1' }, versions: published };
+        } }),
+    });
+    if (report.passed) assert.equal(report.components[0].node, node);
+    return [report.passed, report.components[0].status];
+  };
+  assert.deepEqual(await check('0.2.2-rc.5', '24.18.0'), [true, 'current-compatible']);
+  // An older release, or any Node the channel release supports, is still drift.
+  assert.deepEqual(await check('0.2.2-rc.4', '24.18.0'), [false, 'version-drift']);
+  for (const node of ['24.22.3', '26.13.1', '27.0.0'])
+    assert.deepEqual(await check('0.2.2-rc.5', node), [false, 'version-drift']);
+  for (const node of ['25.1.0', '26.13.0'])
+    assert.deepEqual(await check('0.2.2-rc.5', node), [true, 'current-compatible']);
+  assert.deepEqual(await check('0.3.0-rc.1', '24.24.0'), [true, 'current']);
+  // The channel release itself fails on a Node it does not support.
+  assert.deepEqual(await check('0.3.0-rc.1', '24.18.0'), [false, 'version-drift']);
+  // Unreadable evidence never passes.
+  assert.deepEqual(await check('0.2.2-rc.5', 'unknown'), [false, 'release-unverified']);
+  assert.deepEqual(await check('0.2.2-rc.5', '24.18.0',
+    { ...versions, '0.3.0-rc.1': { engines: { node: '~24.22' } } }), [false, 'release-unverified']);
+  // An unreadable range matters only on a release newer than the match.
+  const unreadable = { engines: { node: '>=20' } };
+  assert.deepEqual(await check('0.2.2-rc.5', '24.18.0',
+    { ...versions, '0.2.0-rc.1': unreadable }), [true, 'current-compatible']);
+  assert.deepEqual(await check('0.2.2-rc.5', '24.18.0',
+    { ...versions, '0.2.3-rc.1': unreadable }), [false, 'release-unverified']);
+  // No compatible release, or metadata that omits the channel release, never passes.
+  const { '0.3.0-rc.1': channelRelease, ...older } = versions;
+  assert.deepEqual(await check('0.2.2-rc.5', '24.18.0',
+    { '0.3.0-rc.1': channelRelease }), [false, 'release-unverified']);
+  assert.deepEqual(await check('0.2.2-rc.5', '24.18.0', older), [false, 'release-unverified']);
+  // The paired install must be the one whose version was inspected.
+  assert.deepEqual(await check('0.2.2-rc.5', '24.18.0', versions, '0.2.2-rc.4'), [false, 'release-unverified']);
+});

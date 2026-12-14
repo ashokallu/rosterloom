@@ -46,7 +46,8 @@ function verifyDebLayout(root, withUpdater, featureOptions = {}) {
   for (const file of expected) {
     requireFile(file);
   }
-  for (const file of ["usr/bin/rosterloom", app + "/start.sh", app + "/ChatGPT", app + "/resources/codex"]) {
+  for (const file of ["usr/bin/rosterloom", app + "/start.sh", app + "/ChatGPT",
+    ...["codex", "codex-code-mode-host", "rg"].map(name => app + "/resources/" + name)]) {
     if (!(requireFile(file).mode & 0o111)) throw Error("Expected executable packaged file: " + file);
   }
   const receiptFile = app + "/.codex-linux/patch-report.json";

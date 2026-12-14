@@ -2979,8 +2979,10 @@ export function createAcpChildTaskHost(options = {}) {
     if (!adapter.inventoryRuntimeRevision ||
         adapter.inventoryRuntimeRevision !== candidate.runtimeRevision)
       return null;
-    const availableModelCatalog = ["opencode", "claude-code"].includes(adapter.kind)
-      ? normalizeInformationalModelCatalog(candidate?.availableModelCatalog) : [];
+    const availableModelCatalog = adapter.kind === "claude-code"
+      ? normalizeClaudeModelCatalog(candidate?.availableModelCatalog)
+      : adapter.kind === "opencode"
+        ? normalizeInformationalModelCatalog(candidate?.availableModelCatalog) : [];
     const availableProviderCatalog = adapter.kind === "pi"
       ? normalizeInformationalProviderCatalog(candidate?.availableProviderCatalog) : [];
     if (availableModelCatalog === null || availableProviderCatalog === null) return null;
@@ -8170,6 +8172,17 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   function normalizeInformationalModelCatalog(value) {
+    return normalizeModelCatalogRows(value, /^[A-Za-z0-9._~:/-]+$/);
+  }
+
+  // Claude names a context-window variant with a bracketed suffix, such as
+  // claude-fable-5-2[1m]. One refused id empties the whole catalog, so the
+  // exact advertised form must pass. Keep in step with the renderer bridge.
+  function normalizeClaudeModelCatalog(value) {
+    return normalizeModelCatalogRows(value, /^[A-Za-z0-9._~:/[\]-]+$/);
+  }
+
+  function normalizeModelCatalogRows(value, idPattern) {
     if (!Array.isArray(value) || value.length > 512) return [];
     const ids = new Set();
     const models = [];
@@ -8177,7 +8190,7 @@ export function createAcpChildTaskHost(options = {}) {
       const id = trimmed(model?.id);
       const label = trimmed(model?.label);
       if (id === null || label === null || id.length > 256 || label.length > 256 ||
-          ids.has(id) || !/^[A-Za-z0-9._~:/-]+$/.test(id)) return [];
+          ids.has(id) || !idPattern.test(id)) return [];
       ids.add(id);
       // Rebuilt from the closed shape: no other failure field crosses the
       // host. A malformed record is dropped without dropping its model row.
@@ -11509,8 +11522,10 @@ export function createAcpChildTaskHost(options = {}) {
         ?? trimmed(result?.expectedCliVersion);
       const installedCliVersion = trimmed(result?.installedCliVersion);
       const modelOptions = normalizeModelInventory(result?.modelOptions);
-      const availableModelCatalog = ["opencode", "claude-code"].includes(adapter.kind)
-        ? normalizeInformationalModelCatalog(result?.availableModelCatalog) : [];
+      const availableModelCatalog = adapter.kind === "claude-code"
+        ? normalizeClaudeModelCatalog(result?.availableModelCatalog)
+        : adapter.kind === "opencode"
+          ? normalizeInformationalModelCatalog(result?.availableModelCatalog) : [];
       const availableProviderCatalog = adapter.kind === "pi"
         ? normalizeInformationalProviderCatalog(result?.availableProviderCatalog) : [];
       const validPiProvider = id => typeof id === "string" && id.length <= 64 &&

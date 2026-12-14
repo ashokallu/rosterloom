@@ -35,6 +35,11 @@ test("inventory includes both backup families, nested targets, and selected path
     fs.mkdirSync(path.join(repo, relative), { recursive: true });
     fs.writeFileSync(path.join(repo, relative, "generated"), relative);
   }
+  const packages = ["dist/rosterloom_1_amd64.deb", "dist-next/codex-desktop_1_amd64.deb"];
+  for (const relative of packages) {
+    fs.mkdirSync(path.dirname(path.join(repo, relative)), { recursive: true });
+    fs.writeFileSync(path.join(repo, relative), relative);
+  }
 
   const result = childProcess.spawnSync("bash", [script], {
     encoding: "utf8",
@@ -51,6 +56,9 @@ test("inventory includes both backup families, nested targets, and selected path
   const byPath = new Map(report.artifacts.map((artifact) => [artifact.path, artifact]));
   for (const relative of paths) {
     assert.ok(byPath.has(path.join(repo, relative)), `missing ${relative}`);
+  }
+  for (const relative of packages) {
+    assert.equal(byPath.get(path.join(repo, relative))?.kind, "package-output", `missing ${relative}`);
   }
   assert.equal(byPath.get(path.join(repo, "codex-app-next.backup-two")).kind, "codex-app-backup");
   assert.equal(

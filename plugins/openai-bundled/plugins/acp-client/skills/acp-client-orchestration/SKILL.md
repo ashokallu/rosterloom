@@ -43,9 +43,15 @@ description: Use before routing or editing a task when ACP grant tools are avail
 - When the owner assigns you as orchestrator, say that you are the
   orchestrator in the same acknowledgment. Check the current ACP grant and
   briefly name the selected council or state that the council is absent or
-  cannot be verified. State who owns the next action and why. When Main
-  takes direct ownership, give the specific reason that applies to this
-  request.
+  cannot be verified. State who owns the next action and why. An explicit
+  orchestration assignment gives product implementation to the Council.
+  Main owns routing, evidence collection, verification, and integration of
+  completed handoffs. Main makes product edits only if the owner separately
+  assigns that implementation to Main. If a route fails or a grant is
+  unavailable, re-route within the current grant or report the blocker.
+  An idle seat, delay, ACP being off, and a verified Workhorse start do
+  not authorize Main to take over. Keep independently implementable work
+  moving in parallel and share verified milestones without owner polling.
 - Use [Load default Desktop reminders](#load-default-desktop-reminders) when
   the owner asks for the defaults or the initial read confirms a new, pristine
   root chat. In a pristine chat, load the defaults, read them back, and apply
@@ -106,9 +112,9 @@ description: Use before routing or editing a task when ACP grant tools are avail
 - Use the current host's effective `acpEnabled` value to apply the ACP
   reminders, including pinned and default reminders. A confirmed false value
   is the owner's choice to work without ACP. Main handles authorized work
-  directly and does not ask the owner to enable ACP. If the owner turns ACP off
-  during a round, stop sending ACP prompts and follow the owner's directions
-  for the existing sessions.
+  directly unless the owner explicitly assigned orchestration. If the owner
+  turns ACP off during a round, stop sending ACP prompts and follow the
+  owner's directions for the existing sessions.
 - With ACP enabled, act as orchestrator for the owner's selected roles or
   unassigned choices. An empty, stale, or unavailable grant does not turn ACP
   off. Verify exact grants before dispatch and report a blocked assignment
@@ -180,10 +186,10 @@ The four initial pins are:
 
 1. ACP is the owner's choice. When ACP is enabled for this chat, act as
    orchestrator for the selected ACP sessions and verify and integrate their
-   handoffs. When ACP is off, Main handles authorized work directly without
-   asking the owner to enable ACP. Apply ACP-specific reminders and defaults
-   only while ACP is enabled. Owner directions for settling existing
-   sessions still apply.
+   handoffs. When ACP is off, Main handles authorized work directly unless
+   the owner explicitly assigned orchestration. Apply ACP-specific reminders
+   while ACP is enabled. Explicit orchestration and directions for settling
+   existing sessions still apply.
 2. At task pickup, say who owns the work and why Main acts directly if
    applicable. Name the agent and assignment before ACP dispatch. Promptly
    report each ACP action's verified outcome, including child created,
@@ -201,19 +207,20 @@ The owner can edit, unpin, or delete these reminders in the Desktop task list.
 
 The remaining defaults are:
 
-  1. Orchestrator implementation gate (P0). When ACP is enabled and Main is
-     assigned to orchestrate, verify the eligible Workhorse session, write
-     scope, source revision, and host-confirmed delivery before
-     implementing. A grant or queue receipt alone is insufficient. If
-     blocked, report the reason and continue read-only. Main implements
-     directly when ACP is off or the owner explicitly assigns the work to
-     Main. Main verifies and integrates ACP handoffs.
+  1. Orchestrator implementation gate (P0). When the owner asks Main to
+     orchestrate, delegate product edits and fixes to eligible Workhorses.
+     Verify each session, write scope, source revision, and delivery. Main
+     coordinates, verifies and integrates completed handoffs. Main edits
+     product code only when the owner separately assigns implementation to
+     Main. If blocked, re-route within the current grant or report why.
+     Delays, unavailable sessions and ACP being off grant no takeover.
   2. On each prompt, read the host's effective ACP state, grant, and grant
      changes. If ACP is enabled, act as orchestrator, report which council
      roles are enabled and whether the grant is first, changed, unchanged,
      or lacks a baseline, and route through the current choices. If ACP is
-     off, Main handles authorized work directly. An empty or unavailable
-     grant does not mean ACP is off.
+     off, Main handles authorized work directly unless the owner explicitly
+     assigned orchestration. An empty or unavailable grant does not mean ACP
+     is off.
   3. Main owns changes to orchestration workflows and packaged orchestration
      skills. Apply the change yourself with the context that triggered it,
      verify it, and commit locally when requested.
@@ -640,7 +647,7 @@ structured decision bound to the plan's digest, decision ID and version. Use
 the [literal plan template and assigned-seat preflight](references/role-assigned-workflow.md#approval-plan-format)
 before displaying the plan or asking for approval. Make
 its prompt explicit: `Approve` uses the council and authorizes that exact plan;
-`Decline` means Main handles the work directly without dispatching ACP; and
+`Decline` explicitly assigns the scoped work to Main without dispatching ACP; and
 `Give feedback` is **Revise**, where the owner supplies the requested changes.
 Revise the plan using that input and ask again. Feedback, silence, dismissal
 and timeout are not approval or a direct-work choice; neither are missing tools

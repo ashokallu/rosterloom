@@ -62,12 +62,17 @@ test("ACP requires a reminder acknowledgment before task actions", () => {
   const skill = readFileSync(new URL(base + "SKILL.md", root), "utf8");
   const requestPlane = skill.split("## First: Request Plane\n")[1].split("\n## ")[0];
   const instructions = requestPlane.replace(/\s+/g, " ");
-  assert.match(instructions, /for each user message, always acknowledge them in brief user-facing commentary before routing, dispatching, or taking the next task action/);
-  assert.match(instructions, /how many reminders you actually read, summarize the ones relevant to the current ask, and say how they inform your next concrete action/);
-  assert.match(instructions, /Label a partial read\. Say when the list is empty or none apply\. If reading fails or the tool is unavailable, say so/);
+  const acknowledgment = readFileSync(new URL(base + "references/reminder-acknowledgment.md", root), "utf8")
+    .replace(/\s+/g, " ");
+  assert.match(instructions, /Before routing, dispatching, or taking the next task action on each user message, state how many active reminders you read/);
+  assert.match(instructions, /\*\*Eligible\*\* and \*\*Ineligible\*\* in user-facing commentary\. List every active reminder, including every pin, exactly once/);
+  assert.match(acknowledgment, /State that coverage is incomplete, give the known count, and identify any known unread pins/);
+  assert.match(acknowledgment, /If the tool is unavailable or the read fails, state the limitation and the next action/);
   assert.match(instructions, /When the owner assigns you as orchestrator, say that you are the orchestrator in the same acknowledgment/);
   assert.match(instructions, /Check the current ACP grant and briefly name the selected council or state that the council is absent or cannot be verified/);
-  assert.match(instructions, /State who owns the next action and why\. When Main takes direct ownership, give the specific reason that applies to this request/);
+  assert.match(instructions, /State who owns the next action and why\./);
+  assert.match(instructions, /orchestration assignment gives product implementation to the Council/);
+  assert.match(instructions, /An idle seat, delay, ACP being off, and a verified Workhorse start do not authorize Main to take over/);
 });
 
 test("the packaged reminder preset matches the host's startup defaults", () => {

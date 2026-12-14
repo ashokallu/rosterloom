@@ -567,6 +567,20 @@ test("project favourites create, replace and read a project-local JSONC draft", 
   assert.equal(fs.readFileSync(file, "utf8"), legacy);
 });
 
+test("project favourites keep an unchecked choice apart from an older one without access", async (t) => {
+  const { projectCouncilFavourite } = await import("./host-council-defaults.mjs");
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "acp-project-favourite-access-"));
+  t.after(() => fs.rmSync(projectRoot, { recursive: true, force: true }));
+  const choice = { modelId: "model-one", effortId: "high", catalogRevision: "a".repeat(64),
+    runtimeRevision: "b".repeat(64) };
+  await projectCouncilFavourite({ projectRoot, preset: { version: 1, configs: [
+    ["muse", { ...choice, access: null, alternatives: [{ ...choice, modelId: "model-two" }] }],
+  ] } });
+  const { preset } = await projectCouncilFavourite({ projectRoot });
+  assert.equal(preset.configs[0][1].access, null);
+  assert.equal(Object.hasOwn(preset.configs[0][1].alternatives[0], "access"), false);
+});
+
 test("project favourites refuse a linked settings directory without writing through it", async (t) => {
   const { projectCouncilFavourite } = await import("./host-council-defaults.mjs");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-project-favourite-link-"));

@@ -97,6 +97,45 @@ test("OpenCode host readiness cache is scoped to the project", async t => {
   assert.deepEqual(checks, projects, "cached lists avoid probing either project again");
 });
 
+for (const { kind, expected } of [
+  { kind: "claude-code", expected: "all" },
+  { kind: "opencode", expected: "none" },
+]) {
+  test(`bracketed context suffixes in the informational catalog: ${kind} keeps ${expected}`, async t => {
+    const selectable = { id: "opus[1m]", label: "Opus", effortOptions: [{ id: "high", label: "High" }] };
+    const catalog = [
+      { id: "opus[1m]", label: "Opus" },
+      { id: "claude-fable-5-2[1m]", label: "Fable",
+        selectionFailure: { code: "REMOTE_ERROR", remoteCode: -32603 } },
+      { id: "claude-sonnet-5", label: "Sonnet" },
+    ];
+    let advertised = catalog;
+    const { host } = await fixture(t, {
+      fixtureKind: kind,
+      readiness: () => ({
+        eligible: true, status: "ready", expectedVersion: "1.0.0", installedVersion: "1.0.0",
+        expectedCliVersion: "1.0.0", installedCliVersion: "1.0.0",
+        runtimeIdentityVerified: true, confinementVerified: true, runtimeRevision,
+        modelOptions: [selectable], availableModelCatalog: advertised,
+        modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() },
+      }),
+    });
+    const read = async () => {
+      const result = await host.eligibleAgents({ kind });
+      assert.equal(result.ok, true, result.error);
+      return result.json.agents.find(agent => agent.kind === kind);
+    };
+    const row = await read();
+    assert.deepEqual(row.availableModelCatalog, expected === "all" ? catalog : []);
+    assert.deepEqual(row.modelOptions.map(model => model.id), [selectable.id],
+      "a listed model without a successful check never becomes selectable");
+    if (kind !== "opencode") return;
+    advertised = [{ id: "opencode/plain", label: "Plain" }];
+    assert.deepEqual((await read()).availableModelCatalog, advertised,
+      "the empty result came from the bracketed id, not from a missing catalog");
+  });
+}
+
 test("projectless OpenCode readiness keeps explicit null through eligibleAgents", async t => {
   const projectModels = new Map([[null, modelOptions[0]]]);
   const checks = [];

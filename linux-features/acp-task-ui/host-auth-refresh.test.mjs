@@ -117,6 +117,66 @@ test('network failures back off while missing authorization waits for a changed 
   f.deadlines.set('mcode', f.now() + 60_000); await f.service.tick(); assert.equal(attempts, 3);
 });
 
+test('a MiniMax lease the CLI is not ready to renew is retried before it expires', async t => {
+  let calls = 0;
+  const error = Object.assign(new Error('early'), { code: 'MCODE_AUTH_INSUFFICIENT_VALIDITY' });
+  const f = await fixture(t, { providers: { mcode: async () => { calls++; return safeAuthFailure(error); } } });
+  f.deadlines.set('grok-build', f.now() + 6 * 3600_000);
+  f.deadlines.set('mcode', f.now() + 80_000);
+  await f.service.tick();
+  f.advance(30_000); await f.service.tick();
+  assert.equal(calls, 2);
+  f.advance(60_000); await f.service.tick();
+  f.advance(30_000); await f.service.tick();
+  assert.equal(calls, 3, 'an expired lease returns to the normal backoff');
+});
+
+test('disabling automatic renewal stops a check that has not started renewing', async t => {
+  const gate = Promise.withResolvers(), reading = Promise.withResolvers();
+  const f = await fixture(t, { readExpiry: async () => {
+    reading.resolve(); await gate.promise;
+    return { expiresAt: new Date(0).toISOString() };
+  } });
+  const background = f.service.refresh('mcode', { automatic: true });
+  try {
+    await reading.promise;
+    assert.equal((await f.service.setAutomatic('mcode', false)).ok, true);
+  } finally { gate.resolve(); }
+  assert.equal((await background).skipped, true);
+  assert.deepEqual(f.calls, []);
+});
+
+test('a manual refresh renews and checks the route after joining a skipped background check', async t => {
+  let routes = 0;
+  const f = await fixture(t, { afterRefresh: async () => { routes++; return { ok: true }; } });
+  f.deadlines.set('mcode', f.now() + 3600_000);
+  const background = f.service.refresh('mcode', { automatic: true });
+  const manual = f.service.refresh('mcode');
+  assert.equal((await background).skipped, true);
+  assert.equal((await manual).json.routeReady, true);
+  assert.deepEqual(f.calls, ['mcode']);
+  assert.equal(routes, 1);
+});
+
+test('a manual refresh checks the route when joined background work does not rotate', async t => {
+  const gate = Promise.withResolvers(), started = Promise.withResolvers();
+  let calls = 0, routes = 0, f;
+  f = await fixture(t, { providers: { mcode: async () => {
+    calls++; started.resolve(); await gate.promise;
+    return { ok: true, refreshed: false, expiresAtMs: f.now() + 3600_000 };
+  } }, afterRefresh: async () => { routes++; return { ok: true }; } });
+  const background = f.service.refresh('mcode', { automatic: true, eligibilityCheck: true });
+  let manual;
+  try {
+    await started.promise;
+    manual = f.service.refresh('mcode');
+  } finally { gate.resolve(); }
+  assert.equal((await manual).json.routeReady, true);
+  assert.equal((await background).ok, true);
+  assert.equal(calls, 1);
+  assert.equal(routes, 1);
+});
+
 test('MiniMax refresh retains the original failure and exposes unconfirmed cleanup', async t => {
   const error = Object.assign(new Error('cancelled'), { code: 'MCODE_AUTH_CANCELLED', cleanupUnconfirmed: true });
   const f = await fixture(t, { providers: { mcode: async () => safeAuthFailure(error) } });

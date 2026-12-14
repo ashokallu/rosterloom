@@ -6,6 +6,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const readline = require("node:readline");
+// Identify as the signed Desktop this repository pins.
+const { version: desktopVersion } = require("../../nix/upstream-linux-packages.json");
 
 function sandbox(root, binary, args) {
   return ["--unshare-net", "--die-with-parent", "--ro-bind", "/", "/",
@@ -25,7 +27,7 @@ function run(root, binary, args) {
 
 function startupConfig(root, binary, expectedVersion, invalidConfig = false) {
   const result = spawnSync("/usr/bin/bwrap", sandbox(root, binary, ["app-server", "--print-startup-config",
-    "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.22210" })]), {
+    "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: desktopVersion })]), {
     encoding: "utf8", timeout: 30000, maxBuffer: 1024 * 1024,
   });
   assert.ifError(result.error);
@@ -124,7 +126,7 @@ async function startup(root, binary, initialize) {
 
 async function checkLaunch(binary, markPhase) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cli-launch-"));
-  const clientInfo = { name: "codex_desktop", title: "Codex Desktop", version: "compatibility-check" };
+  const clientInfo = { name: "codex_desktop", title: "Codex Desktop", version: desktopVersion };
   try {
     markPhase("version");
     const version = /^codex-cli (\S+)$/.exec(run(root, binary, ["--version"]));
@@ -150,7 +152,7 @@ async function checkLaunch(binary, markPhase) {
   }
 }
 
-module.exports = { run, startupConfig, startup };
+module.exports = { desktopVersion, run, startupConfig, startup };
 
 if (require.main === module) {
   let phase = "candidate input";

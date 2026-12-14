@@ -15,7 +15,7 @@ const featureDir = __dirname;
 const repoDir = path.resolve(featureDir, "../..");
 const patchPath = path.join(featureDir, "codex-0.177.3.patch");
 const candidateVersion = "codex-cli 0.177.3";
-const upstreamVersion = "codex-cli 0.177.3";
+const upstreamVersion = "codex-cli 0.177.4";
 
 function run(command, args, options = {}) {
   return spawnSync(command, args, { encoding: "utf8", ...options });
@@ -117,6 +117,7 @@ test("launcher enables only the explicit runtime gate", () => {
 test("native launch gate rejects a CLI that advertises flags but cannot start Desktop stdio", {
   skip: !fs.existsSync("/usr/bin/bwrap"),
 }, () => {
+  const { version: desktopVersion } = require("../../nix/upstream-linux-packages.json");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "structured-decisions-launch-"));
   try {
     const binary = path.join(root, "codex");
@@ -125,6 +126,7 @@ case " $* " in
   *" --version "*) printf '%s\\n' 'codex-cli 0.177.3';;
   *" --help "*) printf '%s\\n' '--startup-oauth --startup-sign-out';;
   *" --print-startup-config "*)
+    case "$*" in *'"version":"${desktopVersion}"'*) ;; *) exit 65;; esac
     if [ -f "$HOME/config.toml" ]; then
       printf '%s\\n' '{"error":{"code":-32603,"message":"invalid configuration"}}'
       exit 78

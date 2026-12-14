@@ -7,7 +7,8 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
-const { run, startupConfig, startup } = require("./native-launch-check.cjs");
+const { desktopVersion, run, startupConfig, startup } = require("./native-launch-check.cjs");
+const { checkPair, runPair } = require("./native-code-mode-pair.fixture.js");
 
 const fixture = process.env.CODEX_STRUCTURED_USER_DECISIONS_NATIVE_FIXTURE;
 function digest(file) {
@@ -73,6 +74,17 @@ function signedCallArgument(source, anchor, callee) {
 }
 
 
+// Staging replaces only `codex`, so the candidate runs beside the signed host.
+test("real pinned CLI runs a code-mode call through the signed host", {
+  skip: !fixture, timeout: 180000,
+}, () => {
+  const { candidate, codeModeHost } = JSON.parse(fs.readFileSync(fixture, "utf8"));
+  for (const input of [candidate, codeModeHost]) assert.equal(digest(input.path), input.sha256);
+  checkPair(candidate.path, codeModeHost.path);
+  // Without its host the same call cannot run, so the result above came from it.
+  assert.doesNotMatch(JSON.stringify(runPair(candidate.path).outputs), /PAIR_42/);
+});
+
 test("real pinned CLI interoperates with signed native-input and startup contracts", {
   skip: !fixture, timeout: 120000,
 }, async () => {
@@ -91,10 +103,10 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-cli-compat-"));
   try {
     const startupResults = [];
-    for (const [name, version] of [["candidate", "0.177.3"], ["upstream", "0.177.3"]]) {
+    for (const [name, version] of [["candidate", "0.177.3"], ["upstream", "0.177.4"]]) {
       assert.equal(run(root, inputs[name].path, ["--version"]), `codex-cli ${version}`);
       const startupHelp = run(root, inputs[name].path, ["app-server", "--print-startup-config",
-        "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: "26.1209.32027" }), "--help"]);
+        "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: desktopVersion }), "--help"]);
       for (const flag of ["--print-startup-config", "--startup-client-info", "--startup-sign-out"])
         assert.ok(startupHelp.includes(flag), `${name} lacks signed Desktop startup option ${flag}`);
       const home = path.join(root, `${name}-startup-home`);
@@ -173,7 +185,7 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const initialization = JSON.parse(JSON.stringify(buildInitialization.call({
     options: {
       hostId: "local",
-      clientInfo: { name: "codex_desktop", title: "Codex Desktop", version: "26.1209.32027" },
+      clientInfo: { name: "codex_desktop", title: "Codex Desktop", version: desktopVersion },
       supportsOpenAIFormElicitation: true,
       isMcpAppsDilEnabled: () => true,
       supportsAttestationRequests: () => true,

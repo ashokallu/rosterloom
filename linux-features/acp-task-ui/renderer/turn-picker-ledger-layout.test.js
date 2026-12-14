@@ -1588,3 +1588,57 @@ test("Late Sections targets get only the scroll room they need to land below the
   await flushMicrotasks();
   assert.equal(geometry.room(), "", "reopening the panel starts without extra room");
 });
+
+test("Claude offers every ACP-verified model, including exact older IDs, and disables listed-only rows", async () => {
+  // IDs a prompt-free Claude ACP probe returned. The host catalogue decides
+  // what is offered; the renderer must not withhold a verified model by name.
+  const verified = [
+    "default", "opus", "fable", "sonnet", "haiku",
+    "claude-fable-5-1", "claude-haiku-4-5-20251001", "claude-sonnet-5", "claude-opus-5",
+    "claude-fable-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6",
+  ];
+  // Listed by the CLI but never made callable: one unchecked, one refused.
+  const unchecked = { id: "listed-unchecked", label: "Listed unchecked" };
+  const refused = { id: "listed-refused", label: "Listed refused",
+    selectionFailure: { code: "REMOTE_ERROR", remoteCode: null } };
+  const rows = verified.map((id) => ({ id, label: id }));
+  const [codex] = buildRichAgents();
+  const claude = {
+    ...codex,
+    kind: "claude-code",
+    label: "Claude Code",
+    modelOptions: rows.map((row) => ({ ...row, effortOptions: [{ id: "high", label: "High" }] })),
+    availableModelCatalog: [unchecked, ...rows, refused],
+    nativeWriteTuples: [],
+  };
+  const env = await mountExpandedSurfaces({ agents: [codex, claude] });
+  const card = () => env.composerNode.querySelector('[data-acp-agent-card="claude-code"]');
+  const modelSelect = (focus) => card().querySelector(`[data-acp-focus="${focus}"]`);
+  // The first choice and added choices build their model lists separately.
+  const checkModels = (focus) => {
+    const select = modelSelect(focus);
+    assert.ok(select, `${focus} is rendered`);
+    assert.notEqual(select.value, "claude-fable-5", `${focus} has no saved choice keeping that row visible`);
+    const offered = select.options.filter((option) => option.value);
+    const ids = (disabled) => offered.filter((option) => option.disabled === disabled).map((option) => option.value);
+    assert.deepEqual(ids(false), verified, `${focus} offers every verified model`);
+    assert.deepEqual(ids(true), [unchecked.id, refused.id], `${focus} keeps listed-only models disabled`);
+  };
+
+  card().querySelector('[data-acp-focus="claude-code:select-agent"]').click();
+  await flushMicrotasks();
+  checkModels("claude-code:model");
+
+  // Add choice appears only once the first choice has a model. Its access is
+  // left alone: the model lists do not depend on it.
+  const first = modelSelect("claude-code:model");
+  first.value = "default";
+  first.dispatchEvent({ type: "change", currentTarget: first });
+  await flushMicrotasks();
+  checkModels("claude-code:model");
+  const add = card().querySelector("[data-acp-add-choice]");
+  assert.ok(add && !add.disabled, "the chosen model makes Add choice available");
+  add.click();
+  await flushMicrotasks();
+  checkModels("claude-code:choice:0:model");
+});

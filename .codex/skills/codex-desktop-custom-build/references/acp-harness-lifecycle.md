@@ -48,6 +48,9 @@ runtimes, record an empty inventory.
    checks installed runtimes against the source pins and queries their release channels
    before app inspection or assembly. Resolve version drift, a broken
    installed command, or an unavailable release check before proceeding.
+   When the channel release declares that it does not support the Node Desktop
+   pairs with an installed CLI, the check requires the newest compatible release
+   of the same kind instead. An unreadable range stays unverified.
    Missing optional runtimes pass without a channel query. The standalone
    Antigravity server is checked against its tested, checksum-pinned archive.
    Provider prompts require separate authorization.

@@ -275,8 +275,8 @@ export async function main(argv) {
   const command = argv.shift(), options = {};
   if (command === '--help' && !argv.length) {
     console.log('Usage: node scripts/build-workflow.mjs init --run DIR --upstream-deb DEB --signed-dir DIR --reference-app DIR --reference-deb DEB --prebuilt-root DIR --asar-bin FILE --updater FILE [--mode strict-final|rapid-alpha] [--running-app DIR] [--features FILE] [--package-version VERSION]\nThen: preflight | build-app | package | verify-package | finalize | handoff | installed-check --plan FILE\nSee .codex/skills/codex-desktop-custom-build/references/scripted-build-checkpoints.md');
-    console.log('For OpenCode preflight, set CODEX_BUILD_DESKTOP_PATH to the effective Desktop PATH for both source and package checks. ' +
-      'Without it, the report labels the PATH check as a fallback.');
+    console.log('For OpenCode and DeepSeek preflight, set CODEX_BUILD_DESKTOP_PATH to the effective Desktop PATH for both source and package checks. ' +
+      'Without it, OpenCode uses a labeled fallback PATH and DeepSeek uses the current PATH.');
     return;
   }
   for (let i = 0; i < argv.length; i += 2) {
@@ -380,6 +380,11 @@ export async function main(argv) {
     checkpoint(plan, 'preflight');
     assertAbsent(plan.app);
     guarded(plan, 'app', 'clean-app', 'make', ['build-app', 'APP_DIR=' + plan.app, 'UPSTREAM_DEB=' + plan.upstreamDeb]);
+    // Staging replaces only codex, so check it against the signed host it ships with.
+    if (plan.helpers.some(helper => helper.id === 'structured-decisions'))
+      guarded(plan, 'code-mode-pair', 'js-skill-validation', process.execPath, [
+        path.join(repository, 'linux-features/structured-user-decisions/native-code-mode-pair.fixture.js'),
+        ...['codex', 'codex-code-mode-host'].map(name => path.join(plan.app, 'resources', name))]);
     receipt(plan, 'app', { ok: true, appTreeSha256: treeDigest(plan.app) });
   } else if (command === 'package') {
     checkpoint(plan, 'preflight'); const app = checkpoint(plan, 'app');

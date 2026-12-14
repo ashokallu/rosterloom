@@ -20,7 +20,9 @@ command help and report each result at the level actually exercised.
   identify which check failed and report that check's expected and observed
   values. The source builder and controller preflight both require the
   candidate's isolated startup-configuration, Desktop stdio launch, and
-  read-only configuration and account RPC checks. On every CLI port, inspect
+  read-only configuration and account RPC checks. After app assembly, the
+  controller also runs one offline code-mode call through the staged `codex`
+  and the signed `codex-code-mode-host`. On every CLI port, inspect
   the current launch arguments and run the provider-free native compatibility
   check with both exact binaries and signed Desktop archives. Verify the
   existing authenticated account mode and model catalog through read-only

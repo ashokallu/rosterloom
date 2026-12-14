@@ -207,6 +207,27 @@ function pickerFixture({ agents = [makeAgent()], localStorage = fakeStorage(), t
   };
 }
 
+// A new or changed model starts with no access. Check Sandboxed and its
+// read-only workspace on each card that still lacks them.
+async function checkSandboxedReadOnly(f) {
+  const cards = () => findAll(f.mount, node => node.getAttribute?.("data-acp-choice-card") != null);
+  const check = async input => {
+    assert.ok(input, "the access checkbox renders");
+    if (input.checked) return;
+    assert.ok(!input.disabled);
+    input.checked = true;
+    input.fire("change");
+    await f.settle();
+  };
+  assert.ok(cards().length, "a model choice card renders");
+  for (let index = 0; index < cards().length; index += 1) {
+    await check(find(cards()[index], node => node.getAttribute?.("data-acp-trusted-host-choice") === "read-only"));
+    const sandbox = find(cards()[index], node => node.getAttribute?.("data-acp-workspace-mode") === "sandboxed");
+    assert.ok(sandbox, "the sandboxed workspace choices render");
+    await check(find(sandbox, node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only"));
+  }
+}
+
 test("prepared council grant forwards fastMode for supported Codex primary and alternate choices", async () => {
   const f = pickerFixture();
   await f.settle();
@@ -237,6 +258,7 @@ test("prepared council grant forwards fastMode for supported Codex primary and a
   altEffort.value = "low";
   altEffort.fire("change");
   await f.settle();
+  await checkSandboxedReadOnly(f);
 
   // Primary off + alternate on -> only alternate carries fastMode: true.
   const primaryFast = f.byFocus("codex-acp:fast-mode");
@@ -305,6 +327,7 @@ test("prepared council grant drops stale fastMode for unsupported Codex models a
             providerId: "",
             modelId: "gpt-standard",
             effortId: "medium",
+            accessMode: "sandboxed",
             fastMode: true,
             catalogRevision: REVISION,
             runtimeRevision: REVISION,
@@ -312,6 +335,7 @@ test("prepared council grant drops stale fastMode for unsupported Codex models a
               providerId: "",
               modelId: "gpt-standard",
               effortId: "high",
+              accessMode: "sandboxed",
               fastMode: true,
               catalogRevision: REVISION,
               runtimeRevision: REVISION,
@@ -321,6 +345,7 @@ test("prepared council grant drops stale fastMode for unsupported Codex models a
             providerId: "",
             modelId: "minimax-fast-flagged",
             effortId: "high",
+            accessMode: "sandboxed",
             fastMode: true,
             catalogRevision: REVISION,
             runtimeRevision: REVISION,
@@ -378,12 +403,14 @@ test("reasoning effort allowlist uses advertised labels and applies only to the 
   await select("codex-acp:choice:0:model", "gpt-fast-options-only");
   await select("codex-acp:choice:0:effort", "low");
   assert.equal(f.byFocus("codex-acp:choice:0:allowed-effort:high").checked, false);
+  await checkSandboxedReadOnly(f);
   await f.submit();
   assert.equal(JSON.stringify(f.prepared[0].agentConfigs[0].allowedReasoningEfforts), '["high"]');
   assert.equal(f.prepared[0].agentConfigs[1].allowedReasoningEfforts, undefined);
   await select("codex-acp:model", "gpt-standard");
   await select("codex-acp:effort", "medium");
   assert.equal(f.byFocus("codex-acp:allowed-effort:high").checked, false);
+  await checkSandboxedReadOnly(f);
   await f.submit();
   assert.equal(f.prepared[1].agentConfigs[0].allowedReasoningEfforts, undefined);
 });

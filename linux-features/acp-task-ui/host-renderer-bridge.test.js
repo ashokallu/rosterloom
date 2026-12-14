@@ -207,6 +207,26 @@ test("a failed exact lookup for a cold OpenCode provider keeps verified sibling 
   assert.deepEqual(Array.from(checked.modelOptions, entry => entry.id), [model.id]);
 });
 
+test("bracketed context suffixes reach the picker for Claude only, and stay unselectable", async () => {
+  const selectable = { id: "opus[1m]", label: "Opus", effortOptions: [{ id: "high", label: "High" }] };
+  const catalog = [
+    { id: "opus[1m]", label: "Opus" },
+    { id: "claude-fable-5-2[1m]", label: "Fable",
+      selectionFailure: { code: "REMOTE_ERROR", remoteCode: -32603 } },
+    { id: "claude-sonnet-5", label: "Sonnet" },
+    { id: "bad id", label: "Space" },
+    { id: "bad\\id", label: "Backslash" },
+  ];
+  const agents = ["claude-code", "opencode"].map(kind => ({ kind, label: kind, eligible: true,
+    status: "ready", modelOptions: [selectable], availableModelCatalog: catalog }));
+  const { bridge } = installBridge(() => ({ ok: true, json: { agents, eligibleAgents: agents } }));
+  await bridge.refreshEligibleAgents({ force: true });
+  const row = kind => JSON.parse(JSON.stringify(bridge.agents.find(agent => agent.kind === kind)));
+  assert.deepEqual(row("claude-code").availableModelCatalog, catalog.slice(0, 3));
+  assert.deepEqual(row("claude-code").modelOptions.map(model => model.id), [selectable.id]);
+  assert.deepEqual(row("opencode").availableModelCatalog, [catalog[2]]);
+});
+
 test("the bridge forwards only well-formed observed turn IDs", async () => {
   const { bridge, calls } = installBridge((route) => {
     if (route === ROUTES.list) return { ok: true, json: { children: [{ childId: "child-1" }] } };

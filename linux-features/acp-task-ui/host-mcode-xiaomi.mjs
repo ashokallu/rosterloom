@@ -68,7 +68,7 @@ export function parseMcodeXiaomiProfile(source) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-export async function readMcodeXiaomiProfile(home) {
+async function readMcodeConfig(home, parse) {
   let handle;
   try {
     handle = await open(path.join(home, '.minimax/config.yaml'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -78,9 +78,77 @@ export async function readMcodeXiaomiProfile(home) {
     const buffer = Buffer.alloc(MAX_CONFIG_BYTES + 1);
     const { bytesRead } = await handle.read(buffer);
     if (bytesRead > MAX_CONFIG_BYTES) return null;
-    return parseMcodeXiaomiProfile(buffer.toString('utf8', 0, bytesRead));
+    return parse(buffer.toString('utf8', 0, bytesRead));
   } catch { return null; }
   finally { await handle?.close().catch(() => {}); }
+}
+
+export function readMcodeXiaomiProfile(home) {
+  return readMcodeConfig(home, parseMcodeXiaomiProfile);
+}
+
+// The CLI writes its managed account catalogue here. Project only model
+// metadata into the sandbox. Endpoints, credentials and arbitrary provider
+// options stay in the owner's file.
+export function parseMcodeOfficialModels(source) {
+  const lines = source.split(/\r?\n/u).filter(line => !/^\s*(?:#|$)/u.test(line));
+  const provider = mappingBlock(lines, 0, 'provider');
+  const minimax = mappingBlock(provider, 2, 'minimax');
+  const models = mappingBlock(minimax, 4, 'models');
+  const ids = models.flatMap(line => line.match(/^ {6}([A-Za-z0-9][A-Za-z0-9._-]{0,127}):\s*$/)?.[1] ?? []);
+  if (ids.length === 0 || ids.length > 64 || new Set(ids).size !== ids.length) return null;
+  const entries = [];
+  for (const id of ids) {
+    if (Object.hasOwn(Object.prototype, id)) continue;
+    const model = mappingBlock(models, 6, id);
+    const value = (block, indent, key) => {
+      const prefix = ' '.repeat(indent) + key + ':';
+      const matches = block.filter(line => line.startsWith(prefix));
+      if (matches.length !== 1 || !matches[0].startsWith(prefix + ' ')) return undefined;
+      return matches[0].slice(prefix.length).trim();
+    };
+    const name = value(model, 8, 'name')?.replace(/^(['"])(.*)\1$/, '$2');
+    const limit = mappingBlock(model, 8, 'limit');
+    const size = key => Number(value(limit, 10, key));
+    const context = size('context'), output = size('output');
+    if (!name || !/^[\w .()+-]{1,100}$/u.test(name) ||
+        ![context, output].every(n => Number.isSafeInteger(n) && n > 0 && n <= 10_000_000) || output > context) continue;
+    const thinkingMode = value(mappingBlock(model, 8, 'thinking_config'), 10, 'mode');
+    const thinking = mappingBlock(model, 8, 'thinking');
+    const efforts = mappingBlock(thinking, 10, 'effortOptions')
+      .flatMap(line => line.match(/^ {12}- ([a-z][a-z0-9_-]{0,31})\s*$/)?.[1] ?? []);
+    const defaultEffort = value(thinking, 10, 'defaultEffort');
+    const attributes = Object.fromEntries(['attachment', 'reasoning', 'temperature', 'tool_call']
+      .map(key => [key, value(model, 8, key)]).filter(([, v]) => v === 'true' || v === 'false')
+      .map(([key, v]) => [key, v === 'true']));
+    const modalities = mappingBlock(model, 8, 'modalities');
+    const media = key => mappingBlock(modalities, 10, key)
+      .flatMap(line => line.match(/^ {12}- (text|image|audio|video|pdf)\s*$/)?.[1] ?? []);
+    const input = media('input'), outputModalities = media('output');
+    const variantsBlock = mappingBlock(model, 8, 'variants');
+    const variants = Object.fromEntries(['none-thinking', 'thinking'].flatMap(key => {
+      const details = mappingBlock(variantsBlock, 10, key);
+      const type = value(mappingBlock(details, 12, 'thinking'), 14, 'type');
+      return ['adaptive', 'disabled'].includes(type) ? [[key, { thinking: { type } }]] : [];
+    }));
+    const contextWindows = mappingBlock(model, 8, 'contextWindowOptions').flatMap(line => {
+      const n = Number(line.match(/^ {10}- (\d+)\s*$/)?.[1]);
+      return Number.isSafeInteger(n) && n >= context && n <= 10_000_000 ? [n] : [];
+    });
+    entries.push([id, { name, ...attributes, limit: { context, output },
+      ...(input.length && outputModalities.length ? { modalities: { input, output: outputModalities } } : {}),
+      ...(contextWindows.length ? { contextWindowOptions: contextWindows } : {}),
+      ...(['forced_on', 'switchable'].includes(thinkingMode) ? { thinking_config: { mode: thinkingMode } } : {}),
+      ...(efforts.length && efforts.length <= 16 ? { thinking: { effortOptions: [...new Set(efforts)],
+        ...(efforts.includes(defaultEffort) ? { defaultEffort } : {}) } } : {}),
+      ...(Object.keys(variants).length ? { variants } : {}),
+    }]);
+  }
+  return entries.length ? Object.fromEntries(entries) : null;
+}
+
+export function readMcodeOfficialModels(home) {
+  return readMcodeConfig(home, parseMcodeOfficialModels);
 }
 
 export function mcodeXiaomiGuestProvider({ id, models }, port) {

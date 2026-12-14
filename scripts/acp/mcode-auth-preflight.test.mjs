@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { ensureMcodeAuth, safeAuthFailure } from './mcode-auth-preflight.mjs';
 
-async function fixture(t, { rotate = false, expired = false, hang = false, tunnel = false, remaining = 120_000 } = {}) {
+async function fixture(t, { rotate = false, rotateDelay = 0, expired = false, hang = false, tunnel = false, remaining = 120_000 } = {}) {
   const home = await mkdtemp(path.join(os.tmpdir(), 'mcode-system-auth-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const cliRoot = path.join(home, 'system-cli'); await mkdir(cliRoot);
@@ -29,7 +29,11 @@ lines.on('line', line => {
   const frame = JSON.parse(line);
   fs.appendFileSync(path.join(home, 'calls'), frame.method + '\\n');
   if (fs.existsSync(path.join(home, 'hang'))) return;
-  if (fs.existsSync(path.join(home, 'rotate'))) fs.writeFileSync(path.join(home, 'expiry'), String(Date.now() + 3600000));
+  if (fs.existsSync(path.join(home, 'rotate'))) {
+    const rotate = () => fs.writeFileSync(path.join(home, 'expiry'), String(Date.now() + 3600000));
+    if (${rotateDelay}) setTimeout(rotate, ${rotateDelay});
+    else rotate();
+  }
   const reply = () => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + '\\n');
   if (!fs.existsSync(path.join(home, 'tunnel'))) return reply();
   let attempts = 0;
@@ -43,7 +47,8 @@ lines.on('line', line => {
 });
 lines.on('close', () => process.exit(0));
 `);
-  const options = { home, readExpiry: async () => ({ expiresAt: new Date(Number(await readFile(expiryFile, 'utf8'))).toISOString() }),
+  const options = { home, projectionWaitMs: 500,
+    readExpiry: async () => ({ expiresAt: new Date(Number(await readFile(expiryFile, 'utf8'))).toISOString() }),
     resolveInstall: async () => ({ node: await realpath(process.execPath), cliRoot, cliVersion: 'fixture',
       bwrap: await realpath('/usr/bin/bwrap'), socat: await realpath('/usr/bin/socat') }) };
   return { home, authHome, callsFile, options };
@@ -66,6 +71,14 @@ test('the installed CLI can refresh without creating a session or sending a prom
   assert.equal(result.providerModelPrompts, 0);
   assert.equal(await readFile(f.callsFile, 'utf8'), 'initialize\n');
   assert.equal(await readFile(path.join(f.authHome, 'visibility'), 'utf8'), 'hidden', 'the real home is not mounted');
+});
+
+test('MiniMax waits for background OAuth projection after initialize', async t => {
+  const f = await fixture(t, { rotate: true, rotateDelay: 150, remaining: 20_000 });
+  const result = await ensureMcodeAuth(f.options);
+  assert.equal(result.refreshed, true);
+  assert.equal(result.providerModelPrompts, 0);
+  assert.equal(await readFile(f.callsFile, 'utf8'), 'initialize\n');
 });
 
 test('unchanged and expired expiry are reported honestly', async t => {

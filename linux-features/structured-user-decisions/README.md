@@ -58,7 +58,7 @@ updater verifies the package-bound pair and supplies the receipt's SHA-256 to
 the same staging contract; it never rebuilds the CLI or derives a replacement
 expected digest from mutable candidate bytes.
 
-Signed stable `26.1209.32027` bundles `codex-cli 0.177.3`. The
+Signed stable `26.1209.41427` bundles `codex-cli 0.177.4`. The
 opt-in composed feature candidate is source-pinned to
 `codex-cli 0.177.3`. Staging checks those two identities independently.
 The installer checks the signed bundled version before full extraction for
@@ -82,24 +82,29 @@ provenance. The build controller repeats the check against the exact pinned
 candidate before app inspection or assembly. It validates Desktop's startup
 options, configuration success and failure, the normal stdio launch, and
 read-only configuration and account RPCs. It uses an empty profile with
-network denied. After a port, also check the authenticated account mode and
+network denied. After assembly the controller runs
+`native-code-mode-pair.fixture.js` on the staged `codex` and the signed
+`codex-code-mode-host`. After a port, also check the authenticated account mode and
 catalog on the intended Desktop route without sending a model prompt.
 
 The opt-in `native-compatibility.test.js` adds a separate provider-free check
 using the real candidate and signed upstream binaries and ASAR. Supply
 `CODEX_STRUCTURED_USER_DECISIONS_NATIVE_FIXTURE` with a JSON file containing
-`candidate`, `upstream`, `asar` (main archive), and `rendererAsar` (webview
-archive) objects, each with absolute `path` and independently recorded
+`candidate`, `upstream`, `codeModeHost` (the signed `codex-code-mode-host`),
+`asar` (main archive), and `rendererAsar` (webview archive) objects, each with absolute `path` and independently recorded
 `sha256`. Also supply the candidate `provenance` path and the
 `asarTool` path to the installed `@electron/asar` API. Run that test through the
 guarded JavaScript validation phase with an on-disk `TMPDIR`.
 
 It checks actual protocol schemas, the current signed initialization builder,
-real stdio initialization with Desktop's code-mode host, remote control,
-analytics and secret auth storage arguments, and read-only startup RPCs in
+real stdio initialization with Desktop's code-mode, remote control, analytics
+and secret auth storage arguments, and read-only startup RPCs in
 empty homes with network denied. Verify the startup arguments against the
 current Desktop launcher when changing the CLI pin. The test also checks the
 signed frontend's blocking state and correlated answer handler.
+Staging replaces only `codex`, so a separate test runs one code-mode call through
+the candidate and the signed host with a loopback fixture provider, and confirms
+that the same call fails without the host.
 The real `--print-startup-config` command must match upstream requirements JSON;
 malformed configuration must return a structured error and a failing exit code.
 Approval, decline, feedback, free text, cancellation and malformed question IDs

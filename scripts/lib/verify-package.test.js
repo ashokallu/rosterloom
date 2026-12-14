@@ -7,6 +7,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { enabledLinuxFeaturesConfig, linuxFeaturesConfigDigest } = require("./linux-features.js");
+const { verifyDebLayout } = require("./verify-rosterloom-deb.js");
 
 // Two Chromium Pickles with a small ASAR JSON header and no packed data.
 function unpackedAsar(filename) {
@@ -33,7 +35,7 @@ test("Debian verification requires both archive digests and generated sidecar pa
   fs.writeFileSync(shim, `#!/bin/bash
 set -eu
 case "$1:$3" in
-  -f:Package) echo rosterloom ;;
+  -f:Package) echo "$FIXTURE_PACKAGE" ;;
   -f:Version) echo fixture ;;
   -f:Architecture) echo amd64 ;;
   -x:*) mkdir -p "$3"; cp -a "$FIXTURE_PAYLOAD/." "$3/" ;;
@@ -65,13 +67,18 @@ esac
     upstreamWebviewAsar: { sha256: renderer }, outputWebviewAsar: { sha256: renderer },
   }));
   fs.cpSync(packaged, generated, { recursive: true });
+  let packageName;
   const verifier = path.resolve(__dirname, "../../.codex/skills/codex-desktop-custom-build/scripts/verify-package.sh");
   const verify = (...args) => spawnSync("bash", [verifier, artifact, ...args], {
-    encoding: "utf8", env: { ...process.env, PATH: root + path.delimiter + process.env.PATH,
+    encoding: "utf8", env: { ...process.env, FIXTURE_PACKAGE: packageName, PATH: root + path.delimiter + process.env.PATH,
       FIXTURE_PAYLOAD: path.join(root, "payload"), TMPDIR: root },
   });
+  packageName = "unrelated";
+  assert.match(verify().stderr, /Not a rosterloom package/);
+  packageName = "rosterloom";
   const intact = verify(generated);
   assert.equal(intact.status, 0);
+  assert.equal(JSON.parse(intact.stdout).package, "rosterloom");
   assert.equal(JSON.parse(intact.stdout).generated_asar_matches, true);
   assert.equal(verify().status, 0);
 
@@ -93,4 +100,33 @@ esac
   fs.writeFileSync(report, JSON.stringify(mainReport));
   assert.match(verify(generated).stderr, /Packaged webview\.asar missing/);
   assert.equal(verify().status, 0);
+});
+
+test("Debian layout requires every bundled executable", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "package-layout-fixture-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const featuresConfigPath = path.join(root, "features.json");
+  fs.writeFileSync(featuresConfigPath, '{"enabled":[]}');
+  const options = { featuresConfigPath, strictConfig: true };
+  const config = enabledLinuxFeaturesConfig(options);
+  const write = (file, text = "") => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text, { mode: 0o755 });
+  };
+  const bundled = ["codex", "codex-code-mode-host", "rg"].map(name => "opt/rosterloom/resources/" + name);
+  for (const file of ["usr/bin/rosterloom", "usr/share/applications/rosterloom.desktop",
+    "usr/share/icons/hicolor/256x256/apps/rosterloom.png", "etc/apparmor.d/rosterloom",
+    "opt/rosterloom/start.sh", "opt/rosterloom/ChatGPT", ...bundled]) write(file);
+  write("opt/rosterloom/.codex-linux/build-info.json", JSON.stringify({ appIdentity: { id: "rosterloom" },
+    linuxFeatures: { enabled: config.enabled, configSha256: linuxFeaturesConfigDigest(config) } }));
+  const layout = () => verifyDebLayout(root, false, options);
+  // With every executable present, the next missing input is the patch report.
+  assert.throws(layout, /Expected packaged file: .*patch-report\.json/);
+  for (const file of bundled) {
+    fs.chmodSync(path.join(root, file), 0o644);
+    assert.throws(layout, error => error.message === "Expected executable packaged file: " + file);
+    fs.unlinkSync(path.join(root, file));
+    assert.throws(layout, error => error.message === "Expected packaged file: " + file);
+    write(file);
+  }
 });

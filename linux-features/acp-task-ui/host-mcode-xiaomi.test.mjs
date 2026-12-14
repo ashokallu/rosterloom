@@ -1,16 +1,75 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { mcodeModelValue } from './host-mcode-adapter.mjs';
 import { startMcodeBroker } from './host-mcode-broker.mjs';
+import { mcodeProfilePatch } from './host-mcode-runtime.mjs';
 import { MCODE_XIAOMI_BASE, MCODE_XIAOMI_MODEL_IDS, MCODE_XIAOMI_URL,
-  mcodeXiaomiGuestProvider, parseMcodeXiaomiProfile } from './host-mcode-xiaomi.mjs';
+  mcodeXiaomiGuestProvider, parseMcodeOfficialModels, parseMcodeXiaomiProfile,
+  readMcodeOfficialModels } from './host-mcode-xiaomi.mjs';
 
 const fixtureKey = 'synthetic-credential-for-test';
 const models = Object.keys(MCODE_XIAOMI_MODEL_IDS);
+
+test('MiniMax sandbox projects newly managed models without copying account configuration', async t => {
+  const latest = `provider:
+  minimax:
+    options:
+      apiKey: synthetic-owner-value
+      baseURL: https://example.invalid
+    models:
+      DeepSeek-Flash:
+        name: DeepSeek-Flash
+        limit:
+          context: 400000
+          output: 128000
+        options:
+          baseURL: https://example.invalid
+        thinking_config:
+          mode: forced_on
+        thinking:
+          effortOptions:
+            - high
+            - max
+          defaultEffort: high
+        variants:
+          thinking:
+            thinking:
+              type: adaptive
+`;
+  const initial = mcodeProfilePatch({ officialModels: parseMcodeOfficialModels('provider: {}') });
+  const updated = mcodeProfilePatch({ officialModels: parseMcodeOfficialModels(latest) });
+  const spaced = latest.replace('provider:', 'provider:\n\n# managed catalog');
+  assert.deepEqual(parseMcodeOfficialModels(spaced), updated.provider.minimax.models);
+  assert.equal(parseMcodeOfficialModels(latest.replace('        name:', '        name: Duplicate\n        name:')), null);
+  const home = await mkdtemp(path.join(os.tmpdir(), 'mcode-catalog-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const directory = path.join(home, '.minimax');
+  const file = path.join(directory, 'config.yaml');
+  await mkdir(directory, { mode: 0o700 });
+  await writeFile(file, latest, { mode: 0o600 });
+  assert.deepEqual(await readMcodeOfficialModels(home), updated.provider.minimax.models);
+  await chmod(file, 0o640);
+  assert.equal(await readMcodeOfficialModels(home), null);
+  await rm(file);
+  const other = path.join(home, 'other.yaml');
+  await writeFile(other, latest, { mode: 0o600 });
+  await symlink(other, file);
+  assert.equal(await readMcodeOfficialModels(home), null);
+  assert.equal(initial.minimaxModelSource, 'minimax_api_key');
+  assert.equal(updated.minimaxModelSource, 'token_plan');
+  assert.deepEqual(updated.provider.minimax.models['DeepSeek-Flash'], {
+    name: 'DeepSeek-Flash', limit: { context: 400000, output: 128000 },
+    thinking_config: { mode: 'forced_on' },
+    thinking: { effortOptions: ['high', 'max'], defaultEffort: 'high' },
+    variants: { thinking: { thinking: { type: 'adaptive' } } },
+  });
+  assert.equal(updated.provider.minimax.options.baseURL, initial.provider.minimax.options.baseURL);
+  assert.equal(updated.provider.minimax.options.apiKey, initial.provider.minimax.options.apiKey);
+});
 const config = [
   'custom_provider:',
   '  provider-example:',

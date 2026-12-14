@@ -188,6 +188,19 @@ function fixture({ folders = [OLD, NEW], bridge: overrides = {}, scope = "projec
         const select = f.byFocus("codex-acp:" + field);
         select.value = value; select.fire("change"); await f.settle();
       }
+      // A new choice has no access until it is ticked.
+      await f.tickSandbox();
+    },
+    accessBoxes() {
+      return ["data-acp-trusted-host-choice", "data-acp-writer-target-choice"]
+        .map(attribute => find(mount, node => node.getAttribute?.(attribute) === "read-only"));
+    },
+    async tickSandbox() {
+      for (const index of [0, 1]) {
+        const box = f.accessBoxes()[index];
+        assert.ok(box);
+        box.checked = true; box.fire("change"); await f.settle();
+      }
     },
     async type(value) {
       if (!f.byFocus("rebind:checkout-path")) await f.press("open");
@@ -270,6 +283,9 @@ test("a confirmed rebind keeps the draft, reloads policy and authorizes only the
 
   f.compose(OLD); // a composer still holding the old pathname
   await f.settle();
+  assert.deepEqual(f.accessBoxes().map(box => !!box.checked), [false, false]);
+  await assert.rejects(f.send(), /no access mode selected/);
+  await f.tickSandbox();
   await f.send();
   assert.equal(f.calls.prepare.at(-1).projectRoot, NEW);
   assert.deepEqual(f.calls.prepare.at(-1).trustedHosts, []);
@@ -395,6 +411,8 @@ test("a stale active access snapshot does not block rebinding or follow the chat
   assert.deepEqual(counts(), before, "no implicit Send or grant");
   assert.equal(f.selected(), true);
 
+  await assert.rejects(f.send(), /no access mode selected/);
+  await f.tickSandbox();
   await f.send();
   const next = f.calls.prepare.at(-1);
   assert.equal(next.projectRoot, NEW);

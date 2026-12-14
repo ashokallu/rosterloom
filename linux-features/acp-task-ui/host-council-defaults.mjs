@@ -716,7 +716,8 @@ function projectFavouriteChoice(value, nested = false) {
   const { modelId, effortId, catalogRevision, runtimeRevision, providerId, fastMode, alternatives } = value;
   return { modelId, effortId, catalogRevision, runtimeRevision,
     ...(providerId ? { providerId } : {}), ...(fastMode === true ? { fastMode: true } : {}),
-    ...(access ? { access } : {}),
+    // An explicit null is an unchecked choice; omitting it would read as sandboxed.
+    ...(access ? { access } : value.access === null ? { access: null } : {}),
     ...portableFavouriteEfforts(value, access),
     ...(alternatives?.length ? { alternatives: alternatives.map(choice => projectFavouriteChoice(choice, true)) } : {}) };
 }
