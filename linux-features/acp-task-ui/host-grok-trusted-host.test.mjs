@@ -5,6 +5,7 @@
 // else is production code: the runtime descriptor and proofs, the shared route
 // registry and launcher, the stdio transport, the ACP core and the adapter.
 import assert from 'node:assert/strict';
+import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { createHash } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -378,6 +379,10 @@ test('a selected model and effort run the system CLI on the host', async (t) => 
   assert.equal(created.observedEffortId, FAST.effortId);
   assert.equal(created.observedConfigSource, 'acp-session-config-echo:config-options');
 
+  await assert.rejects(harness.adapter.createSession({ ...harness.sessionRequest(FAST, 'read-only'),
+    childId: 'grok-overlapping-child', trustedHost: { selection: harness.select(FAST, 'turn-overlap') } }),
+  error => isBeforeTransportRefusal(error) && error.code === 'ACP_TRUSTED_HOST_CONCURRENCY_REFUSED');
+
   const sent = await harness.adapter.sendMessage({ childId: 'grok-host-child', sessionId: created.sessionId,
     jobId: created.jobId, text: 'report host evidence' });
   assert.equal(sent.turnComplete, true);
@@ -400,7 +405,7 @@ test('a selected model and effort run the system CLI on the host', async (t) => 
   const prompt = events.find((event) => event.event === 'prompt');
   assert.deepEqual([prompt.model, prompt.effort, prompt.cwd], [FAST.modelId, FAST.effortId, fixture.project]);
   assert.match(prompt.text, /report host evidence/);
-  assert.equal(harness.counts.host, 1);
+  assert.equal(harness.counts.host, 2, 'one launch and one pre-transport refusal');
   assert.equal(harness.counts.confined, 1, 'only model discovery is confined');
 
   const closed = await harness.adapter.shutdown();

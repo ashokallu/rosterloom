@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepSeekSelectionId } from './host-deepseek-broker.mjs';
 import { deepSeekCustomModelId } from './host-deepseek-custom-providers.mjs';
 import { isTrustedHostSelection } from './host-trusted-host-access.mjs';
-import { beforeTransportRefusal } from './host-catalog-lease.mjs';
+import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { createSessionEffortSetter } from './host-agent-config.mjs';
 
 const DEEPSEEK_PROVIDER = 'deepseek-official';
@@ -237,6 +237,8 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
         launched.hostAccess?.runHostCommands === true && launched.hostAccess?.readHost === true &&
         launched.hostAccess?.writeHost === true && typeof launched.transport?.reap === 'function';
       if (!started) {
+        if (launched?.transport == null && isBeforeTransportRefusal(launched?.startupError))
+          throw launched.startupError;
         try { await launched?.transport?.reap?.({ allowEscalated: true }); } catch {}
         // A refusal after the transport existed may have left a process; the
         // launcher's own cleanup account travels with the error.

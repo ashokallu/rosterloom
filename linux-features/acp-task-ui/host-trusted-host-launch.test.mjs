@@ -19,7 +19,8 @@ import {
   terminateTrustedHost, verifyHostRetainedRuntime,
 } from './host-trusted-host-launch.mjs';
 import {
-  attestIsolatedWorkspaceClaim, authorizeTrustedHost, createTrustedHostActiveRegistry, createTrustedHostRoutes,
+  attestIsolatedWorkspaceClaim, authorizeTrustedHost, bindTrustedHostCheckoutReservation,
+  createTrustedHostActiveRegistry, createTrustedHostRoutes,
   createTrustedHostSelection, createTrustedHostSession,
 } from './host-trusted-host-access.mjs';
 import { AcpControlCore } from '../../scripts/acp/core.mjs';
@@ -1356,6 +1357,62 @@ test('workspace-bound host launches require and use the exact canonical selected
   assert.equal(started.ok, true, started.reason);
   assert.equal(await readlink(`/proc/${started.transport.identity.pid}/cwd`), workspace);
   assert.equal(h.constructed(), 1);
+});
+
+test('parallel verified checkout launches wait for startup and then coexist', async t => {
+  const h = await selectionHarness(t);
+  const shared = checkout('/work/shared');
+  const firstPreparing = Promise.withResolvers();
+  const allowFirst = Promise.withResolvers();
+  const secondWaiting = Promise.withResolvers();
+  const launches = [];
+  t.after(async () => {
+    allowFirst.resolve();
+    for (const launch of launches) {
+      const result = await launch;
+      if (result.ok) await stop(result);
+    }
+  });
+  const registry = createTrustedHostActiveRegistry();
+  const activeRegistry = {
+    ...registry,
+    waitForCheckoutStartup(...args) {
+      secondWaiting.resolve(true);
+      return registry.waitForCheckoutStartup(...args);
+    },
+  };
+  const launch = (sessionId, extra = {}) => {
+    const selection = h.select('shared-turn');
+    const result = createTrustedHostTransportForSelection({
+      selection, routes: h.routes, sessionId, StdioJsonRpcTransport: h.Transport, activeRegistry,
+      workspaceClaim: shared,
+      resolveCurrentSelection: bindTrustedHostCheckoutReservation(() => selection, sessionId, shared.root),
+      ...extra,
+    });
+    launches.push(result);
+    return result;
+  };
+  const first = launch('first-shared', {
+    prepareLaunch: () => {
+      firstPreparing.resolve();
+      return allowFirst.promise;
+    },
+    cleanupLaunch: async () => {},
+  });
+  await firstPreparing.promise;
+  const second = launch('second-shared');
+  assert.equal(await Promise.race([secondWaiting.promise, second.then(() => false)]), true);
+  assert.equal(h.constructed(), 0);
+  const unrelated = await createTrustedHostTransportForSelection({
+    selection: h.select('unreserved-turn'), routes: h.routes, sessionId: 'unreserved-shared',
+    StdioJsonRpcTransport: h.Transport, activeRegistry: registry, workspaceClaim: shared,
+  });
+  assert.equal(unrelated.reason, 'concurrency-refused');
+  assert.equal(isBeforeTransportRefusal(unrelated.startupError), true);
+  allowFirst.resolve();
+  const started = await Promise.all([first, second]);
+  assert.equal(started.every(result => result.ok), true);
+  assert.equal(h.constructed(), 2);
 });
 
 test('selected trusted launches on disjoint workspaces coexist and overlap is refused before any spawn', async t => {

@@ -299,16 +299,23 @@ export function createTrustedHostActiveRegistry({ now = () => Date.now() } = {})
     }
     const entry = { sessionId, state: 'starting', workspaceClaim: claim, routeId, agentKind, modelId,
       since: new Date(now()).toISOString(), settledReason: null };
+    const startup = Promise.withResolvers();
+    entry.startupFinished = startup.promise;
     entries.set(sessionId, entry);
     let settled = false;
     const lease = Object.freeze({
       sessionId,
       // The process is bound and the session may act.
-      running() { if (!settled && entries.get(sessionId) === entry && entry.state === 'starting') entry.state = 'running'; },
+      running() {
+        if (settled || entries.get(sessionId) !== entry || entry.state !== 'starting') return;
+        entry.state = 'running';
+        startup.resolve();
+      },
       // Only a confirmed empty owned scope releases the claim. An inconclusive
       // result keeps blocking until a later confirmation or owner resolution.
       settle({ confirmed = false, reason = null } = {}) {
         if (settled || entries.get(sessionId) !== entry) return;
+        startup.resolve();
         if (confirmed === true) { settled = true; entries.delete(sessionId); return; }
         entry.state = 'cleanup-unconfirmed';
         entry.settledReason = typeof reason === 'string' && reason ? reason.slice(0, 160) : 'cleanup-unconfirmed';
@@ -324,7 +331,22 @@ export function createTrustedHostActiveRegistry({ now = () => Date.now() } = {})
     entries.delete(sessionId);
     return { ok: true, reason: null };
   }
-  return Object.freeze({ reserve, list, resolveUnconfirmed });
+  async function waitForCheckoutStartup(claim, blocking, timeoutMs) {
+    if (!turnReservedCheckoutClaims.has(claim) || !blocking?.length || timeoutMs <= 0) return false;
+    const peers = blocking.map(conflict => conflict.reason === 'workspace-overlap' && entries.get(conflict.sessionId));
+    if (!peers.every(peer => peer?.state === 'starting' && peer.workspaceClaim?.root === claim.root &&
+        turnReservedCheckoutClaims.has(peer.workspaceClaim))) return false;
+    let timeout;
+    try {
+      return await Promise.race([
+        Promise.all(peers.map(peer => peer.startupFinished)).then(() => true),
+        new Promise(resolve => { timeout = setTimeout(resolve, timeoutMs, false); }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  return Object.freeze({ reserve, list, resolveUnconfirmed, waitForCheckoutStartup });
 }
 
 export function accessAuthority(mode) {

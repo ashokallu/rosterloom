@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { beforeTransportRefusal } from './host-catalog-lease.mjs';
 
 import { createInMemoryTransportPair } from "../../scripts/acp/in-memory-transport.mjs";
 import { beforePromptWriteRefusal } from "../../scripts/acp/core.mjs";
@@ -911,6 +912,8 @@ test("Codex turn controls keep the live provider session after cancellation", as
 test('trusted Codex sessions use the selected host workspace and recheck its authority', async () => {
   const launches = [], cwds = [], agents = [], initializations = [];
   let workspaceCurrent = true;
+  const startupError = beforeTransportRefusal(new Error('checkout reservation is busy'));
+  let refuseHostStartup = false;
   let resumeCwd, duplicateCwd;
   const options = mode => [
     { id: 'mode', name: 'Mode', type: 'select', currentValue: mode, options: [{ value: mode, name: mode }] },
@@ -944,6 +947,7 @@ test('trusted Codex sessions use the selected host workspace and recheck its aut
     resolveReadOnlyTarget: async () => '/workspace', shutdownRuntime: async () => ({ confirmedEmpty: true }),
     createConfinedTransport: async () => ({ confined: true, transport: makeTransport('read-only') }),
     createTrustedHostTransport: async request => {
+      if (refuseHostStartup) return { ok: false, reason: 'concurrency-refused', startupError };
       launches.push(request); request.assertTargetCurrent();
       return { confined: false, hostAccess: { runHostCommands: true, readHost: true, writeHost: true },
         transport: makeTransport('agent-full-access') };
@@ -960,6 +964,12 @@ test('trusted Codex sessions use the selected host workspace and recheck its aut
     const realProject = mkdtempSync(path.join(tmpdir(), "codex-trusted-proj-"));
     const worktree = { path: realWork, lifecycleState: 'active' };
     const authority = { schema: 1, generationId: 'grant_fixture', isCurrent: () => workspaceCurrent };
+    refuseHostStartup = true;
+    await assert.rejects(adapter.createSession({ childId: 'host-queued-refusal', parentTaskId: 'task',
+      projectRoot: realProject, targetMode: 'isolated-worktree', target: worktree.path, worktree,
+      writerScopeAuthority: authority, selection, trustedHost: { selection: {} } }),
+    error => error === startupError);
+    refuseHostStartup = false;
     const isolated = await adapter.createSession({ childId: 'host-isolated', parentTaskId: 'task',
       projectRoot: realProject, targetMode: 'isolated-worktree', target: worktree.path, worktree,
       writerScopeAuthority: authority, selection, trustedHost: { selection: {} } });

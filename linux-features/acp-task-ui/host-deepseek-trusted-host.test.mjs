@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { createInMemoryTransportPair } from '../../scripts/acp/in-memory-transport.mjs';
 import { StdioJsonRpcTransport } from '../../scripts/acp/stdio-transport.mjs';
 import { createDeepSeekAdapter } from './host-deepseek-adapter.mjs';
-import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
+import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { systemCodexAdapterTreeDigest } from './host-codex-system.mjs';
 import { createDeepSeekTrustedHostRouteRefresh } from './host-runtime.mjs';
 import {
@@ -748,10 +748,12 @@ test('a symlinked or missing workspace is refused before any host launch', async
 test('a host launch that returns a confined or unstarted result is refused, never accepted or retried confined', async t => {
   const f = await hostFixture(t);
   const input = await f.worktreeInput('wt-confined-result');
+  const startupError = beforeTransportRefusal(new Error('checkout reservation is busy'));
   const forged = [{ ok: true, confined: true, transport: { reap: async () => ({ status: 'CONFIRMED_EMPTY' }) },
     hostAccess: { runHostCommands: true, readHost: true, writeHost: true } },
   { ok: true, confined: false, transport: { reap: async () => ({ status: 'CONFIRMED_EMPTY' }) } },
   { ok: false, reason: 'route-unavailable' },
+  { ok: false, reason: 'concurrency-refused', startupError },
   { ok: false, reason: 'route-mismatch' },
   { ok: false, reason: 'route-mismatch', transport: { reap: async () => ({ status: 'CONFIRMED_EMPTY' }) } }];
   for (const result of forged) {
@@ -764,7 +766,7 @@ test('a host launch that returns a confined or unstarted result is refused, neve
       selection: { modelId: 'deepseek-flash', effortId: 'high', catalogRevision: ready.catalogRevision,
         runtimeRevision: ready.runtimeRevision },
       trustedHost: { selection: f.hostSelection() }, ...input }),
-    error => error?.code === 'TRUSTED_HOST_REFUSED' &&
+    error => result.startupError ? error === result.startupError : error?.code === 'TRUSTED_HOST_REFUSED' &&
       isBeforeTransportRefusal(error) === (result.reason === 'route-mismatch' && result.transport == null));
     assert.equal(f.confinedLaunches.length, before, 'no confined launch followed the refusal');
     await adapter.shutdown();

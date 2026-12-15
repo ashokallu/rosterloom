@@ -543,9 +543,10 @@ export async function createTrustedHostTransportForSelection({
   };
   // Authorization and the registry reservation run back to back with no await,
   // so a concurrent launch cannot be admitted between the check and the claim.
-  const active = [...(Array.isArray(activeSessions) ? activeSessions : []),
+  const checkoutStartupDeadline = performance.now() + Math.min(30_000, selected.expiresAt - now());
+  const currentActive = () => [...(Array.isArray(activeSessions) ? activeSessions : []),
     ...(activeRegistry?.list?.() ?? [])];
-  const authorized = authorizeTrustedHost({
+  const authorize = (active) => authorizeTrustedHost({
     selection: liveSelection,
     session: liveSession,
     request: {
@@ -558,6 +559,21 @@ export async function createTrustedHostTransportForSelection({
     activeSessions: active,
     hostAdmission,
   });
+  let active = currentActive();
+  let authorized = authorize(active);
+  // The host admits verified shared checkouts after the peer has bound its
+  // process. Give that short startup phase a chance to finish without
+  // weakening the overlap or cleanup checks.
+  while (authorized.reason === "concurrency-refused" &&
+      await activeRegistry?.waitForCheckoutStartup?.(workspaceClaim, authorized.blocking,
+        checkoutStartupDeadline - performance.now())) {
+    try { selection.assertCurrent(); }
+    catch (error) {
+      return { ...refuse("selection-changed"), startupError: beforeTransportRefusal(error) };
+    }
+    active = currentActive();
+    authorized = authorize(active);
+  }
   if (!authorized.ok) return refuseLaunchAdmission(authorized, active);
   let lease = null;
   if (activeRegistry !== null) {

@@ -2,7 +2,7 @@
 // remain separate host decisions; this module's presence alone admits neither.
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
 import { validAcpMemoryToolArgs } from './host-memory-access.mjs';
-import { isCodexSessionInUse, markCodexResumeScope } from './host-catalog-lease.mjs';
+import { isBeforeTransportRefusal, isCodexSessionInUse, markCodexResumeScope } from './host-catalog-lease.mjs';
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -472,6 +472,8 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       ...(hostAccess ? { workspaceClaim: { targetMode, root: trustedCwd }, assertTargetCurrent } : {}),
       ...(directTargetValid || hostAccess ? { modelId: selection.modelId, effortId: selection.effortId } : {}) },
     trustedHost, profileHome);
+    if (hostAccess && launched?.transport == null && isBeforeTransportRefusal(launched?.startupError))
+      throw launched.startupError;
     if (hostAccess && typeof launched?.transport?.reap === "function") unconfirmedHostChildren.add(childId);
     const trustedHostStarted = hostAccess && launched?.confined !== true &&
       launched?.hostAccess?.runHostCommands === true &&

@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { GROK_MODEL_ID, parseGrokInitializeCatalog } from "./host-grok-protocol.mjs";
 
@@ -748,6 +749,8 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
             plan.modelId === selection.modelId && plan.effortId === selection.effortId &&
             typeof started.runtimeDigest === "string" && plan.runtimeDigest === started.runtimeDigest;
           if (!bound || draining) {
+            if (!draining && started?.transport == null && isBeforeTransportRefusal(started?.startupError))
+              throw started.startupError;
             // A launch the shutdown or the binding check rejects is reaped before
             // anything can prompt it. The error never names credentials.
             let cleanupConfirmed = true;
