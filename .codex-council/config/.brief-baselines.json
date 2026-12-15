@@ -1,7 +1,7 @@
 {
   "version": 1,
   "briefs": {
-    "orchestrator.md": "1ae84e1b26b062bc33d829962d53fda2c9bc1735cd2ba6b52d2732d46621fedb",
+    "orchestrator.md": "0b2ae63583f8722c6449e4a49b7de35562e470fe150e8732220d1179ac0fa046",
     "investigator.md": "4f09f035b65664c027eef23ef0b8baf41cbbd3680363a7122e5e081b0a3b10d5",
     "planner.md": "68e1366ae466bda7bcd9673d4423cf61bd8384a7c38b1a55d5a7c78df927daba",
     "critic.md": "97b3363f421cc40336091d1cc3b72b828db9d442a5420411c4f397ccc3388338",
@@ -9,9 +9,9 @@
     "workhorse.md": "62cde4e8a1b758b1c2ea952d30e27b1b98e9e081d0390d052725f50f4bd5c608",
     "code-reviewer.md": "81fc9158966baaf285a4827d89fddc2c239b89fbdda441ef38b8ed69cbb7061c",
     "principles.md": "4217caf3f1b8f1c4c38f4c46c94c8fad56f84486ed1a5b9422e983ead77365f3",
-    "references/parallel-dispatch.md": "5a89a45921a5166067584c49494cb3c343652bc6f3c32c480471d148f3d79c1a",
+    "references/parallel-dispatch.md": "fc699b8d470dd2c224b6a4dcc40a92b2089f2d4395c6c4f1a24d404c14229250",
     "references/workhorse-recovery.md": "ec72b21572f842e76016be22fdfd4fdbc33acd3426d943c5d6085159c7be60e7",
-    "references/paired-role-workflow.md": "9fc41f8b8e86b1b572e6ba28411251fac3a2c47f4e240aabf447150d2237a984",
+    "references/paired-role-workflow.md": "6ce158af71ab326ea801f545bffb04ed05faf2a80ff8f297dfbdf8bd9af9d9f3",
     "references/authority-and-targets.md": "a5ee8fb0bc6df2e805c53f789278f24881c8ec29064c35736793a9f28156f7a8"
   }
 }

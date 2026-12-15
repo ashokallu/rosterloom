@@ -60,7 +60,7 @@ function legacySidebarFixture() {
 }
 
 function currentMarkdownStylesheetFixture() {
-  return ".MarkdownRoot-rZKhxa[data-markdown-animated] :is(.FadeIn-RqQvGR,.HorizontalRule-ByOEk_),.MarkdownRoot-rZKhxa[data-markdown-animated]:where(:not(.AdaptiveStreaming-uuYOZc)) :is(.ListItem-ncLgmg,.TableRow-ENsaGm,.Blockquote-EqEEot){opacity:1;animation:var(--motion-fade-in) var(--duration,var(--transition-duration-basic)) var(--fade-easing,cubic-bezier(.37, .55, .86, .88)) both;animation-delay:var(--fade-delay,0s)}.MarkdownRoot-rZKhxa[data-markdown-animated] .FadeListDecoration-F9SN5z::marker{animation:fade-in-marker-re9IOT var(--duration,var(--transition-duration-basic)) var(--fade-easing,cubic-bezier(.37, .55, .86, .88)) forwards;animation-delay:var(--fade-delay,0s)}.MarkdownRoot-rZKhxa.AdaptiveStreaming-uuYOZc .FadeIn-RqQvGR,.MarkdownRoot-rZKhxa.AdaptiveStreaming-uuYOZc .FadeListDecoration-F9SN5z::marker{--duration:var(--animation-duration-streaming-text)}.MarkdownRoot-rZKhxa[data-markdown-animated] .ImageEnter-TCwnvk{transform-origin:50%;animation:.18s ease-out both image-enter-VfEUgK}";
+  return ".MarkdownRoot-rZKhxa[data-markdown-animated] .FadeIn-RqQvGR,.MarkdownRoot-rZKhxa[data-markdown-animated] .HorizontalRule-ByOEk_,.MarkdownRoot-rZKhxa[data-markdown-animated]:where(:not(.AdaptiveStreaming-uuYOZc)) .ListItem-ncLgmg,.MarkdownRoot-rZKhxa[data-markdown-animated]:where(:not(.AdaptiveStreaming-uuYOZc)) .TableRow-ENsaGm,.MarkdownRoot-rZKhxa[data-markdown-animated]:where(:not(.AdaptiveStreaming-uuYOZc)) .Blockquote-EqEEot{opacity:1;animation:var(--motion-fade-in) var(--duration,var(--transition-duration-basic)) var(--fade-easing,cubic-bezier(.37, .55, .86, .88)) both;animation-delay:var(--fade-delay,0s)}.MarkdownRoot-rZKhxa[data-markdown-animated] .FadeListDecoration-F9SN5z::marker{animation:fade-in-marker-re9IOT var(--duration,var(--transition-duration-basic)) var(--fade-easing,cubic-bezier(.37, .55, .86, .88)) forwards;animation-delay:var(--fade-delay,0s)}.MarkdownRoot-rZKhxa.AdaptiveStreaming-uuYOZc .FadeIn-RqQvGR,.MarkdownRoot-rZKhxa.AdaptiveStreaming-uuYOZc .FadeListDecoration-F9SN5z::marker{--duration:var(--animation-duration-streaming-text)}.MarkdownRoot-rZKhxa[data-markdown-animated] .ImageEnter-TCwnvk{transform-origin:50%;animation:.18s ease-out both image-enter-VfEUgK}";
 }
 
 // The attachment editor surface from the signed 26.1117.41037 rspack webview.
@@ -376,7 +376,7 @@ test("current Markdown animation workaround disables streaming fades", () => {
   assert.equal(matchesLinuxMarkdownAnimationPerformanceContract(source), true);
   const patched = applyLinuxMarkdownAnimationPerformancePatch(source);
   assert.notEqual(patched, source);
-  assert.match(patched, /\.Blockquote-EqEEot\)\{opacity:1;animation:none\}/u);
+  assert.match(patched, /\.Blockquote-EqEEot\{opacity:1;animation:none\}/u);
   assert.match(patched, /FadeListDecoration-F9SN5z::marker\{animation:none\}/u);
   assert.match(patched, /AdaptiveStreaming-uuYOZc \.FadeIn-RqQvGR/u);
   assert.match(patched, /ImageEnter-TCwnvk\{transform-origin:50%;animation:\.18s ease-out both image-enter-VfEUgK\}/u);
@@ -390,6 +390,11 @@ test("Markdown animation workaround fails closed without the image rule or with 
     source.replace("both image-enter-VfEUgK", "both image-pop-VfEUgK"),
     source.replace(":where(:not(.AdaptiveStreaming-uuYOZc)) ", " "),
     source.replace("[data-markdown-animated]:where", "[data-markdown-animated-legacy]:where"),
+    source.replace(":where(:not(.AdaptiveStreaming-uuYOZc)) .Blockquote-", ":where(:not(.AdaptiveStreaming-other1)) .Blockquote-"),
+    source.replace(
+      ".MarkdownRoot-rZKhxa[data-markdown-animated] .FadeIn-RqQvGR,.MarkdownRoot-rZKhxa[data-markdown-animated] .HorizontalRule-ByOEk_,",
+      ".MarkdownRoot-rZKhxa[data-markdown-animated] :is(.FadeIn-RqQvGR,.HorizontalRule-ByOEk_),",
+    ),
     source + source,
   ]) {
     assert.equal(matchesLinuxMarkdownAnimationPerformanceContract(drifted), false);

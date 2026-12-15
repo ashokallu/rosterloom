@@ -18,10 +18,10 @@ function projectSelectors(assets) {
       const body = module.body, [,, requireName] = module.params, exportsName = module.params[1];
       if (!requireName || !exportsName) continue;
       // The current package derives the project selector through the store's
-      // derived-atom factory: `(0,store.Q8)(family.PR,(scope,{selectedProject,
+      // derived-atom factory: `store.Q(family.P,(scope,{selectedProject,
       // useScopedProject},{get,scope})=>scope.derived$(null,()=>{...}))`.
       const projects = [...body.matchAll(new RegExp(
-        `(${ID})=\\(0,${ID}\\.${ID}\\)\\(${ID}\\.${ID},\\(${ID},\\{selectedProject:${ID},useScopedProject:${ID}\\},` +
+        `(${ID})=${ID}\\.${ID}\\(${ID}\\.${ID},\\(${ID},\\{selectedProject:${ID},useScopedProject:${ID}\\},` +
         `\\{get:${ID},scope:${ID}\\}\\)=>${ID}\\.${ID}\\(null,\\(\\)=>\\{`, "g"))]
         .filter(match => body.slice(match.index, match.index + 1200).includes("activeLocalProjectCwd:"));
       const cwd = [...body.matchAll(new RegExp(`localConversationCwd:${ID}\\?\\.cwd\\?\\?${ID}\\((${ID})\\.(${ID}),${ID}\\)`, "g"))];
@@ -41,7 +41,7 @@ function projectSelectors(assets) {
     for (const { id, body } of rspackModules(asset.source)) {
       if (id !== selectors.cwdModule) continue;
       const definitions = [...body.matchAll(new RegExp(
-        `(${ID})=\\(0,${ID}\\.${ID}\\)\\(\\(\\{summary:(${ID})\\}\\)=>\\2\\.workspaceKind\\)`, "g"))];
+        `(${ID})=${ID}\\.${ID}\\(\\(\\{summary:(${ID})\\}\\)=>\\2\\.workspaceKind\\)`, "g"))];
       if (definitions.length !== 1) continue;
       const exports = [...body.matchAll(new RegExp(`(?:\\{|,)(${ID}):\\(\\)=>${escape(definitions[0][1])}(?=[,}])`, "g"))];
       if (exports.length === 1) workspaceKindExports.add(exports[0][1]);
@@ -70,17 +70,13 @@ function patchComposerModule(module, selectors) {
   const submits = [...region.matchAll(/onSubmitLocal:([A-Za-z_$][\w$]*),/g)];
   if (pairs.length !== 1 || projects.length !== 1 || submits.length !== 1) return null;
   const [task, host] = pairs[0].split(":"), submit = submits[0], submitAt = start + submit.index;
-  // The host binding proves the store-read form the composer uses: a direct
-  // store hook (26.1201, `(0,x._U)(selector,args)`) or a memoised selector
-  // binding (26.1204, `(0,x.L7)((0,y.WT)(selector,args))`). The injected
-  // bindings below read their selectors through the same form.
-  const directGetters = [...region.matchAll(/([A-Za-z_$][\w$]*)=\(0,([A-Za-z_$][\w$]*)\._U\)\(([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)/g)]
-    .filter(match => match[1] === host && match[5] === task)
-    .map(match => ({ read: (selector, args) => `(0,${match[2]}._U)(${selector},${args})` }));
-  const memoGetters = [...region.matchAll(/([A-Za-z_$][\w$]*)=\(0,([A-Za-z_$][\w$]*)\.L7\)\(\(0,([A-Za-z_$][\w$]*)\.WT\)\(([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\)/g)]
-    .filter(match => match[1] === host && match[6] === task)
-    .map(match => ({ read: (selector, args) => `(0,${match[2]}.L7)((0,${match[3]}.WT)(${selector},${args}))` }));
-  const getters = [...directGetters, ...memoGetters];
+  // The host binding proves the store-read form the composer uses: a hook over
+  // a memoised selector binding, `host=x.L(y.W(selector,task))`. Take both
+  // callees from that binding, not from their minified export names, so the
+  // injected bindings below read their selectors through the same form.
+  const getters = [...region.matchAll(new RegExp(
+    `(?<![\\w$.])${escape(host)}=(${ID}\\.${ID})\\((${ID}\\.${ID})\\(${ID}\\.${ID},${escape(task)}\\)\\)`, "g"))]
+    .map(match => ({ read: (selector, args) => `${match[1]}(${match[2]}(${selector},${args}))` }));
   if (getters.length !== 1) return null;
   const readStore = getters[0].read;
   const hook = source.indexOf("let{createPendingWorktree:", start);

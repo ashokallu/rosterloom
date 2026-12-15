@@ -85,7 +85,7 @@ export async function configureProjectAgents({ projectRoot, parseAgentConfig, re
   const detected = await detectInstalledAgents({ resolveExecutable, home, env });
   for (const kind of enable) {
     if (Object.hasOwn(prior, kind) && prior[kind] === 'paused')
-      throw Error(`${kind} is paused; edit agents.json to change that choice`);
+      throw Error(`${kind} is paused; edit ${path.relative(path.dirname(directory), target)} to change that choice`);
     if (!detected[kind]) throw Error(`${kind} is not installed; no choices were changed`);
   }
   // Opting in to one agent must not also opt in to other unlisted ones. They

@@ -126,19 +126,11 @@ response that completes after automatic compaction can still sound. This filter
 changes the audible outcome only; upstream notifications and pending questions
 or approvals keep their existing handling.
 
-When upstream provides its remote unread-task notification producer, remote
-task lists also retain the last observed turn identity and status for each
-task. Loading a list, discovering an old unread task, or marking the same
-completed turn unread does not create a new audible completion. The sound
-requires a known task to acquire a different completed turn, or an observed
-nonterminal turn to reach a terminal status. Missing turn identity or status
-stays silent. The existing notification settings and native notification path
-are preserved.
-
-The current upstream notification service no longer exposes that remote
-unread-task producer. In that layout, the feature can alert only for the
-turn-completion events supplied by the service; it cannot independently alert
-on a remote unread-task transition.
+The current Rspack notification service exposes no remote unread-task producer,
+so the feature alerts only for the turn-completion events the service supplies.
+It reads them through its own completed-turn subscription, which is released with
+the service. Upstream's early "Result ready" notification is left unchanged and
+does not play a task-outcome sound; the outcome sounds when the turn completes.
 
 ## What the alert is allowed to override
 

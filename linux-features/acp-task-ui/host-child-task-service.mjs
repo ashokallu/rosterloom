@@ -11088,15 +11088,26 @@ export function createAcpChildTaskHost(options = {}) {
       "refresh the agent's models and grant it again; no provider call was made",
     { code: adapter.kind === "agy" ? "agy_runtime_rollover_refused" : "runtime_rollover_refused",
       delivery: "not-dispatched", reason });
-    try {
-      const refreshed = refreshRoute
-        ? await options.refreshTrustedHostRouteForModel?.(adapter.kind, request.projectRoot ?? undefined) : null;
-      if (refreshed?.ok === false) return refuse("route-verification-failed");
-    } catch { return refuse("route-verification-failed"); }
-    const selected = grantHolds();
-    if (selected === null) return refuse("current-grant-mismatch");
-    const successor = succeedTrustedHostSelection({ selection: parent, routes: trustedHostRoutes,
-      fromRevision: selected.runtimeRevision, toRevision: readiness.runtimeRevision });
+    const refresh = refreshRoute ? options.refreshTrustedHostRouteForModel : null;
+    let selected, successor;
+    for (let attempt = 0; attempt < (typeof refresh === "function" ? 2 : 1); attempt++) {
+      let refreshed;
+      try { refreshed = await refresh?.(adapter.kind, request.projectRoot ?? undefined); }
+      catch { refreshed = { ok: false }; }
+      if (refreshed?.ok === false) {
+        // A joined probe fails when the executable changes underneath it.
+        if (attempt === 0 && refreshed.timedOut !== true) continue;
+        return refuse("route-verification-failed");
+      }
+      selected = grantHolds();
+      if (selected === null) return refuse("current-grant-mismatch");
+      successor = succeedTrustedHostSelection({ selection: parent, routes: trustedHostRoutes,
+        fromRevision: selected.runtimeRevision, toRevision: readiness.runtimeRevision });
+      // The first check may join a route probe started before the runtime
+      // changed, which leaves the route on that older runtime. Recheck once
+      // after it settles, before dispatching anything.
+      if (!["route-runtime-unchanged", "runtime-revision-mismatch"].includes(successor.reason)) break;
+    }
     if (!successor.ok) return refuse(successor.reason);
     request.trustedHostSelection = successor.selection;
     request.agentConfig = { ...request.agentConfig,
@@ -11434,14 +11445,22 @@ export function createAcpChildTaskHost(options = {}) {
       (held !== null && isTrustedHostRuntimeUpdate({ ...from, toDigest: held.runtimeDigest, toRevision: requestedRevision }));
   }
 
-  // The route is re-verified once when the installed runtime has moved past it.
-  // A failed verification registers nothing, so the retained route survives.
+  // The route is re-verified when the installed runtime has moved past it. The
+  // first check may join a probe started before that change, so an unproven or
+  // failed one is repeated once, unless it ran out of time. A failed
+  // verification registers nothing, so the retained route survives.
   async function refreshedLiveRuntimeUpdate(adapter, live, observedRevision, requestedRevision, request) {
     const proven = () => liveRuntimeUpdateProven(live, observedRevision, requestedRevision, request.trustedHostSelection);
     if (proven()) return true;
-    try { await options.refreshTrustedHostRouteForModel?.(adapter.kind, request.projectRoot ?? undefined); }
-    catch { return false; }
-    return proven();
+    if (typeof options.refreshTrustedHostRouteForModel !== "function") return false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let refreshed;
+      try { refreshed = await options.refreshTrustedHostRouteForModel(adapter.kind, request.projectRoot ?? undefined); }
+      catch { continue; }
+      if (proven()) return true;
+      if (refreshed?.timedOut === true) return false;
+    }
+    return false;
   }
 
   // Asked before a follow-up is dispatched: a refusal here leaves the live

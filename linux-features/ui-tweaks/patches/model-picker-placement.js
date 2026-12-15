@@ -38,7 +38,7 @@ const JS_IDENT = "[A-Za-z_$][\\w$]*";
 const PICKER_TRIGGER_PREFIX =
   `\\(0,(${JS_IDENT})\\.jsx\\)\\((${JS_IDENT})\\.${JS_IDENT},\\{portalContainer:${JS_IDENT},` +
   `submenuLabel:${JS_IDENT},submenuTriggerRef:${JS_IDENT},guide:${JS_IDENT},` +
-  `submenuIcon:${JS_IDENT},align:${JS_IDENT},` +
+  `align:${JS_IDENT},` +
   `alignOffset:${JS_IDENT},contentClassName:${JS_IDENT},contentRef:${JS_IDENT},` +
   `disabled:${JS_IDENT},onCloseAutoFocus:${JS_IDENT},onEscapeKeyDown:${JS_IDENT},` +
   `onOpenChange:${JS_IDENT},open:${JS_IDENT},`;
@@ -285,7 +285,7 @@ const SHARED_SIDE_MARKER = "codex-linux-model-picker-shared-side-top";
 const MEMBER_EXPR = "[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*";
 const SHARED_OWNER_PREFIX =
   `\\.${JS_IDENT},\\{submenuLabel:${MEMBER_EXPR},submenuAriaLabel:${MEMBER_EXPR},` +
-  `submenuIcon:${MEMBER_EXPR},submenuTriggerRef:${MEMBER_EXPR},guide:${MEMBER_EXPR},` +
+  `submenuTriggerRef:${MEMBER_EXPR},guide:${MEMBER_EXPR},` +
   // Official 26.1204 passes an explicit side offset after the alignment.
   `align:${MEMBER_EXPR},(?:sideOffset:${MEMBER_EXPR},)?` +
   `contentClassName:${MEMBER_EXPR},contentRef:${MEMBER_EXPR},` +

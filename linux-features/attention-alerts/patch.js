@@ -142,9 +142,9 @@ const CURRENT_AUTO_RESOLUTION_PATTERN = new RegExp(
 );
 const RSPACK_AUTO_RESOLUTION_PATTERN = new RegExp(
   `observeServerRequest\\((${IDENTIFIER})\\)\\{if\\("item/tool/requestUserInput"===\\1\\.method\\)` +
-    `\\{let (${IDENTIFIER})=(\\(0,${IDENTIFIER}\\.${IDENTIFIER}\\))\\(\\1\\.params\\.threadId\\);` +
+    `\\{let (${IDENTIFIER})=(${IDENTIFIER}\\.${IDENTIFIER})\\(\\1\\.params\\.threadId\\);` +
     `return!0===\\1\\.params\\.isBlocking\\?void this\\.removePendingRequest\\(\\2\\):void this\\.trackRequest` +
-    `\\(\\2,(\\(0,${IDENTIFIER}\\.${IDENTIFIER}\\))\\(\\1\\.id\\),"empty-user-input"\\)\\}`,
+    `\\(\\2,(${IDENTIFIER}\\.${IDENTIFIER})\\(\\1\\.id\\),"empty-user-input"\\)\\}`,
   "gu",
 );
 const HOST_AUTO_RESOLUTION_PATTERN = new RegExp(

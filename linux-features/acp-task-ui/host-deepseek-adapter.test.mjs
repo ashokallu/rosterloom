@@ -24,7 +24,7 @@ function fixture({ holdPrompt = false, wrongEcho = false, stopReason = 'end_turn
   const runtime = {
     nativeController: () => controller,
     verifyRuntime: async () => ({ eligible: true, runtimeIdentityVerified: true, sandboxConfigured: true,
-      cliVersion: '0.2.2-rc.5', runtimeDigest,
+      cliVersion: '0.3.0-rc.2', runtimeDigest,
       runtimeRevision: changed ? 'c'.repeat(64) : revision }),
     createConfinedTransport: async launchOptions => {
       launches.push(launchOptions);
@@ -520,8 +520,8 @@ test('DeepSeek catalogs preserve runtime revisions through session creation', as
     assert.deepEqual(refreshed.json.modelOptions.map(model => [model.id, model.effortOptions.map(effort => effort.id)]),
       [['deepseek-flash', ['off', 'low', 'high', 'max']], ['deepseek-v4-pro', ['off', 'low', 'high', 'max']]]);
     const ready = await adapter.readinessCheck();
-    assert.equal(ready.expectedCliVersion, '0.2.2-rc.5');
-    assert.equal(ready.installedCliVersion, '0.2.2-rc.5');
+    assert.equal(ready.expectedCliVersion, '0.3.0-rc.2');
+    assert.equal(ready.installedCliVersion, '0.3.0-rc.2');
     assert.equal(ready.modelDiscovery.source, 'acp-session-config');
     assert.equal(ready.catalogRevision, refreshed.json.catalogRevision);
     for (const modelId of ['deepseek-flash', 'deepseek-v4-pro']) {

@@ -4,7 +4,7 @@
 // conversation page bundle.
 
 const { recordStrategy } = require("../../../scripts/patches/strategy-telemetry.js");
-const { findRspackLocalToolbar, hasLocalPageAnchor, LOCAL_SUMMARY_ACTION } = require("../../../scripts/patches/lib/rspack-local-toolbar.js");
+const { findRspackLocalToolbar, hasLocalPageAnchor } = require("../../../scripts/patches/lib/rspack-local-toolbar.js");
 const { rspackModules } = require("../../../scripts/patches/lib/rspack-modules.js");
 const { PATCH_MARKER, SHARE_ANCHOR, RSPACK_SHARE_ANCHOR, MAX_PROPS_SCAN, countOccurrences } = require("./markers.js");
 const { rendererSource } = require("../renderer/source.js");
@@ -160,7 +160,7 @@ function applyAcpTaskUiPatch(source) {
   }
 
   var anchorCount = countOccurrences(source, SHARE_ANCHOR) + countOccurrences(source, RSPACK_SHARE_ANCHOR);
-  if (anchorCount === 0 && source.includes(LOCAL_SUMMARY_ACTION)) {
+  if (anchorCount === 0) {
     const patched = patchRspackTaskPanel(source);
     if (patched !== source) return patched;
   }

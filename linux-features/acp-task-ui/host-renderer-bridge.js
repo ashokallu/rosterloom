@@ -217,6 +217,30 @@ function confirmedOutputFolder(requested,echo){
 if(requested==null)return echo==null;
 return !!echo&&requested.path===echo.parentPath&&/^[0-9]+:[0-9]+$/.test(echo.parentIdentity||"");
 }
+// Prepare may refresh a selected catalog in the host. The original
+// selection supplies every field except the freshly verified revisions.
+function confirmedPreparedAgentConfigs(requested,echoed){
+if(!Array.isArray(echoed)||echoed.length!==requested.length)return {configs:null};
+var remaining=echoed.slice(), confirmed=[];
+for(var config of requested){
+var index=remaining.findIndex(function(echo){
+return echo&&echo.kind===config.kind&&echo.modelId===config.modelId&&echo.effortId===config.effortId&&
+(echo.fastMode===true)===(config.fastMode===true)&&
+(echo.targetMode||"read-only")===(config.targetMode||"read-only")&&
+(echo.accessMode||"sandboxed")===(config.accessMode||"sandboxed")&&
+(echo.toolNetworkDisabled===true)===(config.toolNetworkDisabled===true)&&
+(echo.deepSeekTeamwork===true)===(config.deepSeekTeamwork===true)&&
+confirmedWorkspace(config.workspace,echo.assignedWorkspace)&&confirmedOutputFolder(config.outputFolder,echo.outputFolder);
+});
+if(index<0)return {configs:null,kind:config.kind};
+var echo=remaining.splice(index,1)[0];
+for(var field of ["catalogRevision","runtimeRevision"]){
+if(echo[field]!==config[field]&&(typeof echo[field]!=="string"||!/^[0-9a-f]{64}$/.test(echo[field])))return {configs:null,kind:config.kind};
+}
+confirmed.push({...config,catalogRevision:echo.catalogRevision,runtimeRevision:echo.runtimeRevision});
+}
+return {configs:confirmed};
+}
 function trustedHostRequest(value){
 if(value==null)return{ok:true,value:null};
 if(typeof value!=="object"||Array.isArray(value)||Object.keys(value).some(function(key){return key!=="accessMode"&&key!=="routeId"&&key!=="sharedBrowser";})||value.accessMode!=="trusted-full-host"||typeof value.routeId!=="string"||!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value.routeId)||(value.sharedBrowser!==undefined&&typeof value.sharedBrowser!=="boolean"))return{ok:false,error:"trusted host must name one exact route and trusted-full-host"};
@@ -327,8 +351,10 @@ return preparing?request.finally(function(){
 if(--foregroundGrantRequests===0)scheduleStartupCatalogs([]);
 }):request;
 }
-function rejectUnconfirmedPreparation(intentId){
+function rejectUnconfirmedPreparation(intentId,kind){
 var message="the host did not confirm this pre-submit ACP selection";
+if(typeof kind==="string"&&/^[a-z][a-z0-9-]{0,31}$/.test(kind))
+message+=" for "+(kind==="mcode"?"MiniMax Code":kind)+". Review its selected model, effort, access and workspace.";
 if(intentId===null||intentId.length>256)return Promise.resolve(bridgeError(message));
 var abort=call("abortGrant",{intentId:intentId,reason:"pre-submit selection readback did not match"}).then(function(result){
 return result.ok&&result.json.aborted===true&&firstText(result.json.intentId)===intentId;
@@ -1719,8 +1745,9 @@ return call("prepareGrant",{conversationId:conversationId,agentKinds:agentKinds,
 if(!result.ok)return bridgeError(result.error);
 var json=result.json,intentId=firstText(json.intentId);
 if(!confirmedBrowserAgents(browserAgents,json.browserAgents))return rejectUnconfirmedPreparation(json.prepared===true?intentId:null);
-if(json.prepared!==true||intentId===null||!Number.isFinite(json.expiresAtMs)||!confirmedDiagnostics(diagnostics,json.diagnostics)||json.councilSelectionScope!==councilSelectionScope||!trustedHostConfirmed(trustedHost.value,json.trustedHost)||!trustedHostsConfirmed(trustedHosts.value,json.trustedHosts,trustedHost.value,false)||!Array.isArray(json.agentKinds)||json.agentKinds.length!==agentKinds.length||agentKinds.some(function(kind){return json.agentKinds.indexOf(kind)===-1;})||!Array.isArray(json.agentConfigs)||json.agentConfigs.length!==agentConfigs.length||agentConfigs.some(function(config){return !json.agentConfigs.some(function(echo){return echo.kind===config.kind&&echo.modelId===config.modelId&&echo.effortId===config.effortId&&(echo.fastMode===true)===(config.fastMode===true)&&echo.catalogRevision===config.catalogRevision&&echo.runtimeRevision===config.runtimeRevision&&(echo.targetMode||"read-only")===(config.targetMode||"read-only")&&(echo.accessMode||"sandboxed")===(config.accessMode||"sandboxed")&&(echo.toolNetworkDisabled===true)===(config.toolNetworkDisabled===true)&&(echo.deepSeekTeamwork===true)===(config.deepSeekTeamwork===true)&&confirmedWorkspace(config.workspace,echo.assignedWorkspace)&&confirmedOutputFolder(config.outputFolder,echo.outputFolder);});})||JSON.stringify(json.selectionGroups||[])!==JSON.stringify(selectionGroups))return rejectUnconfirmedPreparation(json.prepared===true?intentId:null);
-return{prepared:true,intentId:intentId,expiresAtMs:json.expiresAtMs,agentKinds:agentKinds.slice(),agentConfigs:agentConfigs.slice(),selectionGroups:selectionGroups.slice(),diagnostics:diagnostics.slice(),browserAgents:browserAgents.slice(),councilSelectionScope:councilSelectionScope,trustedHosts:trustedHosts.value.slice(),trustedHost:trustedHost.value===null?null:{accessMode:"trusted-full-host",routeId:json.trustedHost.routeId,agentKind:json.trustedHost.agentKind,modelId:json.trustedHost.modelId,effortId:json.trustedHost.effortId,launchState:json.trustedHost.launchState,launchReason:firstText(json.trustedHost.launchReason)}};
+var preparedSelection=confirmedPreparedAgentConfigs(agentConfigs,json.agentConfigs);
+if(json.prepared!==true||intentId===null||!Number.isFinite(json.expiresAtMs)||!confirmedDiagnostics(diagnostics,json.diagnostics)||json.councilSelectionScope!==councilSelectionScope||!trustedHostConfirmed(trustedHost.value,json.trustedHost)||!trustedHostsConfirmed(trustedHosts.value,json.trustedHosts,trustedHost.value,false)||!Array.isArray(json.agentKinds)||json.agentKinds.length!==agentKinds.length||agentKinds.some(function(kind){return json.agentKinds.indexOf(kind)===-1;})||preparedSelection.configs===null||JSON.stringify(json.selectionGroups||[])!==JSON.stringify(selectionGroups))return rejectUnconfirmedPreparation(json.prepared===true?intentId:null,preparedSelection.kind);
+return{prepared:true,intentId:intentId,expiresAtMs:json.expiresAtMs,agentKinds:agentKinds.slice(),agentConfigs:preparedSelection.configs,selectionGroups:selectionGroups.slice(),diagnostics:diagnostics.slice(),browserAgents:browserAgents.slice(),councilSelectionScope:councilSelectionScope,trustedHosts:trustedHosts.value.slice(),trustedHost:trustedHost.value===null?null:{accessMode:"trusted-full-host",routeId:json.trustedHost.routeId,agentKind:json.trustedHost.agentKind,modelId:json.trustedHost.modelId,effortId:json.trustedHost.effortId,launchState:json.trustedHost.launchState,launchReason:firstText(json.trustedHost.launchReason)}};
 });
 },
 abortGrant:function(payload){

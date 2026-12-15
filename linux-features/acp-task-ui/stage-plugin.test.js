@@ -58,6 +58,10 @@ test("staged ACP plugin initializes and checks a council without a repository ch
   const initializedCouncil = path.join(project, ".codex-council");
   const readCouncilFile = (file) => fs.readFileSync(path.join(initializedCouncil, file), "utf8");
   for (const role of ["orchestrator", ...roles]) assert.ok(readCouncilFile(`roles/${role}.md`).trim());
+  const reuseRule = "Reuse an open compatible session for another assignment to the same role and tuple.";
+  assert.ok(readCouncilFile("roles/orchestrator.md").replace(/\s+/g, " ").includes(reuseRule));
+  const pairedWorkflow = readCouncilFile("roles/references/paired-role-workflow.md").replace(/\s+/g, " ");
+  assert.ok(pairedWorkflow.includes("get explicit owner authorization before replacing it"));
   assert.ok(readCouncilFile("config/config.jsonc").trim());
   assert.ok(readCouncilFile("config/agents.json").trim());
   assert.ok(readCouncilFile("README.md").includes("](roles/references/paired-role-workflow.md)"));
@@ -128,6 +132,8 @@ test("staged ACP plugin initializes and checks a council without a repository ch
       'An omitted `target_mode` on a follow-up infers the child\'s immutable retained mode',
       'Use the host\'s supported steering or queueing for a busy child']],
     ['briefs/orchestrator.md', ['Main owns access to shared browsers',
+      reuseRule,
+      'refresh each clean retained checkout to the new revision and dispatch those follow-ups in parallel',
       'Playwright checks when an ACP member lacks the required tools',
       'returns screenshots, console errors and observed results to the accountable author',
       'Assess reviewer coverage, misses, false positives and calibration as well',

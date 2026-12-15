@@ -931,7 +931,7 @@ function preserveWorkbenchTerminalAttachment(managerBody) {
   const matches = uniqueMatches(managerBody, new RegExp(
     `(?<prefix>addSessionForConversation\\((?<key>${RSPACK_IDENT}),(?<id>${RSPACK_IDENT})=this\\.makeId\\(\\),(?<options>${RSPACK_IDENT})\\)\\{return this\\.setSessionMapping\\(\\k<id>,\\k<key>,\\k<options>\\),)` +
     `(?<guard>this\\.startedSessionIds\\.has\\(\\k<id>\\)\\|\\|\\()?` +
-    `(?<reset>this\\.attachedSessionIds\\.delete\\(\\k<id>\\),this\\.alternateScreenModeBySessionId\\.delete\\(\\k<id>\\),this\\.pendingDecPrivateModeSequenceBySessionId\\.delete\\(\\k<id>\\))` +
+    `(?<reset>this\\.attachedSessionIds\\.delete\\(\\k<id>\\),this\\.screens\\.delete\\(\\k<id>\\))` +
     `(?<close>\\))?,\\k<id>\\}`, "g"));
   if (matches.length !== 1) return null;
   const { prefix, guard, reset, close, id } = matches[0].groups;
@@ -959,7 +959,7 @@ function patchWorkbenchTerminalModules(managerBody, workbenchBody, managerRef) {
   const deleteMapping = uniqueMatches(managerBody,
     new RegExp(`deleteSessionMapping\\((${RSPACK_IDENT}),${RSPACK_IDENT}\\)\\{`, "g"));
   const route = uniqueMatches(workbenchBody, new RegExp(
-    `case["\\x60]local-thread["\\x60]:\\{[^;]{0,700};return\\{conversationId:\\(0,${RSPACK_IDENT}\\.${RSPACK_IDENT}\\)\\((?<scope>${RSPACK_IDENT}),\\k<scope>\\.value\\.conversationId\\),`, "g"));
+    `case["\\x60]local-thread["\\x60]:\\{[^;]{0,700};return\\{conversationId:${RSPACK_IDENT}\\.${RSPACK_IDENT}\\((?<scope>${RSPACK_IDENT}),\\k<scope>\\.value\\.conversationId\\),`, "g"));
   const claim = uniqueMatches(workbenchBody, new RegExp(
     `${escapeRegExp(managerRef)}\\.claimPreloadedSessionForConversation\\((?<target>${RSPACK_IDENT})\\.conversationId,(?<id>${RSPACK_IDENT})\\)`, "g"));
   if (countOccurrences(managerBody, sessionMap) !== 1 || setMapping.length !== 1 ||
@@ -1023,6 +1023,39 @@ function rspackReverseWriteProved(body, { scope, reverse, client, server }) {
   return invocation.test(body.slice(close));
 }
 
+// The manager keeps the last 16e3 characters of each session and derives the
+// screen state from the output on either side of that cut. Every one of those
+// literals must move to the larger capacity together, or the retained buffer and
+// the screen state would describe different ranges. Match each owner exactly and
+// return how many literals they hold; a missing or repeated owner returns null.
+function snapshotCapacityLiteralCount(body) {
+  const id = RSPACK_IDENT;
+  const limit = `(?:16e3|${TERMINAL_SNAPSHOT_CAPACITY}(?:\\/\\*${SNAPSHOT_CAPACITY_MARKER}\\*\\/)?)`;
+  const owners = [
+    // Screen state for a whole buffer: before the cut, then after it.
+    [`let (${id})=(${id})\\(\\{\\},(${id})\\.slice\\(0,-${limit}\\)\\),${id}=\\2\\(\\1,\\3\\.slice\\(-${limit}\\)\\);`, 2],
+    // The retained tail.
+    [`function ${id}\\((${id})\\)\\{if\\(\\1\\.length<=${limit}\\)return \\1;let ${id}=\\1\\.slice\\(-${limit}\\);`, 2],
+    // Append: clear offsets shift by exactly the characters that fall off.
+    [`(${id})=Math\\.min\\(${limit},${id}\\.buffer\\.length\\+\\(${id}\\?\\.length\\?\\?0\\)\\),${id}=this\\.sessionScreens\\(${id}\\),` +
+      `(${id})=Math\\.max\\(0,\\1\\+${id}\\.length-${limit}\\);if\\(\\2>0&&this\\.shiftClearOffsets\\(`, 2],
+    // Append: output that replaces the whole tail.
+    [`(${id})\\.length>=${limit}\\)\\{let ${id}=${id}\\(\\1\\);(${id})\\.start=${id}\\(\\2\\.end,\\1\\.slice\\(0,-${limit}\\)\\)`, 2],
+    // Append: pending output is folded in once it could fill the tail.
+    [`\\((${id})\\.length>=${limit}\\|\\|\\1\\.chunks\\.length>=64\\)&&this\\.readSessionSnapshot\\(`, 1],
+    // Read: fold pending output into the tail.
+    [`(${id})\\.start=${id}\\(\\1\\.start,(${id})\\.slice\\(0,-${limit}\\)\\);let ${id}=\\{\\.\\.\\.${id},buffer:${id}\\(\\2\\),truncated:\\2\\.length>${limit}\\}`, 2],
+    // Replace: a restored buffer.
+    [`truncated:${id}\\.length>${limit}\\}\\),this\\.notifySessionSnapshotListeners\\(`, 1],
+  ];
+  let literals = 0;
+  for (const [pattern, held] of owners) {
+    if (uniqueMatches(body, new RegExp(pattern, "g")).length !== 1) return null;
+    literals += held;
+  }
+  return literals;
+}
+
 function applyMultiTerminalRspackAssets(extractedDir) {
   const { findMainProcessChunks, listWebviewScriptAssets } = require("../../scripts/patches/lib/assets.js");
   const { javascriptSourceParses } = require("../../scripts/patches/lib/javascript-syntax.js");
@@ -1056,7 +1089,7 @@ function applyMultiTerminalRspackAssets(extractedDir) {
   const initialRef = `${initialAlias}.${terminalExports.schemaExport}`;
   const casePattern = new RegExp(
     `case (?<toolNameVar>${RSPACK_IDENT}\\.${RSPACK_IDENT}):\\{(?:var ${RSPACK_IDENT}(?:,${RSPACK_IDENT})*;)?` +
-    `let (?<conversationVar>${RSPACK_IDENT})=(?<normalizeFn>\\(0,${RSPACK_IDENT}\\.${RSPACK_IDENT}\\))` +
+    `let (?<conversationVar>${RSPACK_IDENT})=(?<normalizeFn>${RSPACK_IDENT}\\.${RSPACK_IDENT})` +
     `\\((?<threadVar>${RSPACK_IDENT})\\);(?<resultVar>${RSPACK_IDENT})=await \\(` +
     `${RSPACK_IDENT}=(?<callVar>${RSPACK_IDENT})\\.arguments,${RSPACK_IDENT}=(?<scopeVar>${RSPACK_IDENT})\\.get` +
     `\\((?<mappingVar>${RSPACK_IDENT}\\.${RSPACK_IDENT}),\\k<conversationVar>\\)\\?\\?\\k<conversationVar>,`, "g");
@@ -1152,15 +1185,8 @@ function applyMultiTerminalRspackAssets(extractedDir) {
   const allow = uniqueMatches(execution.body, /([A-Za-z_$][\w$]*)=new Set\(\[([^\]]{0,8000})\]\)/g)
     .filter(match => match[2].split(",").includes(terminalRef));
   if (eager.length !== 1 || allow.length !== 1) return fail("Rspack terminal allowlists unavailable");
-  const capacityLiteral = `(?:16e3|${TERMINAL_SNAPSHOT_CAPACITY})`;
-  const bufferedClearOffsets = new RegExp(String.raw`Math\.max\(0,Math\.min\(${capacityLiteral},[\w$]+\.buffer\.length\+\([\w$]+\?\.length\?\?0\)\)\+[\w$]+\.length-${capacityLiteral}\);if\([\w$]+>0&&this\.shiftClearOffsets\(`);
-  const replacedSnapshot = new RegExp(String.raw`truncated:[\w$]+\.length>${capacityLiteral}\}\),this\.notifySessionSnapshotListeners\(`);
-  // 26.1201 reads pending output through `let r=n.length>=16e3?"":t.buffer`, a
-  // copied-output threshold that the replaceAll below also rewrites. Count it
-  // only when that exact shape is present, so any other extra literal still fails closed.
-  const pendingReadCapacity = new RegExp(String.raw`let [\w$]+=[\w$]+\.length>=${capacityLiteral}\?"":[\w$]+\.buffer,`).test(manager.body);
-  const capacityCount = (bufferedClearOffsets.test(manager.body) && replacedSnapshot.test(manager.body) ? 8 : 5) +
-    (pendingReadCapacity ? 1 : 0);
+  const capacityCount = snapshotCapacityLiteralCount(manager.body);
+  if (capacityCount === null) return fail("Rspack terminal snapshot capacity changed");
   const marked = [initial.body.includes(PATCH_MARKER), execution.body.includes(PATCH_MARKER),
     manager.body.includes(SNAPSHOT_CAPACITY_MARKER)];
   if (marked.every(Boolean)) {

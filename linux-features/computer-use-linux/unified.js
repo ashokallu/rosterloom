@@ -165,7 +165,7 @@ function lifecycleContract(source, builder, callOwner) {
   if (ownerParams.length !== 2) throw drift("expected one app-server host owner");
   // The verified plugin root is derived from the installed plugin metadata.
   const derivations = [...source.matchAll(new RegExp(
-    `(?<rootVar>${ID})=\\(0,${ID}\\.${ID}\\)\\(\\{codexHome:(?<codexHome>${ID})\\.codexHome,` +
+    `(?<rootVar>${ID})=${ID}\\.${ID}\\(\\{codexHome:(?<codexHome>${ID})\\.codexHome,` +
     `localVersion:(?<plugin>${ID})\\.plugin\\.localVersion,marketplaceName:\\k<plugin>\\.marketplace\\.name,` +
     `pluginName:\\k<plugin>\\.plugin\\.name\\}\\)`, "g"))];
   if (derivations.length !== 1) {

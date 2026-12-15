@@ -265,6 +265,43 @@ test("MiniMax Code usage appears and checks only when enabled for the project", 
   assert.deepEqual(calls, ["mcode"]);
 });
 
+test("MiniMax Code shows reset countdowns and only the account fields that validate", async () => {
+  const at = ms => new Date(Date.now() + ms).toISOString();
+  const minute = 60_000, hour = 60 * minute, day = 24 * hour;
+  const show = async (resetsAt, account) => {
+    const f = fixture({ approvalBridge: {
+      agentStates: { mcode: "enabled" },
+      checkProviderUsage: async () => ({ ok: true, json: { limits: [{ label: "Weekly", usedPercent: 25, resetsAt }], account } }),
+    } });
+    f.summaryOf(f.disclosure()).click();
+    f.flushToggles();
+    await f.settle();
+    const card = () => find(f.mount, item => item.getAttribute?.("data-acp-provider-usage-row") === "mcode");
+    find(card(), item => item.getAttribute?.("aria-label") === "Check MiniMax Code usage limits now").click();
+    await f.settle();
+    return { text: card().textContent,
+      account: find(card(), item => item.getAttribute?.("data-acp-quota-plan") != null)?.textContent ?? null };
+  };
+  // Half a minute of slack keeps the rounded-up label stable while the test runs.
+  for (const [left, label] of [[2 * hour + 13.5 * minute, "in 2h 14m"], [3 * day + 4 * hour - minute / 2, "in 3d 4h"],
+    [minute / 2, "in 1m"]]) {
+    const { text, account } = await show(at(left), null);
+    assert.match(text, /Resets /);
+    assert.ok(text.includes(label));
+    assert.equal(account, null);
+  }
+  const past = await show(at(-hour), { plan: "Plus", expiresAt: at(30 * day), credits: "123456789012345.5" });
+  assert.match(past.text, /Reset pending/);
+  assert.doesNotMatch(past.text, /Resets /);
+  assert.match(past.account, /^Plan Plus · Expires .+ · Credits 123456789012345\.5$/);
+  const partial = await show(null, { plan: null, expiresAt: at(-day), credits: "12,34" });
+  assert.doesNotMatch(partial.text, /Reset/);
+  assert.match(partial.account, /^Expired [^·]+$/);
+  const unreadable = await show("soon", { plan: " ", expiresAt: "soon", credits: 12 });
+  assert.doesNotMatch(unreadable.text, /Reset|Invalid/);
+  assert.equal(unreadable.account, null);
+});
+
 test("round-plan approval is visible without project council roles", async () => {
   for (const projectRoot of [null, "/proj"]) {
     const f = fixture({

@@ -32,8 +32,8 @@ alone stages the same composed CLI and preserves the upstream rollback copy;
 both together stage identical bytes. Update-builder carries both patch inputs
 and the verified candidate even when only this feature is selected.
 
-The current staging pair is signed stable `26.1209.41427` with official CLI
-`0.177.4` and a composed candidate built from `0.177.3`. Both policies share the
+The current staging pair is signed stable `26.1212.32238` with official CLI
+`0.178.0-alpha.5` and a composed candidate built from `0.177.3`. Both policies share the
 real provider-free [native compatibility check](../structured-user-decisions/README.md)
 and exact upstream rollback guard. That check does not establish installed
 skill discovery or rendered user-decision acceptance.

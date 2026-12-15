@@ -1,9 +1,13 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const { applyRoutingPatch, applyReasoningPatch, descriptors } = require("./patch.js");
+const { applyMainRoutingPatch } = require("./main-patch.js");
 const { createDesktopProviderRuntime } = require("./runtime.js");
 const { createDesktopAppsControl } = require("./apps-control.js");
 const { SESSION_CACHE_PROVIDERS } = require("./session-cache-profiles.js");
@@ -17,8 +21,8 @@ const source = 'export const __rspack_esm_id=1;export const __webpack_modules__=
   'B(e,t,n){var iH=n("prefs");class Prewarm{constructor(host){this.params={hostId:host,prewarmedThreadManager:{getPrewarmedThreadPromise:()=>Promise.resolve({response:"upstream"}),prewarmCloudThread:()=>Promise.resolve("upstream")}}}getRequestedThreadHistoryMode(){return "default"}' +
   'async prewarmConversation(e,t,r){let s=async()=>({...e,personality:await r()}),i="local"===this.params.hostId&&"project"===e.workspaceKind?s:await s(),a=this.getRequestedThreadHistoryMode("default"),o=this.params.prewarmedThreadManager,l=o.getPrewarmedThreadPromise(e.cwd,a);if(null!=l)return(await l)?.response??null;return null}' +
   'prewarmCloudConversation(e,t,r){let s=this.getRequestedThreadHistoryMode("default");return this.params.prewarmedThreadManager.prewarmCloudThread(e.cwd,s,r,t)}}' +
-  'function preferences(e){let i=null;function noop(){}return {async writeServiceTier(t,a){let s=i,o=(async()=>(await s?.catch(()=>void 0),noop(),e.sendRequest("config/batchWrite",{edits:[{keyPath:null==a?"service_tier":`profiles.${a}.service_tier`,value:t??"default",mergeStrategy:"upsert"}],filePath:null,expectedVersion:null,reloadUserConfig:!0})))();i=o;try{return await o}finally{i===o&&(i=null,noop())}},writeModel:(t,n,r)=>e.sendRequest("config/batchWrite",(0,iH.pd)(t,n,r))}}n.d(t,{Prewarm:()=>Prewarm,preferences:()=>preferences})},' +
-  'C(e,t,n){var A=n("apps"),S=n("wrapper");async function home(e){if(A.appServices?.executionPaths!=null)return(0,S.P)(A.appServices.executionPaths.readCodexHome(e));throw Error("Execution paths are unavailable")}n.d(t,{home:()=>home})}};';
+  'function preferences(e){let i=null;function noop(){}return {async writeServiceTier(t,a){let s=i,o=(async()=>(await s?.catch(()=>void 0),noop(),e.sendRequest("config/batchWrite",{edits:[{keyPath:null==a?"service_tier":`profiles.${a}.service_tier`,value:t??"default",mergeStrategy:"upsert"}],filePath:null,expectedVersion:null,reloadUserConfig:!0})))();i=o;try{return await o}finally{i===o&&(i=null,noop())}},writeModel:(t,n,r)=>e.sendRequest("config/batchWrite",iH.pd(t,n,r))}}n.d(t,{Prewarm:()=>Prewarm,preferences:()=>preferences})},' +
+  'C(e,t,n){var A=n("apps"),S=n("wrapper");async function home(e){if(A.appServices?.executionPaths!=null)return S.P(A.appServices.executionPaths.readCodexHome(e));throw Error("Execution paths are unavailable")}n.d(t,{home:()=>home})}};';
 
 test("rspack routing preserves local and remote request and preference behavior", async () => {
   const patched = applyRoutingPatch(source);
@@ -132,6 +136,57 @@ test("rspack reasoning uses visible provider content for both projection and vis
   assert.equal(exports.project(item, turn, { fits: value => { checked = value; return true; } }, -1, 0)[0], "thinking");
   assert.equal(checked[0], "thinking");
   assert.equal(exports.visible(item, { conversationTurn: turn }), true);
+});
+
+test("rspack reasoning covers the current projection renderer and visibility tail", () => {
+  const source = 'export const __webpack_modules__={R(e,t,n){var Q=n("formatter");' +
+    'let project=function(ctx,item,pos){let{items:list,options:{projectionBudget:budget},stream:{liveTailIndex:latest}}=ctx;' +
+    'switch(item.type){case"reasoning":{let{index:at}=pos;if(budget?.fits(item.summary)===!1)return;let parts=Q.W(item.summary);return parts}}};' +
+    'let visible=function(item,{conversationTurn:turn,isBackgroundSubagentsEnabled:background}){var kind;return "reasoning"===(kind=item).type?Q.W(kind.summary).length>0:!1};' +
+    'n.d(t,{project:()=>project,visible:()=>visible})}};';
+  const patched = applyReasoningPatch(source);
+  assert.notEqual(patched, source);
+  assert.equal(applyReasoningPatch(patched), patched);
+  const context = { window: { codexLinuxDesktopProviderRuntimeV1: { reasoningParts: item => item.content ?? item.summary } } };
+  vm.runInNewContext(patched.replaceAll("export const", "const") + ';globalThis.modules=__webpack_modules__;', context);
+  const exports = {}, requireModule = () => ({ W: value => value });
+  requireModule.d = (target, entries) => Object.entries(entries).forEach(([key, get]) => Object.defineProperty(target, key, { get }));
+  context.modules.R({}, exports, requireModule);
+  const item = { type: "reasoning", summary: [], content: ["thinking"] }, turn = { status: "completed" };
+  const state = { items: [], options: {}, stream: { liveTailIndex: -1 }, turn };
+  assert.equal(exports.project(state, item, { index: 0 })[0], "thinking");
+  assert.equal(exports.visible(item, { conversationTurn: turn }), true);
+});
+
+const signedApp = process.env.CODEX_SIGNED_EXTRACTED_APP;
+test("signed provider owners patch once, idempotently, and still parse", { skip: !signedApp }, () => {
+  const patched = new Map();
+  const check = (name, apply, before) => {
+    const after = apply(before);
+    assert.notEqual(after, before, name);
+    assert.equal(apply(after), after, name);
+    patched.set(name, after);
+  };
+  const assets = path.join(signedApp, "webview", "assets", "async");
+  const names = fs.readdirSync(assets);
+  const read = name => patched.get(name) ?? fs.readFileSync(path.join(assets, name), "utf8");
+  for (const id of ["desktop-provider-routing", "desktop-provider-reasoning", "desktop-provider-picker-default"]) {
+    const descriptor = descriptors.find(candidate => candidate.id === id);
+    const owners = names.filter(name => descriptor.pattern.test(name) && descriptor.assetMatch(read(name)));
+    assert.equal(owners.length, 1, id);
+    check(owners[0], descriptor.apply, read(owners[0]));
+  }
+  const build = path.join(signedApp, ".vite", "build");
+  const hosts = fs.readdirSync(build).filter(name => name.endsWith(".js"))
+    .map(name => ({ name, source: fs.readFileSync(path.join(build, name), "utf8") }))
+    .filter(({ source }) => source.includes("prewarmConversation") && applyMainRoutingPatch(source) !== source);
+  assert.equal(hosts.length, 1);
+  check(hosts[0].name, applyMainRoutingPatch, hosts[0].source);
+  for (const [name, content] of patched) {
+    const args = name.startsWith("app-server-host") ? ["--check"] : ["--input-type=module", "--check"];
+    const result = spawnSync(process.execPath, args, { input: content, stdio: ["pipe", "ignore", "ignore"] });
+    assert.equal(result.status, 0, `${name} must remain parseable`);
+  }
 });
 
 // The header menu entry the owner reads: its action text and its note.

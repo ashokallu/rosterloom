@@ -15,7 +15,7 @@ const { drainStrategies } = require("../../scripts/patches/strategy-telemetry.js
 // expression, anchored by semantics rather than the chunk filename or minified
 // aliases. The current signed package uses inlineFixture below instead; this
 // shape stays covered because the patch keeps both anchors fail-closed.
-const fixture = 'function xO(e,{hasFollowingFinalAnswer:t=!1,isTurnInProgress:turn=!1,keepMcpAppEntriesPersistent:s=!1,mcpServerStatuses:a,renderMcpApps:render=!0}={}){let r=[],o=[],l=[],c=[],d=null;for(let m of e){l.push(m),function({unit:e,hasFollowingFinalAnswer:t,keepMcpAppEntriesPersistent:n,mcpServerStatuses:s,renderMcpApps:r}){if("standalone"!==e.kind)return!1;let i=e.item.item;return"user-input-response"===i.type?!i.completed:!!("mcp-tool-call"===i.type&&(0,g.o)(i))||("assistant-message"===i.type?(0,p.Yr)(i):!!("dynamic-tool-call"===i.type&&(0,h.Q1)(i)||n&&r&&"mcp-tool-call"===i.type&&function({item:e,mcpServerStatuses:t}){return e.interactive}({item:i,mcpServerStatuses:s}))||"user-message"===i.type&&("pending"===i.steeringStatus||!0===i.followsInterruptedFinalAnswer||"accepted"===i.steeringStatus&&null==i.questionReplies&&null==i.codexDelegation&&!i.isToolOutput&&!i.isHistoricalSteering||!0===i.wasInHistoryPreview||"not-sent"===i.deliveryStatus||!0===i.hookFeedback||!t))}({unit:m,hasFollowingFinalAnswer:t,keepMcpAppEntriesPersistent:s,mcpServerStatuses:a,renderMcpApps:render})?r.push(m):o.push(m)}return{collapsibleUnits:o,expandedUnits:l,persistentUnits:r,preToggleUnits:c,workedForItem:d}}';
+const fixture = 'function xO(e,{hasFollowingFinalAnswer:t=!1,isTurnInProgress:turn=!1,keepMcpAppEntriesPersistent:s=!1,mcpServerStatuses:a,renderMcpApps:render=!0}={}){let r=[],o=[],l=[],c=[],d=null;for(let m of e){l.push(m),function({unit:e,hasFollowingFinalAnswer:t,keepMcpAppEntriesPersistent:n,mcpServerStatuses:s,renderMcpApps:r}){if("standalone"!==e.kind)return!1;let i=e.item.item;return"user-input-response"===i.type?!i.completed:!!("mcp-tool-call"===i.type&&g.o(i))||("assistant-message"===i.type?p.Yr(i):!!("dynamic-tool-call"===i.type&&h.Q1(i)||n&&r&&"mcp-tool-call"===i.type&&function({item:e,mcpServerStatuses:t}){return e.interactive}({item:i,mcpServerStatuses:s}))||"user-message"===i.type&&("pending"===i.steeringStatus||!0===i.followsInterruptedFinalAnswer||"accepted"===i.steeringStatus&&null==i.questionReplies&&null==i.codexDelegation&&!i.isToolOutput&&!i.isHistoricalSteering||!0===i.wasInHistoryPreview||"not-sent"===i.deliveryStatus||!0===i.hookFeedback||!t))}({unit:m,hasFollowingFinalAnswer:t,keepMcpAppEntriesPersistent:s,mcpServerStatuses:a,renderMcpApps:render})?r.push(m):o.push(m)}return{collapsibleUnits:o,expandedUnits:l,persistentUnits:r,preToggleUnits:c,workedForItem:d}}';
 function partition(source, units, options) {
   return vm.runInNewContext(source + ";xO", { g: { o: item => item.persist }, p: { Yr: item => item.final }, h: { Q1: item => item.interactive } })(units, options);
 }
@@ -25,7 +25,7 @@ const ids = units => Array.from(units, unit => unit.item.item.id);
 // Current signed package: the classification is inlined into the partition
 // loop and no classifier function exists. This is the real partition function
 // from the signed webview chunk, with only the function name added.
-const inlineFixture = "function xP(e,{hasFollowingFinalAnswer:t=!1,isTurnInProgress:n=!1,keepMcpAppEntriesPersistent:l=!1,mcpServerStatuses:a,renderMcpApps:i=!1}={}){let s=[],r=[],o=[],c=[],d=null,u={keepMcpAppEntriesPersistent:l,mcpServerStatuses:a,renderMcpApps:i,isPersistentDynamicTool:x.Q1},m=t?e.length:e.findLastIndex(h.HC);for(let[t,l]of e.entries()){var p,f;if(\"standalone\"===l.kind&&\"worked-for\"===l.item.item.type){d=l.item.item;continue}if(\"standalone\"===l.kind&&\"realtime-transcript\"===l.item.item.type){0===r.length?c.push(l):(r.push(l),o.push(l));continue}r.push(l),n&&m>=0&&t>m||\"standalone\"===l.kind&&((0,h.Gx)(l.item.item,u)||(p=l.item.item,f=t<m,\"assistant-message\"===p.type?(0,g.Yr)(p):\"user-message\"===p.type&&(\"pending\"===p.steeringStatus||!0===p.followsInterruptedFinalAnswer||\"accepted\"===p.steeringStatus&&null==p.questionReplies&&null==p.codexDelegation&&!p.isToolOutput||!0===p.wasInHistoryPreview||\"not-sent\"===p.deliveryStatus||!0===p.hookFeedback||!f)))?o.push(l):s.push(l)}return{collapsibleUnits:s,expandedUnits:r,persistentUnits:o,preToggleUnits:c,workedForItem:d}}";
+const inlineFixture = "function xP(e,{hasFollowingFinalAnswer:t=!1,isTurnInProgress:n=!1,keepMcpAppEntriesPersistent:l=!1,mcpServerStatuses:a,renderMcpApps:i=!1}={}){let s=[],r=[],o=[],c=[],d=null,u={keepMcpAppEntriesPersistent:l,mcpServerStatuses:a,renderMcpApps:i,isPersistentDynamicTool:x.Q1},m=t?e.length:e.findLastIndex(h.HC);for(let[t,l]of e.entries()){var p,f;if(\"standalone\"===l.kind&&\"worked-for\"===l.item.item.type){d=l.item.item;continue}if(\"standalone\"===l.kind&&\"realtime-transcript\"===l.item.item.type){0===r.length?c.push(l):(r.push(l),o.push(l));continue}r.push(l),n&&m>=0&&t>m||\"standalone\"===l.kind&&(h.Gx(l.item.item,u)||(p=l.item.item,f=t<m,\"assistant-message\"===p.type?g.Yr(p):\"user-message\"===p.type&&(\"pending\"===p.steeringStatus||!0===p.followsInterruptedFinalAnswer||\"accepted\"===p.steeringStatus&&null==p.questionReplies&&null==p.codexDelegation&&!p.isToolOutput||!0===p.wasInHistoryPreview||\"not-sent\"===p.deliveryStatus||!0===p.hookFeedback||!f)))?o.push(l):s.push(l)}return{collapsibleUnits:s,expandedUnits:r,persistentUnits:o,preToggleUnits:c,workedForItem:d}}";
 const inlineContext = {
   h: { Gx: (item, options) => options.isPersistentDynamicTool(item), HC: () => false },
   g: { Yr: item => item.final === true },
@@ -67,6 +67,25 @@ test("missing, duplicate, mixed and changed classifiers remain byte-identical wi
     assert.equal(result.warnings.length,1);
     assert.match(result.warnings[0],/Disable authored-message-visibility and rebuild/);
     assert.deepEqual(drainStrategies(), [{group:"persistent-messages",strategy:"none"}]);
+  }
+});
+
+test("composes with reasoning-visibility at the shared partition loop in either order", () => {
+  const reasoning = require("../reasoning-visibility/patch.js").descriptors.find(({ id }) => id === "persistent");
+  const results = [source => reasoning.apply(apply(source)), source => apply(reasoning.apply(source))]
+    .map(compose => captureWarnings(() => compose(inlineFixture)));
+  const units = [unit("assistant-message","c"),unit("reasoning","r"),unit("exec","tool"),unit("user-message","u")];
+  for (const { value, warnings } of results) {
+    assert.deepEqual(warnings, []);
+    assert.equal(value, results[0].value);
+    for (const [on, visible] of [[true, ["c","r","u"]], [false, ["c","u"]]]) {
+      const context = { ...inlineContext, codexLinuxReasoningVisibilityEnabled: () => on };
+      const body = value.slice(value.indexOf("function xP("));
+      const result = vm.runInNewContext(body + ";xP", context)(units, {hasFollowingFinalAnswer:true});
+      assert.deepEqual(ids(result.persistentUnits), visible);
+    }
+    assert.equal(apply(value), value);
+    assert.equal(reasoning.apply(value), value);
   }
 });
 

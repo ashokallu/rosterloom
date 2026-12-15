@@ -386,13 +386,27 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-rebind-status=warning]{color:light-dark(#92400e,#fbbf24)}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind] output:empty{display:none}";
   }
-  var COUNCIL_CONFIG_COMMAND = "/opt/rosterloom/resources/cua_node/bin/node " +
-    "/opt/rosterloom/resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-config.mjs";
-  var COUNCIL_ACP_COMMAND = "/opt/rosterloom/.codex-linux/features/acp-task-ui/acp/codex-desktop-acp";
+  // Nothing tells the renderer where this app is installed, and both apps can
+  // be installed at once. Commands take the root from a variable the owner
+  // sets, and stop while it is unset rather than run another install.
+  function appRootPath(relative) { return '"${app_root:?}/' + relative + '"'; }
+  var APP_ROOT_ASSIGNMENTS = [["Rosterloom", "app_root=/opt/rosterloom", "rosterloom"],
+    ["ChatGPT Community", "app_root=/opt/rosterloom", "community"]];
+  var APP_ROOT_NOTE = "Set app_root once in each new terminal, for the app you are using now: " +
+    "app_root=/opt/rosterloom for Rosterloom, or app_root=/opt/rosterloom only if this is ChatGPT Community. " +
+    "Both can be installed, so do not choose by which folder exists.";
+  var ACP_SKILL_PATH = "resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/";
+  var ACP_INSTALL_GUIDE_PATH = ACP_SKILL_PATH + "briefs/ACP-INSTALL.md";
+  var COUNCIL_CONFIG_COMMAND = appRootPath("resources/cua_node/bin/node") + " " +
+    appRootPath(ACP_SKILL_PATH + "scripts/council-config.mjs");
+  var COUNCIL_ACP_COMMAND = appRootPath(".codex-linux/features/acp-task-ui/acp/codex-desktop-acp");
   var COUNCIL_INIT_COMMAND = COUNCIL_CONFIG_COMMAND + ' --init "$PWD"';
-  var ACP_INSTALL_GUIDE_PATH = "/opt/rosterloom/resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/briefs/ACP-INSTALL.md";
-  var ACP_SETUP_PROMPT = "Set up ACP agents on this system for the first time. Follow the packaged install guide at " + ACP_INSTALL_GUIDE_PATH + ". " +
-    "If this app is installed elsewhere, find the same guide under its app root and replace /opt/rosterloom in the guide's commands with that root. " +
+  var ACP_INSTALL_GUIDE_COMMAND = "less " + appRootPath(ACP_INSTALL_GUIDE_PATH);
+  var ACP_APP_ROOT_PROMPT = "The app root is that of the app running this chat: /opt/rosterloom for Rosterloom, " +
+    "or /opt/rosterloom only if this chat is in ChatGPT Community. Both can be installed, so do not choose by which folder exists. ";
+  var ACP_SETUP_PROMPT = "Set up ACP agents on this system for the first time. Follow the packaged install guide at " + ACP_INSTALL_GUIDE_PATH + " under the app root. " +
+    ACP_APP_ROOT_PROMPT +
+    "Where the guide's commands say /opt/rosterloom, use that app root instead. " +
     "List every supported ACP tool and whether its CLI and any required adapter are installed. " +
     "Install the missing supported CLI and adapter components in my user environment by following the guide. " +
     "Keep installed components, project settings, and version pins unchanged. " +
@@ -400,6 +414,7 @@ function acpTurnPickerFactory() {
     "Verify that each newly installed ACP runtime starts and responds over ACP without sending a provider prompt. " +
     "Report the tools that are ready, any missing prerequisites, skipped tools, and failures.";
   var ACP_UPDATE_PROMPT = "Use the packaged install guide to identify supported ACP adapters and CLIs already installed on this system. " +
+    "Find the guide at " + ACP_INSTALL_GUIDE_PATH + " under the app root. " + ACP_APP_ROOT_PROMPT +
     "Update only installed components that are out of date to the latest compatible releases. Skip missing components and report which ones were skipped. " +
     "Verify the installed version of each updated adapter and CLI, and check that each ACP runtime starts and responds over ACP. " +
     "Report the versions that pass and any failures. " +
@@ -408,6 +423,8 @@ function acpTurnPickerFactory() {
   var FIRST_TIME_SETUP_STEPS = [
     ["Install or update all supported ACP agents", "Copy a request from these topics and send it to your agent. These are messages, not terminal commands.",
       ["Set up ACP agents", "Update ACP agents"]],
+    ["Set app_root", "Tell your terminal which app you are using before you run any command below.",
+      ["Set app_root"]],
     ["Initialize .codex-council", "Run this terminal command once from the project folder. It creates the project council and does not install agents. " +
       "The project config is config.jsonc. A config.jsonc.example ships for reference.",
       ["Set up a project council"]],
@@ -647,6 +664,7 @@ function acpTurnPickerFactory() {
       projectless.setAttribute("data-acp-projectless-notice", "");
       projectless.appendChild(el("strong", "Roles need a project"));
       projectless.appendChild(el("span", "Roles are disabled without a project. Unassigned selections are available now without roles. Choose a project, then run this in its folder."));
+      projectless.appendChild(el("span", APP_ROOT_NOTE));
       var projectlessCommand = el("div");
       projectlessCommand.setAttribute("data-acp-council-setup-command", "");
       var projectlessCopy = el("button", "Copy command");
@@ -678,6 +696,7 @@ function acpTurnPickerFactory() {
     }
     notice.appendChild(el("strong", "Set up project roles"));
     notice.appendChild(el("span", "Create .codex-council from this project's terminal, then choose Refresh council. Unassigned selections are available now."));
+    notice.appendChild(el("span", APP_ROOT_NOTE));
     var command = el("div");
     command.setAttribute("data-acp-council-setup-command", "");
     var copy = el("button", "Copy command");
@@ -727,7 +746,7 @@ function acpTurnPickerFactory() {
         if (acpIsEnabled() && (!autoCompactState.loaded || !autoCompactState.error)) loadAutoCompactPreferences();
         var refreshed = new Set();
         function refreshOpenWorkspace(node, key) {
-          var workspace = node.querySelector?.('[data-acp-workspace-accordion][data-acp-expanded="true"]');
+          var workspace = node.querySelector?.('[data-acp-workspace-accordion][data-acp-expanded="true"],[data-acp-mode-workspace]>[data-acp-writer-target]');
           if (key && !refreshed.has(key) && workspace?.getClientRects?.().length) {
             refreshed.add(key);
             checkProjectBranch(key, true);
@@ -2847,7 +2866,17 @@ function acpTurnPickerFactory() {
     boundedPlanApproval(function () { return host.readModelWaitPreferences(); }, "Slow-model preference check timed out").then(function (result) {
       if (!result || !Array.isArray(result.models)) throw new Error(result && result.error || "Unavailable");
       modelWaitState.models = result.models; modelWaitState.error = null;
-    }).catch(function () { modelWaitState.error = "Slow-model preferences are unavailable."; })
+      try {
+        if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function")
+          document.dispatchEvent(new CustomEvent("codex-acp-model-wait-change", { detail: { models: modelWaitState.models.slice(), available: true } }));
+      } catch (err) {}
+    }).catch(function () {
+      modelWaitState.error = "Slow-model preferences are unavailable.";
+      try {
+        if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function")
+          document.dispatchEvent(new CustomEvent("codex-acp-model-wait-change", { detail: { models: [], available: false } }));
+      } catch (err) {}
+    })
       .finally(function () {
         modelWaitState.pending = false;
         // A transient/off/startup failure must not wedge valid durable
@@ -2919,7 +2948,17 @@ function acpTurnPickerFactory() {
         .then(function (result) {
           if (!result || !Array.isArray(result.models)) throw new Error(result && result.error || "Unavailable");
           modelWaitState.models = result.models; modelWaitState.error = null;
-        }).catch(function () { modelWaitState.error = "Could not save the slow-model preference."; })
+          try {
+            if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function")
+              document.dispatchEvent(new CustomEvent("codex-acp-model-wait-change", { detail: { models: modelWaitState.models.slice(), available: true } }));
+          } catch (err) {}
+        }).catch(function () {
+          modelWaitState.error = "Could not save the slow-model preference.";
+          try {
+            if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function")
+              document.dispatchEvent(new CustomEvent("codex-acp-model-wait-change", { detail: { models: [], available: false } }));
+          } catch (err) {}
+        })
         .finally(function () {
           modelWaitState.pending = false;
           if (modelWaitState.refreshAfter && !modelWaitState.error) {
@@ -3518,6 +3557,7 @@ function acpTurnPickerFactory() {
     var content = el("div");
     content.setAttribute("data-acp-agy-auth-content", "");
     content.appendChild(el("p", "Run the command for your access mode in a terminal and follow the sign-in prompts. Then check eligibility or refresh models."));
+    content.appendChild(el("p", APP_ROOT_NOTE));
 
     var topicNav = createHelpTopicNav("Auth help topics", "Antigravity Auth help topics navigation", "agy:auth-help",
       function (id) { state.activeAgyAuthTopic = id; });
@@ -3541,7 +3581,7 @@ function acpTurnPickerFactory() {
       commandRow.appendChild(createHelpCopyButton(command, "⧉", focusId, "Copy command for " + label));
       parent.appendChild(commandRow);
     }
-    var connectCommand = "/opt/rosterloom/.codex-linux/features/acp-task-ui/acp/codex-desktop-acp agy-connect";
+    var connectCommand = COUNCIL_ACP_COMMAND + " agy-connect";
     appendCommandTopic("sandbox", "Sandbox profile terminal sign-in", connectCommand + " --terminal-login", "agy:copy-sandbox-login");
     appendCommandTopic("trusted-cli", "Trusted full host CLI terminal sign-in", connectCommand + " --terminal-login --trusted-host", "agy:copy-trusted-cli-login");
     appendCommandTopic("cli", "Normal CLI sign-in for model listing", "agy acp --login", "agy:copy-cli-login");
@@ -3652,18 +3692,27 @@ function acpTurnPickerFactory() {
 
     var setup = addTopic("setup", "Set up ACP agents");
     setup.appendChild(el("p", "New to ACP agents? Start with the packaged install guide. It lists the supported tools and how to install them."));
-    addCopyRow(setup, "code", ACP_INSTALL_GUIDE_PATH, "Copy guide path", "council-help-copy-setup-guide", "Copy guide path for first-time setup");
+    setup.appendChild(el("p", "To read the guide in a terminal, set app_root first."));
+    addCopyRow(setup, "code", ACP_INSTALL_GUIDE_COMMAND, "Copy command", "council-help-copy-setup-guide", "Copy guide command for first-time setup");
     setup.appendChild(el("p", "Send this message to your agent to install missing ACP tools and check that they start."));
     addCopyRow(setup, "p", ACP_SETUP_PROMPT, "Copy setup request", "council-help-copy-setup");
 
     var update = addTopic("update", "Update ACP agents");
     update.setAttribute("data-acp-update-help", "");
     update.appendChild(el("p", "Check the packaged install guide for the CLI and adapter versions tested with this build."));
-    addCopyRow(update, "code", ACP_INSTALL_GUIDE_PATH, "Copy guide path", "council-help-copy-guide");
+    update.appendChild(el("p", "To read the guide in a terminal, set app_root first."));
+    addCopyRow(update, "code", ACP_INSTALL_GUIDE_COMMAND, "Copy command", "council-help-copy-guide");
     update.appendChild(el("p", "Send this message to your agent to update the ACP tools already installed on this system."));
     addCopyRow(update, "p", ACP_UPDATE_PROMPT, "Copy update request", "council-help-copy-update");
 
     content.appendChild(el("p", "Run these commands from the project folder in a terminal."));
+    var appRoot = addTopic("app-root", "Set app_root");
+    appRoot.appendChild(el("p", APP_ROOT_NOTE + " The commands below stop while it is unset."));
+    APP_ROOT_ASSIGNMENTS.forEach(function (entry) {
+      appRoot.appendChild(el("p", entry[0]));
+      addCopyRow(appRoot, "code", entry[1], "Copy command", "council-help-copy-root-" + entry[2],
+        "Copy app_root command for " + entry[0]);
+    });
     COUNCIL_COMMAND_HELP.forEach(function (entry, index) {
       var section = addTopic("command-" + index, entry[0]);
       section.appendChild(el("p", entry[2]));
@@ -3674,7 +3723,8 @@ function acpTurnPickerFactory() {
     var files = addTopic("council-files", "Council files");
     files.appendChild(el("p", "These files live in .codex-council/ in the project folder. " +
       "They steer which agents, models and instructions the council uses; they never install tools or grant access. " +
-      "The copy paths below match a flat council. Organized councils keep settings in config/, role briefs in roles/, and the install guide in setup/."));
+      "New councils keep settings in config/, role briefs in roles/ and the install guide in setup/, as the paths below show. " +
+      "An earlier flat council keeps these files directly in .codex-council/."));
     function addFileRow(file, description, focusSuffix) {
       files.appendChild(el("p", description));
       addCopyRow(files, "code", file, "Copy path", "council-help-copy-file-" + focusSuffix,
@@ -3684,10 +3734,10 @@ function acpTurnPickerFactory() {
       "Choose each role's agents, models and reasoning effort.", "config");
     addFileRow(".codex-council/config/role-policy.jsonc",
       "Set quorum, width, parallel agents and automatic Workhorse write selection for this project.", "role-policy");
-    addFileRow(".codex-council/config.jsonc.example",
+    addFileRow(".codex-council/config/config.jsonc.example",
       "config.jsonc.example is the starter configuration kept for reference. " +
       "\u201cRefresh the ACP install guide\u201d restores it when it is missing.", "example");
-    addFileRow(".codex-council/agents.json",
+    addFileRow(".codex-council/config/agents.json",
       "agents.json enables agents for this project: enabled, disabled or paused. \u201cDetect installed agents\u201d " +
       "fills entries you have not set and preserves saved choices; \u201cSet up ACP agents\u201d installs missing tools " +
       "from the install guide.", "agents");
@@ -3695,18 +3745,18 @@ function acpTurnPickerFactory() {
       "model-catalog.jsonc is the generated snapshot of model IDs and reasoning options for the agents enabled in " +
       "agents.json, and it stays gitignored. \u201cRefresh the model catalog\u201d replaces it; " +
       "\u201cValidate seats against the catalog\u201d compares your seats to it.", "catalog");
-    addFileRow(".codex-council/orchestrator.md",
+    addFileRow(".codex-council/roles/orchestrator.md",
       "orchestrator.md, the role briefs (investigator, planner, architect, workhorse, critic, code-reviewer), " +
-      "principles.md and references/ are the instructions each council seat follows; edit them freely. " +
+      "principles.md and references/, all in roles/, are the instructions each council seat follows; edit them freely. " +
       "\u201cRefresh council role briefs\u201d updates unchanged copies, keeps project edits and reports conflicts.", "briefs");
-    addFileRow(".codex-council/ACP-INSTALL.md",
+    addFileRow(".codex-council/setup/ACP-INSTALL.md",
       "ACP-INSTALL.md is the install guide for supported ACP tools and their tested versions. " +
       "\u201cRefresh the ACP install guide\u201d replaces it with the copy shipped by this build.", "install");
-    addFileRow(".codex-council/.brief-baselines.json",
+    addFileRow(".codex-council/config/.brief-baselines.json",
       ".brief-baselines.json records the shipped brief versions so \u201cRefresh council role briefs\u201d can tell " +
       "project edits from untouched files. The refresh tools maintain it.", "baselines");
-    files.appendChild(el("p", "Initialization also writes README.md, local.jsonc.example and a .gitignore that keeps " +
-      "local.jsonc and the model catalog out of version control. Put personal overrides in local.jsonc."));
+    files.appendChild(el("p", "Initialization also writes README.md, config/local.jsonc.example and a .gitignore that keeps " +
+      "config/local.jsonc and the model catalog out of version control. Put personal overrides in config/local.jsonc."));
 
     topicNav.select(state.activeHelpTopic || "setup");
     return content;
@@ -5702,6 +5752,29 @@ function acpTurnPickerFactory() {
       providers = providers.filter(function (provider) { return agentStates?.[provider[0]] === "enabled"; });
     }
     if (!providers.length) return null;
+    // Compact countdown such as "2h 14m". Callers pass a positive duration.
+    function remainingLabel(ms) {
+      var minutes = Math.max(1, Math.ceil(ms / 60000));
+      var days = Math.floor(minutes / 1440), hours = Math.floor((minutes % 1440) / 60), mins = minutes % 60;
+      if (days) return days + "d" + (hours ? " " + hours + "h" : "");
+      if (hours) return hours + "h" + (mins ? " " + mins + "m" : "");
+      return mins + "m";
+    }
+    // Plan, expiry and credits are optional bridge fields; each is shown only when it validates.
+    function accountSummary(info) {
+      if (!info || typeof info !== "object") return "";
+      var parts = [];
+      var plan = typeof info.plan === "string" ? info.plan.trim().slice(0, 40) : "";
+      if (plan) parts.push("Plan " + plan);
+      var expires = info.expiresAt ? new Date(info.expiresAt) : null;
+      if (expires && Number.isFinite(expires.getTime())) {
+        parts.push((expires.getTime() <= Date.now() ? "Expired " : "Expires ") +
+          expires.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }));
+      }
+      var credits = typeof info.credits === "string" ? info.credits.trim() : "";
+      if (/^\d{1,15}(\.\d{1,6})?$/.test(credits)) parts.push("Credits " + credits);
+      return parts.join(" · ");
+    }
     var cards = el("div");
     cards.setAttribute("data-acp-provider-usage-cards", "");
     if (!state.providerUsage) state.providerUsage = new Map();
@@ -5755,13 +5828,27 @@ function acpTurnPickerFactory() {
             item.appendChild(track);
           }
           var resetTime = limit.resetsAt ? new Date(limit.resetsAt) : null;
-          var reset = resetTime && Number.isFinite(resetTime.getTime()) ? resetTime.toLocaleString(undefined, {
-            month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
-          }) : limit.resetLabel;
-          if (reset) item.appendChild(el("small", "Resets " + reset));
+          var resetKnown = !!resetTime && Number.isFinite(resetTime.getTime());
+          var resetIn = resetKnown ? resetTime.getTime() - Date.now() : null;
+          if (kind === "mcode" && resetKnown && resetIn <= 0) {
+            // A past timestamp is stale until the next check; never print it as an upcoming reset.
+            item.appendChild(el("small", "Reset pending"));
+          } else {
+            var reset = resetKnown ? resetTime.toLocaleString(undefined, {
+              month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+            }) : limit.resetLabel;
+            if (reset) item.appendChild(el("small", "Resets " + reset +
+              (kind === "mcode" && resetKnown ? " · in " + remainingLabel(resetIn) : "")));
+          }
           items.appendChild(item);
         });
         status.appendChild(items);
+        var accountText = accountSummary(result.account);
+        if (accountText) {
+          var accountLine = el("small", accountText);
+          accountLine.setAttribute("data-acp-quota-plan", "");
+          status.appendChild(accountLine);
+        }
       }
       if (result?.pending || result?.error || result?.checkedAt) {
         status.appendChild(el("small", result.pending ? "Checking account limits…" : result.error ||
@@ -6085,9 +6172,11 @@ function acpTurnPickerFactory() {
     field.appendChild(el("legend", "Allowed reasoning efforts"));
     field.appendChild(el("small", "The starting effort is set above. Check any additional efforts the orchestrator can use."));
     var list = el("div");
+    list.setAttribute("data-acp-effort-allowlist-options", "");
     var allowed = new Set(advertisedAdditionalEfforts(agent, model, choice));
     options.forEach(function (option) {
       var label = el("label");
+      label.setAttribute("data-acp-effort-option", "");
       var input = el("input");
       input.type = "checkbox";
       input.value = option.id;
@@ -6241,8 +6330,35 @@ function acpTurnPickerFactory() {
     block.appendChild(body);
     return {
       block: block, actions: actions, body: body, summary: summary, heading: heading,
+      display: display, label: choiceAriaLabel, modelColor: modelColors.get(tuple?.modelId),
       collapseFromFooter: canCollapse ? function (event) { setChoiceCollapsed(true, event.currentTarget, true); } : null
     };
+  }
+  // Model choices read as two full-width sections, in Composer and Workbench:
+  // every preview first, then the form controls. The nodes move, so keyboard order follows
+  // what is on screen. A choice without a model and effort has no preview and
+  // moves whole; a collapsed editor stays hidden inside its preview card.
+  function separateChoiceEditors(choices) {
+    var section = el("div");
+    section.setAttribute("data-acp-choice-editors", "");
+    choices.forEach(function (choice) {
+      if (!choice.firstInCard) return;
+      var card = choice.card;
+      if (!card.display.hasEffort) { section.appendChild(card.block); return; }
+      if (card.body.hidden) return;
+      var editor = el("div");
+      editor.setAttribute("data-acp-choice-editor", card.block.getAttribute("data-acp-model-choice"));
+      if (card.block.getAttribute("data-acp-shared-choice") === "") editor.setAttribute("data-acp-editor-shared", "");
+      editor.setAttribute("role", "group");
+      editor.setAttribute("aria-label", card.label + " settings");
+      var title = el("strong"), model = el("span", card.display.modelLabel);
+      title.setAttribute("data-acp-choice-editor-title", "");
+      model.setAttribute("data-acp-model-color", String(card.modelColor));
+      title.append(model, el("span", " / " + card.display.effortLabel));
+      editor.append(title, card.body);
+      section.appendChild(editor);
+    });
+    return section.children.length ? section : null;
   }
   // A folder pick leaves its status line behind. Only one still waiting for the
   // chooser, or one that failed, is unfinished.
@@ -9763,12 +9879,17 @@ function acpTurnPickerFactory() {
       // responsive columns in Workbench, never the Sandboxed/Trusted cards.
       "[data-codex-acp-turn-picker] [data-acp-mode-cards]{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:12px;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-card]{display:grid;align-content:start;gap:8px;min-width:0;padding:12px;border:1px solid var(--acp-border);border-radius:10px;background:var(--acp-surface);box-sizing:border-box}" +
-      "[data-codex-acp-turn-picker] [data-acp-choice-cards]{display:grid;grid-template-columns:minmax(0,1fr);gap:0;min-width:0}" +
-      "@container (min-width:820px){" +
-        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-choice-cards]{grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr));gap:12px;align-items:start}" +
-        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-choice-cards] > [data-acp-choice-card]{margin-block:0}" +
-        "[data-codex-acp-turn-picker][data-codex-acp-workbench] [data-acp-choice-cards] [data-acp-choice-access-workspace]{width:100%}" +
-      "}" +
+      // One full-width row per model and effort group. The editors have their
+      // own section below every preview, so an expanded group keeps its own.
+      "[data-codex-acp-turn-picker] [data-acp-choice-cards]{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:12px;min-width:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-cards]:empty{display:none}" +
+      "[data-codex-acp-turn-picker] :is([data-acp-choice-cards],[data-acp-choice-editors]) > [data-acp-choice-card]{margin-block:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-cards] > [data-acp-choice-card][data-acp-expanded=true] > [data-acp-model-choice-header]{margin-bottom:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-editors]{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0;margin-top:12px}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-editor]{box-sizing:border-box;min-width:0;padding:12px;border:var(--acp-settings-outline);border-radius:10px;background:var(--acp-control)}" +
+      "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-choice-editor]{border-radius:9px;background:var(--acp-v2-overview-bg)}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-editor-title]{display:block;margin-bottom:8px;font-size:.82rem;font-weight:650;line-height:1.35;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-editor-shared] [data-acp-model-common-options]{row-gap:12px;margin-block:12px 16px}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-card][data-acp-mode-selected=true]{border-color:var(--acp-accent);background:color-mix(in srgb,var(--acp-accent) 4%,var(--acp-surface))}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-card=trusted-full-host][data-acp-mode-selected=true]{border-color:var(--acp-status-warning);background:color-mix(in srgb,var(--acp-status-warning) 5%,var(--acp-surface))}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-card][data-acp-mode-unavailable=true][data-acp-mode-selected=true]{border-color:var(--acp-status-error);background:color-mix(in srgb,var(--acp-status-error) 5%,var(--acp-surface))}" +
@@ -9941,7 +10062,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-file-edits]{display:grid;gap:8px}" +
       "[data-codex-acp-turn-picker] [data-acp-file-edits] label[data-acp-workspace-option]{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 9px;align-items:start;padding:9px 11px;border:1px solid var(--acp-border);border-radius:9px;background:var(--acp-surface);cursor:pointer;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-file-edits] label[data-acp-workspace-option]:has(input:checked){border-color:var(--acp-accent);background:color-mix(in srgb,var(--acp-accent) 7%,var(--acp-surface))}" +
-      "[data-codex-acp-turn-picker] [data-acp-sandbox-mode=trusted-full-host] label[data-acp-workspace-option]:has(input:checked){border-color:var(--acp-status-warning);background:color-mix(in srgb,var(--acp-status-warning) 7%,var(--acp-surface))}" +
+      "[data-codex-acp-turn-picker] [data-acp-sandbox-mode=trusted-full-host] label[data-acp-workspace-option]:has(input:checked),[data-codex-acp-turn-picker] [data-acp-mode-workspace=trusted-full-host] label[data-acp-workspace-option]:has(input:checked){border-color:var(--acp-status-warning);background:color-mix(in srgb,var(--acp-status-warning) 7%,var(--acp-surface))}" +
       "[data-codex-acp-turn-picker] [data-acp-file-edits] label[data-acp-workspace-option]:has(input:disabled){opacity:.62;cursor:not-allowed;border-style:dashed}" +
       "[data-codex-acp-turn-picker] [data-acp-file-edits] label[data-acp-workspace-option] input{margin-top:2px}" +
       "[data-codex-acp-turn-picker] [data-acp-file-edits] label[data-acp-workspace-option] [data-acp-workspace-option-title]{font-weight:650;overflow-wrap:anywhere}" +
@@ -9969,8 +10090,16 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > :is([data-acp-assigned-folder],[data-acp-project-folder],[data-acp-tool-network-group],[data-acp-writer-target],[data-acp-output-folder]){min-width:0;margin:0;padding:10px 12px;border:var(--acp-settings-outline);border-radius:9px;background:transparent}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] :is([data-acp-assigned-folder],[data-acp-output-folder]) > label{display:grid;grid-template-columns:minmax(0,1fr);gap:5px;align-items:start;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] :is([data-acp-assigned-folder],[data-acp-output-folder]) > label > input{box-sizing:border-box;min-width:0;width:100%}" +
-      "[data-codex-acp-turn-picker] [data-acp-sandbox-options] [data-acp-write-choice]{margin:0;padding:9px 12px;border:var(--acp-settings-outline);border-radius:9px;background:transparent;line-height:1.4}" +
+      "[data-codex-acp-turn-picker] [data-acp-sandbox-options] [data-acp-write-choice],[data-codex-acp-turn-picker] [data-acp-mode-workspace] [data-acp-write-choice]{margin:0;padding:9px 12px;border:var(--acp-settings-outline);border-radius:9px;background:transparent;line-height:1.4}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-accordion]{display:grid;gap:6px;margin:8px 0 0;min-width:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-mode-workspace]{--acp-workspace-accent:var(--acp-accent);display:grid;gap:8px;margin:4px 0 0;min-width:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-mode-workspace=trusted-full-host]{--acp-workspace-accent:var(--acp-status-warning)}" +
+      "[data-codex-acp-turn-picker] [data-acp-mode-workspace-title]{margin:0;font-size:.8rem;font-weight:650;color:var(--acp-workspace-accent)}" +
+      "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-writer-target]{min-width:0;margin:0;padding:10px 12px;border:var(--acp-settings-outline);border-radius:9px;background:transparent}" +
+      "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-writer-target][hidden]{display:none}" +
+      "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-workspace-accordion],[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-workspace-accordion]+[data-acp-workspace-accordion]{margin:0;padding:10px 12px;border:1px solid var(--acp-agent-card-border,var(--acp-border));border-radius:9px}" +
+      "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-workspace-accordion] [data-acp-workspace-body]>[data-acp-sandbox-options]{margin:0;padding:0;border:0;background:transparent}" +
+      "[data-codex-acp-turn-picker] [data-acp-workspace-title]{margin:0;min-width:0;font-size:.78rem;font-weight:650;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-header]{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-toggle]{flex:none;font-size:.73rem;line-height:1.25;padding:4px 8px;min-block-size:26px;max-width:100%;white-space:normal;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-body]{display:grid;gap:6px;min-width:0}" +
@@ -10141,8 +10270,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-model-choice-header] > [data-acp-model-choice-summary]:first-child{flex:1 1 15rem}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-summary] > [data-acp-choice-access-workspace]{width:100%}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header]{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start}" +
-      "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header] > [data-acp-model-choice-summary]{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr));gap:10px}" +
-      "[data-codex-acp-turn-picker] [data-acp-shared-choice][data-acp-expanded=true]:not([data-acp-duplicate-choice]) > [data-acp-model-choice-header] > [data-acp-model-choice-summary]{display:none}" +
+      "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header] > [data-acp-model-choice-summary]{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(max(min(100%,22rem),calc(50% - 5px)),1fr));gap:10px}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header] > [data-acp-model-choice-summary] > [data-acp-choice-access-workspace]{box-sizing:border-box;height:100%}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] [data-acp-choice-heading] > [data-acp-choice-settings-summary]{display:inline-flex;flex-wrap:wrap;gap:6px;margin-inline-start:10px;vertical-align:middle}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] [data-acp-model-common-options]{row-gap:12px;margin-block:12px 16px}" +
@@ -10161,7 +10289,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-path] > span{display:block}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-path] > :is(strong,span){color:var(--acp-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-card][data-acp-expanded=true] [data-acp-model-choice-body]{margin-top:8px;padding-top:8px;border-top:1px dotted color-mix(in srgb,CanvasText 14%,transparent)}" +
-      "[data-codex-acp-turn-picker] [data-acp-choice-card] [data-acp-choice-settings] > :is([data-acp-config],[data-acp-incomplete-choice],[data-acp-workspace-accordion]){margin-top:8px;padding-top:8px;border-top:1px dotted color-mix(in srgb,CanvasText 12%,transparent)}" +
+      "[data-codex-acp-turn-picker] :is([data-acp-choice-card],[data-acp-choice-editor]) [data-acp-choice-settings] > :is([data-acp-config],[data-acp-incomplete-choice],[data-acp-workspace-accordion]){margin-top:8px;padding-top:8px;border-top:1px dotted color-mix(in srgb,CanvasText 12%,transparent)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-setting]{display:inline-flex;align-items:center;max-width:100%;min-width:0;padding:1px 8px;border:1px solid color-mix(in srgb,CanvasText 24%,transparent);border-radius:999px;font-size:.72rem;line-height:1.4;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-setting=fast]{--acp-setting-color:light-dark(#166534,#86efac)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-setting=slow]{--acp-setting-color:light-dark(#5b21b6,#d4bbff)}" +
@@ -10349,21 +10477,19 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-config]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:9px 0}" +
       "[data-codex-acp-turn-picker] [data-acp-field]{display:grid;gap:4px;min-width:0;align-content:start;font-size:.78rem}" +
       "[data-codex-acp-turn-picker] [data-acp-field] select{box-sizing:border-box;width:100%;min-width:0;height:36px}" +
-      "[data-acp-effort-allowlist]{grid-column:1/-1;min-width:0;margin:0;padding:8px 10px;border:1px solid var(--acp-border,rgba(127,127,127,.45));border-radius:8px;font-size:.78rem}" +
-      "[data-acp-effort-allowlist] legend{padding:0 4px;font-weight:600}" +
-      "[data-acp-effort-allowlist] small{display:block;margin-block:2px 8px}" +
-      "[data-acp-effort-allowlist]>div{display:grid;grid-template-columns:repeat(auto-fill,min(100%,12em));grid-auto-rows:1fr;gap:8px}" +
-      "[data-acp-effort-allowlist] label{--acp-effort-color:var(--acp-accent,#8cb6ff);box-sizing:border-box;display:flex;align-items:center;gap:6px;min-width:0;min-height:32px;padding:4px 8px;border-radius:8px;overflow-wrap:anywhere;cursor:pointer;font-weight:600}" +
-      "[data-acp-effort-allowlist] label:has(:is([value='minimal'],[value='low'])){--acp-effort-color:#56dbea}" +
-      "[data-acp-effort-allowlist] label:has([value='medium']){--acp-effort-color:#8cb6ff}" +
-      "[data-acp-effort-allowlist] label:has(:is([value='high'],[value='xhigh'])){--acp-effort-color:#d4adff}" +
-      "[data-acp-effort-allowlist] label:has(:is([value='max'],[value='ultra'])){--acp-effort-color:#ffd469}" +
-      "[data-acp-effort-allowlist] label{border:1px solid var(--acp-effort-color);background:color-mix(in srgb,var(--acp-effort-color) 6%,transparent);color:var(--acp-effort-color)}" +
-      "[data-acp-effort-allowlist] label:has(:checked){border-color:var(--acp-accent,#75b3ff);background:color-mix(in srgb,var(--acp-accent,#75b3ff) 14%,transparent)}" +
-      "[data-acp-effort-allowlist] label:has(:focus-visible){outline:2px solid var(--acp-accent,#75b3ff);outline-offset:2px}" +
-      "[data-acp-effort-allowlist] label:has(:disabled){cursor:default;opacity:.58}" +
-      "[data-acp-effort-allowlist] input{flex:none;margin:0}" +
-      "[data-acp-effort-allowlist] input:focus-visible{outline:none}" +
+      "[data-codex-acp-turn-picker] fieldset[data-acp-effort-allowlist][data-acp-effort-allowlist]{grid-column:1/-1;min-width:0;margin:2px 0 0;padding:8px 10px 10px;border:1px solid var(--acp-border,rgba(127,127,127,.45));border-radius:9px;background:color-mix(in srgb,var(--acp-surface,Canvas) 65%,transparent);font-size:.78rem}" +
+      "[data-codex-acp-turn-picker] fieldset[data-acp-effort-allowlist] > legend{padding:0 6px;font-weight:650;font-size:.78rem;color:CanvasText}" +
+      "[data-codex-acp-turn-picker] fieldset[data-acp-effort-allowlist] > small{display:block;margin:2px 0 10px;font-size:.73rem;line-height:1.4;color:var(--acp-muted)}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options]{display:flex;flex-wrap:wrap;align-items:stretch;gap:7px 8px;min-width:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option]{box-sizing:border-box;display:inline-flex;align-items:center;gap:6px;flex:0 1 auto;min-width:4.5rem;max-width:100%;min-height:32px;margin:0;padding:5px 9px;border:1px solid var(--acp-border,light-dark(rgba(15,23,42,.22),rgba(255,255,255,.22)));border-radius:8px;background:var(--acp-control,light-dark(rgba(15,23,42,.03),rgba(255,255,255,.04)));color:CanvasText;font-size:.77rem;font-weight:550;line-height:1.3;cursor:pointer;transition:border-color .12s ease,background-color .12s ease}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option] > span{min-width:0;overflow-wrap:break-word}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option]:not(:has(>input:disabled)):hover{border-color:color-mix(in srgb,var(--acp-accent,light-dark(#1d4ed8,#75b3ff)) 62%,var(--acp-border,transparent));background:color-mix(in srgb,var(--acp-accent,light-dark(#1d4ed8,#75b3ff)) 7%,var(--acp-surface,transparent))}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option]:has(>input:checked){border-color:var(--acp-accent,light-dark(#1d4ed8,#75b3ff));background:color-mix(in srgb,var(--acp-accent,light-dark(#1d4ed8,#75b3ff)) 14%,var(--acp-surface,transparent));font-weight:650}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option]:has(>input:focus-visible){outline:2px solid var(--acp-accent,light-dark(#1d4ed8,#75b3ff));outline-offset:2px}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option]:has(>input:disabled){cursor:not-allowed;opacity:.56}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option] > input[type=checkbox]{flex:none;margin:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option] > input[type=checkbox]:focus-visible{outline:none}" +
+      "@media (prefers-reduced-motion:reduce){[data-codex-acp-turn-picker] [data-acp-effort-allowlist] [data-acp-effort-allowlist-options] label[data-acp-effort-option]{transition:none}}" +
       "[data-codex-acp-turn-picker] [data-acp-provider-field]{grid-column:1/-1}" +
       "[data-codex-acp-turn-picker] [data-acp-presets]{position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 2px 12px;padding:0 0 12px;border-bottom:1px solid var(--acp-border);min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-presets] [data-acp-preset-action]{width:auto;height:auto;box-sizing:border-box}" +
@@ -13580,11 +13706,31 @@ function acpTurnPickerFactory() {
           if (modeView?.box) tupleBody.appendChild(modeView.box);
           if (agent.kind === "deepseek" && renderedChoice?.firstInCard && optId(writeTuple.modelId) && optId(writeTuple.effortId))
             tupleBody.appendChild(renderDeepSeekTeamwork(state, key, agent, rawTupleKey, writeIndex + 1));
-          var sandboxBox = el("fieldset");
+          // A checked mode owns one workspace section. Its target chooser sits
+          // directly in it, and each target's settings follow as siblings. A
+          // choice with no mode yet keeps one self-contained fieldset.
+          var modeSection = null;
+          if (modeView && modeView.card) {
+            var sections = renderedChoice.card.workspaceSections ||
+              (renderedChoice.card.workspaceSections = new Map());
+            modeSection = sections.get(accessMode);
+            if (!modeSection) {
+              modeSection = el("section");
+              modeSection.setAttribute("data-acp-mode-workspace", accessMode);
+              var sectionTitle = el("h4", "Workspace and file edits");
+              sectionTitle.id = pickerDisclosureId("codex-acp-mode-workspace", ++accessDetailSerial);
+              sectionTitle.setAttribute("data-acp-mode-workspace-title", "");
+              modeSection.setAttribute("aria-labelledby", sectionTitle.id);
+              modeSection.appendChild(sectionTitle);
+              sections.set(accessMode, modeSection);
+              modeView.card.appendChild(modeSection);
+            }
+          }
+          var sandboxBox = el(modeSection ? "div" : "fieldset");
           sandboxBox.setAttribute("data-acp-sandbox-options", "");
           sandboxBox.setAttribute("data-acp-sandbox-options-key", writeKey);
           sandboxBox.setAttribute("data-acp-sandbox-mode", executionMode);
-          sandboxBox.appendChild(el("legend", "Workspace and file edits"));
+          if (!modeSection) sandboxBox.appendChild(el("legend", "Workspace and file edits"));
           var assignedWriteFolder = assignedFolderFor(state, writeKey);
           var pickingExistingFolder = !state.projectRoot &&
             (assignedWriteFolder !== null || state.workspaceFolderDrafts?.has(writeKey));
@@ -13609,12 +13755,18 @@ function acpTurnPickerFactory() {
           editBox.setAttribute("data-acp-file-edits", "");
           editBox.setAttribute("data-acp-writer-target", "");
           editBox.setAttribute("data-acp-writer-target-key", writeKey);
-          editBox.hidden = !!state.projectRoot && assignedWriteFolder !== null;
+          editBox.hidden = !!state.projectRoot && (modeSection
+            ? rows.every(function (row) { return row.mode !== accessMode || assignedFolderFor(state, row.key) !== null; })
+            : assignedWriteFolder !== null);
+          // A project chooser serves every target in its mode, so its focus
+          // ids must survive removing the target that happened to come first.
+          var chooserKey = modeSection && state.projectRoot
+            ? JSON.stringify([agent.kind, writeTuple.modelId, writeTuple.effortId, accessMode]) : writeKey;
           var workspaceLegend = el("legend", trustedRun ? "Working folder and edit target" : "Workspace access");
           if (trustedRun && state.projectRoot) {
             workspaceLegend.appendChild(createHelpButton("the working folder and edit target",
               "The agent session starts in the selected folder, just like changing to it in a terminal before launching the agent. The current-checkout edit option starts in the same project folder and records it as the ACP edit target. The isolated worktree option starts in a separate Git worktree. All choices use your desktop account’s file permissions.",
-              "workspace-project-help-" + writeKey));
+              "workspace-project-help-" + chooserKey));
           }
           editBox.appendChild(workspaceLegend);
           var checkoutCapable = !!(agent.capabilities && agent.capabilities.nativeCurrentBranch);
@@ -13648,7 +13800,7 @@ function acpTurnPickerFactory() {
             var label = el("label");
             label.setAttribute("data-acp-workspace-option", value);
             if (value === "isolated-worktree") label.setAttribute("data-acp-write-choice", "");
-            var focus = "writer-target-" + writeKey + "-" + value;
+            var focus = "writer-target-" + chooserKey + "-" + value;
             var check, control;
             if (state.projectRoot) {
               control = accessCheckbox(group, isTrusted, value, focus, option[1]);
@@ -13729,7 +13881,7 @@ function acpTurnPickerFactory() {
               var optionRow = el("div");
               optionRow.setAttribute("data-acp-workspace-option-with-help", "");
               optionRow.appendChild(label);
-              optionRow.appendChild(createHelpButton(option[1], option[3], "workspace-choice-help-" + writeKey + "-" + value));
+              optionRow.appendChild(createHelpButton(option[1], option[3], "workspace-choice-help-" + chooserKey + "-" + value));
               editBox.appendChild(optionRow);
             } else editBox.appendChild(label);
             if (control?.replacement) editBox.appendChild(control.replacement);
@@ -13744,8 +13896,11 @@ function acpTurnPickerFactory() {
               : "");
           accessHint.setAttribute("data-acp-writer-target-hint", "");
           accessHint.setAttribute("aria-live", "polite");
-          if (accessHint.textContent) editBox.appendChild(accessHint);
-          sandboxBox.appendChild(editBox);
+          // The writes-on hint describes one target; the waiting hint, the chooser.
+          if (accessHint.textContent) (writesOn ? sandboxBox : editBox).appendChild(accessHint);
+          // Later targets of a project mode have no options of their own.
+          if (group.firstInMode || !state.projectRoot)
+            (modeSection && group.firstInMode ? modeSection : sandboxBox).appendChild(editBox);
           var workspaceDisabledReason = state.projectRoot || pickingExistingFolder ? null
             : trustedRun ? "Select Existing folder to choose your own starting directory."
               : writesOn ? "Desktop prepares this workspace. Select Work in an existing folder to use your own."
@@ -13850,17 +14005,22 @@ function acpTurnPickerFactory() {
             if (!current) checkProjectBranch(key, true);
             render(key, null, true); signal();
           }; })(writeKey));
-          if (modeView && rows.length > 1) {
+          var groupedRows = !!modeView && rows.length > 1;
+          if (groupedRows || modeSection && choiceTargetMode(state, agent.kind, writeTuple, accessMode)) {
             var scopedFolder = projectScopeLine(state, writeKey);
             var workspaceName = workspaceSummary.label +
               (assignedWriteFolder ? " · " + assignedWriteFolder.path : scopedFolder ? " · " + scopedFolder.rel : "");
-            var targetLabel = el("strong", workspaceName);
+            var targetLabel = el("h5", workspaceName);
             targetLabel.setAttribute("data-acp-workspace-title", "");
             workspaceHeader.appendChild(targetLabel);
             var workspaceLabel = (isTrusted ? "Trusted full host" : "Sandboxed") + " · " + workspaceName;
-            workspaceToggle.setAttribute("aria-label", workspaceToggle.textContent + " · " + workspaceLabel);
-            renderedChoice.routeFields.setAttribute("role", "group");
-            renderedChoice.routeFields.setAttribute("aria-label", workspaceLabel);
+            workspaceAccordion.setAttribute("role", "group");
+            workspaceAccordion.setAttribute("aria-label", workspaceLabel);
+            if (groupedRows) {
+              workspaceToggle.setAttribute("aria-label", workspaceToggle.textContent + " · " + workspaceLabel);
+              renderedChoice.routeFields.setAttribute("role", "group");
+              renderedChoice.routeFields.setAttribute("aria-label", workspaceLabel);
+            }
           }
           workspaceHeader.appendChild(workspaceToggle);
           workspaceAccordion.appendChild(workspaceHeader);
@@ -13883,13 +14043,15 @@ function acpTurnPickerFactory() {
           // choosing a mode; in a mixed group each selected mode owns its own
           // scoped workspace accordion.
           if (accessMode !== null || rows.length === 1 && rows[0].mode === null)
-            (modeView && modeView.card ? modeView.card : tupleBody).appendChild(workspaceAccordion);
+            (modeSection || tupleBody).appendChild(workspaceAccordion);
           if (!writable) tupleBody.appendChild(el("small", state.projectContextPending ? "Waiting for project details before enabling writes." :
             checkingAgent ? "Write capability is being checked." :
             agent.capabilities && agent.capabilities.isolatedWorktree ? "Writes are available after this agent becomes ready."
               : "This adapter does not currently provide a writable route."));
         }
       }
+      var choiceEditors = separateChoiceEditors(choices);
+      if (choiceEditors) agentBody.appendChild(choiceEditors);
       if (addChoice) {
         var choiceFooter = el("div"), hideSettings = el("button", "Hide settings");
         choiceFooter.setAttribute("data-acp-choice-footer", "");
@@ -14995,6 +15157,7 @@ function acpTurnPickerFactory() {
           throw new Error(state.note);
         }
         intentId = prepared.intentId;
+        if (Array.isArray(prepared.agentConfigs)) agentConfigs = prepared.agentConfigs;
         state.autoApproval.intentId = intentId;
         state.autoApproval.generation = submissionGeneration;
         if (submittedAutoApproval &&

@@ -26,6 +26,8 @@ const {
   TURN_START_GLOBAL,
   applyItemStartTapPatch,
   applyItemTapPatch,
+  applyItemTimingPatch,
+  codexLinuxStatsBarApplyTimings,
   applyTurnStartTapPatch,
   applyTurnTapPatch,
   applyUsageTapPatch,
@@ -233,49 +235,189 @@ test("tapped usage dispatch calls the tap and upstream logic", () => {
   assert.equal(context.taps.length, 1);
 });
 
-test("statistics observe notifications before follower filtering", () => {
-  const source = `class Manager {
-    assertActive() {}
-    onNotification(e,t,n=null,r,i=Date.now()){
-      if(this.assertActive(),null==this.threadExecution)throw Error("App-server manager thread execution is not attached");
-      if(this.follower)return "ignored";
-      let q={method:e,params:t};
-      switch(e){
-        case"thread/tokenUsage/updated":{let{threadId:a,tokenUsage:b}=q.params;this.normal++;break;}
-        case"item/started":{let{item:a}=q.params;this.normal++;break;}
-        case"item/completed":{let{item:a,threadId:b}=q.params;this.normal++;break;}
-        case"turn/started":{let{turn:a}=q.params;this.normal++;break;}
-        case"turn/completed":{let{turn:a}=q.params;this.normal++;break;}
-      }
-    }
-  }`;
-  let patched = source;
+test("a bundled manager without a recognized router is reported instead of patched", () => {
+  const source = `class Manager{onNotification(e,t,n=null,r,i=Date.now()){let q={method:e,params:t};switch(e){
+    case"thread/tokenUsage/updated":{let{threadId:a,tokenUsage:b}=q.params;break;}
+    case"item/started":{let{item:a}=q.params;break;}
+    case"item/completed":{let{item:a,threadId:b}=q.params;break;}
+    case"turn/started":{let{turn:a}=q.params;break;}
+    case"turn/completed":{let{turn:a}=q.params;break;}
+  }}}`;
   for (const apply of [applyUsageTapPatch, applyItemStartTapPatch, applyItemTapPatch,
-    applyTurnStartTapPatch, applyTurnTapPatch]) patched = apply(patched);
-  const taps = [];
-  const context = {
-    __codexLinuxStatsBarNotify: p => taps.push(["usage", p]),
-    __codexLinuxStatsBarItemStart: p => taps.push(["item-start", p]),
-    __codexLinuxStatsBarItem: p => taps.push(["item-end", p]),
-    __codexLinuxStatsBarTurnStart: p => taps.push(["turn-start", p]),
-    __codexLinuxStatsBarTurn: p => taps.push(["turn-end", p]),
-  };
-  vm.createContext(context);
-  const Manager = vm.runInContext(`${patched.slice(0, patched.indexOf("\n;("))}; Manager`, context);
-  const manager = new Manager();
-  manager.threadExecution = {};
-  manager.follower = true;
-  manager.normal = 0;
-  const params = { threadId: "thread-1", tokenUsage: {}, item: {}, turn: {} };
-  const events = ["thread/tokenUsage/updated", "item/started", "item/completed", "turn/started", "turn/completed"];
-  for (const event of events) assert.equal(manager.onNotification(event, params), "ignored");
-  assert.deepEqual(taps.map(([kind]) => kind), ["usage", "item-start", "item-end", "turn-start", "turn-end"]);
-  assert.equal(manager.normal, 0);
+    applyTurnStartTapPatch, applyTurnTapPatch]) {
+    const { value, warnings } = captureWarns(() => apply(source));
+    assert.equal(value, source);
+    assert.equal(warnings.length, 1);
+  }
+});
 
-  manager.follower = false;
-  for (const event of events) manager.onNotification(event, params);
-  assert.equal(manager.normal, events.length);
-  assert.equal(taps.length, events.length * 2);
+// Signed shape: the router calls its filter directly and looks up a manager
+// that the renderer never creates.
+const SIGNED_ROUTER = `function tr(e,t){if(!a.jc(t.method))return;let n=e.get(e8,t.hostId);null!=n&&n.onNotification(t.method,t.params,null)}
+function apply(e,t){let{manager:n,notificationContext:r}=e;switch(t.method){
+  case"thread/tokenUsage/updated":{let{threadId:i,tokenUsage:s}=t.params;break;}
+  case"item/started":{let{item:i}=t.params;break;}
+  case"item/completed":{let{item:i,threadId:s}=t.params;break;}
+  case"turn/started":{let{turn:i}=t.params;break;}
+  case"turn/completed":{let{turn:i}=t.params;break;}
+}}`;
+// The renderer's existing lifecycle, completed-turn and transcript consumers.
+const SIGNED_STREAMS = `function connect(rI,t,live){rI.subscribeToLifecycle({type:"notification",key:{hostId:t},methods:["turn/started","turn/completed","turn/moderationMetadata","item/started","item/completed"],includeHistoryAttached:null!=live,listener:(a,o,d,p)=>{if(!live)return;}}),rI.subscribeToCompletedTurn({type:"event",key:{hostId:t},event:"turn-completed",includeCompletedTurn:!0,listener:({event:a,completedTurn:o})=>{if(live){}}})}
+function transcript(X,c,e,t){X.set(c.key.entityKey,e),t?.finalAnswerSample!==e.finalAnswerSample&&X.delete("sample")}`;
+const TAP_PATCHES = [applyUsageTapPatch, applyItemStartTapPatch, applyItemTapPatch,
+  applyTurnStartTapPatch, applyTurnTapPatch, applyItemTimingPatch];
+
+function signedRuntime(options) {
+  const patched = TAP_PATCHES.reduce((source, apply) => apply(source), `${SIGNED_ROUTER}\n${SIGNED_STREAMS}`);
+  const runtime = runRuntime(options);
+  Object.assign(runtime.sandbox, { a: { jc: () => true }, e8: {} });
+  const { route, connect, transcript } = vm.runInContext(
+    `${patched.slice(0, patched.indexOf("\n;("))};({route:tr,connect,transcript})`, runtime.sandbox);
+  const listeners = {};
+  connect({ subscribeToLifecycle: (request) => { listeners.lifecycle = request.listener; },
+    subscribeToCompletedTurn: (request) => { listeners.completed = request.listener; } }, "local", true);
+  return { ...runtime,
+    windowEvent: (method, params) => route({ get: () => null }, { hostId: "local", method, params }),
+    lifecycle: (method, params) => listeners.lifecycle({ method, params }),
+    completedTurn: (turn) => listeners.completed({ event: {}, completedTurn: { status: "ready", turn } }),
+    transcript: (turn) => transcript(new Map(), { key: { entityKey: "entity" } }, turn) };
+}
+
+test("a live turn replaces a restored sample using streams the renderer already receives", () => {
+  const now = Date.now();
+  const { seedStorage } = completedTurnFixture(now - 60 * 60 * 1000);
+  const { threadId, tokenUsage } = usageParams();
+  const app = signedRuntime({ pathname: "/local/" + threadId, seedStorage });
+  const bar = findBar(app.document);
+  assert.equal(railState(bar), "stale");
+
+  const turnId = "live-turn";
+  app.windowEvent("turn/started", { threadId, turn: { id: turnId, startedAt: Math.floor(now / 1000) - 20 } });
+  const command = { threadId, turnId, item: { id: "command", type: "commandExecution" }, startedAtMs: now - 9000 };
+  const tool = { threadId, turnId, item: { id: "tool", type: "mcpToolCall" }, startedAtMs: now - 4000 };
+  for (const started of [command, tool]) {
+    app.windowEvent("item/started", started);
+    app.lifecycle("item/started", started);
+  }
+  // Successful commands finish only in turn details; other tools use lifecycle.
+  const itemTimingsById = { format: "grouped", groups: {
+    7: { command: { startedAtMs: now - 9000, completedAtMs: now - 5000 } },
+    9: { tool: { startedAtMs: now - 4000, completedAtMs: null, isInProgress: true } },
+  } };
+  app.transcript({ turnId, itemTimingsById });
+  app.lifecycle("item/completed", { ...tool, completedAtMs: now - 3000,
+    item: { ...tool.item, durationMs: 1000, result: { content: ["PRIVATE-TOOL-OUTPUT"] } } });
+  app.windowEvent("thread/tokenUsage/updated", { threadId, turnId, tokenUsage });
+  app.transcript({ turnId, itemTimingsById });
+  app.sandbox[STATE_GLOBAL].render();
+
+  assert.equal(railState(bar), "warm");
+  assert.equal(bar.attrs["data-live"], "generating");
+  assert.deepEqual(railVals(railCell(bar, "execution")), ["5.0s", "2", "1"]);
+  app.windowEvent("turn/completed", { threadId, turn: { id: turnId, durationMs: 20_000 } });
+  app.completedTurn({ turnId, itemTimingsById });
+  assert.deepEqual(railVals(railCell(bar, "execution")), ["5.0s", "2", "1"], "repeat deliveries count once");
+
+  // A thread that is not open has no transcript; its completed turn has the times.
+  const hidden = { threadId: "hidden-thread", turnId: "hidden-turn" };
+  app.windowEvent("turn/started", { threadId: hidden.threadId, turn: { id: hidden.turnId, startedAt: Math.floor(now / 1000) - 20 } });
+  app.windowEvent("item/started", { ...hidden, item: { id: "command", type: "commandExecution" }, startedAtMs: now - 9000 });
+  app.windowEvent("turn/completed", { threadId: hidden.threadId, turn: { id: hidden.turnId, durationMs: 20_000 } });
+  app.completedTurn({ turnId: hidden.turnId, itemTimingsById });
+  const stored = new Map(JSON.parse(app.localStorage.getItem("codex-linux-stats-bar-completed-v1")));
+  assert.deepEqual(stored.get(hidden.threadId).toolTiming, { ms: 4000, timedCalls: 1 });
+  assert.deepEqual(railVals(railCell(bar, "execution")), ["5.0s", "2", "1"], "another thread leaves this bar alone");
+  assert.equal(JSON.stringify(app.sandbox[STATE_GLOBAL].state).includes("PRIVATE-TOOL-OUTPUT"), false);
+  assert.equal(app.localStorage.getItem("codex-linux-stats-bar-completed-v1").includes("PRIVATE-TOOL-OUTPUT"), false);
+});
+
+test("item timings never add threads, turns or calls the renderer did not see start", () => {
+  const state = { threads: Object.create(null), activeThreadId: null };
+  const timed = (turnId) => ({ turnId, itemTimingsById: { other: { startedAtMs: 1000, completedAtMs: 2000 } } });
+  assert.equal(codexLinuxStatsBarApplyTimings(state, timed("draft-turn")), null);
+  assert.equal(codexLinuxStatsBarApplyTimings(state, undefined), null);
+  assert.deepEqual(Object.keys(state.threads), []);
+  for (const name of ["first", "second"]) {
+    codexLinuxStatsBarApplyTurnStart(state, { threadId: name, turn: { id: `${name}-turn` } }, 500);
+    codexLinuxStatsBarApplyItemStart(state, { threadId: name, turnId: `${name}-turn`, startedAtMs: 1000,
+      item: { id: "call", type: "commandExecution" } }, 1000);
+  }
+  assert.equal(codexLinuxStatsBarApplyTimings(state, timed("first-turn")), null);
+  // A call that ends in the same millisecond is timed as zero, not by arrival.
+  assert.equal(codexLinuxStatsBarApplyTimings(state,
+    { turnId: "first-turn", itemTimingsById: { call: { startedAtMs: 1000, completedAtMs: 1000 } } }), "first");
+  const timing = (name) => codexLinuxStatsBarToolTiming(state.threads[name], `${name}-turn`, 9000);
+  assert.deepEqual(timing("first"), { ms: 0, timedCalls: 1 });
+  assert.deepEqual(state.threads.first.turnToolIntervals["first-turn"], [[1000, 1000]]);
+  assert.equal(state.threads.first.turnStats["first-turn"].calls, 1);
+  assert.equal(state.threads.second.turnStats["second-turn"].toolCalls, 0);
+});
+
+test("host timing replaces an arrival estimate, so delivery order does not change tool time", () => {
+  const threadId = "thread-1", turnId = "turn-1";
+  const at = { threadId, turnId };
+  const complete = (state, id = "call") => codexLinuxStatsBarApplyItem(state,
+    { ...at, item: { id, type: "dynamicToolCall" } }, 1500);
+  const timings = { turnId, itemTimingsById: { call: { startedAtMs: 1000, completedAtMs: 1100 } } };
+  const run = (steps, calls = ["call"]) => {
+    const state = freshState();
+    codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: turnId } }, 500);
+    for (const id of calls) codexLinuxStatsBarApplyItemStart(state, { ...at, item: { id, type: "dynamicToolCall" } }, 1000);
+    for (const step of steps) step(state);
+    const thread = state.threads[threadId];
+    const { calls: started, toolCalls, toolMs } = thread.turnStats[turnId];
+    return { timing: codexLinuxStatsBarToolTiming(thread, turnId, 9000), started, toolCalls, toolMs,
+      threadMs: thread.toolMs, threadCalls: thread.toolCalls, turnMs: thread.turnToolMs[turnId] };
+  };
+  const apply = (state) => codexLinuxStatsBarApplyTimings(state, timings);
+  const expected = { timing: { ms: 100, timedCalls: 1 }, started: 1, toolCalls: 1, toolMs: 100,
+    threadMs: 100, threadCalls: 1, turnMs: 100 };
+  assert.deepEqual(run([apply, complete]), expected);
+  assert.deepEqual(run([complete, apply]), expected);
+  assert.deepEqual(run([complete, complete, apply, apply, complete]), expected, "repeat deliveries add nothing");
+  // An unreadable timing group does not hide the readable one.
+  const grouped = { turnId, itemTimingsById: { format: "grouped", groups: { a: null, b: "bad", c: timings.itemTimingsById } } };
+  assert.deepEqual(run([complete, (state) => codexLinuxStatsBarApplyTimings(state, grouped)]), expected);
+  // Without host timing the estimate stands, and correcting one call keeps another's.
+  assert.deepEqual(run([complete]).timing, { ms: 500, timedCalls: 1 });
+  const other = (state) => complete(state, "other");
+  assert.deepEqual(run([complete, other, apply], ["call", "other"]).timing, { ms: 500, timedCalls: 2 });
+});
+
+test("item timing is patched on all existing streams or none, without a new subscription", () => {
+  const tapped = applyUsageTapPatch(`${SIGNED_ROUTER}\n${SIGNED_STREAMS}`);
+  const patched = applyItemTimingPatch(tapped);
+  assert.notEqual(patched, tapped);
+  assert.equal(patched.match(/subscribe/g).length, tapped.match(/subscribe/g).length);
+  assert.equal(applyItemTimingPatch(patched), patched);
+  // Streams alone, without the runtime the notification taps carry, would call nothing.
+  for (const source of ["unrelated bundle", SIGNED_STREAMS, `${SIGNED_STREAMS}${tapped}`,
+    tapped.replace("finalAnswerSample!==", "other!==")]) {
+    const { value, warnings } = captureWarns(() => applyItemTimingPatch(source));
+    assert.equal(value, source);
+    assert.equal(warnings.length, 1);
+  }
+});
+
+test("injected stream taps never stop the upstream listeners", () => {
+  // A tap that fails, or an event it cannot read, must leave each listener's own body running.
+  const streams = (kind) => `${kind}({type:${kind === "subscribeToLifecycle"
+    ? '"notification",key:{hostId:t},methods:["item/started","item/completed"],listener:(a,o)=>{ran.push("lifecycle")}'
+    : '"event",key:{hostId:t},event:"turn-completed",includeCompletedTurn:!0,listener:({event:a,completedTurn:o})=>{ran.push("completed")}'}});`;
+  const source = `const t="local";${streams("subscribeToLifecycle")}${streams("subscribeToCompletedTurn")}` +
+    "function transcript(X,c,e,t){X.set(c.key.entityKey,e),t?.finalAnswerSample!==e.finalAnswerSample&&X.delete(1)}//codexLinuxStatsBarV1";
+  const patched = applyItemTimingPatch(source);
+  assert.notEqual(patched, source);
+  const ran = [], listeners = {};
+  const throws = () => { throw Error("tap failed"); };
+  vm.runInNewContext(patched, { ran, __codexLinuxStatsBarItemStart: throws,
+    [ITEM_GLOBAL]: throws, __codexLinuxStatsBarTimings: throws,
+    subscribeToLifecycle: (request) => { listeners.lifecycle = request.listener; },
+    subscribeToCompletedTurn: (request) => { listeners.completed = request.listener; } });
+  for (const event of [null, { method: "item/started" }, { method: "item/completed" }]) listeners.lifecycle(event);
+  for (const completedTurn of [null, { status: "missing" }, { status: "ready", turn: {} }])
+    listeners.completed({ event: {}, completedTurn });
+  assert.deepEqual(ran, ["lifecycle", "lifecycle", "lifecycle", "completed", "completed", "completed"]);
 });
 
 test("statistics observe renderer notifications when the thread manager is not attached", () => {
@@ -1684,9 +1826,9 @@ test("boot wires a heartbeat and history hooks", () => {
 });
 
 test("descriptors target the current Rspack notification bundle", () => {
-  assert.equal(descriptors.length, 6);
-  for (const descriptor of descriptors) {
-    assert.equal(descriptor.phase, "webview-asset");
+  const taps = descriptors.filter(({ phase }) => phase === "webview-asset");
+  assert.equal(taps.length, 7);
+  for (const descriptor of taps) {
     assert.equal(descriptor.ciPolicy, "optional");
     assert.equal(descriptor.pattern.test("24191.7b05d5cf83.js"), true);
     assert.equal(descriptor.pattern.test("app-shared-f3fd20bcd745.js"), false);

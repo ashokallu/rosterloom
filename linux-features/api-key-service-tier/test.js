@@ -17,6 +17,7 @@ const {
 const {
   findWebviewAssetsContaining,
 } = require("../../scripts/patches/lib/assets.js");
+const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
 const {
   loadLinuxFeaturePatchDescriptors,
 } = require("../../scripts/lib/linux-features.js");
@@ -44,7 +45,16 @@ function applyPatchTwice(patchFn, source) {
 
 // Fixtures below are the current official rspack/SWC shapes (signed 26.1209).
 function currentGateFixture() {
-  return 'function gate(e){let t,n,c,d=(0,i.c)(10),u=(0,o.Ul)(r.Dc),p=e?.hostId??u,m=(0,s.tn)(p),g=m?.authMethod==="chatgpt"||m?.authMethod==="personalAccessToken"||m?.authMethod==="amazonBedrock",h=m?.authMethod??null;d[0]!==p||d[1]!==h?(t={authMethod:h,hostId:p},d[0]=p,d[1]=h,d[2]=t):t=d[2];let{data:f,isPending:b}=(0,o._U)(l.b9,t),x=!!m?.isLoading||g&&b;d[3]!==f||d[4]!==x||d[5]!==g?(n=g&&!x&&null!=f?(0,a.W6)(f):null,d[3]=f,d[4]=x,d[5]=g,d[6]=n):n=d[6];let v=n;return d[7]!==x||d[8]!==v?(c={serviceTierAccess:v,isLoading:x},d[7]=x,d[8]=v,d[9]=c):c=d[9],c}';
+  return 'function s(e){return"chatgpt"===e||"personalAccessToken"===e||"amazonBedrock"===e}' +
+    'function gate(e){let l,t,f,c,g,m=(0,n.c)(19),p=r.y(i.D),h=e?.hostId??p,v=a.t(h),y=v?.authMethod;' +
+    'm[0]!==y?(l=s(y),m[0]=y,m[1]=l):l=m[1];let E=l,M=v?.authMethod??null;' +
+    'm[2]!==h||m[3]!==M?(t={authMethod:M,hostId:h},m[2]=h,m[3]=M,m[4]=t):t=m[4];' +
+    'let{data:w,isPending:L,isLoadingError:b,error:T,refetch:_}=r._(u.b,t),S=!!v?.isLoading||E&&L;' +
+    'm[5]!==w||m[6]!==S||m[7]!==E?(f=E&&!S&&null!=w?o.W(w):null,m[5]=w,m[6]=S,m[7]=E,m[8]=f):f=m[8];' +
+    'let k=f;return m[9]!==T||m[10]!==S||m[11]!==b||m[12]!==E||m[13]!==_?' +
+    '(c=E&&!S&&b&&d.k(0,T)?_:void 0,m[9]=T,m[10]=S,m[11]=b,m[12]=E,m[13]=_,m[14]=c):c=m[14],' +
+    'm[15]!==S||m[16]!==k||m[17]!==c?(g={serviceTierAccess:k,isLoading:S,retry:c},' +
+    'm[15]=S,m[16]=k,m[17]=c,m[18]=g):g=m[18],g}';
 }
 
 function currentModelFixture() {
@@ -68,15 +78,21 @@ function exportedOptionsFixture() {
   return `${builder}n.d(t,{},{HN:function(e){return d(e?.model,e?.serviceTiers)}});`;
 }
 
+// The gate and its predicate only mean anything inside their own factory.
+function gateChunk(...neighbours) {
+  return asChunk(currentGateFixture(), ...neighbours);
+}
+
 function gateHarness(source) {
+  const [factory] = rspackModules(source);
   return Function(`
     let host, requirements, pending = false, calls = 0;
     const memo = [];
-    const i = {c: () => memo}, r = {Dc: "local"}, l = {b9: {}};
-    const o = {Ul: value => value, _U: () => ({data: requirements, isPending: pending})};
-    const s = {tn: () => host};
-    const a = {W6: data => {calls++; return data.access}};
-    ${source}
+    const n = {c: () => memo}, i = {D: {}}, u = {b: {}}, d = {k: () => false};
+    const r = {y: () => "local", _: () => ({data: requirements, isPending: pending})};
+    const a = {t: () => host};
+    const o = {W: data => {calls++; return data.access}};
+    ${factory.body.slice(1, -1)}
     return {gate, setHost: value => host = value, setRequirements: value => requirements = value,
       setPending: value => pending = value, calls: () => calls};
   `)();
@@ -193,36 +209,36 @@ test("every patch warns and stays byte-identical when its contract disappears", 
 });
 
 test("current service-tier access allows API-key Fast without enabling Ultrafast", () => {
-  const patched = applyPatchTwice(applyApiKeyServiceTierGatePatch, currentGateFixture());
-  assert.match(patched, /\(0,a\.W6\)\(f\):"apikey"===h&&!x\?\{fast:!0,ultrafast:!1\}:null,/);
-  assert.match(patched, /d\[5\]!==h\?/);
-  assert.match(patched, /,d\[5\]=h,/);
+  const patched = applyPatchTwice(applyApiKeyServiceTierGatePatch, gateChunk());
+  assert.match(patched, /o\.W\(w\):"apikey"===M&&!S\?\{fast:!0,ultrafast:!1\}:null,/);
+  assert.match(patched, /m\[7\]!==M\?/);
+  assert.match(patched, /,m\[7\]=M,/);
   const driver = gateHarness(patched);
   driver.setHost({ authMethod: "apikey", isLoading: false });
   assert.deepEqual(driver.gate().serviceTierAccess, { fast: true, ultrafast: false });
   assert.equal(driver.calls(), 0);
   driver.setHost({ authMethod: "apikey", isLoading: true });
-  assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: true });
+  assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: true, retry: undefined });
 });
 
 test("current gate preserves account requirements and pending state", () => {
-  const driver = gateHarness(applyApiKeyServiceTierGatePatch(currentGateFixture()));
+  const driver = gateHarness(applyApiKeyServiceTierGatePatch(gateChunk()));
   for (const authMethod of ["chatgpt", "personalAccessToken", "amazonBedrock"]) {
     driver.setHost({ authMethod, isLoading: false });
     const access = { fast: false, ultrafast: true };
     driver.setRequirements({ access });
     assert.equal(driver.gate().serviceTierAccess, access);
     driver.setPending(true);
-    assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: true });
+    assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: true, retry: undefined });
     driver.setPending(false);
     driver.setRequirements(null);
-    assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: false });
+    assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: false, retry: undefined });
   }
   assert.equal(driver.calls(), 3);
 });
 
 test("memoized current gate recomputes access when API-key authentication changes", () => {
-  const driver = gateHarness(applyApiKeyServiceTierGatePatch(currentGateFixture()));
+  const driver = gateHarness(applyApiKeyServiceTierGatePatch(gateChunk()));
   const host = { authMethod: "apikey", isLoading: false };
   driver.setHost(host);
   assert.equal(driver.gate().serviceTierAccess.fast, true);
@@ -234,15 +250,45 @@ test("memoized current gate recomputes access when API-key authentication change
 });
 
 test("service-tier gate rejects ambiguous, partial and drifted access contracts", () => {
-  const source = currentGateFixture();
+  const source = gateChunk();
   const patched = applyApiKeyServiceTierGatePatch(source);
-  const partial = patched.replace(",d[5]=h,", ",d[5]=g,");
-  const drifted = source.replace("(0,a.W6)(f)", "(0,a.W6)(f,other)");
-  for (const candidate of [source + source, patched + source, partial, drifted]) {
+  assert.notEqual(patched, source);
+  const partial = patched.replace(",m[7]=M,", ",m[7]=E,");
+  const drifted = source.replace("o.W(w)", "o.W(w,other)");
+  // API keys joining upstream's account predicate would change the contract.
+  const widened = source.replace('"amazonBedrock"===e}', '"amazonBedrock"===e||"apikey"===e}');
+  const gate = currentGateFixture().slice(currentGateFixture().indexOf("function gate("));
+  const twoGates = code => code.replace("function gate(", () => `${gate}function gate(`);
+  for (const candidate of [twoGates(source), twoGates(patched), partial, drifted, widened]) {
+    assert.notEqual(candidate, source);
     const warnings = captureWarnings(() => {
       assert.equal(applyApiKeyServiceTierGatePatch(candidate), candidate);
     });
     assert.equal(warnings.length, 1);
+  }
+});
+
+test("service-tier gate accepts only the account predicate its own call reaches", () => {
+  const predicate = currentGateFixture().slice(0, currentGateFixture().indexOf("function gate("));
+  const source = gateChunk(predicate);
+  const widen = code => code.replace('"amazonBedrock"===e}', '"amazonBedrock"===e||"apikey"===e}');
+  const edit = (from, to) => source.replace(from, () => to);
+  // A same-named predicate in a neighbouring factory is irrelevant.
+  assert.notEqual(applyApiKeyServiceTierGatePatch(source), source);
+  for (const [name, candidate] of Object.entries({
+    "changed here, expected next door": widen(source),
+    "missing here, expected next door": edit(predicate, ""),
+    "declared twice": edit(predicate, predicate + widen(predicate)),
+    "reassigned": edit(predicate, `${predicate}s=e=>!0;`),
+    "shadowed by a parameter": edit("function gate(e){", "function gate(e,s){"),
+    "shadowed by a local": edit("function gate(e){let l,", "function gate(e){let s=e.check,l,"),
+    "expected only in a nested function": edit(predicate, `let s=q.s;function nested(){${predicate}}`),
+  })) {
+    assert.notEqual(candidate, source, name);
+    const warnings = captureWarnings(() => {
+      assert.equal(applyApiKeyServiceTierGatePatch(candidate) === candidate, true, name);
+    });
+    assert.equal(warnings.length, 1, name);
   }
 });
 
@@ -410,7 +456,7 @@ test("rspack chunks patch every gate copy and report a drifted owner separately"
       assert.equal(entries["api-key-service-tier-resolver"]?.status, "skipped-optional");
       assert.ok(warnings.some((warning) => warning.includes("Could not find service tier resolver")));
       for (const name of ["11.aaaa.js", "12.bbbb.js"]) {
-        assert.match(fs.readFileSync(path.join(asyncDir, name), "utf8"), /"apikey"===h&&!x\?/);
+        assert.match(fs.readFileSync(path.join(asyncDir, name), "utf8"), /"apikey"===M&&!S\?/);
       }
       assert.equal(fs.readFileSync(path.join(asyncDir, "14.dddd.js"), "utf8"), chunks["14.dddd.js"]);
     });

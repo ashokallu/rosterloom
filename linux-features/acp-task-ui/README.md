@@ -87,6 +87,14 @@ wait uses the longest selected window and returns as soon as any session is
 ready; expiry does not cancel a session or mean it failed. Explicit wait
 durations still override the preference.
 
+Session cards and their Cost breakdown cards can show two independent badges.
+**Fast** means Fast mode was selected for that Codex session; it is recorded
+with the session and stays after it finishes. **Slow** means the saved
+slow-model preference currently applies to an open session. It follows later
+preference changes and is not shown on finished sessions, because the
+preference is not recorded with them. Neither badge is inferred from effort or
+measured speed.
+
 [ACP Autopilot](../../docs/acp-access-and-sandbox.md#acp-autopilot) controls
 selected live sessions independently of plan approval. The optional unstarted
 agent picker lets the owner preselect models from the latest grant before their
@@ -248,6 +256,11 @@ The panel displays selected agents, access, child states and results. ACP replie
 can open as rendered Markdown in the right-hand workbench, with the original
 available to copy. See [activity display and measurements](operating-reference.md#activity-display-and-measurements)
 for refresh, filters, session cards and live metric details.
+
+The MiniMax Code account-limits card adds a countdown to each reported reset and
+a line with the plan, its expiry date and remaining credits. A value MiniMax
+does not report is left out rather than estimated. A reset time that has already
+passed reads **Reset pending** until the next check.
 
 ## Workbench Tabs
 

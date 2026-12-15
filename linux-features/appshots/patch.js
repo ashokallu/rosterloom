@@ -46,14 +46,14 @@ function currentAppshotAvailabilityState(source) {
   const name = escapeRegExp(platform[2]);
   const rollout = `(?:\\1!=="linux"/\\*${APPSHOT_ROLLOUT_MARKER}\\*/&&)?`;
   const atom = new RegExp(
-    `\\(0,${IDENT}\\.${IDENT}\\)\\(${IDENT}\\.${IDENT},\\(${IDENT},\\{get:${IDENT}\\}\\)=>\\{let (${IDENT})=${IDENT}\\(${IDENT}\\.${IDENT}\\);` +
+    `${IDENT}\\.${IDENT}\\(${IDENT}\\.${IDENT},\\(${IDENT},\\{get:${IDENT}\\}\\)=>\\{let (${IDENT})=${IDENT}\\(${IDENT}\\.${IDENT}\\);` +
     `if\\(!${name}\\(\\1\\)\\|\\|(${rollout}!${IDENT}\\(${IDENT}\\.${IDENT},"1304276663"\\))\\|\\|` +
     `"windows"===\\1&&!${IDENT}\\(${IDENT}\\.${IDENT},"2124127696"\\)\\)return!1;` +
     `let\\{data:${IDENT}\\}=${IDENT}\\(${IDENT}\\.${IDENT},\\{hostId:${IDENT}\\}\\);return null!=${IDENT}&&${IDENT}\\.requirements\\?\\.allowAppshots!==!1\\}`, "g");
   const asyncOwner = new RegExp(
     `async function\\(\\{scope:${IDENT},hostId:${IDENT},queryClient:${IDENT}\\}\\)\\{let (${IDENT})=${IDENT}\\.get\\(${IDENT}\\.${IDENT}\\);` +
-    `if\\(!${name}\\(\\1\\)\\|\\|(${rollout}!\\(0,${IDENT}\\.${IDENT}\\)\\(${IDENT},"1304276663"\\))\\|\\|` +
-    `"windows"===\\1&&\\(!\\(0,${IDENT}\\.${IDENT}\\)\\(${IDENT},"2124127696"\\)\\|\\|!\\(await ${IDENT}\\.query\\.getOrFetch\\(${IDENT}\\.${IDENT}\\)\\)\\.supported\\)\\)return!1;` +
+    `if\\(!${name}\\(\\1\\)\\|\\|(${rollout}!${IDENT}\\.${IDENT}\\(${IDENT},"1304276663"\\))\\|\\|` +
+    `"windows"===\\1&&\\(!${IDENT}\\.${IDENT}\\(${IDENT},"2124127696"\\)\\|\\|!\\(await ${IDENT}\\.query\\.getOrFetch\\(${IDENT}\\.${IDENT}\\)\\)\\.supported\\)\\)return!1;` +
     `let ${IDENT}=await ${IDENT}\\.ensureQueryData\\(\\{[^{}]{0,100}\\{hostId:${IDENT}\\}[^{}]{0,150}\\}\\);return ${IDENT}\\.requirements\\?\\.allowAppshots!==!1\\}`, "g");
   const owners = [...module.body.matchAll(atom), ...module.body.matchAll(asyncOwner)];
   if (owners.length !== 2) return null;
@@ -142,7 +142,7 @@ function matchesLinuxAppshotAvailabilityContract(source) {
 function appshotCurrentWindowMenuPatterns() {
   return {
     menu: new RegExp(
-      `\\[((?:\\(0,${IDENT}\\.${IDENT}\\)|${IDENT}))\\(\\{disabled:(${IDENT})\\|\\|(${IDENT}),` +
+      `\\[((?:${IDENT}\\.)?${IDENT})\\(\\{disabled:(${IDENT})\\|\\|(${IDENT}),` +
         `intl:(${IDENT}),key:(["\\x60])chatgpt-context:attach-appshot\\5,target:(${IDENT})\\}\\)\\]`,
       "g",
     ),
@@ -155,12 +155,26 @@ function appshotCurrentWindowMenuPatterns() {
   };
 }
 
+// Forwards only the current-window menu's self target, through the handler's
+// own explicit-target parameter; every other event keeps upstream's fetch.
+function appshotSelfForwarder(effect) {
+  const selfTarget = `{name:\`ChatGPT Community\`,appName:\`ChatGPT Community\`,` +
+    `bundleIdentifier:\`${APPSHOT_SELF_TARGET}\`,windowTitle:null,iconSmallDataURL:null,appIconDataUrl:null}`;
+  return `codexLinuxAppshotEvent=>{${effect}(codexLinuxAppshotEvent?.codexLinuxAppshotTarget===\`self\`?` +
+    `${selfTarget}:void 0)}`;
+}
+
+function appshotHandlerFetch(handlerSource, marker, target) {
+  return new RegExp(`let (${IDENT})=${escapeRegExp(target)}\\?\\?\\(await (${IDENT})\\(\\)\\)\\.data`, "u")
+    .exec(handlerSource.slice(marker, marker + 150));
+}
+
 function appshotShortcutRoute(source, marker, patched) {
   if (marker < 0) return null;
   const start = Math.max(0, marker - 500);
   const prefix = source.slice(start, marker);
   const headers = [...prefix.matchAll(new RegExp(
-    `(?<handler>${IDENT})=async function\\(${patched ? "codexLinuxAppshotEvent" : ""}\\)\\{`, "g"))];
+    `(?<handler>${IDENT})=async function\\((?<target>${IDENT})\\)\\{`, "g"))];
   if (headers.length !== 1) return null;
   const header = headers[0];
   const handler = header.groups.handler.replace(/[$]/g, "\\$");
@@ -169,10 +183,10 @@ function appshotShortcutRoute(source, marker, patched) {
     `let (?<effect>${IDENT})=\\(0,${IDENT}\\.useEffectEvent\\)\\(${handler}\\);`, "g"))];
   if (effects.length !== 1) return null;
   const effect = effects[0].groups.effect.replace(/[$]/g, "\\$");
-  const forward = patched ? `codexLinuxAppshotEvent=>\\{${effect}\\(codexLinuxAppshotEvent\\)\\}`
+  const forward = patched ? escapeRegExp(appshotSelfForwarder(effects[0].groups.effect))
     : `\\(\\)=>\\{${effect}\\(\\)\\}`;
   const registrations = [...source.matchAll(new RegExp(
-    `\\(0,${IDENT}\\.${IDENT}\\)\\((["\\x60])appshot-shortcut\\1,${IDENT},${forward}\\)`, "g"))];
+    `${IDENT}\\.${IDENT}\\((["\\x60])appshot-shortcut\\1,${IDENT},${forward}\\)`, "g"))];
   if (registrations.length !== 1 || registrations[0].index < marker ||
       registrations[0].index - marker > 4000) return null;
   return { header, headerStart: start + header.index, registration: registrations[0],
@@ -196,11 +210,10 @@ function appshotCurrentWindowMenuState(menuSource, helperSources, handlerSource)
       `dispatchHostMessage({type:"appshot-shortcut",` +
       `...(codexLinuxAppshotTarget==null?{}:{codexLinuxAppshotTarget})})`));
     return markerCount === 1 &&
+      appshotHandlerFetch(handlerSource, marker, route.header.groups.target) != null &&
       totalTargets === 1 + 3 * helpers.length &&
       helpersPatched &&
-      handlerSource.split(APPSHOT_SELF_TARGET).length === 2 &&
-      handlerSource.includes("=async function(codexLinuxAppshotEvent){") &&
-      handlerSource.includes("codexLinuxAppshotEvent?.codexLinuxAppshotTarget===\`self\`")
+      handlerSource.split(APPSHOT_SELF_TARGET).length === 2
       ? { kind: "patched" }
       : { kind: "invalid" };
   }
@@ -208,8 +221,7 @@ function appshotCurrentWindowMenuState(menuSource, helperSources, handlerSource)
   const { menu, helper } = appshotCurrentWindowMenuPatterns();
   const menuMatches = [...menuSource.matchAll(menu)];
   const helperMatches = helpers.map((source) => [...source.matchAll(helper)]);
-  const fetch = /let\{data:([A-Za-z_$][\w$]*)\}=await ([A-Za-z_$][\w$]*)\(\)/u
-    .exec(handlerSource.slice(marker, marker + 150));
+  const fetch = appshotHandlerFetch(handlerSource, marker, route.header.groups.target);
   if (menuMatches.length !== 1 || !fetch ||
       handlerSource.split(fetch[0]).length !== 2 ||
       !new RegExp(`if\\((?:${fetch[1]}==null|null==${fetch[1]})\\)`, "u")
@@ -264,19 +276,9 @@ function applyLinuxAppshotCurrentWindowMenuPatch(menuSource, helperSources, hand
     .replace(state.menuMatch[0], () => `[${menuCall.slice(1, -1)},${selfItem}]`);
   const patchedHelpersFull = state.helperMatches.map((matches, index) =>
     helpersArray[index].replace(matches[0][0], () => patchedHelpers[index]));
-  const fetchedTarget = state.fetch[1];
-  const { header, headerStart, registration, effect } = state.route;
-  const patchedHeader = header[0].replace("function(){", "function(codexLinuxAppshotEvent){");
-  const forwardedRegistration = registration[0].replace(`()=>{${effect}()}`,
-    `codexLinuxAppshotEvent=>{${effect}(codexLinuxAppshotEvent)}`);
-  const patchedHandler = (handlerSource.slice(0, headerStart) + patchedHeader +
-    handlerSource.slice(headerStart + header[0].length)).replace(registration[0], forwardedRegistration);
-  const oldFetch = state.fetch[0];
-  const selfTarget = `{name:\`ChatGPT Community\`,appName:\`ChatGPT Community\`,` +
-    `bundleIdentifier:\`${APPSHOT_SELF_TARGET}\`,windowTitle:null,iconSmallDataURL:null,appIconDataUrl:null}`;
-  const newFetch = `let{data:${fetchedTarget}}=codexLinuxAppshotEvent?.codexLinuxAppshotTarget===\`self\`?` +
-    `{data:${selfTarget}}:await ${state.fetch[2]}()`;
-  const finalHandler = patchedHandler.replace(oldFetch, () => newFetch);
+  const { registration, effect } = state.route;
+  const forwardedRegistration = registration[0].replace(`()=>{${effect}()}`, () => appshotSelfForwarder(effect));
+  const finalHandler = handlerSource.replace(registration[0], () => forwardedRegistration);
   return appshotCurrentWindowMenuState(patchedMenu, patchedHelpersFull, finalHandler).kind === "patched"
     ? { menuSource: patchedMenu, helperSources: patchedHelpersFull, handlerSource: finalHandler, changed: true }
     : null;
@@ -373,10 +375,14 @@ function patchLinuxAppshotCurrentWindowMenuAssets(extractedDir) {
 // composer already uses.
 function appshotCodexComposerPatterns() {
   return {
+    // The run guard is upstream's composer-ownership check; the self target
+    // flows through the same item, so require the guard to be present.
     menu: new RegExp(
-      `push\\(\\{disabled:null==(${IDENT}),icon:"appshot",iconDataUrl:(${IDENT})\\?\\.iconSmallDataURL,` +
-        `id:"capture-appshot",label:null==(${IDENT})\\?(${IDENT})\\.labels\\.attachAppshot:` +
-        `\\4\\.labels\\.attachApp\\((${IDENT})\\.name\\),run:async\\(\\)=>\\{null!=\\1&&await (${IDENT})\\(\\5\\)\\}\\}\\)`,
+      `push\\(\\{actionTarget:null==(?<target>${IDENT})\\?void 0:(?<action>${IDENT}),disabled:null==\\k<target>,` +
+        `icon:"appshot",iconDataUrl:\\k<target>\\?\\.iconSmallDataURL,id:"capture-appshot",` +
+        `label:null==\\k<target>\\?(?<props>${IDENT})\\.labels\\.attachAppshot:` +
+        `\\k<props>\\.labels\\.attachApp\\(\\k<target>\\.name\\),run:async\\(\\)=>\\{null!=\\k<target>&&` +
+        `\\(null==\\k<action>\\|\\|\\k<action>\\.isCurrent\\(\\)\\)&&await (?<capture>${IDENT})\\(\\k<target>\\)\\}\\}\\)`,
       "g",
     ),
     target: new RegExp(
@@ -391,11 +397,8 @@ function appshotCodexComposerState(source) {
   const menuMatches = [...source.matchAll(menu)];
   if (menuMatches.length !== 1) return { kind: "invalid" };
   const menuMatch = menuMatches[0];
-  const targetVar = menuMatch[1];
-  const propsVar = menuMatch[4];
-  const captureVar = menuMatch[6];
-  if (targetVar !== menuMatch[2] || targetVar !== menuMatch[3] || targetVar !== menuMatch[5] ||
-      captureVar === targetVar || captureVar === propsVar) {
+  const { target: targetVar, action, props, capture } = menuMatch.groups;
+  if (new Set([targetVar, action, props, capture]).size !== 4) {
     return { kind: "invalid" };
   }
   const markerCount = source.split(APPSHOT_CODEX_COMPOSER_MARKER).length - 1;
@@ -462,6 +465,12 @@ function linuxAppshotWaylandHelperSource() {
   return "function codexLinuxAppshotIsWayland(){return process.platform===`linux`&&((process.env.XDG_SESSION_TYPE||``).toLowerCase()===`wayland`||!!process.env.WAYLAND_DISPLAY)}";
 }
 
+// The chat shortcut plus the optional other-chat and Dot fields of getState().
+const APPSHOT_HOTKEY_STATE_FIELDS =
+  `configuredHotkey:this\\.hotkeys\\.chat,[^;]{0,120}?\\{otherChatHotkey:this\\.hotkeys\\.otherChat\\}:\\{\\},` +
+  `\\.\\.\\.!this\\.dotEnabled\\?\\{\\}:\\{dotHotkey:this\\.hotkeys\\.dot,dotDestination:this\\.dotDestination,` +
+  `spotSupported:null!=this\\.companionHandler\\},`;
+
 function appshotHotkeyPatterns(source) {
   const guardCurrent = new RegExp(`if\\((["\\x60])darwin\\1!==process\\.platform\\)return null;` +
     `let (${IDENT})=(${IDENT})\\((${IDENT})\\)\\?\\?(${IDENT})\\(\\4\\)(?:\\?\\?(${IDENT})\\(\\4\\))?;`, "g");
@@ -501,22 +510,40 @@ function appshotHotkeyPatterns(source) {
         `${shifted}=new Set([...${base},"shift"])`,
     },
     {
-      current: new RegExp(`void 0===(${IDENT})\\?this\\.configuredHotkey=(["\\x60])win32\\2===process\\.platform\\?` +
-        `((?:${IDENT}|"[^"]+")):((?:${IDENT}|"[^"]+")):this\\.configuredHotkey=\\1`, "g"),
-      patched: new RegExp(`void 0===(${IDENT})\\?this\\.configuredHotkey=(["\\x60])win32\\2===process\\.platform\\?` +
+      current: new RegExp(`void 0===(${IDENT})\\?this\\.hotkeys\\.chat=(["\\x60])win32\\2===process\\.platform\\?` +
+        `((?:${IDENT}|"[^"]+")):((?:${IDENT}|"[^"]+")):this\\.hotkeys\\.chat=\\1`, "g"),
+      patched: new RegExp(`void 0===(${IDENT})\\?this\\.hotkeys\\.chat=(["\\x60])win32\\2===process\\.platform\\?` +
         `((?:${IDENT}|"[^"]+")):process\\.platform==="linux"\\?null:((?:${IDENT}|"[^"]+")):` +
-        `this\\.configuredHotkey=\\1`, "g"),
+        `this\\.hotkeys\\.chat=\\1`, "g"),
       replace: (_match, stored, _quote, windowsDefault, macDefault) =>
-        `void 0===${stored}?this.configuredHotkey="win32"===process.platform?${windowsDefault}:` +
-        `process.platform==="linux"?null:${macDefault}:this.configuredHotkey=${stored}`,
+        `void 0===${stored}?this.hotkeys.chat="win32"===process.platform?${windowsDefault}:` +
+        `process.platform==="linux"?null:${macDefault}:this.hotkeys.chat=${stored}`,
+    },
+    {
+      // Saving a chat shortcut must not implicitly claim a second, modifier-only
+      // Dot shortcut on Linux. A stored Dot shortcut is still restored.
+      current: new RegExp(`(getStored\\((["\\x60])appshotDotHotkey\\2\\),${IDENT}=void 0===(${IDENT})\\?)` +
+        `(null==\\((${IDENT})=this\\.hotkeys\\.chat\\)\\?null:(["\\x60])DoubleShift\\6===\\5\\?${IDENT}:` +
+        `\\6DoubleShift\\6:\\3;)`, "g"),
+      patched: new RegExp(`(getStored\\((["\\x60])appshotDotHotkey\\2\\),${IDENT}=void 0===(${IDENT})\\?)` +
+        `process\\.platform==="linux"\\|\\|(null==\\((${IDENT})=this\\.hotkeys\\.chat\\)\\?null:` +
+        `(["\\x60])DoubleShift\\6===\\5\\?${IDENT}:\\6DoubleShift\\6:\\3;)`, "g"),
+      replace: (_match, prefix, _quote, _stored, rest) => `${prefix}process.platform==="linux"||${rest}`,
     },
     {
       current: new RegExp(`supported:this\\.enabled&&\\((["\\x60])darwin\\1===process\\.platform\\|\\|` +
         `"win32"===process\\.platform&&null!=this\\.windowsCaptureNativeBridge&&` +
-        `!this\\.windowsCaptureNativeBridgeFailed\\),configuredHotkey:this\\.configuredHotkey,` +
-        `isActive:null!=this\\.registration`, "g"),
-      patched: /supported:this\.enabled&&\(process\.platform==="linux"\|\|"darwin"===process\.platform\|\|"win32"===process\.platform&&null!=this\.windowsCaptureNativeBridge&&!this\.windowsCaptureNativeBridgeFailed\),configuredHotkey:this\.configuredHotkey,isActive:null!=this\.registration,linuxWayland:codexLinuxAppshotIsWayland\(\)/g,
-      replace: "supported:this.enabled&&(process.platform===\"linux\"||\"darwin\"===process.platform||\"win32\"===process.platform&&null!=this.windowsCaptureNativeBridge&&!this.windowsCaptureNativeBridgeFailed),configuredHotkey:this.configuredHotkey,isActive:null!=this.registration,linuxWayland:codexLinuxAppshotIsWayland()",
+        `!this\\.windowsCaptureNativeBridgeFailed\\),(${APPSHOT_HOTKEY_STATE_FIELDS})` +
+        `isActive:this\\.registrations\\.size>0(?!,linuxWayland)`, "g"),
+      patched: new RegExp(`supported:this\\.enabled&&\\(process\\.platform==="linux"\\|\\|(["\\x60])darwin\\1===` +
+        `process\\.platform\\|\\|"win32"===process\\.platform&&null!=this\\.windowsCaptureNativeBridge&&` +
+        `!this\\.windowsCaptureNativeBridgeFailed\\),(${APPSHOT_HOTKEY_STATE_FIELDS})` +
+        `isActive:this\\.registrations\\.size>0,linuxWayland:codexLinuxAppshotIsWayland\\(\\)`, "g"),
+      replace: (_match, quote, fields) =>
+        `supported:this.enabled&&(process.platform==="linux"||${quote}darwin${quote}===process.platform||` +
+        `"win32"===process.platform&&null!=this.windowsCaptureNativeBridge&&` +
+        `!this.windowsCaptureNativeBridgeFailed),${fields}isActive:this.registrations.size>0,` +
+        `linuxWayland:codexLinuxAppshotIsWayland()`,
     },
   ];
 }
@@ -717,18 +744,18 @@ function applyLinuxAppshotResumeSettingsPatch(source) {
   if (source.includes(helper)) return source;
   const facade = new RegExp(
     `getState\\(\\)\\{return this\\.hotkeysService\\.getState\\(\\)\\}` +
-    `setHotkey\\((${IDENT})\\)\\{return this\\.hotkeysService\\.setHotkey\\(\\1\\)\\}`, "g");
+    `setHotkey\\((${IDENT})\\)\\{return this\\.hotkeysService\\.setHotkey\\(\\1,(["\\x60])chat\\2\\)\\}`, "g");
   if ([...source.matchAll(facade)].length !== 1) {
     warn("Could not find one Appshots settings service", "GNOME resume shortcut settings patch");
     return source;
   }
   const prefix = JSON.stringify("codex-gnome-resume:");
-  const patched = source.replace(facade, (_match, binding) =>
+  const patched = source.replace(facade, (_match, binding, _quote) =>
     `async getState(){let state=this.hotkeysService.getState();if(process.platform!=="linux")return state;` +
     `let resume=await codexLinuxAppshotResumeShortcut();return {...state,resumeShortcut:resume.state,resumeShortcutError:resume.error}}` +
     `setHotkey(${binding}){if(process.platform==="linux"&&typeof ${binding}==="string"&&${binding}.startsWith(${prefix}))` +
     `return codexLinuxAppshotResumeShortcut(${binding}.slice(${prefix}.length));` +
-    `return this.hotkeysService.setHotkey(${binding})}`);
+    `return this.hotkeysService.setHotkey(${binding},"chat")}`);
   return `${patched}\n;${helper}\n`;
 }
 

@@ -18,7 +18,7 @@ const {
 } = require("./settings-context-binding.js");
 
 // The signed 26.1209.21633 handler shape, wrapped so it can run against stubs.
-const SOURCE = '"use strict";function mount(bus,navigate,cloud,scope,location,trace,react,accept,handled){let v,g=async function(e){let t,n=0;t=e;let i=t.path;if(!accept(i))return;let d=()=>{if(handled(i))return;let a={replace:t.replace,state:t.state};if("/cloud-environments/new"===i?(a.state=(0,cloud.make)(scope,location),null!=a.state&&(a.replace=!1)):n&&(a.state={returnPath:i}),n)return;navigate(i,a)};(0,trace.run)("navigation.hostFlushSync",()=>(0,react.flushSync)(d))};let J=g;return v=e=>{J(e)},(0,bus.listen)("navigate-to-route",v)}';
+const SOURCE = '"use strict";function mount(bus,navigate,cloud,scope,location,trace,react,accept,handled){let v,g=async function(e){let t,n=0;t=e;let i=t.path;if(!accept(i))return;let d=()=>{if(handled(i))return;let a={replace:t.replace,state:t.state};if("/cloud-environments/new"===i?(a.state=cloud.make(scope,location),null!=a.state&&(a.replace=!1)):n&&(a.state={returnPath:i}),n)return;navigate(i,a)};trace.run("navigation.hostFlushSync",()=>(0,react.flushSync)(d))};let J=g;return v=e=>{J(e)},(0,bus.listen)("navigate-to-route",v)}';
 
 function mount(source) {
   let dispatch;

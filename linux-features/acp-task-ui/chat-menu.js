@@ -94,7 +94,7 @@ const RETAINABLE_PASS = new RegExp([
   "(?<pass>[\\w$]+)=\\((?<request>[\\w$]+),(?<retain>[\\w$]+)\\)=>\\{",
   "if\\(\\k<request>\\.signal\\.aborted\\)return\\[\\];",
   "let (?<result>[\\w$]+)=[\\w$]+\\?[\\w$]+\\(\\):(?<items>[\\w$]+)\\?\\?\\[\\];",
-  "if\\(\\(0,[\\w$]+\\.[\\w$]+\\)\\(\\k<result>\\)\\)\\{",
+  "if\\([\\w$]+\\.[\\w$]+\\(\\k<result>\\)\\)\\{",
   "if\\(void 0!==\\k<retain>&&\\k<retain>\\)return Promise\\.resolve\\(\\k<result>\\)",
   "\\.then\\([\\w$]+=>[\\w$]+\\([\\w$]+,\\k<request>\\)\\);",
   "let [\\w$]+=!(?<native>[\\w$]+)&&null!=\\k<items>&&\\k<items>\\.length>0\\?\\k<items>:void 0;",
@@ -150,7 +150,7 @@ function applyMenuRefreshKeepsItemsPatch(source) {
     for (const match of refreshes.slice().reverse()) {
       const call = `${alias}(${request},${retain})`;
       const marker = match === refreshes[0] ? `/*${REFRESH_MARKER}*/` : "";
-      const next = match[0].replace(call, `${marker}${alias}(${request},${flag})`);
+      const next = match[0].replace(call, () => `${marker}${alias}(${request},${flag})`);
       patched = patched.slice(0, match.index) + next + patched.slice(match.index + match[0].length);
     }
     return patched;
@@ -207,10 +207,10 @@ const COPY_HOVER_ATTRIBUTE = "data-codex-copy-hover";
 // item, so `defaultOpen` is no longer the first prop of the element. Accept a
 // bounded run of sibling props before it, keeping the
 // `defaultOpen:<id>.id===<id>,label:` comparison as the identifying anchor.
-const COPY_ITEM = /\(0,[\w$]+\.jsx\)\([\w$]+\.ms\.FlyoutSubmenuItem,\{[^{}]{0,200}?defaultOpen:([\w$]+)\.id===[\w$]+,label:/g;
+const COPY_ITEM = /\(0,[\w$]+\.jsx\)\([\w$]+\.[\w$]+\.FlyoutSubmenuItem,\{[^{}]{0,200}?defaultOpen:([\w$]+)\.id===[\w$]+,label:/g;
 const COPY_TRIGGER = /onPointerEnter:([\w$]+),onPointerMove:\1,onPointerLeave:([\w$]+)=>\{([\w$]+)\(\),([\w$]+)&&\2\.preventDefault\(\)\}/g;
 const COPY_CONTENT = /onInteractOutside:([\w$]+),onEscapeKeyDown:/g;
-const COPY_REF = /let [\w$]+=[\w$]+,([\w$]+)=\(0,[\w$]+\.P\)\(([\w$]+),([\w$]+)\);return/g;
+const COPY_REF = /let [\w$]+=[\w$]+,([\w$]+)=[\w$]+\.P\(([\w$]+),([\w$]+)\);return/g;
 const COPY_FUNCTION = /function\s+([\w$]+)\(([\w$]+)\)\{/g;
 
 function applyCopyHoverPatch(source) {

@@ -5,8 +5,9 @@ const { findMatchingBrace, escapeRegExp } = require("./minified-js.js");
 const ID = "[A-Za-z_$][\\w$]*";
 // An upstream binding or member expression, such as `P.ic` or `D.X`.
 const REF = `${ID}(?:\\.${ID})*`;
-// A hook reference, either an imported call `(0,b.A)` or a plain binding.
-const HOOK = `(?:\\(0,${ID}\\.${ID}\\)|${ID})`;
+// A hook reference: an indirect imported call `(0,b.A)`, a direct imported
+// member `b.A`, or a plain binding.
+const HOOK = `(?:\\(0,${ID}\\.${ID}\\)|${ID}(?:\\.${ID})?)`;
 const GENERAL_SETTINGS_NEEDLES = ["settings.general.macMenuBar.description", ".macMenuBarEnabled"];
 const unique = (source, pattern) => {
   const matches = [...source.matchAll(pattern)];
@@ -128,4 +129,4 @@ function settingsContract(source, { entryOnly = false } = {}) {
   };
 }
 
-module.exports = { GENERAL_SETTINGS_NEEDLES, settingsContract };
+module.exports = { GENERAL_SETTINGS_NEEDLES, rspackModules, settingsContract };

@@ -209,8 +209,8 @@ function chronicleServiceClassMatches(source) {
 const LINUX_PLATFORM_CHECK = "\"linux\"===process.platform";
 const LINUX_PLATFORM_PATTERN = '"linux"===process\\.platform';
 // The feature-flag reader is imported from another module, so both the
-// main-process getter and the Chronicle service gate call it as `(0,ns.fn)()`.
-const FEATURE_FLAGS_CALL = `\\(0,(${IDENTIFIER}\\.${IDENTIFIER})\\)\\(\\)`;
+// main-process getter and the Chronicle service gate call it as `ns.fn()`.
+const FEATURE_FLAGS_CALL = `(${IDENTIFIER}\\.${IDENTIFIER})\\(\\)`;
 const GATE_REASON_LOOKAHEAD = `(?=async\\(\\)=>\\{[\\s\\S]{0,1500}?reason:${literal("skysight_gate_enabled")})`;
 
 function chronicleControllerInitMatches(source, patched) {
@@ -232,12 +232,6 @@ function chronicleArchiveDependencyMatches(source, patched) {
     return reasons.length === 1;
   });
 }
-
-// The feature flag is read through an indirect import call
-// `(0,tq.Ms)().skysight`; the getter and the service gate must read the
-// identical text so the coherent contract holds.
-const CHRONICLE_FEATURE_ACCESSOR =
-  `\\(0,${IDENTIFIER}(?:\\.${IDENTIFIER})*\\)`;
 
 function chronicleControllerGetterMatches(source, patched) {
   const pattern = patched
@@ -391,7 +385,7 @@ function applyChronicleSkysightMainBridgePatch(currentSource) {
   const linux = LINUX_PLATFORM_CHECK;
   const initReplacement = `(${init[1]}||${linux})&&(${init[2]}=new ${init[3]}({request:${linux}?codexLinuxChronicleRequest:${init[4]}.requestComputerUseWorker,reconcileComputerHistoryPluginInstallation:${linux}?()=>{}:`;
   const archiveDependencyReplacement = `archiveLegacyChronicleSkill:${linux}?async()=>{}:`;
-  const getterReplacement = `getSkysightRecorderController:()=>${linux}||(0,${getter[1]})().skysight?${getter[2]}:null,artifactSessionHostLifecycle:`;
+  const getterReplacement = `getSkysightRecorderController:()=>${linux}||${getter[1]}().skysight?${getter[2]}:null,artifactSessionHostLifecycle:`;
   let patched = applyHostBridge(currentSource)
     .replace(init[0], () => initReplacement)
     .replace(archiveDependency[0], () => archiveDependencyReplacement)

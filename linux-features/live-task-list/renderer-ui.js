@@ -16,7 +16,7 @@ const { taskListToolbarFactory } = require("./toolbar.js");
 const { createDraftReminders } = require("./draft-reminders.js");
 const defaultReminders = require("./default-reminders.json");
 const { patchTaskHeader } = require("./toolbar-patch.js");
-const { hasLocalPageAnchor, LOCAL_SUMMARY_ACTION } = require("../../scripts/patches/lib/rspack-local-toolbar.js");
+const { hasLocalPageAnchor } = require("../../scripts/patches/lib/rspack-local-toolbar.js");
 const { ROUTES } = require("./main-bridge.js");
 
 const NOTIFY_TAP_MARKER = "codexLinuxLiveTaskListNotifyTapV1";
@@ -251,17 +251,14 @@ function stageTaskListToolbarPatch(extractedDir, pending) {
   const candidates = [];
   for (const name of listWebviewScriptAssets(extractedDir)) {
     const source = pending.read(name);
-    if (!(source.includes("codex-conversation-share") || source.includes(LOCAL_SUMMARY_ACTION)) || !hasLocalPageAnchor(source) ||
-        !source.includes("onOpenSubagentsPanel") || !source.includes("__webpack_modules__={")) continue;
+    if (!hasLocalPageAnchor(source) || !source.includes("onOpenSubagentsPanel") || !source.includes("__webpack_modules__={")) continue;
     for (const mod of rspackModules(source)) {
-      if ((mod.body.includes("codex-conversation-share") || mod.body.includes(LOCAL_SUMMARY_ACTION)) &&
-          hasLocalPageAnchor(mod.body) &&
-          mod.body.includes("onOpenSubagentsPanel")) candidates.push({ name, source, mod });
+      if (hasLocalPageAnchor(mod.body) && mod.body.includes("onOpenSubagentsPanel")) candidates.push({ name, source, mod });
     }
   }
-  // Official 26.1204 shares the summary action and side-chat tab context with
-  // a second shell module; only the page module renders the read-only preview
-  // with its composer, so that proof selects the owner when several match.
+  // Several shell modules share the side-chat tab context and the subagents
+  // callback. Only the page module renders the read-only preview with its
+  // composer, so that proof selects the owner when several match.
   if (new Set(candidates.map(item => item.mod.id)).size > 1) {
     const pages = candidates.filter(item => /isReadOnly:[\w$]+,renderComposer:/.test(item.mod.body));
     if (pages.length) candidates.splice(0, candidates.length, ...pages);

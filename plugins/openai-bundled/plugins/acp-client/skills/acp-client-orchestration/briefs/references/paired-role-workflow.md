@@ -361,9 +361,10 @@ It requires explicit owner closure authority, separate from the
 ## Cold sessions
 
 A cold session is not failed or ineligible solely because its cache is cold.
-Prefer a healthy, eligible open session for follow-ups and new assignments.
-Only when the owner requests a new session or the existing one cannot safely
-take the work should the following replacement procedure apply.
+Reuse a healthy, compatible open session for follow-ups and new assignments.
+For a new review range, refresh the retained clean checkout and keep the session.
+If a retained session cannot take the work, record the concrete blocker and
+get explicit owner authorization before replacing it.
 
 - **No inferred authority.** Coldness, cache policy and a generic grant never grant
   cancellation or physical closure authority. Use closure only when first-party,

@@ -161,6 +161,8 @@ Privacy and correctness constraints:
 - AppShots shortcuts are off by default on Linux. The Appshots settings page
   can register an optional shortcut through the existing host service; a
   failure to register is shown and does not silently select another shortcut.
+- Saving a chat shortcut does not add a Dot shortcut on Linux, although upstream
+  does so on other platforms. A previously saved Dot shortcut is still restored.
 - Previously saved `Alt + Alt` and `Shift + Shift` choices are backed by a feature-local
   `bare-modifier-monitor` helper staged into `resources/native/`. It requires
   the left and right modifier keycodes, so tapping only one physical modifier

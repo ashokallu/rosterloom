@@ -103,7 +103,7 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-cli-compat-"));
   try {
     const startupResults = [];
-    for (const [name, version] of [["candidate", "0.177.3"], ["upstream", "0.177.4"]]) {
+    for (const [name, version] of [["candidate", "0.177.3"], ["upstream", "0.178.0-alpha.5"]]) {
       assert.equal(run(root, inputs[name].path, ["--version"]), `codex-cli ${version}`);
       const startupHelp = run(root, inputs[name].path, ["app-server", "--print-startup-config",
         "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: desktopVersion }), "--help"]);
@@ -147,10 +147,10 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
     const initializationSource = select(initializationAnchor, inputs.asar.path, "/.vite/");
     const initializationText = signedCallArgument(initializationSource, initializationAnchor,
       "this.messageDelivery.sendMessage");
-  const uiExtension = initializationText.match(/\[([\w$]+)\.([\w$]+)\]:\(0,\1\.([\w$]+)\)\(\{isDilEnabled:/);
+  const uiExtension = initializationText.match(/\[([\w$]+)\.([\w$]+)\]:\1\.([\w$]+)\(\{isDilEnabled:/);
   const elicitation = initializationText.match(/\{\[([\w$]+)\.([\w$]+)\]:\{form:\{\}\}\}/);
-  const notifications = initializationText.match(/optOutNotificationMethods:\[\.\.\.([\w$]+)\.([\w$]+),/);
-  const trace = initializationText.match(/\(0,([\w$]+)\.([\w$]+)\)\(\)\?\?void 0/);
+  const notifications = initializationText.match(/optOutNotificationMethods:\[\.\.\.([\w$]+)\.([\w$]+)\([\w$]+\.hostId\)\?([\w$]+)\.([\w$]+):\3\.([\w$]+),/);
+  const trace = initializationText.match(/([\w$]+)\.([\w$]+)\(\)\?\?void 0/);
   const requestId = initializationText.match(/\{id:([\w$]+),method:"initialize"/);
   assert.ok(uiExtension && elicitation && notifications && trace && requestId,
     "Signed initialization dependencies changed");
@@ -177,7 +177,9 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   bindExport(uiExtension[1], uiExtension[3], vm.runInNewContext(`(${uiCapabilityText})`,
     { [baseMimeTypes[1]]: JSON.parse(baseMimeLists[0][2]) }));
   bindExport(elicitation[1], elicitation[2], "openai/elicitation");
-  bindExport(notifications[1], notifications[2], optOutMethods);
+  bindExport(notifications[1], notifications[2], () => false);
+  bindExport(notifications[3], notifications[4], optOutMethods);
+  bindExport(notifications[3], notifications[5], optOutMethods);
   bindExport(trace[1], trace[2], () => undefined);
   context[requestId[1]] = "compat-initialize";
   const buildInitialization = vm.runInNewContext(
@@ -219,8 +221,8 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   const blockingAnchors = [...frontend.matchAll(/function\s*[\w$]*\s*\(\{mcpServerElicitationKind:[\w$]+,pendingRequestType:[\w$]+,requests:[\w$]+,resumeState:[\w$]+,threadRuntimeStatus:[\w$]+,userInputRequestId:[\w$]+\}\)/g)];
     assert.equal(blockingAnchors.length, 1, "Signed blocking-state owner changed");
     const blockingText = signedSource(frontend, blockingAnchors[0][0]);
-    const approvals = [...blockingText.matchAll(/\(0,([\w$]+)\.([\w$]+)\)\([\w$]+\)\?\{blocking:!0,kind:(?:"|`)approval(?:"|`)/g)];
-    assert.ok(approvals.length > 0, "Signed approval-classification dependency changed");
+    const approvals = [...blockingText.matchAll(/(?:&&|return )([\w$]+)\.([\w$]+)\([\w$]+\)\?(?:[\w$]+\?[\w$]+\(\):)?[\w$]+\(\):/g)];
+    assert.equal(approvals.length, 2, "Signed approval-classification dependencies changed");
     const approvalDependencies = {};
     for (const [, dependency, classifier] of approvals) {
       (approvalDependencies[dependency] ??= {})[classifier] = () => false;

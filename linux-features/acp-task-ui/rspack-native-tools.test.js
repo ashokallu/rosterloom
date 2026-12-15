@@ -27,7 +27,7 @@ const execution = chunk(5,
   'D(e,t,n){n.d(t,{executeDynamicToolCallRequest:()=>dispatch});var v=n("T"),i=n("normalize");let allowed=new Set([v.id]);' +
   'async function dispatch({scope:s,params:p,hostId:h,queryClient:j,signal:signal,transport:z,callerSource:c="codex"},{onToolResult:o}){' +
   'let result,{threadId:thread}=p,tool=p.tool;if(!allowed.has(tool))return "unavailable";' +
-  'switch(tool){case v.id:{let x=(0,i.f)(thread);result=await Promise.resolve("terminal");break}default:result="unknown"}return result}}');
+  'switch(tool){case v.id:{let x=i.f(thread);result=await Promise.resolve("terminal");break}default:result="unknown"}return result}}');
 const request = transportChunk(897228, transportModule(), consumerModule());
 // One tree with the host-message entry chunk and the renderer transport chunk
 // that carries the host request bridge.

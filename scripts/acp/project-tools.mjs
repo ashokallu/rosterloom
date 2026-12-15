@@ -30,6 +30,11 @@ const PINNED_NODE_IDENTITIES = Object.freeze([
     sha256: 'acbe4b8d9153b841ed0697cbfc4f93e767386620edb745ab9358306c0a6f31aa' }),
   Object.freeze({ version: '24.22.3', arch: 'arm64',
     sha256: '746ff301e37ba453cb401702c21c4c4a44647400452b29f7310d4e78579905d5' }),
+  // From the verified stable 26.1212.21740 Linux packages.
+  Object.freeze({ version: '24.24.0', arch: 'x64',
+    sha256: '564f3d4289b0ce68b048c6ec3555e7b37154ff4419409c7f1319ab211609d9cd' }),
+  Object.freeze({ version: '24.24.0', arch: 'arm64',
+    sha256: 'a781acbf9d5b0cb17da7f177bbbbab48f90a19e87e778cceec44be12876b20af' }),
 ]);
 export const PROJECT_TOOLS_PIN = Object.freeze({ version: '1', sdk: '1.32.1', search: '2.2.7',
   nodeVersion: '24.18.0',

@@ -15,7 +15,7 @@ const PATCHED_SHOW_SETTINGS_PATTERN =
   /codexLinuxSettingsState=await codexLinuxSettingsContextState\([\w$]+,[\w$]+,[\w$]+\.state\)/g;
 // The `navigate-to-route` handler builds its navigation options inside the
 // callback it schedules through the host flush.
-const RENDERER_NAVIGATE_OPTIONS_PATTERN = /let (?<options>[\w$]+)=\{replace:(?<message>[\w$]+)\.replace,state:\k<message>\.state\};if\("\/cloud-environments\/new"===(?<path>[\w$]+)\?\(\k<options>\.state=\(0,[\w$]+\.[\w$]+\)\([\w$]+,[\w$]+\),null!=\k<options>\.state&&\(\k<options>\.replace=!1\)\):/g;
+const RENDERER_NAVIGATE_OPTIONS_PATTERN = /let (?<options>[\w$]+)=\{replace:(?<message>[\w$]+)\.replace,state:\k<message>\.state\};if\("\/cloud-environments\/new"===(?<path>[\w$]+)\?\(\k<options>\.state=[\w$]+\.[\w$]+\([\w$]+,[\w$]+\),null!=\k<options>\.state&&\(\k<options>\.replace=!1\)\):/g;
 const PROFILE_SETTINGS_ENTRY_PATTERN = /([A-Za-z_$][\w$]*)\(`\/settings\/profile`,\{state:([A-Za-z_$][\w$]*)\}\)/gu;
 const GENERAL_SETTINGS_ENTRY_PATTERN = /([A-Za-z_$][\w$]*)\(`\/settings\/`\+([A-Za-z_$][\w$]*),\{state:([A-Za-z_$][\w$]*)\}\)/gu;
 const FOOTER_SETTINGS_ENTRY_PATTERN = /([A-Za-z_$][\w$]*)\(`\/settings\/`\+([A-Za-z_$][\w$]*)\)/gu;
@@ -585,7 +585,7 @@ function deferredRendererNavigation(source) {
     const before = source.slice(0, match.index);
     // The handler takes a raw event and declares the message as its first local.
     const handlers = [...before.matchAll(new RegExp(
-      `(?<handler>${identifier})=async function\\(${identifier}\\)\\{let ${escapeRegExp(message)},`, "g"))];
+      `(?<handler>${identifier})=async function(?: ${identifier})?\\(${identifier}\\)\\{let ${escapeRegExp(message)},`, "g"))];
     const handler = handlers.at(-1);
     if (handler == null) continue;
     const handlerClose = findMatchingBrace(source, handler.index + handler[0].indexOf("{"));
@@ -597,7 +597,7 @@ function deferredRendererNavigation(source) {
     const callbackClose = findMatchingBrace(source, callbackOpen);
     if (callbackClose < match.index || callbackClose > handlerClose) continue;
     const schedule = new RegExp(
-      `\\(0,${identifier}\\.${identifier}\\)\\("navigation\\.hostFlushSync",\\(\\)=>` +
+      `${identifier}\\.${identifier}\\("navigation\\.hostFlushSync",\\(\\)=>` +
       `\\(0,${identifier}\\.flushSync\\)\\(${escapeRegExp(callback.groups.callback)}\\)\\)`, "g");
     if ([...source.slice(callbackClose + 1, handlerClose).matchAll(schedule)].length !== 1) continue;
     const registration = new RegExp(

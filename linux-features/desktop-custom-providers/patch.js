@@ -125,9 +125,9 @@ function rspackRoutingState(source) {
   const modules = rspackModules(source);
   const sendPattern = /async sendRequest\((?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)(?:,(?<context>[\w$]+))?\)\{if\(null==this\.transport\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);let (?<resolved>[\w$]+)=\k<options>\?\?[\w$]+;return"config\/read"===\k<method>(?<contextGuard>&&null==\k<context>)?\?this\.sendConfigReadRequest\(\k<params>,\k<resolved>\):this\.enqueueRequest\(/g;
   const extensionPattern = /async sendAppServerExtensionRequest\(\.\.\.\[(?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)\]\)\{if\(null==this\.transport\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);if\("turn\/addUserMessage"!==\k<method>\)\{let\{request:(?<request>[\w$]+),\.\.\.(?<rest>[\w$]+)\}=\k<params>;return this\.enqueueRequest\(\k<method>,\{\.\.\.\k<request>,\.\.\.\k<rest>\},\k<options>\?\?(?<fallback>[\w$]+)\)\}/g;
-  const modelPattern = /writeModel:\((?<model>[\w$]+),(?<effort>[\w$]+),(?<profile>[\w$]+)\)=>(?<client>[\w$]+)\.sendRequest\("config\/batchWrite",\(0,[\w$]+\.[\w$]+\)\(\k<model>,\k<effort>,\k<profile>\)\)/g;
+  const modelPattern = /writeModel:\((?<model>[\w$]+),(?<effort>[\w$]+),(?<profile>[\w$]+)\)=>(?<client>[\w$]+)\.sendRequest\("config\/batchWrite",[\w$]+\.[\w$]+\(\k<model>,\k<effort>,\k<profile>\)\)/g;
   const tierPattern = /(?<client>[\w$]+)\.sendRequest\("config\/batchWrite",\{edits:\[\{keyPath:null==(?<profile>[\w$]+)\?"service_tier":`profiles\.\$\{\k<profile>\}\.service_tier`,value:(?<tier>[\w$]+)\?\?"default",mergeStrategy:"upsert"\}\],filePath:null,expectedVersion:null,reloadUserConfig:!0\}\)/g;
-  const homePattern = /async function (?<home>[\w$]+)\((?<host>[\w$]+)\)\{if\([\w$]+\.appServices\?\.executionPaths!=null\)return\(0,[\w$]+\.[\w$]+\)\([\w$]+\.appServices\.executionPaths\.readCodexHome\(\k<host>\)\);throw Error\("Execution paths are unavailable"\)\}/g;
+  const homePattern = /async function (?<home>[\w$]+)\((?<host>[\w$]+)\)\{if\([\w$]+\.appServices\?\.executionPaths!=null\)return [\w$]+\.[\w$]+\([\w$]+\.appServices\.executionPaths\.readCodexHome\(\k<host>\)\);throw Error\("Execution paths are unavailable"\)\}/g;
   const collect = pattern => modules.flatMap(module => [...module.body.matchAll(pattern)].map(match => ({ module, match })));
   const sends = collect(sendPattern), extensions = collect(extensionPattern), prewarms = collect(PREWARM),
     cloudPrewarms = collect(CLOUD_PREWARM), models = collect(modelPattern),
@@ -239,7 +239,7 @@ function rspackProjectionReasoningState(source, hooks, plainWithHoist) {
     `stream:\\{liveTailIndex:${IDENT}\\}\\}=\\k<ctx>;switch\\(\\k<item>\\.type\\)\\{`, "g"))];
   const cases = [...plain.matchAll(new RegExp(
     `case"reasoning":\\{let\\{index:${IDENT}\\}=(?<pos>${IDENT});if\\((?<budget>${IDENT})\\?\\.fits\\((?<item>${IDENT})\\.summary\\)===!1\\)return;` +
-    `let ${IDENT}=\\(0,(?<format>${IDENT}\\.${IDENT})\\)\\(\\k<item>\\.summary\\);`, "g"))];
+    `let ${IDENT}=(?<format>${IDENT}\\.${IDENT})\\(\\k<item>\\.summary\\);`, "g"))];
   const visibleHeads = [...plain.matchAll(new RegExp(
     `function\\((?<item>${IDENT}),\\{conversationTurn:(?<turn>${IDENT}),isBackgroundSubagentsEnabled:${IDENT}\\}\\)\\{var (?<alias>${IDENT});return `, "g"))];
   if (heads.length !== 1 || cases.length !== 1 || visibleHeads.length !== 1) return null;
@@ -252,7 +252,7 @@ function rspackProjectionReasoningState(source, hooks, plainWithHoist) {
   if (visibleOpen < 0 || visibleEnd < 0) return null;
   const { item: visibleItem, turn, alias } = visibleHead.groups;
   const tails = [...plain.slice(visibleOpen, visibleEnd).matchAll(new RegExp(
-    `"reasoning"===\\(${escapeIdent(alias)}=${escapeIdent(visibleItem)}\\)\\.type\\?\\(0,(?<format>${IDENT}\\.${IDENT})\\)\\(${escapeIdent(alias)}\\.summary\\)\\.length>0:`, "g"))];
+    `"reasoning"===\\(${escapeIdent(alias)}=${escapeIdent(visibleItem)}\\)\\.type\\?(?<format>${IDENT}\\.${IDENT})\\(${escapeIdent(alias)}\\.summary\\)\\.length>0:`, "g"))];
   if (tails.length !== 1 || tails[0].groups.format !== render.groups.format || plain.split(tails[0][0]).length !== 2) return null;
   const hook = (item, turnName) => `window.${ROUTING_MARKER}.reasoningParts(${item},${turnName})`;
   const patched = plain

@@ -157,7 +157,7 @@ function loadHostRequest(t) {
     }
   }
   const modules = { meUz: {}, lkCH: { u: () => ({ promise: new Promise(() => {}), reject() {} }) },
-    CkWc: {}, GaA7: { appServices: null }, eShZ: { FetchError }, TL6G: { O1: messages } };
+    CkWc: {}, GaA7: { appServices: null }, eShZ: { FetchError }, TL6G: { O: messages } };
   const requireModule = id => modules[id];
   requireModule.d = (target, getters) => {
     for (const [key, get] of Object.entries(getters ?? {})) Object.defineProperty(target, key, { get });

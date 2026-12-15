@@ -42,8 +42,8 @@ test("recognizes the current Rspack thread tools through their module exports", 
   // returned registrar call, after optional `c.push(...)` steps in the return sequence.
   const group = { params: ["e", "t", "n"], body:
     '{let a=n("tools");return function(e){let c=[...q?function({desktop:e,availableHandoffHosts:t,forkThreadEnabled:i=!0,pinThreadEnabled:o=!0}){' +
-    'return[a.BF,(0,a.Sj)({...a.V2,description:"create"},t),a.By,(0,a.Sj)(a.Ll,t)]}' +
-    '({availableHandoffHosts:x,availableModels:y}):[]];return c.push(e),(0,r.Nz)({tools:c,eagerToolNames:[],deferredToolNames:[],additionalNamespaces:[]})}({desktop:!0})}' };
+    'return[a.BF,a.Sj({...a.V2,description:"create"},t),a.By,a.Sj(a.Ll,t)]}' +
+    '({availableHandoffHosts:x,availableModels:y}):[]];return c.push(e),r.Nz({tools:c,eagerToolNames:[],deferredToolNames:[],additionalNamespaces:[]})}({desktop:!0})}' };
   assert.equal(hasRspackNativeThreadTools(definition, group), true);
   assert.equal(hasRspackNativeThreadTools(definition, { ...group, body: group.body.replace('a.By,', '') }), false);
   assert.equal(hasRspackNativeThreadTools(definition, { ...group, body: group.body.replace('({availableHandoffHosts:x', '({other:x') }), false);
@@ -58,8 +58,8 @@ test("rejects a thread-tool group whose array is not the registered tools bindin
     'n.d(t,{}, {BF:{name:f,description:"list"},By:{name:r,description:"read"},V2:I,Ll:C})}' };
   const group = { params: ["e", "t", "n"], body:
     '{let a=n("tools");return function(e){let c=[...q?function({desktop:e,availableHandoffHosts:t,forkThreadEnabled:i=!0,pinThreadEnabled:o=!0}){' +
-    'return[a.BF,(0,a.Sj)({...a.V2,description:"create"},t),a.By,(0,a.Sj)(a.Ll,t)]}' +
-    '({availableHandoffHosts:x,availableModels:y}):[]];return c.push(e),(0,r.Nz)({tools:c,eagerToolNames:[],deferredToolNames:[],additionalNamespaces:[]})}({desktop:!0})}' };
+    'return[a.BF,a.Sj({...a.V2,description:"create"},t),a.By,a.Sj(a.Ll,t)]}' +
+    '({availableHandoffHosts:x,availableModels:y}):[]];return c.push(e),r.Nz({tools:c,eagerToolNames:[],deferredToolNames:[],additionalNamespaces:[]})}({desktop:!0})}' };
   assert.equal(hasRspackNativeThreadTools(definition, group), true);
   // Discarded: the group array is an expression statement that no binding ever holds.
   const discarded = { ...group, body: group.body.replace("let c=[", "[") };

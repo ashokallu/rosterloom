@@ -22,6 +22,7 @@ const {
   createPatchReport,
   enabledFeatureFailuresFromReport,
 } = require("../../scripts/lib/patch-report.js");
+const { drainStrategies } = require("../../scripts/patches/strategy-telemetry.js");
 const {
   patchExtractedApp,
   patchMainBundleSource,
@@ -45,12 +46,13 @@ const {
   applyLinuxRemoteControlStatusWaitPatch,
   applyLinuxRemoteConnectionsRefreshPatch,
   applyLinuxRemoteControlSettingsUxPatch,
+  remoteControlOutboundSettingsPlan,
   applyLinuxRemoteControlVisibilityPatch,
   matchesLinuxRemoteControlEnablementBridgeContract,
   validateLinuxRemoteControlAutoConnectContract,
 } = require("./patch.js");
 const remoteMobilePatchDescriptors = require("./patch.js");
-const { findWebviewAssetsContaining } = require("../../scripts/patches/lib/assets.js");
+const { findWebviewAssetsContaining, listWebviewScriptAssets } = require("../../scripts/patches/lib/assets.js");
 
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const VALID_DEVICE_KEY_NONCE = Buffer.alloc(32, 1).toString("base64url");
@@ -391,6 +393,11 @@ function rspackChunk(id, modules) {
   return `export const __rspack_esm_id=${id};export const __rspack_esm_ids=[${id}];export const __webpack_modules__={${modules}};`;
 }
 
+function defineRspackExports(target, getters, values = {}) {
+  for (const [key, getter] of Object.entries(getters)) Object.defineProperty(target, key, { get: getter, enumerable: true });
+  Object.assign(target, values);
+}
+
 // Runs one module factory of a chunk like the rspack runtime would.
 function loadRspackModule(source, moduleId, imports = {}, globals = {}) {
   const sandbox = { ...globals };
@@ -400,24 +407,21 @@ function loadRspackModule(source, moduleId, imports = {}, globals = {}) {
     assert.ok(Object.hasOwn(imports, id), `unexpected import ${id}`);
     return imports[id];
   };
-  load.d = (target, getters, values = {}) => {
-    for (const [key, getter] of Object.entries(getters)) Object.defineProperty(target, key, { get: getter, enumerable: true });
-    Object.assign(target, values);
-  };
+  load.d = defineRspackExports;
   sandbox.__webpack_modules__[moduleId]({}, exports, load);
   return exports;
 }
 
 // The settings page shadows the app-services import binding (`T`) inside the
 // component, as the signed bundle does.
-function syntheticCurrentRevokeSetupResetBundle() {
-  return rspackChunk(14625, [
+function syntheticCurrentRevokeSetupResetBundle(neighbours = []) {
+  return rspackChunk(14625, [[
     'GrdY(e,t,n){n.d(t,{Settings:()=>ni});var T=n("GaA7"),k=n("track");',
     'async function np(e){let t=T.appServices.remoteConnections;if(null==t)throw Error("Remote connections are unavailable");return t.setAutoConnect(e)}',
     'function ni(e){let t,n,T,{snapshot:a,store:$}=e,ec=a.localClientId,x={localRemoteControlClientId:ec},ej=a.query,',
     'Se={onRevoked:e=>{ej.setData(t=>t?.filter(t=>t.clientId!==e)),ej.invalidate()},onRevokeResult:e=>{(0,k.yy)($,"revoke",{result:e})}},',
     'toast={id:"remote-control-client-revoke-success"};return{handler:Se.onRevoked,query:ej,x}}}',
-  ].join(""));
+  ].join(""), ...neighbours].join(","));
 }
 
 function loadRevokeSettings(patched, data) {
@@ -435,13 +439,94 @@ function loadRevokeSettings(patched, data) {
   return { handler, query, writes };
 }
 
-// The outbound tab gate of the remote connections settings tab list: the
-// hide gate id is imported from the module that also supplies the slingshot gate.
-function syntheticOutboundTabGateBundle() {
+// Official 26.1212 builds the tab list in a selector, passes the settings
+// page's read of it down as `tabs`, and derives both "Control other devices"
+// panels from that list. A combined layout replaces the panels when the list
+// also holds the remotes tab.
+function syntheticOutboundSettingsModules() {
   return [
-    'let tabLabels={id:"settings.remoteConnections.tabs.accessOtherDevices",defaultMessage:"Control other devices"};',
-    'function Uo(){let s={available:1};let o=[];if(o.push(x("ssh",t)),s&&!e(c.P,m.K0)&&o.push(x("access-other-devices",t)))return o;return o}',
-  ].join("");
+    'Tabs(e,t,n){var u=n("gates"),m=n("slingshot");let g=s.i(a.u,(e,{get:t})=>{let n=t(u.on),' +
+      'i=n&&m.Z({remoteControlConnectionsState:t(d.h),slingshotEnabled:t(r.J,u.i)}),o="page"===e?r.J:c.P,a=[];' +
+      'return i&&a.push("control-this-mac"),(i||0)&&!t(o,u.K)&&a.push("access-other-devices"),t(u.remotes)&&a.push("remotes"),a});n.d(t,{},{m:g})}',
+    'Panels(e,t,n){var ee=n("Tabs");function Page(e){let l=_(ee.m,"page");return View({...e,tabs:l})}' +
+      'function View(e){let U,e6,tg,th,tp,tN=[],{tabs:tE,activeConnectionsTab:tR,authorized:ed}=e;' +
+      'tN[10]!==tE?(U=tE.includes("access-other-devices"),tN[10]=tE,tN[11]=U):U=tN[11];let nh=U;' +
+      '!1!==tN[203]||tN[204]!==nh||tN[205]!==tE?(e6=tE.includes("remotes")&&nh&&!0,tN[203]=!1,tN[204]=nh,tN[205]=tE,tN[206]=e6):e6=tN[206];let sH=e6;' +
+      'tN[277]!==sH?(tg=!sH&&nh&&"access-other-devices"===tR&&ed?(0,j.jsxs)(q.X,{children:["devices"]}):null,tN[277]=sH,tN[278]=tg):tg=tN[278],' +
+      'tN[295]!==sH?(th=sH||!nh||"access-other-devices"!==tR||ed?null:(0,j.jsxs)(q.X,{children:["authorize"]}),tN[295]=sH,tN[296]=th):th=tN[296];' +
+      'return tp=(0,j.jsxs)(q.L,{tabs:tE,children:[tg,th]}),tp}n.d(t,{},{Page:Page})}',
+  ];
+}
+
+function syntheticOutboundSettingsGateBundle() {
+  return rspackChunk(14626, syntheticOutboundSettingsModules().join(","));
+}
+
+// The settings layout's own chunk: the same tab selector module under the same
+// id with other minified names, beside the layout that uses it.
+function syntheticOutboundLayoutBundle() {
+  return rspackChunk(14627, [
+    'Tabs(x,y,z){var f=z("gates"),b=z("slingshot");let N=s.i(a.u,(l,{get:w})=>{let j=w(f.on),' +
+      'A=j&&b.Z({remoteControlConnectionsState:w(d.h),slingshotEnabled:w(r.J,f.i)}),C="page"===l?r.J:c.P,R=[];' +
+      'return A&&R.push("control-this-mac"),(A||0)&&!w(C,f.K)&&R.push("access-other-devices"),w(f.remotes)&&R.push("remotes"),R});z.d(y,{},{m:N})}',
+    'Layout(e,t,n){var o=n("Tabs");n.d(t,{},{tabs:o.m})}',
+  ].join(","));
+}
+
+// Runs the settings patch over an app that holds only the given async chunks.
+function patchOutboundSettingsChunks(chunks) {
+  const tempApp = fs.mkdtempSync(path.join(os.tmpdir(), "codex-remote-outbound-"));
+  try {
+    const dir = path.join(tempApp, "webview", "assets", "async");
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [name, source] of Object.entries(chunks)) fs.writeFileSync(path.join(dir, `${name}.js`), source);
+    drainStrategies();
+    const { result, warnings } = captureWarnings(() => applyLinuxRemoteControlSettingsUxPatch(tempApp));
+    const patched = Object.fromEntries(Object.keys(chunks).map((name) => [name, fs.readFileSync(path.join(dir, `${name}.js`), "utf8")]));
+    return { ...result, patched, warnings, strategies: drainStrategies().map(({ strategy }) => strategy) };
+  } finally {
+    fs.rmSync(tempApp, { recursive: true, force: true });
+  }
+}
+
+function patchOutboundSettingsPage(source) {
+  const { patched, warnings, strategies } = patchOutboundSettingsChunks({ page: source });
+  return { result: patched.page, warnings, strategies };
+}
+
+// Render the settings page with every upstream gate read returning `hidden`.
+// `steps` lists chunk sources to install and `{ use: id }` modules to run, in
+// order. As in the app's runtime, a later chunk replaces a factory, but a module
+// that already ran keeps its first instance.
+function renderOutboundSettings(steps, { userAgent, hidden, remotes = false, authorized = true }) {
+  const read = (token) => (token === "hide" ? hidden : token === "remotes" ? remotes : true);
+  const globals = {
+    navigator: { userAgent },
+    s: { i: (_scope, family) => family }, a: {}, d: {}, c: {},
+    r: { J: {} }, _: (family, key) => family(key, { get: (token, gate) => read(gate ?? token) }),
+    j: { jsxs: (_type, props) => props }, q: {},
+  };
+  const factories = {};
+  const instances = {
+    gates: { on: "on", K: "hide", i: "slingshot", remotes: "remotes" }, slingshot: { Z: () => true },
+  };
+  const load = (id) => {
+    if (!Object.hasOwn(instances, id)) factories[id]({}, instances[id] = {}, load);
+    return instances[id];
+  };
+  load.d = defineRspackExports;
+  for (const step of [steps].flat()) {
+    if (step.use != null) {
+      load(step.use);
+      continue;
+    }
+    const sandbox = { ...globals };
+    vm.runInNewContext(step.replace(/export const /g, "var "), sandbox);
+    Object.assign(factories, sandbox.__webpack_modules__);
+  }
+  const { Page } = load("Panels");
+  const { tabs, children } = Page({ activeConnectionsTab: "access-other-devices", authorized });
+  return JSON.parse(JSON.stringify({ tabs, panels: children.map((panel) => panel?.children[0] ?? null) }));
 }
 
 function syntheticCurrentAppServerManagerSignalsBundle() {
@@ -463,16 +548,16 @@ function syntheticCurrentConversationHydrationBundle() {
 // list-state caller, the sidebar caller, and the pending-request resolver.
 function syntheticRemoteTerminalStatusBundle() {
   return rspackChunk(24191, [
-    'EU9a(e,t,n){var a=n("jotai"),o=n("state"),u=n("work");let h=(0,a.i1)(0,({conversationId:e,hostId:t},{get:n})=>{let r=n(o.pC,{conversationId:e,hostId:t}),i=n(o.ok,{hostId:t,threadId:e}),a=i?.resumeState,s=i?.summary.threadRuntimeStatus;return m({hasInProgressOwnedWork:n(u.Oz,e),isResponseInProgress:i?.isResponseInProgress??null,resumeState:a??(null==r?null:"needs_resume"),threadRuntimeStatus:"needs_resume"===a||s?.type==="notLoaded"?r?.threadRuntimeStatus??s??null:s??r?.threadRuntimeStatus??null,latestTurnHasSystemError:i?.latestTurnError!=null})});function m({hasInProgressOwnedWork:e,isResponseInProgress:t,latestTurnHasSystemError:n,resumeState:r,threadRuntimeStatus:i}){return e?"loading":i?.type==="systemError"?"error":i?.type==="active"?"loading":"needs_resume"===r?"idle":n?"error":!0===t?"loading":"idle"}n.d(t,{sX:()=>m},{h})}',
-    'e9KY(e,t,n){var a=n("jotai"),s=n("state"),l=n("EU9a"),u=n("sZJm");let A=(0,a.i1)(0,(e,{get:t})=>{let{hostId:n,threadId:r}=e,i=t(s.pC,{conversationId:r,hostId:n}),a=t(s.ok,e),o=a?.resumeState,d=a?.summary.threadRuntimeStatus,c=(0,l.sX)({hasInProgressOwnedWork:!1,isResponseInProgress:a?.isResponseInProgress??null,resumeState:o??(null==i?null:"needs_resume"),threadRuntimeStatus:"needs_resume"===o||d?.type==="notLoaded"?i?.threadRuntimeStatus??d??null:d??i?.threadRuntimeStatus??null,latestTurnHasSystemError:a?.latestTurnError!=null}),p=t(u.Z,{hostId:n,conversationId:r});return{type:p?.kind==="input"&&p.blocking?"idle":c}});n.d(t,{},{A})}',
-    'sZJm(e,t,n){var a=n("jotai"),s=n("threads"),l=n("approvals");let f=(0,a.i1)(0,({conversationId:e,hostId:t},{get:n})=>{let r=n(s.hF,{hostId:t,threadId:e}),i=function({mcpServerElicitationKind:e,pendingRequestType:t,requests:n,resumeState:r,threadRuntimeStatus:i,userInputRequestId:a}){if(null==n||null==r)return null;return"needs_resume"===r?i?.type==="active"&&i.activeFlags.includes("waitingOnApproval")&&(0,l.PZ)(n)?{blocking:!0,kind:"approval",source:m(t)}:i?.type==="active"&&i.activeFlags.includes("waitingOnUserInput")?{autoResolution:null,blocking:!0,kind:"input",requestId:a,source:"userInput"}:null:(0,l.w_)(t)?{blocking:!0,kind:"approval",source:m(t)}:"userInput"===t?{autoResolution:null,blocking:!0,kind:"input",requestId:a,source:"userInput"}:null}({mcpServerElicitationKind:null,pendingRequestType:r?.pendingRequest?.kind??null,requests:r?.requests??null,resumeState:r?.resumeState??null,threadRuntimeStatus:r?.threadRuntimeStatus??null,userInputRequestId:r?.pendingRequest?.userInputRequestId??null});return i});function m(e){return"approval"}n.d(t,{Z:()=>f})}',
+    'EU9a(e,t,n){var a=n("jotai"),o=n("state"),u=n("work");let h=(0,a.i1)(0,({conversationId:e,hostId:t},{get:n})=>{let r=n(o.pC,{conversationId:e,hostId:t}),i=n(o.ok,{hostId:t,threadId:e}),a=i?.resumeState,s=i?.summary.threadRuntimeStatus;return m({isResponseInProgress:i?.isResponseInProgress??null,resumeState:a??(null==r?null:"needs_resume"),threadRuntimeStatus:"needs_resume"===a||s?.type==="notLoaded"?r?.threadRuntimeStatus??s??null:s??r?.threadRuntimeStatus??null,latestTurnHasSystemError:i?.latestTurnError!=null})});function m({isResponseInProgress:t,latestTurnHasSystemError:n,resumeState:r,threadRuntimeStatus:i}){return i?.type==="systemError"?"error":i?.type==="active"?"loading":"needs_resume"===r?"idle":n?"error":!0===t?"loading":"idle"}n.d(t,{sX:()=>m},{h})}',
+    'e9KY(e,t,n){var a=n("jotai"),s=n("state"),l=n("EU9a"),u=n("sZJm");let A=(0,a.i1)(0,(e,{get:t})=>{let{hostId:n,threadId:r}=e,i=t(s.pC,{conversationId:r,hostId:n}),a=t(s.ok,e),{resumeState:o,isResponseInProgress:q=null,latestTurnError:x}=a??{},d=a?.summary.threadRuntimeStatus,c=l.sX({isResponseInProgress:q,resumeState:o??(null==i?null:"needs_resume"),threadRuntimeStatus:"needs_resume"===o||d?.type==="notLoaded"?i?.threadRuntimeStatus??d??null:d??i?.threadRuntimeStatus??null,latestTurnHasSystemError:null!=x}),p=t(u.Z,{hostId:n,conversationId:r});return{type:p?.kind==="input"&&p.blocking?"idle":c}});n.d(t,{},{A})}',
+    'sZJm(e,t,n){var a=n("jotai"),s=n("threads"),l=n("approvals");let f=(0,a.i1)(0,({conversationId:e,hostId:t},{get:n})=>{let r=n(s.hF,{hostId:t,threadId:e}),i=function({mcpServerElicitationKind:e,pendingRequestType:t,requests:n,resumeState:r,threadRuntimeStatus:i,userInputRequestId:a}){var y;if(null==n||null==r)return null;let o="mcpServerElicitation"===t;if("needs_resume"===r){if(i?.type!=="active")return null;let{activeFlags:e}=i;return o&&e.includes("waitingOnUserInput")?d():e.includes("waitingOnApproval")&&l.PZ(n)?o?d():u():e.includes("waitingOnUserInput")?d():null}if(o||"userInput"===t)return d();return l.w_(t)?u():null;function u(){return{blocking:!0,kind:"approval",source:m(t)}}function d(){return o?{autoResolution:null,blocking:!0,kind:"input",requestId:null,source:"mcp"}:{autoResolution:null,blocking:!0,kind:"input",requestId:a,source:"userInput"}}}({mcpServerElicitationKind:null,pendingRequestType:r?.pendingRequest?.kind??null,requests:r?.requests??null,resumeState:r?.resumeState??null,threadRuntimeStatus:r?.threadRuntimeStatus??null,userInputRequestId:r?.pendingRequest?.userInputRequestId??null});return i});function m(e){return"approval"}n.d(t,{Z:()=>f})}',
   ].join(","));
 }
 
 function syntheticAppServerManagerStatusBundle() {
   return [
     "var o={v:{error(){}}},i={C:e=>ou(e)},a={P:e=>e},u={};function h(e,t,n){return e.set(u,t,n)}",
-    'function p(e,t,n,r){let s;if((0,i.C)(t))return()=>{};let l=new AbortController,d=()=>!l.signal.aborted&&(r?.()??!0),c=e.get(u,t),p=n.subscribe({type:"notification",key:{hostId:t},methods:"remoteControl/status/changed",listener:({params:n})=>{d()&&h(e,t,n)}}),f=()=>{l.signal.aborted||(l.abort(),p[Symbol.dispose](),s?.[Symbol.dispose]())};return p.onRpcBroken(f),p.then(e=>{d()?(s=e,e.onRpcBroken(f)):e[Symbol.dispose]()},f),(0,a.P)(n.sendRequest("remoteControl/status/read",void 0),l.signal).then(n=>{e.get(u,t)===c&&d()&&h(e,t,n)}).catch(e=>{d()&&o.v.error("Failed to read remote-control status",{safe:{},sensitive:{error:e}})}),f}',
+    'function p(e,t,n,r){let s;if(i.C(t))return()=>{};let l=new AbortController,d=()=>!l.signal.aborted&&(r?.()??!0),c=e.get(u,t),p=n.subscribe({type:"notification",key:{hostId:t},methods:"remoteControl/status/changed",listener:({params:n})=>{d()&&h(e,t,n)}}),f=()=>{l.signal.aborted||(l.abort(),p[Symbol.dispose](),s?.[Symbol.dispose]())};return p.onRpcBroken(f),p.then(e=>{d()?(s=e,e.onRpcBroken(f)):e[Symbol.dispose]()},f),a.P(n.sendRequest("remoteControl/status/read",void 0),l.signal).then(n=>{e.get(u,t)===c&&d()&&h(e,t,n)}).catch(e=>{d()&&o.v.error("Failed to read remote-control status",{safe:{},sensitive:{error:e}})}),f}',
   ].join("");
 }
 
@@ -492,7 +577,7 @@ function syntheticAppMainActiveStatusBundle() {
 
 function syntheticAppMainEnablementBridgeBundle() {
   return [
-    'var su={Qg:"2055603567"};function p4(){let e,t,n,a,i=(0,c.c)(10),{checkGate:s,isLoading:r}=(0,ed.cn)();i[0]!==s?(e=s(su.Qg),i[0]=s,i[1]=e):e=i[1];let o=e;i[2]!==s||i[3]!==o?(t=s("1042620455")||o,i[2]=s,i[3]=o,i[4]=t):t=i[4];let l=t;return i[5]!==r||i[6]!==o||i[7]!==l?(n=()=>{let e=na.appServices.remoteConnections;r||null==e||e.setRemoteControlEnabled({enabled:l,oneToOnePairingInAppEnabled:o}).catch(e=>{y.v.warning("[remote-connections/gate-bridge] sync_failed",{safe:{remoteControlConnectionsEnabled:l},sensitive:{error:e}})})},a=[r,o,l],i[5]=r,i[6]=o,i[7]=l,i[8]=n,i[9]=a):(n=i[8],a=i[9]),(0,u.useEffect)(n,a),null}',
+    'var su={Qg:"2055603567"};function p4(){let e,t,n,a,i=(0,c.c)(10),{checkGate:s,isLoading:r}=ed.cn();i[0]!==s?(e=s(su.Qg),i[0]=s,i[1]=e):e=i[1];let o=e;i[2]!==s||i[3]!==o?(t=s("1042620455")||o,i[2]=s,i[3]=o,i[4]=t):t=i[4];let l=t;return i[5]!==r||i[6]!==o||i[7]!==l?(n=()=>{let e=na.appServices.remoteConnections;r||null==e||e.setRemoteControlEnabled({enabled:l,oneToOnePairingInAppEnabled:o}).catch(e=>{y.v.warning("[remote-connections/gate-bridge] sync_failed",{safe:{remoteControlConnectionsEnabled:l},sensitive:{error:e}})})},a=[r,o,l],i[5]=r,i[6]=o,i[7]=l,i[8]=n,i[9]=a):(n=i[8],a=i[9]),(0,u.useEffect)(n,a),null}',
   ].join("");
 }
 
@@ -1133,8 +1218,8 @@ function writeRspackRemoteMobileApp(tempApp, overrides = {}) {
       syntheticCurrentReasoningSummaryTurnStartBundle() + syntheticCurrentConversationHydrationBundle(),
     visibility: syntheticCurrentUsePluginVisibilityBundle(),
     visibilityCopy: syntheticCurrentUsePluginVisibilityBundle().replace("slingshotEnabled:t}){return t&&", "slingshotEnabled:n}){return n&&"),
-    settings: syntheticCurrentRevokeSetupResetBundle() + syntheticRemoteConnectionsSettingsCopyBundle() +
-      syntheticOutboundTabGateBundle() + syntheticOutboundSettingsGateBundle() + syntheticCurrentSettingsRefreshBundle(),
+    settings: syntheticCurrentRevokeSetupResetBundle(syntheticOutboundSettingsModules()) +
+      syntheticRemoteConnectionsSettingsCopyBundle() + syntheticCurrentSettingsRefreshBundle(),
     mobileSetup: syntheticMobileSetupDialogCopyBundle() + syntheticMobileSetupDialogComputerUseBundle(),
     bridge: syntheticCurrentAppMainEnablementBridgeBundle(),
     activeStatus: syntheticAppMainActiveStatusBundle(),
@@ -1158,7 +1243,7 @@ test("remote mobile control feature exposes opt-in main-bundle and webview patch
       ["linux-remote-control-feature-sync", "main-bundle"],
       ["linux-remote-control-visibility", "webview-asset"],
       ["linux-remote-control-copy", "webview-asset"],
-      ["linux-remote-control-settings-ux", "webview-asset"],
+      ["linux-remote-control-settings-ux", "extracted-app:post-webview"],
       ["linux-remote-control-client-revoke-setup-reset", "webview-asset"],
       ["linux-remote-connections-refresh", "webview-asset"],
       ["linux-remote-mobile-reasoning-summary-none", "webview-asset"],
@@ -1182,8 +1267,6 @@ test("remote mobile control feature exposes opt-in main-bundle and webview patch
       "linux-remote-control-load-gate": syntheticRemoteConnectionVisibilityBundle(),
       "linux-remote-control-visibility": syntheticCurrentUsePluginVisibilityBundle(),
       "linux-remote-control-copy": syntheticMobileSetupDialogCopyBundle(),
-      "linux-remote-control-settings-ux":
-        syntheticOutboundTabGateBundle() + syntheticOutboundSettingsGateBundle() + syntheticCurrentSettingsRefreshBundle(),
       "linux-remote-control-client-revoke-setup-reset": syntheticCurrentRevokeSetupResetBundle(),
       "linux-remote-connections-refresh": syntheticCurrentSettingsRefreshBundle(),
       "linux-remote-mobile-reasoning-summary-none": syntheticCurrentReasoningSummaryTurnStartBundle(),
@@ -1197,6 +1280,14 @@ test("remote mobile control feature exposes opt-in main-bundle and webview patch
     };
     for (const descriptor of descriptors.filter((candidate) => candidate.phase === "webview-asset")) {
       const id = descriptor.id.replace("feature:remote-mobile-control:", "");
+      if (id === "linux-remote-control-copy") {
+        // The copy descriptor selects by predicate across assets instead of by needles.
+        const copy = fixtures[id];
+        assert.equal(descriptor.assetMatch(copy), true, id);
+        assert.equal(descriptor.assetMatch(descriptor.apply(copy)), true, id);
+        assert.equal(descriptor.assetMatch(copy.replace(/codexMobile\.setupDialog\.|settings\.remoteConnections\./g, "other.")), false, id);
+        continue;
+      }
       assert.equal(descriptor.pattern, undefined, id);
       assert.equal(descriptor.assetPattern, undefined, id);
       assert.ok(descriptor.assetNeedles.length > 0, id);
@@ -1210,7 +1301,7 @@ test("remote mobile control feature exposes opt-in main-bundle and webview patch
     }
     const byId = (id) => descriptors.find((descriptor) => descriptor.id === `feature:remote-mobile-control:${id}`);
     // Modules duplicated across chunks are patched in every copy.
-    for (const id of ["linux-remote-control-visibility", "linux-remote-control-enable-for-host-params", "linux-remote-control-copy", "linux-remote-control-load-gate"]) {
+    for (const id of ["linux-remote-control-visibility", "linux-remote-control-enable-for-host-params"]) {
       assert.equal(byId(id).assetMatch, undefined, id);
     }
     const hydration = byId("linux-remote-mobile-conversation-hydration");
@@ -2460,8 +2551,8 @@ test("Linux mobile setup dialog copy does not refer to Mac-only setup", () => {
 test("Linux remote-control settings UX preserves the retired upstream SSH installer", () => {
   const retiredInstallAction =
     "function ro({action:e,disabled:t,hostId:n,onAuthenticate:r,onReconnect:i,onRestart:a}){if(e==null)return null;switch(e.kind){case`install-codex`:return null;case`login`:return{label:e.label,onClick:()=>r(n)};case`restart`:return{label:e.label,onClick:a};case`reconnect`:return{label:e.label,onClick:i};case`settings`:return null}}";
-  const source = syntheticRemoteConnectionsSettingsCopyBundle() + retiredInstallAction;
-  const patched = applyLinuxRemoteControlSettingsUxPatch(source);
+  const source = syntheticOutboundSettingsGateBundle() + syntheticRemoteConnectionsSettingsCopyBundle() + retiredInstallAction;
+  const patched = patchOutboundSettingsPage(source).result;
 
   assert.notEqual(patched, source);
   assert.match(patched, /case`install-codex`:return null/);
@@ -2472,71 +2563,153 @@ test("Linux remote-control settings UX preserves the retired upstream SSH instal
   assert.match(patched, /SSH connections from this Linux desktop/);
   assert.doesNotMatch(patched, /Control this Mac/);
   assert.doesNotMatch(patched, /this Mac/);
-  assert.equal(applyLinuxRemoteControlSettingsUxPatch(patched), patched);
+  assert.equal(patchOutboundSettingsPage(patched).result, patched);
 });
 
-test("Linux remote-control settings UX patch honors a module-imported outbound tab gate", () => {
-  const source = [
-    'let tabs={id:"settings.remoteConnections.tabs.accessOtherDevices",defaultMessage:"Control other devices"};',
-    "function tabsFor(c,P,m,K0){let s={available:1};let o=[];if(o.push(x(\"ssh\",t)),s&&!e(c.P,m.K0)&&o.push(x(\"access-other-devices\",t)))return o;return o}",
-  ].join("");
-  const patched = applyLinuxRemoteControlSettingsUxPatch(source);
-  assert.notEqual(patched, source);
-  assert.match(patched, /codexLinuxRemoteControlOutboundTabGate/);
-  assert.match(
-    patched,
-    /\(\/\*codexLinuxRemoteControlOutboundTabGate\*\/typeof navigator!=="undefined"&&navigator\.userAgent\.includes\("Linux"\)\|\|!e\(c\.P,m\.K0\)\)&&o\.push\(x\("access-other-devices",t\)\)/,
-  );
-  assert.equal(applyLinuxRemoteControlSettingsUxPatch(patched), patched);
+test("Linux remote-control settings UX patch opens the derived outbound panels on Linux", () => {
+  const source = syntheticOutboundSettingsGateBundle();
+  const { result, warnings } = patchOutboundSettingsPage(source);
 
-  const missingTabs = source.replace(
-    'id:"settings.remoteConnections.tabs.accessOtherDevices"',
-    'id:"settings.remoteConnections.tabs.ssh"',
-  );
-  const untouched = captureWarns(() => applyLinuxRemoteControlSettingsUxPatch(missingTabs));
-  assert.equal(untouched.value, missingTabs);
-  assert.match(untouched.warnings[0], /outbound tab gate/);
-
-  const retiredDirect = [
-    'let tabs={id:"settings.remoteConnections.tabs.accessOtherDevices",defaultMessage:"Control other devices"};',
-    'function Uo(){let l=(0,G.Zj)("782640499"),u=(0,G.Zj)(on),z=Ge(),B=!l,Se=null==f,Ce=null==p;return B&&z}',
-  ].join("");
-  const retired = captureWarns(() => applyLinuxRemoteControlSettingsUxPatch(retiredDirect));
-  assert.equal(retired.value, retiredDirect);
-  assert.doesNotMatch(retired.value, /codexLinuxRemoteControlOutboundTabGate/);
+  assert.deepEqual(warnings, []);
+  assert.match(result, /codexLinuxRemoteControlOutboundTabGate/);
+  assert.equal(patchOutboundSettingsPage(result).result, result);
+  const render = (code, scope) => renderOutboundSettings(code, { hidden: true, ...scope });
+  const linux = { userAgent: "Linux" }, mac = { userAgent: "Macintosh" };
+  assert.deepEqual(render(source, linux), { tabs: ["control-this-mac"], panels: [null, null] });
+  assert.deepEqual(render(result, mac), { tabs: ["control-this-mac"], panels: [null, null] });
+  // The opened tab always comes with exactly one of its two panels.
+  const tabs = ["control-this-mac", "access-other-devices"];
+  assert.deepEqual(render(result, linux), { tabs, panels: ["devices", null] });
+  assert.deepEqual(render(result, { ...linux, authorized: false }), { tabs, panels: [null, "authorize"] });
+  // The combined layout stays upstream's decision.
+  assert.deepEqual(render(result, { ...linux, remotes: true }), { tabs: [...tabs, "remotes"], panels: [null, null] });
 });
 
-test("Linux remote-control settings UX patch bypasses outbound tab hide gate on Linux", () => {
-  const source = [
-    'let tabLabels={id:"settings.remoteConnections.tabs.accessOtherDevices",defaultMessage:"Control other devices"};',
-    'function $n(e,t){return e.displayName.localeCompare(t.displayName)}',
-    'function Uo(){let s={available:1};let o=[];if(o.push(x("ssh",t)),s&&!e(c.P,m.K0)&&o.push(x("access-other-devices",t)))return o;return o}',
-  ].join("");
-  const patched = applyLinuxRemoteControlSettingsUxPatch(source);
-
+test("Linux remote-control settings UX patch leaves drifted outbound settings byte-identical", () => {
+  const copy = syntheticRemoteConnectionsSettingsCopyBundle();
+  const source = syntheticOutboundSettingsGateBundle() + copy;
+  const patched = patchOutboundSettingsPage(source).result;
   assert.notEqual(patched, source);
-  assert.match(patched, /codexLinuxRemoteControlOutboundTabGate/);
-  assert.match(patched, /\(\/\*codexLinuxRemoteControlOutboundTabGate\*\/typeof navigator!=="undefined"&&navigator\.userAgent\.includes\("Linux"\)\|\|!e\(c\.P,m\.K0\)\)&&o\.push\(x\("access-other-devices",t\)\)/);
-  assert.equal(applyLinuxRemoteControlSettingsUxPatch(patched), patched);
+  for (const [name, from, to] of [
+    ["condition before the device panel", "(tg=!sH&&", "(tg=concealed&&!sH&&"],
+    ["condition before the authorization panel", "(th=sH||", "(th=concealed||sH||"],
+    ["condition inside the device panel", '&&nh&&"access-other-devices"', '&&nh&&!concealed&&"access-other-devices"'],
+    ["condition inside the authorization panel", '"access-other-devices"!==tR||ed?', '"access-other-devices"!==tR||concealed||ed?'],
+    ["condition on the device panel content", "&&ed?(0,", "&&ed?concealed?null:(0,"],
+    ["condition on a rendered panel", "children:[tg,th]", "children:[concealed?null:tg,th]"],
+    ["panel left out", "children:[tg,th]", "children:[th]"],
+    ["changed gate alias", "let nh=U;", "let nh=U&&!concealed;"],
+    ["reassigned gate alias", "let nh=U;", "let nh=U;nh=concealed;"],
+    ["gate from another list", 'U=tE.includes("access-other-devices"),', 'U=other.includes("access-other-devices"),'],
+    ["changed combined layout", "&&nh&&!0,", "&&concealed&&!0,"],
+    ["layout alias replaced", "let sH=e6;", "let sH=concealed;"],
+    ["tabs from another property", "{tabs:tE,", "{shown:tE,"],
+    ["tabs from another module", 'ee=n("Tabs")', 'ee=n("Other")'],
+    ["tabs read for another route", '_(ee.m,"page")', '_(ee.m,"nav")'],
+    ["second tab producer", 'n.d(t,{},{m:g})', 'x.push("access-other-devices");n.d(t,{},{m:g})'],
+    ["changed tab gate", "(i||0)&&", "(i||concealed)&&"],
+  ]) {
+    for (const [state, code] of [["upstream", source], ["patched", patched]]) {
+      const drifted = code.replace(from, () => to);
+      assert.notEqual(drifted, code, `${name}: ${state}`);
+      const { result, warnings, strategies } = patchOutboundSettingsPage(drifted);
+      assert.equal(result === drifted, true, `${name}: ${state}`);
+      assert.equal(warnings.length, 1, `${name}: ${state}`);
+      assert.match(warnings[0], /outbound settings gate/);
+      assert.deepEqual(strategies, ["none"]);
+    }
+  }
+  // The retired tab lists had no panel contract to prove.
+  const retired = 'let tabs={id:"settings.remoteConnections.tabs.accessOtherDevices"};' +
+    'function Uo(){let s={available:1};let o=[];if(o.push(x("ssh",t)),s&&!e(c.P,m.K0)&&o.push(x("access-other-devices",t)))return o;return o}';
+  const { result, warnings } = patchOutboundSettingsPage(retired);
+  assert.equal(result, retired);
+  assert.equal(warnings.length, 1);
+});
 
-  const context = {
-    c: { P: null },
-    e: (hook, gate) => gate !== "closed",
-    m: { K0: "782640499" },
-    navigator: { userAgent: "Linux" },
-    t: null,
-    x: (tab) => tab,
+test("Linux remote-control settings UX patch opens the tab whichever chunk loads first", () => {
+  const page = syntheticOutboundSettingsGateBundle(), layout = syntheticOutboundLayoutBundle();
+  const { patched, matched, changed, warnings, strategies } = patchOutboundSettingsChunks({ page, layout });
+  assert.deepEqual({ matched, changed, warnings, strategies }, { matched: 2, changed: 2, warnings: [], strategies: ["upstream"] });
+
+  const scope = { userAgent: "Linux", hidden: true }, use = { use: "Tabs" };
+  const orders = (first, second) => [
+    ["page runs first", [first, use, second]],
+    ["layout runs first", [second, use, first]],
+    ["page installs last", [second, first, use]],
+    ["layout installs last", [first, second, use]],
+  ];
+  const opened = { tabs: ["control-this-mac", "access-other-devices"], panels: ["devices", null] };
+  const closed = { tabs: ["control-this-mac"], panels: [null, null] };
+  for (const [name, steps] of orders(patched.page, patched.layout)) {
+    assert.deepEqual(renderOutboundSettings(steps, scope), opened, name);
+    assert.deepEqual(renderOutboundSettings(steps, { ...scope, userAgent: "Macintosh" }), closed, name);
+    assert.deepEqual(renderOutboundSettings(steps, { ...scope, hidden: false }), opened, name);
+  }
+  // Patching the page's copy alone leaves the tab to load order.
+  assert.deepEqual(
+    orders(patched.page, layout).map(([, steps]) => renderOutboundSettings(steps, scope).tabs.length),
+    [2, 1, 2, 1],
+  );
+
+  const again = patchOutboundSettingsChunks(patched);
+  assert.deepEqual(again, { matched: 2, changed: 0, patched, warnings: [], strategies: ["already-applied"] });
+});
+
+test("Linux remote-control settings UX patch covers a second copy of the settings page", () => {
+  const page = syntheticOutboundSettingsGateBundle(), layout = syntheticOutboundLayoutBundle();
+  const { patched, matched, changed, warnings } = patchOutboundSettingsChunks({ page, layout, secondPage: page });
+  assert.deepEqual({ matched, changed, warnings }, { matched: 3, changed: 3, warnings: [] });
+  assert.equal(patched.secondPage, patched.page);
+
+  const secondPage = page.replace("children:[tg,th]", "children:[th]");
+  assert.notEqual(secondPage, page);
+  const drifted = patchOutboundSettingsChunks({ page, layout, secondPage });
+  assert.deepEqual(drifted.patched, { page, layout, secondPage });
+  assert.deepEqual(drifted.strategies, ["none"]);
+});
+
+test("Linux remote-control settings UX patch writes no chunk when any copy drifts", () => {
+  const page = syntheticOutboundSettingsGateBundle(), layout = syntheticOutboundLayoutBundle();
+  const { patched } = patchOutboundSettingsChunks({ page, layout });
+  const edit = (from, to) => (source) => {
+    const next = source.replace(from, () => to);
+    assert.notEqual(next, source, String(from));
+    return next;
   };
-  vm.runInNewContext(`${patched};globalThis.__tabs=JSON.stringify(Uo());`, context);
-  assert.equal(context.__tabs, JSON.stringify(["ssh", "access-other-devices"]));
-});
-
-test("Linux remote-control settings UX patch warns when outbound tab gate consumer drifts", () => {
-  const source = 'function Uo(){let s={available:1};let o=[];if(o.push(x("ssh",t)),s&&e(c.P,m.K0)&&o.push(x("access-other-devices",t)))return o;return o}';
-  const { result, warnings } = captureWarnings(() => applyLinuxRemoteControlSettingsUxPatch(source));
-
-  assert.equal(result, source);
-  assert.ok(warnings.some((warning) => warning.includes("outbound tab gate")));
+  const both = [["upstream", { page, layout }], ["patched", patched]];
+  const cases = [
+    ["changed gate", edit("(A||0)&&", "(A||concealed)&&")],
+    ["another hide gate", edit("w(C,f.K)", "w(C,f.remotes)")],
+    ["another export name", edit("{m:N}", "{q:N}")],
+    ["another import", edit('z("slingshot")', 'z("other")')],
+    ["another route", edit('"page"===l', '"nav"===l')],
+    ["another tab before the gate", edit('"control-this-mac"', '"other"')],
+    ["changed code outside the gate", edit("w(f.remotes)&&", "")],
+    ["swapped names", edit("R});z.d", "A});z.d")],
+    ["gate outside the export", edit("{m:N}", "{m:b}")],
+    ["tab left out", edit('R.push("access-other-devices")', "0")],
+    ["same selector under another id", edit("Tabs(x,y,z)", "Other(x,y,z)")],
+    ["copy in an unreadable chunk", edit("Layout(e,t,n){", "Layout:async(e,t,n)=>{")],
+    ["copy as an arrow factory", edit("Tabs(x,y,z){", "Tabs:(x,y,z)=>{")],
+    ["two copies in one chunk", (source) => source.replace("Layout(", () => `${/Tabs\(x[^]*?\{m:N\}\)\}/u.exec(source)[0]},Layout(`)],
+  ].flatMap(([name, drift]) => both.map(([state, chunks]) => [`${name}: ${state}`, { ...chunks, layout: drift(chunks.layout) }]));
+  cases.push(
+    ["only the page is patched", { page: patched.page, layout }],
+    ["only the layout is patched", { page, layout: patched.layout }],
+    ["no settings page", { layout }],
+    ["settings page without its selector", { page, layout, secondPage: rspackChunk(14628, syntheticOutboundSettingsModules()[1]) }],
+    ["settings page in an unreadable chunk", {
+      page, layout, secondPage: rspackChunk(14628, `Async:async(e,t,n)=>{},${syntheticOutboundSettingsModules()[1]}`),
+    }],
+  );
+  for (const [name, chunks] of cases) {
+    const result = patchOutboundSettingsChunks(chunks);
+    assert.equal(Object.keys(chunks).every((key) => result.patched[key] === chunks[key]), true, name);
+    assert.deepEqual([result.matched, result.changed, result.strategies], [0, 0, ["none"]], name);
+    assert.equal(result.warnings.length, 1, name);
+    assert.match(result.warnings[0], /outbound settings gate/);
+  }
 });
 
 test("Linux remote-connections refresh patch shortens polling and refreshes on resume signals", () => {
@@ -2727,7 +2900,7 @@ test("status guard rejects incomplete, duplicate, mixed, and marker-only contrac
     source.replace("new AbortController", "new Controller"),
     source.replace("p.onRpcBroken(f)", "p.onRpcBroken(other)"),
     source.replace("d()&&h(e,t,n)", "h(e,t,n)"),
-    source.replace("let s;if((0,i.C)(t))", "if((0,i.C)(t))"),
+    source.replace("let s;if(i.C(t))", "if(i.C(t))"),
     source + source,
     source + patched,
     patched + patched,
@@ -2766,8 +2939,8 @@ test("Linux remote terminal status recovery treats stale waiting input as idle",
 
   assert.match(patched, /codexLinuxRemoteTerminalStatusActive=i\?\.type==="active"/);
   assert.match(patched, /latestTurnHasSystemError:i\?\.latestTurnError!=null,hasUserInputRequest:codexLinuxRemoteHasUserInputRequest\(i\?\.requests\)\}\)/);
-  assert.match(patched, /latestTurnHasSystemError:a\?\.latestTurnError!=null,hasUserInputRequest:codexLinuxRemoteHasUserInputRequest\(a\?\.requests\)\}\)/);
-  assert.match(patched, /i\.activeFlags\.includes\("waitingOnUserInput"\)&&codexLinuxRemoteHasUserInputRequest\(n\)\?\{autoResolution:null/);
+  assert.match(patched, /latestTurnHasSystemError:null!=x,hasUserInputRequest:codexLinuxRemoteHasUserInputRequest\(a\?\.requests\)\}\)/);
+  assert.match(patched, /:e\.includes\("waitingOnUserInput"\)&&codexLinuxRemoteHasUserInputRequest\(n\)\?d\(\):null\}/);
   // Every calling module declares its own helper: modules share no scope.
   for (const moduleId of ["EU9a", "e9KY", "sZJm"]) {
     assert.ok(patched.includes(`${moduleId}(e,t,n){function codexLinuxRemoteHasUserInputRequest(e){`), moduleId);
@@ -2776,7 +2949,7 @@ test("Linux remote terminal status recovery treats stale waiting input as idle",
 
   const { terminal, pending } = loadTerminalStatusModules(patched);
   const status = (overrides) => terminal.sX({
-    hasInProgressOwnedWork: false, isResponseInProgress: false, latestTurnHasSystemError: false,
+    isResponseInProgress: false, latestTurnHasSystemError: false,
     resumeState: null, threadRuntimeStatus: null, ...overrides,
   });
   const active = (activeFlags) => ({ type: "active", ...(activeFlags ? { activeFlags } : {}) });
@@ -2788,7 +2961,6 @@ test("Linux remote terminal status recovery treats stale waiting input as idle",
     waitingWithRequest: status({ threadRuntimeStatus: active(["waitingOnUserInput"]), hasUserInputRequest: true }),
     waitingWithoutWiredRequest: status({ threadRuntimeStatus: active(["waitingOnUserInput"]) }),
     unknownShape: status({ threadRuntimeStatus: active() }),
-    ownedWork: status({ hasInProgressOwnedWork: true, threadRuntimeStatus: active([]) }),
     systemError: status({ threadRuntimeStatus: { type: "systemError" } }),
     turnError: status({ latestTurnHasSystemError: true, threadRuntimeStatus: { type: "idle" } }),
     needsResume: status({ resumeState: "needs_resume", threadRuntimeStatus: { type: "idle" } }),
@@ -2800,7 +2972,6 @@ test("Linux remote terminal status recovery treats stale waiting input as idle",
     waitingWithRequest: "loading",
     waitingWithoutWiredRequest: "loading",
     unknownShape: "loading",
-    ownedWork: "loading",
     systemError: "error",
     turnError: "error",
     needsResume: "idle",
@@ -2844,9 +3015,9 @@ test("Linux remote terminal status recovery rejects partial current-bundle drift
   const patched = applyLinuxRemoteTerminalStatusRecoveryPatch(source);
   const driftedSources = [
     source.replace("threadRuntimeStatus:i}){return", "threadRuntimeStatus:i,extra:o}){return"),
-    source.replace('i?.type==="active"&&i.activeFlags.includes("waitingOnUserInput")?{autoResolution', 'i?.type==="active"?{autoResolution'),
-    source.replace("latestTurnHasSystemError:a?.latestTurnError!=null})", "latestTurnHasSystemError:!1})"),
-    source.replace("return m({hasInProgressOwnedWork:", "return m({hasInProgressOwnedWork:!1,isResponseInProgress:null,latestTurnHasSystemError:i?.latestTurnError!=null})||m({hasInProgressOwnedWork:"),
+    source.replace(':e.includes("waitingOnUserInput")?d():null}', ':e.includes("waitingOnUserInput")||y?d():null}'),
+    source.replace("latestTurnHasSystemError:null!=x})", "latestTurnHasSystemError:!1})"),
+    source.replace("return m({", "return m({isResponseInProgress:i?.isResponseInProgress??null,resumeState:null,latestTurnHasSystemError:i?.latestTurnError!=null})||m({"),
     patched.replace(",hasUserInputRequest:codexLinuxRemoteHasUserInputRequest(a?.requests)", ""),
     source + "function codexLinuxRemoteTerminalStatusActive(){}",
   ];
@@ -2883,7 +3054,7 @@ test("Linux remote terminal status recovery escapes current minified function al
   const patched = applyLinuxRemoteTerminalStatusRecoveryPatch(source);
 
   assert.notEqual(patched, source);
-  assert.match(patched, /function \$m\(\{hasInProgressOwnedWork:e,[^}]*hasUserInputRequest:codexLinuxRemoteHasUserInputRequestPending=!0\}\)/);
+  assert.match(patched, /function \$m\(\{isResponseInProgress:t,[^}]*hasUserInputRequest:codexLinuxRemoteHasUserInputRequestPending=!0\}\)/);
   assert.equal(loadTerminalStatusModules(patched).terminal.sX({ threadRuntimeStatus: { type: "active", activeFlags: [] } }), "idle");
 });
 
@@ -2911,9 +3082,8 @@ test("Linux remote-control status wait rejects duplicate, missing, and partial t
 });
 
 test("Linux remote-control settings UX patch does not require retired SSH installer anchors", () => {
-  const source = syntheticRemoteConnectionsSettingsCopyBundle() + syntheticOutboundTabGateBundle() +
-    syntheticOutboundSettingsGateBundle();
-  const { result, warnings } = captureWarnings(() => applyLinuxRemoteControlSettingsUxPatch(source));
+  const source = syntheticOutboundSettingsGateBundle() + syntheticRemoteConnectionsSettingsCopyBundle();
+  const { result, warnings } = patchOutboundSettingsPage(source);
 
   assert.notEqual(result, source);
   assert.match(result, /Control this Linux desktop/);
@@ -2960,14 +3130,14 @@ test("remote mobile feature patch report records feature metadata", () => {
   });
 });
 
-test("remote-control settings UX refuses two matching settings owners", () => {
+test("remote-control settings UX refuses two different settings owners", () => {
   withTempFeatureRoot(["remote-mobile-control"], (root) => {
     const tempApp = fs.mkdtempSync(path.join(os.tmpdir(), "codex-remote-mobile-two-settings-"));
     try {
       const { assetsDir } = writeRspackRemoteMobileApp(tempApp);
       fs.writeFileSync(
         path.join(assetsDir, "async/second-settings.js"),
-        syntheticOutboundTabGateBundle() + syntheticCurrentSettingsRefreshBundle(),
+        syntheticOutboundSettingsGateBundle().replace("Panels(", "OtherPanels(") + syntheticCurrentSettingsRefreshBundle(),
       );
       const report = createPatchReport();
       withFeatureRootEnv(root, () => patchExtractedApp(tempApp, { report }));
@@ -2977,7 +3147,7 @@ test("remote-control settings UX refuses two matching settings owners", () => {
       );
       assert.equal(settingsPatch.status, "skipped-optional");
       assert.ok(
-        (settingsPatch.warnings ?? []).some((warning) => warning.includes("Found multiple")),
+        (settingsPatch.warnings ?? []).some((warning) => warning.includes("outbound settings gate")),
       );
       const read = (name) => fs.readFileSync(path.join(assetsDir, name), "utf8");
       assert.doesNotMatch(read("async/second-settings.js"), /codexLinuxRemoteControlOutboundTabGate/);
@@ -4047,7 +4217,6 @@ test("remote mobile control feature participates in ASAR patching and reports", 
         }
         const settings = readAsset("settings");
         assert.match(settings, /codexLinuxRemoteControlOutboundTabGate/);
-        assert.match(settings, /codexLinuxRemoteControlOutboundSettingsGate/);
         assert.match(settings, /codexLinuxRemoteControlResetMobileSetupAfterRevoke/);
         assert.match(settings, /codexLinuxRemoteConnectionsRefreshNow/);
         assert.match(settings, /window\.setInterval\(\(\)=>\{n\(\)\},5e3\)/);
@@ -4296,7 +4465,7 @@ test(
     assert.notEqual(result.value, owners[0]);
     assert.deepEqual(result.warnings, []);
     assert.equal(applyLinuxRemoteControlStatusReadGuardPatch(result.value), result.value);
-    assert.ok(/codexLinuxRemoteControlShouldReadStatus\([\w$]+\)\?\(0,[\w$]+\.[\w$]+\)\([\w$]+\.sendRequest\("remoteControl\/status\/read"/u.test(result.value));
+    assert.ok(/codexLinuxRemoteControlShouldReadStatus\([\w$]+\)\?[\w$]+\.[\w$]+\([\w$]+\.sendRequest\("remoteControl\/status\/read"/u.test(result.value));
   },
 );
 
@@ -4319,11 +4488,12 @@ test(
       .filter((descriptor) => descriptor.phase === "webview-asset")
       .sort((left, right) => left.order - right.order);
     for (const descriptor of descriptors) {
-      let names = findWebviewAssetsContaining(SIGNED_APP, descriptor.assetNeedles);
+      // The copy descriptor selects by predicate across assets instead of by needles.
+      let names = findWebviewAssetsContaining(SIGNED_APP, descriptor.assetNeedles ?? []);
       const read = (name) => patchedAssets.get(name) ?? fs.readFileSync(path.join(assetsDir, name), "utf8");
       if (descriptor.assetMatch != null) names = names.filter((name) => descriptor.assetMatch(read(name), name, {}));
       assert.ok(names.length > 0, descriptor.id);
-      if (descriptor.assetMatch != null) assert.equal(names.length, 1, descriptor.id);
+      if (descriptor.assetMatch != null && !descriptor.allowMultipleAssets) assert.equal(names.length, 1, descriptor.id);
       for (const name of names) {
         const source = read(name);
         const result = captureWarns(() => descriptor.apply(source, {}));
@@ -4341,10 +4511,23 @@ test(
       const source = fs.readFileSync(path.join(assetsDir, name), "utf8");
       assert.equal(source.split('CODEX_MOBILE_SETUP_COMPLETED:"codex-mobile-has-connected-device"').length - 1, 1, name);
     }
-    // The settings page keeps its own outbound gate besides the tab list.
-    for (const marker of ["codexLinuxRemoteControlOutboundTabGate", "codexLinuxRemoteControlOutboundSettingsGate"]) {
-      assert.equal([...patchedAssets.values()].filter((source) => source.includes(marker)).length, 1, marker);
+    // The settings panels derive from the tab list, so one gate rewrite covers
+    // both, in every chunk that carries the tab selector.
+    const names = listWebviewScriptAssets(SIGNED_APP);
+    const read = (name) => patchedAssets.get(name) ?? fs.readFileSync(path.join(assetsDir, name), "utf8");
+    const plan = remoteControlOutboundSettingsPlan(names, read);
+    assert.ok(plan != null);
+    assert.equal(plan.patched, false);
+    assert.equal(plan.edits.length, 2);
+    assert.deepEqual(plan.edits.map(({ name }) => name).sort(),
+      names.filter((name) => read(name).includes('.push("access-other-devices")')).sort());
+    for (const { name, next } of plan.edits) {
+      assert.equal(next.split("codexLinuxRemoteControlOutboundTabGate").length, 2, name);
+      patchedAssets.set(name, next);
     }
+    const again = remoteControlOutboundSettingsPlan(names, read);
+    assert.equal(again?.patched, true);
+    assert.equal(again.edits.every(({ source, next }) => source === next), true);
     for (const [name, patched] of patchedAssets) {
       execFileSyncForModuleCheck(patched, name);
     }

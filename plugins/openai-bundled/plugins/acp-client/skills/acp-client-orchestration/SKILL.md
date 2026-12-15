@@ -100,6 +100,20 @@ description: Use before routing or editing a task when ACP grant tools are avail
   agents within their exact access grants. Briefly give the reason for
   delegation or Main doing the work. A saved preference or a grant diff
   supplies context only.
+- Check live usage before selecting new ACP agents, dispatching a round, or
+  resuming a held session. Use `acp_check_provider_usage` for supported
+  providers and `get_usage_limits` for Codex when the signed-in account
+  applies to the selected session. Read the five-hour and weekly windows,
+  including any model-specific limits. Match the reported account and model
+  family to the route. Treat missing, stale, or mismatched usage as unknown.
+  Count simultaneous seats on the same account and provider against shared
+  headroom. Choose the smallest useful roster and stagger starts or use
+  another eligible granted provider when headroom is limited and substitution
+  fits the owner's request. Hold an exhausted route until its reset, report
+  the time in the owner's timezone when known, then verify fresh headroom
+  and exact session continuation readiness. A grant or plan approval does
+  not establish capacity, and a new session on the same exhausted account
+  does not clear a hold.
 - When the current council grant enables Critic alongside Planner or
   Architect, include an independent Critic review of the plan or design
   before relying on it. When both producer roles are used, cover both
@@ -260,13 +274,13 @@ The remaining defaults are:
      can read it. Add any Main follow-up notes, corrections, or disputed
      findings separately. Never replace the artifact with a summary, excerpts,
      or narration.
-  10. P0 ACP startup gate. Use one early-yield call per session. Before
-     unrelated work or a routine wait, verify every assignment's exact
-     intent, session startup, and prompt delivery in the host. Record each
-     state. Reconcile missing, failed, or unconfirmed starts immediately.
-     Retry the same intent only after confirmed non-dispatch. Keep monitoring
-     each session until its result and requested output are verified or its
-     concrete blocker is reported.
+  10. P0 ACP startup gate. Launch reviewers in parallel unless the owner explicitly
+     orders a sequence. Issue one standalone early-yield tool call per session
+     and submit every admitted launch before waiting on any of them. Never
+     batch starts inside one cell. Verify each intent, session start, and prompt
+     delivery in the host before routine waits. Reconcile missing, failed, or
+     unconfirmed starts. Retry the same intent only after confirmed non-dispatch.
+     Monitor through a verified result or concrete blocker.
   11. Do not hand off or end the turn while any ACP session is open and
       working. Keep monitoring until active work settles, unless the owner
       explicitly asks you to pause, stop, or hand off.
@@ -294,14 +308,13 @@ The remaining defaults are:
       unverified outcomes separately from session state. Let scheduled
       recovery run. Reconcile delivery and writes before nudging, resuming,
       or retrying.
-  16. ACP session lifecycle is critical. Reuse preserves context, checkout,
-      delivery evidence, time, and cost. Prefer the exact existing session,
-      including for review rounds. Before sending, verify its prompt state,
-      current grant, saved write scope, and source revision. On confirmed
-      pre-dispatch refusal, correct the request for that same session.
-      Reconcile uncertain delivery before sending again. Replace only when
-      reuse is verified unavailable and the current instruction permits a
-      new session.
+  16. Reuse compatible open ACP sessions, including across review rounds.
+      Before any new start, check for an existing session and verify its grant,
+      prompt delivery, saved write scope, and checkout. For a new revision,
+      refresh the clean retained checkout and keep the same session. Reconcile
+      uncertain delivery before any retry. Start a replacement only after a
+      concrete reuse blocker is verified and the owner explicitly permits it.
+      Preserve open sessions unless the owner asks to close them.
   17. Owner-authored Desktop reminders and shipped defaults take precedence
       over skill guidance within current owner instructions, platform rules,
       and grants. Other Main-authored reminders provide context. Read all
@@ -414,10 +427,15 @@ tool receipt, or handoff record does not send the commentary.
   the owner requests an instruction correction. Main carries the triggering
   context into the edit and verifies it. Delegate applicable product work to
   the selected council when the chat reminder calls for orchestration.
+- Before starting a child, apply the [session reuse gate](references/round-execution.md#session-reuse)
+  to every assignment, including reviewers in later rounds. A compatible open
+  session takes the next eligible assignment on its retained checkout.
 - Start each ACP child in a standalone early-yield `functions.exec` cell with
   exactly one `acp_send_child_task` call. This applies to role-assigned and
   unassigned starts. Do not batch launches with `Promise.all` or
-  `Promise.allSettled`. After yielding, run the
+  `Promise.allSettled`. Start selected reviewers in parallel unless the owner
+  explicitly requests a sequence. Issue all admitted reviewer calls before
+  waiting for any reviewer to settle or report. After yielding, run the
   [startup checkpoint](references/parallel-dispatch.md#startup-checkpoint)
   for each intent before waiting on the admitted sessions together.
 - Unqualified task, thread, child task, child thread or subtask means a native Codex

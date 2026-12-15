@@ -77,8 +77,8 @@ test("the signed baseline consumes quit approval and preserves shell readiness o
     "gu",
   );
   const shellStartPattern = new RegExp(
-    `(?:let|const) ${identifier}=Date\\.now\\(\\),${identifier}=\\(0,` +
-      `${identifier}\\.${identifier}\\)\\(\\),${identifier}=${identifier}=>\\{` +
+    `(?:let|const) ${identifier}=Date\\.now\\(\\),${identifier}=` +
+      `${identifier}\\.${identifier}\\(\\),${identifier}=${identifier}=>\\{` +
       `${identifier}\\("shell environment hydrated"`,
     "gu",
   );
@@ -160,7 +160,7 @@ test("the signed fork placement path no longer depends on retired sidebar rollou
 
   const storageContract = new RegExp(
     `(?<sort>${identifier})\\.safeParse\\((?<storage>${identifier})\\.storage\\.readValue\\("codex-sidebar-sort-mode-v1"\\)\\)\\.data,` +
-      `(?<preferences>${identifier})=(?<schemas>${identifier})\\.Ikc\\(\\{projectSortMode:\\k<sort>\\.optional\\(\\)\\}\\)\\.safeParse\\(\\k<storage>\\.storage\\.readValue\\("flat-project-sidebar-preferences-v1"\\)\\)\\.data`,
+      `(?<preferences>${identifier})=(?<schemas>${identifier})\\.${identifier}\\(\\{projectSortMode:\\k<sort>\\.optional\\(\\)\\}\\)\\.safeParse\\(\\k<storage>\\.storage\\.readValue\\("flat-project-sidebar-preferences-v1"\\)\\)\\.data`,
     "u",
   ).exec(body);
   assert.ok(storageContract, "Expected direct placement storage reads");
@@ -211,9 +211,11 @@ test("the portable core registry applies shell deferral", (t) => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const mainDir = path.join(root, ".vite", "build");
   fs.mkdirSync(mainDir, { recursive: true });
-  fs.writeFileSync(path.join(mainDir, "main.js"), "const officialMain=true;");
-  const shell = path.join(mainDir, "shell-env-fixture.js");
-  fs.writeFileSync(shell, 'let load=async function(a,b){let start=Date.now();e.app.isPackaged||clean();let abort=new AbortController;log("Failed to load shell env",{resultSource:"load"})}');
+  fs.writeFileSync(path.join(mainDir, "early-bootstrap.js"), "const officialMain=true;");
+  const shell = path.join(mainDir, "early-bootstrap-1-0123456789abcdef.js");
+  fs.writeFileSync(shell, 'let load=async function(a,b){let abort,start=Date.now();e.app.isPackaged||clean();' +
+    'let result=await(abort=new AbortController,spawn({interactive:!0,extraEnv:{},signal:abort.signal}));' +
+    'let record={resultSource:"load"};log("Failed to load shell env",record);return result}');
   const report = createPatchReport();
   patchExtractedApp(root, { report, featuresConfigPath: emptyConfig });
   assert.match(fs.readFileSync(shell, "utf8"), /await new Promise\(setImmediate\)/);

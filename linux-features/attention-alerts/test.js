@@ -707,7 +707,7 @@ test("user-input patch defaults to waiting indefinitely and remains configurable
 });
 
 test("current Rspack user-input handler preserves configurable timeout behavior", () => {
-  const source = 'var V={JXB:e=>e,DDP:e=>e};class X{observeServerRequest(e){if("item/tool/requestUserInput"===e.method){let t=(0,V.JXB)(e.params.threadId);return!0===e.params.isBlocking?void this.removePendingRequest(t):void this.trackRequest(t,(0,V.DDP)(e.id),"empty-user-input")}}removePendingRequest(e){this.last=["remove",e]}trackRequest(...e){this.last=e}}';
+  const source = 'var V={JXB:e=>e,DDP:e=>e};class X{observeServerRequest(e){if("item/tool/requestUserInput"===e.method){let t=V.JXB(e.params.threadId);return!0===e.params.isBlocking?void this.removePendingRequest(t):void this.trackRequest(t,V.DDP(e.id),"empty-user-input")}}removePendingRequest(e){this.last=["remove",e]}trackRequest(...e){this.last=e}}';
   const patched = applyAttentionUserInputAutoResolutionPatch(source);
   assert.equal(autoResolutionContract(patched), "patched");
   assert.equal(applyAttentionUserInputAutoResolutionPatch(patched), patched);

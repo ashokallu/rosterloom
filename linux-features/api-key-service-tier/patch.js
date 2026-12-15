@@ -2,6 +2,7 @@
 
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
+const { lexicalScope } = require("../../scripts/patches/lib/lexical-bindings.js");
 
 const JS_IDENT = "[A-Za-z_$][\\w$]*";
 const PATCH_MARKER = "codexLinuxApiKeyFastTier";
@@ -11,7 +12,7 @@ const API_KEY_ACCESS = "{fast:!0,ultrafast:!1}";
 // rspack chunks have no stable filenames, so every owner is found by content.
 // The speed-mode access hook is copied into every chunk that renders a speed
 // control; each copy is patched independently.
-const GATE_NEEDLES = ["serviceTierAccess:", 'authMethod==="personalAccessToken"', 'authMethod==="amazonBedrock"'];
+const GATE_NEEDLES = ["serviceTierAccess:", '"personalAccessToken"===', '"amazonBedrock"==='];
 const MODEL_NEEDLES = [
   "hasModelSupportingUltraReasoningEffort",
   "apiKeyDaybreakSupported",
@@ -48,28 +49,47 @@ function serviceTierGatePattern(patched = false) {
   const access = patched
     ? `"apikey"===\\k<auth>&&!\\k<loading>\\?\\{fast:!0,ultrafast:!1\\}:null`
     : "null";
-  const cacheAuth = patched ? "\\k<auth>" : "\\k<account>";
+  const memoAuth = patched ? "\\k<auth>" : "\\k<account>";
   return new RegExp(
-    `(?<account>${JS_IDENT})=(?<host>${JS_IDENT})\\?\\.authMethod==="chatgpt"` +
-      `\\|\\|\\k<host>\\?\\.authMethod==="personalAccessToken"` +
-      `\\|\\|\\k<host>\\?\\.authMethod==="amazonBedrock",` +
-      `(?<auth>${JS_IDENT})=\\k<host>\\?\\.authMethod\\?\\?null;[\\s\\S]{0,500}?` +
+    // The account-auth verdict is memoized from the host's auth method.
+    `(?<method>${JS_IDENT})=(?<host>${JS_IDENT})\\?\\.authMethod;` +
+      `(?<cache>${JS_IDENT})\\[0\\]!==\\k<method>\\?\\((?<verdict>${JS_IDENT})=(?<predicate>${JS_IDENT})\\(\\k<method>\\),` +
+      `\\k<cache>\\[0\\]=\\k<method>,\\k<cache>\\[1\\]=\\k<verdict>\\):\\k<verdict>=\\k<cache>\\[1\\];` +
+      `let (?<account>${JS_IDENT})=\\k<verdict>,(?<auth>${JS_IDENT})=\\k<host>\\?\\.authMethod\\?\\?null;[\\s\\S]{0,500}?` +
       `(?<loading>${JS_IDENT})=!!\\k<host>\\?\\.isLoading\\|\\|\\k<account>&&${JS_IDENT};` +
-      `(?<cache>${JS_IDENT})\\[3\\]!==(?<requirements>${JS_IDENT})\\|\\|\\k<cache>\\[4\\]!==\\k<loading>` +
-      `\\|\\|\\k<cache>\\[5\\]!==${cacheAuth}\\?` +
+      `\\k<cache>\\[5\\]!==(?<requirements>${JS_IDENT})\\|\\|\\k<cache>\\[6\\]!==\\k<loading>` +
+      `\\|\\|\\k<cache>\\[7\\]!==${memoAuth}\\?` +
       `\\((?<result>${JS_IDENT})=\\k<account>&&!\\k<loading>&&null!=\\k<requirements>` +
-      `\\?(?<resolver>\\(0,${JS_IDENT}\\.${JS_IDENT}\\)|${JS_IDENT})\\(\\k<requirements>\\):${access},` +
-      `\\k<cache>\\[3\\]=\\k<requirements>,\\k<cache>\\[4\\]=\\k<loading>,\\k<cache>\\[5\\]=${cacheAuth},` +
-      `\\k<cache>\\[6\\]=\\k<result>\\):\\k<result>=\\k<cache>\\[6\\];` +
-      `let (?<output>${JS_IDENT})=\\k<result>(?:,${JS_IDENT})*;return[\\s\\S]{0,160}?` +
-      `serviceTierAccess:\\k<output>,isLoading:\\k<loading>\\}`,
+      `\\?(?<resolver>\\(0,${JS_IDENT}\\.${JS_IDENT}\\)|${JS_IDENT}(?:\\.${JS_IDENT})?)\\(\\k<requirements>\\):${access},` +
+      `\\k<cache>\\[5\\]=\\k<requirements>,\\k<cache>\\[6\\]=\\k<loading>,\\k<cache>\\[7\\]=${memoAuth},` +
+      `\\k<cache>\\[8\\]=\\k<result>\\):\\k<result>=\\k<cache>\\[8\\];` +
+      `let (?<output>${JS_IDENT})=\\k<result>;return[\\s\\S]{0,300}?` +
+      `serviceTierAccess:\\k<output>,isLoading:\\k<loading>,retry:`,
     "g",
   );
 }
 
+// The predicate must still mean "signed-in account auth": only those hosts
+// receive upstream account requirements, and API keys must stay outside it.
+// Factories reuse minified names, so the declaration is the one the gate's own
+// call reaches, never a same-named function elsewhere in the chunk.
+function accountAuthPredicate(source, match) {
+  const { predicate, method } = match.groups;
+  const call = match.index + match[0].indexOf(`=${predicate}(${method}),`) + 1;
+  const factory = rspackModules(source).find(({ start, end }) => start < call && call < end);
+  const declared = factory && lexicalScope(source, factory.start, factory.params)?.declaration(predicate, call);
+  if (declared == null) return false;
+  const declaration = new RegExp(
+    `^${escapeRegExp(predicate)}\\((${JS_IDENT})\\)\\{return"chatgpt"===\\1\\|\\|` +
+      `"personalAccessToken"===\\1\\|\\|"amazonBedrock"===\\1\\}`,
+  );
+  return source.endsWith("function ", declared) && declaration.test(source.slice(declared, declared + 200));
+}
+
 function serviceTierGateState(source) {
-  const current = [...source.matchAll(serviceTierGatePattern())];
-  const patched = [...source.matchAll(serviceTierGatePattern(true))];
+  const owned = (match) => accountAuthPredicate(source, match);
+  const current = [...source.matchAll(serviceTierGatePattern())].filter(owned);
+  const patched = [...source.matchAll(serviceTierGatePattern(true))].filter(owned);
   if (current.length === 1 && patched.length === 0) return { kind: "current", match: current[0] };
   if (current.length === 0 && patched.length === 1) return { kind: "patched", match: patched[0] };
   return { kind: current.length + patched.length === 0 ? "missing" : "invalid" };
@@ -89,8 +109,8 @@ function applyApiKeyServiceTierGatePatch(source) {
       `${result}=${account}&&!${loading}&&null!=${requirements}?${resolver}(${requirements}):` +
         `"apikey"===${auth}&&!${loading}?${API_KEY_ACCESS}:null,`,
     );
-    replacement = replacement && replaceOnce(replacement, `${cache}[5]!==${account}?`, `${cache}[5]!==${auth}?`);
-    replacement = replacement && replaceOnce(replacement, `,${cache}[5]=${account},`, `,${cache}[5]=${auth},`);
+    replacement = replacement && replaceOnce(replacement, `${cache}[7]!==${account}?`, `${cache}[7]!==${auth}?`);
+    replacement = replacement && replaceOnce(replacement, `,${cache}[7]=${account},`, `,${cache}[7]=${auth},`);
     if (replacement != null) {
       const patched = spliceMatch(source, state.match, replacement);
       if (serviceTierGateState(patched).kind === "patched") return patched;

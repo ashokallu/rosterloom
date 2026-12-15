@@ -18,13 +18,12 @@ test("Workbench remapping preserves a started terminal's attachment and keyboard
   const source = `class Manager {
     startedSessionIds = new Set();
     attachedSessionIds = new Set();
-    alternateScreenModeBySessionId = new Map();
-    pendingDecPrivateModeSequenceBySessionId = new Map();
+    screens = new Map();
     sessionConversations = new Map();
     listeners = new Map();
     pendingSessionActions = new Map();
     setSessionMapping(id, key) { this.sessionConversations.set(id, key); }
-    addSessionForConversation(e,t=this.makeId(),n){return this.setSessionMapping(t,e,n),this.attachedSessionIds.delete(t),this.alternateScreenModeBySessionId.delete(t),this.pendingDecPrivateModeSequenceBySessionId.delete(t),t}
+    addSessionForConversation(e,t=this.makeId(),n){return this.setSessionMapping(t,e,n),this.attachedSessionIds.delete(t),this.screens.delete(t),t}
     write(id, data) {
       if (this.attachedSessionIds.has(id) && this.listeners.has(id)) {
         this.listeners.get(id)(data);
@@ -45,24 +44,20 @@ test("Workbench remapping preserves a started terminal's attachment and keyboard
   manager.addSessionForConversation("original", "started");
   manager.startedSessionIds.add("started");
   manager.attachedSessionIds.add("started");
-  manager.alternateScreenModeBySessionId.set("started", true);
-  manager.pendingDecPrivateModeSequenceBySessionId.set("started", "partial");
+  manager.screens.set("started", true);
   manager.listeners.set("started", data => seen.push(data));
   manager.addSessionForConversation("workbench", "started", { activate: true });
   manager.write("started", "input\r");
   assert.equal(manager.sessionConversations.get("started"), "workbench");
   assert.deepEqual(seen, ["input\r"]);
   assert.equal(manager.pendingSessionActions.has("started"), false);
-  assert.equal(manager.alternateScreenModeBySessionId.get("started"), true);
-  assert.equal(manager.pendingDecPrivateModeSequenceBySessionId.get("started"), "partial");
+  assert.equal(manager.screens.get("started"), true);
 
   manager.attachedSessionIds.add("unstarted");
-  manager.alternateScreenModeBySessionId.set("unstarted", true);
-  manager.pendingDecPrivateModeSequenceBySessionId.set("unstarted", "partial");
+  manager.screens.set("unstarted", true);
   manager.addSessionForConversation("workbench", "unstarted");
   assert.equal(manager.attachedSessionIds.has("unstarted"), false);
-  assert.equal(manager.alternateScreenModeBySessionId.has("unstarted"), false);
-  assert.equal(manager.pendingDecPrivateModeSequenceBySessionId.has("unstarted"), false);
+  assert.equal(manager.screens.has("unstarted"), false);
 });
 
 test("host inventory and keyboard input retain the exact terminal through a local write failure", async () => {

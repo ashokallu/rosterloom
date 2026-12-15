@@ -9,7 +9,8 @@ const { escapeRegExp, findMatchingBrace } = require("../../scripts/patches/lib/m
 // and then checked as one complete function body. Every local alias is
 // captured; the upstream tool exceptions must stay intact.
 const identifier = String.raw`[A-Za-z_$][\w$]*`;
-const call = String.raw`(?:\(0,${identifier}\.${identifier}\)|${identifier})`;
+// Callees are a local or a direct module member such as `h.G`.
+const call = String.raw`(?:${identifier}\.)?${identifier}`;
 const classifierHead = new RegExp(
   String.raw`function(?: ${identifier})?\(\{unit:(?<unit>${identifier}),hasFollowingFinalAnswer:(?<following>${identifier}),` +
     String.raw`keepMcpAppEntriesPersistent:(?<keep>${identifier}),mcpServerStatuses:(?<statuses>${identifier}),` +
@@ -19,8 +20,11 @@ const classifierHead = new RegExp(
 );
 const recovery = "Disable authored-message-visibility and rebuild, or update its patch for the current official package.";
 const INLINE_MARKER = "codexLinuxPersistentAuthoredMessagesV1";
+// reasoning-visibility (order 20_745) may prefix the same classifier with its
+// complete persistent-reasoning guard; accept it so both features compose.
+const reasoningPersistent = String.raw`codexLinuxReasoningVisibilityEnabled\(\)&&"reasoning"===\k<unit>\.item\.item\.type\|\|/\*community-reasoning-visibility-persistent-current\*/`;
 const inlinePartition = new RegExp(
-  String.raw`(?<prefix>"standalone"===(?<unit>${identifier}).kind&&\(${call}\(\k<unit>\.item\.item,${identifier}\)\|\|\((?<item>${identifier})=\k<unit>\.item\.item,(?<following>${identifier})=${identifier}<${identifier},)` +
+  String.raw`(?<prefix>"standalone"===(?<unit>${identifier}).kind&&\((?:${reasoningPersistent})?${call}\(\k<unit>\.item\.item,${identifier}\)\|\|\((?<item>${identifier})=\k<unit>\.item\.item,(?<following>${identifier})=${identifier}<${identifier},)` +
   String.raw`(?:(?<predicate>"assistant-message"===\k<item>\.type\?${call}\(\k<item>\):"user-message"===\k<item>\.type&&\([^{}]{1,1100}?!\k<following>\))` +
   String.raw`|(?<patched>/\*${INLINE_MARKER}\*/\["assistant-message","user-message"\]\.includes\(\k<item>\.type\)))` +
   String.raw`(?=\)\)\?${identifier}\.push\(\k<unit>\):${identifier}\.push\(\k<unit>\)\}return\{collapsibleUnits:)`,

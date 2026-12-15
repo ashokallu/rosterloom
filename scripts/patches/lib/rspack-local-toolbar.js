@@ -2,7 +2,9 @@
 
 const { rspackModules } = require("./rspack-modules.js");
 
-const LOCAL_SUMMARY_ACTION = 'actionId:"local-thread-summary-panel-toggle"';
+// The voice-call action sits in the toolbar itself. The summary-panel toggle
+// moved to a separate shell chunk in 26.1212, so it cannot select this module.
+const LOCAL_TOOLBAR_ACTION = 'actionId:"orbit-voice-call"';
 const LOCAL_TOOLBAR = new RegExp([
   'null==(?<thread>[\\w$]+)\\|\\|(?<preview>[\\w$]+)\\|\\|(?<fullBleed>[\\w$]+)\\?null:',
   '\\(0,(?<jsx>[\\w$]+)\\.jsxs\\)\\(\\k<jsx>\\.Fragment,\\{children:\\[',
@@ -11,7 +13,7 @@ const LOCAL_TOOLBAR = new RegExp([
   'actionId:"orbit-voice-call",align:"end",order:330,unifiedSlotPosition:"thread",',
   'children:\\(0,\\k<jsx>\\.jsx\\)\\([\\w$]+\\.[\\w$]+,\\{conversationId:\\k<thread>\\}\\)\\}\\),',
   '\\(0,\\k<jsx>\\.jsx\\)\\([\\w$]+,\\{\\}\\)\\]\\}\\):null,',
-  '[\\w$]+&&\\(0,\\k<jsx>\\.jsx\\)\\([\\w$]+,\\{conversationId:\\k<thread>,isChatPaneHidden:[\\w$]+,',
+  '\\(0,\\k<jsx>\\.jsx\\)\\([\\w$]+,\\{conversationId:\\k<thread>,isChatPaneHidden:[\\w$]+,',
   'onOpenBackgroundAgent:[\\w$]+,onOpenPullRequestSidePanel:[\\w$]+,',
   'onOpenSubagentsPanel:[\\w$]+\\}\\)\\]\\}\\)',
 ].join(""), "g");
@@ -26,10 +28,10 @@ function hasLocalPageAnchor(source) {
 }
 
 function findRspackLocalToolbar(source) {
-  if (source.split(LOCAL_SUMMARY_ACTION).length !== 2 || !hasLocalPageAnchor(source)) return null;
+  if (source.split(LOCAL_TOOLBAR_ACTION).length !== 2 || !hasLocalPageAnchor(source)) return null;
   let owner = { start: 0, body: source };
   if (source.includes("__webpack_modules__={")) {
-    const owners = rspackModules(source).filter(module => module.body.includes(LOCAL_SUMMARY_ACTION));
+    const owners = rspackModules(source).filter(module => module.body.includes(LOCAL_TOOLBAR_ACTION));
     if (owners.length !== 1) return null;
     [owner] = owners;
   }
@@ -44,7 +46,7 @@ function findRspackLocalToolbar(source) {
   const legacyLayout = owner.body.includes("MainContentLayout") &&
     owner.body.includes(`${fullBleed}?"full-bleed":"thread-edge-scroll"`);
   const currentLayout = owner.body.includes(LOCAL_PAGE_ANCHOR) &&
-    owner.body.includes(`showSummaryPanel:!${preview}&&!${fullBleed}&&`) &&
+    owner.body.includes(`showSummaryPanel:!${preview}&&!${fullBleed},`) &&
     new RegExp(`showMessagingRoom:[\\w$]+\\|\\|${escapedFullBleed},`).test(owner.body);
   if (!(legacyLayout || currentLayout) ||
       !owner.body.includes(`isReadOnly:${preview},renderComposer:`)) return null;
@@ -52,4 +54,4 @@ function findRspackLocalToolbar(source) {
   return { thread, jsx, header, insertAt: owner.start + match.index + match[0].length - "]})".length };
 }
 
-module.exports = { findRspackLocalToolbar, hasLocalPageAnchor, LOCAL_PAGE_ANCHOR, LOCAL_SUMMARY_ACTION };
+module.exports = { findRspackLocalToolbar, hasLocalPageAnchor, LOCAL_PAGE_ANCHOR, LOCAL_TOOLBAR_ACTION };

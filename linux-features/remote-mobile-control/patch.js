@@ -1,12 +1,13 @@
 "use strict";
 
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
+const { lexicalScope } = require("../../scripts/patches/lib/lexical-bindings.js");
 
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { listWebviewScriptAssets } = require("../../scripts/patches/lib/assets.js");
+const { createWebviewAssetEdits, listWebviewScriptAssets } = require("../../scripts/patches/lib/assets.js");
 const { patchRemoteConnectionsLoader } = require("../../scripts/patches/lib/remote-connections-loader.js");
 const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
 
@@ -66,7 +67,6 @@ function isStatementStart(source, index) {
 }
 
 const REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER = "codexLinuxRemoteControlOutboundTabGate";
-const REMOTE_CONTROL_OUTBOUND_SETTINGS_GATE_MARKER = "codexLinuxRemoteControlOutboundSettingsGate";
 const REMOTE_CONNECTIONS_REFRESH_MARKER = "codexLinuxRemoteConnectionsRefreshNow";
 const REMOTE_CONTROL_LOAD_GATE_MARKER = "codexLinuxRemoteControlLoadGateEnabled";
 const REMOTE_CONTROL_FEATURE_SYNC_MARKER = "codexLinuxRemoteControlFeatureSyncEnabled";
@@ -638,7 +638,7 @@ function linuxRemoteControlEnablementOwnerPattern(flags = "u") {
   const I = "[A-Za-z_$][\\w$]*";
   return new RegExp(
     `function (?<fn>${I})\\(\\)\\{let (?:${I},)*(?<cache>${I})=\\(0,${I}\\.c\\)\\(10\\),` +
-      `\\{checkGate:(?<checkGate>${I}),isLoading:(?<isLoading>${I})\\}=\\(0,${I}\\.${I}\\)\\(\\);` +
+      `\\{checkGate:(?<checkGate>${I}),isLoading:(?<isLoading>${I})\\}=${I}\\.${I}\\(\\);` +
       `\\k<cache>\\[0\\]!==\\k<checkGate>\\?\\((?<primary>${I})=\\k<checkGate>\\(${I}(?:\\.${I})?\\),` +
       `\\k<cache>\\[0\\]=\\k<checkGate>,\\k<cache>\\[1\\]=\\k<primary>\\):\\k<primary>=\\k<cache>\\[1\\];` +
       `let (?<primaryValue>${I})=\\k<primary>;` +
@@ -916,138 +916,209 @@ function applyLinuxRemoteControlCopyPatch(source) {
   return hasMarker ? patched : `/*${REMOTE_CONTROL_COPY_MARKER}*/${patched}`;
 }
 
-function applyLinuxRemoteControlSettingsUxPatch(source) {
-  let patched = replaceLinuxRemoteControlCopy(source).patched;
-  patched = applyLinuxRemoteControlOutboundTabGatePatch(patched);
-  patched = applyLinuxRemoteControlOutboundSettingsGatePatch(patched);
-
-  if (patched === source) {
-    const alreadyApplied = source.includes(REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER);
-    recordStrategy(
-      "linux-remote-control-settings-ux",
-      alreadyApplied ? "already-applied" : "none",
-    );
-    return patched;
+function applyLinuxRemoteControlSettingsUxPatch(extractedDir) {
+  const edits = createWebviewAssetEdits(path.join(extractedDir, "webview", "assets"));
+  const plan = remoteControlOutboundSettingsPlan(listWebviewScriptAssets(extractedDir), edits.read);
+  if (plan == null) {
+    const reason = "Could not find unique remote-control outbound settings gate";
+    console.warn(`WARN: ${reason} - skipping Linux outbound tab gate patch`);
+    recordStrategy("linux-remote-control-settings-ux", "none");
+    return { matched: 0, changed: 0, reason };
   }
-  recordStrategy("linux-remote-control-settings-ux", "upstream");
-  return patched;
+  let changed;
+  try {
+    for (const { name, source, next } of plan.edits) edits.stage(name, source, next);
+    changed = edits.commit();
+  } catch (error) {
+    recordStrategy("linux-remote-control-settings-ux", "none");
+    throw error;
+  }
+  recordStrategy("linux-remote-control-settings-ux", plan.patched ? "already-applied" : "upstream");
+  return { matched: plan.edits.length, changed };
 }
 
-// The connections settings tab list adds "Control other devices" only while
-// the remote-connections hide gate is off. The gate id is imported from the
-// same remote-connections module that supplies the slingshot gate.
-function remoteControlOutboundTabGatePattern(flags = "u") {
-  const I = DEVICE_KEY_IDENT;
-  return new RegExp(
-    `(?<state>${I})=null!=(?<connections>${I})&&\\(0,${I}\\.${I}\\)\\(\\{remoteControlConnectionsState:\\k<connections>,` +
-      `slingshotEnabled:(?<getter>${I})\\((?<gateGetter>${I}\\.${I}),(?<gates>${I})\\.${I}\\)\\}\\),(?<items>${I})=\\[\\];` +
-      `(?:(?!"access-other-devices")[^;]){0,240}?` +
-      `(?<tail>\\k<state>&&!\\k<getter>\\(\\k<gateGetter>,(?<hideGate>\\k<gates>\\.${I})\\)&&` +
-      `\\k<items>\\.push\\((?<route>${I})\\("access-other-devices",(?<platform>${I})\\)\\))`,
-    flags,
-  );
-}
+const OUTBOUND_TAB_LINUX_OVERRIDE = `/*${REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER}*/` +
+  "(typeof navigator!=`undefined`&&navigator.userAgent.includes(`Linux`)||";
 
-// Official 26.1204 builds the tab list in a selector: the enabled state, the
-// route-specific gate owner and the item array are declared together, the
-// "control-this-mac" tab is pushed first and the "access-other-devices" push
-// reads the same hide gate through the selected gate owner.
-function remoteControlOutboundTabGateSelectorPattern(flags = "u") {
+// The tab list is built in a selector: the enabled state, the route-specific
+// gate owner and the item array are declared together, the "control-this-mac"
+// tab is pushed first and the "access-other-devices" push reads its hide gate
+// through the selected gate owner. Linux keeps that tab when the hide gate is on.
+function remoteControlOutboundTabPattern(patched) {
   const I = DEVICE_KEY_IDENT;
+  const hidden = `!\\k<getter>\\(\\k<owner>,(?<hideGate>\\k<gates>\\.${I})\\)`;
   return new RegExp(
-    `(?<state>${I})=${I}&&\\(0,${I}\\.${I}\\)\\(\\{remoteControlConnectionsState:(?<getter>${I})\\(${I}\\.${I}\\),` +
+    `(?<state>${I})=${I}&&${I}\\.${I}\\(\\{remoteControlConnectionsState:(?<getter>${I})\\(${I}\\.${I}\\),` +
       `slingshotEnabled:\\k<getter>\\((?<gateGetter>${I})\\.${I},(?<gates>${I})\\.${I}\\)\\}\\),` +
       `(?<owner>${I})="page"===${I}\\?\\k<gateGetter>\\.${I}:${I}\\.${I},(?<items>${I})=\\[\\];` +
-      `return \\k<state>&&\\k<items>\\.push\\("control-this-mac"\\),` +
-      `(?<tail>\\(\\k<state>\\|\\|0\\)&&!\\k<getter>\\(\\k<owner>,(?<hideGate>\\k<gates>\\.${I})\\)&&\\k<items>\\.push\\("access-other-devices"\\))`,
-    flags,
+      `return \\k<state>&&\\k<items>\\.push\\("control-this-mac"\\),\\(\\k<state>\\|\\|0\\)&&` +
+      (patched ? `${escapeRegExp(OUTBOUND_TAB_LINUX_OVERRIDE)}${hidden}\\)` : hidden) +
+      `&&\\k<items>\\.push\\("access-other-devices"\\)`,
+    "gu",
   );
 }
 
-function applyLinuxRemoteControlOutboundTabGatePatch(source) {
-  if (source.includes(REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER)) {
-    return source;
-  }
+const OUTBOUND_TAB_PUSH = /\.push\("access-other-devices"\)/gu;
 
-  const selectorMatches = [...source.matchAll(remoteControlOutboundTabGateSelectorPattern("gu"))];
-  if (selectorMatches.length === 1) {
-    const match = selectorMatches[0];
-    const g = match.groups;
-    const tailStart = match.index + match[0].length - g.tail.length;
-    return source.slice(0, tailStart) +
-      `(${g.state}||0)&&/*${REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER}*/(typeof navigator!=\`undefined\`&&navigator.userAgent.includes(\`Linux\`)||!${g.getter}(${g.owner},${g.hideGate}))&&${g.items}.push("access-other-devices")` +
-      source.slice(match.index + match[0].length);
+// Rspack copies a module into every chunk group that needs it and keeps the
+// first instance that runs. The settings layout carries its own copy of the tab
+// selector and usually loads before the page, so a gate opened only beside the
+// page is never used. Prove the page and every copy of both modules, in every
+// chunk, before any of them is written. Returns null on any drift.
+function remoteControlOutboundSettingsPlan(names, read) {
+  const pages = [];
+  let pushes = 0;
+  for (const name of names) {
+    const source = read(name);
+    if (!source?.includes('"access-other-devices"')) continue;
+    pushes += [...source.matchAll(OUTBOUND_TAB_PUSH)].length;
+    const page = remoteControlOutboundPage(source);
+    if (page != null) pages.push({ name, ...page });
   }
-  if (selectorMatches.length > 1) {
-    console.warn("WARN: Could not find unique remote-control outbound tab gate - skipping Linux outbound tab gate patch");
-    return source;
-  }
+  if (pages.length === 0) return null;
+  const { panelsId, selectorId } = pages[0];
+  if (pages.some((page) => page.panelsId !== panelsId || page.selectorId !== selectorId)) return null;
 
-  const matches = [...source.matchAll(remoteControlOutboundTabGatePattern("gu"))];
-  if (matches.length === 0 && source.includes('"settings.remoteConnections.tabs.accessOtherDevices"')) {
-    const memberGate = /(?<=&&)![A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\.K0\)(?=&&[A-Za-z_$][\w$]*\.push\([A-Za-z_$][\w$]*\("access-other-devices",[A-Za-z_$][\w$]*\)\))/gu;
-    const consumers = [...source.matchAll(memberGate)];
-    if (consumers.length === 1) return source.replace(memberGate, match =>
-      `(/*${REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER}*/typeof navigator!=="undefined"&&navigator.userAgent.includes("Linux")||${match})`);
+  const tabs = [];
+  let panelCopies = 0;
+  for (const name of names) {
+    const source = read(name);
+    if (![panelsId, selectorId].some((id) => source?.includes(id))) continue;
+    const modules = rspackModules(source);
+    const copies = (id) => {
+      const found = modules.filter((module) => module.id === id);
+      // A chunk this reader cannot split must not hide a copy.
+      const header = new RegExp(`(?<=[{,])(?:${escapeRegExp(id)}|"${escapeRegExp(id)}")(?::\\(?(?:function)?)?(?:\\([\\w$,]*\\)(?:=>|\\{)|[\\w$]+=>)`, "gu");
+      return found.length === [...source.matchAll(header)].length ? found : null;
+    };
+    const panels = copies(panelsId), selectors = copies(selectorId);
+    if (panels == null || selectors == null || selectors.length > 1) return null;
+    panelCopies += panels.length;
+    if (selectors.length === 0) continue;
+    const tab = remoteControlOutboundTab(source, selectors[0]);
+    if (tab == null) return null;
+    tabs.push({ name, source, ...tab });
   }
-  if (matches.length !== 1) {
-    console.warn("WARN: Could not find unique remote-control outbound tab gate - skipping Linux outbound tab gate patch");
-    return source;
-  }
-  const match = matches[0];
-  const g = match.groups;
-  const tailStart = match.index + match[0].length - g.tail.length;
-  return source.slice(0, tailStart) +
-    `${g.state}&&/*${REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER}*/(typeof navigator!=\`undefined\`&&navigator.userAgent.includes(\`Linux\`)||!${g.getter}(${g.gateGetter},${g.hideGate}))&&${g.items}.push(${g.route}("access-other-devices",${g.platform}))` +
-    source.slice(match.index + match[0].length);
+  // Every copy is the same module in the same state, and nothing else fills the tab.
+  if (panelCopies !== pages.length || pushes !== tabs.length ||
+      tabs.some((tab) => tab.patched !== tabs[0].patched || tab.upstream !== tabs[0].upstream)) return null;
+
+  const settingsPages = new Set(pages.map(({ name }) => name));
+  return {
+    patched: tabs[0].patched,
+    edits: tabs.map(({ name, source, patched, gate, hidden }) => {
+      const opened = patched ? source
+        : `${source.slice(0, gate)}${OUTBOUND_TAB_LINUX_OVERRIDE}${hidden})${source.slice(gate + hidden.length)}`;
+      return { name, source, next: settingsPages.has(name) ? replaceLinuxRemoteControlCopy(opened).patched : opened };
+    }),
+  };
 }
 
-function applyLinuxRemoteControlOutboundSettingsGatePatch(source) {
-  if (source.includes(REMOTE_CONTROL_OUTBOUND_SETTINGS_GATE_MARKER)) {
-    return source;
-  }
-  const skip = () => {
-    console.warn("WARN: Could not find unique remote-control outbound settings gate - skipping Linux outbound settings gate patch");
-    return source;
-  };
+// The module text in `ranges` with each local binding numbered by first use, so
+// that copies from different chunks compare equal despite their minified names.
+// Literals, property names, object keys and free names must match exactly.
+function withoutLocalNames(source, module, scope, ranges) {
+  const numbers = new Map(module.params.map((param, index) => [`${module.start}:${param}`, `$${index}`]));
+  return ranges.map(([from, to]) => source.slice(from, to).replace(
+    /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`|(?<![\w$]|[^.]\.)[A-Za-z_$][\w$]*/gu,
+    (token, index) => {
+      const at = from + index;
+      if (!/^[\w$]+$/u.test(token) || (/[{,]/u.test(source[at - 1]) && source[at + token.length] === ":")) return token;
+      const binding = scope.binding(token, at);
+      if (binding == null) return token;
+      const key = `${binding.declarations.join()}:${token}`;
+      if (!numbers.has(key)) numbers.set(key, `$${numbers.size}`);
+      return numbers.get(key);
+    })).join("");
+}
 
+// One copy of the tab selector: the gate belongs to the function the module exports.
+function remoteControlOutboundTab(source, module) {
   const I = DEVICE_KEY_IDENT;
-  const panels = [...source.matchAll(new RegExp(
-    `(?<![\\w$.])(?<gate>${I})&&"access-other-devices"===${I}&&(?<negated>!?)(?<authorized>${I})\\?`,
-    "gu",
-  ))];
-  if (panels.length !== 2) return skip();
-  const [first, second] = panels.map((panel) => panel.groups);
-  if (first.gate !== second.gate || first.authorized !== second.authorized || first.negated === second.negated) {
-    return skip();
-  }
+  const tabs = [false, true].flatMap((patched) =>
+    [...module.body.matchAll(remoteControlOutboundTabPattern(patched))].map((match) => ({ patched, match })));
+  if (tabs.length !== 1 || [...module.body.matchAll(OUTBOUND_TAB_PUSH)].length !== 1) return null;
+  const [{ patched, match }] = tabs;
+  const scope = lexicalScope(source, module.start, module.params);
+  const exported = [...module.body.matchAll(new RegExp(`\\.d\\(${I},\\{\\},\\{(?<name>${I}):(?<selector>${I})\\}\\)`, "gu"))];
+  if (!scope || exported.length !== 1) return null;
+  const { name: exportName, selector } = exported[0].groups;
+  const declared = scope.declaration(selector, module.start + exported[0].index + exported[0][0].lastIndexOf(selector));
+  const head = declared == null ? null : new RegExp(
+    `^${escapeRegExp(selector)}=${I}\\.${I}\\(${I}\\.${I},\\(${I},\\{get:${I}\\}\\)=>\\{`, "u").exec(source.slice(declared, declared + 200));
+  const open = head && declared + head[0].length - 1;
+  const at = module.start + match.index;
+  if (open == null || open > at || findMatchingBrace(source, open) < at) return null;
+  const hidden = `!${match.groups.getter}(${match.groups.owner},${match.groups.hideGate})`;
+  const gate = at + match[0].lastIndexOf(hidden);
+  const before = patched ? gate - OUTBOUND_TAB_LINUX_OVERRIDE.length : gate;
+  const after = gate + hidden.length + (patched ? 1 : 0);
+  const upstream = withoutLocalNames(source, module, scope,
+    [[module.start, before], [gate, gate + hidden.length], [after, module.end]]);
+  return { exportName, patched, gate, hidden, upstream };
+}
 
-  const gate = escapeRegExp(first.gate);
-  // Official 26.1204 derives the panel gate from the visible tab list, which
-  // the outbound tab gate above already decides for Linux: nothing to patch.
-  const derived = [...source.matchAll(new RegExp(`(?<![\\w$.])(?<memo>${I})=(?<tabs>${I})\\.includes\\("access-other-devices"\\)(?=[,;)])`, "gu"))];
-  if (derived.length === 1) {
-    const { memo } = derived[0].groups;
-    const alias = [...source.matchAll(new RegExp(`(?<![\\w$.])let ${gate}=${escapeRegExp(memo)}(?=[,;])`, "gu"))];
-    // The tab list is produced by the selector the tab gate patch owns; it is
-    // the only producer of the access-other-devices tab in the chunk.
-    const pushes = [...source.matchAll(new RegExp(`(?<![\\w$.])${I}\\.push\\("access-other-devices"\\)`, "gu"))];
-    const tabGate = source.includes(REMOTE_CONTROL_OUTBOUND_TAB_GATE_MARKER);
-    if (alias.length === 1 && pushes.length === 1 && tabGate) return source;
-    return skip();
-  }
-  const tabs = [...source.matchAll(new RegExp(`(?<![\\w$.])(?<visible>${I})=${gate}&&\\(${I}\\|\\|!1\\)(?=[,;])`, "gu"))];
-  if (tabs.length !== 1) return skip();
-  const push = new RegExp(`(?<![\\w$.])${escapeRegExp(tabs[0].groups.visible)}&&${I}\\.push\\("access-other-devices"\\)`, "gu");
-  if ([...source.matchAll(push)].length !== 1) return skip();
+// The tab is only useful with the two "Control other devices" panels it opens:
+// the paired devices and the authorization setup. Both take their visibility
+// from the same tab list. Prove that whole contract before touching the tab, so
+// a panel with a condition of its own leaves the bundle unchanged instead of
+// exposing an empty tab. Returns the page and selector module ids, or null on
+// any drift.
+function remoteControlOutboundPage(source) {
+  const I = DEVICE_KEY_IDENT;
+  const SLOT = `${I}\\[\\d+\\]`;
+  const all = (pattern) => [...source.matchAll(new RegExp(pattern, "gu"))];
+  const only = (pattern) => {
+    const matches = all(pattern);
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const push = only(OUTBOUND_TAB_PUSH.source);
 
-  const declarations = [...source.matchAll(new RegExp(`(?<prefix>[,;]${gate}=)!(?<hidden>${I})(?=[,;])`, "gu"))];
-  if (declarations.length !== 1) return skip();
-  const [declaration] = declarations;
-  const { prefix, hidden } = declaration.groups;
-  return source.slice(0, declaration.index) +
-    `${prefix}/*${REMOTE_CONTROL_OUTBOUND_SETTINGS_GATE_MARKER}*/(typeof navigator!="undefined"&&navigator.userAgent.includes("Linux")||!${hidden})` +
-    source.slice(declaration.index + declaration[0].length);
+  const element = `\\(0,${I}\\.${I}\\)\\(${I}\\.${I},\\{`;
+  const shown = only(`\\((?<panel>${I})=!(?<layout>${I})&&(?<gate>${I})&&"access-other-devices"===(?<tab>${I})&&` +
+    `(?<authorized>${I})\\?${element}`);
+  const setup = only(`\\((?<panel>${I})=(?<layout>${I})\\|\\|!(?<gate>${I})\\|\\|"access-other-devices"!==(?<tab>${I})\\|\\|` +
+    `(?<authorized>${I})\\?null:${element}`);
+  // The tab's own visibility, and the combined layout that replaces both panels.
+  const visible = only(`(?<key>${SLOT})!==(?<list>${I})\\?\\((?<memo>${I})=\\k<list>\\.includes\\("access-other-devices"\\),` +
+    `\\k<key>=\\k<list>,(?<slot>${SLOT})=\\k<memo>\\):\\k<memo>=\\k<slot>;let (?<gate>${I})=\\k<memo>(?=[,;])`);
+  const combined = only(`\\((?<memo>${I})=(?<list>${I})\\.includes\\("remotes"\\)&&(?<gate>${I})&&!0,` +
+    `(?:${SLOT}=(?:${I}|!1),)*(?<slot>${SLOT})=\\k<memo>\\):\\k<memo>=\\k<slot>;let (?<layout>${I})=\\k<memo>(?=[,;])`);
+  if (!push || !shown || !setup || !visible || !combined) return null;
+  const afterElement = (match) => {
+    const close = findMatchingBrace(source, match.index + match[0].length - 1);
+    return close < 0 ? "" : source.slice(close, close + 8);
+  };
+  if (!afterElement(shown).startsWith("}):null,") || !afterElement(setup).startsWith("}),")) return null;
+  if (!only(`children:\\[(?:${I},)*${escapeRegExp(shown.groups.panel)},${escapeRegExp(setup.groups.panel)}(?:,${I})*\\]`)) return null;
+
+  const modules = rspackModules(source);
+  const owner = (match) => modules.find(({ start, end }) => start < match.index && match.index < end);
+  const panels = owner(shown), producer = owner(push);
+  if (!panels || !producer || [setup, visible, combined].some((match) => owner(match) !== panels)) return null;
+  const scope = lexicalScope(source, panels.start, panels.params);
+  const tab = remoteControlOutboundTab(source, producer);
+  if (!scope || !tab) return null;
+
+  // Both panels must read the same bindings, not merely the same short names.
+  const use = (match, name) => match.index + match[0].search(new RegExp(`(?<![\\w$."])${escapeRegExp(match.groups[name])}(?![\\w$"])`, "u"));
+  for (const name of ["layout", "gate", "tab", "authorized"]) {
+    const bindings = [shown, setup].map((match) => match.groups[name] === shown.groups[name]
+      ? scope.binding(match.groups[name], use(match, name))?.declarations : null);
+    if (bindings[0]?.length !== 1 || bindings[1]?.length !== 1 || bindings[0][0] !== bindings[1][0]) return null;
+  }
+  const declaredBy = (match, name) => match.index + match[0].length - match.groups.memo.length - 1 - match.groups[name].length;
+  const list = scope.declaration(visible.groups.list, visible.index);
+  if (scope.declaration(shown.groups.gate, use(shown, "gate")) !== declaredBy(visible, "gate") ||
+      scope.declaration(shown.groups.layout, use(shown, "layout")) !== declaredBy(combined, "layout") ||
+      scope.declaration(combined.groups.gate, use(combined, "gate")) !== declaredBy(visible, "gate") ||
+      list == null || scope.declaration(combined.groups.list, use(combined, "list")) !== list ||
+      !source.endsWith("{tabs:", list)) return null;
+
+  // That list is the settings page's read of the selector holding the tab gate.
+  const reads = all(`(?<![\\w$.])(?<alias>${I})\\.${escapeRegExp(tab.exportName)},"page"\\)`)
+    .filter((match) => owner(match) === panels && scope.importedModule(match.groups.alias, match.index) === producer.id);
+  return reads.length === 1 ? { panelsId: panels.id, selectorId: producer.id } : null;
 }
 
 // The settings page polls remote connections every 15s from an effect
@@ -1113,15 +1184,21 @@ function moduleFactoryAt(source, index) {
 const REMOTE_USER_INPUT_REQUEST_HELPER =
   "function codexLinuxRemoteHasUserInputRequest(e){try{return Array.isArray(e)&&e.some(e=>e?.method===`item/tool/requestUserInput`||e?.method===`item/tool/requestOptionPicker`||e?.method===`item/tool/requestSetupCodexContextPicker`||e?.method===`item/tool/call`&&(e?.params?.tool===`request_onboarding_input`||e?.params?.tool===`request_option_picker`||e?.params?.tool===`setup_codex_context_picker`||e?.params?.tool===`setup_codex_step`))}catch{return!1}}";
 const REMOTE_TERMINAL_STATUS_PATTERN =
-  /function ([A-Za-z_$][\w$]*)\(\{hasInProgressOwnedWork:([A-Za-z_$][\w$]*),isResponseInProgress:([A-Za-z_$][\w$]*),latestTurnHasSystemError:([A-Za-z_$][\w$]*),resumeState:([A-Za-z_$][\w$]*),threadRuntimeStatus:([A-Za-z_$][\w$]*)\}\)\{return \2\?"loading":\6\?\.type==="systemError"\?"error":\6\?\.type==="active"\?"loading":"needs_resume"===\5\?"idle":\4\?"error":!0===\3\?"loading":"idle"\}/gu;
+  /function ([A-Za-z_$][\w$]*)\(\{isResponseInProgress:([A-Za-z_$][\w$]*),latestTurnHasSystemError:([A-Za-z_$][\w$]*),resumeState:([A-Za-z_$][\w$]*),threadRuntimeStatus:([A-Za-z_$][\w$]*)\}\)\{return \5\?\.type==="systemError"\?"error":\5\?\.type==="active"\?"loading":"needs_resume"===\4\?"idle":\3\?"error":!0===\2\?"loading":"idle"\}/gu;
 const REMOTE_TERMINAL_STATUS_PATCHED_PATTERN =
-  /function [A-Za-z_$][\w$]*\(\{hasInProgressOwnedWork:[A-Za-z_$][\w$]*,isResponseInProgress:[A-Za-z_$][\w$]*,latestTurnHasSystemError:[A-Za-z_$][\w$]*,resumeState:[A-Za-z_$][\w$]*,threadRuntimeStatus:[A-Za-z_$][\w$]*,hasUserInputRequest:codexLinuxRemoteHasUserInputRequestPending=!0\}\)\{let codexLinuxRemoteTerminalStatusActive=/gu;
-const REMOTE_TERMINAL_STATUS_CALL_PATTERN =
-  /hasInProgressOwnedWork:[^{}]*latestTurnHasSystemError:([A-Za-z_$][\w$]*)\?\.latestTurnError!=null(?=\}\))/gu;
+  /function [A-Za-z_$][\w$]*\(\{isResponseInProgress:[A-Za-z_$][\w$]*,latestTurnHasSystemError:[A-Za-z_$][\w$]*,resumeState:[A-Za-z_$][\w$]*,threadRuntimeStatus:[A-Za-z_$][\w$]*,hasUserInputRequest:codexLinuxRemoteHasUserInputRequestPending=!0\}\)\{let codexLinuxRemoteTerminalStatusActive=/gu;
+// The list state reads the conversation through optional chaining, while the
+// sidebar destructures it first. Both must wire the same conversation's requests.
+const REMOTE_TERMINAL_STATUS_CALL_PATTERNS = [
+  /isResponseInProgress:(?<conversation>[A-Za-z_$][\w$]*)\?\.isResponseInProgress\?\?null,resumeState:[^{}]*latestTurnHasSystemError:\k<conversation>\?\.latestTurnError!=null(?=\}\))/gu,
+  /\{resumeState:[A-Za-z_$][\w$]*,isResponseInProgress:(?<progress>[A-Za-z_$][\w$]*)=null,latestTurnError:(?<error>[A-Za-z_$][\w$]*)\}=(?<conversation>[A-Za-z_$][\w$]*)\?\?\{\},[^{}]{0,200}?\(\{isResponseInProgress:\k<progress>,resumeState:[^{}]*latestTurnHasSystemError:null!=\k<error>(?=\}\))/gu,
+];
 const REMOTE_TERMINAL_STATUS_PATCHED_CALL_PATTERN =
-  /hasInProgressOwnedWork:[^{}]*latestTurnHasSystemError:([A-Za-z_$][\w$]*)\?\.latestTurnError!=null,hasUserInputRequest:codexLinuxRemoteHasUserInputRequest\(\1\?\.requests\)(?=\}\))/gu;
+  /latestTurnHasSystemError:(?:[A-Za-z_$][\w$]*\?\.latestTurnError!=null|null!=[A-Za-z_$][\w$]*),hasUserInputRequest:codexLinuxRemoteHasUserInputRequest\([A-Za-z_$][\w$]*\?\.requests\)(?=\}\))/gu;
+// Upstream keys live threads on their pending request record; only the
+// needs_resume branch still trusts the waitingOnUserInput runtime flag alone.
 const REMOTE_PENDING_USER_INPUT_PATTERN =
-  /("needs_resume"===[A-Za-z_$][\w$]*\?([A-Za-z_$][\w$]*)\?\.type==="active"&&\2\.activeFlags\.includes\("waitingOnApproval"\)&&\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\)\(([A-Za-z_$][\w$]*)\)\?\{blocking:!0,kind:"approval",source:[A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\)\}:\2\?\.type==="active"&&\2\.activeFlags\.includes\("waitingOnUserInput"\))(&&codexLinuxRemoteHasUserInputRequest\(\3\))?(?=\?\{autoResolution:null,blocking:!0,kind:"input",requestId:[A-Za-z_$][\w$]*,source:"userInput"\}:null:)/gu;
+  /(\{mcpServerElicitationKind:[A-Za-z_$][\w$]*,pendingRequestType:[A-Za-z_$][\w$]*,requests:(?<requests>[A-Za-z_$][\w$]*),resumeState:(?<resume>[A-Za-z_$][\w$]*),threadRuntimeStatus:(?<status>[A-Za-z_$][\w$]*),userInputRequestId:[A-Za-z_$][\w$]*\}\)\{[^]{0,300}?if\("needs_resume"===\k<resume>\)\{if\(\k<status>\?\.type!=="active"\)return null;let\{activeFlags:(?<flags>[A-Za-z_$][\w$]*)\}=\k<status>;return (?<elicitation>[A-Za-z_$][\w$]*)&&\k<flags>\.includes\("waitingOnUserInput"\)\?(?<input>[A-Za-z_$][\w$]*)\(\):\k<flags>\.includes\("waitingOnApproval"\)&&[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?\(\k<requests>\)\?\k<elicitation>\?\k<input>\(\):[A-Za-z_$][\w$]*\(\):\k<flags>\.includes\("waitingOnUserInput"\))(?<guard>&&codexLinuxRemoteHasUserInputRequest\(\k<requests>\))?(?=\?\k<input>\(\):null\})/gu;
 
 // A thread can keep a stale `waitingOnUserInput` runtime flag after its
 // mobile-side request was answered or dropped. Linux reports it as loading or
@@ -1129,17 +1206,18 @@ const REMOTE_PENDING_USER_INPUT_PATTERN =
 function applyLinuxRemoteTerminalStatusRecoveryPatch(source) {
   const terminal = [...source.matchAll(REMOTE_TERMINAL_STATUS_PATTERN)];
   const patchedTerminal = [...source.matchAll(REMOTE_TERMINAL_STATUS_PATCHED_PATTERN)];
-  const calls = [...source.matchAll(REMOTE_TERMINAL_STATUS_CALL_PATTERN)];
+  const callSites = REMOTE_TERMINAL_STATUS_CALL_PATTERNS.map((pattern) => [...source.matchAll(pattern)]);
+  const calls = callSites.flat();
   const patchedCalls = [...source.matchAll(REMOTE_TERMINAL_STATUS_PATCHED_CALL_PATTERN)];
   const pending = [...source.matchAll(REMOTE_PENDING_USER_INPUT_PATTERN)];
-  const pristinePending = pending.filter((match) => match[4] == null);
+  const pristinePending = pending.filter((match) => match.groups.guard == null);
   const helpers = source.split(REMOTE_USER_INPUT_REQUEST_HELPER).length - 1;
   if (terminal.length === 0 && patchedTerminal.length === 1 && calls.length === 0 &&
       patchedCalls.length === 2 && pending.length === 1 && pristinePending.length === 0 && helpers > 0) {
     recordStrategy("linux-remote-terminal-status-recovery", "already-applied");
     return source;
   }
-  if (terminal.length !== 1 || patchedTerminal.length !== 0 || calls.length !== 2 || patchedCalls.length !== 0 ||
+  if (terminal.length !== 1 || patchedTerminal.length !== 0 || callSites.some((matches) => matches.length !== 1) || patchedCalls.length !== 0 ||
       pending.length !== 1 || pristinePending.length !== 1 || helpers !== 0 ||
       source.includes("codexLinuxRemoteTerminalStatus")) {
     recordStrategy("linux-remote-terminal-status-recovery", "none");
@@ -1149,26 +1227,26 @@ function applyLinuxRemoteTerminalStatusRecoveryPatch(source) {
     return source;
   }
 
-  const [, fnName, ownedWorkVar, responseProgressVar, systemErrorVar, resumeStateVar, runtimeStatusVar] = terminal[0];
+  const [, fnName, responseProgressVar, systemErrorVar, resumeStateVar, runtimeStatusVar] = terminal[0];
   const terminalReplacement =
-    `function ${fnName}({hasInProgressOwnedWork:${ownedWorkVar},isResponseInProgress:${responseProgressVar},latestTurnHasSystemError:${systemErrorVar},resumeState:${resumeStateVar},threadRuntimeStatus:${runtimeStatusVar},hasUserInputRequest:codexLinuxRemoteHasUserInputRequestPending=!0}){` +
+    `function ${fnName}({isResponseInProgress:${responseProgressVar},latestTurnHasSystemError:${systemErrorVar},resumeState:${resumeStateVar},threadRuntimeStatus:${runtimeStatusVar},hasUserInputRequest:codexLinuxRemoteHasUserInputRequestPending=!0}){` +
     `let codexLinuxRemoteTerminalStatusActive=${runtimeStatusVar}?.type==="active",` +
     `codexLinuxRemoteTerminalStatusActiveFlags=Array.isArray(${runtimeStatusVar}?.activeFlags)?${runtimeStatusVar}.activeFlags:null,` +
     `codexLinuxRemoteTerminalStatusWaitingOnUserInput=codexLinuxRemoteTerminalStatusActiveFlags?.includes("waitingOnUserInput")===!0,` +
     `codexLinuxRemoteTerminalStatusLoading=codexLinuxRemoteTerminalStatusActive&&(${responseProgressVar}===!0||codexLinuxRemoteTerminalStatusActiveFlags==null||codexLinuxRemoteTerminalStatusActiveFlags.length>0&&(!codexLinuxRemoteTerminalStatusWaitingOnUserInput||codexLinuxRemoteHasUserInputRequestPending===!0));` +
-    `return ${ownedWorkVar}?"loading":${runtimeStatusVar}?.type==="systemError"?"error":codexLinuxRemoteTerminalStatusLoading?"loading":"needs_resume"===${resumeStateVar}?"idle":${systemErrorVar}?"error":!0===${responseProgressVar}?"loading":"idle"}`;
+    `return ${runtimeStatusVar}?.type==="systemError"?"error":codexLinuxRemoteTerminalStatusLoading?"loading":"needs_resume"===${resumeStateVar}?"idle":${systemErrorVar}?"error":!0===${responseProgressVar}?"loading":"idle"}`;
 
   const edits = [
     { index: terminal[0].index, length: terminal[0][0].length, replacement: terminalReplacement },
     ...calls.map((call) => ({
       index: call.index,
       length: call[0].length,
-      replacement: `${call[0]},hasUserInputRequest:codexLinuxRemoteHasUserInputRequest(${call[1]}?.requests)`,
+      replacement: `${call[0]},hasUserInputRequest:codexLinuxRemoteHasUserInputRequest(${call.groups.conversation}?.requests)`,
     })),
     {
       index: pristinePending[0].index,
       length: pristinePending[0][0].length,
-      replacement: `${pristinePending[0][1]}&&codexLinuxRemoteHasUserInputRequest(${pristinePending[0][3]})`,
+      replacement: `${pristinePending[0][1]}&&codexLinuxRemoteHasUserInputRequest(${pristinePending[0].groups.requests})`,
     },
   ];
   // Every module that calls the helper declares its own copy: modules reach
@@ -1206,14 +1284,14 @@ function remoteControlStatusReadPattern(patched = false) {
     ? `:\\(\\k<active>\\(\\)&&\\k<setter>\\(\\k<store>,\\k<host>,\\{status:\\x60disabled\\x60,available:!1,accessRequired:!1\\}\\),void 0\\)`
     : "";
   return new RegExp(
-    String.raw`function(?: (?<fn>${I}))?\((?<store>${I}),(?<host>${I}),(?<client>${I}),(?<current>${I})\)\{${localHelper}let (?<resolved>${I});if\(\(0,${I}\.${I}\)\(\k<host>\)\)return\(\)=>\{\}` +
+    String.raw`function(?: (?<fn>${I}))?\((?<store>${I}),(?<host>${I}),(?<client>${I}),(?<current>${I})\)\{${localHelper}let (?<resolved>${I});if\(${I}\.${I}\(\k<host>\)\)return\(\)=>\{\}` +
       String.raw`;let (?<abort>${I})=new AbortController,(?<active>${I})=\(\)=>!\k<abort>\.signal\.aborted&&\(\k<current>\?\.\(\)\?\?!0\),(?<initial>${I})=\k<store>\.get\((?<atom>${I}),\k<host>\)` +
       String.raw`,(?<subscription>${I})=\k<client>\.subscribe\(\{type:"notification",key:\{hostId:\k<host>\},methods:"remoteControl/status/changed",listener:\(\{params:(?<params>${I})\}\)=>\{\k<active>\(\)&&(?<setter>${I})\(\k<store>,\k<host>,\k<params>\)\}\}\)` +
       String.raw`,(?<cleanup>${I})=\(\)=>\{\k<abort>\.signal\.aborted\|\|\(\k<abort>\.abort\(\),\k<subscription>\[Symbol\.dispose\]\(\),\k<resolved>\?\.\[Symbol\.dispose\]\(\)\)\}` +
       String.raw`;return \k<subscription>\.onRpcBroken\(\k<cleanup>` +
       String.raw`\),\k<subscription>\.then\((?<ready>${I})=>\{\k<active>\(\)\?\(\k<resolved>=\k<ready>,\k<ready>\.onRpcBroken\(\k<cleanup>\)\):\k<ready>\[Symbol\.dispose\]\(\)\},\k<cleanup>\),` +
       guard +
-      String.raw`(?<read>\(0,${I}\.${I}\)\(\k<client>\.sendRequest\("remoteControl/status/read",void 0\),\k<abort>\.signal\)\.then\((?<result>${I})=>\{\k<store>\.get\(\k<atom>,\k<host>\)===\k<initial>&&\k<active>\(\)&&\k<setter>\(\k<store>,\k<host>,\k<result>\)\}\)\.catch\((?<error>${I})=>\{\k<active>\(\)&&${I}\.${I}\.error\("Failed to read remote-control status",\{safe:\{\},sensitive:\{error:\k<error>\}\}\)\}\))` +
+      String.raw`(?<read>${I}\.${I}\(\k<client>\.sendRequest\("remoteControl/status/read",void 0\),\k<abort>\.signal\)\.then\((?<result>${I})=>\{\k<store>\.get\(\k<atom>,\k<host>\)===\k<initial>&&\k<active>\(\)&&\k<setter>\(\k<store>,\k<host>,\k<result>\)\}\)\.catch\((?<error>${I})=>\{\k<active>\(\)&&${I}\.${I}\.error\("Failed to read remote-control status",\{safe:\{\},sensitive:\{error:\k<error>\}\}\)\}\))` +
       blocked + String.raw`,\k<cleanup>\}`,
     "gu",
   );
@@ -1252,7 +1330,7 @@ function applyLinuxRemoteControlStatusReadGuardPatch(source) {
       const owner = source.slice(start, end + 1);
       const listener = /listener:\(\{params:(?<params>[A-Za-z_$][\w$]*)\}\)=>\{(?<active>[A-Za-z_$][\w$]*)\(\)&&(?<setter>[A-Za-z_$][\w$]*)\((?<listenerStore>[A-Za-z_$][\w$]*),(?<listenerHost>[A-Za-z_$][\w$]*),\k<params>\)\}/u.exec(owner);
       const cleanup = /,([A-Za-z_$][\w$]*)=\(\)=>\{[\s\S]{0,300}?\};return /u.exec(owner);
-      const readStart = /\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\)\([A-Za-z_$][\w$]*\.sendRequest\("remoteControl\/status\/read",void 0\),[A-Za-z_$][\w$]*\.signal\)/u.exec(owner);
+      const readStart = /(?<![\w$.])[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\.sendRequest\("remoteControl\/status\/read",void 0\),[A-Za-z_$][\w$]*\.signal\)/u.exec(owner);
       const readEnd = cleanup == null ? -1 : owner.lastIndexOf(`,${cleanup[1]}}`);
       const readText = readStart == null || readEnd <= readStart.index ? null : owner.slice(readStart.index, readEnd);
       const read = readText == null || !readText.endsWith("})") ||
@@ -1714,15 +1792,11 @@ module.exports = [
     apply: applyLinuxRemoteControlCopyPatch,
   },
   {
+    // Its tab selector is copied into several chunks that must change together.
     id: "linux-remote-control-settings-ux",
-    phase: "webview-asset",
-    assetNeedles: ['"settings.remoteConnections.refresh"'],
-    assetMatch: source => source.includes('"settings.remoteConnections.refresh"') ||
-      source.includes('"settings.remoteConnections.tabs.accessOtherDevices"'),
+    phase: "extracted-app:post-webview",
     order: 20_135,
     ciPolicy: "optional",
-    missingDescription: "remote connections settings bundle",
-    skipDescription: "Linux remote-control settings UX patch",
     apply: applyLinuxRemoteControlSettingsUxPatch,
   },
   {
@@ -1773,7 +1847,7 @@ module.exports = [
   {
     id: "linux-remote-terminal-status-recovery",
     phase: "webview-asset",
-    assetNeedles: ["hasInProgressOwnedWork:", "latestTurnHasSystemError:", "mcpServerElicitationKind:"],
+    assetNeedles: ["isResponseInProgress:", "latestTurnHasSystemError:", "mcpServerElicitationKind:"],
     order: 20_152,
     ciPolicy: "optional",
     missingDescription: "app-server conversation manager bundle",
@@ -1875,3 +1949,4 @@ module.exports.applyLinuxRemoteControlFeatureSyncPatch = applyLinuxRemoteControl
 module.exports.applyLinuxRemoteControlVisibilityPatch = applyLinuxRemoteControlVisibilityPatch;
 module.exports.applyLinuxRemoteControlCopyPatch = applyLinuxRemoteControlCopyPatch;
 module.exports.applyLinuxRemoteControlSettingsUxPatch = applyLinuxRemoteControlSettingsUxPatch;
+module.exports.remoteControlOutboundSettingsPlan = remoteControlOutboundSettingsPlan;

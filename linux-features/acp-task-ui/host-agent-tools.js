@@ -721,6 +721,36 @@ function applyAcpNativeAgentToolsPatch(extractedDir) {
   return { matched: 1, changed: 1, assetName: apps[0] };
 }
 
+// The activity registry is one array literal of per-tool registries, spread in
+// order. Since 26.1212 an inline entry can sit beside the spreads. Walk the
+// elements exactly: every inline entry must name its own namespace and tool as
+// direct properties, not inside nested metadata, and anything else, including a
+// second assignment, leaves the registry unproved.
+function activityRegistryAssignments(source, registry) {
+  const { braceDepthAt, findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
+  const ownsKey = (entry, key) => matches(entry, new RegExp(`(?<=[{,])${key}:`, "g"))
+    .filter(match => braceDepthAt(entry, 0, match.index) === 1).length === 1;
+  const opening = new RegExp(`(?<![\\w$.])${registry.replace(/\$/g, "\\$")}=\\[`, "g");
+  return matches(source, opening).map(match => {
+    let at = match.index + match[0].length, spreads = 0;
+    for (;;) {
+      const spread = /^\.\.\.[A-Za-z_$][\w$]*/.exec(source.slice(at, at + 200));
+      if (spread) {
+        spreads += 1;
+        at += spread[0].length;
+      } else if (source[at] === "{") {
+        const close = findMatchingBrace(source, at);
+        const entry = close < 0 ? "" : source.slice(at, close + 1);
+        if (!ownsKey(entry, "namespace") || !ownsKey(entry, "tool")) return null;
+        at = close + 1;
+      } else return null;
+      if (source[at] === "]") return spreads >= 2 ? { start: match.index, text: source.slice(match.index, at + 1) } : null;
+      if (source[at] !== ",") return null;
+      at += 1;
+    }
+  });
+}
+
 function applyAcpNativeToolOpticsSource(source, rspack = false) {
   if (count(source, OPTICS_MARKER) === 1) return source;
   if (count(source, OPTICS_MARKER) !== 0) return source;
@@ -734,13 +764,12 @@ function applyAcpNativeToolOpticsSource(source, rspack = false) {
     const lookupMatch = lookupMatches[0];
     const namespaceMatches = matches(source.slice(Math.max(0, lookupMatch.index - 500), lookupMatch.index),
       /\[\{namespace:([A-Za-z_$][\w$]*),render:[A-Za-z_$][\w$]*,renderAgentActivityIcon:[A-Za-z_$][\w$]*,tool:[A-Za-z_$][\w$]*\}/g);
-    const assignment = new RegExp(`${lookupMatch.groups.registry}=\\[((?:\\.\\.\\.[A-Za-z_$][\\w$]*,?){2,})\\]`, "g");
-    const assignments = matches(source, assignment);
+    const assignments = activityRegistryAssignments(source, lookupMatch.groups.registry);
     const rspackNamespaces = [...new Set(matches(source, /\[([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*),null\]\.map\([A-Za-z_$][\w$]*=>\(\{namespace:/g)
       .map(match => match[1]))];
     const namespace = rspack ? (rspackNamespaces.length === 1 ? rspackNamespaces[0] : null)
       : (namespaceMatches.length === 1 ? namespaceMatches[0][1] : null);
-    if (namespace && assignments.length === 1) {
+    if (namespace && assignments.length === 1 && assignments[0] !== null) {
       aggregate = { namespace,
         lookup: lookupMatch.groups.lookup, registry: lookupMatch.groups.registry,
         assignment: assignments[0] };
@@ -829,9 +858,11 @@ function applyAcpNativeToolOpticsSource(source, rspack = false) {
     `return ${runtime}.jsxs("details",{className:"my-1 rounded-md border border-subtle text-size-chat",style:{padding:"8px 11px",lineHeight:1.45},children:[${runtime}.jsxs("summary",{className:"cursor-pointer focus-visible:outline focus-visible:outline-2",style:{fontWeight:600},children:[${runtime}.jsx("span",{style:{color:"Highlight"},children:"ACP"})," · ",operation,showRole?" · ":null,roleBadge,showTitle?" · ":null,titleNode," · ",${runtime}.jsx("span",{style:{color:"color-mix(in srgb,#8b5cf6 68%,CanvasText)"},children:target})]}),${runtime}.jsx("div",{style:{paddingTop:10},children:rows})]})}`;
   const entries = ["acp_get_turn_grant", "acp_get_grant_changes", "acp_refresh_agent_models", "acp_get_session_startup_status", "acp_send_child_task", "acp_list_child_tasks", "acp_read_child_task", "acp_read_context_occupancy", "acp_observe_child_task", "acp_peek_child_task", "acp_cancel_child_task"]
     .map((tool) => `,{namespace:${namespace},render:codexLinuxAcpNativeToolOptics,standaloneInConversation:!0,tool:${JSON.stringify(tool)}}`).join("");
-  const original = aggregate.assignment[0];
+  // Splice at the proven position: the same array text may also be assigned to
+  // an unrelated name or property earlier in the module.
+  const { start, text: original } = aggregate.assignment;
   const revised = original.slice(0, -1) + entries + "]";
-  const updated = source.replace(original, () => revised);
+  const updated = source.slice(0, start) + revised + source.slice(start + original.length);
   // A source map directive is a trailing line comment. Append before it so
   // the renderer is executable code rather than part of that comment.
   const sourceMap = /\n\/\/# sourceMappingURL=[^\n]*$/u.exec(updated);

@@ -51,7 +51,7 @@ function hostRequestSource({ hostMessageModuleId, requireName, fetchErrorAlias }
     `responsePriority:codexLinuxPriority,replyTimeoutMs:codexLinuxReplyTimeout}=codexLinuxOptions??{};` +
     `if(typeof codexLinuxRoute!=="string"||codexLinuxRoute.length===0||codexLinuxRoute.length>256)` +
     `throw Error("Invalid Codex Linux host route");` +
-    `let codexLinuxMessages=${requireName}(${JSON.stringify(hostMessageModuleId)}).O1,` +
+    `let codexLinuxMessages=${requireName}(${JSON.stringify(hostMessageModuleId)}).O,` +
     `codexLinuxRequestId=crypto.randomUUID();` +
     `return new Promise((codexLinuxResolve,codexLinuxReject)=>{` +
     `let codexLinuxSettled=!1,codexLinuxUnsubscribe=null,codexLinuxOnAbort=null,codexLinuxTimer=null;` +
@@ -90,16 +90,16 @@ function hostRequestSource({ hostMessageModuleId, requireName, fetchErrorAlias }
 }
 
 // Resolve the module id of the signed host-message singleton. Renderer modules
-// import it and call `<alias>.O1.dispatchMessage(`, and the definition module
-// must export that initialized singleton as `O1`. Both halves must agree on
+// import it and call `<alias>.O.dispatchMessage(`, and the definition module
+// must export that initialized singleton as `O`. Both halves must agree on
 // one id, so a renamed or duplicated owner fails closed.
 function findHostMessageModuleId(entries) {
   const ids = new Set();
   for (const { source } of entries) {
-    if (!source.includes(".O1.dispatchMessage(") || !source.includes("__webpack_modules__={")) continue;
+    if (!source.includes(".O.dispatchMessage(") || !source.includes("__webpack_modules__={")) continue;
     for (const module of rspackModules(source)) {
       for (const match of module.body.matchAll(new RegExp(`(?<![\\w$.])(${ID})=(${ID})\\("([^"]+)"\\)`, "g"))) {
-        if (new RegExp(`(?<![\\w$.])${escape(match[1])}\\.O1\\.dispatchMessage\\(`).test(module.body)) ids.add(match[3]);
+        if (new RegExp(`(?<![\\w$.])${escape(match[1])}\\.O\\.dispatchMessage\\(`).test(module.body)) ids.add(match[3]);
       }
     }
   }
@@ -119,7 +119,7 @@ function findHostMessageModuleId(entries) {
     const subscribe = new RegExp(`subscribe\\((${ID}),(${ID})\\)\\{`, "u").test(body);
     const singleton = new RegExp(`let (${ID})=(${ID})\\.getInstance\\(\\);\\1\\.initialize\\(\\)`, "u").exec(body);
     if (dispatch && subscribe && singleton != null &&
-        new RegExp(`(?<![\\w$])O1:${escape(singleton[1])}(?=[,}])`, "u").test(body)) definitions++;
+        new RegExp(`(?<![\\w$])O:${escape(singleton[1])}(?=[,}])`, "u").test(body)) definitions++;
   }
   if (definitions === 0) throw new Error("Could not prove the Codex host message module definition");
   return moduleId;

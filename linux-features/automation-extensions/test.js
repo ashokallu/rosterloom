@@ -193,26 +193,32 @@ function automationMainFixture() {
   return (
     "var __store=new Map(),__reads=0,__broken={value:!1};" +
     "var __modules={" +
-    '76027(e,t,r){Object.assign(t,{yW:{safeParse:e=>({success:!0,data:e})},wP:function(e){return null==e?{contentItems:[{type:"inputText",text:"Rendered automation card in the app."}],success:!0}:{contentItems:[{type:"inputText",text:"create"===e.mode?e.item.isRetainedLegacy?"Created a device-only automation.":"Created automation in the app. Cost is $$5 and $&.":"delete"===e.mode?"not_found"===e.deleteStatus?"Automation already does not exist in the app.":"Deleted automation in the app.":"Updated automation in the app."},{type:"inputText",text:JSON.stringify("delete"===e.mode?e:{automationId:e.item.id,mode:e.mode,status:e.item.status})}],success:!0}}})}' +
+    // The shared tool-result library: text failures, text successes, parse failures.
+    '31105(e,t,r){Object.assign(t,{C:function(e){return{contentItems:"string"==typeof e?[{type:"inputText",text:e}]:e,success:!0}},R:function(e){return{contentItems:[{type:"inputText",text:e}],success:!1}},k:function(e,t){return{contentItems:[{type:"inputText",text:e}],success:!1}}})},' +
+    // The automation tool module: schema, keyed refusals and success builder.
+    "76027(e,t,r){var s=r(31105);" +
+    'let O={unsupportedHost:"Automations are only supported for local threads.",syncComplete:"Sync complete",syncPending:"Sync pending"},F={host_error:"failed"},D={safeParse:e=>({success:!0,data:e})};' +
+    'function B(e,t){return s.C([{type:"inputText",text:e},{type:"inputText",text:JSON.stringify(t)}])}' +
+    "r.d(t,{},{F:F,K:function(e){return s.R(O[e])},l:function(e,t){return s.R(`Failed to ${e} automation.`)}," +
+    'w:function(e){if(null==e)return s.C("Rendered automation card in the app.");if("delete"===e.mode){let{item:t,status:r,success:i}=e.deletion;return i?B("not_found"===r?"Automation already does not exist in the app.":"Deleted automation in the app.",{automationId:e.id,mode:e.mode,deleteStatus:"not_found"===r?"not_found":"deleted",snapshot:null==t?null:{kind:t.kind,name:t.name,rrule:t.rrule}}):s.R(F[r])}let t="Updated automation in the app.";return"create"===e.mode&&(t=e.item.isRetainedLegacy?"Created a device-only automation.":"Created automation in the app. Cost is $$5 and $&."),B(t,{automationId:e.item.id,mode:e.mode,status:e.item.status})},y:D})}' +
     "};" +
-    "var r=id=>{let t={};return __modules[id]({},t,r),t};" +
-    "var etK=r(76027);" +
+    "var r=id=>{let t={};return __modules[id]({},t,r),t};r.d=(t,e,o)=>Object.assign(t,o);" +
+    "var d0=r(31105),err=r(76027);" +
     "var i3={_:{automations:{getAutomation:async e=>{__reads++;if(__broken.value)throw Error('private path');return __store.get(e)??null},deleteAutomation:async()=>'deleted'}}};" +
-    'class etZ extends Error{}function etG(e){return{response:{contentItems:[{type:"inputText",text:e}],success:!1}}}' +
     "class Handler extends Object{" +
     'async create(){return{item:{id:"created",status:"ACTIVE"}}}' +
     "async delete({id:e}){return this.#n(e,null)}" +
     "async #n(e,t){t?.assertCurrent();let{item:r,status:n}=this.habitatAutomationsService?" +
     "await this.habitatAutomationsService.delete(e):{item:await i3._.automations.getAutomation(e),status:await i3._.automations.deleteAutomation(e)}," +
-    'i="deleted"===n||"not_found"===n;return{item:r,status:n,success:i}}' +
+    'i="deleted"===n||"not_found"===n;return{item:r,success:i,status:n}}' +
     "executeUpdateTool(e){return this.#re(e,this)}" +
-    '#re(e,t){return"local"!==e.hostId?Promise.resolve({response:{success:!1,contentItems:[{type:"inputText",text:"Automations are only supported for local threads."}]}}):' +
-    'this.habitatAutomationsService?.isLocalMigrationActive()?Promise.resolve({response:{success:!1,contentItems:[{type:"inputText",text:null!=this.habitatAutomationsService.getMigrationOwner()?"Sync complete":"Sync pending"}]}}):' +
-    'async function(e,{threadId:t,argumentsValue:r},i){let n=etK.yW.safeParse(r);if(!n.success)return etG("invalid");let s=n.data;' +
-    'if("create"===s.mode){let{item:t}=await e.create(s);return{response:(0,etK.wP)({mode:"create",item:t})}}' +
-    'if("delete"===s.mode){let t=s.id??"";let{item:r,status:i,success:n}=await e.delete({id:t});' +
-    'return{response:n?(0,etK.wP)({automationId:t,mode:"delete",deleteStatus:i,snapshot:null}):etG("failed").response}}' +
-    "return{response:(0,etK.wP)()}}(t,e,e=>e instanceof etZ?e.message:null)}}" +
+    '#re(e,t){return"local"!==e.hostId?Promise.resolve({response:err.K("unsupportedHost")}):' +
+    'this.habitatAutomationsService?.isLocalMigrationActive()?Promise.resolve({response:err.K(null!=this.habitatAutomationsService.getMigrationOwner()?"syncComplete":"syncPending")}):' +
+    "async function(e,{threadId:t,argumentsValue:r}){let i=err.y.safeParse(r);if(!i.success)return{response:d0.k(err.F,i.error)};let n=i.data;" +
+    'if("create"===n.mode){let{item:t}=await e.create(n);return{response:err.w({mode:n.mode,item:t})}}' +
+    'if("delete"===n.mode){let t=n.id??"";try{let r=await e.delete({id:t});' +
+    'return{response:err.w({mode:"delete",id:t,deletion:r})}}catch(e){return{response:err.l(n.mode,e)}}}' +
+    "return{response:err.w()}}(t,e)}}" +
     "module.exports={service:new Handler(),store:__store,broken:__broken,readCount:()=>__reads};"
   );
 }
@@ -268,7 +274,7 @@ function currentNativeAutomationCreateFixture(functionName = "e_") {
 }
 
 function currentStatusMapperFixture(functionName = "U") {
-  return `function ${functionName}(e,t){return(0,s.Qj8)(e)?{id:e.id,kind:"heartbeat",` +
+  return `function ${functionName}(e,t){return s.Qj8(e)?{id:e.id,kind:"heartbeat",` +
     "name:e.name,prompt:e.prompt,status:t,targetThreadId:e.targetThreadId,model:null," +
     "reasoningEffort:null,notificationPolicy:e.notificationPolicy??null,rrule:e.rrule}:" +
     '{id:e.id,kind:"cron",autoArchive:e.autoArchive??!1,name:e.name,prompt:e.prompt,status:t,' +
@@ -347,12 +353,15 @@ test("automation read view handler fails closed for changed guards, scope, and p
     fixture.replace("isLocalMigrationActive", "migrationGuardChanged"),
     fixture.replace('return"local"!==e.hostId?', "return e.hostId!==zz.n?"),
     fixture.replace("async #n(e,t){t?.assertCurrent();", "async #n(e,t){"),
-    fixture.replace("let s=n.data;", "let i3={},s=n.data;"),
+    fixture.replace("let n=i.data;", "let i3={},n=i.data;"),
     fixture.replace("executeUpdateTool(e){", "}class OtherHandler{executeUpdateTool(e){"),
-    fixture.replace('if("delete"===s.mode)', 'if("delete"===other.mode)'),
-    fixture.replace("e=>e instanceof etZ?e.message:null", "e=>e.message"),
-    fixture.replace("var etK=r(76027);", "var etK=r(1);"),
-    fixture.replace("{yW:{", "{zz:{"),
+    fixture.replace('if("delete"===n.mode)', 'if("delete"===other.mode)'),
+    fixture.replace('err.K("unsupportedHost")', 'err.l("unsupportedHost")'),
+    fixture.replace("err=r(76027);", "err=r(1);"),
+    // The handler and the tool module must answer through one result library.
+    fixture.replace("var d0=r(31105)", "var d0=r(31106)"),
+    fixture.replace(",y:D})", ",zz:D})"),
+    fixture.replace("return s.R(O[e])", "return s.C(O[e])"),
     fixture.replace('"Rendered automation card in the app."', '"Rendered the automation card."'),
     fixture.replace("status:e.item.status})", "status:e.item.state})"),
     fixture + fixture,
@@ -361,7 +370,7 @@ test("automation read view handler fails closed for changed guards, scope, and p
     patched.replace("kind:codexLinuxAutomationItem.kind", "kind:null"),
   ];
   for (const [index, source] of drifted.entries()) {
-    assert.notEqual(source, index >= 13 ? patched : fixture, `drift ${index} did not change the fixture`);
+    assert.notEqual(source, index >= 15 ? patched : fixture, `drift ${index} did not change the fixture`);
     assert.equal(matchesAutomationReadViewContract(source), false, `drift ${index} matched`);
     assert.equal(applyAutomationReadViewPatch(source), source, `drift ${index} was patched`);
   }
@@ -533,9 +542,10 @@ test("signed upstream bundle keeps one automation owner for every patched contra
 }, () => {
   const appDir = process.env.CODEX_SIGNED_EXTRACTED_APP;
   const buildDir = path.join(appDir, ".vite", "build");
-  const buildChunks = fs.readdirSync(buildDir)
+  const namedChunks = fs.readdirSync(buildDir)
     .filter((name) => name.endsWith(".js"))
-    .map((name) => fs.readFileSync(path.join(buildDir, name), "utf8"));
+    .map((name) => ({ name, source: fs.readFileSync(path.join(buildDir, name), "utf8") }));
+  const buildChunks = namedChunks.map(({ source }) => source);
 
   const viewOwners = buildChunks.filter((source) => matchesAutomationReadViewContract(source));
   assert.equal(viewOwners.length, 1);
@@ -543,12 +553,21 @@ test("signed upstream bundle keeps one automation owner for every patched contra
   assert.notEqual(patchedView, viewOwners[0]);
   assert.equal(applyAutomationReadViewPatch(patchedView), patchedView);
 
-  const createOwners = buildChunks.filter((source) => patchAutomationPausedCreateSource(source).matched === 1);
-  assert.equal(createOwners.length, 1);
-  assert.equal(patchAutomationPausedCreateSource(createOwners[0]).changed, 0);
+  // Upstream already creates paused automations correctly in every copy of the
+  // create function, so each owner must be found and none may be rewritten.
+  const createOwners = namedChunks
+    .map(({ name, source }) => ({ name, source, result: patchAutomationPausedCreateSource(source) }))
+    .filter(({ result }) => result.matched === 1);
+  assert.ok(createOwners.length > 1);
+  for (const { name, source, result } of createOwners) {
+    assert.equal(result.changed, 0, name);
+    assert.equal(result.source, source, name);
+  }
   const discovery = findAutomationPausedCreateBundle(appDir);
-  assert.equal(discovery.result.matched, 1);
-  assert.equal(discovery.result.changed, 0);
+  assert.deepEqual(
+    discovery.nativeTargets.map((target) => path.basename(target)),
+    createOwners.map(({ name }) => name).sort(),
+  );
 
   const read = (assetName) => fs.readFileSync(path.join(appDir, "webview", "assets", assetName), "utf8");
   const mapperOwners = findWebviewAssetsContaining(appDir, AUTOMATION_CREATE_MAPPER_ASSET_NEEDLES)
@@ -594,7 +613,12 @@ test("automation_update remains eager in the current dynamic tool catalog", () =
 });
 
 test("retired flagged dynamic tool catalog is rejected byte-identically", () => {
-  const source = chunk(DYNAMIC_TOOLS);
+  // Older builds deferred tools only behind a namespace-support flag.
+  const flagged = DYNAMIC_TOOLS
+    .replace("deferredToolNames:n,", "deferredToolNames:n,supportsDynamicToolNamespaces:s,")
+    .replace("...!t.has(e.name)||n.includes(e.name)?", "...s&&(!t.has(e.name)||n.includes(e.name))?");
+  assert.equal(flagged.split("s&&(").length, 2);
+  const source = chunk(flagged);
   assert.equal(matchesAutomationUpdateEagerToolContract(source), false);
   assert.equal(applyAutomationUpdateEagerToolPatch(source), source);
 });

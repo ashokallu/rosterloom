@@ -1,44 +1,26 @@
 "use strict";
 
 const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
-const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 const { withRuntime } = require("./runtime.js");
 const { settingsDescriptor } = require("./settings.js");
 
 const ident = String.raw`[A-Za-z_$][\w$]*`;
+// The bundler emits module-member calls directly (`h.G(x)`) or indirectly
+// (`(0,h.G)(x)`); both forms occur in the current official bundle.
+const call = String.raw`(?:\(0,${ident}\.${ident}\)|${ident}\.${ident})`;
 const marker = (id) => `/*community-reasoning-visibility-${id}*/`;
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const enabled = "codexLinuxReasoningVisibilityEnabled()";
 const enabledPattern = escape(enabled);
-const currentPersistent = new RegExp(
-  String.raw`(?<prefix>"standalone"===(?<unit>${ident})\.kind&&\()(?<patched>${enabledPattern}&&"reasoning"===\k<unit>\.item\.item\.type\|\|${escape(marker("persistent-current"))})?(?<classifier>\(0,${ident}\.${ident}\)\(\k<unit>\.item\.item,[^)]+\))`,
-  "g",
-);
 
 // Each contract accepts exactly the upstream form or our complete replacement.
 // Markers alone are never evidence of a successfully patched contract.
 // rspack can copy one module into several async chunks, so every chunk that
 // carries all needles is patched and each one must hold the complete contract.
-function recipe(id, pattern, replacement, assetNeedles, validate = () => true, order = 20_745) {
+function recipe(id, pattern, replacement, assetNeedles, validate = () => true) {
   const regex = new RegExp(pattern, "g");
   const matches = (source) => [...source.matchAll(regex)].filter((match) => validate(match.groups));
   const apply = (source) => {
-    if (id === "persistent" || id === "transcript") {
-      const current = [...source.matchAll(currentPersistent)];
-      if (current.length === 1) {
-        const [match] = current;
-        const { prefix, unit, patched, classifier } = match.groups;
-        if (patched && assetNeedles.every((needle) => source.includes(needle))) {
-          const next = withRuntime(source);
-          if (next === source) recordStrategy(`reasoning-visibility-${id}`, "already-applied");
-          return next;
-        }
-        if (!patched && id === "persistent") {
-          const next = `${prefix}${enabled}&&"reasoning"===${unit}.item.item.type||${marker("persistent-current")}${classifier}`;
-          return withRuntime(source.slice(0, match.index) + next + source.slice(match.index + match[0].length));
-        }
-      }
-    }
     const found = matches(source);
     if (found.length !== 1) {
       console.warn(`WARN: reasoning-visibility/${id}: expected one current contract, found ${found.length}; disable this feature and rebuild or update its patch.`);
@@ -51,7 +33,7 @@ function recipe(id, pattern, replacement, assetNeedles, validate = () => true, o
   return {
     id,
     phase: "webview-asset",
-    order,
+    order: 20_745,
     ciPolicy: "optional",
     assetNeedles,
     missingDescription: `reasoning visibility ${id} contract`,
@@ -72,25 +54,17 @@ const standalone = recipe(
   ({ patchedWrap, wrap }) => patchedWrap == null || patchedWrap === wrap,
 );
 
+// The activity partition loop inlines its persistent-unit classifier:
+// `"standalone"===a.kind&&(h.G(a.item.item,u)||(p=a.item.item,f=t<m,
+// "assistant-message"===p.type?…:…))?o.push(a):s.push(a)`. Reasoning is kept
+// persistent ahead of the upstream tool classifier while the setting is on.
+// authored-message-visibility (order 20_740) may already have replaced the
+// message predicate with its complete marked form; accept either form.
 const persistent = recipe(
   "persistent",
-  String.raw`(?<prefix>if\("standalone"!==(?<unit>${ident})\.kind\)return!1;let (?<item>${ident})=\k<unit>\.item\.item;return)(?: ${enabledPattern}&&"reasoning"===\k<item>\.type\?!0:${escape(marker("persistent"))})?(?<suffix>"user-input-response"===\k<item>\.type\?!\k<item>\.completed:)`,
-  ({ prefix, item, suffix }) => `${prefix} ${enabled}&&"reasoning"===${item}.type?!0:${marker("persistent")}${suffix}`,
+  String.raw`(?<prefix>"standalone"===(?<unit>${ident})\.kind&&\()(?:${enabledPattern}&&"reasoning"===\k<unit>\.item\.item\.type\|\|${escape(marker("persistent-current"))})?(?<suffix>${call}\(\k<unit>\.item\.item,${ident}\)\|\|\((?<item>${ident})=\k<unit>\.item\.item,${ident}=${ident}<${ident},(?:"assistant-message"===\k<item>\.type\?|/\*codexLinuxPersistentAuthoredMessagesV1\*/\["assistant-message","user-message"\]\.includes\(\k<item>\.type\)\)\)\?))`,
+  ({ prefix, unit, suffix }) => `${prefix}${enabled}&&"reasoning"===${unit}.item.item.type||${marker("persistent-current")}${suffix}`,
   ["collapsibleUnits:", "persistentUnits:"],
-);
-
-// The transcript projection has its own explicit reasoning grouping exception,
-// compiled as `if(classified?.grouping==="standalone"||persistent?.has(item)===!0){flush(),output.push(…)`.
-const transcript = recipe(
-  "transcript",
-  String.raw`(?<prefix>if\()(?:${enabledPattern}&&"reasoning"===(?<item>${ident})\.type\|\|${escape(marker("transcript"))})?(?<rest>(?<classified>${ident})\?\.grouping==="standalone"\|\|(?<persistent>${ident})\?\.has\((?<current>${ident})\)===!0\)\{(?<flush>${ident})\(\),(?<output>${ident})\.push\(\{type:"activity-item",key:\`transcript-activity-item-)(?=\$\{)`,
-  ({ prefix, rest, current }) => `${prefix}${enabled}&&"reasoning"===${current}.type||${marker("transcript")}${rest}`,
-  ["collapsibleUnits:", "persistentUnits:"],
-  ({ item, current }) => item == null || item === current,
-  // The transcript contract now lives in the same chunk as the persistent
-  // contract, so it needs its own order slot: it must run after the
-  // persistent patch, which writes the marker this contract keys off.
-  20_747,
 );
 
 const upstreamSummary = String.raw`!0===${ident}\.getDefaultFeatureOverride\("concurrent_reasoning_summaries"\)\|\|${ident}\?"detailed":null`;
@@ -121,7 +95,7 @@ function reasoningComponent(source) {
   // The upstream completed body strips a leading heading. For a summary
   // consisting only of that heading this leaves nothing to display.
   const contentPattern = new RegExp(
-    String.raw`(?<target>${ident})=${escape(stream)}\?"":(?:${enabledPattern}\?(?<patchedItem>${ident})\.content:${escape(marker("completed-content"))})?\(0,(?<module>${ident})\.(?<method>${ident})\)\((?<item>${ident})\.content\)`, "g",
+    String.raw`(?<target>${ident})=${escape(stream)}\?"":(?:${enabledPattern}\?(?<patchedItem>${ident})\.content:${escape(marker("completed-content"))})?(?<callee>${call})\((?<item>${ident})\.content\)`, "g",
   );
   const contents = [...text.matchAll(contentPattern)];
   if (contents.length !== 1) return null;
@@ -144,8 +118,8 @@ function applyExpandedPatch(source) {
   }
   const { state, content, text, start } = component;
   const replacement = state[0].replace(new RegExp(String.raw`\(!1\)|\(${enabledPattern}${escape(marker("expanded"))}\)`), `(${enabled}${marker("expanded")})`);
-  const { target, item, module, method } = content.groups;
-  const contentReplacement = `${target}=${component.state.groups.stream}?"":${enabled}?${item}.content:${marker("completed-content")}(0,${module}.${method})(${item}.content)`;
+  const { target, item, callee } = content.groups;
+  const contentReplacement = `${target}=${component.state.groups.stream}?"":${enabled}?${item}.content:${marker("completed-content")}${callee}(${item}.content)`;
   const edits = [{ index: state.index, length: state[0].length, replacement },
     { index: content.index, length: content[0].length, replacement: contentReplacement }].sort((a, b) => b.index - a.index);
   let next = text;
@@ -155,7 +129,7 @@ function applyExpandedPatch(source) {
 
 module.exports = {
   reasoningComponent,
-  descriptors: [standalone, persistent, transcript, summaries, {
+  descriptors: [standalone, persistent, summaries, {
     id: "expanded",
     phase: "webview-asset",
     order: 20_746,

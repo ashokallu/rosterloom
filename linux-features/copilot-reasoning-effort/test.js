@@ -46,7 +46,7 @@ function withCapturedWarns(fn) {
 
 // Fixtures below follow the current official rspack/SWC shapes.
 function currentModelAndReasoningPersistenceFixture() {
-  return 'async function hook(){let l=await q.setDefaultModelConfig(e,t,eM.profile);if(c){let a=F.appServices?.copilot;if(null==a)return z(Error("Copilot is unavailable")),!1;return await p(a.setDefaultModel(e))}await q.updateThreadSettingsForNextTurn(ex,{...t,model:e.model,effort:e.reasoningEffort});return G={modelSettings:eX,setDefaultModelAndReasoningEffort:e0,async setModelAndReasoningEffortForNextTurn(e,t){let n=th(e);(0,P.OS)(eI,ex,n),await tv({model:n,reasoningEffort:t})},setModelAndReasoningEffort:eJ}}';
+  return 'async function hook(){let l=await q.setDefaultModelConfig(e,t,eM.profile);if(c){let a=F.appServices?.copilot;if(null==a)return z(Error("Copilot is unavailable")),!1;return await p(a.setDefaultModel(e))}await q.updateThreadSettingsForNextTurn(ex,{...t,model:e.model,effort:e.reasoningEffort});return G={isLoadingForSubmit:eY,modelSettings:eX,setDefaultModelAndReasoningEffort:e0,async setModelAndReasoningEffortForNextTurn(e,t){let n=th(e);P.O(eI,ex,n);let r={model:n,reasoningEffort:t};await N.H(eI,tk,r,()=>tv(r),"immediate")},setModelAndReasoningEffort:eJ}}';
 }
 
 function currentFilteredCopilotReasoningEffortModelListFixture() {
@@ -55,7 +55,7 @@ function currentFilteredCopilotReasoningEffortModelListFixture() {
 
 function currentCopilotReasoningEffortDropdownFixture() {
   return [
-    'function composer(){let nA=nc?.authMethod,ov=lock,n4=[{model:{model:nH},disabledReason:null}],oy="copilot"===nA||n4?.find(e=>{let{model:l}=e;return l.model===nH})?.disabledReason!=null,ts=ov||"error"===nV;return(0,r.jsx)(M,{modelOptionsDisabled:ts,reasoningEffortDisabled:ov||oy,showReasoningEffortControls:!0})}',
+    'function composer(){let nA=nc?.authMethod,ov=lock,n4=[{model:{model:nH},disabledReason:null}],oy="copilot"===nA||n4?.find(({model:e})=>e.model===nH)?.disabledReason!=null,ts=ov||"error"===nV;return(0,r.jsx)(M,{modelOptionsDisabled:ts,reasoningEffortDisabled:ov||oy,showReasoningEffortControls:!0})}',
     "function unrelatedGate(){let q=a&&b&&!0;return q}",
   ].join("");
 }
@@ -113,6 +113,9 @@ test("binds Copilot persistence to the current model-and-reasoning service", () 
   for (const drifted of [
     source.replace(".setDefaultModelConfig(e,t,eM.profile)", ".setDefaultModelConfig(e,eM.profile)"),
     source.replace("effort:e.reasoningEffort", "effort:e.model"),
+    // The next-turn writer must receive the same model-and-effort selection.
+    source.replace("()=>tv(r)", "()=>tv(n)"),
+    source.replace("let r={model:n,reasoningEffort:t}", "let r={model:n,reasoningEffort:e}"),
     source.repeat(2),
   ]) {
     assert.equal(matchesCopilotModelAndReasoningPersistenceContract(drifted), false);
@@ -168,7 +171,7 @@ test("enabled persistence validation proves its unchanged owner and still reject
     })).filter(({ id }) => id.endsWith(":persistence-contract"));
     assert.equal(enabled.length, 1);
     const good = currentModelAndReasoningPersistenceFixture();
-    const drifted = good.replace('()=>eK(e,t,"default")', '()=>other(e,t,"default")');
+    const drifted = good.replace('()=>tv(r)', '()=>tv(n)');
     for (const [source, status, failures] of [[good, "already-applied", 0], [drifted, "skipped-optional", 1]]) {
       writeAsset(dir, "1.a.js", source);
       const report = createPatchReport();

@@ -28,7 +28,7 @@ const { drainStrategies } = require("../../scripts/patches/strategy-telemetry.js
 // contract is the stable part and is the patch's only anchor.
 function composerPickerOwner({ jsx = "t", design = "g", side = "W" } = {}) {
   return `(0,${jsx}.jsx)(${design}.v,{portalContainer:ey,submenuLabel:R,submenuTriggerRef:eP,` +
-    `guide:tp,submenuIcon:U,` +
+    `guide:tp,` +
     `align:q,alignOffset:F,contentClassName:N,contentRef:V,disabled:G,onCloseAutoFocus:es,` +
     `onEscapeKeyDown:eu,onOpenChange:e9,open:eb,side:${side},sideOffset:B,triggerButton:eL,` +
     `children:(0,${jsx}.jsx)(w.e,{active:!0===eb,openTiming:!1===eb?void 0:eW,menuView:le,` +
@@ -46,7 +46,7 @@ const OTHER_SURFACE_OWNERS = [
 // surface. That owner has no side property at all, so the design system fell
 // back to its own default and the composer picker opened downwards.
 const SHARED_MODEL_PICKER_OWNER =
-  '(0,l.jsx)(d.v,{submenuLabel:g,submenuAriaLabel:eE,submenuIcon:h,' +
+  '(0,l.jsx)(d.v,{submenuLabel:g,submenuAriaLabel:eE,' +
   "submenuTriggerRef:ef.triggerRef,guide:tp,align:ep,contentClassName:m.A.ModelPickerDropdownContent," +
   "contentRef:S,portalContainer:P,contentStyle:b,disabled:D,open:et,triggerButton:x," +
   "onCloseAutoFocus:y,onEscapeKeyDown:U,onInteractOutside:G,onOpenChange:eD,children:L})";

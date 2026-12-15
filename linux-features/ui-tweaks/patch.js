@@ -74,7 +74,10 @@ function currentReasoningLabelsDescriptor() {
 
 function currentUiFontSizeDescriptor() {
   const legacy = uiFontSize.descriptors[0];
-  const expected = { build: 4, webview: 2 };
+  const expected = {
+    build: uiFontSize.EXPECTED_BUILD_FONT_SIZE_BUNDLE_COUNT,
+    webview: uiFontSize.EXPECTED_WEBVIEW_FONT_SIZE_BUNDLE_COUNT,
+  };
   return {
     ...legacy,
     apply(extractedDir, context) {

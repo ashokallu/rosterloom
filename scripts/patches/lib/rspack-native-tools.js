@@ -24,8 +24,8 @@ function consumeAwaitingWrapper(step, block) {
   const name = escape(tool);
   const started = step(`if\\(null==${name}\\)return ${invoke}\\(\\(\\)=>\\{\\}\\);` +
     `let (?<facts>${ID})=\\{tool:${name},artifact_backing:"pages"\\},${ID}=performance\\.now\\(\\),` +
-    `(?<outcome>${ID})="not_completed",(?<handled>${ID})=!1,(?<owner>${ID})=\\(0,${ID}\\.${ID}\\)\\(${escape(host)}\\);` +
-    `\\(0,${ID}\\.${ID}\\)\\(${escape(scope)},\\k<owner>,"codex_artifacts","tool_call_started",\\k<facts>\\);`);
+    `(?<outcome>${ID})="not_completed",(?<handled>${ID})=!1,(?<owner>${ID})=${ID}\\.${ID}\\(${escape(host)}\\);` +
+    `${ID}\\.${ID}\\(${escape(scope)},\\k<owner>,"codex_artifacts","tool_call_started",\\k<facts>\\);`);
   if (!started) return false;
   const { outcome, handled, owner } = started.groups;
   return Boolean(step(`try\\{let (?<value>${ID})=await ${invoke}\\((?<result>${ID})=>` +
@@ -129,7 +129,7 @@ function patchRspackNativeTools(extractedDir, api) {
     `async function (?<name>${ID})\\(\\{scope:(?<scope>${ID}),params:(?<params>${ID}),hostId:(?<host>${ID}),` +
     `queryClient:${ID},signal:(?<signal>${ID}),transport:${ID}(?:,callerSource:${ID}=["\`][^"\`]+["\`])?\\}` +
     `(?:,\\{[^{}()]{0,600}\\})?\\)\\{let (?:${ID},)*\\{threadId:(?<thread>${ID})\\}=\\k<params>[,;]`, "g"));
-  const cases = all(execution.body, new RegExp(`case ${escape(terminalRef)}:\\{(?:var ${ID}(?:,${ID})*;)?let ${ID}=\\(0,${ID}\\.${ID}\\)\\((${ID})\\);(${ID})=await`, "g"));
+  const cases = all(execution.body, new RegExp(`case ${escape(terminalRef)}:\\{(?:var ${ID}(?:,${ID})*;)?let ${ID}=${ID}\\.${ID}\\((${ID})\\);(${ID})=await`, "g"));
   if (eager.length !== 1 || allow.length !== 1 || dispatcher.length !== 1 || cases.length !== 1 ||
       cases[0][1] !== dispatcher[0].groups.thread ||
       !execution.body.includes(`executeDynamicToolCallRequest:()=>${dispatcher[0].groups.name}`))

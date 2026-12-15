@@ -222,7 +222,7 @@ async function checkSandboxedReadOnly(f) {
   assert.ok(cards().length, "a model choice card renders");
   for (let index = 0; index < cards().length; index += 1) {
     await check(find(cards()[index], node => node.getAttribute?.("data-acp-trusted-host-choice") === "read-only"));
-    const sandbox = find(cards()[index], node => node.getAttribute?.("data-acp-workspace-mode") === "sandboxed");
+    const sandbox = find(cards()[index], node => node.getAttribute?.("data-acp-mode-workspace") === "sandboxed");
     assert.ok(sandbox, "the sandboxed workspace choices render");
     await check(find(sandbox, node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only"));
   }
@@ -396,6 +396,22 @@ test("reasoning effort allowlist uses advertised labels and applies only to the 
   assert.equal(ultra.checked, false);
   assert.equal(f.byFocus("codex-acp:allowed-effort:medium"), null);
   const high = f.byFocus("codex-acp:allowed-effort:high");
+  // One labelled checkbox per additional effort, in advertised order, inside the named group.
+  const list = high.parentElement.parentElement;
+  const group = list.parentElement;
+  assert.equal(group.tagName, "FIELDSET");
+  assert.equal(group.hasAttribute("data-acp-effort-allowlist"), true);
+  assert.equal(group.children[0].tagName, "LEGEND");
+  assert.equal(group.children[0].textContent, "Allowed reasoning efforts");
+  assert.equal(list.hasAttribute("data-acp-effort-allowlist-options"), true);
+  assert.deepEqual(list.children.map(option => {
+    const [input, text] = option.children;
+    assert.equal(option.tagName, "LABEL");
+    assert.equal(option.hasAttribute("data-acp-effort-option"), true);
+    assert.equal(option.children.length, 2);
+    assert.equal(input.type, "checkbox");
+    return [input.value, text.textContent];
+  }), [["high", "High"], ["max", "Fable Max"], ["ultra", "Astra Ultra"]]);
   high.checked = true;
   high.fire("change");
   f.byFocus("codex-acp:add-choice").click();

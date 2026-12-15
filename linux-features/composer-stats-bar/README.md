@@ -128,14 +128,32 @@ be reconstructed. Server turn timestamps take precedence over local receipt
 time, and completed windows remain bounded when tool evidence arrives late.
 Duplicate turn starts preserve accounting. A new turn clears the old rate.
 
-Five optional `webview-asset` descriptors patch the content-addressed Rspack
-notification bundle (`webview/assets/async/<id>.<hash>.js`): one taps each of
+Optional `webview-asset` descriptors patch the content-addressed Rspack
+notification bundle (`webview/assets/async/<id>.<hash>.js`). Five tap
 `turn/started`, `thread/tokenUsage/updated`, `item/started`, `item/completed`,
-and `turn/completed`. On current bundles they observe the manager entry before
-follower filtering, so both owner and follower views can update their own rail.
-On older bundles they tap the individual dispatch cases. Each tap is a guarded
-one-liner and leaves upstream logic unchanged. All fail soft with a warning on
-drift and apply only on an exactly-one match.
+and `turn/completed` in the renderer's notification router, before its optional
+manager lookup. Signed builds run thread managers in the app-server host, so
+the manager class bundled with the renderer never receives these events. If a
+bundle has that class but no recognized router, the taps are skipped with a
+warning instead of landing in unreachable code.
+
+The host also withholds `item/completed` from window notifications. A sixth
+descriptor reads completion times from three streams the renderer already
+receives, and adds no subscription:
+
+- lifecycle events, which omit successful shell commands;
+- the open transcript's turn details, which carry per-item times without item
+  bodies while the turn runs;
+- the completed-turn event, which omits most tool output and covers threads
+  that are not open.
+
+Per-item times only close calls this renderer saw start, so drafts, other
+threads and replayed history add nothing. Deliveries on several streams count
+once by item ID. Handlers copy IDs, times and counts, never output. A command
+in a thread that is not open stays untimed until its turn completes.
+
+Each patch leaves upstream logic unchanged, warns on drift, and applies only on
+an exactly-one match.
 
 Display rules:
 

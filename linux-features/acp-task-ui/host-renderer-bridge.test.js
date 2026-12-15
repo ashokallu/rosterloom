@@ -1296,3 +1296,53 @@ test("rebindCheckout exposes flat ok/error UI contract, works with ACP off, vali
   ];
   assert.deepEqual(offCalls.filter(call => forbidden.includes(call.route)), []);
 });
+
+test("MiniMax grant preparation carries verified revisions forward without changing the selection", async () => {
+  const selected = {
+    kind: "mcode",
+    modelId: "minimax/DeepSeek-Flash",
+    effortId: "max",
+    catalogRevision: "a".repeat(64),
+    runtimeRevision: "b".repeat(64),
+    accessMode: "sandboxed",
+    targetMode: "read-only",
+  };
+  const refreshed = { catalogRevision: "c".repeat(64), runtimeRevision: "d".repeat(64) };
+
+  for (const [changes, accepted] of [
+    [refreshed, true],
+    [{ ...refreshed, effortId: "high" }, false],
+    [{ ...refreshed, accessMode: "trusted-full-host" }, false],
+    [{ ...refreshed, targetMode: "current-branch" }, false],
+    [{ ...refreshed, catalogRevision: "invalid" }, false],
+  ]) {
+    let aborted = false;
+    const { bridge } = installBridge(async (route, options) => {
+      if (route.endsWith("grant-abort")) {
+        aborted = true;
+        return { ok: true, json: { aborted: true, intentId: options.params.intentId } };
+      }
+      if (route.endsWith("grant-prepare")) {
+        return { ok: true, json: {
+          prepared: true,
+          intentId: "mock-preparation",
+          expiresAtMs: Date.now() + 10000,
+          councilSelectionScope: "turn",
+          agentKinds: ["mcode"],
+          agentConfigs: [{ ...selected, ...changes }],
+          diagnostics: [],
+          browserAgents: [],
+        } };
+      }
+      return { ok: true, json: {} };
+    });
+    const result = await bridge.prepareGrant({ agentKinds: ["mcode"], agentConfigs: [selected] });
+    if (accepted) {
+      assert.equal(result.prepared, true);
+      assert.deepEqual(JSON.parse(JSON.stringify(result.agentConfigs)), [{ ...selected, ...refreshed }]);
+    } else {
+      assert.match(result.error, /did not confirm this pre-submit ACP selection for MiniMax Code/);
+    }
+    assert.equal(aborted, !accepted);
+  }
+});

@@ -37,15 +37,14 @@ test("task-list toolbar refuses ambiguous or unrelated header anchors", () => {
   assert.equal(patchTaskHeader(source.replace("onOpenSubagentsPanel", "other")), null);
 });
 
-test("Tasks joins the local header group outside the thread summary gate", () => {
+test("Tasks joins the local header group after the thread summary entry", () => {
   const header = [
     'function View(){let x=(0,l.jsx)(ea.G.MainContentLayout,{layout:full?"full-bleed":"thread-edge-scroll"}),',
-    'y={isReadOnly:preview,renderComposer:draw},',
-    'z={actionId:"local-thread-summary-panel-toggle"};',
+    'y={isReadOnly:preview,renderComposer:draw};',
     'return null==thread||preview||full?null:(0,l.jsxs)(l.Fragment,{children:[',
     'voice?(0,l.jsxs)(l.Fragment,{children:[(0,l.jsx)(ea.G.HeaderAction,{actionId:"orbit-voice-call",align:"end",',
     'order:330,unifiedSlotPosition:"thread",children:(0,l.jsx)(eU.X,{conversationId:thread})}),(0,l.jsx)(Rule,{})]}):null,',
-    'summary&&(0,l.jsx)(Summary,{conversationId:thread,isChatPaneHidden:hidden,onOpenBackgroundAgent:agent,',
+    '(0,l.jsx)(Summary,{conversationId:thread,isChatPaneHidden:hidden,onOpenBackgroundAgent:agent,',
     'onOpenPullRequestSidePanel:pr,onOpenSubagentsPanel:agents})]})}',
   ].join("");
   const result = patchTaskHeader(header);
@@ -55,11 +54,11 @@ test("Tasks joins the local header group outside the thread summary gate", () =>
   assert.equal(patchTaskHeader(result.source).changed, 0);
   for (const [from, to] of [
     ['unifiedSlotPosition:"thread"', 'unifiedSlotPosition:"other"'],
-    ["summary&&(0,l.jsx)(Summary", "(0,l.jsx)(Summary"],
+    ["(0,l.jsx)(Summary", "summary&&(0,l.jsx)(Summary"],
     ["isReadOnly:preview,", "isReadOnly:other,"],
     ['full?"full-bleed"', 'other?"full-bleed"'],
     ["{conversationId:thread,isChatPaneHidden", "{conversationId:other,isChatPaneHidden"],
-    ['z={actionId:"local-thread-summary-panel-toggle"}', "z={}"],
+    ['actionId:"orbit-voice-call"', 'actionId:"other"'],
   ]) {
     const drifted = header.replace(from, to);
     assert.notEqual(drifted, header);

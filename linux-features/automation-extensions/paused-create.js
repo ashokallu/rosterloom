@@ -34,8 +34,7 @@ const AUTOMATION_CREATE_MAPPER_ASSET_NEEDLES = [
 // helper instead of an inline `.kind` comparison.
 function createMapperKindContract(body, input) {
   return body.includes(".kind===`heartbeat`?") ||
-    new RegExp(`return\\(0,${IDENTIFIER}(?:\\.${IDENTIFIER})*\\)\\(${input}\\)\\?\\{`, "u").test(body) ||
-    new RegExp(`return ${IDENTIFIER}\\(${input}\\)\\?\\{`, "u").test(body);
+    new RegExp(`return ${IDENTIFIER}(?:\\.${IDENTIFIER})*\\(${input}\\)\\?\\{`, "u").test(body);
 }
 
 function countOccurrences(source, needle) {

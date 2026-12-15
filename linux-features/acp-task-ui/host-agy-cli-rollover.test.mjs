@@ -12,7 +12,8 @@ import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { createAgyReadOnlyAdapter, probeAgyHostModelOptions } from './host-agy-adapter.mjs';
 import { AGY_ROLE_ID } from './host-agy-runtime.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
-import { refreshHarnessTrustedHostRuntimeRoute, verifySystemTrustedHostSelection } from './host-runtime.mjs';
+import { boundedTrustedHostRouteRefresh, modelRouteRefreshOutcome, refreshHarnessTrustedHostRuntimeRoute,
+  verifySystemTrustedHostSelection } from './host-runtime.mjs';
 import { createTrustedHostRoutes, createTrustedHostSelection, isTrustedHostSuccessor,
   succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
 import { createTrustedHostTransportForSelection, mintTrustedHostRuntimeDescriptor,
@@ -56,7 +57,9 @@ rl.on('line', line => {
 process.stdin.on('end', () => process.exit(0));
 `;
 
-async function fixture(t, { updateAnchor = 'c'.repeat(64) } = {}) {
+async function fixture(t, { updateAnchor = 'c'.repeat(64), routeChecksBeforeRegister = 1,
+  routeCheckDeadlineMs = 10_000 } = {}) {
+  let routeChecks = 0;
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'agy-roll-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const command = path.join(root, 'agy');
@@ -104,14 +107,16 @@ async function fixture(t, { updateAnchor = 'c'.repeat(64) } = {}) {
   const ready = await adapter.readinessCheck();
   service = createAcpChildTaskHost({ rootDir: path.join(root, 'state'), storeFactory: createChildTaskStore,
     trustedHostRoutes: routes, readAcpControlState: () => ({ enabled: true, generation: 1 }),
-    refreshTrustedHostRouteForModel: async () => {
-      duringRefresh?.(service);
+    // Bounded and reported exactly as the production host does it, so a throw
+    // reaches the service as a failed check.
+    refreshTrustedHostRouteForModel: async () => modelRouteRefreshOutcome(await boundedTrustedHostRouteRefresh(async () => {
+      await duringRefresh?.(service);
       // The production refresh, fed a runtime that cannot be verified right now.
       if (unverifiable !== null) return refreshHarnessTrustedHostRuntimeRoute({ kind: 'agy', routes,
         runtime: { trustedHostRuntimeDescriptor: async () => unverifiable } });
-      if (pending !== null) await register(pending);
+      if (pending !== null && ++routeChecks >= routeChecksBeforeRegister) await register(pending);
       return { ok: true };
-    } });
+    }, routeCheckDeadlineMs), 1) });
   service.registerAgentAdapter(adapter);
   t.after(async () => { await service.shutdown?.(); await adapter.shutdown(); });
 
@@ -210,6 +215,23 @@ test('a new AGY launch follows a verified in-place CLI update under the same gra
   assert.equal(f.launches(), 2);
 });
 
+test('a new AGY launch rechecks a route refresh that returned the old runtime', { skip: !linux }, async t => {
+  const f = await fixture(t, { routeChecksBeforeRegister: 2 });
+  f.stage(await f.install('two'));
+  const sent = await f.send();
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal(f.launches(), 1);
+});
+
+test('AGY does not launch when the second route check is still stale', { skip: !linux }, async t => {
+  const f = await fixture(t, { routeChecksBeforeRegister: Infinity });
+  f.stage(await f.install('two'));
+  const sent = await f.send();
+  assert.equal(sent.ok, false);
+  assert.match(sent.error, /route-runtime-unchanged/);
+  assert.equal(f.launches(), 0);
+});
+
 test('a trusted route without an update anchor requires a fresh grant after runtime drift', { skip: !linux }, async t => {
   const f = await fixture(t, { updateAnchor: null });
   f.stage(await f.install('two'));
@@ -253,6 +275,58 @@ for (const [name, change] of [
     assert.equal(f.launches(), 1);
   });
 }
+
+test('a live AGY follow-up rechecks a route refresh that returned the old runtime', { skip: !linux }, async t => {
+  for (const [checks, continues] of [[2, true], [Infinity, false]]) {
+    const f = await fixture(t, { routeChecksBeforeRegister: checks });
+    const first = await f.send();
+    assert.equal(first.ok, true, first.error);
+    await f.replied(first.json.childId, 'peer one turn 1');
+    f.stage(await f.install('two'));
+    const next = await f.send({ childId: first.json.childId });
+    assert.equal(next.ok, continues, next.error);
+    if (continues) await f.replied(first.json.childId, 'peer one turn 2');
+    assert.equal(f.launches(), 1);
+  }
+});
+
+for (const [name, interrupt] of [
+  ['throws', () => { throw Error('installation changed'); }],
+  ['reports the change', f => f.unverifiable({ ok: false, reason: 'installation changed', descriptor: null })],
+]) test(`a route check interrupted by the update is repeated once when it ${name}`, { skip: !linux }, async t => {
+  for (const live of [false, true]) for (const [failures, continues] of [[1, true], [Infinity, false]]) {
+    const f = await fixture(t);
+    const childId = live ? (await f.send()).json.childId : undefined;
+    if (live) await f.replied(childId, 'peer one turn 1');
+    const launched = f.launches();
+    f.stage(await f.install('two'));
+    let interrupted = 0;
+    f.duringRefresh(() => {
+      f.unverifiable(null);
+      if (interrupted++ < failures) interrupt(f);
+    });
+    const sent = await f.send(live ? { childId } : {});
+    assert.equal(sent.ok, continues, sent.error);
+    assert.equal(interrupted, 2);
+    assert.equal(f.launches(), launched + (continues && !live ? 1 : 0));
+  }
+});
+
+test('a route check that runs out of time is not repeated', { skip: !linux }, async t => {
+  for (const live of [false, true]) {
+    const f = await fixture(t, { routeCheckDeadlineMs: 100 });
+    const childId = live ? (await f.send()).json.childId : undefined;
+    if (live) await f.replied(childId, 'peer one turn 1');
+    const launched = f.launches();
+    f.stage(await f.install('two'));
+    let checks = 0;
+    f.duringRefresh(() => { checks++; return new Promise(() => {}); });
+    const sent = await f.send(live ? { childId } : {});
+    assert.equal(sent.ok, false);
+    assert.equal(checks, 1);
+    assert.equal(f.launches(), launched);
+  }
+});
 
 test('disabling the route ends live AGY continuation, also after it is enabled again', { skip: !linux }, async t => {
   const f = await fixture(t);

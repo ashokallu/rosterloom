@@ -66,9 +66,9 @@ function currentChronicleMainFixture() {
     "var Fl={Cr(){return{skysight:false}}};let N=\"darwin\"===process.platform,xe;",
     "var Ce={requestComputerUseWorker(e){return globalThis.worker(e)}},Xe={reconcileComputerHistoryPluginInstallation(e){return globalThis.reconcileComputerHistoryPluginInstallation(e)}},U={broadcastQueryCacheInvalidation(){}},V={codexHome:\"/tmp\"};async function archive(e){return globalThis.archiveLegacyChronicleSkill(e)}",
     "N&&(xe=new Hse({request:Ce.requestComputerUseWorker,reconcileComputerHistoryPluginInstallation:e=>{Xe.reconcileComputerHistoryPluginInstallation(e)},archiveLegacyChronicleSkill:async()=>{null!=await archive({codexHome:V.codexHome,reason:\"skysight_gate_enabled\"})&&U.broadcastQueryCacheInvalidation([\"skills\"])}}));",
-    "var appOptions={getSkysightRecorderController:()=>(0,Fl.Cr)().skysight?xe:null,artifactSessionHostLifecycle:null};",
+    "var appOptions={getSkysightRecorderController:()=>Fl.Cr().skysight?xe:null,artifactSessionHostLifecycle:null};",
     "var connection={enableSkysightChronicle:()=>xe.enable(),resumeChronicle:()=>xe.resume()};",
-    "class Host{constructor(){this.options=appOptions;let i=connection;this.services={chronicle:\"darwin\"===process.platform&&null!=this.options.getSkysightRecorderController?new $O(i,this.options.getSkysightRecorderController,()=>(0,Fl.Cr)().skysight,()=>globalThis.applications,e=>globalThis.resolvedApplications,{list:()=>globalThis.history,listSuggestions:()=>globalThis.historySuggestions,listSummaryIntervals:e=>[e]}):void 0}}}var host=new Host;",
+    "class Host{constructor(){this.options=appOptions;let i=connection;this.services={chronicle:\"darwin\"===process.platform&&null!=this.options.getSkysightRecorderController?new $O(i,this.options.getSkysightRecorderController,()=>Fl.Cr().skysight,()=>globalThis.applications,e=>globalThis.resolvedApplications,{list:()=>globalThis.history,listSuggestions:()=>globalThis.historySuggestions,listSummaryIntervals:e=>[e]}):void 0}}}var host=new Host;",
     HOST_HANDLER_FIXTURE,
   ].join("");
 }
@@ -268,7 +268,7 @@ test("chronicle-skysight owns the activity-memory bridge", () => {
   assert.match(patched, /archiveLegacyChronicleSkill:"linux"===process\.platform\?async\(\)=>\{\}:/);
   assert.match(patched, /chronicle:"darwin"===process\.platform&&/);
   assert.doesNotMatch(patched, /chronicle:[^?]*"linux"===process\.platform/);
-  assert.match(patched, /getSkysightRecorderController:\(\)=>"linux"===process\.platform\|\|\(0,Fl\.Cr\)\(\)\.skysight\?xe:null/);
+  assert.match(patched, /getSkysightRecorderController:\(\)=>"linux"===process\.platform\|\|Fl\.Cr\(\)\.skysight\?xe:null/);
   assert.doesNotMatch(patched, /"linux-record-replay-start":async/);
 });
 
@@ -280,7 +280,7 @@ test("chronicle-skysight bridge rejects the obsolete plain accessor shape", () =
   assert.equal(chronicleControllerContract(patched), "patched");
   assert.equal(applyChronicleSkysightMainBridgePatch(patched), patched);
   const plain = source.replaceAll(
-    "()=>(0,Fl.Cr)().skysight",
+    "()=>Fl.Cr().skysight",
     "()=>Cr().skysight",
   );
   assert.notEqual(plain, source);
@@ -289,7 +289,7 @@ test("chronicle-skysight bridge rejects the obsolete plain accessor shape", () =
   assert.equal(result.value, plain);
   assert.equal(result.warnings.length, 1);
   const mixed = source.replace(
-    "()=>(0,Fl.Cr)().skysight?xe:null",
+    "()=>Fl.Cr().skysight?xe:null",
     "()=>Cr().skysight?xe:null",
   );
   assert.equal(chronicleControllerContract(mixed), "drifted");
@@ -385,7 +385,8 @@ test("chronicle-skysight fails closed for missing duplicate ambiguous mixed and 
     .replace("class Hse{", "class Hsf{");
   const variants = {
     retiredMinifier: retiredMinifierChronicleMainFixture(),
-    retiredDirectFeatureFlagCall: current.replaceAll("(0,Fl.Cr)()", "Cr()"),
+    retiredDirectFeatureFlagCall: current.replaceAll("Fl.Cr()", "Cr()"),
+    retiredIndirectFeatureFlagCall: current.replaceAll("Fl.Cr()", "(0,Fl.Cr)()"),
     missingHostHandler: current.replace('case"log-message":', 'case"other-message":'),
     missingReplySender: current.replace("globalState;chunkedMessageSender;constructor", "globalState;constructor"),
     duplicateHostHandler: `${current}class OtherHandler{globalState;chunkedMessageSender;async handleMessage(e,t){switch(t.type){case"log-message":break}}}`,
@@ -397,7 +398,7 @@ test("chronicle-skysight fails closed for missing duplicate ambiguous mixed and 
     missingRollback: current.replace("Failed to enable Chronicle and stop the recorder during rollback", "Failed"),
     duplicateController: current.slice(0, serviceStart) + duplicateController + current.slice(serviceStart),
     missingServiceGate: current.replace('chronicle:"darwin"===process.platform&&', 'chronicle:"win32"===process.platform&&'),
-    mismatchedGetter: current.replace("getSkysightRecorderController:()=>(0,Fl.Cr)().skysight?xe:null", "getSkysightRecorderController:()=>(0,Fl.Cr)().skysight?ye:null"),
+    mismatchedGetter: current.replace("getSkysightRecorderController:()=>Fl.Cr().skysight?xe:null", "getSkysightRecorderController:()=>Fl.Cr().skysight?ye:null"),
     missingReconciliationDependency: current.replace(
       "reconcileComputerHistoryPluginInstallation:e=>",
       "reconcileHistoryPluginInstallation:e=>",
@@ -412,8 +413,8 @@ test("chronicle-skysight fails closed for missing duplicate ambiguous mixed and 
     ambiguous: current.slice(0, serviceEnd) + duplicateService + current.slice(serviceEnd),
     mixed: current + patched,
     partial: patched.replace(
-      'getSkysightRecorderController:()=>"linux"===process.platform||(0,Fl.Cr)().skysight?xe:null',
-      "getSkysightRecorderController:()=>(0,Fl.Cr)().skysight?xe:null",
+      'getSkysightRecorderController:()=>"linux"===process.platform||Fl.Cr().skysight?xe:null',
+      "getSkysightRecorderController:()=>Fl.Cr().skysight?xe:null",
     ),
     missingBridgeHandler: patched.replace('"linux-record-replay-skysight-status":async', '"missing-skysight-status":async'),
     missingSettings: current.replace("async getSettings()", "async readSettings()"),

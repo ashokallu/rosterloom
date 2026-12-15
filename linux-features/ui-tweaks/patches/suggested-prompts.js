@@ -36,9 +36,9 @@ function suggestedPromptsEnabled(context) {
 }
 
 // rspack/SWC renderer: the rollout hook is a module-member call such as
-// `(0,er.Zj)("2425897452")`.
+// `eo.Z("2425897452")`.
 function gateAssignmentPattern() {
-  return /([A-Za-z_$][\w$]*)=(\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\("2425897452"\)/gu;
+  return /([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\("2425897452"\)/gu;
 }
 
 function featureSyncPattern() {
@@ -54,30 +54,22 @@ function patchedAppPageEligibilityPattern() {
 }
 
 function workPageEligibilityPattern() {
-  return /generatedSuggestionsEnabled:([A-Za-z_$][\w$]*)&&(\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\(\{authMethod:([A-Za-z_$][\w$]*),email:([A-Za-z_$][\w$]*)\?\.email\?\?([A-Za-z_$][\w$]*),plan:([A-Za-z_$][\w$]*)\}\)/gu;
+  return /generatedSuggestionsEnabled:([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\{authMethod:([A-Za-z_$][\w$]*),email:([A-Za-z_$][\w$]*)\?\.email\?\?([A-Za-z_$][\w$]*),plan:([A-Za-z_$][\w$]*)\}\)/gu;
 }
 
 function patchedWorkPageEligibilityPattern() {
-  return /generatedSuggestionsEnabled:([A-Za-z_$][\w$]*)&&\((\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\(\{authMethod:([A-Za-z_$][\w$]*),email:([A-Za-z_$][\w$]*)\?\.email\?\?([A-Za-z_$][\w$]*),plan:([A-Za-z_$][\w$]*)\}\)\|\|function codexLinuxUiTweaksSuggestedPromptsWorkPageEligible\(\)\{return!0\}\(\)\)/gu;
+  return /generatedSuggestionsEnabled:([A-Za-z_$][\w$]*)&&\(([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\{authMethod:([A-Za-z_$][\w$]*),email:([A-Za-z_$][\w$]*)\?\.email\?\?([A-Za-z_$][\w$]*),plan:([A-Za-z_$][\w$]*)\}\)\|\|function codexLinuxUiTweaksSuggestedPromptsWorkPageEligible\(\)\{return!0\}\(\)\)/gu;
 }
 
-// rspack/SWC main process: a module-member feature-state accessor such as
-// `(0,tq.Ms)()`, literal-first null checks and a module-member
-// account-eligibility call such as `(0,el.T9S)(account)`.
+// rspack/SWC calls module members directly: a feature-state accessor such as
+// `rd.M()`, a settings check such as `ru(store)` and an account-eligibility
+// call such as `tI.An(account)`.
 function mainEligibilityPattern() {
-  return /let\{ambientSuggestionsFeatureDiscovery:([A-Za-z_$][\w$]*),ambientSuggestionsStaleTimeMs:([A-Za-z_$][\w$]*),computerUse:([A-Za-z_$][\w$]*)\}=(\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\(\);if\(!([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\)\|\|null==\2\)return\{enabled:!1\};let\{account:([A-Za-z_$][\w$]*)\}=await ([A-Za-z_$][\w$]*)\.getAccount\(\);return(\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\(\7\)\?\{enabled:!0,computerUseAvailable:\3,featureDiscoveryEnabled:\1,staleTimeMs:\2\}:\{enabled:!1\}/gu;
+  return /let\{ambientSuggestionsFeatureDiscovery:([A-Za-z_$][\w$]*),ambientSuggestionsStaleTimeMs:([A-Za-z_$][\w$]*),computerUse:([A-Za-z_$][\w$]*)\}=([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\);if\(!([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\)\|\|null==\2\)return\{enabled:!1\};let\{account:([A-Za-z_$][\w$]*)\}=await ([A-Za-z_$][\w$]*)\.getAccount\(\);return ([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\7\)\?\{enabled:!0,computerUseAvailable:\3,featureDiscoveryEnabled:\1,staleTimeMs:\2\}:\{enabled:!1\}/gu;
 }
 
 function patchedMainEligibilityPattern() {
-  return /let\{ambientSuggestionsFeatureDiscovery:([A-Za-z_$][\w$]*),ambientSuggestionsStaleTimeMs:([A-Za-z_$][\w$]*),computerUse:([A-Za-z_$][\w$]*)\}=(\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\(\);if\(!([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\)\|\|null==\2\)return\{enabled:!1\};let\{account:([A-Za-z_$][\w$]*)\}=await ([A-Za-z_$][\w$]*)\.getAccount\(\);return\((\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\(\7\),function codexLinuxUiTweaksSuggestedPromptsMainEnabled\(\)\{return!0\}\(\)\)\?\{enabled:!0,computerUseAvailable:\3,featureDiscoveryEnabled:\1,staleTimeMs:\2\}:\{enabled:!1\}/gu;
-}
-
-function settingsEligibilityPattern() {
-  return /if\(!(\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\(\{authMethod:([A-Za-z_$][\w$]*),email:([A-Za-z_$][\w$]*)\?\.email\?\?([A-Za-z_$][\w$]*),plan:\3\?\.plan\?\?([A-Za-z_$][\w$]*)\}\)\)return null;/gu;
-}
-
-function patchedSettingsEligibilityPattern() {
-  return /if\(!\((\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\))\(\{authMethod:([A-Za-z_$][\w$]*),email:([A-Za-z_$][\w$]*)\?\.email\?\?([A-Za-z_$][\w$]*),plan:([A-Za-z_$][\w$]*)\?\.plan\?\?([A-Za-z_$][\w$]*)\}\)\|\|function codexLinuxUiTweaksSuggestedPromptsSettingsEligible\(\)\{return!0\}\(\)\)\)return null;/gu;
+  return /let\{ambientSuggestionsFeatureDiscovery:([A-Za-z_$][\w$]*),ambientSuggestionsStaleTimeMs:([A-Za-z_$][\w$]*),computerUse:([A-Za-z_$][\w$]*)\}=([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\);if\(!([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\)\|\|null==\2\)return\{enabled:!1\};let\{account:([A-Za-z_$][\w$]*)\}=await ([A-Za-z_$][\w$]*)\.getAccount\(\);return\(([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\7\),function codexLinuxUiTweaksSuggestedPromptsMainEnabled\(\)\{return!0\}\(\)\)\?\{enabled:!0,computerUseAvailable:\3,featureDiscoveryEnabled:\1,staleTimeMs:\2\}:\{enabled:!1\}/gu;
 }
 
 function homeContentSourcePattern() {
@@ -106,7 +98,7 @@ function completeMarkerCount(source, marker) {
 
 function patchedGateAssignmentPattern(marker) {
   return new RegExp(
-    "([A-Za-z_$][\\w$]*)=\\((\\(0,[A-Za-z_$][\\w$]*\\.[A-Za-z_$][\\w$]*\\))\\(\"" +
+    "([A-Za-z_$][\\w$]*)=\\(([A-Za-z_$][\\w$]*\\.[A-Za-z_$][\\w$]*)\\(\"" +
       FEATURE_GATE_ID +
       "\"\\),function " +
       marker +
@@ -224,7 +216,7 @@ function suggestedPromptsWorkPageContract(source) {
 }
 
 // The General settings row component renders the upstream toggle only when
-// its availability atom is set: `function t_(){...,l=(0,p.Ul)(tC.Fg),...;
+// its availability atom is set: `function tA(){...,l=g.y(tS.F),...;
 // return l?(...):null}`. The owner is the zero-argument component whose body
 // holds both save-error anchors; only that ternary condition is widened.
 function settingsRowContract(source) {
@@ -258,7 +250,7 @@ function settingsRowContract(source) {
   const markerCount = markerOccurrenceCount(source, SETTINGS_ELIGIBILITY_MARKER);
   const [match] = clean.length === 1 ? clean : patched;
   if (match == null || !new RegExp(
-    `[,{ ]${match[1].replaceAll("$", "\\$")}=\\(0,[A-Za-z_$][\\w$]*\\.[A-Za-z_$][\\w$]*\\)\\([A-Za-z_$][\\w$]*\\.[A-Za-z_$][\\w$]*\\)[,;]`,
+    `[,{ ]${match[1].replaceAll("$", "\\$")}=[A-Za-z_$][\\w$]*\\.[A-Za-z_$][\\w$]*\\([A-Za-z_$][\\w$]*\\.[A-Za-z_$][\\w$]*\\)[,;]`,
   ).test(body)) {
     return { state: "drifted" };
   }

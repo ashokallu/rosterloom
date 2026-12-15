@@ -526,8 +526,10 @@ test("settings patch reaches every signed dictation scope owner", {
   ]);
   assert.ok(names.length > 0);
   const patchedNames = [];
+  const ownerNames = [];
   for (const name of names) {
     const source = fs.readFileSync(path.join(root, "webview", "assets", name), "utf8");
+    if (source.includes('{name:"dictation.global"}).isCapable?"os-global":null')) ownerNames.push(name);
     const patched = applyLinuxGlobalDictationSettingsPatch(source);
     if (patched === source) continue;
     patchedNames.push(name);
@@ -538,8 +540,9 @@ test("settings patch reaches every signed dictation scope owner", {
     });
     assert.equal(check.status, 0, name);
   }
-  // Signed stable 26.1204.51411 has five selector owners on both architectures.
-  assert.equal(patchedNames.length, 5, patchedNames.join(","));
+  // The number of copies changes between releases, so require every one.
+  assert.ok(ownerNames.length > 0);
+  assert.deepEqual(patchedNames, ownerNames);
 });
 
 test("X11 release watcher exits when a required modifier is released", () => {

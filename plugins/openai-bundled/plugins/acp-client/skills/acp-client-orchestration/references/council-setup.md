@@ -23,22 +23,28 @@ provider prompts, commits, builds, installation, or a restart.
 
 ## Create The Project Declaration
 
-Run the shipped initializer against the exact project root. From a newly built
-and installed `codex-desktop` package, this works in a terminal regardless of
-the current directory (replace the example project path):
+Run the initializer and catalog from the same active Desktop installation.
+Set `app_root` to its installation directory, such as `/opt/rosterloom` for
+Rosterloom or `/opt/rosterloom` for ChatGPT Community. This matters when
+both packages are installed. Set `project_root` to the checkout to configure.
 
 ```bash
 project_root=/path/to/project
-council_skill_dir=/opt/rosterloom/resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration
-council_node=/opt/rosterloom/resources/cua_node/bin/node
+app_root=/path/to/active/desktop-installation
+council_skill_dir="$app_root/resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration"
+council_node="$app_root/resources/cua_node/bin/node"
+council_cli="$app_root/.codex-linux/features/acp-task-ui/acp/codex-desktop-acp"
 "$council_node" "$council_skill_dir/scripts/council-config.mjs" --init "$project_root"
 "$council_node" "$council_skill_dir/scripts/council-config.mjs" --check "$project_root"
 ```
 
-The skill loaded by Codex may instead be in a versioned plugin cache. When
-running from that loaded skill, set `council_skill_dir` to the directory
-containing its `SKILL.md`. Use the Node runtime shipped with the app; a
-distribution source checkout or a separate Node installation is not needed.
+To refresh an existing Council's install guide and role briefs, use the same
+helper:
+
+```bash
+"$council_node" "$council_skill_dir/scripts/council-config.mjs" \
+  --init "$project_root" --refresh-docs --refresh-briefs --no-catalog
+```
 
 Under `.codex-council/`, configuration and agent choices go in `config/`, the
 Main policy and editable role briefs go in `roles/`, and the install guide
@@ -78,7 +84,7 @@ Set each agent you want to use to `enabled` in `config/agents.json`.
 For an older project with missing entries, detect installed agents with:
 
 ```bash
-/opt/rosterloom/.codex-linux/features/acp-task-ui/acp/codex-desktop-acp \
+"$council_cli" \
   council-agents --project-root "$project_root"
 ```
 
@@ -211,7 +217,7 @@ After initialization, generate the owner's selection reference with the
 app-shipped CLI from any current directory:
 
 ```bash
-/opt/rosterloom/.codex-linux/features/acp-task-ui/acp/codex-desktop-acp council-catalog --project-root "$project_root"
+"$council_cli" council-catalog --project-root "$project_root"
 ```
 
 `council-catalog` only refreshes `.codex-council/model-catalog.jsonc`; it does

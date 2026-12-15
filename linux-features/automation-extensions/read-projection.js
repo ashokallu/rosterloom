@@ -22,20 +22,18 @@ const MEMBER = "[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*";
 // --- main bundle: automation tool handler ---------------------------------
 // The handler is an immediately invoked function inside the guarded
 // local-automation method. Keep both upstream host and migration guards ahead
-// of the injected view branch.
+// of the injected view branch. Guard, failure and success responses all come
+// from one automation tool module, named by key rather than by inline text.
 const TOOL_INLINE_HEADER_PATTERN = new RegExp(
-  `#(${ID})\\((${ID}),(${ID})\\)\\{return"local"!==\\2\\.hostId\\?` +
-    'Promise\\.resolve\\(\\{response:\\{success:!1,contentItems:\\[\\{type:"inputText",text:"Automations are only supported for local threads\\."\\}\\]\\}\\}\\):' +
-    'this\\.habitatAutomationsService\\?\\.isLocalMigrationActive\\(\\)\\?' +
-    'Promise\\.resolve\\(\\{response:\\{success:!1,contentItems:\\[\\{type:"inputText",text:null!=this\\.habitatAutomationsService\\.getMigrationOwner\\(\\)\\?"[^"]*":"[^"]*"\\}\\]\\}\\}\\):' +
-    `async function\\((${ID}),\\{threadId:(${ID}),argumentsValue:(${ID})\\},(${ID})\\)\\{`,
+  `#(?<method>${ID})\\((?<request>${ID}),(?<service>${ID})\\)\\{return"local"!==\\k<request>\\.hostId\\?` +
+    `Promise\\.resolve\\(\\{response:(?<tool>${ID})\\.(?<refuse>${ID})\\("unsupportedHost"\\)\\}\\):` +
+    "this\\.habitatAutomationsService\\?\\.isLocalMigrationActive\\(\\)\\?" +
+    "Promise\\.resolve\\(\\{response:\\k<tool>\\.\\k<refuse>\\(null!=this\\.habitatAutomationsService\\.getMigrationOwner\\(\\)" +
+    '\\?"syncComplete":"syncPending"\\)\\}\\):' +
+    `async function\\((?<owner>${ID}),\\{threadId:(?<thread>${ID}),argumentsValue:(?<raw>${ID})\\}\\)\\{`,
   "g",
 );
 const TOOL_ARGUMENTS_PATTERN = new RegExp(`if\\("delete"===(${ID})\\.mode\\)\\{`, "g");
-const TOOL_FAILURE_HELPER_PATTERN = new RegExp(
-  `function (${ID})\\((${ID})\\)\\{return\\{response:\\{contentItems:\\[\\{type:"inputText",text:\\2\\}\\],success:!1\\}\\}\\}`,
-  "g",
-);
 
 // --- main bundle: the store accessor and its public get-by-id --------------
 // Read off the automation service's delete path, which reads the item by id
@@ -48,32 +46,57 @@ const STORE_READ_PATTERN = new RegExp(
   "g",
 );
 
-// --- main bundle: the exported automation tool response builder ------------
-// The create prose changes between releases, so the builder is pinned by its
-// card head and by its delete/update tail rather than by the whole body.
-function responseHeadPattern(exportName) {
-  return new RegExp(
-    `[{,]${escapeRegExp(exportName)}:function\\((${ID})\\)\\{return null==\\1\\?` +
-      '\\{contentItems:\\[\\{type:"inputText",text:"Rendered automation card in the app\\."\\}\\],success:!0\\}:' +
-      '\\{contentItems:\\[\\{type:"inputText",text:',
-    "g",
-  );
+// --- main bundle: the automation tool module ------------------------------
+// The tool module owns the argument schema, the keyed refusals and the success
+// builder, and reaches the shared tool-result library for both outcomes. Prove
+// each of those inside the one module the handler imports.
+const RENDERED_TEXT = '"Rendered automation card in the app."';
+
+function automationToolModule(source, toolModule) {
+  const moduleId = importedModuleId(source, toolModule);
+  if (moduleId == null) return null;
+  const head = uniqueMatch(source, new RegExp(`[{,]${moduleId}\\(${ID},${ID},${ID}\\)\\{`, "g"));
+  if (head == null) return null;
+  const open = head.index + head[0].length - 1;
+  const close = findMatchingBrace(source, open);
+  return close === -1 ? null : source.slice(open, close + 1);
 }
 
-function responseTail(value) {
-  return (
-    `"delete"===${value}.mode?"not_found"===${value}.deleteStatus?` +
-    '"Automation already does not exist in the app.":"Deleted automation in the app.":' +
-    '"Updated automation in the app."},'
-  );
+function importedModuleId(source, alias) {
+  return uniqueMatch(source, new RegExp(`(?<![\\w$.])${escapeRegExp(alias)}=${ID}\\((\\d+)\\)`, "g"))?.[1] ?? null;
 }
 
-function responsePayload(value, wholeResultModes) {
-  const whole = wholeResultModes.map((mode) => `"${mode}"===${value}.mode`).join("||");
-  return (
-    `{type:"inputText",text:JSON.stringify(${whole}?${value}:` +
-    `{automationId:${value}.item.id,mode:${value}.mode,status:${value}.item.status})}],success:!0}}`
-  );
+// Returns the builder head, the detail helper and the library exports, or null
+// when the module does not answer through them.
+function automationToolResponses(moduleSource, { refuse, schema, respond }) {
+  const refusal = uniqueMatch(moduleSource, new RegExp(
+    `[{,]${escapeRegExp(refuse)}:function\\((${ID})\\)\\{return (?<library>${ID})\\.(?<failure>${ID})\\((?<messages>${ID})\\[\\1\\]\\)\\}`, "g"));
+  if (refusal == null) return null;
+  const { library, failure, messages } = refusal.groups;
+  const builder = uniqueMatch(moduleSource, new RegExp(
+    `[{,]${escapeRegExp(respond)}:function\\((?<value>${ID})\\)\\{if\\(null==\\k<value>\\)` +
+      `return ${escapeRegExp(library)}\\.(?<success>${ID})\\(${escapeRegExp(RENDERED_TEXT)}\\);`, "g"));
+  if (builder == null) return null;
+  const { value, success } = builder.groups;
+  const detail = uniqueMatch(moduleSource, new RegExp(
+    `function (${ID})\\((${ID}),(${ID})\\)\\{return ${escapeRegExp(library)}\\.${escapeRegExp(success)}\\(` +
+      `\\[\\{type:"inputText",text:\\2\\},\\{type:"inputText",text:JSON\\.stringify\\(\\3\\)\\}\\]\\)\\}`, "g"));
+  if (
+    detail == null || success === failure ||
+    countOccurrences(moduleSource, `${messages}={unsupportedHost:"Automations are only supported for local threads.",`) !== 1 ||
+    !new RegExp(`[{,]${escapeRegExp(schema)}:${ID}(?=[,}])`).test(moduleSource)
+  ) return null;
+  // The delete result must leave through the same detail helper, so the view
+  // result below has the shape upstream already returns.
+  const bodyOpen = moduleSource.indexOf("{", builder.index + 1);
+  const bodyClose = findMatchingBrace(moduleSource, bodyOpen);
+  const body = moduleSource.slice(bodyOpen, bodyClose + 1);
+  if (
+    bodyClose === -1 ||
+    countOccurrences(body, `${detail[1]}("not_found"===`) !== 1 ||
+    countOccurrences(body, `{automationId:${value}.item.id,mode:${value}.mode,status:${value}.item.status})`) !== 1
+  ) return null;
+  return { head: builder[0], value, detail: detail[1], library, failure };
 }
 
 // --- webview asset: structured result schema ------------------------------
@@ -328,14 +351,12 @@ function quotedReadProjectionPoints(source, patched = false) {
 
 function automationReadViewPoints(source, patched = false) {
   const store = uniqueMatch(source, STORE_READ_PATTERN);
-  const args = uniqueMatch(source, TOOL_ARGUMENTS_PATTERN);
   const header = uniqueMatch(source, TOOL_INLINE_HEADER_PATTERN);
-  const failure = uniqueMatch(source, TOOL_FAILURE_HELPER_PATTERN);
-  if (store == null || args == null || header == null || failure == null) return null;
+  if (store == null || header == null) return null;
 
+  const { request, service, tool, refuse, owner, thread, raw } = header.groups;
   const namespace = store[6];
   const readById = store[7];
-  const argumentsVar = args[1];
   let enclosingClass = null;
   for (const match of source.matchAll(new RegExp(`\\bclass (${ID}) extends ${MEMBER}\\{`, "g"))) {
     if (match.index > Math.min(store.index, header.index)) break;
@@ -350,65 +371,56 @@ function automationReadViewPoints(source, patched = false) {
   const close = findMatchingBrace(source, open);
   if (close === -1) return null;
   const body = source.slice(open + 1, close);
+  const args = uniqueMatch(body, TOOL_ARGUMENTS_PATTERN);
   const parse = new RegExp(
-    `^let (${ID})=(${ID})\\.(${ID})\\.safeParse\\(${escapeRegExp(header[6])}\\);` +
-      `if\\(!\\1\\.success\\)return ${escapeRegExp(failure[1])}\\(`,
+    `^let (?<parsed>${ID})=${escapeRegExp(tool)}\\.(?<schema>${ID})\\.safeParse\\(${escapeRegExp(raw)}\\);` +
+      `if\\(!\\k<parsed>\\.success\\)return\\{response:(?<library>${ID})\\.${ID}\\(` +
+      `${escapeRegExp(tool)}\\.${ID},\\k<parsed>\\.error\\)\\};`,
   ).exec(body);
-  // The namespace must be inherited from the delete method's module scope.
-  // Reject any existing use in the IIFE, including a destructuring binding;
-  // after patching it occurs exactly once in our generated helper.
+  if (args == null || parse == null) return null;
+  const argumentsVar = args[1];
+  const { parsed, schema, library } = parse.groups;
+  // The namespace and the library must be inherited from module scope. Reject
+  // any other use of the namespace in the IIFE, including a destructuring
+  // binding; after patching it occurs exactly once in our generated helper.
   const namespaceUses = [...body.matchAll(new RegExp(`(?:^|[^\\w$])${escapeRegExp(namespace)}(?![\\w$])`, "g"))].length;
   if (
-    parse == null ||
-    countOccurrences(body, `let ${argumentsVar}=${parse[1]}.data;`) !== 1 ||
-    countOccurrences(body, args[0]) !== 1 ||
-    ["e", header[2], header[3], header[4], header[5], header[6], header[7], parse[1], argumentsVar].includes(namespace) ||
+    countOccurrences(body, `let ${argumentsVar}=${parsed}.data;`) !== 1 ||
+    ["e", request, service, owner, thread, raw, parsed, argumentsVar, tool, library].includes(namespace) ||
+    ["e", request, service, owner, thread, raw, parsed, argumentsVar].some(name => name === tool || name === library) ||
     namespaceUses !== (patched ? 1 : 0)
   ) return null;
 
-  const suffix = new RegExp(
-    `^\\(${escapeRegExp(header[3])},${escapeRegExp(header[2])},(${ID})=>\\1 instanceof ${ID}\\?\\1\\.message:null\\)`,
-  ).exec(source.slice(close + 1));
+  const suffix = `(${service},${request})`;
   const methodOpen = source.indexOf("{", header.index);
-  if (suffix == null || findMatchingBrace(source, methodOpen) !== close + 1 + suffix[0].length) return null;
+  if (!source.startsWith(suffix, close + 1) ||
+      findMatchingBrace(source, methodOpen) !== close + 1 + suffix.length) return null;
 
-  // The fall-through calls the response builder through the same module
-  // import that provides the argument schema. Prove that import's module owns
-  // both exports before editing the builder.
-  const [, , toolModule, schemaName] = parse;
-  const toolImport = escapeRegExp(toolModule);
+  // The fall-through acknowledges unhandled modes through the tool module's
+  // success builder. Prove that module before editing it.
   const marker = patched ? `/\\*${AUTOMATION_READ_VIEW_MARKER}\\*/` : "";
-  const end = new RegExp(`return${marker}\\{response:\\(0,${toolImport}\\.(${ID})\\)\\(\\)\\}$`).exec(body);
-  if (end == null) return null;
-  const exportName = end[1];
-  const imported = uniqueMatch(source, new RegExp(`(?<![\\w$.])${toolImport}=${ID}\\((\\d+)\\)`, "g"));
-  if (imported == null) return null;
-  const moduleHead = uniqueMatch(source, new RegExp(`[{,]${imported[1]}\\(${ID},${ID},${ID}\\)\\{`, "g"));
-  if (moduleHead == null) return null;
-  const moduleOpen = moduleHead.index + moduleHead[0].length - 1;
-  const moduleClose = findMatchingBrace(source, moduleOpen);
-  const head = uniqueMatch(source, responseHeadPattern(exportName));
-  if (moduleClose === -1 || head == null || head.index < moduleOpen || head.index > moduleClose) return null;
-  const moduleSource = source.slice(moduleOpen, moduleClose);
-  if (!new RegExp(`[{,]${escapeRegExp(schemaName)}:`).test(moduleSource)) return null;
+  const end = new RegExp(`return${marker}\\{response:${escapeRegExp(tool)}\\.(${ID})\\(\\)\\}$`).exec(body);
+  const moduleSource = end == null ? null : automationToolModule(source, tool);
+  const responses = moduleSource == null ? null
+    : automationToolResponses(moduleSource, { refuse, schema, respond: end[1] });
+  // The handler's library binding must be the one the tool module answers
+  // through, so its failure export means the same thing in both places.
+  const libraryId = importedModuleId(source, library);
+  if (responses == null || libraryId == null || importedModuleId(moduleSource, responses.library) !== libraryId) return null;
 
-  const value = head[1];
-  const viewText = `"view"===${value}.mode?(!1===${value}.exists?` +
-    '"Automation does not exist in the app.":"Read automation state from the app."):';
-  const createCondition = `"create"===${value}.mode?`;
-  const headBefore = head[0] + createCondition;
-  const headAfter = head[0] + viewText + createCondition;
-  const tailBefore = responseTail(value) + responsePayload(value, ["delete"]);
-  const tailAfter = responseTail(value) + responsePayload(value, ["delete", "view"]);
-  // Both edits must land inside the one proved builder body.
-  const bodyOpen = source.indexOf("{", head.index + 1);
-  const bodyClose = findMatchingBrace(source, bodyOpen);
-  const builder = source.slice(head.index, bodyClose + 1);
-  if (bodyClose === -1 || countOccurrences(builder, patched ? tailAfter : tailBefore) !== 1) return null;
+  const { head, value, detail, failure } = responses;
+  const viewResponse =
+    `if("view"===${value}.mode)return ${detail}(!1===${value}.exists?` +
+    `"Automation does not exist in the app.":"Read automation state from the app.",${value});`;
+  // The builder head alone also matches a patched builder, so the edit spans
+  // the delete branch that follows it.
+  const deleteBranch = `if("delete"===${value}.mode){`;
+  const headBefore = head + deleteBranch;
+  const headAfter = head + viewResponse + deleteBranch;
 
   const helper =
     `async function ${AUTOMATION_READ_HELPER}(e){return(await ${namespace}.${readById}.automations.getAutomation(e))??null}`;
-  const respond = `(0,${toolModule}.${exportName})`;
+  const respond = `${tool}.${end[1]}`;
   const branch =
     `if("view"===${argumentsVar}.mode){try{` +
     `let ${AUTOMATION_READ_ITEM}=await ${AUTOMATION_READ_HELPER}(${argumentsVar}.id??"");` +
@@ -420,20 +432,18 @@ function automationReadViewPoints(source, patched = false) {
     `hasNextRun:${AUTOMATION_READ_ITEM}.nextRunAt!=null,` +
     `snapshot:{kind:${AUTOMATION_READ_ITEM}.kind,name:${AUTOMATION_READ_ITEM}.name,` +
     `rrule:${AUTOMATION_READ_ITEM}.rrule}})}` +
-    `}catch{return ${failure[1]}("Could not read automation state from the app.")}}`;
-  const fallthroughBefore = `return{response:${respond}()}}${suffix[0]}`;
+    `}catch{return{response:${library}.${failure}("Could not read automation state from the app.")}}}`;
+  const fallthroughBefore = `return{response:${respond}()}}${suffix}`;
   const fallthroughAfter =
-    `${helper}${branch}return/*${AUTOMATION_READ_VIEW_MARKER}*/{response:${respond}()}}${suffix[0]}`;
+    `${helper}${branch}return/*${AUTOMATION_READ_VIEW_MARKER}*/{response:${respond}()}}${suffix}`;
 
   if (patched) {
     if (countOccurrences(source, headAfter) !== 1 ||
-        countOccurrences(source, tailAfter) !== 1 ||
         countOccurrences(source, fallthroughAfter) !== 1) return null;
     return [];
   }
   return [
-    ["response text", headBefore, headAfter],
-    ["response payload", tailBefore, tailAfter],
+    ["view response", headBefore, headAfter],
     ["view handler", fallthroughBefore, fallthroughAfter],
   ];
 }

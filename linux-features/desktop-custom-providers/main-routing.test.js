@@ -43,7 +43,7 @@ class Prewarm {
 }
 function preferences(e) {
   let i=null; function noop(){}; const vF={pd:(...args)=>args};
-  return {async writeServiceTier(t,s){let a=i,o=(async()=>(await a?.catch(()=>void 0),noop(),e.sendRequest("config/batchWrite",{edits:[{keyPath:null==s?"service_tier":\`profiles.\${s}.service_tier\`,value:t??"default",mergeStrategy:"upsert"}],filePath:null,expectedVersion:null,reloadUserConfig:!0})))();i=o;try{return await o}finally{i===o&&(i=null,noop())}},writeModel:(t,r,n)=>e.sendRequest("config/batchWrite",(0,vF.pd)(t,r,n))};
+  return {async writeServiceTier(t,s){let a=i,o=(async()=>(await a?.catch(()=>void 0),noop(),e.sendRequest("config/batchWrite",{edits:[{keyPath:null==s?"service_tier":\`profiles.\${s}.service_tier\`,value:t??"default",mergeStrategy:"upsert"}],filePath:null,expectedVersion:null,reloadUserConfig:!0})))();i=o;try{return await o}finally{i===o&&(i=null,noop())}},writeModel:(t,r,n)=>e.sendRequest("config/batchWrite",vF.pd(t,r,n))};
 }
 globalThis.Client=Client;globalThis.Prewarm=Prewarm;globalThis.preferences=preferences;
 `;
@@ -267,7 +267,7 @@ test("main manager bridges Apps preferences between renderer and main process ac
 });
 
 test("Neon inline model writer preserves remote fallback and repeats", () => {
-  const original = 'writeModel:(t,r,n)=>e.sendRequest("config/batchWrite",(0,vF.pd)(t,r,n))';
+  const original = 'writeModel:(t,r,n)=>e.sendRequest("config/batchWrite",vF.pd(t,r,n))';
   const inline = 'writeModel:(t,r,n)=>{let p;return e.sendRequest("config/batchWrite",(p=n?`profiles.${n}.`:"",{' +
     'edits:[{keyPath:`${p}model`,value:t,mergeStrategy:"upsert"},{keyPath:`${p}model_reasoning_effort`,value:r,mergeStrategy:"upsert"}],' +
     'filePath:null,expectedVersion:null,reloadUserConfig:!0}))}';

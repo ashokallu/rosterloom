@@ -21,6 +21,7 @@ const ITEM_GLOBAL = "__codexLinuxStatsBarItem";
 const ITEM_START_GLOBAL = "__codexLinuxStatsBarItemStart";
 const TURN_GLOBAL = "__codexLinuxStatsBarTurn";
 const TURN_START_GLOBAL = "__codexLinuxStatsBarTurnStart";
+const TIMINGS_GLOBAL = "__codexLinuxStatsBarTimings";
 const STATE_GLOBAL = "__codexLinuxStatsBar";
 const ACTIVE_PATH_GLOBAL = "__codexLinuxStatsBarActivePath";
 const TOKEN_USAGE_EVENT = "thread/tokenUsage/updated";
@@ -314,6 +315,7 @@ function codexLinuxStatsBarToolUnionMs(thread, turnId, now) {
   for (const item of Object.values(thread.toolItems || {})) {
     if (!item.completed && item.turnId === turnId && turnId === thread.currentTurnId &&
         scope?.seen && now > item.startedAt) intervals.push([item.startedAt, now]);
+    if (item.estimate && item.turnId === turnId) intervals.push(item.estimate.slice());
   }
   let ms = 0;
   for (const [a, b] of codexLinuxStatsBarMergeIntervals(intervals)) {
@@ -349,6 +351,7 @@ function codexLinuxStatsBarToolSpanMs(thread, turnId, now, startedAt = thread.tu
   for (const item of Object.values(thread.toolItems || {})) {
     if (item.turnId === turnId && !item.completed && now >= item.startedAt)
       intervals.push([item.startedAt, now]);
+    if (item.estimate && item.turnId === turnId) intervals.push(item.estimate.slice());
   }
   const model = (thread.turnModelIntervals?.[turnId] || []).slice();
   const window = thread.modelWindow?.[turnId];
@@ -399,7 +402,9 @@ function codexLinuxStatsBarApplyItem(state, params, now = Date.now()) {
     ? params.turnId : openMatch.length === 1 ? openMatch[0][1].turnId : thread.currentTurnId;
   const key = itemScopeId && typeof item.id === "string" ? itemScopeId + "\n" + item.id : null;
   const observed = key && thread.toolItems[key];
-  if (observed?.completed && observed.timed) return false;
+  // A call timed only by arrival keeps that estimate until host timing lands.
+  const prior = observed?.estimate ?? null;
+  if (observed?.completed && observed.timed && !prior) return false;
   if (["agentMessage", "userMessage", "reasoning", "contextCompaction"].includes(item.type)) return false;
   const serverStart = observed?.serverClock ? observed.startedAt
     : item.startedAtMs;
@@ -422,40 +427,81 @@ function codexLinuxStatsBarApplyItem(state, params, now = Date.now()) {
     const scope = thread.turnStats[itemScopeId] ||= codexLinuxStatsBarEmptyTurnStats();
     scope.calls += 1;
   }
-  if (key) thread.toolItems[key] = { ...observed, turnId: itemScopeId, completed: true, timed: ms !== null };
+  const spanScope = typeof itemScopeId === "string" && itemScopeId ? thread.turnStats?.[itemScopeId] : null;
+  // Kept on the call, not merged into the turn's intervals, so it can be replaced.
+  const estimate = key && observedPair && !serverPair && reportedMs == null &&
+    spanScope && spanScope.retainedToolSpanMs == null ? interval : null;
+  if (key) thread.toolItems[key] = { ...observed, turnId: itemScopeId, completed: true, timed: ms !== null, estimate };
   const keys = Object.keys(thread.toolItems);
   while (keys.length > 2000) {
     const old = keys.shift();
-    if (thread.toolItems[old].completed) delete thread.toolItems[old];
+    const call = thread.toolItems[old];
+    if (!call.completed) continue;
+    if (call.estimate) {
+      codexLinuxStatsBarAddInterval(thread.turnToolIntervals, call.turnId, call.estimate);
+      codexLinuxStatsBarAddInterval(thread.turnToolSpans, call.turnId, call.estimate);
+    }
+    delete thread.toolItems[old];
   }
   if (ms === null) return true;
-  if (interval) {
+  if (interval && !estimate) {
     codexLinuxStatsBarAddInterval(thread.turnToolIntervals, itemScopeId, interval);
   }
-  const spanScope = typeof itemScopeId === "string" && itemScopeId ? thread.turnStats?.[itemScopeId] : null;
   const toolSpan = serverPair ? interval : reportedInterval ?? (observedPair && reportedMs == null ? interval : null);
-  if (spanScope && toolSpan) {
+  if (estimate) {
+    // The union readers take it from the call.
+  } else if (spanScope && toolSpan) {
     if (spanScope.retainedToolSpanMs == null) codexLinuxStatsBarAddInterval(thread.turnToolSpans, itemScopeId, toolSpan);
     else spanScope.retainedToolSpanMs = Math.max(spanScope.retainedToolSpanMs, toolSpan[1] - toolSpan[0]);
   } else {
     const unplaced = spanScope ?? thread;
     unplaced.unplacedToolMs = Math.max(unplaced.unplacedToolMs || 0, ms);
   }
-  thread.toolMs += ms;
-  thread.toolCalls += 1;
+  const addedMs = prior ? ms - (prior[1] - prior[0]) : ms;
+  const addedCalls = prior ? 0 : 1;
+  thread.toolMs += addedMs;
+  thread.toolCalls += addedCalls;
   if (typeof itemScopeId === "string" && itemScopeId &&
       thread.turnStats && thread.turnStats[itemScopeId]) {
-    thread.turnStats[itemScopeId].toolCalls += 1;
-    thread.turnStats[itemScopeId].toolMs += ms;
+    thread.turnStats[itemScopeId].toolCalls += addedCalls;
+    thread.turnStats[itemScopeId].toolMs += addedMs;
   }
   if (typeof itemScopeId === "string" && itemScopeId) {
     if (!thread.turnToolMs || typeof thread.turnToolMs !== "object") thread.turnToolMs = {};
-    thread.turnToolMs[itemScopeId] = (thread.turnToolMs[itemScopeId] || 0) + ms;
+    thread.turnToolMs[itemScopeId] = (thread.turnToolMs[itemScopeId] || 0) + addedMs;
     const tkeys = Object.keys(thread.turnToolMs);
     while (tkeys.length > 50) delete thread.turnToolMs[tkeys.shift()];
   }
   codexLinuxStatsBarFinalizeToks(thread);
   return true;
+}
+
+// Closes calls this renderer saw start, using the host's per-item timings, and
+// corrects calls it could only time by arrival. Only those calls are read, so
+// another thread, a draft or replayed history adds nothing. The host stores
+// timings flat or in hashed groups.
+function codexLinuxStatsBarApplyTimings(state, turn) {
+  const turnId = turn?.turnId;
+  const timings = turn?.itemTimingsById;
+  if (typeof turnId !== "string" || !turnId || !timings || typeof timings !== "object") return null;
+  const threadId = Object.keys(state.threads).find((id) => state.threads[id].turnStats?.[turnId]);
+  if (!threadId) return null;
+  const groups = (timings.format === "grouped" ? Object.values(timings.groups || {}) : [timings])
+    .filter((entries) => entries && typeof entries === "object");
+  let closed = false;
+  for (const [key, call] of Object.entries(state.threads[threadId].toolItems)) {
+    if ((call.completed && !call.estimate) || call.turnId !== turnId) continue;
+    const id = key.slice(turnId.length + 1);
+    const group = groups.find((entries) => Object.hasOwn(entries, id) || Object.hasOwn(entries, ":" + id));
+    const timing = group?.[id] ?? group?.[":" + id];
+    const start = call.serverClock ? call.startedAt : timing?.startedAtMs;
+    const end = timing?.completedAtMs;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
+    // Delivery can lag completion, so never time the call by arrival.
+    closed = codexLinuxStatsBarApplyItem(state, { threadId, turnId, completedAtMs: end,
+      item: { id, type: "dynamicToolCall", startedAtMs: start, durationMs: end - start } }, call.observedAt) || closed;
+  }
+  return closed ? threadId : null;
 }
 
 // Taps `turn/started`. Opens a fresh per-turn scope so the bar tracks the
@@ -566,6 +612,7 @@ function codexLinuxStatsBarHelpersSource() {
     codexLinuxStatsBarUsageSig,
     codexLinuxStatsBarApplyUsage,
     codexLinuxStatsBarApplyItem,
+    codexLinuxStatsBarApplyTimings,
     codexLinuxStatsBarIsTool,
     codexLinuxStatsBarAddInterval,
     codexLinuxStatsBarMergeIntervals,
@@ -878,6 +925,8 @@ function codexLinuxStatsBarRuntimeSource() {
     "if(codexLinuxStatsBarApplyItem(state,params||{})){recordCompletedTurn((typeof params?.threadId==='string'&&params.threadId)?params.threadId:state.activeThreadId);schedule();}}catch(e){}};\n" +
     "globalThis." + ITEM_START_GLOBAL + "=function(params){try{\n" +
     "if(codexLinuxStatsBarApplyItemStart(state,params||{}))schedule();}catch(e){}};\n" +
+    "globalThis." + TIMINGS_GLOBAL + "=function(turn){try{\n" +
+    "var timed=codexLinuxStatsBarApplyTimings(state,turn);if(timed){recordCompletedTurn(timed);schedule();}}catch(e){}};\n" +
     "globalThis." + TURN_GLOBAL + "=function(params){try{\n" +
     "if(codexLinuxStatsBarApplyTurn(state,params||{})){recordCompletedTurn(params?.threadId);ensureBar();schedule();}}catch(e){}};\n" +
     "globalThis." + TURN_START_GLOBAL + "=function(params){try{\n" +
@@ -959,22 +1008,11 @@ function findTapSite(source, event, requiredFields) {
   };
 }
 
-// Newer app-server managers can ignore notifications in follower views before
-// reaching the individual cases. Observe them at the manager entry when that
-// unique upstream seam is present. Older bundles keep the case-based tap.
-function findNotificationEntrySite(source) {
-  const pattern = /\bonNotification\(\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*,[\s\S]{0,140}?\)\s*\{\s*if\(\s*this\.assertActive\(\),\s*null\s*==\s*this\.threadExecution\s*\)\s*throw\s+Error\([^)]*\)\s*;/g;
-  const matches = [...source.matchAll(pattern)];
-  if (matches.length !== 1) return null;
-  const match = matches[0];
-  return { method: match[1], params: match[2], insertAt: match.index + match[0].length };
-}
-
-// The renderer routes notifications through a host manager that can be absent
-// while a composer is already visible. Observe the routed event before that
-// optional lookup so usage is not lost during attachment or follower changes.
+// The renderer routes notifications through an optional host manager. Signed
+// builds keep managers in the app-server host, so that lookup is always null
+// and the bundled manager class never runs. Observe the routed event first.
 function findRendererNotificationSite(source) {
-  const pattern = /function\s+[A-Za-z_$][\w$]*\(\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*if\(!\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\)\(\2\.method\)\)return;/g;
+  const pattern = /function\s+[A-Za-z_$][\w$]*\(\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*if\(!(?:\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\)|[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\2\.method\)\)return;/g;
   const matches = [...source.matchAll(pattern)].filter((match) => {
     const rest = source.slice(match.index + match[0].length, match.index + match[0].length + 1000);
     const notification = match[2].replace(/\$/g, "\\$");
@@ -985,16 +1023,55 @@ function findRendererNotificationSite(source) {
   return { notification: match[2], insertAt: match.index + match[0].length };
 }
 
+// A bundled manager without a recognizable router means the router drifted.
+// Its notification cases are unreachable, so patching them would report
+// success while the bar never receives an event.
 function withNotificationTap(source, site, event, globalName) {
   const renderer = findRendererNotificationSite(source);
-  const entry = findNotificationEntrySite(source);
-  const insertAt = renderer?.insertAt ?? entry?.insertAt ?? site.insertAt;
+  if (!renderer && /\bonNotification\([^)]*\)/.test(source)) return null;
+  const insertAt = renderer?.insertAt ?? site.insertAt;
   const tap = renderer
     ? `if(${renderer.notification}.method===${JSON.stringify(event)})try{globalThis.${globalName}(${renderer.notification}.params)}catch{};`
-    : entry
-    ? `if(${entry.method}===${JSON.stringify(event)})try{globalThis.${globalName}(${entry.params})}catch{};`
     : `try{globalThis.${globalName}(${site.notifExpr}.params)}catch{};`;
   return withStatsBarRuntime(source.slice(0, insertAt) + tap + source.slice(insertAt));
+}
+
+// The host withholds `item/completed` from window notifications. Read the same
+// facts from streams the renderer already receives, without subscribing again:
+// lifecycle events (which omit successful commands), the open transcript's turn
+// details, and the completed turn (which omits tool output).
+const ITEM_TIMING_MARKER = "/*codex-linux-stats-bar-item-timing*/";
+const LIFECYCLE_ANCHOR = /subscribeToLifecycle\(\{type:"notification",key:\{hostId:[\w$]+\},methods:\[[^\]]*"item\/started","item\/completed"\],[^{}]{0,80}listener:\(([\w$]+)(?:,[\w$]+)*\)=>\{/g;
+const COMPLETED_TURN_ANCHOR = /subscribeToCompletedTurn\(\{type:"event",key:\{hostId:[\w$]+\},event:"turn-completed",includeCompletedTurn:!0,listener:\(\{event:[\w$]+,completedTurn:([\w$]+)\}\)=>\{/g;
+const TRANSCRIPT_TURN_ANCHOR = /[\w$]+\.set\([\w$]+\.key\.entityKey,([\w$]+)\),(?=[\w$]+\?\.finalAnswerSample!==\1\.finalAnswerSample)/g;
+
+function applyItemTimingPatch(source) {
+  if (source.includes(ITEM_TIMING_MARKER)) {
+    recordStrategy("stats-bar-item-timing", "already-applied");
+    return source;
+  }
+  // The notification taps carry the runtime. Without it these streams would
+  // call nothing while the report claimed success.
+  if (!source.includes(RUNTIME_MARKER)) {
+    recordStrategy("stats-bar-item-timing", "none");
+    console.warn("WARN: Stats bar runtime is absent - skipping stats bar item timing patch");
+    return source;
+  }
+  const taps = [
+    [LIFECYCLE_ANCHOR, (event) => `${ITEM_TIMING_MARKER}try{if(${event}.method===${JSON.stringify(ITEM_STARTED_EVENT)})` +
+      `globalThis.${ITEM_START_GLOBAL}?.(${event}.params);else if(${event}.method===${JSON.stringify(ITEM_COMPLETED_EVENT)})` +
+      `globalThis.${ITEM_GLOBAL}?.(${event}.params)}catch{};`],
+    [COMPLETED_TURN_ANCHOR, (completed) => `try{globalThis.${TIMINGS_GLOBAL}?.(${completed}.turn)}catch{};`],
+    [TRANSCRIPT_TURN_ANCHOR, (turn) => `globalThis.${TIMINGS_GLOBAL}?.(${turn}),`],
+  ];
+  if (taps.some(([anchor]) => [...source.matchAll(anchor)].length !== 1)) {
+    recordStrategy("stats-bar-item-timing", "none");
+    console.warn("WARN: Could not isolate the item timing streams - skipping stats bar item timing patch");
+    return source;
+  }
+  recordStrategy("stats-bar-item-timing", "upstream");
+  return taps.reduce((text, [anchor, tap]) =>
+    text.replace(anchor, (match, name) => match + tap(name)), source);
 }
 
 function applyUsageTapPatch(source) {
@@ -1009,6 +1086,11 @@ function applyUsageTapPatch(source) {
     return source;
   }
   const patched = withNotificationTap(source, site, TOKEN_USAGE_EVENT, NOTIFY_GLOBAL);
+  if (patched == null) {
+    recordStrategy("stats-bar-usage-tap", "none");
+    console.warn("WARN: Could not isolate the renderer notification router - skipping stats-bar-usage-tap");
+    return source;
+  }
   recordStrategy("stats-bar-usage-tap", "upstream");
   return patched;
 }
@@ -1025,6 +1107,11 @@ function applyItemTapPatch(source) {
     return source;
   }
   const patched = withNotificationTap(source, site, ITEM_COMPLETED_EVENT, ITEM_GLOBAL);
+  if (patched == null) {
+    recordStrategy("stats-bar-tool-time-tap", "none");
+    console.warn("WARN: Could not isolate the renderer notification router - skipping stats-bar-tool-time-tap");
+    return source;
+  }
   recordStrategy("stats-bar-tool-time-tap", "upstream");
   return patched;
 }
@@ -1041,6 +1128,11 @@ function applyItemStartTapPatch(source) {
     return source;
   }
   const patched = withNotificationTap(source, site, ITEM_STARTED_EVENT, ITEM_START_GLOBAL);
+  if (patched == null) {
+    recordStrategy("stats-bar-tool-start-tap", "none");
+    console.warn("WARN: Could not isolate the renderer notification router - skipping stats-bar-tool-start-tap");
+    return source;
+  }
   recordStrategy("stats-bar-tool-start-tap", "upstream");
   return patched;
 }
@@ -1057,6 +1149,11 @@ function applyTurnTapPatch(source) {
     return source;
   }
   const patched = withNotificationTap(source, site, TURN_COMPLETED_EVENT, TURN_GLOBAL);
+  if (patched == null) {
+    recordStrategy("stats-bar-turn-span-tap", "none");
+    console.warn("WARN: Could not isolate the renderer notification router - skipping stats-bar-turn-span-tap");
+    return source;
+  }
   recordStrategy("stats-bar-turn-span-tap", "upstream");
   return patched;
 }
@@ -1073,6 +1170,11 @@ function applyTurnStartTapPatch(source) {
     return source;
   }
   const patched = withNotificationTap(source, site, TURN_STARTED_EVENT, TURN_START_GLOBAL);
+  if (patched == null) {
+    recordStrategy("stats-bar-turn-start-tap", "none");
+    console.warn("WARN: Could not isolate the renderer notification router - skipping stats-bar-turn-start-tap");
+    return source;
+  }
   recordStrategy("stats-bar-turn-start-tap", "upstream");
   return patched;
 }
@@ -1086,12 +1188,14 @@ function notificationDispatchAsset(source) {
 // The desktop shell keeps its active tab's route in a memory history. The
 // browser address does not change when the user opens Dot from another tab.
 const ACTIVE_LOCATION_GETTER = "get location(){return this.active.history.entries[this.active.history.index]}";
-const ACTIVE_HISTORY_PUBLISH = "publish(){this.previous=this.selection,this.selection={active:this.active,roots:this.roots,history:this.active.history},this.listeners.forEach(";
+// publish(next) installs the new active tab before notifying listeners.
+const ACTIVE_HISTORY_PUBLISH =
+  /publish\(([A-Za-z_$][\w$]*)\)\{this\.previous=this\.active,this\.active=\1,(?=this\.listeners\.forEach\()/g;
 const ACTIVE_ROUTE_MARKER = `globalThis.${ACTIVE_PATH_GLOBAL}=()=>`;
 
 function activeRouteAsset(source) {
   return source.includes(ACTIVE_ROUTE_MARKER) ||
-    (source.includes(ACTIVE_LOCATION_GETTER) && source.includes(ACTIVE_HISTORY_PUBLISH));
+    (source.includes(ACTIVE_LOCATION_GETTER) && source.match(ACTIVE_HISTORY_PUBLISH) != null);
 }
 
 function applyActiveRoutePatch(source) {
@@ -1100,15 +1204,16 @@ function applyActiveRoutePatch(source) {
     return source;
   }
   const getter = source.indexOf(ACTIVE_LOCATION_GETTER);
-  const publish = source.indexOf(ACTIVE_HISTORY_PUBLISH);
-  if (getter < 0 || getter !== source.lastIndexOf(ACTIVE_LOCATION_GETTER) ||
-      publish < 0 || publish !== source.lastIndexOf(ACTIVE_HISTORY_PUBLISH)) {
+  const publishes = [...source.matchAll(ACTIVE_HISTORY_PUBLISH)];
+  if (getter < 0 || getter !== source.lastIndexOf(ACTIVE_LOCATION_GETTER) || publishes.length !== 1) {
     recordStrategy("stats-bar-active-route", "none");
     return source;
   }
   const capture = `${ACTIVE_ROUTE_MARKER}this.active.history.entries[this.active.history.index]?.pathname??null`;
   const patchedGetter = `get location(){try{${capture}}catch{}return this.active.history.entries[this.active.history.index]}`;
-  const patchedPublish = `publish(){try{${capture};globalThis.${STATE_GLOBAL}?.ensureBar()}catch{}this.previous=this.selection,this.selection={active:this.active,roots:this.roots,history:this.active.history},this.listeners.forEach(`;
+  // Capture after the assignment so the first read already sees the new tab.
+  const patchedPublish = (_match, next) => `publish(${next}){this.previous=this.active,this.active=${next};` +
+    `try{${capture};globalThis.${STATE_GLOBAL}?.ensureBar()}catch{}`;
   recordStrategy("stats-bar-active-route", "upstream");
   return source.replace(ACTIVE_LOCATION_GETTER, patchedGetter)
     .replace(ACTIVE_HISTORY_PUBLISH, patchedPublish);
@@ -1122,6 +1227,13 @@ const descriptors = [
     assetMatch: activeRouteAsset,
     missingDescription: "desktop memory-history router", skipDescription: "stats bar active-route patch",
     apply: applyActiveRoutePatch,
+  },
+  {
+    id: "stats-bar-item-timing", phase: "webview-asset", order: 20_883,
+    ciPolicy: "optional", pattern: /^\d+\.[^.]+\.js$/,
+    assetMatch: notificationDispatchAsset,
+    missingDescription: "Rspack notification bundle", skipDescription: "stats bar item timing patch",
+    apply: applyItemTimingPatch,
   },
   {
     id: "stats-bar-tool-start-tap", phase: "webview-asset", order: 20_882,
@@ -1181,6 +1293,9 @@ module.exports = {
   ITEM_START_GLOBAL,
   applyActiveRoutePatch,
   applyItemStartTapPatch,
+  applyItemTimingPatch,
+  codexLinuxStatsBarApplyTimings,
+  TIMINGS_GLOBAL,
   codexLinuxStatsBarApplyItemStart,
   codexLinuxStatsBarToolSpanMs,
   codexLinuxStatsBarLiveToks,

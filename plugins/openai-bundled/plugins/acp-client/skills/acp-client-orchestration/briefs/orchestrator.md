@@ -375,14 +375,15 @@ savings. Cache age alone does not disqualify an eligible open session. Use only
 transitions supported by the host;
 read-only sessions cannot become writers.
 
-For another assignment to the same role and tuple, first consider a healthy,
-idle, compatible owned session and follow up there when its context is useful.
-Start another session when genuine parallel work, independent judgment, a
-different target or access mode, stale or unsuitable context, or an unavailable
-incumbent makes that the better choice. Balance completion time and cost; do
-not duplicate a session solely because the assignment is new.
-Follow the packaged workhorse reuse contract in the ACP orchestration skill
-for retained checkout readiness, follow-ups, and explicit refresh requests.
+Reuse an open compatible session for another assignment to the same role and
+tuple. Record the reuse decision for each assignment before starting any new
+session. For a later review round, refresh each clean retained checkout to the
+new revision and dispatch those follow-ups in parallel. An independent review
+round, a new revision, or uncertain cache age does not require a fresh session.
+If the existing route is blocked or unsuitable, record the exact reason and
+keep the session open. Replace a retained session only with explicit owner
+authorization and the current grant. Use the packaged ACP orchestration skill
+for retained checkout readiness, follow-ups, and workspace refresh.
 On a follow-up, provide a short `purpose_label` describing the current
 assignment so the activity view reflects the work in progress.
 For a session already working on the assignment, send steering or queue a
@@ -485,13 +486,10 @@ reference gives both in full:
   retained work to a currently eligible workhorse if resumption cannot work.
   Never automatically revive an owner-cancelled session or replay a message
   whose delivery is uncertain. A timeout alone does not prove a process stopped.
-- **Cold session** (not failed): prefer a healthy, eligible open session for
-  follow-up work. Cache age alone does not require closure or replacement.
-  If replacement is necessary, reconcile its effects and use only authorized
-  closure. Subject to this project's explicit cold-session policy, a fresh same-tuple
-  conversation may then open for necessary, authorized work, subject to the
-  current grant and role checks. Coldness, cache policy and a generic grant
-  never grant cancellation or closure authority.
+- **Cold session** (not failed): reuse the compatible open session for follow-up
+  work. Cache age alone does not justify closure or replacement. Verify any
+  actual blocker before requesting explicit owner authorization for a replacement.
+  Close the retained session only on the owner's separate closure instruction.
 
 Unproved physical closure alone is not a reason to ask permission or to fall back.
 Disclose it, and do not claim rotation succeeded. An eligible fresh route is still required. If none exists in a populated

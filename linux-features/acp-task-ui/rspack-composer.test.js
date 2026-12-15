@@ -12,13 +12,13 @@ const { rendererBridgeSource, applyAcpHostRendererBridgePatch } = require("./hos
 
 const chunk = (id, body) => `export const __rspack_esm_id=${id};export const __rspack_esm_ids=[${id}];export const __webpack_modules__={${body}};`;
 const project = chunk(1, 'P(e,t,n){n.d(t,{sel:()=>p});var i=n("cwd"),r=n("atom"),d=n("state");' +
-  'let p=(0,r.Q8)(d.PR,(e,{selectedProject:t,useScopedProject:n},{get:o,scope:a})=>e.derived$(null,()=>{return{activeLocalProjectCwd:t}},{equals:l()}));' +
+  'let p=r.Q(d.PR,(e,{selectedProject:t,useScopedProject:n},{get:o,scope:a})=>e.derived$(null,()=>{return{activeLocalProjectCwd:t}},{equals:l()}));' +
   'function f(T,t,o){return{localConversationCwd:T?.cwd??t(i.JN,o)}}}');
-const workspaceKind = chunk(8, 'cwd(e,t,n){n.d(t,{EL:()=>k});let k=(0,A.mj)(({summary:s})=>s.workspaceKind)}');
+const workspaceKind = chunk(8, 'cwd(e,t,n){n.d(t,{EL:()=>k});let k=A.mj(({summary:s})=>s.workspaceKind)}');
 const selectorAssets = [{ source: project }, { source: workspaceKind }];
 
-const composer = chunk(2, 'C(e,t,n){n.d(t,{CodexComposerAdapter:()=>Composer});var Q=n("jsx"),C=n("cache"),U=n("hook"),H=n("host");' +
-  'function Composer(e){let n,display,result,cache=(0,C.c)(8),{selectedProject:project}=e,task=e.task,host=(0,U._U)(H.qX,task),' +
+const composer = chunk(2, 'C(e,t,n){n.d(t,{CodexComposerAdapter:()=>Composer});var Q=n("jsx"),C=n("cache"),U=n("hook"),M=n("memo"),H=n("host");' +
+  'function Composer(e){let n,display,result,cache=(0,C.c)(8),{selectedProject:project}=e,task=e.task,host=U.L(M.W(H.qX,task)),' +
   'pair={conversationId:task,hostId:host},cls="class",placement=e.placement,a=e.a,b=e.b,fn=e.fn;' +
   'let{createPendingWorktree:make}=makeWorktree();' +
   'return cache[0]!==fn?(display=(0,Q.jsx)(Content,{prepareLocalSubmit:fn,handleSubmitLocal:fn,onSubmitLocal:fn,after:!0}),cache[0]=fn,cache[1]=display):display=cache[1],' +
@@ -30,8 +30,8 @@ const aliasedComposer = composer.replace('let{createPendingWorktree:', 'let plac
 // Upstream 26.1120 added a `ref` prop to the shared composer root and moved
 // the placement value behind a local alias, so the root element carries one
 // more memo slot than the earlier upstream did.
-const refComposer = chunk(2, 'C(e,t,n){n.d(t,{CodexComposerAdapter:()=>Composer});var Q=n("jsx"),C=n("cache"),U=n("hook"),H=n("host");' +
-  'function Composer(e){let n,display,result,cache=(0,C.c)(9),{selectedProject:project}=e,task=e.task,host=(0,U._U)(H.qX,task),' +
+const refComposer = chunk(2, 'C(e,t,n){n.d(t,{CodexComposerAdapter:()=>Composer});var Q=n("jsx"),C=n("cache"),U=n("hook"),M=n("memo"),H=n("host");' +
+  'function Composer(e){let n,display,result,cache=(0,C.c)(9),{selectedProject:project}=e,task=e.task,host=U.L(M.W(H.qX,task)),' +
   'pair={conversationId:task,hostId:host},cls="class",placement=e.placement,ref=e.ref,a=e.a,b=e.b,fn=e.fn;' +
   'let placementKind=placement.kind;let{createPendingWorktree:make}=makeWorktree();' +
   'return cache[0]!==fn?(display=(0,Q.jsx)(Content,{prepareLocalSubmit:fn,handleSubmitLocal:fn,onSubmitLocal:fn,after:!0}),cache[0]=fn,cache[1]=display):display=cache[1],' +
@@ -52,7 +52,8 @@ for (const [variant, composerSource] of [["direct placement", composer], ["alias
   state.workspaceKind = { one: "project", two: "project" };
   const jsx = { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
   const dependencies = { jsx, cache: { c: () => cache }, host: { qX: ids.host },
-    hook: { _U: (selector, value) => selector === ids.host ? state.host : selector === ids.project
+    memo: { W: (selector, value) => ({ selector, value }) },
+    hook: { L: ({ selector, value }) => selector === ids.host ? state.host : selector === ids.project
       ? { activeLocalProjectCwd: state.selected } : selector === ids.workspaceKind ? state.workspaceKind[value] : state.cwd[value] ?? null },
     P: { sel: ids.project }, cwd: { JN: ids.cwd, EL: ids.workspaceKind } };
   const requireModule = id => dependencies[id];

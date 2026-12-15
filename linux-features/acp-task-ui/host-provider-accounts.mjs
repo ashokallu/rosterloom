@@ -288,6 +288,40 @@ async function readMcodeAccountResponse(request, url, options, signal) {
   return value;
 }
 
+// MiniMax Code reports every Token Plan timestamp as epoch milliseconds (its /usage view subtracts them from
+// Date.now() directly). Accept only that shape: a missing or malformed value stays unknown rather than being
+// guessed from a window length or reinterpreted as seconds. The 2020-2100 range excludes epoch seconds and
+// microseconds while still accepting a reset or expiry that has already passed.
+const MCODE_EPOCH_MS_MIN = Date.UTC(2020, 0, 1);
+const MCODE_EPOCH_MS_MAX = Date.UTC(2100, 0, 1);
+const mcodeEpochMs = (value) => Number.isInteger(value) && value >= MCODE_EPOCH_MS_MIN && value < MCODE_EPOCH_MS_MAX
+  ? new Date(value).toISOString() : null;
+// Commas are accepted only as thousands separators, so a malformed amount stays unknown.
+const mcodeCredits = (value) => {
+  const text = typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+  return /^(?:\d{1,15}|\d{1,3}(?:,\d{3}){1,4})(?:\.\d{1,6})?$/.test(text) ? text.replaceAll(',', '') : null;
+};
+const mcodeField = (value, key) => value?.[key] ?? value?.data?.[key];
+
+// Plan identity, expiry and remaining credits as MiniMax Code's /usage view reads them: the personal workspace
+// entry and the membership response share this shape, with fields at the top level or under `data`.
+export function parseMcodeMembership(value) {
+  if (!value || typeof value !== 'object') return {};
+  const tier = mcodeField(value, 'token_plan_tier');
+  const summary = mcodeField(value, 'op_credit_summary');
+  const rawCredits = summary?.total_remaining_amount ?? mcodeField(value, 'opcredit_balance');
+  const credits = mcodeCredits(rawCredits);
+  const hasPlan = mcodeField(value, 'has_token_plan');
+  const plan = safeLabel(typeof tier === 'string' ? tier.trim() : null);
+  const expiresAt = mcodeEpochMs(mcodeField(value, 'token_plan_expires_at'));
+  return {
+    ...(typeof hasPlan === 'boolean' ? { hasPlan } : {}),
+    ...(plan ? { plan } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(credits ? { credits } : {}),
+  };
+}
+
 function parseMcodeUsage(value) {
   const allowance = Array.isArray(value.model_remains) ? value.model_remains[0] : null;
   if (!allowance) return [];
@@ -300,7 +334,7 @@ function parseMcodeUsage(value) {
     // MiniMax's legacy usage_count denotes remaining allowance.
     const remaining = safePercent(direct) ? direct : Number.isFinite(count) && Number.isFinite(total) && total > 0
       ? 100 * count / total : null;
-    return safePercent(remaining) ? [{ label, usedPercent: 100 - remaining, resetAt: resetDate(allowance[reset]) }] : [];
+    return safePercent(remaining) ? [{ label, usedPercent: 100 - remaining, resetsAt: mcodeEpochMs(allowance[reset]) }] : [];
   });
 }
 
@@ -308,7 +342,7 @@ async function checkMcodeUsage(request, readCredential) {
   try {
     const { key } = await readCredential();
     const signal = AbortSignal.timeout(10_000);
-    const query = (url, options) => readMcodeAccountResponse(request, url, options, signal);
+    const query = (url, options, deadline = signal) => readMcodeAccountResponse(request, url, options, deadline);
     const identity = await query(...mcodeAccountRequest('/v1/api/user/info', key, '0'));
     const user = identity.data?.userInfo ?? identity.data?.user_info ?? identity.userInfo ?? identity.user_info;
     const userId = user?.realUserID ?? user?.real_user_id;
@@ -319,12 +353,33 @@ async function checkMcodeUsage(request, readCredential) {
     const group = personal?.op_group_id ?? personal?.data?.op_group_id;
     if (typeof group !== 'string' || !/^[\w-]{1,128}$/.test(group))
       return { ok: false, error: 'Could not verify the personal MiniMax Code Token Plan for this sign-in.' };
-    const allowance = await query('https://platform.minimax.io/v1/api/openplatform/coding_plan/remains', {
+    // Plan, expiry and credits ride on the personal workspace entry; MiniMax Code then overlays the membership
+    // response for that workspace. A membership failure only leaves those fields unknown, as in the CLI. It runs
+    // beside the quota request on its own shorter deadline, so a stalled lookup cannot use up the quota's time.
+    let membership = parseMcodeMembership(personal);
+    let overlayPending = null;
+    const workspaceId = personal?.workspace_id ?? personal?.data?.workspace_id;
+    if (typeof workspaceId === 'number' && Number.isFinite(workspaceId) && workspaceId >= 0 ||
+        typeof workspaceId === 'string' && /^[\w-]{1,128}$/.test(workspaceId)) {
+      overlayPending = query(
+        ...mcodeAccountRequest('/matrix/api/v1/commerce/get_membership_info', key, userId, { workspace_id: workspaceId }),
+        AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
+      ).then(parseMcodeMembership, () => null); // keep the workspace entry's fields
+    }
+    // The CLI scopes the quota request to the Agent business on its own device platform.
+    const allowance = await query('https://platform.minimax.io/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode', {
       headers: { Accept: 'application/json', Authorization: `Bearer ${key}`, 'X-Group-Id': group },
     });
+    const overlay = await overlayPending;
+    if (overlay) membership = { ...membership, ...overlay,
+      ...(membership.hasPlan === true || overlay.hasPlan === true ? { hasPlan: true } : {}) };
     const limits = parseMcodeUsage(allowance);
-    return limits.length ? { ok: true, json: { limits, checkedAt: new Date().toISOString(), accountScope: 'desktop-cli' } } :
-      { ok: false, error: 'MiniMax Code returned no metered Token Plan limits.' };
+    if (!limits.length) return { ok: false, error: membership.hasPlan === false
+      ? 'This MiniMax Code account has no Token Plan subscription.' : 'MiniMax Code returned no metered Token Plan limits.' };
+    // Each value is a separate unknown: null means the provider did not report it, never an estimate.
+    const { plan = null, expiresAt = null, credits = null } = membership;
+    return { ok: true, json: { limits, account: { plan, expiresAt, credits },
+      checkedAt: new Date().toISOString(), accountScope: 'desktop-cli' } };
   } catch (error) {
     if (error?.code === MCODE_CREDENTIAL_ERRORS.expired)
       return { ok: false, error: 'Refresh the MiniMax Code session, then check again.' };

@@ -7,7 +7,7 @@ const hook = "globalThis.__codexLinuxAcpTurnPicker?.beginNewChatDraft?.(),";
 const assetNeedles = ["onFreshChatDraftCreated:", "startNewConversation:"];
 // Both global and project-scoped New chat use this native navigation helper.
 // Its guard also covers the case where the router declines the navigation.
-const navigation = /\.prepareNavigation\(\(0,[\w$]+\.[\w$]+\)\("\/"\),[\w$]+\);\([\w$]+\|\|null!=[\w$]+\)&&\(\([\w$]+\?\.\(\),(?=[\w$]+\?\.codexAppMode!=null\)\?)/g;
+const navigation = /\.prepareNavigation\([\w$]+\.[\w$]+\("\/"\),[\w$]+\);\([\w$]+\|\|null!=[\w$]+\)&&\(\([\w$]+\?\.\(\),(?=[\w$]+\?\.codexAppMode!=null\)\?)/g;
 
 function navigationMatches(source) {
   return [...source.matchAll(navigation)].filter(({ index }) =>

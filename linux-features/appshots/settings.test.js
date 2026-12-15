@@ -8,10 +8,11 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { createAppshotSettings } = require("./settings-ui.js");
 const { patchAppshotSettingsAssets } = require("./settings-patch.js");
+const { applyLinuxAppshotResumeSettingsPatch } = require("./patch.js");
 
 function chunks() {
   return {
-    route: 'var __webpack_modules__={Ui(e,t,n){var r=n("react"),j=n("jsx");function C(){(0,r.useState)(0);return(0,j.jsx)("span",{})}},Settings(e,t,n){var l=n("lazy");let c={appshots:(0,l.e)(async()=>()=>null),appearance:null};globalThis.route=c.appshots;/* settings.section.appshots */}};',
+    route: 'var __webpack_modules__={Ui(e,t,n){var r=n("react"),j=n("jsx");function C(){(0,r.useState)(0);return(0,j.jsx)("span",{})}},Settings(e,t,n){var l=n("lazy");let c={appshots:l.e(async()=>()=>null),appearance:null};globalThis.route=c.appshots;/* settings.section.appshots */}};',
     service: 'var __webpack_modules__={Svc(e,t,n){var a=n("service");let l=["appshot-hotkey-state"],u={queryFn:async()=>{let e=a.appServices.appshot;return e==null?{supported:false,configuredHotkey:null}:e.getState()}}}};',
   };
 }
@@ -121,4 +122,48 @@ test("Appshots does not claim a shortcut change when the host omits its resultin
   await new Promise(resolve => setImmediate(resolve)); tree = ui.render();
   assert.equal(find(tree, "p", "Could not confirm the shortcut change.").props.role, "status");
   assert.equal(find(tree, "input").props.value, "Ctrl+Shift+A");
+});
+
+test("the Appshots service routes only GNOME resume bindings to the extension", async () => {
+  const source = 'class Facade{constructor(e){this.hotkeysService=e}getState(){return this.hotkeysService.getState()}' +
+    'setHotkey(e){return this.hotkeysService.setHotkey(e,"chat")}}';
+  const patched = applyLinuxAppshotResumeSettingsPatch(source);
+  assert.notEqual(patched, source);
+  assert.equal(applyLinuxAppshotResumeSettingsPatch(patched), patched);
+  const run = (platform, reply) => {
+    const gdbus = [], hotkeys = [];
+    const context = vm.createContext({
+      process: { platform },
+      require: () => ({ execFile: (_command, args, _options, done) => { gdbus.push(args.slice(7)); done(null, reply, ""); } }),
+      service: { getState: () => ({ supported: true }), setHotkey: (...args) => { hotkeys.push(args); return "upstream"; } },
+    });
+    vm.runInContext(`${patched};globalThis.facade=new Facade(service);`, context);
+    return { facade: context.facade, gdbus, hotkeys };
+  };
+  const linux = run("linux", "('Super+F9', true, '')\n");
+  assert.deepEqual(JSON.parse(JSON.stringify(await linux.facade.getState())), {
+    supported: true, resumeShortcut: { configuredHotkey: "Super+F9", isActive: true }, resumeShortcutError: "",
+  });
+  assert.equal((await linux.facade.setHotkey("codex-gnome-resume:Super+F9")).success, true);
+  assert.equal(linux.facade.setHotkey("Ctrl+Shift+A"), "upstream");
+  assert.equal(linux.facade.setHotkey(null), "upstream");
+  assert.deepEqual(linux.hotkeys, [["Ctrl+Shift+A", "chat"], [null, "chat"]]);
+  assert.equal(linux.gdbus.length, 2);
+  const invalid = await linux.facade.setHotkey("codex-gnome-resume:$(id)");
+  assert.equal(invalid.success, false);
+  assert.equal(linux.gdbus.length, 2);
+
+  const mac = run("darwin", "");
+  assert.deepEqual(await mac.facade.getState(), { supported: true });
+  assert.equal(mac.facade.setHotkey("codex-gnome-resume:Super+F9"), "upstream");
+  assert.equal(mac.gdbus.length, 0);
+});
+
+test("an unknown or repeated Appshots settings service is left alone", t => {
+  t.mock.method(console, "warn", () => {});
+  const method = 'getState(){return this.hotkeysService.getState()}setHotkey(e){return this.hotkeysService.setHotkey(e,"chat")}';
+  for (const source of [
+    `class A{${method}}class B{${method}}`,
+    `class A{${method.replace('"chat"', '"other"')}}`,
+  ]) assert.equal(applyLinuxAppshotResumeSettingsPatch(source), source);
 });

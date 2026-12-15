@@ -7,7 +7,7 @@ import os from "node:os";
 import { fork } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomBytes } from "node:crypto";
-import { resolveToolLayout } from "./tool-layout.mjs";
+import { INSTALLED_FEATURE_PATH, resolveToolLayout } from "./tool-layout.mjs";
 import { CATALOG_AGENT_KINDS, catalogAgent, catalogEnvelope } from "./council-catalog-worker.mjs";
 
 export const CATALOG_BASENAME = "model-catalog.jsonc";
@@ -278,14 +278,14 @@ function agentStatesWithNoneEnabled(file) {
   } finally { fs.closeSync(fd); }
 }
 
-function describeProgress(event) {
+function describeProgress(event, settingsName) {
   const known = kind => CATALOG_AGENT_KINDS.includes(kind);
   const list = kinds => Array.isArray(kinds) && kinds.every(known) ? kinds.join(", ") || "none" : null;
   if (event?.phase === "plan") {
     const enabled = list(event.enabled), paused = list(event.paused), disabled = list(event.disabled);
     if (enabled === null || paused === null || disabled === null) return "";
     return `Enabled (will check): ${enabled}\nPaused (not checked): ${paused}\nDisabled or omitted (not checked): ${disabled}\n` +
-      (event.enabled.length ? "" : "No agents are enabled. Edit agents.json or run council-agents to detect installations.\n");
+      (event.enabled.length ? "" : `No agents are enabled. Edit ${settingsName} or run council-agents to detect installations.\n`);
   }
   if (event?.phase === "waiting") {
     const kinds = list(event.kinds);
@@ -301,13 +301,35 @@ function describeProgress(event) {
   return "";
 }
 
+const shellQuote = value => `'${value.replaceAll("'", `'\\''`)}'`;
+
+// Commands for the tools this run resolved. The initializer ships with the app's
+// skill, not with the ACP core, and neither command is assumed to be on PATH.
+function councilCommands({ featureDir, coreDir }) {
+  const suffix = path.join(path.sep, INSTALLED_FEATURE_PATH);
+  const appRoot = featureDir.endsWith(suffix) ? featureDir.slice(0, -suffix.length) : null;
+  const init = appRoot === null
+    ? `node ${shellQuote(fileURLToPath(new URL("./council-config.mjs", import.meta.url)))} --init`
+    : `${shellQuote(path.join(appRoot, "resources/cua_node/bin/node"))} ${shellQuote(path.join(appRoot,
+      "resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-config.mjs"))} --init`;
+  const launcher = path.join(coreDir, "codex-desktop-acp");
+  const acp = fs.existsSync(launcher) ? shellQuote(launcher) : `node ${shellQuote(`${launcher}.mjs`)}`;
+  return { init, acp };
+}
+
 export async function runCouncilCatalogCli(argv = process.argv.slice(2)) {
+  const layout = resolveToolLayout(import.meta.url, argv, { preferInstalled: true });
   if (argv.includes("--help") || argv.includes("-h")) {
+    const { init, acp } = councilCommands(layout);
     process.stdout.write("usage: codex-desktop-acp council-catalog [--project-root <directory>] [--timeout-ms <1000..600000>] [--feature-dir <directory>] [--core-dir <directory>]\n");
-    process.stdout.write("Checks only agents enabled in the project council's agents.json and reports the selection and discovery progress.\n");
+    process.stdout.write("Checks only agents enabled in the project council's agents.json and reports the selection and discovery progress.\n"
+      + "That file is .codex-council/config/agents.json, or .codex-council/agents.json in a flat council.\n"
+      + `Start a council:     ${init} <project-root>\n`
+      + `Refresh its guides:  ${init} <project-root> --refresh-docs --refresh-briefs\n`
+      + `Select agents:       ${acp} council-agents --project-root <project-root>\n`
+      + `Refresh the catalog: ${acp} council-catalog --project-root <project-root>\n`);
     return;
   }
-  const layout = resolveToolLayout(import.meta.url, argv, { preferInstalled: true });
   // The host router binds adapters to featureDir/acp; it has no independent
   // core-directory override. Do not silently ignore an explicit different one.
   if (argv.includes("--core-dir") && layout.coreDir !== path.join(layout.featureDir, "acp")) {
@@ -322,22 +344,31 @@ export async function runCouncilCatalogCli(argv = process.argv.slice(2)) {
     else throw new Error(`unknown or incomplete option: ${arg}`);
   }
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600000) throw new Error("timeout-ms must be 1000..600000");
+  const requested = path.resolve(projectRoot);
+  if (fs.statSync(requested, { throwIfNoEntry: false })?.isDirectory()
+      && !fs.lstatSync(path.join(requested, ".codex-council"), { throwIfNoEntry: false })) {
+    throw new Error(`initialize .codex-council before refreshing its catalog: ${councilCommands(layout).init} ${shellQuote(requested)}`);
+  }
   projectRoot = path.dirname(catalogDestination(projectRoot)); // Reject unsafe destinations before discovery.
   const settings = await agentSettingsPath(path.join(projectRoot, ".codex-council"), layout.featureDir);
+  const settingsName = path.relative(projectRoot, settings);
   regularOrMissing(settings);
-  if (!fs.existsSync(settings)) throw new Error("council-catalog needs .codex-council/agents.json to select agents; ordinary ACP use does not");
+  if (!fs.existsSync(settings)) {
+    throw new Error(`council-catalog needs ${settingsName} to select agents; ordinary ACP use does not. `
+      + `Create it with: ${councilCommands(layout).acp} council-agents --project-root ${shellQuote(projectRoot)}`);
+  }
   process.stdout.write(`Reading project agent settings: ${settings}\n`);
   const idle = agentStatesWithNoneEnabled(settings);
   let catalog;
   if (idle) {
     const withState = state => CATALOG_AGENT_KINDS.filter(kind => idle[kind] === state);
     process.stdout.write(describeProgress({ phase: "plan", enabled: [], paused: withState("paused"),
-      disabled: withState("disabled") }));
+      disabled: withState("disabled") }, settingsName));
     catalog = catalogEnvelope(withState("paused").map(kind =>
       catalogAgent({ kind, status: "paused" }, "paused")), new Date());
   } else {
     catalog = await runCatalogWorker({ featureDir: layout.featureDir, projectRoot, timeoutMs,
-      onProgress: event => process.stdout.write(describeProgress(event)) });
+      onProgress: event => process.stdout.write(describeProgress(event, settingsName)) });
   }
   const previous = readPreviousCatalog(projectRoot);
   const destination = publishCatalog(projectRoot, catalog);

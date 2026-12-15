@@ -342,14 +342,17 @@ function activityExecutionPatches(source, patched) {
   const one = (pattern, label) => chunkSupport.uniqueMatch(source, pattern, label, feature);
   const exported = one(/r\.d\(t,\{executeDynamicToolCallRequest:\(\)=>(?<name>[\w$]+)(?:,codexLinuxEnsureThreadPoller:\(\)=>codexLinuxEnsureThreadPoller)?\}\);/gu,
     "native dispatcher export").groups.name;
+  if (count(source, `async function ${exported}({scope:e,params:`) !== 1) {
+    throw chunkSupport.nativeChunkError(feature, "native dispatcher export and signature disagree");
+  }
   const map = one(/function codexLinuxNativeWaitThreads\(\{scope:e,\.\.\.t\}\)\{return\(function\(e\)\{let t=(?<name>[\w$]+)\.get\(e\.node\);/gu,
     "native poller map").groups.name;
   const activity = one(/getCachedThreadActivity\((?<host>[\w$]+),(?<thread>[\w$]+)\)\{let (?<key>[\w$]+)=JSON\.stringify\(\[\k<host>,\k<thread>\]\),(?<state>[\w$]+)=this\.threadPollStates\.get\(\k<key>\);if\(null==\k<state>\)return null;let (?<manager>[\w$]+)=\k<state>\.manager\.deref\(\);return null!=\k<manager>&&this\.hosts\.getManagers\(\)\.includes\(\k<manager>\)\?\k<state>\.projection:\(this\.threadPollStates\.delete\(\k<key>\),null\)\}/gu,
     "native cached activity accessor")[0];
-  const formatter = one(/activityComplete\?[\w$]+:\(0,(?<project>[\w$]+\.[\w$]+)\)\(d\.id,t\.items,\{formatAssistantText:(?<format>[\w$]+)\}\);[\w$]+=\{\.\.\.[\w$]+,latestTurn:d,latestAssistantMessage:/gu,
+  const formatter = one(/activityComplete\?[\w$]+:(?<project>[\w$]+\.[\w$]+)\(d\.id,t\.items,\{formatAssistantText:(?<format>[\w$]+)\}\);[\w$]+=\{\.\.\.[\w$]+,latestTurn:d,latestAssistantMessage:/gu,
     "native activity projection").groups;
   const notification = one(patched
-    ? /if\("turn\/completed"===(?<method>[\w$]+)\.method\)\{let (?<projTurn>[\w$]+)=(?<state>[\w$]+)\?\.projection\.latestTurn,\{turn:(?<turn>[\w$]+)\}=\k<method>\.params;if\(null!=\k<projTurn>&&(?<guard>[\w$]+)\(\k<projTurn>,\k<turn>\)\)return;(?<store>[\w$]+)=\k<turn>;if\(\k<turn>\.status==="completed"&&\(0,(?<project>[\w$]+\.[\w$]+)\)\(\k<turn>\.id,\k<turn>\.items,\{formatAssistantText:(?<format>[\w$]+)\}\)\.latestAssistantMessage==null\)\{(?<refresh>[\w$]+)\(\);return\}(?<notify>[\w$]+)\(\{reason:"turnCompleted",turnId:\k<turn>\.id\}\);return\}/gu
+    ? /if\("turn\/completed"===(?<method>[\w$]+)\.method\)\{let (?<projTurn>[\w$]+)=(?<state>[\w$]+)\?\.projection\.latestTurn,\{turn:(?<turn>[\w$]+)\}=\k<method>\.params;if\(null!=\k<projTurn>&&(?<guard>[\w$]+)\(\k<projTurn>,\k<turn>\)\)return;(?<store>[\w$]+)=\k<turn>;if\(\k<turn>\.status==="completed"&&(?<project>[\w$]+\.[\w$]+)\(\k<turn>\.id,\k<turn>\.items,\{formatAssistantText:(?<format>[\w$]+)\}\)\.latestAssistantMessage==null\)\{(?<refresh>[\w$]+)\(\);return\}(?<notify>[\w$]+)\(\{reason:"turnCompleted",turnId:\k<turn>\.id\}\);return\}/gu
     : /if\("turn\/completed"===(?<method>[\w$]+)\.method\)\{let (?<projTurn>[\w$]+)=(?<state>[\w$]+)\?\.projection\.latestTurn,\{turn:(?<turn>[\w$]+)\}=\k<method>\.params;if\(null!=\k<projTurn>&&(?<guard>[\w$]+)\(\k<projTurn>,\k<turn>\)\)return;(?<store>[\w$]+)=\k<turn>,(?<notify>[\w$]+)\(\{reason:"turnCompleted",turnId:\k<turn>\.id\}\);return\}/gu,
   "native activity completion notification");
   const refresh = one(/"idle"===[\w$]+\.params\.status\.type&&(?<refresh>[\w$]+)\(\)\}/gu,
@@ -369,7 +372,7 @@ function activityExecutionPatches(source, patched) {
     [dispatcher, dispatcher.replace("});", ",codexLinuxEnsureThreadPoller:()=>codexLinuxEnsureThreadPoller});")],
     [activity, "getCachedThreadPollProjection(hostId,threadId){return this.getCachedThreadActivity(hostId,threadId)}" + activity],
     [`if("turn/completed"===${method}.method){let ${projTurn}=${state}?.projection.latestTurn,{turn:${turn}}=${method}.params;if(null!=${projTurn}&&${guard}(${projTurn},${turn}))return;${store}=${turn},${notify}({reason:"turnCompleted",turnId:${turn}.id});return}`,
-      `if("turn/completed"===${method}.method){let ${projTurn}=${state}?.projection.latestTurn,{turn:${turn}}=${method}.params;if(null!=${projTurn}&&${guard}(${projTurn},${turn}))return;${store}=${turn};if(${turn}.status==="completed"&&(0,${formatter.project})(${turn}.id,${turn}.items,{formatAssistantText:${formatter.format}}).latestAssistantMessage==null){${refresh}();return}${notify}({reason:"turnCompleted",turnId:${turn}.id});return}`],
+      `if("turn/completed"===${method}.method){let ${projTurn}=${state}?.projection.latestTurn,{turn:${turn}}=${method}.params;if(null!=${projTurn}&&${guard}(${projTurn},${turn}))return;${store}=${turn};if(${turn}.status==="completed"&&${formatter.project}(${turn}.id,${turn}.items,{formatAssistantText:${formatter.format}}).latestAssistantMessage==null){${refresh}();return}${notify}({reason:"turnCompleted",turnId:${turn}.id});return}`],
     [`${terminalGuard}||t&&${terminal}(e)?null:{reason:"turnCompleted",turnId:e.latestTurn.id}`,
       `${resultGuard}||t&&${terminal}(e)?null:{reason:"turnCompleted",turnId:e.latestTurn.id}`],
     [poller, `${map}.set(e.node,t),globalThis.codexLinuxRegisterThreadPoller?.(t)}return(globalThis.codexLinuxRegisterThreadPoller?.(t),t)}`],
@@ -414,9 +417,9 @@ function buildRspackCompletionPatch(chunks) {
   const runtime = rspackDispatchRuntime();
 
   let initial = chunks.initial.source;
-  const attemptMatch = [...initial.matchAll(/(?<flag>[\w$]+)=!0;let (?<host>[\w$]+)=\(0,[\w$]+\.V\)\(e,t\),(?<context>[\w$]+)=\(0,[\w$]+\.[\w$]+\)\([\w$]+,await \k<host>\.getFollowUpContext\(n,!0\),!1\);/gu)];
-  const startMatch = [...initial.matchAll(/if\(0===(?<message>[\w$]+)\.prompt\.trim\(\)\.length\)throw Error\("Cannot send an empty follow-up message\."\);let (?<tracker>[\w$]+)=\(0,[\w$]+\.Ax\)\(e\),(?<flag2>[\w$]+)=!1,(?<result>[\w$]+)=null;try\{/gu)];
-  const sendMatch = [...initial.matchAll(/(?<result2>[\w$]+)=await (?<host2>[\w$]+)\.sendFollowUpMessage\(n,\{\.\.\.(?<message2>[\w$]+),useUserMessageAdmission:\(0,[\w$]+\.S\)\(e,t\),writingBlockContextPrepared:null!=(?<context2>[\w$]+),additionalContext:\(0,[\w$]+\.I\)\(n,\k<context2>\?\.writingBlocks,\k<message2>\.additionalContext\)\}\),(?<tracker2>[\w$]+)\.trackMessageEvent/gu)];
+  const attemptMatch = [...initial.matchAll(/(?<flag>[\w$]+)=!0;let (?<host>[\w$]+)=[\w$]+\.[\w$]+\(e,t\),(?<context>[\w$]+)=[\w$]+\.[\w$]+\([\w$]+,await \k<host>\.getFollowUpContext\(n,!0\),!1\);/gu)];
+  const startMatch = [...initial.matchAll(/if\(0===(?<message>[\w$]+)\.prompt\.trim\(\)\.length\)throw Error\("Cannot send an empty follow-up message\."\);let (?<tracker>[\w$]+)=[\w$]+\.[\w$]+\(e\),(?<flag2>[\w$]+)=!1,(?<result>[\w$]+)=null;try\{/gu)];
+  const sendMatch = [...initial.matchAll(/(?<result2>[\w$]+)=await (?<host2>[\w$]+)\.sendFollowUpMessage\(n,\{\.\.\.(?<message2>[\w$]+),useUserMessageAdmission:[\w$]+\.[\w$]+\(e,t\),writingBlockContextPrepared:null!=(?<context2>[\w$]+),additionalContext:[\w$]+\.[\w$]+\(n,\k<context2>\?\.writingBlocks,\k<message2>\.additionalContext\)\}\),(?<tracker2>[\w$]+)\.trackMessageEvent/gu)];
   const failureMatch = [...initial.matchAll(/throw (?<flag3>[\w$]+)&&(?<tracker3>[\w$]+)\.trackMessageEvent\(t,[\w$]+\.CodexRemoteSshMessageResult\.CODEX_REMOTE_SSH_MESSAGE_RESULT_FAILED,"steer",\{threadId:n,turnId:(?<result3>[\w$]+)\}\),e/gu)];
   if (attemptMatch.length !== 1 || startMatch.length !== 1 || sendMatch.length !== 1 || failureMatch.length !== 1) {
     throw chunkSupport.nativeChunkError(SPLIT_FEATURE, "follow-up context owner is missing or ambiguous");

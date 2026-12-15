@@ -9,8 +9,8 @@ function applyNativeSettingsAvailabilityPatch(source) {
     recordStrategy("ui-availability", "none");
     throw new Error("Retired synthetic Linux Settings contract");
   }
-  // rspack/SWC shape: `let f=(0,O.H)(e),{platform:x}=(0,q.V)(),y=`.
-  const hookCall = String.raw`\(0,[\w$]+\.[\w$]+\)`;
+  // rspack/SWC shape: `let f=O.H(e),{platform:x}=q.V(),y=`.
+  const hookCall = String.raw`[\w$]+\.[\w$]+`;
   const marker = /"linux"===[\w$]+&&\([\w$]+=\{\.\.\.[\w$]+,available:/g;
   const pattern = new RegExp(
     String.raw`let (?<availability>[\w$]+)=(?<hook>${hookCall})\((?<args>[^)]*)\),\{platform:(?<platform>[\w$]+)\}=(?<platformHook>${hookCall})\(\)` +
@@ -47,7 +47,7 @@ const NATIVE_SETTINGS_VISIBILITY_NEEDLES = ['"built by openai"', '"chatgpt offic
 
 function nativeSettingsVisibilityState(source) {
   const marker = NATIVE_SETTINGS_VISIBILITY_MARKER;
-  const pattern = /(?<prefix>function [\w$]+|[\w$]+:function)\((?<plugins>[\w$]+),(?<hidden>[\w$]+),(?<restrictedMode>[\w$]+)\)\{(?:if\(0===\k<hidden>\.length&&!\k<restrictedMode>\)return \k<plugins>;|(?<patched>\/\* linux-native-settings-component \*\/))let (?<set>[\w$]+)=new Set\(\k<hidden>\);return \k<plugins>\.filter\((?<entry>[\w$]+)=>(?<exclusion>!\("openai-bundled"===\k<entry>\.marketplaceName&&"computer-use"===\k<entry>\.plugin\.name\)&&)?\(!\k<restrictedMode>\|\|!(?<restricted>\(0,[\w$]+\.[\w$]+\))\(\k<entry>\.plugin\.id\)\)&&!\k<set>\.has\(\k<entry>\.plugin\.id\)\)\}/g;
+  const pattern = /(?<prefix>function [\w$]+|[\w$]+:function)\((?<plugins>[\w$]+),(?<hidden>[\w$]+),(?<restrictedMode>[\w$]+)\)\{(?:if\(0===\k<hidden>\.length&&!\k<restrictedMode>\)return \k<plugins>;|(?<patched>\/\* linux-native-settings-component \*\/))let (?<set>[\w$]+)=new Set\(\k<hidden>\);return \k<plugins>\.filter\((?<entry>[\w$]+)=>(?<exclusion>!\("openai-bundled"===\k<entry>\.marketplaceName&&"computer-use"===\k<entry>\.plugin\.name\)&&)?\(!\k<restrictedMode>\|\|!(?<restricted>[\w$]+\.[\w$]+)\(\k<entry>\.plugin\.id\)\)&&!\k<set>\.has\(\k<entry>\.plugin\.id\)\)\}/g;
   const matches = [...source.matchAll(pattern)];
   const markerCount = source.split(marker).length - 1;
   const patchedCount = matches.filter((match) => match.groups.patched != null).length;

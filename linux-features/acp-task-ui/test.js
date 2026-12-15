@@ -8521,6 +8521,35 @@ test("native ACP optics join the current spread activity registry once", () => {
   assert.equal(applyAcpNativeToolOpticsSource(patched), patched);
 });
 
+test("native ACP optics keep an inline entry beside the spreads and refuse an unproved registry", () => {
+  const source = entries => "var W,An,rr,lr;function Pn(){W=A(),An=p({destinationHostId:O().min(1).optional()})}" +
+    "function nativeRow(){return(0,W.jsx)(`div`,{})}function ir(){rr=[{namespace:w,render:tr,renderAgentActivityIcon:er,tool:kt}]}" +
+    "function Z(e){return lr.find(t=>t.namespace===e.namespace&&t.tool===e.tool)}" +
+    `function Q(){lr=[${entries}]}`;
+  const inline = "{namespace:w,render:e=>({a:[e]}),tool:kt}";
+  const patched = applyAcpNativeToolOpticsSource(source(`...Qn,${inline},...rr`));
+  assert.ok(patched.includes(`lr=[...Qn,${inline},...rr,{namespace:w,render:codexLinuxAcpNativeToolOptics`));
+  assertParses(patched, "mixed activity registry patched asset");
+  assert.equal(applyAcpNativeToolOpticsSource(patched), patched);
+  for (const entries of [
+    "...Qn,{namespace:w,render:tr},...rr", "...Qn,{render:tr,tool:kt},...rr",
+    "...Qn,load(),...rr", `...Qn,${inline}`,
+    // Nested metadata, a string or a second key is not the entry's own identity.
+    "...Qn,{render:tr,meta:{namespace:w,tool:kt}},...rr",
+    "...Qn,{namespace:w,render:tr,meta:{tool:kt}},...rr",
+    "...Qn,{render:()=>({a:1,namespace:w}),tool:kt},...rr",
+    "...Qn,{title:\"x,namespace:w\",render:tr,tool:kt},...rr",
+    "...Qn,{namespace:w,namespace:u,render:tr,tool:kt},...rr",
+    `...Qn,${inline},...rr];lr=[...Qn,${inline},...rr`,
+  ]) assert.equal(applyAcpNativeToolOpticsSource(source(entries)), source(entries));
+  // The same array text on an unrelated name or property is never the one edited.
+  for (const decoy of ["obj.lr=[...Qn,...rr]", "var xlr=[...Qn,...rr]"]) {
+    const decoyed = applyAcpNativeToolOpticsSource(`${decoy};${source("...Qn,...rr")}`);
+    assert.ok(decoyed.startsWith(`${decoy};`), decoy);
+    assert.ok(decoyed.includes("function Q(){lr=[...Qn,...rr,{namespace:w,render:codexLinuxAcpNativeToolOptics"), decoy);
+  }
+});
+
 test("rspack ACP optics use the current activity registry and JSX runtime", () => {
   const source = 'var a=n("jsx"),s=n("names");let X=[],P=[s.PD,null].map(e=>({namespace:e,render:render,tool:"native"}));' +
     'function nativeRow(){return(0,a.jsx)("div",{})}let es=[...X,...P];' +

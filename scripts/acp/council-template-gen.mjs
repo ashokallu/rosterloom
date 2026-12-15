@@ -157,6 +157,7 @@ export function renderPortableBriefs({ repository = repo } = {}) {
   const briefs = {
     "references/parallel-dispatch.md": readFileSync(join(repository,"plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/parallel-dispatch.md"),"utf8")
       .replace("[the skill entry](../SKILL.md#direct-acp-calls)", "the ACP orchestration skill's Direct ACP calls section")
+      .replace("[Choose reasoning effort for the task](../SKILL.md#choose-reasoning-effort-for-the-task)", "the ACP orchestration skill's Choose reasoning effort for the task section")
       .replace("(outage-recovery.md)","(../orchestrator.md#standing-acp-error-recovery)"),
     "references/workhorse-recovery.md": portableRecovery(readFileSync(join(repository,"plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/workhorse-recovery.md"),"utf8"))
       .replace("(outage-recovery.md)","(../orchestrator.md#standing-acp-error-recovery)")

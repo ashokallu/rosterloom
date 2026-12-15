@@ -94,6 +94,15 @@ test("refresh patch is idempotent and records a single marker", () => {
   assert.equal(matchesMenuRefreshAnchors(once), true);
 });
 
+test("the retainable refresh keeps minified names that end in a dollar sign", () => {
+  const pass = "j=(e,t)=>{if(e.signal.aborted)return[];let r=J?J():Q$??[];if(u.y(r)){if(void 0!==t&&t)return Promise.resolve(r).then(a=>ev(a,e));" +
+    "let n=!eg$&&null!=Q$&&Q$.length>0?Q$:void 0;" + refreshPass.slice(refreshPass.indexOf("ev(S("));
+  const source = `${fixturePrefix}${pass}let eV=j;${refreshX}}`;
+  const patched = applyMenuRefreshKeepsItemsPatch(source);
+  assert.equal(patched.split("eV(e,n||(!eg$&&null!=Q$&&Q$.length>0&&em?.__codexLinuxKeepMenuItems===!0))").length - 1, 2);
+  assert.equal(applyMenuRefreshKeepsItemsPatch(patched), patched);
+});
+
 test("refresh patch declines missing, duplicated, or single-call anchors", () => {
   assert.equal(applyMenuRefreshKeepsItemsPatch(refreshPass), refreshPass, "no refresh call");
   const duplicatedHead = refreshFixture + refreshPass;

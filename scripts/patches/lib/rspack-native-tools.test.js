@@ -25,7 +25,7 @@ const execution = chunk(5,
   'D(e,t,n){n.d(t,{executeDynamicToolCallRequest:()=>dispatch});var v=n("T"),req=n("Req"),i=n("normalize");let allowed=new Set([v.id]);' +
   'async function dispatch({scope:s,params:p,hostId:h,queryClient:j,signal:signal,transport:z,callerSource:c="codex"},{onToolResult:o}){' +
   'let result,{threadId:thread}=p,tool=p.tool;if(!allowed.has(tool))return "unavailable";' +
-  'switch(tool){case v.id:{let x=(0,i.f)(thread);result=await Promise.resolve("terminal");break}default:result="unknown"}return result}}');
+  'switch(tool){case v.id:{let x=i.f(thread);result=await Promise.resolve("terminal");break}default:result="unknown"}return result}}');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-native-registry-test-"));
@@ -238,10 +238,10 @@ for (const [label, rewrite] of [
 
 const directWrapper = "async function({isCancelled:r},i){return await i()}";
 const telemetryWrapper = 'async function({scope:e,hostId:t,tool:n,isCancelled:r},i){if(null==n)return i(()=>{});' +
-  'let a={tool:n,artifact_backing:"pages"},s=performance.now(),o="not_completed",l=!1,u=(0,m.h)(t);' +
-  '(0,m.q)(e,u,"codex_artifacts","tool_call_started",a);' +
+  'let a={tool:n,artifact_backing:"pages"},s=performance.now(),o="not_completed",l=!1,u=m.h(t);' +
+  'm.q(e,u,"codex_artifacts","tool_call_started",a);' +
   'try{let v=await i(e=>{o=e.success?"succeeded":"failed"},u);return l=null!=v,v}catch(e){throw o="failed",e}' +
-  'finally{try{!l&&await r()&&(o="canceled")}catch{}(0,m.q)(e,u,"codex_artifacts","tool_call_result",{...a,outcome:o})}}';
+  'finally{try{!l&&await r()&&(o="canceled")}catch{}m.q(e,u,"codex_artifacts","tool_call_result",{...a,outcome:o})}}';
 const withTelemetry = (from, to) => ({ source }) => {
   const wrapper = from ? replaceOnce(telemetryWrapper, from, to) : telemetryWrapper;
   return replaceOnce(source, directWrapper, wrapper);

@@ -282,8 +282,10 @@ enabled explicitly.
 The current official package redesigned the composer picker: its webview no
 longer contains the `composer-model-picker-menu-view-v1`/`-v2` simple and
 advanced view state or the Power slider's `includeUltraInSlider` effort list
-that this tweak rewrites. When enabled it therefore warns and leaves the
-upstream picker unchanged until it is ported to the new picker.
+that this tweak rewrites. Leave it disabled until it is ported to the new
+picker: an explicit `enabled: true` matches none of its three patches, so the
+build stops at enabled-feature patch enforcement. An omitted setting uses the
+disabled default and builds normally.
 
 Config keys:
 

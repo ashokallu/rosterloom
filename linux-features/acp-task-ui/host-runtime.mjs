@@ -124,8 +124,8 @@ export async function boundedTrustedHostRouteRefresh(refresh, deadlineMs, onTime
     const result = await Promise.race([
       Promise.resolve().then(refresh),
       new Promise(resolve => {
-        timer = setTimeout(() => { timedOut = true; resolve({ ok: false, reason: 'trusted-host runtime check did not settle' }); },
-          deadlineMs);
+        timer = setTimeout(() => { timedOut = true; resolve({ ok: false, timedOut: true,
+          reason: 'trusted-host runtime check did not settle' }); }, deadlineMs);
         timer.unref?.();
       }),
     ]);
@@ -136,6 +136,14 @@ export async function boundedTrustedHostRouteRefresh(refresh, deadlineMs, onTime
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };
   } finally { clearTimeout(timer); }
+}
+
+// What a dispatch learns from a route check. The bound above reports a thrown
+// probe as a failed one, so callers must repeat failures rather than wait for a
+// throw. A check that ran out of time is marked: repeating it would join the
+// same unanswered probe and hold the caller for a second full window.
+export function modelRouteRefreshOutcome(result, revision) {
+  return { ok: result?.ok === true, revision, ...(result?.timedOut === true ? { timedOut: true } : {}) };
 }
 
 // Waiting for an older flight is bounded by the window the caller can afford.
@@ -2288,7 +2296,7 @@ export async function createAcpChildTaskRouter(options = {}) {
       refreshTrustedHostRouteForModel: async (kind, projectRoot = options.projectRoot) => {
         const result = await refreshTrustedHostRouteForKind(kind, projectRoot);
         if (result === null) return null;
-        return { ok: result?.ok === true, revision: trustedHostRoutesRevision };
+        return modelRouteRefreshOutcome(result, trustedHostRoutesRevision);
       },
       ...(options.trustedHostRoutes == null ? { isTrustedHostRouteCurrent } : {}),
       refreshTrustedHostRouteForResume: async (kind, projectRoot, resumeOptions = {}) => {

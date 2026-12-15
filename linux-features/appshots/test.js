@@ -97,11 +97,11 @@ function retiredViewMessageAppshotMainProcessBundleFixture() {
 function appshotComposerMenuBundleFixture() {
   const handlerSource = [
     "function createHandler(refetch){let t,input={},r={useEffectEvent:e=>e},s={Hl:(type,input,fn)=>globalThis.onAppshot=fn};",
-    "t=async function(){try{let e=performance.now();logger.info(`Appshot shortcut received`);",
-    "let{data:t}=await refetch(),n=Math.round(performance.now()-e);",
+    "t=async function(e){try{let started=performance.now();logger.info(`Appshot shortcut received`);",
+    "let t=e??(await refetch()).data,n=Math.round(performance.now()-started);",
     "if(null==t){logger.info(`Appshot shortcut had no target`);return}",
     'globalThis.target=t}catch(e){logger.error(e)}};let effect=(0,r.useEffectEvent)(t);',
-    'let register=()=>(0,s.Hl)("appshot-shortcut",input,()=>{effect()});register();return t}',
+    'let register=()=>s.Hl("appshot-shortcut",input,()=>{effect()});register();return t}',
   ].join("");
   const helperSource = [
     "function s({disabled:e,disabledReason:t,intl:n,key:l,onCapture:c,target:d}){",
@@ -113,7 +113,7 @@ function appshotComposerMenuBundleFixture() {
   const menuSource = [
     "var o8={E:s};",
     "function menu(){let n={name:`Terminal`,iconSmallDataURL:null},ex=!1,eP=!1,eI=!0,ny={formatMessage:message=>message.defaultMessage??message.id},ey=n,Ue;",
-    'Ue=eI?[(0,o8.E)({disabled:ex||eP,intl:ny,key:"chatgpt-context:attach-appshot",target:ey})]:[];return Ue}',
+    'Ue=eI?[o8.E({disabled:ex||eP,intl:ny,key:"chatgpt-context:attach-appshot",target:ey})]:[];return Ue}',
   ].join("");
   return { menuSource, helperSource, handlerSource };
 }
@@ -129,12 +129,12 @@ function currentAppshotHotkeyMainBundleFixture() {
     'function a8(e,t=process.platform){return"darwin"===t&&null!=oe(e)}',
     'function a9(e){return null!=oe(e)||ot(e).split("+").includes("fn")}',
     'function qN(e,t,r){if(a9(e)||a6(e))return a8(e)||a6(e)?function(e,t,r=`press`){var n;if("darwin"!==process.platform)return null;let m=oe(e)??a7(e);if(null==m)return null;globalThis.registered={hotkey:m,handlers:t,trigger:r};return{unregister(){}}}(e,t,r?.bareModifierTrigger):null;return null}',
-    "var B8=class{configuredHotkey;registration=null;windowsCaptureNativeBridgeFailed=!1;constructor(e){this.enabled=!0,this.windowsCaptureNativeBridge=null;let a=e.getStored(`appshotHotkey`);this.configuredHotkey=a===void 0?process.platform===`win32`?T8:R8:a;this.sync()}getState(){return{supported:this.enabled&&(process.platform===`darwin`||process.platform===`win32`&&this.windowsCaptureNativeBridge!=null&&!this.windowsCaptureNativeBridgeFailed),configuredHotkey:this.configuredHotkey,isActive:this.registration!=null}}sync(){if(!this.getState().supported||this.configuredHotkey==null)return;this.registration=Mk(this.configuredHotkey,{onPressed(){}})}};",
+    "var B8=class{configuredHotkey;registration=null;windowsCaptureNativeBridgeFailed=!1;hotkeys={chat:null,dot:null,otherChat:null};registrations=new Map;shortcutMode=\"legacy\";constructor(e){this.enabled=!0,this.windowsCaptureNativeBridge=null;let a=e.getStored(`appshotHotkey`);this.hotkeys.chat=a===void 0?process.platform===`win32`?T8:R8:a;this.sync()}getState(){return{supported:this.enabled&&(process.platform===`darwin`||process.platform===`win32`&&this.windowsCaptureNativeBridge!=null&&!this.windowsCaptureNativeBridgeFailed),configuredHotkey:this.hotkeys.chat,...\"legacy\"!==this.shortcutMode?{otherChatHotkey:this.hotkeys.otherChat}:{},...!this.dotEnabled?{}:{dotHotkey:this.hotkeys.dot,dotDestination:this.dotDestination,spotSupported:null!=this.companionHandler},isActive:this.registrations.size>0}}sync(){if(!this.getState().supported||this.hotkeys.chat==null)return;this.registrations.set(\"chat\",Mk(this.hotkeys.chat,{onPressed(){}}))}};",
     "globalThis.hotkeyEligible=a8;globalThis.modifiers=qF;globalThis.AppshotHotkeys=B8;",
     "globalThis.appshotHotkeyState=`appshot-hotkey-state`;",
   ].join("").replace(
     /var B8=class\{[^]*?\};(?=globalThis\.hotkeyEligible)/,
-    'var B8=class{configuredHotkey;registration=null;windowsCaptureNativeBridgeFailed=!1;constructor(e){this.enabled=!0;this.windowsCaptureNativeBridge=null;let o=e.getStored("appshotHotkey");void 0===o?this.configuredHotkey="win32"===process.platform?"DoubleAlt":"DoubleCommand":this.configuredHotkey=o;this.sync()}getState(){return{supported:this.enabled&&("darwin"===process.platform||"win32"===process.platform&&null!=this.windowsCaptureNativeBridge&&!this.windowsCaptureNativeBridgeFailed),configuredHotkey:this.configuredHotkey,isActive:null!=this.registration}}sync(){if(!this.getState().supported||null==this.configuredHotkey)return;this.registration=qN(this.configuredHotkey,{onPressed(){}},{bareModifierTrigger:"immediatePress"})}};',
+    'var B8=class{configuredHotkey;registration=null;windowsCaptureNativeBridgeFailed=!1;hotkeys={chat:null,dot:null,otherChat:null};registrations=new Map;shortcutMode="legacy";constructor(e){this.enabled=!0;this.windowsCaptureNativeBridge=null;let o=e.getStored("appshotHotkey");void 0===o?this.hotkeys.chat="win32"===process.platform?"DoubleAlt":"DoubleCommand":this.hotkeys.chat=o;this.sync()}applyDotDefault(){let r,e=this.globalState.getStored("appshotDotHotkey"),t=void 0===e?null==(r=this.hotkeys.chat)?null:"DoubleShift"===r?eNu:"DoubleShift":e;this.hotkeys.dot=t}getState(){return{supported:this.enabled&&("darwin"===process.platform||"win32"===process.platform&&null!=this.windowsCaptureNativeBridge&&!this.windowsCaptureNativeBridgeFailed),configuredHotkey:this.hotkeys.chat,..."legacy"!==this.shortcutMode?{otherChatHotkey:this.hotkeys.otherChat}:{},...!this.dotEnabled?{}:{dotHotkey:this.hotkeys.dot,dotDestination:this.dotDestination,spotSupported:null!=this.companionHandler},isActive:this.registrations.size>0}}sync(){if(!this.getState().supported||null==this.hotkeys.chat)return;this.registrations.set("chat",qN(this.hotkeys.chat,{onPressed(){}},{bareModifierTrigger:"immediatePress"}))}};',
   );
 }
 
@@ -144,7 +144,7 @@ function currentAppshotHotkeyMainBundleFixture() {
 function appshotCodexComposerBundleFixture() {
   return [
     "function VW(e){let t=[{disabled:!1,icon:`paperclip`,id:`pick-local-files`,label:e.labels.filesAndFolders,run:()=>{}}];",
-    'if(null!=e.appshot){let{capture:n,target:o}=e.appshot;t.push({disabled:null==o,icon:"appshot",iconDataUrl:o?.iconSmallDataURL,id:"capture-appshot",label:null==o?e.labels.attachAppshot:e.labels.attachApp(o.name),run:async()=>{null!=o&&await n(o)}})}',
+    'if(null!=e.appshot){let{actionTarget:a,capture:n,target:o}=e.appshot;t.push({actionTarget:null==o?void 0:a,disabled:null==o,icon:"appshot",iconDataUrl:o?.iconSmallDataURL,id:"capture-appshot",label:null==o?e.labels.attachAppshot:e.labels.attachApp(o.name),run:async()=>{null!=o&&(null==a||a.isCurrent())&&await n(o)}})}',
     "return t}",
     "function buildCodexComposerMenu({data,isFetching,appshotEnabled}){",
     "let E=data,L=isFetching,P=appshotEnabled,h=`local`,p=function(){},t;",
@@ -306,7 +306,7 @@ test("adds an exact current-Community-window AppShot menu route", () => {
   assert.match(patched.menuSource, /searchTerms:\[`appshot`,`screenshot`,`ChatGPT Community`,`current window`\]/);
   assert.match(patched.helperSources[0], /codexLinuxAppshotTarget==null\?\{\}:\{codexLinuxAppshotTarget\}/);
   assert.match(patched.handlerSource, /bundleIdentifier:`codex-linux-appshot-self`/);
-  assert.ok(patched.menuSource.includes('(0,o8.E)({disabled:ex||eP,intl:ny,key:"chatgpt-context:attach-appshot",target:ey})'));
+  assert.ok(patched.menuSource.includes('o8.E({disabled:ex||eP,intl:ny,key:"chatgpt-context:attach-appshot",target:ey})'));
   assert.equal(matchesLinuxAppshotCurrentWindowMenuContract(patched.menuSource, patched.helperSources, patched.handlerSource), true);
   assert.doesNotThrow(() => new vm.Script(patched.menuSource));
   assert.doesNotThrow(() => new vm.Script(patched.helperSources[0]));
@@ -409,11 +409,11 @@ test("current AppShots menu rejects missing, duplicate, partial and mismatched o
     [fixture.menuSource.replace("chatgpt-context:attach-appshot", "chatgpt-context:attach-other"), [fixture.helperSource], fixture.handlerSource],
     [fixture.menuSource, [fixture.helperSource], fixture.handlerSource + fixture.handlerSource],
     [fixture.menuSource, [fixture.helperSource], fixture.handlerSource.replace(
-      "let{data:t}=await refetch()",
-      "let{data:t}=await refetch();let{data:t}=await refetch()",
+      "let t=e??(await refetch()).data",
+      "let t=e??(await refetch()).data;let t=e??(await refetch()).data",
     )],
     [fixture.menuSource, [fixture.helperSource], fixture.handlerSource.replace('input,()=>{effect()}', 'input,()=>{other()}')],
-    [fixture.menuSource, [fixture.helperSource], fixture.handlerSource + '(0,s.Hl)("appshot-shortcut",input,()=>{effect()})'],
+    [fixture.menuSource, [fixture.helperSource], fixture.handlerSource + 's.Hl("appshot-shortcut",input,()=>{effect()})'],
     [fixture.menuSource, [fixture.helperSource.replace('type:"appshot-shortcut"', 'type:"other-shortcut"')], fixture.handlerSource],
     [fixture.menuSource + "/*codexLinuxAppshotCurrentWindowMenuV1*/", [fixture.helperSource], fixture.handlerSource],
   ];
@@ -423,7 +423,7 @@ test("current AppShots menu rejects missing, duplicate, partial and mismatched o
   }
   const patched = applyLinuxAppshotCurrentWindowMenuPatch(fixture.menuSource, [fixture.helperSource], fixture.handlerSource);
   const missingForward = patched.handlerSource.replace(
-    'codexLinuxAppshotEvent=>{effect(codexLinuxAppshotEvent)}', '()=>{effect()}');
+    /codexLinuxAppshotEvent=>\{effect\([\s\S]*?:void 0\)\}/, '()=>{effect()}');
   assert.notEqual(missingForward, patched.handlerSource);
   assert.equal(applyLinuxAppshotCurrentWindowMenuPatch(patched.menuSource, patched.helperSources, missingForward), null);
 });
@@ -439,7 +439,7 @@ for (const file of asar.listPackage(archive).filter(name => name.startsWith("/we
     if (source.includes("chatgpt-context:attach-appshot")) menus.push(source);
     if (source.includes("Appshot shortcut received")) handlers.push(source);
     // Helper chunk(s) own the shared `E` renderer (dispatchHostMessage appshot-shortcut).
-    if (source.includes("composer.appshotCapture.attach") && source.includes("dispatchHostMessage")) helpers.push(source);
+    if (source.includes("composer.appshotCapture.attach") && source.includes("dispatchHostMessage") && source.includes("appshot-shortcut")) helpers.push(source);
   }
   assert.equal(menus.length, 1);
   assert.equal(handlers.length, 1);
@@ -2816,4 +2816,42 @@ test("Neon AppShots three-term shortcut registration patches and repeats", () =>
   assert.equal(applyLinuxAppshotHotkeyPatch(patched), patched);
   const drifted = source.replace("fallbackShortcut(e)", "fallbackShortcut(other)");
   assert.equal(applyLinuxAppshotHotkeyPatch(drifted), drifted);
+});
+
+test("AppShots adds no implicit Dot shortcut on Linux and keeps a stored one", () => {
+  const patched = applyPatchTwice(applyLinuxAppshotHotkeyPatch, currentAppshotHotkeyMainBundleFixture());
+  const dotFor = (platform, stored) => {
+    const context = vm.createContext({ process: { env: { XDG_SESSION_TYPE: "x11" }, platform } });
+    vm.runInContext(patched, context);
+    const hotkeys = new context.AppshotHotkeys({ getStored() {} });
+    hotkeys.hotkeys.chat = "Ctrl+Shift+A";
+    hotkeys.globalState = { getStored: () => stored };
+    hotkeys.applyDotDefault();
+    return hotkeys.hotkeys.dot;
+  };
+
+  assert.equal(dotFor("linux", undefined), null);
+  assert.equal(dotFor("linux", "DoubleShift"), "DoubleShift");
+  assert.equal(dotFor("darwin", undefined), "DoubleShift");
+});
+
+test("AppShots availability ports the module atom and query owners together", () => {
+  const chunk = 'var __webpack_modules__={owner:(function(e,t,n){' +
+    'let c=r.i(l.u,(e,{get:t})=>{let n=t(s.I);if(!y(n)||!t(u.J,"1304276663")||"windows"===n&&!t(u.J,"2124127696"))return!1;' +
+    'let{data:r}=t(o.b,{hostId:e});return null!=r&&r.requirements?.allowAppshots!==!1});' +
+    'function y(e){return"macOS"===e||"windows"===e}' +
+    'n.d(t,{},{M:async function({scope:e,hostId:t,queryClient:n}){let r=e.get(s.I);' +
+    'if(!y(r)||!u.i(e,"1304276663")||"windows"===r&&(!u.i(e,"2124127696")||!(await e.query.getOrFetch(a.J)).supported))return!1;' +
+    'let i=await n.ensureQueryData({queryKey:o.U({hostId:t}),queryFn:()=>o.G(e,t)});return i.requirements?.allowAppshots!==!1}})})};';
+  const patched = applyPatchTwice(applyLinuxAppshotAvailabilityPatch, chunk);
+
+  assert.equal(patched.split('"linux"!==').length - 1, 0);
+  assert.equal(patched.split('!=="linux"/*').length - 1, 2);
+  assert.equal(patched.split("allowAppshots!==!1").length - 1, 2);
+  for (const drifted of [
+    chunk.replace('r.i(l.u,', '(0,r.i)(l.u,'),
+    chunk.replace('!u.i(e,"1304276663")', '!u.i(e,"other")'),
+  ]) {
+    assert.equal(applyLinuxAppshotAvailabilityPatch(drifted), drifted);
+  }
 });

@@ -6,7 +6,7 @@ const { javascriptSourceParses } = require("../../scripts/patches/lib/javascript
 const { createAppshotSettings } = require("./settings-ui.js");
 
 const MARKER = "/*codexLinuxAppshotSettings*/";
-const ROUTE = /appshots:\(0,([\w$]+)\.([\w$]+)\)\(async\(\)=>\(\)=>null\)/g;
+const ROUTE = /appshots:([\w$]+)\.([\w$]+)\(async\(\)=>\(\)=>null\)/g;
 const IDENT = "[A-Za-z_$][\\w$]*";
 
 function bindings(module) {
@@ -60,7 +60,7 @@ function patchAppshotSettingsAssets(paths) {
   const ids = runtimeModules(routeModules, serviceModules);
   if (owners.length !== 1 || !owners[0].params[2] || !ids) return { matched: 0, changed: 0, reason: "Appshots settings dependencies unavailable or ambiguous" };
   const loader = owners[0].params[2], [, lazy, method] = route.current[0];
-  const replacement = `appshots:(0,${lazy}.${method})(async()=>(${createAppshotSettings.toString()})(${loader}(${JSON.stringify(ids.react)}),${loader}(${JSON.stringify(ids.jsx)}),${loader}(${JSON.stringify(ids.services)}).appServices?.appshot)${MARKER})`;
+  const replacement = `appshots:${lazy}.${method}(async()=>(${createAppshotSettings.toString()})(${loader}(${JSON.stringify(ids.react)}),${loader}(${JSON.stringify(ids.jsx)}),${loader}(${JSON.stringify(ids.services)}).appServices?.appshot)${MARKER})`;
   const patched = route.source.replace(ROUTE, () => replacement);
   if (!javascriptSourceParses(patched)) return { matched: 0, changed: 0, reason: "Appshots settings syntax invalid" };
   fs.writeFileSync(route.file, patched, "utf8");

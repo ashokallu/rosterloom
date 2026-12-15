@@ -207,6 +207,9 @@ export function parseCouncilConfig(text, { overlay = false, rolePolicy = DEFAULT
 }
 
 // The skill and the ACP tools ship in one app tree.
+// Packaged templates are written for the generic root; localizeInstallPrefix
+// writes this package's own root into what a project receives.
+const TEMPLATE_APP_ROOT = "/opt/rosterloom";
 export const INSTALLED_APP_ROOT = "/opt/rosterloom";
 const SKILL_IN_APP = "resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration";
 const CATALOG_IN_APP = ".codex-linux/features/acp-task-ui/acp/codex-desktop-acp";
@@ -245,7 +248,7 @@ export function renderTemplate(catalog = {}) {
       }
     }
   }
-  return lines.length ? `${template}\n${lines.join("\n")}\n` : template;
+  return localizeInstallPrefix(lines.length ? `${template}\n${lines.join("\n")}\n` : template);
 }
 
 // Project role files are owner-authored instructions, not a copy of a template.
@@ -382,7 +385,7 @@ function readCouncilTemplates(names) {
     if (!text.trim()) throw new Error(`${name}: council template must be nonempty`);
     const role = path.basename(name, ".md");
     if (ROLE_NAMES.includes(role)) parseBrief(text, role);
-    return [name, text];
+    return [name, localizeInstallPrefix(text)];
   });
 }
 
@@ -588,13 +591,26 @@ export function checkCouncilCatalog(config, catalog) {
   return result;
 }
 
-export function installedCatalogCommand(scriptDirectory = path.dirname(fileURLToPath(import.meta.url))) {
+function installedAppRoot(scriptDirectory = path.dirname(fileURLToPath(import.meta.url))) {
   const suffix = path.join(path.sep, SKILL_IN_APP, "scripts");
   // A skill running from a plugin cache or checkout uses the installed package.
   const launcherRoot = process.env.CODEX_LINUX_APP_DIR;
-  const appRoot = scriptDirectory.endsWith(suffix) ? scriptDirectory.slice(0, -suffix.length)
+  return scriptDirectory.endsWith(suffix) ? scriptDirectory.slice(0, -suffix.length)
     : launcherRoot && path.isAbsolute(launcherRoot) ? launcherRoot : INSTALLED_APP_ROOT;
-  return path.join(appRoot, CATALOG_IN_APP);
+}
+
+// A package installed under another /opt name writes its own root, so a refresh
+// does not restore the generic one. Only the package name is taken: a build
+// directory or an AppImage mount path never reaches a project's tracked files.
+export function localizeInstallPrefix(text, appRoot = installedAppRoot()) {
+  const name = path.basename(appRoot);
+  const root = path.basename(path.dirname(appRoot)) === "opt" && /^[\w.-]+$/.test(name)
+    ? `/opt/${name}` : INSTALLED_APP_ROOT;
+  return text.replaceAll(TEMPLATE_APP_ROOT, () => root);
+}
+
+export function installedCatalogCommand(scriptDirectory) {
+  return path.join(installedAppRoot(scriptDirectory), CATALOG_IN_APP);
 }
 
 // The scaffold already exists at this point, so a catalog problem is reported

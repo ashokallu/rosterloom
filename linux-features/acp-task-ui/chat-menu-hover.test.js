@@ -10,7 +10,7 @@ const { applyMenuRefreshKeepsItemsPatch } = require("./chat-menu.js");
 // `defaultOpen` on the Copy submenu item, so the anchor must still match when
 // other props precede it.
 const source = '(0,i.jsx)(m.ms.FlyoutSubmenuItem,{onContentKeyDownCapture:e=>e$(e,n.submenu??[]),defaultOpen:n.id===eu,label:0});' +
-  'function ed(e){let eY=c,e$=(0,m.P)(C,ej);return {' +
+  'function ed(e){let eY=c,e$=m.P(C,ej);return {' +
   'onPointerEnter:eW,onPointerMove:eW,onPointerLeave:e=>{eK(),eI&&e.preventDefault()},' +
   'content:{onInteractOutside:ec,onEscapeKeyDown:escape}}}';
 

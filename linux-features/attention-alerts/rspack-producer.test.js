@@ -6,192 +6,184 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
-const { patchService, patchQuestion, patchRspackProducerAssets } = require("./rspack-producer.js");
+const { patchService, patchQuestion, patchRspackProducerAssets, QUESTION_MARKER } = require("./rspack-producer.js");
+const { javascriptSourceParses } = require("../../scripts/patches/lib/javascript-syntax.js");
 
-// Small executable examples of the current upstream module shapes. The real
-// signed chunks are also checked by the staged-layout validation.
-const service = `{var hV=n("question"),t0={O1:globalThis.bridge},y={v:{info(){},debug(){}}},hx={E:e=>e};
-function badge(){t0.O1.dispatchMessage("electron-set-badge-count",{count:0})}
-function main(e,t){return(function(e,t){y.v.info("[desktop-notifications] service starting");let n=t.scope;
-function f(){return t.focused}function g(id){return t.focused}
-function nav(){}function show(){}let o=(0,hV.d)({scope:n,hostId:e,shouldSuppress:g,getNavigation:nav,showNotification:show});
-function hidden(e){if(e?.threadAccess==="shared"||e?.parentThreadId!=null||(0,hx.E)(e?.source)?.parentThreadId!=null)return}
-let subscription={event:"turn-completed",listener:n};
-let turn=(a,i)=>{var s,r,o;if(r=a,o=i,o?.originator==="blocked"||r.hasPendingContinuation||f())return void y.v.debug("[desktop-notifications] suppressed turn-complete");
-let l=function(e){return e.lastAgentMessage}(a);if(null==l)return void y.v.debug("[desktop-notifications] suppressed quiet turn-complete");
-let u={id:\`turn-\${JSON.stringify([e,a.conversationId,a.turnId])}\`,deduplicate:!0,kind:"turn-complete",title:"done"};return u};
-let approval=(t,a)=>{if(g(t.conversationId))return void y.v.debug("[desktop-notifications] suppressed approval");return true};
-let question=(t,a)=>{var i;if(g(t.conversationId))return void y.v.debug("[desktop-notifications] suppressed question");return true};
-let stop=t=>{for(let n of["approval","question"])void n};return{turn,approval,question,stop,o};})(e,t)}
-function remote(e,T,q,t,I){if(t.size===0){for(let n of(t.clear(),e))t.set(n.id,n.has_unread_turn);return}let n=!1!==q.current,a=T??"unfocused",i="off"===a||"unfocused"===a&&n;for(let n of e){let e=t.get(n.id)??!1,a=n.has_unread_turn;t.set(n.id,a),e||!a||i||hK({scope:I,task:n})}}
-function remoteField(t,z){return{id:\`remote-turn-\${JSON.stringify([1,2,t.id,z])}\`,deduplicate:null!=z,kind:"turn-complete",title:"done"}}
-globalThis.exposed={main,remote,remoteField};}`;
-
+// Reduced model of the current signed notification service: one handler for
+// completed turns and ready results, and focus suppression inside the shared
+// hard guard.
+const service = `{var mO=n("question"),sV=n("bus");
+function bX(){sV.O.dispatchMessage("view-focused",{})}
+function mR(e){if("DONT_NOTIFY"===e.automationNotificationDecision)return null;return e.lastAgentMessage}
+function main(e,t){return(function(e,t){S.v.info("[desktop-notifications] service starting");let{scope:n}=t,a=new AbortController,r=new Set;
+function s(t,r){return mT.h(n,e,t,t=>r(t,t.thread,()=>!0))}
+let c=mO.d({scope:n,hostId:e,shouldSuppress:y,getNavigation:x,showNotification:m}),u=s((t,n)=>t.subscribe({type:"event",key:{hostId:e},event:"turn-completed",includeReadyResult:!0,listener:n}),function(t,a,r){var i;let l="summary"in t;if(g(t,a))return void S.v.debug("[desktop-notifications] suppressed task notification",{});let{body:q}=l?{body:t.summary,fallbackTitle:"Result ready",idPrefix:"ready",replyPlaceholder:void 0}:{body:mR(t),fallbackTitle:"Turn complete",idPrefix:"turn",replyPlaceholder:"Reply"};if(null==q)return void S.v.debug("[desktop-notifications] suppressed quiet turn-complete",{});let d="turn",f={id:\`\${d}-\${JSON.stringify([e,t.conversationId,t.turnId])}\`,deduplicate:!0,kind:"turn-complete",body:q};m(f,a)}),
+h=s((t,n)=>t.subscribe({type:"event",key:{hostId:e},event:"approval-request",listener:n}),(t,r)=>{if(y(t.conversationId))return void S.v.debug("[desktop-notifications] suppressed approval",{});m({kind:"permission"},r)}),
+p=mT.h(n,e,(t,n)=>t.subscribe({type:"notification",methods:"serverRequest/resolved",listener:n}),t=>{for(let n of["approval","question"])void n}),
+f=s((t,n)=>t.subscribe({type:"event",key:{hostId:e},event:"user-input-request",listener:n}),(t,a)=>{var r;if(y(t.conversationId))return void S.v.debug("[desktop-notifications] suppressed question",{});m({kind:"question"},a)});
+function g(t,a){return!!(a?.originator==="blocked")||"hasPendingContinuation"in t&&!!t.hasPendingContinuation||b()}
+function y(n){return null!=n&&t.getIsWindowFocused()}
+function b(){let e=t.getTurnMode?.()??"unfocused";return"off"===e||"always"!==e&&t.getIsWindowFocused()}
+function x(){}
+function m(s,c){if(a.signal.aborted||c?.threadAccess==="shared"||c?.isSubagent||s.drop)return;globalThis.shown.push(s.kind)}
+return()=>{a.abort(),c(),u(),h(),p(),f()}})(e,t)}
+globalThis.exposed={main};}`;
 const question = `{let label="notifications.asyncQuestion";function w({scope:e,hostId:t,shouldSuppress:r,getNavigation:_,showNotification:y}){let H={},L={},I=new Map,j="q1",G=!1;
 if(H?.role==="follower"||void 0===L||false)return;I.set(j,true);
 let stop=()=>{if(!I.delete(j))return;};G||(G=!0,y({id:j,kind:"question",conversationId:"question-task"},"extra-argument"));return stop}
 globalThis.question=w;}`;
 
-function inlineRemoteServiceFixture() {
-  const start = service.indexOf("function remoteField(");
-  const end = service.indexOf("globalThis.exposed=", start);
-  const inline = service.slice(start, end).trim().replace(
-    "function remoteField(t,z){return",
-    'async function({scope:e,task:t}){let z=t.id,msg="[desktop-notifications] remote task details unavailable";return',
-  );
-  return (service.slice(0, start) + service.slice(end))
-    .replace("hK({scope:I,task:n})", `${inline}({scope:I,task:n})`)
-    .replace("globalThis.exposed={main,remote,remoteField}", "globalThis.exposed={main,remote}");
+// Run the service module and expose its subscriptions and bridge traffic.
+function start(body, options = {}) {
+  const sent = [], shown = [], subscriptions = [], question = {};
+  const settings = { mode: "unfocused", focused: true, permissions: true, questions: true, ...options };
+  const context = {
+    AbortController, shown,
+    S: { v: { info() {}, debug() {} } },
+    mT: { h: (_scope, _host, subscribe, handler) => subscribe({ subscribe(subscription) {
+      subscriptions.push(subscription);
+      return () => { subscription.disposed = true; };
+    } }, handler) },
+  };
+  const modules = {
+    question: { d(value) { Object.assign(question, value); return () => {}; } },
+    bus: { O: { dispatchMessage: (type, payload) => sent.push({ type, ...payload }) } },
+  };
+  // Signed Rspack factories are strict, so an injected assignment needs a binding.
+  vm.runInNewContext(`((n)=>{"use strict";${body.slice(1)})`, context)(name => modules[name]);
+  const stop = context.exposed.main("local", {
+    scope: {},
+    getIsWindowFocused: () => settings.focused,
+    getTurnMode: () => settings.mode,
+    getPermissionsEnabled: () => settings.permissions,
+    getQuestionsEnabled: () => settings.questions,
+  });
+  const find = (event, option) => subscriptions.find(item => item.event === event && Boolean(item[option]) === true);
+  const request = event => subscriptions.find(item => item.event === event);
+  return {
+    sent, shown, subscriptions, question, stop,
+    ready: request("turn-completed") && find("turn-completed", "includeReadyResult"),
+    completed: find("turn-completed", "includeCompletedTurn"),
+    request,
+    resolved: subscriptions.find(item => item.type === "notification"),
+  };
+}
+const turn = extra => ({ conversationId: "c", turnId: "t1", status: "completed", lastAgentMessage: "done", ...extra });
+const answer = { turn: { items: [{ type: "agentMessage", phase: "final_answer", text: "done" }] } };
+
+test("focused tasks alert on completion while hard suppression and off mode stay silent", () => {
+  const patched = patchService(service, "n");
+  assert.notEqual(patched, null);
+  assert.equal(patched.questionModuleId, "question");
+  const outcomes = (event, options, completedTurn = answer) => {
+    const app = start(patched.body, options);
+    app.completed.listener({ event, completedTurn });
+    return app.sent.filter(item => item.type === "codex-linux-task-outcome");
+  };
+  assert.deepEqual(outcomes(turn()).map(item => [item.transitionId, item.status]), [["turn-t1", "completed"]]);
+  for (const [event, options] of [
+    [turn(), { mode: "off" }],
+    [turn({ thread: { originator: "blocked" } })],
+    [turn({ thread: { threadAccess: "shared" } })],
+    [turn({ thread: { isSubagent: true } })],
+    [turn({ hasPendingContinuation: true })],
+    [turn({ automationNotificationDecision: "DONT_NOTIFY" })],
+    [turn({ turnId: "" })],
+  ]) assert.deepEqual(outcomes(event, options), []);
+  assert.deepEqual(outcomes(turn(), {}, { turn: { items: [{ type: "contextCompaction" }] } }), []);
+});
+
+test("upstream ready results are untouched and never duplicate a task outcome", () => {
+  const app = start(patchService(service, "n").body, { focused: false });
+  assert.equal(app.ready.includeCompletedTurn, undefined);
+  app.ready.listener({ conversationId: "c", turnId: "t1", summary: "ready" });
+  assert.deepEqual(app.shown, ["turn-complete"]);
+  assert.deepEqual(app.sent, []);
+  assert.equal(app.completed.disposed, undefined);
+  app.stop();
+  assert.equal(app.completed.disposed, true);
+  assert.equal(app.ready.disposed, true);
+});
+
+test("approval and question alerts start before focus suppression and stop on resolution", () => {
+  const body = patchService(service, "n").body;
+  const request = extra => ({ conversationId: "c", requestId: 7, ...extra });
+  const app = start(body);
+  app.request("approval-request").listener(request());
+  app.request("user-input-request").listener(request());
+  assert.deepEqual(app.shown, []);
+  assert.deepEqual(app.sent.map(item => [item.action, item.kind, item.transitionId]), [
+    ["start", "permission", "approval-local-7"], ["start", "question", "question-local-7"]]);
+  app.sent.length = 0;
+  app.resolved.listener({ params: { requestId: 7 } });
+  assert.deepEqual(app.sent.map(item => [item.action, item.transitionId]), [
+    ["stop", "approval-local-7"], ["stop", "question-local-7"]]);
+  const quiet = start(body, { permissions: false, questions: false });
+  quiet.request("approval-request").listener(request());
+  quiet.request("user-input-request").listener(request());
+  quiet.request("approval-request").listener(request({ thread: { isSubagent: true } }));
+  assert.deepEqual(quiet.sent, []);
+  assert.equal(app.question.shouldSuppress("c"), false);
+  assert.equal(quiet.question.shouldSuppress("c"), true);
+});
+
+// Apply a minifier's renames to the fixture; every anchor must still be there.
+function renamed(source, changes) {
+  return changes.reduce((text, [from, to]) => {
+    assert.ok(text.includes(from), from);
+    return text.replaceAll(from, () => to);
+  }, source);
 }
 
-function currentServiceFixture() {
-  const start = service.indexOf("function remote(");
-  const end = service.indexOf("globalThis.exposed=", start);
-  return (service.slice(0, start) + service.slice(end))
-    // The signed module imports the host message bus and no longer sends the badge through it.
-    .replace('t0={O1:globalThis.bridge}', 't0=n("host")')
-    .replace('"electron-set-badge-count",{count:0}', '"view-focused",{}')
-    .replace('let turn=(a,i)=>{var s,r,o;if(r=a,o=i,o?.originator==="blocked"||r.hasPendingContinuation||f())',
-      'function hard(a,i){return!!i?.blocked||!!a.hasPendingContinuation||f()}' +
-      'function quiet(e){if("DONT_NOTIFY"===e.automationNotificationDecision)return null;return e.lastAgentMessage}' +
-      'let turn=(a,i,ctx)=>{var s;if(hard(a,i))')
-    .replace('let l=function(e){return e.lastAgentMessage}(a);', 'let l=quiet(a);')
-    .replace('globalThis.exposed={main,remote,remoteField}', 'globalThis.exposed={main}');
-}
-
-test("current shared turn guard preserves suppression and permits focused alerts", () => {
-  const source = currentServiceFixture();
-  const patched = patchService(source, "n");
-  assert.ok(patched);
-  const { context, events } = evaluate(patched.body);
-  const options = { scope: () => {}, focused: true, getTurnMode: () => "unfocused",
-    getPermissionsEnabled: () => true, getQuestionsEnabled: () => true };
-  const handlers = context.exposed.main("local", options);
-  const turn = { conversationId: "c", turnId: "t", status: "completed", lastAgentMessage: "done" };
-  handlers.turn(turn, {});
-  handlers.turn({ ...turn, hasPendingContinuation: true }, {});
-  handlers.turn({ ...turn, codexLinuxCompactionOnly: true }, {});
-  handlers.turn({ ...turn, automationNotificationDecision: "DONT_NOTIFY" }, {});
-  handlers.turn(turn, { blocked: true });
-  handlers.turn(turn, { parentThreadId: "parent" });
-  options.getTurnMode = () => "off";
-  handlers.turn(turn, {});
-  assert.deepEqual(events.map(event => event.name), ["codex-linux-task-outcome"]);
-  assert.equal(events[0].payload.conversationId, turn.conversationId);
-  for (const drift of [source + source, source + '/* has_unread_turn */',
-    source.replace('t0=n("host")', 't0={O1:globalThis.bridge}'),
-    source.replace('"view-focused",{}', '"view-focused",{});other.O1.dispatchMessage("view-focused",{}'),
-    source.replace('t0.O1.dispatchMessage(', 't0.O2.dispatchMessage('),
-    source.replace('!!a.hasPendingContinuation', '!!a.other'),
-    source.replace('if(hard(a,i))', 'if(hard(a,other))')]) {
-    assert.equal(patchService(drift, "n"), null);
+test("producers survive other minified names and a split subscription declaration", () => {
+  const swapped = renamed(service, [
+    ["(function(e,t){S.v", "(function(t,e){S.v"], ["let{scope:n}=t,", "let{scope:n}=e,"],
+    ["function s(t,r){return mT.h(n,e,t,t=>r(t,t.thread,()=>!0))}", "function s(i,r){return mT.h(n,t,i,i=>r(i,i.thread,()=>!0))}"],
+    ["hostId:e", "hostId:t"], ["(t,n)=>t.subscribe", "(i,n)=>i.subscribe"], ["mT.h(n,e,", "mT.h(n,t,"],
+    ["(t,r)=>{if(y(t.", "(i,r)=>{if(y(i."], ["(t,a)=>{var r;if(y(t.", "(i,a)=>{var r;if(y(i."],
+    ["t=>{for(let n of", "i=>{for(let n of"],
+    ["t.getIsWindowFocused", "e.getIsWindowFocused"],
+    ['let e=t.getTurnMode?.()??"unfocused";return"off"===e||"always"!==e&&', 'let i=e.getTurnMode?.()??"unfocused";return"off"===i||"always"!==i&&'],
+    ["})(e,t)}", "})(e,t)}"],
+  ]);
+  const split = renamed(service, [["showNotification:m}),u=s(", "showNotification:m}),u,h,p,f;u=s("]]);
+  for (const [name, source] of [["swapped host and options", swapped], ["split declaration", split]]) {
+    const patched = patchService(source, "n");
+    assert.notEqual(patched, null, name);
+    const app = start(patched.body);
+    app.completed.listener({ event: turn(), completedTurn: answer });
+    app.request("approval-request").listener({ conversationId: "c", requestId: 7 });
+    assert.deepEqual(app.sent.map(item => item.transitionId), ["turn-t1", "approval-local-7"], name);
+    const quiet = start(patched.body, { permissions: false });
+    quiet.request("approval-request").listener({ conversationId: "c", requestId: 7 });
+    assert.deepEqual(quiet.sent, [], name);
+    app.stop();
+    assert.ok(app.subscriptions.every(item => item.disposed), name);
   }
 });
 
-function evaluate(body) {
-  const events = [];
-  const context = { bridge: { dispatchMessage: (name, payload) => events.push({ name, payload }) },
-    hK() {}, n: id => id === "host" ? { O1: context.bridge } : { d: options => options } };
-  vm.runInNewContext(`(function(n)${body})(n)`, context);
-  return { context, events };
-}
-
-test("Rspack producer sounds for focused tasks but respects hard suppression and off mode", () => {
-  const patched = patchService(service, "n");
-  assert.ok(patched);
-  const { context, events } = evaluate(patched.body);
-  const options = { scope: () => {}, focused: true, getTurnMode: () => "unfocused",
-    getPermissionsEnabled: () => true, getQuestionsEnabled: () => true };
-  const handlers = context.exposed.main("local", options);
-  const turn = { conversationId: "c", turnId: "t", status: "completed", lastAgentMessage: "done" };
-  handlers.turn(turn, {});
-  assert.equal(events.length, 1);
-  assert.equal(events[0].name, "codex-linux-task-outcome");
-  assert.equal(events[0].payload.conversationId, turn.conversationId);
-  handlers.turn({ ...turn, hasPendingContinuation: true }, {});
-  handlers.turn({ ...turn, codexLinuxCompactionOnly: true }, {});
-  handlers.turn(turn, { parentThreadId: "parent" });
-  options.getTurnMode = () => "off";
-  handlers.turn(turn, {});
-  assert.equal(events.length, 1);
-  options.getTurnMode = () => "unfocused";
-  handlers.approval({ conversationId: "c", requestId: "r" }, {});
-  handlers.question({ conversationId: "c", requestId: "q" }, {});
-  handlers.stop({ params: { requestId: "q" } });
-  assert.deepEqual(events.slice(1).map(event => event.payload.action), ["start", "start", "stop", "stop"]);
-  options.getPermissionsEnabled = () => false;
-  handlers.approval({ conversationId: "c", requestId: "disabled" }, {});
-  handlers.question({ conversationId: "c", requestId: "child" }, { parentThreadId: "parent" });
-  assert.equal(events.length, 5);
+test("a handler that rebinds the service host is refused", () => {
+  for (const [from, to] of [
+    ["(t,r)=>{if(y(t.", "(t,e)=>{if(y(t."],
+    ["(t,a)=>{var r;if(y(t.", "(t,e)=>{var r;if(y(t."],
+    ["t=>{for(let n of", "e=>{for(let n of"],
+  ]) assert.equal(patchService(renamed(service, [[from, to]]), "n"), null, to);
 });
 
-test("Rspack producer binds direct focus suppression while honoring alert settings and thread ownership", () => {
-  const source = service;
-  const patched = patchService(source, "n");
-  assert.ok(patched);
-  const { context, events } = evaluate(patched.body);
-  const options = { scope: () => {}, focused: true, getTurnMode: () => "unfocused",
-    getPermissionsEnabled: () => true, getQuestionsEnabled: () => true };
-  const handlers = context.exposed.main("local", options);
-  assert.equal(handlers.o.shouldSuppress("thread"), false);
-  handlers.approval({ conversationId: "thread", requestId: "a" }, {});
-  handlers.question({ conversationId: "thread", requestId: "q" }, {});
-  assert.deepEqual(events.map(event => event.payload.transitionId), ["approval-local-a", "question-local-q"]);
-  assert.deepEqual(events.map(event => event.payload.conversationId), ["thread", "thread"]);
-  options.getPermissionsEnabled = () => false;
-  options.getQuestionsEnabled = () => false;
-  assert.equal(handlers.o.shouldSuppress("thread"), true);
-  handlers.approval({ conversationId: "thread", requestId: "disabled" }, {});
-  handlers.question({ conversationId: "thread", requestId: "disabled" }, {});
-  options.getPermissionsEnabled = () => true;
-  options.getQuestionsEnabled = () => true;
-  handlers.question({ conversationId: "thread", requestId: "child" }, { parentThreadId: "parent" });
-  handlers.approval({ conversationId: "thread", requestId: "shared" }, { threadAccess: "shared" });
-  assert.equal(events.length, 2);
-  handlers.stop({ params: { requestId: "q" } });
-  assert.deepEqual(events.slice(2).map(event => event.payload.transitionId), ["approval-local-q", "question-local-q"]);
-  for (const drift of [source + source,
-    source.replace('shouldSuppress:g', 'shouldSuppress:other'),
-    source.replace('g(t.conversationId))return void y.v.debug("[desktop-notifications] suppressed approval"',
-      'g(t.conversationId,"permission"))return void y.v.debug("[desktop-notifications] suppressed approval"')]) {
+test("drifted notification contracts are refused", () => {
+  for (const drift of [
+    service + service,
+    service.replace("includeReadyResult:!0,", ""),
+    service.replace("a=new AbortController", "a=controller()"),
+    service.replace('return()=>{a.abort(),', "return()=>{"),
+    service.replace('return"off"===e||', "return "),
+    service.replace("c?.isSubagent", "c?.other"),
+    service.replace('sV.O.dispatchMessage("view-focused",{})', 'sV.P.dispatchMessage("view-focused",{})'),
+    service.replace('idPrefix:"turn"', 'idPrefix:"other"'),
+  ]) {
+    assert.notEqual(drift, service);
     assert.equal(patchService(drift, "n"), null);
   }
-});
-
-test("Rspack remote producer does not sound when task alerts are off", () => {
-  const patched = patchService(service, "n");
-  const { context, events } = evaluate(patched.body);
-  const task = { id: "t", has_unread_turn: true,
-    task_status_display: { latest_turn_status_display: { turn_id: "turn", status: "completed" } } };
-  const previous = { unread: false, turnId: "turn", status: "running" };
-  context.exposed.remote([task], "off", { current: true }, new Map([["t", previous]]), {});
-  assert.equal(events.length, 0);
-  context.exposed.remote([task], "unfocused", { current: true }, new Map([["t", previous]]), {});
-  assert.equal(events.length, 1);
-  assert.equal(events[0].payload.status, "completed");
-  assert.equal(events[0].payload.conversationId, task.id);
-});
-
-test("Rspack producer handles an inlined remote notification without changing its guard", () => {
-  const source = inlineRemoteServiceFixture();
-  const patched = patchService(source, "n");
-  assert.ok(patched);
-  assert.match(patched.body, /kind:"turn-complete",codexLinuxTaskStatus:t\.task_status_display/);
-  const { context, events } = evaluate(patched.body);
-  const task = { id: "t", has_unread_turn: true,
-    task_status_display: { latest_turn_status_display: { turn_id: "turn", status: "completed" } } };
-  const previous = { unread: false, turnId: "turn", status: "running" };
-  context.exposed.remote([task], "off", { current: false }, new Map([["t", previous]]), {});
-  assert.equal(events.length, 0);
-  context.exposed.remote([task], "unfocused", { current: false }, new Map([["t", previous]]), {});
-  assert.equal(events.length, 1);
-  assert.equal(events[0].payload.status, "completed");
-  assert.equal(events[0].payload.conversationId, task.id);
-  for (const drifted of [
-    source.replace("task:n})", "task:other})"),
-    source.replace("[1,2,t.id,z]", "[1,2,other.id,z]"),
-    source.replace("[desktop-notifications] remote task details unavailable", "unrelated callback"),
-  ]) assert.equal(patchService(drifted, "n"), null);
 });
 
 test("Rspack async question producer starts and stops the same event", () => {
@@ -220,22 +212,52 @@ test("Rspack async question producer starts and stops the same event", () => {
 });
 
 test("Rspack asset patch updates each async-question copy together and is idempotent", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "attention-rspack-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  for (const [name, serviceBody] of [["named", service], ["inline", inlineRemoteServiceFixture()]]) {
-    const app = path.join(root, name), dir = path.join(app, "webview", "assets", "async");
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "1.a.js"), `export const __webpack_modules__={service(e,t,n)${serviceBody}};`);
-    for (const file of ["2.a.js", "3.a.js"])
-      fs.writeFileSync(path.join(dir, file), `export const __webpack_modules__={question(e,t,n)${question}};`);
-    assert.equal(patchRspackProducerAssets(app).changed, 3, name);
-    assert.equal(patchRspackProducerAssets(app).changed, 0, name);
-    fs.writeFileSync(path.join(dir, "3.a.js"), `export const __webpack_modules__={question(e,t,n)${question}};`);
-    assert.match(patchRspackProducerAssets(app).reason, /partial/, name);
-    if (name === "inline") {
-      const drifted = serviceBody.replace("[desktop-notifications] remote task details unavailable", "unrelated callback");
-      fs.writeFileSync(path.join(dir, "1.a.js"), `export const __webpack_modules__={service(e,t,n)${drifted}};`);
-      assert.match(patchRspackProducerAssets(app).reason, /producer contracts changed/);
-    }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "attention-rspack-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const assets = path.join(directory, "webview", "assets", "async");
+  fs.mkdirSync(assets, { recursive: true });
+  const chunk = (id, body) => `var __webpack_modules__={${id}(e,t,n)${body}};`;
+  fs.writeFileSync(path.join(assets, "service.js"), chunk("service", service));
+  fs.writeFileSync(path.join(assets, "one.js"), chunk("question", question));
+  fs.writeFileSync(path.join(assets, "two.js"), chunk("question", question));
+  assert.equal(patchRspackProducerAssets(directory).changed, 3);
+  const read = () => ["service.js", "one.js", "two.js"].map(name => fs.readFileSync(path.join(assets, name), "utf8"));
+  const patched = read();
+  assert.deepEqual(patchRspackProducerAssets(directory), { matched: 1, changed: 0 });
+  assert.deepEqual(read(), patched);
+  assert.ok(patched.every(source => javascriptSourceParses(source)));
+  // A half-applied producer is reported and left as it is.
+  for (const [file, from, to, reason] of [
+    ["one.js", QUESTION_MARKER, "other", /partial/],
+    ["service.js", "codexLinuxAttentionTurnHard", "other", /partial/],
+    ["service.js", "codexLinuxAttentionRequestSuppressed:codexLinuxAttentionHidden", "other:codexLinuxAttentionHidden", /unavailable/],
+  ]) {
+    const target = path.join(assets, file), complete = fs.readFileSync(target, "utf8");
+    fs.writeFileSync(target, renamed(complete, [[from, to]]));
+    const before = read(), result = patchRspackProducerAssets(directory);
+    assert.equal(result.matched, 0, from);
+    assert.match(result.reason, reason, from);
+    assert.deepEqual(read(), before, from);
+    fs.writeFileSync(target, complete);
   }
+});
+
+test("current signed notification producers patch once and stay valid", {
+  skip: !process.env.CODEX_SIGNED_EXTRACTED_APP,
+}, (t) => {
+  const signed = path.join(process.env.CODEX_SIGNED_EXTRACTED_APP, "webview", "assets", "async");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "attention-rspack-signed-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const assets = path.join(directory, "webview", "assets", "async");
+  fs.mkdirSync(assets, { recursive: true });
+  for (const name of fs.readdirSync(signed).filter(file => file.endsWith(".js"))) {
+    const source = fs.readFileSync(path.join(signed, name), "utf8");
+    if (source.includes("[desktop-notifications] service starting") || source.includes("notifications.asyncQuestion"))
+      fs.writeFileSync(path.join(assets, name), source);
+  }
+  const first = patchRspackProducerAssets(directory);
+  assert.equal(first.matched, 1, first.reason);
+  assert.ok(first.changed >= 2);
+  assert.deepEqual(patchRspackProducerAssets(directory), { matched: 1, changed: 0 });
+  assert.ok(first.assets.every(name => javascriptSourceParses(fs.readFileSync(path.join(directory, "webview", "assets", name), "utf8"))));
 });

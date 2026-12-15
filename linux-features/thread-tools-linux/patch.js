@@ -75,7 +75,7 @@ function stillOpenAt(source, open, end) {
 // The group's spread must sit directly in a local array binding of the nearest
 // enclosing function body that takes a single (plain or destructured) parameter,
 // and that binding must be the `tools` option of the function's returned registrar
-// call, `(0,X.Y)({...})`, reached by a return sequence. Extra uses are limited to
+// call, `X.Y({...})`, reached by a return sequence. Extra uses are limited to
 // `.push(...)` calls in the same function.
 function isRegisteredGroupArray(source, spreadIndex) {
   let fnOpen = -1;
@@ -109,7 +109,8 @@ function isRegisteredGroupArray(source, spreadIndex) {
   const object = source.slice(objOpen, objClose + 1);
   if (!["eagerToolNames", "deferredToolNames", "additionalNamespaces"].every(key =>
     new RegExp(`(?<![\\w$.])${key}:`).test(object))) return false;
-  const callee = source.slice(Math.max(fnOpen, objOpen - 40), objOpen).match(/\(0,[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\)\($/);
+  const callee = source.slice(Math.max(fnOpen, objOpen - 40), objOpen)
+    .match(/(?<![\w$.])[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*\($/);
   if (callee == null) return false;
   const calleeStart = objOpen - callee[0].length;
   const returnAt = source.lastIndexOf("return", calleeStart);

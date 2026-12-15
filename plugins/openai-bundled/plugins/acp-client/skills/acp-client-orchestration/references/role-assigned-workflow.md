@@ -14,7 +14,9 @@ access, capability and lineage. Phase changes need no new session;
 producer/judge families stay separate. Follow [continuity](session-continuity.md) on host
 transitions; read-only children cannot become writers.
 
-Prefer a healthy compatible session when its context fits; use a new one when the work warrants it. See [session reuse](round-execution.md#session-reuse).
+Apply the [session reuse gate](round-execution.md#session-reuse) before any
+new start. Continue compatible open sessions and refresh their clean checkouts
+for a later revision, including during subsequent review rounds.
 
 ## Check The Selected ACP Council
 

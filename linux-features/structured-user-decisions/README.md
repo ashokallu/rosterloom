@@ -58,7 +58,7 @@ updater verifies the package-bound pair and supplies the receipt's SHA-256 to
 the same staging contract; it never rebuilds the CLI or derives a replacement
 expected digest from mutable candidate bytes.
 
-Signed stable `26.1209.41427` bundles `codex-cli 0.177.4`. The
+Signed stable `26.1212.32238` bundles `codex-cli 0.178.0-alpha.5`. The
 opt-in composed feature candidate is source-pinned to
 `codex-cli 0.177.3`. Staging checks those two identities independently.
 The installer checks the signed bundled version before full extraction for

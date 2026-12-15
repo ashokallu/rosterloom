@@ -23,7 +23,7 @@ const transportModule = (moduleId = "oOly") =>
 
 // A renderer module that sends on the signed host-message singleton.
 const consumerModule = (id = "TL6G") =>
-  `Use(e,t,n){var m=n(${JSON.stringify(id)});function go(e,a){return m.O1.dispatchMessage(e,a)}n.d(t,{go:()=>go})}`;
+  `Use(e,t,n){var m=n(${JSON.stringify(id)});function go(e,a){return m.O.dispatchMessage(e,a)}n.d(t,{go:()=>go})}`;
 
 // The signed host-message singleton module of an entry chunk.
 const hostMessageModule = (id = "TL6G") =>
@@ -31,7 +31,7 @@ const hostMessageModule = (id = "TL6G") =>
   `handlers=Object.create(null);hostMessageInterceptors=new Set;` +
   `dispatchMessage(e,a){if(null==t.F)throw Error("VS Code API is unavailable");t.F.postMessage({...a,type:e})}` +
   `subscribe(e,a){null==this.handlers[e]&&(this.handlers[e]=new Set),this.handlers[e].add(a);return()=>{this.handlers[e].delete(a)}}}` +
-  `let s=r.getInstance();s.initialize(),c.d(a,{},{O1:s,QY:r})}`;
+  `let s=r.getInstance();s.initialize(),c.d(a,{},{O:s,QY:r})}`;
 
 const hostMessageEntry = (id = "TL6G") => `var e,a,c,i={${hostMessageModule(id)},Other(e,a,c){a.x=1}};`;
 

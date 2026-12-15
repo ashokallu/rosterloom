@@ -23,10 +23,18 @@ test('MiniMax Code reads the current sign-in’s personal quota without launchin
         assert.equal(target.origin, 'https://agent.minimax.io');
         assert.equal(options.method, 'POST');
         assert.equal(target.searchParams.get('user_id'), 'personal-account');
-        return Response.json({ data: { workspaces: [ { workspace_type: 1, op_group_id: 'team' },
-          { workspace_type: 0, op_group_id: 'personal' } ] } });
+        return Response.json({ data: { workspaces: [ { workspace_type: 1, op_group_id: 'team', token_plan_tier: 'Team' },
+          { workspace_type: 0, op_group_id: 'personal', workspace_id: 'workspace-1', has_token_plan: true,
+            token_plan_tier: 'Plus' } ] } });
+      }
+      if (target.pathname.endsWith('/get_membership_info')) {
+        assert.equal(options.method, 'POST');
+        assert.deepEqual(JSON.parse(options.body), { workspace_id: 'workspace-1' });
+        return Response.json({ data: { has_token_plan: true, token_plan_expires_at: 1798761600000,
+          op_credit_summary: { total_remaining_amount: '1,234.50' } } });
       }
       assert.equal(target.origin, 'https://platform.minimax.io');
+      assert.equal(target.searchParams.get('business'), 'Agent');
       assert.equal(options.headers['X-Group-Id'], 'personal');
       return Response.json({ base_resp: { status_code: 0 }, model_remains: [{
         current_interval_remaining_percent: 86, end_time: 1796947200000,
@@ -35,11 +43,137 @@ test('MiniMax Code reads the current sign-in’s personal quota without launchin
     },
   });
   assert.equal(result.ok, true);
-  assert.deepEqual(calls, ['/v1/api/user/info', '/matrix/api/v1/user/get_user_extra_info', '/v1/api/openplatform/coding_plan/remains']);
+  assert.deepEqual(calls, ['/v1/api/user/info', '/matrix/api/v1/user/get_user_extra_info',
+    '/matrix/api/v1/commerce/get_membership_info', '/v1/api/openplatform/coding_plan/remains']);
+  // The renderer reads `resetsAt`; both windows keep their own provider-reported reset.
   assert.deepEqual(result.json.limits, [
-    { label: '5-hour', usedPercent: 14, resetAt: new Date(1796947200000).toISOString() },
-    { label: 'Weekly', usedPercent: 25, resetAt: new Date(1797552000000).toISOString() },
+    { label: '5-hour', usedPercent: 14, resetsAt: new Date(1796947200000).toISOString() },
+    { label: 'Weekly', usedPercent: 25, resetsAt: new Date(1797552000000).toISOString() },
   ]);
+  assert.deepEqual(result.json.account, { plan: 'Plus', expiresAt: new Date(1798761600000).toISOString(), credits: '1234.50' });
+});
+
+test('MiniMax Code keeps unreported or malformed reset and account fields as separate unknowns', async () => {
+  const run = (workspace, remains, membership = () => { throw Error('membership unavailable'); }) => checkProviderUsage('mcode', {
+    readMcodeDesktopCredential: async () => ({ key: 'fixture-account-token' }),
+    request: async (url) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/user/info')) return Response.json({ data: { user_info: { real_user_id: 'personal-account' } } });
+      if (path.endsWith('/get_user_extra_info')) return Response.json({ data: { workspaces: [workspace] } });
+      if (path.endsWith('/get_membership_info')) return membership();
+      return Response.json({ base_resp: { status_code: 0 }, model_remains: [remains] });
+    },
+  });
+  const personal = { workspace_type: 0, op_group_id: 'personal', workspace_id: 7 };
+  // Interval reset is absent, weekly reset is not epoch milliseconds, and the plan name looks like an identifier.
+  const unknown = await run({ ...personal, token_plan_tier: '0123456789abcdef0123456789abcdef', token_plan_expires_at: 'soon',
+    opcredit_balance: 'a lot' }, { current_interval_remaining_percent: 100, current_weekly_remaining_percent: 40,
+    weekly_end_time: '2026-12-31' });
+  assert.equal(unknown.ok, true);
+  assert.deepEqual(unknown.json.limits, [
+    { label: '5-hour', usedPercent: 0, resetsAt: null },
+    { label: 'Weekly', usedPercent: 60, resetsAt: null },
+  ]);
+  assert.deepEqual(unknown.json.account, { plan: null, expiresAt: null, credits: null });
+  // A workspace entry alone can supply plan identity; reported numeric credits are kept and an unlimited window is omitted.
+  const partial = await run({ ...personal, token_plan_tier: 'Max', opcredit_balance: 250 },
+    { current_interval_status: 3, current_weekly_remaining_percent: 40, weekly_end_time: 1797552000000 });
+  assert.deepEqual(partial.json.limits, [{ label: 'Weekly', usedPercent: 60, resetsAt: new Date(1797552000000).toISOString() }]);
+  assert.deepEqual(partial.json.account, { plan: 'Max', expiresAt: null, credits: '250' });
+  // Epoch seconds, fractions and microseconds are not milliseconds; a reset that has already passed still is.
+  const past = Date.UTC(2026, 0, 2);
+  for (const [stamp, parsed] of [[1798761600, null], [0.5, null], [past + 0.5, null], [past * 1000, null],
+    [18_000_000, null], [undefined, null], [null, null],
+    [0, null], [-past, null], [String(past), null], [Date.UTC(2100, 0, 1), null], [past, new Date(past).toISOString()]]) {
+    const result = await run({ ...personal, token_plan_expires_at: stamp },
+      { current_interval_remaining_percent: 50, end_time: stamp });
+    assert.equal(result.json.limits[0].resetsAt, parsed);
+    assert.equal(result.json.account.expiresAt, parsed);
+  }
+  // Commas count only as thousands separators.
+  for (const [amount, parsed] of [['12,34', null], ['1,2345', null], [',123', null], ['1234,567', null],
+    ['-5', null], ['1,234,567.25', '1234567.25'], ['123456789012345', '123456789012345']]) {
+    const result = await run({ ...personal, opcredit_balance: amount }, { current_interval_remaining_percent: 50 });
+    assert.equal(result.json.account.credits, parsed);
+  }
+  // An account without a Token Plan reports that, not a generic outage.
+  const none = await run({ ...personal, has_token_plan: false }, {});
+  assert.deepEqual(none, { ok: false, error: 'This MiniMax Code account has no Token Plan subscription.' });
+});
+
+test('MiniMax Code membership answers never cost the quota or a known workspace value', async () => {
+  const run = async (workspace, membership, remains = { current_interval_remaining_percent: 86 }) => {
+    let lookups = 0;
+    const result = await checkProviderUsage('mcode', {
+      readMcodeDesktopCredential: async () => ({ key: 'fixture-account-token' }),
+      request: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/user/info')) return Response.json({ data: { user_info: { real_user_id: 'personal-account' } } });
+        if (path.endsWith('/get_user_extra_info')) return Response.json({ data: { workspaces: [
+          { workspace_type: 0, op_group_id: 'personal', token_plan_tier: 'Plus', ...workspace }] } });
+        if (path.endsWith('/get_membership_info')) { lookups++; return membership(); }
+        return Response.json({ base_resp: { status_code: 0 }, model_remains: [remains] });
+      },
+    });
+    return { result, lookups };
+  };
+  const plus = { plan: 'Plus', expiresAt: null, credits: null };
+  for (const [name, membership] of [
+    ['an HTTP error', () => new Response('', { status: 500 })],
+    ['a provider error', () => Response.json({ base_resp: { status_code: 1 } })],
+    ['an expired sign-in', () => Response.json({ statusInfo: { code: 1_000_048 } })],
+    ['a body that is not JSON', () => new Response('<html>')],
+    ['no data', () => Response.json({ data: null })],
+    ['fields that do not validate', () => Response.json({ data: { token_plan_tier: 7, token_plan_expires_at: 1, opcredit_balance: '1,2' } })],
+  ]) {
+    const { result, lookups } = await run({ workspace_id: 7 }, membership);
+    assert.equal(lookups, 1, name);
+    assert.equal(result.ok, true, name);
+    assert.equal(result.json.limits[0].usedPercent, 14, name);
+    assert.deepEqual(result.json.account, plus, name);
+  }
+  // Only a usable workspace identifier is looked up.
+  for (const workspace_id of [undefined, null, -1, '', '../other', { id: 7 }]) {
+    const { result, lookups } = await run({ workspace_id }, () => assert.fail('no lookup expected'));
+    assert.equal(lookups, 0);
+    assert.deepEqual(result.json.account, plus);
+  }
+  // A lookup that answers after the quota still supplies its fields, including the missing-plan explanation.
+  const late = data => () => new Promise(resolve => setTimeout(resolve, 20, Response.json({ data })));
+  const answered = await run({ workspace_id: 0 }, late({ token_plan_tier: 'Max', opcredit_balance: '1,000' }));
+  assert.deepEqual(answered.result.json.account, { plan: 'Max', expiresAt: null, credits: '1000' });
+  const none = await run({ workspace_id: 7 }, late({ has_token_plan: false }), {});
+  assert.match(none.result.error, /no Token Plan subscription/);
+  // Either source can confirm a plan, so a contradicting lookup does not deny it.
+  const confirmed = await run({ workspace_id: 7, has_token_plan: true }, late({ has_token_plan: false }), {});
+  assert.match(confirmed.result.error, /no metered Token Plan limits/);
+});
+
+test('MiniMax Code still reads quota when the optional membership lookup stalls', async (t) => {
+  // Real deadlines scaled down 100 times.
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms / 100));
+  let membershipAborted = false;
+  const result = await checkProviderUsage('mcode', {
+    readMcodeDesktopCredential: async () => ({ key: 'fixture-account-token' }),
+    request: async (url, { signal }) => {
+      const path = new URL(url).pathname;
+      signal.throwIfAborted();
+      if (path.endsWith('/user/info')) return Response.json({ data: { user_info: { real_user_id: 'personal-account' } } });
+      if (path.endsWith('/get_user_extra_info')) return Response.json({ data: { workspaces: [
+        { workspace_type: 0, op_group_id: 'personal', workspace_id: 7, token_plan_tier: 'Plus' }] } });
+      if (path.endsWith('/get_membership_info')) return new Promise((resolve, reject) => {
+        // Holds the event loop open, since timeout signals alone do not.
+        const hold = setTimeout(resolve, 5_000);
+        signal.addEventListener('abort', () => { membershipAborted = true; clearTimeout(hold); reject(signal.reason); });
+      });
+      return Response.json({ base_resp: { status_code: 0 }, model_remains: [{ current_interval_remaining_percent: 86 }] });
+    },
+  });
+  assert.equal(membershipAborted, true);
+  assert.equal(result.ok, true);
+  assert.equal(result.json.limits[0].usedPercent, 14);
+  assert.deepEqual(result.json.account, { plan: 'Plus', expiresAt: null, credits: null });
 });
 
 test('MiniMax Code handles stale credentials and masks provider diagnostics', async () => {

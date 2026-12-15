@@ -8,7 +8,7 @@ import test from "node:test";
 import {
   AGENT_KINDS, ROLES, ROLE_NAMES, MIGRATION_HINT, checkCouncilCatalog,
   parseCouncilConfig, parseCouncilRolePolicy, renderTemplate, stripJsonComments, loadCouncilDirectory, initCouncilDirectory, loadOrchestratorPolicy, councilFilePath,
-  installedCatalogCommand, INSTALLED_APP_ROOT, INSTALLED_INIT_COMMAND,
+  installedCatalogCommand, localizeInstallPrefix, INSTALLED_APP_ROOT, INSTALLED_INIT_COMMAND,
 } from "./council-config.mjs";
 import { createCouncilPolicyGuard, loadProjectCouncilDefaults } from "../../linux-features/acp-task-ui/host-council-defaults.mjs";
 
@@ -562,6 +562,14 @@ test("catalog command resolves inside the app tree, otherwise from the installed
   const scripts = "resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts";
   assert.equal(installedCatalogCommand(`/srv/app/${scripts}`), `/srv/app/${tool}`);
   assert.equal(installedCatalogCommand("/home/u/.codex/plugins/cache/x/scripts"), `/opt/rosterloom/${tool}`);
+});
+
+test("templates written for the generic root name the installed package", () => {
+  const text = "/opt/rosterloom/start.sh";
+  assert.equal(localizeInstallPrefix(text, "/opt/rosterloom-beta"), "/opt/rosterloom-beta/start.sh");
+  assert.equal(localizeInstallPrefix(text, "/tmp/.mount_x/opt/rosterloom"), "/opt/rosterloom/start.sh");
+  // Neither a build directory nor the launcher's own path reaches project files.
+  assert.equal(localizeInstallPrefix(text, "/home/u/build/rosterloom-app"), `${INSTALLED_APP_ROOT}/start.sh`);
 });
 
 test("config header documents the exact installed init command", () => {

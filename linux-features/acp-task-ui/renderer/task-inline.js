@@ -172,6 +172,104 @@ function acpTaskInlineFactory() {
     try { return globalThis.__codexLinuxAcpTaskUiBridge || null; }
     catch (error) { return null; }
   }
+  // generation advances with each confirmed list from the picker, so a read
+  // that started earlier cannot replace it.
+  var modelWaitState = { host: null, loaded: false, pending: false, refreshAfter: false, promise: null, models: [], error: null, generation: 0 };
+  function adoptModelWaitHost(host) {
+    if (modelWaitState.host === host) return;
+    modelWaitState.host = host;
+    modelWaitState.loaded = false;
+    modelWaitState.pending = false;
+    modelWaitState.refreshAfter = false;
+    modelWaitState.promise = null;
+    modelWaitState.models = [];
+    modelWaitState.error = null;
+  }
+  function validModelWaitList(models) {
+    return Array.isArray(models) && models.length <= 256 && models.every(function (item) {
+      return item && typeof item.kind === "string" && item.kind && typeof item.modelId === "string" && item.modelId;
+    });
+  }
+  function refreshMountedSurfacesForModelWait() {
+    pollers.forEach(function (mounted) {
+      if (active(mounted)) renderPage(mounted, undefined, undefined, { quiet: true });
+    });
+  }
+  function loadModelWaitPreferences(force) {
+    var host = bridge();
+    adoptModelWaitHost(host);
+    if (!host || typeof host.readModelWaitPreferences !== "function") return Promise.resolve();
+    if (modelWaitState.pending) {
+      if (force) modelWaitState.refreshAfter = true;
+      return modelWaitState.promise || Promise.resolve();
+    }
+    modelWaitState.pending = true;
+    var generation = modelWaitState.generation;
+    modelWaitState.promise = Promise.resolve().then(function () {
+      return host.readModelWaitPreferences();
+    }).then(function (result) {
+      if (modelWaitState.host !== host || modelWaitState.generation !== generation) return;
+      if (!result || !validModelWaitList(result.models)) throw new Error("Unavailable");
+      var next = result.models.map(function (item) {
+        return { kind: item.kind, modelId: item.modelId };
+      });
+      var changed = !modelWaitState.loaded || !!modelWaitState.error ||
+        JSON.stringify(modelWaitState.models) !== JSON.stringify(next);
+      modelWaitState.models = next;
+      modelWaitState.error = null;
+      modelWaitState.loaded = true;
+      if (changed) refreshMountedSurfacesForModelWait();
+    }).catch(function () {
+      if (modelWaitState.host !== host || modelWaitState.generation !== generation) return;
+      var hadActive = modelWaitState.loaded && !modelWaitState.error && modelWaitState.models.length > 0;
+      modelWaitState.error = "Slow-model preferences are unavailable.";
+      if (hadActive) refreshMountedSurfacesForModelWait();
+    }).finally(function () {
+      if (modelWaitState.host !== host) return;
+      modelWaitState.pending = false;
+      modelWaitState.promise = null;
+      if (modelWaitState.refreshAfter && !modelWaitState.error) {
+        modelWaitState.refreshAfter = false;
+        loadModelWaitPreferences(false);
+      } else {
+        modelWaitState.refreshAfter = false;
+      }
+    });
+    return modelWaitState.promise;
+  }
+  function sessionFastMode(item, card) {
+    if (!item) return false;
+    var detail = card && card.detail && card.detail.childId === item.childId ? card.detail : null;
+    if (detail && typeof detail.fastMode === "boolean") return detail.fastMode === true;
+    return item.fastMode === true;
+  }
+  // Slow is a current preference the host reads while a session is open. It is
+  // not recorded on the session, so a closed one cannot claim it.
+  function sessionSlowMode(item) {
+    if (!item || !openSession(item) || typeof item.agentKind !== "string" || typeof item.modelId !== "string" || !item.modelId) return false;
+    var host = bridge();
+    if (!host || typeof host.readModelWaitPreferences !== "function") return false;
+    if (modelWaitState.host !== host || !modelWaitState.loaded || modelWaitState.error) return false;
+    // The host applies a preference by exact kind and model, so an alias that
+    // it would not match must not earn a badge.
+    return modelWaitState.models.some(function (entry) {
+      return entry && entry.kind === item.agentKind && entry.modelId === item.modelId;
+    });
+  }
+  function appendSessionModeBadges(container, item, card, forCostCard) {
+    if (sessionFastMode(item, card)) {
+      var fastBadge = node("span", "Fast");
+      fastBadge.setAttribute(forCostCard ? "data-acp-cost-card-fast" : "data-acp-session-fast", "");
+      fastBadge.title = "Fast mode selected for this session";
+      container.appendChild(fastBadge);
+    }
+    if (sessionSlowMode(item)) {
+      var slowBadge = node("span", "Slow");
+      slowBadge.setAttribute(forCostCard ? "data-acp-cost-card-slow" : "data-acp-session-slow", "");
+      slowBadge.title = "Extended wait preference (Slow model) active for this agent and model; changing Slow may affect live sessions";
+      container.appendChild(slowBadge);
+    }
+  }
   // Per-task availability: an on ceiling does not revive a chat switched
   // off, and one chat's off does not hide another's live activity. Settings
   // for tasks without a bridge keep the legacy global behavior.
@@ -1554,6 +1652,7 @@ function acpTaskInlineFactory() {
     var tpsBadge = collapsedSessionTpsNode(child, true);
     harnessRow.append(agentBadge, modelBadge);
     if (tpsBadge) harnessRow.appendChild(tpsBadge);
+    appendSessionModeBadges(harnessRow, child, state && state.cards ? state.cards.get(child.childId) : null, true);
 
     var costRowHeader = node("span");
     costRowHeader.setAttribute("data-acp-cost-card-row", "cost");
@@ -1718,6 +1817,8 @@ function acpTaskInlineFactory() {
       evidence,
       displayCost(child),
       sessionModeText(child), sessionModeColor(child),
+      sessionFastMode(child, card) ? "F1" : "F0",
+      sessionSlowMode(child) ? "S1" : "S0",
       String(providerId || ""),
       stableText(displayedTokens(child)),
       stableText(displayedSpeed(child)),
@@ -7395,11 +7496,14 @@ function acpTaskInlineFactory() {
   var DERIVED_ELAPSED_KEYS = ["phaseElapsedMs", "elapsedMs"];
   function cardRenderSignature(state, item, viewSignature) {
     var replacement = replacementSuccessorFor(state, item);
+    var card = state.cards && state.cards.get(item.childId);
     return viewSignature + "|" + JSON.stringify(item, function (key, value) {
       if (key && (OBSERVED_AT_KEYS.includes(key) || DERIVED_ELAPSED_KEYS.includes(key))) return undefined;
       return value;
     }) + "|" + (freshActivity(item, state) ? "1" : "0") +
-      "|" + (replacement ? replacement.childId : "");
+      "|" + (replacement ? replacement.childId : "") +
+      "|" + (sessionFastMode(item, card) ? "F1" : "F0") +
+      "|" + (sessionSlowMode(item) ? "S1" : "S0");
   }
   function refreshCardElapsedLabels(card, item, state) {
     var last = item.messageTiming || card.derivedMessageTiming;
@@ -7568,6 +7672,7 @@ function acpTaskInlineFactory() {
     headingHarness.setAttribute("data-acp-card-row", "harness");
     headingHarness.append(agentName, requestedModel);
     if (tpsBadge) headingHarness.appendChild(tpsBadge);
+    appendSessionModeBadges(headingHarness, item, card, false);
     headingTiming.setAttribute("data-acp-card-row", "timing");
     headingTiming.setAttribute("data-acp-session-timing", "");
     headingTiming.append(activity);
@@ -10441,6 +10546,10 @@ function acpTaskInlineFactory() {
       state.status.hidden = false;
       return Promise.resolve();
     }
+    // A panel hears picker changes only while mounted, so its first load reads
+    // the preferences again instead of trusting an earlier panel's copy.
+    var rereadModelWait = !!forceDetails || !state.hasSnapshot;
+    if (rereadModelWait || !modelWaitState.loaded || modelWaitState.error || modelWaitState.host !== host) loadModelWaitPreferences(rereadModelWait);
     state.activityRefreshPending = false;
     if (state.activityRefreshTimer != null) clearTimeout(state.activityRefreshTimer);
     state.activityRefreshTimer = null;
@@ -10632,6 +10741,7 @@ function acpTaskInlineFactory() {
     if (state.onChildChange) document.removeEventListener("codex-acp-child-change", state.onChildChange);
     if (state.onDraftChange) document.removeEventListener("codex-acp-draft-change", state.onDraftChange);
     if (state.onInventoryChange) document.removeEventListener("codex-acp-inventory-change", state.onInventoryChange);
+    if (state.onModelWaitChange) document.removeEventListener("codex-acp-model-wait-change", state.onModelWaitChange);
     if (state.onTurnChange) document.removeEventListener("codex-acp-turn-change", state.onTurnChange);
     if (state.onRevealChild) document.removeEventListener("codex-acp-reveal-child", state.onRevealChild);
   }
@@ -10730,6 +10840,7 @@ function acpTaskInlineFactory() {
         renderPage(state);
         load(state);
       } else if (active(state) && enabled) {
+        loadModelWaitPreferences(true);
         // An adapter can become ready after the first activity snapshot. Only
         // a change relevant to an open card schedules a new snapshot.
         var signature = openCardInventorySignature(state);
@@ -10762,12 +10873,32 @@ function acpTaskInlineFactory() {
       }
     };
     state.onVisibilityChange = function () {
-      if (active(state) && document.visibilityState === "visible" && state.hasSnapshot &&
-          !freshSnapshot(state) && !state.snapshotFailed && !state.loading) {
-        load(state, false, { quiet: true });
-        return;
+      if (active(state) && document.visibilityState === "visible") {
+        loadModelWaitPreferences(true);
+        if (state.hasSnapshot && !freshSnapshot(state) && !state.snapshotFailed && !state.loading) {
+          load(state, false, { quiet: true });
+          return;
+        }
       }
       scheduleActivityRefresh(state);
+    };
+    state.onModelWaitChange = function (event) {
+      var host = bridge();
+      var detail = event && event.detail;
+      // A failed picker read or save says nothing about the stored preferences,
+      // so read them again rather than adopting that failure.
+      if (detail && detail.available !== false && validModelWaitList(detail.models)) {
+        adoptModelWaitHost(host);
+        modelWaitState.generation += 1;
+        modelWaitState.models = detail.models.map(function (item) {
+          return { kind: item.kind, modelId: item.modelId };
+        });
+        modelWaitState.error = null;
+        modelWaitState.loaded = true;
+        if (active(state)) renderPage(state, undefined, undefined, { quiet: true });
+        return;
+      }
+      if (active(state)) loadModelWaitPreferences(true);
     };
     state.onDraftChange = function () {
       if (!active(state)) return;
@@ -10791,6 +10922,7 @@ function acpTaskInlineFactory() {
     document.addEventListener("visibilitychange", state.onVisibilityChange);
     document.addEventListener("codex-acp-draft-change", state.onDraftChange);
     document.addEventListener("codex-acp-inventory-change", state.onInventoryChange);
+    document.addEventListener("codex-acp-model-wait-change", state.onModelWaitChange);
     document.addEventListener("codex-acp-turn-change", state.onTurnChange);
     var collapsedSummaryCard = "[data-acp-task-id] :is(details[data-acp-session-card],details[data-acp-cost-card]:is([data-acp-cost-kind=session],[data-acp-cost-kind=combined])):not([open])";
     var scopedStyle = node("style", "[data-acp-task-id] button{font:inherit;min-height:32px;" +
@@ -11118,6 +11250,12 @@ function acpTaskInlineFactory() {
       "max-width:100%;padding:1px 6px;border:1px solid color-mix(in srgb,CanvasText 23%,transparent);border-radius:4px;overflow-wrap:anywhere}" +
       "[data-acp-task-id] [data-acp-session-tps]{font-weight:600;color:color-mix(in srgb,#f97316 70%,CanvasText);font-variant-numeric:tabular-nums}" +
       "[data-acp-task-id] [data-acp-session-tps][data-acp-tps-state=unreported]{font-weight:500;color:color-mix(in srgb,CanvasText 58%,Canvas)}" +
+      "[data-acp-task-id] [data-acp-card-row=harness]>:is([data-acp-session-fast],[data-acp-session-slow])," +
+      "[data-acp-task-id] details:not([open])>summary [data-acp-cost-card-row=harness]>:is([data-acp-cost-card-fast],[data-acp-cost-card-slow]){" +
+      "max-width:100%;padding:1px 6px;border:1px solid color-mix(in srgb,currentColor 38%,transparent);border-radius:4px;background:color-mix(in srgb,currentColor 10%,Canvas);font-weight:600;overflow-wrap:anywhere}" +
+      "[data-acp-task-id] :is([data-acp-session-fast],[data-acp-cost-card-fast]){color:light-dark(#166534,#86efac)}" +
+      "[data-acp-task-id] :is([data-acp-session-slow],[data-acp-cost-card-slow]){color:light-dark(#5b21b6,#d4bbff)}" +
+      "[data-acp-task-id] details[open]>summary [data-acp-cost-card-row=harness]>:is([data-acp-cost-card-fast],[data-acp-cost-card-slow]){font-weight:600}" +
       "[data-acp-task-id] [data-acp-card-row=timing]{display:flex;font-size:12px;font-weight:400;line-height:1.45;margin:0;padding-top:4px;border-top:1px solid color-mix(in srgb,CanvasText 10%,transparent);color:color-mix(in srgb,CanvasText 72%,Canvas);font-variant-numeric:tabular-nums}" +
       "[data-acp-task-id] [data-acp-card-row=messages]{grid-area:messages;font-size:12px;line-height:1.4;overflow-wrap:anywhere}" +
       "[data-acp-task-id] [data-acp-card-row=replacement]{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:12px;line-height:1.4;color:color-mix(in srgb,#a78bfa 70%,CanvasText)}" +

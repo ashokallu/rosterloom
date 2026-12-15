@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_APP_DIR = "/opt/rosterloom";
-const INSTALLED_FEATURE_PATH = ".codex-linux/features/acp-task-ui";
+export const INSTALLED_FEATURE_PATH = ".codex-linux/features/acp-task-ui";
 export const INSTALLED_FEATURE_DIR = path.join(DEFAULT_APP_DIR, INSTALLED_FEATURE_PATH);
 const FEATURE_MARKER = "host-runtime.mjs";
 

@@ -53,6 +53,8 @@ function createDom() {
     addEventListener(name, handler) { this.listeners.set(name, handler); }
     removeEventListener(name, handler) { if (this.listeners.get(name) === handler) this.listeners.delete(name); }
     appendChild(child) {
+      const previous = child.parentNode?.children;
+      if (previous?.includes(child)) previous.splice(previous.indexOf(child), 1);
       child.parentNode = this;
       child.parentElement = this;
       child.isConnected = this.isConnected;
@@ -322,13 +324,28 @@ async function selectCodexModel(f, modelId, effortId = "medium", fresh = false) 
   const sandboxMode = modeInput(f, false);
   if (!sandboxMode.checked) setPickerCheck(sandboxMode, true);
   await f.settle();
-  const sandbox = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-mode") === "sandboxed");
+  const sandbox = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === "sandboxed");
   const readOnly = sandbox && find(sandbox, node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only");
   if (readOnly && !readOnly.checked) setPickerCheck(readOnly, true);
   await f.settle();
 }
 
-const cardsIn = root => findAll(root, hasAttr("data-acp-choice-card"));
+// A choice is its preview card plus, while expanded, its editor in the section
+// below all previews. Queries see both; attributes are the card's. Choice order,
+// not the section a card sits in, decides the index within one agent.
+function cardsIn(root) {
+  const cards = findAll(root, hasAttr("data-acp-choice-card"));
+  const settings = card => card.parentNode?.parentNode;
+  const number = card => Number(card.getAttribute("data-acp-model-choice"));
+  const groups = [...new Set(cards.map(settings))];
+  return cards.sort((a, b) => groups.indexOf(settings(a)) - groups.indexOf(settings(b)) || number(a) - number(b))
+    .map(card => {
+      const editor = find(settings(card) ?? { children: [] },
+        node => node.getAttribute?.("data-acp-choice-editor") === String(number(card)));
+      if (!editor) return card;
+      return Object.create(card, { children: { value: [...card.children, editor] } });
+    });
+}
 const chipsIn = root => findAll(root, hasAttr("data-acp-choice-setting")).map(node => ({
   key: node.getAttribute("data-acp-choice-setting"),
   state: node.getAttribute("data-acp-choice-setting-state"),
@@ -672,7 +689,7 @@ test("Help starts with first-time setup and links every topic", async () => {
   const jumps = () => findAll(help(), hasAttr("data-acp-help-jump"));
   const button = focus => find(help(), node => node.getAttribute?.("data-acp-focus") === focus);
   const titles = topics().map(topic => topic.children[0].textContent);
-  assert.deepEqual(titles.slice(0, 3), ["Set up ACP agents", "Update ACP agents", "Set up a project council"]);
+  assert.deepEqual(titles.slice(0, 3), ["Set up ACP agents", "Update ACP agents", "Set app_root"]);
   assert.deepEqual(jumps().map(jump => jump.textContent), titles, "every topic has a jump button in reading order");
   const current = () => jumps().filter(jump => jump.getAttribute("aria-current") === "true").map(jump => jump.textContent);
   assert.deepEqual(current(), ["Set up ACP agents"]);
@@ -683,10 +700,11 @@ test("Help starts with first-time setup and links every topic", async () => {
   const links = step => findAll(step, hasAttr("data-acp-help-step-jump")).map(link => link.textContent);
   assert.deepEqual(steps.map(step => [step.children[0].textContent, links(step)]), [
     ["Install or update all supported ACP agents", ["Set up ACP agents", "Update ACP agents"]],
+    ["Set app_root", ["Set app_root"]],
     ["Initialize .codex-council", ["Set up a project council"]],
     ["Generate model-catalog.jsonc", ["Refresh the model catalog"]],
   ]);
-  for (const focus of ["0-0", "0-1", "1-0", "2-0"]) {
+  for (const focus of ["0-0", "0-1", "1-0", "2-0", "3-0"]) {
     const link = button("council-help-step-" + focus);
     link.click();
     await f.settle();
@@ -699,7 +717,7 @@ test("Help starts with first-time setup and links every topic", async () => {
   await f.settle();
   assert.equal(copied.length, 2);
   assert.match(copied[0], /briefs\/ACP-INSTALL\.md/);
-  assert.match(copied[0], /under its app root/);
+  assert.match(copied[0], /under the app root\. The app root is that of the app running this chat/);
   assert.match(copied[0], /Keep installed components, project settings, and version pins unchanged/);
   assert.match(copied[1], /^Use the packaged install guide to identify supported ACP adapters and CLIs already installed/);
 });
@@ -725,7 +743,7 @@ test("Antigravity Auth help links each topic and keeps its disclosures and comma
   assert.ok(topics().slice(4).every(topic => topic.open !== true), "a jump leaves disclosures closed");
   for (const button of findAll(help(), node => node.getAttribute?.("data-acp-focus")?.startsWith("agy:copy-"))) button.click();
   await f.settle();
-  const connect = "/opt/rosterloom/.codex-linux/features/acp-task-ui/acp/codex-desktop-acp agy-connect";
+  const connect = CONNECTOR + " agy-connect";
   assert.deepEqual(copied, [connect + " --terminal-login", connect + " --terminal-login --trusted-host", "agy acp --login",
     connect + " --trusted-host", "node scripts/acp/agy-owner-connect.mjs --terminal-login"]);
 });
@@ -1066,7 +1084,7 @@ test("trusted full host targets show checkout metadata and the legend accents th
   const card = cardsIn(f.mount)[0];
   const options = find(card, hasAttr("data-acp-sandbox-options"));
   assert.equal(options.getAttribute("data-acp-sandbox-mode"), "trusted-full-host");
-  const workspaceOptions = findAll(options, hasAttr("data-acp-workspace-option"));
+  const workspaceOptions = findAll(find(card, node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host"), hasAttr("data-acp-workspace-option"));
   const rows = Object.fromEntries(workspaceOptions.map(option => [
     option.getAttribute("data-acp-workspace-option"),
     findAll(option, node => hasAttr("data-acp-checkout-path")(node) || hasAttr("data-acp-checkout-branch")(node))
@@ -2481,7 +2499,7 @@ test("several ready routes leave the offered trusted choice unresolved until one
   route.fire("change");
   await f.settle();
   for (const mode of ["sandboxed", "trusted-full-host"]) {
-    const box = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-mode") === mode);
+    const box = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === mode);
     setPickerCheck(find(box, node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only"), true);
     await f.settle();
   }
@@ -2513,7 +2531,7 @@ const savedStandardSandbox = () => savedAccessChoice("gpt-standard", "medium", "
 const tickReadOnly = async (f, mode) => {
   setExpanded(cardsIn(f.mount)[0], true);
   await f.settle();
-  const box = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-mode") === mode);
+  const box = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === mode);
   setPickerCheck(find(box, node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only"), true);
   await f.settle();
 };
@@ -2574,7 +2592,7 @@ test("an offered trusted choice reuses the route already picked for its model an
   route.value = second;
   route.fire("change");
   await f.settle();
-  const sandbox = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-mode") === "sandboxed");
+  const sandbox = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === "sandboxed");
   setPickerCheck(find(sandbox, node => node.getAttribute?.("data-acp-writer-target-choice") === "isolated-worktree"), true);
   await f.settle();
   setPickerCheck(find(cardsIn(f.mount)[0], node =>
@@ -2582,7 +2600,7 @@ test("an offered trusted choice reuses the route already picked for its model an
   await f.settle();
   assert.equal(findAll(cardsIn(f.mount)[0], hasAttr("data-acp-choice-twin")).length, 0);
   await tickReadOnly(f, "trusted-full-host");
-  const trusted = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-mode") === "trusted-full-host");
+  const trusted = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
   setPickerCheck(find(trusted, node => node.getAttribute?.("data-acp-writer-target-choice") === "isolated-worktree"), true);
   await f.settle();
   assert.equal(cardsIn(f.mount).length, 1);
@@ -2759,8 +2777,8 @@ async function setTrustedTargets(f, targets) {
   await f.settle();
   setPickerCheck(modeInput(f, false), false);
   await f.settle();
-  const workspace = () => find(card(), node => node.getAttribute?.("data-acp-workspace-mode") === "trusted-full-host");
-  if (workspace().getAttribute("data-acp-expanded") !== "true") {
+  const workspace = () => find(card(), node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
+  if (find(workspace(), hasAttr("data-acp-workspace-toggle")).getAttribute("aria-expanded") !== "true") {
     find(workspace(), hasAttr("data-acp-workspace-toggle")).fire("click");
     await f.settle();
   }
@@ -2898,7 +2916,7 @@ test("one model card checks both modes and independent workspace targets without
   setExpanded(card(), true);
   await f.settle();
   const mode = trusted => modeInput(f, trusted);
-  const sandbox = () => find(card(), node => node.getAttribute?.("data-acp-workspace-mode") === "sandboxed");
+  const sandbox = () => find(card(), node => node.getAttribute?.("data-acp-mode-workspace") === "sandboxed");
   const workspace = target => find(sandbox(), node => node.getAttribute?.("data-acp-writer-target-choice") === target);
   const change = async (input, checked) => {
     setPickerCheck(input, checked);
@@ -2915,7 +2933,7 @@ test("one model card checks both modes and independent workspace targets without
     find(sandbox(), hasAttr("data-acp-workspace-toggle")).fire("click");
     await f.settle();
   }
-  const trustedWorkspace = () => find(card(), node => node.getAttribute?.("data-acp-workspace-mode") === "trusted-full-host");
+  const trustedWorkspace = () => find(card(), node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
   const trustedTarget = target => find(trustedWorkspace(), node => node.getAttribute?.("data-acp-writer-target-choice") === target);
   await change(workspace("read-only"), true);
   await change(trustedTarget("read-only"), true);
@@ -3016,7 +3034,7 @@ const addChoiceCard = async (f, index, modelId, effortId) => {
   const mode = find(card, node => node.getAttribute?.("data-acp-trusted-host-choice") === "read-only");
   if (mode && !mode.checked) { setPickerCheck(mode, true); await f.settle(); }
   card = cardsIn(f.mount).at(-1);
-  const sandbox = find(card, node => node.getAttribute?.("data-acp-workspace-mode") === "sandboxed");
+  const sandbox = find(card, node => node.getAttribute?.("data-acp-mode-workspace") === "sandboxed");
   const readOnly = sandbox && find(sandbox, node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only");
   if (readOnly && !readOnly.checked) { setPickerCheck(readOnly, true); await f.settle(); }
 };
@@ -3181,7 +3199,7 @@ test("shared trusted route checks every workspace before changing the grant", as
   await choose(accessRoute);
   setPickerCheck(modeInput(f, false), false);
   await f.settle();
-  const workspace = () => find(card(), node => node.getAttribute?.("data-acp-workspace-mode") === "trusted-full-host");
+  const workspace = () => find(card(), node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
   const option = target => find(workspace(), node => node.getAttribute?.("data-acp-writer-target-choice") === target);
   for (const target of ["current-branch", "isolated-worktree", "read-only"]) {
     setPickerCheck(option(target), target !== "read-only");
@@ -3337,7 +3355,7 @@ test("Add choice with an existing model and effort reuses its card, selections a
   setExpanded(cardsIn(f.mount)[0], true);
   await f.settle();
   const target = (mode, value) => find(find(cardsIn(f.mount)[0],
-    node => node.getAttribute?.("data-acp-workspace-mode") === mode),
+    node => node.getAttribute?.("data-acp-mode-workspace") === mode),
     node => node.getAttribute?.("data-acp-writer-target-choice") === value);
   setPickerCheck(target("sandboxed", "isolated-worktree"), true);
   await f.settle();
@@ -3417,24 +3435,99 @@ test("a fresh model choice starts with neither access mode nor workspace checked
   assert.equal(prepared, 0, "Send refuses a choice with no access mode");
 });
 
-test("Workbench lays distinct model choice cards in responsive columns while access modes stack", async () => {
-  const agent = accessAgent();
-  const f = fixture({ agents: [agent], projectRoot: ROOT,
-    globals: { localStorage: memoryStorage() }, host: accessHost([accessRoute]) });
-  await f.settle();
-  await selectCodexModel(f, "gpt-fast", "high");
-  await addChoiceCard(f, 0, "gpt-standard", "medium");
-  const workbench = f.mountWorkbench();
-  await f.settle();
-  assert.equal(cardsIn(workbench).length, 2, "distinct model choices have distinct preview cards");
-  const css = find(workbench, node => node.tagName === "STYLE").textContent;
-  assert.match(css, /@container \(min-width:820px\)\{[^}]*\[data-codex-acp-workbench\] \[data-acp-choice-cards\]\{grid-template-columns:repeat\(auto-fit,minmax\(min\(100%,22rem\),1fr\)\)/,
-    "Workbench gives model choices responsive columns");
-  assert.doesNotMatch(css, /\[data-codex-acp-workbench\] \[data-acp-mode-cards\]:has/,
-    "Sandboxed and Trusted full host mode cards never become columns");
-  assert.match(css, /\[data-acp-mode-cards\]\{display:grid;grid-template-columns:minmax\(0,1fr\)/,
-    "inner access modes stack in one column");
-});
+for (const surface of ["Composer", "Workbench"]) {
+  test(`${surface} rows every model preview above a separate form section`, async () => {
+    const agent = accessAgent();
+    const f = fixture({ agents: [agent], projectRoot: ROOT,
+      globals: { localStorage: memoryStorage() }, host: accessHost([accessRoute]) });
+    await f.settle();
+    await selectCodexModel(f, "gpt-fast", "high");
+    await addChoiceCard(f, 0, "gpt-standard", "medium");
+    const root = surface === "Composer" ? f.mount : f.mountWorkbench();
+    await f.settle();
+    let focused = null;
+    Object.getPrototypeOf(root).focus = function () { focused = this; };
+    const byFocus = id => find(root, node => node.getAttribute?.("data-acp-focus") === id);
+    const press = async id => {
+      byFocus(id).fire("click");
+      await f.settle();
+    };
+    const expanded = async (index, value) => {
+      const id = `codex-acp:choice:${index}:toggle`;
+      if ((byFocus(id).getAttribute("aria-expanded") === "true") !== value) await press(id);
+    };
+    const parts = () => ({
+      previews: find(root, hasAttr("data-acp-choice-cards")),
+      forms: find(root, hasAttr("data-acp-choice-editors")),
+    });
+    const blocks = node => findAll(node, hasAttr("data-acp-choice-card"));
+    const selects = node => findAll(node, child => child.tagName === "SELECT" &&
+      /(model|reasoning effort)$/.test(child.getAttribute("aria-label") || ""));
+    const controls = node => findAll(node, child => ["BUTTON", "SELECT", "INPUT"].includes(child.tagName));
+
+    await expanded(0, false);
+    await expanded(1, false);
+    assert.ok(!parts().forms, "collapsed editors add no form section");
+    assert.equal(blocks(parts().previews).length, 2);
+
+    await expanded(1, true);
+    await expanded(0, true);
+    let { previews, forms } = parts();
+    assert.equal(blocks(previews).length, 2, "each model and effort group keeps its preview card");
+    assert.equal(selects(previews).length, 0, "no form control stays with the previews");
+    assert.equal(selects(forms).length, 4, "both expanded editors move to the form section");
+    const titles = findAll(forms, hasAttr("data-acp-choice-editor-title")).map(node => node.textContent);
+    assert.equal(titles.length, 2);
+    assert.ok(titles.every(title => title.includes(" / ")) && titles[0] !== titles[1],
+      "each editor names its model and effort");
+    assert.equal(selects(forms)[0].getAttribute("data-acp-focus"), "codex-acp:model", "editors keep choice order");
+    const siblings = previews.parentNode.children;
+    assert.ok(siblings.indexOf(previews) < siblings.indexOf(forms), "the form section follows the previews");
+    assert.ok(siblings.indexOf(forms) < siblings.findIndex(hasAttr("data-acp-choice-footer")),
+      "Add choice stays below the editors");
+
+    // Tab follows the DOM: every preview control, then every editor control.
+    const order = controls(previews.parentNode);
+    const lastPreview = order.indexOf(controls(previews).at(-1));
+    assert.ok(lastPreview >= 0 && lastPreview < order.indexOf(controls(forms)[0]), "previews tab before editors");
+
+    // Two access modes in one group: two previews that stay while it is edited.
+    const access = findAll(forms, hasAttr("data-acp-trusted-host-choice"));
+    for (let i = 0; i < 2; i++) {
+      setPickerCheck(findAll(parts().forms, hasAttr("data-acp-trusted-host-choice"))[i], true);
+      await f.settle();
+    }
+    ({ previews, forms } = parts());
+    assert.ok(access.length >= 2);
+    assert.equal(findAll(previews, hasAttr("data-acp-trusted-host-choice")).length, 0);
+    const shared = blocks(previews)[0];
+    assert.equal(shared.getAttribute("data-acp-expanded"), "true");
+    assert.equal(findAll(shared, hasAttr("data-acp-choice-access-workspace")).length, 2,
+      "one group holds both access previews");
+
+    focused = null;
+    await press("codex-acp:add-choice");
+    ({ previews, forms } = parts());
+    assert.equal(blocks(previews).length, 2, "a draft without a model has no preview");
+    assert.equal(blocks(forms).length, 1, "the draft card moves whole into the form section");
+    assert.ok(find(blocks(forms)[0], hasAttr("data-acp-model-empty")));
+    assert.ok(focused && findAll(forms, node => node === focused).length === 1,
+      "Add choice moves focus to the draft below the previews");
+    assert.ok(focused.getAttribute("data-acp-focus").endsWith(":model"));
+
+    const css = find(root, node => node.tagName === "STYLE").textContent;
+    assert.ok(!/\[data-acp-choice-cards\]\{grid-template-columns:repeat/.test(css),
+      "model and effort groups never share a row");
+    assert.ok(css.includes("[data-acp-choice-cards]{display:grid;grid-template-columns:minmax(0,1fr);"));
+    assert.ok(css.includes("[data-acp-model-choice-summary]{grid-column:1/-1;display:grid;" +
+      "grid-template-columns:repeat(auto-fit,minmax(max(min(100%,22rem),calc(50% - 5px)),1fr))"),
+      "previews inside a group pair up at most, and stack when narrow");
+    assert.ok(!css.includes("[data-acp-model-choice-summary]{display:none}"),
+      "an expanded group keeps its previews, since its editor is elsewhere");
+    assert.ok(css.includes("[data-acp-mode-cards]{display:grid;grid-template-columns:minmax(0,1fr)"),
+      "inner access modes stack in one column");
+  });
+}
 
 test("same model and effort share one model/effort/settings editor without Choice titles", async () => {
   const agent = accessAgent();
@@ -3533,7 +3626,7 @@ async function selectSandboxWorktree(f) {
   setExpanded(cardsIn(f.mount)[0], true);
   await f.settle();
   await openAccess(f);
-  const sandbox = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-mode") === "sandboxed");
+  const sandbox = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === "sandboxed");
   const option = target => find(sandbox, node => node.getAttribute?.("data-acp-writer-target-choice") === target);
   setPickerCheck(option("isolated-worktree"), true);
   await f.settle();
@@ -3833,11 +3926,11 @@ for (const [outcome, extra, restored] of [
 
 // Every newly checked mode starts empty: nothing comes over from the other one.
 const workspaceGroup = (f, mode) => find(cardsIn(f.mount)[0],
-  node => node.getAttribute?.("data-acp-workspace-mode") === mode);
+  node => node.getAttribute?.("data-acp-mode-workspace") === mode);
 const pickedIn = (f, mode) => findAll(workspaceGroup(f, mode), hasAttr("data-acp-writer-target-choice"))
   .filter(node => node.checked).map(node => node.getAttribute("data-acp-writer-target-choice"));
 async function pickWorkspace(f, mode, target) {
-  if (workspaceGroup(f, mode).getAttribute("data-acp-expanded") !== "true") {
+  if (find(workspaceGroup(f, mode), hasAttr("data-acp-workspace-toggle")).getAttribute("aria-expanded") !== "true") {
     find(workspaceGroup(f, mode), hasAttr("data-acp-workspace-toggle")).fire("click");
     await f.settle();
   }
@@ -3845,8 +3938,8 @@ async function pickWorkspace(f, mode, target) {
     node => node.getAttribute?.("data-acp-writer-target-choice") === target), true);
   await f.settle();
 }
-async function unsetModelCard() {
-  const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: accessHost([accessRoute]) });
+async function unsetModelCard(host = {}) {
+  const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: { ...accessHost([accessRoute]), ...host } });
   await f.settle();
   await selectCodexModel(f, "gpt-fast", "medium", true);
   setExpanded(cardsIn(f.mount)[0], true);
@@ -3952,7 +4045,7 @@ async function chooseSandboxReadOnly(f, index = 0) {
   if (reveal) { reveal.fire("click"); await f.settle(); }
   setPickerCheck(find(card(), node => node.getAttribute?.("data-acp-trusted-host-choice") === "read-only"), true);
   await f.settle();
-  const sandbox = find(card(), node => node.getAttribute?.("data-acp-workspace-mode") === "sandboxed");
+  const sandbox = find(card(), node => node.getAttribute?.("data-acp-mode-workspace") === "sandboxed");
   setPickerCheck(find(sandbox, node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only"), true);
   await f.settle();
 }
@@ -4224,4 +4317,182 @@ test("explicit Sandboxed read-only on a model without effort options is saved, n
   await pressFavourite(f, "use-favourite");
   await pressFavourite(f, "save-favourite");
   assert.deepEqual(savedAccess(JSON.parse(storage.getItem(PRESET_KEY)).favourite), [sandboxReadOnly]);
+});
+
+// Literal shell text: the renderer is given no install root, so each command
+// takes it from app_root and stops while that is unset.
+const SKILL = "resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/";
+const CONNECTOR = '"${app_root:?}/.codex-linux/features/acp-task-ui/acp/codex-desktop-acp"';
+const CONFIG_CLI = '"${app_root:?}/resources/cua_node/bin/node" "${app_root:?}/' + SKILL + 'scripts/council-config.mjs"';
+const INIT_COMMAND = CONFIG_CLI + ' --init "$PWD"';
+const GUIDE_COMMAND = 'less "${app_root:?}/' + SKILL + 'briefs/ACP-INSTALL.md"';
+
+test("Council help prints and copies exact commands and organized council paths", async () => {
+  const copied = [];
+  const f = fixture({ clipboard: { writeText: async text => { copied.push(text); } } });
+  await f.settle();
+  const help = find(f.mount, hasAttr("data-acp-council-command-help"));
+  const rows = findAll(help, hasAttr("data-acp-council-setup-command"));
+  const printed = rows.map(row => row.children[0].textContent);
+  for (const row of findAll(find(f.mount, hasAttr("data-acp-council-command-help")), hasAttr("data-acp-council-setup-command"))) {
+    find(row, node => node.tagName === "BUTTON").click();
+    await f.settle();
+  }
+  assert.deepEqual(copied, printed, "each button copies exactly what its row prints");
+  assert.deepEqual(printed.filter(text => /^(app_root=|less |"\$\{app_root)/.test(text)), [
+    GUIDE_COMMAND, GUIDE_COMMAND,
+    "app_root=/opt/rosterloom", "app_root=/opt/rosterloom",
+    INIT_COMMAND,
+    CONFIG_CLI + ' --init --refresh-docs "$PWD"',
+    CONFIG_CLI + ' --init --refresh-briefs "$PWD"',
+    CONNECTOR + ' council-catalog --project-root "$PWD"',
+    CONNECTOR + ' council-agents --project-root "$PWD"',
+    CONFIG_CLI + ' --check "$PWD"',
+    CONFIG_CLI + ' --check-catalog "$PWD"',
+    CONFIG_CLI + " --template",
+  ]);
+  assert.deepEqual(printed.filter(text => text.startsWith(".codex-council/")), [
+    ".codex-council/config/config.jsonc",
+    ".codex-council/config/role-policy.jsonc",
+    ".codex-council/config/config.jsonc.example",
+    ".codex-council/config/agents.json",
+    ".codex-council/model-catalog.jsonc",
+    ".codex-council/roles/orchestrator.md",
+    ".codex-council/setup/ACP-INSTALL.md",
+    ".codex-council/config/.brief-baselines.json",
+  ]);
+  for (const prompt of copied.filter(text => /^(Set up|Use the packaged)/.test(text))) {
+    assert.ok(prompt.includes(SKILL + "briefs/ACP-INSTALL.md under the app root. "));
+    assert.ok(prompt.includes("/opt/rosterloom for Rosterloom, or /opt/rosterloom only if this chat is in ChatGPT Community"));
+    assert.ok(prompt.includes("do not choose by which folder exists"));
+  }
+});
+
+for (const [state, projectRoot] of [["without a project", null], ["for a project with no council", ROOT]]) {
+  test(`the setup notice ${state} shows app_root beside the exact init command`, async () => {
+    const copied = [];
+    const f = fixture({ projectRoot, host: accessHost([]),
+      clipboard: { writeText: async text => { copied.push(text); } } });
+    await f.settle();
+    const notice = find(f.mount, hasAttr("data-acp-project-council-notice"));
+    assert.ok(notice.textContent.includes("app_root=/opt/rosterloom for Rosterloom, or " +
+      "app_root=/opt/rosterloom only if this is ChatGPT Community"));
+    const command = find(notice, hasAttr("data-acp-council-setup-command"));
+    assert.equal(command.children[0].textContent, INIT_COMMAND);
+    find(command, node => node.tagName === "BUTTON").click();
+    await f.settle();
+    assert.deepEqual(copied, [INIT_COMMAND]);
+  });
+}
+
+// One workspace section per checked mode: the chooser belongs to the section,
+// and every selected target is a sibling below it, never its parent.
+const modeCardOf = (f, mode) => find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-card") === mode);
+const targetsOf = (f, mode) => findAll(modeCardOf(f, mode), hasAttr("data-acp-workspace-accordion"));
+const targetNamed = (f, mode, name) => targetsOf(f, mode).find(box =>
+  find(box, hasAttr("data-acp-workspace-title"))?.textContent.startsWith(name));
+function assertModeSection(f, mode, names) {
+  const card = modeCardOf(f, mode);
+  const sections = findAll(card, hasAttr("data-acp-mode-workspace"));
+  assert.equal(sections.length, 1, mode + " section count");
+  const [section] = sections;
+  assert.equal(section.getAttribute("data-acp-mode-workspace"), mode);
+  const [title, chooser, ...targets] = section.children;
+  assert.equal(title.textContent, "Workspace and file edits");
+  assert.equal(section.getAttribute("aria-labelledby"), title.id);
+  assert.equal(findAll(card, node => !node.children?.length &&
+    node.textContent === "Workspace and file edits").length, 1, "one heading");
+  assert.deepEqual(findAll(card, hasAttr("data-acp-writer-target")), [chooser]);
+  assert.equal(targets.length, names.length);
+  assert.deepEqual(targets, targetsOf(f, mode), "targets are direct siblings");
+  assert.deepEqual(targets.map(box => find(box, hasAttr("data-acp-workspace-title")).textContent), names);
+  assert.equal(new Set(targets.map(box => box.getAttribute("data-acp-workspace-key"))).size, names.length);
+  for (const box of targets) {
+    assert.equal(box.getAttribute("role"), "group");
+    assert.equal(findAll(box, hasAttr("data-acp-writer-target-choice")).length, 0, "no chooser under a target");
+    assert.equal(findAll(box, hasAttr("data-acp-sandbox-options")).length, 1);
+  }
+  return section;
+}
+
+for (const surface of ["Composer", "Workbench"])
+test(surface + " model editor gives each checked mode one workspace section over sibling targets", async () => {
+  let f = await unsetModelCard();
+  if (surface === "Workbench") {
+    f = { ...f, mount: f.mountWorkbench() };
+    await f.settle();
+    await openAccess(f);
+  }
+  assert.equal(findAll(cardsIn(f.mount)[0], hasAttr("data-acp-mode-workspace")).length, 0, "nothing auto-selected");
+
+  setPickerCheck(modeInput(f, true), true);
+  await f.settle();
+  assert.equal(findAll(modeCardOf(f, "sandboxed"), hasAttr("data-acp-mode-workspace")).length, 0);
+  for (const target of ["read-only", "isolated-worktree", "current-branch"])
+    await pickWorkspace(f, "trusted-full-host", target);
+  assertModeSection(f, "trusted-full-host", ["Project folder as working directory",
+    "Request edits in an isolated worktree", "Request edits in the current checkout"]);
+
+  setPickerCheck(modeInput(f, false), true);
+  await f.settle();
+  for (const target of ["current-branch", "isolated-worktree"]) await pickWorkspace(f, "sandboxed", target);
+  assertModeSection(f, "sandboxed", ["Edit current checkout", "Edit in an isolated worktree"]);
+  assert.equal(targetsOf(f, "trusted-full-host").length, 3, "the other mode keeps its targets");
+
+  setPickerCheck(modeInput(f, true), false);
+  await f.settle();
+  assert.equal(findAll(modeCardOf(f, "trusted-full-host"), hasAttr("data-acp-mode-workspace")).length, 0);
+  assertModeSection(f, "sandboxed", ["Edit current checkout", "Edit in an isolated worktree"]);
+});
+
+test("each target keeps its own folders, and the mode chooser keeps focus", async () => {
+  let picked;
+  const f = await unsetModelCard({
+    chooseFolder: async request => ({ canceled: false, valid: true, kind: request.kind, path: picked }),
+  });
+  setPickerCheck(modeInput(f, false), true);
+  await f.settle();
+  const isolated = "Edit in an isolated worktree", current = "Edit current checkout";
+  for (const target of ["isolated-worktree", "current-branch"]) await pickWorkspace(f, "sandboxed", target);
+  const choose = async (name, attribute, path) => {
+    picked = path;
+    const box = targetNamed(f, "sandboxed", name);
+    const toggle = find(box, hasAttr("data-acp-workspace-toggle"));
+    if (toggle.getAttribute("aria-expanded") !== "true") { toggle.fire("click"); await f.settle(); }
+    const owner = targetNamed(f, "sandboxed", name);
+    find(attribute === "report" ? find(owner, hasAttr("data-acp-output-folder")) : owner,
+      hasAttr(attribute === "report" ? "data-acp-folder-choose" : attribute)).fire("click");
+    await f.settle();
+    await f.settle();
+  };
+  await choose(isolated, "data-acp-project-folder-choose", ROOT + "/isolated-sub");
+  await choose(current, "data-acp-project-folder-choose", ROOT + "/current-sub");
+  await choose(isolated, "report", "/reports/isolated");
+
+  const values = name => {
+    const box = targetNamed(f, "sandboxed", name);
+    return findAll(box, node => typeof node.value === "string" && node.value !== "")
+      .map(node => node.value).concat(box.textContent).join(" ");
+  };
+  assert.match(values(isolated), /isolated-sub/);
+  assert.match(values(isolated), /\/reports\/isolated/);
+  assert.doesNotMatch(values(isolated), /current-sub/);
+  assert.match(values(current), /current-sub/);
+  assert.doesNotMatch(values(current), /isolated-sub|\/reports\/isolated/);
+
+  // Removing the first target must not move focus off the chooser or
+  // hand its folders to the target that remains.
+  const chooserInput = target => find(find(modeCardOf(f, "sandboxed"), hasAttr("data-acp-mode-workspace")),
+    node => node.getAttribute?.("data-acp-writer-target-choice") === target);
+  const first = find(targetsOf(f, "sandboxed")[0], hasAttr("data-acp-workspace-title")).textContent;
+  const [removed, kept] = first.startsWith(isolated) ? ["isolated-worktree", current] : ["current-branch", isolated];
+  const focused = [];
+  f.Element.prototype.focus = function () { focused.push(this); };
+  setPickerCheck(chooserInput(removed), false);
+  await f.settle();
+  assert.equal(chooserInput(removed).checked, false);
+  assert.equal(focused.at(-1), chooserInput(removed));
+  assert.equal(targetsOf(f, "sandboxed").length, 1);
+  assert.match(values(kept), kept === current ? /current-sub/ : /isolated-sub/);
+  assert.doesNotMatch(values(kept), kept === current ? /isolated-sub|\/reports\/isolated/ : /current-sub/);
 });

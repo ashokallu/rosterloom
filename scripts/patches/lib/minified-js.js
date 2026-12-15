@@ -161,7 +161,11 @@ function slashStartsRegex(previous) {
 // literals (including nested substitutions), comments, and regular expression
 // literals, whose quotes and braces are not code. Minified bundles contain
 // regexes such as /[`"']+/ that a quote-only scanner misreads.
-function scanBrace(source, openIndex, targetIndex = null) {
+//
+// `onToken(kind, start, end, property)` observes the code tokens in order:
+// "word", "punct" (one character), or "value" for a string, a regex or the
+// literal part of a template. Template substitutions report their braces.
+function scanBrace(source, openIndex, targetIndex = null, onToken = null) {
   if (!Number.isInteger(openIndex) || openIndex < 0) {
     return -1;
   }
@@ -178,10 +182,13 @@ function scanBrace(source, openIndex, targetIndex = null) {
       return -1;
     }
     if (chunk.substitution) {
+      onToken?.("value", startIndex - 1, chunk.end);
+      onToken?.("punct", chunk.end, chunk.end + 1);
       templateDepths.push(depth);
       depth += 1;
       previous = { kind: "punct", value: "{" };
     } else {
+      onToken?.("value", startIndex - 1, chunk.end + 1);
       previous = { kind: "value" };
     }
     return chunk.end;
@@ -200,10 +207,12 @@ function scanBrace(source, openIndex, targetIndex = null) {
     }
 
     if (char === "'" || char === '"') {
+      const start = i;
       i = quotedStringEnd(source, i);
       if (i === -1) {
         return -1;
       }
+      onToken?.("value", start, i + 1);
       previous = { kind: "value" };
     } else if (char === "`") {
       i = enterTemplateChunk(i + 1);
@@ -211,9 +220,11 @@ function scanBrace(source, openIndex, targetIndex = null) {
         return -1;
       }
     } else if (char === "{") {
+      onToken?.("punct", i, i + 1);
       depth += 1;
       previous = { kind: "punct", value: "{" };
     } else if (char === "}") {
+      onToken?.("punct", i, i + 1);
       depth -= 1;
       if (templateDepths.length > 0 && templateDepths[templateDepths.length - 1] === depth) {
         templateDepths.pop();
@@ -240,12 +251,15 @@ function scanBrace(source, openIndex, targetIndex = null) {
     } else if (char === "/") {
       const close = slashStartsRegex(previous) ? regexLiteralEnd(source, i) : -1;
       if (close === -1) {
+        onToken?.("punct", i, i + 1);
         previous = { kind: "punct", value: "/" };
       } else {
+        const start = i;
         i = close;
         while (i + 1 < source.length && isWordChar(source[i + 1])) {
           i += 1;
         }
+        onToken?.("value", start, i + 1);
         previous = { kind: "value" };
       }
     } else if (isWordChar(char)) {
@@ -255,20 +269,25 @@ function scanBrace(source, openIndex, targetIndex = null) {
       }
       const property = previous.kind === "punct" && previous.value === "." &&
         source[start - 2] !== ".";
+      onToken?.("word", start, i + 1, property);
       previous = { kind: "word", value: source.slice(start, i + 1), property };
     } else if (char === "(") {
+      onToken?.("punct", i, i + 1);
       parenthesesAreConditions.push(
         previous.kind === "word" && !previous.property && CONDITION_KEYWORDS.has(previous.value),
       );
       previous = { kind: "punct", value: "(" };
     } else if (char === ")") {
+      onToken?.("punct", i, i + 1);
       previous = parenthesesAreConditions.pop()
         ? { kind: "punct", value: "condition)" }
         : { kind: "punct", value: ")" };
     } else if ((char === "+" || char === "-") && source[i - 1] === char && previous.value === char) {
       // A postfix ++/-- ends an operand, so a following slash divides.
+      onToken?.("punct", i, i + 1);
       previous = { kind: "value" };
     } else {
+      onToken?.("punct", i, i + 1);
       previous = { kind: "punct", value: char };
     }
   }
@@ -278,6 +297,15 @@ function scanBrace(source, openIndex, targetIndex = null) {
 
 function findMatchingBrace(source, openIndex) {
   return scanBrace(source, openIndex);
+}
+
+// The code tokens from the brace at openIndex through its match, or null when
+// the brace is unbalanced.
+function codeTokens(source, openIndex) {
+  const tokens = [];
+  const close = scanBrace(source, openIndex, null, (kind, start, end, property = false) =>
+    tokens.push({ kind, text: source.slice(start, end), start, end, property }));
+  return close < 0 ? null : tokens;
 }
 
 // Return the enclosing brace depth at the start of a code token. Positions in
@@ -363,6 +391,7 @@ module.exports = {
   HANDLER_PREFIX_LOOKBACK,
   TRAY_GUARD_LOOKAHEAD,
   braceDepthAt,
+  codeTokens,
   escapeRegExp,
   findCallBlock,
   findDisposableVar,

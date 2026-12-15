@@ -430,14 +430,25 @@ test('catalog never loads the host runtime when no agent is enabled', t => {
 });
 
 test('catalog requires its agent-selection file before starting discovery', t => {
-  const root = project(t), layout = fakeFeature(t, fixtureRuntime);
-  fs.rmSync(path.join(root, '.codex-council', 'agents.json'), { force: true });
+  const layout = fakeFeature(t, fixtureRuntime);
+  fs.copyFileSync(fileURLToPath(new URL('../../linux-features/acp-task-ui/host-agent-config.mjs', import.meta.url)),
+    path.join(layout.featureDir, 'host-agent-config.mjs'));
   const cli = fileURLToPath(new URL('./codex-desktop-acp.mjs', import.meta.url));
-  const result = spawnSync(process.execPath, [cli, 'council-catalog', '--feature-dir', layout.featureDir,
+  const run = root => spawnSync(process.execPath, [cli, 'council-catalog', '--feature-dir', layout.featureDir,
     '--project-root', root], { cwd: root, encoding: 'utf8' });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /needs .codex-council\/agents.json/);
-  assert.equal(fs.existsSync(path.join(root, '.catalog-fixture-trace')), false);
+  const organized = project(t), flat = directory(t);
+  fs.rmSync(path.join(organized, '.codex-council', 'config', 'agents.json'));
+  fs.mkdirSync(path.join(flat, '.codex-council'));
+  for (const [root, expected] of [[organized, /needs \.codex-council\/config\/agents\.json.*council-agents/],
+    [flat, /needs \.codex-council\/agents\.json.*council-agents/]]) {
+    const result = run(root);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, expected);
+    assert.equal(fs.existsSync(path.join(root, '.catalog-fixture-trace')), false);
+  }
+  const uninitialized = run(directory(t));
+  assert.equal(uninitialized.status, 1);
+  assert.match(uninitialized.stderr, /initialize \.codex-council.*council-config\.mjs' --init/);
 });
 
 test("catalog command works from an installed acp closure without a repository checkout", (t) => {

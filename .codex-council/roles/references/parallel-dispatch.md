@@ -52,6 +52,16 @@ output. A nested field named `completion` is not itself a safe scalar.
 
 ## One Send Per Cell
 
+For review rounds, start the selected eligible reviewers in parallel unless the
+owner explicitly asks for sequential review. Check the grant, available slots,
+and applicable provider usage first. Issue a separate early-yield tool call for
+each admitted reviewer immediately after the previous call yields. Do not call
+`functions.wait` on any launch cell until all admitted sends have been issued.
+Then run the startup checkpoint for each reviewer and observe them together.
+If capacity or a route prevents overlapping launches, report that constraint
+and reconcile it before proceeding. Do not silently turn the round into a
+sequence of individually completed reviews.
+
 Each new-child send issues from its own `functions.exec` cell, first line
 the early-yield directive; the cell yields (`Script running` + a cell ID)
 while pending. When one cell yields, send the next if capacity permits. Once
@@ -70,6 +80,10 @@ caller-chosen `intent_id` for every semantic send, including read-only
 follow-ups. The host reserves it before provider contact. If a missing intent is
 explicitly refused as not dispatched,
 correct that field once; ambiguous delivery still requires reconciliation.
+
+Use `effort_id` to identify the selected grant. Add `session_effort_id` when
+choosing a supported effort in that grant for the assignment. See
+the ACP orchestration skill's Choose reasoning effort for the task section.
 
 ```js
 // @exec: {"yield_time_ms":1000,"max_output_tokens":1000}

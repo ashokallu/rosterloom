@@ -77,7 +77,7 @@ test("current signed app actions and Settings navigation patch their owners", {
     ["desktop-context-marker", ["App actions are unavailable in this host", "runInPrimaryWindow("], 2, () => true],
     ["settings-context-renderer", ["navigation.hostFlushSync", '"navigate-to-route"'], 1,
       source => settingsContextRendererContract(source) === "current"],
-    ["native-settings-visibility", ['"built by openai"', '"chatgpt official"'], 10, () => true],
+    ["native-settings-visibility", ['"built by openai"', '"chatgpt official"'], 13, () => true],
   ]) {
     const patch = descriptors.find(descriptor => descriptor.id === id).apply;
     const owners = findWebviewAssetsContaining(root, needles).map(name => {
@@ -109,55 +109,72 @@ test("current signed archived task adapter preserves active history and converge
   const patchedChunks = { ...chunks, initial: { ...chunks.initial, source: initial },
     execution: { ...chunks.execution, source: execution } };
   assert.equal(buildSplitArchivePatch(patchedChunks), null);
-  const activeMatch = [...chunks.execution.source.matchAll(/async function [\w$]+\(\{scope:e,hostId:t,cursor:r,limit:n,archived:a\}\)\{/gu)];
+  const activeMatch = [...chunks.execution.source.matchAll(/async function\(\{scope:e,hostId:t,cursor:r,limit:([\w$]+),archived:([\w$]+)\}\)\{/gu)];
   assert.equal(activeMatch.length, 1);
-  const activeEnd = findMatchingBrace(chunks.execution.source, activeMatch[0].index + activeMatch[0][0].length - 1);
+  const [activeHeader, , archivedFlag] = activeMatch[0];
+  const activeEnd = findMatchingBrace(chunks.execution.source, activeMatch[0].index + activeHeader.length - 1);
   const activeOwner = chunks.execution.source.slice(activeMatch[0].index, activeEnd + 1);
-  assert.equal(execution.split(activeOwner).length, 2);
+  // The unarchived branch keeps the signed query and projection verbatim.
+  const activeTail = activeOwner.slice(activeOwner.indexOf(");let ") + 2, -1);
+  assert.equal(execution.split(`if(!${archivedFlag}){${activeTail}}`).length, 2);
 
-  const listStart = execution.indexOf('async function({scope:e,hostId:t,cursor:r,limit:n}){if(!');
+  const listStart = execution.indexOf(activeHeader);
   assert.ok(listStart >= 0);
-  const listOpen = execution.indexOf('){', listStart) + 1;
-  const listEnd = findMatchingBrace(execution, listOpen);
+  const listEnd = findMatchingBrace(execution, listStart + activeHeader.length - 1);
   const listed = [{ id: "one", recencyAt: 3 }, { id: "two", recencyAt: 1 }];
   const listSource = execution.slice(listStart, listEnd + 1);
-  const aliases = /if\(!(?<hosts>[\w$]+)\(e\)\.includes\(t\)\|\|null==e\.get\((?<host>[\w$]+)\.M4,t\)\.client\).*?let a=\(0,(?<manager>[\w$]+)\.V\)\(e,t\).*?threads:c\.map\(r=>(?<project>[\w$]+)\(e,(?<normalize>[\w$]+)\(t,r\)\)\)/u.exec(listSource)?.groups;
-  assert.ok(aliases);
+  const guard = /if\(!([\w$]+)\(e\)\.includes\(t\)\|\|null==e\.get\(([\w$]+)\.([\w$]+),t\)\.client\)/u.exec(listSource);
+  const query = /let i=await ([\w$]+)\(e,t,\{[^}]+\}\),o=([\w$]+)\.([\w$]+)\(e\);return\{threads:i\.threads\.map\(r=>([\w$]+)\(e,([\w$]+)\(t,r\),o,/u.exec(listSource);
+  const manager = /let codexLinuxArchiveManager=([\w$]+)\.([\w$]+)\(e,t\)/u.exec(listSource);
+  assert.ok(guard && query && manager);
   const listContext = vm.createContext({
-    [aliases.hosts]: () => ["local"], [aliases.host]: { M4: "host" },
-    [aliases.manager]: { V: () => ({ listArchivedThreads: async () => listed }) },
+    [guard[1]]: () => ["local"], [guard[2]]: { [guard[3]]: "host" },
+    [query[1]]: async () => ({ threads: [{ id: "active" }], nextCursor: null }),
+    [query[2]]: { [query[3]]: () => "projection" },
+    [manager[1]]: { [manager[2]]: () => ({ listArchivedThreads: async () => listed }) },
     codexLinuxNativeArchiveOverlayValidated: async () => [{ id: "three", recencyAt: 2 }],
-    [aliases.normalize]: (hostId, thread) => ({ ...thread, hostId }), [aliases.project]: (_scope, thread) => thread,
+    [query[5]]: (hostId, thread) => ({ ...thread, hostId }),
+    [query[4]]: (_scope, thread, projection) => { assert.equal(projection, "projection"); return thread; },
   });
   vm.runInContext(`globalThis.list=(${listSource})`, listContext);
   const scope = { get: () => ({ client: {} }) };
-  const first = await listContext.list({ scope, hostId: "local", limit: 2 });
+  const active = await listContext.list({ scope, hostId: "local", limit: 2, archived: false });
+  assert.deepEqual(Array.from(active.threads, thread => thread.id), ["active"]);
+  const archivedPage = { scope, hostId: "local", limit: 2, archived: true };
+  const first = await listContext.list(archivedPage);
   assert.deepEqual(Array.from(first.threads, thread => thread.id), ["one", "three"]);
-  const next = await listContext.list({ scope, hostId: "local", limit: 2, cursor: first.nextCursor });
+  const next = await listContext.list({ ...archivedPage, cursor: first.nextCursor });
   assert.deepEqual(Array.from(next.threads, thread => thread.id), ["two"]);
-  await assert.rejects(listContext.list({ scope, hostId: "local", limit: 2, cursor: "invalid" }), /Invalid archived task cursor/);
+  await assert.rejects(listContext.list({ ...archivedPage, cursor: "invalid" }), /Invalid archived task cursor/);
 
-  const mutationStart = initial.indexOf("let{hostId:codexLinuxArchiveHostId}");
+  const head = /let codexLinuxArchiveHostId=([\w$]+)\?\?\(await ([\w$]+)\.([\w$]+)\(\{scope:e,preferredHostId:([\w$]+),requestOptions:\{[^}]+\},threadId:([\w$]+)\}\)\)\.hostId,codexLinuxArchiveThreadId=([\w$]+)\.([\w$]+)\(\5\),codexLinuxArchiveManager=([\w$]+)\.([\w$]+)\(e,codexLinuxArchiveHostId\);([\w$]+)\?/u.exec(initial);
+  assert.ok(head);
+  const [, knownHost, resolveNs, resolveFn, preferred, thread, normalizeNs, normalizeFn, managerNs, managerFn, archivedName] = head;
+  const pins = /useAppServerPins:([\w$]+)\.([\w$]+)\(\)/u.exec(initial.slice(head.index));
+  assert.ok(pins);
+  const mutationStart = head.index;
   const loopOpen = initial.indexOf("for(;;){", mutationStart) + "for(;;)".length;
   const mutationEnd = findMatchingBrace(initial, loopOpen);
-  assert.ok(mutationStart >= 0 && mutationEnd > mutationStart);
+  assert.ok(mutationEnd > mutationStart);
   const actions = [];
   let archived = false;
-  const manager = {
+  const mutationManager = {
     hydrateBackgroundThreads: async ids => actions.push(["hydrate", ...ids]),
     archiveConversation: async id => { archived = true; actions.push(["archive", id]); },
     unarchiveConversation: async id => { archived = false; actions.push(["unarchive", id]); },
     listArchivedThreads: async () => archived ? [{ id: "child" }] : [],
   };
   const mutationContext = vm.createContext({
-    m: { l: async () => ({ hostId: "local" }) }, r: { JXB: value => value },
-    a: { V: () => manager }, c: { XF: "pins" },
+    [resolveNs]: { [resolveFn]: async () => ({ hostId: "local" }) },
+    [normalizeNs]: { [normalizeFn]: value => value },
+    [managerNs]: { [managerFn]: () => mutationManager },
+    [pins[1]]: { [pins[2]]: () => "pins" },
     codexLinuxNativeArchiveOverlayDelete: (host, id) => actions.push(["delete", host, id]),
     codexLinuxNativeArchiveOverlayCapture: async () => null, setTimeout,
   });
-  vm.runInContext(`globalThis.mutate=async function(e,t,n,i){${initial.slice(mutationStart, mutationEnd + 1)}}`, mutationContext);
-  assert.equal((await mutationContext.mutate(scope, true, "local", "child")).archived, true);
-  assert.equal((await mutationContext.mutate(scope, false, "local", "child")).archived, false);
+  vm.runInContext(`globalThis.mutate=async function(e,${archivedName},${preferred},${knownHost},${thread}){${initial.slice(mutationStart, mutationEnd + 1)}}`, mutationContext);
+  assert.equal((await mutationContext.mutate(scope, true, "local", undefined, "child")).archived, true);
+  assert.equal((await mutationContext.mutate(scope, false, "local", "local", "child")).archived, false);
   assert.deepEqual(actions, [["hydrate", "child"], ["archive", "child"], ["unarchive", "child"], ["delete", "local", "child"]]);
   const damaged = { ...patchedChunks, execution: { ...patchedChunks.execution,
     source: execution.replace('r.startsWith("codex-linux-archived-v3:")', 'r.startsWith("other:")') } };
@@ -198,12 +215,21 @@ test("current signed parent-child owner records queued and completed creation re
   const state = new Map();
   const listeners = [];
   const poll = { thread: { id: "child", hostId: "local" }, latestTurn: { id: "turn" }, cursor: "cursor" };
-  const storeId = /function codexLinuxPcStoreGet\(key,fallback\)\{return r\("([\w$]+)"\)\.TB/u.exec(execution)?.[1];
-  assert.ok(storeId);
+  const accessor = (name, args) => {
+    const match = new RegExp(`function ${name}\\(${args}\\)\\{return r\\("([\\w$]+)"\\)\\.([\\w$]+)\\(${args}\\)\\}`, "u").exec(execution);
+    assert.ok(match, name);
+    return { id: match[1], key: match[2] };
+  };
+  const storeRead = accessor("codexLinuxPcStoreGet", "key,fallback");
+  const storeWrite = accessor("codexLinuxPcStoreSet", "key,value");
+  const bindingListen = accessor("codexLinuxPcBindingListener", "listener");
+  const threadId = /function codexLinuxPcThreadId\(value\)\{return\(0,([\w$]+)\.([\w$]+)\)\(value\)\}/u.exec(execution);
+  assert.ok(threadId);
   const context = vm.createContext({
-    r: id => id === storeId ? { TB: (key, fallback) => state.get(key) ?? fallback, jx: (key, value) => state.set(key, value) }
-      : { nu: listener => { listeners.push(listener); return () => {}; } },
-    o: { JXB: value => value }, codexLinuxNativeWaitThreads: async ({ targets }) => ({
+    r: id => id === storeRead.id
+      ? { [storeRead.key]: (key, fallback) => state.get(key) ?? fallback, [storeWrite.key]: (key, value) => state.set(key, value) }
+      : { [bindingListen.key]: listener => { listeners.push(listener); return () => {}; } },
+    [threadId[1]]: { [threadId[2]]: value => value }, codexLinuxNativeWaitThreads: async ({ targets }) => ({
       polls: [{ ...poll, thread: { id: targets[0].threadId, hostId: targets[0].hostId } }],
     }), setTimeout, clearTimeout,
   });
@@ -231,22 +257,38 @@ test("current signed parent-child owner records queued and completed creation re
   assert.equal(remoteRelationship.threadId, "remote-child");
   assert.equal(remoteRelationship.hostId, "remote");
 
-  const createStart = execution.indexOf('let codexLinuxCreatedThread="worktree-queued"===');
-  const createEnd = execution.indexOf("}catch(e)", createStart);
-  assert.ok(createStart >= 0 && createEnd > createStart);
-  const createFormatter = /;return ([\w$]+)\(await codexLinuxRecordNativeCreatedThread/u.exec(execution.slice(createStart, createEnd))?.[1];
-  assert.ok(createFormatter);
-  const createContext = vm.createContext({ [createFormatter]: value => value, codexLinuxRecordNativeCreatedThread: async value => value });
-  const creationSource = /let codexLinuxCreatedThread="worktree-queued"===([\w$]+)\.kind/u.exec(execution.slice(createStart, createEnd))?.[1];
-  assert.ok(creationSource);
-  vm.runInContext(`globalThis.convert=async function(e,s,l,c,${creationSource}){${execution.slice(createStart, createEnd)}}`, createContext);
-  const queued = await createContext.convert(scope, "local", "parent", "local", { kind: "worktree-queued", clientThreadId: "client" });
+  // Run the signed creation answer through the recorder in the patched runtime.
+  const creation = /return await codexLinuxRecordNativeCreatedThreadResponse\(\{scope:e,sourceHostId:([\w$]+),sourceThreadId:([\w$]+),response:"worktree-queued"===([\w$]+)\.kind\?([\w$]+)\.([\w$]+)\(\3\.clientThreadId,([\w$]+)\).+?\3\.projectlessOutputDirectory\)\}\)/u.exec(execution);
+  assert.ok(creation);
+  const [statement, sourceHost, sourceThread, source, receipts, queuedKey, host] = creation;
+  const createdKey = /:[\w$]+\.([\w$]+)\([\w$]+\.result,[\w$]+,[\w$]+\.projectlessOutputDirectory\)\}\)$/u.exec(statement)[1];
+  const failedKey = /\?[\w$]+\.([\w$]+)\([\w$]+\.result,[\w$]+\):[\w$]+\./u.exec(statement)[1];
+  const speedArgs = /:null!=([\w$]+)\.speed/u.exec(statement)[1];
+  const envelope = (success, value) => ({ success, contentItems: [{ type: "inputText", text: JSON.stringify(value) }] });
+  context[receipts] = {
+    [queuedKey]: (clientThreadId, hostId) => envelope(true, { status: "queued", clientThreadId, hostId }),
+    [createdKey]: (result, hostId) => envelope(true, { threadId: result.conversationId, hostId }),
+    [failedKey]: (result, hostId) => envelope(false, { ...result, hostId }),
+  };
+  vm.runInContext(`globalThis.convert=async function(e,${sourceHost},${sourceThread},${host},${speedArgs},${source}){${statement}}`, context);
+  const convert = async (value, args = {}) => {
+    const response = await context.convert({}, "local", "creation-parent", "local", args, value);
+    return { success: response.success, result: JSON.parse(response.contentItems[0].text) };
+  };
+  const queued = await convert({ kind: "worktree-queued", clientThreadId: "client" });
   assert.equal(queued.result.clientThreadId, "client");
-  const created = await createContext.convert(scope, "local", "parent", "local", { kind: "creation",
-    result: { status: "created", conversationId: "child", firstTurn: { status: "accepted" } } });
+  assert.equal(queued.result.createdThreadRelationship.status, "pending");
+  const completed = { kind: "creation",
+    result: { status: "created", conversationId: "child", firstTurn: { status: "accepted" } } };
+  const created = await convert(completed);
   assert.equal(created.result.threadId, "child");
+  assert.equal(created.result.createdThreadRelationship.status, "resolved");
+  const failed = await convert({ kind: "creation",
+    result: { status: "created", conversationId: "unaccepted", firstTurn: { status: "rejected" } } }, { speed: "fast" });
+  assert.equal(failed.success, false);
+  assert.equal(failed.result.createdThreadRelationship, undefined);
   const damaged = { ...patchedChunks, execution: { ...patchedChunks.execution,
-    source: execution.replace("sourceThreadId:l,result:codexLinuxCreatedThread", "sourceThreadId:other,result:codexLinuxCreatedThread") } };
+    source: execution.replace(`sourceThreadId:${sourceThread},response:`, "sourceThreadId:other,response:") } };
   assert.throws(() => parent.buildSplitParentChildPatch(damaged), /drift/);
 });
 
@@ -282,39 +324,35 @@ test("current signed completion readback retains final output and delays incompl
   poll.latestAssistantMessage = null;
   assert.equal(wakeContext.wake(poll, false).reason, "turnCompleted");
 
-  const formatterStart = execution.indexOf('function({thread:e,hostId:t,turns:r,turnLimit:n,nextCursor:a,hasMore:o,includeItems:i=!0,includeOutputs:s,maxInputCharsPerItem:l,maxOutputCharsPerItem:d}){let codexLinuxReadProjection=');
-  const formatterEnd = findMatchingBrace(execution, execution.indexOf("){", formatterStart) + 1);
-  assert.ok(formatterStart >= 0 && formatterEnd > formatterStart);
-  const formatterContext = vm.createContext({ codexLinuxReadThreadPollProjection: () => ({
+  // The read answer keeps final output the signed terminal turn has not stored yet.
+  const mergeSource = [initial, execution].map(source =>
+    /let codexLinuxReadProjection=globalThis\.codexLinuxReadThreadPollProjection\(([\w$]+),([\w$]+)\.id\),.+?(?=return\{schemaVersion:1)/su.exec(source)).filter(Boolean);
+  assert.equal(mergeSource.length, 1);
+  const [merge, hostName, threadName] = mergeSource[0];
+  const turnsName = /\(([\w$]+)=\1\.map\(/u.exec(merge)?.[1];
+  assert.ok(turnsName);
+  const mergeContext = vm.createContext({ codexLinuxReadThreadPollProjection: () => ({
     latestTurn: { id: "turn", status: "completed" },
     latestAssistantMessage: { id: "message", turnId: "turn", text: "final output", phase: "final_answer" },
   }) });
-  vm.runInContext(`globalThis.format=(${execution.slice(formatterStart, formatterEnd + 1)})`, formatterContext);
-  const formatted = formatterContext.format({ thread: { id: "child", status: { type: "idle" } }, hostId: "local",
-    turns: [{ id: "turn", status: "completed", error: null, items: [] }], turnLimit: 1, hasMore: false });
-  assert.equal(formatted.turns[0].items[0].text, "final output");
+  vm.runInContext(`globalThis.merge=function(${hostName},${threadName},${turnsName}){${merge}return ${turnsName}}`, mergeContext);
+  const merged = mergeContext.merge("local", { id: "child" }, [{ id: "turn", status: "completed", error: null, items: [] }]);
+  assert.equal(merged[0].items[0].text, "final output");
 
-  const notificationStart = execution.indexOf('if("item/completed"===t.method){if(t.params.item.type==="agentMessage")');
-  const notificationEnd = execution.indexOf("let r=this.threadPollStates.get(", notificationStart);
-  assert.ok(notificationStart >= 0 && notificationEnd > notificationStart);
-  const captures = [], wakes = [];
+  const notification = /if\("turn\/completed"===([\w$]+)\.method\)\{let ([\w$]+)=([\w$]+)\?\.projection\.latestTurn,\{turn:([\w$]+)\}=\1\.params;if\(null!=\2&&([\w$]+)\(\2,\4\)\)return;([\w$]+)=\4;if\(\4\.status==="completed"&&([\w$]+)\.([\w$]+)\(\4\.id,\4\.items,\{formatAssistantText:([\w$]+)\}\)\.latestAssistantMessage==null\)\{([\w$]+)\(\);return\}([\w$]+)\(\{reason:"turnCompleted",turnId:\4\.id\}\);return\}/u.exec(execution);
+  assert.ok(notification);
+  const [branch, method, , state, , guard, store, projectNs, projectFn, format, refresh, notify] = notification;
+  const wakes = [];
   let repolls = 0;
-  const notificationSource = execution.slice(notificationStart, notificationEnd);
-  const formatter = /&&([\w$]+)\(t\.params\.turn,this\.formatAssistantMessage\)==null/u.exec(notificationSource)?.[1];
-  assert.ok(formatter);
-  const notificationBindings = /if\("turn\/completed"===t\.method\)\{(?<turn>[\w$]+)=t\.params\.turn;.*?\}(?<notify>[\w$]+)\(\{reason:"turnCompleted"/u.exec(notificationSource)?.groups;
-  assert.ok(notificationBindings);
-  const notificationContext = vm.createContext({ e: "cursor", u: { hostId: "local", manager: {} }, f: { type: "idle" },
-    a: "child", [notificationBindings.turn]: null, b: () => { repolls += 1; }, [notificationBindings.notify]: value => wakes.push(value),
-    [formatter]: turn => turn.items?.find(item => item.type === "agentMessage") ?? null });
-  vm.runInContext(`globalThis.handle=function(t){${notificationSource}}`, notificationContext);
-  const handler = { getCachedThreadPollResult: value => captures.push(value), formatAssistantMessage: () => {} };
-  notificationContext.handle.call(handler, { method: "item/completed", params: { turnId: "turn", item: { id: "message", type: "agentMessage", text: "final" } } });
-  assert.equal(captures[0].completedTurn.items[0].text, "final");
-  notificationContext.handle.call(handler, { method: "turn/completed", params: { turn: { id: "turn", status: "completed", items: [] } } });
+  const notificationContext = vm.createContext({ [state]: undefined, [store]: null, [guard]: () => false,
+    [format]: value => value, [refresh]: () => { repolls += 1; }, [notify]: value => wakes.push(value),
+    [projectNs]: { [projectFn]: (_id, items) => ({ latestAssistantMessage: items.find(item => item.type === "agentMessage") ?? null }) } });
+  vm.runInContext(`globalThis.handle=function(${method}){${branch}}`, notificationContext);
+  const completedTurn = items => ({ method: "turn/completed", params: { turn: { id: "turn", status: "completed", items } } });
+  notificationContext.handle(completedTurn([]));
   assert.equal(repolls, 1);
   assert.equal(wakes.length, 0);
-  notificationContext.handle.call(handler, { method: "turn/completed", params: { turn: { id: "turn", status: "completed", items: [{ type: "agentMessage", text: "final" }] } } });
+  notificationContext.handle(completedTurn([{ type: "agentMessage", text: "final" }]));
   assert.equal(wakes[0].reason, "turnCompleted");
   const damaged = { ...patchedChunks, execution: { ...patchedChunks.execution,
     source: execution.replace('e.latestTurn.status==="completed"&&e.latestAssistantMessage==null', 'false') } };
@@ -360,19 +398,18 @@ test("current signed native task patches reject changed and duplicated bindings"
     return { ...chunks, [role]: { ...chunks[role], source: changed },
       ...(role === "initial" ? { tools: { ...chunks.tools, source: changed } } : {}) };
   };
-  const bindingAnchor = /function [\w$]+\(e,\{clientThreadId:t,conversationId:n,hostId:r\}\)\{[\w$]+\(e,n,t,r\)\}/u.exec(chunks.initial.source)?.[0];
+  const persistence = chunks.persistence.source;
+  const bindingAnchor = /function [\w$]+\(e,\{clientThreadId:t,conversationId:n,hostId:([\w$]+)\}\)\{[\w$]+\(e,n,t,\1\)\}/u.exec(persistence)?.[0];
   assert.ok(bindingAnchor);
-  const binding = parent.nativeChunkSupport.rspackModuleAtAnchor(chunks.initial.source, bindingAnchor, "signed conflicts");
-  const end = findMatchingBrace(chunks.initial.source, binding.bodyStart - 1);
-  const bindingSource = chunks.initial.source.slice(binding.bodyStart, end);
-  const listener = /nu:\(\)=>[\w$]+/u.exec(bindingSource)?.[0];
+  const binding = parent.nativeChunkSupport.rspackModuleAtAnchor(persistence, bindingAnchor, "signed conflicts");
+  const end = findMatchingBrace(persistence, binding.bodyStart - 1);
+  const bindingSource = persistence.slice(binding.bodyStart, end);
+  const { listenerKey } = parent.nativeChunkSupport.rspackPersistenceOwners(persistence, "signed conflicts");
+  const listener = new RegExp(`(?<![\\w$])${listenerKey}:\\(\\)=>[\\w$]+`, "u").exec(bindingSource)?.[0];
   assert.ok(listener);
-  const changedBinding = replacement => ({ ...chunks,
-    initial: { ...chunks.initial, source: chunks.initial.source.slice(0, binding.bodyStart) +
-      bindingSource.replace(listener, replacement) + chunks.initial.source.slice(end) },
-    tools: { ...chunks.tools, source: chunks.initial.source.slice(0, binding.bodyStart) +
-      bindingSource.replace(listener, replacement) + chunks.initial.source.slice(end) } });
-  assert.throws(() => parent.buildSplitParentChildPatch(changedBinding("nu:()=>missingListener")), /drift/);
+  const changedBinding = replacement => ({ ...chunks, persistence: { ...chunks.persistence,
+    source: persistence.slice(0, binding.bodyStart) + bindingSource.replace(listener, replacement) + persistence.slice(end) } });
+  assert.throws(() => parent.buildSplitParentChildPatch(changedBinding(`${listenerKey}:()=>missingListener`)), /drift/);
   assert.throws(() => parent.buildSplitParentChildPatch(changedBinding(`${listener},${listener}`)), /drift/);
 
   const exported = /executeDynamicToolCallRequest:\(\)=>[\w$]+/u.exec(chunks.execution.source)?.[0];
@@ -380,18 +417,22 @@ test("current signed native task patches reject changed and duplicated bindings"
   const wrongExport = change("execution", exported, "executeDynamicToolCallRequest:()=>missingDispatcher");
   assert.throws(() => parent.buildSplitParentChildPatch(wrongExport), /drift/);
   assert.throws(() => completion.buildSplitCompletionPatch(wrongExport), /drift/);
-  assert.throws(() => parent.buildSplitParentChildPatch(change("execution",
-    "sourceHostId:s,sourceThreadId:l,target:u", "sourceHostId:s,sourceThreadId:other,target:u")), /drift/);
+  const target = /sourceHostId:([\w$]+),sourceThreadId:([\w$]+),target:/u.exec(chunks.execution.source);
+  assert.ok(target);
+  assert.throws(() => parent.buildSplitParentChildPatch(change("execution", target[0],
+    `sourceHostId:${target[1]},sourceThreadId:other,target:`)), /drift/);
   const waitMap = /function\(\{scope:e,\.\.\.t\}\)\{return\(function\(e\)\{let t=([\w$]+)\.get\(e\.node\);/u.exec(chunks.execution.source)?.[1];
   assert.ok(waitMap);
   const wrongMap = change("execution", `let ${waitMap}=new WeakMap`, `let ${waitMap}=new Map`);
   assert.throws(() => parent.buildSplitParentChildPatch(wrongMap), /drift/);
   assert.throws(() => completion.buildSplitCompletionPatch(wrongMap), /drift/);
 
-  const archived = /async function\(\{scope:e,hostId:t,cursor:r,limit:n\}\)\{return [\w$]+\(\{scope:e,hostId:t,cursor:r,limit:n,archived:!0\}\)\}/u.exec(chunks.execution.source)?.[0];
-  assert.ok(archived);
+  const listing = /async function\(\{scope:e,hostId:t,cursor:r,limit:[\w$]+,archived:[\w$]+\}\)\{/u.exec(chunks.execution.source);
+  assert.ok(listing);
+  const archived = chunks.execution.source.slice(listing.index,
+    findMatchingBrace(chunks.execution.source, listing.index + listing[0].length - 1) + 1);
   assert.throws(() => archive.buildSplitArchivePatch(change("execution", archived,
-    archived.replace(/return [\w$]+\(/u, "return other("))), /drift/);
+    archived.replace("nextCursor:", "otherCursor:"))), /drift/);
   assert.throws(() => archive.buildSplitArchivePatch(change("execution", archived, `${archived},${archived}`)), /drift/);
 
   for (const [build, role, needle] of [
@@ -444,7 +485,7 @@ test("every current signed webview descriptor patches its rspack owners idempote
     "settings-context-renderer": 1,
     "host-platform": 1,
     // The Plugins presentation module is duplicated into several lazy chunks.
-    "native-settings-visibility": 10,
+    "native-settings-visibility": 13,
     "parent-pull-orchestration": 1,
   };
   const webviewDescriptors = descriptors.filter(({ phase }) => phase === "webview-asset");

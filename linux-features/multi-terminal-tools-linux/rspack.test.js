@@ -18,18 +18,19 @@ const base = `export const __webpack_modules__={
 ugrQ(e,t,n){let i="read_thread_terminal";n.d(t,{},{QO:async function(){return{sensitive:{tool:i}}},kq:{name:i,description:"Read the current app terminal output",inputSchema:{}},mI:i,other:{name:"other_tool"}})},
 DbKI(e,t,n){let eq=n("ugrQ");let eager=new Set([eq.other.name]);function tools(){return{tools:[0,eq.kq,...[]],eagerToolNames:eager}}},
 V3rO(e,t,n){n.d(t,{oB:()=>z,Tl:()=>L});let z={},L={};function bind(e,n,t,i,D){let x=e.get(D).get(i),u=i??x?.z,p=F(x,u)?.clientThreadId===n||null==u&&x?.byHost!=null&&null!=H(e.get,t,n);if(e.get(L,n)===t&&p)return;let C={clientThreadId:n,hostId:u};(0,X.run)(e,()=>{!function(e,t,n){let{clientThreadId:r,hostId:i}=n,o=1;e.set(L,r,t)}(e,t,C)})}},
-sa2M(e,t,n){n.d(t,{A:()=>g});function h(e){if(e.length<=16e3)return e;let t=e.slice(-16e3);return e.length<=32e3?t:structuredClone(t)}let g=new class{
+sa2M(e,t,n){n.d(t,{A:()=>g});function m(e,t){let n=o({},e.slice(0,-16e3)),r=o(n,e.slice(-16e3));return{start:n,end:r}}function o(e,t){return t?{mode:t.at(-1)}:e}function h(e){if(e.length<=16e3)return e;let t=e.slice(-16e3);return e.length<=32e3?t:structuredClone(t)}let g=new class{
 sessionSnapshots;conversationSessions;activeSessionId;sessionIds;tabTitlesBySessionId;cwdBySessionId;attachedSessionIds;
 getConversationSnapshot(){}getSnapshotForConversation(){}getSnapshot(){}addSessionForConversation(){}closeSessionForConversation(){}
 subscribeToSessionSnapshot(){}isSessionStarted(){}hasUserInteraction(){}getWorkspaceBinding(){}getPreservedAlternateScreenMode(){}
 setActiveSessionForConversation(){}getHostService(){}recordUserInteraction(){}method(){return "init-log attached"}
-appendSnapshotBuffer(e,t){let n={buffer:""},r=h(t.length>=16e3?t:n.buffer+t);return{buffer:r,truncated:n.buffer.length+t.length>16e3}}
-replaceSnapshotBuffer(e,t){return{buffer:h(t),truncated:t.length>16e3}}}}
+appendSnapshotBuffer(e,t){let n=this.pendingOutput.get(e),r=this.sessionSnapshots.get(e),i=Math.min(16e3,r.buffer.length+(n?.length??0)),a=this.sessionScreens(e),s=Math.max(0,i+t.length-16e3);if(s>0&&this.shiftClearOffsets(e,-s),t.length>=16e3){let n=h(t);a.start=o(a.end,t.slice(0,-16e3)),a.end=o(a.start,n),this.pendingOutput.delete(e),this.sessionSnapshots.set(e,{...r,buffer:n,truncated:s>0})}else a.end=o(a.end,t),null==n&&(n={chunks:[],length:0},this.pendingOutput.set(e,n)),n.chunks.push(t),n.length+=t.length,(n.length>=16e3||n.chunks.length>=64)&&this.readSessionSnapshot(e)}
+readSessionSnapshot(e){let t=this.sessionSnapshots.get(e),n=this.pendingOutput.get(e);if(null==n)return t;this.pendingOutput.delete(e);let r=t.buffer+n.chunks.join(""),i=this.sessionScreens(e);i.start=o(i.start,r.slice(0,-16e3));let a={...t,buffer:h(r),truncated:r.length>16e3};return this.sessionSnapshots.set(e,a),a}
+replaceSnapshotBuffer(e,t){this.screens.set(e,m(t)),this.sessionSnapshots.set(e,{buffer:h(t),truncated:t.length>16e3}),this.notifySessionSnapshotListeners(e)}}}
 };`.replaceAll("\n", "");
 
 const execution = `export const __webpack_modules__={
 x8kQ(e,t,r){var n=r("host");function i(e,{sourceHostId:t,sourceThreadId:r}={}){let a=n.appServices.appActions;if(null==a)throw Error("App actions are unavailable in this host");return a.runInPrimaryWindow({action:e,sourceHostId:t,sourceThreadId:r})}r.d(t,{u:()=>i})},
-rUmy(e,t,r){r.d(t,{executeDynamicToolCallRequest:()=>aW});var M=r("ugrQ"),rp=r("sa2M"),t7=r("V3rO"),em=r("x8kQ"),i=r("ids");let aH=new Set([M.mI]);async function aW({scope:e,serverRequest:t}){let ee,{params:er}=t,{threadId:en,tool:ea}=er;switch(ea){case M.mI:{var eI,eb;let t=(0,i.JXB)(en);ee=await (eI=er.arguments,eb=e.get(t7.oB,t)??t,(0,M.QO)(eI,async()=>{let t=rp.A.getSnapshotForConversation((0,i.JXB)(eb));return t},null));break}case M.other:break}return ee}}
+rUmy(e,t,r){r.d(t,{executeDynamicToolCallRequest:()=>aW});var M=r("ugrQ"),rp=r("sa2M"),t7=r("V3rO"),em=r("x8kQ"),i=r("ids");let aH=new Set([M.mI]);async function aW({scope:e,serverRequest:t}){let ee,{params:er}=t,{threadId:en,tool:ea}=er;switch(ea){case M.mI:{var eI,eb;let t=i.JXB(en);ee=await (eI=er.arguments,eb=e.get(t7.oB,t)??t,(0,M.QO)(eI,async()=>{let t=rp.A.getSnapshotForConversation(i.JXB(eb));return t},null));break}case M.other:break}return ee}}
 };`.replaceAll("\n", "");
 
 const namedRunner = 'function i(e,{sourceHostId:t,sourceThreadId:r}={}){let a=n.appServices.appActions;' +
@@ -178,6 +179,24 @@ test("Rspack patch leaves the bundle unchanged when reverse mapping is missing",
 
 // 26.1201.41126 reverse-mapping write: the early return is followed by a nested
 // request function that receives `{clientThreadId:client}` and destructures it.
+test("Rspack patch leaves the bundle unchanged when any snapshot capacity owner changes", t => {
+  const capacity = [...base.matchAll(/16e3/g)].map(match => match.index);
+  assert.equal(capacity.length, 12);
+  const refused = [
+    // Each literal in turn drifts away from the shared limit.
+    ...capacity.map(index => `${base.slice(0, index)}17e3${base.slice(index + 4)}`),
+    // A new literal outside the known owners is not silently rewritten.
+    base.replace("getHostService(){}", "getHostService(){return 16e3}"),
+  ];
+  for (const altered of refused) {
+    const { root, dir } = fixture(t, altered);
+    const result = applyMultiTerminalToolsLinuxAssets(root);
+    assert.equal(result.changed, 0);
+    assert.match(result.reason, /snapshot capacity changed/);
+    assert.equal(fs.readFileSync(path.join(dir, "1.abc.js"), "utf8"), altered);
+  }
+});
+
 const reverseChain = (writeClient = "r", holderClient = "n") =>
   `function bind(e,n,t,i,D){let C={clientThreadId:${holderClient},hostId:i};` +
   `if(e.get(L,n)===t)return;` +

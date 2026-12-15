@@ -193,18 +193,24 @@ evidence of which prompt reached the provider. An unnecessary replacement
 repeats setup and model work. It can also lose the audit trail or duplicate
 side effects.
 
-- For follow-ups and later review rounds, read the exact existing child and
-  reconcile its latest prompt and queued work. Check the current grant, saved
-  write scope, and checkout revision before dispatch. Supply the explicit
-  `write_scope` and `intent_id` required for writable Investigators and Code
-  Reviewers, including when refreshing an existing checkout.
+- Before any new start, look for an open session for the assignment's exact
+  agent, model, effort, role, access, and project. Read its latest prompt and
+  queue, current grant, saved write scope, and checkout. Record each assignment
+  as reuse, fresh start with no compatible open session, or blocked, with the
+  evidence for that decision. Use the compatible open session by default.
+- A new comparison range alone does not justify new reviewer sessions. For a
+  new revision, verify a clean, refreshable checkout and use the retained
+  session's workspace refresh path. Supply the explicit `write_scope` and
+  `intent_id` required by the selected writable assignment. Confirm the
+  resulting checkout revision and prompt identity. Reviewers can continue in
+  parallel on their respective retained sessions.
 - When the host confirms non-dispatch, correct the refused fields on the same
   session. When delivery is uncertain, reconcile the exact intent, prompt and
   any write effects before sending again.
-- Consider a replacement only after verifying that the old session cannot
-  continue and that the current instruction and grant permit a new one.
-  Keep active assignments intact and close sessions only within the owner's
-  explicit closure request.
+- If a compatible open session cannot continue, surface the concrete blocker
+  and preserve the session. Start its replacement only when the owner explicitly
+  permits a new session and the current grant permits it. Close sessions only
+  within the owner's explicit closure request.
 
 ### Linked Desktop task follow-ups
 
