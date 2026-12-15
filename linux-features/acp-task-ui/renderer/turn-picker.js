@@ -6226,6 +6226,7 @@ function acpTurnPickerFactory() {
     if (firstInCard) {
       var settingsSummary = choiceSettingsSummary(agent, tuple, differentFast ? "model" : "all");
       if (settingsSummary) (grouped ? card.heading : display.hasEffort ? workspaceSummary : card.summary).appendChild(settingsSummary);
+      card.settingsSummary = settingsSummary;
     }
     workspaceSummary.append(access, workspace);
     if (differentFast) {
@@ -6329,7 +6330,7 @@ function acpTurnPickerFactory() {
     block.appendChild(header);
     block.appendChild(body);
     return {
-      block: block, actions: actions, body: body, summary: summary, heading: heading,
+      block: block, header: header, actions: actions, body: body, summary: summary, heading: heading,
       display: display, label: choiceAriaLabel, modelColor: modelColors.get(tuple?.modelId),
       collapseFromFooter: canCollapse ? function (event) { setChoiceCollapsed(true, event.currentTarget, true); } : null
     };
@@ -6682,6 +6683,12 @@ function acpTurnPickerFactory() {
     return { index: index + 1 };
   }
 
+  // The offer extends the model and effort, not one workspace. It sits under
+  // their heading, which a single-workspace card otherwise keeps in its preview.
+  function placeAccessOffer(card, offer) {
+    if (card.settingsSummary) card.heading.appendChild(card.settingsSummary);
+    card.header.append(card.heading, card.actions, offer, card.summary);
+  }
   function renderAccessOffer(state, key, agent, source, cardIndex, choiceLabel) {
     var plan = additionalAccessPlan(state, agent, state.configs.get(agent.kind), source);
     if (!plan) return null;
@@ -10269,10 +10276,10 @@ function acpTurnPickerFactory() {
       "@container (max-width:620px){[data-codex-acp-turn-picker] :is([data-acp-checkout-meta],[data-acp-choice-access-workspace]){width:100%}}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-header] > [data-acp-model-choice-summary]:first-child{flex:1 1 15rem}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-summary] > [data-acp-choice-access-workspace]{width:100%}" +
-      "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header]{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start}" +
+      "[data-codex-acp-turn-picker] :is([data-acp-shared-choice] > [data-acp-model-choice-header],[data-acp-model-choice-header]:has(> [data-acp-choice-twin])){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header] > [data-acp-model-choice-summary]{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(max(min(100%,22rem),calc(50% - 5px)),1fr));gap:10px}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header] > [data-acp-model-choice-summary] > [data-acp-choice-access-workspace]{box-sizing:border-box;height:100%}" +
-      "[data-codex-acp-turn-picker] [data-acp-shared-choice] [data-acp-choice-heading] > [data-acp-choice-settings-summary]{display:inline-flex;flex-wrap:wrap;gap:6px;margin-inline-start:10px;vertical-align:middle}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-card] [data-acp-choice-heading] > [data-acp-choice-settings-summary]{display:inline-flex;flex-wrap:wrap;gap:6px;margin-inline-start:10px;vertical-align:middle}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] [data-acp-model-common-options]{row-gap:12px;margin-block:12px 16px}" +
       // Keep the preview and its settings row in the same half-width track.
       "@container (min-width:621px){" +
@@ -10280,6 +10287,7 @@ function acpTurnPickerFactory() {
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) > [data-acp-model-choice-summary]{display:contents}" +
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) > [data-acp-model-choice-actions]{grid-area:1/2;justify-self:end}" +
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) [data-acp-choice-access-workspace]{grid-column:1}" +
+        "[data-codex-acp-turn-picker] [data-acp-choice-card]:not([data-acp-shared-choice]) [data-acp-choice-twin] + [data-acp-model-choice-summary] > [data-acp-choice-access-workspace]{width:50%}" +
               "}" +
       "[data-codex-acp-turn-picker] :is([data-acp-checkout-meta],[data-acp-choice-access-workspace]) > span{display:block;padding:3px 0}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > :is([data-acp-choice-summary-access],[data-acp-choice-summary-workspace],[data-acp-choice-summary-path]){box-sizing:border-box;min-block-size:1.75rem;align-content:center}" +
@@ -10303,6 +10311,8 @@ function acpTurnPickerFactory() {
 "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-heading] + [data-acp-choice-settings-summary]{border-top:0}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-accordion]+[data-acp-workspace-accordion]{margin-top:12px;padding-top:12px;border-top:1px solid var(--acp-agent-card-border)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-card][data-acp-expanded=true] [data-acp-choice-twin]{display:none}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-twin] + [data-acp-model-choice-summary]{grid-column:1/-1}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-twin]{grid-column:1/-1;min-width:0;color:var(--acp-muted);font-size:.73rem;line-height:1.4}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-twin] button{white-space:normal;overflow-wrap:anywhere;max-width:100%}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-twin] small{display:block;margin:2px 0 0;opacity:1;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-access][data-acp-choice-summary-state=trusted-full-host]{color:var(--acp-status-warning);font-weight:600}" +
@@ -13749,7 +13759,7 @@ function acpTurnPickerFactory() {
               projectScopeLine(state, writeKey));
             var oppositeOffer = !paired && renderedChoice.firstInCard &&
               renderAccessOffer(state, key, agent, writeTuple, writeIndex, renderedChoice.ariaLabel);
-            if (oppositeOffer) renderedChoice.workspaceSummary.appendChild(oppositeOffer);
+            if (oppositeOffer) placeAccessOffer(renderedChoice.card, oppositeOffer);
           }
           var editBox = el("fieldset");
           editBox.setAttribute("data-acp-file-edits", "");

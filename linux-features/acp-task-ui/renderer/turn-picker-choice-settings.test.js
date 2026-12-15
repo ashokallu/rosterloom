@@ -2311,8 +2311,8 @@ function routeInventory(routes = [trustedRoute()], checkingAgents = []) {
   return { launchState: "ready", launchReason: "ready", checkingAgents, routes };
 }
 
-async function trustedView(trustedHostRoutes) {
-  const f = fixture({ host: {
+async function trustedView(trustedHostRoutes, agents = [codexAgent()]) {
+  const f = fixture({ agents, host: {
     projectCouncilPresence: async () => ({ present: false, gitCheckout: true, projectBranch: "topic/example" }),
     trustedHostRoutes,
   } });
@@ -2422,8 +2422,21 @@ test("refreshing trusted-host routes reports start and outcome without a second 
 });
 
 const offersIn = root => findAll(root, hasAttr("data-acp-choice-twin"));
-const offerModes = f => findAll(f.mount, hasAttr("data-acp-choice-access-workspace")).map(summary =>
-  offersIn(summary)[0]?.getAttribute("data-acp-choice-twin") ?? null);
+// One entry per model-and-effort card. The offer belongs to the card header,
+// under the model heading and above every workspace preview.
+const offerModes = f => cardsIn(f.mount).map(card => {
+  const offers = offersIn(card);
+  if (!offers.length) return null;
+  assert.equal(offers.length, 1, "a card offers the other mode once");
+  const summary = find(card, hasAttr("data-acp-model-choice-summary"));
+  const header = find(card, hasAttr("data-acp-model-choice-header"));
+  const slots = ["data-acp-choice-heading", "data-acp-model-choice-actions", "data-acp-choice-twin", "data-acp-model-choice-summary"];
+  assert.deepEqual(header.children.map(node => slots.find(name => hasAttr(name)(node))), slots);
+  assert.ok(findAll(summary, hasAttr("data-acp-choice-access-workspace")).length > 0);
+  assert.equal(offersIn(summary).length, 0, "no workspace preview holds the offer");
+  assert.equal(findAll(card, hasAttr("data-acp-choice-heading")).length, 1);
+  return offers[0].getAttribute("data-acp-choice-twin");
+});
 function modeInput(f, trusted) {
   const inputs = findAll(cardsIn(f.mount)[0], hasAttr("data-acp-trusted-host-choice"));
   assert.equal(inputs.length, 2);
@@ -2441,8 +2454,7 @@ function setPickerCheck(input, checked) {
 const draftModes = f => findAll(cardsIn(f.mount)[0], hasAttr("data-acp-workspace-accordion"))
   .map(box => box.getAttribute("data-acp-workspace-mode"));
 async function takeOffer(f, index) {
-  const summary = findAll(f.mount, hasAttr("data-acp-choice-access-workspace"))[index];
-  const button = find(offersIn(summary)[0], node => node.tagName === "BUTTON");
+  const button = find(offersIn(cardsIn(f.mount)[index])[0], node => node.tagName === "BUTTON");
   assert.equal(button.type, "button");
   assert.ok(!button.disabled);
   button.fire("click");
@@ -2462,7 +2474,7 @@ test("a sandboxed draft offers one matching trusted choice and then stops offeri
   assert.ok(modeInput(f, false).checked && modeInput(f, true).checked);
   assert.equal(f.byFocus("codex-acp:model").value, "gpt-fast");
   assert.equal(f.byFocus("codex-acp:effort").value, "high");
-  assert.deepEqual(offerModes(f), [null, null], "neither card offers a duplicate");
+  assert.deepEqual(offerModes(f), [null], "the paired card offers no duplicate");
   const live = find(f.mount, hasAttr("data-acp-layout-live"));
   assert.match(live.textContent, /Enabled Trusted full host for .* Nothing is granted until you Send\./);
   f.byFocus("codex-acp:choice:1:remove").fire("click");
@@ -2479,7 +2491,28 @@ test("a trusted draft offers the sandboxed choice", async () => {
   assert.equal(cardsIn(view.f.mount).length, 1);
   assert.deepEqual(draftModes(view.f), ["sandboxed", "trusted-full-host"]);
   assert.ok(modeInput(view.f, true).checked && modeInput(view.f, false).checked);
-  assert.deepEqual(offerModes(view.f), [null, null]);
+  assert.deepEqual(offerModes(view.f), [null]);
+});
+
+test("two workspaces in one mode share a single offer above both previews", async () => {
+  for (const [trusted, mode, offered] of [
+    [false, "sandboxed", "trusted-full-host"], [true, "trusted-full-host", "sandboxed"],
+  ]) {
+    const { f, choose } = await trustedView(async () => routeInventory(),
+      [codexAgent({ capabilities: { isolatedWorktree: true, nativeCurrentBranch: true } })]);
+    if (trusted) { choose("codex-trusted-host"); await f.settle(); }
+    for (const target of ["read-only", "isolated-worktree"]) {
+      const box = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === mode);
+      const input = find(box, node => node.getAttribute?.("data-acp-writer-target-choice") === target);
+      if (!input.checked) { setPickerCheck(input, true); await f.settle(); }
+    }
+    const previews = () => findAll(f.mount, hasAttr("data-acp-choice-access-workspace")).length;
+    assert.equal(previews(), 2);
+    assert.deepEqual(offerModes(f), [offered]);
+    await takeOffer(f, 0);
+    assert.equal(previews(), 3, "taking the offer keeps both workspaces");
+    assert.deepEqual(offerModes(f), [null]);
+  }
 });
 
 test("several ready routes leave the offered trusted choice unresolved until one is picked", async () => {
@@ -2549,7 +2582,7 @@ test("a project subfolder stays with its choice and the offered twin starts with
   assert.deepEqual(prepared.agentConfigs.map(config => [config.accessMode ?? "sandboxed", config.projectFolder]),
     [["trusted-full-host", "packages/app"], ["sandboxed", undefined]]);
   // Both access modes are checked, so neither offers the other again.
-  assert.deepEqual(offerModes(v.f), [null, null]);
+  assert.deepEqual(offerModes(v.f), [null]);
   const edited = JSON.parse(await sendGrant(v.f)).agentConfigs;
   assert.deepEqual(edited[0].projectFolder, prepared.agentConfigs[0].projectFolder);
   assert.ok(!edited[1].projectFolder);
