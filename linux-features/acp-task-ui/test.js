@@ -12507,13 +12507,13 @@ test("unfinished AGY extra choice names the row and can be removed before Send",
   } finally {keys.forEach((k,i)=>{if(saved[i]===undefined)delete globalThis[k];else globalThis[k]=saved[i];});}
 });
 
-test("legacy eleven-choice draft remains recoverable while an oversized project import preserves it", async () => {
+test("an oversized saved draft remains recoverable while an oversized project import preserves it", async () => {
   const keys=['document','__codexLinuxAcpTaskUiBridge','localStorage'];
   const saved=keys.map(k=>globalThis[k]);
   const {document,Element}=fakePickerDocument();
   globalThis.document=document;
   const revision='c'.repeat(64);
-  const models=['m1','m2','m3','m4','m5','m6','m7','m8','m9','m10','m11'].map(id=>({id,label:id,effortOptions:[{id:'high',label:'High'}]}));
+  const models=['m1','m2','m3','m4','m5','m6','m7','m8','m9','m10','m11',...Array.from({length:54},(_,i)=>"extra-"+i)].map(id=>({id,label:id,effortOptions:[{id:'high',label:'High'}]}));
   const tuple=id=>({modelId:id,effortId:'high',catalogRevision:revision,runtimeRevision:revision});
   const draft={savedAt:Date.now(),selected:['codex-acp'],configs:[['codex-acp',
     {...tuple('m1'),alternatives:models.slice(1).map(model=>tuple(model.id))}]]};
@@ -12531,21 +12531,21 @@ test("legacy eleven-choice draft remains recoverable while an oversized project 
     const picker=acpTurnPickerFactory(),mount=new Element('div');
     picker.Entry({jsx:(_,p)=>p,taskId:'legacy-choice-task',projectRoot:'/work/project',submitKey:()=>{}}).ref(mount);
     await settlePicker();
-    assert.ok(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='11'),'all eleven saved choices remain visible');
+    assert.ok(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='65'),'all eleven saved choices remain visible');
     assert.match(mount.textContent,/Remove excess choices to enable Send/);
     assert.equal(findNode(mount,n=>n.attributes?.['aria-label']==='Add Codex CLI model choice').disabled,true);
-    await assert.rejects(picker.wrap(async()=>assert.fail('invalid dispatch'),'legacy-choice-task')(),/exceeds ten choices/);
+    await assert.rejects(picker.wrap(async()=>assert.fail('invalid dispatch'),'legacy-choice-task')(),/at most 64 ACP choices/);
     assert.equal(grant,0);
     findNode(mount,n=>n.textContent==='Load project council').fire('click');await settlePicker();
-    assert.match(mount.textContent,/exceeds ten model\/effort pairs/);
+    assert.match(mount.textContent,/exceeds 64 model\/effort pairs/);
     assert.equal(discovery,0,'over-limit project import fails before model discovery');
-    assert.ok(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='11'),'failed import preserves old draft');
-    const choice11=findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='11');
-    const remove11=findNode(choice11,n=>n.attributes?.['data-acp-remove-choice']!==undefined);
-    assert.match(remove11.attributes['aria-label'],/^Remove Codex CLI (?:.+ )?choice 11$/);
-    remove11.fire('click');
-    assert.equal(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='11'),null,'removing the eleventh choice leaves ten');
-    assert.match(findNode(mount,n=>n.tagName==='summary').textContent,/Ready for next Send/);
+    assert.ok(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='65'),'failed import preserves old draft');
+    const choice65=findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='65');
+    const remove65=findNode(choice65,n=>n.attributes?.['data-acp-remove-choice']!==undefined);
+    assert.match(remove65.attributes['aria-label'],/^Remove Codex CLI (?:.+ )?choice 65$/);
+    remove65.fire('click');
+    assert.equal(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='65'),null,'removing the 65th choice leaves 64');
+    assert.doesNotMatch(mount.textContent,/Remove excess choices to enable Send/);
   } finally {keys.forEach((k,i)=>{if(saved[i]===undefined)delete globalThis[k];else globalThis[k]=saved[i];});}
 });
 

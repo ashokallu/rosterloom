@@ -258,15 +258,15 @@ function acpTaskInlineFactory() {
   }
   function appendSessionModeBadges(container, item, card, forCostCard) {
     if (sessionFastMode(item, card)) {
-      var fastBadge = node("span", "Fast");
+      var fastBadge = node("span", "Fast Mode");
       fastBadge.setAttribute(forCostCard ? "data-acp-cost-card-fast" : "data-acp-session-fast", "");
       fastBadge.title = "Fast mode selected for this session";
       container.appendChild(fastBadge);
     }
     if (sessionSlowMode(item)) {
-      var slowBadge = node("span", "Slow");
+      var slowBadge = node("span", "Extended wait");
       slowBadge.setAttribute(forCostCard ? "data-acp-cost-card-slow" : "data-acp-session-slow", "");
-      slowBadge.title = "Extended wait preference (Slow model) active for this agent and model; changing Slow may affect live sessions";
+      slowBadge.title = "Extended wait preference for this agent and model. It allows more time for responses and can affect live sessions.";
       container.appendChild(slowBadge);
     }
   }

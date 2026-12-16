@@ -459,7 +459,7 @@ function acpTurnPickerFactory() {
   var PI_WARM_MS = INVENTORY_FRESH_MS;
   var PI_RETRY_MS = 10 * 60 * 1000;
   var COMPOSITE_UNOFFERED_WARM_CAP = 3;
-  var MAX_COUNCIL_CHOICES = 10;
+  var MAX_TURN_CHOICES = 64;
   var MODEL_ACCENTS = [
     ["#b4233c", "#ff6b7a"], ["#176c3a", "#50e38a"], ["#743ac2", "#c18aff"],
     ["#00727d", "#55d9ed"], ["#9c4e0a", "#ffae66"], ["#274eb5", "#87a9ff"],
@@ -764,7 +764,7 @@ function acpTurnPickerFactory() {
   // Stored councils may exceed the cap by four choices so the recovery warning can show them.
   function validSavedConfig(value, nested) {
     return value && (!value.alternatives || (!nested && Array.isArray(value.alternatives) &&
-      value.alternatives.length <= MAX_COUNCIL_CHOICES + 3 && value.alternatives.every(function (entry) { return validSavedConfig(entry, true); }))) && typeof value.modelId === "string" && value.modelId.length <= 256 &&
+      value.alternatives.length <= MAX_TURN_CHOICES + 3 && value.alternatives.every(function (entry) { return validSavedConfig(entry, true); }))) && typeof value.modelId === "string" && value.modelId.length <= 256 &&
       typeof value.effortId === "string" && value.effortId.length <= 128 &&
       (value.allowedReasoningEfforts === undefined || Array.isArray(value.allowedReasoningEfforts) &&
         value.allowedReasoningEfforts.length <= 32 &&
@@ -2624,9 +2624,9 @@ function acpTurnPickerFactory() {
   function fillPreset(state, key, kind, savedPreset, liveUpdate) {
     var preset = savedPreset || readPreset(kind);
     if (!preset) return;
-    var overflow = preset.configs.find(function (pair) { return choiceCount(pair[1]) > MAX_COUNCIL_CHOICES; });
+    var overflow = preset.configs.find(function (pair) { return choiceCount(pair[1]) > MAX_TURN_CHOICES; });
     if (overflow) {
-      state.note = "Saved " + kind + " council has more than ten choices for " + overflow[0] +
+      state.note = "Saved " + kind + " council has more than 64 choices for " + overflow[0] +
         ". Current choices were preserved; remove excess choices from a task draft before saving a new preset.";
       state.noteTone = "error";
       render(key); return;
@@ -5508,13 +5508,7 @@ function acpTurnPickerFactory() {
         seen.set(tupleKey, item);
       }
       defaults = Array.from(seen.values());
-      var tupleCounts = new Map();
-      defaults.forEach(function (item) {
-        var count = (tupleCounts.get(item.kind) || 0) + 1;
-        if (count > MAX_COUNCIL_CHOICES) throw new Error(item.kind + " exceeds ten model/effort pairs");
-        tupleCounts.set(item.kind, count);
-      });
-      if (defaults.length > 64) throw new Error("project council exceeds 64 model/effort pairs");
+      if (defaults.length > MAX_TURN_CHOICES) throw new Error("project council exceeds 64 model/effort pairs");
       // An explicit inventory check owns availability until it settles.
       if (!liveResult && (host.agentInventoryPending === true || host.agentInventoryReady === false) &&
           typeof host.refreshEligibleAgents === "function") {
@@ -5612,7 +5606,6 @@ function acpTurnPickerFactory() {
         if (!primary) configs.set(choice.kind, tuple);
         else {
           var alternatives = (primary.alternatives || []).concat([tuple]);
-          if (alternatives.length >= MAX_COUNCIL_CHOICES) throw new Error(choice.kind + " exceeds ten model/effort pairs");
           configs.set(choice.kind, Object.assign({}, primary, { alternatives: alternatives }));
         }
       }
@@ -6601,8 +6594,8 @@ function acpTurnPickerFactory() {
     if (!agent.eligible || state.submitting === true || state.projectContextPending === true ||
         !config || config.noChoices) return null;
     var rows = accessRows(state, agent.kind, config, source);
-    if (replace && (choiceCount(config) !== MAX_COUNCIL_CHOICES || rows.length !== 1)) return null;
-    if (!replace && choiceCount(config) >= MAX_COUNCIL_CHOICES) {
+    if (replace && (choiceCount(config) !== MAX_TURN_CHOICES || rows.length !== 1)) return null;
+    if (!replace && choiceCount(config) >= MAX_TURN_CHOICES) {
       var filled = modeTrusted !== undefined && rows.find(function (row) { return row.entry === source; });
       if (!filled || !accessFillsRow(filled.mode, filled.target,
           modeTrusted === true ? "trusted-full-host" : "sandboxed", workspace)) return null;
@@ -6916,8 +6909,8 @@ function acpTurnPickerFactory() {
     var hadConfig = !!current;
     current = current || { modelId: "", effortId: "", alternatives: [] };
     var extras = current.alternatives || [];
-    if (choiceCount(current) > MAX_COUNCIL_CHOICES) {
-      var recovery = el("small", "Saved council has more than ten choices for " + agent.label +
+    if (choiceCount(current) > MAX_TURN_CHOICES) {
+      var recovery = el("small", "Saved council has more than 64 choices for " + agent.label +
         ". Remove excess choices to enable Send; all saved choices remain visible.");
       // This persistent validation text is rebuilt with the picker; an alert
       // would re-announce the same error after every unrelated redraw.
@@ -7190,12 +7183,12 @@ function acpTurnPickerFactory() {
     add.setAttribute("data-acp-add-choice", "");
     add.setAttribute("aria-label", "Add " + agent.label + " model choice");
     add.setAttribute("data-acp-focus", agent.kind + ":add-choice");
-    add.disabled = choiceCount(current) >= MAX_COUNCIL_CHOICES;
+    add.disabled = choiceCount(current) >= MAX_TURN_CHOICES;
     add.addEventListener("click", function (event) {
       var owner = Array.from(state.nodes).find(function (node) { return node.contains(event.currentTarget); });
       var latest = state.configs.get(agent.kind);
       latest = latest || current;
-      if (choiceCount(latest) >= MAX_COUNCIL_CHOICES) return;
+      if (choiceCount(latest) >= MAX_TURN_CHOICES) return;
       if (latest.noChoices) {
         state.configs.set(agent.kind, { providerId: "", modelId: "", effortId: "", alternatives: [],
           catalogRevision: agent.catalogRevision, runtimeRevision: agent.runtimeRevision });
@@ -10907,7 +10900,7 @@ function acpTurnPickerFactory() {
           label: (selected.label || selected.id) + " / " + (reasoning.label || reasoning.id) });
       });
       var send = turnConfigForSend(state, kind, config);
-      if (!send || choiceCount(send) > MAX_COUNCIL_CHOICES || hasDuplicateChoice(send, state, kind) ||
+      if (!send || choiceCount(send) > MAX_TURN_CHOICES || hasDuplicateChoice(send, state, kind) ||
           ![send].concat(send.alternatives || []).every(function (choice) {
             return choice.catalogRevision === agent.catalogRevision && choice.runtimeRevision === agent.runtimeRevision &&
               offered.has(tupleKey(choice));
@@ -11565,7 +11558,7 @@ function acpTurnPickerFactory() {
         return row.mode === mode && (!target || row.target === target);
       });
       var source, plan, replacement;
-      var atLimit = choiceCount(group.config) === MAX_COUNCIL_CHOICES;
+      var atLimit = choiceCount(group.config) === MAX_TURN_CHOICES;
       if (!selected.length) {
         // A mode starts from the model row that has no access yet; a workspace
         // starts from its mode row that has no workspace yet. Either update
@@ -15088,8 +15081,9 @@ function acpTurnPickerFactory() {
           render(key);
           throw new Error(state.note);
         }
-        if (choiceCount(choice) > MAX_COUNCIL_CHOICES) {
-          state.note = "ACP selection for " + agent.kind + " exceeds ten choices. Remove choices before Send.";
+        var totalChoices = agentConfigs.length + choiceCount(choice);
+        if (totalChoices > MAX_TURN_CHOICES) {
+          state.note = "Select at most 64 ACP choices across all agents before Send.";
           state.noteTone = "error";
           render(key); throw new Error(state.note);
         }

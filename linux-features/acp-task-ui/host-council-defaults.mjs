@@ -686,7 +686,7 @@ export function validateCouncilPreferences(value, roles, eligibleSelectedConfigs
 
 const PROJECT_FAVOURITE_FILE = "favourite-council-config.jsonc";
 // One primary choice plus nine alternatives: ten model choices per provider, the same cap the picker enforces.
-const PROJECT_FAVOURITE_MAX_ALTERNATIVES = 9;
+const PROJECT_FAVOURITE_MAX_ALTERNATIVES = 63;
 const favouriteText = (value, max, empty = false) => typeof value === "string" &&
   (empty || value.length > 0) && value.length <= max && !/[\0\r\n]/.test(value);
 const favouriteRevision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);

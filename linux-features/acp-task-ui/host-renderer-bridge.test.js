@@ -166,6 +166,41 @@ test("only grant preparation opts in to host reply expiry", async () => {
   assert.match(source, /if\(preparing\)options\.replyTimeoutMs=300000;/);
 });
 
+test("grant preparation and commit accept up to 64 exact choices for one agent", async () => {
+  const calls = [];
+  const { bridge } = installBridge((route, options) => {
+    calls.push({ route, options });
+    return { ok: false, error: "fixture stop" };
+  });
+  const choices = Array.from({ length: 65 }, (_, index) => ({
+    kind: "codex-acp",
+    modelId: "fixture-model-" + index,
+    effortId: "high",
+    catalogRevision: "a".repeat(64),
+    runtimeRevision: "b".repeat(64),
+  }));
+  const payload = {
+    conversationId: "fixture-thread",
+    threadId: "fixture-thread",
+    turnId: "fixture-turn",
+    intentId: "fixture-intent",
+    agentKinds: ["codex-acp"],
+  };
+  for (const action of ["prepareGrant", "grantCommit"]) {
+    for (const count of [9, 10, 11, 64]) {
+      const before = calls.filter(call => call.route === ROUTES[action]).length;
+      const result = await bridge[action]({ ...payload, agentConfigs: choices.slice(0, count) });
+      assert.equal(result.error, "fixture stop", action + " should reach the host");
+      assert.equal(calls.filter(call => call.route === ROUTES[action]).length, before + 1);
+    }
+    const before = calls.length;
+    assert.match((await bridge[action]({ ...payload, agentConfigs: choices })).error, /at most 64/i);
+    const invalid = [{ ...choices[0], runtimeRevision: "" }];
+    assert.match((await bridge[action]({ ...payload, agentConfigs: invalid })).error, /runtime revision/i);
+    assert.equal(calls.length, before);
+  }
+});
+
 test("project Council access survives the generated renderer bridge", async () => {
   let mode = "trusted-full-host";
   const { bridge } = installBridge(route => {

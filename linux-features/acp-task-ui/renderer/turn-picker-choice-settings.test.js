@@ -408,20 +408,20 @@ test("reopening agent settings collapses all model choices", async () => {
   assert.deepEqual(expandedStates(), ["true", "false"]);
 });
 
-test("model choices stop at ten and refuse an eleventh", async () => {
+test("model choices can reach the full 64-choice Send limit", async () => {
   const f = fixture();
   await f.settle();
   await selectCodexModel(f, "gpt-6.2-sol", "medium", true);
   const add = () => find(f.mount, node => node.tagName === "BUTTON" && node.textContent === "Add choice");
-  for (let count = 2; count <= 10; count += 1) {
+  for (let count = 2; count <= 64; count += 1) {
     add().fire("click");
     await f.settle();
   }
-  assert.equal(cardsIn(f.mount).length, 10, "the primary and nine alternatives make ten choices");
-  assert.equal(add().disabled, true, "Add is disabled at the ten-choice cap");
+  assert.equal(cardsIn(f.mount).length, 64, "the primary and 63 alternatives make 64 choices");
+  assert.equal(add().disabled, true, "Add is disabled at the 64-choice Send limit");
   add().fire("click");
   await f.settle();
-  assert.equal(cardsIn(f.mount).length, 10, "an eleventh choice is refused");
+  assert.equal(cardsIn(f.mount).length, 64, "a 65th choice is refused");
 });
 
 test("Antigravity shows only offered reasoning efforts in ascending order", async () => {
@@ -2085,13 +2085,13 @@ const clearCheck = async (f, attribute, value) => {
 };
 const sentAccess = async f => accessSummary(JSON.parse(await sendGrant(f)));
 
-test("a project Council sends ten choices and preserves them when an import offers eleven", async () => {
+test("a project Council sends 64 choices and preserves them when an import offers 65", async () => {
   const agent = codexAgent();
-  const modelOptions = Array.from({ length: 11 }, (_, index) => ({
+  const modelOptions = Array.from({ length: 65 }, (_, index) => ({
     ...agent.modelOptions[0], id: `choice-${index + 1}`, label: `Choice ${index + 1}`,
   }));
   const defaults = modelOptions.map(model => seat("medium", { modelId: model.id, roles: [], access: sandboxReadOnly }));
-  let count = 10;
+  let count = 64;
   const view = fixture({
     agents: [{ ...agent, modelOptions }],
     host: accessHost([], { loadCouncilDefaults: async () => councilReply(defaults.slice(0, count)) }),
@@ -2100,12 +2100,12 @@ test("a project Council sends ten choices and preserves them when an import offe
   await press(view, "load-project-council");
   const sentModels = async () =>
     JSON.parse(await sendGrant(view)).agentConfigs.map(choice => choice.modelId);
-  const expected = modelOptions.slice(0, 10).map(model => model.id);
+  const expected = modelOptions.slice(0, 64).map(model => model.id);
   assert.deepEqual(await sentModels(), expected);
 
-  count = 11;
+  count = 65;
   await press(view, "load-project-council");
-  assert.match(view.mount.textContent, /exceeds ten model\/effort pairs/);
+  assert.match(view.mount.textContent, /exceeds 64 model\/effort pairs/);
   assert.deepEqual(await sentModels(), expected);
 });
 
@@ -3203,11 +3203,11 @@ test("projectless private workspace requires write capability", async () => {
   assert.equal(JSON.parse(await sendGrant(f)).agentConfigs[0].targetMode, undefined);
 });
 
-test("ten choices allow explicit replacements without changing other choices or losing roles", async () => {
+test("64 choices allow explicit replacements without changing other choices or losing roles", async () => {
   const agent = accessAgent();
   const model = agent.modelOptions[0];
   const effortId = model.effortOptions[0].id;
-  agent.modelOptions = Array.from({ length: 10 }, (_, i) => i === 0 ? model :
+  agent.modelOptions = Array.from({ length: 64 }, (_, i) => i === 0 ? model :
     { ...model, id: "extra-" + i, label: "Extra " + i });
   const choice = { kind: agent.kind, modelId: model.id, effortId };
   const revision = "1".repeat(64);
@@ -3222,12 +3222,12 @@ test("ten choices allow explicit replacements without changing other choices or 
   await f.settle();
   f.byFocus("load-project-council").fire("click");
   await f.settle();
-  for (let i = 2; i < 10; i++) await addChoiceCard(f, i - 1, agent.modelOptions[i].id, effortId);
+  for (let i = 2; i < 64; i++) await addChoiceCard(f, i - 1, agent.modelOptions[i].id, effortId);
   const card = () => cardsIn(f.mount)[0];
   setExpanded(card(), true);
   await f.settle();
   const before = JSON.parse(await sendGrant(f));
-  assert.equal(before.agentConfigs.length, 10);
+  assert.equal(before.agentConfigs.length, 64);
   assert.ok(before.councilPreferences);
   assert.equal(before.councilPreferences.selectedMembers.planner.length, 1);
   assert.equal(before.agentConfigs[0].targetMode, undefined);
@@ -3243,7 +3243,7 @@ test("ten choices allow explicit replacements without changing other choices or 
       await pickWorkspace(f, value, targetMode || "read-only");
     }
     const grant = JSON.parse(await sendGrant(f));
-    assert.equal(grant.agentConfigs.length, 10);
+    assert.equal(grant.agentConfigs.length, 64);
     assert.deepEqual(grant.agentConfigs.slice(1), before.agentConfigs.slice(1));
     const changed = grant.agentConfigs[0];
     assert.equal(changed.modelId, choice.modelId);

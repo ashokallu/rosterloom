@@ -380,7 +380,7 @@ function makeChildren() {
   ];
 }
 
-test("collapsed session cards and Cost breakdown session cards render independent Fast and Slow badges without inference", async () => {
+test("collapsed session cards and Cost breakdown session cards render independent Fast Mode and Extended wait badges without inference", async () => {
   const h = makeChildren();
   const f = createHarness({
     children: h,
@@ -415,22 +415,22 @@ test("collapsed session cards and Cost breakdown session cards render independen
 
     // Both selected
     for (const view of [sessionBadges("ct_both"), costBadges("Both Fast and Slow")]) {
-      assert.equal(view.fast?.textContent, "Fast");
-      assert.equal(view.slow?.textContent, "Slow");
+      assert.equal(view.fast?.textContent, "Fast Mode");
+      assert.equal(view.slow?.textContent, "Extended wait");
       assert.match(view.slow?.title || "", /extended wait preference/i);
       assert.match(view.slow?.title || "", /live sessions/i);
     }
 
     // Fast only
     for (const view of [sessionBadges("ct_fast_only"), costBadges("Fast only")]) {
-      assert.equal(view.fast?.textContent, "Fast");
+      assert.equal(view.fast?.textContent, "Fast Mode");
       assert.equal(view.slow, null);
     }
 
     // Slow only
     for (const view of [sessionBadges("ct_slow_only"), costBadges("Slow only")]) {
       assert.equal(view.fast, null);
-      assert.equal(view.slow?.textContent, "Slow");
+      assert.equal(view.slow?.textContent, "Extended wait");
     }
 
     // Neither (high effort + high tok/s, and older session missing fields)
@@ -452,22 +452,22 @@ test("collapsed session cards and Cost breakdown session cards render independen
     await f.flush();
 
     assert.equal(sessionBadges("ct_both").slow, null);
-    assert.equal(sessionBadges("ct_both").fast?.textContent, "Fast");
+    assert.equal(sessionBadges("ct_both").fast?.textContent, "Fast Mode");
     // A finished session keeps its recorded Fast but never gains a later Slow.
-    assert.equal(sessionBadges("ct_fast_only").fast?.textContent, "Fast");
+    assert.equal(sessionBadges("ct_fast_only").fast?.textContent, "Fast Mode");
     assert.equal(sessionBadges("ct_fast_only").slow, null);
-    assert.equal(sessionBadges("ct_neither_high_tps").slow?.textContent, "Slow");
+    assert.equal(sessionBadges("ct_neither_high_tps").slow?.textContent, "Extended wait");
     assert.equal(sessionBadges("ct_neither_high_tps").fast, null);
     assert.equal(sessionBadges("ct_older_missing_fields").slow, null);
     assert.equal(costBadges("Both Fast and Slow").slow, null);
     assert.equal(costBadges("Fast only").slow, null);
-    assert.equal(costBadges("High effort and throughput").slow?.textContent, "Slow");
+    assert.equal(costBadges("High effort and throughput").slow?.textContent, "Extended wait");
   } finally {
     f.release();
   }
 });
 
-test("Slow badge stays hidden when modelWaitPreferences readback is missing or errors, while Fast remains visible", async () => {
+test("Extended wait badge stays hidden when modelWaitPreferences readback is missing or errors, while Fast Mode remains visible", async () => {
   for (const opts of [
     { includeReadModelWait: false },
     { includeReadModelWait: true, failReadModelWait: true },
@@ -481,7 +481,7 @@ test("Slow badge stays hidden when modelWaitPreferences readback is missing or e
       await f.flush();
       const card = find(f.mount, n => n.getAttribute("data-acp-session-card") === "ct_both");
       const harness = find(card, n => n.getAttribute("data-acp-card-row") === "harness");
-      assert.equal(find(harness, n => n.hasAttribute("data-acp-session-fast"))?.textContent, "Fast");
+      assert.equal(find(harness, n => n.hasAttribute("data-acp-session-fast"))?.textContent, "Fast Mode");
       assert.equal(find(harness, n => n.hasAttribute("data-acp-session-slow")), null);
     } finally {
       f.release();
@@ -489,7 +489,7 @@ test("Slow badge stays hidden when modelWaitPreferences readback is missing or e
   }
 });
 
-test("a picker preference failure rereads stored preferences instead of clearing Slow badges", async () => {
+test("a picker preference failure rereads stored preferences instead of clearing Extended wait badges", async () => {
   const f = createHarness({
     children: makeChildren(),
     slowModels: [{ kind: "codex-acp", modelId: "gpt-6.1-sol" }],
@@ -500,7 +500,7 @@ test("a picker preference failure rereads stored preferences instead of clearing
       const card = find(f.mount, n => n.getAttribute("data-acp-session-card") === id);
       return find(card, n => n.hasAttribute("data-acp-session-slow"));
     };
-    assert.equal(slow("ct_both")?.textContent, "Slow");
+    assert.equal(slow("ct_both")?.textContent, "Extended wait");
     const reads = f.waitReads();
     f.setStoredSlowModels([
       { kind: "codex-acp", modelId: "gpt-6.1-sol" },
@@ -510,11 +510,11 @@ test("a picker preference failure rereads stored preferences instead of clearing
       type: "codex-acp-model-wait-change",
       detail: { models: [], available: false },
     });
-    assert.equal(slow("ct_both")?.textContent, "Slow");
+    assert.equal(slow("ct_both")?.textContent, "Extended wait");
     await f.flush();
     assert.ok(f.waitReads() > reads);
-    assert.equal(slow("ct_both")?.textContent, "Slow");
-    assert.equal(slow("ct_slow_only")?.textContent, "Slow");
+    assert.equal(slow("ct_both")?.textContent, "Extended wait");
+    assert.equal(slow("ct_slow_only")?.textContent, "Extended wait");
 
     // The reread itself failing still hides the badge.
     f.failWaitReads();
@@ -546,10 +546,10 @@ test("an older preference read cannot replace a newer confirmed save", async () 
       await f.flush();
       assert.equal(reads.length, 1, label);
       f.doc.dispatchEvent({ type: "codex-acp-model-wait-change", detail: { models: saved, available: true } });
-      assert.equal(slow()?.textContent, "Slow", label);
+      assert.equal(slow()?.textContent, "Extended wait", label);
       settle(reads[0]);
       await f.flush();
-      assert.equal(slow()?.textContent, "Slow", label);
+      assert.equal(slow()?.textContent, "Extended wait", label);
       // A read that starts after the save is current, so its result applies.
       f.doc.dispatchEvent({ type: "codex-acp-model-wait-change", detail: { models: [], available: false } });
       await f.flush();
@@ -568,7 +568,7 @@ test("a panel mounted after a missed preference change reads the current prefere
     const slow = () => find(find(f.mount, n => n.getAttribute("data-acp-session-card") === "ct_both"),
       n => n.hasAttribute("data-acp-session-slow"));
     await f.flush();
-    assert.equal(slow()?.textContent, "Slow");
+    assert.equal(slow()?.textContent, "Extended wait");
     await f.unmount();
     assert.equal(f.listenerCount("codex-acp-model-wait-change"), 0);
     f.setStoredSlowModels([]);
@@ -644,7 +644,7 @@ test("turn-picker setModelWaitPreference notifies live activity panels via codex
 
     const card = find(f.mount, n => n.getAttribute("data-acp-session-card") === "ct_both");
     const harness = find(card, n => n.getAttribute("data-acp-card-row") === "harness");
-    assert.equal(find(harness, n => n.hasAttribute("data-acp-session-slow"))?.textContent, "Slow");
+    assert.equal(find(harness, n => n.hasAttribute("data-acp-session-slow"))?.textContent, "Extended wait");
   } finally {
     handle?.ref(null);
     f.release();

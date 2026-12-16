@@ -189,6 +189,22 @@ function sanitizeChildResumeTurns(child){
   return next;
 }
 function firstText(){for(var i=0;i<arguments.length;i++){var value=arguments[i];if(typeof value==="string"&&value.trim().length>0)return value.trim();}return null;}
+function validateGrantChoices(agentKinds,agentConfigs){
+if(agentConfigs.length>64)return "ACP supports at most 64 choices per Send";
+var counts=new Map();
+for(var config of agentConfigs){
+if(!config||typeof config!=="object"||agentKinds.indexOf(config.kind)===-1||
+firstText(config.modelId)===null||firstText(config.effortId)===null||
+firstText(config.catalogRevision)===null||firstText(config.runtimeRevision)===null)
+return "each selected agent needs an exact model, effort, catalog revision, and runtime revision";
+counts.set(config.kind,(counts.get(config.kind)||0)+1);
+}
+for(var kind of agentKinds){
+var count=counts.get(kind)||0;
+if(count===0)return kind+" needs at least one exact model and effort choice";
+}
+return null;
+}
 function validTurnId(value){var text=firstText(value);return text!==null&&text!=="unknown"&&/^[A-Za-z0-9:._-]{1,256}$/.test(text)?text:null;}
 function replacementOutcome(value){
 if(value===null||typeof value!=="object"||Array.isArray(value)||
@@ -1763,7 +1779,8 @@ if(!trustedHost.ok)return Promise.resolve(bridgeError(trustedHost.error));
 if(!trustedHosts.ok)return Promise.resolve(bridgeError(trustedHosts.error));
 if(councilSelectionScope!=="task"&&councilSelectionScope!=="turn"&&councilSelectionScope!=="prompt")return Promise.resolve(bridgeError("Invalid council selection scope"));
 if(agentKinds.some(function(kind){return typeof kind!=="string"||kind==="";}))return Promise.resolve(bridgeError("every selected agent needs an exact kind"));
-if(agentConfigs.length<agentKinds.length||agentConfigs.length>64||agentKinds.some(function(kind){var count=agentConfigs.filter(function(config){return config&&config.kind===kind;}).length;return count<1||count>8;})||agentConfigs.some(function(config){return config===null||typeof config!=="object"||agentKinds.indexOf(config.kind)===-1||firstText(config.modelId)===null||firstText(config.effortId)===null||firstText(config.catalogRevision)===null||firstText(config.runtimeRevision)===null;}))return Promise.resolve(bridgeError("each selected agent needs an exact model, effort, and catalog revision"));
+var choiceError=validateGrantChoices(agentKinds,agentConfigs);
+if(choiceError!==null)return Promise.resolve(bridgeError(choiceError));
 return call("prepareGrant",{conversationId:conversationId,agentKinds:agentKinds,agentConfigs:agentConfigs,selectionGroups:selectionGroups,diagnostics:diagnostics,trustedHost:trustedHost.value,trustedHosts:trustedHosts.value,browserAgents:browserAgents,projectRoot:payload&&payload.projectRoot||null,councilPreferences:payload&&payload.councilPreferences||null,autoApprovePlans:payload?.autoApprovePlans,councilSelectionScope:councilSelectionScope,rendererPreflightMs:Number.isSafeInteger(payload&&payload.rendererPreflightMs)?payload.rendererPreflightMs:null}).then(function(result){
 if(!result.ok)return bridgeError(result.error);
 var json=result.json,intentId=firstText(json.intentId);
@@ -1803,7 +1820,8 @@ if(councilSelectionScope!=="task"&&councilSelectionScope!=="turn"&&councilSelect
 if(conversationId===null||threadId===null||turnId===null||intentId===null||conversationId!==threadId)return Promise.resolve(bridgeError("an exact parent task, turn, and pre-submit intent are required"));
 if(newTaskCreation!==null&&(newTaskCreation.status!=="created"||newTaskCreation.conversationId!==threadId||newTaskCreation.firstTurn?.status!=="accepted"||newTaskCreation.firstTurn.turnId!==turnId))return Promise.resolve(bridgeError("the new task creation does not match this turn"));
 if(agentKinds.some(function(kind){return typeof kind!=="string"||kind==="";}))return Promise.resolve(bridgeError("every selected agent needs an exact kind"));
-if(agentConfigs.length<agentKinds.length||agentConfigs.length>64||agentKinds.some(function(kind){var count=agentConfigs.filter(function(config){return config&&config.kind===kind;}).length;return count<1||count>8;})||agentConfigs.some(function(config){return config===null||typeof config!=="object"||agentKinds.indexOf(config.kind)===-1||firstText(config.modelId)===null||firstText(config.effortId)===null||firstText(config.catalogRevision)===null||firstText(config.runtimeRevision)===null;}))return Promise.resolve(bridgeError("each selected agent needs an exact model, effort, and catalog revision"));
+var choiceError=validateGrantChoices(agentKinds,agentConfigs);
+if(choiceError!==null)return Promise.resolve(bridgeError(choiceError));
 return call("grantCommit",{conversationId:conversationId,threadId:threadId,turnId:turnId,intentId:intentId,agentKinds:agentKinds,agentConfigs:agentConfigs,selectionGroups:selectionGroups,diagnostics:diagnostics,trustedHost:trustedHost.value,trustedHosts:trustedHosts.value,browserAgents:browserAgents,councilSelectionScope:councilSelectionScope,newTaskCreation:newTaskCreation,rendererSubmitMs:Number.isSafeInteger(payload&&payload.rendererSubmitMs)?payload.rendererSubmitMs:null}).then(function(result){
 if(!result.ok)return bridgeError(result.error);
 var json=result.json;

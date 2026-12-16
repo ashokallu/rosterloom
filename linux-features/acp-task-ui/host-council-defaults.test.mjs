@@ -619,24 +619,24 @@ test("seat access reaches project defaults, and roles that disagree declare none
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("the version 1 project favourite persists ten choices and refuses an eleventh", async () => {
+test("the version 1 project favourite persists 64 choices and refuses a 65th", async () => {
   const { projectCouncilFavourite } = await import("./host-council-defaults.mjs");
   const root = fixture(), otherRoot = fixture();
   try {
     const revision = "a".repeat(64);
     const choice = (index) => ({ modelId: `model-${index}`, effortId: "high",
       catalogRevision: revision, runtimeRevision: revision });
-    const [primary, ...alternatives] = Array.from({ length: 10 }, (_, index) => choice(index));
+    const [primary, ...alternatives] = Array.from({ length: 64 }, (_, index) => choice(index));
     const preset = { version: 1, configs: [["muse", { ...primary, alternatives }]] };
     await projectCouncilFavourite({ projectRoot: root, preset });
-    // Ten choices (one primary plus nine alternatives) survive a copy to another project.
+    // 64 choices (one primary plus 63 alternatives) survive a copy to another project.
     const file = path.join(".codex-council", "config", "favourite-council-config.jsonc");
     fs.mkdirSync(path.join(otherRoot, path.dirname(file)), { recursive: true });
     fs.copyFileSync(path.join(root, file), path.join(otherRoot, file));
     assert.deepEqual(await projectCouncilFavourite({ projectRoot: otherRoot }), { preset });
-    // The eleventh choice is refused before anything is written, so the saved ten remain.
-    const eleven = { version: 1, configs: [["muse", { ...primary, alternatives: [...alternatives, choice(10)] }]] };
-    await assert.rejects(projectCouncilFavourite({ projectRoot: root, preset: eleven }), /invalid model choice/);
+    // The 65th choice is refused before anything is written, so the saved 64 remain.
+    const overLimit = { version: 1, configs: [["muse", { ...primary, alternatives: [...alternatives, choice(64)] }]] };
+    await assert.rejects(projectCouncilFavourite({ projectRoot: root, preset: overLimit }), /invalid model choice/);
     assert.deepEqual(await projectCouncilFavourite({ projectRoot: root }), { preset });
   } finally {
     for (const directory of [root, otherRoot]) fs.rmSync(directory, { recursive: true, force: true });
