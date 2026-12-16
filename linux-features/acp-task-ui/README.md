@@ -37,11 +37,10 @@ remains the fallback when no grant covers the task.
 The orchestrator's `acp_send_child_task` tool uses the same derivation: a
 start supplies the message and agent (plus a model and effort choice when
 several are granted), and a follow-up supplies the session and message. The
-host derives the granted target, workspace and access in both cases. A
-supported role writer on the owner's granted writable target derives a
-whole-target write scope when the caller omits one; an explicit narrower scope
-is preserved, and Investigators and Code Reviewers still need an explicit
-scope and intent.
+host derives the granted target, workspace and access in both cases. An
+exact whole-target writable selection can supply the default write scope
+for every role. An explicit narrower scope and a verified retained scope
+are preserved. A read-only selection has no write scope.
 
 An existing open session can be continued the same way: the host derives its
 saved agent, model, effort, run target, workspace and process access from the

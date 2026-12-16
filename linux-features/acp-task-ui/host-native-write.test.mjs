@@ -383,8 +383,6 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
 
   if (councilRole === "investigator" || councilRole === "code-reviewer") {
     const refused = [
-      ["unscoped", { writeScope: null, inputs: [] }, /writable (investigator|code-reviewer) requires an explicit write_scope and intent_id/i],
-      ["unbound", { intentId: null, inputs: [] }, /intent_id/i],
       ["invalid-intent", { intentId: "bad/intent", inputs: [] }, /intent/i],
       ["invalid-scope", { writeScope: { prefixes: [] }, inputs: [] }, /scope|prefix/i],
       ["wrong-target", { targetMode: "current-branch", inputs: [] }, /owner did not allow current-branch writes/],
@@ -406,23 +404,18 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
   assert.equal(diagnosticResult?.ok, true, 'the selected diagnostics category is usable during the writable prompt');
 
   if (councilRole === "investigator" || councilRole === "code-reviewer") {
-    // An idle existing scoped writer: a follow-up that omits the saved scope is
-    // refused before provider contact with a specific code, and the exact saved
-    // scope is then accepted. The host never supplies or widens the scope.
+    // A retained writer uses its proven scope and the native call identity.
     const childId = JSON.parse(frame.contentItems[0].text).childId;
     assert.equal(typeof childId, "string");
     const followUp = { ...params, childId, inputs: [], message: "follow up" };
     let callsBefore = calls;
-    // Both omitted: the missing intent is named, the scope is never guessed.
+    // Omitting both fields still keeps the scope and intent bound to this send.
     const bare = await mcpCall({ ...followUp, writeScope: null, intentId: null,
       sourceCallId: `${councilRole}-followup-bare` });
-    assert.equal(bare.success, false);
-    const bareBody = JSON.parse(bare.contentItems[0].text);
-    assert.ok(["WRITE_INTENT_REQUIRED", "intent_id_required"].includes(bareBody.code), bareBody.code);
-    assert.equal(bareBody.delivery, "not-dispatched");
-    assert.match(bareBody.error, /intent_id/);
-    assert.equal(calls, callsBefore, "the refused follow-up must make no provider call");
+    assert.equal(bare.success, true, bare.contentItems?.[0]?.text);
+    assert.equal(calls, callsBefore + 1);
     assert.equal(starts, 1);
+    callsBefore = calls;
     // An omitted scope with a stable intent recovers the exact saved scope.
     const omitted = await mcpCall({ ...followUp, writeScope: null, intentId: `${councilRole}_followup_omitted`,
       sourceCallId: `${councilRole}-followup-omitted` });
@@ -430,13 +423,12 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
     assert.equal(calls, callsBefore + 1);
     assert.equal(starts, 1, "the retained session is reused");
     callsBefore = calls;
-    // An explicit different scope is the caller's own declaration under a new
-    // intent: the host honours exactly that scope (an existing, intent-recorded
-    // scope change) and never substitutes the saved one for it.
+    // A new intent cannot expand an already established scope.
     const widened = await mcpCall({ ...followUp, writeScope: { prefixes: ["elsewhere"] },
       intentId: `${councilRole}_followup_different`, sourceCallId: `${councilRole}-followup-different` });
-    assert.equal(widened.success, true, widened.contentItems?.[0]?.text);
-    assert.equal(calls, callsBefore + 1);
+    assert.equal(widened.success, false);
+    assert.equal(JSON.parse(widened.contentItems[0].text).code, "scope_changed");
+    assert.equal(calls, callsBefore);
     assert.equal(starts, 1);
     callsBefore = calls;
     const resent = await mcpCall({ ...followUp, intentId: `${councilRole}_followup_saved`,

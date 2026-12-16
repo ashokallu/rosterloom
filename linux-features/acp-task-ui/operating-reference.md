@@ -97,11 +97,10 @@ choices, the selected choice. The host still applies the same readiness,
 route-pause, trusted-host and uncertain-delivery checks as an explicit owner
 send, and a missing, revoked, superseded or ambiguous grant refuses the start.
 The orchestrator's `acp_send_child_task` tool uses the same derivation for a
-start and for a follow-up to an existing session. A supported role writer on
-the owner's granted writable target derives a whole-target write scope when
-the caller omits one; an explicit narrower scope is preserved, and
-Investigators and Code Reviewers keep their explicit scope-and-intent
-boundary.
+start and for a follow-up to an existing session. The exact selected access
+and target determine scope for every role. A writable selection covering
+the whole target can supply that default. A separately scoped selection
+requires verified scope, and a retained session keeps its recorded scope.
 
 An owner-panel follow-up to an existing open session can also be sent in one
 click: the host derives the session's saved agent, model, effort, run target,

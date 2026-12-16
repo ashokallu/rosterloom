@@ -45,13 +45,11 @@ Reconcile prior delivery and effects before any replacement or successor writes.
 
 ## Reuse a retained writer before opening another
 
-A follow-up to a retained isolated writer may omit `write_scope`. The host then
-recovers the verified saved scope and still needs a stable `intent_id`. It never
-infers whole-target access, widens the grant or bypasses a role. When the saved
-scope cannot be proven it refuses with `WRITE_SCOPE_UNVERIFIED` and
-`not-dispatched` before provider contact. Read the exact child and intent, then
-resend the original scope and intent on the same session. A different explicit
-scope is judged against the saved one as before.
+A follow-up to a retained writer may omit `write_scope` when the host can
+recover the verified saved scope. Use a stable `intent_id` for the send. When
+the saved scope cannot be proven the host refuses with
+`WRITE_SCOPE_UNVERIFIED` before provider contact. Read the exact child and
+intent, then resend with the original scope and intent on that session.
 
 Pick the evidence route before a new session. Use `refresh_workspace` for a
 committed revision on an idle session; scoped project-folder sandboxes refuse it

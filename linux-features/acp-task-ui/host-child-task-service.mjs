@@ -1021,17 +1021,55 @@ function fail(reason, extra) {
   return { ok: false, error: reason, ...(extra ?? {}) };
 }
 
-// A scoped writer admission refusal happens before any provider contact. It
-// names the missing field and never supplies or widens a scope on its own.
-function scopedWriterAdmissionFailure(params, subject) {
-  const intentOk = typeof params.intentId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(params.intentId);
+function validWriteIntent(intentId) {
+  return typeof intentId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(intentId);
+}
+
+function hasScopedWorkspace(selection) {
+  return selection?.assignedWorkspace != null || selection?.projectFolder != null ||
+    selection?.project_folder != null;
+}
+
+// The exact writable choice is authority for its whole target only when it
+// does not carry a separate workspace binding.
+function grantedWholeTargetWriteScope(selection, targetMode, requestedWorkspace) {
+  if ((targetMode !== "isolated-worktree" && targetMode !== "current-branch") ||
+      selection?.targetMode !== targetMode || hasScopedWorkspace(selection) ||
+      hasScopedWorkspace(requestedWorkspace)) return null;
+  return { prefixes: ["."] };
+}
+
+function writerScopeChangeAllowed(retainedScope, suppliedScope, wholeTargetScope) {
+  return retainedScope == null || suppliedScope == null ||
+    JSON.stringify(suppliedScope) === JSON.stringify(retainedScope) ||
+    (wholeTargetScope != null &&
+      JSON.stringify(normalizeWriteScope(wholeTargetScope)) === JSON.stringify(retainedScope));
+}
+
+function hasRecordedWriterScope(child, lock = null) {
+  return lock?.scopeDigest != null || child.releaseContracts?.["target-binding"]?.scopeDigest != null ||
+    child.releaseContracts?.["dispatch-operation"]?.intentId != null;
+}
+
+function hasNativeWriterHistory(child) {
+  return (child.targetMode === "current-branch" && child.originTurnId != null) ||
+    (child.activity ?? []).some(entry => entry.sourceCallId != null ||
+      (child.targetMode === "current-branch" && entry.sourceTurnId != null));
+}
+
+function readOnlyWriteScopeFailure() {
+  return fail("A read-only target cannot take a write_scope.",
+    { code: "WRITE_SCOPE_READ_ONLY", delivery: "not-dispatched" });
+}
+
+function scopedWriterAdmissionFailure(params) {
+  const intentOk = validWriteIntent(params.intentId);
   const scopeMissing = params.writeScope == null;
   const code = scopeMissing ? "WRITE_SCOPE_REQUIRED" : "WRITE_INTENT_REQUIRED";
   const missing = scopeMissing && !intentOk ? "write_scope and intent_id"
     : scopeMissing ? "write_scope" : "intent_id";
-  return fail(`${subject} requires an explicit write_scope and intent_id; the send omitted ${missing}. ` +
-    "Resend with the exact write_scope recorded for this session and a valid intent_id. " +
-    "Nothing was dispatched, and the host did not supply or widen a scope.",
+  return fail(`The selected writable target requires ${missing}. ` +
+    "Supply the exact authorized write_scope and a valid intent_id. Nothing was dispatched.",
     { code, delivery: "not-dispatched" });
 }
 
@@ -13084,7 +13122,8 @@ export function createAcpChildTaskHost(options = {}) {
     if (!worktree) return null;
     const creatorChildId = worktree.creatorChildId ?? child.childId;
     try {
-      const proven = await proveRetainedScope(child, worktree, creatorChildId, lock, child.childId, child.parentTaskId);
+      const proven = await proveRetainedScope(child, worktree, creatorChildId, lock, child.childId,
+        child.parentTaskId, { allowScopeRebind: false });
       if (proven && proven.scopeDigest === lock.scopeDigest && proven.scope) {
         return { scope: proven.scope, scopeDigest: proven.scopeDigest, provenance: proven };
       }
@@ -13211,25 +13250,29 @@ export function createAcpChildTaskHost(options = {}) {
         code: 'reopen_workspace_custody_unverified' };
     }
     const resolvedScope = await resolveMigrationWriteScope(child, lock);
+    if (!writerScopeChangeAllowed(resolvedScope?.scope, request.writeScope, null)) {
+      return { error: RETAINED_SCOPE_MISMATCH, code: 'scope_changed' };
+    }
     // Startup can fail before any writer scope is saved. Once the predecessor
     // is proven unbound, uninvoked, and drained, use the new request's scope
     // in a fresh checkout. The recorded checkout remains available as evidence.
-    if (resolvedScope === null && unboundUntouched && request.writeScope == null &&
+    const canStartFresh = resolvedScope?.scope == null && unboundUntouched &&
+      !hasScopedWorkspace(child) && !hasRecordedWriterScope(child, lock);
+    if (canStartFresh && request.writeScope == null &&
         request.actor === 'user' && request.linkedReplacementSourceHeld && request.derivedGrantKey &&
         derivedGrantStillCurrent(request)) {
       const grant = turnGrants.get(request.derivedGrantKey);
       const config = grantedChoice(grant?.agentConfigs, request.agentKind, request.agentConfig.modelId,
         request.agentConfig.effortId, requestChoice(request));
-      const role = child.continuity?.history?.at(-1)?.role;
-      const defaultScopeAllowed = child.continuity == null ||
-        ['workhorse', 'planner', 'architect', 'critic'].includes(role);
-      if (defaultScopeAllowed && config?.targetMode === 'isolated-worktree' && !config.assignedWorkspace &&
+      const defaultScope = grantedWholeTargetWriteScope(config, 'isolated-worktree', child);
+      if (defaultScope != null &&
           (grant.projectRoot ?? projectlessCheckout(request.parentTaskId)) === worktree.sourcePath) {
-        request.writeScope = normalizeWriteScope({ prefixes: ['.'] });
+        request.writeScope = normalizeWriteScope(defaultScope);
       }
     }
-    const freshCheckout = resolvedScope === null && unboundUntouched && request.writeScope != null;
-    if (resolvedScope === null && !freshCheckout) {
+    const freshCheckout = canStartFresh && request.writeScope != null;
+    if (!freshCheckout && (resolvedScope === null ||
+        (resolvedScope.scope == null && (hasScopedWorkspace(child) || hasRecordedWriterScope(child, lock))))) {
       return { error: 'The saved write scope could not be proven before migrating isolated checkout changes.',
         code: 'reopen_workspace_migration_scope_unverified' };
     }
@@ -16865,6 +16908,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (params?.inputs?.length && !/^[A-Za-z0-9_-]{1,128}$/.test(params.intentId ?? "")) {
       return { error: "input preparation requires an explicit caller-minted intentId" };
     }
+    if (params?.writeScope != null && targetMode === "read-only") return readOnlyWriteScopeFailure();
     let writeScope=null;
     try{if(params?.writeScope!=null)writeScope=normalizeWriteScope(params.writeScope);}
     catch(error){return {error:errorMessage(error)};}
@@ -16894,9 +16938,10 @@ export function createAcpChildTaskHost(options = {}) {
     if (proposedProjectFolder !== null && typeof proposedProjectFolder !== "string" && !proposedOwnerFolder) {
       return { error: "project folder must be a project-relative string", code: "PROJECT_FOLDER_RELATIVE_INVALID" };
     }
-    // A prompt-free resume recovers the saved session's write scope from its
-    // durable contracts; a new or prompted writer still needs an explicit scope.
-    if(params?.intentId && !resumeWithoutPrompt && ["isolated-worktree", "current-branch"].includes(targetMode) && !writeScope)return {error:"intent-based writers require an explicit write_scope; nothing was dispatched, and the host did not supply or widen a scope. Resend the exact write_scope recorded for this session with the same intent_id on the same session.",code:"WRITE_SCOPE_REQUIRED",delivery:"not-dispatched"};
+    // Recovery proves the predecessor scope before admitting a new intent.
+    if (params?.intentId && resumeChildId === null && reopenChildId === null &&
+        ["isolated-worktree", "current-branch"].includes(targetMode) && !writeScope)
+      return scopedWriterAdmissionFailure({ writeScope, intentId: params.intentId });
     const agentKind = trimmed(params?.agentKind);
     const acknowledgedDirectBranch = params?.acknowledgedDirectBranch === true ||
       (targetMode === "current-branch" && directBranchConfirmed === true);
@@ -16979,6 +17024,9 @@ export function createAcpChildTaskHost(options = {}) {
       derivedGrantKey: request.derivedGrantKey ?? null,
       ...(request.sessionEffortId == null ? {} : { sessionEffortId: request.sessionEffortId }),
       writeScope: request.writeScope ?? null,
+      ...(request.childId == null || request.targetMode === "read-only" ? {} : {
+        retainedScopeDigest: sha256(JSON.stringify(liveChildren.get(request.childId)?.authorizedWriteScope ?? null)),
+      }),
       label: request.label,
       acknowledgedDirectBranch: request.acknowledgedDirectBranch,
       sourceCheckout: request.sourceCheckout,
@@ -17037,6 +17085,15 @@ export function createAcpChildTaskHost(options = {}) {
     }
     if (request.childId !== null && request.sessionEffortId != null &&
         !sessionEffortAuthorized(request, continuedChild)) return sessionEffortGrantFailure();
+    if (continuedChild != null && request.writeScope != null) {
+      const liveScope = liveChildren.get(continuedChild.childId)?.authorizedWriteScope ?? null;
+      const wholeScope = hasScopedWorkspace(continuedChild) ? null
+        : grantedWholeTargetWriteScope(request.agentConfig, continuedChild.targetMode, request);
+      if (!writerScopeChangeAllowed(liveScope, request.writeScope, wholeScope)) {
+        return fail("The requested write scope must match the session's proven scope.",
+          { code: "scope_changed", delivery: "not-dispatched" });
+      }
+    }
     let readiness = continuedChild === null ? null : reusableSessionReadiness(continuedChild, request, adapter);
     if (readiness !== null) {
       recordRouteTiming(rootDir, "send", "admission-readiness-reused", 0, commitTimingContext);
@@ -18782,7 +18839,8 @@ export function createAcpChildTaskHost(options = {}) {
     return null;
   }
 
-  async function proveRetainedScope(child, priorWorktree, creatorChildId, checkoutLock, checkoutOwnerId, parentTaskId) {
+  async function proveRetainedScope(child, priorWorktree, creatorChildId, checkoutLock, checkoutOwnerId, parentTaskId,
+    { allowScopeRebind = true } = {}) {
     const childId = child.childId;
     const head = await store.readScopeProofHead?.({ childId });
     if (!head) return null;
@@ -18858,7 +18916,7 @@ export function createAcpChildTaskHost(options = {}) {
       if ((!settledProven && !heldProven) || !await proofStillCurrent()) return null;
       if (checkoutLock && checkoutLock.activeChildId === childId && checkoutLock.ownerEpoch === ownerEpoch &&
           (checkoutLock.scopeDigest ?? null) !== scopeDigest) {
-        if (typeof transferLedger?.rebindCheckoutScope !== 'function') return null;
+        if (!allowScopeRebind || typeof transferLedger?.rebindCheckoutScope !== 'function') return null;
         try {
           await transferLedger.rebindCheckoutScope({
             parentTaskId,
@@ -18914,6 +18972,108 @@ export function createAcpChildTaskHost(options = {}) {
       ...ownership, childId, expectedEpoch: worktree.ownerEpoch ?? null,
     });
     return await store.scopeProofHeadMatches({ childId, head: proof.head }) ? proof : null;
+  }
+
+  async function recoverCurrentBranchScopeForChild(child, { trustedFullHost,
+    writeScope = null, allowHeldResponseObserved = false } = {}) {
+    const { childId, parentTaskId } = child;
+    const chain = await store.readScopeRefusalChain?.({ childId, allowHeldResponseObserved });
+    if (!chain || !await scopeRefusalsProven(chain, parentTaskId, childId)) return null;
+    const operation = chain.operation;
+    const intent = await recoverScopePublication(parentTaskId,
+      await transferLedger.readSendIntent(parentTaskId, operation.intentId));
+    const receipt = intent?.targetReceipt;
+    const recorded = child.currentCheckout;
+    if (receipt?.mode !== "current-branch" || recorded?.checkoutPath !== child.target) return null;
+    const scope = normalizeWriteScope(receipt.writeScope);
+    if (scope == null) return null;
+    const dispatchProven = chain.heldResponseObserved === true || chain.heldCheckoutReconciled === true
+      ? heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope,
+        checkoutReconciled: chain.heldCheckoutReconciled === true })
+      : resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope });
+    if (!dispatchProven) return null;
+    const observed = await observeCheckoutIdentity(child.target).catch(() => null);
+    if (!resumeScopeBindingAccepted({ recorded, observed, savedCheckout: receipt.currentCheckout,
+      accessModeUnchanged: (child.accessMode === "trusted-full-host") === trustedFullHost,
+      scopeUnchanged: writeScope == null ||
+        declaredFieldDigests({ writeScope }).writeScope === intent.fieldDigests?.writeScope,
+    }) || !await store.scopeProofHeadMatches?.({ childId, head: chain.head })) return null;
+    return { scope, head: chain.head };
+  }
+
+  async function replacementWriterScopeProof(child, trustedFullHost) {
+    if (child.targetMode === "current-branch") {
+      return await recoverCurrentBranchScopeForChild(child, { trustedFullHost });
+    }
+    if (child.targetMode !== "isolated-worktree" || !child.worktree?.path) return null;
+    const { key, lock } = await retainedWorkspaceLock(child);
+    const worktree = child.worktree;
+    if (lock.sourcePath !== worktree.sourcePath || lock.sourceBranch !== worktree.sourceBranch ||
+        lock.branch !== worktree.branch || lock.baseHead !== worktree.baseHead ||
+        lock.reservedForChildId != null || lock.sameChildResume != null) return null;
+    if (hasRecordedWriterScope(child, lock)) {
+      const head = await store.readScopeProofHead?.({ childId: child.childId });
+      if (!head) return null;
+      const migrated = await resolveMigrationWriteScope(child, lock);
+      return migrated?.scope != null && await store.scopeProofHeadMatches({ childId: child.childId, head })
+        ? { scope: migrated.scope, head } : null;
+    }
+    const proof = await proveRetainedScope(child, worktree, key.creatorChildId,
+      lock, child.childId, child.parentTaskId, { allowScopeRebind: false });
+    return proof?.legacyCreation && !hasScopedWorkspace(child) && !hasNativeWriterHistory(child)
+      ? proof : null;
+  }
+
+  async function retainedWriterScope(child, { trustedFullHost, replacement = false } = {}) {
+    if (replacement) return (await replacementWriterScopeProof(child, trustedFullHost))?.scope ?? null;
+    const live = liveChildren.get(child.childId);
+    if (live != null) {
+      if (live.parentTaskId !== child.parentTaskId || live.sessionId !== child.binding?.sessionId ||
+          live.targetMode !== child.targetMode || (live.trustedFullHost === true) !== trustedFullHost) return null;
+      if (live.authorizedWriteScope != null) return normalizeWriteScope(live.authorizedWriteScope);
+    }
+    if (child.targetMode === "current-branch") {
+      return (await recoverCurrentBranchScopeForChild(child, { trustedFullHost }))?.scope ?? null;
+    }
+    return (await recoverIsolatedScopeForChild(child))?.scope ?? null;
+  }
+
+  function inheritWriterScope(request, scope) {
+    request.writeScope = scope;
+    // Current-checkout enforcement and prompted writer accounting require a
+    // durable intent. Generate one only inside an already admitted owner send.
+    if (scope != null && !request.resumeWithoutPrompt && request.actor === "user" &&
+        request.intentId == null) {
+      request.intentId = `owner_recovery_${randomUUID()}`;
+      request.useIntent = true;
+    }
+  }
+
+  async function liveOwnerStartedWholeTarget(child, selected, config, trusted) {
+    const live = liveChildren.get(child.childId);
+    const start = live?.ownerWholeTargetStart;
+    if (!start || live.authorizedWriteScope != null || hasScopedWorkspace(child) ||
+        hasRecordedWriterScope(child) || hasNativeWriterHistory(child) ||
+        live.parentTaskId !== child.parentTaskId || live.sessionId !== child.binding?.sessionId ||
+        live.connectionId !== (child.binding?.connectionId ?? null) ||
+        live.targetMode !== child.targetMode || start.target !== child.target ||
+        live.agentKind !== config.kind || live.modelId !== config.modelId || live.effortId !== config.effortId ||
+        !isNonEmptyString(start.runtimeRevision) || start.runtimeRevision !== child.runtimeRevision ||
+        start.runtimeRevision !== config.runtimeRevision ||
+        (live.trustedFullHost === true) !== (trusted != null) ||
+        live.projectRoot !== (child.projectRoot ?? null) || live.projectRoot !== selected.projectRoot) return false;
+    if (trusted != null) {
+      const { routeId, runtimeDigest } = trusted.snapshot();
+      if (routeId !== child.trustedHostRouteId || routeId !== start.routeId ||
+          runtimeDigest !== start.runtimeDigest) return false;
+    }
+    if (child.targetMode === "current-branch") {
+      return child.currentCheckout?.checkoutPath === start.target &&
+        grantConfirmsChildCheckout({ projectRoot: selected.projectRoot }, config, child);
+    }
+    if (child.targetMode !== "isolated-worktree") return false;
+    const proof = await recoverIsolatedScopeForChild(child);
+    return proof?.legacyCreation != null && proof.scope == null;
   }
 
   async function recoverPendingCheckoutScope(priorChild) {
@@ -19098,6 +19258,9 @@ export function createAcpChildTaskHost(options = {}) {
   async function continueChild(adapter, request) {
     request.liveFollowUp = true;
     if (draining) return refuseWhileDraining();
+    if (liveChildren.get(request.childId)?.unprovenRecoveredWriter)
+      return fail("The resumed writer's scope could not be proven for a follow-up.",
+        { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched" });
     if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) {
       return fail("the Codex turn grant or tool call was revoked before ACP dispatch", { delivery: "not-dispatched" });
     }
@@ -19516,6 +19679,13 @@ export function createAcpChildTaskHost(options = {}) {
           { childId: child.childId, messageId, delivery: "not-dispatched" });
       }
       if (request.useIntent && request.writeScope != null) {
+        const wholeScope = hasScopedWorkspace(child) ? null
+          : grantedWholeTargetWriteScope(request.agentConfig, child.targetMode, request);
+        if (!writerScopeChangeAllowed(live.authorizedWriteScope, request.writeScope, wholeScope)) {
+          await recordFailedActivity(child.childId, messageId);
+          return fail("The requested write scope must match the session's proven scope.",
+            { childId: child.childId, messageId, code: "scope_changed", delivery: "not-dispatched" });
+        }
         const scopeChanged = live.authorizedWriteScope == null ||
           sha256(JSON.stringify(request.writeScope)) !== sha256(JSON.stringify(live.authorizedWriteScope));
         request.scopedFollowUp = { live, worktree: child.targetMode === "isolated-worktree" ? child.worktree : null, scopeChanged };
@@ -22049,6 +22219,14 @@ export function createAcpChildTaskHost(options = {}) {
     }
 
     if (outputBinding) liveOutputBindings.set(childId, outputBinding);
+    let ownerWholeTargetStart = null;
+    if (request.actor === "user" && request.childId === null && request.resumeChildId === null &&
+        request.reopenChildId === null && request.targetMode !== "read-only" &&
+        !request.useIntent && request.writeScope == null && !hasScopedWorkspace(request)) {
+      const trusted = request.trustedHostSelection?.snapshot();
+      ownerWholeTargetStart = { target: resolvedTarget, runtimeRevision: request.agentConfig.runtimeRevision,
+        routeId: trusted?.routeId ?? null, runtimeDigest: trusted?.runtimeDigest ?? null };
+    }
     liveChildren.set(childId, { sessionId, connectionId: trimmed(session?.connectionId), jobId,
       parentTaskId: request.parentTaskId,
       agentKind: request.agentKind, modelId: request.agentConfig?.modelId, effortId: request.agentConfig?.effortId,
@@ -22059,6 +22237,8 @@ export function createAcpChildTaskHost(options = {}) {
       assignedWorkspace: request.assignedWorkspace ?? null,
       ownerResumeAuthority: request.ownerResumeAuthority ?? null,
       readiness: request.readiness ?? null,
+      ownerWholeTargetStart,
+      unprovenRecoveredWriter: request.unprovenRecoveredWriter === true,
       authorizedWriteScope: request.writeScope == null ? null : structuredClone(request.writeScope) });
     try {
       await store.setStatus({ childId, status: STATUS_RUNNING });
@@ -22613,7 +22793,8 @@ export function createAcpChildTaskHost(options = {}) {
     }
   }
 
-  async function sendInternal(params, actor, { attemptId = null, followUpAdmission = null, resumeCompact = null, linkedReplacementSourceHeld = false } = {}) {
+  async function sendInternal(params, actor, { attemptId = null, followUpAdmission = null, resumeCompact = null,
+    linkedReplacementSourceHeld = false, ownerFollowUpWriteScope = null } = {}) {
     if (draining) return refuseWhileDraining();
     const directBranchConfirmed = actor === "user" && params?.acknowledgedDirectBranch !== true
       ? await ownerDirectBranchConfirmation(params) : false;
@@ -22623,6 +22804,7 @@ export function createAcpChildTaskHost(options = {}) {
         validated.code ? { code: validated.code, delivery: validated.delivery ?? "not-dispatched" } : undefined);
     }
     const request = validated.request;
+    if (ownerFollowUpWriteScope != null) inheritWriterScope(request, ownerFollowUpWriteScope);
     if (resumeCompact !== null) {
       const source = resumeCompact.request;
       if (compactGapFences.get(request.childId) !== resumeCompact || source.resumeChildId !== request.childId)
@@ -23018,6 +23200,23 @@ export function createAcpChildTaskHost(options = {}) {
       if (prior.child.targetMode !== request.targetMode) {
         return fail("the replacement child must use the same run target mode as the closed child");
       }
+      if (request.targetMode !== "read-only") {
+        let proof, fresh = false;
+        try {
+          proof = await replacementWriterScopeProof(prior.child, request.trustedHostSelection != null);
+          fresh = proof?.scope == null && await replacementHasNoSavedWriteScope(prior.child);
+        } catch {}
+        if (!proof && !fresh) {
+          return fail("The predecessor's write scope could not be confirmed at dispatch.",
+            { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched" });
+        }
+        if (!fresh && request.writeScope != null &&
+            JSON.stringify(proof.scope) !== JSON.stringify(request.writeScope)) {
+          return fail(RETAINED_SCOPE_MISMATCH, { code: "scope_changed", delivery: "not-dispatched" });
+        }
+        if (proof?.scope != null) inheritWriterScope(request, proof.scope);
+        if (proof?.head) request.reopenScopeProofHead = { childId: prior.child.childId, head: proof.head };
+      }
       request.label ??= trimmed(prior.child.label);
       request.priorContinuity = prior.child.continuity;
       if (typeof store.readHistory === "function") request.recoveryCheckpoint = buildRecoveryCheckpoint(prior.child);
@@ -23339,61 +23538,32 @@ export function createAcpChildTaskHost(options = {}) {
         request.directBranchProof = authorized.proof;
         currentCheckoutVerified = true;
       }
-      if (prior.child.targetMode === 'current-branch' && prior.child.assignedWorkspace == null &&
-          request.resumeWithoutPrompt) {
-        // A prompt-free resume carries no scope from either origin. Recover a
-        // native writer's last scope from the child-bound operation and its
-        // durable send intent instead of asking the caller to restate it.
-        const recordedOperation = prior.child.releaseContracts?.['dispatch-operation'];
-        const hasNativeHistory = !!prior.child.originTurnId || (prior.child.activity ?? []).some(entry =>
-          entry.sourceTurnId != null || entry.sourceCallId != null);
-        if (recordedOperation || hasNativeHistory) {
-          let scope = null;
+      if (prior.child.targetMode === 'current-branch') {
+        // An old owner session can still be attached without a prompt. Sending
+        // a prompt after recovery requires the predecessor's proven scope.
+        const legacyAttach = request.resumeWithoutPrompt && request.writeScope == null &&
+          !hasScopedWorkspace(prior.child) && !hasRecordedWriterScope(prior.child) &&
+          !hasNativeWriterHistory(prior.child);
+        request.unprovenRecoveredWriter = legacyAttach;
+        if (!legacyAttach) {
+          let proof;
           try {
-            const childId = prior.child.childId;
-            const parentTaskId = request.parentTaskId;
-            // Unlike trusted-host process recovery, proving a saved scope
-            // also applies to a prompt-free native sandboxed resume.
-            const nativeSandboxedResume = request.actor === "codex" &&
+            const nativeSandboxedResume = request.resumeWithoutPrompt && request.actor === "codex" &&
               request.nativeOrigin?.tool === "acp_send_child_task" &&
               !request.automaticResumeGuard && request.trustedHostSelection == null &&
               prior.child.accessMode !== "trusted-full-host";
-            const chain = await store.readScopeRefusalChain?.({
-              childId,
+            proof = await recoverCurrentBranchScopeForChild(prior.child, {
+              trustedFullHost: request.trustedHostSelection != null,
               allowHeldResponseObserved: [STATUS_FAILED, STATUS_CANCELLED].includes(prior.child.status) &&
                 (isExplicitPromptFreeResume(request) || nativeSandboxedResume),
             });
-            if (chain && await scopeRefusalsProven(chain, parentTaskId, childId)) {
-              const operation = chain.operation;
-              const intent = await recoverScopePublication(parentTaskId,
-                await transferLedger.readSendIntent(parentTaskId, operation.intentId));
-              const receipt = intent?.targetReceipt;
-              const savedCheckout = receipt?.currentCheckout;
-              const priorCheckout = prior.child.currentCheckout;
-              const candidate = normalizeWriteScope(receipt?.writeScope);
-              const accessModeUnchanged = (prior.child.accessMode === 'trusted-full-host') ===
-                (request.trustedHostSelection != null);
-              const scopeUnchanged = request.writeScope == null ||
-                declaredFieldDigests({ writeScope: request.writeScope }).writeScope === intent?.fieldDigests?.writeScope;
-              const dispatchProven = chain.heldResponseObserved === true || chain.heldCheckoutReconciled === true
-                ? heldCurrentBranchResumeScopeProven(operation, intent, { parentTaskId, childId, scope: candidate,
-                  checkoutReconciled: chain.heldCheckoutReconciled === true })
-                : resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope: candidate });
-              if (dispatchProven &&
-                  receipt?.mode === 'current-branch' && priorCheckout?.checkoutPath === prior.child.target) {
-                const observed = await observeCheckoutIdentity(prior.child.target).catch(() => null);
-                if (resumeScopeBindingAccepted({ recorded: priorCheckout, observed, savedCheckout,
-                  accessModeUnchanged, scopeUnchanged }) &&
-                    await store.scopeProofHeadMatches?.({ childId, head: chain.head })) {
-                  scope = candidate;
-                  request.resumeScopeProofHeads = [{ childId, head: chain.head }];
-                }
-              }
-            }
-          } catch { scope = null; }
-          if (!scope) return fail('The saved current-branch write scope could not be verified for resume',
+          } catch {}
+          if (!proof) return fail('The saved current-branch write scope could not be verified for resume',
             { code: 'resume_scope_unavailable', delivery: 'not-dispatched' });
-          request.writeScope = scope;
+          if (request.writeScope != null && JSON.stringify(request.writeScope) !== JSON.stringify(proof.scope))
+            return fail(RETAINED_SCOPE_MISMATCH, { code: "scope_changed", delivery: "not-dispatched" });
+          inheritWriterScope(request, proof.scope);
+          request.resumeScopeProofHeads = [{ childId: prior.child.childId, head: proof.head }];
         }
       }
       if (request.needsRebaseline && store.supportsAtomicResumeRebaseline !== true)
@@ -23705,6 +23875,7 @@ export function createAcpChildTaskHost(options = {}) {
           if (isOwnerManualNoPromptReopen && !verifiedScope && request.writeScope != null) {
             return fail(RETAINED_SCOPE_MISMATCH, { code: 'scope_changed', delivery: 'not-dispatched' });
           }
+          request.unprovenRecoveredWriter = verifiedScope == null;
           if (verifiedScope) {
             // A prompt-free reopen never grants write authority, so a supplied
             // scope must be the proven one for every resume, as-is or not.
@@ -23712,8 +23883,8 @@ export function createAcpChildTaskHost(options = {}) {
                 sha256(JSON.stringify(request.writeScope)) !== verifiedScope.scopeDigest) {
               return fail(RETAINED_SCOPE_MISMATCH, { code: 'scope_changed', delivery: 'not-dispatched' });
             }
-            if (request.resumeWithoutPrompt && request.writeScope == null) {
-              request.writeScope = verifiedScope.scope;
+            if (request.writeScope == null) {
+              inheritWriterScope(request, verifiedScope.scope);
               request.resumeScopeRecovered = true;
             }
             // Keep the proof separately so the live authorizedWriteScope survives
@@ -24080,6 +24251,12 @@ export function createAcpChildTaskHost(options = {}) {
 
     recordRouteTiming(rootDir, "send", "admission-target", Date.now() - targetStartedAt,
       routeTimingContext(request, request.childId));
+    if (request.reopenScopeProofHead && !await store.scopeProofHeadMatches(request.reopenScopeProofHead))
+      return fail("The predecessor's scope evidence changed before dispatch.",
+        { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched" });
+    if (request.useIntent && !request.resumeWithoutPrompt && request.targetMode !== "read-only" &&
+        request.writeScope == null)
+      return scopedWriterAdmissionFailure(request);
     request.readiness = readiness;
     if (request.useIntent && !request.sendIntent) {
       const intentStartedAt = Date.now();
@@ -24302,7 +24479,10 @@ export function createAcpChildTaskHost(options = {}) {
     }
     if (grant.ownerResumeAuthority) ownerResumeRequests.set(params, grant.ownerResumeAuthority);
     if (grant.resumeGrantProjectRoot !== undefined) ownerResumeGrantRoots.set(params, grant.resumeGrantProjectRoot);
-    return await sendInternal(params, "user", options);
+    const { childId, targetMode, writeScope } = validated.request;
+    const ownerFollowUpWriteScope = childId != null && targetMode !== "read-only" && writeScope == null
+      ? liveChildren.get(childId)?.authorizedWriteScope ?? null : null;
+    return await sendInternal(params, "user", { ...options, ownerFollowUpWriteScope });
   }
 
   // Attach the host-derived assigned workspace folder to an owner-send
@@ -25038,16 +25218,30 @@ export function createAcpChildTaskHost(options = {}) {
       replacement,
     };
   }
-  async function verifyUnboundIsolatedWorktreeUntouched(child) {
+  async function replacementHasNoSavedWriteScope(child) {
+    if (child.targetMode !== "isolated-worktree" || hasScopedWorkspace(child) ||
+        hasRecordedWriterScope(child) || !isProvenUnboundPrePromptFailure(child)) return false;
+    try {
+      const legacy = await store.readLegacyCreationBinding?.({ childId: child.childId });
+      return legacy != null && await verifyUnboundIsolatedWorktreeUntouched(child, { requireNoWriteScope: true });
+    } catch { return false; }
+  }
+
+  async function verifyUnboundIsolatedWorktreeUntouched(child, { requireNoWriteScope = false } = {}) {
     if (!child || isNonEmptyString(child.binding?.sessionId) || child.targetMode !== "isolated-worktree") return false;
     const worktree = child.worktree;
     if (!worktree?.path) return false;
     try {
       const key = { parentTaskId: child.parentTaskId, creatorChildId: worktree.creatorChildId ?? child.childId, worktreePath: worktree.path };
+      if (requireNoWriteScope && typeof transferLedger?.readCheckoutOwnership !== "function") return false;
       const lock = await transferLedger?.readCheckoutOwnership?.(key);
       if (lock && (lock.activeChildId !== child.childId || lock.writerBinding != null || lock.reservedForChildId != null)) {
         return false;
       }
+      if (requireNoWriteScope &&
+          (lock?.ownerEpoch !== 1 || (worktree.ownerEpoch ?? 1) !== 1 || lock.scopeDigest != null ||
+            !lock.history?.some(entry => entry.childId === child.childId && entry.ownerEpoch === 1 &&
+              entry.reusedFromChildId === null && entry.scopeDigest === null))) return false;
       if (worktree.lifecycleState === "active") {
         const head = (await isolatedGit(worktree.path, ["rev-parse", "--verify", "HEAD"])).stdout.trim();
         const status = (await isolatedGit(worktree.path, ["status", "--porcelain=v1", "-uall"])).stdout.trim();
@@ -25447,8 +25641,25 @@ export function createAcpChildTaskHost(options = {}) {
     const authorization = replacementAuthorization();
     if (authorization.available === false) return authorization;
     const { grantKey, activeGrant, grantActive, grantConfig } = authorization;
+    let writeScope = null;
+    if (targetMode !== "read-only") {
+      let proof;
+      try {
+        proof = await replacementWriterScopeProof(source, source.accessMode === "trusted-full-host");
+      } catch {}
+      writeScope = proof?.scope ?? null;
+      if (writeScope == null) {
+        const wholeTargetScope = grantedWholeTargetWriteScope(grantConfig, targetMode, source);
+        if (wholeTargetScope != null && await replacementHasNoSavedWriteScope(source)) {
+          writeScope = normalizeWriteScope(wholeTargetScope);
+        } else if (!proof) {
+          return stop("WRITE_SCOPE_UNVERIFIED",
+            "The predecessor's write scope could not be proven for replacement.", { assessment });
+        }
+      }
+    }
     return { available: true, childId, source, assessment, targetMode, agentConfig,
-      label: source.label ?? null, grantKey, grant: activeGrant, grantActive, grantConfig };
+      label: source.label ?? null, grantKey, grant: activeGrant, grantActive, grantConfig, writeScope };
   }
   // Find native sessions for this conversation's recorded children only.
   // The recorded child identities prove provider/project/checkout scope; the
@@ -26148,6 +26359,7 @@ export function createAcpChildTaskHost(options = {}) {
           acknowledgedDirectBranch,
           projectRoot: admission.targetMode === "isolated-worktree" ? null : source.projectRoot ?? null,
           assignedWorkspace: source.assignedWorkspace ?? null,
+          writeScope: admission.writeScope,
           agentConfig: { ...admission.agentConfig },
           idempotencyKey,
         };
@@ -26291,6 +26503,7 @@ export function createAcpChildTaskHost(options = {}) {
       // the exact tuple is resolved; read-only stays the default only when the
       // grant records no writable target for that tuple.
       let targetMode = requestedTargetMode ?? linkedChild?.targetMode ?? (selectionGroupId !== null ? "read-only" : null);
+      if (targetMode === "read-only" && params.writeScope != null) return readOnlyWriteScopeFailure();
       let groupSelection = null;
       if (selectionGroupId !== null) {
         if (linkedChildId !== null || params?.agentKind != null || params?.modelId != null || params?.effortId != null ||
@@ -26387,6 +26600,7 @@ export function createAcpChildTaskHost(options = {}) {
       // tuple. The owner-send path still rechecks the exact access, workspace
       // and checkout before any launch.
       if (targetMode === null) targetMode = candidates[0].targetMode ?? "read-only";
+      if (targetMode === "read-only" && params.writeScope != null) return readOnlyWriteScopeFailure();
       if (targetMode !== "read-only" && (!["isolated-worktree", "current-branch"].includes(targetMode) || !nativeOrigin)) {
         return fail("Codex ACP tool calls are read-only in this alpha");
       }
@@ -26447,85 +26661,72 @@ export function createAcpChildTaskHost(options = {}) {
             (selected.projectRoot === null || nativeOrigin.checkout?.checkoutRoot !== selected.projectRoot))
           return fail(`owner did not allow ${targetMode} writes for this exact tuple and project`);
         try { nativeOrigin.assertCurrent(); } catch { return fail("native source retired"); }
-        // The owner's selected writer target grants access for this tuple.
-        // An unassigned send needs no role envelope; bind a default whole-target
-        // scope and a deterministic native-call intent when the caller omits them.
         const unassignedWriter = requestedRole === undefined && !linkedChild?.continuity;
         if (!autopilot && !unassignedWriter && !["investigator", "workhorse", "planner", "architect", "critic", "code-reviewer"].includes(requestedRole))
           return fail("native writes require a configured investigator, workhorse, planner, architect, critic or code-reviewer role");
-        // A direct follow-up to a retained isolated writer that omits write_scope
-        // recovers the exact scope the session already holds: the live scope, or
-        // the proven saved record. It never defaults to the whole target and
-        // never widens. A scope that cannot be proven fails before contact with
-        // a typed receipt naming the child and intent so the exact attempt can
-        // be read and reconciled before any replacement is created.
-        if (targetMode === "isolated-worktree" && !autopilot && !promptFreeResume && linkedChild !== null &&
-            trimmed(params?.childId) !== null && params.writeScope == null &&
-            typeof params?.message === "string" && params.message.trim().length > 0) {
-          let retained = liveChildren.get(linkedChild.childId)?.authorizedWriteScope ?? null;
-          if (retained == null) {
-            try { retained = (await recoverIsolatedScopeForChild(linkedChild))?.scope ?? null; }
-            catch { retained = null; }
+        if (!promptFreeResume) {
+          const selection = candidates[0];
+          const wholeTargetScope = grantedWholeTargetWriteScope(selection, targetMode, params);
+          let suppliedScope = null;
+          try {
+            if (params.writeScope != null) suppliedScope = normalizeWriteScope(params.writeScope);
+          } catch (error) {
+            return fail(errorMessage(error), { code: "invalid_write_scope", delivery: "not-dispatched" });
           }
-          if (retained == null)
-            return fail("The saved write scope could not be proven for this session, so nothing was dispatched. " +
-              "Read the exact child and intent, then resend with the original write_scope and a stable intent_id on this same session.",
-              { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched", childId: linkedChild.childId,
-                intentId: typeof params.intentId === "string" ? params.intentId : null });
-          params = { ...params, writeScope: structuredClone(retained) };
-        }
-        // Autopilot only continues an exact live session; its route refuses
-        // start, reopen and resume before this gate, and the Autopilot send
-        // path supplies the live recorded scope plus a call intent. A
-        // prompt-free resume never reaches this branch, so this check remains
-        // unconditional for the prompted continuations it governs.
-        if (autopilot && ['investigator', 'code-reviewer'].includes(currentRole?.role) &&
-            (params.writeScope == null || typeof params.intentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(params.intentId)))
-          return scopedWriterAdmissionFailure(params, 'this writable session');
-        if (["investigator", "code-reviewer"].includes(requestedRole) && !promptFreeResume &&
-            (params.writeScope == null || typeof params.intentId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(params.intentId)))
-          return scopedWriterAdmissionFailure(params, `a writable ${requestedRole}`);
-        if (unassignedWriter && !promptFreeResume) {
-          const defaultedScope = params.writeScope == null;
+          let retainedScope = null;
+          if (linkedChild !== null) {
+            try {
+              retainedScope = await retainedWriterScope(linkedChild, {
+                trustedFullHost: trustedHostSelection != null, replacement: isReopen,
+              });
+            } catch {}
+            // A verified unbound predecessor can start a fresh isolated
+            // checkout under the exact current whole-target grant.
+            const freshReplacement = retainedScope == null && isReopen && wholeTargetScope != null &&
+              !hasScopedWorkspace(linkedChild) && await replacementHasNoSavedWriteScope(linkedChild);
+            const replacementScope = retainedScope ??
+              (freshReplacement ? normalizeWriteScope(wholeTargetScope) : null);
+            if (replacementAdmission?.writeScope != null &&
+                JSON.stringify(replacementScope) !== JSON.stringify(replacementAdmission.writeScope)) {
+              return fail("The predecessor's write scope changed after replacement admission.",
+                { code: "scope_changed", delivery: "not-dispatched" });
+            }
+            let liveWholeTarget = false;
+            if (retainedScope == null && !freshReplacement && wholeTargetScope != null &&
+                !isResume && !isReopen) {
+              try {
+                liveWholeTarget = await liveOwnerStartedWholeTarget(linkedChild, selected, selection, trustedHostSelection);
+              } catch {}
+            }
+            if (retainedScope == null && !freshReplacement && !liveWholeTarget) {
+              return fail("The saved write scope could not be proven for this session. Nothing was dispatched.",
+                { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched", childId: linkedChild.childId,
+                  intentId: typeof params.intentId === "string" ? params.intentId : null });
+            }
+            if (!writerScopeChangeAllowed(retainedScope, suppliedScope,
+                isResume || isReopen || hasScopedWorkspace(linkedChild) ? null : wholeTargetScope)) {
+              return fail("The requested write scope must match the session's proven scope.",
+                { code: "scope_changed", delivery: "not-dispatched" });
+            }
+          }
+          const writeScope = suppliedScope ?? retainedScope ?? wholeTargetScope;
+          // A scoped fresh start must state its scope and intent. Exact
+          // whole-target selection and proven retained scopes can use a stable
+          // native call identity for effect accounting, independent of role.
+          const intentId = params.intentId ?? ((wholeTargetScope != null || retainedScope != null)
+            ? `native_${sha256(JSON.stringify([nativeOrigin.threadId, nativeOrigin.turnId, nativeOrigin.callId]))}`
+            : null);
+          if (writeScope == null || !validWriteIntent(intentId))
+            return scopedWriterAdmissionFailure({ writeScope, intentId });
+          const defaultedScope = params.writeScope == null && retainedScope == null;
           const defaultedIntent = params.intentId == null;
-          params = { ...params,
-            writeScope: params.writeScope ?? { prefixes: ['.'] },
-            intentId: params.intentId ?? `native_${sha256(JSON.stringify([
-              nativeOrigin.threadId, nativeOrigin.turnId, nativeOrigin.callId,
-            ]))}` };
-          if (defaultedScope || defaultedIntent) emit("unassigned-writer-defaults", {
-            targetMode,
-            ...(defaultedScope ? { writeScope: params.writeScope } : {}),
-            ...(defaultedIntent ? { intentId: params.intentId } : {}),
+          params = { ...params, writeScope, intentId };
+          if (defaultedScope || (unassignedWriter && defaultedIntent)) emit(unassignedWriter ? "unassigned-writer-defaults" : "role-writer-defaults", {
+            ...(requestedRole === undefined ? {} : { role: requestedRole }), targetMode,
+            ...(defaultedScope ? { writeScope } : {}),
+            ...(defaultedIntent ? { intentId } : {}),
           });
-        } else if (!autopilot && !promptFreeResume && params.writeScope == null && requestedRole !== undefined &&
-            !["investigator", "code-reviewer"].includes(requestedRole)) {
-          // A supported role writer on the owner's granted writable target
-          // derives the whole-target scope when the caller omits one. An
-          // explicit narrower scope is preserved, and investigator and
-          // code-reviewer keep their explicit scope-and-intent boundary.
-          params = { ...params, writeScope: { prefixes: ['.'] } };
-          emit("role-writer-defaults", { role: requestedRole, targetMode,
-            writeScope: params.writeScope });
         }
-        // Assigned council writers already have owner-granted scope and an
-        // exact native call identity. If they omit the optional intent, mint a
-        // stable operation ID from that identity so inventory and recovery have
-        // the same durable baseline as an explicitly identified send. Preserve
-        // the explicit-intent requirements for Investigators and Code Reviewers.
-        if (!promptFreeResume && params.intentId == null && ["isolated-worktree", "current-branch"].includes(targetMode) &&
-            params.writeScope != null && nativeOrigin !== null && requestedRole !== undefined &&
-            !["investigator", "code-reviewer"].includes(requestedRole)) {
-          params = { ...params, intentId: `native_${sha256(JSON.stringify([
-            nativeOrigin.threadId, nativeOrigin.turnId, nativeOrigin.callId,
-          ]))}` };
-        }
-        // Direct writes share the owner's working files. A prompt-free resume
-        // recovers the saved scope and needs no new intent; every other writer
-        // needs a scope and intent, including owner-granted defaults.
-        if (targetMode === "current-branch" && !promptFreeResume &&
-            (params.writeScope == null || params.intentId == null))
-          return scopedWriterAdmissionFailure(params, "a current-checkout writer");
       }
       // Bound once for a new native, sandboxed project session. Resumes use
       // the pin already recorded for the exact child.
@@ -28997,6 +29198,7 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   function sendBoundLiveFollowUp(params, origin, scope) {
+    if (scope.child.targetMode === "read-only" && params.writeScope != null) return readOnlyWriteScopeFailure();
     if (params.sessionEffortId !== undefined) return sessionEffortGrantFailure();
     const access = params.accessMode === "ordinary" ? SANDBOXED_ACCESS : params.accessMode;
     if (access != null && access !== childChoice(scope.child).accessMode)

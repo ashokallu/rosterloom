@@ -423,8 +423,10 @@ tool receipt, or handoff record does not send the commentary.
   work separately from attributable execution or a reply for the same
   prompt. Report the strongest verified state and name any pending evidence.
   When rejected before dispatch, correct the specific failure before retrying.
-  Include explicit `write_scope` and `intent_id` on writable Investigator
-  follow-ups as well as starts. Never resend when delivery remains uncertain.
+  Use the owner's selected target and access mode for every role. Use a
+  stable `intent_id` for a writable send. Supply a narrower `write_scope`
+  when the assignment or approval limits the paths, and preserve the exact
+  saved scope on a continuation. Never resend when delivery remains uncertain.
 - Main personally edits orchestration workflows and their packaged skills when
   the owner requests an instruction correction. Main carries the triggering
   context into the edit and verifies it. Delegate applicable product work to

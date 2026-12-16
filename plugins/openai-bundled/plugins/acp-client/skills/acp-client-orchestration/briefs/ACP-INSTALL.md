@@ -95,12 +95,12 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.348`, adapter `0.118.1`.
+- Tested: CLI `2.1.350`, adapter `0.118.1`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.348
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.350
 npm install --global @agentclientprotocol/claude-agent-acp@0.118.1
 ```
 
@@ -192,13 +192,13 @@ the [MiMo Code 0.1.18 release](https://github.com/XiaomiMiMo/MiMo-Code/releases/
 - Needs `muse` and the globally installed Node.js SDK, which the app's ACP
   bridge uses. Use an SDK version compatible with the CLI. `council-agents`
   detects only the `muse` command, so check the SDK yourself.
-- Tested: CLI `1.5.0`, SDK `1.4.28`.
+- Tested: CLI `1.5.0`, SDK `1.5.0`.
 - Vendors: [Muse Code CLI](https://dev.meta.ai/docs/muse-code),
   [SDK](https://github.com/meta-models/muse-code-sdk).
 
 ```bash
 curl -fsSL https://dev.meta.ai/install.sh | bash
-npm install --global @muse-code/sdk@1.4.28
+npm install --global @muse-code/sdk@1.5.0
 ```
 
 ### OpenCode: `opencode`

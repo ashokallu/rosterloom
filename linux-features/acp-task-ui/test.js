@@ -9405,8 +9405,8 @@ test("compact ACP send and observation descriptions retain action-local constrai
   assert.match(send, /When automatic approval is off, never call a Planner or Investigator to prepare an unapproved plan/);
   assert.match(send, /Read-only audits use target_mode read-only without write_scope/);
   assert.match(send, /Current-checkout writes require a supported selected target; files are shared; no prepared inputs/);
-  assert.match(source, /Required for role-assigned current-branch sends and writable Investigators or Code Reviewers/);
-  assert.match(source, /host can bind omitted intents for unassigned writers/);
+  assert.match(source, /The exact selected writable mode governs scope for every role/);
+  assert.match(source, /host can bind an omitted intent to a verified native call/);
   assert.match(send, /Give feedback is Revise; amend the plan and ask again/);
   assert.match(send, /approved plan covers its bounded calls/);
   assert.match(send, /Objective, Council this turn, Who gets what, and why, Access, Bounds/);
@@ -9484,9 +9484,9 @@ test("ACP descriptions preserve object, grant, write and cancellation boundaries
   assert.match(grant, /Read-only grants cannot implement edits/);
   assert.match(send, /not a native task/);
   assert.match(send, /Writable targets need the owner's selected write access and main-owned core ingress/);
-  assert.match(send, /Writable Investigators and Code Reviewers need intent_id and write_scope/);
+  assert.match(send, /For every role, the exact selected access and target govern writes/);
   assert.match(send, /unassigned tuples need no council plan/);
-  assert.match(send, /supply a narrower write_scope if requested/);
+  assert.match(send, /Every role follows the selected access and target/);
   assert.match(send, /New writable sessions require settled; existing-child follow-ups may use accepted/);
   assert.match(send, /dispatch is read-only/);
   assert.match(send, /independent children may run concurrently in separate exec cells/);
@@ -9522,6 +9522,17 @@ test("ACP descriptions preserve object, grant, write and cancellation boundaries
   assert.match(source, /if\(action==="codexList"\)\{if\(input\.session_state!=null\)params\.sessionState=input\.session_state;/);
   assert.match(source, /if\(input\.offset!=null\)params\.offset=input\.offset\}/);
 });
+test("ACP send help describes scope and intent for every role", () => {
+  const source = toolRuntimeSource({ requestAsset: "request.js", requestExportName: "request", routes: {} });
+  const send = source.match(/name:"acp_send_child_task",description:"([^"\\]*(?:\\.[^"\\]*)*)"/);
+  assert.ok(send);
+  const description = JSON.parse('"' + send[1] + '"');
+  assert.match(description, /Every role follows the selected access and target/);
+  assert.match(description, /Whole-target grants can default scope/);
+  assert.match(description, /binds omitted intent_id with whole-target or exact proven retained scope/);
+  assert.match(description, /Supply exact narrower write_scope when required/);
+});
+
 test("a model whose only reasoning effort is 'Not adjustable' is selectable without a second choice", async () => {
   // Claude Code advertises Haiku 4.5 with a single effort option, "Not
   // adjustable". Submission refuses any allowed agent whose effort is unset,

@@ -277,10 +277,11 @@ existing session has useful context, use a bounded follow-up within its current
 access to identify the path before proposing a broader writer. A possible
 write-scope mismatch alone does not justify a fresh session. Once a needed
 write outside the existing scope is verified, describe the focused task for
-the fresh writer and carry forward the useful findings. For a writable
-Workhorse, omit `write_scope` to use the host's whole-checkout default within
-the owner's grant. Give likely file paths as guidance. Set a narrower path
-restriction only when the owner specifies it or the route requires it.
+the fresh writer and carry forward the useful findings. The selected target
+and access mode govern scope for every role. Omit `write_scope` only when
+the selected writable grant covers the whole target and the assignment can
+use that scope. Supply the exact narrower restriction when the assignment,
+grant, or approval limits the paths. A continuation keeps its recorded scope.
 Before a fresh dispatch, record why the best existing candidate cannot take
 the next step using its retained access and observed session state.
 

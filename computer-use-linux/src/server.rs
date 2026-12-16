@@ -14443,16 +14443,6 @@ impl ComputerUseLinux {
         Some(pixelflux_action_output(action, result, received))
     }
 
-    fn logical_portal_point(
-        &self,
-        session: &PortalPointerSession,
-        x: i32,
-        y: i32,
-    ) -> Option<(i32, i32)> {
-        let capture_size = self.desktop_size.lock().ok().and_then(|guard| *guard);
-        session.logical_point_from_capture(x, y, capture_size)
-    }
-
     /// COORDINATE SPACES: window bounds (list_windows / extension frame rects)
     /// and the extension monitor layout are in LOGICAL pixels, while click/
     /// scroll coordinates and screenshot captures are in PHYSICAL capture
@@ -23096,6 +23086,7 @@ case "$*" in *"-- 5001 1301"*) echo "xdotool: test failure" >&2; exit 1 ;; esac
                 can_send_development_input: true,
                 can_capture_screenshots: true,
                 screenshot_capture_status: crate::diagnostics::ScreenshotCaptureStatus::Verified,
+                last_screenshot_capture: None,
                 recommended_next_step: String::new(),
                 blockers: Vec::new(),
                 warnings: Vec::new(),

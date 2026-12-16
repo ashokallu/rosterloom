@@ -1503,6 +1503,18 @@ test("a sandboxed read-only project option names the source branch that the prev
   assert.equal(find(previewRow, node => node.tagName === "CODE")?.textContent, "topic/example");
 });
 
+test("one selected workspace keeps model controls in the editor header", async () => {
+  const { f } = await sandboxReadOnlyView({});
+  const card = cardsIn(f.mount)[0];
+  const mode = workspaceGroup(f, "sandboxed");
+  const option = find(mode, node => node.getAttribute?.("data-acp-workspace-subsection") === "read-only");
+  const toggle = find(option, hasAttr("data-acp-workspace-toggle"));
+  assert.match(toggle.getAttribute("aria-label"), / · (?:Project files|Current checkout) · Read-only$/);
+  assert.ok(find(card, hasAttr("data-acp-model-common-options")));
+  assert.ok(!find(option, hasAttr("data-acp-model-common-options")));
+  assert.ok(find(option, hasAttr("data-acp-sandbox-options")));
+});
+
 test("reopening sandboxed workspace settings refreshes the source branch for the same project", async () => {
   let projectBranch = "previous-branch";
   const { f } = await sandboxReadOnlyView({ presence: async () => ({
@@ -1516,8 +1528,8 @@ test("reopening sandboxed workspace settings refreshes the source branch for the
   projectBranch = "updated-branch";
   toggle().click();
   await f.settle();
-  const option = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-workspace-option") === "read-only");
-  assert.equal(find(find(option, hasAttr("data-acp-checkout-branch")), node => node.tagName === "CODE")?.textContent, "updated-branch");
+  const checkout = find(workspaceGroup(f, "sandboxed"), hasAttr("data-acp-workspace-shared-checkout"));
+  assert.equal(find(find(checkout, hasAttr("data-acp-checkout-branch")), node => node.tagName === "CODE")?.textContent, "updated-branch");
 });
 
 test("a sandboxed read-only option reports a detached HEAD or a non-Git folder without inventing a branch", async () => {
@@ -1737,7 +1749,7 @@ for (const target of ["read-only", "isolated-worktree", "current-branch"]) {
     assert.equal(v.calls[0].projectRoot, "/proj");
     assert.equal(v.calls[0].defaultPath, "/proj", "the picker starts at the active project");
     assert.equal(v.shown(), "packages/app");
-    assert.equal(find(v.box(), hasAttr("data-acp-project-folder-path")).textContent, "Selected path /proj/packages/app");
+    assert.equal(findAll(v.box(), hasAttr("data-acp-selected-folder")).length, 1);
     const config = await v.sent();
     assert.equal(config.projectFolder, "packages/app");
     assert.equal(config.workspace, undefined, "the scope is an alternative to an external workspace");
@@ -2349,39 +2361,37 @@ async function trustedView(trustedHostRoutes, agents = [codexAgent()]) {
   };
 }
 
-test("collapsed access details never hide Show workspace and writes", async () => {
+test("collapsed access details leave the selected workspace settings reachable", async () => {
   const view = await trustedView(async () => routeInventory());
-  // Open then collapse the unselected Trusted card, so its collapsed state is
-  // remembered when it becomes the selected one.
   view.collapse("trusted-full-host");
   view.collapse("trusted-full-host");
   view.choose("codex-trusted-host");
   await view.f.settle();
   assert.equal(view.node("data-acp-mode-card", "trusted-full-host").getAttribute("data-acp-mode-expanded"), "false");
-  assert.ok(view.workspaceToggle(), "trusted selection keeps the workspace toggle");
-  view.workspaceToggle().fire("click");
-  await view.f.settle();
+  assert.ok(reachable(view.card(), hasAttr("data-acp-writer-target-choice")));
+  assert.ok(!view.workspaceToggle());
+  await pickWorkspace(view.f, "trusted-full-host", "read-only");
   assert.equal(view.workspaceToggle().getAttribute("aria-expanded"), "true");
-  assert.ok(reachable(view.card(), hasAttr("data-acp-sandbox-options")), "write options are reachable");
+  assert.ok(reachable(view.card(), hasAttr("data-acp-sandbox-options")));
 
   view.choose("read-only");
   view.collapse("sandboxed");
   await view.f.settle();
-  assert.ok(view.workspaceToggle(), "a collapsed Sandboxed card keeps the toggle");
+  assert.ok(reachable(view.card(), hasAttr("data-acp-writer-target-choice")));
 });
 
 test("an unconfirmed trusted route keeps workspace settings visible and holds Send", async () => {
   let inventory = routeInventory();
   const view = await trustedView(async () => inventory);
   view.choose("codex-trusted-host");
+  await view.f.settle();
+  await pickWorkspace(view.f, "trusted-full-host", "read-only");
   view.collapse("trusted-full-host");
   inventory = routeInventory([], ["codex-acp"]);
   view.refreshButton().fire("click");
   await view.f.settle();
 
   assert.ok(view.workspaceToggle());
-  view.workspaceToggle().fire("click");
-  await view.f.settle();
   const options = reachable(view.card(), hasAttr("data-acp-sandbox-options"));
   assert.equal(options.getAttribute("data-acp-sandbox-mode"), "trusted-full-host-unavailable");
   assert.match(view.card().textContent, /readiness is still being checked/);
@@ -2391,7 +2401,7 @@ test("an unconfirmed trusted route keeps workspace settings visible and holds Se
 
   view.choose("read-only");
   await view.f.settle();
-  assert.ok(view.workspaceToggle(), "returning to Sandboxed keeps the toggle");
+  assert.ok(reachable(view.card(), hasAttr("data-acp-writer-target-choice")));
 });
 
 test("refreshing trusted-host routes reports start and outcome without a second request", async () => {
@@ -2876,10 +2886,6 @@ async function setTrustedTargets(f, targets) {
   setPickerCheck(modeInput(f, false), false);
   await f.settle();
   const workspace = () => find(card(), node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
-  if (find(workspace(), hasAttr("data-acp-workspace-toggle")).getAttribute("aria-expanded") !== "true") {
-    find(workspace(), hasAttr("data-acp-workspace-toggle")).fire("click");
-    await f.settle();
-  }
   const option = target => find(workspace(), node => node.getAttribute?.("data-acp-writer-target-choice") === target);
   for (const target of targets) {
     setPickerCheck(option(target), true);
@@ -2901,9 +2907,9 @@ test("one editor and one control per mode retain independent workspace settings 
   await pickWorkspace(f, "sandboxed", "read-only");
   const card = () => cardsIn(f.mount)[0];
   const all = attr => findAll(card(), hasAttr(attr));
-  const workspace = label => all("data-acp-workspace-accordion").find(box =>
-    box.getAttribute("data-acp-workspace-mode") === "trusted-full-host" &&
-    find(box, hasAttr("data-acp-workspace-title"))?.textContent.includes(label));
+  const workspace = label => all("data-acp-workspace-subsection").find(box =>
+    find(box, hasAttr("data-acp-workspace-accordion"))?.getAttribute("data-acp-workspace-mode") === "trusted-full-host" &&
+    find(box, hasAttr("data-acp-workspace-option-title"))?.textContent.includes(label));
   const fast = label => find(workspace(label), hasAttr("data-acp-fast-mode-toggle"));
   setPickerCheck(fast("isolated worktree"), true);
   await f.settle();
@@ -3027,14 +3033,21 @@ test("one model card checks both modes and independent workspace targets without
   assert.ok(!mode(false).checked && mode(true).checked, "one mode can be selected alone");
   await change(mode(false), true);
   assert.ok(mode(false).checked && mode(true).checked, "both modes are independent checkboxes");
-  if (sandbox().getAttribute("data-acp-expanded") !== "true") {
-    find(sandbox(), hasAttr("data-acp-workspace-toggle")).fire("click");
-    await f.settle();
-  }
+  assert.ok(!find(sandbox(), hasAttr("data-acp-sandbox-options")));
   const trustedWorkspace = () => find(card(), node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
   const trustedTarget = target => find(trustedWorkspace(), node => node.getAttribute?.("data-acp-writer-target-choice") === target);
   await change(workspace("read-only"), true);
   await change(trustedTarget("read-only"), true);
+  for (const group of [sandbox(), trustedWorkspace()]) {
+    const options = findAll(group, hasAttr("data-acp-workspace-subsection"));
+    assert.equal(options.length, 3);
+    assert.equal(findAll(group, hasAttr("data-acp-checkout-path")).length, 1);
+    assert.equal(findAll(group, hasAttr("data-acp-checkout-branch")).length, 1);
+    for (const option of options) {
+      const input = find(option, hasAttr("data-acp-writer-target-choice"));
+      assert.equal(Boolean(find(option, hasAttr("data-acp-sandbox-options"))), input.checked);
+    }
+  }
   await change(workspace("current-branch"), true);
   await change(workspace("isolated-worktree"), true);
   assert.ok(workspace("current-branch").checked && workspace("isolated-worktree").checked);
@@ -4028,13 +4041,15 @@ const workspaceGroup = (f, mode) => find(cardsIn(f.mount)[0],
 const pickedIn = (f, mode) => findAll(workspaceGroup(f, mode), hasAttr("data-acp-writer-target-choice"))
   .filter(node => node.checked).map(node => node.getAttribute("data-acp-writer-target-choice"));
 async function pickWorkspace(f, mode, target) {
-  if (find(workspaceGroup(f, mode), hasAttr("data-acp-workspace-toggle")).getAttribute("aria-expanded") !== "true") {
-    find(workspaceGroup(f, mode), hasAttr("data-acp-workspace-toggle")).fire("click");
+  const group = () => workspaceGroup(f, mode);
+  setPickerCheck(find(group(), node => node.getAttribute?.("data-acp-writer-target-choice") === target), true);
+  await f.settle();
+  const option = find(group(), node => node.getAttribute?.("data-acp-workspace-subsection") === target);
+  const toggle = find(option, hasAttr("data-acp-workspace-toggle"));
+  if (toggle?.getAttribute("aria-expanded") === "false") {
+    toggle.fire("click");
     await f.settle();
   }
-  setPickerCheck(find(workspaceGroup(f, mode),
-    node => node.getAttribute?.("data-acp-writer-target-choice") === target), true);
-  await f.settle();
 }
 async function unsetModelCard(host = {}) {
   const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: { ...accessHost([accessRoute]), ...host } });
@@ -4541,6 +4556,77 @@ test(surface + " model editor gives each checked mode one workspace section over
   await f.settle();
   assert.equal(findAll(modeCardOf(f, "trusted-full-host"), hasAttr("data-acp-mode-workspace")).length, 0);
   assertModeSection(f, "sandboxed", ["Edit current checkout", "Edit in an isolated worktree"]);
+});
+
+test("compact settings toggles name each sibling workspace and track expansion", async () => {
+  const f = await unsetModelCard();
+  setPickerCheck(modeInput(f, false), true);
+  await f.settle();
+  await pickWorkspace(f, "sandboxed", "isolated-worktree");
+  await pickWorkspace(f, "sandboxed", "current-branch");
+  const toggleFor = target => {
+    const section = find(workspaceGroup(f, "sandboxed"),
+      node => node.getAttribute?.("data-acp-workspace-subsection") === target);
+    return find(section, hasAttr("data-acp-workspace-toggle"));
+  };
+  const isolated = () => toggleFor("isolated-worktree");
+  const current = () => toggleFor("current-branch");
+  const currentLabel = current().getAttribute("aria-label");
+  assert.match(isolated().getAttribute("aria-label"), /^Hide .*isolated worktree/i);
+  assert.match(currentLabel, /^Hide .*current checkout/i);
+  assert.notEqual(isolated().getAttribute("aria-label"), currentLabel);
+  isolated().click();
+  await f.settle();
+  assert.equal(isolated().getAttribute("aria-expanded"), "false");
+  assert.match(isolated().getAttribute("aria-label"), /^Show .*isolated worktree/i);
+  assert.equal(current().getAttribute("aria-label"), currentLabel);
+});
+
+test("saved compact settings toggles name their workspace while readiness is pending", async () => {
+  const targets = [
+    ["isolated-worktree", /isolated worktree/i],
+    ["current-branch", /current checkout/i],
+  ];
+  const savedChoices = targets.map(([target]) => ({
+    ...savedStandardSandbox(), access: { mode: "sandboxed", target },
+  }));
+  const f = await openSavedChoices(savedChoices, {
+    agents: [{ ...accessAgent(), status: "startup-pending" }],
+  });
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  await openAccess(f);
+
+  const toggleFor = target => {
+    const section = find(workspaceGroup(f, "sandboxed"),
+      node => node.getAttribute?.("data-acp-workspace-subsection") === target);
+    return find(section, hasAttr("data-acp-workspace-toggle"));
+  };
+  const assertPending = () => {
+    assert.deepEqual(pickedIn(f, "sandboxed").sort(), ["current-branch", "isolated-worktree"]);
+    assert.ok(find(cardsIn(f.mount)[0], node => node.textContent === "Workspace pending or unavailable"));
+  };
+  const assertToggleNames = expanded => {
+    const labels = targets.map(([target, name]) => {
+      const toggle = toggleFor(target);
+      assert.equal(toggle.getAttribute("aria-expanded"), String(expanded));
+      assert.equal(toggle.textContent, expanded ? "Hide settings" : "Show settings");
+      const label = toggle.getAttribute("aria-label");
+      assert.match(label, expanded ? /^Hide / : /^Show /);
+      assert.match(label, name);
+      assert.doesNotMatch(label, /Workspace pending or unavailable/);
+      return label;
+    });
+    assert.equal(new Set(labels).size, targets.length);
+  };
+  assertPending();
+  assertToggleNames(true);
+  for (const [target] of targets) {
+    toggleFor(target).click();
+    await f.settle();
+  }
+  assertPending();
+  assertToggleNames(false);
 });
 
 test("each target keeps its own folders, and the mode chooser keeps focus", async () => {
