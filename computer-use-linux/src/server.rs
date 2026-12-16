@@ -2953,7 +2953,10 @@ impl ComputerUseLinux {
         }
         if let Some(captured) = screenshot_captured {
             diagnostics.readiness.record_screenshot_result(captured);
+        } else if !include_screenshot {
+            diagnostics.readiness.record_screenshot_skipped();
         }
+        diagnostics.readiness.last_screenshot_capture = crate::screenshot::last_capture_attempt();
         let snapshot_id = if accessibility_error.is_none() {
             // Record a pid only when the tree's roots were matched by it. An
             // explicit app-name filter can match another process when this pid
@@ -14187,11 +14190,10 @@ impl ComputerUseLinux {
             // the explicit app identity either.
             let rejected = window_enumerated && window_context.is_none();
             let contradictory = window_context.is_some_and(|window| {
-                !window.app_id.as_deref().is_some_and(|actual| {
-                    actual.eq_ignore_ascii_case(app_id)
-                        || (!app_id.contains('.')
-                            && crate::windowing::types::app_id_leaf(actual).eq_ignore_ascii_case(app_id))
-                })
+                !window
+                    .app_id
+                    .as_deref()
+                    .is_some_and(|actual| crate::windows::app_id_matches(actual, app_id))
             });
             if rejected || contradictory {
                 return Some(UNMATCHABLE_ACCESSIBILITY_APP_FILTER.to_string());

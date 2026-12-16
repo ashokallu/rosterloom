@@ -208,7 +208,7 @@ function lifecycleContract(source, builder, callOwner) {
   if (syncCall.groups.config !== syncArgument) throw drift("changed plugin cache relationship");
   // The cached selection keeps the published root for the per-thread call.
   const selections = [...source.matchAll(new RegExp(
-    `\\{selection:(?<selection>${ID}),cuaReplEnabled:${ID},`, "g"))];
+    `\\{selection:(?<selection>${ID}),cuaReplEnabled:${ID},(?:executorLaunch:(?<executorLaunch>${ID}),)?`, "g"))];
   if (selections.length !== 1) throw drift("expected one cached selection");
   const selection = selections[0].groups.selection;
   const scope = enclosingFunction(source, selections[0].index);
@@ -218,6 +218,24 @@ function lifecycleContract(source, builder, callOwner) {
   const scopeSource = source.slice(scope.start, scope.end);
   if (!new RegExp(`(?:let|var)\\s[^;]*\\b${escapeRegExp(selection)}=`).test(scopeSource)) {
     throw drift("changed plugin cache relationship");
+  }
+  let workClone = null;
+  if (selections[0].groups.executorLaunch != null) {
+    const clonePattern = new RegExp(
+      `^\\(\\{\\.\\.\\.(?<config>${ID}),codexHome:${ID},marketplaceName:${ID},marketplaces:${ID}\\}\\)\\)\\?` +
+      `structuredClone\\((?<value>\\k<config>|\\{\\.\\.\\.\\k<config>,${ROOT_KEY}:${escapeRegExp(selection)}\\.${ROOT_KEY}\\})\\):null`,
+      "u",
+    );
+    const clone = clonePattern.exec(source.slice(syncOwner.end, selections[0].index));
+    if (clone == null || syncHeader.groups.name != null) {
+      throw drift("expected the cached Work executor clone from plugin synchronization");
+    }
+    workClone = {
+      index: syncOwner.end + clone[0].lastIndexOf("structuredClone(") + "structuredClone(".length,
+      value: clone.groups.value,
+      rootPresent: clone.groups.value !== clone.groups.config,
+      replacement: `{...${clone.groups.config},${ROOT_KEY}:${selection}.${ROOT_KEY}}`,
+    };
   }
   requireUsages(source, builder, 3); // declaration, plugin synchronization, thread configuration
   const resume = uniqueMatch(source, new RegExp(
@@ -255,6 +273,7 @@ function lifecycleContract(source, builder, callOwner) {
     },
     sync: { index: syncCall.index, groups: { context: null, root: derivation.groups.rootVar } },
     resume,
+    workClone,
   };
 }
 
@@ -445,8 +464,10 @@ function applyUnifiedComputerUseModulePatch(source) {
     syncOwnerSource.includes(syncPin) &&
     builderSource.startsWith(builder[0] + rootGuard(builder.groups.pluginRoot)) &&
     callOwnerSource.startsWith(pin, root.index - pin.length) &&
-    lifecycle.resume.groups.root != null;
-  if ((current && source.includes(publishRoot)) || (patched && !completePropagation)) {
+    lifecycle.resume.groups.root != null &&
+    (lifecycle.workClone == null || lifecycle.workClone.rootPresent);
+  if ((current && (source.includes(publishRoot) || lifecycle.workClone?.rootPresent)) ||
+      (patched && !completePropagation)) {
     throw drift("incomplete trusted root propagation");
   }
   const helperSource = pinNativeRuntimeGeneration.toString().replace("pinNativeRuntimeGeneration", "codexLinuxPinNativeRuntime");
@@ -522,6 +543,13 @@ function applyUnifiedComputerUseModulePatch(source) {
       replacement: lifecycle.resume[0].slice(0, -1) + `,${lifecycle.resume.groups.resumeSelection}.${ROOT_KEY})`,
     },
   ];
+  if (lifecycle.workClone != null) {
+    edits.push({
+      index: lifecycle.workClone.index,
+      length: lifecycle.workClone.value.length,
+      replacement: lifecycle.workClone.replacement,
+    });
+  }
   let patchedSource = source;
   for (const edit of edits.sort((left, right) => right.index - left.index)) {
     patchedSource = patchedSource.slice(0, edit.index) + edit.replacement +

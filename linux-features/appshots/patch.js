@@ -6,6 +6,7 @@ const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js"
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
 const { escapeRegExp } = require("../../scripts/patches/lib/minified-js.js");
 const { patchAppshotSettingsAssets } = require("./settings-patch.js");
+const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
 
 const APPSHOT_HELPER_MARKER = "codexLinuxAppshotStartCapture";
 const APPSHOT_AVAILABILITY_MARKER = "codexLinuxAppshotsPlatformAvailable";
@@ -14,8 +15,13 @@ const APPSHOT_CURRENT_WINDOW_MARKER = "codexLinuxAppshotCurrentWindowMenu";
 const APPSHOT_CODEX_COMPOSER_MARKER = "codexLinuxAppshotCodexComposerTarget";
 const APPSHOT_SELF_TARGET = "codex-linux-appshot-self";
 const IDENT = "[A-Za-z_$][\\w$]*";
-// rspack/SWC shape of the renderer availability atom:
-// `...requirements?.allowAppshots!==!1}function y(e){return"macOS"===e||"windows"===e}`.
+// The AppShots account atom and exported host check share this platform
+// predicate. Keep their feature flags and requirements checks unchanged.
+const APPSHOT_ACCOUNT = new RegExp(
+  `let (?<platform>${IDENT})=[^;]{1,100};if\\(!(?<gate>${IDENT})\\(\\k<platform>\\)\\|\\|[^;]{1,300}\\)return!1;` +
+    `let\\{data:(?<data>${IDENT})\\}=[^;]{1,200};return null!=\\k<data>&&\\k<data>\\.requirements\\?\\.allowAppshots!==!1\\}\\),`,
+  "g",
+);
 const CURRENT_APPSHOT_AVAILABILITY = new RegExp(
   `(requirements\\?\\.allowAppshots!==!1\\}function (${IDENT})\\((${IDENT})\\)\\{return)` +
     `"macOS"===\\3\\|\\|"windows"===\\3\\}`,
@@ -25,6 +31,15 @@ const PATCHED_APPSHOT_AVAILABILITY = new RegExp(
   `(requirements\\?\\.allowAppshots!==!1\\}function (${IDENT})\\((${IDENT})\\)\\{return)` +
     `"linux"===\\3\\/\\*${APPSHOT_AVAILABILITY_MARKER}\\*\\/\\|\\|` +
     `"macOS"===\\3\\|\\|"windows"===\\3\\}`,
+  "g",
+);
+const APPSHOT_HOST_GATE = new RegExp(
+  `(?<prefix>function (?<gate>${IDENT})\\((?<platform>${IDENT})\\)\\{return)` +
+    `(?<patched>"linux"===\\k<platform>\\/\\*${APPSHOT_AVAILABILITY_MARKER}\\*\\/\\|\\|)?` +
+    `"macOS"===\\k<platform>\\|\\|"windows"===\\k<platform>\\}` +
+    `${IDENT}\\.d\\(${IDENT},\\{\\},\\{[^{};]{1,100}async function\\(\\{scope:${IDENT},hostId:${IDENT},queryClient:(?<client>${IDENT})\\}\\)` +
+    `\\{let (?<hostPlatform>${IDENT})=[^;]{1,100};if\\(!\\k<gate>\\(\\k<hostPlatform>\\)\\|\\|[^;]+\\)return!1;` +
+    `let (?<data>${IDENT})=await \\k<client>\\.ensureQueryData\\([^;]+\\);return \\k<data>\\.requirements\\?\\.allowAppshots!==!1\\}`,
   "g",
 );
 
@@ -108,6 +123,18 @@ function appshotAvailabilityState(source) {
 function applyLinuxAppshotAvailabilityPatch(currentSource) {
   const state = appshotAvailabilityState(currentSource);
   if (!state) {
+    const owner = appshotAvailabilityOwner(currentSource);
+    if (owner != null) {
+      if (owner.groups.patched != null) return currentSource;
+      const start = owner.index + owner.groups.prefix.length;
+      const patched = currentSource.slice(0, start) +
+        `"linux"===${owner.groups.platform}/*${APPSHOT_AVAILABILITY_MARKER}*/||` +
+        currentSource.slice(start);
+      if (appshotAvailabilityOwner(patched)?.groups.patched) {
+        recordStrategy("linux-appshots-availability", "upstream");
+        return patched;
+      }
+    }
     recordStrategy("linux-appshots-availability", "none");
     warn("Could not find one complete AppShots availability contract", "Linux AppShots availability patch");
     return currentSource;
@@ -136,7 +163,7 @@ function applyLinuxAppshotAvailabilityPatch(currentSource) {
 }
 
 function matchesLinuxAppshotAvailabilityContract(source) {
-  return appshotAvailabilityState(source) !== null;
+  return appshotAvailabilityState(source) !== null || appshotAvailabilityOwner(source) !== null;
 }
 
 function appshotCurrentWindowMenuPatterns() {
@@ -459,6 +486,22 @@ function patchLinuxAppshotCodexComposerAssets(extractedDir) {
   fs.writeFileSync(owner.path, patched.source, "utf8");
   recordStrategy("linux-appshots-codex-composer", "upstream");
   return { matched: 1, changed: 1 };
+}
+
+function appshotAvailabilityOwner(source) {
+  const accounts = [...source.matchAll(APPSHOT_ACCOUNT)];
+  const gates = [...source.matchAll(APPSHOT_HOST_GATE)];
+  if (accounts.length !== 1 || gates.length !== 1) return null;
+  const [account] = accounts;
+  const [gate] = gates;
+  if (account.groups.gate !== gate.groups.gate || account.index >= gate.index) return null;
+
+  // Intervening atoms now contain statements and callbacks. They must balance
+  // without leaving the factory, where the same minified name could be reused.
+  const between = `{${source.slice(account.index + account[0].length, gate.index)}}`;
+  if (findMatchingBrace(between, 0) !== between.length - 1) return null;
+  const markers = source.split(APPSHOT_AVAILABILITY_MARKER).length - 1;
+  return markers === Number(gate.groups.patched != null) ? gate : null;
 }
 
 function linuxAppshotWaylandHelperSource() {

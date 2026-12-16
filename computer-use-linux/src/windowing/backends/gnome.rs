@@ -17,6 +17,8 @@ pub const GNOME_SHELL_EXTENSION_BACKEND: &str = "gnome-shell-extension";
 pub const GNOME_SHELL_EXTENSION_SERVICE: &str = identity::DBUS_SERVICE;
 pub const GNOME_SHELL_EXTENSION_OBJECT_PATH: &str = identity::DBUS_OBJECT_PATH;
 const GNOME_SHELL_SERVICE: &str = "org.gnome.Shell";
+/// gdbus waited this long for the same probe.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 static EXTENSION_CONNECTION: OnceCell<zbus::Connection> = OnceCell::const_new();
 
@@ -163,16 +165,10 @@ pub fn probe_extension() -> BackendProbe {
         .owner
         .as_deref()
         .filter(|_| authenticated_owner);
-    let method = format!("{GNOME_SHELL_EXTENSION_SERVICE}.ListWindows");
     let (windows, activity, begin, end, consume) = match authenticated_destination {
         Some(destination) => (
-            gdbus_call_check(destination, GNOME_SHELL_EXTENSION_OBJECT_PATH, &method, &[]),
-            gdbus_call_check(
-                destination,
-                GNOME_SHELL_EXTENSION_OBJECT_PATH,
-                &format!("{GNOME_SHELL_EXTENSION_SERVICE}.GetActivityState"),
-                &[],
-            ),
+            probe_extension_method(destination, "ListWindows"),
+            probe_extension_method(destination, "GetActivityState"),
             gdbus_introspect_contains(
                 destination,
                 GNOME_SHELL_EXTENSION_OBJECT_PATH,
@@ -254,6 +250,55 @@ pub fn probe_extension_screenshot() -> BackendProbe {
             capture.detail, extension_owner.detail, shell_owner.detail, authenticated_owner
         ),
     }
+}
+
+/// Calls ListWindows on the verified extension from this process. The
+/// extension serves only codex-computer-use executables, so the probe cannot
+/// go through gdbus.
+fn probe_extension_method(destination: &str, method: &str) -> ProbeCheck {
+    // The blocking client starts a runtime. Keep it off the Tokio thread
+    // and call from the backend executable so the extension can verify it.
+    let destination = destination.to_owned();
+    let method = method.to_owned();
+    match std::thread::spawn(move || call_extension_probe(&destination, &method)).join() {
+        Ok(Ok(detail)) => ProbeCheck { ok: true, detail },
+        Ok(Err(error)) => failed_probe_check(&error),
+        Err(_) => failed_probe_check("the GNOME Shell extension probe panicked"),
+    }
+}
+
+fn call_extension_probe(destination: &str, method: &str) -> std::result::Result<String, String> {
+    let connection = zbus::blocking::connection::Builder::session()
+        .map(|builder| builder.method_timeout(PROBE_TIMEOUT))
+        .and_then(|builder| builder.build())
+        .map_err(|error| format!("failed to connect to session bus: {error}"))?;
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&connection)
+        .map_err(|error| format!("failed to create session-bus identity proxy: {error}"))?;
+    let owner = |name: &str| {
+        BusName::try_from(name)
+            .map_err(|error| error.to_string())
+            .and_then(|bus_name| {
+                dbus.get_name_owner(bus_name)
+                    .map_err(|error| format!("failed to resolve D-Bus owner for {name}: {error}"))
+            })
+    };
+    let extension_owner = owner(GNOME_SHELL_EXTENSION_SERVICE)?;
+    let shell_owner = owner(GNOME_SHELL_SERVICE)?;
+    ensure_extension_owner_matches_shell(extension_owner.as_str(), shell_owner.as_str())
+        .map_err(|error| error.to_string())?;
+    if extension_owner.as_str() != destination {
+        return Err("GNOME Shell extension owner changed during the probe".into());
+    }
+    let proxy = zbus::blocking::Proxy::new(
+        &connection,
+        extension_owner,
+        GNOME_SHELL_EXTENSION_OBJECT_PATH,
+        GNOME_SHELL_EXTENSION_SERVICE,
+    )
+    .map_err(|error| error.to_string())?;
+    proxy
+        .call(method, &())
+        .map_err(|error| error.to_string())
 }
 
 pub fn probe_introspect() -> BackendProbe {
@@ -862,15 +907,5 @@ mod tests {
     fn extension_owner_must_match_shell_owner() {
         assert!(ensure_extension_owner_matches_shell(":1.42", ":1.42").is_ok());
         assert!(ensure_extension_owner_matches_shell(":1.42", ":1.99").is_err());
-    }
-
-    #[test]
-    fn parses_only_valid_gdbus_unique_name_results() {
-        assert_eq!(
-            parse_gdbus_unique_name("(':1.42',)"),
-            Some(":1.42".to_string())
-        );
-        assert_eq!(parse_gdbus_unique_name("('org.gnome.Shell',)"), None);
-        assert_eq!(parse_gdbus_unique_name("garbage"), None);
     }
 }

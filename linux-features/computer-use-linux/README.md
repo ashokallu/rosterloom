@@ -806,15 +806,15 @@ desktops, dependencies, permissions, and troubleshooting.
 
 ## Supported operations
 
-The embedded backend incorporates standalone computer-use-linux v0.7.66 while
-retaining the Community input controls described above. GNOME scaled pointer
+The embedded backend incorporates changes from standalone computer-use-linux
+v0.7.72 while retaining the Community input controls described above. GNOME scaled pointer
 sessions use portal EIS regions when available and retain the legacy route when
 negotiation fails. Selkies containers can configure `PIXELFLUX_CU` and
 `PIXELFLUX_CU_TOKEN` for screenshot capture; the standalone Pixelflux input
 fallback is not enabled. Input with an uncertain outcome is reported without
 automatic replay.
-On Umbriel, DMS enables all-output screenshots where available and the
-pointer device accounts for the captured output position.
+On Umbriel, all-output screenshots use the largest output scale. Window bounds
+and pointer coordinates account for the captured output position and scale.
 KWin window IDs fit in 53 bits, so JavaScript clients carry them exactly.
 When an app or window target is supplied, element actions check the element
 against that target. Without a target, an object identifier does not establish

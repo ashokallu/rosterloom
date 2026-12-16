@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Bring standalone Computer Use v0.7.72 backend changes into the Community
+  variant. The GNOME extension checks caller executables, and the backend
+  probes the authenticated GNOME Shell owner over D-Bus. Screenshot readiness
+  reports skipped capture and the last capture attempt. This update also brings
+  in the Umbriel layout and capture-space changes, the COSMIC protocol bindings,
+  and the shared application-ID matcher.
+
 ### Fixed
 
 - `ui-tweaks` selected-text More details no longer breaks ChatGPT sends on

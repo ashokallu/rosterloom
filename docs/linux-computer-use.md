@@ -284,11 +284,15 @@ Umbriel window listing and exact focus use the `umbriel` CLI (`umbriel
 windows --json`, `umbriel msg window-focus`), which needs `UMBRIEL_SOCKET`. The
 backend reads it from the session's environment for GUI starts, or finds
 `umbriel-$WAYLAND_DISPLAY.sock` in `XDG_RUNTIME_DIR`. Windows carry pids and
-workspaces; a minimized window or one on a workspace that is not shown is
-`hidden`. With one enabled output, bounds are scaled to capture pixels with
-`umbriel outputs --json`. With several, bounds are left out: the Umbriel portal
-captures one output, so where a window sits in the capture is unknown. Listing
-and exact focus still work.
+workspaces (Umbriel 1.1 names such as `ws-3` or `eDP-1:ws-3` give the index);
+a minimized window or one on a workspace that is not shown is `hidden`. With one
+enabled output, bounds are scaled to capture pixels with `umbriel outputs
+--json`. With several, bounds are scaled by the greatest output scale while
+captures cover every output, through `dms screenshot all` or `grim -`, so
+mixed-DPI layouts work too. Without either, the Umbriel portal captures one
+output, so where a window sits in the capture is unknown and bounds are left
+out; `doctor` warns about that on a multi-output session. Listing and exact
+focus still work.
 
 The former `x11-ewmh-computer-use` alternative has been retired. The retained
 `computer-use-linux` backend owns generic X11/EWMH support on both official
@@ -334,6 +338,23 @@ and so does a changed `metadata.json` field GNOME Shell acts on, such as
 `shell-version`. Since the v0.7.46 sync, a change only
 to the display fields `name`, `description`, `url`, `version-name` or
 `donations` does not.
+
+Since the v0.7.69 sync, the extension answers its `WindowControl` methods
+only for callers of the same user whose executable file name starts with
+`codex-computer-use-` (`codex-computer-use-linux`,
+`codex-computer-use-indicator`, `codex-computer-use-cosmic`). Other programs
+on the session bus, such as `gdbus`, get `AccessDenied`. The extension reads
+the caller's executable from `/proc/PID/exe` and, where the bus passes a
+pidfd, checks that the pid was not reused. This is defense in depth: a process
+of the same user can still run or copy an allowed binary, so the Unix account
+is the boundary. The doctor's extension probe calls from the backend itself
+instead of through `gdbus`. A build that renames its binaries sets the prefix
+with `CUL_CALLER_EXECUTABLE_PREFIX` at compile time. The changed
+`extension.js` asks for one new login after `setup_window_targeting`. A
+backend from before this sync probes through `gdbus`, so with the new
+extension loaded its doctor reports the extension as not working; run
+`setup_window_targeting` from the new backend if an older one ran it after the
+update.
 
 Since the v0.7.47 sync, setup writes the user copy of the extension to
 `$XDG_DATA_HOME/gnome-shell/extensions`, where GNOME Shell loads user

@@ -439,3 +439,16 @@ test("runtime pin rejects symlinked and writable cache sources", () => {
     assert.throws(() => pinNativeRuntimeGeneration(path.join(home, "unrelated")), /relationship/);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test("unified Work executor clones the verified runtime root", () => {
+  const source = selector
+    .replace(/\?config:[\w$]+;/, "?structuredClone(config):null;")
+    .replace(/(cuaReplEnabled:[\w$]+,)/, "$1executorLaunch:config,");
+  assert.notEqual(source, selector);
+  const patched = patch(source);
+  const clone = /structuredClone\(\{\.\.\.config,codexLinuxCuaPluginRoot:selection\.codexLinuxCuaPluginRoot\}\)/;
+  assert.match(patched, clone);
+  assert.equal(patch(patched), patched);
+  assert.throws(() => patch(patched.replace(clone, "structuredClone(config)")), /trusted root propagation/);
+  assert.throws(() => patch(source.replace("structuredClone(config)", "structuredClone(other)")), /Work executor clone/);
+});

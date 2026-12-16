@@ -87,8 +87,8 @@ function markdownRules(source) {
     `${root("\\2")}:where\\(:not\\(\\.AdaptiveStreaming-\\3\\)\\) \\.TableRow-${CSS_HASH},` +
     `${root("\\2")}:where\\(:not\\(\\.AdaptiveStreaming-\\3\\)\\) \\.Blockquote-${CSS_HASH}`;
   const unpatched = new RegExp(
-    `(${fadeSelector})\\{opacity:1;animation:var\\(--motion-fade-in\\) ([^{};]+) both;animation-delay:var\\(--fade-delay,0s\\)\\}` +
-      `(${root("\\2")} \\.FadeListDecoration-${CSS_HASH}::marker)\\{animation:fade-in-marker-${CSS_HASH} \\4 forwards;animation-delay:var\\(--fade-delay,0s\\)\\}`,
+    `(${fadeSelector})\\{opacity:1;animation:var\\(--motion-fade-in\\) (?<timing>[^{};]+) both;animation-delay:var\\(--fade-delay,0s\\)\\}` +
+      `(${root("\\2")} \\.FadeListDecoration-${CSS_HASH}::marker)\\{animation:fade-in-marker-${CSS_HASH} \\k<timing> forwards;animation-delay:var\\(--fade-delay,0s\\)\\}`,
     "gu",
   );
   const patched = new RegExp(

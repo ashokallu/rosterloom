@@ -2855,3 +2855,55 @@ test("AppShots availability ports the module atom and query owners together", ()
     assert.equal(applyLinuxAppshotAvailabilityPatch(drifted), drifted);
   }
 });
+
+function appshotSharedPredicateBundleFixture() {
+  return [
+    'let l=["appshot-hotkey-state"],d=atom((e,{get:t})=>{let n=t(platform);',
+    'if(!f(n)||!t(accountFlag)||"windows"===n&&!t(windowsFlag))return!1;',
+    "let{data:r}=t(requirements,{hostId:e});return null!=r&&r.requirements?.allowAppshots!==!1}),",
+    'c=atom(({get:e})=>{if("legacy"===e(mode))return!1;let t=e(state).data;return t?.supported===!0});',
+    "atom(({get:e})=>e(state).data?.spotSupported===!0);let v=atom(({get:e})=>e(c)&&e(state).data?.dotHotkey!==void 0);",
+    'function f(e){return"macOS"===e||"windows"===e}',
+    "n.d(t,{},{FM:c,MX:async function({scope:e,hostId:t,queryClient:n}){let r=e.get(platform);",
+    "if(!f(r)||!e.get(accountFlag))return!1;let i=await n.ensureQueryData({hostId:t});return i.requirements?.allowAppshots!==!1}})",
+  ].join("");
+}
+
+
+test("enables AppShots for the shared account and host predicate on Linux", () => {
+  const patched = applyPatchTwice(
+    applyLinuxAppshotAvailabilityPatch,
+    appshotSharedPredicateBundleFixture(),
+  );
+
+  assert.match(
+    patched,
+    /"linux"===e\/\*codexLinuxAppshotsPlatformAvailable\*\/\|\|"macOS"===e\|\|"windows"===e\}/,
+  );
+  assert.equal(matchesLinuxAppshotAvailabilityContract(patched), true);
+  assert.doesNotThrow(() => new Function(patched));
+  assert.equal(patched.replace('"linux"===e/*codexLinuxAppshotsPlatformAvailable*/||', ""),
+    appshotSharedPredicateBundleFixture());
+});
+
+test("AppShots availability rejects unrelated, ambiguous, or drifted platform predicates", () => {
+  const source = appshotSharedPredicateBundleFixture();
+  for (const changed of [
+    'const key=["appshot-hotkey-state"],allow=settings.requirements?.allowAppshots!==!1;function unrelated(p){return"macOS"===p||"windows"===p}',
+    source + source,
+    source + applyLinuxAppshotAvailabilityPatch(source),
+    source.replace("if(!f(n)", "if(!other(n)"),
+    source.replace("if(!f(r)", "if(!other(r)"),
+    source.replace("if(!f(n)", "if(!f(other)"),
+    source.replace("if(!f(r)", "if(!f(other)"),
+    source.replace("r.requirements?.allowAppshots", "r.requirements?.other"),
+    source.replace("i.requirements?.allowAppshots", "i.requirements?.other"),
+    // Adjacent module factories can reuse the same minified function name.
+    "({a:(function(){" + source.replace("function f(", "}),b:(function(){function f(") + "})})",
+    source.replace('return"macOS"===e', 'return"linux"===e||"macOS"===e'),
+  ]) {
+    assert.equal(matchesLinuxAppshotAvailabilityContract(changed), false);
+    const warnings = captureWarnings(() => assert.equal(applyLinuxAppshotAvailabilityPatch(changed), changed));
+    assert.equal(warnings.length, 1);
+  }
+});
