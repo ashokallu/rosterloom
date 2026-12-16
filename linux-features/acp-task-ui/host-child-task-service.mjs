@@ -1801,6 +1801,7 @@ function normalizeAdapter(descriptor) {
     liveHostRuntime: typeof descriptor.liveHostRuntime === "function" ? descriptor.liveHostRuntime : null,
     installedHostRuntime: typeof descriptor.installedHostRuntime === "function" ? descriptor.installedHostRuntime : null,
     sessionRuntime: typeof descriptor.sessionRuntime === "function" ? descriptor.sessionRuntime : null,
+    retainedCompactAvailable: typeof descriptor.retainedCompactAvailable === "function" ? descriptor.retainedCompactAvailable : null,
     // Optional real in-flight steering seam. ACP v1 session/prompt is one
     // turn per session and exposes no interleaving primitive, so an adapter
     // must affirmatively provide this method for the same-turn path. Without
@@ -2302,7 +2303,8 @@ export function createAcpChildTaskHost(options = {}) {
   // so a revocation, supersession or same-turn replacement that lands after
   // the host's own last check, e.g. during the adapter's handshake, still
   // refuses before any prompt is delivered.
-  async function assertPromptDispatchCurrent(adapter, request, childId, startup = null, childProjectRoot = null) {
+  async function assertPromptDispatchCurrent(adapter, request, childId, startup = null, childProjectRoot = null,
+    retainedCompactRevision = null) {
     const projectProblem = await projectAgentsProblem(request.projectRoot ?? childProjectRoot ??
       request.isolatedWorktreeSource?.checkoutPath, [adapter.kind]);
     if (projectProblem) throw Object.assign(new Error(projectProblem), { code: 'project_agent_unavailable' });
@@ -2310,7 +2312,9 @@ export function createAcpChildTaskHost(options = {}) {
       liveReadinessRefusal(adapter, request.agentConfig?.runtimeRevision, request.childId, request.trustedHostSelection) &&
       await followUpReadinessRefusal(adapter, request.childId, request.agentConfig?.runtimeRevision, request);
     assertPromptRouteNotPaused(adapter, request);
-    if (readinessRefusal) throw Object.assign(new Error(readinessRefusal.reason),
+    if (readinessRefusal && !(readinessRefusal.status === "runtime-changed" &&
+      retainedCompactRevision !== null && canCompactOnRetainedCodex(adapter, childId, retainedCompactRevision, request, true)))
+      throw Object.assign(new Error(readinessRefusal.reason),
       { code: 'ACP_SESSION_ADMISSION_REVOKED' });
     if (derivedGrantStillCurrent(request) !== true) {
       throw Object.assign(new Error("the current grant no longer covers this derived send before dispatch"),
@@ -11568,8 +11572,10 @@ export function createAcpChildTaskHost(options = {}) {
       if (typeof adapter.sessionRuntime !== "function") return null;
       try {
         const runtime = await adapter.sessionRuntime(childId);
-        return runtime === null || (/^[0-9a-f]{64}$/u.test(runtime?.installed ?? "") &&
-          runtime.installed === runtime.launched) ? null : refusal;
+        if (runtime === null) return null;
+        const installedVerified = /^[0-9a-f]{64}$/u.test(runtime?.installed ?? "");
+        if (installedVerified && runtime.installed === runtime.launched) return null;
+        return { ...refusal, installedVerified };
       } catch (error) {
         // An adapter that names its own pre-contact problem, such as a missing
         // sign-in or bridge, explains the refusal better than "changed" does.
@@ -11589,8 +11595,18 @@ export function createAcpChildTaskHost(options = {}) {
       await refreshedLiveRuntimeUpdate(adapter, live, installed, runtimeRevision, request, evidence)) ? null : refusal;
   }
 
+  function canCompactOnRetainedCodex(adapter, childId, runtimeRevision, request, dispatching = false) {
+    if (adapter.kind !== "codex-acp" || !isCompactMessage(request.message)) return false;
+    const live = liveChildren.get(childId);
+    return live != null && adapter.retainedCompactAvailable?.({
+      childId, sessionId: live.sessionId, jobId: live.jobId, runtimeRevision, text: request.message, dispatching,
+    }) === true;
+  }
+
   async function followUpReadinessRefusal(adapter, childId, runtimeRevision, request) {
     const refusal = liveReadinessRefusal(adapter, runtimeRevision, childId, request.trustedHostSelection);
+    if (refusal?.status === "runtime-changed" && liveReadinessObservations.get(adapter.kind)?.eligible === true &&
+      canCompactOnRetainedCodex(adapter, childId, runtimeRevision, request)) return null;
     const live = liveHostRuntime(adapter, childId);
     const observed = liveReadinessObservations.get(adapter.kind);
     if (refusal === null || live === null || observed?.eligible !== true) return refusal;
@@ -19461,7 +19477,9 @@ export function createAcpChildTaskHost(options = {}) {
       const readinessRefusal = (liveReadinessRefusal(adapter, child.runtimeRevision, child.childId, request.trustedHostSelection) &&
         await followUpReadinessRefusal(adapter, child.childId, child.runtimeRevision, request)) ??
         await installedRuntimeRefusal(adapter, child.childId, request.agentConfig?.runtimeRevision, request);
-      if (readinessRefusal) {
+      const retainedCompact = readinessRefusal?.status === "runtime-changed" && readinessRefusal.installedVerified === true &&
+        canCompactOnRetainedCodex(adapter, child.childId, child.runtimeRevision, request);
+      if (readinessRefusal && !retainedCompact) {
         // Refused before the adapter was called. Retract the contact marker
         // only when this dispatch wrote it; one that was already there may
         // stand for a prompt the provider received.
@@ -19601,6 +19619,7 @@ export function createAcpChildTaskHost(options = {}) {
         { live, observedEffortId: binding.observedEffortId, requestedEffortId: child.effortId });
       operation = adapter.sendMessage({
         childId: child.childId,
+        ...(retainedCompact ? { retainedCompactRevision: child.runtimeRevision } : {}),
         verifyRuntimeUpdate: async (observedRevision, updateIdentity = null) => {
           const live = liveHostRuntime(adapter, child.childId);
           rememberUpdateIdentity(adapter.kind, observedRevision, updateIdentity);
@@ -19619,7 +19638,8 @@ export function createAcpChildTaskHost(options = {}) {
         assertPromptRouteNotPaused: async () => {
           const staleAtContact = await prepareRetainedWorkspace(request, child, { allowRefresh: false });
           if (staleAtContact) throw Object.assign(new Error(staleAtContact.error), { code: staleAtContact.code });
-          await assertPromptDispatchCurrent(adapter, request, child.childId, null, child.projectRoot);
+          await assertPromptDispatchCurrent(adapter, request, child.childId, null, child.projectRoot,
+            retainedCompact ? child.runtimeRevision : null);
         },
         onLocalWrite: async (event) => {
           if (event?.completed === true) {

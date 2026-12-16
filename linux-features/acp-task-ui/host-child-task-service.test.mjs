@@ -211,7 +211,8 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
   resumeNeedsSessionHome = true, resumeUnsupported = false, automaticResumeClock, failedTurn = null,
   hostCleanupOnly = false, failFirstOnly = false, failedReply = true, networkIsolation = false, providerProbe = null, readiness = null, discovery = null,
   fixtureKind = "test-agent", readAcpControlState, memoryReader = null, onMemoryAccess = () => {},
-  onSendMessage = null, turnControlAdapter = null, hostOptions = {}, confinedRestartCleanup = null, onSessionProjectRoot = null } = {}) {
+  onSendMessage = null, turnControlAdapter = null, hostOptions = {}, confinedRestartCleanup = null,
+  onSessionProjectRoot = null, runtimeHooks = {} } = {}) {
   const storeFactory = storeKind === "v2" ? createChildTaskStoreV2 : createChildTaskStore;
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-resume-skeleton-"));
   const store = storeFactory({ rootDir });
@@ -295,6 +296,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
   let progressCallback = null;
   const confinedRestartCalls = [];
   const adapter = {
+    ...runtimeHooks,
     kind: fixtureKind, label: "Test agent", resumeNeedsSessionHome, resumeUnsupported,
     ...(providerProbe ? { probeProviderHealth: providerProbe } : {}),
     ...(confinedRestartCleanup === null ? {} : {
@@ -347,9 +349,9 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
         jobId: `job-${childId}`, provider: "test-agent", model: "test-model",
         loaded: true };
     },
-    sendMessage: async ({ text, sessionId, jobId }) => {
+    sendMessage: async ({ text, sessionId, jobId, retainedCompactRevision }) => {
       prompts.push(text);
-      const override = await onSendMessage?.({ text, prompts, sessionId, jobId });
+      const override = await onSendMessage?.({ text, prompts, sessionId, jobId, retainedCompactRevision });
       if (override != null) return override;
       if (cancelledTurn) return { turnComplete: false, sessionClosed: true, cleanupComplete: true,
         cancelled: true, messages: [], terminalSummary: { outcome: "CANCELLED", completeness: "COMPLETE", reason: "CANCELLED_BY_PARENT" } };
@@ -4964,6 +4966,34 @@ test('owner command-only /compact without a mode uses Compact now when idle', as
   assert.equal(compacted.ok, true, compacted.error);
   assert.equal(f.prompts.length, before + 1, 'Compact now dispatched the literal /compact');
   assert.match(f.prompts.at(-1), /\/compact/);
+});
+
+test('Codex owner compact can use the originally owned process after runtime drift', async t => {
+  let changed = false;
+  const retained = [];
+  const f = await fixture(t, { storeKind: "v2", fixtureKind: "codex-acp",
+    runtimeHooks: {
+      sessionRuntime: async () => ({ launched: f.agentConfig.runtimeRevision,
+        installed: changed ? "f".repeat(64) : f.agentConfig.runtimeRevision }),
+      retainedCompactAvailable: binding => changed && binding.runtimeRevision === f.agentConfig.runtimeRevision,
+    },
+    onSendMessage: async ({ retainedCompactRevision }) => { retained.push(retainedCompactRevision); },
+  });
+  const initial = { conversationId: "parent", agentKind: "codex-acp", targetMode: "read-only",
+    agentConfig: f.agentConfig, message: "Do the work" };
+  const grant = await f.host.commitOwnerDirectSend(initial);
+  assert.equal(grant.ok, true);
+  const started = await f.host.send({ ...initial, ownerDirectToken: grant.json.ownerDirectToken });
+  assert.equal(started.ok, true);
+  const request = { conversationId: 'parent', childId: started.json.childId };
+  changed = true;
+  const compacted = await f.host.sendGrantedFollowUp({ ...request, message: "/compact", idempotencyKey: "retained-compact-test" });
+  assert.equal(compacted.ok, true, compacted.code);
+  assert.equal(retained.at(-1), f.agentConfig.runtimeRevision);
+  const count = retained.length;
+  const ordinary = await f.host.sendGrantedFollowUp({ ...request, message: "ordinary follow-up", idempotencyKey: "ordinary-runtime-drift" });
+  assert.equal(ordinary.ok, false);
+  assert.equal(retained.length, count);
 });
 
 test('recovery-first replacement permits a non-resumable recovery hold after the retry budget is unavailable', async t => {

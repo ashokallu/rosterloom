@@ -95,24 +95,24 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.348`, adapter `0.118.0`.
+- Tested: CLI `2.1.348`, adapter `0.118.1`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
 curl -fsSL https://claude.ai/install.sh | bash -s 2.1.348
-npm install --global @agentclientprotocol/claude-agent-acp@0.118.0
+npm install --global @agentclientprotocol/claude-agent-acp@0.118.1
 ```
 
 ### Codex CLI: `codex-acp`
 
 - Needs both `codex` and the `codex-acp` adapter.
-- Tested: CLI `0.178.0`, adapter `2.16.0`.
+- Tested: CLI `0.178.0`, adapter `2.16.1`.
 - Vendors: [Codex CLI](https://developers.openai.com/codex/cli),
   [adapter](https://github.com/agentclientprotocol/codex-acp).
 
 ```bash
-npm install --global @openai/codex@0.178.0 @agentclientprotocol/codex-acp@2.16.0
+npm install --global @openai/codex@0.178.0 @agentclientprotocol/codex-acp@2.16.1
 ```
 
 ### DeepSeek Harness: `deepseek`

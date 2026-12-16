@@ -159,6 +159,17 @@ test("Codex compatibility changes only the unique turn policy and rejects upstre
   assert.throws(() => codexExternalSandboxSource(anchor + anchor), /anchor differs/);
 });
 
+test("Codex ACP 2.16.1 preserves approval and workspace roots under external confinement", () => {
+  const prefix = "runtimeWorkspaceRoots: [cwd, ...additionalDirectories],\n      ...agentMode && { approvalPolicy: agentMode.approvalPolicy },\n      ";
+  const policy = "...agentMode?.sandboxPolicy && { sandboxPolicy: agentMode.sandboxPolicy },";
+  const permission = "...agentMode?.permissionProfileId && { permissions: agentMode.permissionProfileId },";
+  const source = prefix + policy + "\n      " + permission + "\n      summary: disableSummary";
+  assert.equal(codexExternalSandboxSource(source),
+    prefix + 'sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" },\n      summary: disableSummary');
+  assert.throws(() => codexExternalSandboxSource(prefix + policy), /anchor differs/);
+  assert.throws(() => codexExternalSandboxSource(source + source), /anchor differs/);
+});
+
 test("Codex current-checkout compatibility preserves file locations and rejects ambiguous evidence anchors", () => {
   const sandbox = "sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories),";
   const started = "      status: toToolStatus(item.status),\n";

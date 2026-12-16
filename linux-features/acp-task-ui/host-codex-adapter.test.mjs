@@ -1384,3 +1384,42 @@ test("a Codex session is not prompted after its installed runtime changes", asyn
   assert.equal((await adapter.readinessCheck()).runtimeRevision, runtimeRevision);
   await adapter.shutdown();
 });
+
+test("Codex compacts on the exact retained transport after an adapter update", async () => {
+  const selects = [["mode", "read-only"], ["model", "gpt-6-luna"], ["effort", "low"]].map(([id, value]) => ({ id, name: id,
+    type: "select", ...(id === "mode" ? {} : { category: id === "model" ? "model" : "thought_level" }),
+    currentValue: value, options: [{ value, name: value }] }));
+  let runtimeRevision = revision, prompts = 0, exactLiveIdentity = true;
+  const adapter = await createCodexReadOnlyAdapter({ featureDir, coreDir,
+    shutdownRuntime: async () => ({ confirmedEmpty: true, pendingStartupCount: 0, activeLeaseCount: 0 }),
+    runtimeRole: { roleId: "codex-readonly-contributor", runtimeRevision: revision },
+    verifyRuntime: async () => ({ prerequisitesVerified: true, runtimeRevision, adapterVersion: "2.0.1", cliVersion: "0.159.2" }),
+    resolveReadOnlyTarget: async () => "/workspace",
+    createConfinedTransport: async () => {
+      const pair = createInMemoryTransportPair();
+      pair.client.hasExactLiveIdentity = () => exactLiveIdentity;
+      pair.client.reap = async () => ({ status: "CONFIRMED_EMPTY" });
+      new ScriptedAgent(pair.agent, { handlers: {
+        "session/new"(frame, scripted) { scripted.sendResult(frame.id, { sessionId: "codex-drift", configOptions: selects }); },
+        "session/set_config_option"(frame, scripted) { scripted.sendResult(frame.id, { configOptions: selects }); },
+        "session/prompt"(frame, scripted) { prompts += 1; scripted.sendResult(frame.id, { stopReason: "end_turn" }); },
+        "session/close"(frame, scripted) { scripted.sendResult(frame.id, {}); },
+      } });
+      return { confined: true, transport: pair.client };
+    } });
+  assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  const ready = await adapter.readinessCheck();
+  const child = await adapter.createSession({ childId: "drift", targetMode: "read-only", target: "/workspace",
+    selection: { modelId: "gpt-6-luna", effortId: "low", runtimeRevision: revision, catalogRevision: ready.catalogRevision } });
+  runtimeRevision = "b".repeat(64);
+  const binding = { childId: "drift", sessionId: child.sessionId, jobId: child.jobId, runtimeRevision: revision };
+  assert.equal(adapter.retainedCompactAvailable({ ...binding, text: "/compact" }), true);
+  assert.equal(adapter.retainedCompactAvailable({ ...binding, text: "ordinary follow-up" }), false);
+  assert.equal(adapter.retainedCompactAvailable({ ...binding, runtimeRevision, text: "/compact" }), false);
+  exactLiveIdentity = false;
+  assert.equal(adapter.retainedCompactAvailable({ ...binding, text: "/compact" }), false);
+  exactLiveIdentity = true;
+  await adapter.sendMessage({ ...binding, text: "/compact", retainedCompactRevision: revision });
+  assert.equal(prompts, 1);
+  await adapter.shutdown();
+});

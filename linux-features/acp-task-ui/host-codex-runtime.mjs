@@ -179,9 +179,15 @@ export async function collectCodexReadOnlySourceIdentity({ featureDir, coreDir }
 // Preserve vendor approval modes; replace only the per-turn sandbox policy
 // that would otherwise try to create a forbidden nested user namespace.
 export function codexExternalSandboxSource(source) {
-  const anchor = "sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories)";
-  if (source.split(anchor).length !== 2) throw new Error("Codex external sandbox compatibility anchor differs");
-  return source.replace(anchor, 'sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" }');
+  const legacy = "sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories)";
+  // 2.16.1 sends workspace roots separately and can use a permission
+  // profile instead of a sandbox policy. Replace both selectors together.
+  const current = "...agentMode?.sandboxPolicy && { sandboxPolicy: agentMode.sandboxPolicy },\n" +
+    "      ...agentMode?.permissionProfileId && { permissions: agentMode.permissionProfileId }";
+  const matches = [legacy, current].filter(anchor => source.includes(anchor));
+  if (matches.length !== 1 || source.split(matches[0]).length !== 2)
+    throw new Error("Codex external sandbox compatibility anchor differs");
+  return source.replace(matches[0], 'sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" }');
 }
 // Observe production file operations without changing the vendor's approval
 // policy. Current-checkout evidence must describe the runtime actually used.
@@ -193,8 +199,12 @@ export function codexCurrentCheckoutSource(source) {
     ], anchor => anchor.replace("      result: diffs", "      input: { nativeFileChanges: item.changes },\n      result: diffs")],
     ["file-change approval", ["      toolCallId: params.itemId,\n      title: FILE_CHANGE_TITLE,"],
       () => "      toolCallId: params.itemId,\n      input: { nativeFileChanges: item?.changes },\n      title: FILE_CHANGE_TITLE,"],
-    ["shell command input", ["input: { command: action.command, cwd },"],
-      () => "input: { command: stripShellPrefix(action.command), cwd },"],
+    ["shell command input", [
+      "input: { command: action.command, cwd },",
+      "...action.kind === \"execute\" ? { input: { command, cwd }, terminal: { cwd } } : {}",
+    ], anchor => anchor.includes("action.command")
+      ? "input: { command: stripShellPrefix(action.command), cwd },"
+      : anchor.replace("input: { command, cwd }", "input: { command: stripShellPrefix(command), cwd }")],
   ];
   let result = codexExternalSandboxSource(source);
   for (const [label, anchors, replacement] of changes) {

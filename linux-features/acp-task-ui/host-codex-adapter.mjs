@@ -954,7 +954,17 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       scope: Object.freeze({ projectRoot, checkout: exactCheckout, targetMode }) });
   }
 
-  async function sendMessage({ childId, sessionId, jobId, text, onLocalWrite, verifyCurrentCheckout, assertPromptRouteNotPaused, captureUsageArtifact }) {
+  function retainedCompactAvailable({ childId, sessionId, jobId, runtimeRevision: launchedRevision, text, dispatching = false }) {
+    const session = sessions.get(childId);
+    return Boolean(!shuttingDown && typeof text === "string" && text.trim() === "/compact" &&
+      session && session.sessionId === sessionId && session.jobId === jobId &&
+      session.runtimeRevision === launchedRevision && !session.active &&
+      (!session.turnSettled || dispatching) && !session.cancelIntent && ownedTransports.has(session.transport) &&
+      session.transport.hasExactLiveIdentity?.() === true);
+  }
+
+  async function sendMessage({ childId, sessionId, jobId, text, onLocalWrite, verifyCurrentCheckout,
+    assertPromptRouteNotPaused, captureUsageArtifact, retainedCompactRevision }) {
     const session = sessions.get(childId);
     if (shuttingDown || !session || session.sessionId !== sessionId || session.jobId !== jobId ||
         session.turnSettled || session.cancelIntent) {
@@ -962,8 +972,15 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
     }
     const operation = (async () => {
       try {
-        const proof = await runtimeProof({ fresh: false });
-        if (proof?.runtimeRevision !== session.runtimeRevision) throw new Error("Codex ACP runtime changed before prompt");
+        const retainedCompact = retainedCompactRevision !== undefined;
+        const compactBinding = { childId, sessionId, jobId, runtimeRevision: retainedCompactRevision, text };
+        if (retainedCompact) {
+          if (!retainedCompactAvailable(compactBinding)) throw new Error("The original Codex ACP process is no longer available for compaction");
+          if (!verifiedProof(await verifyRuntime({ fresh: false }))) throw new Error("Codex ACP runtime is unavailable before compaction");
+        } else {
+          const proof = await runtimeProof({ fresh: false });
+          if (proof?.runtimeRevision !== session.runtimeRevision) throw new Error("Codex ACP runtime changed before prompt");
+        }
         const observed = session.core.observe(jobId);
         if (!exactSelected(observed, session.modelConfigId, session.modelId) ||
             !exactSelected(observed, session.effortConfigId, session.promptEffort?.value ?? session.effortId) ||
@@ -987,6 +1004,9 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
           });
         }
         if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
+        if (retainedCompact && (shuttingDown || session.cancelIntent || !ownedTransports.has(session.transport) ||
+          session.transport.hasExactLiveIdentity?.() !== true))
+          throw new Error("The original Codex ACP process is no longer available for compaction");
         session.active = session.core.prompt(jobId, text, { allowSilentCompact: true, expectedEffort: session.promptEffort });
         const terminal = await session.active;
         const originalTerminalJson = JSON.stringify(terminal);
@@ -1257,7 +1277,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       ? ["read-only", "isolated-worktree", "current-branch"] : [],
     preparedInputs: true,
     readOnlyRole: runtimeRole, readinessCheck, discoverModelOptions, resolveTarget,
-    createSession, resumeSession, forkSession, listNativeSessions, sendMessage, setSessionEffort, turnControls, steerMessage, cancelTurn, cancel, shutdown,
+    createSession, resumeSession, forkSession, listNativeSessions, sendMessage, retainedCompactAvailable, setSessionEffort, turnControls, steerMessage, cancelTurn, cancel, shutdown,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);
