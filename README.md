@@ -14,7 +14,7 @@ checkout each can access.
   English | <a href="README.zh-CN.md">简体中文</a> | <a href="README.fa.md">فارسی</a>
 </p>
 
-Build **[Rosterloom v0.1.0-preview.14](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.14)**
+Build **[Rosterloom v0.1.0-preview.16](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.16)**
 for the current source-only preview. It includes explicit ACP access choices,
 refreshed MiniMax and Claude model discovery, updated ACP runtime pins, and
 checks for the packaged Codex CLI and code-mode host. The maintainer build
@@ -57,7 +57,7 @@ Start with Git installed (`sudo apt install git` if needed), then clone the
 preview tag.
 
 ```sh
-git clone --branch v0.1.0-preview.14 --single-branch https://github.com/ashokallu/rosterloom.git
+git clone --branch v0.1.0-preview.16 --single-branch https://github.com/ashokallu/rosterloom.git
 cd rosterloom
 ```
 
