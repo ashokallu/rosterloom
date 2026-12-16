@@ -224,8 +224,18 @@ export function renderAgentConfigTemplate() {
 
 function renderRolePolicy() {
   return `// Project Council policy. Set role limits here for both project and favourite choices.
-// quorum is the minimum eligible selection for a role.
-// width is the candidate limit. parallel-agents is Maximum at once, from 1 through width.
+// quorum: minimum number of selected, eligible seats needed to use a role.
+//   If fewer qualify, the role is below quorum. A quorum of 0 disables only
+//   Architect. Quorum does not let you skip results from seats already started.
+// width: maximum number of ranked eligible seats to consider for a role.
+// parallel-agents: maximum number that can run together. The picker calls this
+//   "Maximum at once". It ranges from 1 through width. Set it at least as high
+//   as quorum if the role needs to meet quorum in one dispatch.
+//
+// Example: quorum 1, width 4, and parallel-agents 2 means at least one seat
+// must qualify, up to four are considered, and up to two run together.
+// Candidates that are not started can serve as standbys.
+//
 // Set workhorse.auto-writes to true to preselect isolated-worktree edits for eligible
 // Workhorse, Planner, Architect, and Critic choices. Explicit read-only choices stay
 // read-only. Use the picker for current-checkout edits and Trusted full host.

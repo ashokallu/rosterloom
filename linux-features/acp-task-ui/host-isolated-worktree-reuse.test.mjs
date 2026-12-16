@@ -137,6 +137,39 @@ test('an idle workhorse refreshes its workspace before a follow-up without creat
   assert.equal((await pending).ok, true);
 });
 
+test('ignored scratch with a nested repository does not block a same-session refresh', async t => {
+  const fx = await createReuseFixture(t);
+  let sends = 0;
+  const nestedGit = (target, ...args) => execFileSync('git', ['-C', path.join(target, 'tmp/nested'),
+    '-c', 'user.name=Nested', '-c', 'user.email=nested@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  fx.sessionHooks.museSend = async ({ target }) => {
+    sends++;
+    if (sends === 1) {
+      await writeFile(path.join(target, '.git/info/exclude'), 'tmp\n');
+      await mkdir(path.join(target, 'tmp/nested'), { recursive: true });
+      nestedGit(target, 'init', '-q');
+      nestedGit(target, 'commit', '--allow-empty', '-qm', 'independent');
+    }
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: 'idle-job',
+      messages: [{ actor: 'agent', messageId: 'scratch-reply-' + sends, text: 'ready' }] };
+  };
+  const first = await fx.invokeNativeSend({ agentKind: 'muse', modelId: fx.museSeat.model, message: 'Do the first assignment' });
+  assert.equal(first.ok, true, first.body.error);
+  const child = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
+  const nestedHead = nestedGit(child.target, 'rev-parse', 'HEAD');
+  await writeFile(path.join(fx.source, 'README.md'), '# Updated fixture\n');
+  fx.git('add', 'README.md');
+  fx.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'advance');
+  const nextHead = fx.git('rev-parse', 'HEAD');
+  const follow = await fx.invokeNativeSend({ childId: first.body.childId, agentKind: 'muse', modelId: fx.museSeat.model,
+    originHead: nextHead, sourceRevision: nextHead, intentId: 'scratch-follow-up',
+    writeScope: { prefixes: ['src/app.js'] }, message: 'Continue on the advanced revision' });
+  assert.equal(follow.ok, true, follow.body.code);
+  assert.equal(sends, 2);
+  assert.equal(await readFile(path.join(child.target, 'README.md'), 'utf8'), '# Updated fixture\n');
+  assert.equal(nestedGit(child.target, 'rev-parse', 'HEAD'), nestedHead);
+});
+
 test('a project revision changing after refresh is reported without sending the follow-up', async t => {
   const fx = await createReuseFixture(t);
   let sends = 0;

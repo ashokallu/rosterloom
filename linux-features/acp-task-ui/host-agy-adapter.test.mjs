@@ -14,6 +14,7 @@ import { AGY_ROLE_ID, agyCredentialHome } from "./host-agy-runtime.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
 import { createAcpChildTaskHost } from "./host-child-task-service.mjs";
 import { createChildTaskStore } from "./child-task-store-v2.mjs";
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const REVISION = "b".repeat(64);
 function createAgyReadOnlyAdapter(options) {
@@ -1977,4 +1978,24 @@ test("AGY sidecar relocated cwd verifier proves relocated session/resume only wi
   } finally {
     await adapter.shutdown();
   }
+});
+
+test('a confined Antigravity session is not prompted after its installed runtime changes', async t => {
+  const calls = [], answered = [];
+  const coreDir = await stagedCore(calls);
+  t.after(() => rm(coreDir, { recursive: true, force: true }));
+  let runtimeRevision = REVISION;
+  const adapter = await createAgyReadOnlyAdapter({ featureDir: '/feature', coreDir,
+    verifyRuntime: async () => ({ ...proof, runtimeRevision }), createLeasedTransport: async () => lease(calls),
+    shutdownRuntime: async () => ({ confirmedEmpty: true }), resolveReadOnlyTarget: async () => '/workspace',
+    runtimeRole: { roleId: AGY_ROLE_ID, runtimeRevision: REVISION } });
+  await adapter.discoverModelOptions();
+  const ready = await adapter.readinessCheck();
+  const session = await adapter.createSession({ childId: 'drift', targetMode: 'read-only', target: '/workspace',
+    onPromptResponse: value => answered.push(value), selection: { modelId: 'gemini-4-argon', effortId: 'high',
+      catalogRevision: ready.catalogRevision, runtimeRevision: REVISION } });
+  assert.equal(adapter.liveHostRuntime('drift'), null, 'a confined session carries no update evidence');
+  await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...session }, {
+    change: changed => { runtimeRevision = changed; }, prompts: () => answered.length });
+  await adapter.shutdown();
 });

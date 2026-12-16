@@ -155,6 +155,47 @@ test("a prior declined approval still holds automatic ACP dispatch", t => {
   assert.equal(f.check(f.source, auto), false, "a prior explicit refusal remains fail-closed");
 });
 
+test("an answered structured choice is not an ACP refusal, but declines, feedback and free text still hold", t => {
+  const auto = { autoApprove: true };
+  // request_user_decision blocking_input: the core asks it as the "decision"
+  // question under an "Input" header, with the caller's options and feedback.
+  const choose = (f, answer, { labels = ["Reuse session", "New session"], afterPlan = false } = {}) => {
+    if (afterPlan) f.publish();
+    f.ask({ itemId: "session-choice", questions: [{ id: "decision", header: "Input", question: "Which session?",
+      isOther: false, isSecret: false, options: labels.concat("Give feedback").map(label => ({ label })) }] });
+    assert.equal(f.check(f.source, auto), false, "the open choice holds dispatch");
+    f.answer(answer);
+    if (!afterPlan) f.publish();
+  };
+  for (const afterPlan of [false, true]) {
+    const f = fixture(t);
+    choose(f, "Reuse session", { afterPlan });
+    assert.equal(f.check(f.source, auto), true, "choosing an offered session keeps automatic approval usable");
+    assert.equal(f.check(), false, "the choice is not approval of the manual ACP plan");
+    f.ask({}, 8); f.answer("Decline", 8);
+    assert.equal(f.check(f.source, auto), false, "a later explicit plan refusal still holds dispatch");
+  }
+  for (const [answer, labels, why] of [
+    ["Give feedback", undefined, "feedback is not a choice"],
+    ["Decline", ["Reuse session", "Decline"], "an offered Decline stays a refusal"],
+    ...["Cancel", "No", "Stop", "Reject", "Do not start", "Don\u2019t start", "No, keep the old one"].map(label =>
+      [label, ["Reuse session", label], "an offered negative choice stays a refusal"]),
+    ["Something else", undefined, "an unoffered answer is malformed"],
+    ["Use the old one", [], "free text is not an offered choice"],
+  ]) {
+    const f = fixture(t);
+    choose(f, answer, { labels });
+    assert.equal(f.check(f.source, auto), false, why);
+  }
+  const multi = fixture(t);
+  multi.ask({ questions: [
+    { id: "decision", header: "Input", options: [{ label: "Reuse session" }] },
+    { id: "other", header: "Question", options: [] },
+  ] });
+  multi.answer("Reuse session"); multi.publish();
+  assert.equal(multi.check(multi.source, auto), false, "a multi-question decision stays fail-closed");
+});
+
 test("automatic approval waits for an unrelated pending question, even across a revised plan", t => {
   const f = fixture(t), auto = { autoApprove: true };
   f.publish();

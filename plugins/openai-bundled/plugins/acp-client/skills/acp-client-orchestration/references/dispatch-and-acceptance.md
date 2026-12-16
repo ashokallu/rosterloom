@@ -8,10 +8,10 @@ pending results and dissent; refusals are not answers. Before the first send, lo
 and publish the [round timetable](orchestrator-contract.md#round-timetable);
 refresh only for material changes. Presentation grants no authority.
 
-Before preparing the exact prompt for each delegated agent, include the
-[reminder acknowledgment packet](reminder-acknowledgment.md#delegated-agents).
-The recipient classifies the reminders for its assignment. Main accounts for
-each recipient's acknowledgment separately.
+Before preparing the exact prompt, Main applies the
+[Desktop reminders](reminder-acknowledgment.md#delegated-agents). Give the agent
+the concrete constraints that affect its assignment. Keep the reminder list
+and acknowledgment in Main's chat.
 
 ## Run Independent Work Concurrently
 

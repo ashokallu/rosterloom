@@ -1796,12 +1796,12 @@ const crypto = require("node:crypto");
 const [receipt, sha256, root] = process.argv.slice(2);
 const hash = crypto.createHash("sha256");
 for (const id of ["structured-user-decisions", "project-codex-skills-only"]) {
-  hash.update(fs.readFileSync(path.join(root, id, "codex-0.177.3.patch")));
+  hash.update(fs.readFileSync(path.join(root, id, "codex-0.178.0-alpha.5.patch")));
 }
 const expected = {
   schemaVersion: 1,
-  tag: "rust-v0.177.3",
-  commit: "58a34cdec07973026e933ce8ee6d436df11d22b9",
+  tag: "rust-v0.178.0-alpha.5",
+  commit: "9776d3c2ab8e0f822058177ea4db70103e76fcd6",
   patchSha256: hash.digest("hex"),
   sha256,
 };

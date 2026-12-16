@@ -1415,6 +1415,52 @@ test('parallel verified checkout launches wait for startup and then coexist', as
   assert.equal(h.constructed(), 2);
 });
 
+test('a launch waiting for a shared checkout peer is refused before any spawn when the wait does not end well', async t => {
+  const shared = checkout('/work/shared');
+  // How the wait ends, the expected refusal, and its explanation.
+  for (const [outcome, reason, message] of [
+    ['timeout', 'concurrency-refused', /overlapping workspace reservation/u],
+    ['revoked', 'selection-changed', null],
+    ['unconfirmed', 'concurrency-refused', /waiting for process cleanup/u],
+  ]) {
+    const h = await selectionHarness(t);
+    const preparing = Promise.withResolvers(), peerGate = Promise.withResolvers();
+    const registry = createTrustedHostActiveRegistry();
+    let waits = 0, peerLease;
+    const launch = (sessionId, selection, extra) => createTrustedHostTransportForSelection({
+      selection, routes: h.routes, sessionId, StdioJsonRpcTransport: h.Transport, workspaceClaim: shared,
+      resolveCurrentSelection: bindTrustedHostCheckoutReservation(() => selection, sessionId, shared.root), ...extra });
+    const peer = launch('peer', h.select('shared-turn'), { cleanupLaunch: async () => {},
+      prepareLaunch: () => { preparing.resolve(); return peerGate.promise; },
+      activeRegistry: { ...registry, reserve: request => {
+        const reserved = registry.reserve(request);
+        peerLease = reserved.lease;
+        return reserved;
+      } } });
+    await preparing.promise;
+    const selection = h.select('shared-turn');
+    const waiting = await launch('waiting', selection, { activeRegistry: { ...registry,
+      waitForCheckoutStartup: (claim, blocking, timeoutMs) => {
+        waits += 1;
+        if (outcome === 'timeout') return registry.waitForCheckoutStartup(claim, blocking, 20);
+        if (outcome === 'revoked') selection.revoke('owner revoked');
+        const ended = registry.waitForCheckoutStartup(claim, blocking, timeoutMs);
+        if (outcome === 'unconfirmed') peerLease.settle({ confirmed: false });
+        else peerGate.reject(Error('fixture peer failed'));
+        return ended;
+      } } });
+    assert.equal(waiting.ok, false, outcome);
+    assert.equal(waiting.reason, reason, outcome);
+    assert.equal(isBeforeTransportRefusal(waiting.startupError), true, outcome);
+    if (message) assert.match(waiting.startupError.message, message, outcome);
+    assert.ok(waits > 0, outcome);
+    assert.equal(registry.list().some(row => row.sessionId === 'waiting'), false, 'a refused launch holds no reservation');
+    peerGate.reject(Error('fixture peer failed'));
+    await peer;
+    assert.equal(h.constructed(), 0, outcome);
+  }
+});
+
 test('selected trusted launches on disjoint workspaces coexist and overlap is refused before any spawn', async t => {
   const h = await selectionHarness(t);
   const registry = createTrustedHostActiveRegistry();

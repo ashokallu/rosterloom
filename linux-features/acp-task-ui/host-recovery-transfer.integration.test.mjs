@@ -13,9 +13,10 @@ import { fileURLToPath } from 'node:url';
 import { assertReusedMountBeforeSpawn } from '../../scripts/acp/stdio-transport.mjs';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { captureRetainedWorktreeStateDigest } from './host-checkout-reuse.mjs';
-import { createAcpChildTaskHost, heldCurrentBranchResumeScopeProven, recoverDispatchScopePublication, replayContactedSendIntent, resumeScopeDispatchProven,
+import { createAcpChildTaskHost, heldCurrentBranchResumeScopeProven, heldIsolatedWorktreeResumeScopeProven,
+  recoverDispatchScopePublication, replayContactedSendIntent, resumeScopeDispatchProven,
   scopeRefusalProven, terminalDispatchAck } from './host-child-task-service.mjs';
-import { declaredFieldDigests, normalizeWriteScope, requestDigest } from './host-release-contracts.mjs';
+import { declaredFieldDigests, normalizeWriteScope, requestDigest, sha256 } from './host-release-contracts.mjs';
 import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 
 import { createChildTransferLedger } from './host-child-transfer-ledger.mjs';
@@ -964,6 +965,182 @@ test('a one-click trusted-host resume reuses the saved access mode and session',
   assert.equal(after.accessMode, 'trusted-full-host', 'a trusted-host session does not silently drop to the sandbox');
   assert.equal(after.binding.sessionId, before.binding.sessionId);
   assert.deepEqual(after.messages, before.messages);
+});
+
+const ROLE_DEFAULT_SCOPE = normalizeWriteScope({ prefixes: ['.'] });
+const ROLE_DEFAULT_SCOPE_DIGEST = sha256(JSON.stringify(ROLE_DEFAULT_SCOPE));
+
+async function failedRoleDefaultTrustedWriter(fx, message) {
+  const prompts = [];
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    return { turnComplete: false, sessionClosed: true, cleanupComplete: false, sessionRetained: false,
+      hostCleanup: { scope: 'owned-process-group', ownedProcessGroupEmpty: true,
+        completeHostScope: false, descendantsOutsideScope: 'not-observed' },
+      messages: [{ actor: 'agent', messageId: `reply-${randomUUID()}`, text: 'partial work before remote failure' }],
+      terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR' } };
+  };
+  const failed = await fx.send({ message, writeScope: null, intentId: null });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.body?.status, 'failed', failed.body?.error ?? failed.body?.code ?? 'no-code');
+  const childId = failed.body.childId;
+  assert.ok(childId);
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+  const operation = await store.readContract({ childId, kind: 'dispatch-operation' });
+  const intent = await ledger.readSendIntent(fx.selection.conversationId, operation.intentId);
+  const binding = await store.readContract({ childId, kind: 'target-binding' });
+  const baseline = JSON.parse((await store.readArtifact({ childId, ...binding.baselineArtifact })).toString('utf8'));
+  return { childId, prompts, store, ledger, operation, intent, binding, baseline };
+}
+
+function promptFreeTrustedResume(fx, childId) {
+  return fx.send({ resumeChildId: childId, message: '', agentKind: undefined, modelId: undefined,
+    effortId: undefined, targetMode: undefined, writeScope: null, councilRole: undefined,
+    phaseId: undefined, sourceRevision: undefined, intentId: null });
+}
+
+test('an admitted role-default trusted writer recovers its held original scope after its first remote error and prompt-free reattach', { timeout: 120_000 }, async t => {
+  const fx = await fixture(t, { trustedHost: true });
+  if (!fx) return;
+  const initialMessage = 'Edit the two renderer files within the admitted scope';
+  const { childId, prompts, store, ledger, operation, intent, binding, baseline } =
+    await failedRoleDefaultTrustedWriter(fx, initialMessage);
+  assert.equal(operation.state, 'held');
+  assert.equal(operation.delivery, 'response-observed');
+  assert.equal(operation.parentTaskId, fx.selection.conversationId);
+  assert.equal(operation.childId, childId);
+  assert.equal(intent.state, 'held');
+  assert.equal(intent.delivery, 'response-observed');
+  assert.equal(intent.contactPossible, true);
+  assert.equal(intent.scopePublicationPending, false);
+  assert.equal(intent.receipt?.ok, false);
+  assert.equal(intent.receipt?.delivery, 'uncertain');
+  assert.equal(intent.targetReceipt.mode, 'isolated-worktree');
+  assert.deepEqual(normalizeWriteScope(intent.targetReceipt.writeScope), ROLE_DEFAULT_SCOPE);
+  assert.deepEqual(normalizeWriteScope(intent.baseline.writeScope), ROLE_DEFAULT_SCOPE);
+  assert.deepEqual(normalizeWriteScope(baseline.writeScope), ROLE_DEFAULT_SCOPE);
+  assert.equal(intent.fieldDigests.writeScope, declaredFieldDigests({ writeScope: ROLE_DEFAULT_SCOPE }).writeScope);
+  assert.equal(binding.scopeDigest, ROLE_DEFAULT_SCOPE_DIGEST);
+  assert.equal(binding.scopeOperation.intentId, operation.intentId);
+  assert.equal(binding.scopeOperation.operationId, operation.operationId);
+  assert.equal(binding.scopeOperation.promptMessageId, operation.promptMessageId);
+  assert.equal(binding.scopeOperation.requestDigest, operation.requestDigest);
+  assert.equal(prompts.length, 1);
+  let promptsDuringResume = 0;
+  fx.sendHooks.deepseek = async () => {
+    promptsDuringResume++;
+    throw new Error('prompt-free reattach called the adapter prompt');
+  };
+  const resumed = await promptFreeTrustedResume(fx, childId);
+  assert.equal(resumed.ok, true, resumed.body?.error ?? resumed.body?.code ?? 'no-code');
+  assert.equal(resumed.body.resumed, true);
+  assert.equal(resumed.body.childId, childId);
+  assert.equal(promptsDuringResume, 0, 'prompt-free reattach sends no prompt');
+  assert.equal(fx.starts.filter(start => start.resumed).length, 1);
+  const followMessage = 'Continue with the first fresh scoped content action';
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true,
+      nextJobId: `next-${randomUUID()}`,
+      messages: [{ actor: 'agent', messageId: `reply-${randomUUID()}`, text: 'continued scoped work' }] };
+  };
+  const continued = await fx.send({ childId, message: followMessage, writeScope: null,
+    intentId: 'recovered-scope-follow-up' });
+  assert.equal(continued.ok, true, continued.body?.error ?? continued.body?.code ?? 'no-code');
+  const rebound = await store.readContract({ childId, kind: 'target-binding' });
+  assert.equal(rebound.scopeDigest, ROLE_DEFAULT_SCOPE_DIGEST);
+  assert.notEqual(rebound.evidenceId, binding.evidenceId, 'reattach republishes the recovered original scope binding');
+  assert.equal(promptsDuringResume, 0);
+  assert.equal(prompts.length, 2, 'the follow-up dispatches exactly one fresh prompt');
+  assert.ok(prompts[0].includes(initialMessage));
+  assert.ok(prompts[1].includes(followMessage));
+  assert.equal(prompts[1].includes(initialMessage), false, 'the failed initial prompt is never replayed');
+  const nextOperation = await store.readContract({ childId, kind: 'dispatch-operation' });
+  assert.equal(nextOperation.state, 'settled');
+  assert.notEqual(nextOperation.intentId, operation.intentId);
+  assert.notEqual(nextOperation.promptMessageId, operation.promptMessageId);
+  const nextIntent = await ledger.readSendIntent(fx.selection.conversationId, nextOperation.intentId);
+  assert.deepEqual(normalizeWriteScope(nextIntent.targetReceipt.writeScope), ROLE_DEFAULT_SCOPE);
+  assert.deepEqual(normalizeWriteScope(nextIntent.baseline.writeScope), ROLE_DEFAULT_SCOPE);
+  const nextBinding = await store.readContract({ childId, kind: 'target-binding' });
+  assert.equal(nextBinding.scopeDigest, ROLE_DEFAULT_SCOPE_DIGEST);
+  assert.equal(nextBinding.scopeOperation.intentId, nextOperation.intentId);
+});
+
+test('a manually reattached role-default writer recovers its held scope from exact prior-epoch custody', { timeout: 120_000 }, async t => {
+  const fx = await fixture(t, { trustedHost: true });
+  if (!fx) return;
+  const initialMessage = 'Edit the scoped files before the remote failure';
+  const { childId, prompts, store, ledger, operation, intent, binding } =
+    await failedRoleDefaultTrustedWriter(fx, initialMessage);
+  fx.missingScopeEvidence.set(childId, 'target-binding');
+  const resumed = await promptFreeTrustedResume(fx, childId);
+  fx.missingScopeEvidence.delete(childId);
+  assert.equal(resumed.ok, true, resumed.body?.error ?? resumed.body?.code ?? 'no-code');
+  assert.equal(resumed.body.resumed, true);
+  assert.equal(resumed.body.childId, childId);
+  assert.equal(prompts.length, 1, 'prompt-free reattach sends no prompt');
+  const beforeFollow = await store.readContract({ childId, kind: 'target-binding' });
+  assert.equal(beforeFollow.evidenceId, binding.evidenceId, 'manual as-is reopen persisted no replacement binding');
+  const child = (await store.read({ childId })).child;
+  const lock = await ledger.readCheckoutOwnership({ parentTaskId: child.parentTaskId,
+    creatorChildId: child.worktree.creatorChildId ?? childId, worktreePath: child.worktree.path });
+  assert.ok((child.worktree.ownerEpoch ?? 1) > binding.ownerEpoch, 'owner epoch advanced past the original binding');
+  assert.equal(lock.ownerEpoch, child.worktree.ownerEpoch);
+  assert.equal(lock.scopeDigest, ROLE_DEFAULT_SCOPE_DIGEST);
+  assert.equal(lock.activeChildId, childId);
+  const followMessage = 'Continue with the first fresh scoped content action';
+  fx.sendHooks.deepseek = async req => {
+    prompts.push(req.text);
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true,
+      nextJobId: `next-${randomUUID()}`,
+      messages: [{ actor: 'agent', messageId: `reply-${randomUUID()}`, text: 'continued scoped work' }] };
+  };
+  const continued = await fx.send({ childId, message: followMessage, writeScope: null,
+    intentId: 'manual-reopened-scope-follow-up' });
+  assert.equal(continued.ok, true, continued.body?.error ?? continued.body?.code ?? 'no-code');
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].includes(followMessage));
+  const nextOperation = await store.readContract({ childId, kind: 'dispatch-operation' });
+  assert.equal(nextOperation.state, 'settled');
+  assert.notEqual(nextOperation.intentId, operation.intentId);
+  const nextIntent = await ledger.readSendIntent(fx.selection.conversationId, nextOperation.intentId);
+  assert.deepEqual(normalizeWriteScope(nextIntent.targetReceipt.writeScope), ROLE_DEFAULT_SCOPE);
+  assert.deepEqual(normalizeWriteScope(intent.baseline.writeScope), ROLE_DEFAULT_SCOPE);
+});
+
+test('held isolated scope recovery refuses tampered target-binding evidence without dispatching', { timeout: 120_000 }, async t => {
+  const fx = await fixture(t, { trustedHost: true });
+  if (!fx) return;
+  const { childId, prompts, store, binding } =
+    await failedRoleDefaultTrustedWriter(fx, 'Edit the scoped files before the remote failure');
+  fx.missingScopeEvidence.set(childId, 'target-binding');
+  const resumed = await promptFreeTrustedResume(fx, childId);
+  fx.missingScopeEvidence.delete(childId);
+  assert.equal(resumed.ok, true, resumed.body?.error ?? resumed.body?.code ?? 'no-code');
+  const child = (await store.read({ childId })).child;
+  const currentEpoch = child.worktree?.ownerEpoch ?? 1;
+  await store.appendEvidence({ childId, kind: 'target-binding', schema: 1,
+    creatorPath: binding.creatorPath, branch: binding.branch, baseHead: binding.baseHead,
+    ownerEpoch: currentEpoch, creatorChildId: binding.creatorChildId,
+    baselineArtifact: binding.baselineArtifact, scopeOperation: binding.scopeOperation,
+    scopeDigest: 'f'.repeat(64) });
+  let promptsAfter = 0;
+  fx.sendHooks.deepseek = async () => {
+    promptsAfter++;
+    throw new Error('a tampered scope binding must refuse before prompt dispatch');
+  };
+  const startsBefore = fx.starts.length;
+  const refused = await fx.send({ childId, message: 'Continue within the original scope',
+    writeScope: null, intentId: 'tampered-binding-follow-up' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.body.code, 'WRITE_SCOPE_UNVERIFIED');
+  assert.equal(refused.body.delivery, 'not-dispatched');
+  assert.equal(refused.body.childId, childId);
+  assert.equal(promptsAfter, 0, 'invalid evidence dispatches no prompt');
+  assert.equal(prompts.length, 1, 'no resume or follow-up prompt was dispatched');
+  assert.equal(fx.starts.length, startsBefore, 'invalid evidence starts no adapter');
 });
 
 test('a one-click trusted-host resume is refused when the current grant drops host access', { timeout: 60_000 }, async t => {
@@ -2461,6 +2638,67 @@ test('held current-branch resume scope proof accepts the exact held shape and re
     { ...intent, receipt: { ...intent.receipt, intentDeliveryUnresolved: true } }, ids), false);
   assert.equal(heldCurrentBranchResumeScopeProven(operation,
     { ...intent, scopePublicationPending: true }, ids), false);
+});
+
+test('held isolated resume scope proof accepts the exact admitted writer shape and refuses uncertainty variants', () => {
+  const scope = normalizeWriteScope({ prefixes: ['.'] });
+  const fieldDigests = declaredFieldDigests({ writeScope: scope });
+  const scopeDigest = sha256(JSON.stringify(scope));
+  const ids = { parentTaskId: 'held-isolated-parent', childId: 'held-isolated-child', scope };
+  const operation = { schema: 1, parentTaskId: ids.parentTaskId, childId: ids.childId,
+    intentId: 'held-isolated-intent', operationId: 'held-isolated-operation',
+    promptMessageId: 'held-isolated-prompt', requestDigest: requestDigest(fieldDigests),
+    state: 'held', delivery: 'response-observed' };
+  const worktree = { path: '/fixture/held-isolated-worktree', branch: 'main', baseHead: 'a'.repeat(40),
+    childId: ids.childId, ownerEpoch: 1 };
+  const targetBinding = { schema: 1, creatorPath: worktree.path, creatorChildId: ids.childId,
+    branch: worktree.branch, baseHead: worktree.baseHead, ownerEpoch: 1,
+    baselineArtifact: { sha256: 'b'.repeat(64), bytes: 10 }, scopeDigest,
+    scopeOperation: { intentId: operation.intentId, operationId: operation.operationId,
+      promptMessageId: operation.promptMessageId, requestDigest: operation.requestDigest } };
+  const intent = { ...operation, fieldDigests, state: 'held', held: true, executable: false,
+    contactPossible: true, scopePublicationPending: false, fenceHold: false,
+    baseline: { writeScope: scope },
+    targetReceipt: { mode: 'isolated-worktree', writeScope: scope, worktree },
+    receipt: { ok: false, childId: ids.childId, intentId: operation.intentId, delivery: 'uncertain' } };
+  const args = { ...ids, targetBinding };
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation, intent, args), true);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation,
+    { ...intent, receipt: { ...intent.receipt, delivery: 'response-observed' } }, args), true);
+  // A recovered reattach may republish the same exact binding at a newer epoch.
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation, intent,
+    { ...args, targetBinding: { ...targetBinding, ownerEpoch: 2 } }), true);
+  // The general settled proof still rejects this held shape.
+  assert.equal(resumeScopeDispatchProven(operation, intent, ids), false);
+  // Negative uncertainty: delivery rank, positive/unresolved receipts, scope or
+  // binding mismatches, pending publication, and epoch reversal all stay unproven.
+  const invoked = { ...operation, delivery: 'invoked-unconfirmed' };
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(invoked, { ...intent, ...invoked }, args), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation,
+    { ...intent, receipt: { ok: true, childId: ids.childId, intentId: operation.intentId, delivery: 'response-observed' } }, args), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation,
+    { ...intent, receipt: { ...intent.receipt, intentDeliveryUnresolved: true } }, args), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation, intent,
+    { ...args, scope: normalizeWriteScope({ prefixes: ['src'] }) }), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation,
+    { ...intent, scopePublicationPending: true }, args), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation,
+    { ...intent, targetReceipt: { ...intent.targetReceipt, mode: 'current-branch' } }, args), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation,
+    { ...intent, targetReceipt: { ...intent.targetReceipt, writeScope: normalizeWriteScope({ prefixes: ['src'] }) } }, args), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation,
+    { ...intent, baseline: { writeScope: normalizeWriteScope({ prefixes: ['src'] }) } }, args), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation, intent,
+    { ...args, targetBinding: { ...targetBinding, scopeDigest: 'f'.repeat(64) } }), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation, intent,
+    { ...args, targetBinding: { ...targetBinding, scopeOperation: { ...targetBinding.scopeOperation, promptMessageId: 'other-prompt' } } }), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation, intent,
+    { ...args, targetBinding: { ...targetBinding, creatorPath: '/fixture/other' } }), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation,
+    { ...intent, targetReceipt: { ...intent.targetReceipt, worktree: { ...worktree, ownerEpoch: 2 } } },
+    { ...args, targetBinding: { ...targetBinding, ownerEpoch: 1 } }), false);
+  assert.equal(heldIsolatedWorktreeResumeScopeProven(operation, intent,
+    { ...args, targetBinding: { ...targetBinding, schema: 2 } }), false);
 });
 
 for (const [route, trustedHost] of [['the trusted owner panel', true], ['the sandboxed native tool', false]]) {

@@ -1,0 +1,131 @@
+// Project ACP council configuration (JSONC: // comments are allowed).
+//
+// CREATING A COUNCIL (installed ChatGPT Community with acp-task-ui)
+// Run this from the project root only when the project has no .codex-council/
+// directory. It refuses to overwrite one, so it is not an update or repair step:
+//   /opt/codex-desktop/resources/cua_node/bin/node \
+//     /opt/codex-desktop/resources/plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-config.mjs \
+//     --init "$PWD"
+// A first successful run also runs codex-desktop-acp council-catalog for the
+// project. Append --no-catalog to skip it. Every agent starts disabled in
+// agents.json, so that first catalog checks no provider. To install agents,
+// enable them and refresh, follow ../setup/ACP-INSTALL.md.
+//
+// HOW TO EDIT
+// 1. Pick the role below, then edit its seats and dispatch limits.
+// 2. Copy exact agent/model/reasoning-effort IDs from model-catalog.jsonc or
+//    the live ACP picker. Labels and guessed IDs are not interchangeable.
+// 3. Run node <council-skill-dir>/scripts/council-config.mjs --check
+//    <project-root>. This validates declarations, not installed agents or live admission.
+// 4. In Codex Desktop, use "Load project council", review every choice,
+//    then Send to grant this turn access. Loading or editing this file alone
+//    grants no access.
+//
+// BASE VS LOCAL
+// config.jsonc contains the tracked project roster. Optional local.jsonc
+// replaces the seats and reuse settings for any role it lists. Both files
+// stay at version 2. Set quorum, width, parallel-agents and auto-writes
+// only in .codex-council/config/role-policy.jsonc (version 1).
+// In that file, quorum is the minimum eligible seats needed, width is how
+// many ranked candidates may be considered, and parallel-agents is how many
+// may run together ("Maximum at once" in the picker).
+//
+// ROLE FIELDS
+// seats: exact agent, model, and reasoning effort choices for the role.
+//   An empty array supplies no project defaults for that role.
+// reuse-from: optional other read-only producer roles allowed to reuse a healthy
+//   session on entry to this role. Only investigator/planner/architect qualify.
+//   Destination ranks still apply; this never changes permissions or allows a
+//   producer to review itself. Omit or use [] to require fresh cross-role sessions.
+//
+// SEAT FIELDS
+// agent: harness ID from the supported list:
+//   agy, claude-code, codex-acp, deepseek,
+//   grok-build, mcode, qwen-code, mimo, muse, opencode, pi, vibe. This identifies the harness, not the model provider.
+// model: exact model ID, including any provider prefix or suffix (for example
+//   openai/gpt-6-astra or opus). Preserve it exactly as the host offers it.
+// reasoning-effort: exact offered effort ID. high, medium, low, none, default,
+//   acp-effort-unavailable and "" are distinct values; null is not valid.
+// rank: positive integer priority; lower wins. Equal ranks use seat order.
+//   Omitted ranks sort last. Ranks express owner preference, not measured health.
+// access: optional { "mode": ..., "target": ... } preference for the picker draft.
+//   Omit it to keep the current choice. Both fields are required when present.
+//   mode: "sandboxed" or "trusted-full-host". Trusted full host runs outside the
+//     sandbox with your desktop account's permissions; it does not grant root.
+//   target: "read-only", "isolated-worktree" or "current-branch". With trusted full
+//     host, "read-only" starts in the project folder with no declared edit target;
+//     it does not stop that process from writing.
+//   It grants nothing. Review the draft before Send. Unsupported settings hold
+//   Send. An automatic load skips trusted full host and current-branch settings;
+//   use Load project council to apply them. If roles give the same agent, model
+//   and effort different access, none is applied. A target of "read-only" also
+//   keeps auto-writes off that seat. Older app versions reject this field.
+//
+// EXAMPLE: role-policy.jsonc with width 4 and parallel-agents 2 considers the best four eligible seats
+// and dispatch the top two. Others are standbys if bounded recovery is needed.
+// Only exact current-turn grants and admitted routes are eligible. No match
+// triggers the documented recovery/fallback workflow, never broader authority.
+//
+// MULTIPLE MODELS AND SESSIONS
+// A harness may have different models or efforts across roles, or distinct
+// pairs within one role. Do not duplicate the same exact tuple within a role.
+// Load project council deduplicates identical tuples across roles and retains
+// distinct pairs. Each dispatched child gets its own session. The orchestrator
+// must name the exact granted pair when more than one exists for a harness.
+// Follow-ups and replacements retain the child's original model and effort.
+// The picker supports up to ten pairs per agent. It rejects a larger project
+// council import without changing the current draft. The host's total remains 64.
+//
+// SAFETY AND DEPENDENCIES
+// These preferences do not authorize provider use, repository writes, commits,
+// builds or installs. Workhorse writes require a separately admitted write route.
+// Independent sessions may run together; dependent phases wait for complete
+// producer results and their required reviews. A reviewer sign-off is not commit
+// authority. Parent fallback and self-review must be reported honestly.
+{
+  "version": 2,
+  "roles": {
+    "investigator": {
+      "reuse-from": [
+        "planner",
+        "architect"
+      ],
+      "seats": []
+    },
+    "planner": {
+      "reuse-from": [
+        "investigator",
+        "architect"
+      ],
+      "seats": []
+    },
+    "critic": {
+      "seats": []
+    },
+    "architect": {
+      "reuse-from": [
+        "investigator",
+        "planner"
+      ],
+      "seats": []
+    },
+    "workhorse": {
+      "seats": []
+    },
+    "code-reviewer": {
+      "seats": []
+    }
+  }
+}
+
+// To fill a role in config.jsonc, replace its empty seats array with a list like
+// this one. Replace every placeholder with an exact value from your catalog.
+// "seats": [
+//   {
+//     "agent": "<agent-id>",
+//     "model": "<model-id>",
+//     "reasoning-effort": "<effort-id>",
+//     "rank": 1,
+//     "access": { "mode": "sandboxed", "target": "read-only" }
+//   }
+// ]

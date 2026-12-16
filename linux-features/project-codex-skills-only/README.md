@@ -24,16 +24,16 @@ The legacy `CODEX_STRUCTURED_USER_DECISIONS_*` candidate/provenance/digest
 variables are shared intentionally. Record the emitted binary SHA-256 and pass
 it to packaging as `CODEX_STRUCTURED_USER_DECISIONS_EXPECTED_SHA256`.
 
-The source is pinned to `rust-v0.177.3`, commit
-`58a34cdec07973026e933ce8ee6d436df11d22b9`. Receipt `patchSha256` hashes the
+The source is pinned to `rust-v0.178.0-alpha.5`, commit
+`9776d3c2ab8e0f822058177ea4db70103e76fcd6`. Receipt `patchSha256` hashes the
 ordered concatenation of the structured-decision patch followed by this
 feature's patch. Old single-patch receipts fail verification. Either feature
 alone stages the same composed CLI and preserves the upstream rollback copy;
 both together stage identical bytes. Update-builder carries both patch inputs
 and the verified candidate even when only this feature is selected.
 
-The current staging pair is signed stable `26.1212.32238` with official CLI
-`0.178.0-alpha.5` and a composed candidate built from `0.177.3`. Both policies share the
+The current staging pair is signed stable `26.1212.42035` with official CLI
+`0.178.0-alpha.5` and a composed candidate built from `0.178.0-alpha.5`. Both policies share the
 real provider-free [native compatibility check](../structured-user-decisions/README.md)
 and exact upstream rollback guard. That check does not establish installed
 skill discovery or rendered user-decision acceptance.

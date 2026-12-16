@@ -71,6 +71,13 @@ test("ACP requires a reminder acknowledgment before task actions", () => {
   assert.match(instructions, /When the owner assigns you as orchestrator, say that you are the orchestrator in the same acknowledgment/);
   assert.match(instructions, /Check the current ACP grant and briefly name the selected council or state that the council is absent or cannot be verified/);
   assert.match(instructions, /State who owns the next action and why\./);
+  assert.match(instructions, /Main alone reads, classifies, and acknowledges the Desktop reminders/);
+  assert.match(acknowledgment, /Do not ask delegates to read, classify, or report Desktop reminders/);
+  assert.doesNotMatch(acknowledgment, /supplies the complete current reminder snapshot/);
+  const dispatch = readFileSync(new URL(base + "references/dispatch-and-acceptance.md", root), "utf8")
+    .replace(/\s+/g, " ");
+  assert.match(dispatch, /Give the agent the concrete constraints that affect its assignment/);
+  assert.doesNotMatch(dispatch, /reminder acknowledgment packet/);
   assert.match(instructions, /orchestration assignment gives product implementation to the Council/);
   assert.match(instructions, /An idle seat, delay, ACP being off, and a verified Workhorse start do not authorize Main to take over/);
 });
@@ -78,11 +85,20 @@ test("ACP requires a reminder acknowledgment before task actions", () => {
 test("the packaged reminder preset matches the host's startup defaults", () => {
   const skill = readFileSync(new URL(base + "SKILL.md", root), "utf8");
   const preset = skill.split("### Load default Desktop reminders\n")[1].split("\n### ")[0];
-  const reminders = Array.from(preset.matchAll(/^  \d+\. (.+(?:\n {5,}\S.*)*)/gm),
-    ([, entry]) => entry.replace(/\n +/g, " "));
-  const hostDefaults = JSON.parse(readFileSync(new URL("linux-features/live-task-list/default-reminders.json", root)));
+  const readList = (section, pinned) =>
+    Array.from(section.matchAll(/^ {0,2}\d+\. (.+(?:\n {3,}\S.*)*)/gm),
+      ([, entry]) => ({ text: entry.replace(/\n +/g, " "), pinned }));
+  const pins = preset.split("The four initial pins are:\n")[1].split("\nThe owner can")[0];
+  const remaining = preset.split("The remaining defaults are:\n")[1].split("\nThe 10–15 minute")[0];
+  const reminders = [...readList(pins, true), ...readList(remaining, false)];
+  const hostDefaults = JSON.parse(readFileSync(new URL("linux-features/live-task-list/default-reminders.json", root)))
+    .map(entry => typeof entry === "string"
+      ? { text: entry, pinned: false }
+      : { text: entry.text, pinned: entry.pinned === true });
   assert.deepEqual(reminders, hostDefaults);
-  assert.match(preset, /a `create` operation per missing/);
+  assert.equal(reminders.filter(entry => entry.pinned).length, 4);
+  assert.ok(reminders.every(entry => Buffer.byteLength(entry.text) <= 512));
+  assert.match(preset, /Use Desktop's default loader for missing entries/);
 });
 
 test("ACP delegation prefers healthy grants and permits native fallback when unavailable", () => {

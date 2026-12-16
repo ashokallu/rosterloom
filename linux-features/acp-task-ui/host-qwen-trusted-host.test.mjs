@@ -1,6 +1,7 @@
 // Provider-free coverage of the Qwen trusted-full-host route. Only the Qwen Max
 // model fixture is used; no provider, credential or installed CLI is contacted.
 import assert from 'node:assert/strict';
+import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -28,6 +29,7 @@ import { createTrustedHostActiveRegistry, createTrustedHostRoutes } from './host
 import {
   createTrustedHostTransportForSelection, registerTrustedHostRuntimeRoute,
 } from './host-trusted-host-launch.mjs';
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, '../../scripts/acp');
@@ -437,6 +439,14 @@ test('an unverifiable profile or a refused launch holds the session without a fa
   });
   assert.equal(refusing.calls.confined, confinedBefore, 'a refused host launch does not start a confined one');
   assert.equal(refusing.calls.host.length, 1);
+
+  // Only the launcher's own proof that nothing started passes through.
+  for (const [startupError, proven] of [[beforeTransportRefusal(Error('fixture overlapping workspace reservation')), true],
+    [Error('unproven lookalike'), false]]) {
+    const unstarted = await readyAdapter(t, { hostFactory: async () => ({ ok: false, reason: 'concurrency-refused', plan: null, startupError }) });
+    await assert.rejects(unstarted.adapter.createSession(request(unstarted, 'unstarted')), error =>
+      (error === startupError) === proven && isBeforeTransportRefusal(error) === proven);
+  }
 });
 
 test('a launch that does not confirm host authority is reaped and refused', async t => {
@@ -878,4 +888,13 @@ test('an installed Qwen upgrade invalidates the old catalog and can be rediscove
   assert.notEqual(after.expectedCliVersion, after.installedCliVersion, 'a version difference does not block discovery');
   await assert.rejects(adapter.createSession({ childId: 'old', projectRoot: PROJECT, targetMode: 'read-only',
     target: '/workspace', selection: selectionFor(before) }), /stale/);
+});
+
+test('a Qwen session is not prompted after its installed runtime changes', async t => {
+  const { adapter, ready, runtime, calls } = await readyAdapter(t);
+  const session = await adapter.createSession({ childId: 'drift', targetMode: 'read-only', target: '/workspace',
+    projectRoot: PROJECT, selection: selectionFor(ready), trustedHost });
+  const verify = runtime.verifyRuntime;
+  await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...session }, { prompts: () => calls.hostPeers[0].prompts ?? 0,
+    change: runtimeRevision => { runtime.verifyRuntime = async () => ({ ...await verify(), runtimeRevision }); } });
 });

@@ -3,6 +3,7 @@
 // exercised with an in-memory ACP peer and, at the end, with a stand-in
 // executable through the real shared launcher.
 import assert from 'node:assert/strict';
+import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -364,6 +365,15 @@ test('a runtime identity that no longer matches the registered route is refused'
     target: '/workspace', projectRoot: PROJECT, selection: drifted.selection,
     trustedHost: { selection: hostSelection() } }), /runtime identity/);
   assert.equal(drifted.calls.host.length, 0, 'the drifted runtime never reached the host launcher');
+});
+
+test('a launch refused before any transport keeps its proof that nothing started', async t => {
+  const startupError = beforeTransportRefusal(Error('fixture overlapping workspace reservation'));
+  const { adapter, selection } = await readyAdapter(t, { hostFactory: async () => ({ ok: false,
+    reason: 'concurrency-refused', plan: null, startupError }) });
+  await assert.rejects(adapter.createSession({ childId: 'unstarted', targetMode: 'read-only', target: '/workspace',
+    projectRoot: PROJECT, selection, trustedHost: { selection: hostSelection() } }),
+  error => error === startupError && isBeforeTransportRefusal(error));
 });
 
 test('a launch that does not confirm host authority is reaped and refused', async t => {

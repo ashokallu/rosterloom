@@ -72,7 +72,16 @@ function observePlanApproval(connection, event, response = false) {
       const approvedBeforePlan = !pending.planItemId && !pending.digest && answers &&
         Object.keys(answers).length === 1 &&
         JSON.stringify(answers.decision?.answers) === '["Approve"]';
-      if (pending.approvalLike && !approvedBeforePlan) turn.explicitRefusal = true;
+      // Picking one of a blocking choice's own options, such as which ACP
+      // session to reuse, answers that question and refuses nothing. Feedback,
+      // free text, an offered negative choice such as "Decline" or "Cancel" and
+      // any other answer stay fail-closed.
+      const picked = answers && Object.keys(answers).length === 1 &&
+        Array.isArray(answers.decision?.answers) && answers.decision.answers.length === 1
+        ? answers.decision.answers[0] : null;
+      const answeredChoice = Array.isArray(pending.choiceLabels) && typeof picked === "string" &&
+        pending.choiceLabels.includes(picked);
+      if (pending.approvalLike && !approvedBeforePlan && !answeredChoice) turn.explicitRefusal = true;
       return;
     }
     if (!turn.plan || turn.plan.itemId !== pending.planItemId || turn.plan.digest !== pending.digest) {
@@ -208,6 +217,17 @@ function observePlanApproval(connection, event, response = false) {
   // carry it cannot be bound to a resolved decision, so it grants nothing.
   const callId = params.itemId;
   const question = Array.isArray(questions) && questions.length === 1 ? questions[0] : null;
+  // request_user_decision blocking_input with options: the core's "decision"
+  // question under an "Input" header, ending in its reserved feedback choice.
+  const choiceLabels = question?.id === "decision" && question.header === "Input" &&
+    question.isOther !== true && question.isSecret !== true && Array.isArray(question.options) &&
+    question.options.length > 1 && question.options.every(option => typeof option?.label === "string") &&
+    question.options[question.options.length - 1].label === "Give feedback"
+    ? question.options.slice(0, -1).map(option => option.label)
+      // A label that opens with a refusal answers "no", whatever follows it.
+      .filter(label => label !== "Give feedback" &&
+        !/^(?:abort|cancel|decline|deny|dismiss|do not|don['\u2019]?t|hold|neither|never|no|none|nope|not|pause|quit|refuse|reject|skip|stop|wait)\b/iu.test(label.trim()))
+    : null;
   const approvalRequest = !!turn.plan && id(callId) && question?.id === "decision" &&
     question.header === "Approval" && question.isOther !== true && question.isSecret !== true &&
     JSON.stringify(question.options?.map(option => option.label)) === '["Approve","Decline","Give feedback"]';
@@ -215,7 +235,7 @@ function observePlanApproval(connection, event, response = false) {
   // Any unresolved user question holds an automatic send. Only the exact
   // structured approval shape can establish a decision for this plan.
   const pending = { threadId: params.threadId, turn, callId, requestId: event.id, inputFingerprint,
-    digest: turn.plan?.digest, planItemId: turn.plan?.itemId, approvalRequest,
+    digest: turn.plan?.digest, planItemId: turn.plan?.itemId, approvalRequest, choiceLabels,
     approvalLike: Array.isArray(questions) && questions.some(item => item?.id === "decision" || item?.header === "Approval") };
   turn.pending = pending; state.requests.set(event.id, pending);
 }

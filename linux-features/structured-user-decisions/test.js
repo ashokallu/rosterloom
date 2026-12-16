@@ -13,8 +13,8 @@ const {
 
 const featureDir = __dirname;
 const repoDir = path.resolve(featureDir, "../..");
-const patchPath = path.join(featureDir, "codex-0.177.3.patch");
-const candidateVersion = "codex-cli 0.177.3";
+const patchPath = path.join(featureDir, "codex-0.178.0-alpha.5.patch");
+const candidateVersion = "codex-cli 0.178.0-alpha.5";
 const upstreamVersion = "codex-cli 0.178.0-alpha.5";
 
 function run(command, args, options = {}) {
@@ -32,12 +32,12 @@ function writeSourceProvenance(binaryPath) {
     path.join(path.dirname(binaryPath), "source-provenance.json"),
     `${JSON.stringify({
       schemaVersion: 1,
-      tag: "rust-v0.177.3",
-      commit: "58a34cdec07973026e933ce8ee6d436df11d22b9",
+      tag: "rust-v0.178.0-alpha.5",
+      commit: "9776d3c2ab8e0f822058177ea4db70103e76fcd6",
       patchSha256: require("node:crypto")
         .createHash("sha256")
         .update(fs.readFileSync(patchPath))
-        .update(fs.readFileSync(path.join(featureDir, "../project-codex-skills-only/codex-0.177.3.patch")))
+        .update(fs.readFileSync(path.join(featureDir, "../project-codex-skills-only/codex-0.178.0-alpha.5.patch")))
         .digest("hex"),
       sha256,
     })}\n`,
@@ -82,8 +82,8 @@ test("source build is pinned and staging never invokes Cargo", () => {
   const build = fs.readFileSync(path.join(featureDir, "build-source.sh"), "utf8");
   const stage = fs.readFileSync(path.join(featureDir, "stage.sh"), "utf8");
   const patch = fs.readFileSync(patchPath, "utf8");
-  assert.match(build, /rust-v0\.177\.3/);
-  assert.match(build, /58a34cdec07973026e933ce8ee6d436df11d22b9/);
+  assert.match(build, /rust-v0\.178\.0-alpha\.5/);
+  assert.match(build, /9776d3c2ab8e0f822058177ea4db70103e76fcd6/);
   assert.equal(fs.readFileSync(path.join(featureDir, "rust-toolchain-version"), "utf8").trim(), "1.99.1");
   assert.match(build, /rustc \$required_rust/);
   assert.match(build, /git -C "\$source_dir" apply --check/);
@@ -123,7 +123,7 @@ test("native launch gate rejects a CLI that advertises flags but cannot start De
     const binary = path.join(root, "codex");
     fs.writeFileSync(binary, `#!/bin/sh
 case " $* " in
-  *" --version "*) printf '%s\\n' 'codex-cli 0.177.3';;
+  *" --version "*) printf '%s\\n' 'codex-cli 0.178.0-alpha.5';;
   *" --help "*) printf '%s\\n' '--startup-oauth --startup-sign-out';;
   *" --print-startup-config "*)
     case "$*" in *'"version":"${desktopVersion}"'*) ;; *) exit 65;; esac
@@ -131,7 +131,7 @@ case " $* " in
       printf '%s\\n' '{"error":{"code":-32603,"message":"invalid configuration"}}'
       exit 78
     fi
-    printf '%s\\n' '{"appServerVersion":"0.177.3","configRequirements":{"requirements":null}}';;
+    printf '%s\\n' '{"appServerVersion":"0.178.0-alpha.5","configRequirements":{"requirements":null}}';;
   *) exit 64;;
 esac
 `, { mode: 0o755 });
@@ -201,8 +201,8 @@ test(`composed staging preserves upstream and provenance: ${stageIds.join(",")}`
     assert.equal(fs.statSync(path.join(stateDir, "source-provenance.json")).mode & 0o777, 0o600);
     const provenance = JSON.parse(fs.readFileSync(path.join(stateDir, "source-provenance.json"), "utf8"));
     assert.equal(provenance.schemaVersion, 1);
-    assert.equal(provenance.tag, "rust-v0.177.3");
-    assert.equal(provenance.commit, "58a34cdec07973026e933ce8ee6d436df11d22b9");
+    assert.equal(provenance.tag, "rust-v0.178.0-alpha.5");
+    assert.equal(provenance.commit, "9776d3c2ab8e0f822058177ea4db70103e76fcd6");
     assert.match(provenance.patchSha256, /^[0-9a-f]{64}$/);
     assert.match(provenance.sha256, /^[0-9a-f]{64}$/);
     assert.equal(fs.readdirSync(path.join(installDir, "resources")).some((name) => name.includes(".tmp.")), false);
@@ -256,7 +256,7 @@ test("stage rejects a forged self-consistent receipt before executing the candid
     fs.mkdirSync(path.dirname(forged), { recursive: true });
     fs.writeFileSync(
       forged,
-      `#!/usr/bin/env bash\nprintf x >${JSON.stringify(executed)}\nprintf '%s\\n' 'codex-cli 0.177.3'\n`,
+      `#!/usr/bin/env bash\nprintf x >${JSON.stringify(executed)}\nprintf '%s\\n' 'codex-cli 0.178.0-alpha.5'\n`,
       { mode: 0o755 },
     );
     writeSourceProvenance(forged);
@@ -292,7 +292,7 @@ test("stage executes and installs the same digest-bound immutable copy", () => {
     fs.mkdirSync(path.dirname(source), { recursive: true });
     fs.writeFileSync(
       source,
-      `#!/usr/bin/env bash\nif [ "\${1:-}" = "--version" ]; then printf '%s\\n' changed >${JSON.stringify(source)}; chmod 0755 ${JSON.stringify(source)}; printf '%s\\n' 'codex-cli 0.177.3'; fi\n`,
+      `#!/usr/bin/env bash\nif [ "\${1:-}" = "--version" ]; then printf '%s\\n' changed >${JSON.stringify(source)}; chmod 0755 ${JSON.stringify(source)}; printf '%s\\n' 'codex-cli 0.178.0-alpha.5'; fi\n`,
       { mode: 0o755 },
     );
     writeSourceProvenance(source);
@@ -317,23 +317,23 @@ test("stage executes and installs the same digest-bound immutable copy", () => {
 test("tracked patch applies to the exact clean source when supplied", { skip: !process.env.CODEX_STRUCTURED_USER_DECISIONS_TEST_SOURCE }, () => {
   assert.equal(fs.existsSync(patchPath), true);
   const source = process.env.CODEX_STRUCTURED_USER_DECISIONS_TEST_SOURCE;
-  assert.equal(run("git", ["-C", source, "rev-parse", "HEAD"]).stdout.trim(), "58a34cdec07973026e933ce8ee6d436df11d22b9");
+  assert.equal(run("git", ["-C", source, "rev-parse", "HEAD"]).stdout.trim(), "9776d3c2ab8e0f822058177ea4db70103e76fcd6");
   const result = run("git", ["-C", source, "apply", "--check", patchPath]);
   assert.equal(result.status, 0, result.stderr);
 });
 
 for (const [name,fixtureUpstreamVersion,fixtureCandidateVersion] of [
-  ["superseded patch upstream", "codex-cli 0.160.0", "codex-cli 0.177.3"],
-  ["superseded upstream", "codex-cli 0.159.2", "codex-cli 0.177.3"],
-  ["prior signed stable upstream", "codex-cli 0.159.0-alpha.12.1", "codex-cli 0.177.3"],
-  ["superseded signed stable upstream", "codex-cli 0.162.0-alpha.2", "codex-cli 0.177.3"],
-  ["previous signed stable upstream", "codex-cli 0.162.0-alpha.17.2", "codex-cli 0.177.3"],
-  ["superseded 26.1013 upstream", "codex-cli 0.163.0-alpha.10.2", "codex-cli 0.177.3"],
-  ["superseded 26.1016 upstream", "codex-cli 0.163.0-alpha.11", "codex-cli 0.177.3"],
-  ["superseded 26.1021 upstream", "codex-cli 0.164.0-alpha.11.1", "codex-cli 0.177.3"],
-  ["previous signed upstream", "codex-cli 0.166.0-alpha.6", "codex-cli 0.177.3"],
-  ["superseded 26.1204 upstream", "codex-cli 0.176.0-alpha.10", "codex-cli 0.177.3"],
-  ["superseded 26.1209.21633 upstream", "codex-cli 0.177.0-alpha.2.1", "codex-cli 0.177.3"],
+  ["superseded patch upstream", "codex-cli 0.160.0", "codex-cli 0.178.0-alpha.5"],
+  ["superseded upstream", "codex-cli 0.159.2", "codex-cli 0.178.0-alpha.5"],
+  ["prior signed stable upstream", "codex-cli 0.159.0-alpha.12.1", "codex-cli 0.178.0-alpha.5"],
+  ["superseded signed stable upstream", "codex-cli 0.162.0-alpha.2", "codex-cli 0.178.0-alpha.5"],
+  ["previous signed stable upstream", "codex-cli 0.162.0-alpha.17.2", "codex-cli 0.178.0-alpha.5"],
+  ["superseded 26.1013 upstream", "codex-cli 0.163.0-alpha.10.2", "codex-cli 0.178.0-alpha.5"],
+  ["superseded 26.1016 upstream", "codex-cli 0.163.0-alpha.11", "codex-cli 0.178.0-alpha.5"],
+  ["superseded 26.1021 upstream", "codex-cli 0.164.0-alpha.11.1", "codex-cli 0.178.0-alpha.5"],
+  ["previous signed upstream", "codex-cli 0.166.0-alpha.6", "codex-cli 0.178.0-alpha.5"],
+  ["superseded 26.1204 upstream", "codex-cli 0.176.0-alpha.10", "codex-cli 0.178.0-alpha.5"],
+  ["superseded 26.1209.21633 upstream", "codex-cli 0.177.0-alpha.2.1", "codex-cli 0.178.0-alpha.5"],
   ["superseded signed upstream", "codex-cli 0.167.0-alpha.4.1", candidateVersion],
   ["previous candidate", upstreamVersion, "codex-cli 0.166.0-alpha.6"],
   ["previous composed CLI", upstreamVersion, "codex-cli 0.171.0"],

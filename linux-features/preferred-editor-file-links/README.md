@@ -60,7 +60,9 @@ between external and side-panel opening. The anchor was re-verified with the
 feature tests and the official-bundle feature audit. Signed official Linux
 `26.1212.32238` emits the preview predicate as a direct module-member call and
 inlines the modified-click primary-target fallback as an async function; the
-anchor matches that form and was re-verified with the same checks.
+anchor matches that form and was re-verified with the same checks. It also
+matches and patches the renderer in the signed `amd64` package `26.1212.42035`.
+That check covered the packaged source, not a feature build or Desktop use.
 
 ```sh
 node --test linux-features/preferred-editor-file-links/test.js

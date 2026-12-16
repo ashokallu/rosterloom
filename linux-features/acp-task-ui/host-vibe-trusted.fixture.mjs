@@ -182,7 +182,11 @@ export async function trustedFixture(t, options = {}) {
       const granted = trustedHost?.selection?.snapshot?.();
       if (granted?.accessMode !== 'trusted-full-host') return { ok: false, reason: 'VIBE_TRUSTED_SELECTION_MISSING' };
       recorder.lastGrant = granted;
-      if (options.launchResult) return structuredClone(options.launchResult);
+      if (options.launchResult) {
+        // Cloning would strip the local proof a refused launch carries.
+        const { startupError, ...result } = options.launchResult;
+        return { ...structuredClone(result), ...(startupError ? { startupError } : {}) };
+      }
       const transport = fakeVibeAgent({ recorder, identity: options.sessionIdentity ?? IDENTITY,
         permission: options.permission === true, managedTool: options.managedTool ?? null, reap: 'group' });
       return { ok: true, transport, hostAccess: options.hostAccess ?? FULL_HOST };

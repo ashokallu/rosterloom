@@ -504,7 +504,27 @@ export async function startProjectTools({ workspace, writable = false, gitPlaceh
     // not a route.
     if (memory === null) throw Error('ACP_PROJECT_TOOLS_TARGET_INVALID');
   }
-  else if (!workspace || (writable && !gitPlaceholder)) throw Error('ACP_PROJECT_TOOLS_TARGET_INVALID');
+  else if (!workspace) throw Error('ACP_PROJECT_TOOLS_TARGET_INVALID');
+  else if (writable && !gitPlaceholder) {
+    // Scoped project folders are plain writable directories with no .git
+    // entry to protect. A Git workspace still requires its read-only
+    // placeholder so the sandbox cannot rewrite repository metadata.
+    if (typeof workspace !== 'string') throw Error('ACP_PROJECT_TOOLS_TARGET_INVALID');
+    const assertNoGitEntry = () => {
+      let gitEntry = null;
+      try { gitEntry = fs.lstatSync(path.join(workspace, '.git')); }
+      catch (error) {
+        if (error?.code === 'ENOTDIR') throw Error('ACP_PROJECT_TOOLS_TARGET_INVALID');
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      if (gitEntry !== null) throw Error('ACP_PROJECT_TOOLS_TARGET_INVALID');
+    };
+    assertNoGitEntry();
+    // An entry created after startup would be writable, so every later target
+    // check looks again.
+    const assertHostTarget = assertTarget;
+    assertTarget = () => { assertHostTarget(); assertNoGitEntry(); };
+  }
   // The host's own view of the workspace directory. The browser binds its
   // pin to this identity, so a directory that replaced the workspace between
   // this check and the browser's pin is refused instead of read.

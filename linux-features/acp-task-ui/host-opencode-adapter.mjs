@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { createCatalogLease, catalogSelectionRefused, markDrainedResumeRefusal } from './host-catalog-lease.mjs';
+import { createCatalogLease, catalogSelectionRefused, isBeforeTransportRefusal, markDrainedResumeRefusal } from './host-catalog-lease.mjs';
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // The tested OpenCode CLI this read-only route was verified against. The
@@ -587,6 +587,8 @@ export async function createOpenCodeReadOnlyAdapter(options = {}) {
       if (launched?.ok !== true || launched.confined === true || launched.hostAccess?.runHostCommands !== true ||
           launched.hostAccess?.readHost !== true || launched.hostAccess?.writeHost !== true ||
           typeof launched.transport?.reap !== 'function') {
+        if (launched?.transport == null && isBeforeTransportRefusal(launched?.startupError))
+          throw launched.startupError;
         try { await launched?.transport?.reap?.({ allowEscalated: true }); } catch {}
         throw Error(`OpenCode trusted-host launch refused: ${launched?.reason ?? 'host access unconfirmed'}`);
       }
@@ -715,6 +717,7 @@ export async function createOpenCodeReadOnlyAdapter(options = {}) {
       const usageArtifact = opencodeUsageLocator({ hostMode, usageHome: instance?.usageHome,
         ownerHome, sessionId: job.sessionId });
       sessions.set(childId, { core, instance, jobId: job.jobId, sessionId: job.sessionId,
+        runtimeRevision: selection.runtimeRevision,
         assignment: instance.sessionAssignment ?? null, assignmentHolder: instance.assignmentHolder ?? null,
         currentCheckoutProof: currentCheckout ? checkoutWriterProof : null,
         updates, outputLimit: typeof onOutputChunk === "function" ? 16 * 1024 * 1024 : MAX_OUTPUT_BYTES, active: null, turnSettled: null, cancelIntent: false,
@@ -762,7 +765,8 @@ export async function createOpenCodeReadOnlyAdapter(options = {}) {
         // The session just opened on a fresh proof; reuse the runtime's short
         // positive-proof window instead of re-verifying before every prompt.
         // The host process was already pinned and verified when it started.
-        // Re-probing a sandbox here adds startup work to every later prompt.
+        // Re-probing a sandbox here adds startup work to every later prompt. The
+        // host service compares the installed runtime before it dispatches one.
         const proof = session.hostMode ? null : await verifyRuntime();
         if (session.cancelIntent) {
           const closed = await closeSession(session);
@@ -770,8 +774,8 @@ export async function createOpenCodeReadOnlyAdapter(options = {}) {
           return { turnComplete: false, sessionClosed: true, cleanupComplete: closed.cleanupComplete,
             cancelled: closed.released && closed.cleanupComplete, messages: [], ...(closed.hostCleanup ? { hostCleanup: closed.hostCleanup } : {}) };
         }
-        if (!session.hostMode && (!admitted(proof) || proof.runtimeRevision !== role.runtimeRevision))
-          throw new Error(proof.runtimeRevision !== role.runtimeRevision
+        if (!session.hostMode && (!admitted(proof) || proof.runtimeRevision !== session.runtimeRevision))
+          throw new Error(proof?.runtimeRevision !== session.runtimeRevision
             ? "OpenCode runtime revision changed before prompt" : reason(proof));
         if (session.hostMode) session.assertTargetCurrent();
         else if (session.writing) {
@@ -1029,6 +1033,12 @@ export async function createOpenCodeReadOnlyAdapter(options = {}) {
   return Object.freeze({ kind: "opencode", label: "OpenCode", resumeNeedsSessionHome: true, toolNetworkIsolation: true,
     trustedHost: hostCapable, trustedHostTargetModes: hostCapable ? HOST_TARGET_MODES : [], readOnlyRole: role, observeTools,
     readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession, sendMessage, cancel, shutdown,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.runtimeRevision,
+        installed: (await verifyRuntime())?.runtimeRevision ?? null } : null;
+    },
     hasLiveChild: (childId) => sessions.has(childId),
     ...(providerCatalog ?? {}) });
 }
@@ -1580,5 +1590,6 @@ export async function createOpenCodeMultiReadOnlyAdapter({ featureDir, routes, c
     trustedHost: hostCapable, trustedHostTargetModes: hostCapable ? HOST_TARGET_MODES : [], readOnlyRole, readinessCheck, discoverModelOptions, providerOptions,
     resolveTarget: async (request) => byModel.get(exact[0].modelId).resolveTarget(request),
     createSession, resumeSession, sendMessage, cancel, shutdown,
+    sessionRuntime: async childId => byChild.has(childId) ? byChild.get(childId).sessionRuntime(childId) : null,
     hasLiveChild: childId => byChild.has(childId) });
 }

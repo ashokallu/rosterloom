@@ -529,5 +529,6 @@ export async function createOpenCodeExtendedMultiReadOnlyAdapter({ featureDir,
         return { target: checkoutWriterProof.checkoutPath };
       if (!["read-only", "isolated-worktree"].includes(targetMode)) throw new Error("OpenCode current-branch writes are not available");
       return { target: "/workspace" };
-    }, createSession, resumeSession, sendMessage, cancel, shutdown });
+    }, createSession, resumeSession, sendMessage, cancel, shutdown,
+    sessionRuntime: async childId => byChild.has(childId) ? byChild.get(childId).sessionRuntime(childId) : null });
 }

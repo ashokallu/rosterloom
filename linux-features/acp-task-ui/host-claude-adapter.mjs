@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { validAcpMemoryToolArgs } from "./host-memory-access.mjs";
 import { claudeUsageLimitNotice } from "./host-recovery-policy.mjs";
 import { TESTED_ACP_VERSIONS } from "./host-system-runtime.mjs";
+import { launchedRuntime, liveRuntimeCurrent, liveRuntimeHooks } from "./host-trusted-host-access.mjs";
 
 const { adapter: EXPECTED_ADAPTER_VERSION, cli: EXPECTED_CLI_VERSION } = TESTED_ACP_VERSIONS['claude-code'];
 const MAX_OUTPUT_BYTES = 64 * 1024;
@@ -448,6 +449,7 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
       runtimeIdentityVerified: proof?.runtimeIdentityVerified === true,
       confinementVerified: proof?.confinementVerified === true,
       runtimeRevision: proof?.runtimeRevision ?? null,
+      updateIdentity: proof?.updateIdentity ?? null,
       catalogRevision: proof?.catalogRevision ?? null,
       modelOptions: proof?.modelOptions ?? [],
       availableModelCatalog: proof?.availableModelCatalog ?? [],
@@ -741,6 +743,8 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
         steerQualified: honorsSteeringIdleRefusal(bound.boundVersion(proof)),
         interruptQualified: INTERRUPT_QUALIFIED_VERSIONS.has(bound.boundVersion(proof)),
         accessMode: hostAccess ? TRUSTED_HOST_ACCESS_MODE : null,
+        // What this process was started from; never rewritten while it lives.
+        launchedRuntime: launchedRuntime(proof, trustedHost),
         assertTargetCurrent: hostAccess ? assertTargetCurrent : null,
         currentCheckoutProof: targetMode === 'current-branch' ? checkoutWriterProof : null,
         updates, outputLimit: typeof onOutputChunk === "function" ? 16 * 1024 * 1024 : MAX_OUTPUT_BYTES, active: null, turnSettled: null, idleCancel: null,
@@ -844,7 +848,7 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
       messages: [] };
   }
 
-  async function runMessage({ childId, sessionId, jobId, text, onLocalWrite, verifyCurrentCheckout, assertPromptRouteNotPaused, captureUsageArtifact }) {
+  async function runMessage({ childId, sessionId, jobId, text, onLocalWrite, verifyCurrentCheckout, assertPromptRouteNotPaused, captureUsageArtifact, verifyRuntimeUpdate = null }) {
     const session = sessions.get(childId);
     if (!session || session.sessionId !== sessionId || session.jobId !== jobId || session.active !== null) {
       throw new Error("Claude ACP session is not the exact live child job");
@@ -856,6 +860,8 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     const runtime = await verifyRuntime();
     if (session.cancelIntent) return await releaseBeforePrompt(session, childId, jobId);
     if (!exactVersionProof(runtime)) throw new Error(failureReason(runtime));
+    if (!await liveRuntimeCurrent(session.launchedRuntime, runtime, verifyRuntimeUpdate))
+      throw new Error("Claude Code runtime changed before prompt");
     if (session.completedTurns > 0 && (session.usageUsd === null || session.usageUsd > 100)) {
       throw new Error("Claude ACP reported no USD cost or crossed the USD 100 post-request stop threshold");
     }
@@ -1305,5 +1311,10 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     cancelTurn,
     liveUsage,
     cancel, shutdown,
+    ...liveRuntimeHooks({ liveSession: childId => shuttingDown ? null : sessions.get(childId),
+      observe: async () => {
+        const runtime = await verifyRuntime();
+        return exactVersionProof(runtime) ? runtime : null;
+      } }),
   });
 }

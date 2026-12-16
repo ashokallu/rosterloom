@@ -76,6 +76,35 @@ test('the real host MCP wrapper preserves a Codex session after a pre-write auth
     transport = null;
   });
 
+test('trusted host MCP starts for a writable project folder without a Git entry',
+  { timeout: 30_000 }, async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'host-mcp-project-folder-'));
+    const workspace = path.join(root, 'project', '.agents');
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.writeFile(path.join(workspace, 'notes.md'), 'original\n');
+    const inner = new FixtureTransport();
+    let transport, project;
+    t.after(async () => {
+      await project?.close().catch(() => {});
+      if (transport && !inner.reaped) await transport.reap().catch(() => {});
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    transport = await attachTrustedHostMcp(inner, {
+      featureDir, coreDir, projectRoot: workspace,
+      workspaceClaim: { root: workspace, targetMode: 'current-branch' },
+      childId: 'plain-folder-fixture', route: 'codex-acp',
+      env: { HOME: root, XDG_CONFIG_HOME: path.join(root, 'config') },
+    });
+    transport.send({ id: 1, method: 'session/new', params: { mcpServers: [] } });
+    project = await connect(inner.frames[0].params.mcpServers[0]);
+    assert.ok((await project.listTools()).tools.some(tool => tool.name === 'shell'));
+    await assert.rejects(fs.access(path.join(workspace, '.git')), error => error?.code === 'ENOENT');
+    await project.close(); project = null;
+    assert.equal((await transport.reap()).status, 'CONFIRMED_EMPTY');
+    assert.equal(inner.reaped, true);
+    transport = null;
+  });
+
 test('trusted host delivers selected diagnostics and owner MCP only during a prompt lease',
   { timeout: 30_000 }, async t => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'host-mcp-test-'));

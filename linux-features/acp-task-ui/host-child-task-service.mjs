@@ -29,7 +29,7 @@ import { createHostDiagnostics, DIAGNOSTIC_OPERATIONS } from './host-diagnostics
 import { createLocalHostDiagnosticsBroker } from './host-diagnostics-broker.mjs';
 import { bindTrustedHostCheckoutReservation, createTrustedHostRoutes, createTrustedHostSelection,
   describeEffectiveAccess, trustedWorkspaceIdentity, assertTrustedWorkspaceIdentity, TRUSTED_HOST_LAUNCH_HOLD,
-  TRUSTED_HOST_LAUNCH_READY, isTrustedHostRuntimeUpdate, isTrustedHostSuccessor, succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
+  TRUSTED_HOST_LAUNCH_READY, evaluateRuntimeUpdate, normalizeRuntimeUpdateIdentity, isTrustedHostRuntimeUpdate, isTrustedHostSuccessor, succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
 import { inspectPlainCheckout } from "./host-current-checkout-target.mjs";
 import { assertAssignedFolderRoute, assignedFolderMountArgs, verifyAssignedFolderForLaunch,
   validateAssignedFolder, writableWorkspaceProof } from './host-assigned-folder.mjs';
@@ -50,7 +50,7 @@ import { createIsolatedWorktree, removeCreatedIsolatedWorktree,
   createScopedIsolatedWorktree, verifyRecordedScopedIsolatedWorktree,
   inspectIsolatedWorktreeFreshness, scopedCustodyFields, backUpIsolatedWorktreeForRepair,
   verifyIsolatedRepairBackup, reconcileIsolatedRefresh } from "./host-isolated-worktree.mjs";
-import { captureRetainedWorktreeStateDigest, inspectMainCheckoutReviewSnapshot, createReviewWindowTracker,
+import { captureRetainedWorktreeStateDigest, captureWorkspaceRefreshStateDigest, workspaceRefreshStateMatches, inspectMainCheckoutReviewSnapshot, createReviewWindowTracker,
   createCheckoutReuseInspector, durableReleaseRecorded, releaseRecoveryFor,
   RETAINED_SCOPE_MISMATCH } from "./host-checkout-reuse.mjs";
 import { createPromptResponseBinding, WIRE_STOP_REASONS } from "./host-current-checkout-response-binding.mjs";
@@ -1345,6 +1345,64 @@ export function heldCurrentBranchResumeScopeProven(operation, intent, { parentTa
       intent.fieldDigests.writeScope;
 }
 
+// Prompt-free isolated-worktree resume only: the first admitted operation of a
+// published writer can be held at response-observed after an observed remote
+// failure before it ever settled. This proves that exact holding operation,
+// its failed receipt and the original target binding it was admitted under;
+// it never replays the prompt, infers a scope or accepts a wider target.
+export function heldIsolatedWorktreeResumeScopeProven(operation, intent, { parentTaskId, childId, scope, targetBinding }) {
+  const contract = readVersionedRecord('dispatch-operation', operation);
+  const bindingContract = readVersionedRecord('target-binding', targetBinding);
+  let normalized;
+  try { normalized = normalizeWriteScope(scope); } catch { return false; }
+  if (!operation || !intent || !targetBinding || !scope || !contract.ok || contract.reason !== undefined ||
+      !bindingContract.ok || bindingContract.reason !== undefined || !bindingContract.executable ||
+      operation.tombstone === true || operation.state !== 'held' || operation.delivery !== 'response-observed' ||
+      operation.parentTaskId !== parentTaskId || operation.childId !== childId ||
+      typeof operation.promptMessageId !== 'string' || operation.promptMessageId.length === 0 ||
+      typeof targetBinding.creatorChildId !== 'string' || targetBinding.creatorChildId.length === 0 ||
+      targetBinding.scopeDigest !== sha256(JSON.stringify(normalized)) ||
+      !targetBinding.baselineArtifact || typeof targetBinding.baselineArtifact.sha256 !== 'string' ||
+      !/^[a-f0-9]{64}$/u.test(targetBinding.baselineArtifact.sha256) ||
+      !Number.isSafeInteger(targetBinding.baselineArtifact.bytes) || targetBinding.baselineArtifact.bytes < 0 ||
+      !targetBinding.scopeOperation || Object.keys(targetBinding.scopeOperation).length !== 4 ||
+      !scopeOperationMatches(targetBinding.scopeOperation, scopeOperationReference(operation))) return false;
+  if (intent.childId !== childId || intent.intentId !== operation.intentId ||
+      intent.operationId !== operation.operationId || intent.requestDigest !== operation.requestDigest ||
+      intent.promptMessageId !== operation.promptMessageId ||
+      (intent.inputsDigest ?? null) !== (operation.inputsDigest ?? null) ||
+      intent.state !== 'held' || intent.held !== true || intent.executable !== false ||
+      intent.delivery !== operation.delivery || intent.noTransportRefusal === true ||
+      intent.contactPossible !== true || intent.fenceHold === true ||
+      intent.scopePublicationPending !== false ||
+      !intent.fieldDigests || requestDigest(intent.fieldDigests) !== intent.requestDigest ||
+      intent.fieldDigests.writeScope !== declaredFieldDigests({ writeScope: normalized }).writeScope) return false;
+  const receipt = intent.receipt;
+  if (!receipt || receipt.ok !== false || !['uncertain', 'response-observed'].includes(receipt.delivery) ||
+      receipt.childId !== childId || receipt.intentId !== intent.intentId ||
+      receipt.intentDeliveryUnresolved === true ||
+      (receipt.promptMessageId != null && receipt.promptMessageId !== operation.promptMessageId)) return false;
+  const target = intent.targetReceipt;
+  const baseline = intent.baseline;
+  const worktree = target?.worktree;
+  if (target?.mode !== 'isolated-worktree') return false;
+  let targetScope, baselineScope;
+  try {
+    targetScope = normalizeWriteScope(target.writeScope);
+    baselineScope = normalizeWriteScope(baseline?.writeScope);
+  } catch { return false; }
+  if (JSON.stringify(targetScope) !== JSON.stringify(normalized) ||
+      JSON.stringify(baselineScope) !== JSON.stringify(normalized)) return false;
+  return Boolean(worktree) && typeof worktree === 'object' && !Array.isArray(worktree) &&
+    worktree.path === targetBinding.creatorPath &&
+    (worktree.creatorChildId ?? childId) === targetBinding.creatorChildId &&
+    worktree.childId === childId &&
+    worktree.branch === targetBinding.branch &&
+    worktree.baseHead === targetBinding.baseHead &&
+    Number.isSafeInteger(worktree.ownerEpoch ?? 1) && (worktree.ownerEpoch ?? 1) >= 1 &&
+    (worktree.ownerEpoch ?? 1) <= targetBinding.ownerEpoch;
+}
+
 function scopeOperationReference(operation) {
   const { intentId, operationId, promptMessageId, requestDigest: digest } = operation;
   return { intentId, operationId, promptMessageId, requestDigest: digest };
@@ -1742,6 +1800,7 @@ function normalizeAdapter(descriptor) {
     sendMessage: descriptor.sendMessage,
     liveHostRuntime: typeof descriptor.liveHostRuntime === "function" ? descriptor.liveHostRuntime : null,
     installedHostRuntime: typeof descriptor.installedHostRuntime === "function" ? descriptor.installedHostRuntime : null,
+    sessionRuntime: typeof descriptor.sessionRuntime === "function" ? descriptor.sessionRuntime : null,
     // Optional real in-flight steering seam. ACP v1 session/prompt is one
     // turn per session and exposes no interleaving primitive, so an adapter
     // must affirmatively provide this method for the same-turn path. Without
@@ -11434,9 +11493,38 @@ export function createAcpChildTaskHost(options = {}) {
     return runtime !== null && liveChildren.get(childId)?.sessionId === runtime.sessionId ? runtime : null;
   }
 
-  function liveRuntimeUpdateProven(live, observedRevision, requestedRevision, selection) {
+  // Update evidence for the verified revisions this host observed last. A live
+  // session carries its own launch evidence; this is what it is compared with.
+  const observedUpdateIdentities = new Map();
+  function rememberUpdateIdentity(kind, revision, value) {
+    if (!/^[0-9a-f]{64}$/u.test(revision ?? "")) return;
+    const seen = observedUpdateIdentities.get(kind) ?? new Map();
+    observedUpdateIdentities.set(kind, seen);
+    seen.delete(revision);
+    // Observed without usable evidence, a revision has none. What an earlier
+    // observation of it showed proves nothing about now.
+    const identity = normalizeRuntimeUpdateIdentity(value ?? null);
+    if (identity === null) return;
+    seen.set(revision, identity);
+    if (seen.size > 16) seen.delete(seen.keys().next().value);
+  }
+
+  const observedUpdateIdentity = (adapter, revision) => observedUpdateIdentities.get(adapter.kind)?.get(revision) ?? null;
+
+  // `current` is the evidence that came with this observation of
+  // observedRevision; a caller holding a fresh one passes it directly.
+  function liveRuntimeUpdateProven(adapter, live, observedRevision, requestedRevision, selection,
+    current = observedUpdateIdentity(adapter, observedRevision)) {
+    const updates = identity => evaluateRuntimeUpdate(live.updateIdentity, identity).ok;
+    // Judged against the current observation, not only the registered route: an
+    // account can change after a route was verified.
+    if (!updates(current)) return false;
+    if (live.hostAccess === false && live.routeId === null) {
+      return selection == null && (requestedRevision === live.runtimeRevision ||
+        requestedRevision === observedRevision || updates(observedUpdateIdentity(adapter, requestedRevision)));
+    }
     const from = { routes: trustedHostRoutes, routeId: live.routeId,
-      fromDigest: live.runtimeDigest, fromRevision: live.runtimeRevision };
+      fromDigest: live.runtimeDigest, fromRevision: live.runtimeRevision, live: true, fromIdentity: live.updateIdentity ?? null };
     let held = null;
     try { held = selection?.snapshot() ?? null; } catch { return false; }
     if (held !== null && held.routeId !== live.routeId) return false;
@@ -11449,9 +11537,13 @@ export function createAcpChildTaskHost(options = {}) {
   // first check may join a probe started before that change, so an unproven or
   // failed one is repeated once, unless it ran out of time. A failed
   // verification registers nothing, so the retained route survives.
-  async function refreshedLiveRuntimeUpdate(adapter, live, observedRevision, requestedRevision, request) {
-    const proven = () => liveRuntimeUpdateProven(live, observedRevision, requestedRevision, request.trustedHostSelection);
+  async function refreshedLiveRuntimeUpdate(adapter, live, observedRevision, requestedRevision, request,
+    current = observedUpdateIdentity(adapter, observedRevision)) {
+    const proven = () => liveRuntimeUpdateProven(adapter, live, observedRevision, requestedRevision, request.trustedHostSelection, current);
     if (proven()) return true;
+    // Verifying the route again cannot supply missing or foreign evidence.
+    if (!evaluateRuntimeUpdate(live.updateIdentity, current).ok) return false;
+    if (live.hostAccess === false) return false;
     if (typeof options.refreshTrustedHostRouteForModel !== "function") return false;
     for (let attempt = 0; attempt < 2; attempt++) {
       let refreshed;
@@ -11466,14 +11558,35 @@ export function createAcpChildTaskHost(options = {}) {
   // Asked before a follow-up is dispatched: a refusal here leaves the live
   // session usable, while one raised during the send has to be reconciled.
   async function installedRuntimeRefusal(adapter, childId, runtimeRevision, request) {
-    const live = liveHostRuntime(adapter, childId);
-    if (live === null || adapter.installedHostRuntime == null) return null;
-    let installed = null;
-    try { installed = await adapter.installedHostRuntime(childId); } catch { /* refused below */ }
-    if (installed === live.runtimeRevision || (installed !== null &&
-        await refreshedLiveRuntimeUpdate(adapter, live, installed, runtimeRevision, request))) return null;
-    return { eligible: false, status: "runtime-changed",
+    const refusal = { eligible: false, status: "runtime-changed",
       reason: "the agent's runtime changed and cannot be verified as an update of this live session's runtime; nothing was sent" };
+    const live = liveHostRuntime(adapter, childId);
+    if (live === null) {
+      // An adapter without update evidence reports only which runtime the
+      // session was launched from and which is installed. Any difference, or
+      // an installed runtime that cannot be observed, ends the session's turn.
+      if (typeof adapter.sessionRuntime !== "function") return null;
+      try {
+        const runtime = await adapter.sessionRuntime(childId);
+        return runtime === null || (/^[0-9a-f]{64}$/u.test(runtime?.installed ?? "") &&
+          runtime.installed === runtime.launched) ? null : refusal;
+      } catch (error) {
+        // An adapter that names its own pre-contact problem, such as a missing
+        // sign-in or bridge, explains the refusal better than "changed" does.
+        return error?.beforeContact === true && typeof error.message === "string"
+          ? { ...refusal, status: "runtime-unavailable", reason: error.message } : refusal;
+      }
+    }
+    if (adapter.installedHostRuntime == null) return null;
+    let installed = null, evidence = null;
+    try {
+      const observed = await adapter.installedHostRuntime(childId);
+      installed = observed?.runtimeRevision ?? null;
+      evidence = observed?.updateIdentity ?? null;
+      rememberUpdateIdentity(adapter.kind, installed, evidence);
+    } catch { installed = null; /* refused below */ }
+    return installed === live.runtimeRevision || (installed !== null &&
+      await refreshedLiveRuntimeUpdate(adapter, live, installed, runtimeRevision, request, evidence)) ? null : refusal;
   }
 
   async function followUpReadinessRefusal(adapter, childId, runtimeRevision, request) {
@@ -11491,7 +11604,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (observed.eligible !== true) return observed;
     const live = liveHostRuntime(adapter, childId);
     if (live !== null && observed.runtimeRevision !== live.runtimeRevision &&
-        liveRuntimeUpdateProven(live, observed.runtimeRevision, runtimeRevision, selection)) return null;
+        liveRuntimeUpdateProven(adapter, live, observed.runtimeRevision, runtimeRevision, selection)) return null;
     if (observed.runtimeRevision !== runtimeRevision ||
         (live !== null && observed.runtimeRevision !== live.runtimeRevision)) return {
       eligible: false, status: "runtime-changed",
@@ -11587,6 +11700,10 @@ export function createAcpChildTaskHost(options = {}) {
         ? { source: modelSource, observedAt: modelObservedAt } : null;
       const runtimeRevision = trimmed(result?.runtimeRevision);
       const runtimeInputs = verifiedRuntimeInputs(result?.verifiedRuntimeInputs);
+      if (result?.runtimeIdentityVerified !== true || result.confinementVerified !== true)
+        rememberUpdateIdentity(adapter.kind, runtimeRevision, null);
+      // A newer check owns the evidence once it has started.
+      else if (mayUpdateCache) rememberUpdateIdentity(adapter.kind, runtimeRevision, result.updateIdentity);
       // Grok and Vibe bind selection to more than the normalized UI choices.
       // Vibe includes its account and runtime identities; recomputing a hash
       // from the visible options alone would erase that binding.
@@ -14557,7 +14674,7 @@ export function createAcpChildTaskHost(options = {}) {
           beforeHead: current.workspaceRefreshProof?.head,
           recordedHead: current.scopedRefresh?.head ?? current.inventoryBaseHead,
           verifyOriginal: async () => current.workspaceRefreshProof != null &&
-            await captureRetainedWorktreeStateDigest(child.worktree.path, child.worktree, collectInventory) === current.workspaceRefreshProof.digest,
+            await workspaceRefreshStateMatches(child.worktree.path, child.worktree, collectInventory, current.workspaceRefreshProof.digest),
         }) });
     } catch { /* Keep the exact unresolved maintenance evidence. */ }
   }
@@ -14732,7 +14849,10 @@ export function createAcpChildTaskHost(options = {}) {
       if (typeof transferLedger?.recordCheckoutRefresh !== 'function' || typeof transferLedger?.setCheckoutRefreshFence !== 'function')
         throw new Error('the workspace ownership ledger cannot record a refresh');
       await assertCurrent();
-      const digest = await captureRetainedWorktreeStateDigest(worktree.path, worktree, collectInventory);
+      // A released session re-proves its full retained state after the merge,
+      // so require that stronger evidence before anything changes.
+      const digest = await (reproveRetainedState ? captureRetainedWorktreeStateDigest :
+        captureWorkspaceRefreshStateDigest)(worktree.path, worktree, collectInventory);
       workspaceRefreshes.add(child.childId);
       await transferLedger.setCheckoutRefreshFence({ ...fence, acquire: true, refreshProof: { head: freshness.checkoutHead, digest } });
       fenced = true;
@@ -17061,7 +17181,7 @@ export function createAcpChildTaskHost(options = {}) {
       transportResult: event.timedOut === true ? "callback-timeout" : "callback-error" });
   }
 
-  async function recordFailedActivity(childId, messageId, adapterError = null) {
+  async function recordFailedActivity(childId, messageId, adapterError = null, { prelaunchInterrupted = false } = {}) {
     // A failed turn has no turn in flight, so the in-progress measurement
     // retires with it and the settled split takes its place.
     stopLiveUsageSampling(childId);
@@ -17083,7 +17203,9 @@ export function createAcpChildTaskHost(options = {}) {
       }
       await store.recordActivity({ childId, messageId,
         stage: observed || latest === "response-observed" || latest === "failed-after-response"
-          ? "failed-after-response" : "failed-unconfirmed" });
+          ? "failed-after-response" : "failed-unconfirmed",
+        // Only a prompt that never left "recorded" can be proven unsent.
+        ...(prelaunchInterrupted && !observed && latest === "recorded" ? { prelaunchInterrupted: true } : {}) });
       const unboundCreateFailure = !observed && !child.binding && !child.resumeState &&
         !child.resumedFromChildId && latest === "recorded";
       const provenPreDispatch = unboundCreateFailure || (!observed &&
@@ -18651,10 +18773,12 @@ export function createAcpChildTaskHost(options = {}) {
     const proofStillCurrent = () => store.scopeProofHeadMatches({ childId, head });
     const ownerEpoch = child.worktree?.ownerEpoch ?? 1;
     const binding = await store.readContract({ childId, kind: 'target-binding' });
-    const validBinding = (record, epoch) => record?.schema === 1 && record.baselineArtifact &&
+    const validBindingShape = record => record?.schema === 1 && record.baselineArtifact &&
       record.creatorPath === priorWorktree.path && record.creatorChildId === creatorChildId &&
       record.branch === priorWorktree.branch && record.baseHead === priorWorktree.baseHead &&
-      record.ownerEpoch === epoch && readVersionedRecord('target-binding', record).executable;
+      Number.isSafeInteger(record.ownerEpoch) && record.ownerEpoch >= 1 &&
+      readVersionedRecord('target-binding', record).executable;
+    const validBinding = (record, epoch) => validBindingShape(record) && record.ownerEpoch === epoch;
     const readScope = async record => {
       const baseline = await store.readArtifact({ childId, ...record.baselineArtifact });
       const value = JSON.parse(baseline.toString('utf8')).writeScope;
@@ -18662,9 +18786,22 @@ export function createAcpChildTaskHost(options = {}) {
     };
     if (childId === checkoutOwnerId && checkoutLock?.ownerEpoch != null &&
         checkoutLock.ownerEpoch !== ownerEpoch) return null;
-    if (binding && !validBinding(binding, ownerEpoch)) return null;
-
     let operation = await store.readContract({ childId, kind: 'dispatch-operation' });
+    // A manual as-is reopen advances the checkout epoch without the earlier
+    // resume-time scope proof. The original binding stays exact when it is
+    // still the active checkout's preserved scope digest for this same child
+    // and the journal history anchors that binding epoch to this child.
+    const heldPriorEpochBinding = binding && operation?.state === 'held' &&
+      validBindingShape(binding) && binding.ownerEpoch < ownerEpoch &&
+      binding.scopeOperation != null && scopeOperationMatches(operation, binding.scopeOperation) &&
+      checkoutLock?.state === 'active' && checkoutLock.activeChildId === childId &&
+      checkoutLock.parentTaskId === parentTaskId && checkoutLock.creatorChildId === creatorChildId &&
+      checkoutLock.worktreePath === priorWorktree.path && checkoutLock.ownerEpoch === ownerEpoch &&
+      checkoutLock.scopeDigest === binding.scopeDigest &&
+      Array.isArray(checkoutLock.history) && checkoutLock.history.some(entry =>
+        entry?.childId === childId && entry.ownerEpoch === binding.ownerEpoch &&
+        (entry.scopeDigest == null || entry.scopeDigest === binding.scopeDigest));
+    if (binding && !validBinding(binding, ownerEpoch) && !heldPriorEpochBinding) return null;
     if (operation) {
       if (!binding) return null;
       const scope = await readScope(binding);
@@ -18690,8 +18827,19 @@ export function createAcpChildTaskHost(options = {}) {
       const scopeOperation = scopeOperationReference(operation);
       const intent = await recoverScopePublication(parentTaskId,
         await transferLedger.readSendIntent(parentTaskId, operation.intentId));
-      if (!resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope }) ||
-          !await proofStillCurrent()) return null;
+      const settledProven = resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope });
+      let heldProven = false;
+      if (!settledProven && operation.state === 'held' && binding.scopeOperation != null &&
+          scopeOperationMatches(operation, binding.scopeOperation)) {
+        const chain = await store.readHeldIsolatedWorktreeScopeProof?.({
+          childId, parentTaskId, scopeOperation, scopeDigest,
+        });
+        heldProven = chain?.heldResponseObserved === true &&
+          chain.operation?.evidenceId === operation.evidenceId &&
+          heldIsolatedWorktreeResumeScopeProven(operation, intent, { parentTaskId, childId, scope,
+            targetBinding: binding });
+      }
+      if ((!settledProven && !heldProven) || !await proofStillCurrent()) return null;
       if (checkoutLock && checkoutLock.activeChildId === childId && checkoutLock.ownerEpoch === ownerEpoch &&
           (checkoutLock.scopeDigest ?? null) !== scopeDigest) {
         if (typeof transferLedger?.rebindCheckoutScope !== 'function') return null;
@@ -19244,6 +19392,7 @@ export function createAcpChildTaskHost(options = {}) {
     }
     let result;
     let operation;
+    let contactMarkedHere = false;
     try {
       if (draining) return refuseWhileDraining();
       await beginOutput(child.childId, messageId, live.jobId);
@@ -19280,6 +19429,7 @@ export function createAcpChildTaskHost(options = {}) {
             bytes: limit.bytes,
           });
         }
+        contactMarkedHere = request.sendIntent.contactPossible !== true;
         await transferLedger.updateSendIntent(request.parentTaskId,request.intentId,{contactPossible:true,requireCurrentDispatcher:true});
         request.sendIntent.contactPossible=true;
         if (draining || !await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) {
@@ -19310,10 +19460,14 @@ export function createAcpChildTaskHost(options = {}) {
       }
       const readinessRefusal = (liveReadinessRefusal(adapter, child.runtimeRevision, child.childId, request.trustedHostSelection) &&
         await followUpReadinessRefusal(adapter, child.childId, child.runtimeRevision, request)) ??
-        (liveHostRuntime(adapter, child.childId) &&
-        await installedRuntimeRefusal(adapter, child.childId, request.agentConfig?.runtimeRevision, request));
+        await installedRuntimeRefusal(adapter, child.childId, request.agentConfig?.runtimeRevision, request);
       if (readinessRefusal) {
-        await recordFailedActivity(child.childId, messageId);
+        // Refused before the adapter was called. Retract the contact marker
+        // only when this dispatch wrote it; one that was already there may
+        // stand for a prompt the provider received.
+        const notContacted = request.dispatchState.attempted !== true && (contactMarkedHere || !request.useIntent);
+        if (notContacted) request.dispatchState.provenNoContact = true;
+        await recordFailedActivity(child.childId, messageId, null, { prelaunchInterrupted: notContacted });
         return fail(readinessRefusal.reason, { childId: child.childId, messageId,
           delivery: "not-dispatched", code: "follow_up_admission_unavailable" });
       }
@@ -19447,10 +19601,11 @@ export function createAcpChildTaskHost(options = {}) {
         { live, observedEffortId: binding.observedEffortId, requestedEffortId: child.effortId });
       operation = adapter.sendMessage({
         childId: child.childId,
-        verifyRuntimeUpdate: async observedRevision => {
+        verifyRuntimeUpdate: async (observedRevision, updateIdentity = null) => {
           const live = liveHostRuntime(adapter, child.childId);
+          rememberUpdateIdentity(adapter.kind, observedRevision, updateIdentity);
           return live !== null && refreshedLiveRuntimeUpdate(adapter, live, observedRevision,
-            request.agentConfig?.runtimeRevision, request);
+            request.agentConfig?.runtimeRevision, request, updateIdentity);
         },
         parentTaskId: child.parentTaskId,
         sessionId: binding.sessionId,

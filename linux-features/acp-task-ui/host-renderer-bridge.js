@@ -378,18 +378,36 @@ var result={supported:true,automatic:value.automatic,status:states.includes(valu
 if(typeof value.reasonCode==="string"&&/^[A-Z_]{1,80}$/.test(value.reasonCode))result.reasonCode=value.reasonCode;
 return result;
 }
-function updateAuth(kind,value,expiry){
+// Every sign-in update is recorded for the account as well as the visible row,
+// so a project without that row loaded cannot drop it. A row missing from the
+// active inventory is therefore read back from this record.
+function knownAuth(kind){return inventory.find(function(row){return row.kind===kind;})||accountAuth[kind]||null;}
+function recordAccountAuth(kind,row){
 authVersions[kind]=(authVersions[kind]||0)+1;
+accountAuth[kind]={version:authVersions[kind],authRefresh:row.authRefresh,credentialExpiry:row.credentialExpiry};
+}
+function updateAuth(kind,value,expiry){
 function update(row){if(row.kind!==kind)return row;var next=Object.assign({},row,{authRefresh:authState(value)});if(expiry!==undefined){var normalized=normalizeAgent(Object.assign({},next,{credentialExpiry:expiry}),false);next.credentialExpiry=normalized?normalized.row.credentialExpiry:null;}return next;}
+recordAccountAuth(kind,update(inventory.find(function(row){return row.kind===kind;})||Object.assign({kind:kind,label:kind},accountAuth[kind])));
 inventory=inventory.map(update);admitted=admitted.map(update);signalInventory();
 }
 function agyConnectPhase(value){var phase=value&&typeof value==="object"&&typeof value.phase==="string"?value.phase:"";return /^[a-z][a-z-]{0,31}$/.test(phase)?phase:"unavailable";}
 var agentRefreshPromise=null;
-var inventoryFlight=null,authStatusFlight=null,operationSequence=0,modelOperations=Object.create(null),authVersions=Object.create(null),authChoices=Object.create(null);
+var inventoryFlight=null,authStatusFlight=null,operationSequence=0,modelOperations=Object.create(null),authVersions=Object.create(null),accountAuth=Object.create(null),authChoices=Object.create(null);
 var agentLoaded=false,agentStartupPending=false,hostStartupPending=false,startupReadinessManaged=false,startupRefreshTimer=null,startupRefreshDelayMs=1000,slowPiPolls=0,piInventoryFlight=null,pausePolicyRevision=null,pausePolicyPoll=null;
 var agentProjectRoot=null,agentStates=null,projectInventories=new Map();
 function projectInventorySnapshot(){return{agentStates:agentStates,agents:inventory.slice(),eligibleAgents:admitted.slice(),
-unavailableReason:unavailable,ready:agentLoaded,initializing:agentStartupPending,hostStartupPending:hostStartupPending};}
+unavailableReason:unavailable,ready:agentLoaded,initializing:agentStartupPending,hostStartupPending:hostStartupPending,
+authVersions:Object.assign({},authVersions)};}
+// Sign-in state belongs to the account, not the project. A restored project
+// snapshot older than an agent's latest sign-in update takes that update from
+// the account record, whichever projects were shown in between. Nothing is
+// fetched, and a newer expired or signed-out result is carried just the same.
+function carryAccountAuth(rows,seen){return rows.map(function(row){
+var latest=row&&accountAuth[row.kind];
+if(!latest||latest.version<=((seen&&seen[row.kind])||0))return row;
+var next=Object.assign({},row);
+["authRefresh","credentialExpiry"].forEach(function(key){if(key in row&&latest[key]!==undefined)next[key]=latest[key];});return next;});}
 var agentAttempted=false;
 var modelRefreshes=Object.create(null),modelRefreshKeys=Object.create(null),modelRefreshModes=Object.create(null);
 var modelSuccessAt=Object.create(null),modelInventoryUpdatedAtMs=0;
@@ -596,10 +614,11 @@ retained[row.kind]=true;return prior;
 for(var k=0;k<inventory.length;k++)if(modelOperations[inventory[k].kind]>operation&&!retained[inventory[k].kind]){
 retained[inventory[k].kind]=true;rows.push(inventory[k]);
 }
-// A full inventory begun before an auth update must not overwrite that update.
-rows=rows.map(function(row){var prior=inventory.find(function(item){return item.kind===row.kind;});
+// A full inventory begun before an auth update must not overwrite that update,
+// even when the update arrived before this project had a row for the agent.
+rows=rows.map(function(row){var prior=knownAuth(row.kind);
 if(prior&&(authVersions[row.kind]||0)!==(authSnapshot[row.kind]||0))return Object.assign({},row,{authRefresh:prior.authRefresh,credentialExpiry:prior.credentialExpiry});
-if(!(modelOperations[row.kind]>operation))authVersions[row.kind]=(authVersions[row.kind]||0)+1;return row;});
+if(!(modelOperations[row.kind]>operation))recordAccountAuth(row.kind,row);return row;});
 next=rows.filter(function(row){return row.eligible===true;}).map(function(row){return{kind:row.kind,label:row.label,capabilities:row.capabilities};});
 admitted=next;inventory=rows;
 rows.forEach(function(row){
@@ -626,12 +645,12 @@ if(["enabled","paused","disabled"].includes(scopedState)){
 agentStates=Object.assign({},agentStates||{});agentStates[kind]=scopedState;
 }
 modelOperations[kind]=operation;
-var previous=inventory[prior]||{};
+var previous=inventory[prior]||accountAuth[kind]||{};
 if((authVersions[kind]||0)!==authSnapshot)normalized.row=Object.assign({},normalized.row,
 {authRefresh:previous.authRefresh,credentialExpiry:previous.credentialExpiry});
 else {
 if(!Object.prototype.hasOwnProperty.call(all[0],"authRefresh"))normalized.row.authRefresh=previous.authRefresh;
-authVersions[kind]=(authVersions[kind]||0)+1;
+recordAccountAuth(kind,normalized.row);
 }
 if(Number.isFinite(previous.catalogRefreshedAtMs))normalized.row.catalogRefreshedAtMs=previous.catalogRefreshedAtMs;
 if(prior===-1)inventory.push(normalized.row);
@@ -651,8 +670,9 @@ var prior=inventory.findIndex(function(agent){return agent.kind===kind;});
 if(prior!==-1&&!Object.prototype.hasOwnProperty.call(rawAgent,"authRefresh"))normalized.row.authRefresh=inventory[prior].authRefresh;
 if(kind==="claude-code"){
 var currentAuthVersion=authVersions[kind]||0;
-if(prior!==-1&&(authVersion!==currentAuthVersion||normalized.row.credentialExpiry===null))normalized.row.credentialExpiry=inventory[prior].credentialExpiry;
-else if(normalized.row.credentialExpiry!==null)authVersions[kind]=currentAuthVersion+1;
+var knownClaude=knownAuth(kind);
+if(knownClaude&&(authVersion!==currentAuthVersion||normalized.row.credentialExpiry===null))normalized.row.credentialExpiry=knownClaude.credentialExpiry??null;
+else if(normalized.row.credentialExpiry!==null)recordAccountAuth(kind,normalized.row);
 }
 if(prior===-1)inventory.push(normalized.row);else inventory.splice(prior,1,normalized.row);
 var eligibleRow={kind:normalized.row.kind,label:normalized.row.label,capabilities:normalized.row.capabilities};
@@ -893,7 +913,9 @@ get agentStates(){return agentStates;},
 get agentProjectRoot(){return agentProjectRoot;},
 agentInventoryForProject:function(root){
 if(root!==null&&typeof root!=="string")return null;
-return root===agentProjectRoot?projectInventorySnapshot():projectInventories.get(root)||null;
+if(root===agentProjectRoot)return projectInventorySnapshot();
+var saved=projectInventories.get(root);
+return saved?Object.assign({},saved,{agents:carryAccountAuth(saved.agents,saved.authVersions)}):null;
 },
 setAgentProjectRoot:function(root){
 if(root!==null&&(typeof root!=="string"||root.charAt(0)!=="/"||root.length>4096||/[\\0\\r\\n]/.test(root))||root===agentProjectRoot)return;
@@ -908,7 +930,7 @@ inventoryFlight=null;agentRefreshPromise=null;piInventoryFlight=null;
 selectedStartupFlights=Object.create(null);modelRefreshes=Object.create(null);modelRefreshKeys=Object.create(null);modelRefreshModes=Object.create(null);
 modelOperations=Object.create(null);modelSuccessAt=Object.create(null);modelInventoryUpdatedAtMs=0;
 agentProjectRoot=root;agentStates=saved?saved.agentStates:null;admitted=saved?saved.eligibleAgents.slice():[];
-inventory=saved?saved.agents.slice():[];unavailable=saved?saved.unavailableReason:null;agentLoaded=saved?saved.ready:false;
+inventory=saved?carryAccountAuth(saved.agents,saved.authVersions):[];unavailable=saved?saved.unavailableReason:null;agentLoaded=saved?saved.ready:false;
 agentStartupPending=saved?saved.initializing:false;hostStartupPending=saved?saved.hostStartupPending:false;agentAttempted=false;acpStartupEpoch++;
 if(acpStartupEnabled&&acpGlobalStartupPending()===null)refreshAgents();signalInventory();
 },
@@ -1236,7 +1258,8 @@ if((authVersions[row.kind]||0)!==(authSnapshot[row.kind]||0))return;
 var current=inventory.find(function(item){return item.kind===row.kind;});
 if(row.kind==="claude-code"){
 var expiry=row.credentialExpiry;
-if(current&&expiry&&((expiry.expiresAt??null)!==(current.credentialExpiry?.expiresAt??null)||(expiry.reason??null)!==(current.credentialExpiry?.reason??null)))updateAuth(row.kind,current.authRefresh,expiry);
+var known=knownAuth(row.kind);
+if(expiry&&((expiry.expiresAt??null)!==(known?.credentialExpiry?.expiresAt??null)||(expiry.reason??null)!==(known?.credentialExpiry?.reason??null)))updateAuth(row.kind,known?.authRefresh,expiry);
 return;
 }
 if(!["grok-build","mcode"].includes(row.kind)||!authState(row.authRefresh))return;

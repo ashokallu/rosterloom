@@ -965,6 +965,32 @@ test('the project-free memory route keeps the bounded arguments and the store bo
   assert.equal(read.file, 'MEMORY.md');
 });
 
+test('a writable plain workspace without a Git entry starts project tools while an unprotected .git is refused', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'project-tools-plain-writable-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'workspace');
+  await fs.mkdir(workspace);
+  const tools = await startProjectTools({ workspace, writable: true, dependencies: deps });
+  t.after(() => tools.close());
+  const client = await connect(tools);
+  t.after(() => client.close());
+  tools.activate('plain-writer');
+  const result = payload(await client.callTool({ name: 'shell', arguments: {
+    command: 'printf updated > data.txt' } }));
+  assert.equal(result.exitCode, 0);
+  assert.equal(await fs.readFile(path.join(workspace, 'data.txt'), 'utf8'), 'updated');
+  await assert.rejects(fs.access(path.join(workspace, '.git')), error => error?.code === 'ENOENT');
+  // A Git entry that appears later has no read-only mount, so commands stop.
+  await fs.mkdir(path.join(workspace, '.git'));
+  const later = await client.callTool({ name: 'shell', arguments: { command: 'printf changed > data.txt' } });
+  assert.equal(await fs.readFile(path.join(workspace, 'data.txt'), 'utf8'), 'updated');
+  assert.notEqual(later.isError === true ? 1 : payload(later).exitCode, 0);
+  const repository = path.join(root, 'repository');
+  await fs.mkdir(path.join(repository, '.git'), { recursive: true });
+  await assert.rejects(startProjectTools({ workspace: repository, writable: true, dependencies: deps }),
+    /ACP_PROJECT_TOOLS_TARGET_INVALID/);
+});
+
 test('a project-free server starts only with the memory feature and the current grant', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'project-memory-only-start-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

@@ -1359,6 +1359,9 @@ export async function createAcpChildTaskRouter(options = {}) {
         if (result?.reconciled === true) openCodeChildAdapters.delete(request?.childId);
         return result;
       },
+      // The project adapter that opened the session is the one that can judge it.
+      sessionRuntime: async childId => openCodeChildAdapters.has(childId)
+        ? openCodeChildAdapters.get(childId).sessionRuntime(childId) : null,
       shutdown: async () => {
         const adapters = [...openCodeProjectStates.values()]
           .map(state => state.extendedAdapter)

@@ -10,6 +10,7 @@ import { createAcpChildTaskHost } from "./host-child-task-service.mjs";
 import { createPiMultiReadOnlyAdapter, createPiReadOnlyAdapter, piMultiRuntimeRevision } from "./host-pi-adapter.mjs";
 import { createPiExtendedMultiReadOnlyAdapter } from "./host-pi-api-key-adapter.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../scripts");
 const roles = {
@@ -877,4 +878,20 @@ test("Pi can resume a prior sessionId without a new session/new", async () => {
     assert.equal(resumed.sessionId, first.sessionId);
     await assert.rejects(adapter.resumeSession({ childId: "pi-resume-bad", sessionId: "", ...base }), /prior sessionId/);
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
+});
+
+test("a Pi session is not prompted after its installed runtime changes", async () => {
+  const counters = { created: [], cleaned: [] }, entry = route("xai", counters), answered = [];
+  const verify = entry.runtime.verifyRuntime;
+  let runtimeRevision = entry.runtimeRevision;
+  entry.runtime.verifyRuntime = async () => ({ ...await verify(), runtimeRevision });
+  const adapter = await createPiMultiReadOnlyAdapter({ featureDir, routes: [entry] });
+  await adapter.discoverModelOptions();
+  const ready = await adapter.readinessCheck();
+  const session = await adapter.createSession({ childId: "drift", targetMode: "read-only", target: "/workspace",
+    onPromptResponse: (value) => answered.push(value), selection: { modelId: "xai/grok-4.5", effortId: "max",
+      runtimeRevision: ready.runtimeRevision, catalogRevision: ready.catalogRevision } });
+  await assertRuntimeChangeStopsSession(adapter, { childId: "drift", ...session }, {
+    change: (revision) => { runtimeRevision = revision; }, prompts: () => answered.length });
+  await adapter.shutdown();
 });

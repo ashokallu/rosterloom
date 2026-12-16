@@ -764,7 +764,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
   fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   fs.mkdirSync(path.dirname(provenance), { recursive: true });
   const sha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(binary)).digest("hex");
-  const receipt = {schemaVersion:1, tag:"rust-v0.177.3", commit:"58a34cdec07973026e933ce8ee6d436df11d22b9",
+  const receipt = {schemaVersion:1, tag:"rust-v0.178.0-alpha.5", commit:"9776d3c2ab8e0f822058177ea4db70103e76fcd6",
     patchSha256:childProcess.execFileSync("bash", [path.join(repoRoot,"linux-features/structured-user-decisions/patch-digest.sh")],{encoding:"utf8"}).trim(), sha256};
   fs.writeFileSync(provenance, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
 
@@ -773,7 +773,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
     app,
   );
   for (const id of ["structured-user-decisions", "project-codex-skills-only"]) {
-    assert.equal(fs.existsSync(path.join(builder, "linux-features", id, "codex-0.177.3.patch")), true);
+    assert.equal(fs.existsSync(path.join(builder, "linux-features", id, "codex-0.178.0-alpha.5.patch")), true);
   }
   const digest = childProcess.execFileSync("bash", [path.join(builder, "linux-features/structured-user-decisions/patch-digest.sh")], {encoding:"utf8"});
   assert.equal(digest, childProcess.execFileSync("bash", [path.join(repoRoot, "linux-features/structured-user-decisions/patch-digest.sh")], {encoding:"utf8"}));
@@ -803,7 +803,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
   );
 
   for (const id of ["structured-user-decisions", "project-codex-skills-only"]) {
-    const patch = path.join(builder,"linux-features",id,"codex-0.177.3.patch");
+    const patch = path.join(builder,"linux-features",id,"codex-0.178.0-alpha.5.patch");
     const original = fs.readFileSync(patch);
     fs.appendFileSync(patch,"\nchanged after CLI staging\n");
     assert.throws(() => runPackageCommon(

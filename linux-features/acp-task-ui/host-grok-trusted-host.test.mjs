@@ -24,6 +24,7 @@ import { attestIsolatedWorkspaceClaim, createTrustedHostActiveRegistry, createTr
 import { createTrustedHostTransportForSelection,
   registerTrustedHostRuntimeRoute } from './host-trusted-host-launch.mjs';
 import { attachTrustedHostMcp } from './host-trusted-host-mcp.mjs';
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, '../../scripts/acp');
@@ -177,7 +178,7 @@ async function createHarness(t, fixture, { hooks = true, routeRegistered = true 
   assert.equal(installed.eligible, true, installed.reason);
   const confinedProof = { eligible: true, runtimeIdentityVerified: true, confinementVerified: true,
     egressVerified: true, cliVersion: installed.cliVersion, cliSha256: fixture.cliSha256, runtimeRevision: 'b'.repeat(64) };
-  const mcp = { enabled: false };
+  const mcp = { enabled: false }, hostProof = {};
   const adapter = await createGrokReadOnlyAdapter({ featureDir, coreDir,
     verifyRuntime: async () => confinedProof,
     resolveReadOnlyTarget: async () => '/workspace',
@@ -222,7 +223,8 @@ async function createHarness(t, fixture, { hooks = true, routeRegistered = true 
           workspaceClaim: claim, projectRoot, childId, route: 'grok-build',
           env: { HOME: fixture.root, XDG_CONFIG_HOME: path.join(fixture.root, 'config') } }) };
       },
-      verifyTrustedHostRuntime: async (options) => { counts.hostProofs += 1; return runtime.verifyTrustedHostRuntime(options); },
+      verifyTrustedHostRuntime: async (options) => { counts.hostProofs += 1;
+        return { ...await runtime.verifyTrustedHostRuntime(options), ...hostProof }; },
     } : {}) });
   t.after(() => adapter.shutdown());
   const discovered = await adapter.discoverModelOptions();
@@ -237,7 +239,7 @@ async function createHarness(t, fixture, { hooks = true, routeRegistered = true 
     ...(targetMode === 'isolated-worktree' ? { worktree: { path: fixture.copy, sourcePath: fixture.project,
       lifecycleState: 'active', creatorChildId: 'copy' }, writerScopeAuthority: { schema: 1, isCurrent: () => true } } : {}),
     ...extra });
-  return { adapter, counts, select, runtime, routes, mcp, sessionRequest, ready };
+  return { adapter, counts, select, runtime, routes, mcp, sessionRequest, ready, confinedProof, hostProof };
 }
 
 const FAST = Object.freeze({ kind: 'grok-build', modelId: 'grok-4.7-build-fast', effortId: 'high' });
@@ -556,4 +558,22 @@ test('host cleanup counts only the launcher-confirmed owned group and refuses SI
   // A launch that failed has only the bare wire result, which still proves emptiness.
   assert.equal(grokHostCleanupComplete({ status: 'CONFIRMED_EMPTY', remainingMembers: 0 }, { wireOnly: true }), true);
   assert.equal(grokHostCleanupComplete({ status: 'UNPROVEN', remainingMembers: null }, { wireOnly: true }), false);
+});
+
+test('a Grok session is not prompted after the runtime that launched it changes', async (t) => {
+  const fixture = await createFixture(t);
+  if (fixture === null) return;
+  const harness = await createHarness(t, fixture);
+  const prompts = async () => (await fixture.log()).filter((row) => row.event === 'prompt').length;
+  const open = async (childId, host) => ({ childId, ...await harness.adapter.createSession({ childId,
+    ...harness.sessionRequest(host ? FAST : { kind: 'grok-build', modelId: 'grok-4.7', effortId: 'xhigh' }, 'read-only'),
+    ...(host ? { trustedHost: { selection: harness.select(FAST, 'turn-drift') } } : {}), childId }) });
+  const host = await open('grok-host-drift', true), confined = await open('grok-confined-drift', false);
+  const before = await prompts();
+  // Each session is judged by its own route: a change of one leaves the other alone.
+  await assertRuntimeChangeStopsSession(harness.adapter, confined, { prompts: () => before,
+    change: (runtimeRevision) => { harness.confinedProof.runtimeRevision = runtimeRevision; } });
+  await assertRuntimeChangeStopsSession(harness.adapter, host, { prompts: () => before,
+    change: (runtimeRevision) => { harness.hostProof.runtimeRevision = runtimeRevision; } });
+  assert.equal(await prompts(), before, 'no prompt reached either process');
 });

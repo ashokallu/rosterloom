@@ -38,11 +38,20 @@ export async function attachTrustedHostMcp(transport, {
   const { resolveProjectBubblewrap } = await import(pathToFileURL(path.join(coreDir, 'opencode-shell-broker.mjs')).href);
   const bwrap = await resolveProjectBubblewrap();
   const writable = targetMode !== 'read-only';
-  const gitPlaceholder = writable ? path.join(target, '.git') : null;
-  if (gitPlaceholder !== null) {
-    const gitInfo = fs.lstatSync(gitPlaceholder);
-    if (gitInfo.isSymbolicLink() || !(gitInfo.isFile() || gitInfo.isDirectory()))
-      throw Error('ACP_HOST_MCP_GIT_TARGET_INVALID');
+  let gitPlaceholder = null;
+  if (writable) {
+    // A scoped project folder is a plain directory with no parent or nested
+    // .git entry. Protect a real Git entry read-only when present; an absent
+    // one is the verified plain-folder mount, checked again by project tools.
+    const candidate = path.join(target, '.git');
+    let gitInfo = null;
+    try { gitInfo = fs.lstatSync(candidate); }
+    catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    if (gitInfo !== null) {
+      if (gitInfo.isSymbolicLink() || !(gitInfo.isFile() || gitInfo.isDirectory()))
+        throw Error('ACP_HOST_MCP_GIT_TARGET_INVALID');
+      gitPlaceholder = candidate;
+    }
   }
   const assertTarget = typeof assertTargetCurrent === 'function' ? assertTargetCurrent : () => {};
   assertTarget();

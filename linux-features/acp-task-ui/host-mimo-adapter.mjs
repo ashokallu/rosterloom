@@ -10,6 +10,7 @@ import {
   mimoModelOptions,
   mimoCancellationComplete,
 } from "./host-mimo-contract.mjs";
+import { isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { assertMimoNativeSelection } from "./host-mimo-native.mjs";
 
 const TRUSTED_HOST_ACCESS_MODE = "trusted-full-host";
@@ -107,6 +108,8 @@ export async function createMimoAdapter({
         catch { ownedGroupEmpty = false; }
       } else ownedGroupEmpty = launched?.ok === false;
       await hostSession.close({ ownedGroupEmpty }).catch(() => {});
+      if (launched?.transport == null && isBeforeTransportRefusal(launched?.startupError))
+        throw launched.startupError;
       const reason = typeof launched?.reason === "string" && launched.reason ? `: ${launched.reason}` : "";
       throw Object.assign(Error(`MiMo transport did not confirm trusted host access${reason}`),
         { code: "MIMO_TRUSTED_HOST_LAUNCH_REFUSED", launchReason: launched?.reason ?? null });
@@ -517,7 +520,8 @@ export async function createMimoAdapter({
       throw Error("MIMO_PROMPT_OWNERSHIP_REQUIRED");
     const operation = (async () => {
       try {
-        await proof();
+        if ((await proof()).runtimeRevision !== session.selection.runtimeRevision)
+          throw Error("MIMO_RUNTIME_CHANGED");
         if (closing || session.cancelling) throw Error("MIMO_PROMPT_RETIRED");
         const current = session.core.observe(jobId);
         assertMimoNativeSelection(
@@ -731,6 +735,12 @@ export async function createMimoAdapter({
     createSession,
     resumeSession,
     sendMessage,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.selection.runtimeRevision,
+        installed: (await runtime.verifyRuntime({ fresh: false }))?.runtimeRevision ?? null } : null;
+    },
     cancel,
     async shutdown() {
       closing = true;

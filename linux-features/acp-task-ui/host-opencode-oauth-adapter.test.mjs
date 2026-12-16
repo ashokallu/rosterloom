@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
 import { createChildTaskStore } from "./child-task-store.mjs";
 import { resolveSystemExecutable } from './host-system-runtime.mjs';
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureRoot = path.resolve("linux-features/acp-task-ui");
 const binary = await resolveSystemExecutable('opencode');
@@ -29,7 +30,15 @@ function stageModules(stage) {
   }
   cpSync(path.resolve("scripts/acp/schema"), path.join(stage, "acp/schema"),
     { recursive: true, force: true });
-
+  // The imports of these modules are wider than the runtime identity list.
+  for (const file of ["host-project-folder.mjs", "host-project-folder-launch.mjs"])
+    copyFileSync(path.join(featureRoot, file), path.join(stage, file));
+  for (const line of readFileSync(path.join(featureRoot, "acp-core-files.txt"), "utf8").split("\n")) {
+    const entry = line.trim();
+    if (!entry || entry.startsWith("#")) continue;
+    mkdirSync(path.dirname(path.join(stage, "acp", entry)), { recursive: true });
+    copyFileSync(path.resolve("scripts/acp", entry), path.join(stage, "acp", entry));
+  }
 }
 
 test('OAuth current-checkout setup requires a host-bound target', async () => {
@@ -137,6 +146,18 @@ test('OAuth current-checkout prompts use the fresh send authorization, including
     await assert.rejects(adapter.sendMessage({ childId: 'direct', sessionId: created.sessionId, jobId: first.nextJobId,
       text: 'follow-up', verifyCurrentCheckout: async () => { throw Error('revoked grant'); } }), /revoked grant/);
     assert.equal(stats.prompts, 1, 'a revoked follow-up never reaches ACP prompt');
+    const verify = runtime.verifyRuntime, probe = runtime.probeModelOptions;
+    const drifting = await adapter.createSession({ childId: 'drift', targetMode: 'current-branch', target: checkout, projectRoot: checkout,
+      checkoutWriterProof: targetProof, verifyCurrentCheckout: verified,
+      selection: { modelId, effortId: 'high', runtimeRevision: revision, catalogRevision: ready.catalogRevision } });
+    const install = runtimeRevision => {
+      runtime.verifyRuntime = async () => ({ ...await verify(), runtimeRevision });
+      runtime.probeModelOptions = async () => ({ ...await probe(), runtimeRevision });
+    };
+    await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...drifting, verifyCurrentCheckout: verified }, {
+      change: install, prompts: () => stats.prompts });
+    install(revision);
+    assert.equal((await adapter.discoverModelOptions()).refreshed, true);
     stats.outcome = 'BLOCKED';
     const failedSession = await adapter.createSession({ childId: 'direct-failure', targetMode: 'current-branch', target: checkout,
       projectRoot: checkout, checkoutWriterProof: targetProof, verifyCurrentCheckout: verified,

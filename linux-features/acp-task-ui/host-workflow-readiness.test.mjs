@@ -2938,6 +2938,7 @@ test('OpenCode router isolates project catalogs, single-flight refreshes, grant 
           return { childId: request.childId, sessionId: request.sessionId };
         },
         sendMessage: async () => ({ sessionClosed: true }),
+        sessionRuntime: async childId => ({ launched: adapterId, installed: childId }),
         cancel: async () => ({ cancelled: false, reconciled: true }),
         shutdown: async () => ({ confirmedEmpty: true, cleanedChildIds: [], unconfirmedChildIds: [] }),
       };
@@ -3141,6 +3142,11 @@ test('OpenCode router isolates project catalogs, single-flight refreshes, grant 
   });
   assert.equal(startA.ok, true, startA.error);
   assert.equal(startB.ok, true, startB.error);
+  // The project adapter that opened a session answers for its runtime.
+  const facade = fixtureState.adapters.find((entry) => entry.kind === 'opencode');
+  for (const childId of ['child-a', 'child-b']) assert.deepEqual({ ...await facade.sessionRuntime(childId) }, { installed: childId,
+    launched: fixtureState.dispatchedSessions.find((entry) => entry.childId === childId).adapterId });
+  assert.equal(await facade.sessionRuntime('child-unknown'), null);
   assert.equal(legacyResume.ok, true, legacyResume.error);
   assert.equal(cliCalls.length, cliBeforeDispatch, 'session start/resume must not spawn extra CLI subprocesses');
   assert.equal(fixtureState.projectDiscoveries.length, discoveriesBeforeDispatch);

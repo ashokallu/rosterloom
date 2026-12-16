@@ -78,7 +78,13 @@ function stageModules(stage) {
   }
   cpSync(path.resolve("scripts/acp/schema"), path.join(stage, "acp/schema"),
     { recursive: true, force: true });
-  for (const entry of ["muse-approval-policy.mjs"]) {
+  // The imports of these modules are wider than the runtime identity list.
+  for (const file of ["host-project-folder.mjs", "host-project-folder-launch.mjs"])
+    copyFileSync(path.join(featureRoot, file), path.join(stage, file));
+  for (const line of readFileSync(path.join(featureRoot, "acp-core-files.txt"), "utf8").split("\n")) {
+    const entry = line.trim();
+    if (!entry || entry.startsWith("#")) continue;
+    mkdirSync(path.dirname(path.join(stage, "acp", entry)), { recursive: true });
     copyFileSync(path.resolve("scripts/acp", entry), path.join(stage, "acp", entry));
   }
 }
@@ -270,6 +276,14 @@ test('OpenCode composite maps only the admitted clone and approves native edits/
       jobId = result.nextJobId;
     }
     assert.equal(permits.length, 2); assert.notEqual(permits[0].jobId, permits[1].jobId);
+    // The composite's own revision covers every route; a session is judged by its route alone.
+    const runtimeNow = await adapter.sessionRuntime(request.childId);
+    assert.deepEqual(runtimeNow, { launched: installedRevision, installed: installedRevision });
+    assert.notEqual(runtimeNow.launched, request.selection.runtimeRevision);
+    assert.equal(await adapter.sessionRuntime('another-child'), null);
+    installedRevision = 'c'.repeat(64);
+    assert.deepEqual(await adapter.sessionRuntime(request.childId), { ...runtimeNow, installed: installedRevision });
+    installedRevision = runtimeNow.launched;
     const cancelled = await adapter.cancel({ childId: request.childId, sessionId: opened.sessionId, jobId });
     assert.equal(cancelled.reconciled, true);
     assert.equal((await adapter.shutdown()).confirmedEmpty, true); adapter = null;

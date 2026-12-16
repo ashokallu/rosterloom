@@ -222,6 +222,28 @@ async function agyProfileReady(home, scope, useCli) {
   }
 }
 
+// Evidence for the shared retained-session update policy, for host access on
+// the CLI route. The account itself is never read: the private sign-in file
+// not having been replaced is the only proof it is the same one. A new sign-in
+// and a token refresh both replace it, and neither can then be told apart.
+export async function agyUpdateIdentity(proof, { home = os.homedir() } = {}) {
+  if (!proof?.cliPath || !proof.cliDigest) return null;
+  let owner;
+  try { owner = (await stat(proof.cliPath)).uid; } catch { return null; }
+  const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  let account = null;
+  try {
+    const profile = await verifyAgyCredentialProfile(agyCredentialHome(home), home, true, "trusted-host");
+    const file = await lstat(path.join(profile, "antigravity-oauth-token"), { bigint: true });
+    account = hash([profile, ...[file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String)]);
+  } catch { /* unproven */ }
+  return { account,
+    fixed: hash({ serverPath: proof.serverPath, server: proof.serverDigest,
+      helperPath: proof.helperPath, helper: proof.helperDigest,
+      bwrapPath: proof.bwrapPath, bwrap: proof.bwrapDigest, source: proof.sourceDigest }),
+    components: [{ name: "cli", path: proof.cliPath, slot: proof.cliPath, owner, sha256: proof.cliDigest }] };
+}
+
 export function agyCliSignInGuidance(trustedHost) {
   const profile = trustedHost ? "Trusted full host" : "sandbox";
   const flags = trustedHost ? "--terminal-login --trusted-host" : "--terminal-login";
@@ -631,6 +653,7 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
       bwrapPath: proof.bwrapPath, bwrap: proof.bwrapDigest, source: proof.sourceDigest,
     })).digest("hex");
     return mintTrustedHostRuntimeDescriptor({ agentKind: "agy", updateAnchor, runtimeRevision: proof.runtimeRevision,
+      updateIdentity: await agyUpdateIdentity(proof, { home }),
       command: proof.cliPath ?? proof.serverPath,
       args: proof.cliPath ? ["acp", "--stdio", "--disable-telemetry", "--app-data-dir", "antigravity-acp",
         "--gemini-dir", path.join(credentialHome, "gemini")] : ["--uid="], cwd: proof.serverRoot,
@@ -1064,7 +1087,14 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
       ...(proof.cliPath ? { cli: proof.cliPath } : {}), bwrap: proof.bwrapPath,
       node: await realpath('/usr/bin/node') } };
   }
-  return Object.freeze({ verifyRuntime, createConfinedTransport, createOwnerConnectTransport,
+  // The proof is cached, but the sign-in can change within its lifetime.
+  async function observeRuntime(options) {
+    const proof = await verifyRuntime(options);
+    return proof.runtimeIdentityVerified
+      ? { ...proof, updateIdentity: await agyUpdateIdentity(proof, { home }) } : proof;
+  }
+
+  return Object.freeze({ verifyRuntime: observeRuntime, createConfinedTransport, createOwnerConnectTransport,
     ownerTerminalLoginCommand, verifyOwnerTerminalLogin,
     nativeRuntimeIdentity,
     inspectConfinedRestartCleanup: ({ childId, sessionHome, sessionId, connectionId, expectedHomeIdentity } = {}) =>

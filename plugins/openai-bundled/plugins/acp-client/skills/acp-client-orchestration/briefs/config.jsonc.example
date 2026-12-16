@@ -26,8 +26,13 @@
 // replaces the seats and reuse settings for any role it lists. Both files
 // stay at version 2. Set quorum, width, parallel-agents and auto-writes
 // only in .codex-council/config/role-policy.jsonc (version 1).
+// In that file, quorum is the minimum eligible seats needed, width is how
+// many ranked candidates may be considered, and parallel-agents is how many
+// may run together ("Maximum at once" in the picker).
 //
 // ROLE FIELDS
+// seats: exact agent, model, and reasoning effort choices for the role.
+//   An empty array supplies no project defaults for that role.
 // reuse-from: optional other read-only producer roles allowed to reuse a healthy
 //   session on entry to this role. Only investigator/planner/architect qualify.
 //   Destination ranks still apply; this never changes permissions or allows a

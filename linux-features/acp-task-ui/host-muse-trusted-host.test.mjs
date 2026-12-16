@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -102,6 +103,9 @@ test('Muse trusted-host session launches the real bridge and can work outside it
   assert.deepEqual(activeRegistry.list(), [], 'an MCP attach failure reaps the already-started fixture transport');
   const opened = await adapter.createSession({ ...request, trustedHost: { selection: createSelection() } });
   assert.equal(opened.accessMode, 'trusted-full-host');
+  await assert.rejects(adapter.createSession({ ...request, childId: 'muse-host-overlap',
+    trustedHost: { selection: createSelection() } }),
+  error => isBeforeTransportRefusal(error) && error.code === 'ACP_TRUSTED_HOST_CONCURRENCY_REFUSED');
   const stateFile = path.join(root, '.local/share/muse/sessions', `${opened.sessionId}.json`);
   assert.deepEqual(JSON.parse(await readFile(stateFile, 'utf8')).mcpServerNames, ['codex-project-tools', 'fixture']);
   const outside = path.join(root, 'outside.txt');

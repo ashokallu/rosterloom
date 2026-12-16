@@ -14,7 +14,7 @@ import { assertVibeSessionSelection, configureVibeSession, observeVibeSessionAcc
   vibePermissionPolicy } from './host-vibe-acp-session.mjs';
 import { VIBE_READ_ONLY_TARGET, VIBE_TRUSTED_TARGET_MODES } from './host-vibe-trusted.mjs';
 import { vibeCredentialAccountBinding } from './host-vibe-credential.mjs';
-import { beforeTransportRefusal } from './host-catalog-lease.mjs';
+import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { VIBE_SPEED_METHOD, summarizeRequestRates } from './host-usage-tokens.mjs';
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -463,6 +463,7 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
         else {
           const latest = await currentCatalog();
           if (latest.observed.identity !== session.catalogIdentity || session.selection.catalogRevision !== catalog.revision ||
+              latest.current.runtimeRevision !== session.selection.runtimeRevision ||
               session.cancelIntent || closing) throw Error('VIBE_SELECTION_STALE');
         }
         assertVibeSessionSelection({ core: session.core, jobId, expected: session.expected });
@@ -672,8 +673,10 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
     let launched;
     try { launched = await pending; } finally { pendingLaunches.delete(pending); }
     const transport = launched?.transport;
-    const provenUnstarted = launched?.ok === false && transport == null &&
-      launched?.cleanup?.confirmed === true && launched?.cleanup?.executionPossible === false;
+    const refusedBeforeTransport = launched?.ok === false && transport == null &&
+      isBeforeTransportRefusal(launched?.startupError);
+    const provenUnstarted = refusedBeforeTransport || (launched?.ok === false && transport == null &&
+      launched?.cleanup?.confirmed === true && launched?.cleanup?.executionPossible === false);
     if (typeof transport?.reap === 'function') {
       transports.add(transport);
       trustedTransports.add(transport);
@@ -682,6 +685,7 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
       launched.hostAccess?.runHostCommands === true && launched.hostAccess?.readHost === true &&
       launched.hostAccess?.writeHost === true && typeof transport?.reap === 'function';
     if (closing || !confirmed) {
+      if (!closing && refusedBeforeTransport) throw launched.startupError;
       if (typeof transport?.reap === 'function') await reapTransport(transport);
       const reason = typeof launched?.reason === 'string' && /^[a-z0-9-]{1,100}$/u.test(launched.reason)
         ? launched.reason : 'host-access-unconfirmed';
@@ -846,5 +850,13 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
     readOnlyRole: { roleId: READ_ROLE }, worktreeRole: { roleId: 'vibe-worktree-contributor' },
     readinessCheck, discoverModelOptions,
     trustedHost: trustedCapable, trustedHostTargetModes: trustedCapable ? VIBE_TRUSTED_TARGET_MODES : Object.freeze([]),
-    resolveTarget, createSession, resumeSession, sendMessage, cancel, shutdown });
+    resolveTarget, createSession, resumeSession, sendMessage, cancel, shutdown,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      if (!session) return null;
+      const replaced = session.trusted === true && (await trustedProofNow()).runtimeDigest !== session.runtimeDigest;
+      return { launched: session.selection.runtimeRevision,
+        installed: replaced ? null : (await runtime.verifyRuntime({ fresh: false }))?.runtimeRevision ?? null };
+    } });
 }

@@ -527,6 +527,54 @@ export async function verifyRecordedIsolatedWorktree({ rootDir, childId, creator
   return verified;
 }
 
+// --no-overwrite-ignore protects existing ignored files, but Git still creates
+// new files inside an ignored directory that belongs to another repository.
+// Refuse that before the merge. The walk reads metadata only, and a symlink
+// ends it because Git will not write through an untracked link.
+async function assertNoIncomingNestedRepository(root, head, targetHead, changed) {
+  const present = async (candidate) => {
+    try { return await lstat(candidate); }
+    catch (error) { if (["ENOENT", "ENOTDIR"].includes(error?.code)) return null; throw error; }
+  };
+  const tree = (revision, ...names) => git(root, ["ls-tree", revision, "--", ...names.map(name => ":(literal)" + name)]);
+  // Tracked files beside repository metadata do not make it this checkout's.
+  // Git never tracks a ".git" entry, so only a gitlink at exactly this path
+  // owns one, and then only while the revision leaves the path a gitlink or
+  // drops it. A tracked bare fixture has its own metadata tracked, and any
+  // untracked entry in that metadata is somebody's local repository state.
+  const ownedRepository = async (prefix, name, hasGitEntry) => {
+    if (hasGitEntry) return name === prefix && /^160000 /.test(await tree(head, prefix)) &&
+      /^(160000 |$)/.test(await tree(targetHead, prefix));
+    const metadata = ["HEAD", "objects", "refs"].map(entry => `${prefix}/${entry}`);
+    if ((await tree(head, ...metadata)).split("\n").filter(Boolean).length !== metadata.length) return false;
+    return await git(root, ["ls-files", "--others", "--directory", "--no-empty-directory", "--",
+      ...[...metadata, `${prefix}/packed-refs`].map(entry => ":(literal)" + entry)]) === "";
+  };
+  const refuse = () => fail("REFRESH_NESTED_REPOSITORY", "the project revision would change a path inside a separate Git repository");
+  const walkable = new Map(), gitlinks = new Set();
+  for (const name of changed) {
+    const parts = name.split("/").filter(Boolean);
+    for (let length = 1; length <= parts.length; length++) {
+      const prefix = parts.slice(0, length).join("/");
+      if (!walkable.has(prefix)) {
+        const directory = path.join(root, prefix);
+        const isDirectory = (await present(directory))?.isDirectory() === true;
+        if (isDirectory) {
+          const entries = await Promise.all([".git", "HEAD", "objects", "refs"].map(entry => present(path.join(directory, entry))));
+          const repository = entries[0] !== null ||
+            (entries[1] !== null && entries[2]?.isDirectory() && entries[3]?.isDirectory());
+          if (repository && !await ownedRepository(prefix, name, entries[0] !== null)) refuse();
+          if (entries[0] !== null) gitlinks.add(prefix);
+        }
+        walkable.set(prefix, isDirectory);
+      }
+      if (!walkable.get(prefix)) break;
+      // The gitlink itself was accepted; a later path below it is not.
+      if (gitlinks.has(prefix) && name !== prefix) refuse();
+    }
+  }
+}
+
 // Refresh an idle, host-owned checkout without changing its path or provider
 // session. Tracked edits are temporarily stashed only after both the index and
 // working copies are proved identical to the destination commit. Untracked
@@ -638,9 +686,12 @@ export async function refreshRecordedIsolatedWorktree({ rootDir, childId, creato
       fail("GIT_FAILED", "could not verify the workspace backup against the project revision");
     }
   };
-  const changed = (await isolatedGit(verified.path, ["diff", "--name-only", "-z", verified.head, targetHead],
+  // A detected rename lists only its destination, but the merge removes the
+  // source as well.
+  const changed = (await isolatedGit(verified.path, ["diff", "--no-renames", "--name-only", "-z", verified.head, targetHead],
     { encoding: "buffer", maxBuffer: 8 * 1024 * 1024 })).stdout.toString("utf8").split("\0");
   const changedPaths = new Set(changed);
+  await assertNoIncomingNestedRepository(verified.path, verified.head, targetHead, changed);
   // Git can keep edits to paths untouched by the incoming commit. Only
   // overlapping edits need proof that their exact content landed upstream.
   const touching = name => changed.some(incoming => incoming &&

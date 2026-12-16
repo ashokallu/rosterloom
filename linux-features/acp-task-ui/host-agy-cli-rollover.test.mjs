@@ -2,7 +2,7 @@
 // live grant. The real service, adapter and launcher drive a scripted ACP peer.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFile, chmod, copyFile, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -10,11 +10,11 @@ import { fileURLToPath } from 'node:url';
 
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { createAgyReadOnlyAdapter, probeAgyHostModelOptions } from './host-agy-adapter.mjs';
-import { AGY_ROLE_ID } from './host-agy-runtime.mjs';
+import { AGY_ROLE_ID, agyCredentialHome, agyUpdateIdentity } from './host-agy-runtime.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
 import { boundedTrustedHostRouteRefresh, modelRouteRefreshOutcome, refreshHarnessTrustedHostRuntimeRoute,
   verifySystemTrustedHostSelection } from './host-runtime.mjs';
-import { createTrustedHostRoutes, createTrustedHostSelection, isTrustedHostSuccessor,
+import { createTrustedHostRoutes, createTrustedHostSelection, evaluateRuntimeUpdate, isTrustedHostSuccessor,
   succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
 import { createTrustedHostTransportForSelection, mintTrustedHostRuntimeDescriptor,
   registerTrustedHostRuntimeRoute } from './host-trusted-host-launch.mjs';
@@ -57,8 +57,8 @@ rl.on('line', line => {
 process.stdin.on('end', () => process.exit(0));
 `;
 
-async function fixture(t, { updateAnchor = 'c'.repeat(64), routeChecksBeforeRegister = 1,
-  routeCheckDeadlineMs = 10_000 } = {}) {
+async function fixture(t, { updateAnchor = 'c'.repeat(64), attest = {}, routeChecksBeforeRegister = 1,
+  routeCheckDeadlineMs = 10_000, adapt = value => value } = {}) {
   let routeChecks = 0;
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'agy-roll-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -68,7 +68,7 @@ async function fixture(t, { updateAnchor = 'c'.repeat(64), routeChecksBeforeRegi
     trustedHostReady: true, runtimeRevision: null, serverVersion: 'fixture' };
   let models = `${MODEL}-high  Gemini 4 Argon (High)\n`;
   // Replace the file at its path, as the CLI updater does; a running peer keeps its image.
-  const install = async (version, { at = command, anchor = updateAnchor, env = {}, offered = null,
+  const install = async (version, { at = command, anchor = updateAnchor, env = {}, offered = null, attest = {},
     descriptorRevision = hash(`revision ${version}`) } = {}) => {
     await copyFile(process.execPath, at + '.next'); await appendFile(at + '.next', version);
     await chmod(at + '.next', 0o755); await rename(at + '.next', at);
@@ -76,9 +76,12 @@ async function fixture(t, { updateAnchor = 'c'.repeat(64), routeChecksBeforeRegi
     const digest = hash(await readFile(at));
     const minted = mintTrustedHostRuntimeDescriptor({ agentKind: 'agy', command: at, args: ['-e', peer], cwd: root,
       env: { PATH: '/usr/bin:/bin', ...env }, executableSha256: digest, dependencyClosureDigest: digest,
-      updateAnchor: anchor, runtimeRevision: descriptorRevision });
+      updateAnchor: anchor, runtimeRevision: descriptorRevision,
+      ...(attest === null ? {} : { updateIdentity: { fixed: hash('fixed'), account: hash('account-one'),
+        components: [{ name: 'cli', path: at, slot: at, owner: process.getuid(), sha256: digest }], ...attest } }) });
     assert.equal(minted.ok, true, minted.reason);
     proof.runtimeRevision = hash(`revision ${version}`);
+    proof.updateIdentity = minted.descriptor.updateIdentity ?? null;
     if (offered !== null) models = offered;
     return minted.descriptor;
   };
@@ -87,7 +90,7 @@ async function fixture(t, { updateAnchor = 'c'.repeat(64), routeChecksBeforeRegi
     assert.equal(registered.ok, true, registered.reason);
     return registered.route;
   };
-  await register(await install('one'));
+  await register(await install('one', { attest }));
 
   let pending = null, unverifiable = null, duringRefresh = null, launches = 0, service;
   const adapter = await createAgyReadOnlyAdapter({ featureDir, coreDir,
@@ -117,7 +120,7 @@ async function fixture(t, { updateAnchor = 'c'.repeat(64), routeChecksBeforeRegi
       if (pending !== null && ++routeChecks >= routeChecksBeforeRegister) await register(pending);
       return { ok: true };
     }, routeCheckDeadlineMs), 1) });
-  service.registerAgentAdapter(adapter);
+  service.registerAgentAdapter(adapt(adapter, proof));
   t.after(async () => { await service.shutdown?.(); await adapter.shutdown(); });
 
   const grant = async turnId => {
@@ -152,7 +155,7 @@ async function fixture(t, { updateAnchor = 'c'.repeat(64), routeChecksBeforeRegi
     assert.fail(`child did not report the expected reply (reply seen: ${found})`);
   };
   const child = async childId => (await service.codexRead({ ...source(`read-${++calls}`), childId })).json.child;
-  return { root, command, routes, install, register, send, replied, child, launches: () => launches,
+  return { root, proof, command, routes, install, register, send, replied, child, launches: () => launches,
     refresh: () => service.codexRefreshAgentModels({ ...source(`refresh-${++calls}`), kind: 'agy' }),
     stage: descriptor => { pending = descriptor; },
     unverifiable: result => { unverifiable = result; },
@@ -197,6 +200,106 @@ test('a live AGY session continues on its own process after an in-place CLI upda
   await follow(second.json.childId, 'peer two turn 3');
   assert.equal(f.launches(), 2);
   assert.equal(f.routes.get(ROUTE, original)?.launchReady, true);
+});
+
+test('a new AGY launch does not follow update evidence that only continues live sessions', { skip: !linux }, async t => {
+  const f = await fixture(t, { updateAnchor: null });
+  const first = await f.send();
+  assert.equal(first.ok, true, first.error);
+  const before = binding(await f.replied(first.json.childId, 'peer one turn 1'));
+  f.stage(await f.install('two'));
+  const sent = await f.send({ childId: first.json.childId });
+  assert.equal(sent.ok, true, sent.error);
+  assert.deepEqual(binding(await f.replied(first.json.childId, 'peer one turn 2')), before);
+  assert.equal((await f.send()).ok, false);
+  assert.equal(f.launches(), 1);
+});
+
+// The sign-in is replaced while the same private profile path stays in use.
+test('AGY update evidence holds only while the private sign-in file is not replaced', { skip: !linux }, async t => {
+  const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'agy-id-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cliPath = path.join(home, 'agy'), profile = path.join(agyCredentialHome(home), 'gemini/antigravity-acp');
+  const token = path.join(profile, 'antigravity-oauth-token');
+  await mkdir(profile, { recursive: true, mode: 0o700 });
+  await Promise.all([writeFile(cliPath, 'one'), writeFile(token, 'fixture', { mode: 0o600 })]);
+  const observe = (version, changed = {}) => agyUpdateIdentity({ cliPath, cliDigest: hash(version),
+    serverPath: null, serverDigest: null, helperPath: null, helperDigest: null,
+    bwrapPath: '/usr/bin/bwrap', bwrapDigest: hash('bwrap'), sourceDigest: hash('source'), ...changed }, { home });
+  const before = await observe('one');
+  const reason = async (...args) => evaluateRuntimeUpdate(before, await observe(...args)).reason;
+  assert.equal(await reason('two'), null);
+  assert.equal(await reason('two', { bwrapDigest: hash('other') }), 'fixed-inputs-changed');
+  assert.equal(await reason('two', { cliPath: null }), 'update-identity-unavailable');
+  // Same size and contents: only the replacement itself is visible.
+  await writeFile(token + '-new', 'fixture', { mode: 0o600 });
+  await rename(token + '-new', token);
+  assert.equal(await reason('two'), 'account-changed');
+  await chmod(token, 0o644);
+  assert.equal(await reason('two'), 'account-evidence-unavailable');
+  await rm(token);
+  assert.equal(await reason('two'), 'account-evidence-unavailable');
+});
+
+test('evidence seen earlier does not cover a later observation without any', { skip: !linux }, async t => {
+  const f = await fixture(t);
+  const first = await f.send();
+  assert.equal(first.ok, true, first.error);
+  const { childId } = first.json;
+  await f.replied(childId, 'peer one turn 1');
+  await f.register(await f.install('two'));
+  const followed = await f.send({ childId });
+  assert.equal(followed.ok, true, followed.error);
+  await f.replied(childId, 'peer one turn 2');
+  const evidence = f.proof.updateIdentity;
+  for (const missing of [null, { ...evidence, components: [] }]) {
+    f.proof.updateIdentity = missing;
+    const refused = await f.send({ childId, intentId: missing === null ? 'evidence_gone' : 'evidence_malformed' });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.delivery, 'not-dispatched');
+    assert.match(refused.error, /runtime (identity )?changed/u);
+  }
+  assert.ok(!JSON.stringify(await f.child(childId)).includes('peer one turn 3'));
+  f.proof.updateIdentity = evidence;
+  const again = await f.send({ childId });
+  assert.equal(again.ok, true, again.error);
+  await f.replied(childId, 'peer one turn 3');
+});
+
+// Most adapters have no evidence that could prove an update. They only report
+// which runtime a session came from and which is installed.
+test('a follow-up is refused unsent when an adapter without update evidence sees another runtime', { skip: !linux }, async t => {
+  let sends = 0, launched = null, observation = null;
+  const f = await fixture(t, { adapt: (adapter, proof) => ({ ...adapter, liveHostRuntime: null, installedHostRuntime: null,
+    createSession: async request => { launched = proof.runtimeRevision; return adapter.createSession(request); },
+    sessionRuntime: async () => observation === null ? { launched, installed: proof.runtimeRevision } : observation(),
+    sendMessage: request => { sends++; return adapter.sendMessage(request); } }) });
+  const first = await f.send();
+  assert.equal(first.ok, true, first.error);
+  const { childId } = first.json;
+  await f.replied(childId, 'peer one turn 1');
+  const refused = async (intentId, reason) => {
+    const sent = await f.send({ childId, intentId });
+    assert.equal(sent.ok, false);
+    assert.equal(sent.delivery, 'not-dispatched');
+    assert.match(sent.error, reason);
+    assert.equal(sends, 1, 'the adapter was not asked to prompt');
+  };
+  // The service still holds its earlier readiness observation of runtime one.
+  await f.install('two');
+  await refused('changed', /runtime changed.*nothing was sent/u);
+  await f.install('one');
+  observation = () => ({ launched, installed: null });
+  await refused('unobserved', /runtime changed.*nothing was sent/u);
+  observation = () => { throw new Error('probe failed'); };
+  await refused('failed', /runtime changed.*nothing was sent/u);
+  observation = () => { throw Object.assign(new Error('sign in again'), { beforeContact: true }); };
+  await refused('signed-out', /sign in again/u);
+  // The refusals did not end the session.
+  observation = null;
+  const again = await f.send({ childId });
+  assert.equal(again.ok, true, again.error);
+  await f.replied(childId, 'peer one turn 2');
 });
 
 test('a new AGY launch follows a verified in-place CLI update under the same grant', { skip: !linux }, async t => {
@@ -254,22 +357,33 @@ test('a new launch refuses an updated route that does not match catalog readines
   assert.equal(f.launches(), 0);
 });
 
-for (const [name, change] of [
+for (const [name, change, later] of [
   ['a different executable path', f => ({ at: path.join(f.root, 'other-agy') })],
-  ['a changed owner or companion runtime', () => ({ anchor: 'd'.repeat(64) })],
+  ['a changed executable owner', f => ({ attest: { components: [{ name: 'cli', path: path.join(f.root, 'agy'),
+    slot: path.join(f.root, 'agy'), owner: 0, sha256: hash('two') }] } })],
+  ['a changed companion runtime', () => ({ attest: { fixed: hash('other') } })],
   ['a changed launch environment', () => ({ env: { EXTRA: '1' } })],
-  ['a missing update identity', () => ({ anchor: null })],
+  ['another or refreshed sign-in', () => ({ attest: { account: hash('account-two') } })],
+  ['an unobserved account', () => ({ attest: { account: null } })],
+  // The older anchor alone is not evidence for a live session.
+  ['missing update evidence', () => ({ attest: null })],
+  ['a sign-in replaced after the updated route was registered', () => ({}), hash('account-two')],
 ]) {
   test(`a live AGY session refuses to continue past ${name}`, { skip: !linux }, async t => {
     const f = await fixture(t);
     const first = await f.send();
     assert.equal(first.ok, true, first.error);
     await f.replied(first.json.childId, 'peer one turn 1');
-    f.stage(await f.install('two', change(f)));
-    const refused = await f.send({ childId: first.json.childId });
+    const updated = await f.install('two', change(f));
+    if (later) {
+      await f.register(updated);
+      f.proof.updateIdentity = { ...f.proof.updateIdentity, account: later };
+    } else f.stage(updated);
+    const refused = await f.send({ childId: first.json.childId, intentId: 'foreign_update' });
     const child = await f.child(first.json.childId);
     assert.ok(!JSON.stringify(child).includes('peer one turn 2'), 'no prompt reached the live process');
     assert.equal(refused.ok, false);
+    assert.equal(refused.delivery, 'not-dispatched');
     assert.match(refused.error, /runtime (identity )?changed/u);
     assert.equal(child.status, 'running', 'the refused session is left as it was');
     assert.equal(f.launches(), 1);

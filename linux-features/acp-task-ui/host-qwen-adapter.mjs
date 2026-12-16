@@ -6,6 +6,7 @@ import { realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { isQwenEffortId } from './host-qwen-broker.mjs';
 import { qwenProjectToolPermission } from './host-qwen-native.mjs';
 import { QWEN_CLI_VERSION } from './host-qwen-runtime.mjs';
@@ -187,6 +188,8 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
       };
     }
     if (!hostAccessConfirmed(launched) || closing) {
+      if (!closing && transport == null && isBeforeTransportRefusal(launched?.startupError))
+        throw launched.startupError;
       try { await transport?.reap?.(); } catch {}
       throw Error(closing ? 'Qwen adapter shut down during trusted-host launch'
         : `Qwen trusted-host launch refused: ${typeof launched?.reason === 'string' ? launched.reason : 'host access was not confirmed'}`);
@@ -521,7 +524,7 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
     session.promptStarted = false; session.lastCleanup = null;
     const operation = (async () => {
       try {
-        await proof();
+        if ((await proof()).runtimeRevision !== session.selection.runtimeRevision) throw Error('Qwen runtime changed before prompt');
         if (closing || session.cancelling) throw Error('Qwen prompt retired before invocation');
         session.assertTargetCurrent?.();
         const current = session.core.observe(jobId);
@@ -683,5 +686,11 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('Qwen target mode is unsupported');
       return { target: '/workspace' };
     }, createSession, resumeSession, sendMessage, cancel, shutdown, liveUsage,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.selection.runtimeRevision,
+        installed: (await runtime.verifyRuntime({ fresh: false }))?.runtimeRevision ?? null } : null;
+    },
   });
 }

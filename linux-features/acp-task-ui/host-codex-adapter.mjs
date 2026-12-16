@@ -38,10 +38,13 @@ function modeSelection(job, expectedMode = "read-only") {
 }
 
 function fastModeSelection(job) {
-  return job.configSelections.find((entry) => entry.id === "fast-mode" && entry.type === "select" &&
-    Array.isArray(entry.options) &&
-    entry.options.some((option) => option.value === "on") &&
-    entry.options.some((option) => option.value === "off"));
+  const entry = job.configSelections.find((option) => option.id === "fast-mode" &&
+    option.type === "select" && Array.isArray(option.options));
+  if (!entry) return null;
+  const off = entry.options.find((option) => option.value === "off");
+  const on = entry.options.find((option) => option.value === "fast") ??
+    entry.options.find((option) => option.value === "on");
+  return off && on ? { id: entry.id, on, off } : null;
 }
 
 function exactSelected(job, id, value) {
@@ -156,7 +159,10 @@ export async function probeCodexModelOptions({ featureDir, coreDir = path.join(f
       }
       const effort = effortSelection(job);
       const fast = fastModeSelection(job);
-      const fastModeOptions = fast ? fast.options.map((option) => ({ id: option.value, label: option.name })) : [];
+      const fastModeOptions = fast ? [
+        { id: "off", label: fast.off.name },
+        { id: "on", label: fast.on.name },
+      ] : [];
       modelOptions.push({ id: choice.value, label: choice.name,
         effortOptions: effort.options.map((option) => ({ id: option.value, label: option.name })),
         ...(fast ? { supportsFastMode: true, fastModeOptions } : { supportsFastMode: false }) });
@@ -662,12 +668,9 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       let appliedFastModeId = "off";
       const fastJobSide = fastModeSelection(job);
       if (fastJobSide) {
-        if (!fastJobSide.options.some((option) => option.value === fastModeId)) {
-          throw new Error("Codex ACP did not advertise the selected fast-mode for this model");
-        }
-        job = await core.setConfigOption(job.jobId, fastJobSide.id, fastModeId);
+        appliedFastModeId = fastJobSide[fastModeId].value;
+        job = await core.setConfigOption(job.jobId, fastJobSide.id, appliedFastModeId);
         fastModeConfigId = fastJobSide.id;
-        appliedFastModeId = fastModeId;
         if (!exactSelected(job, fastModeConfigId, appliedFastModeId)) {
           throw new Error("Codex ACP did not confirm exact fast-mode");
         }
@@ -687,6 +690,8 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       const usageArtifact = codexUsageArtifactLocator({ hostAccess, usageHome: launched?.usageHome,
         ownerHome, sessionId: job.sessionId });
       sessions.set(childId, { core, transport: launched.transport, jobId: job.jobId,
+        // What this process was started from; never rewritten while it lives.
+        runtimeRevision: proof.runtimeRevision,
         assignment: sessionAssignment, assignmentHolder,
         writerScopeController,
         currentCheckoutProof: targetMode === 'current-branch' ? checkoutWriterProof : null,
@@ -714,7 +719,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
           releaseWriterScopeObservation: () => writerScopeController.releaseObservation(),
         }),
         observedModelId: selection.modelId, observedEffortId: selection.effortId,
-        observedFastModeId: appliedFastModeId,
+        observedFastModeId: fastModeId,
         accessMode: hostAccess ? "trusted-full-host" : "read-only",
         observedConfigSource: "acp-session-config-echo",
         observedConfigAt: new Date().toISOString(),
@@ -958,7 +963,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
     const operation = (async () => {
       try {
         const proof = await runtimeProof({ fresh: false });
-        if (!proof) throw new Error("Codex ACP runtime changed before prompt");
+        if (proof?.runtimeRevision !== session.runtimeRevision) throw new Error("Codex ACP runtime changed before prompt");
         const observed = session.core.observe(jobId);
         if (!exactSelected(observed, session.modelConfigId, session.modelId) ||
             !exactSelected(observed, session.effortConfigId, session.promptEffort?.value ?? session.effortId) ||
@@ -1252,5 +1257,11 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       ? ["read-only", "isolated-worktree", "current-branch"] : [],
     preparedInputs: true,
     readOnlyRole: runtimeRole, readinessCheck, discoverModelOptions, resolveTarget,
-    createSession, resumeSession, forkSession, listNativeSessions, sendMessage, setSessionEffort, turnControls, steerMessage, cancelTurn, cancel, shutdown });
+    createSession, resumeSession, forkSession, listNativeSessions, sendMessage, setSessionEffort, turnControls, steerMessage, cancelTurn, cancel, shutdown,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.runtimeRevision,
+        installed: verifiedProof(await verifyRuntime({ fresh: false }))?.runtimeRevision ?? null } : null;
+    } });
 }

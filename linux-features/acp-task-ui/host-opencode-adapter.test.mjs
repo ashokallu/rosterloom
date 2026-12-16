@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { createInMemoryTransportPair } from "../../scripts/acp/in-memory-transport.mjs";
 import { TESTED_ACP_VERSIONS } from "./host-system-runtime.mjs";
 import { ScriptedAgent } from "../../scripts/acp/lab/scripted-agent.mjs";
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 async function stageDiscoverHarness() {
   const root = await mkdtemp(path.join(process.env.TMPDIR || os.tmpdir(), "opencode-discover-"));
@@ -278,7 +279,8 @@ test("isolated-worktree session setup reaches transport init without a scope err
 test('OpenCode direct-key current-checkout follow-ups require fresh authorization', async () => {
   const { root, featureDir, createOpenCodeReadOnlyAdapter } = await stageDiscoverHarness();
   try {
-    await cp(path.resolve('linux-features/acp-task-ui/host-project-context.mjs'), path.join(featureDir, 'host-project-context.mjs'));
+    for (const file of ['host-project-context.mjs', 'host-project-folder.mjs', 'host-project-folder-launch.mjs'])
+      await cp(path.resolve('linux-features/acp-task-ui', file), path.join(featureDir, file));
     await cp(path.resolve('scripts/acp/opencode-tool-contract.mjs'), path.join(featureDir, 'acp/opencode-tool-contract.mjs'));
     await writeFile(path.join(featureDir, 'acp/opencode-adapter.mjs'),
       'export async function waitForOpenCodeSessionConfig(_core, job) { return job; }\n');
@@ -299,7 +301,7 @@ test('OpenCode direct-key current-checkout follow-ups require fresh authorizatio
     const revision = 'a'.repeat(64), { modelId, proof, admission } = discoverFixture(revision);
     const target = path.join(root, 'checkout'), targetProof = { checkoutPath: target }, verified = async () => targetProof;
     const diagnostics = { request: async () => ({ ok: true }), close: async () => ({ closed: true }) };
-    let writerOptions;
+    let writerOptions, installed = revision;
     const instance = { version: '2.2.5', transport: {}, shellBroker: {}, assertWriteTarget: async () => {},
       attestFileOperations: async () => ({}), attestContainment: async () => ({ workspace: 'exact-current-checkout-writable',
         repositoryMounted: true, directNetwork: 'unavailable', developmentShell: 'approved-broker-workspace-no-credentials-no-network',
@@ -308,8 +310,9 @@ test('OpenCode direct-key current-checkout follow-ups require fresh authorizatio
         providerEgress: { closed: false, connectAuthority: 'opencode.ai:443' } }),
       cleanup: async () => ({ status: 'CONFIRMED_EMPTY', remainingMembers: 0, escalated: false, runRootRemoved: true,
         providerEgress: { closed: true, socketRemoved: true, remainingPeers: 0 } }) };
-    const adapter = await createOpenCodeReadOnlyAdapter({ featureDir, modelId, connectAuthority: admission.connectAuthority, runtimeRevision: revision, verifyRuntime: async () => proof,
-      probeModelOptions: async () => ({ runtimeRevision: revision,
+    const adapter = await createOpenCodeReadOnlyAdapter({ featureDir, modelId, connectAuthority: admission.connectAuthority, runtimeRevision: revision,
+      verifyRuntime: async () => ({ ...proof, runtimeRevision: installed }),
+      probeModelOptions: async () => ({ runtimeRevision: installed,
         modelDiscovery: { source: 'acp-session-config', observedAt: new Date().toISOString() },
         modelOptions: [{ id: modelId, label: modelId, effortOptions: [{ id: 'max', label: 'Max' }] }] }),
       resolveReadOnlyTarget: async () => '/workspace', createConfinedInstance: async () => instance,
@@ -327,6 +330,11 @@ test('OpenCode direct-key current-checkout follow-ups require fresh authorizatio
     await assert.rejects(adapter.sendMessage({ childId: 'direct', sessionId: created.sessionId, jobId: first.nextJobId,
       text: 'follow-up', verifyCurrentCheckout: async () => ({ checkoutPath: target + '-changed' }) }), /PROMPT_AUTHORIZATION_CHANGED/);
     assert.equal(stats.prompts, 1, 'a changed checkout never reaches ACP prompt');
+    const next = await adapter.createSession({ childId: 'drift', targetMode: 'current-branch', target, projectRoot: target,
+      checkoutWriterProof: targetProof, verifyCurrentCheckout: verified, diagnostics,
+      selection: { modelId, effortId: 'max', runtimeRevision: revision, catalogRevision: ready.catalogRevision } });
+    await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...next, verifyCurrentCheckout: verified }, {
+      change: changed => { installed = changed; }, prompts: () => stats.prompts });
     await adapter.shutdown();
   } finally { await rm(root, { recursive: true, force: true }); }
 });

@@ -1,6 +1,7 @@
 // Provider-free trusted full-host Pi checks. The local JSON-RPC process is a
 // fixture, not a production provider; no credential, model API or login is used.
 import assert from "node:assert/strict";
+import { beforeTransportRefusal, isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
@@ -571,6 +572,14 @@ test("Pi cleanup retries an unconfirmed result when the underlying transport sup
       return { status: confirmed ? "CONFIRMED_EMPTY" : "UNPROVEN", remainingMembers: 0,
         trustedHost: { confirmed, descendantsOutsideScope: "not-observed" } };
     } };
+  const startupError = beforeTransportRefusal(Error("fixture overlapping workspace reservation"));
+  await assert.rejects(launchPiTrustedHostInstance({ trustedHost: { selection: selected.selection },
+    selection: agentConfig, providerId: "xai", targetMode: "read-only", target: "/workspace",
+    projectRoot: workspace, childId: "unstarted",
+    createTrustedHostTransport: async () => ({ ok: false, reason: "concurrency-refused", plan: null, startupError }),
+    trustedHostRuntimeDescriptor: async () => ({ ok: true, descriptor: minted.descriptor }),
+    trustedHostPreflight: async () => ({ ok: true }), PiCompatTransport }),
+  error => error === startupError && isBeforeTransportRefusal(error));
   const launched = await launchPiTrustedHostInstance({ trustedHost: { selection: selected.selection },
     selection: agentConfig, providerId: "xai", targetMode: "read-only", target: "/workspace",
     projectRoot: workspace, childId: "cleanup-retry",

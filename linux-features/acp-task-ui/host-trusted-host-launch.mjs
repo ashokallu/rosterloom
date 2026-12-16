@@ -23,7 +23,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
-  assertLaunchAccess, authorizeTrustedHost, createTrustedHostSession,
+  assertLaunchAccess, authorizeTrustedHost, createTrustedHostSession, normalizeRuntimeUpdateIdentity,
   isTrustedHostAuthorization, isTrustedHostSelection, isTrustedHostSession,
   TRUSTED_HOST_LAUNCH_READY, trustedHostCheckoutClaimForLaunch,
 } from "./host-trusted-host-access.mjs";
@@ -186,7 +186,12 @@ export function isTrustedHostRuntimeDescriptor(value) {
 }
 
 export function mintTrustedHostRuntimeDescriptor({ agentKind, command, args = [], cwd, env = {},
-  cwdMode = "fixed", executableSha256, dependencyClosureDigest, updateAnchor = null, runtimeRevision = null } = {}) {
+  cwdMode = "fixed", executableSha256, dependencyClosureDigest, updateAnchor = null, runtimeRevision = null,
+  updateIdentity = null } = {}) {
+  const identityEvidence = updateIdentity === null ? null : normalizeRuntimeUpdateIdentity(updateIdentity);
+  if (updateIdentity !== null && identityEvidence === null) {
+    return { ok: false, reason: "malformed-runtime", descriptor: null };
+  }
   if ([updateAnchor, runtimeRevision].some(value => value !== null && !HASH.test(value))) {
     return { ok: false, reason: "malformed-runtime", descriptor: null };
   }
@@ -204,6 +209,8 @@ export function mintTrustedHostRuntimeDescriptor({ agentKind, command, args = []
     // Not part of the launch identity. Digest of everything that must stay
     // fixed for a verified in-place executable update.
     ...(updateAnchor === null ? {} : { updateAnchor }),
+    // Lets a session already live on this runtime outlast an official update.
+    ...(identityEvidence === null ? {} : { updateIdentity: identityEvidence }),
     // The adapter runtime revision observed with exactly these bytes.
     ...(runtimeRevision === null ? {} : { runtimeRevision }),
   });

@@ -4,6 +4,7 @@
 // on an ordinary turn, and no automatic re-prompt of any kind.
 
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
+import { isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { agentFailureShape as failureShape, classifyAgentFailure as classifyFailureText, sanitizeAgentSignals,
   agentProviderTurnSignals } from './agent-failure-signals.mjs';
@@ -374,6 +375,8 @@ export async function createMuseReadOnlyAdapter(options = {}) {
     if (!launched?.ok || launched.confined === true || launched.hostAccess?.runHostCommands !== true ||
         launched.hostAccess?.readHost !== true || launched.hostAccess?.writeHost !== true ||
         typeof transport?.reap !== 'function' || closing) {
+      if (!closing && transport == null && isBeforeTransportRefusal(launched?.startupError))
+        throw launched.startupError;
       if (typeof transport?.reap === 'function') await transport.reap({ allowEscalated: true }).catch(() => {});
       throw Error(`Muse trusted-host launch failed: ${launched?.reason ?? 'unconfirmed'}`);
     }
@@ -597,7 +600,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
         // re-verifying before every prompt. Revision gates below still compare
         // against this session's exact selection.
         const proof = await options.verifyRuntime();
-        if (!exactProof(proof) || session.cancelIntent) throw new Error("Muse role changed or child cancelled before prompt");
+        if (!exactProof(proof) || proof.runtimeRevision !== session.selection.runtimeRevision || session.cancelIntent) throw new Error("Muse role changed or child cancelled before prompt");
         if (session.hostMode) session.instance.assertTargetCurrent();
         if (session.writable && !session.hostMode) {
           const containment = await session.instance.attestContainment();
@@ -788,5 +791,11 @@ export async function createMuseReadOnlyAdapter(options = {}) {
     worktreeRole: { roleId: "muse-worktree-contributor" },
     readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
     liveUsage,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.selection.runtimeRevision,
+        installed: (await options.verifyRuntime())?.runtimeRevision ?? null } : null;
+    },
     hasLiveChild: (childId) => sessions.has(childId) });
 }

@@ -2077,6 +2077,40 @@ test("scope refusal chain anchors a sole held response-observed current-branch o
   assert.equal(await store.readScopeRefusalChain({ childId, allowHeldResponseObserved: true }), null);
 });
 
+test("held isolated scope proof requires the exact three-frame chain and original target binding", async (t) => {
+  const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
+  const { childId } = await store.create({ ...input, targetMode: "isolated-worktree", target: rootDir });
+  const scopeDigest = "d".repeat(64);
+  const scopeOperation = { intentId: "held-isolated", operationId: "held-isolated-operation",
+    promptMessageId: "held-isolated-prompt", requestDigest: "a".repeat(64) };
+  const baselineArtifact = await store.putArtifact({ childId,
+    content: JSON.stringify({ writeScope: { prefixes: ["."], ignoredPrefixes: [] } }) });
+  await store.appendEvidence({ childId, kind: "target-binding", schema: 1, creatorPath: rootDir,
+    creatorChildId: childId, branch: "main", baseHead: "b".repeat(40), ownerEpoch: 1,
+    scopeDigest, baselineArtifact, scopeOperation });
+  const base = { childId, kind: "dispatch-operation", schema: 1, parentTaskId: input.parentTaskId, ...scopeOperation };
+  await store.appendEvidence({ ...base, promptMessageId: null, state: "preparing", delivery: "not-dispatched" });
+  await store.appendEvidence({ ...base, state: "prompt-invoked", delivery: "invoked-unconfirmed" });
+  await store.appendEvidence({ ...base, state: "held", delivery: "response-observed" });
+  const args = { childId, parentTaskId: input.parentTaskId, scopeOperation, scopeDigest };
+  const proof = await store.readHeldIsolatedWorktreeScopeProof(args);
+  assert.ok(proof?.heldResponseObserved === true && proof.operation.operationId === scopeOperation.operationId &&
+    proof.operation.state === "held" && proof.refusals.length === 0 && proof.head != null);
+  assert.equal(await store.readHeldIsolatedWorktreeScopeProof({ ...args, scopeDigest: "e".repeat(64) }), null);
+  assert.equal(await store.readHeldIsolatedWorktreeScopeProof({ ...args, parentTaskId: "other-parent" }), null);
+  assert.equal(await store.readHeldIsolatedWorktreeScopeProof({ ...args,
+    scopeOperation: { ...scopeOperation, promptMessageId: "other-prompt" } }), null);
+  // The existing settled/current-branch refusal lookup keeps its semantics.
+  assert.equal(await store.readScopeRefusalChain({ childId, allowHeldResponseObserved: true }), null);
+  assert.equal(await store.readScopeRefusalChain({ childId, scopeOperation,
+    allowHeldResponseObserved: true }), null);
+  // An unrelated later operation breaks the sole held chain.
+  await store.appendEvidence({ ...base, intentId: "later-held-isolated", operationId: "later-held-operation",
+    promptMessageId: "later-held-prompt", requestDigest: "c".repeat(64), state: "preparing",
+    delivery: "not-dispatched" });
+  assert.equal(await store.readHeldIsolatedWorktreeScopeProof(args), null);
+});
+
 test("legacy creation scope proof reaches genesis beyond 128 journal frames", async (t) => {
   const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
   const { childId } = await store.create({ ...input, targetMode: "isolated-worktree" });

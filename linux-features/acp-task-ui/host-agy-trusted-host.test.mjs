@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { createHash } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -141,6 +142,9 @@ test('AGY host adapter sends to the selected isolated copy through real stdio', 
       return true;
     });
   }
+  const startupError = beforeTransportRefusal(Error('fixture overlapping workspace reservation'));
+  launchRefusal = { ok: false, reason: 'concurrency-refused', plan: null, startupError };
+  await assert.rejects(createSession, error => error === startupError && isBeforeTransportRefusal(error));
   launchRefusal = null;
   const created = await createSession();
   assert.equal(created.accessMode, 'trusted-full-host');

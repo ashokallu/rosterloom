@@ -1104,5 +1104,12 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
     trustedHost: hostCapable,
     trustedHostTargetModes: hostCapable ? ["read-only", "isolated-worktree", "current-branch"] : [],
     readOnlyRole: { roleId: "grok-readonly-contributor" }, worktreeRole: { roleId: "grok-worktree-contributor" }, readinessCheck, discoverModelOptions,
-    resolveTarget, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown });
+    resolveTarget, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.hostRuntimeRevision ?? session.selection.runtimeRevision,
+        installed: (session.hostRuntimeRevision === null ? await verifyRuntime()
+          : await verifyTrustedHostRuntime())?.runtimeRevision ?? null } : null;
+    } });
 }

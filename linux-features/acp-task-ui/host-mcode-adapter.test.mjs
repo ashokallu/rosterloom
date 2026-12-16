@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInMemoryTransportPair } from '../../scripts/acp/in-memory-transport.mjs';
 import { createMcodeAdapter, mcodeUsageLocator } from './host-mcode-adapter.mjs';
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, '../../scripts/acp');
@@ -521,4 +522,13 @@ test('Mcode discovery maps a vanished sign-in store to sign-in guidance instead 
   const odd = await adapter.discoverModelOptions();
   assert.equal(odd.refreshed, false);
   assert.equal(typeof odd.reason, 'string');
+});
+
+test('a Mcode session is not prompted after its installed runtime changes', async () => {
+  const { f, adapter, selection } = await prepared();
+  const session = await adapter.createSession({ childId: 'drift', targetMode: 'read-only', target: '/workspace', selection });
+  const verify = f.runtime.verifyRuntime;
+  await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...session }, { prompts: () => f.prompts,
+    change: runtimeRevision => { f.runtime.verifyRuntime = async () => ({ ...await verify(), runtimeRevision, runtimeDigest: 'f'.repeat(64) }); } });
+  await adapter.shutdown();
 });

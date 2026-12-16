@@ -4,6 +4,25 @@ import { inspectAcpBuildReleases } from './acp-build-releases.mjs';
 
 const version = (kind, component, installed, status = 'verified') => ({ kind, component, installed, status });
 
+test('Muse CLI and SDK use their own official release channels', async () => {
+  const cli = 'https://api.meta.ai/muse-code/channels/muse-stable';
+  const sdk = 'https://registry.npmjs.org/-/package/%40muse-code%2Fsdk/dist-tags';
+  const manifest = new Map([
+    [cli, { channel: 'muse-stable', version: '1.5.0-R11039.1' }],
+    [sdk, { latest: '1.4.28' }],
+  ]);
+  const result = await inspectAcpBuildReleases('/unused', {
+    components: [version('muse', 'cli', '1.5.0'), version('muse', 'adapter', '1.4.28')],
+  }, {
+    fetchRelease: async url => {
+      assert.ok(manifest.has(url));
+      return { ok: true, json: async () => manifest.get(url) };
+    },
+  });
+  assert.equal(result.passed, true);
+  assert.deepEqual(result.components.map(row => row.latest), ['1.5.0', '1.4.28']);
+});
+
 test('native Claude freshness follows the installer channel while npm Claude follows the dist-tag', async () => {
   const urls = [];
   const report = await inspectAcpBuildReleases('', { components: [
@@ -26,7 +45,7 @@ test('native Claude freshness follows the installer channel while npm Claude fol
 test('version checks share release queries and skip absent optional runtimes', async () => {
   const fetched = [];
   const report = await inspectAcpBuildReleases('', { components: [
-    version('muse', 'cli', '1.2.3'),
+    version('muse', 'adapter', '1.2.3'),
     version('muse', 'adapter', '1.2.3'),
     version('opencode', 'cli', null, 'not-installed'),
     version('agy', 'server', '1.5.2'),

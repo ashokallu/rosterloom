@@ -110,6 +110,13 @@ export async function ignoredDirectoryCoverage(root,name,{entryBudget=IGNORED_EN
   rows.sort();
   return {digest:hash(rows.join('\n')),entries:rows.length,nested};
 }
+// Without complete coverage, ignored names matter only below an allowed prefix.
+// Listing every ignored file otherwise fails on large scratch for no evidence.
+// With a prefix this returns every ignored path; the caller applies the scope.
+async function ignoredPathsIfAnyPrefix(root,prefixes){
+  if(!prefixes?.length)return [];
+  return splitZ(await git(root,['ls-files','--others','-i','--exclude-standard','-z']));
+}
 async function ignoredInventory(root){
   const entries=splitZ(await git(root,['ls-files','--others','-i','--exclude-standard','--directory','--no-empty-directory','-z']));
   const paths=[],directories=new Map();
@@ -185,7 +192,7 @@ export async function inventoryCheckout(root,baseline,{
     for (const name of incomingPaths) names.add(name);
     for(const name of splitZ(await git(root,['diff','--no-ext-diff','--no-textconv','--name-only','--no-renames','-z',baseline.head,head])))names.add(name);
     const currentIgnored=baseline.ignoredCoverage==='complete' ? await ignoredInventory(root)
-      : {paths:splitZ(await git(root,['ls-files','--others','-i','--exclude-standard','-z'])),directories:new Map()};
+      : {paths:await ignoredPathsIfAnyPrefix(root,baseline.ignoredPrefixes),directories:new Map()};
     const ignoredSet=new Set([...(baseline.ignoredPaths??[]),...currentIgnored.paths]);
     if(baseline.ignoredCoverage==='complete')for(const name of currentIgnored.paths)names.add(name);
     else if((baseline.ignoredPrefixes??[]).length)for(const name of currentIgnored.paths)if(scoped(name,baseline.ignoredPrefixes))names.add(name);
@@ -225,7 +232,7 @@ export async function inventoryCheckout(root,baseline,{
     for (const name of incomingPaths) observedNames.add(name);
     for(const name of splitZ(await git(root,['diff','--no-ext-diff','--no-textconv','--name-only','--no-renames','-z',baseline.head,head])))observedNames.add(name);
     const finalIgnored=baseline.ignoredCoverage==='complete' ? await ignoredInventory(root)
-      : {paths:splitZ(await git(root,['ls-files','--others','-i','--exclude-standard','-z'])),directories:new Map()};
+      : {paths:await ignoredPathsIfAnyPrefix(root,baseline.ignoredPrefixes),directories:new Map()};
     if(baseline.ignoredCoverage==='complete')for(const name of finalIgnored.paths)observedNames.add(name);
     else if((baseline.ignoredPrefixes??[]).length)for(const name of finalIgnored.paths)if(scoped(name,baseline.ignoredPrefixes))observedNames.add(name);
     if(JSON.stringify([...names].sort())!==JSON.stringify([...observedNames].sort()))unstable=true;

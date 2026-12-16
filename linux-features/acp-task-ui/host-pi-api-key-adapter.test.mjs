@@ -14,6 +14,7 @@ import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
 import { piProductionOutputTokens } from "./host-pi-api-key-runtime.mjs";
 import { PI_API_KEY_PROVIDERS as configuredProviders, piReadProbeOutputTokens } from "./host-pi-api-key-providers.mjs";
 import { createSlashCommandCatalog } from "./host-slash-commands.mjs";
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 // Synthetic ACP catalogs for these adapter tests, not production model policy.
 const fixtureModels = {
@@ -1484,4 +1485,28 @@ test('Pi can resume a prior sessionId without a new session/new', async t => {
     assert.equal(resumed.sessionId, first.sessionId);
     await assert.rejects(adapter.resumeSession({ childId: "pi-api-resume-bad", sessionId: "", ...base }), /prior sessionId/);
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
+});
+
+test('a Pi API-key session is not prompted after its installed runtime changes', async t => {
+  const featureDir = await stageFakeCore(); t.after(() => rm(featureDir, { recursive: true, force: false }));
+  const entry = route('deepseek'), outputTokens = piProductionOutputTokens('deepseek');
+  const verify = entry.runtime.verifyRuntime, probe = entry.runtime.probeModelOptions;
+  let runtimeRevision = revision;
+  Object.assign(entry.runtime, { verifyRuntime: async () => ({ ...await verify(), runtimeRevision }),
+    probeModelOptions: async () => ({ ...await probe(), runtimeRevision }),
+    createConfinedInstance: async () => ({ transport: { onLocalWrite() {} }, selectionCatalog: { maxOutputTokens: outputTokens },
+      attestContainment: async () => ({ workspace: 'empty-readonly', repositoryMounted: false,
+        tools: 'denied', directNetwork: 'unavailable', maxOutputTokens: outputTokens }),
+      cleanup: async () => ({ status: 'CONFIRMED_EMPTY', runRootRemoved: true,
+        credentialRemoved: true, providerEgress: { closed: true, socketRemoved: true } }) }) });
+  // The composite follows runtime updates for new sessions.
+  const adapter = await createPiExtendedMultiReadOnlyAdapter({ featureDir, apiKeyRoutes: [entry] });
+  await adapter.discoverModelOptions();
+  const ready = await adapter.readinessCheck();
+  const session = await adapter.createSession({ childId: 'drift', targetMode: 'read-only', target: '/workspace',
+    selection: { modelId: 'deepseek/deepseek-flash', effortId: 'off',
+      runtimeRevision: ready.runtimeRevision, catalogRevision: ready.catalogRevision } });
+  await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...session }, {
+    change: changed => { runtimeRevision = changed; }, prompts: () => globalThis.__piApiKeyFakePrompts ?? 0 });
+  await adapter.shutdown();
 });

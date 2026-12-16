@@ -289,7 +289,7 @@ export async function createOpenCodeOauthReadOnlyAdapter({ featureDir,
       sessions.set(childId, { core, instance, permissions, modeValue, currentCheckout,
         currentCheckoutProof: currentCheckout ? checkoutWriterProof : null, updates, outputLimit: typeof onOutputChunk === "function" ? 16 * 1024 * 1024 : MAX_OUTPUT_BYTES,
         active: null, turnSettled: null, cancelIntent: false,
-        sessionId: job.sessionId, jobId: job.jobId,
+        runtimeRevision: selection.runtimeRevision, sessionId: job.sessionId, jobId: job.jobId,
         modelId: selection.modelId, effortId: selection.effortId,
         modeId: mode.id, modelConfigId: model.id,
         effortConfigId: effort?.id ?? null });
@@ -340,6 +340,7 @@ export async function createOpenCodeOauthReadOnlyAdapter({ featureDir,
         }
         const observed = session.core.observe(jobId);
         if (!exactProof(current, route) ||
+            current.runtimeRevision !== session.runtimeRevision ||
             !echo(observed, session.modeId, session.modeValue) ||
             !echo(observed, session.modelConfigId, session.modelId) ||
             (session.effortConfigId &&
@@ -547,5 +548,11 @@ export async function createOpenCodeOauthReadOnlyAdapter({ featureDir,
     readOnlyRole: route,
     readinessCheck, discoverModelOptions, resolveTarget,
     createSession, resumeSession, sendMessage, cancel, shutdown,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.runtimeRevision,
+        installed: (await runtime.verifyRuntime({ fresh: false }))?.runtimeRevision ?? null } : null;
+    },
     hasLiveChild: (childId) => sessions.has(childId) });
 }

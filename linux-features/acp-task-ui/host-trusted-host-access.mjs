@@ -550,12 +550,68 @@ function sameRouteAfterUpdate(before, after) {
   return fixed(before) === fixed(after);
 }
 
+// What an adapter's runtime observation says an official update may and may not
+// change. `fixed` digests every non-replaceable input of the runtime revision,
+// `account` the signed-in account or profile (null when the runtime cannot
+// observe it), and each component is one installed executable or package with
+// the install location and owner an update has to stay within.
+const COMPONENT_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+export function normalizeRuntimeUpdateIdentity(value) {
+  if (value === null || typeof value !== 'object' || !HASH.test(value.fixed ?? '') ||
+      !(value.account === null || HASH.test(value.account ?? '')) ||
+      !Array.isArray(value.components) || value.components.length < 1 || value.components.length > 16) return null;
+  const absolute = file => typeof file === 'string' && path.isAbsolute(file) && path.normalize(file) === file;
+  const components = [];
+  for (const entry of value.components) {
+    if (!COMPONENT_NAME.test(entry?.name ?? '') || !absolute(entry.path) || !absolute(entry.slot) ||
+        !(entry.path === entry.slot || entry.path.startsWith(entry.slot + path.sep)) ||
+        !Number.isSafeInteger(entry.owner) || entry.owner < 0 || !HASH.test(entry.sha256 ?? '') ||
+        components.some(seen => seen.name === entry.name || seen.path === entry.path)) return null;
+    components.push(Object.freeze({ name: entry.name, path: entry.path, slot: entry.slot,
+      owner: entry.owner, sha256: entry.sha256 }));
+  }
+  components.sort((left, right) => left.name < right.name ? -1 : 1);
+  return Object.freeze({ fixed: value.fixed, account: value.account, components: Object.freeze(components) });
+}
+
+// The one policy for continuing a retained session across a runtime update,
+// for every adapter and for both sandboxed and host-access sessions. Missing
+// evidence is a refusal, never a provider exemption.
+export function evaluateRuntimeUpdate(before, after) {
+  const refuse = reason => ({ ok: false, reason });
+  const [from, to] = [before, after].map(value => normalizeRuntimeUpdateIdentity(value ?? null));
+  if (from === null || to === null) return refuse('update-identity-unavailable');
+  if (from.account === null || to.account === null) return refuse('account-evidence-unavailable');
+  if (from.account !== to.account) return refuse('account-changed');
+  if (from.fixed !== to.fixed) return refuse('fixed-inputs-changed');
+  const places = identity => JSON.stringify(identity.components.map(({ name, slot, owner }) => [name, slot, owner]));
+  if (places(from) !== places(to)) return refuse('component-location-changed');
+  return { ok: true, reason: null };
+}
+
+// A host route also binds its launch fields. A component's own path and digest
+// may move with it wherever the launch names them; nothing else may.
+function sameLaunchAfterUpdate(before, after) {
+  if (!evaluateRuntimeUpdate(before?.updateIdentity, after?.updateIdentity).ok) return false;
+  const shape = ({ updateIdentity: { components }, ...launch }) => {
+    const moved = new Map(components.flatMap(entry =>
+      [[entry.path, `component:${entry.name}`], [entry.sha256, `component:${entry.name}:sha256`]]));
+    const fixed = value => moved.get(value) ?? value;
+    return JSON.stringify([launch.agentKind, fixed(launch.command),
+      moved.has(launch.command) ? null : launch.executableSha256, launch.args.map(fixed),
+      launch.cwd, launch.cwdMode ?? 'fixed', Object.entries(launch.env)
+        .map(([name, value]) => [name, fixed(value)]).sort(([left], [right]) => left < right ? -1 : 1)]);
+  };
+  return shape(before) === shape(after);
+}
+
 // Proof that a runtime revision belongs to an in-place update of the retained
 // runtime a live session was launched on. Both that runtime and the target
 // (the current route unless toDigest names a retained one) must still be
-// launch-ready, so disabling the route ends continuation.
+// launch-ready, so disabling the route ends continuation. Without `live` this
+// answers whether the earlier grant may launch the updated runtime instead.
 export function isTrustedHostRuntimeUpdate({ routes, routeId, fromDigest, fromRevision,
-  toDigest = null, toRevision } = {}) {
+  live = false, fromIdentity = null, toDigest = null, toRevision } = {}) {
   const current = routes?.get?.(routeId) ?? null;
   const from = routes?.get?.(routeId, fromDigest) ?? null;
   const to = toDigest === null ? current : routes?.get?.(routeId, toDigest) ?? null;
@@ -563,7 +619,12 @@ export function isTrustedHostRuntimeUpdate({ routes, routeId, fromDigest, fromRe
       !route.accessModes?.includes('trusted-full-host'))) return false;
   const before = routes.runtime(routeId, from.runtimeDigest);
   const after = routes.runtime(routeId, to.runtimeDigest);
-  return sameRouteAfterUpdate(before, after) &&
+  // The same launch digest can be registered again under another account, so
+  // the evidence the session itself was launched with has to agree.
+  if (fromIdentity !== null && JSON.stringify(fromIdentity) !== JSON.stringify(before?.updateIdentity)) return false;
+  // updateAnchor only lets a new launch follow the update. It says nothing
+  // about the account, so it never continues a live session.
+  return (live ? sameLaunchAfterUpdate(before, after) : sameRouteAfterUpdate(before, after)) &&
     before.runtimeRevision !== undefined && before.runtimeRevision === fromRevision &&
     after.runtimeRevision !== undefined && after.runtimeRevision === toRevision;
 }
@@ -996,4 +1057,38 @@ export function createTrustedHostSession({ selection, session, now = () => Date.
   });
   TRUSTED_HOST_SESSIONS.add(handle);
   return handle;
+}
+
+// Shared adapter side of the policy. An adapter records what each process was
+// launched from, reports it through these hooks, and asks before every prompt.
+export function launchedRuntime(proof, trustedHost = null) {
+  const held = trustedHost === null ? null : trustedHost.selection?.snapshot?.() ?? null;
+  // A host session without a readable selection keeps hostAccess, so it can
+  // never be continued under the sandboxed rule.
+  return Object.freeze({ runtimeRevision: proof.runtimeRevision, hostAccess: trustedHost !== null,
+    routeId: held?.routeId ?? null, runtimeDigest: held?.runtimeDigest ?? null,
+    updateIdentity: normalizeRuntimeUpdateIdentity(proof.updateIdentity ?? null) });
+}
+
+// `observe` returns the verified installed runtime proof, or null. Observing
+// never adopts it.
+export function liveRuntimeHooks({ liveSession, observe }) {
+  return {
+    liveHostRuntime: childId => {
+      const session = liveSession(childId);
+      return session?.launchedRuntime && !session.cancelIntent
+        ? { sessionId: session.sessionId, ...session.launchedRuntime } : null;
+    },
+    installedHostRuntime: async childId => {
+      const proof = liveSession(childId)?.launchedRuntime ? await observe() : null;
+      return proof == null ? null
+        : { runtimeRevision: proof.runtimeRevision, updateIdentity: proof.updateIdentity ?? null };
+    },
+  };
+}
+
+export async function liveRuntimeCurrent(launched, proof, verifyRuntimeUpdate) {
+  return proof.runtimeRevision === launched.runtimeRevision ||
+    (typeof verifyRuntimeUpdate === 'function' &&
+      await verifyRuntimeUpdate(proof.runtimeRevision, proof.updateIdentity ?? null) === true);
 }

@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { captureRetainedWorktreeStateDigest, captureWorkspaceRefreshStateDigest,
+  workspaceRefreshStateMatches } from './host-checkout-reuse.mjs';
 import { createIsolatedWorktree, createScopedIsolatedWorktree, inspectIsolatedWorktreeFreshness,
   refreshRecordedIsolatedWorktree, reconcileIsolatedRefresh, backUpIsolatedWorktreeForRepair } from './host-isolated-worktree.mjs';
 import { bindProjectFolder } from './host-project-folder.mjs';
+import { inventoryCheckout } from './host-output-inventory.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
@@ -294,4 +297,230 @@ test('an unmerged index is left intact before the host can publish a repair leas
   const backup = await backUpIsolatedWorktreeForRepair(proof, local, backupRoot, () => {});
   assert.ok(backup);
   assert.equal(backup.commit, local);
+});
+
+async function ignoredScratchFixture(t) {
+  const f = await fixture(t);
+  const root = f.checkout.worktreePath;
+  const worktree = { path: root, baseHead: f.baseHead, rootIdentity: f.checkout.rootIdentity };
+  await writeFile(path.join(root, '.git/info/exclude'), 'tmp\n*.log\n');
+  const nested = path.join(root, 'tmp/nested');
+  await mkdir(nested, { recursive: true });
+  git(nested, 'init', '-q');
+  await writeFile(path.join(nested, 'work.txt'), 'independent work\n');
+  git(nested, 'add', '.');
+  git(nested, '-c', 'user.name=Nested', '-c', 'user.email=nested@example.invalid', 'commit', '-qm', 'nested');
+  // Files force-added upstream can land below a path this checkout ignores.
+  const commit = async (files) => {
+    for (const [name, contents] of Object.entries(files)) {
+      await mkdir(path.dirname(path.join(f.source, name)), { recursive: true });
+      await writeFile(path.join(f.source, name), contents);
+    }
+    git(f.source, 'add', '-f', '.'); git(f.source, 'commit', '-qm', 'incoming');
+    return git(f.source, 'rev-parse', 'HEAD');
+  };
+  return { ...f, root, worktree, nested, commit,
+    refreshDigest: () => captureWorkspaceRefreshStateDigest(root, worktree, inventoryCheckout),
+    retainedDigest: () => captureRetainedWorktreeStateDigest(root, worktree, inventoryCheckout),
+    nestedState: () => [git(nested, 'rev-parse', 'HEAD'), git(nested, 'status', '--porcelain', '--ignored')] };
+}
+
+test('ignored scratch with a nested repository does not block a refresh or weaken handoff evidence', async t => {
+  const f = await ignoredScratchFixture(t);
+  const target = await f.commit({ 'owned.txt': 'incoming\n' });
+  const before = await f.refreshDigest(), nested = f.nestedState();
+  assert.match(before, /^[a-f0-9]{64}$/);
+  await assert.rejects(f.retainedDigest(), /ignored-file handoff contains unsupported/);
+  await writeFile(path.join(f.root, 'tmp/note.txt'), 'scratch\n');
+  assert.equal(await f.refreshDigest(), before);
+  assert.equal((await f.refresh(target)).head, target);
+  assert.deepEqual(f.nestedState(), nested);
+  assert.equal(await readFile(path.join(f.root, 'tmp/note.txt'), 'utf8'), 'scratch\n');
+  assert.notEqual(await f.refreshDigest(), before, 'the proof binds the checkout HEAD');
+});
+
+test('the refresh proof binds tracked, index, untracked and newly unignored content', async t => {
+  const f = await ignoredScratchFixture(t);
+  const seen = new Set([await f.refreshDigest()]);
+  const changed = async () => {
+    const digest = await f.refreshDigest();
+    assert.equal(seen.has(digest), false); seen.add(digest);
+  };
+  await writeFile(path.join(f.root, 'owned.txt'), 'edited\n'); await changed();
+  git(f.root, 'add', 'owned.txt'); await changed();
+  await writeFile(path.join(f.root, 'new.txt'), 'one\n'); await changed();
+  await writeFile(path.join(f.root, 'new.txt'), 'two\n'); await changed();
+  await writeFile(path.join(f.root, 'run.log'), 'ignored\n');
+  assert.equal(seen.has(await f.refreshDigest()), true);
+  await writeFile(path.join(f.root, '.git/info/exclude'), 'tmp\n'); await changed();
+});
+
+test('refresh recovery accepts its own proof or the stronger retained proof', async t => {
+  const f = await ignoredScratchFixture(t);
+  const matches = expected => workspaceRefreshStateMatches(f.root, f.worktree, inventoryCheckout, expected);
+  assert.equal(await matches(await f.refreshDigest()), true);
+  // Scratch that has no retained digest is a mismatch, not a handoff error.
+  assert.equal(await matches('0'.repeat(64)), false);
+  const failure = Object.assign(new Error('inventory failed'), { code: 'INVENTORY_FAILED' });
+  await assert.rejects(workspaceRefreshStateMatches(f.root, f.worktree, async () => { throw failure; }, '0'.repeat(64)), failure);
+  await rm(f.nested, { recursive: true });
+  const retained = await f.retainedDigest();
+  assert.notEqual(retained, await f.refreshDigest());
+  assert.equal(await matches(retained), true);
+  assert.equal(await matches('0'.repeat(64)), false);
+});
+
+for (const [label, files, code] of [
+  ['write inside an ignored nested repository', { 'tmp/nested/added.txt': 'incoming\n' }, 'REFRESH_NESTED_REPOSITORY'],
+  ['write inside an ignored bare repository', { 'tmp/bare/added.txt': 'incoming\n' }, 'REFRESH_NESTED_REPOSITORY'],
+  ['replace an ignored nested repository', { 'tmp/nested': 'incoming\n' }, 'REFRESH_NESTED_REPOSITORY'],
+  ['overwrite an ignored file', { 'tmp/note.txt': 'incoming\n' }, 'REFRESH_CONFLICT'],
+  ['write through an ignored symlink', { 'tmp/link/added.txt': 'incoming\n' }, 'REFRESH_CONFLICT'],
+]) test(`refresh refuses to ${label}`, async t => {
+  const f = await ignoredScratchFixture(t);
+  git(f.root, 'init', '-q', '--bare', 'tmp/bare');
+  await writeFile(path.join(f.root, 'tmp/note.txt'), 'scratch\n');
+  await mkdir(path.join(f.root, 'tmp/linked'));
+  await symlink('linked', path.join(f.root, 'tmp/link'));
+  const target = await f.commit({ 'owned.txt': 'incoming\n', ...files });
+  const nested = f.nestedState(), before = await f.refreshDigest();
+  await assert.rejects(f.refresh(target), error => error.code === code);
+  assert.equal(await f.refreshDigest(), before);
+  assert.deepEqual(f.nestedState(), nested);
+  assert.equal(await readFile(path.join(f.root, 'tmp/note.txt'), 'utf8'), 'scratch\n');
+  for (const name of ['bare', 'linked', 'nested'])
+    await assert.rejects(readFile(path.join(f.root, 'tmp', name, 'added.txt')), { code: 'ENOENT' });
+});
+
+// Files this checkout tracks in a directory do not make a repository that was
+// created there later its own.
+for (const [label, create, incoming] of [
+  ['a repository', (git, dir) => git(dir, 'init', '-q'), 'added.txt'],
+  ['a repository, updating a tracked file', (git, dir) => git(dir, 'init', '-q'), 'README.md'],
+  ['a bare repository', (git, dir) => git(dir, 'init', '-q', '--bare', '.'), 'added.txt'],
+  ['a repository file link', (git, dir) => writeFile(path.join(dir, '.git'), 'gitdir: ../elsewhere\n'), 'added.txt'],
+]) test(`refresh refuses to write where ${label} was created inside a tracked directory`, async t => {
+  const f = await fixture(t), root = f.checkout.worktreePath, scratch = path.join(root, 'scratch');
+  const commit = async (name, contents) => {
+    await mkdir(path.dirname(path.join(f.source, name)), { recursive: true });
+    await writeFile(path.join(f.source, name), contents);
+    git(f.source, 'add', '.'); git(f.source, '-c', 'user.name=Source', '-c', 'user.email=source@example.invalid', 'commit', '-qm', name);
+    return git(f.source, 'rev-parse', 'HEAD');
+  };
+  const first = await commit('scratch/README.md', 'tracked\n');
+  assert.equal((await f.refresh(first)).head, first);
+  await create(git, scratch);
+  const entries = async () => (await readdir(scratch, { recursive: true })).sort();
+  const before = await entries();
+  const target = await commit('scratch/' + incoming, 'incoming\n');
+  await assert.rejects(f.refresh(target), error => error.code === 'REFRESH_NESTED_REPOSITORY');
+  assert.equal(git(root, 'rev-parse', 'HEAD'), first);
+  assert.deepEqual(await entries(), before);
+  assert.equal(await readFile(path.join(scratch, 'README.md'), 'utf8'), 'tracked\n');
+});
+
+test('refresh moves a tracked gitlink without touching the repository inside it', async t => {
+  const f = await fixture(t), root = f.checkout.worktreePath, nested = path.join(root, 'module');
+  const link = async oid => {
+    git(f.source, 'update-index', '--add', '--cacheinfo', `160000,${oid},module`);
+    git(f.source, '-c', 'user.name=Source', '-c', 'user.email=source@example.invalid', 'commit', '-qm', 'link');
+    return git(f.source, 'rev-parse', 'HEAD');
+  };
+  const module = path.join(path.dirname(f.source), 'module-origin');
+  await mkdir(module);
+  git(module, 'init', '-q');
+  const moduleCommit = async contents => {
+    await writeFile(path.join(module, 'work.txt'), contents);
+    git(module, 'add', '.'); git(module, '-c', 'user.name=Module', '-c', 'user.email=module@example.invalid', 'commit', '-qm', 'work');
+    return git(module, 'rev-parse', 'HEAD');
+  };
+  const checkedOut = await moduleCommit('independent work\n');
+  const first = await link(checkedOut);
+  assert.equal((await f.refresh(first)).head, first);
+  await rm(nested, { recursive: true, force: true });
+  git(root, 'clone', '-q', module, nested);
+  const target = await link(await moduleCommit('newer work\n'));
+  assert.equal((await f.refresh(target)).head, target);
+  assert.equal(git(nested, 'rev-parse', 'HEAD'), checkedOut);
+  assert.equal(await readFile(path.join(nested, 'work.txt'), 'utf8'), 'independent work\n');
+  git(nested, 'fetch', '-q'); git(nested, 'checkout', '-q', git(module, 'rev-parse', 'HEAD'));
+  // Replacing the gitlink with files would write into that repository.
+  git(f.source, 'rm', '-q', '--cached', 'module');
+  await rm(path.join(f.source, 'module'), { recursive: true, force: true });
+  await mkdir(path.join(f.source, 'module')); await writeFile(path.join(f.source, 'module/added.txt'), 'incoming\n');
+  git(f.source, 'add', '.'); git(f.source, '-c', 'user.name=Source', '-c', 'user.email=source@example.invalid', 'commit', '-qm', 'replace');
+  const head = git(root, 'rev-parse', 'HEAD');
+  await assert.rejects(f.refresh(git(f.source, 'rev-parse', 'HEAD')), error => error.code === 'REFRESH_NESTED_REPOSITORY');
+  assert.equal(git(root, 'rev-parse', 'HEAD'), head);
+  await assert.rejects(readFile(path.join(nested, 'added.txt')), { code: 'ENOENT' });
+});
+
+test('refresh refuses to rename a tracked file out of a directory that became a separate repository', async t => {
+  const f = await fixture(t), root = f.checkout.worktreePath, scratch = path.join(root, 'scratch');
+  await mkdir(path.join(f.source, 'scratch'));
+  const first = await f.commit({ 'scratch/tracked.txt': 'tracked content\n' });
+  assert.equal((await f.refresh(first)).head, first);
+  git(scratch, 'init', '-q');
+  const entries = async () => (await readdir(scratch, { recursive: true })).sort();
+  const before = await entries();
+  git(f.source, 'mv', 'scratch/tracked.txt', 'moved.txt');
+  const target = await f.commit({});
+  assert.match(git(f.source, 'diff', '--name-status', first, target), /^R100\t/, 'the fixture must be a detected rename');
+  const error = await f.refresh(target).then(() => null, caught => caught);
+  assert.deepEqual(await entries(), before, 'the file beside the separate repository must survive');
+  assert.equal(error?.code, 'REFRESH_NESTED_REPOSITORY');
+  assert.equal(git(root, 'rev-parse', 'HEAD'), first);
+  assert.equal(git(root, 'status', '--porcelain'), '');
+  await assert.rejects(readFile(path.join(root, 'moved.txt')), { code: 'ENOENT' });
+});
+
+test('refresh accepts a renamed gitlink and leaves its populated repository in place', async t => {
+  const f = await fixture(t), root = f.checkout.worktreePath, module = path.join(root, 'module');
+  const commit = () => {
+    git(f.source, 'commit', '-qm', 'link');
+    return git(f.source, 'rev-parse', 'HEAD');
+  };
+  git(f.source, 'update-index', '--add', '--cacheinfo', `160000,${f.baseHead},module`);
+  const first = commit();
+  assert.equal((await f.refresh(first)).head, first);
+  // The populated repository sits at the recorded commit, so the gitlink is clean.
+  execFileSync('git', ['clone', '-q', '--no-hardlinks', f.source, module]);
+  git(module, 'checkout', '-q', '--detach', f.baseHead);
+  assert.equal(git(root, 'status', '--porcelain'), '');
+  git(f.source, 'update-index', '--force-remove', 'module');
+  git(f.source, 'update-index', '--add', '--cacheinfo', `160000,${f.baseHead},renamed-module`);
+  const target = commit();
+  assert.equal((await f.refresh(target)).head, target);
+  assert.equal(git(module, 'rev-parse', 'HEAD'), f.baseHead);
+  assert.equal(git(module, 'status', '--porcelain'), '');
+});
+
+test('refresh adds a tracked file beside an ignored nested repository', async t => {
+  const f = await ignoredScratchFixture(t);
+  const target = await f.commit({ 'tmp/shared/added.txt': 'incoming\n' }), nested = f.nestedState();
+  assert.equal((await f.refresh(target)).head, target);
+  assert.equal(await readFile(path.join(f.root, 'tmp/shared/added.txt'), 'utf8'), 'incoming\n');
+  assert.deepEqual(f.nestedState(), nested);
+});
+
+test('refresh updates a tracked bare repository fixture', async t => {
+  const f = await fixture(t);
+  const write = async (root, contents) => {
+    for (const name of ['HEAD', 'objects/keep', 'refs/keep']) {
+      await mkdir(path.dirname(path.join(root, 'sample.git', name)), { recursive: true });
+      await writeFile(path.join(root, 'sample.git', name), contents);
+    }
+    git(root, 'add', '.');
+    git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', contents.trim());
+    return git(root, 'rev-parse', 'HEAD');
+  };
+  await f.refresh(await write(f.source, 'first\n'));
+  const target = await write(f.source, 'second\n');
+  assert.equal((await f.refresh(target)).head, target);
+  assert.equal(await readFile(path.join(f.checkout.worktreePath, 'sample.git/HEAD'), 'utf8'), 'second\n');
+  // Used as a repository, the fixture holds local state of its own.
+  const local = path.join(f.checkout.worktreePath, 'sample.git/refs/local');
+  await writeFile(local, 'local\n');
+  await assert.rejects(f.refresh(await write(f.source, 'third\n')), error => error.code === 'REFRESH_NESTED_REPOSITORY');
+  assert.equal(await readFile(local, 'utf8'), 'local\n');
 });

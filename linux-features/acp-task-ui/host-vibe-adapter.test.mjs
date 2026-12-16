@@ -11,6 +11,7 @@ import { createVibeAdapter, vibeProjectToolPermission } from './host-vibe-adapte
 import { VIBE_CATALOG_MAX_AGE_MS } from './host-vibe-catalog.mjs';
 import { VIBE_FIXTURE_EFFORTS } from './host-vibe-effort.fixture.mjs';
 import { observeVibeSessionAccount, vibeAccountBinding } from './host-vibe-acp-session.mjs';
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, '../../scripts/acp');
@@ -990,4 +991,14 @@ test('Vibe readinessCheck forwards fresh: true while defaulting to cached verifi
     assert.equal(seenFresh[0], false);
     assert.ok(seenFresh.includes(true));
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
+});
+
+test('a Vibe session is not prompted after its installed runtime changes', async () => {
+  const f = fixture(); const { adapter, status } = await ready(f);
+  try {
+    const child = await start(adapter, status);
+    await assertRuntimeChangeStopsSession(adapter, { childId: 'child-1', ...child }, {
+      change: runtimeRevision => { f.state.proof.runtimeRevision = runtimeRevision; },
+      prompts: () => f.state.calls.filter(frame => frame.method === 'session/prompt').length });
+  } finally { await adapter.shutdown(); }
 });

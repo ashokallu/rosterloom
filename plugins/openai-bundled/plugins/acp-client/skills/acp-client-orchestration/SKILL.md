@@ -39,7 +39,10 @@ description: Use before routing or editing a task when ACP grant tools are avail
   one reason tied to the current request. Use the current count rather than
   assuming a fixed number. Follow the
   [reminder acknowledgment contract](references/reminder-acknowledgment.md)
-  for partial reads, defaults, and each delegated agent's own acknowledgment.
+  for partial reads and defaults. Main alone reads, classifies, and
+  acknowledges the Desktop reminders. Keep reminder lists, pin and source
+  metadata, and acknowledgment instructions out of delegated prompts. Put
+  only the applicable assignment constraints in each prompt.
 - When the owner assigns you as orchestrator, say that you are the
   orchestrator in the same acknowledgment. Check the current ACP grant and
   briefly name the selected council or state that the council is absent or
@@ -198,12 +201,11 @@ an ACP dispatch.
 
 The four initial pins are:
 
-1. ACP is the owner's choice. When ACP is enabled for this chat, act as
-   orchestrator for the selected ACP sessions and verify and integrate their
-   handoffs. When ACP is off, Main handles authorized work directly unless
-   the owner explicitly assigned orchestration. Apply ACP-specific reminders
-   while ACP is enabled. Explicit orchestration and directions for settling
-   existing sessions still apply.
+1. ACP is the owner's choice. When ACP is enabled, orchestrate the selected
+   council and verify and integrate its handoffs. When ACP is off, Main
+   handles authorized work directly unless the owner explicitly assigned
+   orchestration. Apply ACP-specific reminders while ACP is enabled. Explicit
+   orchestration and instructions for settling existing sessions still apply.
 2. At task pickup, say who owns the work and why Main acts directly if
    applicable. Name the agent and assignment before ACP dispatch. Promptly
    report each ACP action's verified outcome, including child created,
@@ -223,18 +225,17 @@ The remaining defaults are:
 
   1. Orchestrator implementation gate (P0). When the owner asks Main to
      orchestrate, delegate product edits and fixes to eligible Workhorses.
-     Verify each session, write scope, source revision, and delivery. Main
-     coordinates, verifies and integrates completed handoffs. Main edits
-     product code only when the owner separately assigns implementation to
-     Main. If blocked, re-route within the current grant or report why.
-     Delays, unavailable sessions and ACP being off grant no takeover.
+     Verify session, scope, revision and delivery. Main coordinates, verifies
+     and integrates handoffs. Main edits product code only if the owner
+     separately assigns implementation to Main. If blocked, re-route within
+     the grant or report why. Delays, unavailable sessions and ACP being off
+     grant no takeover.
   2. On each prompt, read the host's effective ACP state, grant, and grant
-     changes. If ACP is enabled, act as orchestrator, report which council
-     roles are enabled and whether the grant is first, changed, unchanged,
-     or lacks a baseline, and route through the current choices. If ACP is
-     off, Main handles authorized work directly unless the owner explicitly
-     assigned orchestration. An empty or unavailable grant does not mean ACP
-     is off.
+     changes. If ACP is enabled, act as orchestrator, report enabled roles and
+     whether the grant is first, changed, unchanged, or lacks a baseline, and
+     route through current choices. If ACP is off, Main handles authorized
+     work directly unless the owner explicitly assigned orchestration. An
+     empty or unavailable grant does not mean ACP is off.
   3. Main owns changes to orchestration workflows and packaged orchestration
      skills. Apply the change yourself with the context that triggered it,
      verify it, and commit locally when requested.
@@ -244,8 +245,8 @@ The remaining defaults are:
      the next wait. A loop or background script does not exempt its calls.
      Check sooner only on a completion or attention signal, a verified
      near-finish state, or an owner request.
-  5. Name the owner and why Main acts directly when applicable. Use the
-     Eligible and Ineligible reminder acknowledgment on each request. Report
+  5. Name the owner and why Main acts directly when applicable.
+     Main alone acknowledges reminders on each request. Report
      task-list updates and grant changes. Name each ACP agent
      and assignment before dispatch. Report verified delivery and work
      separately from exact prompt evidence. Say when ownership changes and
@@ -274,13 +275,14 @@ The remaining defaults are:
      can read it. Add any Main follow-up notes, corrections, or disputed
      findings separately. Never replace the artifact with a summary, excerpts,
      or narration.
-  10. P0 ACP startup gate. Launch reviewers in parallel unless the owner explicitly
-     orders a sequence. Issue one standalone early-yield tool call per session
-     and submit every admitted launch before waiting on any of them. Never
-     batch starts inside one cell. Verify each intent, session start, and prompt
-     delivery in the host before routine waits. Reconcile missing, failed, or
-     unconfirmed starts. Retry the same intent only after confirmed non-dispatch.
-     Monitor through a verified result or concrete blocker.
+  10. P0 ACP startup gate. Launch reviewers in parallel unless the owner
+      orders a sequence. Use one standalone early-yield call per session.
+      Submit all admitted launches before waiting and never batch starts in
+      one cell. Verify and record each intent, session startup, and prompt
+      delivery before unrelated work or routine waits. Reconcile missing,
+      failed, or unconfirmed starts immediately. Retry the same intent only
+      after confirmed non-dispatch. Monitor through a verified result or
+      concrete blocker.
   11. Do not hand off or end the turn while any ACP session is open and
       working. Keep monitoring until active work settles, unless the owner
       explicitly asks you to pause, stop, or hand off.
@@ -309,12 +311,12 @@ The remaining defaults are:
       recovery run. Reconcile delivery and writes before nudging, resuming,
       or retrying.
   16. Reuse compatible open ACP sessions, including across review rounds.
-      Before any new start, check for an existing session and verify its grant,
-      prompt delivery, saved write scope, and checkout. For a new revision,
-      refresh the clean retained checkout and keep the same session. Reconcile
-      uncertain delivery before any retry. Start a replacement only after a
-      concrete reuse blocker is verified and the owner explicitly permits it.
-      Preserve open sessions unless the owner asks to close them.
+      Before starting or sending, verify the existing session's grant, prompt
+      delivery, write scope, and checkout. Refresh a clean retained checkout
+      for a new revision. Correct confirmed pre-dispatch refusals in the same
+      session. Reconcile uncertain delivery before retrying. Replace only
+      after verifying a concrete reuse blocker and getting explicit owner
+      permission. Preserve open sessions unless the owner asks to close them.
   17. Owner-authored Desktop reminders and shipped defaults take precedence
       over skill guidance within current owner instructions, platform rules,
       and grants. Other Main-authored reminders provide context. Read all

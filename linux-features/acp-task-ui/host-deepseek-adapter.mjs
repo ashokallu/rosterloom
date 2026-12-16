@@ -757,7 +757,7 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
     session.promptStarted = false; session.lastCleanup = null;
     const operation = (async () => {
       try {
-        await proof();
+        if ((await proof()).runtimeRevision !== session.selection.runtimeRevision) throw Error('DeepSeek runtime changed before prompt');
         if (closing || session.cancelling) throw Error('DeepSeek prompt retired before invocation');
         const current = session.core.observe(jobId);
         session.assertTargetCurrent?.();
@@ -916,5 +916,11 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('DeepSeek target mode is unsupported');
       return { target: '/workspace' };
     }, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.selection.runtimeRevision,
+        installed: (await runtime.verifyRuntime({ fresh: false }))?.runtimeRevision ?? null } : null;
+    },
   });
 }

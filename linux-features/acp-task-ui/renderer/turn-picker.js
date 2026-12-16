@@ -371,7 +371,8 @@ function acpTurnPickerFactory() {
       "@media (prefers-reduced-motion:reduce){[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-ledger\"]{transition:none}}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind]{display:grid;gap:6px;justify-items:start;box-sizing:border-box;min-width:0;margin:6px 0;padding:8px 12px;border:1.2px solid light-dark(#b4c0d0,rgb(255 255 255 / 30%));border-radius:12px;font-size:.75rem;line-height:1.4}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind][hidden]{display:none}" +
-      "[data-codex-acp-turn-picker] [data-acp-rebind][data-acp-rebind-entry]{display:flex;justify-content:flex-end;margin:2px 0;padding:0;border:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-rebind][data-acp-rebind-entry]{display:inline-flex;margin:0;padding:0;border:0}" +
+      "[data-codex-acp-turn-picker] details > [data-acp-rebind-entry]{display:flex;justify-content:flex-end;margin:6px 10px}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind][data-acp-rebind-entry][hidden]{display:none}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind-missing]{border-color:light-dark(#b45309,#fbbf24)}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind] :is(code,[data-acp-rebind-path],output,small){min-width:0;max-width:100%;margin:0;overflow-wrap:anywhere}" +
@@ -2662,7 +2663,7 @@ function acpTurnPickerFactory() {
     state.turnPolicy = null; state.councilPreferences = null;
     resetRoleScope(state);
     state.projectRoleSeats = null;
-    state.presetSettingsError = null;
+    state.presetSettingsError = null; state.presetRevalidation = null;
     var settingsSeq = state.presetSettingsSeq = (state.presetSettingsSeq || 0) + 1;
     if (state.nativeWrites) state.nativeWrites.clear();
     if (state.toolNetworkDisabled) state.toolNetworkDisabled.clear();
@@ -2737,6 +2738,12 @@ function acpTurnPickerFactory() {
       }).catch(function (error) {
         if (state.presetSettingsSeq !== settingsSeq || state.projectRoot !== expectedRoot) return;
         state.presetSettingsError = error.message;
+        // Send rechecks these saved role entries against this project's
+        // current policy instead of refusing them for good.
+        state.presetRevalidation = { root: expectedRoot, error: error.message,
+          portable: preset.projectPreferences ? JSON.parse(JSON.stringify(preset.projectPreferences)) : null,
+          preferences: !preset.projectPreferences && preset.turnSettings
+            ? JSON.parse(JSON.stringify(preset.turnSettings.preferences)) : null };
         state.turnPolicy = null; state.councilPreferences = null;
         resetRoleScope(state);
         state.note = error.message + ". Saved models remain; no access was granted.";
@@ -5230,7 +5237,7 @@ function acpTurnPickerFactory() {
       control.addEventListener("click", function (event) {
         event?.preventDefault?.(); event?.stopPropagation?.();
         if (control.disabled) return;
-        var owner = box.parentNode;
+        var owner = Array.from(state.nodes).find(function (node) { return node.contains(box); }) || box.parentNode;
         action();
         var next = id === "open" || id === "back" ? "checkout-path" : id === "review" ? "confirm" : id === "cancel" ? "open" : null;
         if (next) focusRebindControl(owner, "rebind:" + next);
@@ -5252,7 +5259,9 @@ function acpTurnPickerFactory() {
     }
     if (!flow) {
       if (!missing) { box.setAttribute("data-acp-rebind-entry", ""); box.hidden = !councilOpen; }
-      box.appendChild(button("Rebind checkout", "open", function () { openRebind(key); }));
+      var open = button("Rebind checkout", "open", function () { openRebind(key); });
+      box.appendChild(open);
+      explainCouncilControl(box, "Update the local checkout folder for this chat after it was moved or renamed. Your draft stays in this chat.", open);
       return box;
     }
     var actions = el("div");
@@ -5475,7 +5484,20 @@ function acpTurnPickerFactory() {
       automaticIntent = result.autoWorkhorseWrites === true;
       var defaults = result.defaults;
       if (defaults.length > 64) throw new Error("project council exceeds 64 model/effort pairs");
-      if (!defaults.length && !liveResult) throw new Error("The project council config.jsonc defines no agent seats");
+      if (!defaults.length && !liveResult) {
+        if (!validCouncilTurnPolicy(result.turnPolicy)) throw new Error("The project council config.jsonc defines no agent seats");
+        // A role policy without default seats is a policy-only refresh: apply
+        // its limits and keep the owner's current choices and access.
+        assertCurrentLoad();
+        setProjectRoleDefaults(state, result);
+        normalizeCouncilPreferences(state, catalog(state).rows);
+        if (!automatic) {
+          state.note = "This project's council declares no default agents. Applied its current role policy and kept your " +
+            state.selected.size + " agent choice(s); no ACP access was granted.";
+          state.noteTone = "success";
+        }
+        return;
+      }
       var seen = new Map();
       for (var i = 0; i < defaults.length; i++) {
         var item = defaults[i];
@@ -6300,6 +6322,45 @@ function acpTurnPickerFactory() {
     }
     var actions = el("div");
     actions.setAttribute("data-acp-model-choice-actions", "");
+    // One model and effort make one group, even when several access or
+    // workspace rows share them. The group header owns the removal for the
+    // whole group and stays visible while the card is collapsed. Every
+    // workspace row keeps its own removal, so one row can go without taking
+    // the rest of the group with it.
+    var groupRows = tuple && tuple.modelId && tuple.effortId
+      ? accessRows(state, agent.kind, state.configs.get(agent.kind), tuple) : [];
+    if (groupRows.length) {
+      var groupLabel = agent.label + " " + display.modelLabel +
+        (tuple.effortId ? " / " + display.effortLabel : "");
+      var removeGroup = el("button", "Remove choice");
+      removeGroup.type = "button";
+      removeGroup.setAttribute("data-acp-remove-model-group", "");
+      removeGroup.setAttribute("aria-label", "Remove " + groupLabel + " and its access and workspace variants");
+      removeGroup.setAttribute("data-acp-focus", agent.kind + ":choice:" + index + ":remove-group");
+      removeGroup.addEventListener("click", function (event) {
+        var owner = Array.from(state.nodes).find(function (node) { return node.contains(event.currentTarget); });
+        var latest = state.configs.get(agent.kind);
+        if (!latest) return;
+        var rows = accessRows(state, agent.kind, latest, tuple);
+        if (!rows.length) return;
+        removeEntries(state, agent.kind, rows);
+        state.note = "Removed " + groupLabel + " and its access and workspace variants.";
+        state.noteTone = "neutral";
+        render(key, null, true); signal();
+        var remaining = state.configs.get(agent.kind);
+        var entries = remaining ? [remaining].concat(remaining.alternatives || []) : [];
+        var next = entries.findIndex(function (entry) {
+          return entry.modelId !== tuple.modelId || entry.effortId !== tuple.effortId;
+        });
+        focusInOwner(owner, next >= 0
+          ? [agent.kind + ":choice:" + next + ":toggle",
+             agent.kind + ":choice:" + next + ":summary",
+             agent.kind + (agent.kind === "opencode" ? ":provider" : ":model"),
+             agent.kind + ":add-choice", agent.kind + ":select-agent"]
+          : [agent.kind + ":add-choice", agent.kind + ":select-agent"]);
+      });
+      actions.appendChild(removeGroup);
+    }
     var summary = el("small");
     if (display.hasEffort) {
       if (!grouped) workspaceSummary.appendChild(heading);
@@ -6683,42 +6744,116 @@ function acpTurnPickerFactory() {
     return { index: index + 1 };
   }
 
-  // The offer extends the model and effort, not one workspace. It sits under
-  // their heading, which a single-workspace card otherwise keeps in its preview.
-  function placeAccessOffer(card, offer) {
-    if (card.settingsSummary) card.heading.appendChild(card.settingsSummary);
-    card.header.append(card.heading, card.actions, offer, card.summary);
-  }
+  // Every preview of a checked mode offers the other mode for the same model
+  // and effort. That other mode is one shared selection: the first shortcut
+  // adds it with no workspace, and any later shortcut, from this preview or a
+  // sibling, only leads back to its workspace options until one is chosen.
+  // A shortcut never picks a workspace and is gone once the other mode has
+  // one, so no preview can add a duplicate selection or replace a scope.
   function renderAccessOffer(state, key, agent, source, cardIndex, choiceLabel) {
-    var plan = additionalAccessPlan(state, agent, state.configs.get(agent.kind), source);
-    if (!plan) return null;
+    var config = state.configs.get(agent.kind);
+    var sourceMode = choiceAccessMode(state, agent.kind, source);
+    if (sourceMode === null) return null;
+    var offeredMode = sourceMode === "trusted-full-host" ? "sandboxed" : "trusted-full-host";
+    var offered = accessRows(state, agent.kind, config, source).filter(function (row) { return row.mode === offeredMode; });
+    var plan = null;
+    if (offered.length) {
+      // A preview still missing its own workspace reports that instead.
+      if (!agent.eligible || state.submitting === true || state.projectContextPending === true ||
+          !choiceTargetMode(state, agent.kind, source, sourceMode) ||
+          !offered.some(function (row) { return row.target === null; })) return null;
+    } else {
+      plan = additionalAccessPlan(state, agent, config, source);
+      if (!plan) return null;
+    }
     var sourceKey = choiceStateKey(agent.kind, source);
-    var mode = plan.trusted ? "Trusted full host" : "Sandboxed";
+    var trusted = offeredMode === "trusted-full-host";
+    var mode = trusted ? "Trusted full host" : "Sandboxed";
     var box = el("span");
-    box.setAttribute("data-acp-choice-twin", plan.trusted ? "trusted-full-host" : "sandboxed");
-    var action = "Enable " + mode;
+    box.setAttribute("data-acp-choice-twin", offeredMode);
+    box.setAttribute("data-acp-choice-twin-state", plan ? "add" : "pending");
+    var action = plan ? "Enable " + mode : "Choose " + mode + " workspace";
     var button = el("button", action);
     button.type = "button";
     button.setAttribute("aria-label", action + " for " + choiceLabel);
     button.setAttribute("data-acp-focus", agent.kind + ":choice:" + cardIndex + ":twin");
-    var hint = el("small", "Keeps the current mode and adds this mode with no workspace or folder selected. " +
-      (plan.trusted ? "Runs outside the sandbox with your desktop account’s permissions. " : "Runs inside the sandbox. ") +
-      (plan.trusted && !plan.route ? "Pick its route below. " : "") +
-      "Pick its workspace below. Nothing is granted until you Send.");
+    var hint = el("small", plan
+      ? "Keeps the current mode and adds this mode with no workspace or folder selected. " +
+        (trusted ? "Runs outside the sandbox with your desktop account’s permissions. " : "Runs inside the sandbox. ") +
+        (trusted && !plan.route ? "Pick its route below. " : "") +
+        "Pick its workspace below. Nothing is granted until you Send."
+      : mode + " is already added for this model and effort but has no workspace yet. " +
+        "Pick its workspace below. Nothing is granted until you Send.");
     hint.id = pickerDisclosureId("codex-acp-choice-twin", ++choiceBlockSerial);
     button.setAttribute("aria-describedby", hint.id);
     button.addEventListener("click", function (event) {
       var owner = Array.from(state.nodes).find(function (node) { return node.contains(event.currentTarget); });
-      var added = addAccessChoice(state, agent, sourceKey, null, plan);
-      if (!added) { render(key, null, true); return; }
+      // The preview this shortcut sits in already names a workspace. The other
+      // mode leads with the matching option, not with a generic first one.
+      var previewTarget = choiceTargetMode(state, agent.kind, source, sourceMode);
+      // A repeated click, or a sibling preview's shortcut taken first, finds
+      // the shared selection already present and only reveals it.
+      var present = accessRows(state, agent.kind, state.configs.get(agent.kind), source)
+        .some(function (row) { return row.mode === offeredMode; });
+      var added = null;
+      if (!present) {
+        added = plan && addAccessChoice(state, agent, sourceKey, null, plan);
+        if (!added) { render(key, null, true); return; }
+      }
+      var focusIds = revealModeWorkspace(state, agent, source, offeredMode, previewTarget);
       state.note = ""; state.noteTone = "neutral";
       render(key, null, true); signal();
-      focusInOwner(owner, [agent.kind + ":choice:" + added.index + ":summary"])?.scrollIntoView?.({ block: "nearest" });
-      applyLayoutAnnouncement(announcerForNode(owner), "Enabled " + mode + " for " + choiceLabel +
-        ". Nothing is granted until you Send.");
+      var revealed = focusInOwner(owner, focusIds);
+      markSuggestedWorkspace(revealed);
+      revealed?.scrollIntoView?.({ block: "nearest" });
+      applyLayoutAnnouncement(announcerForNode(owner), (added ? "Enabled " + mode + " for " : mode + " is already enabled for ") +
+        choiceLabel + ". Choose its workspace below. Nothing is granted until you Send.");
     });
     box.append(button, hint);
     return box;
+  }
+
+  // Opens the card, its editor and the mode's workspace card, then returns
+  // focus ids for that mode's workspace options, falling back to its pending
+  // preview. The source preview's own checkout workspace leads the list, so an
+  // option that is unavailable falls through to the first enabled one. Nothing
+  // is checked: the owner picks the workspace.
+  function revealModeWorkspace(state, agent, source, mode, previewTarget) {
+    var rows = accessRows(state, agent.kind, state.configs.get(agent.kind), source);
+    var chooser = JSON.stringify([agent.kind, source.modelId, source.effortId, mode]);
+    var pending = rows.filter(function (row) { return row.mode === mode && row.target === null; });
+    var targets = ["read-only", "isolated-worktree", "current-branch", "existing-folder"];
+    // Only the two checkout targets name a workspace this preview could be
+    // mirroring; every other source workspace keeps the generic order.
+    var lead = previewTarget === "isolated-worktree" || previewTarget === "current-branch" ? previewTarget : null;
+    var ordered = lead
+      ? [lead].concat(targets.filter(function (target) { return target !== lead; }))
+      : targets;
+    var ids = [];
+    state.choiceCollapsed = state.choiceCollapsed || new Map();
+    state.accessModeCardOpen = state.accessModeCardOpen || new Map();
+    rows.forEach(function (row) {
+      state.choiceCollapsed.delete(agent.kind + ":" + row.index);
+      state.accessModeCardOpen.set(row.key + ":" + mode, true);
+    });
+    pending.forEach(function (row) {
+      ordered.forEach(function (target) {
+        ids.push("writer-target-" + chooser + "-" + target, "writer-target-" + row.key + "-" + target);
+      });
+    });
+    pending.forEach(function (row) { ids.push(agent.kind + ":choice:" + row.index + ":summary"); });
+    return ids;
+  }
+
+  // The revealed option is a suggestion, never a selection: it stays unchecked
+  // and only carries a visible marker until the next redraw replaces it.
+  function markSuggestedWorkspace(node) {
+    if (!node) return;
+    var option = node;
+    for (var current = node; current; current = current.parentNode) {
+      if (current.hasAttribute?.("data-acp-workspace-option")) { option = current; break; }
+    }
+    option.setAttribute?.("data-acp-workspace-suggest", "");
   }
 
   // Refresh sign-in only opens a terminal. Only Check sign-in reports whether
@@ -6755,6 +6890,13 @@ function acpTurnPickerFactory() {
     var owner = Array.from(state.nodes).find(function (node) { return node.contains(button); });
     var focusId = button.getAttribute("data-acp-focus");
     function show(status) {
+      // A verdict is as old as its check, not its first paint: a chat away
+      // when the check settles must not adopt a later renewal as its baseline.
+      if (status && (status.phase === "signed-out" || status.phase === "expired")) {
+        var row = catalog(state).rows.find(function (item) { return item.kind === "claude-code"; });
+        // Without a loaded row the next observed deadline becomes the baseline.
+        if (row) status.deadlineAtCheck = Date.parse(row.credentialExpiry?.expiresAt || "") || 0;
+      }
       state.claudeSignInStatus = status;
       render(key, null, true);
       applyLayoutAnnouncement(announcerForNode(owner), claudeSignInMessage(status).text);
@@ -7473,7 +7615,7 @@ function acpTurnPickerFactory() {
     "projectRoleSeats", "roleParallelCounts", "projectCouncilSignature", "projectWriteDefaults",
     "projectWriteRoot", "projectWriteOverrides", "nativeWrites", "writerTargets", "writePreferences", "toolNetworkDisabled", "deepSeekTeamworkChoices",
     "trustedHostChoices", "pendingCustomRoleSettings", "councilSelectionScope", "taskCouncilPreferences",
-    "presetSettingsError", "note", "noteTone", "armedAt"];
+    "presetSettingsError", "presetRevalidation", "note", "noteTone", "armedAt"];
   function holdStartupSelection(state, previous) {
     if (state.startupRestore) return;
     var hasDraft = state.selected.size > 0 || hasMainRoles(state) || !!state.turnPolicy;
@@ -7491,7 +7633,7 @@ function acpTurnPickerFactory() {
       state.deepSeekTeamworkChoices = new Set();
       state.trustedHostChoices = new Map(); state.trustedHostEpoch += 1;
       state.pendingCustomRoleSettings = false; state.councilSelectionScope = "task"; state.taskCouncilPreferences = null;
-      state.presetSettingsError = null; state.armedAt = 0;
+      state.presetSettingsError = null; state.presetRevalidation = null; state.armedAt = 0;
     }
     state.startupRestore = { saved: saved, previous: hasDraft ? null : previous,
       projectRoot: state.projectRoot, blockHomeAdoption: state.blockHomeAdoption };
@@ -9131,6 +9273,7 @@ function acpTurnPickerFactory() {
     headActions.setAttribute("aria-label", "ACP panel header actions");
     headActions.appendChild(createNewLayoutBackControls(node, false));
     if (tasksButton) headActions.appendChild(tasksButton);
+    if (ctx.rebindEntry) headActions.appendChild(ctx.rebindEntry);
     if (ctx.workbenchAction && !ctx.workbenchCopy) {
       ctx.workbenchAction.style.marginLeft = "";
       ctx.workbenchAction.style.display = "";
@@ -10227,8 +10370,9 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-member-role] ol{list-style:none;margin:0;padding:0;display:grid;gap:0}" +
       "[data-codex-acp-turn-picker] [data-acp-role-group-control]{display:inline-flex;align-items:center;gap:6px;align-self:start;font-size:.76rem;margin:6px 0}" +
       "[data-codex-acp-turn-picker] [data-acp-edit-members]+[data-acp-role-group-control]{margin-inline-start:10px}" +
-      "[data-codex-acp-turn-picker] [data-acp-role-agent-group]{border-top:1px solid var(--acp-border);padding-top:6px;margin-top:6px}" +
-      "[data-codex-acp-turn-picker] [data-acp-role-agent-group]>h4{margin:0 0 2px;font-size:.76rem;color:var(--acp-muted)}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-agent-group]{box-sizing:border-box;margin-top:8px;padding:8px 10px 10px;border:1px solid var(--acp-agent-card-border);border-radius:8px;background:color-mix(in srgb,var(--acp-accent) 5%,var(--acp-surface))}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-agent-group]+[data-acp-role-agent-group]{margin-top:10px}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-agent-group]>h4{margin:0 0 6px;font-size:.82rem;font-weight:700;letter-spacing:.01em;color:var(--acp-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-footer]{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}" +
       "[data-codex-acp-turn-picker] [data-acp-council-roles]{display:grid;gap:8px;min-width:0;margin:10px 2px;padding:12px 14px;border:var(--acp-section-outline);border-radius:12px;background:var(--acp-overview-bg);font-size:.75rem;line-height:1.45}" +
       "[data-codex-acp-turn-picker] [data-acp-selection-scope]{display:grid;gap:8px;min-width:0;padding-bottom:8px;border-bottom:1px solid color-mix(in srgb,var(--acp-border) 65%,transparent);font-size:.75rem;line-height:1.4}" +
@@ -10263,6 +10407,11 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] :is([data-acp-choice-effort]:not([data-acp-effort-empty]),[data-acp-access-legend-effort]){color:light-dark(#5b21b6,#d4bbff)}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-actions]{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;margin-inline-start:auto;max-width:100%;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-actions] button{min-block-size:28px;max-width:100%;white-space:normal;overflow-wrap:anywhere}" +
+      // The group removal is the one destructive control in the header. Its
+      // colour says so on its own, without relying on the button position.
+      "[data-codex-acp-turn-picker] [data-acp-model-choice-actions] [data-acp-remove-model-group]{min-block-size:28px;padding:4px 12px;border:1.2px solid color-mix(in srgb,var(--acp-status-error) 62%,var(--acp-border));border-radius:999px;background:color-mix(in srgb,var(--acp-status-error) 12%,var(--acp-control));color:var(--acp-status-error);font-size:11.5px;font-weight:650;line-height:1.3;cursor:pointer}" +
+      "[data-codex-acp-turn-picker] [data-acp-model-choice-actions] [data-acp-remove-model-group]:hover{background:color-mix(in srgb,var(--acp-status-error) 22%,var(--acp-control))}" +
+      "[data-codex-acp-turn-picker] [data-acp-model-choice-actions] [data-acp-remove-model-group]:focus-visible{outline:2px solid var(--acp-status-error);outline-offset:2px}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-summary]{display:flex;flex:1 0 100%;flex-direction:column;align-items:flex-start;box-sizing:border-box;gap:2px;min-width:0;margin:0;padding:0;color:var(--acp-muted);opacity:1;font-size:.73rem;line-height:1.4;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-summary] > span{display:block;max-width:100%;min-width:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-summary] > [data-acp-choice-settings-summary]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-width:0;margin-top:8px}" +
@@ -10276,7 +10425,11 @@ function acpTurnPickerFactory() {
       "@container (max-width:620px){[data-codex-acp-turn-picker] :is([data-acp-checkout-meta],[data-acp-choice-access-workspace]){width:100%}}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-header] > [data-acp-model-choice-summary]:first-child{flex:1 1 15rem}" +
       "[data-codex-acp-turn-picker] [data-acp-model-choice-summary] > [data-acp-choice-access-workspace]{width:100%}" +
-      "[data-codex-acp-turn-picker] :is([data-acp-shared-choice] > [data-acp-model-choice-header],[data-acp-model-choice-header]:has(> [data-acp-choice-twin])){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start}" +
+      "[data-codex-acp-turn-picker] :is([data-acp-shared-choice] > [data-acp-model-choice-header]){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start}" +
+      // A narrow header keeps the model name on its own line and gives the
+      // group controls a row of their own instead of squeezing them.
+      "@container (max-width:620px){[data-codex-acp-turn-picker] :is([data-acp-shared-choice] > [data-acp-model-choice-header]){grid-template-columns:minmax(0,1fr)}}" +
+      "@container (max-width:620px){[data-codex-acp-turn-picker] :is([data-acp-shared-choice] > [data-acp-model-choice-header]) > [data-acp-model-choice-actions]{grid-column:1/-1;justify-self:stretch}}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header] > [data-acp-model-choice-summary]{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(max(min(100%,22rem),calc(50% - 5px)),1fr));gap:10px}" +
       "[data-codex-acp-turn-picker] [data-acp-shared-choice] > [data-acp-model-choice-header] > [data-acp-model-choice-summary] > [data-acp-choice-access-workspace]{box-sizing:border-box;height:100%}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-card] [data-acp-choice-heading] > [data-acp-choice-settings-summary]{display:inline-flex;flex-wrap:wrap;gap:6px;margin-inline-start:10px;vertical-align:middle}" +
@@ -10287,12 +10440,11 @@ function acpTurnPickerFactory() {
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) > [data-acp-model-choice-summary]{display:contents}" +
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) > [data-acp-model-choice-actions]{grid-area:1/2;justify-self:end}" +
         "[data-codex-acp-turn-picker] [data-acp-model-choice-header]:has(> [data-acp-model-choice-summary]:first-child) [data-acp-choice-access-workspace]{grid-column:1}" +
-        "[data-codex-acp-turn-picker] [data-acp-choice-card]:not([data-acp-shared-choice]) [data-acp-choice-twin] + [data-acp-model-choice-summary] > [data-acp-choice-access-workspace]{width:50%}" +
-              "}" +
+                "}" +
       "[data-codex-acp-turn-picker] :is([data-acp-checkout-meta],[data-acp-choice-access-workspace]) > span{display:block;padding:3px 0}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > :is([data-acp-choice-summary-access],[data-acp-choice-summary-workspace],[data-acp-choice-summary-path]){box-sizing:border-box;min-block-size:1.75rem;align-content:center}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-heading]{display:block;box-sizing:border-box;min-block-size:1.75rem;align-content:center;padding:3px 0;font-size:.94rem}" +
-      "[data-codex-acp-turn-picker] :is([data-acp-checkout-meta],[data-acp-choice-access-workspace]) > :is(span,[data-acp-choice-heading]) + span{border-top:1px dotted var(--acp-border)}" +
+      "[data-codex-acp-turn-picker] :is([data-acp-checkout-meta],[data-acp-choice-access-workspace]) > :is(span,[data-acp-choice-heading]) + span:where(:not([data-acp-choice-twin])){border-top:1px dotted var(--acp-border)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-path]{overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-path] > span{display:block}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-summary-path] > :is(strong,span){color:var(--acp-accent)}" +
@@ -10310,8 +10462,16 @@ function acpTurnPickerFactory() {
 "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-settings-summary]{display:flex;flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;gap:4px 6px;max-width:100%;min-width:0;margin-inline-start:auto;padding:3px 0}" +
 "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-heading] + [data-acp-choice-settings-summary]{border-top:0}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-accordion]+[data-acp-workspace-accordion]{margin-top:12px;padding-top:12px;border-top:1px solid var(--acp-agent-card-border)}" +
-      "[data-codex-acp-turn-picker] [data-acp-choice-card][data-acp-expanded=true] [data-acp-choice-twin]{display:none}" +
-      "[data-codex-acp-turn-picker] [data-acp-choice-twin] + [data-acp-model-choice-summary]{grid-column:1/-1}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace]:has(> [data-acp-remove-choice]){display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:8px;align-content:start}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace]:has(> [data-acp-remove-choice]) > *{grid-column:1}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-remove-choice]{grid-column:2;grid-row:1;justify-self:end;align-self:start;min-height:0;padding:1px 8px;font-size:.72rem;line-height:1.4}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace] > [data-acp-choice-twin]{display:block;grid-column:1/-1;margin-top:8px;padding:8px 10px;border:1px solid var(--acp-border);border-radius:6px}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-access-workspace][data-acp-choice-incomplete]{border-style:dashed;border-color:var(--acp-status-warning)}" +
+      "[data-codex-acp-turn-picker] [data-acp-choice-incomplete-note]{display:block;margin-top:4px;font-weight:600;color:var(--acp-status-warning)}" +
+      "[data-codex-acp-turn-picker] [data-acp-file-edits][data-acp-workspace-next]{outline:2px solid var(--acp-workspace-accent,var(--acp-accent));outline-offset:3px;border-radius:8px;background:color-mix(in srgb,var(--acp-workspace-accent,var(--acp-accent)) 7%,transparent)}" +
+      // A shortcut reveals one workspace option as a suggestion. It marks the
+      // whole option row, so the matching target reads at a glance.
+      "[data-codex-acp-turn-picker] [data-acp-workspace-option][data-acp-workspace-suggest]{outline:2px solid var(--acp-workspace-accent,var(--acp-accent));outline-offset:3px;border-radius:8px;background:color-mix(in srgb,var(--acp-workspace-accent,var(--acp-accent)) 7%,transparent)}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-twin]{grid-column:1/-1;min-width:0;color:var(--acp-muted);font-size:.73rem;line-height:1.4}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-twin] button{white-space:normal;overflow-wrap:anywhere;max-width:100%}" +
       "[data-codex-acp-turn-picker] [data-acp-choice-twin] small{display:block;margin:2px 0 0;opacity:1;overflow-wrap:anywhere}" +
@@ -12462,8 +12622,12 @@ function acpTurnPickerFactory() {
           }
           if (groupedByAgent && !agentRosters.has(choice.kind)) {
             var section = el("section"), agentRoster = el("ol");
+            var agentHeading = el("h4", choice.agentLabel);
+            agentHeading.id = pickerDisclosureId("codex-acp-role-agent", ++accessDetailSerial);
+            agentHeading.setAttribute("data-acp-role-agent-heading", "");
             section.setAttribute("data-acp-role-agent-group", "");
-            section.appendChild(el("h4", choice.agentLabel)); section.appendChild(agentRoster);
+            section.setAttribute("aria-labelledby", agentHeading.id);
+            section.appendChild(agentHeading); section.appendChild(agentRoster);
             roleBody.appendChild(section); agentRosters.set(choice.kind, agentRoster);
           }
           (groupedByAgent ? agentRosters.get(choice.kind) : roster).appendChild(chip);
@@ -13708,8 +13872,9 @@ function acpTurnPickerFactory() {
             renderedChoice.workspace.textContent = workspaceSummary.label;
             if (renderedChoice.remove && renderedChoice.block.getAttribute("data-acp-shared-choice") === "") {
               var removal = "Remove " + (accessMode === null ? "choice" : isTrusted ? "Trusted full host" : "Sandboxed");
-              renderedChoice.remove.textContent = removal;
+              renderedChoice.remove.textContent = "Remove";
               renderedChoice.remove.setAttribute("aria-label", removal + " · " + workspaceSummary.label + " · " + renderedChoice.ariaLabel);
+              renderedChoice.remove.title = removal + " · " + workspaceSummary.label;
             }
             renderedChoice.workspace.setAttribute("data-acp-choice-summary-state", workspaceSummary.tone);
           }
@@ -13751,20 +13916,33 @@ function acpTurnPickerFactory() {
           var separateOutputAvailable = !trustedRun && !trustedUnavailable && !pickingExistingFolder &&
             assignedWriteFolder === null &&
             (writesOn ? selectedWriterTarget === "isolated-worktree" : !!state.projectRoot && writesSettled);
+          // A checked mode without a workspace is incomplete. Its preview shows
+          // no checkout until the owner picks the workspace it would use.
+          var workspacePending = accessMode !== null && assignedWriteFolder === null &&
+            !choiceTargetMode(state, agent.kind, writeTuple, accessMode);
+          if (renderedChoice && workspacePending) {
+            renderedChoice.workspaceSummary.setAttribute("data-acp-choice-incomplete", "");
+            var incompleteNote = el("small", "Incomplete: no workspace chosen. Pick one in this mode’s workspace options before Send.");
+            incompleteNote.setAttribute("data-acp-choice-incomplete-note", "");
+            incompleteNote.setAttribute("data-acp-severity", "warning");
+            renderedChoice.workspaceSummary.appendChild(incompleteNote);
+          }
           if (renderedChoice) {
-            appendProjectCheckoutDetails(renderedChoice.workspaceSummary, state, "Source branch",
-              "checkout-copy-" + writeKey);
-            appendWorkspacePaths(renderedChoice.workspaceSummary, assignedWriteFolder?.path,
-              separateOutputAvailable ? savedOutputPath : null, "checkout-copy-" + writeKey,
-              projectScopeLine(state, writeKey));
-            var oppositeOffer = !paired && renderedChoice.firstInCard &&
-              renderAccessOffer(state, key, agent, writeTuple, writeIndex, renderedChoice.ariaLabel);
-            if (oppositeOffer) placeAccessOffer(renderedChoice.card, oppositeOffer);
+            if (!workspacePending) {
+              appendProjectCheckoutDetails(renderedChoice.workspaceSummary, state, "Source branch",
+                "checkout-copy-" + writeKey);
+              appendWorkspacePaths(renderedChoice.workspaceSummary, assignedWriteFolder?.path,
+                separateOutputAvailable ? savedOutputPath : null, "checkout-copy-" + writeKey,
+                projectScopeLine(state, writeKey));
+            }
+            var oppositeOffer = renderAccessOffer(state, key, agent, writeTuple, writeIndex, renderedChoice.ariaLabel);
+            if (oppositeOffer) renderedChoice.workspaceSummary.appendChild(oppositeOffer);
           }
           var editBox = el("fieldset");
           editBox.setAttribute("data-acp-file-edits", "");
           editBox.setAttribute("data-acp-writer-target", "");
           editBox.setAttribute("data-acp-writer-target-key", writeKey);
+          if (workspacePending) editBox.setAttribute("data-acp-workspace-next", "");
           editBox.hidden = !!state.projectRoot && (modeSection
             ? rows.every(function (row) { return row.mode !== accessMode || assignedFolderFor(state, row.key) !== null; })
             : assignedWriteFolder !== null);
@@ -14239,6 +14417,7 @@ function acpTurnPickerFactory() {
     var searchRoot = node;
     var scroller = null;
     var rebind = rebindPanel(key, state, details.open);
+    var rebindEntry = rebind?.hasAttribute("data-acp-rebind-entry") ? rebind : null;
     if (layout === "ledger") {
       var grantedListWrites = accessState === "active" && granted && Array.isArray(granted.agents)
         ? granted.agents.filter(function (agent) { return agent.targetMode === "isolated-worktree" || agent.targetMode === "current-branch"; }).length
@@ -14297,6 +14476,7 @@ function acpTurnPickerFactory() {
         autopilotOn: state.autopilot.enabled === true,
         workbenchAction: workbenchAction,
         workbenchCopy: workbenchCopy,
+        rebindEntry: rebindEntry,
         panelViewElement: ledgerPanelViewHost,
         composerStatsElement: ledgerComposerStatsHost,
         nextHelp: nextHelpNode,
@@ -14346,10 +14526,14 @@ function acpTurnPickerFactory() {
         diffGroup: diffGroup,
         startupGroup: startupGroup
       });
-      node.replaceChildren.apply(node, [style, rebind, ledgerView, announcer].filter(Boolean));
+      node.replaceChildren.apply(node, [style, rebind?.parentNode ? null : rebind, ledgerView, announcer].filter(Boolean));
       scroller = ledgerView.querySelector?.("[data-acp-ledger-scroll]") || ledgerView;
       searchRoot = ledgerView;
     } else {
+      if (rebindEntry) {
+        details.insertBefore(rebindEntry, summary.nextSibling || null);
+        rebind = null;
+      }
       if (details.open && classicHeader) {
         node.replaceChildren.apply(node, [style, rebind, classicSummaryActions, details, openPanel, announcer].filter(Boolean));
       } else if (details.open || !workbenchAction)
@@ -14399,6 +14583,88 @@ function acpTurnPickerFactory() {
         savedPreferencesAreUnassigned(state.councilPreferences)) return null;
     return { root: state.projectRoot, revision: state.turnPolicy.revision, loadSeq: state.councilLoadSeq,
       settingsSeq: state.presetSettingsSeq, draft: councilDraftSignature(state) };
+  }
+  // Saved role settings whose policy check failed keep their models. Send
+  // reads this project's current policy and restores only the saved role
+  // entries that still fit it; access and write consent are left as drafted.
+  async function revalidateSavedRoleSettings(key) {
+    var state = stateFor(key), host = bridge(), pending = state.presetRevalidation, root = state.projectRoot;
+    if (!pending || pending.error !== state.presetSettingsError) return state.presetSettingsError;
+    if (!root || state.projectContextPending || pending.root !== root)
+      return "Saved role settings were checked for another project. Use Load project council or Reset before Send.";
+    if (!host || typeof host.loadCouncilDefaults !== "function")
+      return "This Desktop runtime cannot check the project role policy. Reset the council to send without saved roles.";
+    var seq = state.presetSettingsSeq, draft = councilDraftSignature(state), timeout;
+    function stillCurrent() {
+      return state.presetRevalidation === pending && state.presetSettingsSeq === seq &&
+        state.projectRoot === root && councilDraftSignature(state) === draft;
+    }
+    function selectedExactly(member) {
+      var config = member && state.selected.has(member.kind) ? state.configs.get(member.kind) : null;
+      return !!config && [config].concat(config.alternatives || []).some(function (entry) {
+        return entry && roleMemberMatches(member, roleMemberForChoice(state, member.kind, entry));
+      });
+    }
+    try {
+      var result = await Promise.race([Promise.resolve().then(function () {
+        return host.loadCouncilDefaults({ projectRoot: root });
+      }), new Promise(function (_, reject) {
+        timeout = setTimeout(function () { reject(new Error("Project council policy check timed out. Try Send again.")); }, 15000);
+      })]);
+      if (!stillCurrent()) return "Council choices changed while checking project policy. Review them and send again.";
+      if (!result || result.loaded !== true)
+        return "Cannot load this project's council" + (result && typeof result.error === "string" && result.error.trim()
+          ? ": " + result.error.trim().replace(/\s+/g, " ").slice(0, 400) : "") +
+          ". Fix the project configuration and Send again, or Reset the council.";
+      if (!validCouncilTurnPolicy(result.turnPolicy))
+        return "Desktop could not verify this project's role policy. Fix the project configuration and Send again, or Reset the council.";
+      var policy = result.turnPolicy, portable = pending.portable, saved = pending.preferences, problems = [];
+      // A project without default seats is a valid policy-only refresh.
+      setProjectRoleDefaults(state, result);
+      if (portable || saved) {
+        var preferences = portable ? {
+          version: 1, revision: policy.revision, rankWorkhorses: false, newPlanningTask: portable.newPlanningTask === true,
+          mainRoles: Array.isArray(portable.mainRoles) ? portable.mainRoles.slice() : [],
+          selectedMembers: JSON.parse(JSON.stringify(portable.selectedMembers || {})),
+          parallelAgents: Object.fromEntries(COUNCIL_ROLES.map(function (entry) {
+            return [entry[0], (portable.enabledRoles || []).includes(entry[0]) ? policy.roles[entry[0]].parallelAgents : 0];
+          })),
+        } : Object.assign(JSON.parse(JSON.stringify(saved)), { revision: policy.revision, rankWorkhorses: false, autoApprovePlans: false });
+        COUNCIL_ROLES.forEach(function (entry) {
+          var role = entry[0], limit = policy.roles[role].parallelAgents, count = preferences.parallelAgents[role] || 0;
+          var members = preferences.selectedMembers && Array.isArray(preferences.selectedMembers[role])
+            ? preferences.selectedMembers[role] : null;
+          if (count > limit) {
+            problems.push(entry[1] + " asks for " + count + " agents; this project allows " + limit);
+            preferences.parallelAgents[role] = 0;
+            if (members) preferences.selectedMembers[role] = [];
+          } else if (members) {
+            var kept = members.filter(selectedExactly);
+            if (kept.length < members.length) {
+              var missing = members.length - kept.length;
+              problems.push(entry[1] + ": " + missing + " saved agent choice" + (missing === 1 ? " is" : "s are") + " no longer selected");
+              preferences.selectedMembers[role] = kept;
+              // Main can own a role without agents; only policy limits end that.
+              if (!kept.length && !(preferences.mainRoles || []).includes(role)) preferences.parallelAgents[role] = 0;
+            }
+          }
+        });
+        if (Array.isArray(preferences.mainRoles)) preferences.mainRoles = preferences.mainRoles.filter(function (role) {
+          return preferences.parallelAgents[role] > 0;
+        });
+        state.councilPreferences = preferences;
+      }
+      normalizeCouncilPreferences(state, catalog(state).rows);
+      state.presetSettingsError = null; state.presetRevalidation = null;
+      if (!problems.length) return null;
+      state.note = "Rechecked saved role settings against this project's current policy and turned off what no longer fits: " +
+        problems.join("; ") + ". Review the roles, then Send again.";
+      state.noteTone = "error";
+      return state.note;
+    } catch (error) {
+      if (stillCurrent()) return error.message || "Project council policy check failed. Try Send again.";
+      return "Council choices changed while checking project policy. Review them and send again.";
+    } finally { clearTimeout(timeout); }
   }
   async function refreshCouncilMetadata(key, context) {
     var state = stateFor(key), host = bridge(), root = state.projectRoot;
@@ -14575,6 +14841,13 @@ function acpTurnPickerFactory() {
         list = catalog(state);
       }
       if (state.presetSettingsPromise) { await waitPreflight(state.presetSettingsPromise); list = catalog(state); }
+      if ((state.selected.size || hasMainRoles(state)) && state.presetSettingsError && state.presetRevalidation) {
+        var revalidationError = await waitPreflight(revalidateSavedRoleSettings(key));
+        assertSendOrderingCurrent();
+        render(key); signal();
+        if (revalidationError) throw new Error(revalidationError);
+        list = catalog(state);
+      }
       if ((state.selected.size || hasMainRoles(state)) && state.presetSettingsError) throw new Error(state.presetSettingsError);
       assertSendOrderingCurrent();
       // Send is the last moment the council can still be recovered, and the

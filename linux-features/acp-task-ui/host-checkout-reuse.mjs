@@ -495,7 +495,8 @@ export async function computeRetainedWorktreeStateDigest(worktreePath, inventory
       // so the handoff refuses it instead of hashing what it cannot prove.
       const coverage = await ignoredDirectoryCoverage(worktreePath, name);
       if (coverage.nested.length > 0)
-        throw new Error("ignored-file handoff contains unsupported or oversized content");
+        throw Object.assign(new Error("ignored-file handoff contains unsupported or oversized content"),
+          { code: "IGNORED_HANDOFF_UNSUPPORTED" });
       ignoredSummaries.push({ path: name, kind: "directory", entries: coverage.entries,
         sha256: coverage.digest });
       continue;
@@ -507,7 +508,8 @@ export async function computeRetainedWorktreeStateDigest(worktreePath, inventory
         ignoredSummaries.push({ path: rel, kind: "file", mode: Number(st.mode & 0o7777n),
           bytes: Number(st.size), sha256: sha256(bytes) });
       } else {
-        throw new Error("ignored-file handoff contains unsupported or oversized content");
+        throw Object.assign(new Error("ignored-file handoff contains unsupported or oversized content"),
+          { code: "IGNORED_HANDOFF_UNSUPPORTED" });
       }
     }
   }
@@ -524,6 +526,43 @@ export async function computeRetainedWorktreeStateDigest(worktreePath, inventory
 // entire retained checkout using a canonical unscoped inventory; scope checks
 // remain a separate prerequisite for the successor.
 export async function captureRetainedWorktreeStateDigest(worktreePath, worktree, collectInventory) {
+  return computeRetainedWorktreeStateDigest(worktreePath,
+    await collectCanonicalInventory(worktreePath, worktree, collectInventory));
+}
+
+// A same-session refresh keeps ignored files in place and never transfers
+// them, so its proof binds HEAD, the index, tracked files and unignored
+// untracked files only. refreshRecordedIsolatedWorktree separately refuses an
+// incoming revision that would touch an ignored path. Handoff, reopen and
+// recovery must keep using captureRetainedWorktreeStateDigest.
+export async function captureWorkspaceRefreshStateDigest(worktreePath, worktree, collectInventory) {
+  const inventory = await collectCanonicalInventory(worktreePath, worktree, collectInventory);
+  const run = async (args) => (await isolatedGit(worktreePath, args)).stdout;
+  const currentHead = (await run(["rev-parse", "--verify", "HEAD"])).trim();
+  const porcelain = await run(["status", "--porcelain=v1", "-z", "-uall"]);
+  return sha256(JSON.stringify({
+    kind: "workspace-refresh",
+    baseHead: inventory.baseHead,
+    currentHead,
+    inventoryDigest: inventory.digest,
+    porcelainSha256: sha256(porcelain),
+  }));
+}
+
+// A refresh that must re-prove released state records the stronger retained
+// digest, as did every refresh fence written before the refresh proof existed.
+// A workspace whose ignored files cannot be digested has no retained digest, so
+// it did not record one: that is a mismatch. Any other failure is still raised.
+export async function workspaceRefreshStateMatches(worktreePath, worktree, collectInventory, expected) {
+  if (await captureWorkspaceRefreshStateDigest(worktreePath, worktree, collectInventory) === expected) return true;
+  try { return await captureRetainedWorktreeStateDigest(worktreePath, worktree, collectInventory) === expected; }
+  catch (error) {
+    if (error?.code === "IGNORED_HANDOFF_UNSUPPORTED") return false;
+    throw error;
+  }
+}
+
+async function collectCanonicalInventory(worktreePath, worktree, collectInventory) {
   const baseline = {
     schema: 1, head: worktree.scopedHead ?? worktree.baseHead, states: {}, indexStates: {}, inputDigests: {},
     ignoredPrefixes: [], rootIdentity: worktree.rootIdentity,
@@ -534,7 +573,7 @@ export async function captureRetainedWorktreeStateDigest(worktreePath, worktree,
   if (!inventory.ok || !inventory.complete || inventory.unstable) {
     throw new Error(`canonical retained checkout inventory is incomplete (${inventory.reason ?? 'unstable'})`);
   }
-  return computeRetainedWorktreeStateDigest(worktreePath, inventory);
+  return inventory;
 }
 
 // A release counts for handoff only when the durable lock says the host

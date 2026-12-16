@@ -883,6 +883,111 @@ test("a saved favourite keeps its models usable when no project council exists",
   }
 });
 
+test("saved role settings that need a policy check are rechecked at Send against a zero-seat project policy", async () => {
+  const keys = ['document', '__codexLinuxAcpTaskUiBridge', 'localStorage'];
+  const saved = keys.map(key => globalThis[key]), revision = 'a'.repeat(64), current = 'b'.repeat(64);
+  const roles = ['investigator', 'planner', 'architect', 'workhorse', 'critic', 'code-reviewer'];
+  const member = { kind: 'muse', modelId: 'wonder', effortId: 'max' };
+  const policy = { revision: current, roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 2, parallelAgents: 2 }])) };
+  try {
+    const gone = { kind: 'muse', modelId: 'wonder', effortId: 'min' };
+    // The same model on an access the current choice no longer has is not selected either.
+    const otherAccess = { ...member, accessMode: 'trusted-full-host', targetMode: 'read-only' };
+    for (const [investigators, otherMember, mainRoles] of [[1, null, []], [3, null, []], [1, gone, []],
+      [1, otherAccess, []], [1, gone, ['investigator']]]) {
+      const { document, Element } = fakePickerDocument(), storage = new Map();
+      globalThis.document = document;
+      globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+      const agent = { kind: 'muse', label: 'Muse', eligible: true, status: 'ready', catalogRevision: revision, runtimeRevision: revision,
+        modelOptions: [{ id: 'wonder', label: 'Wonder', effortOptions: [{ id: 'max', label: 'Max' }] }] };
+      // Saved before the project moved to its current layout, so its scope no longer matches.
+      storage.set('codex-linux-acp-council-presets-v1', JSON.stringify({ favourite: { savedAt: Date.now(), selected: ['muse'],
+        configs: [['muse', { modelId: 'wonder', effortId: 'max', accessMode: 'sandboxed', catalogRevision: revision, runtimeRevision: revision }]],
+        turnSettings: { projectScope: 'scope1:' + '0'.repeat(16), preferences: { version: 1, revision, rankWorkhorses: false,
+          parallelAgents: Object.fromEntries(roles.map(role => [role, role === 'investigator' ? investigators : 0])),
+          selectedMembers: Object.fromEntries(roles.map(role => [role, role !== 'investigator' ? []
+            : [otherMember || member]])), mainRoles } } } }));
+      let checks = 0, prepared;
+      globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), agents: [agent], eligibleAgents: [agent], agentInventoryReady: true,
+        projectCouncilPresence: async () => ({ present: true }),
+        loadCouncilDefaults: async ({ projectRoot }) => {
+          checks++;
+          assert.equal(projectRoot, '/work/skills');
+          return { loaded: true, defaults: [], roleSeats: [], turnPolicy: policy };
+        },
+        prepareGrant: async params => { prepared = structuredClone(params); return { prepared: true, intentId: 'fixture' }; },
+        grantCommit: async ({ threadId, turnId }) => ({ committed: true, threadId, turnId }), abortGrant: async () => {} };
+      const picker = acpTurnPickerFactory(), mount = new Element('div');
+      const entry = picker.Entry({ jsx: (_, props) => props, taskId: 'saved-role-recheck', projectRoot: '/work/skills', submitKey: () => {} });
+      entry.ref(mount); await settlePicker();
+      findNode(mount, node => node.tagName === 'button' && node.textContent === 'Use favourite').fire('click');
+      await settlePicker(); await settlePicker();
+      assert.equal(mount.textContent.includes('Saved role settings need the same project and a current policy check'), true);
+      const before = checks;
+      const send = picker.wrap(async () => ({ threadId: 'direct-thread', turnId: 'direct' }), 'saved-role-recheck');
+      if (investigators === 1 && !otherMember) {
+        await send();
+        assert.equal(checks > before, true);
+        assert.deepEqual(prepared.agentKinds, ['muse']);
+        assert.equal(prepared.councilPreferences.revision, current);
+        assert.equal(prepared.councilPreferences.parallelAgents.investigator, 1);
+        assert.deepEqual(prepared.councilPreferences.selectedMembers.investigator, [member]);
+      } else {
+        await assert.rejects(send(), investigators === 3 ? /Investigator asks for 3 agents; this project allows 2/
+          : /Investigator: 1 saved agent choice is no longer selected/);
+        assert.equal(prepared, undefined);
+        // The invalid entry is off and named once; the owner's next Send keeps the models.
+        await send();
+        assert.deepEqual(prepared.agentKinds, ['muse']);
+        // A role the owner gave to Main stays with Main when its last agent goes.
+        assert.equal(prepared.councilPreferences?.parallelAgents?.investigator ?? 0, mainRoles.length);
+        assert.deepEqual(prepared.councilPreferences?.mainRoles ?? [], mainRoles);
+      }
+      entry.ref(null);
+    }
+  } finally {
+    keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; });
+  }
+});
+
+test("Load project council applies a zero-seat project policy without replacing the current choices", async () => {
+  const keys = ['document', '__codexLinuxAcpTaskUiBridge', 'localStorage'];
+  const saved = keys.map(key => globalThis[key]), revision = 'a'.repeat(64), current = 'b'.repeat(64);
+  const roles = ['investigator', 'planner', 'architect', 'workhorse', 'critic', 'code-reviewer'];
+  try {
+    for (const turnPolicy of [{ revision: current, roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 2, parallelAgents: 2 }])) }, null]) {
+      const { document, Element } = fakePickerDocument(), storage = new Map();
+      globalThis.document = document;
+      globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+      const agent = { kind: 'muse', label: 'Muse', eligible: true, status: 'ready', catalogRevision: revision, runtimeRevision: revision,
+        modelOptions: [{ id: 'wonder', label: 'Wonder', effortOptions: [{ id: 'max', label: 'Max' }] }] };
+      storage.set('codex-linux-acp-council-presets-v1', JSON.stringify({ favourite: { savedAt: Date.now(), selected: ['muse'],
+        configs: [['muse', { modelId: 'wonder', effortId: 'max', accessMode: 'sandboxed', catalogRevision: revision, runtimeRevision: revision }]] } }));
+      let prepared;
+      globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), agents: [agent], eligibleAgents: [agent], agentInventoryReady: true,
+        projectCouncilPresence: async () => ({ present: true }),
+        loadCouncilDefaults: async () => ({ loaded: true, defaults: [], roleSeats: [], ...(turnPolicy ? { turnPolicy } : {}) }),
+        prepareGrant: async params => { prepared = structuredClone(params); return { prepared: true, intentId: 'fixture' }; },
+        grantCommit: async ({ threadId, turnId }) => ({ committed: true, threadId, turnId }), abortGrant: async () => {} };
+      const picker = acpTurnPickerFactory(), mount = new Element('div');
+      const entry = picker.Entry({ jsx: (_, props) => props, taskId: 'zero-seat-load', projectRoot: '/work/skills', submitKey: () => {} });
+      entry.ref(mount); await settlePicker();
+      findNode(mount, node => node.tagName === 'button' && node.textContent === 'Use favourite').fire('click');
+      await settlePicker(); await settlePicker();
+      findNode(mount, node => node.tagName === 'button' && node.textContent === 'Load project council').fire('click');
+      await settlePicker(); await settlePicker();
+      // Without a usable role policy there is nothing to refresh, so the old refusal stays.
+      assert.equal(mount.textContent.includes('defines no agent seats'), turnPolicy === null);
+      assert.equal(mount.textContent.includes('declares no default agents'), turnPolicy !== null);
+      await picker.wrap(async () => ({ threadId: 'direct-thread', turnId: 'direct' }), 'zero-seat-load')();
+      assert.deepEqual(prepared.agentKinds, ['muse']);
+      entry.ref(null);
+    }
+  } finally {
+    keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; });
+  }
+});
+
 test("failed council presence checks are visible and Refresh council retries them", async () => {
   const fixture = timedCouncilPicker("muse", "wonder", "max");
   let checks = 0, prepared;

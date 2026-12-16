@@ -20,6 +20,9 @@ async function exerciseTrustedHostSession(t, modelId, effortId) {
     await cp(path.resolve('scripts/acp', entry), path.join(featureDir, 'acp', entry));
   }
   const { createOpenCodeReadOnlyAdapter } = await import(pathToFileURL(path.join(featureDir, 'host-opencode-adapter.mjs')).href);
+  // The proof is module state, so it must come from the staged copy under test.
+  const { beforeTransportRefusal, isBeforeTransportRefusal } =
+    await import(pathToFileURL(path.join(featureDir, 'host-catalog-lease.mjs')).href);
   const { createTrustedHostSelection } = await import(pathToFileURL(path.join(featureDir, 'host-trusted-host-access.mjs')).href);
   const revision = 'a'.repeat(64), digest = 'b'.repeat(64);
   const config = { kind: 'opencode', modelId, effortId };
@@ -30,7 +33,7 @@ async function exerciseTrustedHostSession(t, modelId, effortId) {
   });
   assert.equal(selected.ok, true);
   const project = path.join(root, 'workspace'); await mkdir(project);
-  let launches = 0, confined = 0, lastAgent, refuseLaunch = false, proofChecks = 0;
+  let launches = 0, confined = 0, lastAgent, refuseLaunch = false, startupError, proofChecks = 0;
   const options = () => [
     { id: 'mode', name: 'Mode', type: 'select', currentValue: 'build', options: [{ value: 'build', name: 'Build' }] },
     { id: 'model', name: 'Model', type: 'select', currentValue: modelId, options: [{ value: modelId, name: modelId }] },
@@ -50,7 +53,7 @@ async function exerciseTrustedHostSession(t, modelId, effortId) {
     trustedHostRuntimeDescriptor: async () => ({ ok: true, descriptor: { runtimeDigest: digest } }),
     createTrustedHostTransport: async ({ workspaceClaim, assertTargetCurrent }) => {
       launches++; assertTargetCurrent();
-      if (refuseLaunch) return { ok: false, reason: 'fixture-refusal' };
+      if (refuseLaunch) return { ok: false, reason: 'fixture-refusal', startupError };
       const expectedWorkspace = workspaceClaim.root;
       const pair = createInMemoryTransportPair();
       lastAgent = new ScriptedAgent(pair.agent, { handlers: {
@@ -91,6 +94,10 @@ async function exerciseTrustedHostSession(t, modelId, effortId) {
   await assert.rejects(adapter.createSession({ childId: 'refused', parentTaskId: 'task', projectRoot: project,
     targetMode: 'read-only', target: '/workspace', selection, trustedHost: { selection: selected.selection } }), /fixture-refusal/);
   assert.equal(confined, 0, 'a refused host launch never falls back to a sandbox');
+  startupError = beforeTransportRefusal(Error('fixture overlapping workspace reservation'));
+  await assert.rejects(adapter.createSession({ childId: 'refused', parentTaskId: 'task', projectRoot: project,
+    targetMode: 'read-only', target: '/workspace', selection, trustedHost: { selection: selected.selection } }),
+  error => error === startupError && isBeforeTransportRefusal(error));
   refuseLaunch = false;
   const writer = path.join(root, 'writer'); await mkdir(writer); await mkdir(path.join(writer, '.git'));
   const writerSession = await adapter.createSession({ childId: 'child-writer', parentTaskId: 'task', projectRoot: project,

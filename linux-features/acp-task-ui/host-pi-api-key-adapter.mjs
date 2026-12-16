@@ -734,6 +734,12 @@ export async function createPiApiKeyReadOnlyAdapter(options = {}) {
   return Object.freeze({ kind: "pi", label: "Pi", resumeNeedsSessionHome: true, toolNetworkIsolation: true, readOnlyRole, worktreeRole,
     trustedHost: hostRoute, trustedHostTargetModes: hostRoute ? [...PI_TRUSTED_HOST_TARGET_MODES] : [],
     readinessCheck, readinessSnapshot: () => readinessObservation, discoverModelOptions, resolveTarget, createSession, resumeSession, loadSession, sendMessage, cancel, shutdown,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.runtimeRevision,
+        installed: (await options.verifyRuntime())?.runtimeRevision ?? null } : null;
+    },
     hasLiveChild: (childId) => sessions.has(childId) });
 }
 
@@ -1351,5 +1357,6 @@ export async function createPiExtendedMultiReadOnlyAdapter({ featureDir,
       if (!adapter) throw Error('Pi selected writer provider is unavailable');
       return adapter.resolveTarget(request);
     },
-    createSession, resumeSession, loadSession, sendMessage, cancel, shutdown });
+    createSession, resumeSession, loadSession, sendMessage, cancel, shutdown,
+    sessionRuntime: async childId => byChild.has(childId) ? byChild.get(childId).sessionRuntime(childId) : null });
 }

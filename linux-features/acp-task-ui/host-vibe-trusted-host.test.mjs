@@ -9,7 +9,7 @@ import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
+import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 
 import { VIBE_ACP_CLI_VERSION } from './host-vibe-catalog.mjs';
 import { ACCOUNT_BINDING, FULL_HOST, REQUESTS, installFixture, grantFor, selectionOf, sha, trustedFixture }
@@ -165,6 +165,18 @@ test('only a proven unstarted host launch can avoid a reconciliation hold', asyn
     });
     assert.equal((await fixture.adapter.shutdown()).confirmedEmpty, confirmed);
   }
+});
+
+test('an admission refusal before any transport neither holds the child nor counts as an unowned launch', async t => {
+  const startupError = beforeTransportRefusal(Error('fixture overlapping workspace reservation'));
+  const fixture = await trustedFixture(t, { launchResult: { ok: false, reason: 'concurrency-refused', plan: null, startupError } });
+  await fixture.adapter.discoverModelOptions();
+  const readiness = await fixture.adapter.readinessCheck();
+  await assert.rejects(fixture.adapter.createSession({ childId: 'overlap-refusal', parentTaskId: 'parent',
+    projectRoot: fixture.project, targetMode: 'read-only', target: VIBE_READ_ONLY_TARGET,
+    selection: selectionOf(readiness), trustedHost: grantFor(fixture) }),
+  error => error === startupError && isBeforeTransportRefusal(error));
+  assert.equal((await fixture.adapter.shutdown()).confirmedEmpty, true);
 });
 
 test('a catalog bound to another credential is refused by the ordinary route, so no trusted session can select it', async t => {

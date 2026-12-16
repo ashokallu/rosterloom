@@ -714,6 +714,31 @@ export async function verifyConfinedClaudeLogin(files, { execute = execFileAsync
   }
 }
 
+// Evidence for the shared retained-session update policy. Only the CLI and the
+// ACP adapter package are replaceable; `config` carries the other inputs of
+// the runtime revision. Null when a version is unknown, so an unidentified
+// build is never offered as an update.
+const CLAUDE_VERSION = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
+export async function claudeUpdateIdentity(system, { home, config, account }) {
+  if (!CLAUDE_VERSION.test(system.cliVersion) || !CLAUDE_VERSION.test(system.adapterVersion)) return null;
+  const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const [cli, adapter] = await Promise.all([stat(system.cli), stat(system.adapter)]);
+  // The native installer names each executable after its version, so an update
+  // moves the path inside this one directory.
+  const versions = path.join(home, ".local/share/claude/versions");
+  return Object.freeze({
+    fixed: hash({ config, root: system.root, node: system.node, nodeSha256: system.nodeSha256,
+      bwrap: system.bwrap, bwrapSha256: system.bwrapSha256, socat: system.socat, socatSha256: system.socatSha256 }),
+    account: account == null ? null : hash(account),
+    components: [
+      { name: "cli", path: system.cli, owner: cli.uid, sha256: system.cliSha256,
+        slot: system.cli === path.join(versions, system.cliVersion) ? versions : system.cli },
+      { name: "acp-adapter", path: system.adapter, owner: adapter.uid, sha256: system.adapterTreeSha256,
+        slot: system.adapterPackage },
+    ],
+  });
+}
+
 export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir, "acp"), home = os.homedir(),
   env = process.env, diagnosticsRoot = null }) {
   if (typeof featureDir !== "string" || !path.isAbsolute(featureDir) ||
@@ -732,11 +757,30 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
   let customModelOption = null;
   let modelSelectionSettings = null;
   let accountIdentity = null;
+  let updateIdentity = null;
   const cachedDigest = createDigestCache();
   let verificationJob = null;
   let verificationStage = null;
 
+  // The proof is cached and takes time to make, but the owner can sign in to
+  // another account or sign out at any moment. A proof is returned only while
+  // the account it was made under is still the one in the owner's profile.
   async function verifyRuntime({ fresh = false } = {}) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const proof = await verifiedProof(fresh);
+      if (proof.runtimeIdentityVerified !== true) return proof;
+      const account = JSON.stringify(projectedAccount());
+      if (JSON.stringify(projectedAccount(
+        await readOwnerAccountIdentityFromProfiles(files.profile, files.configProfile))) === account) return proof;
+      verifiedUntil = 0;
+    }
+    return { eligible: false, runtimeIdentityVerified: false, confinementVerified: false,
+      adapterVersion: observedSystem?.adapterVersion ?? null, cliVersion: observedSystem?.cliVersion ?? null,
+      verificationFailure: claudeRefreshDiagnostic("auth", "proof-failed"),
+      reason: "The Claude sign-in changed while it was being verified. Refresh models to retry." };
+  }
+
+  async function verifiedProof(fresh) {
     // Fresh requests may share fresh work, never an ordinary cached check.
     // This avoids serializing simultaneous native authorization boundaries.
     while (verificationJob !== null) {
@@ -805,6 +849,9 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
         "schema/v1/meta.json", "schema/v1/schema.json",
         "claude-notification-transport.mjs"];
       sourceDigest = await hashClaudeSources([[featureDir, featureSources], [coreDir, coreSources]], hashFile);
+      updateIdentity = await claudeUpdateIdentity(observedSystem, { home,
+        config: { source: sourceDigest, customModelOption: projectedModelOption(), modelSelectionSettings },
+        account: accountIdentity?.accountUuid ? projectedAccount() : null });
       enterStage("confinement");
       const { stdout } = await execFileAsync(files.bwrap, sandboxArgs(files,
         ["/bin/sh", "-c", "test -r /sandbox-home/.claude/.credentials.json && test ! -e /home && test -z \"$(ls -A /workspace)\" && if (printf blocked > /home/.acp-claude-write-proof) 2>/dev/null; then exit 1; else printf isolated; fi"]),
@@ -826,6 +873,7 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
       customModelOption = null;
       modelSelectionSettings = null;
       accountIdentity = null;
+      updateIdentity = null;
       return { eligible: false, adapterVersion: observedSystem?.adapterVersion ?? null,
         cliVersion: observedSystem?.cliVersion ?? null,
         runtimeIdentityVerified: false, confinementVerified: false, verificationFailure,
@@ -835,28 +883,27 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
     } finally { verificationStage = null; }
   }
 
+  const projectedModelOption = () => customModelOption == null ? null : {
+    id: customModelOption.id, name: customModelOption.name, description: customModelOption.description };
+  const projectedAccount = (identity = accountIdentity) => identity == null ? null : {
+    userID: identity.userID, machineID: identity.machineID,
+    accountUuid: identity.accountUuid, organizationUuid: identity.organizationUuid };
+
   function availableProof() {
     const runtimeRevision = createHash("sha256").update(JSON.stringify({
       role: "claude-readonly-contributor", system: systemClaudeIdentityDigest(observedSystem), source: sourceDigest,
       network: "unshared-claude-connect-v1",
       // The whole projected option, not only its id: a label swap must
       // invalidate an open selection too.
-      customModelOption: customModelOption == null ? null : {
-        id: customModelOption.id, name: customModelOption.name,
-        description: customModelOption.description,
-      },
+      customModelOption: projectedModelOption(),
       modelSelectionSettings,
       // The whole projected identity, not only its presence: an account
       // change must invalidate an open selection and a cached catalog too.
-      accountIdentity: accountIdentity == null ? null : {
-        userID: accountIdentity.userID, machineID: accountIdentity.machineID,
-        accountUuid: accountIdentity.accountUuid,
-        organizationUuid: accountIdentity.organizationUuid,
-      },
+      accountIdentity: projectedAccount(),
     })).digest("hex");
     return { eligible: true, adapterVersion: observedSystem.adapterVersion, cliVersion: observedSystem.cliVersion,
       runtimeIdentityVerified: true, confinementVerified: true, runtimeRevision,
-      systemIdentityDigest: systemClaudeIdentityDigest(observedSystem) };
+      systemIdentityDigest: systemClaudeIdentityDigest(observedSystem), updateIdentity };
   }
 
   async function createConfinedTransport({ childId = null, priorChildId = null, sessionHome: explicitSessionHome = null, targetMode = "read-only", target = EMPTY_TARGET,
@@ -1209,7 +1256,8 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
       XDG_CACHE_HOME: path.join(home, '.cache'), XDG_STATE_HOME: path.join(home, '.local/state') };
     return mintTrustedHostRuntimeDescriptor({ agentKind: 'claude-code', command: system.node,
       args: [system.adapter], cwd: home, cwdMode: 'workspace', env: launchEnv,
-      executableSha256: system.nodeSha256,
+      executableSha256: system.nodeSha256, runtimeRevision: proof.runtimeRevision,
+      updateIdentity: proof.updateIdentity,
       dependencyClosureDigest: createHash('sha256').update(JSON.stringify({ sourceDigest,
         systemIdentityDigest: proof.systemIdentityDigest, adapterTreeDigest })).digest('hex') });
   }

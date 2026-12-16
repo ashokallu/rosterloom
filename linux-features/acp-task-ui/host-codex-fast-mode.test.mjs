@@ -13,6 +13,10 @@ const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, "../../scripts/acp");
 const revision = "a".repeat(64);
 
+function fastOptions(advertised) {
+  return [{ value: "off", name: "Off" }, { value: advertised === "fast" ? "fast" : "on", name: "Fast" }];
+}
+
 function configFor(mode, model, effort, fastAdvertised) {
   const base = [
     { id: "mode", name: "Mode", type: "select", currentValue: mode, options: [{ value: mode, name: "Read only" }] },
@@ -22,7 +26,7 @@ function configFor(mode, model, effort, fastAdvertised) {
   if (fastAdvertised) {
     base.push({
       id: "fast-mode", name: "Fast mode", category: "speed", type: "select", currentValue: "off",
-      options: [{ value: "off", name: "Off" }, { value: "on", name: "On" }],
+      options: fastOptions(fastAdvertised),
     });
   }
   return base;
@@ -51,21 +55,22 @@ function makePair(fastAdvertised, fastCurrent = "off") {
             { id: "model", name: "Model", category: "model", type: "select", currentValue: value, options: [{ value, name: "Luna" }] },
             { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: "low", options: [{ value: "low", name: "Low" }] },
           ];
-          if (fastAdvertised) cfg.push({ id: "fast-mode", name: "Fast mode", category: "speed", type: "select", currentValue: fastState, options: [{ value: "off", name: "Off" }, { value: "on", name: "On" }] });
+          if (fastAdvertised) cfg.push({ id: "fast-mode", name: "Fast mode", category: "speed", type: "select", currentValue: fastState, options: fastOptions(fastAdvertised) });
         } else if (configId === "effort") {
           cfg = [
             { id: "mode", name: "Mode", type: "select", currentValue: "read-only", options: [{ value: "read-only", name: "Read only" }] },
             { id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-6-luna", options: [{ value: "gpt-6-luna", name: "Luna" }] },
             { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: value, options: [{ value, name: "Low" }] },
           ];
-          if (fastAdvertised) cfg.push({ id: "fast-mode", name: "Fast mode", category: "speed", type: "select", currentValue: fastState, options: [{ value: "off", name: "Off" }, { value: "on", name: "On" }] });
+          if (fastAdvertised) cfg.push({ id: "fast-mode", name: "Fast mode", category: "speed", type: "select", currentValue: fastState, options: fastOptions(fastAdvertised) });
         } else if (configId === "fast-mode") {
+          assert.ok(fastOptions(fastAdvertised).some((option) => option.value === value));
           fastState = value;
           cfg = [
             { id: "mode", name: "Mode", type: "select", currentValue: "read-only", options: [{ value: "read-only", name: "Read only" }] },
             { id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-6-luna", options: [{ value: "gpt-6-luna", name: "Luna" }] },
             { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: "low", options: [{ value: "low", name: "Low" }] },
-            { id: "fast-mode", name: "Fast mode", category: "speed", type: "select", currentValue: value, options: [{ value: "off", name: "Off" }, { value: "on", name: "On" }] },
+            { id: "fast-mode", name: "Fast mode", category: "speed", type: "select", currentValue: value, options: fastOptions(fastAdvertised) },
           ];
         } else {
           helpers.sendResult(frame.id, { configOptions: configFor("read-only", "gpt-6-luna", "low", fastAdvertised) });
@@ -139,6 +144,26 @@ test("Codex adapter applies fast-mode off by default and on when opted in", asyn
   assert.ok(res.turnComplete === true || res.sessionClosed === true || res.nextJobId != null);
   await a2.cancel({ childId: "c2", sessionId: sess2.sessionId, jobId: res.nextJobId ?? sess2.jobId });
   await a2.shutdown({ deadlineMs: 2000 });
+});
+
+test("Codex adapter keeps the picker on/off contract with the newer Fast wire value", async () => {
+  const { adapter, ready } = await buildAdapter("fast");
+  const model = ready.modelOptions.find((entry) => entry.id === "gpt-6-luna");
+  assert.equal(model.supportsFastMode, true);
+  assert.deepEqual(model.fastModeOptions.map((option) => option.id), ["off", "on"]);
+
+  const childId = "fast-modern-fixture";
+  try {
+    const session = await adapter.createSession({
+      childId, parentTaskId: "parent", targetMode: "read-only", target: "/workspace",
+      selection: { modelId: model.id, effortId: "low", fastMode: true,
+        runtimeRevision: revision, catalogRevision: ready.catalogRevision },
+    });
+    assert.equal(session.observedFastModeId, "on");
+    await adapter.cancel({ childId, sessionId: session.sessionId, jobId: session.jobId });
+  } finally {
+    await adapter.shutdown({ deadlineMs: 2000 });
+  }
 });
 
 test("Codex adapter rejects fast-mode on when model does not advertise it", async () => {

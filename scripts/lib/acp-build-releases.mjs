@@ -14,7 +14,6 @@ const npmPackages = {
   'mcode:cli': '@minimax-ai/code',
   'mimo:cli': '@mimo-ai/cli',
   'muse:adapter': '@muse-code/sdk',
-  'muse:cli': '@muse-code/sdk',
   'opencode:cli': '@opencode/cli',
   'pi:adapter': 'pi-acp',
   'pi:cli': '@earendil-works/pi-coding-agent',
@@ -124,6 +123,12 @@ export async function inspectAcpBuildReleases(featureDir, { components }, {
         latest = (await metadata(`${agyManifestRoot}/${agyManifests[process.arch]}.json`)).version;
       } else if (key === 'grok-build:cli') {
         latest = await checkGrok(featureDir);
+      } else if (key === 'muse:cli') {
+        const manifest = await metadata('https://api.meta.ai/muse-code/channels/muse-stable');
+        if (manifest.channel === 'muse-stable') {
+          // The CLI reports its semantic version separately from the native build suffix.
+          latest = /^([0-9]+\.[0-9]+\.[0-9]+)(?:-R[0-9]+(?:\.[0-9]+)?)?$/.exec(manifest.version)?.[1];
+        }
       } else if (key === 'vibe:cli') {
         latest = (await metadata('https://pypi.org/pypi/mistral-vibe/json')).info.version;
       }

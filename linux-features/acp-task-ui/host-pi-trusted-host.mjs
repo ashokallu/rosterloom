@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
+import { isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { isValidPiProviderId, parseHttpsAuthority, PI_API_KEY_PROVIDERS, resolveApiKeyMaterial } from "./host-pi-api-key-providers.mjs";
 import { inspectSystemPi, systemPiIdentityDigest } from "./host-pi-system.mjs";
 import { systemFileDigest } from "./host-system-runtime.mjs";
@@ -505,6 +506,8 @@ export async function launchPiTrustedHostInstance({
   if (launched?.ok !== true || launched?.hostAccess?.readHost !== true ||
       launched.hostAccess?.writeHost !== true || launched.hostAccess?.runHostCommands !== true ||
       launched.hostAccess?.useHostNetwork !== true || typeof launched.transport?.reap !== "function") {
+    if (launched?.transport == null && isBeforeTransportRefusal(launched?.startupError))
+      throw launched.startupError;
     try { await launched?.transport?.reap?.(); } catch {}
     throw Object.assign(hostRefusal(launched?.reason ?? "launch-unconfirmed"),
       { launchCleanup: launched?.cleanup ?? null });

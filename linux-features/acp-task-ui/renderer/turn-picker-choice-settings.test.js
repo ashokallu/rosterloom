@@ -1080,6 +1080,14 @@ test("trusted full host targets show checkout metadata and the legend accents th
   // Checking a route adds that access; show the trusted settings on their own.
   setPickerCheck(modeInput(f, false), false);
   await f.settle();
+  // Until a workspace is chosen the preview is incomplete and shows no checkout.
+  const pending = find(cardsIn(f.mount)[0], hasAttr("data-acp-choice-access-workspace"));
+  assert.ok(pending.hasAttribute("data-acp-choice-incomplete"));
+  assert.ok(find(pending, hasAttr("data-acp-choice-incomplete-note")));
+  assert.equal(findAll(pending, hasAttr("data-acp-checkout-copy")).length, 0);
+  setPickerCheck(find(cardsIn(f.mount)[0], node =>
+    node.hasAttribute?.("data-acp-writer-target-choice") && !node.disabled), true);
+  await f.settle();
 
   const card = cardsIn(f.mount)[0];
   const options = find(card, hasAttr("data-acp-sandbox-options"));
@@ -1100,6 +1108,7 @@ test("trusted full host targets show checkout metadata and the legend accents th
   assert.equal(findAll(options, node => node.tagName === "BUTTON" &&
     (node.textContent === "Copy" || node.getAttribute("aria-label")?.startsWith("Copy "))).length, 0);
   const preview = find(card, hasAttr("data-acp-choice-access-workspace"));
+  assert.ok(!preview.hasAttribute("data-acp-choice-incomplete"));
   assert.equal(findAll(preview, hasAttr("data-acp-checkout-copy")).length, 2);
   for (const [attr, value, label] of [
     ["data-acp-checkout-path", path, "Copy project path"],
@@ -2422,20 +2431,21 @@ test("refreshing trusted-host routes reports start and outcome without a second 
 });
 
 const offersIn = root => findAll(root, hasAttr("data-acp-choice-twin"));
-// One entry per model-and-effort card. The offer belongs to the card header,
-// under the model heading and above every workspace preview.
+// One entry per model-and-effort card: the mode its previews offer, with
+// ":pending" when the offer only leads back to an added mode that has no
+// workspace yet, or null. Offers sit in workspace previews, at most one per
+// preview, and never in the card header.
 const offerModes = f => cardsIn(f.mount).map(card => {
-  const offers = offersIn(card);
-  if (!offers.length) return null;
-  assert.equal(offers.length, 1, "a card offers the other mode once");
-  const summary = find(card, hasAttr("data-acp-model-choice-summary"));
   const header = find(card, hasAttr("data-acp-model-choice-header"));
-  const slots = ["data-acp-choice-heading", "data-acp-model-choice-actions", "data-acp-choice-twin", "data-acp-model-choice-summary"];
-  assert.deepEqual(header.children.map(node => slots.find(name => hasAttr(name)(node))), slots);
-  assert.ok(findAll(summary, hasAttr("data-acp-choice-access-workspace")).length > 0);
-  assert.equal(offersIn(summary).length, 0, "no workspace preview holds the offer");
-  assert.equal(findAll(card, hasAttr("data-acp-choice-heading")).length, 1);
-  return offers[0].getAttribute("data-acp-choice-twin");
+  assert.equal(header.children.filter(hasAttr("data-acp-choice-twin")).length, 0, "the header holds no offer");
+  const previews = findAll(card, hasAttr("data-acp-choice-access-workspace"));
+  const offers = offersIn(card);
+  assert.ok(offers.every(offer => previews.includes(offer.parentNode)), "each offer sits in a workspace preview");
+  assert.ok(previews.every(preview => offersIn(preview).length <= 1), "a preview offers the other mode once");
+  const modes = [...new Set(offers.map(offer => offer.getAttribute("data-acp-choice-twin") +
+    (offer.getAttribute("data-acp-choice-twin-state") === "pending" ? ":pending" : "")))];
+  assert.ok(modes.length <= 1, "every preview of a card offers the same next step");
+  return modes[0] ?? null;
 });
 function modeInput(f, trusted) {
   const inputs = findAll(cardsIn(f.mount)[0], hasAttr("data-acp-trusted-host-choice"));
@@ -2474,7 +2484,7 @@ test("a sandboxed draft offers one matching trusted choice and then stops offeri
   assert.ok(modeInput(f, false).checked && modeInput(f, true).checked);
   assert.equal(f.byFocus("codex-acp:model").value, "gpt-fast");
   assert.equal(f.byFocus("codex-acp:effort").value, "high");
-  assert.deepEqual(offerModes(f), [null], "the paired card offers no duplicate");
+  assert.deepEqual(offerModes(f), ["trusted-full-host:pending"], "the paired card only leads back to the added mode");
   const live = find(f.mount, hasAttr("data-acp-layout-live"));
   assert.match(live.textContent, /Enabled Trusted full host for .* Nothing is granted until you Send\./);
   f.byFocus("codex-acp:choice:1:remove").fire("click");
@@ -2491,10 +2501,11 @@ test("a trusted draft offers the sandboxed choice", async () => {
   assert.equal(cardsIn(view.f.mount).length, 1);
   assert.deepEqual(draftModes(view.f), ["sandboxed", "trusted-full-host"]);
   assert.ok(modeInput(view.f, true).checked && modeInput(view.f, false).checked);
+  // Neither mode has a workspace yet, so each preview only reports that.
   assert.deepEqual(offerModes(view.f), [null]);
 });
 
-test("two workspaces in one mode share a single offer above both previews", async () => {
+test("each workspace preview in one mode offers the other mode, which is added only once", async () => {
   for (const [trusted, mode, offered] of [
     [false, "sandboxed", "trusted-full-host"], [true, "trusted-full-host", "sandboxed"],
   ]) {
@@ -2509,9 +2520,21 @@ test("two workspaces in one mode share a single offer above both previews", asyn
     const previews = () => findAll(f.mount, hasAttr("data-acp-choice-access-workspace")).length;
     assert.equal(previews(), 2);
     assert.deepEqual(offerModes(f), [offered]);
+    assert.equal(offersIn(cardsIn(f.mount)[0]).length, 2, "each workspace preview carries its own offer");
     await takeOffer(f, 0);
     assert.equal(previews(), 3, "taking the offer keeps both workspaces");
-    assert.deepEqual(offerModes(f), [null]);
+    assert.deepEqual(offerModes(f), [offered + ":pending"]);
+    // Either preview's shortcut, taken again, only leads back to the added mode.
+    for (const index of [1, 0]) {
+      find(offersIn(cardsIn(f.mount)[0])[index], node => node.tagName === "BUTTON").fire("click");
+      await f.settle();
+      assert.equal(previews(), 3, "a repeated shortcut adds no second selection");
+    }
+    const kept = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === mode);
+    for (const target of ["read-only", "isolated-worktree"]) {
+      assert.equal(find(kept, node => node.getAttribute?.("data-acp-writer-target-choice") === target).checked, true,
+        "the existing workspaces keep their scopes");
+    }
   }
 });
 
@@ -2631,8 +2654,9 @@ test("an offered trusted choice reuses the route already picked for its model an
   setPickerCheck(find(cardsIn(f.mount)[0], node =>
     node.getAttribute?.("data-acp-writer-target-choice") === "read-only"), false);
   await f.settle();
-  assert.equal(findAll(cardsIn(f.mount)[0], hasAttr("data-acp-choice-twin")).length, 0);
+  assert.deepEqual(offerModes(f), ["trusted-full-host:pending"], "the added mode is only revealed, never added again");
   await tickReadOnly(f, "trusted-full-host");
+  assert.deepEqual(offerModes(f), [null], "both modes have a workspace, so neither is offered");
   const trusted = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
   setPickerCheck(find(trusted, node => node.getAttribute?.("data-acp-writer-target-choice") === "isolated-worktree"), true);
   await f.settle();
@@ -2752,6 +2776,47 @@ test("passive renewal retires an earlier signed-out or expired verdict, and noth
   await press("check-sign-in");
   await repaint(future);
   assert.equal(phase(), "check-failed");
+});
+
+test("a sign-in verdict that settles while its chat is away is retired only by a later renewal", async () => {
+  const past = "2000-01-01T00:00:00.000Z", future = "2099-01-01T00:00:00.000Z";
+  // A renewal already known when the check settles is older than the verdict. So
+  // is one first seen when the agent list loads after a check settled without it.
+  for (const [shownDeadline, expected, known] of [[future, null], [past, "expired"],
+    [future, "expired", "renewed"], [future, "expired", "unloaded"]]) {
+    let release;
+    const claude = codexAgent({ kind: "claude-code", label: "Claude Code",
+      credentialExpiry: { expiresAt: past, entries: [] } });
+    const inventory = [claude];
+    const f = fixture({ agents: inventory, host: {
+      openClaudeSignIn: async () => ({ ok: true, json: { opened: true } }),
+      checkClaudeSignIn: () => new Promise(resolve => { release = resolve; }),
+    } });
+    await f.settle();
+    const toggle = find(f.mount, node => node.tagName === "INPUT" && node.value === "claude-code");
+    toggle.checked = true;
+    toggle.fire("change");
+    await f.settle();
+    const phase = () => find(f.mount, hasAttr("data-acp-claude-sign-in-status"))
+      ?.getAttribute("data-acp-claude-sign-in-status") ?? null;
+    f.byFocus("claude-code:check-sign-in").fire("click");
+    await f.settle();
+    assert.equal(phase(), "checking");
+    // The owner switches chats before the expired verdict arrives.
+    f.entry.ref(null);
+    await f.settle();
+    if (known === "renewed") claude.credentialExpiry = { expiresAt: future, entries: [] };
+    const eligible = f.bridge.eligibleAgents;
+    if (known === "unloaded") { inventory.length = 0; f.bridge.eligibleAgents = []; }
+    release({ ok: true, json: { loggedIn: true, loginExpiresAt: past } });
+    await f.settle();
+    if (known === "unloaded") { inventory.push(claude); f.bridge.eligibleAgents = eligible; }
+    // Sign-in renews, or does not, before this chat is shown again.
+    claude.credentialExpiry = { expiresAt: shownDeadline, entries: [] };
+    f.entry.ref(f.mount);
+    await f.settle();
+    assert.equal(phase(), expected);
+  }
 });
 
 test("Refresh sign-in acknowledges at once and only Check sign-in reports an account state", async () => {
@@ -4528,4 +4593,298 @@ test("each target keeps its own folders, and the mode chooser keeps focus", asyn
   assert.equal(targetsOf(f, "sandboxed").length, 1);
   assert.match(values(kept), kept === current ? /current-sub/ : /isolated-sub/);
   assert.doesNotMatch(values(kept), kept === current ? /isolated-sub|\/reports\/isolated/ : /current-sub/);
+});
+// A model and effort group owns one removal in its common header. It takes
+// the whole group, every access and workspace row that shares it, and the
+// role bindings bound to it. Each workspace row keeps its own removal, so one
+// row can go without taking the rest of the group with it.
+const groupFixture = async () => {
+  const kind = "codex-acp";
+  const sol = "gpt-6.2-sol", astra = "gpt-6.2-astra";
+  const roles = Object.fromEntries(["investigator", "planner", "architect", "workhorse",
+    "critic", "code-reviewer"].map(role => [role, { quorum: 1, width: 1, parallelAgents: 1 }]));
+  const modelOptions = [sol, astra].map(id => ({ id, label: id,
+    effortOptions: ["high", "xhigh"].map(effort => ({ id: effort, label: effort })) }));
+  const f = fixture({ agents: [codexAgent({ modelOptions,
+    capabilities: { readOnly: true, isolatedWorktree: true, nativeCurrentBranch: true } })], host: {
+    async loadCouncilDefaults() { return { loaded: true, turnPolicy: { revision: REVISION, roles } }; },
+    trustedHostRoutes: async () => routeInventory(),
+  } });
+  await f.settle();
+  await selectCodexModel(f, sol, "xhigh");
+  await addChoiceCard(f, 0, astra, "high");
+  // The offered trusted choice adds a second access row to the same model and
+  // effort, so one group holds two workspace variants.
+  await takeOffer(f, 0);
+  await f.settle();
+  return { f, kind, sol, astra };
+};
+const groupRemoves = card => findAll(card, hasAttr("data-acp-remove-model-group"));
+const groupHeaderActions = card => find(find(card, hasAttr("data-acp-model-choice-header")),
+  hasAttr("data-acp-model-choice-actions"));
+
+test("a model and effort group offers one removal in its common header, collapsed or expanded", async () => {
+  const { f, sol } = await groupFixture();
+  const cards = cardsIn(f.mount);
+  assert.equal(cards.length, 2, "one card per model and effort group");
+  for (const card of cards) {
+    assert.equal(groupRemoves(card).length, 1, "one group removal per group");
+    const actions = groupHeaderActions(card);
+    assert.ok(find(actions, hasAttr("data-acp-remove-model-group")),
+      "the group removal sits in the common header actions");
+    assert.ok(find(actions, hasAttr("data-acp-model-choice-toggle")),
+      "the collapse toggle shares the header actions");
+  }
+  // The group removal names the group it takes, and never a workspace row.
+  const removal = find(groupHeaderActions(cards[0]), hasAttr("data-acp-remove-model-group"));
+  assert.equal(removal.textContent, "Remove choice");
+  assert.equal(removal.getAttribute("aria-label"),
+    "Remove Codex gpt-6.2-sol / xhigh and its access and workspace variants");
+  // It stays in the header while the group is collapsed.
+  setExpanded(cards[0], false);
+  await f.settle();
+  const collapsed = cardsIn(f.mount)[0];
+  assert.equal(groupRemoves(collapsed).length, 1, "the group removal stays while the group is collapsed");
+  assert.equal(find(groupHeaderActions(collapsed), hasAttr("data-acp-remove-model-group"))?.textContent, "Remove choice");
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  assert.equal(groupRemoves(cardsIn(f.mount)[0]).length, 1, "the group removal stays while the group is expanded");
+  assert.ok(findAll(f.mount, hasAttr("data-acp-remove-model-group")).length >= 2,
+    "every group keeps its own removal");
+});
+
+test("the group removal takes the whole group and leaves the other groups alone", async () => {
+  const { f, kind, sol, astra } = await groupFixture();
+  const member = (role, model, effort) => "member-" + role + "-" +
+    JSON.stringify([kind, model, effort, "sandboxed", "read-only", null, null, null]);
+  const change = (focus, value) => {
+    const control = f.byFocus(focus);
+    assert.ok(control, "expected picker control " + focus);
+    control.checked = value;
+    control.fire("change");
+  };
+  change("role-investigator", true);
+  f.byFocus("role-toggle-unassigned").fire("click");
+  change(member("investigator", sol, "xhigh"), true);
+  change(member("investigator", astra, "high"), true);
+  await f.settle();
+  assert.ok(f.byFocus(member("investigator", sol, "xhigh")), "the first group holds a role binding");
+  assert.ok(f.byFocus(member("investigator", astra, "high")), "the second group holds a role binding");
+
+  const solCard = cardsIn(f.mount)[0];
+  assert.equal(findAll(solCard, hasAttr("data-acp-choice-access-workspace")).length, 2,
+    "the group holds two access rows before it is removed");
+  find(groupHeaderActions(solCard), hasAttr("data-acp-remove-model-group")).fire("click");
+  await f.settle();
+
+  const remaining = cardsIn(f.mount);
+  assert.equal(remaining.length, 1, "the removed group is gone");
+  assert.equal(groupRemoves(remaining[0]).length, 1, "the other group keeps its own removal");
+  assert.equal(findAll(f.mount, hasAttr("data-acp-choice-access-workspace")).length, 1,
+    "the other group keeps its access row");
+  assert.equal(Boolean(f.byFocus(member("investigator", sol, "xhigh"))), false,
+    "the role binding of the removed group is gone");
+  assert.ok(f.byFocus(member("investigator", astra, "high")),
+    "the role binding of the other group stays");
+});
+
+test("a workspace row keeps its own removal and preserves the other rows", async () => {
+  const { f, sol } = await groupFixture();
+  const solCard = cardsIn(f.mount)[0];
+  const rowRemoves = findAll(solCard, hasAttr("data-acp-remove-choice"));
+  assert.equal(rowRemoves.length, 2, "each access row of the group keeps its own removal");
+  // The row removal keeps its own exact label, distinct from the group one.
+  // It names its access mode and its own choice, never the whole group.
+  const labels = rowRemoves.map(button => button.getAttribute("aria-label"));
+  assert.match(labels[0], /^Remove Sandboxed · .+ · Codex gpt-6\.2-sol \/ xhigh choice 1$/);
+  assert.match(labels[1], /^Remove Trusted full host · .+ · Codex gpt-6\.2-sol \/ xhigh choice 3$/);
+  assert.notEqual(labels[0], labels[1], "each access row names itself");
+  assert.ok(rowRemoves.every(button => button.textContent === "Remove"),
+    "the row removal is a compact Remove named by its accessible label");
+  assert.ok(rowRemoves.every(button => !button.hasAttribute("data-acp-remove-model-group")),
+    "the row removal is not the group removal");
+  rowRemoves[0].fire("click");
+  await f.settle();
+  const after = cardsIn(f.mount);
+  assert.equal(after.length, 2, "removing one access row keeps both groups");
+  assert.equal(findAll(after[0], hasAttr("data-acp-remove-choice")).length, 1,
+    "the group keeps its other access row");
+  assert.equal(groupRemoves(after[0]).length, 1, "the group keeps one group removal");
+  assert.ok(findAll(after[1], hasAttr("data-acp-remove-choice")).length >= 1,
+    "the other group keeps its own access row");
+  assert.ok(f.mount.textContent.includes("Remove choice"), "the row removal is still offered");
+});
+
+// The owner's trusted card has an isolated-worktree and a current-checkout
+// preview. Each carries the Sandboxed shortcut for this model and effort.
+async function twoTrustedWorkspaces() {
+  const view = await trustedView(async () => routeInventory(),
+    [codexAgent({ capabilities: { isolatedWorktree: true, nativeCurrentBranch: true } })]);
+  const { f } = view;
+  view.choose("codex-trusted-host");
+  await f.settle();
+  for (const target of ["isolated-worktree", "current-branch"]) {
+    const box = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
+    const input = find(box, node => node.getAttribute?.("data-acp-writer-target-choice") === target);
+    if (!input.checked) { setPickerCheck(input, true); await f.settle(); }
+  }
+  const box = find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === "trusted-full-host");
+  const readOnly = find(box, node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only");
+  if (readOnly?.checked) { setPickerCheck(readOnly, false); await f.settle(); }
+  return f;
+}
+const modeSection = (f, mode) => find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-mode-workspace") === mode);
+const previewsOf = f => findAll(cardsIn(f.mount)[0], hasAttr("data-acp-choice-access-workspace"));
+const checkedTargets = (f, mode) => findAll(modeSection(f, mode) || { children: [] }, hasAttr("data-acp-writer-target-choice"))
+  .filter(input => input.checked).map(input => input.getAttribute("data-acp-writer-target-choice"));
+// Each shortcut sits in a preview that already names its own workspace, which
+// its own Remove reports.
+const previewTargetOf = offer => {
+  const remove = offer.parentNode.children.find(hasAttr("data-acp-remove-choice"));
+  assert.ok(remove, "each preview holds its own Remove");
+  return /current checkout/i.test(remove.getAttribute("aria-label")) ? "current-branch" : "isolated-worktree";
+};
+
+test("the Sandboxed shortcut in each trusted preview opens and focuses the unchosen sandbox workspace", async () => {
+  const f = await twoTrustedWorkspaces();
+  const focused = [];
+  f.Element.prototype.focus = function () { focused.push(this); };
+  assert.equal(previewsOf(f).length, 2);
+  assert.deepEqual(offerModes(f), ["sandboxed"]);
+  const offers = offersIn(cardsIn(f.mount)[0]);
+  assert.equal(offers.length, 2, "both trusted workspace previews offer Sandboxed");
+  const labels = offers.map(offer => find(offer, node => node.tagName === "BUTTON").getAttribute("aria-label"));
+  assert.ok(labels.every(label => /^Enable Sandboxed for Codex GPT Fast \/ High choice \d$/.test(label)));
+  assert.notEqual(labels[0], labels[1], "each shortcut names its own preview");
+  setExpanded(cardsIn(f.mount)[0], false);
+  await f.settle();
+
+  const clicked = offersIn(cardsIn(f.mount)[0])[1];
+  const clickedTarget = previewTargetOf(clicked);
+  find(clicked, node => node.tagName === "BUTTON").fire("click");
+  await f.settle();
+  const card = cardsIn(f.mount)[0];
+  assert.equal(card.getAttribute("data-acp-expanded"), "true", "the shortcut expands the card and its editor");
+  assert.ok(modeInput(f, false).checked && modeInput(f, true).checked);
+  assert.deepEqual(checkedTargets(f, "trusted-full-host").sort(), ["current-branch", "isolated-worktree"]);
+  assert.deepEqual(checkedTargets(f, "sandboxed"), [], "no sandbox workspace is chosen for the owner");
+  const sandbox = modeSection(f, "sandboxed");
+  assert.ok(find(sandbox, hasAttr("data-acp-workspace-next")), "the sandbox workspace options are highlighted");
+  const target = focused.at(-1);
+  assert.ok(target?.hasAttribute("data-acp-writer-target-choice"), "focus moves to a sandbox workspace option");
+  assert.equal(findAll(sandbox, node => node === target).length, 1);
+  assert.equal(target.checked, false);
+  assert.equal(target.disabled, false, "the revealed option is one the owner can pick");
+  assert.equal(target.getAttribute("data-acp-writer-target-choice"), clickedTarget,
+    "the shortcut leads to the workspace its own preview already uses");
+  const suggested = findAll(sandbox, hasAttr("data-acp-workspace-suggest"));
+  assert.equal(suggested.length, 1, "only the revealed option is emphasized");
+  assert.equal(suggested[0], target.parentNode, "the emphasized row is the focused option");
+  const suggestCss = find(f.mount, node => node.tagName === "STYLE").textContent;
+  assert.ok(suggestCss.includes("[data-acp-workspace-option][data-acp-workspace-suggest]{outline:2px solid"),
+    "the emphasized option is visibly outlined");
+  const pending = previewsOf(f).find(preview => preview.hasAttribute("data-acp-choice-incomplete"));
+  assert.ok(pending, "the added Sandboxed preview is marked incomplete");
+  assert.match(find(pending, hasAttr("data-acp-choice-incomplete-note")).textContent, /^Incomplete: no workspace chosen\./);
+  assert.equal(findAll(pending, node => hasAttr("data-acp-checkout-path")(node) || hasAttr("data-acp-checkout-branch")(node)).length, 0,
+    "an incomplete preview shows no checkout as if it were ready");
+  assert.equal(previewsOf(f).filter(preview => !preview.hasAttribute("data-acp-choice-incomplete")).length, 2);
+
+  // Every trusted preview now leads back to the same pending selection.
+  assert.deepEqual(offerModes(f), ["sandboxed:pending"]);
+  for (const index of [0, 1, 0]) {
+    const offer = offersIn(cardsIn(f.mount)[0])[index];
+    const button = find(offer, node => node.tagName === "BUTTON");
+    assert.equal(button.textContent, "Choose Sandboxed workspace");
+    setExpanded(cardsIn(f.mount)[0], false);
+    await f.settle();
+    const fresh = offersIn(cardsIn(f.mount)[0])[index];
+    const expected = previewTargetOf(fresh);
+    find(fresh, node => node.tagName === "BUTTON").fire("click");
+    await f.settle();
+    assert.equal(cardsIn(f.mount)[0].getAttribute("data-acp-expanded"), "true");
+    assert.equal(previewsOf(f).length, 3, "a repeated shortcut adds no second Sandboxed selection");
+    assert.deepEqual(checkedTargets(f, "sandboxed"), []);
+    assert.deepEqual(checkedTargets(f, "trusted-full-host").sort(), ["current-branch", "isolated-worktree"]);
+    assert.ok(findAll(modeSection(f, "sandboxed"), node => node === focused.at(-1)).length === 1);
+    assert.equal(focused.at(-1).getAttribute("data-acp-writer-target-choice"), expected,
+      "each shortcut leads to its own preview's workspace");
+    assert.equal(findAll(modeSection(f, "sandboxed"), hasAttr("data-acp-workspace-suggest")).length, 1,
+      "only the revealed option is emphasized");
+  }
+  const live = find(f.mount, hasAttr("data-acp-layout-live"));
+  assert.match(live.textContent, /Sandboxed is already enabled for .* Choose its workspace below\. Nothing is granted until you Send\./);
+
+  // Choosing the workspace completes the preview and retires the shortcut.
+  setPickerCheck(find(modeSection(f, "sandboxed"), node => node.getAttribute?.("data-acp-writer-target-choice") === "read-only"), true);
+  await f.settle();
+  assert.deepEqual(offerModes(f), [null]);
+  assert.equal(previewsOf(f).filter(preview => preview.hasAttribute("data-acp-choice-incomplete")).length, 0);
+  assert.equal(find(modeSection(f, "sandboxed"), hasAttr("data-acp-workspace-next")), null);
+  assert.deepEqual(checkedTargets(f, "trusted-full-host").sort(), ["current-branch", "isolated-worktree"]);
+});
+
+test("each workspace preview has a compact Remove that removes exactly its own access and workspace", async () => {
+  const f = await twoTrustedWorkspaces();
+  await takeOffer(f, 0);
+  const previews = previewsOf(f);
+  assert.equal(previews.length, 3);
+  const removes = previews.map(preview => preview.children.filter(hasAttr("data-acp-remove-choice")));
+  assert.ok(removes.every(list => list.length === 1), "each preview holds one Remove of its own");
+  const names = removes.map(list => list[0].getAttribute("aria-label"));
+  assert.ok(removes.every(list => list[0].textContent === "Remove"));
+  assert.equal(new Set(names).size, 3, "each Remove names its own access and workspace");
+  assert.ok(names.filter(name => /^Remove Trusted full host · .+ · Codex GPT Fast \/ High choice \d$/.test(name)).length === 2);
+  const sandboxIndex = names.findIndex(name => /^Remove Sandboxed · Choose a workspace · /.test(name));
+  assert.ok(sandboxIndex >= 0);
+  const css = find(f.mount, node => node.tagName === "STYLE").textContent;
+  assert.ok(css.includes("[data-acp-choice-access-workspace] > [data-acp-remove-choice]{grid-column:2;grid-row:1;justify-self:end;align-self:start;"),
+    "Remove sits at the top right of its preview");
+
+  removes[sandboxIndex][0].fire("click");
+  await f.settle();
+  assert.equal(previewsOf(f).length, 2);
+  assert.ok(!modeInput(f, false).checked, "removing the pending preview clears only that Sandboxed selection");
+  assert.deepEqual(checkedTargets(f, "trusted-full-host").sort(), ["current-branch", "isolated-worktree"]);
+  assert.deepEqual(offerModes(f), ["sandboxed"], "the shortcut is offered again");
+
+  const trustedRemove = previewsOf(f)[1].children.find(hasAttr("data-acp-remove-choice"));
+  assert.match(trustedRemove.getAttribute("aria-label"), /^Remove Trusted full host · /);
+  trustedRemove.fire("click");
+  await f.settle();
+  assert.equal(previewsOf(f).length, 1, "only that trusted workspace is removed");
+  assert.equal(checkedTargets(f, "trusted-full-host").length, 1);
+});
+
+test("grouping a role by agent draws a labelled box per agent and keeps its selections", async () => {
+  const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: accessHost([accessRoute], {
+    loadCouncilDefaults: async () => councilReply([seat("medium", { roles: ["critic"], access: sandboxReadOnly })]),
+  }) });
+  await f.settle();
+  await press(f, "load-project-council");
+  const critic = () => find(f.mount, node => node.getAttribute?.("data-acp-role-member") === "critic");
+  const grouping = () => find(f.mount, node => node.getAttribute?.("data-acp-focus") === "role-group-by-agent-critic");
+  assert.equal(critic().checked, true);
+  assert.ok(grouping(), "the role offers grouping by agent");
+  setPickerCheck(grouping(), true);
+  await f.settle();
+  const groups = findAll(f.mount, hasAttr("data-acp-role-agent-group"));
+  assert.ok(groups.length >= 1);
+  for (const group of groups) {
+    const heading = group.children[0];
+    assert.equal(heading.tagName, "H4");
+    assert.ok(heading.hasAttribute("data-acp-role-agent-heading"));
+    assert.ok(heading.id);
+    assert.equal(group.getAttribute("aria-labelledby"), heading.id);
+    assert.equal(group.children[1].tagName, "OL");
+  }
+  assert.ok(groups.some(group => findAll(group, node => node === critic()).length === 1), "the member moves into its agent box");
+  assert.equal(critic().checked, true, "grouping keeps the role selection");
+  const css = find(f.mount, node => node.tagName === "STYLE").textContent;
+  assert.match(css, /\[data-acp-role-agent-group\]\{[^}]*border:1px solid [^}]*border-radius:8px/);
+  assert.match(css, /\[data-acp-role-agent-group\]>h4\{[^}]*font-weight:700;[^}]*color:var\(--acp-accent\)/);
+  setPickerCheck(grouping(), false);
+  await f.settle();
+  assert.equal(findAll(f.mount, hasAttr("data-acp-role-agent-group")).length, 0, "ungrouped roles keep their plain list");
+  assert.equal(critic().checked, true);
 });

@@ -11,6 +11,7 @@ import { DISPATCH_ACK_TIMEOUT_MS } from './host-release-contracts.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
 import { createChildTransferLedger } from './host-child-transfer-ledger.mjs';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, '../../scripts/acp');
@@ -24,7 +25,7 @@ function fixture({ holdPrompt = false, wrongEcho = false, stopReason = 'end_turn
   const runtime = {
     nativeController: () => controller,
     verifyRuntime: async () => ({ eligible: true, runtimeIdentityVerified: true, sandboxConfigured: true,
-      cliVersion: '0.3.0-rc.2', runtimeDigest,
+      cliVersion: '0.3.0-rc.3', runtimeDigest,
       runtimeRevision: changed ? 'c'.repeat(64) : revision }),
     createConfinedTransport: async launchOptions => {
       launches.push(launchOptions);
@@ -520,8 +521,8 @@ test('DeepSeek catalogs preserve runtime revisions through session creation', as
     assert.deepEqual(refreshed.json.modelOptions.map(model => [model.id, model.effortOptions.map(effort => effort.id)]),
       [['deepseek-flash', ['off', 'low', 'high', 'max']], ['deepseek-v4-pro', ['off', 'low', 'high', 'max']]]);
     const ready = await adapter.readinessCheck();
-    assert.equal(ready.expectedCliVersion, '0.3.0-rc.2');
-    assert.equal(ready.installedCliVersion, '0.3.0-rc.2');
+    assert.equal(ready.expectedCliVersion, '0.3.0-rc.3');
+    assert.equal(ready.installedCliVersion, '0.3.0-rc.3');
     assert.equal(ready.modelDiscovery.source, 'acp-session-config');
     assert.equal(ready.catalogRevision, refreshed.json.catalogRevision);
     for (const modelId of ['deepseek-flash', 'deepseek-v4-pro']) {
@@ -841,4 +842,13 @@ test("a trusted-host DeepSeek session names the harness's own store as its usage
     { agentKind: 'deepseek', root: '/child/usage' });
   // A session without a home names no artifact at all.
   assert.equal(deepSeekUsageLocator({ sharedUsageHome: true }, 'sess_child'), null);
+});
+
+test('a DeepSeek session is not prompted after its installed runtime changes', async () => {
+  const { f, adapter, selection } = await prepared();
+  const session = await adapter.createSession({ childId: 'drift', targetMode: 'read-only', target: '/workspace', selection });
+  const verify = f.runtime.verifyRuntime;
+  await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...session }, { prompts: () => f.prompts,
+    change: runtimeRevision => { f.runtime.verifyRuntime = async () => ({ ...await verify(), runtimeRevision, runtimeDigest: 'f'.repeat(64) }); } });
+  await adapter.shutdown();
 });

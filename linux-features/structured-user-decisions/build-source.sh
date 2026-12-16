@@ -12,11 +12,11 @@ check_rust_toolchain() {
 check_rust_toolchain
 
 repository_dir="$(CDPATH='' cd -- "$feature_dir/../.." && pwd)"
-patch_path="$feature_dir/codex-0.177.3.patch"
-skills_patch_path="$feature_dir/../project-codex-skills-only/codex-0.177.3.patch"
+patch_path="$feature_dir/codex-0.178.0-alpha.5.patch"
+skills_patch_path="$feature_dir/../project-codex-skills-only/codex-0.178.0-alpha.5.patch"
 source_url="https://github.com/openai/codex.git"
-source_tag="rust-v0.177.3"
-source_commit="58a34cdec07973026e933ce8ee6d436df11d22b9"
+source_tag="rust-v0.178.0-alpha.5"
+source_commit="9776d3c2ab8e0f822058177ea4db70103e76fcd6"
 output_dir="${CODEX_STRUCTURED_USER_DECISIONS_OUTPUT_DIR:-$feature_dir/target/release}"
 target_dir="${CARGO_TARGET_DIR:-$repository_dir/target/structured-user-decisions-cli}"
 prepared_source="${CODEX_STRUCTURED_USER_DECISIONS_PREPARED_SOURCE_DIR:-}"
@@ -144,7 +144,7 @@ built_binary="$target_dir/release/codex"
     echo "Structured user decision Codex build did not produce an executable" >&2
     exit 1
 }
-[ "$($built_binary --version)" = "codex-cli 0.177.3" ] || {
+[ "$($built_binary --version)" = "codex-cli 0.178.0-alpha.5" ] || {
     echo "Structured user decision Codex build produced an unexpected version" >&2
     exit 1
 }

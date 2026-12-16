@@ -11,6 +11,7 @@ import { ScriptedAgent } from "../../scripts/acp/lab/scripted-agent.mjs";
 import { rpcError } from "../../scripts/acp/protocol-v1.mjs";
 import { createCodexReadOnlyAdapter } from "./host-codex-adapter.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, "../../scripts/acp");
@@ -1350,4 +1351,36 @@ test("Codex finds scoped native sessions and resumes or branches one without pro
   } finally {
     assert.equal((await adapter.shutdown()).confirmedEmpty, true);
   }
+});
+
+test("a Codex session is not prompted after its installed runtime changes", async () => {
+  const selects = [["mode", "read-only"], ["model", "gpt-6-luna"], ["effort", "low"]].map(([id, value]) => ({ id, name: id,
+    type: "select", ...(id === "mode" ? {} : { category: id === "model" ? "model" : "thought_level" }),
+    currentValue: value, options: [{ value, name: value }] }));
+  let runtimeRevision = revision, prompts = 0;
+  const adapter = await createCodexReadOnlyAdapter({ featureDir, coreDir,
+    shutdownRuntime: async () => ({ confirmedEmpty: true, pendingStartupCount: 0, activeLeaseCount: 0 }),
+    runtimeRole: { roleId: "codex-readonly-contributor", runtimeRevision: revision },
+    verifyRuntime: async () => ({ prerequisitesVerified: true, runtimeRevision, adapterVersion: "2.0.1", cliVersion: "0.159.2" }),
+    resolveReadOnlyTarget: async () => "/workspace",
+    createConfinedTransport: async () => {
+      const pair = createInMemoryTransportPair();
+      pair.client.reap = async () => ({ status: "CONFIRMED_EMPTY" });
+      new ScriptedAgent(pair.agent, { handlers: {
+        "session/new"(frame, scripted) { scripted.sendResult(frame.id, { sessionId: "codex-drift", configOptions: selects }); },
+        "session/set_config_option"(frame, scripted) { scripted.sendResult(frame.id, { configOptions: selects }); },
+        "session/prompt"(frame, scripted) { prompts += 1; scripted.sendResult(frame.id, { stopReason: "end_turn" }); },
+        "session/close"(frame, scripted) { scripted.sendResult(frame.id, {}); },
+      } });
+      return { confined: true, transport: pair.client };
+    } });
+  assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  const ready = await adapter.readinessCheck();
+  const child = await adapter.createSession({ childId: "drift", targetMode: "read-only", target: "/workspace",
+    selection: { modelId: "gpt-6-luna", effortId: "low", runtimeRevision: revision, catalogRevision: ready.catalogRevision } });
+  await assertRuntimeChangeStopsSession(adapter, { childId: "drift", ...child }, {
+    change: (changed) => { runtimeRevision = changed; }, prompts: () => prompts });
+  // The adapter itself now follows the new runtime; only the old session stays behind.
+  assert.equal((await adapter.readinessCheck()).runtimeRevision, runtimeRevision);
+  await adapter.shutdown();
 });

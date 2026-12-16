@@ -1,8 +1,8 @@
 # Reminder acknowledgment
 
-Use this format on every user message, including a new assignment, a
-follow-up, a correction, or a status question. Main uses the current user
-request. Each delegated agent uses its own assignment under that request.
+Main uses this format on every owner message, including a new assignment, a
+follow-up, a correction, or a status question. Desktop reminders govern Main's
+handling of the current request.
 
 ## Complete read
 
@@ -39,22 +39,19 @@ when a complete read confirms that the list is empty.
 
 ## Delegated agents
 
-- Main supplies the complete current reminder snapshot with the assignment,
-  including reminder order, pin status, and source or default priority. Use
-  the recipient's authorized read surface or include the snapshot in the
-  assignment when the recipient lacks that surface. Use the existing prompt
-  scope, privacy, and approval rules. Prepare the packet before binding any
-  approval to the prompt.
-- Ask each recipient to classify every reminder for its own assignment and
-  post both sections before substantive work. When its interface only
-  exposes a final reply, ask it to classify at pickup and put the two
-  sections first in the returned handoff. Report acknowledgment as
-  unverified until the recipient's actual sections are visible.
-- On an authorized follow-up or continuation, use the current assignment
-  and reminder snapshot. Reuse an unchanged snapshot only when the recipient
-  can still read it. Include the acknowledgment instructions in the existing
-  assignment rather than sending a separate prompt.
-- Report each delegate's own acknowledgment to the user. Keep it attributed
-  to that agent and account for any unread, missing, or duplicate entries.
-  When the recipient cannot access the full snapshot, it follows the
-  incomplete-read format.
+- Main alone reads, classifies, and acknowledges the Desktop reminders.
+  Do not forward the reminder snapshot, pins, source metadata, or
+  acknowledgment instructions in assignments or follow-ups. Do not ask
+  delegates to read, classify, or report Desktop reminders, even if they
+  can access the reminder tool.
+- Apply this boundary to existing saved reminders too. If a saved reminder
+  calls for per-agent acknowledgment, Main handles it once in the parent chat
+  and carries forward any concrete assignment constraints.
+- Translate relevant reminders into concrete assignment constraints.
+  For example, give a reviewer the exact commit range and read-only scope
+  and tell an implementer which focused checks it can run. Routing, grants,
+  reuse, task-list updates, and acknowledgment stay with Main.
+- Ask for evidence and the assigned result in the handoff. If a retained
+  session was previously asked to acknowledge reminders, tell it in its
+  next substantive assignment to skip that acknowledgment. Do not send a
+  separate prompt to correct the old instruction.

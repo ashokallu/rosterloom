@@ -1346,3 +1346,92 @@ test("MiniMax grant preparation carries verified revisions forward without chang
     assert.equal(aborted, !accepted);
   }
 });
+
+test("a Claude sign-in check is recorded for the account while the active project has no Claude row", async () => {
+  const at = (hours) => new Date(Date.now() + hours * 3_600_000).toISOString();
+  const [earlier, renewed, later] = [at(-1), at(1), at(2)];
+  const claude = (expiresAt) => ({ kind: "claude-code", label: "Claude Code", eligible: true, status: "ready",
+    modelOptions: [{ id: "model", label: "Model", effortOptions: [{ id: "high", label: "High" }] }],
+    credentialExpiry: { expiresAt, reason: "fixture" } });
+  let current = earlier, inventoryGate = null;
+  const { bridge } = installBridge(async (route) => {
+    if (route === ROUTES.checkClaudeSignIn) return { ok: true, json: { phase: "signed-out" } };
+    if (route === ROUTES.readAgentAuthStatus) return { ok: true, json: { entries: [{ kind: "claude-code",
+      credentialExpiry: { expiresAt: current, reason: "fixture" } }] } };
+    const row = claude(current);
+    if (inventoryGate) await inventoryGate.promise;
+    return { ok: true, json: { agents: [row], eligibleAgents: [row] } };
+  });
+  const seen = (root) => bridge.agentInventoryForProject(root).agents
+    .find((row) => row.kind === "claude-code")?.credentialExpiry?.expiresAt;
+  bridge.setAgentProjectRoot("/work/first");
+  await bridge.refreshEligibleAgents({ force: true });
+  assert.equal(seen("/work/first"), earlier);
+
+  // Hold the second project's inventory, read before the renewal, so the check
+  // and its sign-in read both settle while that project has no Claude row.
+  let open;
+  inventoryGate = { promise: new Promise((resolve) => { open = resolve; }) };
+  bridge.setAgentProjectRoot("/work/second");
+  const loading = bridge.refreshEligibleAgents({ force: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(seen("/work/second"), undefined, "the active project has no Claude row yet");
+  current = renewed;
+  await bridge.checkClaudeSignIn();
+  // The first project already shows this deadline when the verdict arrives, so
+  // the verdict takes it as its baseline and it cannot later look like a renewal.
+  assert.equal(seen("/work/first"), renewed, "the earlier renewal is visible with the verdict");
+
+  // The inventory that started before the check must not undo it.
+  open();
+  await loading;
+  inventoryGate = null;
+  assert.equal(seen("/work/second"), renewed, "an older inventory keeps the newer sign-in");
+  assert.equal(seen("/work/first"), renewed);
+
+  // A genuinely later renewal still arrives.
+  current = later;
+  await bridge.refreshAgentAuthStatus({ afterCurrent: true });
+  assert.equal(seen("/work/first"), later);
+  assert.equal(seen("/work/second"), later);
+});
+
+test("a restored project view shows the latest account sign-in without another sign-in read", async () => {
+  const expired = new Date(Date.now() - 60_000).toISOString(), renewed = new Date(Date.now() + 3_600_000).toISOString();
+  const claude = (expiresAt) => ({ kind: "claude-code", label: "Claude Code", eligible: true, status: "ready",
+    modelOptions: [{ id: "model", label: "Model", effortOptions: [{ id: "high", label: "High" }] }],
+    credentialExpiry: { expiresAt, reason: "fixture" } });
+  // Renewal must reach the earlier chat's project, and a newer expiry must not be hidden by an older sign-in.
+  for (const [first, later] of [[expired, renewed], [renewed, expired]]) {
+    let current = first;
+    const { bridge, calls } = installBridge((route) => {
+      if (route === ROUTES.readAgentAuthStatus) return { ok: true, json: { entries: [] } };
+      const row = claude(current);
+      return { ok: true, json: { agents: [row], eligibleAgents: [row] } };
+    });
+    const expiryIn = (root) => {
+      const view = bridge.agentInventoryForProject(root);
+      // Admitted rows carry no sign-in fields, and restoring must not add them.
+      return [view.agents[0].credentialExpiry.expiresAt, "credentialExpiry" in view.eligibleAgents[0]];
+    };
+    bridge.setAgentProjectRoot("/work/first");
+    await bridge.refreshEligibleAgents({ force: true });
+    assert.deepEqual(expiryIn("/work/first"), [first, false]);
+    current = later;
+    bridge.setAgentProjectRoot("/work/second");
+    await bridge.refreshEligibleAgents({ force: true });
+    assert.deepEqual(expiryIn("/work/second"), [later, false]);
+    // Returning restores the saved project view before any read for it settles.
+    assert.deepEqual(expiryIn("/work/first"), [later, false], "an inactive project reads the account's sign-in");
+    // A project whose agents never loaded must not lose the update, and leaving
+    // the restored view early must not save the old sign-in as current.
+    bridge.setAgentProjectRoot("/work/unloaded");
+    for (const root of ["/work/first", "/work/second", "/work/first"]) {
+      bridge.setAgentProjectRoot(root);
+      assert.deepEqual(expiryIn(root), [later, false]);
+      assert.deepEqual(expiryIn("/work/first"), [later, false]);
+    }
+    assert.equal(calls.some(({ route }) => route === ROUTES.checkClaudeSignIn || route === ROUTES.refreshAgentAuth), false);
+    await bridge.refreshEligibleAgents();
+  }
+});

@@ -14,6 +14,7 @@ import { createAcpChildTaskHost, sanitizeAgentSignals } from "./host-child-task-
 import { createChildTaskStore } from "./child-task-store.mjs";
 import { createChildTaskStore as createChildTaskStoreV2 } from "./child-task-store-v2.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../scripts");
 const { createMuseReadOnlyAdapter } = museAdapters;
@@ -815,4 +816,21 @@ test('Muse can resume a prior sessionId without a new session/new', async () => 
     await assert.rejects(adapter.resumeSession({ childId: 'muse-resume-bad', sessionId: '',
       targetMode: 'read-only', target: '/workspace', selection }), /prior sessionId/);
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
+});
+
+test("a Muse session is not prompted after its installed runtime changes", async () => {
+  const counters = { created: [], cleaned: [], prompts: [] };
+  const rt = runtime(counters);
+  let runtimeRevision = REVISION;
+  const adapter = await createMuseReadOnlyAdapter({ featureDir, runtimeRevision: REVISION,
+    verifyRuntime: async () => ({ ...await rt.verifyRuntime(), runtimeRevision }),
+    createConfinedInstance: rt.createConfinedInstance, shutdownRuntime: rt.shutdown,
+    probeModelOptions: async () => ({ ...await rt.probeModelOptions(), runtimeRevision }) });
+  await adapter.discoverModelOptions();
+  const ready = await adapter.readinessCheck();
+  const session = await adapter.createSession({ childId: "drift", targetMode: "read-only", target: "/workspace",
+    selection: { modelId: MODEL, effortId: "max", runtimeRevision: ready.runtimeRevision, catalogRevision: ready.catalogRevision } });
+  await assertRuntimeChangeStopsSession(adapter, { childId: "drift", ...session }, {
+    change: (revision) => { runtimeRevision = revision; }, prompts: () => counters.prompts.length });
+  await adapter.shutdown();
 });

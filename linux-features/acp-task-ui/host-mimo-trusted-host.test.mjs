@@ -5,6 +5,7 @@
 // installed MiMo CLI is contacted.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { beforeTransportRefusal, isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
@@ -33,6 +34,7 @@ import {
   createTrustedHostTransportForSelection, hostRetainedRuntimeDigest, mintTrustedHostRuntimeDescriptor,
   registerTrustedHostRuntimeRoute,
 } from "./host-trusted-host-launch.mjs";
+import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, "../../scripts/acp");
@@ -343,6 +345,12 @@ test("a MiMo host selection never falls back to the confined launcher", async (t
     error.code === "MIMO_TRUSTED_HOST_LAUNCH_REFUSED" && error.launchReason === "selection-expired");
   assert.deepEqual(f.state.closes.at(-1), { ownedGroupEmpty: true }, "nothing spawned, so the route stays admissible");
 
+  const startupError = beforeTransportRefusal(Error("fixture overlapping workspace reservation"));
+  results.push({ ok: false, reason: "concurrency-refused", plan: null, startupError });
+  await assert.rejects(adapter.createSession({ ...base, childId: "unstarted" }),
+    (error) => error === startupError && isBeforeTransportRefusal(error));
+  assert.deepEqual(f.state.closes.at(-1), { ownedGroupEmpty: true });
+
   const confinedShaped = createInMemoryTransportPair().client;
   confinedShaped.reap = async () => { reaped.push("confined-shaped"); return { status: "CONFIRMED_EMPTY" }; };
   results.push({ confined: true, transport: confinedShaped });
@@ -354,7 +362,7 @@ test("a MiMo host selection never falls back to the confined launcher", async (t
   await assert.rejects(adapter.createSession({ ...base, childId: "unproven" }), /transport-start-failed/);
   assert.deepEqual(f.state.closes.at(-1), { ownedGroupEmpty: false }, "a possibly running process holds the route");
 
-  assert.equal(f.state.hostLaunches.length, 3);
+  assert.equal(f.state.hostLaunches.length, 4);
   assert.equal(f.state.confined, 0, "no host refusal reached the confined launcher");
   assert.equal(f.state.prompts, 0);
   assert.equal((await adapter.shutdown()).confirmedEmpty, true);
@@ -651,4 +659,18 @@ test("MiMo rebuilds idle hostState on fresh descriptor refresh after upgrade wit
   const afterClose = await runtime.trustedHostRuntimeDescriptor({ fresh: true });
   assert.equal(afterClose.ok, true, afterClose.reason);
   assert.notEqual(afterClose.descriptor.runtimeDigest, rebuilt.descriptor.runtimeDigest);
+});
+
+test("a MiMo session is not prompted after its installed runtime changes", async (t) => {
+  for (const host of [false, true]) {
+    const f = hostFixture(), project = await exactDirectory("mimo-host-project-");
+    t.after(() => rm(project, { recursive: true, force: true }));
+    const { adapter, selection } = await readyAdapter(f, async () => ({ ok: true, transport: f.hostTransport(), hostAccess }));
+    const created = await adapter.createSession({ childId: "drift", selection, targetMode: "read-only", target: "/workspace",
+      ...(host ? { projectRoot: project, trustedHost: { selection: opaqueSelection } } : {}) });
+    const verify = f.runtime.verifyRuntime;
+    await assertRuntimeChangeStopsSession(adapter, { childId: "drift", ...created }, { prompts: () => f.state.prompts,
+      change: (runtimeRevision) => { f.runtime.verifyRuntime = async () => ({ ...await verify(), runtimeRevision }); } });
+    await adapter.shutdown();
+  }
 });

@@ -2784,6 +2784,60 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     refusals.push(current);
     return { operation: anchor, refusals, head: state.head };
   };
+  // A published isolated writer's first admitted operation can fail with
+  // observed delivery before it ever settles. Prove that exact held chain and
+  // the original target binding it was admitted under without requiring a
+  // settled scope anchor, and without changing the settled-anchor refusal
+  // chain above.
+  api.readHeldIsolatedWorktreeScopeProof = async ({ childId, parentTaskId, scopeOperation, scopeDigest }) => {
+    if (!validScopeOperation(scopeOperation) || !/^[a-f0-9]{64}$/u.test(scopeDigest ?? '')) return null;
+    const state = await scopeProofSnapshot(childId);
+    if (state.record.targetMode !== 'isolated-worktree' || state.record.parentTaskId !== parentTaskId) return null;
+    const later = [];
+    const bindings = [];
+    for await (const { seq, hash, body } of scopeProofFrames(childId, state)) {
+      if (body.kind === 'dispatch-operation') {
+        later.push(boundDispatchOperation(state, body));
+        continue;
+      }
+      if (body.kind !== 'target-binding') continue;
+      if (body.scopeDigest !== scopeDigest || !body.scopeOperation ||
+          Object.keys(body.scopeOperation).length !== 4 ||
+          !sameScopeOperation(body.scopeOperation, scopeOperation) ||
+          typeof body.creatorPath !== 'string' || typeof body.branch !== 'string' ||
+          typeof body.baseHead !== 'string' || typeof body.creatorChildId !== 'string' ||
+          !body.baselineArtifact || typeof body.baselineArtifact.sha256 !== 'string' ||
+          !/^[a-f0-9]{64}$/u.test(body.baselineArtifact.sha256) ||
+          !Number.isSafeInteger(body.baselineArtifact.bytes) || body.baselineArtifact.bytes < 0 ||
+          !Number.isSafeInteger(body.ownerEpoch) || body.ownerEpoch < 1 ||
+          !readVersionedRecord('target-binding', body).executable) return null;
+      if (bindings.length) {
+        const first = bindings[0].body;
+        if (body.creatorPath !== first.creatorPath || body.branch !== first.branch ||
+            body.baseHead !== first.baseHead || body.creatorChildId !== first.creatorChildId) return null;
+      }
+      bindings.push({ seq, hash, body });
+    }
+    if (!bindings.length || later.length !== 3) return null;
+    const [held, invoked, preparing] = later;
+    const { intentId, operationId, promptMessageId, requestDigest } = held;
+    if (held.parentTaskId !== parentTaskId || held.childId !== childId ||
+        held.state !== 'held' || held.delivery !== 'response-observed' ||
+        held.noTransportRefusal === true ||
+        !validScopeOperation({ intentId, operationId, promptMessageId, requestDigest }) ||
+        !sameScopeOperation(held, scopeOperation) ||
+        invoked.childId !== childId || invoked.parentTaskId !== parentTaskId ||
+        invoked.state !== 'prompt-invoked' || invoked.delivery !== 'invoked-unconfirmed' ||
+        !sameScopeOperation(invoked, held) ||
+        preparing.childId !== childId || preparing.parentTaskId !== parentTaskId ||
+        preparing.state !== 'preparing' || preparing.delivery !== 'not-dispatched' ||
+        preparing.intentId !== held.intentId || preparing.operationId !== held.operationId ||
+        preparing.requestDigest !== held.requestDigest ||
+        (preparing.promptMessageId != null && preparing.promptMessageId !== held.promptMessageId) ||
+        later.some(frame => frame.parentTaskId !== parentTaskId) ||
+        !await scopeProofHeadMatches({ childId, head: state.head })) return null;
+    return { operation: held, refusals: [], head: state.head, heldResponseObserved: true };
+  };
   // A scoped operation rebinds an isolated checkout only when it settles, so
   // the settled operation that published the current binding stays the scope
   // anchor while every later operation remains unsettled. Return that anchor

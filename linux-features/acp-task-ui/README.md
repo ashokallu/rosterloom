@@ -222,8 +222,8 @@ are described in the [operating reference](operating-reference.md#deepseek-agent
 
 Trusted-host update recovery requires the adapter to verify both runtime
 revisions and provide an identity for the parts of the route that stay fixed
-across an in-place update. Antigravity's CLI route currently supplies this
-proof. A new Codex launch can follow an update when the granted model and effort
+across an in-place update. For new launches only Antigravity's CLI route
+supplies this proof. A new Codex launch can follow an update when the granted model and effort
 are still offered and only the CLI bytes changed at the same path under the
 same owner. A changed path, owner, launch contract, companion runtime or adapter
 source is refused with
@@ -235,6 +235,21 @@ route verification leaves the retained route in place: new starts and
 follow-ups are refused until verification succeeds again. Disabling the route
 ends continuation. Closed-session resume, confined (sandbox) AGY grants and
 catalog-only changes are unaffected by this rule.
+
+An open session also needs evidence that its account is unchanged. Claude Code
+supplies it for host-access and sandboxed sessions. Antigravity supplies it for
+host access, and only while its private sign-in file has not been replaced; a
+token refresh replaces that file too, and the session then has to be started
+again. Other adapters supply no such evidence yet: Codex, OpenCode, Pi, Grok
+Build, Muse, MiniMax Code, MiMo, DeepSeek, Qwen and Mistral Vibe, plus sandboxed
+Antigravity. For them the host compares the runtime a session was launched from
+with the installed one before each follow-up. A different or unverifiable
+runtime refuses the follow-up before anything is sent, and the session cannot
+continue until that exact runtime is installed again; start a new session
+instead. The adapter repeats the comparison before it prompts, except for
+OpenCode host access, where only the host checks. Some adapters reuse a
+successful check for up to 30 seconds, so an update inside that window is
+noticed by the first check after it.
 
 ## Council And Ownership
 

@@ -5,6 +5,7 @@ import { lstat, realpath, stat } from 'node:fs/promises';
 import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { MCODE_REFUSAL_REASONS } from './host-mcode-broker.mjs';
 import { MCODE_CREDENTIAL_ERRORS, readMcodeCredential } from './host-mcode-credential.mjs';
 import { MCODE_CLI_VERSION, mcodeTrustedHostDataDir } from './host-mcode-runtime.mjs';
@@ -287,6 +288,8 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       };
     }
     if (!hostAccessConfirmed(launched) || closing) {
+      if (!closing && transport == null && isBeforeTransportRefusal(launched?.startupError))
+        throw launched.startupError;
       try { await transport?.reap?.(); } catch {}
       throw Error(closing ? 'Mcode adapter shut down during trusted-host launch'
         : `Mcode trusted-host launch refused: ${typeof launched?.reason === 'string' ? launched.reason : 'host access was not confirmed'}`);
@@ -638,7 +641,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
     const operation = (async () => {
       let brokerBefore = null;
       try {
-        await proof();
+        if ((await proof()).runtimeRevision !== session.selection.runtimeRevision) throw Error('Mcode runtime changed before prompt');
         if (closing || session.cancelling) throw Error('Mcode prompt retired before invocation');
         // The host workspace authority is re-checked immediately before the
         // turn, so a workspace that changed since the launch never receives
@@ -834,5 +837,11 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('Mcode target mode is unsupported');
       return { target: '/workspace' };
     }, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown, liveUsage,
+    // Observed only: the host compares the two before it sends a follow-up.
+    sessionRuntime: async childId => {
+      const session = sessions.get(childId);
+      return session ? { launched: session.selection.runtimeRevision,
+        installed: (await runtime.verifyRuntime({ fresh: false }))?.runtimeRevision ?? null } : null;
+    },
   });
 }
