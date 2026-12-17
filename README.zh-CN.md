@@ -6,7 +6,7 @@
 
 Rosterloom 是 OpenAI 官方 Linux ChatGPT 桌面应用的独立社区发行版。本仓库仅发布源代码。构建时会验证 OpenAI 签名的稳定版软件包并提取其运行时。默认使用包含 ACP 的 [27 项功能发布配置](linux-features/features.release.json)。
 
-请使用 [v0.1.0-preview.16](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.16) 标签的源码构建当前预览版。维护者已在 Ubuntu 24.04 amd64 上从开发源码完成构建 `2026.12.14.074246` 并验证 Debian 软件包。arm64 和其他发行版尚未验证。Gentoo 与 Nix/NixOS 不受支持。
+请使用 [v0.1.0-preview.17](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.17) 标签的源码构建当前预览版。维护者已在 Ubuntu 24.04 amd64 上从开发源码完成构建 `2026.12.14.074246` 并验证 Debian 软件包。arm64 和其他发行版尚未验证。Gentoo 与 Nix/NixOS 不受支持。
 
 维护者构建使用了 OpenAI 签名的 amd64 软件包 `26.1209.41427`。如果稳定版索引已更新，请参照[归档软件包构建步骤](docs/build-ubuntu-24.04.md#build-preview14-with-the-archived-openai-package)。
 
@@ -15,7 +15,7 @@ Rosterloom 是 OpenAI 官方 Linux ChatGPT 桌面应用的独立社区发行版�
 克隆仓库后，先阅读[构建依赖](docs/build-and-packaging.md#prerequisites)。默认配置需要 Rust 1.99.1。若尚无所需工具链，请先安装 Rustup，再运行依赖脚本。
 
 ```bash
-git clone --branch v0.1.0-preview.16 --single-branch https://github.com/ashokallu/rosterloom.git
+git clone --branch v0.1.0-preview.17 --single-branch https://github.com/ashokallu/rosterloom.git
 cd rosterloom
 bash scripts/install-deps.sh
 ```

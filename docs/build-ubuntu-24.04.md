@@ -105,12 +105,12 @@ Use the reviewed tag or full commit announced by the maintainer. The tag or
 commit selects the exact source used for release verification.
 
 **Option A. Clone the current preview tag.** This checks out the source for
-`v0.1.0-preview.16`.
+`v0.1.0-preview.17`.
 
 ```bash
 sudo apt update
 sudo apt install git
-git clone --branch v0.1.0-preview.16 --single-branch https://github.com/ashokallu/rosterloom.git
+git clone --branch v0.1.0-preview.17 --single-branch https://github.com/ashokallu/rosterloom.git
 cd rosterloom
 ```
 
@@ -126,8 +126,8 @@ ls linux-features/features.release.json scripts/record-release-helpers.mjs
 ```
 
 For the current preview, compare the first line with the commit shown on
-the [v0.1.0-preview.16 tag](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.16).
-If the tag is present locally, `git rev-parse 'v0.1.0-preview.16^{commit}'`
+the [v0.1.0-preview.17 tag](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.17).
+If the tag is present locally, `git rev-parse 'v0.1.0-preview.17^{commit}'`
 prints the same commit. For another published preview, check its tag instead.
 `git status --short` should print nothing,
 and both files must exist. Write down the commit: it identifies what you built.
