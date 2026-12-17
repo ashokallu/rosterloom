@@ -552,7 +552,7 @@ export async function createTrustedHostTransportForSelection({
   // so a concurrent launch cannot be admitted between the check and the claim.
   const checkoutStartupDeadline = performance.now() + Math.min(30_000, selected.expiresAt - now());
   const currentActive = () => [...(Array.isArray(activeSessions) ? activeSessions : []),
-    ...(activeRegistry?.list?.() ?? [])];
+    ...(activeRegistry?.list?.({ sessionId, workspaceClaim }) ?? [])];
   const authorize = (active) => authorizeTrustedHost({
     selection: liveSelection,
     session: liveSession,
@@ -570,7 +570,8 @@ export async function createTrustedHostTransportForSelection({
   let authorized = authorize(active);
   // The host admits verified shared checkouts after the peer has bound its
   // process. Give that short startup phase a chance to finish without
-  // weakening the overlap or cleanup checks.
+  // weakening the overlap or cleanup checks. A launch admitted before its
+  // session record existed joins that peer directly and never waits here.
   while (authorized.reason === "concurrency-refused" &&
       await activeRegistry?.waitForCheckoutStartup?.(workspaceClaim, authorized.blocking,
         checkoutStartupDeadline - performance.now())) {

@@ -117,6 +117,11 @@ description: Use before routing or editing a task when ACP grant tools are avail
   and exact session continuation readiness. A grant or plan approval does
   not establish capacity, and a new session on the same exhausted account
   does not clear a hold.
+- Before each launch or continuation, apply the
+  [launch readiness checks](references/round-execution.md#launch-readiness).
+  Use the host's non-dispatch checks first. Never create a child to probe
+  readiness. Check the role, phase, revision and completion mode before
+  sending. Use settled completion for new writable sessions.
 - When the current council grant enables Critic alongside Planner or
   Architect, include an independent Critic review of the plan or design
   before relying on it. When both producer roles are used, cover both
@@ -149,6 +154,12 @@ description: Use before routing or editing a task when ACP grant tools are avail
   Check `orchestrationPolicy.autoApprovePlans` in the
   current turn's grant before posting a plan or asking for a decision.
   An enabled ACP grant calls for orchestration in either approval mode.
+
+  Check any requested `project_folder` against the host's exact manual
+  folder grant first. Automatic round approval cannot authorize a new
+  folder scope. Follow the [folder approval sequence](references/role-assigned-workflow.md#project-folder-approval)
+  for uncovered scopes. Plan-based coverage lasts only for this turn
+  and the latest plan. Do not repost an approved plan to retry a launch.
 
   - If it is `true`, dispatch within the grant without posting an approval
     plan or requesting a decision, subject to any existing hold or refusal.
@@ -281,7 +292,10 @@ The remaining defaults are:
       one cell. Verify and record each intent, session startup, and prompt
       delivery before unrelated work or routine waits. Reconcile missing,
       failed, or unconfirmed starts immediately. Retry the same intent only
-      after confirmed non-dispatch. Monitor through a verified result or
+      after confirmed non-dispatch and only if the host permits reuse.
+      For `newIntentIdRequired: true`, apply the
+      [busy refusal checks](references/parallel-dispatch.md#recover-an-uncertain-send).
+      Monitor through a verified result or
       concrete blocker.
   11. Do not hand off or end the turn while any ACP session is open and
       working. Keep monitoring until active work settles, unless the owner
@@ -734,7 +748,9 @@ tool and exact child reads;
 when a list is necessary, use the current turn or a bounded last-activity
 window and a small page. Reuse the
 same intent for an exact retry only after the host confirms non-dispatch
-and the matching startup and child checks are clear.
+and the matching startup and child checks are clear. A final busy refusal
+with `newIntentIdRequired: true` requires a fresh intent after those
+checks and a new readiness check. Never resend a held or queued prompt.
 
 For Workhorses and Architects with a file deliverable, use the
 [workspace progress check](references/orchestrator-contract.md#check-workspace-progress)

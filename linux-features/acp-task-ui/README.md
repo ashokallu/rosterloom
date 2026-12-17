@@ -118,6 +118,18 @@ edits and report conflicts that affect their assignment. A prompt-free resume
 sends the reminder with the next ordinary prompt. Slash commands are sent
 verbatim.
 
+Other trusted full-host sessions whose folders overlap, such as a folder session
+and a whole-checkout session, take turns. An open session with no turn running
+does not block a new one. Desktop checks this before it creates or resumes a
+session, and again before each follow-up. If another session is working, has a
+queued message or is in an uncertain state, the launch returns
+`checkout_writer_busy`, names that session when it belongs to the same task, and
+leaves no session behind. If that send had an `intentId`, the refusal is its final
+result and carries `newIntentIdRequired: true`. Once the other session settles,
+send again with a new `intentId`. A queued follow-up keeps its own and is sent
+when the other session settles. Desktop never closes or cancels a session to make
+room.
+
 After a host restart, a retained `running` or `starting` session whose live
 connection cannot be verified is shown as **Saved · connection unverified**
 rather than as open, idle or waiting. The activity summary counts such rows
@@ -345,6 +357,17 @@ operations and client configuration are described in the
 The host records task state and reports failures and cleanup. Reopening or
 handing off work depends on the capabilities of the selected route and target;
 not every route supports every form of handoff.
+
+A send records the state of its checkout before dispatch. That evidence grows
+with the number of changed files, so a large capture is kept beside the send
+record and checked by digest each time it is read. Missing or altered evidence
+stops the send or recovery; it never makes a delivered message look unsent.
+
+A trusted full host approval names one exact runtime. DeepSeek approvals also
+cover the custom provider profile. If either changed since the approval, the
+send stops before a session is created and nothing is sent. Select the model
+with trusted full host again, approve the folder if asked, and send. Refreshing
+the model list does not update an approval that already exists.
 
 When a prior host's owner marker is confirmed stale, an unfinished child is
 recorded as unavailable after restart. This does not establish that its old

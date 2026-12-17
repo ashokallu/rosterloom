@@ -353,6 +353,19 @@ test('DeepSeek refresh binds both launch modes and re-observes dependency change
   assert.notEqual(refreshed.get(true).descriptor.runtimeDigest, teamwork.descriptor.runtimeDigest);
   assert.equal(launchAfter.descriptor.runtimeDigest, refreshed.get(true).descriptor.runtimeDigest);
 
+  // The route binds the owner's provider profile, so a profile edit retires the
+  // observation that marks the registered route as ready.
+  const observation = runtime.trustedHostLaunchDigest;
+  assert.match(observation, /^[a-f0-9]{64}$/u);
+  await runtime.recheckTrustedHostProfile();
+  assert.equal(runtime.trustedHostLaunchDigest, observation);
+  const profiles = path.join(home, '.dsh/profiles/web');
+  await mkdir(profiles, { recursive: true, mode: 0o700 });
+  await writeFile(path.join(profiles, 'cordis.patch.yml'), 'changed: true\n', { mode: 0o600 });
+  await runtime.recheckTrustedHostProfile();
+  assert.equal(runtime.trustedHostLaunchDigest, null);
+  await rm(path.join(profiles, 'cordis.patch.yml'));
+
   // Cached prerequisites do not convert a failed dependency observation into
   // success with either old descriptor.
   await writeFile(manifest, 'invalid manifest');
@@ -839,10 +852,15 @@ test('a trusted-host launch refuses a mismatched, forged, revoked or unpinned re
   await expectRefused('selection-changed', { trustedHost: { selection: stale } });
   f.grant.current = { ...f.grant.current, turnId: 'turn-1' };
   const original = f.identity.descriptor;
+  const approved = { runtimeDigest: original.runtimeDigest, agentConfig: f.selection() };
+  assert.deepEqual(await f.adapter.verifyTrustedHostBinding(approved), { state: 'current' });
   f.identity.descriptor = mintTrustedHostRuntimeDescriptor({ ...original, args: [...original.args, '--other'] }).descriptor;
+  assert.deepEqual(await f.adapter.verifyTrustedHostBinding(approved), { state: 'stale' });
   await expectRefused('runtime-mismatch', { trustedHost: { selection: f.hostSelection() } });
   const heldSelection = f.hostSelection();
   f.identity.descriptor = null; f.identity.held = true; f.identity.reason = 'held: session-cwd';
+  assert.deepEqual(await f.adapter.verifyTrustedHostBinding(approved),
+    { state: 'unavailable', reason: 'held: session-cwd' });
   await assert.rejects(f.adapter.createSession({ ...base, trustedHost: { selection: heldSelection } }),
     error => refusal('route-held')(error) && /session-cwd/u.test(error.message));
   assert.equal(f.callbackCalls.length, 0, 'a held route is never launched');

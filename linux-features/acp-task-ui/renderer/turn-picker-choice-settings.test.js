@@ -669,9 +669,12 @@ test("complete choices place the preview before the controls in one header row",
   const preview = find(header(cardsIn(f.mount)[0]), hasAttr("data-acp-choice-access-workspace"));
   assert.ok(hasAttr("data-acp-choice-heading")(preview.children[0]), "the model title is the first preview row");
   // Removing the first choice promotes the empty one, which keeps its heading beside the controls.
-  button("codex-acp:choice:0:remove").click();
+  assert.ok(!button("codex-acp:choice:0:remove"), "one variant leaves removal to the header");
+  assert.equal(button("codex-acp:choice:1:remove")?.textContent, "Remove choice", "an incomplete choice keeps its only removal");
+  button("codex-acp:choice:0:remove-group").click();
   await f.settle();
   assert.deepEqual(cardsIn(f.mount).map(parts), [empty]);
+  assert.equal(button("codex-acp:choice:0:remove")?.textContent, "Remove choice");
   const style = find(f.mount, node => node.tagName === "STYLE");
   assert.match(style.textContent, /\[data-acp-model-choice-header\] > \[data-acp-model-choice-summary\]:first-child\{flex:1 1 15rem\}/,
     "a leading preview shares its row and wraps only when the controls no longer fit");
@@ -1210,7 +1213,7 @@ test("model choice edits immediately update inline and Workbench Council rosters
   change(kind + ":choice:0:effort", "xhigh");
   check(astra, "high", false);
   check(astra, "xhigh", true);
-  f.byFocus(kind + ":choice:1:remove").fire("click");
+  f.byFocus(kind + ":choice:1:remove-group").fire("click");
   check(astra, "xhigh", false);
   check(sol, "xhigh", true);
 });
@@ -4765,23 +4768,33 @@ test("a workspace row keeps its own removal and preserves the other rows", async
   // The row removal keeps its own exact label, distinct from the group one.
   // It names its access mode and its own choice, never the whole group.
   const labels = rowRemoves.map(button => button.getAttribute("aria-label"));
-  assert.match(labels[0], /^Remove Sandboxed · .+ · Codex gpt-6\.2-sol \/ xhigh choice 1$/);
-  assert.match(labels[1], /^Remove Trusted full host · .+ · Codex gpt-6\.2-sol \/ xhigh choice 3$/);
+  assert.match(labels[0], /^Remove workspace · Sandboxed · .+ · Codex gpt-6\.2-sol \/ xhigh choice 1$/);
+  assert.match(labels[1], /^Remove workspace · Trusted full host · .+ · Codex gpt-6\.2-sol \/ xhigh choice 3$/);
   assert.notEqual(labels[0], labels[1], "each access row names itself");
-  assert.ok(rowRemoves.every(button => button.textContent === "Remove"),
-    "the row removal is a compact Remove named by its accessible label");
+  assert.ok(rowRemoves.every(button => button.textContent === "Remove workspace"),
+    "the row removal says what it removes, and its accessible name starts the same way");
   assert.ok(rowRemoves.every(button => !button.hasAttribute("data-acp-remove-model-group")),
     "the row removal is not the group removal");
+  const focused = [];
+  f.Element.prototype.focus = function () { focused.push(this); };
   rowRemoves[0].fire("click");
   await f.settle();
   const after = cardsIn(f.mount);
   assert.equal(after.length, 2, "removing one access row keeps both groups");
-  assert.equal(findAll(after[0], hasAttr("data-acp-remove-choice")).length, 1,
-    "the group keeps its other access row");
-  assert.equal(groupRemoves(after[0]).length, 1, "the group keeps one group removal");
-  assert.ok(findAll(after[1], hasAttr("data-acp-remove-choice")).length >= 1,
+  // The surviving row now follows the other group's card.
+  const [other, kept] = after;
+  assert.match(find(kept, hasAttr("data-acp-remove-model-group")).getAttribute("aria-label"), /gpt-6\.2-sol/);
+  const keptRows = findAll(kept, hasAttr("data-acp-choice-access-workspace"));
+  assert.equal(keptRows.length, 1, "the group keeps its other access row");
+  assert.match(keptRows[0].textContent, /Trusted full host/, "the other row keeps its access");
+  assert.equal(findAll(kept, hasAttr("data-acp-remove-choice")).length, 0,
+    "the last variant leaves removal to the header");
+  assert.equal(groupRemoves(kept).length, 1, "the group keeps one group removal");
+  assert.equal(findAll(kept, node => node === focused.at(-1)).length, 1, "focus stays in the same group");
+  assert.ok(!hasAttr("data-acp-remove-model-group")(focused.at(-1)), "focus never lands on the group removal");
+  assert.equal(findAll(other, hasAttr("data-acp-choice-access-workspace")).length, 1,
     "the other group keeps its own access row");
-  assert.ok(f.mount.textContent.includes("Remove choice"), "the row removal is still offered");
+  assert.equal(groupRemoves(other).length, 1, "the other group keeps its group removal");
 });
 
 // The owner's trusted card has an isolated-worktree and a current-checkout
@@ -4850,8 +4863,11 @@ test("the Sandboxed shortcut in each trusted preview opens and focuses the uncho
   assert.equal(suggested.length, 1, "only the revealed option is emphasized");
   assert.equal(suggested[0], target.parentNode, "the emphasized row is the focused option");
   const suggestCss = find(f.mount, node => node.tagName === "STYLE").textContent;
-  assert.ok(suggestCss.includes("[data-acp-workspace-option][data-acp-workspace-suggest]{outline:2px solid"),
-    "the emphasized option is visibly outlined");
+  assert.ok(/\[data-acp-workspace-option\]\[data-acp-workspace-suggest\]\{outline:0;border-color:[^}]*box-shadow:inset 0 0 0 1px/.test(suggestCss),
+    "the emphasized option is marked inside its own border, not by an outline crowding its siblings");
+  assert.ok(/\[data-acp-file-edits\]\[data-acp-workspace-next\]\{outline:0;border:2px solid/.test(suggestCss)
+    && !/\[data-acp-workspace-next\]\{[^}]*outline-offset/.test(suggestCss),
+    "the pending workspace group is marked by its own border, with no outline hugging the neighbouring panel");
   const pending = previewsOf(f).find(preview => preview.hasAttribute("data-acp-choice-incomplete"));
   assert.ok(pending, "the added Sandboxed preview is marked incomplete");
   assert.match(find(pending, hasAttr("data-acp-choice-incomplete-note")).textContent, /^Incomplete: no workspace chosen\./);
@@ -4901,10 +4917,10 @@ test("each workspace preview has a compact Remove that removes exactly its own a
   const removes = previews.map(preview => preview.children.filter(hasAttr("data-acp-remove-choice")));
   assert.ok(removes.every(list => list.length === 1), "each preview holds one Remove of its own");
   const names = removes.map(list => list[0].getAttribute("aria-label"));
-  assert.ok(removes.every(list => list[0].textContent === "Remove"));
+  assert.ok(removes.every(list => list[0].textContent === "Remove workspace"));
   assert.equal(new Set(names).size, 3, "each Remove names its own access and workspace");
-  assert.ok(names.filter(name => /^Remove Trusted full host · .+ · Codex GPT Fast \/ High choice \d$/.test(name)).length === 2);
-  const sandboxIndex = names.findIndex(name => /^Remove Sandboxed · Choose a workspace · /.test(name));
+  assert.ok(names.filter(name => /^Remove workspace · Trusted full host · .+ · Codex GPT Fast \/ High choice \d$/.test(name)).length === 2);
+  const sandboxIndex = names.findIndex(name => /^Remove workspace · Sandboxed · Choose a workspace · /.test(name));
   assert.ok(sandboxIndex >= 0);
   const css = find(f.mount, node => node.tagName === "STYLE").textContent;
   assert.ok(css.includes("[data-acp-choice-access-workspace] > [data-acp-remove-choice]{grid-column:2;grid-row:1;justify-self:end;align-self:start;"),
@@ -4918,7 +4934,7 @@ test("each workspace preview has a compact Remove that removes exactly its own a
   assert.deepEqual(offerModes(f), ["sandboxed"], "the shortcut is offered again");
 
   const trustedRemove = previewsOf(f)[1].children.find(hasAttr("data-acp-remove-choice"));
-  assert.match(trustedRemove.getAttribute("aria-label"), /^Remove Trusted full host · /);
+  assert.match(trustedRemove.getAttribute("aria-label"), /^Remove workspace · Trusted full host · /);
   trustedRemove.fire("click");
   await f.settle();
   assert.equal(previewsOf(f).length, 1, "only that trusted workspace is removed");
@@ -4956,4 +4972,31 @@ test("grouping a role by agent draws a labelled box per agent and keeps its sele
   await f.settle();
   assert.equal(findAll(f.mount, hasAttr("data-acp-role-agent-group")).length, 0, "ungrouped roles keep their plain list");
   assert.equal(critic().checked, true);
+});
+
+test("agent boxes share a lone role's width and keep their members and access", async () => {
+  const second = { ...accessAgent(), kind: "mcode", label: "MiniMax Code" };
+  const f = fixture({ agents: [accessAgent(), second], projectRoot: ROOT, host: accessHost([accessRoute], {
+    loadCouncilDefaults: async () => councilReply(["codex-acp", "mcode"].map(kind =>
+      seat("medium", { kind, roles: ["critic"], access: sandboxReadOnly }))),
+  }) });
+  await f.settle();
+  await press(f, "load-project-council");
+  const members = () => findAll(f.mount, node => node.getAttribute?.("data-acp-role-member") === "critic");
+  const columns = () => findAll(f.mount, hasAttr("data-acp-role-agent-columns"));
+  const picked = () => members().map(node => node.getAttribute("data-acp-focus") + ":" + node.checked).sort();
+  const before = picked();
+  assert.equal(members().length, 2);
+  assert.equal(columns().length, 1, "two agents share one row of boxes");
+  assert.equal(columns()[0].children.length, 2);
+  assert.ok(columns()[0].children.every(box => box.hasAttribute("data-acp-role-agent-group")));
+  const css = find(f.mount, node => node.tagName === "STYLE").textContent;
+  assert.match(css, /:only-child \[data-acp-role-agent-columns\]\{display:grid;grid-template-columns:repeat\(auto-fit,minmax\(min\(100%,20rem\),1fr\)\)/);
+  assert.match(css, /:only-child ol:not\(\[data-acp-role-agent-columns\] ol\)\{grid-template-columns:repeat\(2,/,
+    "models stack inside side-by-side boxes; other lists keep two columns");
+  const grouping = () => find(f.mount, node => node.getAttribute?.("data-acp-focus") === "role-group-by-agent-critic");
+  setPickerCheck(grouping(), false);
+  await f.settle();
+  assert.equal(columns().length, 0, "ungrouped members use no agent boxes");
+  assert.ok(JSON.stringify(picked()) === JSON.stringify(before), "ungrouping changes no member or access");
 });

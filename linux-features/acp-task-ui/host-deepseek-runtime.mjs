@@ -643,7 +643,7 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
   const credentialFiles = deepSeekInstallPaths(home), owned = new Set(), starts = new Set(), heldCleanup = new Set();
   const brokers = [];
   const dependencyVerifier = createDeepSeekDependencyVerifier();
-  let trustedHostLaunchDigest = null;
+  let trustedHostLaunchDigest = null, trustedHostProfileDigest = null;
   let closing = false, cached = null, checkedAt = 0, startupDiscoveryProofUsed = false;
   const usedLaunchProofs = new WeakSet();
 
@@ -1013,7 +1013,12 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
     }
     if (closing) return unavailable('DeepSeek runtime is shutting down');
     const launchDigest = sha(JSON.stringify([proof.launchDigest, dependencyDigest]));
-    trustedHostLaunchDigest = launchDigest;
+    // The descriptor also binds the owner's provider profile. Include it in the
+    // observation that tells a registered route from a stale one; without it a
+    // profile edit leaves the route looking ready until the launch refuses it.
+    trustedHostProfileDigest = custom.sourceDigest ?? null;
+    const observationDigest = sha(JSON.stringify([launchDigest, trustedHostProfileDigest]));
+    trustedHostLaunchDigest = observationDigest;
     const descriptors = new Map();
     let customProfile;
     for (const teamwork of modes) {
@@ -1032,10 +1037,22 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
           nodeSha256: proof.nodeSha256, launchDigest, cliVersion: proof.cliVersion, customProfile,
           customProfileDigest: custom.sourceDigest ?? null }));
       descriptors.set(teamwork, minted.ok
-        ? { ok: true, reason: null, descriptor: minted.descriptor, runtimeRevision: proof.runtimeRevision, launchDigest }
+        ? { ok: true, reason: null, descriptor: minted.descriptor, runtimeRevision: proof.runtimeRevision, launchDigest: observationDigest }
         : unavailableTrustedHostDescriptor(`DeepSeek trusted-host runtime descriptor is incomplete: ${minted.reason}`));
     }
     return descriptors;
+  }
+
+  // A grant compares a retained observation with its registered route. Retire
+  // that observation when the profile changed since, so the grant verifies the
+  // runtime again instead of binding a digest the launch will refuse.
+  async function recheckTrustedHostProfile() {
+    if (trustedHostLaunchDigest === null) return;
+    let observed;
+    try {
+      observed = (await readDeepSeekProviderProfiles({ home, parse: () => ({}) })).sourceDigest ?? null;
+    } catch { observed = undefined; }
+    if (observed !== trustedHostProfileDigest) trustedHostLaunchDigest = null;
   }
 
   async function trustedHostRuntimeDescriptor({ fresh = false, teamwork = false } = {}) {
@@ -1085,6 +1102,7 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
   }
   return Object.freeze({ verifyRuntime, createConfinedTransport, createConfinedTransportWithProof, createStartupDiscoveryTransport, shutdown,
     nativeRuntimeIdentity, trustedHostRuntimeDescriptor, trustedHostRuntimeDescriptors, trustedHostPreflight,
+    recheckTrustedHostProfile,
     get trustedHostLaunchDigest() { return trustedHostLaunchDigest; },
     usageSummary: () => ({ requests: brokers.reduce((n, b) => n + b.snapshot().requests, 0),
       rejected: brokers.reduce((n, b) => n + b.snapshot().rejected, 0),

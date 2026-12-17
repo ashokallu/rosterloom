@@ -74,6 +74,10 @@ not independent approval.
 
 ## Owner Approval Before Provider Prompts
 
+Check [project folder approval](#project-folder-approval) first when a
+send specifies `project_folder`. The ordinary round rules below apply
+within the resulting scope.
+
 For an unassigned tuple, `orchestrationPolicy.unassignedDirect: true` permits
 direct dispatch with the selected access. For council role assignments, when
 the current grant reports `orchestrationPolicy.autoApprovePlans: true` and the
@@ -97,6 +101,33 @@ appropriate, and why the team is the smallest sufficient choice. State read/writ
 scope, dependencies, expected outputs, concurrency, explicit owner limits and
 stop conditions; disclose unknown cost, never invent prices. Do not impose a
 prompt or repair cap unless the owner explicitly requests one.
+
+### Project folder approval
+
+Automatic round approval does not authorize a new `project_folder`.
+For a new session check host coverage for the exact relative path, target
+mode, agent kind, model and effort. A changed model or effort needs its
+own coverage. Follow-ups inherit the existing session's folder. Do not
+drop a requested folder to avoid approval.
+
+Plan-based coverage lasts only for the current turn and latest plan.
+Reposting even identical text clears approval. Reuse confirmed coverage
+without reposting. Before replacing a plan, settle pending admissions.
+Carry forward every still-needed launch scope in the replacement.
+
+Explain the separate folder decision in `Objective`. Under `Access`,
+any line mentioning “project folder” must be an exact nested scope
+bullet. Include each combination once, at most 16 per plan. For larger
+sets, finish each batch's admissions before posting the next plan.
+Use the following format with actual values and no code fences:
+
+    - Project folder: `<relative-path>` · <target-mode> · <agent-kind> · <model-id> · <effort-id>
+
+Prepare the digest first. Post the complete standalone plan in commentary
+immediately before calling `request_user_decision`. Never call the tool
+first or put another message or tool call between them. Verify approval
+before dispatch. On a retry, check the recorded decision and host coverage
+before asking again. A launch error alone does not invalidate approval.
 
 ### Approval plan format
 

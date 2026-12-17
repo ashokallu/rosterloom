@@ -220,6 +220,30 @@ test('DeepSeek grant refresh verifies only the selected mode and fails closed af
   assert.deepEqual(probes, [[true], [true], [true]]);
 });
 
+test('DeepSeek grant preparation verifies again after the provider profile changes', async t => {
+  const descriptors = await routeDescriptors(t);
+  const routes = createTrustedHostRoutes();
+  let profile = 'a'.repeat(64), observed = null, probes = 0;
+  const runtime = {
+    get trustedHostLaunchDigest() { return observed; },
+    recheckTrustedHostProfile: async () => { if (observed !== profile) observed = null; },
+    trustedHostRuntimeDescriptors: async () => {
+      probes++;
+      observed = profile;
+      return new Map([...descriptors].map(([mode, result]) => [mode, { ...result, launchDigest: profile }]));
+    },
+  };
+  const refresh = createDeepSeekTrustedHostRouteRefresh({ routes, getRuntime: () => runtime });
+  const selected = { agentKinds: ['deepseek'], trustedHosts: [{ agentKind: 'deepseek', modelId: 'fixture-model',
+    effortId: 'fixture-effort', accessMode: 'trusted-full-host', routeId: 'deepseek-trusted-host' }] };
+  assert.equal(await refresh.prepareGrant(selected), null);
+  assert.equal(await refresh.prepareGrant(selected), null);
+  assert.equal(probes, 1, 'an unchanged profile keeps the verified route');
+  profile = 'b'.repeat(64);
+  assert.equal(await refresh.prepareGrant(selected), null);
+  assert.equal(probes, 2, 'a changed profile is verified before the grant binds a route');
+});
+
 test('DeepSeek composer shows pending before preparation and checks access before the original submit', async () => {
   const composer = await readFile(new URL('./patch.js', import.meta.url), 'utf8');
   const sendStart = composer.indexOf('var deepSeekTrustedSend =');

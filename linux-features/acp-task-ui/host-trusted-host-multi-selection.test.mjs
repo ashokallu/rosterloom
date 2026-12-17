@@ -1302,3 +1302,124 @@ test('session preflight holds a follow-up the current grant selects only on anot
   assert.equal(followed.ok, true, followed.error);
   assert.equal(controls.prompts.length, prompts + 1);
 });
+
+async function trustedTurn(service, base, agentConfig) {
+  const draft = { ...base, agentConfigs: [agentConfig], trustedHosts: [hostChoice('first')] };
+  const prepared = await service.prepareGrant(draft);
+  assert.equal(prepared.ok, true, prepared.error);
+  const committed = await service.grantCommit({ ...draft, threadId: 'task', turnId: 'turn', intentId: prepared.json.intentId });
+  assert.equal(committed.ok, true, committed.error);
+  return (sourceCallId, request) => service.codexSend({ conversationId: 'task', sourceThreadId: 'task',
+    sourceTurnId: 'turn', sourceHostId: 'local', sourceCallId, ...request });
+}
+
+test('a stale trusted-host binding is refused before an intent or session and never rebound', async t => {
+  let observation = { state: 'stale' }, refreshes = 0;
+  const checked = [];
+  const { service, sessions, base, controls, stateRoot } = await fixture(t, undefined, () => ({
+    refreshTrustedHostRouteForModel: async () => { refreshes++; return { ok: true }; },
+  }), { verifyTrustedHostBinding: async input => { checked.push(input); return observation; } });
+  const send = await trustedTurn(service, base, config('first'));
+  const request = { agentKind: 'test-agent', modelId: 'first', effortId: 'high', targetMode: 'read-only',
+    message: 'fixture request' };
+  const before = refreshes;
+  const stale = await send('stale-binding', { ...request, intentId: 'stale_binding' });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, 'trusted_host_runtime_stale');
+  assert.equal(stale.delivery, 'not-dispatched');
+  assert.equal(stale.routeRefreshed, true);
+  assert.match(stale.error, /No session was created/u);
+  assert.match(stale.error, /Select first \(high\) with trusted full host again/u);
+  assert.equal(refreshes, before + 1, 'the next selection can bind the current route');
+  assert.equal(checked.at(-1).runtimeDigest, HASH, 'the approved binding is compared, not replaced');
+  assert.equal(sessions.length, 0);
+  assert.equal(await createChildTransferLedger({ rootDir: stateRoot }).readSendIntent('task', 'stale_binding'), null);
+
+  observation = { state: 'unavailable', reason: 'fixture verifier stopped' };
+  const unavailable = await send('unverified-binding', request);
+  assert.equal(unavailable.code, 'trusted_host_runtime_unverified');
+  assert.equal(unavailable.delivery, 'not-dispatched');
+  assert.match(unavailable.error, /fixture verifier stopped/u);
+  assert.equal(sessions.length, 0);
+
+  observation = { state: 'current' };
+  const started = await send('current-binding', request);
+  assert.equal(started.ok, true, started.error);
+  assert.deepEqual(sessions, [{ model: 'first', host: true }]);
+
+  // A live session keeps the runtime it was launched with.
+  observation = { state: 'stale' };
+  const calls = checked.length;
+  const followed = await send('live-follow-up', { childId: started.json.childId, message: 'follow-up' });
+  assert.equal(followed.ok, true, followed.error);
+  assert.equal(checked.length, calls);
+  assert.equal(controls.prompts.length, 2);
+});
+
+test('a short trusted current-checkout follow-up is delivered from a checkout with thousands of changes', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'multi-host-large-state-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const kind = 'codex-acp', threadId = randomUUID(), turnId = randomUUID();
+  const { service, sessions, base, controls, root } = await fixture(t, undefined, () => ({ rootDir: stateDir }), { kind });
+  execFileSync('git', ['-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--allow-empty', '-qm', 'fixture']);
+
+  const draft = { ...base, conversationId: threadId, agentConfigs: [{ ...config('first', 'current-branch'), kind }],
+    trustedHosts: [{ ...hostChoice('first'), agentKind: kind }] };
+  const prepared = await service.prepareGrant(draft);
+  assert.equal(prepared.ok, true, prepared.error);
+  const committed = await service.grantCommit({ ...draft, threadId, turnId, intentId: prepared.json.intentId });
+  assert.equal(committed.ok, true, committed.error);
+
+  // Writes need the native caller's verified origin, so use the same ingress as
+  // a live tool call. A direct service call is refused as read-only.
+  const turn = { id: turnId, status: 'inProgress', items: [] };
+  const connection = { hostId: 'local', connection: {}, disposed: false, isLocalAppServerConnection: () => true,
+    captureRequestLifetime: () => () => {}, registerInternalNotificationHandler: () => () => {},
+    readThread: async () => ({ id: threadId, cwd: root, turns: [turn] }) };
+  observeMcpSource(connection, { method: 'turn/started', params: { threadId, turn } });
+  const send = async args => {
+    const callId = randomUUID();
+    const item = { type: 'mcpToolCall', id: callId, server: 'codex_app', tool: 'acp_send_child_task',
+      status: 'inProgress', arguments: structuredClone(args) };
+    turn.items.push(item);
+    observeMcpSource(connection, { method: 'item/started', params: { threadId, turnId, item } });
+    const frame = await mcpIngress(() => connection, { callerSource: 'codex', hostId: 'local',
+      params: { namespace: item.server, tool: item.tool, threadId, turnId, callId, arguments: args } },
+    new AbortController().signal, (origin, input, witnesses) => dispatchNative(service, origin, input, witnesses), coreIngress);
+    return { success: frame.success, text: frame.contentItems[0].text };
+  };
+  const common = { agent_kind: kind, target_mode: 'current-branch', completion: 'settled',
+    write_scope: { prefixes: ['owned'] } };
+  const started = await send({ ...common, model_id: 'first', effort_id: 'high', purpose_label: 'Large checkout',
+    intent_id: 'large_start', message: 'fixture request' });
+  assert.equal(started.success, true, started.text);
+  const { childId } = JSON.parse(started.text);
+
+  // The checkout grows after the session starts, outside this writer's scope.
+  const bulk = path.join(root, 'bulk', 'nested-directory'.repeat(4));
+  await mkdir(bulk, { recursive: true });
+  for (let index = 0; index < 2400; index++) await writeFile(path.join(bulk, `changed-${index}.txt`), `${index}\n`);
+  const message = 'm'.repeat(882);
+  const request = { ...common, child_id: childId, intent_id: 'large_follow_up', message };
+  const followed = await send(request);
+  assert.equal(followed.success, true, followed.text);
+  assert.equal(controls.prompts.length, 2);
+  assert.ok(controls.prompts.at(-1).includes(message));
+  assert.deepEqual(sessions, [{ model: 'first', host: true }], 'the follow-up stays in its trusted session');
+
+  // Read the result back from disk through a separate ledger and store.
+  const saved = await createChildTransferLedger({ rootDir: stateDir }).readSendIntent(threadId, 'large_follow_up');
+  assert.equal(saved.childId, childId);
+  assert.equal(saved.state, 'settled');
+  assert.equal(saved.delivery, 'response-observed');
+  assert.equal(saved.targetReceipt.mode, 'current-branch');
+  assert.equal(Object.keys(saved.baseline.states).filter(name => name.startsWith('bulk/')).length, 2400);
+  assert.ok(Buffer.byteLength(JSON.stringify(saved.baseline)) > 512 * 1024, 'the full baseline is retained');
+  const { child } = await createChildTaskStore({ rootDir: stateDir }).read({ childId });
+  assert.ok(child.messages.some(entry => entry.text === message), 'the prompt is in the child record');
+
+  // The persisted receipt answers a repeat; the prompt is not sent again.
+  assert.equal((await send(request)).success, true);
+  assert.equal(controls.prompts.length, 2);
+});

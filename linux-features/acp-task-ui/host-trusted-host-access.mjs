@@ -250,6 +250,22 @@ export function workspaceClaimsOverlap(left, right) {
 // confirmed release removes it; an unconfirmed cleanup keeps blocking.
 export const TRUSTED_HOST_BLOCKING_STATES = Object.freeze(['starting', 'running', 'cleanup-unconfirmed']);
 
+// A prompt turn's effect on peers. Only a positive `idle` finding lets an open
+// session share overlapping paths; a missing or unknown answer is `uncertain`.
+export const TRUSTED_HOST_TURN_ACTIVITIES = Object.freeze(['idle', 'queued', 'starting', 'active', 'uncertain']);
+
+function sharesReservedCheckout(left, right) {
+  return left.root === right.root && turnReservedCheckoutClaims.has(left) && turnReservedCheckoutClaims.has(right);
+}
+
+// An idle session holds no turn, and must reacquire its workspace before the
+// next one. Two sessions inside one isolated copy stay exclusive: that copy has
+// a single custodian whether or not a turn is running.
+function idlePeer(own, peer, entry) {
+  return entry.state === 'running' && entry.turnActivity === 'idle' &&
+    !(own.targetMode === 'isolated-worktree' && peer.targetMode === 'isolated-worktree');
+}
+
 // Decide which active trusted sessions block `claim`. A session whose own claim
 // is missing or malformed cannot be shown to be disjoint, so it blocks.
 export function findTrustedHostOverlap({ claim = null, sessionId, activeSessions = [] } = {}) {
@@ -263,8 +279,9 @@ export function findTrustedHostOverlap({ claim = null, sessionId, activeSessions
     if (!own.ok) blocking.push({ sessionId: entry.sessionId, reason: own.reason });
     else if (!peer.ok) blocking.push({ sessionId: entry.sessionId, reason: `peer-${peer.reason}` });
     else if (workspaceClaimsOverlap(own.claim, peer.claim) &&
-        !(entry.state === 'running' && own.claim.root === peer.claim.root &&
-          turnReservedCheckoutClaims.has(own.claim) && turnReservedCheckoutClaims.has(peer.claim))) {
+        !((['running', 'reserved'].includes(entry.state) || entry.joinsStartup === true) &&
+          sharesReservedCheckout(own.claim, peer.claim)) &&
+        !idlePeer(own.claim, peer.claim, entry)) {
       blocking.push({ sessionId: entry.sessionId, reason: 'workspace-overlap' });
     } else coexisting.push(entry.sessionId);
   }
@@ -274,13 +291,94 @@ export function findTrustedHostOverlap({ claim = null, sessionId, activeSessions
 // Host-owned record of trusted sessions that may be acting on the host. The
 // overlap check and the insertion happen in one synchronous step, so two
 // launches that start together cannot both pass an empty registry.
-export function createTrustedHostActiveRegistry({ now = () => Date.now() } = {}) {
+export function createTrustedHostActiveRegistry({ now = () => Date.now(), readTurnActivity = null } = {}) {
   const entries = new Map();
-  const view = (entry) => Object.freeze({ sessionId: entry.sessionId, accessMode: 'trusted-full-host',
-    state: entry.state, workspaceClaim: entry.workspaceClaim, routeId: entry.routeId,
-    agentKind: entry.agentKind, modelId: entry.modelId, since: entry.since,
-    settledReason: entry.settledReason });
-  const list = () => Object.freeze([...entries.values()].map(view));
+  // Launches admitted before their session record exists. They block peers but
+  // are not active sessions, so `list()` never reports them.
+  const admissions = new Map();
+  let admissionOrdinal = 0;
+  function turnActivity(sessionId) {
+    try {
+      const value = readTurnActivity(sessionId);
+      return TRUSTED_HOST_TURN_ACTIVITIES.includes(value) ? value : 'uncertain';
+    } catch { return 'uncertain'; }
+  }
+  // `admitted` views are for a session that already holds its own workspace. It
+  // may join a verified shared checkout whose other writer is still starting.
+  const view = (entry, admitted = false) => {
+    const activity = typeof readTurnActivity === 'function' && entry.state === 'running'
+      ? turnActivity(entry.sessionId) : null;
+    return Object.freeze({ sessionId: entry.sessionId, accessMode: 'trusted-full-host',
+      state: entry.state, workspaceClaim: entry.workspaceClaim, routeId: entry.routeId,
+      agentKind: entry.agentKind, modelId: entry.modelId, since: entry.since,
+      settledReason: entry.settledReason,
+      ...(admitted && entry.state === 'starting' ? { joinsStartup: true } : {}),
+      ...(activity === null ? {} : { turnActivity: admitted && activity === 'queued' ? 'idle' : activity }) });
+  };
+  function admissionFor(sessionId, claim) {
+    for (const admission of admissions.values()) {
+      if (admission.boundSessionId !== sessionId) continue;
+      const planned = admission.workspaceClaim;
+      return claim && claim.targetMode === planned.targetMode && (claim.root === planned.root ||
+        (claim.targetMode === 'isolated-worktree' && path.dirname(claim.root) === path.dirname(planned.root)))
+        ? admission : null;
+    }
+    return null;
+  }
+  // An admitted launch already fences its peers' next turns. A message queued on
+  // an idle peer after that admission waits, so it cannot refuse the launch.
+  const list = ({ sessionId = null, workspaceClaim = null } = {}) => {
+    const admitted = sessionId !== null && admissionFor(sessionId, workspaceClaim) !== null;
+    return Object.freeze([...entries.values()].map(entry => view(entry, admitted)));
+  };
+  const reservedViews = (exceptSessionId) => [...admissions.values()]
+    .filter(admission => admission.boundSessionId !== exceptSessionId)
+    .map(admission => ({ sessionId: admission.id, accessMode: 'trusted-full-host', state: 'reserved',
+      workspaceClaim: admission.workspaceClaim }));
+  // Safe facts about a conflict. The workspace path is deliberately left out.
+  const describe = (blocking) => Object.freeze(blocking.map(({ sessionId, reason }) => {
+    const peer = entries.get(sessionId) ?? admissions.get(sessionId);
+    const state = peer?.state === 'running' ? view(peer).turnActivity ?? 'uncertain'
+      : peer?.state === 'cleanup-unconfirmed' ? peer.state : 'starting';
+    return Object.freeze({ sessionId: admissions.has(sessionId) ? peer.boundSessionId : sessionId, reason, state,
+      agentKind: peer?.agentKind ?? null, modelId: peer?.modelId ?? null,
+      targetMode: peer?.workspaceClaim?.targetMode ?? null });
+  }));
+  // Verified writers in one shared checkout may start side by side.
+  const withoutSharedStartup = (claim, blocking) => blocking.filter(({ sessionId }) => {
+    const peer = entries.get(sessionId);
+    return !(peer?.state === 'starting' && peer.workspaceClaim && sharesReservedCheckout(claim, peer.workspaceClaim));
+  });
+  // Claim the workspace before any session record exists. Check and insertion
+  // are one synchronous step, as in `reserve`, which later consumes the claim.
+  function admit({ sessionId = null, workspaceClaim, sourceRoot = null, sharedCheckout = false,
+    agentKind = null, modelId = null } = {}) {
+    const normalized = normalizeWorkspaceClaim(workspaceClaim);
+    if (!normalized.ok) return { ok: false, reason: 'malformed-request', detail: normalized.reason, blocking: [] };
+    const claim = normalized.claim;
+    if (sharedCheckout === true && claim.targetMode === 'current-branch') turnReservedCheckoutClaims.add(claim);
+    if (sourceRoot !== null && claim.targetMode === 'isolated-worktree' &&
+        path.dirname(claim.root) === path.join(sourceRoot, 'tmp', 'worktrees')) isolatedCopyOrigins.set(claim, sourceRoot);
+    const id = `admission:${++admissionOrdinal}`;
+    const blocking = withoutSharedStartup(claim, findTrustedHostOverlap({ claim, sessionId: sessionId ?? id,
+      activeSessions: [...list(), ...reservedViews(sessionId ?? id)] }).blocking);
+    if (blocking.length) return { ok: false, reason: 'concurrency-refused', blocking: describe(blocking) };
+    const admission = { id, boundSessionId: sessionId ?? id, state: 'reserved', workspaceClaim: claim, agentKind, modelId };
+    admissions.set(id, admission);
+    return { ok: true, reason: null, blocking: [], admission: Object.freeze({
+      bind(childId) { if (admissions.get(id) === admission && isId(childId)) admission.boundSessionId = childId; },
+      release() { if (admissions.get(id) === admission) admissions.delete(id); },
+    }) };
+  }
+  // Conflicts that must hold an open session's next turn. A peer that only has
+  // queued work has not started a turn, and waits here itself.
+  function turnConflicts(sessionId) {
+    const own = entries.get(sessionId);
+    if (!own) return [];
+    const { blocking } = findTrustedHostOverlap({ claim: own.workspaceClaim, sessionId,
+      activeSessions: [...[...entries.values()].map(entry => view(entry, true)), ...reservedViews(sessionId)] });
+    return describe(own.workspaceClaim === null ? blocking : withoutSharedStartup(own.workspaceClaim, blocking));
+  }
   function reserve({ sessionId, workspaceClaim = null, routeId = null, agentKind = null, modelId = null } = {}) {
     if (!isId(sessionId)) return { ok: false, reason: 'malformed-request', detail: 'sessionId', lease: null };
     if (entries.has(sessionId)) return { ok: false, reason: 'concurrency-refused', detail: sessionId,
@@ -291,7 +389,8 @@ export function createTrustedHostActiveRegistry({ now = () => Date.now() } = {})
       if (!normalized.ok) return { ok: false, reason: 'malformed-request', detail: normalized.reason, lease: null };
       claim = normalized.claim;
     }
-    const overlap = findTrustedHostOverlap({ claim, sessionId, activeSessions: list() });
+    const overlap = findTrustedHostOverlap({ claim, sessionId,
+      activeSessions: [...list({ sessionId, workspaceClaim: claim }), ...reservedViews(sessionId)] });
     if (overlap.blocking.length) {
       return { ok: false, reason: 'concurrency-refused',
         detail: overlap.blocking.map((entry) => entry.sessionId).join(','),
@@ -302,6 +401,7 @@ export function createTrustedHostActiveRegistry({ now = () => Date.now() } = {})
     const startup = Promise.withResolvers();
     entry.startupFinished = startup.promise;
     entries.set(sessionId, entry);
+    for (const [id, admission] of admissions) if (admission.boundSessionId === sessionId) admissions.delete(id);
     let settled = false;
     const lease = Object.freeze({
       sessionId,
@@ -346,7 +446,7 @@ export function createTrustedHostActiveRegistry({ now = () => Date.now() } = {})
       clearTimeout(timeout);
     }
   }
-  return Object.freeze({ reserve, list, resolveUnconfirmed, waitForCheckoutStartup });
+  return Object.freeze({ admit, reserve, list, turnConflicts, resolveUnconfirmed, waitForCheckoutStartup });
 }
 
 export function accessAuthority(mode) {

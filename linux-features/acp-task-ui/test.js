@@ -12552,8 +12552,8 @@ test("an oversized saved draft remains recoverable while an oversized project im
     assert.equal(discovery,0,'over-limit project import fails before model discovery');
     assert.ok(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='65'),'failed import preserves old draft');
     const choice65=findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='65');
-    const remove65=findNode(choice65,n=>n.attributes?.['data-acp-remove-choice']!==undefined);
-    assert.match(remove65.attributes['aria-label'],/^Remove Codex CLI (?:.+ )?choice 65$/);
+    const remove65=findNode(choice65,n=>n.attributes?.['data-acp-remove-model-group']!==undefined);
+    assert.match(remove65.attributes['aria-label'],/^Remove Codex CLI .+ and its access and workspace variants$/);
     remove65.fire('click');
     assert.equal(findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='65'),null,'removing the 65th choice leaves 64');
     assert.doesNotMatch(mount.textContent,/Remove excess choices to enable Send/);
@@ -25408,7 +25408,7 @@ test("removing a sibling choice re-indexes surviving collapsed choices cleanly",
     assert.equal(bodyOf(block(2)).hidden, false);
     assert.equal(bodyOf(block(3)).hidden, true);
 
-    findNode(block(2), n => n.attributes?.["data-acp-remove-choice"] !== undefined).fire("click");
+    findNode(block(2), n => n.attributes?.["data-acp-remove-model-group"] !== undefined).fire("click");
     await fixture.advance(0);
     assert.equal(block(3), null);
     assert.equal(findNode(block(1), n => n.attributes?.["data-acp-choice-heading"] !== undefined).textContent, "Model One / High");
@@ -25416,7 +25416,7 @@ test("removing a sibling choice re-indexes surviving collapsed choices cleanly",
     assert.equal(findNode(block(2), n => n.attributes?.["data-acp-choice-heading"] !== undefined).textContent, "Model Three / High");
     assert.equal(bodyOf(block(2)).hidden, true, "removing choice 2 shifts choice 3 collapsed state to slot 2");
 
-    findNode(block(1), n => n.attributes?.["data-acp-remove-choice"] !== undefined).fire("click");
+    findNode(block(1), n => n.attributes?.["data-acp-remove-model-group"] !== undefined).fire("click");
     await fixture.advance(0);
     assert.equal(block(2), null);
     assert.equal(findNode(block(1), n => n.attributes?.["data-acp-choice-heading"] !== undefined).textContent, "Model Three / High");

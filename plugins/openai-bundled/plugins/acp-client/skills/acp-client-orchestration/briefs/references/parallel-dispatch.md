@@ -27,6 +27,16 @@ Reuse the same intent for identical inputs only after proven non-dispatch and
 when the host permits a retry. An existing settled receipt is idempotent.
 Changed payload or source is a different operation.
 
+A settled `checkout_writer_busy` receipt describes the earlier attempt.
+Recheck the blocker live before asking to close or cancel anything. When
+the host reports `newIntentIdRequired: true` and confirms non-dispatch,
+reconcile the original attempt as above. Once readiness passes and no
+matching launch, queued prompt or uncertain delivery remains, use a fresh
+`intent_id` for the retry. Reusing the old one replays the refusal.
+Never replace a held queue entry with a new send.
+If `intentDeliveryUnresolved: true`, reconcile delivery first even when
+the host also returns `newIntentIdRequired: true`.
+
 Receiver loss, generic errors, missing startup or intent rows, and a local
 transport write leave delivery unresolved. Read the original intent and
 pending queue. Keep its writer fence until exact evidence resolves it.
@@ -211,7 +221,8 @@ tuple, role, phase and assignment. Reconcile an admitted launch by its recorded
 child ID. A missing row, absent intent or a pending cell alone cannot establish
 non-dispatch. Keep monitoring admitted peers while resolving the missing start.
 
-Retry in a new standalone cell with the same intent and identical send inputs
+Retry in a new standalone cell with identical send inputs and the
+[host-permitted intent](#recover-an-uncertain-send)
 only after the original send is proven not dispatched and no matching start is
 in flight. If delivery is uncertain, hold that intent for reconciliation.
 
@@ -231,7 +242,7 @@ in flight. If delivery is uncertain, hold that intent for reconciliation.
 - Resolve a missing launch while its peers run. Check the send's own
   result or receipt and the matching startup and child records. Once the
   host confirms non-dispatch and no matching launch remains in flight,
-  repair the refusal or retry the exact request with the same intent.
+  repair the refusal or retry using the [intent rules](#recover-an-uncertain-send).
   Keep uncertain sends under reconciliation.
 - One pending invocation per child.
 

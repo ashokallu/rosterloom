@@ -2,11 +2,21 @@
 // separate canonical identity. Reservation happens under the transfer ledger
 // root lock, in a namespace that is not a transfer lane.
 import path from "node:path";
+import { unlink } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
-import { publishFile, readFileBounded, digest, journalError } from "./child-task-journal.mjs";
+import { publishFile, readFileBounded, digest, journalError, JOURNAL_LIMITS } from "./child-task-journal.mjs";
 import { classifyFailureView, differingDigestFields, readVersionedRecord } from "./host-release-contracts.mjs";
 
 const MAX_RECORD = 512 * 1024;
+// Host-captured evidence grows with the checkout, not with the prompt: a
+// baseline holds a row for every changed, untracked and ignored path. A record
+// that would exceed MAX_RECORD keeps the large fields in content-addressed
+// files and stores only their digest and length, both covered by the record
+// integrity. The ceiling bounds an untrusted read; it is not a prompt policy.
+const EVIDENCE_FIELDS = Object.freeze(["baseline", "inputsManifest", "targetReceipt"]);
+const MIN_EXTERNAL_EVIDENCE = 64 * 1024;
+export const MAX_SEND_INTENT_EVIDENCE = 128 * 1024 * 1024;
+const EVIDENCE_HASH = /^[a-f0-9]{64}$/u;
 const INTENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SEQUENCE_FILE = 'settlement-sequence.json';
 const SEQUENCE_SCHEMA = 1;
@@ -294,7 +304,63 @@ export function attachSendIntent(ledger, { root, locked, bootId }) {
       { replace: true });
     return next;
   }
+  const evidenceFile = (key, field, sha256) =>
+    path.join(root, "send-intents", "evidence", `${key}.${field}.${sha256}.json`);
+  // The references of the last record read or written under the root lock. Every
+  // write follows a read of the same intent in the same lock, so this names the
+  // files a write supersedes.
+  let loadedEvidence = { key: null, refs: {} };
+
+  async function readEvidence(key, field, ref) {
+    if (!EVIDENCE_FIELDS.includes(field) || !isPlainObject(ref) || !EVIDENCE_HASH.test(ref.sha256 ?? "") ||
+        !Number.isSafeInteger(ref.bytes) || ref.bytes < 1 || ref.bytes > MAX_SEND_INTENT_EVIDENCE)
+      throw journalError("STORE_CORRUPT", "Send intent evidence reference is malformed");
+    let raw;
+    try { raw = await readFileBounded(evidenceFile(key, field, ref.sha256), ref.bytes); }
+    catch (error) {
+      // ENOENT means "no intent" to readIntent callers. A record whose evidence
+      // is missing must never look like an unused intent.
+      if (error.code === "ENOENT") throw journalError("STORE_CORRUPT", `Send intent ${field} evidence is missing`);
+      throw error;
+    }
+    if (raw.length !== ref.bytes || digest(raw) !== ref.sha256)
+      throw journalError("STORE_CORRUPT", `Send intent ${field} evidence failed its integrity check`);
+    return raw;
+  }
+  async function restoreEvidence(key, body) {
+    if (body.schema !== 1 || body.evidence === undefined) return body;
+    const { evidence, ...record } = body;
+    if (!isPlainObject(evidence) || Object.keys(evidence).some(field => Object.hasOwn(record, field)))
+      throw journalError("STORE_CORRUPT", "Send intent evidence is ambiguous");
+    for (const [field, ref] of Object.entries(evidence))
+      record[field] = JSON.parse((await readEvidence(key, field, ref)).toString("utf8"));
+    loadedEvidence = { key, refs: evidence };
+    return record;
+  }
+  // Evidence is durable before the record that names it. A crash between the
+  // two leaves an unreferenced file, never a record without its evidence.
+  async function externalizeEvidence(key, body) {
+    const stored = { ...body }, evidence = {};
+    for (const field of EVIDENCE_FIELDS) {
+      if (body[field] == null) continue;
+      const content = Buffer.from(JSON.stringify(body[field]));
+      if (content.length < MIN_EXTERNAL_EVIDENCE) continue;
+      // An isolated worktree settles by copying this baseline into a journal
+      // artifact. Refuse one that cannot be copied now, before any contact.
+      const limit = field === "baseline" && body.targetReceipt?.mode === "isolated-worktree"
+        ? JOURNAL_LIMITS.artifactBytes : MAX_SEND_INTENT_EVIDENCE;
+      if (content.length > limit)
+        throw journalError("INVALID_INPUT", `Send intent ${field} evidence exceeds its ${limit}-byte bound`);
+      const ref = { sha256: digest(content), bytes: content.length };
+      const known = loadedEvidence.key === key && loadedEvidence.refs[field]?.sha256 === ref.sha256;
+      if (!known) await publishFile(evidenceFile(key, field, ref.sha256), content, { replace: true });
+      evidence[field] = ref;
+      delete stored[field];
+    }
+    return { ...stored, evidence };
+  }
   async function readIntent(parentTaskId, intentId) {
+    loadedEvidence = { key: null, refs: {} };
     let raw;
     try { raw = await readFileBounded(fileFor(parentTaskId, intentId), MAX_RECORD); }
     catch (error) { if (error.code === "ENOENT") return null; throw error; }
@@ -305,12 +371,26 @@ export function attachSendIntent(ledger, { root, locked, bootId }) {
       throw journalError("STORE_CORRUPT", "Send intent integrity failed");
     }
     if(body.schema===1 && !readVersionedRecord("dispatch-operation",body).ok) throw journalError("STORE_CORRUPT","Invalid send intent contract");
-    return body;
+    return restoreEvidence(intentKey(parentTaskId, intentId), body);
   }
+  const encodeIntent = body => JSON.stringify({ ...body, integrity: digest(JSON.stringify(body)) });
   async function writeIntent(body) {
-    const encoded = JSON.stringify({ ...body, integrity: digest(JSON.stringify(body)) });
+    const key = intentKey(body.parentTaskId, body.intentId);
+    let encoded = encodeIntent(body), refs = {};
+    if (Buffer.byteLength(encoded) > MAX_RECORD) {
+      const stored = await externalizeEvidence(key, body);
+      refs = stored.evidence;
+      encoded = encodeIntent(stored);
+    }
     if (Buffer.byteLength(encoded) > MAX_RECORD) throw journalError("INVALID_INPUT", "Send intent record exceeds its bound");
     await publishFile(fileFor(body.parentTaskId, body.intentId), encoded, { replace: true });
+    const superseded = loadedEvidence.key === key ? loadedEvidence.refs : {};
+    loadedEvidence = { key, refs };
+    for (const [field, ref] of Object.entries(superseded)) {
+      if (refs[field]?.sha256 === ref.sha256) continue;
+      // Cleanup only. The published record no longer names this file.
+      try { await unlink(evidenceFile(key, field, ref.sha256)); } catch { /* a later write has nothing to repair */ }
+    }
   }
   async function reserveSendIntent(claim) {
     if (!claim?.requestDigest || !claim.fieldDigests) throw journalError("INVALID_INPUT", "Send intent reservation needs a digest");

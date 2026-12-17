@@ -95,12 +95,12 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.350`, adapter `0.118.1`.
+- Tested: CLI `2.1.351`, adapter `0.118.1`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.350
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.351
 npm install --global @agentclientprotocol/claude-agent-acp@0.118.1
 ```
 
@@ -205,11 +205,11 @@ npm install --global @muse-code/sdk@1.5.0
 
 - Needs `opencode`. No separate adapter. Model discovery runs the installed
   `opencode models` command as your desktop user.
-- Tested: CLI `2.5.1`.
+- Tested: CLI `2.6.0`.
 - Vendor: [OpenCode](https://opencode.ai/docs/).
 
 ```bash
-npm install --global @opencode/cli@2.5.1
+npm install --global @opencode/cli@2.6.0
 ```
 
 ### Pi: `pi`
@@ -227,11 +227,11 @@ npm install --global pi-acp@0.0.36
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.30.3`.
+- Tested: CLI `0.30.5`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.30.3
+npm install --global @qwen-code/qwen-code@0.30.5
 ```
 
 ### Mistral Vibe: `vibe`

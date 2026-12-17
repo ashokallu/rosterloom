@@ -372,6 +372,7 @@ export function createDeepSeekTrustedHostRouteRefresh({ routes, getRuntime, onSe
         observation.launchDigest === runtime.trustedHostLaunchDigest &&
         observation.result.route === routes.get(DEEPSEEK_TRUSTED_HOST_ROUTE_IDS[Number(mode)]);
     };
+    if (modes.length > 0) await runtime?.recheckTrustedHostProfile?.();
     const needsRefresh = modes.filter(mode => !routeReady(mode));
     if (!needsRefresh.length) return null;
 
@@ -2170,7 +2171,8 @@ export async function createAcpChildTaskRouter(options = {}) {
       }, TRUSTED_HOST_ROUTE_REFRESH_DEADLINE_MS);
       return checked?.ok === true && checked.current === true;
     }
-    const trustedHostActiveRegistry = createTrustedHostActiveRegistry();
+    const trustedHostActiveRegistry = createTrustedHostActiveRegistry({
+      readTurnActivity: childId => host?.trustedHostTurnActivity?.(childId) });
     const trustedHostScopes = await createTrustedHostScopeManager({ rootDir, env: runtimeEnv,
       gatePath: path.join(featureDir, 'host-scope-gate') });
     const pendingTrustedHostMcpCleanup = new Map();
@@ -2331,6 +2333,8 @@ export async function createAcpChildTaskRouter(options = {}) {
       // Every trusted launcher reserves this registry before spawning and
       // retires its entry only after its owned process group is confirmed empty.
       trustedHostOwnedGroupsEmpty: () => trustedHostActiveRegistry.list().length === 0,
+      trustedHostWorkspaces: Object.freeze({ admit: trustedHostActiveRegistry.admit,
+        turnConflicts: trustedHostActiveRegistry.turnConflicts }),
       trustedHostOwnedGroupEmpty: childId => typeof childId === "string" && childId.length > 0 &&
         !trustedHostActiveRegistry.list().some(entry => entry.sessionId === childId),
       canConfirmTrustedHostScopeRetired: (childId, proof) =>

@@ -911,6 +911,15 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
     dispatchAckTimeoutMs: DEEPSEEK_DISPATCH_ACK_TIMEOUT_MS,
     readOnlyRole: runtimeRole, worktreeRole: { roleId: 'deepseek-worktree' },
     readinessCheck, discoverModelOptions,
+    // The comparison createSession and resumeSession repeat at launch, offered
+    // before the host reserves an intent, a child or a session.
+    ...(hostRoute ? { verifyTrustedHostBinding: async ({ runtimeDigest, agentConfig } = {}) => {
+      const identity = await runtime.trustedHostRuntimeDescriptor({ fresh: true,
+        teamwork: agentConfig?.deepSeekTeamwork === true });
+      if (identity?.held === true || identity?.ok !== true)
+        return { state: 'unavailable', reason: identity?.reason ?? null };
+      return { state: identity.descriptor?.runtimeDigest === runtimeDigest ? 'current' : 'stale' };
+    } } : {}),
     resolveTarget: async ({ targetMode, checkoutWriterProof }) => {
       if (targetMode === 'current-branch' && path.isAbsolute(checkoutWriterProof?.checkoutPath ?? '')) return { target: checkoutWriterProof.checkoutPath };
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('DeepSeek target mode is unsupported');

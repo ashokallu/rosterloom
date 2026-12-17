@@ -6,9 +6,70 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { writePreview } = require("./preview.cjs");
 
+// Runs in the page. Reads the spans that paint the text: their wrappers inherit
+// the row colour, so comparing wrappers says nothing about what is visible.
+function memberFieldProblems() {
+  const problems = [], seen = new Map();
+  const rows = [...document.querySelectorAll('[data-acp-member-role] [data-acp-model-chip]')].filter(row => row.checkVisibility());
+  const add = (key, node) => seen.set(key, (seen.get(key) || new Set()).add(getComputedStyle(node).color));
+  for (const row of rows) {
+    for (const field of ['model', 'effort'])
+      if (!row.querySelector('[data-acp-member-field=' + field + ']')?.textContent) problems.push('Row without a ' + field + ' field');
+    for (const node of row.querySelectorAll('[data-acp-member-field]'))
+      add([node.dataset.acpMemberField, node.dataset.acpMemberFieldState].filter(Boolean).join(':'), node);
+    for (const node of row.querySelectorAll('[data-acp-member-separator]')) add('separator', node);
+    const status = row.querySelector('[data-acp-role-write-state]');
+    if (status) add('status:' + status.dataset.acpSeverity, status);
+  }
+  for (const [key, colors] of seen) if (colors.size !== 1) problems.push(key + ' has ' + colors.size + ' colors across role rows');
+  const color = key => [...seen.get(key) || []][0];
+  for (const [a, b] of [['model', 'effort'], ['model', 'separator'], ['effort', 'separator'],
+    ['access:trusted', 'access:sandboxed'], ['status:neutral', 'status:success'], ['status:neutral', 'model']])
+    if (seen.has(a) && seen.has(b) && color(a) === color(b)) problems.push(a + ' and ' + b + ' share a color');
+  return { problems, rows: rows.length, fields: [...seen.keys()].sort() };
+}
+
+// Focused run: every role card open, with one model held as a trusted and a sandboxed choice.
+async function checkMemberFields(browser, file) {
+  const results = [];
+  for (const theme of ['dark', 'light']) for (const width of [1100, 390]) {
+    const context = await browser.newContext({ viewport: { width, height: 1000 } });
+    try {
+      const page = await context.newPage();
+      await page.goto(pathToFileURL(file).href);
+      await page.evaluate(scheme => {
+        document.documentElement.style.colorScheme = scheme;
+        const host = window.__codexLinuxAcpTaskUiBridge, load = host.loadCouncilDefaults;
+        host.loadCouncilDefaults = async () => {
+          const policy = structuredClone(await load());
+          policy.defaults[0].access = { mode: 'trusted-full-host', target: 'current-branch' };
+          return policy;
+        };
+      }, theme);
+      await page.locator('summary').first().click();
+      await page.getByRole('button', { name: 'Load project council', exact: true }).click();
+      await page.locator('[data-acp-focus="muse:settings-toggle"]').click();
+      await page.locator('[data-acp-focus="muse:choice:0:twin"]').click();
+      await page.locator('[data-acp-focus="role-roster-toggle"]').click();
+      for (const role of ['investigator', 'planner', 'architect', 'workhorse', 'critic', 'code-reviewer'])
+        await page.locator('[data-acp-focus="role-toggle-' + role + '"]').click();
+      const facts = await page.evaluate(memberFieldProblems);
+      // Four agents plus the second access choice, in each of six roles.
+      if (facts.rows !== 30) facts.problems.push('Expected 30 visible role rows, found ' + facts.rows);
+      for (const field of ['access:trusted', 'access:sandboxed', 'workspace:set', 'separator', 'status:neutral'])
+        if (!facts.fields.includes(field)) facts.problems.push('Fixture did not show ' + field);
+      results.push({ name: theme + '-' + width, passed: !facts.problems.length, ...facts });
+    } catch (error) { results.push({ name: theme + '-' + width, passed: false, error: error.message }); }
+    finally { await context.close(); }
+  }
+  return results;
+}
+
 async function main() {
+  const memberFieldsOnly = process.argv[2] === "--member-fields";
+  if (memberFieldsOnly) process.argv.splice(2, 1);
   const out = process.argv[2];
-  if (!out || process.argv.length !== 3) throw Error("Usage: node scripts/ui/check-council-preview.cjs <absolute-output-dir>");
+  if (!out || process.argv.length !== 3) throw Error("Usage: node scripts/ui/check-council-preview.cjs [--member-fields] <absolute-output-dir>");
   const file = writePreview("council", out);
   const { chromium } = require("playwright-core");
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true,
@@ -19,7 +80,8 @@ async function main() {
     { name: "desktop-light", width: 1100, light: true },
   ], results = [];
   try {
-    for (const spec of cases) {
+    if (memberFieldsOnly) results.push(...await checkMemberFields(browser, file));
+    else for (const spec of cases) {
       const context = await browser.newContext({ viewport: { width: spec.width, height: 1000 } });
       try {
         const page = await context.newPage(), errors = [];
@@ -265,14 +327,6 @@ async function main() {
             const css = getComputedStyle(section);
             return ['Top', 'Right', 'Bottom', 'Left'].every(edge => parseFloat(css['border' + edge + 'Width']) > 0.5 && css['border' + edge + 'Style'] === 'solid') && css.borderRadius === '8px';
           });
-          const modelColors = new Map(), colors = new Set();
-          for (const row of panel.querySelectorAll('[data-acp-model-chip]')) {
-            const model = row.querySelector('[data-acp-model-name]'), color = getComputedStyle(model).color;
-            const key = model.textContent;
-            if (modelColors.has(key) && modelColors.get(key) !== color) problems.push('Inconsistent model color: ' + key);
-            modelColors.set(key, color); colors.add(color);
-            if (getComputedStyle(row.querySelector('[data-acp-member-effort]')).color !== color) problems.push('Effort color mismatch');
-          }
           const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
           canvas.width = canvas.height = 1;
           function luminance(color) {
@@ -315,13 +369,15 @@ async function main() {
           const rolePalette = [...panel.querySelectorAll('[data-acp-preview-role-name]')].map(node => ({
             name: node.textContent, color: getComputedStyle(node).color,
             contrast: contrast(getComputedStyle(node).color, getComputedStyle(node.parentElement).backgroundColor) }));
-          return { problems, overlaps, roleBorders, distinctModelColors: colors.size, palette, rolePalette, tooltipContrast, themedTooltip, nearBlackSurfaces,
+          return { problems, overlaps, roleBorders, palette, rolePalette, tooltipContrast, themedTooltip, nearBlackSurfaces,
             surfaceSeparation, panelBackground, cardBackground: background, pageBackground,
             summaryPalette,
             primaryContrast: contrast(primary.color, primary.backgroundColor), roleCount: sections.length, maxBlockSize: getComputedStyle(panel).maxBlockSize,
             panelHeight: panel.clientHeight, viewportHeight: innerHeight, horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 2 };
         });
-        if (facts.roleCount !== 6 || !facts.roleBorders || facts.distinctModelColors !== 4 || facts.problems.length || facts.overlaps.length || facts.horizontalOverflow) throw Error("Layout: " + JSON.stringify(facts));
+        const memberFields = await page.evaluate(memberFieldProblems);
+        if (!memberFields.rows || memberFields.problems.length) throw Error("Member field colors: " + JSON.stringify(memberFields));
+        if (facts.roleCount !== 6 || !facts.roleBorders || facts.problems.length || facts.overlaps.length || facts.horizontalOverflow) throw Error("Layout: " + JSON.stringify(facts));
         if (facts.rolePalette.length !== 6 || new Set(facts.rolePalette.map(role => role.color)).size !== 6 ||
             facts.rolePalette.some(role => role.contrast < 4.5)) throw Error('Next Send role identities need six readable colors: ' + JSON.stringify(facts.rolePalette));
         if (!facts.themedTooltip || !facts.nearBlackSurfaces || !facts.surfaceSeparation || facts.tooltipContrast < 4.5 || facts.primaryContrast < 4.5 ||

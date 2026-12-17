@@ -333,6 +333,35 @@ For concurrent new-child sends, use one early-yield `functions.exec` cell per ch
 launch multiple ACP sends together in one `Promise.all` cell. Yield each cell
 before issuing the next, then observe and join the exact children.
 
+## Launch readiness
+
+Check each proposed start, including parallel starts, before dispatch.
+Use the live host's readiness evidence for the exact provider, model,
+effort, access, checkout and scope. Recheck after changes. A catalogue
+entry, an old successful turn or an open connection cannot establish
+readiness. Never issue a speculative send to test a blocked route.
+
+- For new sessions, including prompt-free starts, check the current grant,
+  runtime, provider capacity, target and folder approval. For a council
+  assignment supply the role, phase ID and source revision together.
+  Use settled completion for writable starts, even for a read-only brief.
+- Check read-only source availability, isolated workspace inputs or
+  [shared checkout ownership](authority-and-targets.md#write-target-preflight-before-session-creation)
+  as applicable. Check sandbox support or the exact Trusted full host
+  route. Use host admission to recheck conflicts atomically before creation.
+- For follow-ups and resumes, verify the saved binding, scope, checkout,
+  prior delivery and queue with session preflight. For replacements
+  verify the original session and recovery outcome as well as new-start
+  readiness. Preserve the requested access and target.
+- Keep idle sessions open. A completed prompt by itself holds no active
+  write claim. Check host evidence for queued work, active reservations,
+  pending cleanup or uncertain delivery. Never infer idleness from age.
+- If a gate fails, hold the affected launch. Explain the cause and the
+  available remedy. For a blocking session, identify its task and affected
+  scope without exposing identifiers. Ask permission before cancelling its
+  work or closing it. Do not silently switch targets. Recheck readiness
+  after resolution. Never retry uncertain delivery without reconciliation.
+
 ## Host Diagnostics
 
 When an assignment requests host evidence, direct the child to use the relevant

@@ -1021,6 +1021,11 @@ function fail(reason, extra) {
   return { ok: false, error: reason, ...(extra ?? {}) };
 }
 
+// Another trusted session's turn holds an overlapping workspace. Queued
+// follow-ups with this code are held and sent once that turn settles.
+const WORKSPACE_SESSION_BUSY = "checkout_writer_busy";
+const WORKSPACE_HOLD_RECHECK_MS = 1_000;
+
 function validWriteIntent(intentId) {
   return typeof intentId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(intentId);
 }
@@ -1294,10 +1299,19 @@ export async function settleFailedSendIntent({ transferLedger, parentTaskId, int
         { held: true, receipt: heldReceipt, requireCurrentDispatcher: true });
       return markIntentUncertain(sendResult, "the send intent is held after a possible contact");
     }
+    // A busy workspace clears, but this receipt is final and replays for the
+    // same intent. Say so only once the no-contact settlement is recorded.
+    const receipt = failure.code === WORKSPACE_SESSION_BUSY && failure.beforeContact === true &&
+        failure.delivery === "not-dispatched"
+      ? { ...failure, newIntentIdRequired: true, error: failure.error +
+        " This intentId is finished: once that session settles, send the same message again with a new intentId." }
+      : failure;
     await transferLedger.updateSendIntent(parentTaskId, intentId,
-      { settled: true, receipt: failure, requireNoContact: true, requireCurrentDispatcher: true });
-    if (sendResult?.ok === false && typeof sendResult === "object")
+      { settled: true, receipt, requireNoContact: true, requireCurrentDispatcher: true });
+    if (sendResult?.ok === false && typeof sendResult === "object") {
+      if (receipt !== failure) Object.assign(sendResult, receipt);
       sendResult.delivery ??= "not-dispatched";
+    }
     return sendResult;
   } catch (error) {
     return markIntentUncertain(sendResult, errorMessage(error));
@@ -1825,6 +1839,9 @@ function normalizeAdapter(descriptor) {
     // adapter implements it only where it can prove the exact persisted
     // transport/connection process ended; absent means unproven.
     inspectConfinedRestartCleanup: typeof descriptor.inspectConfinedRestartCleanup === "function" ? descriptor.inspectConfinedRestartCleanup : null,
+    // Optional pre-session comparison of an approved trusted-host binding with
+    // the runtime a launch would use now. It observes only.
+    verifyTrustedHostBinding: typeof descriptor.verifyTrustedHostBinding === "function" ? descriptor.verifyTrustedHostBinding : null,
     resumeNeedsSessionHome: descriptor.resumeNeedsSessionHome === true,
     resumeUnsupported: descriptor.resumeUnsupported === true,
     resumeReconstructedWorkspace: descriptor.resumeReconstructedWorkspace === true,
@@ -2193,32 +2210,8 @@ export function createAcpChildTaskHost(options = {}) {
       return null;
     }
     request.hostRoute = Object.freeze({ ...bound.settlementRoute });
-    const key = routeKey(request.hostRoute);
-    const pause = routePauseStatus(request.hostRoute.agentKind, request.hostRoute.modelId,
-      request.hostRoute.effortId);
-    if (pause.state !== "unpaused") {
-      return pauseStatusFailure(pause, request.hostRoute.agentKind, request.hostRoute.modelId,
-        request.hostRoute.effortId);
-    }
-    const health = await routeHealthStore.view();
-    const decision = selectRoute({ health, candidates: [{
-      ...request.hostRoute,
-      key,
-      runtimeReady: true,
-      granted: true,
-      // This is the single execution slot being requested. Route-wide capacity
-      // remains an independent dispatch concern.
-      capacity: 1,
-      pauseDecision: { paused: false, reason: null },
-    }] });
-    if (decision.selectedKey !== key) {
-      const reasons = decision.skipped[0]?.reasons ?? ["route-health-ineligible"];
-      return fail("the exact ACP route is held by route health: " + reasons.join(", "), {
-        code: health.status === "ready" ? "route_health_ineligible" : "route_health_unavailable",
-        healthStatus: health.status, healthReason: health.reason ?? null, reasons,
-        delivery: "not-dispatched",
-      });
-    }
+    const { refusal, health, key } = await routeHealthDecision(request.hostRoute);
+    if (refusal) return refusal;
     const snapshot = health.snapshot(key);
     request.routeHealth = {
       status: "selected",
@@ -2229,6 +2222,34 @@ export function createAcpChildTaskHost(options = {}) {
       cooldownUntil: snapshot.cooldownUntil,
     };
     return null;
+  }
+  // Read-only, so a launch can ask before it creates a session record.
+  async function routeHealthDecision(hostRoute) {
+    const key = routeKey(hostRoute);
+    const pause = routePauseStatus(hostRoute.agentKind, hostRoute.modelId, hostRoute.effortId);
+    if (pause.state !== "unpaused") {
+      return { refusal: pauseStatusFailure(pause, hostRoute.agentKind, hostRoute.modelId, hostRoute.effortId) };
+    }
+    const health = await routeHealthStore.view();
+    const decision = selectRoute({ health, candidates: [{
+      ...hostRoute,
+      key,
+      runtimeReady: true,
+      granted: true,
+      // This is the single execution slot being requested. Route-wide capacity
+      // remains an independent dispatch concern.
+      capacity: 1,
+      pauseDecision: { paused: false, reason: null },
+    }] });
+    if (decision.selectedKey !== key) {
+      const reasons = decision.skipped[0]?.reasons ?? ["route-health-ineligible"];
+      return { refusal: fail("the exact ACP route is held by route health: " + reasons.join(", "), {
+        code: health.status === "ready" ? "route_health_ineligible" : "route_health_unavailable",
+        healthStatus: health.status, healthReason: health.reason ?? null, reasons,
+        delivery: "not-dispatched",
+      }) };
+    }
+    return { refusal: null, health, key };
   }
   async function recordRouteHealthSettlement(request, failureClass = null) {
     if (!request.useIntent) return { status: "held", reason: "durable-intent-required" };
@@ -5769,7 +5790,25 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   function workspaceFollowUpHeld(result) {
-    return result?.delivery === "not-dispatched" && /^workspace_(repair|refresh|freshness)_/.test(result.code ?? "");
+    return result?.delivery === "not-dispatched" && (result.code === WORKSPACE_SESSION_BUSY ||
+      /^workspace_(repair|refresh|freshness)_/.test(result.code ?? ""));
+  }
+
+  // Peers settle through many paths, so a held queue asks again on a timer
+  // instead of depending on each of them to signal it.
+  const workspaceHoldRechecks = new Map();
+  function scheduleWorkspaceHoldRecheck(childId) {
+    if (draining || workspaceHoldRechecks.has(childId)) return;
+    const timer = setTimeout(() => {
+      workspaceHoldRechecks.delete(childId);
+      const queue = followUpQueues.get(childId) ?? [];
+      const head = queue.reduce((first, entry) => first === null || entry.ordinal < first.ordinal ? entry : first, null);
+      if (head?.state !== "held" || head.workspaceHold?.code !== WORKSPACE_SESSION_BUSY) return;
+      if (workspaceTurnConflicts(childId).length) scheduleWorkspaceHoldRecheck(childId);
+      else scheduleFollowUpDrain(childId);
+    }, WORKSPACE_HOLD_RECHECK_MS);
+    timer.unref?.();
+    workspaceHoldRechecks.set(childId, timer);
   }
 
   async function reArmWorkspaceQueueHead(childId, item) {
@@ -5816,8 +5855,9 @@ export function createAcpChildTaskHost(options = {}) {
     });
   }
 
-  // Older builds could persist a checkout-busy hold before provider contact.
-  // Re-arm that exact message only when its session and authority are still valid.
+  // A busy workspace, or an older build's checkout hold, stops a queued message
+  // before provider contact. Re-arm that exact message only when its session and
+  // authority are still valid.
   async function reArmCheckoutBusyQueueHead(childId, item) {
     if (item?.workspaceHold?.schema !== 1 || item.workspaceHold.code !== "checkout_writer_busy" ||
         item.delivery !== "not-dispatched" || item.restartRehydrated ||
@@ -5915,6 +5955,10 @@ export function createAcpChildTaskHost(options = {}) {
           let peekedHead = peekedQueue[0];
           for (const entry of peekedQueue) if (entry.ordinal < peekedHead.ordinal) peekedHead = entry;
           if (peekedHead?.state === "held") {
+            if (peekedHead.workspaceHold?.code === WORKSPACE_SESSION_BUSY && workspaceTurnConflicts(childId).length) {
+              scheduleWorkspaceHoldRecheck(childId);
+              break;
+            }
             if (await reArmCheckoutBusyQueueHead(childId, peekedHead)) continue;
             if (await reArmWorkspaceQueueHead(childId, peekedHead)) continue;
             break;
@@ -6212,6 +6256,7 @@ export function createAcpChildTaskHost(options = {}) {
             followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
           });
           item.resolveCompletion?.(result);
+          if (result.code === WORKSPACE_SESSION_BUSY) scheduleWorkspaceHoldRecheck(childId);
           break;
         } else if (result?.code === "acp_chat_off" ||
             !readAcpControlState(item.request.parentTaskId).enabled) {
@@ -7345,6 +7390,97 @@ export function createAcpChildTaskHost(options = {}) {
     return childPromptActive(childId) || sendingChildren.has(childId) || promptSettlements.has(childId) ||
       startingChildren.has(childId) || resumeClaimsInFlight.has(childId) ||
       followUpClaims.has(childId) || followUpDraining.has(childId);
+  }
+
+  // What an open trusted session's turn means for its peers. `idle` is a
+  // positive finding; anything this host cannot account for is `uncertain`.
+  function trustedHostTurnActivity(childId) {
+    const live = liveChildren.get(childId);
+    if (reconciliationRequired.has(childId) || live?.unprovenRecoveredWriter) return "uncertain";
+    if (childPromptActive(childId) || sendingChildren.has(childId) || promptSettlements.has(childId) ||
+        interruptingTurns.has(childId) || cancellingChildren.has(childId) || compactGapFences.has(childId) ||
+        followUpReconnects.has(childId) || recoveryInProgress(childId)) return "active";
+    if (startingChildren.has(childId) || resumeClaimsInFlight.has(childId) ||
+        resumingPriorChildren.has(childId)) return "starting";
+    if (hasUnsettledTurn(childId) || followUpAdmissions.has(childId) || followUpSteering.has(childId) ||
+        (followUpQueues.get(childId)?.length ?? 0) > 0) return "queued";
+    return live ? "idle" : "uncertain";
+  }
+
+  function workspaceTurnConflicts(childId) {
+    return options.trustedHostWorkspaces?.turnConflicts?.(childId) ?? [];
+  }
+
+  // The owner decides what happens to the other session, so name it only when
+  // it belongs to this same parent task.
+  async function workspaceBusyFailure(request, conflicts, { launch }) {
+    const blockers = await Promise.all(conflicts.map(async ({ sessionId, state, agentKind, modelId, targetMode }) => {
+      const child = sessionId === null ? null
+        : (await store.read({ childId: sessionId }).catch(() => null))?.child;
+      const sameTask = child?.parentTaskId != null && child.parentTaskId === request.parentTaskId;
+      return { sameTask, state, agentKind, modelId, targetMode,
+        ...(sameTask ? { childId: sessionId, label: child.label ?? null } : {}) };
+    }));
+    const named = blockers.map(({ sameTask, state, agentKind, label }) =>
+      `${sameTask ? `"${label ?? agentKind}"` : `a ${agentKind ?? "trusted"} session in another task`} (${state})`);
+    return fail(`Another trusted full-host session is using an overlapping workspace: ${named.join(", ")}. ` +
+      (launch ? "No session was created and no prompt was sent. " : "The message was not sent. ") +
+      "Wait for it to settle, or ask the owner before cancelling or closing it.", {
+      code: WORKSPACE_SESSION_BUSY, delivery: "not-dispatched", beforeContact: true,
+      ...(launch ? { sessionCreated: false } : { childId: request.childId }),
+      ownerDecisionRequired: true, blockers,
+    });
+  }
+
+  // The workspace a trusted launch will declare to the active registry. A
+  // sandboxed launch holds no host-wide claim, and a read-only branch runs in
+  // its own private projection.
+  function plannedTrustedWorkspace(request, { resolvedTarget, trustedWorkspaceRoot }) {
+    if (request.trustedHostSelection == null || request.readOnlyBranch != null) return null;
+    const { targetMode } = request;
+    if (targetMode === "current-branch") return {
+      workspaceClaim: { targetMode, root: resolvedTarget },
+      sharedCheckout: request.assignedWorkspace == null && request.directBranchProof?.checkoutPath === resolvedTarget,
+    };
+    if (targetMode === "read-only") return { workspaceClaim: { targetMode,
+      root: request.projectFolderTargetPath ?? request.projectRoot ?? trustedWorkspaceRoot } };
+    const source = request.isolatedWorktreeSource?.checkoutPath ?? request.projectRoot;
+    const retained = request.resumeChildId === null ? null : request.resumePrior?.worktree?.path;
+    if (typeof source !== "string" && typeof retained !== "string") return null;
+    return {
+      workspaceClaim: { targetMode, root: retained ??
+        path.join(source, "tmp", "worktrees", request.reservedChildId ?? "pending") },
+      sourceRoot: request.projectFolder == null && typeof source === "string" ? source : null,
+    };
+  }
+
+  // Failures that are already knowable, asked before a session record or resume
+  // claim exists. The same facts are checked again before provider contact.
+  async function launchReadinessFailure(adapter, request, plan) {
+    const problem = await projectAgentsProblem(
+      request.projectRoot ?? request.isolatedWorktreeSource?.checkoutPath, [adapter.kind]);
+    if (problem !== null) return fail(problem, { code: "project_agent_unavailable",
+      delivery: "not-dispatched", beforeContact: true, sessionCreated: false });
+    const route = request.useIntent ? hostRouteForRequest(request, plan.resolvedTarget) : null;
+    if (route !== null) {
+      const { refusal } = await routeHealthDecision(route);
+      if (refusal) return { ...refusal, beforeContact: true, sessionCreated: false };
+    }
+    // Authority can change during the reads above. Ask last, so a revoked launch
+    // leaves no record and nothing awaits between this and the reservation.
+    if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) {
+      return fail("authorization changed before the session was created; no prompt was sent", {
+        code: "launch_authorization_changed", delivery: "not-dispatched", beforeContact: true, sessionCreated: false });
+    }
+    const trustedProblem = validateTrustedHostDispatch(adapter, request);
+    if (trustedProblem !== null) return { ...trustedProblem, beforeContact: true, sessionCreated: false };
+    const workspace = plannedTrustedWorkspace(request, plan);
+    if (workspace === null || typeof options.trustedHostWorkspaces?.admit !== "function") return null;
+    const admitted = options.trustedHostWorkspaces.admit({ ...workspace, sessionId: request.resumeChildId,
+      agentKind: adapter.kind, modelId: request.agentConfig?.modelId ?? null });
+    if (admitted.ok) request.workspaceAdmission = admitted.admission;
+    // A malformed path is refused by the launch itself, with its own reason.
+    return admitted.blocking.length ? await workspaceBusyFailure(request, admitted.blocking, { launch: true }) : null;
   }
 
   async function scheduleEmptyResultFollowUp(childId, messageId, request) {
@@ -11164,6 +11300,41 @@ export function createAcpChildTaskHost(options = {}) {
         callAborted: request.originCallKey === null || codexCallAborted(request.originCallKey) });
     }
     return allowed;
+  }
+
+  // The launcher refuses a runtime that differs from the approved one. Find that
+  // difference before an intent, a child or a session exists. This never moves
+  // the approval to another runtime: it refreshes the route that a new selection
+  // will bind, and leaves the held selection unchanged.
+  async function trustedHostBindingRefusal(adapter, request) {
+    if (request.trustedHostSelection == null || adapter.verifyTrustedHostBinding === null) return null;
+    const selected = request.trustedHostSelection.snapshot();
+    let observed;
+    try {
+      observed = await adapter.verifyTrustedHostBinding({ runtimeDigest: selected.runtimeDigest,
+        agentConfig: request.agentConfig });
+    } catch (error) { observed = { state: "unavailable", reason: errorMessage(error) }; }
+    // The owner can revoke the selection while the runtime is checked.
+    if (observed?.state === "current") return validateTrustedHostDispatch(adapter, request);
+    const details = { delivery: "not-dispatched", routeId: selected.routeId,
+      modelId: selected.modelId, effortId: selected.effortId };
+    const untouched = "No session was created and the message was not sent.";
+    if (observed?.state !== "stale") {
+      return fail(`the ${adapter.label} runtime could not be verified for trusted full host` +
+        `${observed?.reason ? ` (${String(observed.reason).slice(0, 200)})` : ""}. ${untouched} ` +
+        "Correct the reported problem, refresh the agent's models, then send again.",
+      { ...details, code: "trusted_host_runtime_unverified" });
+    }
+    let routeRefreshed = false;
+    try {
+      routeRefreshed = (await options.refreshTrustedHostRouteForModel?.(adapter.kind, request.projectRoot ?? undefined))?.ok === true;
+    } catch { /* The refusal below asks the owner to refresh. */ }
+    const recovery = request.resumeChildId != null ? "Select Resume again to bind the current runtime."
+      : `Select ${selected.modelId} (${selected.effortId}) with trusted full host again, approve the folder if asked, then send. ` +
+        "Refreshing the model list alone does not update an existing approval.";
+    return fail(`the ${adapter.label} runtime or provider configuration changed after this trusted-host route was approved. ` +
+      `${untouched} ${routeRefreshed ? "" : "Refresh the agent's models first. "}${recovery}`,
+    { ...details, code: "trusted_host_runtime_stale", reason: "runtime-mismatch", routeRefreshed });
   }
 
   // A Codex/orchestrator resume rebinds an already-authorized saved session to
@@ -20153,7 +20324,10 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   function startChild(adapter, request) {
-    return readinessProject.run(request.projectRoot, () => startChildInProject(adapter, request));
+    return readinessProject.run(request.projectRoot, async () => {
+      try { return await startChildInProject(adapter, request); }
+      finally { request.workspaceAdmission?.release(); }
+    });
   }
 
   async function startChildInProject(adapter, request) {
@@ -20345,6 +20519,8 @@ export function createAcpChildTaskHost(options = {}) {
     let created;
     let childId = null;
     let startup = null;
+    const notReady = await launchReadinessFailure(adapter, request, { resolvedTarget, trustedWorkspaceRoot });
+    if (notReady !== null) return notReady;
     const stopChildCreate = routeStage(rootDir, "send", "child-create");
     try {
       if (draining) return refuseWhileDraining();
@@ -20448,6 +20624,7 @@ export function createAcpChildTaskHost(options = {}) {
           // reservation lock is released or isolated checkout work begins.
           startup = { cancelRequested: false, retiring: false };
           startingChildren.set(childId, startup);
+          request.workspaceAdmission?.bind(childId);
           if (request.originCallKey !== null) {
             bindPendingCodexChild(request.originCallKey, childId);
             if (codexCallAborted(request.originCallKey)) startup.cancelRequested = true;
@@ -24269,6 +24446,11 @@ export function createAcpChildTaskHost(options = {}) {
         request.writeScope == null)
       return scopedWriterAdmissionFailure(request);
     request.readiness = readiness;
+    // A live session keeps the runtime it was launched with.
+    if (continuedChild === null) {
+      const bindingRefusal = await trustedHostBindingRefusal(adapter, request);
+      if (bindingRefusal !== null) return bindingRefusal;
+    }
     if (request.useIntent && !request.sendIntent) {
       const intentStartedAt = Date.now();
       const prepared = await prepareDispatchIntent(request);
@@ -24338,7 +24520,10 @@ export function createAcpChildTaskHost(options = {}) {
       sendingChildren.add(request.childId);
       request.routeChildStartedAt = Date.now();
       try {
-        sendResult = await continueChild(adapter, request);
+        // Marked as sending first, so a peer admitted from here on sees this turn.
+        const conflicts = workspaceTurnConflicts(request.childId);
+        sendResult = conflicts.length ? await workspaceBusyFailure(request, conflicts, { launch: false })
+          : await continueChild(adapter, request);
         if (sendResult?.ok === true && request.observedSessionEffortId !== undefined)
           sendResult = { ...sendResult, json: { ...sendResult.json, observedEffortId: request.observedSessionEffortId } };
         if (request.workspaceRepairSourceHead != null && sendResult?.ok === false &&
@@ -32196,6 +32381,7 @@ export function createAcpChildTaskHost(options = {}) {
     startLinkedReplacement: (params) => trackOperation(() => startLinkedReplacement(params)),
     closeFailedTurn: (params) => trackOperation(() => closeFailedTurn(params)),
     trustedHostRoutes: () => trustedHostRouteOptions(),
+    trustedHostTurnActivity,
     list,
     // The panel's own read route. It is not the codex tool envelope, so its
     // timing page may hold more rows and the panel walks the journal in
