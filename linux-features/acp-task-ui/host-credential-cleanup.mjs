@@ -161,7 +161,9 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
     return await isGroupEmpty(record.transport.pid) === true;
   }
 
-  async function inspectTransportExit(sessionHome, { sessionId, connectionId, originalHome = false, expectedHomeIdentity } = {}) {
+  async function inspectTransportExit(sessionHome, {
+    sessionId, connectionId, originalHome = false, expectedHomeIdentity, requireExactBinding = false,
+  } = {}) {
     if (profile !== 'agy' || typeof sessionHome !== 'string' || path.dirname(sessionHome) !== homesRoot ||
         typeof sessionId !== 'string' || !sessionId || typeof connectionId !== 'string' || !connectionId) return false;
     try {
@@ -178,7 +180,7 @@ export function createCredentialCleanupObligations({ homesRoot, profile, runPare
       }
       // A legacy lease has no exact process identity. Its owning session can
       // use the kernel boot boundary while this home has no newer lease.
-      if (!originalHome || expectedHomeIdentity !== record.homeIdentity ||
+      if (requireExactBinding || !originalHome || expectedHomeIdentity !== record.homeIdentity ||
           (record.phase !== 'spawn-possible' && record.drainedBootId === undefined)) return false;
       const currentBoot = await readBootId();
       return validBootId(currentBoot) && currentBoot !== record.bootId;

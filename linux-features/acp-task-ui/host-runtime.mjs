@@ -620,6 +620,7 @@ async function grokCliCatalog() {
 }
 
 const ROUTES = Object.freeze([
+  "reconcileSession",
   "recordCouncilStartupReady", "eligibleAgents", "checkProjectlessAgent", "checkProjectlessAgentWithRefresh", "refreshAgentModels", "refreshAgentAuth", "setAgentAuthAutomatic", "readAgentAuthStatus", "trustedHostRoutes", "commitOwnerDirectSend", "send", "startGrantedChild", "sendGrantedFollowUp", "findNativeSessions", "branchNativeSession", "inspectLinkedReplacement", "startLinkedReplacement", "closeFailedTurn", "list", "read", "previewReply", "sessionSlashCommands", "cancel", "interruptTurn",
   "validateFolder", "prepareGrant", "grantCommit", "abortGrant", "revokeGrant", "readPlanAutoApproval", "setPlanAutoApproval", "disablePlanAutoApproval", "readAutopilotMode", "setAutopilotMode", "readModelWaitPreferences", "setModelWaitPreference", "readAutoCompactPreferences", "setAutoCompactPreference",
   "readTaskCouncil", "revokeTaskCouncil", "inspectWorkflowReadiness", "readContextOccupancy",
@@ -895,7 +896,7 @@ export async function createStoredAcpActivityReader({ featureDir = path.dirname(
     "createdAt", "messageTiming", "originTurnId", "turnIds", "continuity", "modelId", "effortId",
     "observedModelId", "observedEffortId", "currentEffortId", "effortCounts",
     "branch", "usageUsd", "usageSource", "usageObservedAt", "usageTokens", "usageSpeed", "progress", "lastActivity",
-    "historyHead", "hostMessages", "agentReplies"];
+    "historyHead", "hostMessages", "agentReplies", "cleanupReconciliation"];
   function savedChild(child, detail = false) {
     const permitted = detail ? fields.concat(["messages", "activity", "historyTruncated", "totalMessages", "totalActivity",
       "reconciliationReason", "durableOutput"]) : fields;

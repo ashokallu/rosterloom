@@ -33,6 +33,7 @@ test('AGY restart cleanup is bound to the dead transport and exact connection', 
   groupEmpty = true;
   assert.equal(await restarted.inspectTransportExit(home, { ...binding, connectionId: 'new-connection' }), false);
   assert.equal(await restarted.inspectTransportExit(home, binding), true);
+  assert.equal(await restarted.inspectTransportExit(home, { ...binding, requireExactBinding: true }), true);
   assert.equal((await restarted.recoverAll()).pending, 0);
   await assert.rejects(lstat(bridge), { code: 'ENOENT' });
   assert.equal(await restarted.inspectTransportExit(home, binding), true);
@@ -69,10 +70,12 @@ test('AGY crash cleanup retains an uncertain launch and removes its private copi
   assert.equal(await readFile(path.join(credentialDir, 'acp_token.json'), 'utf8'), 'fixture');
   boot = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
   assert.equal(await manager.inspectTransportExit(home, originalBinding), true);
+  assert.equal(await manager.inspectTransportExit(home, { ...originalBinding, requireExactBinding: true }), false);
   assert.equal(await manager.inspectTransportExit(home, { ...originalBinding, originalHome: false }), false);
   assert.equal(await manager.inspectTransportExit(home, { ...originalBinding, expectedHomeIdentity: '0:0' }), false);
   assert.equal((await manager.recoverAll()).pending, 0);
   assert.equal(await manager.inspectTransportExit(home, originalBinding), true);
+  assert.equal(await manager.inspectTransportExit(home, { ...originalBinding, requireExactBinding: true }), false);
   await assert.rejects(lstat(path.join(credentialDir, 'acp_token.json')), { code: 'ENOENT' });
   await assert.rejects(lstat(path.join(credentialDir, 'settings.json')), { code: 'ENOENT' });
   assert.equal(await readFile(path.join(credentialDir, 'transcript'), 'utf8'), 'retain');

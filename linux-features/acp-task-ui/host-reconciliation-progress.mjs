@@ -20,6 +20,10 @@ export const RECONCILIATION_PROGRESS = Object.freeze({
   HOST_DESCENDANTS_UNCONFIRMED: "Host process group stopped; descendants outside it remain unconfirmed",
 });
 
+export function isHistoricalCleanupStatus(status) {
+  return ['reconciliation-required', 'failed', 'cancelled', 'succeeded'].includes(status);
+}
+
 // The app restart closed an ACP connection the current turn never used. A row
 // in this state keeps a reconciliation stamp, not a session outcome in that
 // turn, so the stamp must not be read as a turn event. This also covers the

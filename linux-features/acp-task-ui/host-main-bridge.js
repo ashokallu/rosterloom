@@ -74,6 +74,7 @@ const ROUTES = Object.freeze({
   previewReply: `${ROUTE_PREFIX}-preview-reply`,
   sessionSlashCommands: `${ROUTE_PREFIX}-slash-commands`,
   cancel: `${ROUTE_PREFIX}-cancel`,
+  reconcileSession: `${ROUTE_PREFIX}-reconcile-session`,
   interruptTurn: `${ROUTE_PREFIX}-interrupt-turn`,
   readQueuedFollowUpText: `${ROUTE_PREFIX}-queued-follow-up-read`,
   editQueuedFollowUp: `${ROUTE_PREFIX}-queued-follow-up-edit`,
@@ -562,7 +563,7 @@ if(!acpChatEffective(origin.threadId)&&origin.tool==="acp_autopilot")throw Error
 if(router.supervised===true||typeof router.dispatchNative!=="function")throw Error("ACP native origin route unavailable");
 return router.dispatchNative(origin,args,witnesses);
 };
-return async function(action,params,owner){
+return async function(action,params,owner,webContents){
 if(!quitHookInstalled)return await refuse("the ACP Desktop quit hook is unavailable").route(action);
 if(quitDrain!==null)return await refuse("the ACP host is draining for Desktop shutdown").route(action);
 if(action==="readTaskAttentionAlerts"||action==="setTaskAttentionAlerts"){
@@ -657,6 +658,21 @@ if(action==="chooseFolder")return await chooseFolder(params);
 if(action==="projectCouncilPresence")return await projectCouncilPresence(params);
 if(action==="projectCouncilFavourite")return await projectCouncilFavourite(params,owner);
 var gateThread=params&&typeof params.conversationId==="string"&&/^[A-Za-z0-9:._-]{1,256}$/.test(params.conversationId)?params.conversationId:null;
+if(action==="reconcileSession"){
+var recoveryChildId=params?.childId,recoveryDisposition=params?.disposition;
+if(gateThread===null||(owner?.hostId!=null&&owner.hostId!=="local")||
+typeof recoveryChildId!=="string"||!/^[A-Za-z0-9_-]{1,128}$/.test(recoveryChildId)||
+!["recheck","abandon"].includes(recoveryDisposition))
+return{ok:false,error:"An exact local conversation, session and cleanup action are required"};
+var recoveryHead=params?.expectedHistoryHead;
+params={conversationId:gateThread,childId:recoveryChildId,disposition:recoveryDisposition};
+if(recoveryDisposition==="abandon"){
+if(!Number.isSafeInteger(recoveryHead?.seq)||recoveryHead.seq<1||
+typeof recoveryHead.hash!=="string"||!/^[a-f0-9]{64}$/.test(recoveryHead.hash))
+return{ok:false,code:"session_changed",error:"Refresh the session before confirming abandonment"};
+params.expectedHistoryHead={seq:recoveryHead.seq,hash:recoveryHead.hash};
+}
+}
 if(action==="codexProviderUsage"){
 var usageTurn=params?.sourceTurnId;
 if(gateThread===null||params?.sourceThreadId!==gateThread||params?.sourceHostId!=="local"||
@@ -698,7 +714,7 @@ orchestrationPolicy:{autoApprovePlans:false},councilWorkflow:{version:3,selectio
 mainMayExecute:true,executionMode:"main-executor",roleIntent:{mode:"unassigned",enabledRoles:[],mainRoles:[]},
 nextAction:acpStartupEnabled?"ACP is off for this chat. Continue ordinary authorized work; enable ACP in this chat before selecting agents.":"ACP is off app-wide. Continue ordinary authorized work; enable ACP app-wide before selecting agents."}}};
 }
-var existingRead=["codexGrant","codexGrantChanges","codexStartupStatus","codexCheckFailedTurns","codexList","codexRead","codexContextOccupancy","codexCancel","codexReadTransfer","read","readContextOccupancy","readQueuedFollowUpText","deleteQueuedFollowUp","list","cancel","interruptTurn","previewReply","sessionSlashCommands","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","inspectWorkflowReadiness"];
+var existingRead=["codexGrant","codexGrantChanges","codexStartupStatus","codexCheckFailedTurns","codexList","codexRead","codexContextOccupancy","codexCancel","codexReadTransfer","read","readContextOccupancy","readQueuedFollowUpText","deleteQueuedFollowUp","list","cancel","reconcileSession","interruptTurn","previewReply","sessionSlashCommands","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","inspectWorkflowReadiness"];
 if(action==="setAutopilotMode"&&params?.enabled===true)return{ok:false,error:"ACP is off; Autopilot is disabled"};
 if(pending===null||existingRead.indexOf(action)===-1)return{ok:false,error:"ACP is off; enable it before selecting or starting agents"};
 }
@@ -707,6 +723,24 @@ if(action===${JSON.stringify("projectCouncilPresence")})return await projectCoun
 var grantOperation=action==="prepareGrant"||action==="grantCommit";
 if(grantOperation)grantOperations++;
 try{
+if(action==="reconcileSession"&&params?.disposition==="abandon"){
+var electron=require("electron");
+function recoveryWindow(){
+if(!webContents||webContents.isDestroyed?.())return null;
+var parent=webContents.getOwnerBrowserWindow?.()??electron.BrowserWindow?.fromWebContents?.(webContents);
+return parent&&!parent.isDestroyed?.()?parent:null;
+}
+var parentWindow=recoveryWindow();
+if(!parentWindow||typeof electron.dialog?.showMessageBox!=="function")
+return{ok:false,error:"Desktop confirmation is unavailable"};
+var confirmation=await electron.dialog.showMessageBox(parentWindow,{
+type:"question",message:"Record this session as abandoned?",
+detail:"Session "+params.childId+" in conversation "+params.conversationId+". Cleanup, delivery and write effects may still be unconfirmed.",
+buttons:["Keep reviewing","Record abandonment"],defaultId:0,cancelId:0,noLink:true
+});
+if(confirmation?.response!==1)return{ok:false,code:"owner_declined",error:"Abandonment was dismissed"};
+if(recoveryWindow()!==parentWindow)return{ok:false,code:"session_changed",error:"The initiating Desktop window changed. Reopen the session and try again"};
+}
 var router=await load();
 if(router.supervised===true&&(action==="readAutopilotMode"||action==="setAutopilotMode"&&params?.enabled===true))
 return{ok:false,error:"ACP Autopilot is unavailable with the background session supervisor"};

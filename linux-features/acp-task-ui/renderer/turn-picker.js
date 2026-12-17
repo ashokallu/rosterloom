@@ -371,9 +371,7 @@ function acpTurnPickerFactory() {
       "@media (prefers-reduced-motion:reduce){[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-ledger\"]{transition:none}}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind]{display:grid;gap:6px;justify-items:start;box-sizing:border-box;min-width:0;margin:6px 0;padding:8px 12px;border:1.2px solid light-dark(#b4c0d0,rgb(255 255 255 / 30%));border-radius:12px;font-size:.75rem;line-height:1.4}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind][hidden]{display:none}" +
-      "[data-codex-acp-turn-picker] [data-acp-rebind][data-acp-rebind-entry]{display:inline-flex;margin:0;padding:0;border:0}" +
-      "[data-codex-acp-turn-picker] details > [data-acp-rebind-entry]{display:flex;justify-content:flex-end;margin:6px 10px}" +
-      "[data-codex-acp-turn-picker] [data-acp-rebind][data-acp-rebind-entry][hidden]{display:none}" +
+      "[data-codex-acp-turn-picker] :is([data-acp-access-group=checkout],[data-acp-ledger-section=checkout])>[data-acp-rebind]{margin:0;padding:0;border:0;background:transparent}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind-missing]{border-color:light-dark(#b45309,#fbbf24)}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind] :is(code,[data-acp-rebind-path],output,small){min-width:0;max-width:100%;margin:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind] label{display:grid;gap:4px;justify-self:stretch;font-weight:600}" +
@@ -971,12 +969,12 @@ function acpTurnPickerFactory() {
   // One folder control per exact model and effort. The folder is the agent's
   // workspace; access is read-only by default. A chosen folder is a draft that
   // Send turns into a grant, and the host verifies it again before any launch.
-  function renderAssignedFolder(state, key, agent, tupleKey, unavailableReason, render, signal, compact) {
+  function renderAssignedFolder(state, key, agent, tupleKey, unavailableReason, render, signal) {
     var box = el("fieldset");
     box.setAttribute("data-acp-assigned-folder", "");
     box.setAttribute("data-acp-assigned-folder-key", tupleKey);
     var hostSelected = state.trustedHostChoices && state.trustedHostChoices.has(tupleKey);
-    var heading = el("legend", compact ? "Existing workspace folder" : "Workspace folder");
+    var heading = el("legend", "Workspace folder");
     heading.appendChild(createHelpButton("the workspace folder", hostSelected
       ? "Choose an existing folder to control where the agent starts, like changing folders in a terminal. The agent keeps your desktop account’s permissions and can work with other host paths that account can access."
       : "Use this when the sandbox needs files from a folder you already have. Choose it with the folder picker. Access starts read-only. Select Read and write if the agent supports it and you want edits in that folder.",
@@ -987,7 +985,7 @@ function acpTurnPickerFactory() {
     // Folders are chosen with the native picker; there is no typed field.
     var input = { value: assigned ? assigned.path : "", disabled: state.submitting === true || !!unavailableReason,
       label: "Existing folder", agentLabel: agent.label, focusId: tupleKey + ":workspace-path" };
-    appendFolderLabel(box, input, "workspace", compact);
+    appendFolderLabel(box, input, "workspace");
     var hint = el("small", unavailableReason || (assigned
       ? (hostSelected ? "The agent starts in this folder with your account’s access."
         : "Choose whether the sandbox can edit this folder.")
@@ -1049,7 +1047,7 @@ function acpTurnPickerFactory() {
       });
       box.append(required, useDefault);
     } else {
-      if (!compact || unavailableReason || assigned || !state.projectRoot) box.appendChild(hint);
+      box.appendChild(hint);
     }
     return box;
   }
@@ -1058,12 +1056,10 @@ function acpTurnPickerFactory() {
   // leaves it untouched. A reply is dropped when its tuple or project changed
   // while the picker was open, so it cannot select a folder for another scope.
   // Subheading plus the chosen path as ordinary visible text, only once selected.
-  function appendFolderLabel(box, field, kind, compact) {
-    if (!compact) {
-      var heading = el("div", field.label);
-      heading.setAttribute("data-acp-folder-label", kind);
-      box.appendChild(heading);
-    }
+  function appendFolderLabel(box, field, kind) {
+    var heading = el("div", field.label);
+    heading.setAttribute("data-acp-folder-label", kind);
+    box.appendChild(heading);
     if (field.value) {
       var shown = el("span", field.value);
       shown.setAttribute("data-acp-selected-folder", kind);
@@ -1227,7 +1223,7 @@ function acpTurnPickerFactory() {
   // A folder inside the active project, chosen with the native picker. It is an
   // alternative to an external workspace and never a fallback: an outside,
   // dotted or stale pick is refused and keeps the previous selection.
-  function renderProjectFolder(state, key, agent, tupleKey, render, signal, compact) {
+  function renderProjectFolder(state, key, agent, tupleKey, render, signal) {
     if (!state.projectRoot) return null;
     state.folderValidations = state.folderValidations || new Map();
     var validationKey = "project:" + tupleKey, initial = state.folderValidations.get(validationKey);
@@ -1239,23 +1235,21 @@ function acpTurnPickerFactory() {
     box.setAttribute("data-acp-project-folder-key", tupleKey);
     box.setAttribute("data-acp-project-folder-mode", trusted ? "trusted" : "sandboxed");
     if (disabled || initial?.pending === true) box.setAttribute("data-acp-project-folder-disabled", "");
-    var legend = el("legend", compact ? "Project subfolder" : "Folder inside this project");
+    var legend = el("legend", "Folder inside this project");
     legend.appendChild(createHelpButton("project folder", trusted
       ? "Trusted full host starts the agent in the subfolder you choose, which makes it the working directory only. The process keeps the desktop account's access outside it, so this does not confine the agent. The folder must sit inside this project, and the choice is checked again at Send."
       : "The sandbox uses the subfolder you choose as its workspace and mounts only that folder, not the whole project. The folder must sit inside this project; a pick outside it is refused and keeps your previous choice. The choice is checked again at Send.",
       "project-folder-help-" + tupleKey, "How the project folder works"));
     box.appendChild(legend);
-    if (!compact) {
-      var subheading = el("div", "Project subfolder");
-      subheading.setAttribute("data-acp-folder-label", "project");
-      box.appendChild(subheading);
-    }
+    var subheading = el("div", "Project subfolder");
+    subheading.setAttribute("data-acp-folder-label", "project");
+    box.appendChild(subheading);
     if (entry) {
       var relShown = el("span", entry.rel);
       relShown.setAttribute("data-acp-selected-folder", "project");
       box.appendChild(relShown);
     }
-    if (entry && current && !compact) {
+    if (entry && current) {
       var selected = el("small", "Selected path " + entry.root.replace(/\/$/, "") + "/" + entry.rel);
       selected.setAttribute("data-acp-project-folder-path", "");
       box.appendChild(selected);
@@ -1267,7 +1261,7 @@ function acpTurnPickerFactory() {
           : "The sandbox uses this subfolder of the project as its workspace.");
     hint.setAttribute("data-acp-project-folder-hint", "");
     if (entry && !current) { hint.setAttribute("role", "alert"); hint.setAttribute("data-acp-severity", "warning"); }
-    if (!compact || entry) box.appendChild(hint);
+    box.appendChild(hint);
     if (disabled) {
       var locked = el("small", "Locked while this Send is in progress.");
       locked.setAttribute("data-acp-project-folder-disabled-reason", "");
@@ -1354,7 +1348,7 @@ function acpTurnPickerFactory() {
     box.appendChild(actions);
     return box;
   }
-  function renderOutputFolder(state, key, agent, tupleKey, unavailableReason, trustedHost, render, signal, compact) {
+  function renderOutputFolder(state, key, agent, tupleKey, unavailableReason, trustedHost, render, signal) {
     var box = el("fieldset");
     box.setAttribute("data-acp-output-folder", "");
     var heading = el("legend", "Separate report output");
@@ -1366,10 +1360,9 @@ function acpTurnPickerFactory() {
     var input = { value: state.outputFolders && state.outputFolders.get(tupleKey) || "",
       disabled: state.submitting === true || !!unavailableReason, label: "Parent folder · optional",
       agentLabel: agent.label, focusId: tupleKey + ":output-path" };
-    appendFolderLabel(box, input, "report", compact);
-    var hint = el("small", unavailableReason || (compact
-      ? "Reports written to /agent-output stay after the session ends."
-      : "Each session writes reports to its own subfolder at /agent-output. Reports stay after the session ends."));
+    appendFolderLabel(box, input, "report");
+    var hint = el("small", unavailableReason ||
+      "Each session writes reports to its own subfolder at /agent-output. Reports stay after the session ends.");
     hint.setAttribute("data-acp-output-hint", "");
     if (unavailableReason) hint.setAttribute("data-acp-folder-disabled-reason", "");
     if (trustedHost && input.value) hint.appendChild(document.createTextNode(
@@ -5114,7 +5107,10 @@ function acpTurnPickerFactory() {
   function openRebind(key) {
     var state = stateFor(key);
     if (state.rebind?.pending) return;
-    state.rebind = { step: "edit", from: state.projectRoot, value: "", message: "", tone: "neutral" };
+    // A flow opened from the missing-folder warning stays with that warning, so
+    // its result remains visible in either panel view.
+    state.rebind = { step: "edit", from: state.projectRoot, value: "", message: "", tone: "neutral",
+      recovery: checkoutMissing(state) };
     render(key, undefined, true); signal();
   }
   function closeRebind(key) {
@@ -5168,6 +5164,7 @@ function acpTurnPickerFactory() {
     var state = stateFor(key);
     // Another project change won while the host was working: leave it alone.
     if (state.projectRoot !== from && state.projectRoot !== to) { state.rebind = null; render(key, undefined, true); return; }
+    var recovery = state.rebind?.recovery === true;
     var earlier = reboundCheckouts.get(key), stale = new Set(earlier ? earlier.from : []);
     stale.add(from); stale.delete(to);
     reboundCheckouts.set(key, { from: stale, to: to });
@@ -5179,7 +5176,7 @@ function acpTurnPickerFactory() {
     forgetCheckoutAccess(state);
     state.projectContextPending = false; state.checkoutMissingRoot = null;
     state.note = ""; state.noteTone = "neutral"; state.noteDiagnostic = null;
-    state.rebind = { done: true, tone: "success", message: "Checkout rebound to " + to +
+    state.rebind = { done: true, recovery: recovery, tone: "success", message: "Checkout rebound to " + to +
       ". Your draft was not changed or sent. Review council and access choices, then Send." };
     var host = bridge();
     if (typeof host?.setAgentProjectRoot === "function") host.setAgentProjectRoot(to);
@@ -5225,9 +5222,9 @@ function acpTurnPickerFactory() {
       }, function () {});
     }).catch(function () { failed("this chat could not be refreshed. Reopen it before sending."); });
   }
-  // Quiet entry while the council is open; always shown for a missing folder or a
-  // rebind in progress.
-  function rebindPanel(key, state, councilOpen) {
+  // Lives in the Advanced-only checkout section; a missing folder and its
+  // recovery stay above the panel in every view.
+  function rebindPanel(key, state) {
     var flow = state.rebind, missing = checkoutMissing(state);
     if (typeof key !== "string" || !flow && !rebindEligible(state)) return null;
     var box = el("div");
@@ -5263,7 +5260,6 @@ function acpTurnPickerFactory() {
       box.appendChild(el("small", "If it was renamed or moved, rebind this chat to the new folder. Your draft stays."));
     }
     if (!flow) {
-      if (!missing) { box.setAttribute("data-acp-rebind-entry", ""); box.hidden = !councilOpen; }
       var open = button("Rebind checkout", "open", function () { openRebind(key); });
       box.appendChild(open);
       explainCouncilControl(box, "Update the local checkout folder for this chat after it was moved or renamed. Your draft stays in this chat.", open);
@@ -5287,7 +5283,7 @@ function acpTurnPickerFactory() {
         if (event.key !== "Enter" && event.key !== "Escape") return;
         // This field sits inside the composer: Enter must never send.
         event.preventDefault?.(); event.stopPropagation?.();
-        var owner = box.parentNode;
+        var owner = Array.from(state.nodes).find(function (node) { return node.contains(box); }) || box.parentNode;
         if (event.key === "Enter") reviewRebind(key); else closeRebind(key);
         focusRebindControl(owner, event.key === "Escape" ? "rebind:open" : flow.step === "confirm" ? "rebind:confirm" : "rebind:checkout-path");
       });
@@ -6265,9 +6261,8 @@ function acpTurnPickerFactory() {
       card.fields.setAttribute("data-acp-model-common-options", "");
       card.settings.appendChild(card.fields);
     }
-    var routeFields = el("div");
-    routeFields.setAttribute("data-acp-config", "");
-    routeFields.setAttribute("data-acp-workspace-route-settings", "");
+    var routeFields = grouped ? el("div") : card.fields;
+    if (grouped) routeFields.setAttribute("data-acp-config", "");
     return {
       block: card.block, firstInCard: firstInCard, actions: display.hasEffort ? workspaceSummary : card.actions,
       card: card, body: card.settings, fields: card.fields, routeFields: routeFields, summary: card.summary,
@@ -8694,7 +8689,7 @@ function acpTurnPickerFactory() {
       layoutSwitchCss());
     var isChat = typeof key === "string";
     var offState = stateFor(key);
-    var offRebind = checkoutMissing(offState) || offState.rebind ? rebindPanel(key, offState, false) : null;
+    var offRebind = checkoutMissing(offState) || offState.rebind ? rebindPanel(key, offState) : null;
     var row = el("div");
     row.setAttribute("data-acp-startup-off", "");
     row.setAttribute("role", "group");
@@ -8803,8 +8798,6 @@ function acpTurnPickerFactory() {
     if (!value) state.collapsedAgentRosters?.delete(node);
     if (state.openByNode) state.openByNode.set(node, value);
     if (!workbenchCopy) state.councilOpen = value;
-    var rebindEntry = node.querySelector?.("[data-acp-rebind-entry]");
-    if (rebindEntry) rebindEntry.hidden = !value;
     scheduleProjectConfigRefresh();
     var listener = state.openListeners && state.openListeners.get(node);
     if (typeof listener === "function") { try { listener(value); } catch (err) { } }
@@ -8813,6 +8806,7 @@ function acpTurnPickerFactory() {
     return "[data-acp-hide-composer-strip] [data-codex-acp-turn-picker]:not([data-codex-acp-workbench]) :is([data-acp-ledger-collapsed-bar] [data-acp-ledger-chip],details:not([open])>summary [data-acp-picker-summary-pills]){display:none}" +
       "[data-codex-acp-turn-picker] [data-acp-composer-stats]{display:flex;flex-wrap:wrap;gap:8px 16px;min-width:0;margin:0;padding:0;border:0}" +
       "[data-codex-acp-turn-picker][data-acp-layout=classic] [data-acp-composer-stats]{margin-block:12px;padding:12px 14px;border:1px solid var(--acp-overview-border);border-radius:10px}" +
+      "[data-codex-acp-turn-picker]:not([data-codex-acp-workbench])[data-acp-layout=classic]>details>[data-acp-provider-usage]{margin-block-start:14px}" +
       "[data-codex-acp-turn-picker] [data-acp-composer-stats] legend{font-size:13px;font-weight:650;padding-inline:4px}" +
       "[data-codex-acp-turn-picker] [data-acp-composer-stats] label{display:inline-flex;align-items:center;gap:7px;cursor:pointer}" +
       "[data-codex-acp-turn-picker][data-acp-layout=classic]>[data-acp-classic-action-bar]{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 8px;padding:8px 12px;border:1.2px solid var(--acp-overview-border);border-bottom:1px solid color-mix(in srgb,var(--acp-overview-border) 75%,transparent);border-radius:12px 12px 0 0;background:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas));box-sizing:border-box;min-width:0;max-width:100%}" +
@@ -9272,7 +9266,6 @@ function acpTurnPickerFactory() {
     headActions.setAttribute("aria-label", "ACP panel header actions");
     headActions.appendChild(createNewLayoutBackControls(node, false));
     if (tasksButton) headActions.appendChild(tasksButton);
-    if (ctx.rebindEntry) headActions.appendChild(ctx.rebindEntry);
     if (ctx.workbenchAction && !ctx.workbenchCopy) {
       ctx.workbenchAction.style.marginLeft = "";
       ctx.workbenchAction.style.display = "";
@@ -9575,6 +9568,12 @@ function acpTurnPickerFactory() {
       viewParent.appendChild(viewSection);
       registerJump("view", "View", viewSection, false);
     }
+    if (ctx.checkoutElement) {
+      var checkoutSection = makeOverviewSection("checkout", "Checkout folder", ctx.checkoutElement);
+      checkoutSection.setAttribute("data-acp-advanced-view", "");
+      scrollBody.appendChild(checkoutSection);
+      registerJump("checkout", "Checkout folder", checkoutSection, true);
+    }
     // 2. Council roles
     var rolesCountChip = (function () {
       var ch = el("span", ctx.enabledRolesCount + " enabled");
@@ -9826,7 +9825,7 @@ function acpTurnPickerFactory() {
         { label: "ACP readiness", ids: ["availability", "status"] },
         { label: "Agents", ids: ["agents", "usage-limits"] },
         { label: "Council", ids: ["overview", "roles", "access", "grant-diff", "shortcuts"] },
-        { label: "Settings & help", ids: ["automation", "composer-stats", "errors", "help", "view"] },
+        { label: "Settings & help", ids: ["automation", "composer-stats", "errors", "help", "view", "checkout"] },
       ].forEach(function (group) {
         var groupNode = el("div");
         groupNode.setAttribute("data-acp-ledger-jump-group", "");
@@ -10179,7 +10178,7 @@ function acpTurnPickerFactory() {
       "@container (min-width:621px){[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child ol{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}}" +
       "@container (max-width:620px){[data-codex-acp-turn-picker] [data-acp-role-detail-list]{grid-template-columns:minmax(0,1fr)}}" +
       "[data-codex-acp-turn-picker] [data-acp-access-preview]{display:grid;gap:10px;margin:12px 2px 10px;font-size:.75rem;line-height:1.5;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-access-group=panel-view]>legend,[data-codex-acp-turn-picker] [data-acp-access-group=availability]>legend{font-size:.75rem;line-height:1.3}" +
+      "[data-codex-acp-turn-picker] [data-acp-access-group=checkout]>legend,[data-codex-acp-turn-picker] [data-acp-access-group=panel-view]>legend,[data-codex-acp-turn-picker] [data-acp-access-group=availability]>legend{font-size:.75rem;line-height:1.3}" +
       "[data-codex-acp-turn-picker] [data-acp-access-group=panel-view] [data-acp-view-controls] button,[data-codex-acp-turn-picker] [data-acp-access-group=availability] [data-acp-startup-switch]{font-size:.75rem;line-height:1.3;min-height:30px}" +
       "[data-codex-acp-turn-picker] [data-acp-access-group]{min-width:0;margin:0;padding:12px 14px;border:var(--acp-section-outline);border-radius:12px;background:var(--acp-overview-bg)}" +
       "[data-codex-acp-turn-picker] [data-acp-access-group] legend{font-weight:700}" +
@@ -10227,6 +10226,8 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-workspace-option-with-help]{position:relative;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-option-with-help] [data-acp-workspace-option-title]{padding-inline-end:6rem;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-option-with-help] > [data-acp-council-hint]{position:absolute;inset-block-start:12px;inset-inline-end:12px}" +
+      "@container (max-width:520px){[data-codex-acp-turn-picker] [data-acp-workspace-option-with-help] [data-acp-workspace-option-title]{padding-inline-end:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-workspace-option-with-help] > [data-acp-council-hint]{position:static;display:block;margin:4px 0 0}}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-assigned-folder][data-acp-workspace-folder-active],[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-assigned-folder]:focus-within{border-color:light-dark(#1764ac,#65b5ff)}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] [data-acp-folder-disabled-reason]{display:block;margin-top:8px;padding:7px 9px;border-radius:5px;background:light-dark(#eff6ff,#202936);color:light-dark(#1e40af,#b9d9ff);overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-sandbox-options] :is([data-acp-assigned-folder],[data-acp-output-folder]) input:disabled{opacity:.55;cursor:not-allowed}" +
@@ -10244,7 +10245,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-mode-workspace]{--acp-workspace-accent:var(--acp-accent);display:grid;gap:8px;margin:4px 0 0;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-workspace=trusted-full-host]{--acp-workspace-accent:var(--acp-status-warning)}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-workspace-title]{margin:0;font-size:.8rem;font-weight:650;color:var(--acp-workspace-accent)}" +
-      "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-writer-target]{min-width:0;margin:0;padding:0;border:0;background:transparent}" +
+      "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-writer-target]{min-width:0;margin:0;padding:10px 12px;border:var(--acp-settings-outline);border-radius:9px;background:transparent}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-writer-target][hidden]{display:none}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-workspace-accordion],[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-workspace-accordion]+[data-acp-workspace-accordion]{margin:0;padding:10px 12px;border:1px solid var(--acp-agent-card-border,var(--acp-border));border-radius:9px}" +
       "[data-codex-acp-turn-picker] [data-acp-mode-workspace]>[data-acp-workspace-accordion] [data-acp-workspace-body]>[data-acp-sandbox-options]{margin:0;padding:0;border:0;background:transparent}" +
@@ -10293,22 +10294,6 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-quota-track]::before{content:'';display:block;height:100%;width:var(--acp-quota-remaining);border-radius:inherit;background:var(--acp-quota-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-project-folder][data-acp-project-folder-mode]{--acp-folder-accent:var(--acp-accent);border-inline-start:3px solid var(--acp-folder-accent)}" +
       "[data-codex-acp-turn-picker] [data-acp-workspace-body] [data-acp-sandbox-options] > [data-acp-project-folder][data-acp-project-folder-mode=trusted]{--acp-folder-accent:var(--acp-status-warning)}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-shared-checkout]{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;min-width:0;color:var(--acp-muted);font-size:.73rem}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-shared-checkout]>span{min-width:0;max-width:100%;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection]{display:grid;gap:6px;min-width:0;padding:7px 9px;border:1px solid var(--acp-border);border-radius:8px;background:var(--acp-surface)}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection][data-acp-workspace-selected=true]{border-color:var(--acp-workspace-accent);background:color-mix(in srgb,var(--acp-workspace-accent) 6%,var(--acp-surface))}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection]:has(label[data-acp-workspace-option] input:focus-visible){outline:2px solid var(--acp-workspace-accent);outline-offset:2px}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-option-header]{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px 9px;min-width:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-mode-workspace] [data-acp-file-edits] [data-acp-workspace-subsection] label[data-acp-workspace-option]{flex:1 1 13rem;min-width:0;margin:0;padding:0;border:0;background:transparent}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-option-actions]{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-option-actions]:empty{display:none}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-option-override]{color:var(--acp-muted);overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection] [data-acp-workspace-accordion]{margin:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection] [data-acp-workspace-body]>[data-acp-sandbox-options]{grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:8px 14px;margin:0;padding:4px 0 0;border:0;background:transparent}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection] [data-acp-workspace-body] [data-acp-sandbox-options] fieldset{min-width:0;margin:0;padding:4px 0 0;border:0;border-radius:0;background:transparent}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection] [data-acp-workspace-body] [data-acp-sandbox-options]>[data-acp-project-folder][data-acp-project-folder-mode]{border-inline-start:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection] [data-acp-sandbox-options] legend{padding:0;color:inherit}" +
-      "[data-codex-acp-turn-picker] [data-acp-workspace-subsection] :is([data-acp-writer-target-hint],[data-acp-workspace-extras],[data-acp-workspace-route-settings]){grid-column:1/-1}" +
       "[data-codex-acp-turn-picker] [data-acp-project-folder] legend{color:var(--acp-folder-accent,var(--acp-accent))}" +
       "[data-codex-acp-turn-picker] [data-acp-project-folder] small[data-acp-project-folder-hint]:not([data-acp-severity]){color:var(--acp-folder-accent,var(--acp-accent))}" +
       "[data-codex-acp-turn-picker] [data-acp-project-folder] [data-acp-council-hint]{color:var(--acp-folder-accent,var(--acp-accent));font-weight:600}" +
@@ -13896,8 +13881,9 @@ function acpTurnPickerFactory() {
           if (modeView?.box) tupleBody.appendChild(modeView.box);
           if (agent.kind === "deepseek" && renderedChoice?.firstInCard && optId(writeTuple.modelId) && optId(writeTuple.effortId))
             tupleBody.appendChild(renderDeepSeekTeamwork(state, key, agent, rawTupleKey, writeIndex + 1));
-          // A checked mode owns one workspace section. The option map connects
-          // each choice row's settings to its own checkbox within that mode.
+          // A checked mode owns one workspace section. Its target chooser sits
+          // directly in it, and each target's settings follow as siblings. A
+          // choice with no mode yet keeps one self-contained fieldset.
           var modeSection = null;
           if (modeView && modeView.card) {
             var sections = renderedChoice.card.workspaceSections ||
@@ -13911,7 +13897,6 @@ function acpTurnPickerFactory() {
               sectionTitle.setAttribute("data-acp-mode-workspace-title", "");
               modeSection.setAttribute("aria-labelledby", sectionTitle.id);
               modeSection.appendChild(sectionTitle);
-              modeSection.workspaceOptions = new Map();
               sections.set(accessMode, modeSection);
               modeView.card.appendChild(modeSection);
             }
@@ -13953,8 +13938,7 @@ function acpTurnPickerFactory() {
             var oppositeOffer = renderAccessOffer(state, key, agent, writeTuple, writeIndex, renderedChoice.ariaLabel);
             if (oppositeOffer) renderedChoice.workspaceSummary.appendChild(oppositeOffer);
           }
-          var optionsByTarget = modeSection && (state.projectRoot ? modeSection.workspaceOptions : new Map());
-          var editBox = el(modeSection ? "div" : "fieldset");
+          var editBox = el("fieldset");
           editBox.setAttribute("data-acp-file-edits", "");
           editBox.setAttribute("data-acp-writer-target", "");
           editBox.setAttribute("data-acp-writer-target-key", writeKey);
@@ -13966,27 +13950,18 @@ function acpTurnPickerFactory() {
           // ids must survive removing the target that happened to come first.
           var chooserKey = modeSection && state.projectRoot
             ? JSON.stringify([agent.kind, writeTuple.modelId, writeTuple.effortId, accessMode]) : writeKey;
-          var workspaceLegend = modeSection ? modeSection.children[0]
-            : el("legend", trustedRun ? "Working folder and edit target" : "Workspace access");
+          var workspaceLegend = el("legend", trustedRun ? "Working folder and edit target" : "Workspace access");
           if (trustedRun && state.projectRoot) {
-            if (!modeSection || group.firstInMode) {
-              workspaceLegend.appendChild(createHelpButton("the working folder and edit target",
-                "The agent session starts in the selected folder, just like changing to it in a terminal before launching the agent. The current-checkout edit option starts in the same project folder and records it as the ACP edit target. The isolated worktree option starts in a separate Git worktree. All choices use your desktop account’s file permissions.",
-                "workspace-project-help-" + chooserKey));
-            }
+            workspaceLegend.appendChild(createHelpButton("the working folder and edit target",
+              "The agent session starts in the selected folder, just like changing to it in a terminal before launching the agent. The current-checkout edit option starts in the same project folder and records it as the ACP edit target. The isolated worktree option starts in a separate Git worktree. All choices use your desktop account’s file permissions.",
+              "workspace-project-help-" + chooserKey));
           }
-          if (!modeSection) editBox.appendChild(workspaceLegend);
-          else if (state.projectRoot && group.firstInMode) {
-            var sharedCheckout = el("div");
-            sharedCheckout.setAttribute("data-acp-workspace-shared-checkout", "");
-            appendProjectCheckoutDetails(sharedCheckout, state, "Project branch", "workspace-checkout-" + chooserKey);
-            editBox.appendChild(sharedCheckout);
-          }
+          editBox.appendChild(workspaceLegend);
           var checkoutCapable = !!(agent.capabilities && agent.capabilities.nativeCurrentBranch);
           var accessOptions = trustedRun
             ? (state.projectRoot
               ? [["read-only", "Project folder as working directory",
-                  "The agent starts in the project folder and keeps your desktop account’s file permissions.",
+                  "The agent starts in " + state.projectRoot + ". Trusted full host still lets the agent edit files your account can write.",
                   "Use this when you want commands and relative paths to start in the project folder. Choose Request edits in the current checkout when you want ACP to record that checkout as the edit target. Both choices use your desktop account’s permissions."],
                 ["isolated-worktree", "Request edits in an isolated worktree", "Start in a separate worktree.",
                   "Use this for project changes you want to review before bringing them into your checkout. ACP prepares a separate Git worktree and starts the agent there. The process retains your desktop account’s permissions."],
@@ -14079,7 +14054,7 @@ function acpTurnPickerFactory() {
             var desc = el("small", option[2]);
             desc.setAttribute("data-acp-workspace-option-desc", "");
             label.appendChild(desc);
-            if (!modeSection && state.projectRoot && value !== "existing-folder") {
+            if (state.projectRoot && value !== "existing-folder") {
               var checkoutMeta = el("span");
               checkoutMeta.setAttribute("data-acp-checkout-meta", "");
               // A sandboxed read-only mount shows files from this source checkout, so it
@@ -14090,29 +14065,14 @@ function acpTurnPickerFactory() {
               appendProjectCheckoutDetails(checkoutMeta, state, checkoutBranchLabel);
               label.appendChild(checkoutMeta);
             }
-            if (modeSection) {
-              var section = el("section");
-              section.setAttribute("data-acp-workspace-subsection", value);
-              section.setAttribute("data-acp-workspace-selected", String(check.checked));
-              var optionHeader = el("div");
-              optionHeader.setAttribute("data-acp-workspace-option-header", "");
-              var optionActions = el("div");
-              optionActions.setAttribute("data-acp-workspace-option-actions", "");
-              if (option[3])
-                optionActions.appendChild(createHelpButton(option[1], option[3], "workspace-choice-help-" + chooserKey + "-" + value));
-              optionHeader.append(label, optionActions);
-              section.appendChild(optionHeader);
-              if (control?.replacement) section.appendChild(control.replacement);
-              optionsByTarget.set(value, { section: section, actions: optionActions, label: option[1] });
-              editBox.appendChild(section);
-            } else if (option[3]) {
+            if (option[3]) {
               var optionRow = el("div");
               optionRow.setAttribute("data-acp-workspace-option-with-help", "");
               optionRow.appendChild(label);
               optionRow.appendChild(createHelpButton(option[1], option[3], "workspace-choice-help-" + chooserKey + "-" + value));
               editBox.appendChild(optionRow);
             } else editBox.appendChild(label);
-            if (!modeSection && control?.replacement) editBox.appendChild(control.replacement);
+            if (control?.replacement) editBox.appendChild(control.replacement);
           });
           if (!state.projectRoot)
             editBox.appendChild(el("small", "Isolated worktree and current checkout require a project chat."));
@@ -14128,25 +14088,20 @@ function acpTurnPickerFactory() {
           if (accessHint.textContent) (writesOn ? sandboxBox : editBox).appendChild(accessHint);
           // Later targets of a project mode have no options of their own.
           if (group.firstInMode || !state.projectRoot)
-            (modeSection || sandboxBox).appendChild(editBox);
-          var selectedTarget = pickingExistingFolder ? "existing-folder" : choiceTargetMode(state, agent.kind, writeTuple, accessMode);
-          var compactTarget = !editBox.hidden && optionsByTarget?.get(selectedTarget);
-          var compactWorkspace = !!compactTarget;
+            (modeSection && group.firstInMode ? modeSection : sandboxBox).appendChild(editBox);
           var workspaceDisabledReason = state.projectRoot || pickingExistingFolder ? null
             : trustedRun ? "Select Existing folder to choose your own starting directory."
               : writesOn ? "Desktop prepares this workspace. Select Work in an existing folder to use your own."
                 : "Review or discuss uses the sandbox’s default workspace. Select Work in an existing folder to choose one.";
-          if (!compactWorkspace || !workspaceDisabledReason || assignedWriteFolder)
-            sandboxBox.appendChild(renderAssignedFolder(state, key, agent, writeKey, workspaceDisabledReason, render, signal, compactWorkspace));
-          var projectFolderBox = renderProjectFolder(state, key, agent, writeKey, render, signal, compactWorkspace);
+          sandboxBox.appendChild(renderAssignedFolder(state, key, agent, writeKey, workspaceDisabledReason, render, signal));
+          var projectFolderBox = renderProjectFolder(state, key, agent, writeKey, render, signal);
           if (projectFolderBox) sandboxBox.appendChild(projectFolderBox);
           var reportDisabledReason = separateOutputAvailable ? null
             : trustedRun || trustedUnavailable ? "This field supplies a sandbox mount. In Trusted full host, give the agent an absolute report destination your desktop account can write."
               : state.projectRoot ? "Use the read-only project checkout or an isolated worktree with the default workspace to enable a separate report folder."
                 : pickingExistingFolder ? "This option uses the existing folder as the workspace. Select Create files in a private workspace to enable a separate report folder."
                   : "Review or discuss leaves report output off. Select Create files in a private workspace to enable it.";
-          if (!compactWorkspace || separateOutputAvailable || savedOutputPath)
-            sandboxBox.appendChild(renderOutputFolder(state, key, agent, writeKey, reportDisabledReason, trustedRun || trustedUnavailable, render, signal, compactWorkspace));
+          sandboxBox.appendChild(renderOutputFolder(state, key, agent, writeKey, reportDisabledReason, trustedRun || trustedUnavailable, render, signal));
           var extras = el("details");
           extras.setAttribute("data-acp-workspace-extras", "");
           extras.appendChild(el("summary", "Tool settings"));
@@ -14212,9 +14167,10 @@ function acpTurnPickerFactory() {
                 : "The sandbox enforces this workspace choice. Git metadata stays read-only.");
           if (!trustedRun && !trustedUnavailable) workspacePlanHint.setAttribute("data-acp-workspace-plan-hint", "");
           nextSend.appendChild(workspacePlanHint);
-          if (!compactWorkspace) sandboxBox.appendChild(nextSend);
-          var disclosure = state.workspaceDetails?.get(writeKey);
-          var workspaceExpanded = compactWorkspace ? disclosure !== false : disclosure === true;
+          sandboxBox.appendChild(nextSend);
+          // Nest Workspace and writes inside the selected Sandboxed or Trusted
+          // full host option as a keyboard-accessible, collapsed-by-default accordion.
+          var workspaceExpanded = state.workspaceDetails && state.workspaceDetails.get(writeKey) === true;
           var workspaceBodyId = pickerDisclosureId("codex-acp-workspace-body", ++accessDetailSerial);
           var workspaceAccordion = el("div");
           workspaceAccordion.setAttribute("data-acp-workspace-accordion", "");
@@ -14223,82 +14179,78 @@ function acpTurnPickerFactory() {
           workspaceAccordion.setAttribute("data-acp-expanded", String(workspaceExpanded));
           var workspaceHeader = el("div");
           workspaceHeader.setAttribute("data-acp-workspace-header", "");
-          var workspaceToggle = el("button", compactWorkspace
-            ? (workspaceExpanded ? "Hide settings" : "Show settings")
-            : (workspaceExpanded ? "Hide workspace and writes" : "Show workspace and writes"));
+          var workspaceToggle = el("button", workspaceExpanded ? "Hide workspace and writes" : "Show workspace and writes");
           workspaceToggle.type = "button";
           workspaceToggle.setAttribute("data-acp-workspace-toggle", writeKey);
           workspaceToggle.setAttribute("data-acp-focus", "workspace-toggle-" + writeKey);
           workspaceToggle.setAttribute("aria-expanded", String(workspaceExpanded));
           workspaceToggle.setAttribute("aria-controls", workspaceBodyId);
           var workspaceToggleLabel = (workspaceExpanded ? "Hide " : "Show ") + "Workspace and writes for " + writeTuple.modelId + " / " + writeTuple.effortId;
-          workspaceToggle.addEventListener("click", (function (tupleKey) { return function (event) {
-            var current = event.currentTarget.getAttribute("aria-expanded") === "true";
+          workspaceToggle.addEventListener("click", (function (tupleKey) { return function () {
+            var current = state.workspaceDetails && state.workspaceDetails.get(tupleKey) === true;
             if (!state.workspaceDetails) state.workspaceDetails = new Map();
             state.workspaceDetails.set(tupleKey, !current);
             if (!current) checkProjectBranch(key, true);
             render(key, null, true); signal();
           }; })(writeKey));
           var groupedRows = !!modeView && rows.length > 1;
-          if (groupedRows || modeSection && selectedTarget) {
+          var selectedTarget = modeSection && (pickingExistingFolder ? "existing-folder" :
+            choiceTargetMode(state, agent.kind, writeTuple, accessMode));
+          var namedTarget = pickingExistingFolder ? "existing-folder" : selectedTarget;
+          var targetOption = namedTarget && accessOptions.find(function (option) { return option[0] === namedTarget; });
+          if (pickingExistingFolder && accessMode === null && targetOption)
+            workspaceAccordion.setAttribute("role", "group");
+          if (groupedRows || selectedTarget) {
             var scopedFolder = projectScopeLine(state, writeKey);
             var workspaceFolderSuffix = assignedWriteFolder ? " · " + assignedWriteFolder.path
               : scopedFolder ? " · " + scopedFolder.rel : "";
             var workspaceName = workspaceSummary.label + workspaceFolderSuffix;
-            var accessibleWorkspaceName = compactWorkspace
-              ? compactTarget.label + workspaceFolderSuffix : workspaceName;
-            if (!compactWorkspace) {
-              var targetLabel = el("h5", workspaceName);
-              targetLabel.setAttribute("data-acp-workspace-title", "");
-              workspaceHeader.appendChild(targetLabel);
-            } else if (!workspaceExpanded && (assignedWriteFolder || scopedFolder)) {
-              var folderOverride = el("small", "Folder: " + (assignedWriteFolder?.path || scopedFolder.rel));
-              folderOverride.setAttribute("data-acp-workspace-option-override", "");
-              compactTarget.section.appendChild(folderOverride);
-            }
-            var workspaceLabel = (isTrusted ? "Trusted full host" : "Sandboxed") + " · " + accessibleWorkspaceName;
+            // Accessible names use the target's own title, which stays distinct
+            // while the summary still reads pending or unavailable.
+            var accessibleWorkspaceName = (targetOption ? targetOption[1] : workspaceSummary.label) + workspaceFolderSuffix;
+            var targetLabel = el("h5", workspaceName);
+            targetLabel.setAttribute("data-acp-workspace-title", "");
+            workspaceHeader.appendChild(targetLabel);
+            var workspaceLabel = accessMode === null ? accessibleWorkspaceName :
+              (isTrusted ? "Trusted full host" : "Sandboxed") + " · " + accessibleWorkspaceName;
             workspaceAccordion.setAttribute("role", "group");
             workspaceAccordion.setAttribute("aria-label", workspaceLabel);
             if (groupedRows) {
               workspaceToggleLabel = workspaceToggle.textContent + " · " + workspaceLabel;
               renderedChoice.routeFields.setAttribute("role", "group");
               renderedChoice.routeFields.setAttribute("aria-label", workspaceLabel);
-            } else if (compactWorkspace) {
+            } else {
               workspaceToggleLabel += " · " + accessibleWorkspaceName;
             }
+          } else if (targetOption) {
+            // The folder can be selected before there is a model effort or
+            // an access mode. Name that choice without adding a mode heading.
+            var existingFolderName = targetOption[1] + (assignedWriteFolder ? " · " + assignedWriteFolder.path : "");
+            workspaceAccordion.setAttribute("aria-label", existingFolderName);
+            workspaceToggleLabel += " · " + existingFolderName;
           }
           workspaceToggle.setAttribute("aria-label", workspaceToggleLabel);
-          if (compactWorkspace) compactTarget.actions.appendChild(workspaceToggle);
-          else {
-            workspaceHeader.appendChild(workspaceToggle);
-            workspaceAccordion.appendChild(workspaceHeader);
-          }
+          workspaceHeader.appendChild(workspaceToggle);
+          workspaceAccordion.appendChild(workspaceHeader);
           if (modeView && rows.length > 1) {
             if (trustedUnavailable) {
               var unavailable = el("small", "Trusted full host is unavailable for this workspace. Send is held.");
               unavailable.setAttribute("data-acp-severity", "error");
               workspaceAccordion.appendChild(unavailable);
             }
+            if (renderedChoice.routeFields.children.length) workspaceAccordion.appendChild(renderedChoice.routeFields);
           }
           var workspaceBody = el("div");
           workspaceBody.id = workspaceBodyId;
           workspaceBody.hidden = !workspaceExpanded;
           workspaceBody.setAttribute("data-acp-workspace-body", "");
-          if (renderedChoice?.routeFields.children.length) {
-            if (compactWorkspace) sandboxBox.appendChild(renderedChoice.routeFields);
-            else if (modeSection && selectedTarget && rows.length > 1)
-              workspaceAccordion.appendChild(renderedChoice.routeFields);
-            else if (!modeSection || selectedTarget) renderedChoice.fields.appendChild(renderedChoice.routeFields);
-          }
           workspaceBody.appendChild(sandboxBox);
           workspaceAccordion.appendChild(workspaceBody);
           // Collapsing access details must leave workspace controls reachable.
           // A lone unselected model may still configure its folder before
           // choosing a mode; in a mixed group each selected mode owns its own
           // scoped workspace accordion.
-          if (compactWorkspace) compactTarget.section.appendChild(workspaceAccordion);
-          else if (modeSection && editBox.hidden && selectedTarget ||
-              !modeSection && (accessMode !== null || rows.length === 1 && rows[0].mode === null))
+          if (accessMode !== null || rows.length === 1 && rows[0].mode === null)
             (modeSection || tupleBody).appendChild(workspaceAccordion);
           if (!writable) tupleBody.appendChild(el("small", state.projectContextPending ? "Waiting for project details before enabling writes." :
             checkingAgent ? "Write capability is being checked." :
@@ -14484,8 +14436,12 @@ function acpTurnPickerFactory() {
     // right; expanded header already has it inside summary.
     var searchRoot = node;
     var scroller = null;
-    var rebind = rebindPanel(key, state, details.open);
-    var rebindEntry = rebind?.hasAttribute("data-acp-rebind-entry") ? rebind : null;
+    var rebind = rebindPanel(key, state);
+    var checkoutBox = null;
+    if (rebind && !rebind.hasAttribute("data-acp-rebind-missing") && !state.rebind?.recovery) {
+      checkoutBox = rebind;
+      rebind = null;
+    }
     if (layout === "ledger") {
       var grantedListWrites = accessState === "active" && granted && Array.isArray(granted.agents)
         ? granted.agents.filter(function (agent) { return agent.targetMode === "isolated-worktree" || agent.targetMode === "current-branch"; }).length
@@ -14544,7 +14500,7 @@ function acpTurnPickerFactory() {
         autopilotOn: state.autopilot.enabled === true,
         workbenchAction: workbenchAction,
         workbenchCopy: workbenchCopy,
-        rebindEntry: rebindEntry,
+        checkoutElement: checkoutBox,
         panelViewElement: ledgerPanelViewHost,
         composerStatsElement: ledgerComposerStatsHost,
         nextHelp: nextHelpNode,
@@ -14594,13 +14550,16 @@ function acpTurnPickerFactory() {
         diffGroup: diffGroup,
         startupGroup: startupGroup
       });
-      node.replaceChildren.apply(node, [style, rebind?.parentNode ? null : rebind, ledgerView, announcer].filter(Boolean));
+      node.replaceChildren.apply(node, [style, rebind, ledgerView, announcer].filter(Boolean));
       scroller = ledgerView.querySelector?.("[data-acp-ledger-scroll]") || ledgerView;
       searchRoot = ledgerView;
     } else {
-      if (rebindEntry) {
-        details.insertBefore(rebindEntry, summary.nextSibling || null);
-        rebind = null;
+      if (checkoutBox) {
+        var checkoutGroup = el("fieldset");
+        checkoutGroup.setAttribute("data-acp-access-group", "checkout");
+        checkoutGroup.setAttribute("data-acp-advanced-view", "");
+        checkoutGroup.append(el("legend", "Checkout folder"), checkoutBox);
+        details.insertBefore(checkoutGroup, actionsSlot);
       }
       if (details.open && classicHeader) {
         node.replaceChildren.apply(node, [style, rebind, classicSummaryActions, details, openPanel, announcer].filter(Boolean));

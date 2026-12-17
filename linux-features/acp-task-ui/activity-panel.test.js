@@ -2711,6 +2711,96 @@ test("a settled exact read re-enables Send after an uncertain follow-up", async 
 // and a linked replacement keeps the explicit reopen contract. A
 // current-checkout follow-up forwards the owner's confirmation.
 
+test("historical ACP Activity recovery reaches older cards and preserves uncertainty", async () => {
+  const cleanupHistoryHead = { seq: 9, hash: "a".repeat(64) };
+  const f = fixture({ childCount: 25, childData: (_, child) => ({
+    ...child, status: "reconciliation-required", canReconcileSession: true, cleanupHistoryHead,
+  }) });
+  const requests = [];
+  let decline = true;
+  f.bridge.reconcileSession = async request => {
+    requests.push(request);
+    if (request.disposition === "abandon" && decline) return { code: "owner_declined" };
+    const child = f.children.find(item => item.childId === request.childId);
+    child.cleanupReconciliation = { disposition: "abandoned",
+      transport: request.disposition === "abandon" ? "unconfirmed" : "confirmed" };
+    return { childId: child.childId, cleanupReconciliation: child.cleanupReconciliation };
+  };
+  await flush();
+  find(f.mount, node => node.hasAttribute("data-acp-failure-filter")).fire("click");
+  await flush();
+  const firstPageIds = sessionCards(f.mount).map(card => card.getAttribute("data-acp-session-card"));
+  const older = find(f.mount, node => node.getAttribute("data-acp-page-direction") === "older");
+  assert.equal(older.disabled, false);
+  older.fire("click");
+  const card = await openActivityCard(f);
+  const childId = card.getAttribute("data-acp-session-card");
+  assert.equal(firstPageIds.includes(childId), false);
+  const section = find(card, node => node.hasAttribute("data-acp-cleanup-actions"));
+  const status = find(section, node => node.hasAttribute("data-acp-cleanup-status"));
+  const abandon = find(section, node => node.textContent === "Acknowledge abandonment…");
+  const recheck = find(section, node => node.textContent === "Recheck cleanup");
+  assert.equal(section.hidden, false);
+  assert.equal(status.textContent, "Transport cleanup unconfirmed.");
+  abandon.fire("click");
+  await flush();
+  assert.equal(requests.length, 0);
+  abandon.listeners.click({ isTrusted: true });
+  await flush();
+  assert.equal(status.textContent, "Transport cleanup unconfirmed.");
+  assert.equal(f.children.find(child => child.childId === childId).cleanupReconciliation, undefined);
+  decline = false;
+  abandon.listeners.click({ isTrusted: true });
+  await flush();
+  assert.equal(status.textContent, "Abandonment acknowledged. Transport cleanup unconfirmed.");
+  assert.equal(abandon.hidden, true);
+  recheck.listeners.click({ isTrusted: true });
+  await flush();
+  assert.equal(status.textContent, "Abandonment acknowledged. Transport cleanup confirmed.");
+  assert.equal(requests.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[0].expectedHistoryHead)), cleanupHistoryHead);
+  assert.equal(requests.every(request => request.conversationId === TASK && request.childId === childId), true);
+  assert.equal(section.textContent.includes("Delivery and write effects may still be unknown."), true);
+});
+
+test("historical ACP Activity recovery enables failed cards and reports unavailable exact proof", async () => {
+  const f = fixture({ childCount: 1, childData: (_, child) => ({
+    ...child, status: "failed", canReconcileSession: true,
+  }) });
+  const requested = [];
+  f.bridge.reconcileSession = async request => {
+    requested.push(request);
+    return { childId: request.childId, cleanupReconciliation: { transport: "unconfirmed", disposition: null } };
+  };
+  await flush();
+  find(f.mount, node => node.hasAttribute("data-acp-failure-filter")).fire("click");
+  const card = await openActivityCard(f);
+  const section = find(card, node => node.hasAttribute("data-acp-cleanup-actions"));
+  assert.equal(section.hidden, false);
+  const recheck = find(section, node => node.textContent === "Recheck cleanup");
+  assert.equal(recheck.disabled, false);
+  recheck.listeners.click({ isTrusted: true });
+  await flush();
+  assert.match(section.textContent, /No exact transport cleanup proof was available/i);
+  assert.equal(requested.length, 1);
+});
+
+test("historical ACP Activity recovery shows stored abandonment with actions disabled", async () => {
+  const f = fixture({ childCount: 1, storedOnly: true, childData: (_, child) => ({
+    ...child, status: "reconciliation-required", canReconcileSession: true,
+    cleanupReconciliation: { disposition: "abandoned", transport: "unconfirmed" },
+  }) });
+  f.bridge.reconcileSession = () => assert.fail("a stored-only card cannot invoke the host");
+  await flush();
+  find(f.mount, node => node.hasAttribute("data-acp-failure-filter")).fire("click");
+  const card = await openActivityCard(f);
+  const section = find(card, node => node.hasAttribute("data-acp-cleanup-actions"));
+  assert.equal(section.textContent.includes("Abandonment acknowledged. Transport cleanup unconfirmed."), true);
+  const recheck = find(section, node => node.textContent === "Recheck cleanup");
+  assert.equal(recheck.disabled, true);
+  recheck.listeners.click({ isTrusted: true });
+});
+
 async function openActivityCard(f, index = 0) {
   await flush();
   const card = sessionCards(f.mount)[index];

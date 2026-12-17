@@ -44,7 +44,7 @@ function hostBridgeSource() {
     `var params;` +
     `try{var body=message.body;params=typeof body==="string"&&body.length?JSON.parse(body):body==null?{}:body;}` +
     `catch(parseError){reply({responseType:"error",status:400,error:"invalid codex-linux host request body"});return;}` +
-    `try{var result=await globalThis[entry.global](entry.action,params,owner);` +
+    `try{var result=await globalThis[entry.global](entry.action,params,owner,webContents);` +
     `reply({responseType:"success",status:200,headers:{"content-type":"application/json"},bodyJsonString:JSON.stringify(result==null?null:result)});}` +
     `catch(error){reply({responseType:"error",status:500,error:error instanceof Error?error.message:String(error)});}}`;
 }

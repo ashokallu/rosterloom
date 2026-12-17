@@ -524,6 +524,7 @@ function mountEnvironment(options = {}) {
     jsx: (_tag, props) => props,
     taskId,
     projectRoot: options.projectRoot !== undefined ? options.projectRoot : "/repo/project",
+    projectScope: options.projectScope,
     submitKey() {},
   }).ref(composerNode);
   const unmountWorkbench = picker.mountTaskPicker(taskId, workbenchNode, { open: options.workbenchOpen === true });
@@ -1641,4 +1642,39 @@ test("Claude offers every ACP-verified model, including exact older IDs, and dis
   add.click();
   await flushMicrotasks();
   checkModels("claude-code:choice:0:model");
+});
+
+test("reviewed checkout advanced section and Settings & help jump in Ledger", async () => {
+  const env = mountEnvironment({ initialHostLayout: "ledger", workbenchOpen: true, projectScope: "project",
+    storageSeed: { "codex-linux-acp-sections-grouped-v1": "true" } });
+  await flushMicrotasks();
+  env.composerNode.querySelector('[data-acp-ledger-toggle="expand"]').click();
+  await flushMicrotasks();
+  env.composerNode.querySelector('[data-acp-view-choice="advanced"]').click();
+  await flushMicrotasks();
+  for (const picker of [env.composerNode, env.workbenchNode]) {
+    const checkout = picker.querySelector('[data-acp-ledger-section="checkout"]');
+    assert.ok(checkout?.hasAttribute("data-acp-advanced-view"));
+    assert.ok(checkout.querySelector("[data-acp-rebind]"));
+    const jump = picker.querySelector('[data-acp-ledger-jump="checkout"]');
+    assert.ok(jump?.hasAttribute("data-acp-advanced-view"));
+    assert.equal(jump.textContent, "Checkout folder");
+  }
+  const help = Array.from(env.workbenchNode.querySelectorAll("[data-acp-ledger-jump-group]"))
+    .find(group => group.querySelector("[data-acp-ledger-jump-group-label]")?.textContent === "Settings & help");
+  assert.ok(help?.querySelector('[data-acp-ledger-jump="checkout"]'));
+
+  const control = name => env.composerNode.querySelector(`[data-acp-focus="rebind:${name}"]`);
+  control("open").click();
+  const field = control("checkout-path");
+  field.value = "/repo/new-checkout";
+  field.dispatchEvent({ type: "input" });
+  field.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flushMicrotasks();
+  assert.ok(control("confirm"));
+  assert.equal(env.ui.document.activeElement === control("confirm"), true);
+  control("back").click();
+  control("checkout-path").dispatchEvent({ type: "keydown", key: "Escape" });
+  await flushMicrotasks();
+  assert.equal(env.ui.document.activeElement === control("open"), true);
 });

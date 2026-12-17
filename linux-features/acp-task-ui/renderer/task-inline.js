@@ -4923,7 +4923,64 @@ function acpTaskInlineFactory() {
       followUpBlockedByDecision: followUpBlockedByDecision, liveIdleNudgeActive: liveIdleNudgeActive,
     };
   }
+  function refreshSessionCleanup(state, card) {
+    if (!card.cleanupActions) return;
+    var receipt = card.cleanupReply || card.data.cleanupReconciliation;
+    var abandoned = receipt?.disposition === "abandoned";
+    var confirmed = receipt?.transport === "confirmed";
+    var historical = ["reconciliation-required", "failed"].includes(card.data.status) ||
+      card.detail?.status === "reconciliation-required";
+    var available = historical && !state.storedOnly && card.data.canReconcileSession === true &&
+      typeof bridge()?.reconcileSession === "function";
+    card.cleanupActions.hidden = !historical && !receipt;
+    card.cleanupRecheck.disabled = !available || card.cleanupPending === true;
+    card.cleanupAbandon.disabled = !available || card.cleanupPending || !card.data.cleanupHistoryHead;
+    card.cleanupAbandon.hidden = abandoned || !historical;
+    card.cleanupRecheck.hidden = !historical;
+    var cleanup = confirmed ? "Transport cleanup confirmed." : "Transport cleanup unconfirmed.";
+    var disposition = abandoned ? "Abandonment acknowledged. " : "";
+    setText(card.cleanupStatus, disposition + cleanup);
+    setText(card.cleanupHelp, historical && !available
+      ? (state.storedOnly ? "Enable ACP in this chat to recheck cleanup or acknowledge abandonment."
+        : "Cleanup actions are available when this session is historical and the host can check its ownership.")
+      : "Delivery and write effects may still be unknown.");
+    setText(card.cleanupFeedbackNode, card.cleanupFeedback || "");
+  }
+  async function reconcileActivitySession(event, state, card, disposition) {
+    if (event.isTrusted !== true || !active(state)) return;
+    refreshSessionCleanup(state, card);
+    var button = disposition === "abandon" ? card.cleanupAbandon : card.cleanupRecheck;
+    if (button.hidden || button.disabled) return;
+    var childId = card.data.childId, host = bridge();
+    card.cleanupPending = true;
+    card.cleanupFeedback = disposition === "abandon" ? "Waiting for confirmation…" : "Rechecking transport cleanup…";
+    refreshSessionCleanup(state, card);
+    try {
+      var result = await host.reconcileSession({ conversationId: state.taskId, childId: childId, disposition: disposition,
+        ...(disposition === "abandon" ? { expectedHistoryHead: card.data.cleanupHistoryHead } : {}) });
+      if (!active(state) || state.cards.get(childId) !== card) return;
+      if (result?.code === "owner_declined") {
+        card.cleanupFeedback = "";
+      } else if (result?.childId === childId && result.cleanupReconciliation) {
+        card.cleanupReply = result.cleanupReconciliation;
+        card.cleanupFeedback = disposition === "recheck" && result.cleanupReconciliation.transport === "unconfirmed"
+          ? (card.data.accessMode === "trusted-full-host"
+            ? "This check cannot verify transport cleanup for a trusted host session."
+            : "Checked. No exact transport cleanup proof was available.")
+          : "";
+        load(state, true);
+      } else {
+        card.cleanupFeedback = result?.error || "Cleanup check unconfirmed. Refresh activity before trying again.";
+      }
+    } catch (_) {
+      card.cleanupFeedback = "Cleanup request unconfirmed. Refresh activity before trying again.";
+    } finally {
+      card.cleanupPending = false;
+      if (active(state) && state.cards.get(childId) === card) refreshSessionCleanup(state, card);
+    }
+  }
   function refreshChildActions(state, card, forBatch, readinessNow) {
+    refreshSessionCleanup(state, card);
     var rs = resumeStateForCard(state, card);
     var host = rs.host;
     var acpOff = rs.acpOff;
@@ -7261,7 +7318,29 @@ function acpTaskInlineFactory() {
     card.sessionActionsHelp.append(card.readStatus, card.resumeGuidance, card.resumeReason,
       card.resumeResult, card.autoResumeStatus, card.interruptResult, card.cancelResult, card.closeResult, card.resumeStatus,
       card.copyStatus, card.compactStatus, card.replacementStatus, card.replacementPrompt);
-    card.sessionActions.append(card.sessionActionsTitle, card.actions, card.sessionActionsHelp);
+    card.cleanupActions = node("div");
+    card.cleanupActions.setAttribute("data-acp-cleanup-actions", "");
+    card.cleanupActions.style.cssText = "border-top:1px solid color-mix(in srgb,currentColor 20%,transparent);margin-top:8px;padding-top:8px";
+    card.cleanupActions.hidden = true;
+    card.cleanupStatus = node("p");
+    card.cleanupStatus.style.cssText = "font-size:.85em;margin:0 0 6px";
+    card.cleanupStatus.setAttribute("role", "status");
+    card.cleanupStatus.setAttribute("data-acp-cleanup-status", "");
+    var cleanupButtons = node("div");
+    cleanupButtons.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
+    card.cleanupRecheck = node("button", "Recheck cleanup");
+    card.cleanupRecheck.type = "button";
+    card.cleanupRecheck.addEventListener("click", function (event) { reconcileActivitySession(event, state, card, "recheck"); });
+    card.cleanupAbandon = node("button", "Acknowledge abandonment…");
+    card.cleanupAbandon.type = "button";
+    card.cleanupAbandon.addEventListener("click", function (event) { reconcileActivitySession(event, state, card, "abandon"); });
+    cleanupButtons.append(card.cleanupRecheck, card.cleanupAbandon);
+    card.cleanupHelp = node("p");
+    card.cleanupHelp.style.cssText = "font-size:.82em;margin:5px 0";
+    card.cleanupFeedbackNode = node("small");
+    card.cleanupFeedbackNode.setAttribute("role", "status");
+    card.cleanupActions.append(card.cleanupStatus, cleanupButtons, card.cleanupHelp, card.cleanupFeedbackNode);
+    card.sessionActions.append(card.sessionActionsTitle, card.actions, card.cleanupActions, card.sessionActionsHelp);
     card.followup = node("details");
     card.followup.setAttribute("data-acp-followup-details", "");
     card.followup.style.cssText = "margin:8px 0";
@@ -7617,6 +7696,7 @@ function acpTaskInlineFactory() {
     card.replacement.hidden = labels.length === 0 && card.replacementWriteNew.hidden;
   }
   function updateCard(card, item, state) {
+    if (card.data !== item) card.cleanupReply = null;
     card.data = item;
     if (card.resumeResult?.getAttribute("data-acp-send-state") === "delivered" &&
         (recoveryInProgress(item) || retainedFailedTurn(item))) {

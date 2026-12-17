@@ -55,7 +55,7 @@ import { captureRetainedWorktreeStateDigest, captureWorkspaceRefreshStateDigest,
   RETAINED_SCOPE_MISMATCH } from "./host-checkout-reuse.mjs";
 import { createPromptResponseBinding, WIRE_STOP_REASONS } from "./host-current-checkout-response-binding.mjs";
 import { createSlashCommandCatalog, slashCommandAgentKind } from "./host-slash-commands.mjs";
-import { RECONCILIATION_PROGRESS, isAppRestartReconciliation } from "./host-reconciliation-progress.mjs";
+import { RECONCILIATION_PROGRESS, isAppRestartReconciliation, isHistoricalCleanupStatus } from "./host-reconciliation-progress.mjs";
 
 import { councilFileName, loadProjectCouncilDefaults, validateCouncilPreferences, validateActiveRoleSelection, selectedCouncilRoles, createCouncilPolicyGuard } from "./host-council-defaults.mjs";
 import { identifyCheckout } from "./host-task-context-resolver.mjs";
@@ -2697,7 +2697,7 @@ export function createAcpChildTaskHost(options = {}) {
   }
   const observationWrites = new Set(["create", "appendMessage", "setBinding", "setStatus",
     "setProgress", "recordActivity", "appendEvidence", "setWorktreeState", "fenceInProcessReconciliation",
-    "settleTrustedHostScope", "settleVerifiedDrainedFailure"]);
+    "settleTrustedHostScope", "settleVerifiedDrainedFailure", "recordSessionCleanup"]);
   function notifyObservation(childId) {
     if (typeof childId !== "string") return;
     const waiter = observationWaiters.get(childId);
@@ -3760,28 +3760,33 @@ export function createAcpChildTaskHost(options = {}) {
     } catch { return false; }
   }
 
-  async function ensureQueueOwnership({ waitMs = null } = {}) {
+  async function ensureQueueOwnership({ waitMs = null, verifyOnDisk = false } = {}) {
     let identity = queueRootIdentity();
     if (identity === null) {
       try { await safeDirectory(rootDir); identity = queueRootIdentity(); }
       catch { return { owner: false, reason: "follow-up-queue-root-unavailable" }; }
     }
     if (identity === null) return { owner: false, reason: "follow-up-queue-root-unavailable" };
-    if (queueOwnerState?.owner === true && queueOwnerState.identity === identity) return queueOwnerState;
+    if (!verifyOnDisk && queueOwnerState?.owner === true && queueOwnerState.identity === identity) return queueOwnerState;
     try {
       return await withJournalLock(followUpQueueDir, async () => {
         const marker = await readQueueOwnerMarker();
         const own = marker?.bootId === followUpBootId && marker.pid === process.pid && marker.rootIdentity === identity;
         const sameRootPriorOwner = !own && marker?.rootIdentity === identity;
         const priorOwnerAlive = sameRootPriorOwner && ownerProcessAlive(marker);
-        if (priorOwnerAlive)
+        if (priorOwnerAlive) {
+          queueOwnerState = null;
           return { owner: false, reason: "follow-up-queue-owned-by-another-host" };
+        }
         const processStart = processStartIdentity(process.pid), systemBootId = currentSystemBoot();
-        if (!own) await publishFile(followUpOwnerPath, JSON.stringify({ schema: 1, pid: process.pid,
+        const ownerMarker = own ? marker : { schema: 1, pid: process.pid, claimId: randomUUID(),
           bootId: followUpBootId, rootIdentity: identity, startedAt: new Date().toISOString(),
-          ...(processStart === null ? {} : { processStart }), ...(systemBootId === null ? {} : { systemBootId }) }), { replace: true });
-        queueOwnerState = { owner: true, identity,
-          reclaimedStaleOwner: sameRootPriorOwner && !priorOwnerAlive };
+          ...(processStart === null ? {} : { processStart }), ...(systemBootId === null ? {} : { systemBootId }) };
+        const markerSignature = JSON.stringify(ownerMarker);
+        if (!own) await publishFile(followUpOwnerPath, markerSignature, { replace: true });
+        queueOwnerState = { owner: true, identity, markerSignature,
+          reclaimedStaleOwner: sameRootPriorOwner ||
+            (own && queueOwnerState?.markerSignature === markerSignature && queueOwnerState.reclaimedStaleOwner === true) };
         return queueOwnerState;
       }, waitMs === null ? {} : { waitMs, label: "follow-up-queue-owner" });
     } catch (error) {
@@ -12642,7 +12647,7 @@ export function createAcpChildTaskHost(options = {}) {
       child.progress?.status === "idle" && !hasUnresolvedRecoveryEvidence(child);
   }
 
-  async function orphanCleanupProven(childId, child, ignoredMessageIds) {
+  async function orphanCleanupProven(childId, child, ignoredMessageIds, { requireExactBinding = false } = {}) {
     if (typeof store.readHistory !== "function")
       return { proven: false, reason: "cleanup proof is unavailable in this session store" };
     if (!isNonEmptyString(child?.binding?.sessionId) || !isNonEmptyString(child?.binding?.connectionId))
@@ -12659,6 +12664,7 @@ export function createAcpChildTaskHost(options = {}) {
         if (body?.kind === "record" && (body.messages ?? []).some(message =>
             message.actor !== "agent" && !ignoredMessageIds.has(message.messageId))) return { proven: false };
         if (body?.kind === "cleanup-proof" && body.transportEmpty === true &&
+            !(requireExactBinding && child.agentKind === "agy" && body.reason === "app-restart-cleanup") &&
             ["desktop-shutdown", "owner-cancel-reconciliation", "app-restart-cleanup"].includes(body.reason) &&
             body.binding?.sessionId === child.binding.sessionId &&
             body.binding?.connectionId === child.binding.connectionId) return { proven: true };
@@ -12702,6 +12708,10 @@ export function createAcpChildTaskHost(options = {}) {
   async function confinedRestartCleanupProven(childId, child) {
     if (!isAppRestartedSavedSession(child) || hasLocalChildActivity(childId) ||
         hasUnresolvedRecoveryEvidence(child)) return false;
+    return await boundConfinedCleanupProven(childId, child);
+  }
+
+  async function boundConfinedCleanupProven(childId, child, { requireExactBinding = false } = {}) {
     if (!isNonEmptyString(child?.binding?.sessionId) || !isNonEmptyString(child?.binding?.connectionId))
       return false;
     const adapter = adapters.get(child.agentKind);
@@ -12720,6 +12730,7 @@ export function createAcpChildTaskHost(options = {}) {
         childId, sessionId: child.binding.sessionId,
         connectionId: child.binding.connectionId, sessionHome,
         expectedHomeIdentity: child.binding.sessionHomeIdentity,
+        ...(requireExactBinding ? { requireExactBinding: true } : {}),
       }) === true;
     } catch { return false; }
   }
@@ -27693,6 +27704,7 @@ export function createAcpChildTaskHost(options = {}) {
           status: child.status, councilRole: assignedRole(child),
           activityState: child.activityState, activityAtMs: activityAt(child) < 0 ? null : activityAt(child),
           ...(hasFailedTurn(child) ? { turnStatus: "failed", needsAttention: true } : {}),
+          ...(child.cleanupReconciliation ? { cleanupReconciliation: child.cleanupReconciliation } : {}),
           ...(child.automaticResume ? { automaticResume: child.automaticResume } : {}),
           ...(child.recoveryPending ? { recoveryPending: true } : {}),
           ...(retained.has(child.childId) ? { retainedPromptAccess: true } : {}),
@@ -27711,6 +27723,7 @@ export function createAcpChildTaskHost(options = {}) {
       return {
         childId: child.childId, agentKind: child.agentKind, status: child.status,
         ...(hasFailedTurn(child) ? { turnStatus: "failed", needsAttention: true } : {}),
+        ...(child.cleanupReconciliation ? { cleanupReconciliation: child.cleanupReconciliation } : {}),
         ...(retained.has(child.childId) ? { retainedPromptAccess: true } : {}),
         label: child.label, modelId: child.modelId, effortId: child.effortId,
         targetMode: child.targetMode, originTurnId: child.originTurnId,
@@ -29863,6 +29876,10 @@ export function createAcpChildTaskHost(options = {}) {
         activityObservedAt: recoveryPending || unobservedLive ? null : new Date().toISOString(),
         ...(openCodeRetry && !recoveryPending && !reconciliationRequired.has(childId) ? { openCodeRetry } : {}),
         ...(recoveryPending ? { recoveryPending: true } : {}),
+        ...(child.cleanupReconciliation ? { cleanupReconciliation: child.cleanupReconciliation } : {}),
+        ...(typeof store.recordSessionCleanup === "function" &&
+            isHistoricalCleanupStatus(child.status) && historicalCleanupIdle(childId)
+          ? { canReconcileSession: true, cleanupHistoryHead: child.historyHead } : {}),
         phase: lifecycle.phase,
         phaseScope: lifecycle.scope,
         phaseSince: lifecycle.since,
@@ -30815,6 +30832,73 @@ export function createAcpChildTaskHost(options = {}) {
       interruptingTurns.delete(childId);
       notifyObservation(childId);
       scheduleFollowUpDrain(childId);
+    }
+  }
+
+  function historicalCleanupIdle(childId) {
+    return !hasLocalChildActivity(childId) && !orphanSettlements.has(childId) &&
+      !followUpReconnects.has(childId) && !followUpDraining.has(childId) &&
+      !["preparing", "waiting", "attempting"].includes(autoResume.status(childId)?.status);
+  }
+
+  async function reconcileSession(params) {
+    const parentTaskId = trimmed(params?.conversationId);
+    const childId = trimmed(params?.childId);
+    const disposition = params?.disposition;
+    if (parentTaskId === null || childId === null || !["recheck", "abandon"].includes(disposition))
+      return fail("an exact parent, child and cleanup action are required");
+    const confirmedHead = params?.expectedHistoryHead;
+    if (disposition === "abandon" && (!Number.isSafeInteger(confirmedHead?.seq) || confirmedHead.seq < 1 ||
+        typeof confirmedHead.hash !== "string" || !/^[a-f0-9]{64}$/.test(confirmedHead.hash)))
+      return fail("refresh the session before confirming abandonment", { code: "session_changed" });
+    if (typeof store.recordSessionCleanup !== "function")
+      return fail("historical cleanup receipts are unavailable in this session store");
+    const isIdle = () => historicalCleanupIdle(childId);
+    try {
+      // Use the stored parent binding directly. The ordinary bound read may
+      // settle orphans, inspect the checkout, or recover pending follow-ups.
+      const { child } = await store.read({ childId, metadataOnly: true });
+      if (child?.parentTaskId !== parentTaskId)
+        return fail("this session does not belong to the parent conversation");
+      if (!isHistoricalCleanupStatus(child.status) || !isIdle())
+        return fail("this session may still be active", { code: "session_active" });
+      const expectedHistoryHead = child.historyHead;
+      const unchanged = head => head?.seq === expectedHistoryHead?.seq && head?.hash === expectedHistoryHead?.hash;
+      if (disposition === "abandon" && !unchanged(confirmedHead))
+        return fail("the session changed after it was shown for confirmation", { code: "session_changed" });
+      const ownerUnavailable = () => fail("session ownership could not be confirmed", { code: "session_owner_unavailable" });
+      const ownership = await ensureQueueOwnership({ verifyOnDisk: true, waitMs: FOREGROUND_READ_LOCK_WAIT_MS });
+      if (!ownership.owner || !isIdle()) return ownerUnavailable();
+      const prior = child.cleanupReconciliation;
+      let transport = prior?.transport ?? "unconfirmed";
+      // A contacted startup may have used a successor transport whose binding
+      // was never persisted. Old transport proof cannot account for that job.
+      if (disposition === "recheck" && transport !== "confirmed" &&
+          child.accessMode !== "trusted-full-host" && child.resumeState?.phase !== "starting") {
+        // An AGY restart receipt may have been inferred from a legacy home
+        // lease. Recheck using a direct connection-bound observation instead.
+        if ((await orphanCleanupProven(childId, child, new Set(), { requireExactBinding: true })).proven ||
+            await boundConfinedCleanupProven(childId, child, { requireExactBinding: true })) transport = "confirmed";
+      }
+      const receipt = { transport, disposition: disposition === "abandon" ? "abandoned" : prior?.disposition ?? null };
+      return await withJournalLock(followUpQueueDir, async () => {
+        // The same lock serializes competing owner claims through the journal
+        // append. A vanished or replaced claim cannot authorize this result.
+        if (queueRootIdentity() !== ownership.identity ||
+            JSON.stringify(await readQueueOwnerMarker()) !== ownership.markerSignature) {
+          if (queueOwnerState === ownership) queueOwnerState = null;
+          return ownerUnavailable();
+        }
+        const fresh = (await store.read({ childId, metadataOnly: true })).child;
+        if (!isIdle() || !unchanged(fresh.historyHead))
+          return fail("the session changed during its cleanup check", { code: "session_changed" });
+        if ((receipt.transport === "confirmed" || receipt.disposition !== null) &&
+            (receipt.transport !== prior?.transport || receipt.disposition !== prior?.disposition))
+          await store.recordSessionCleanup({ childId, parentTaskId, expectedHistoryHead, receipt, isIdle });
+        return succeed({ childId, status: child.status, cleanupReconciliation: receipt });
+      }, { waitMs: FOREGROUND_READ_LOCK_WAIT_MS, label: "historical-session-cleanup" });
+    } catch {
+      return fail("the session cleanup check could not be completed", { code: "cleanup_check_unavailable" });
     }
   }
 
@@ -32120,6 +32204,7 @@ export function createAcpChildTaskHost(options = {}) {
     previewReply,
     sessionSlashCommands,
     cancel,
+    reconcileSession: (params) => trackOperation(() => reconcileSession(params)),
     interruptTurn: (params) => trackOperation(() => interruptTurn(params)),
     readQueuedFollowUpText: (params) => trackOperation(() => readQueuedFollowUpText(params)),
     editQueuedFollowUp: (params) => trackOperation(() => editQueuedFollowUp(params)),

@@ -87,12 +87,12 @@ function createDom() {
       return findAll(this, node => node.attributes?.[attr[1]] !== undefined);
     }
     contains(target) { return this === target || this.children.some(child => child.contains?.(target)); }
-    focus() {}
+    focus() { document.activeElement = this; }
     getBoundingClientRect() { return { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }; }
     scrollIntoView() {}
-    fire(name) {
+    fire(name, fields = {}) {
       const handler = this.listeners.get(name);
-      if (handler) handler({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} });
+      if (handler) handler({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {}, ...fields });
     }
     click() { this.fire("click"); }
   }
@@ -173,7 +173,7 @@ function fixture({ folders = [OLD, NEW], bridge: overrides = {}, scope = "projec
     projectScope: scope, submitKey() {} }).ref(mount);
   compose(root);
   const f = {
-    picker, mount, existing, calls, compose,
+    picker, mount, existing, calls, compose, document: ui.document,
     get sends() { return sends; },
     async settle() { for (let tick = 0; tick < 60; tick += 1) await Promise.resolve(); },
     send() { return picker.wrap(async () => { sends += 1; return { threadId: taskId, turnId: "turn-1" }; }, taskId)(); },
@@ -220,6 +220,26 @@ test("a missing checkout offers recovery without opening the council", async () 
   assert.equal(f.calls.rebind.length, 0);
 });
 
+test("reviewed checkout keyboard focus in classic", async () => {
+  const f = fixture();
+  await f.settle();
+  const section = f.panel().parentNode;
+  assert.equal(section.getAttribute("data-acp-access-group"), "checkout");
+  assert.ok(section.hasAttribute("data-acp-advanced-view"));
+  await f.press("open");
+  const input = f.byFocus("rebind:checkout-path");
+  input.value = NEW;
+  input.fire("input");
+  input.fire("keydown", { key: "Enter" });
+  await f.settle();
+  assert.ok(f.byFocus("rebind:confirm"));
+  assert.equal(f.document.activeElement === f.byFocus("rebind:confirm"), true);
+  await f.press("back");
+  f.byFocus("rebind:checkout-path").fire("keydown", { key: "Escape" });
+  await f.settle();
+  assert.equal(f.document.activeElement === f.byFocus("rebind:open"), true);
+});
+
 test("a missing checkout can be rebound with ACP off", async () => {
   const f = fixture({ folders: [NEW], bridge: { acpEnabled: false, acpEnabledForChat: () => false } });
   await f.settle();
@@ -241,11 +261,15 @@ test("other host refusals, projectless, remote and new chats offer no missing re
   for (const f of [projectless, remote, draft]) assert.equal(f.panel(), null);
 });
 
-test("the normal entry stays hidden while the council is closed", async () => {
+test("the normal entry sits in its own Advanced-only checkout section", async () => {
   const f = fixture();
   await f.settle();
-  assert.ok(f.panel().hasAttribute("data-acp-rebind-entry"));
-  assert.equal(f.panel().hidden, true);
+  const section = f.panel().parentNode;
+  assert.equal(section.getAttribute("data-acp-access-group"), "checkout");
+  assert.ok(section.hasAttribute("data-acp-advanced-view"));
+  assert.equal(find(section, node => node.tagName === "LEGEND").textContent, "Checkout folder");
+  await f.press("open");
+  assert.equal(f.panel().parentNode.getAttribute("data-acp-access-group"), "checkout");
 });
 
 test("a Send after the folder disappears is blocked with a discoverable recovery", async () => {
@@ -273,6 +297,7 @@ test("a confirmed rebind keeps the draft, reloads policy and authorizes only the
   assert.match(f.panel().textContent, /From \/work\/old-checkout.*To \/work\/new-checkout/);
   assert.equal(f.calls.rebind.length, 0, "review is not confirmation");
   await f.press("confirm");
+  assert.equal(f.panel().parentNode.getAttribute("data-acp-access-group"), null, "recovery result is not Advanced-only");
   assert.deepEqual(f.calls.rebind, [{ threadId: TASK, previousProjectRoot: OLD, projectRoot: NEW }]);
   assert.match(f.panel().textContent, /Checkout rebound to \/work\/new-checkout/);
   assert.equal(f.calls.council.at(-1), NEW);

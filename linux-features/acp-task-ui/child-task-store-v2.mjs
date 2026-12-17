@@ -16,6 +16,7 @@ import { createLockHoldRecorder } from './journal-lock-holds.mjs';
 import { createChildTaskStore as createLegacyStore, validateRecord, childSummary, hasDurableResume, messageTiming, requireId, snapshot, markPartialActivityHistory } from './child-task-store.mjs';
 import { createChildJournal, withJournalLock, journalQueueDepth, withJournalSharedLock, journalLockHeldInContext, journalSharedLockHeldInContext, publishFile, safeDirectory, syncDirectory,
   readFileBounded, digest, journalError } from './child-task-journal.mjs';
+import { isHistoricalCleanupStatus } from './host-reconciliation-progress.mjs';
 const MAX_PROJECTION_BYTES = 512 * 1024;
 // A task can legitimately have hundreds of retained sessions. Eight entries
 // made each sorted list evict the previous list's entire working set.
@@ -138,6 +139,25 @@ const projectionMatches = (state, expected) =>
   Boolean(state.outputReconciliation &&
     digest(JSON.stringify(projectionValue(state, { includeOutputReconciliation: true }))) === expected);
 const metadata = (record) => Object.fromEntries(metadataKeys.filter((key) => record[key] !== undefined).map((key) => [key, record[key]]));
+
+function sessionCleanupFromFrame(body) {
+  const receipt = (body.kind === 'record' ? body.ownerSessionCleanup : null) ?? body.retainedSessionCleanup;
+  if (![1, 2].includes(receipt?.schema) || !['confirmed', 'unconfirmed'].includes(receipt.transport) ||
+      ![null, 'abandoned'].includes(receipt.disposition)) return null;
+  // Earlier observations could accept a legacy home/boot proof without a
+  // connection match. Keep the owner's disposition and recheck the transport.
+  const transport = receipt.schema === 2 ? receipt.transport : 'unconfirmed';
+  if (transport === 'unconfirmed' && receipt.disposition === null) return null;
+  return { transport, disposition: receipt.disposition };
+}
+
+function sealProjection(body, state) {
+  body.projectionDigest = digest(JSON.stringify(projectionValue(state)));
+  // Carry the display receipt in the authenticated frame without changing
+  // the projection digest understood by earlier hosts.
+  if (state.cleanupReconciliation && !body.ownerSessionCleanup)
+    body.retainedSessionCleanup = { schema: 2, ...state.cleanupReconciliation };
+}
 const RESUME_BINDING_FIELDS = ['resumedFromChildId', 'sessionHomeChildId', 'trustedWorkspaceIdentity'];
 const resumeBindingFor = record => Object.fromEntries(RESUME_BINDING_FIELDS
   .filter(key => record?.[key] !== undefined).map(key => [key, record[key]]));
@@ -205,7 +225,9 @@ function checkedScopeGates(state) {
 }
 
 function applyScopeGate(state, body) {
-  const fields = Object.keys(body).filter(key => !['kind', 'evidenceId', 'projectionDigest'].includes(key)).sort().join(',');
+  const fields = Object.keys(body)
+    .filter(key => !['kind', 'evidenceId', 'projectionDigest', 'retainedSessionCleanup'].includes(key))
+    .sort().join(',');
   if (fields !== 'gateId,grantGenerationId,schema,scopeDigest,stage' || body.schema !== 1 ||
       typeof body.gateId !== 'string' || !GATE_ID.test(body.gateId) ||
       typeof body.grantGenerationId !== 'string' || !GATE_ID.test(body.grantGenerationId) ||
@@ -740,6 +762,16 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   }
   function apply(state, frame) {
     const body = frame.body;
+    if (body.kind === 'record' &&
+        (!isHistoricalCleanupStatus(body.meta?.status) ||
+          JSON.stringify(body.meta?.binding) !== JSON.stringify(state.record?.binding) ||
+          body.messages?.some(message => message.actor !== 'agent') ||
+          (body.meta?.resumeState?.phase === 'starting' &&
+            body.meta.resumeState.attemptId !== state.record?.resumeState?.attemptId))) {
+      state.cleanupReconciliation = null;
+    }
+    const cleanup = sessionCleanupFromFrame(body);
+    if (cleanup) state.cleanupReconciliation = cleanup;
     if (body.kind === 'record') {
       if (body.hostScopeRecovery !== undefined) {
         const recovery = body.hostScopeRecovery;
@@ -966,7 +998,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const stagedState = { seq: 0, totalMessages: 0, totalActivity: 0, hostMessages: 0, agentReplies: 0, record: null };
     async function stageBody(body) {
       apply(stagedState, { seq: stagedState.seq + 1, body });
-      body.projectionDigest = digest(JSON.stringify(projectionValue(stagedState)));
+      sealProjection(body, stagedState);
       return stage.append(body);
     }
     for (const message of legacy.messages) {
@@ -1151,6 +1183,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     // load backfills them from the journal.
     const state = { ...value, ...(projectedHold ? { outputReconciliation: projectedHold } : {}),
       ...projectionMessageCounts(parsed),
+      cleanupReconciliation: sessionCleanupFromFrame(frame.body),
       checkpointIncludesOutputReconciliation: Boolean(projectedHold),
       seq: parsed.seq, hash: parsed.hash, checkpointSeq: parsed.seq, checkpointHash: parsed.hash };
     state.projectionIdentity = await fileIdentity(pointer(id));
@@ -1197,6 +1230,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         // loadState backfills them from the journal.
         state = { ...value, ...(projectedHold ? { outputReconciliation: projectedHold } : {}),
           ...projectionMessageCounts(parsed),
+          cleanupReconciliation: sessionCleanupFromFrame(frame.body),
           checkpointIncludesOutputReconciliation: Boolean(projectedHold),
           seq: parsed.seq, hash: parsed.hash, checkpointSeq: parsed.seq, checkpointHash: parsed.hash };
         state.projectionIdentity = await fileIdentity(pointer(id));
@@ -1238,7 +1272,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         messages: [], activity: [] };
       const candidate = structuredClone(state);
       apply(candidate, { seq: state.seq + 1, body: payload });
-      payload.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
+      sealProjection(payload, candidate);
       const ack = await log.append(payload);
       candidate.seq = ack.seq; candidate.hash = ack.hash;
       candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
@@ -1384,12 +1418,13 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     // text projection. Historical checkpoints without this metadata stay unknown.
     if (messages.length) meta.messageTiming = messageTiming(messages, previous?.record.messageTiming);
     const body = { kind: 'record', meta, messages, activity,
+      ...(options?.ownerSessionCleanup ? { ownerSessionCleanup: options.ownerSessionCleanup } : {}),
       ...(options?.resumeAttemptRetirement ? { resumeAttemptRetirement: options.resumeAttemptRetirement } : {}),
       ...(previous ? {} : { resumeBinding: resumeBindingFor(record) }) };
     const candidate = previous ? structuredClone(previous) : { seq: 0, totalMessages: 0, totalActivity: 0, hostMessages: 0, agentReplies: 0, record: null };
     // Validate the complete bounded state BEFORE publishing irreversible history.
     apply(candidate, { seq: candidate.seq + 1, body });
-    body.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
+    sealProjection(body, candidate);
     // Check this session's target when an attempt starts. Other sessions may use it concurrently.
     if (hasActiveCheckoutAttempt(record) && !hasActiveCheckoutAttempt(previous?.record)) {
       try { await verifyCheckoutTarget(record); }
@@ -1720,6 +1755,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         totalActivity: state.totalActivity,
         historyTruncated: state.totalMessages > retainedCount,
         historyHead: { ...head },
+        ...(state.cleanupReconciliation ? { cleanupReconciliation: { ...state.cleanupReconciliation } } : {}),
         ...(output ? { durableOutput: structuredClone(output) } : {}),
         ...structuredClone(reconciliation),
         ...(state.failure ? { lastFailure: structuredClone(state.failure) } : {}),
@@ -1734,6 +1770,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const child = result.child ? {
       ...result.child,
       ...(result.child.historyHead ? { historyHead: { ...result.child.historyHead } } : {}),
+      ...(result.child.cleanupReconciliation ? { cleanupReconciliation: { ...result.child.cleanupReconciliation } } : {}),
       ...(result.child.durableOutput ? { durableOutput: structuredClone(result.child.durableOutput) } : {}),
       ...(result.child.outputReconciliation ? { outputReconciliation: structuredClone(result.child.outputReconciliation) } : {}),
       ...(result.child.recoveryFence ? { recoveryFence: structuredClone(result.child.recoveryFence) } : {}),
@@ -1917,7 +1954,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
           ...(Number.isSafeInteger(state.agentReplies) ? { agentReplies: state.agentReplies } : {}),
           historyHead: { seq: state.seq, hash: state.hash },
           ...(binding.resumedFromChildId === undefined ? {} : { resumeSuccessorConsumesSource: successorConsumesSource(state) }),
-          messageTiming: state.record.messageTiming ?? null, currentPrompt: currentPromptSummary(state) };
+          messageTiming: state.record.messageTiming ?? null, currentPrompt: currentPromptSummary(state),
+          ...(state.cleanupReconciliation ? { cleanupReconciliation: { ...state.cleanupReconciliation } } : {}) };
         rememberListSummary(id, signature, summary);
         children.push(structuredClone(summary));
       }
@@ -2985,6 +3023,19 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   });
   for (const method of ['recordActivity','setBinding','setProgress','setUsageLive','setOutputFolder','setWorktree','setWorktreeState','markResumeContact','markResumeOpen','settleStoppedWorkspaceResume']) api[method] = locked(legacy[method]);
   api.setStatus = locked(legacy.setStatus);
+
+  api.recordSessionCleanup = locked(async function recordSessionCleanup({
+    childId, parentTaskId, expectedHistoryHead, receipt, isIdle,
+  }) {
+    const state = await loadState(childId);
+    if (state.record.parentTaskId !== parentTaskId || !isHistoricalCleanupStatus(state.record.status) ||
+        state.seq !== expectedHistoryHead?.seq || state.hash !== expectedHistoryHead.hash ||
+        !isIdle()) throw journalError('CONFLICT', 'The session changed during its cleanup check');
+    // A display receipt does not change the record projection or provide any
+    // of the cleanup-proof evidence consumed by resume or writer release.
+    await save(state.record, { ownerSessionCleanup: { schema: 2, ...receipt } });
+    return receipt;
+  });
   // The paged read returns the message total and the head of the same
   // journal snapshot as the page. A consumer that certifies a head needs the
   // total of that head, so a projection that lags the page withholds the
@@ -3083,7 +3134,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       messages: [], activity: [], outputReconciliation: hold };
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });
-    payload.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
+    sealProjection(payload, candidate);
     const ack = await log.append(payload);
     await fault?.('output-hold-after-append');
     candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
@@ -3110,7 +3161,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         ...(scopeOperation ? { scopeOperation } : {}) } };
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });
-    payload.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
+    sealProjection(payload, candidate);
     const ack = await log.append(payload);
     candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
     candidate.checkpointIncludesOutputReconciliation = false;
@@ -3217,7 +3268,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         scopeDigest: digest(JSON.stringify([proof.unit, proof.invocationId, proof.bootId, proof.controlGroup])) } };
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });
-    payload.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
+    sealProjection(payload, candidate);
     const ack = await journal(childId).append(payload);
     candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
     await publishProjection(candidate); remember(childId, candidate);
@@ -3310,7 +3361,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         reason: settlementReason, ...(preDispatchVerified ? { preDispatchVerified: true } : {}) } };
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });
-    payload.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
+    sealProjection(payload, candidate);
     const ack = await journal(childId).append(payload);
     candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
     await publishProjection(candidate); remember(childId, candidate);
@@ -3360,6 +3411,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     });
   });
   api.appendEvidence = locked(async ({ childId, kind, ...body }) => {
+    if (Object.hasOwn(body, 'retainedSessionCleanup'))
+      throw journalError('INVALID_INPUT', 'Cleanup receipt carry-forward is host-owned');
     if (!['chunk','output-pending','turn-final','turn-failure','checkpoint','cleanup-proof','lease','lease-end','dispatch-operation','input-manifest','result-edition','target-binding','release-record','handoff-attempt','scope-gate','writer-job'].includes(kind)) throw journalError('INVALID_INPUT', 'Unknown evidence kind');
     if (kind === 'writer-job') validateWriterJobEvidence(body);
     if (kind === 'scope-gate' && (Object.hasOwn(body, 'evidenceId') || Object.hasOwn(body, 'projectionDigest')))
@@ -3429,7 +3482,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     }
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });
-    payload.projectionDigest = digest(JSON.stringify(projectionValue(candidate)));
+    sealProjection(payload, candidate);
     if (kind === 'output-pending') {
       try {
         await publishFile(pendingIndex(childId), JSON.stringify({ schema: 1, childId,

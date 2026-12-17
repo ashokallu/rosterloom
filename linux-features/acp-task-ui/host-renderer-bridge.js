@@ -351,7 +351,7 @@ return json?.conversationId===conversationId&&typeof json.enabled==="boolean"&&(
 function call(action,params){
 var storedRead=action==="turnHistory"||(!acpStartupEnabled&&acpGlobalStartupPending()===null&&
   (action==="read"||(action==="list"&&params?.grantOnly!==true)));
-if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence","rebindCheckout"].includes(action))
+if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","reconcileSession","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence","rebindCheckout"].includes(action))
 return Promise.resolve({ok:false,error:"ACP is off; enable it to use the council"});
 var preparing=action==="prepareGrant";
 if(preparing)foregroundGrantRequests++;
@@ -1679,6 +1679,21 @@ if(!result.ok)return bridgeError(result.error,result.code);
 if(result.json?.childId!==childId||result.json.interrupted!==true||result.json.sessionRetained!==true)
 return bridgeError("the host did not confirm interruption on the selected session");
 return{childId:childId,interrupted:true,sessionRetained:true};
+});
+},
+reconcileSession:function(payload){
+var childId=firstText(payload&&payload.childId),conversationId=parentFor(payload);
+var disposition=payload?.disposition;
+if(childId===null||conversationId===null||!["recheck","abandon"].includes(disposition))
+return Promise.resolve(bridgeError("an exact parent, child and cleanup action are required"));
+return call("reconcileSession",{childId:childId,conversationId:conversationId,disposition:disposition,
+...(disposition==="abandon"?{expectedHistoryHead:payload.expectedHistoryHead}:{})}).then(function(result){
+if(!result.ok)return bridgeError(result.error,result.code);
+var receipt=result.json?.cleanupReconciliation;
+if(result.json?.childId!==childId||!["confirmed","unconfirmed"].includes(receipt?.transport)||
+![null,"abandoned"].includes(receipt.disposition)||(disposition==="abandon"&&receipt.disposition!=="abandoned"))
+return bridgeError("the host did not confirm the selected session's cleanup observation");
+return{childId:childId,cleanupReconciliation:{transport:receipt.transport,disposition:receipt.disposition}};
 });
 },
 cancel:function(payload){

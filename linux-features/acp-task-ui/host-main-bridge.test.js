@@ -1125,3 +1125,79 @@ test("rebindAcpCheckout fails closed on idle race, non-persistent override, miss
   await assert.rejects(() => validateProjectRoot(lockFix.oldCheckout));
   await assert.rejects(() => validateProjectRoot(alias));
 });
+
+test("historical ACP Activity recovery requires local Desktop confirmation for abandonment", async t => {
+  const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-cleanup-confirmation-"));
+  t.after(() => fs.rm(feature, { recursive: true, force: true }));
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"), `
+    export async function createAcpChildTaskRouter() {
+      return { route(action, params) { return { ok: true, json: { action, params } }; } };
+    }
+  `);
+  const window = {}, sender = { isDestroyed: () => false };
+  let sourceWindow = window, response = 0, duringConfirmation = () => {};
+  const dialogs = [];
+  const electron = { app: { on() {}, quit() {} }, BrowserWindow: {
+    getFocusedWindow: () => ({}), fromWebContents: contents => contents === sender ? sourceWindow : null,
+  },
+    dialog: { async showMessageBox(parent, options) {
+      dialogs.push({ parent, options });
+      duringConfirmation();
+      return { response };
+    } } };
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+    require(name) {
+      if (name === "electron") return electron;
+      if (name === "node:module") return {};
+      return require(name);
+    } };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  await route("setAcpStartupEnabled", { enabled: true });
+  const request = { conversationId: "cleanup-parent", childId: "cleanup-child", disposition: "abandon",
+    expectedHistoryHead: { seq: 5, hash: "a".repeat(64) } };
+  assert.equal((await route("reconcileSession", request, { hostId: "remote" })).ok, false);
+  assert.equal((await route("reconcileSession", { ...request, conversationId: null })).ok, false);
+  assert.equal(dialogs.length, 0);
+  assert.equal((await route("reconcileSession", request, undefined, sender)).code, "owner_declined");
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].parent, window);
+  assert.match(dialogs[0].options.detail, /cleanup-child/);
+  assert.equal(dialogs[0].options.defaultId, dialogs[0].options.cancelId);
+  response = 1;
+  const submitted = { ...request };
+  duringConfirmation = () => {
+    submitted.childId = "different-child";
+    submitted.expectedHistoryHead.hash = "b".repeat(64);
+  };
+  submitted.expectedHistoryHead = { ...request.expectedHistoryHead };
+  const accepted = await route("reconcileSession", submitted, undefined, sender);
+  assert.equal(accepted.json?.action, "reconcileSession");
+  assert.deepEqual(JSON.parse(JSON.stringify(accepted.json.params)), request);
+  const { expectedHistoryHead: _unused, ...target } = request;
+  const recheck = await route("reconcileSession", { ...target, disposition: "recheck" });
+  assert.equal(recheck.json?.params.disposition, "recheck");
+  assert.equal(dialogs.length, 2);
+  duringConfirmation = () => { sourceWindow = {}; };
+  assert.equal((await route("reconcileSession", request, undefined, sender)).code, "session_changed");
+  assert.equal(dialogs.length, 3);
+  sourceWindow = null;
+  assert.equal((await route("reconcileSession", request, undefined, sender)).ok, false);
+  assert.equal(dialogs.length, 3);
+
+  sourceWindow = window;
+  duringConfirmation = () => {};
+  const replies = [];
+  const owner = { hostId: "local", chunkedMessageSender: {
+    sendInlineMessageForView(contents, reply) { replies.push({ contents, reply }); },
+  } };
+  await sandbox.codexLinuxHostBridge(owner, sender, {
+    url: "vscode://codex/" + ROUTES.reconcileSession, requestId: "cleanup-request",
+    body: JSON.stringify(request),
+  });
+  assert.equal(dialogs[3]?.parent, window);
+  assert.equal(replies[0]?.contents, sender);
+  assert.equal(JSON.parse(replies[0].reply.bodyJsonString).ok, true);
+});

@@ -391,7 +391,8 @@ export function createWriterJobRegistry({ rootDir, childId, parentTaskId,
         const pageEvents = [];
         for (const frame of page.entries) {
           if (frame?.body?.kind !== "writer-job") continue;
-          const { kind: _kind, evidenceId: _evidenceId, projectionDigest: _projectionDigest, ...body } = frame.body;
+          const { kind: _kind, evidenceId: _evidenceId, projectionDigest: _projectionDigest,
+            retainedSessionCleanup: _retainedSessionCleanup, ...body } = frame.body;
           if (body.scopeId !== bound.scopeId || body.scopeDigest !== bound.scopeDigest) continue;
           validateWriterJobEvidence(body);
           pageEvents.push(body);

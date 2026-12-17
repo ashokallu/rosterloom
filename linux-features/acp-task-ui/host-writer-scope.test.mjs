@@ -579,3 +579,41 @@ test("the actual shell broker registers and observes a normal job under one writ
     await writerJobGate.close();
   }
 });
+
+test("carried cleanup receipt survives replay of a late writer-job event", async t => {
+  const f = await fixture(t);
+  const proc = fakeProc(f.rows, f.bootId);
+  const { child } = await f.store.read({ childId: f.childId });
+  const controller = await beginHeldWriterScope({
+    transport: f.transport, rootDir: f.stateRoot, childId: f.childId,
+    creatorChildId: f.childId, parentTaskId: child.parentTaskId, ownerEpoch: 1,
+    targetMode: "isolated-worktree", targetPath: f.targetPath,
+    worktree: { rootIdentity: "1:2", gitIdentity: "1:3", objectsIdentity: "1:4" },
+    grantGenerationId: "fixture-grant", isCurrent: () => true,
+    helperPath: f.helperPath, proc, readNamespace: async () => "pid:[4125]",
+  });
+  const scope = { rootDir: f.stateRoot, childId: f.childId,
+    parentTaskId: child.parentTaskId, generation: controller.snapshot(), proc };
+  const registry = await restoreWriterJobRegistry(scope);
+  const job = await registry.intent({ jobKind: "shell", jobId: "fixture-job",
+    callerSessionId: "fixture-session", callerCallId: "fixture-call",
+    commandDigest: "a".repeat(64), timeoutMs: 5000 });
+  await f.store.setStatus({ childId: f.childId, status: "reconciliation-required" });
+  const held = (await f.store.read({ childId: f.childId })).child;
+  const receipt = { transport: "unconfirmed", disposition: "abandoned" };
+  await f.store.recordSessionCleanup({ childId: f.childId, parentTaskId: child.parentTaskId,
+    expectedHistoryHead: held.historyHead, receipt, isIdle: () => true });
+
+  await registry.failed(job, "pre-spawn-refused");
+  const replayed = (await restoreWriterJobRegistry(scope)).snapshot();
+  assert.equal(replayed.jobs.length, 1);
+  assert.equal(replayed.jobs[0].state, "failed");
+  assert.equal(replayed.jobs[0].reason, "pre-spawn-refused");
+  assert.deepEqual((await f.store.read({ childId: f.childId })).child.cleanupReconciliation, receipt);
+
+  const page = await f.store.readHistory({ childId: f.childId });
+  const event = page.entries.find(frame => frame.body.kind === "writer-job" && frame.body.phase === "failed");
+  const { evidenceId: _id, projectionDigest: _projection, retainedSessionCleanup, ...payload } = event.body;
+  assert.ok(retainedSessionCleanup);
+  await assert.rejects(f.store.appendEvidence({ childId: f.childId, ...payload, unexpected: true }), { code: "INVALID_INPUT" });
+});

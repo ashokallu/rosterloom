@@ -2802,3 +2802,33 @@ test('an app-restart cleanup proof is durable and binding-matched in the v2 jour
   assert.equal(child.status, 'reconciliation-required',
     'the proof frame alone does not settle or reopen the saved session');
 });
+test('carried cleanup receipt survives cold scope-gate replay with strict evidence', async t => {
+  const rootDir = await fixture(t);
+  const store = createChildTaskStore({ rootDir });
+  const { childId } = await store.create(input);
+  await store.setStatus({ childId, status: 'reconciliation-required' });
+  const { child } = await store.read({ childId });
+  const receipt = { transport: 'unconfirmed', disposition: 'abandoned' };
+  await store.recordSessionCleanup({ childId, parentTaskId: input.parentTaskId,
+    expectedHistoryHead: child.historyHead, receipt, isIdle: () => true });
+
+  const pointer = path.join(rootDir, 'children', `${childId}.json`);
+  const beforeGate = await fs.readFile(pointer);
+  const gate = { childId, kind: 'scope-gate', schema: 1, gateId: 'fixture-gate',
+    grantGenerationId: 'fixture-grant', scopeDigest: 'a'.repeat(64) };
+  await store.appendEvidence({ ...gate, stage: 'prepared' });
+  await store.appendEvidence({ ...gate, stage: 'execution-possible' });
+  // Simulate a crash after the journal append and before publishing the projection.
+  await fs.writeFile(pointer, beforeGate);
+  const cold = createChildTaskStore({ rootDir });
+  const replayed = await cold.readScopeGate({ childId, gateId: gate.gateId });
+  assert.equal(replayed.intentRecorded, true);
+  assert.equal(replayed.scopeDigest === gate.scopeDigest, true);
+  assert.deepEqual((await cold.read({ childId })).child.cleanupReconciliation, receipt);
+  await assert.rejects(cold.appendEvidence({ ...gate, stage: 'retired', unexpected: true }), { code: 'INVALID_INPUT' });
+  await assert.rejects(cold.appendEvidence({ ...gate, stage: 'retired', retainedSessionCleanup: receipt }), { code: 'INVALID_INPUT' });
+  await assert.rejects(cold.appendEvidence({ childId, kind: 'checkpoint', checkpoint: { step: 1 },
+    retainedSessionCleanup: receipt }), { code: 'INVALID_INPUT' });
+  await cold.appendEvidence({ ...gate, stage: 'retired' });
+  assert.equal((await cold.readScopeGate({ childId, gateId: gate.gateId })).retired, true);
+});

@@ -2789,6 +2789,193 @@ async function seedAppRestartedOrphan(f, t) {
   return { childId, host2 };
 }
 
+async function historicalCleanupOwnerMarker(rootDir, { stale }) {
+  const { dev, ino } = await fs.lstat(rootDir);
+  const bootId = (await fs.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+  const stat = await fs.readFile("/proc/self/stat", "utf8");
+  const processStart = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/u)[19];
+  const otherBoot = bootId.replace(/^./u, digit => digit === "0" ? "1" : "0");
+  await fs.writeFile(path.join(rootDir, "follow-up-queue-owner.json"), JSON.stringify({
+    schema: 1, pid: process.pid, bootId: "prior-host-run", rootIdentity: `${dev}:${ino}`,
+    processStart, systemBootId: stale ? otherBoot : bootId,
+  }), { mode: 0o600 });
+}
+
+test("historical ACP cleanup checks exact confined transport after stale ownership", async (t) => {
+  let inventory = "active";
+  const f = await fixture(t, { storeKind: "v2", confinedRestartCleanup: () => {
+    if (inventory === "failed") throw new Error("fixture inventory unavailable");
+    return inventory === "gone";
+  } });
+  const { childId, host2 } = await seedAppRestartedOrphan(f, t);
+  await f.store.fenceInProcessReconciliation({ childId });
+  const saved = (await f.store.read({ childId })).child;
+  const request = { conversationId: saved.parentTaskId, childId, disposition: "recheck" };
+  await historicalCleanupOwnerMarker(f.rootDir, { stale: false });
+  assert.equal((await host2.reconcileSession(request)).code, "session_owner_unavailable");
+  assert.equal(f.confinedRestartCalls.length, 0);
+  await historicalCleanupOwnerMarker(f.rootDir, { stale: true });
+
+  for (const observation of ["active", "failed", "gone"]) {
+    inventory = observation;
+    const result = await host2.reconcileSession(request);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.json.cleanupReconciliation, {
+      transport: observation === "gone" ? "confirmed" : "unconfirmed", disposition: null,
+    });
+    const checked = (await f.store.read({ childId })).child;
+    assert.equal(checked.status, saved.status);
+    assert.deepEqual(checked.recoveryFence, saved.recoveryFence);
+    assert.deepEqual(checked.messages, saved.messages);
+    assert.equal(checked.historyHead.seq, saved.historyHead.seq + Number(observation === "gone"));
+  }
+  assert.equal(f.confinedRestartCalls.length, 3);
+  assert.equal(f.confinedRestartCalls.every(call =>
+    call.sessionId === saved.binding.sessionId && call.connectionId === saved.binding.connectionId &&
+    call.requireExactBinding === true &&
+    call.expectedHomeIdentity === saved.binding.sessionHomeIdentity &&
+    call.sessionHome === path.join(f.rootDir, "session-homes", childId)), true);
+  const repeated = await host2.reconcileSession(request);
+  assert.equal(repeated.json?.cleanupReconciliation.transport, "confirmed");
+  assert.equal(f.confinedRestartCalls.length, 3);
+  assert.equal((await f.store.read({ childId })).child.historyHead.seq, saved.historyHead.seq + 1);
+  assert.equal(f.cancelCalls.length + f.creates.length + f.resumeCalls.length + f.prompts.length, 0);
+});
+
+test("historical ACP cleanup checks fresh custody before and after the inventory probe", async (t) => {
+  let replaceDuringProbe = false;
+  const f = await fixture(t, { storeKind: "v2", confinedRestartCleanup: async () => {
+    if (replaceDuringProbe) await historicalCleanupOwnerMarker(f.rootDir, { stale: false });
+    return replaceDuringProbe;
+  } });
+  const { childId, host2 } = await seedAppRestartedOrphan(f, t);
+  const saved = (await f.store.read({ childId })).child;
+  const request = { conversationId: saved.parentTaskId, childId, disposition: "recheck" };
+  assert.equal((await host2.reconcileSession(request)).ok, true);
+  await historicalCleanupOwnerMarker(f.rootDir, { stale: false });
+  assert.equal((await host2.reconcileSession({
+    ...request, disposition: "abandon", expectedHistoryHead: saved.historyHead,
+  })).code, "session_owner_unavailable");
+  await historicalCleanupOwnerMarker(f.rootDir, { stale: true });
+  replaceDuringProbe = true;
+  assert.equal((await host2.reconcileSession(request)).code, "session_owner_unavailable");
+  const current = (await f.store.read({ childId })).child;
+  assert.deepEqual(current.historyHead, saved.historyHead);
+  assert.equal(current.cleanupReconciliation, undefined);
+});
+
+test("historical ACP cleanup carries the receipt across unrelated frames and clears it on reopen", async (t) => {
+  const f = await fixture(t, { storeKind: "v2" });
+  const childId = await f.seedPrior({ status: "reconciliation-required" });
+  const saved = (await f.store.read({ childId })).child;
+  const request = { conversationId: saved.parentTaskId, childId };
+  assert.equal((await f.host.reconcileSession({
+    ...request, disposition: "abandon", expectedHistoryHead: saved.historyHead,
+  })).ok, true);
+  await f.store.appendEvidence({ childId, kind: "cleanup-proof", reason: "desktop-shutdown",
+    binding: saved.binding, transportEmpty: true, observedAt: new Date().toISOString() });
+  await f.store.setProgress({ childId, progress: { kind: "status", title: "Historical progress",
+    status: "failed", observedAt: new Date().toISOString() } });
+  const reopenedStore = createChildTaskStoreV2({ rootDir: f.rootDir });
+  const read = async () => (await reopenedStore.read({ childId })).child;
+  assert.deepEqual((await read()).cleanupReconciliation, { disposition: "abandoned", transport: "unconfirmed" });
+  assert.deepEqual((await f.host.reconcileSession({ ...request, disposition: "recheck" })).json?.cleanupReconciliation,
+    { disposition: "abandoned", transport: "confirmed" });
+  await f.store.setStatus({ childId, status: "running" });
+  await f.store.setStatus({ childId, status: "failed" });
+  assert.equal((await read()).cleanupReconciliation, undefined);
+});
+
+test("historical ACP cleanup rejects abandonment of a changed journal head", async (t) => {
+  const f = await fixture(t, { storeKind: "v2" });
+  const childId = await f.seedPrior({ status: "failed" });
+  const saved = (await f.store.read({ childId })).child;
+  await f.store.fenceInProcessReconciliation({ childId });
+  const request = { conversationId: saved.parentTaskId, childId, disposition: "abandon",
+    expectedHistoryHead: saved.historyHead };
+  assert.equal((await f.host.reconcileSession(request)).code, "session_changed");
+  assert.equal((await f.store.read({ childId })).child.cleanupReconciliation, undefined);
+});
+
+test("historical ACP cleanup records abandonment without settling uncertainty", async (t) => {
+  const f = await fixture(t, { storeKind: "v2" });
+  const childId = await f.seedPrior({ status: "failed" });
+  const failed = (await f.store.read({ childId })).child;
+  await f.store.appendEvidence({
+    childId, kind: "turn-failure", promptMessageId: failed.messages[0].messageId, jobId: null,
+    diagnostic: { outcome: "FAILED", completeness: "UNKNOWN", reason: "TRANSPORT_LOST",
+      detail: "; session=unknown", sessionClosed: false, cleanupComplete: false },
+  });
+  await f.store.fenceInProcessReconciliation({ childId });
+  const saved = (await f.store.read({ childId })).child;
+  const request = { conversationId: saved.parentTaskId, childId, disposition: "abandon", expectedHistoryHead: saved.historyHead };
+  assert.equal((await f.host.reconcileSession({ ...request, conversationId: "different-parent" })).ok, false);
+
+  for (let i = 0; i < 2; i++) {
+    const { child } = await f.store.read({ childId });
+    const receipt = await f.host.reconcileSession({ ...request, expectedHistoryHead: child.historyHead });
+    assert.equal(receipt.ok, true);
+    assert.deepEqual(receipt.json.cleanupReconciliation, { transport: "unconfirmed", disposition: "abandoned" });
+  }
+  const snapshot = await f.host.list({ conversationId: saved.parentTaskId }, { deferRecovery: true });
+  const row = snapshot.json?.children.find(row => row.childId === childId);
+  assert.equal(row?.canReconcileSession, true);
+  assert.deepEqual(row.cleanupReconciliation, { transport: "unconfirmed", disposition: "abandoned" });
+  const current = (await f.store.read({ childId })).child;
+  assert.equal(current.historyHead.seq, saved.historyHead.seq + 1);
+  assert.equal(current.status, saved.status);
+  assert.deepEqual(current.binding, saved.binding);
+  assert.deepEqual(current.recoveryFence, saved.recoveryFence);
+  assert.equal(current.lastFailure?.diagnostic.cleanupComplete, false);
+  assert.deepEqual(current.lastFailure, saved.lastFailure);
+  const history = await f.store.readHistory({ childId, limit: 128 });
+  assert.equal(history.entries.some(entry => entry.body.kind === "cleanup-proof"), false);
+  assert.equal(f.cancelCalls.length + f.creates.length + f.resumeCalls.length + f.prompts.length, 0);
+});
+
+test("historical ACP cleanup accepts a durable receipt for the stored connection", async (t) => {
+  const f = await fixture(t, { storeKind: "v2" });
+  const childId = await f.seedCompletedOrphan({ status: "reconciliation-required", cleanup: false });
+  const saved = (await f.store.read({ childId })).child;
+  const request = { conversationId: saved.parentTaskId, childId, disposition: "recheck" };
+  const persistProof = binding => f.store.appendEvidence({ childId, kind: "cleanup-proof",
+    reason: "desktop-shutdown", binding, transportEmpty: true, observedAt: new Date().toISOString() });
+
+  await persistProof({ ...saved.binding, connectionId: "older-connection" });
+  const otherConnection = await f.host.reconcileSession(request);
+  assert.equal(otherConnection.json?.cleanupReconciliation.transport, "unconfirmed");
+  await persistProof(saved.binding);
+  const exactConnection = await f.host.reconcileSession(request);
+  assert.equal(exactConnection.json?.cleanupReconciliation.transport, "confirmed");
+  assert.equal(exactConnection.json.status, saved.status);
+  assert.equal(f.cancelCalls.length + f.creates.length + f.resumeCalls.length + f.prompts.length, 0);
+});
+
+test("historical ACP cleanup does not borrow an AGY legacy restart receipt", async (t) => {
+  const f = await fixture(t, { storeKind: "v2" });
+  const childId = await f.seedPrior({ agentKind: "agy", status: "failed" });
+  const { child } = await f.store.read({ childId });
+  await f.store.appendEvidence({ childId, kind: "cleanup-proof", reason: "app-restart-cleanup",
+    binding: child.binding, transportEmpty: true, observedAt: new Date().toISOString() });
+  const result = await f.host.reconcileSession({ conversationId: child.parentTaskId, childId, disposition: "recheck" });
+  assert.equal(result.json?.cleanupReconciliation.transport, "unconfirmed");
+});
+
+test("historical ACP cleanup rejects a changed journal during an inventory check", async (t) => {
+  const f = await fixture(t, { storeKind: "v2", confinedRestartCleanup: async ({ childId }) => {
+    await f.store.setStatus({ childId, status: "failed" });
+    return true;
+  } });
+  const { childId, host2 } = await seedAppRestartedOrphan(f, t);
+  const saved = (await f.store.read({ childId })).child;
+  const result = await host2.reconcileSession({ conversationId: saved.parentTaskId, childId, disposition: "recheck" });
+  assert.equal(result.code, "session_changed");
+  const current = (await f.store.read({ childId })).child;
+  assert.equal(current.status, "failed");
+  assert.equal(current.historyHead.seq, saved.historyHead.seq + 1);
+  assert.equal(current.cleanupReconciliation, undefined);
+});
+
 async function promptFreeResumeOn(host2, f, childId) {
   const req = { conversationId: "parent", agentKind: "test-agent", targetMode: "read-only",
     acknowledgedDirectBranch: false, agentConfig: f.agentConfig, resumeChildId: childId, message: "" };
