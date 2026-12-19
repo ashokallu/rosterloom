@@ -6,16 +6,16 @@
 
 Rosterloom توزیع مستقل جامعه برای برنامهٔ دسکتاپ رسمی ChatGPT در لینوکس است. این مخزن فقط کد منبع را منتشر می‌کند. فرایند ساخت بستهٔ پایدار امضاشدهٔ OpenAI را بررسی و محیط اجرایی آن را استخراج می‌کند. [پروفایل انتشار با ۲۷ قابلیت](linux-features/features.release.json)، شامل ACP، به‌صورت پیش‌فرض انتخاب می‌شود.
 
-برای ساخت پیش‌نمایش فعلی، از برچسب [v0.1.0-preview.18](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.18) استفاده کنید. ساخت `2026.12.17.100125` از کد توسعه روی Ubuntu 24.04 amd64 انجام شد و بستهٔ Debian آن تأیید شد. arm64 و توزیع‌های دیگر بررسی نشده‌اند. Gentoo و Nix/NixOS پشتیبانی نمی‌شوند.
+برای ساخت پیش‌نمایش فعلی، از برچسب [v0.1.0-preview.19](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.19) استفاده کنید. ساخت `2026.12.19.000416` از کد توسعه روی Ubuntu 24.04 amd64 انجام شد و بستهٔ Debian آن تأیید شد. arm64 و توزیع‌های دیگر بررسی نشده‌اند. Gentoo و Nix/NixOS پشتیبانی نمی‌شوند.
 
-در این ساخت از بستهٔ امضاشدهٔ amd64 نسخهٔ `26.1212.42035` از OpenAI استفاده شد. اگر فهرست پایدار تغییر کرده است، [راهنمای ساخت با بستهٔ بایگانی‌شده](docs/build-ubuntu-24.04.md#build-preview18-with-the-archived-openai-package) را دنبال کنید.
+در این ساخت از بستهٔ امضاشدهٔ amd64 نسخهٔ `26.1215.40051` از OpenAI استفاده شد. اگر فهرست پایدار تغییر کرده است، [راهنمای ساخت با بستهٔ بایگانی‌شده](docs/build-ubuntu-24.04.md#build-preview19-with-the-archived-openai-package) را دنبال کنید.
 
 ## نصب
 
 پس از دریافت مخزن، [پیش‌نیازهای ساخت](docs/build-and-packaging.md#prerequisites) را بخوانید. پروفایل پیش‌فرض به Rust 1.99.1 نیاز دارد. اگر این ابزار را ندارید، پیش از اجرای اسکریپت وابستگی‌ها Rustup را نصب کنید.
 
 ```bash
-git clone --branch v0.1.0-preview.18 --single-branch https://github.com/ashokallu/rosterloom.git
+git clone --branch v0.1.0-preview.19 --single-branch https://github.com/ashokallu/rosterloom.git
 cd rosterloom
 bash scripts/install-deps.sh
 ```

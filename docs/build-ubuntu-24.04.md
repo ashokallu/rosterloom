@@ -101,16 +101,16 @@ release profile also uses GitHub, the Rust download servers and crates.io.
 Use a Git checkout of a reviewed release revision. Later steps record its
 commit, so a source archive without `.git` is not enough.
 
-Use the reviewed tag or full commit announced by the maintainer. The tag or
-commit selects the exact source used for release verification.
+Use the reviewed tag or full commit announced by the maintainer. The preview tag identifies the public source. The verified maintainer
+package was built separately from the development tree.
 
 **Option A. Clone the current preview tag.** This checks out the source for
-`v0.1.0-preview.18`.
+`v0.1.0-preview.19`.
 
 ```bash
 sudo apt update
 sudo apt install git
-git clone --branch v0.1.0-preview.18 --single-branch https://github.com/ashokallu/rosterloom.git
+git clone --branch v0.1.0-preview.19 --single-branch https://github.com/ashokallu/rosterloom.git
 cd rosterloom
 ```
 
@@ -126,8 +126,8 @@ ls linux-features/features.release.json scripts/record-release-helpers.mjs
 ```
 
 For the current preview, compare the first line with the commit shown on
-the [v0.1.0-preview.18 tag](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.18).
-If the tag is present locally, `git rev-parse 'v0.1.0-preview.18^{commit}'`
+the [v0.1.0-preview.19 tag](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.19).
+If the tag is present locally, `git rev-parse 'v0.1.0-preview.19^{commit}'`
 prints the same commit. For another published preview, check its tag instead.
 `git status --short` should print nothing,
 and both files must exist. Write down the commit: it identifies what you built.
@@ -192,16 +192,16 @@ mkdir -p "$TMPDIR"
 Exports last only for the current terminal. If you open a new one, return to
 the checkout and repeat the exports from the build you are doing.
 
-## Build preview.18 with the archived OpenAI package
+## Build preview.19 with the archived OpenAI package
 
-Maintainer build `2026.12.17.100125` used the signed OpenAI desktop package
-`26.1212.42035` on Ubuntu 24.04 amd64. Use the same input for both inspection
+Maintainer build `2026.12.19.000416` used the signed OpenAI desktop package
+`26.1215.40051` on Ubuntu 24.04 amd64. Use the same input for both inspection
 and assembly when reproducing that upstream baseline. Use the standard build steps while the live stable index lists
 that version. Follow this archive procedure if the index has moved.
 
 You need these three original files from the same archived OpenAI release:
 
-- `chatgpt_26.1212.42035_amd64.deb`
+- `chatgpt_26.1215.40051_amd64.deb`
 - `InRelease`
 - `Packages.amd64`, the uncompressed amd64 `Packages` index
 
@@ -209,7 +209,7 @@ The preview tag supplies the Rosterloom source checkout. This documented
 build requires an existing copy of the OpenAI package and the matching signed
 index. A saved package alone is insufficient once OpenAI's live index no
 longer lists it. The expected package SHA-256 is
-`f5b16493f6d9e5c5553ef8896b33df0e26f8101162660b7598280be5c9f82950`.
+`8b754c36beda7e79bc8deeee2a81e674c7d23062a350019966ba76fbac1a68f5`.
 The installer also authenticates that digest through the signed index.
 
 In a separate terminal, set `archive_dir` to the directory with the three
@@ -217,7 +217,7 @@ files. Serve just the two metadata files on loopback. Keep this terminal open
 through the build.
 
 ```bash
-archive_dir=/absolute/path/to/openai-26.1212.42035
+archive_dir=/absolute/path/to/openai-26.1215.40051
 mirror_dir="$(mktemp -d)"
 mkdir -p "$mirror_dir/dists/stable/main/binary-amd64"
 cp "$archive_dir/InRelease" "$mirror_dir/dists/stable/InRelease"
@@ -225,12 +225,12 @@ cp "$archive_dir/Packages.amd64" "$mirror_dir/dists/stable/main/binary-amd64/Pac
 python3 -m http.server 8765 --bind 127.0.0.1 --directory "$mirror_dir"
 ```
 
-In your build terminal, from the root of the preview.18 checkout, set the
+In your build terminal, from the root of the preview.19 checkout, set the
 same archive path and export both inputs.
 
 ```bash
-archive_dir=/absolute/path/to/openai-26.1212.42035
-export UPSTREAM_DEB="$archive_dir/chatgpt_26.1212.42035_amd64.deb"
+archive_dir=/absolute/path/to/openai-26.1215.40051
+export UPSTREAM_DEB="$archive_dir/chatgpt_26.1215.40051_amd64.deb"
 export CODEX_UPSTREAM_LINUX_REPOSITORY=http://127.0.0.1:8765
 ```
 
@@ -261,7 +261,7 @@ make inspect-upstream
 ```
 
 With the default repository, this downloads the current official package.
-With the preview.18 archive exports, it verifies the local package against
+With the preview.19 archive exports, it verifies the local package against
 the archived index. Both paths check the whole trust chain:
 
 1. the pinned OpenAI repository key verifies `InRelease`;
@@ -322,8 +322,8 @@ original are both present:
 ./codex-app/.codex-linux/features/structured-user-decisions/codex.upstream --version
 ```
 
-Expect `codex-cli 0.171.0` from the first and `codex-cli 0.174.0-alpha.17` from
-the second. The app runs the first. The second is the CLI from OpenAI's package,
+Both commands should report `codex-cli 0.179.0-alpha.5.1`.
+The app runs the first. The second is the CLI from OpenAI's package,
 kept for rollback.
 
 ### 9. Make the package
