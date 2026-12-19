@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -21,14 +21,14 @@ const modelOptions = [{ id: "model", label: "Model",
   effortOptions: [{ id: "high", label: "High" }] }];
 const catalogRevision = createHash("sha256").update(JSON.stringify(modelOptions)).digest("hex");
 const runtimeRevision = "a".repeat(64);
-const TASK = "task-role-scope";
+const TASK = "00000000-0000-4000-8000-000000000001";
 const ROLE_NAMES = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
 
 function git(cwd, args) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 }
 
-function fixture(t) {
+function fixture(t, beforeReply) {
   const rootDir = mkdtempSync(path.join(os.tmpdir(), "acp-role-scope-"));
   const source = path.join(rootDir, "source");
   mkdirSync(source);
@@ -75,6 +75,7 @@ function fixture(t) {
     },
     sendMessage: async ({ text }) => {
       prompts.push(text);
+      if (beforeReply) await beforeReply(prompts.length);
       return { messages: [{ messageId: `reply-${prompts.length}`, actor: "agent", text: "done" }],
         turnComplete: true, sessionClosed: false, cleanupComplete: false, nextJobId: "job-2" };
     },
@@ -441,4 +442,275 @@ test("a read-only route refuses a malformed write scope before choosing a writer
   assert.equal(native.result.code, "WRITE_SCOPE_READ_ONLY");
   assert.equal(f.sessions.length, 0);
   assert.equal(f.prompts.length, 0);
+});
+
+async function reassign(f, selection, childId, previous, next, intent, extra = {}) {
+  const { dispatchNative } = await import("./host-native-dispatch.mjs");
+  return dispatchNative(f.host, {
+    ...f.origin, tool: "acp_send_child_task", threadId: TASK, turnId: selection.turnId,
+    hostId: "local", callId: "move-" + intent,
+    readThread: async () => ({ thread: { id: TASK, cwd: f.source } }),
+  }, { child_id: childId, message: "Work on the next folder.", intent_id: intent,
+    replace_write_scope: previous, write_scope: next, ...extra });
+}
+
+for (const targetMode of ["current-branch", "isolated-worktree"]) {
+  test("explicit writer reassignment replaces the proven scope on one live " + targetMode + " child", async t => {
+    const f = await fixture(t);
+    const selection = { role: "workhorse", targetMode, turnId: "turn-reassign" };
+    await f.grant(selection);
+    const first = { prefixes: ["before"] };
+    const second = { prefixes: ["after"] };
+    const started = await f.start({ ...selection, writeScope: first, intentId: "first" });
+    assert.equal(started.result.ok, true, started.result.code);
+    const { childId } = started.result.json;
+    const prior = path.join(f.sessions[0].target, "before");
+    mkdirSync(prior);
+    writeFileSync(path.join(prior, "work"), "preserve");
+    const moved = await reassign(f, selection, childId, first, second, "second");
+    assert.equal(moved.ok, true, moved.code);
+    assert.equal(moved.json.childId, childId);
+    assert.equal(f.sessions.length, 1);
+    assert.equal(f.prompts.length, 2);
+    assert.match(f.prompts.at(-1), /previous write scope is retired/);
+    assert.ok(f.prompts.at(-1).includes(JSON.stringify({ ...second, ignoredPrefixes: [] })));
+    const stale = await reassign(f, selection, childId, first, { prefixes: ["third"] }, "stale");
+    assert.equal(stale.delivery, "not-dispatched");
+    const retired = await f.start({ ...selection, childId, writeScope: first, intentId: "retired", callSuffix: "old" });
+    assert.equal(retired.result.code, "scope_changed");
+    const follow = await f.start({ ...selection, childId, intentId: "inherited", callSuffix: "next" });
+    assert.equal(follow.result.ok, true, follow.result.code);
+    assert.equal(f.prompts.length, 3);
+    const ledger = createChildTransferLedger({ rootDir: path.join(f.rootDir, "state") });
+    for (const [id, scope] of [["first", first], ["second", second], ["inherited", second]]) {
+      const intent = await ledger.readSendIntent(TASK, id);
+      assert.equal(intent.state, "settled");
+      assert.equal(intent.scopePublicationPending, false);
+      assert.deepEqual(intent.targetReceipt.writeScope.prefixes, scope.prefixes);
+      assert.deepEqual(intent.baseline.writeScope.prefixes, scope.prefixes);
+    }
+    const third = await reassign(f, selection, childId, second, first, "third");
+    assert.equal(third.ok, true, third.code);
+    assert.equal(readFileSync(path.join(prior, "work"), "utf8"), "preserve");
+    assert.equal(f.sessions.length, 1);
+  });
+}
+
+test("explicit writer reassignment rejects unsafe and stale changes without retiring prior scope", async t => {
+  const f = await fixture(t);
+  const selection = { role: null, targetMode: "current-branch", turnId: "turn-unsafe" };
+  await f.grant(selection);
+  const previous = { prefixes: ["old"] };
+  const started = await f.start({ ...selection, writeScope: previous, intentId: "original" });
+  assert.equal(started.result.ok, true);
+  const { childId } = started.result.json;
+  for (const [i, prefixes] of [["."], ["old", "new"], ["old/sub"], ["../escape"], [".git"]].entries()) {
+    const refused = await reassign(f, selection, childId, previous, { prefixes }, "unsafe" + i);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.delivery, "not-dispatched", refused.code);
+  }
+  const replay = await reassign(f, selection, childId, previous, { prefixes: ["new"] }, "original");
+  assert.equal(replay.ok, false);
+  const changed = await reassign(f, selection, childId, { prefixes: ["stale"] }, { prefixes: ["new"] }, "mismatch");
+  assert.equal(changed.code, "scope_changed");
+  assert.equal(f.prompts.length, 1);
+  const follow = await f.start({ ...selection, childId, writeScope: previous, intentId: "same", callSuffix: "same" });
+  assert.equal(follow.result.ok, true);
+  assert.equal(f.prompts.length, 2);
+});
+
+test("explicit writer reassignment rejects a symlink before dispatch", async t => {
+  const f = await fixture(t);
+  const selection = { role: null, targetMode: "current-branch", turnId: "turn-link" };
+  await f.grant(selection);
+  const previous = { prefixes: ["old"] };
+  const started = await f.start({ ...selection, writeScope: previous, intentId: "original" });
+  assert.equal(started.result.ok, true);
+  const { symlinkSync } = await import("node:fs");
+  symlinkSync("old", path.join(f.source, "shortcut"));
+  const refused = await reassign(f, selection, started.result.json.childId, previous,
+    { prefixes: ["shortcut/sub"] }, "unsafe");
+  assert.equal(refused.code, "invalid_write_scope");
+  assert.equal(refused.delivery, "not-dispatched");
+  assert.equal(f.prompts.length, 1);
+});
+
+test("explicit writer reassignment holds the paths during dispatch and never queues", async t => {
+  let entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await fixture(t, async count => {
+    if (count === 3) { entered(true); await gate; }
+  });
+  const selection = { role: null, targetMode: "current-branch", turnId: "turn-busy" };
+  await f.grant(selection);
+  const left = { prefixes: ["left"] }, right = { prefixes: ["right"] }, next = { prefixes: ["next"] };
+  const open = async (scope, name) => {
+    const { result } = await f.start({ ...selection, writeScope: scope, intentId: name, callSuffix: name });
+    assert.equal(result.ok, true, result.code);
+    return result.json.childId;
+  };
+  const a = await open(left, "left");
+  const b = await open(right, "right");
+  const pending = reassign(f, selection, a, left, next, "moving");
+  try {
+    assert.equal(await Promise.race([started, pending.then(() => false)]), true);
+    const busy = await reassign(f, selection, a, left, { prefixes: ["other"] }, "busy");
+    assert.equal(busy.code, "scope_busy");
+    const queued = await f.start({ ...selection, childId: a, intentId: "pending", callSuffix: "pending" });
+    assert.equal(queued.result.code, "scope_busy");
+    assert.equal(queued.result.delivery, "not-dispatched");
+    const notReleased = await reassign(f, selection, b, right, left, "still-owned");
+    assert.equal(notReleased.code, "scope_conflict");
+    const conflict = await reassign(f, selection, b, right, { prefixes: ["next/sub"] }, "conflict");
+    assert.equal(conflict.code, "scope_conflict");
+    assert.equal(f.prompts.length, 3);
+  } finally { release(); }
+  assert.equal((await pending).ok, true);
+  const overlaps = await reassign(f, selection, b, right, next, "overlaps");
+  assert.equal(overlaps.code, "scope_conflict");
+  assert.equal((await reassign(f, selection, b, right, left, "released")).ok, true);
+  assert.equal(f.prompts.length, 4);
+});
+
+test("explicit writer reassignment needs a current writer grant and cannot use deferred completion", async t => {
+  const f = await fixture(t);
+  const selection = { role: null, targetMode: "current-branch", turnId: "turn-granted" };
+  await f.grant(selection);
+  const previous = { prefixes: ["first"] }, next = { prefixes: ["second"] };
+  const start = await f.start({ ...selection, writeScope: previous, intentId: "writer" });
+  assert.equal(start.result.ok, true);
+  const { childId } = start.result.json;
+  for (const completion of ["accepted", "dispatch"]) {
+    const refused = await reassign(f, selection, childId, previous, next, completion, { completion });
+    assert.equal(refused.delivery, "not-dispatched");
+  }
+  const revoked = { role: null, targetMode: "read-only", turnId: "turn-revoked" };
+  await f.grant(revoked);
+  const denied = await reassign(f, revoked, childId, previous, next, "denied");
+  assert.equal(denied.code, "scope_changed");
+  assert.equal(denied.delivery, "not-dispatched");
+  assert.equal(f.prompts.length, 1);
+});
+
+test("retrying a scope replacement intent replays settled receipts, reports uncertain in-flight/held delivery, and rejects conflicts without claiming not-dispatched", async (t) => {
+  let enterInFlight;
+  const inFlightEntered = new Promise((resolve) => { enterInFlight = resolve; });
+  let releaseInFlight;
+  const inFlightRelease = new Promise((resolve) => { releaseInFlight = resolve; });
+  const f = fixture(t, async (count) => {
+    if (count === 2) {
+      enterInFlight();
+      await inFlightRelease;
+    }
+  });
+  const selection = { role: "workhorse", targetMode: "isolated-worktree", turnId: "turn-replay-1" };
+  await f.grant(selection);
+  const scopeA = { prefixes: ["docs"] };
+  const scopeB = { prefixes: ["src"] };
+  const started = await f.start({ ...selection, writeScope: scopeA, intentId: "intent-replay-init" });
+  assert.equal(started.result.ok, true, started.result.error);
+  const childId = started.result.json.childId;
+
+  const firstPromise = reassign(f, selection, childId, scopeA, scopeB, "intent-replay-move");
+  await inFlightEntered;
+
+  // Retry while replacement turn is still in flight: never claims not-dispatched.
+  const retryInFlight = await reassign(f, selection, childId, scopeA, scopeB, "intent-replay-move");
+  assert.equal(retryInFlight.ok, false);
+  assert.notEqual(retryInFlight.delivery, "not-dispatched");
+  assert.equal(retryInFlight.delivery, "uncertain");
+
+  releaseInFlight();
+  const first = await firstPromise;
+  assert.equal(first.ok, true, first.error);
+  assert.equal(f.prompts.length, 2);
+
+  // Retry after settlement: replays exact saved receipt without re-dispatching.
+  const retrySettled = await reassign(f, selection, childId, scopeA, scopeB, "intent-replay-move");
+  assert.equal(retrySettled.ok, true, retrySettled.error);
+  assert.equal(retrySettled.json.childId, childId);
+  assert.equal(f.prompts.length, 2);
+
+  // Reusing the same intentId with a different message refuses as conflict without claiming not-dispatched.
+  const conflict = await reassign(f, selection, childId, scopeA, scopeB, "intent-replay-move",
+    { message: "different task on reused intent" });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.code, "intent-conflict");
+  assert.notEqual(conflict.delivery, "not-dispatched");
+
+  // Retry after uncertain post-contact delivery never regresses to not-dispatched.
+  const fUncertain = fixture(t, async (count) => {
+    if (count === 2) throw new Error("transport dropped after contact");
+  });
+  const sel2 = { role: "workhorse", targetMode: "isolated-worktree", turnId: "turn-replay-2" };
+  await fUncertain.grant(sel2);
+  const started2 = await fUncertain.start({ ...sel2, writeScope: scopeA, intentId: "intent-uncertain-init" });
+  assert.equal(started2.result.ok, true, started2.result.error);
+  const child2 = started2.result.json.childId;
+  const failed = await reassign(fUncertain, sel2, child2, scopeA, scopeB, "intent-uncertain-move");
+  assert.equal(failed.ok, false);
+  assert.equal(failed.delivery, "uncertain");
+  const retryUncertain = await reassign(fUncertain, sel2, child2, scopeA, scopeB, "intent-uncertain-move");
+  assert.equal(retryUncertain.ok, false);
+  assert.equal(retryUncertain.delivery, "uncertain");
+  assert.equal(fUncertain.prompts.length, 2);
+});
+
+test("interrupted custody rebind on isolated-worktree scope replacement fences the writer and blocks ordinary follow-ups from resurrecting retired scope", async (t) => {
+  let lockDir = null;
+  t.after(() => { if (lockDir) { try { chmodSync(lockDir, 0o700); } catch {} } });
+  const f = fixture(t, async (count) => {
+    if (count === 2) {
+      lockDir = path.join(f.rootDir, "state", "checkout-locks");
+      chmodSync(lockDir, 0o500);
+    }
+  });
+  const selection = { role: "workhorse", targetMode: "isolated-worktree", turnId: "turn-custody-1" };
+  await f.grant(selection);
+  const scopeA = { prefixes: ["docs"] };
+  const scopeB = { prefixes: ["src"] };
+  const started = await f.start({ ...selection, writeScope: scopeA, intentId: "intent-custody-init" });
+  assert.equal(started.result.ok, true, started.result.error);
+  const childId = started.result.json.childId;
+
+  const held = await reassign(f, selection, childId, scopeA, scopeB, "intent-custody-move");
+  chmodSync(lockDir, 0o700);
+  lockDir = null;
+  assert.equal(held.ok, false);
+  assert.equal(held.code, "intent-held");
+  assert.equal(held.delivery, "uncertain");
+  assert.equal(f.prompts.length, 2);
+
+  // Subsequent ordinary follow-up must be fenced and never resurrect retired scopeA.
+  const ordinary = await f.start({ ...selection, childId, writeScope: scopeA, intentId: "intent-custody-followup" });
+  assert.equal(ordinary.result.ok, false);
+  assert.equal(f.prompts.length, 2);
+});
+
+test("uncertain current-branch scope replacement keeps destination paths reserved against peer writers after followUpClaims clears", async (t) => {
+  const f = fixture(t, async (count) => {
+    if (count === 3) throw new Error("provider disconnect after contact");
+  });
+
+  const selection = { role: "workhorse", targetMode: "current-branch", turnId: "turn-cb-uncertain" };
+  await f.grant(selection);
+  const scopeA = { prefixes: ["left"] };
+  const scopeB = { prefixes: ["middle"] };
+  const scopeC = { prefixes: ["right"] };
+  const w1 = await f.start({ ...selection, writeScope: scopeA, intentId: "intent-cb-w1-init", callSuffix: "w1" });
+  assert.equal(w1.result.ok, true, w1.result.error);
+  const w2 = await f.start({ ...selection, writeScope: scopeC, intentId: "intent-cb-w2-init", callSuffix: "w2" });
+  assert.equal(w2.result.ok, true, w2.result.error);
+
+  // Writer 1 attempts current-branch replacement docs/ -> src/ and fails uncertainly after contact.
+  const uncertain = await reassign(f, selection, w1.result.json.childId, scopeA, scopeB, "intent-cb-w1-move");
+  assert.equal(uncertain.ok, false);
+  assert.equal(uncertain.delivery, "uncertain");
+
+  // Writer 2 attempts current-branch replacement extra/ -> src/ after followUpClaims has cleared: must conflict.
+  const peerAttempt = await reassign(f, selection, w2.result.json.childId, scopeC, scopeB, "intent-cb-w2-move");
+  assert.equal(peerAttempt.ok, false);
+  assert.equal(peerAttempt.code, "scope_conflict");
+  assert.equal(f.prompts.length, 3);
 });

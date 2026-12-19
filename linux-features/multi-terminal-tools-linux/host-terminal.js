@@ -26,8 +26,8 @@ function patchTerminalHost(source) {
     `flushInit\\((${IDENT}),${IDENT}=!1\\)\\{` +
     `(?:this\\.codexLinuxTerminalBindings\\.delete\\(\\1\\);)?let ${IDENT}=\\1\\.scrollback\\.read\\(\\);`, "g"))];
   const transfer = [...source.matchAll(new RegExp(
-    `this\\.deleteConversationMapping\\(${IDENT}\\.id,String\\(${IDENT}\\),${IDENT}\\),(${IDENT})\\.conversationId=${IDENT},` +
-    `this\\.sessionsByWindowConversation\\.set\\(`, "g"))];
+    `this\\.deleteConversationMapping\\(${IDENT}\\.id,String\\(${IDENT}\\),${IDENT}\\),(?:(?<cleared>${IDENT})\\.pendingActions\\.clear\\(\\),)?(?<session>${IDENT})\\.conversationId=${IDENT},` +
+    `this\\.sessionsByWindowConversation\\.set\\(`, "g"))].filter(match => match.groups.cleared == null || match.groups.cleared === match.groups.session);
   if (rpc.length !== 1 || manager.length !== 1 || transfer.length !== 1) return null;
   // The native keyboard path destroys local shells on a write error. Match
   // its input-status handler specifically, leaving exit and resize handling alone.
@@ -41,7 +41,8 @@ function patchTerminalHost(source) {
       source.split(TERMINAL_LIST_METHOD).length === 4 &&
       source.split(TERMINAL_BINDING_METHOD).length === 6 &&
       source.split(TERMINAL_WRITE_METHOD).length === 4 &&
-      source.split("this.codexLinuxTerminalBindings.delete(").length === 3)) return null;
+      source.split("this.codexLinuxTerminalBindings.delete(").length === 3 &&
+      source.includes(`this.codexLinuxTerminalBindings.delete(${transfer[0].groups.session}),${transfer[0][0]}`))) return null;
     return preserveKeyboardSession(source);
   }
   if ([TERMINAL_LIST_METHOD, TERMINAL_BINDING_METHOD, TERMINAL_WRITE_METHOD]
@@ -100,7 +101,7 @@ function patchTerminalHost(source) {
       return this.terminalManager.${TERMINAL_WRITE_METHOD}(this.origin, conversationId, sessionId, generation, data);
     }`;
   return preserveKeyboardSession(source.replace(rpc[0][0], match => match + rpcMethods)
-    .replace(transfer[0][0], match => `this.codexLinuxTerminalBindings.delete(${transfer[0][1]}),${match}`)
+    .replace(transfer[0][0], match => `this.codexLinuxTerminalBindings.delete(${transfer[0].groups.session}),${match}`)
     .replace(manager[0][0], match =>
       hostMethods + match.replace("{let ", `{this.codexLinuxTerminalBindings.delete(${manager[0][1]});let `)));
 

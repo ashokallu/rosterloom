@@ -31,14 +31,16 @@ function role(order, access, takes, verdicts, dispatch, fallback, mayWriteOwnWor
   return Object.freeze({ order, access, takes: Object.freeze(takes), verdicts: Object.freeze(verdicts),
     dispatch, fallback, mayWriteOwnWorktree });
 }
+import { ROLE_ENTRY_HINTS } from "./council-adapters.mjs";
+
 export const ROLES = Object.freeze({
   investigator: role(0, "read-only", ["task"], [], "fan-out", "bounded recovery, then local fallback"),
   planner: role(1, "read-only", ["task", "investigation"], [], "fan-out", "bounded recovery, then local fallback", true),
   critic: role(2, "read-only", ["investigation", "plan", "architecture"], ["accept", "revise", "reject"],
     "fan-out", "bounded recovery, then labeled self-review; never independent approval", true),
-  architect: role(3, "read-only", ["plan"], [], "fan-out", "recover unavailable capability; disabled seat requires policy resolution", true),
-  workhorse: role(4, "write", ["slice"], [], "partition", "bounded recovery, then local fallback", true),
-  "code-reviewer": role(5, "read-only", ["diff", "branch", "commit"], ["approve", "changes-requested", "blocking"],
+  architect: role(3, "read-only", ROLE_ENTRY_HINTS.architect, [], "fan-out", "recover unavailable capability; disabled seat requires policy resolution", true),
+  workhorse: role(4, "write", ROLE_ENTRY_HINTS.workhorse, [], "partition", "bounded recovery, then local fallback", true),
+  "code-reviewer": role(5, "read-only", ROLE_ENTRY_HINTS["code-reviewer"], ["approve", "changes-requested", "blocking"],
     "fan-out", "local self-review fallback; independent-approval effects held", true),
 });
 export const ROLE_NAMES = Object.freeze(Object.keys(ROLES));

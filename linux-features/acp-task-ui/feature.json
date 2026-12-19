@@ -715,6 +715,132 @@
       "mode": "0644"
     },
     {
+      "source": "contract.v1.json",
+      "target": ".codex-linux/features/acp-task-ui/contract.v1.json",
+      "mode": "0644"
+    },
+    {
+      "source": "council-adapters.mjs",
+      "target": ".codex-linux/features/acp-task-ui/council-adapters.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "council-demand.mjs",
+      "target": ".codex-linux/features/acp-task-ui/council-demand.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "council-judgment.mjs",
+      "target": ".codex-linux/features/acp-task-ui/council-judgment.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "council-obligations.mjs",
+      "target": ".codex-linux/features/acp-task-ui/council-obligations.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-admission.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-admission.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-attempts.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-attempts.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-policy.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-policy.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-routes.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-routes.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-integration.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-integration.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-resource-identity.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-resource-identity.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-scheduler.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-scheduler.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-store.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-store.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-resource-custody.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-resource-custody.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-phase4.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-phase4.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-workspace-trust.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-workspace-trust.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-evidence-policy.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-evidence-policy.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-brief-compat.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-brief-compat.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-compat.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-compat.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-observation.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-observation.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-view.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-view.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "renderer/council-activity-view.js",
+      "target": ".codex-linux/features/acp-task-ui/renderer/council-activity-view.js",
+      "mode": "0644"
+    },
+
+    {
+      "source": "host-candidate-observation.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-candidate-observation.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-task-state.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-task-state.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-owner-decisions.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-owner-decisions.mjs",
+      "mode": "0644"
+    },
+    {
       "source": "opencode-kimi.md",
       "target": ".codex-linux/features/acp-task-ui/opencode-kimi.md",
       "mode": "0644"

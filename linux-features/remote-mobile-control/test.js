@@ -10,6 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { escapeRegExp, findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
 
 require("./gentoo-support.test.js");
 
@@ -360,14 +361,12 @@ function syntheticCurrentLocalAppServerLaunchBundle() {
   return [
     'let O="Codex Desktop",A=["-c","features.code_mode_host=true"],R=[{configKey:"chatgpt_base_url",envVar:"CODEX_APP_SERVER_CHATGPT_BASE_URL"},{configKey:"openai_base_url",envVar:"CODEX_APP_SERVER_OPENAI_BASE_URL"}];',
     'function uB(){let e=R.flatMap(({configKey:e,envVar:t})=>{let r=process.env[t]?.trim();return null==r||""===r?[]:["-c",`${e}=${JSON.stringify(r)}`]});return 0===e.length?[...A,"app-server","--analytics-default-enabled"]:["app-server",...A,...e,"--analytics-default-enabled"]}',
+    'function bc(e,t=[]){let r={executablePath:"codex",args:uB()};return((n=e.startupCommand?.args??[])=>({executablePath:r.executablePath,args:[...r.args,...n,...t.flatMap(e=>["-c",e])]}))()}',
   ].join("");
 }
 
 function syntheticStartupCommandAppServerLaunchBundle() {
-  return [
-    syntheticCurrentLocalAppServerLaunchBundle(),
-    'function bc(e,t=[]){let r={executablePath:"codex",args:uB()};return{executablePath:r.executablePath,args:[...r.args,...e.startupCommand?.args??[],...t.flatMap(e=>["-c",e])]}}',
-  ].join("");
+  return syntheticCurrentLocalAppServerLaunchBundle();
 }
 
 // A local launch module wrapped as it ships in an rspack main-process chunk.
@@ -1921,33 +1920,36 @@ test("Linux startup config check never runs app-server with --remote-control", (
   assert.equal(applyLinuxRemoteMobileAppServerRemoteControlPatch(patched), patched);
 });
 
-test("Linux startup config guard upgrades a bundle patched before the guard existed", () => {
+test("Linux startup config guard rejects a launch-only partial patch", () => {
   const source = syntheticStartupCommandAppServerLaunchBundle();
   const launchOnly = applyLinuxRemoteMobileAppServerRemoteControlPatch(source).replace(
     /codexLinuxStartupCommandAppServerArgs\(([\w$]+)\.args,([\w$]+)\.startupCommand\),/gu,
     "$1.args,",
   ).replace(/function codexLinuxStartupCommandAppServerArgs\(e,t\)\{.*?\}(?=function |let )/u, "");
-  const upgraded = applyLinuxRemoteMobileAppServerRemoteControlPatch(launchOnly);
+  const result = captureWarns(() => applyLinuxRemoteMobileAppServerRemoteControlPatch(launchOnly));
 
-  assert.match(upgraded, /\.\.\.codexLinuxStartupCommandAppServerArgs\(r\.args,e\.startupCommand\)/);
-  assert.equal(upgraded.match(/function codexLinuxStartupCommandAppServerArgs/gu).length, 1);
+  assert.equal(result.value, launchOnly);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /incomplete local Desktop app-server remote-control patch/u);
 });
 
 test("Linux startup config patch refuses duplicate argument consumers", () => {
   const source = syntheticStartupCommandAppServerLaunchBundle() +
-    "function duplicate(e){let r={args:uB()};return{args:[...r.args,...e.startupCommand?.args??[]]}}";
-  assert.equal(applyLinuxRemoteMobileAppServerRemoteControlPatch(source), source);
-  assert.equal(hasLinuxRemoteMobileLocalAppServerRemoteControlPatch(source), false);
-});
-
-test("Linux startup config guards both current local and WSL launch consumers", () => {
-  const source = syntheticStartupCommandAppServerLaunchBundle() +
-    'function wsl(e){let r={args:uB()};let b=[...r.args,...e.startupCommand?.args??[]];return b}';
+    "const duplicateLaunch=(extraArgs=options.startupCommand?.args??[])=>({executablePath:launch.executablePath,args:[...launch.args,...extraArgs,\"--duplicate\"]});";
   const patched = applyLinuxRemoteMobileAppServerRemoteControlPatch(source);
-  assert.equal((patched.match(/\.\.\.codexLinuxStartupCommandAppServerArgs\(/gu) ?? []).length, 2);
-  assert.equal(applyLinuxRemoteMobileAppServerRemoteControlPatch(patched), patched);
+  assert.equal(patched, source);
 });
-
+test("Linux startup config guards the local launch consumer when a WSL consumer is also present", () => {
+  const source = syntheticStartupCommandAppServerLaunchBundle() +
+    "function wsl(e){let n=[...uB.args,...e.startupCommand?.args??[]];return n}";
+  const patched = applyLinuxRemoteMobileAppServerRemoteControlPatch(source);
+  assert.equal(
+    (patched.match(/codexLinuxStartupCommandAppServerArgs\(/g) || []).length,
+    2,
+  );
+  assert.match(patched, /codexLinuxStartupCommandAppServerArgs\([A-Za-z_$][\w$]*\.args,[A-Za-z_$][\w$]*\.startupCommand\)/);
+  assert.ok(patched.includes("function wsl(e){let n=[...uB.args,...e.startupCommand?.args??[]];return n}"));
+});
 test("Linux remote mobile app-server launch rejects an incomplete local patch marker", () => {
   const source = "globalThis.codexLinuxRemoteMobileLocalAppServerArgs=true;";
 
@@ -4350,25 +4352,31 @@ test(
     // subclass with its nonce pattern and module-level validators.
     // The base getAddon (native addon + schema) is replaced and never runs.
     const injectedStart = patched.indexOf("const codexLinuxRemoteControlPath=");
-    const providerStart = patched.indexOf(`class ${provider} extends `, injectedStart);
-    assert.ok(providerStart > injectedStart);
-    const baseName = patched.slice(providerStart).match(/^class [\w$]+ extends ([\w$]+)\{/)?.[1];
-    assert.ok(baseName);
-    // The base and signing classes are no longer adjacent upstream, so
-    // select the injected declarations, the base class, and the signing
-    // subclass (with its validator expression) as separate pieces.
-    const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
-    const baseStart = patched.indexOf(`class ${baseName}{`, injectedStart);
-    const baseEnd = findMatchingBrace(patched, patched.indexOf("{", baseStart));
-    assert.ok(baseStart > injectedStart && baseEnd > baseStart);
-    let subStart = providerStart;
-    const letBefore = patched.lastIndexOf("let ", providerStart);
-    if (letBefore > 0 && providerStart - letBefore < 64) subStart = letBefore;
-    const sliceEnd = patched.indexOf("class ", providerStart + 1);
-    const slice =
-      patched.slice(injectedStart, baseStart) +
-      patched.slice(baseStart, baseEnd + 1) +
-      patched.slice(subStart, sliceEnd);
+    const clientStart = patched.indexOf("function codexLinuxRemoteControlDeviceKeyClient(", injectedStart);
+    const providerStart = patched.indexOf(`class ${provider} extends `, clientStart);
+    assert.ok(injectedStart >= 0 && clientStart > injectedStart && providerStart > clientStart);
+    const providerOpen = patched.indexOf("{", providerStart);
+    const providerEnd = findMatchingBrace(patched, providerOpen);
+    assert.notEqual(providerEnd, -1);
+    const providerHeader = patched.slice(providerStart, providerOpen);
+    const inheritance = providerHeader.match(/^class [\w$]+ extends ([\w$]+)\.([\w$]+)$/u);
+    assert.notEqual(inheritance, null);
+    const providerSource = patched.slice(providerStart, providerEnd + 1);
+    const validatorNames = providerSource.match(/if\(([\w$]+)\([^)]*\.nonce\)[\s\S]*?return ([\w$]+)\([^)]*Sha256Base64url\)/u);
+    assert.notEqual(validatorNames, null);
+    const validatorsStart = providerEnd + 1;
+    const nextClass = patched.indexOf("class ", validatorsStart);
+    const validators = patched.slice(validatorsStart, nextClass);
+    assert.match(validators, new RegExp(`^function ${escapeRegExp(validatorNames[1])}\\(`, "u"));
+    assert.match(validators, new RegExp(`function ${escapeRegExp(validatorNames[2])}\\(`, "u"));
+    const regexBinding = validators.match(/if\(!([\w$]+)\.test\(/u);
+    assert.notEqual(regexBinding, null);
+    const regexStart = patched.lastIndexOf(`let ${regexBinding[1]}=`, injectedStart);
+    const regexEnd = patched.indexOf(";", regexStart) + 1;
+    assert.ok(regexStart >= 0 && regexEnd > regexStart && regexEnd <= injectedStart);
+    const slice = patched.slice(regexStart, regexEnd) +
+      patched.slice(injectedStart, providerStart) +
+      patched.slice(providerStart, nextClass);
 
     const configHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-remote-mobile-signed-key-"));
     try {
@@ -4382,6 +4390,13 @@ test(
         setTimeout,
         __filename: path.join(configHome, owner.name),
       };
+      const BaseProvider = class {
+        createDeviceKey(protectionClass) { return this.getAddon().createDeviceKey(protectionClass ?? "hardware_only"); }
+        deleteDeviceKey(keyId) { return this.getAddon().deleteDeviceKey(keyId); }
+        getDeviceKeyPublic(keyId) { return this.getAddon().getDeviceKeyPublic(keyId); }
+        signBytes(keyId, bytes) { return this.getAddon().signDeviceKey(keyId, bytes); }
+      };
+      context[inheritance[1]] = { [inheritance[2]]: BaseProvider };
       vm.runInNewContext(
         `${slice};module.exports=codexLinuxRemoteControlDeviceKeyClient(${provider});`,
         context,
@@ -4447,7 +4462,7 @@ test(
     assert.equal(applyLinuxRemoteMobileAppServerRemoteControlPatch(patched), patched);
     new vm.Script(patched, { filename: hostFile });
     assert.equal(hasLinuxRemoteMobileLocalAppServerRemoteControlPatch(patched), true);
-    assert.equal(patched.match(/codexLinuxStartupCommandAppServerArgs\([\w$]+\.args,[\w$]+\.startupCommand\)/gu).length, 2);
+    assert.equal(patched.match(/codexLinuxStartupCommandAppServerArgs\([\w$]+\.args,[\w$]+\.startupCommand\)/gu).length, 1);
     assert.ok(patched.startsWith("function codexLinuxRemoteMobileLocalAppServerArgs(e,t){"));
     assert.match(patched.slice(0, 2000), /\}function codexLinuxStartupCommandAppServerArgs\(e,t\)\{/u);
   },
@@ -4538,3 +4553,21 @@ function execFileSyncForModuleCheck(source, name) {
   const result = spawnSync(process.execPath, ["--input-type=module", "--check"], { input: source, stdio: ["pipe", "ignore", "ignore"] });
   assert.equal(result.status, 0, `${name} must remain a parseable ES module`);
 }
+
+test("Linux remote-control device-key patch supports anonymous exported base class", () => {
+  const source = `},42(e,t,r){let x="Device keys require resourcesPath",y=["native","remote-control-device-key.node"];e.exports={Base:class{resourcesPath;addon=null;constructor(a){this.resourcesPath=a}createDeviceKey(c){return this.getAddon().createDeviceKey(c??"hardware_only")}deleteDeviceKey(d){return this.getAddon().deleteDeviceKey(d)}getDeviceKeyPublic(p){return this.getAddon().getDeviceKeyPublic(p)}getOrCreateMacInstallationId(i,f){let fn=this.getAddon().getOrCreateMacInstallationId;return fn(i,f)}signBytes(k,b){return this.getAddon().signDeviceKey(k,b)}getAddon(){return null==this.addon&&(this.addon=z.parse(ld.load(this.resourcesPath))),this.addon}}}},99(e,t,r){var ns=r(42);class Prov extends ns.Base{async signDeviceKey(k,p){let s=Buffer.from("codex-device-key-sign-payload/v1");return{...await this.signBytes(k,s),signedPayloadBase64:s.toString("base64")}}}function init(){this.remoteControlDeviceKeyClient=new Prov(this.resourcesPath),this.executionHostRegistry=1}}`;
+  const patched = applyLinuxRemoteControlDeviceKeyPatch(source);
+  assert.notEqual(patched, source);
+  assert.ok(patched.includes("codexLinuxRemoteControlDeviceKeyClient(Prov)"));
+  assert.equal(applyLinuxRemoteControlDeviceKeyPatch(patched), patched);
+  const partial = patched.replace("codexLinuxRemoteControlDeviceKeyClient(Prov)", "new Prov(this.resourcesPath)");
+  assert.equal(applyLinuxRemoteControlDeviceKeyPatch(partial), partial);
+});
+
+test("Linux remote mobile reasoning-summary patch supports arrow-function resolver header", () => {
+  const source = `async function runTurn(){const f=({manager:m,conversationId:c,operation:op,capabilities:cap})=>{let sm=req.summary;if(void 0===sm){let{summary:fb=th.summary??"none"}=x;sm=null==mc?null:mc.model_reasoning_summary??th.reasoningSummaryOverride??fb}log("Reasoning summary turn-start config resolved")};let opts={manager:m,conversationId:c,operation:op,turnStarts:1};}`;
+  const patched = applyLinuxRemoteMobileReasoningSummaryPatch(source);
+  assert.notEqual(patched, source);
+  assert.ok(patched.includes("codexLinuxRemoteMobileHost:codexLinuxRemoteMobileHost,capabilities:"));
+  assert.equal(applyLinuxRemoteMobileReasoningSummaryPatch(patched), patched);
+});

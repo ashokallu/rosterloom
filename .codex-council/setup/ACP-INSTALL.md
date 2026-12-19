@@ -66,7 +66,7 @@ Each heading gives the `agents.json` kind.
 
 - Uses the installed `agy` CLI when it supports ACP over stdio. Otherwise it
   uses `agy_acp_server.par` with `localharness_external` in the same directory.
-- Tested: server `1.5.2`, CLI `1.5.32`.
+- Tested: server `1.5.2`, CLI `1.6.1`.
 - Download server `1.5.2` for [Linux x86-64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip)
   or [Linux arm64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip).
   Verify the published SHA-256 for your archive, extract both files into one
@@ -95,36 +95,36 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.351`, adapter `0.118.1`.
+- Tested: CLI `2.1.353`, adapter `0.118.1`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.351
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.353
 npm install --global @agentclientprotocol/claude-agent-acp@0.118.1
 ```
 
 ### Codex CLI: `codex-acp`
 
 - Needs both `codex` and the `codex-acp` adapter.
-- Tested: CLI `0.178.0`, adapter `2.16.1`.
+- Tested: CLI `0.179.0`, adapter `2.16.1`.
 - Vendors: [Codex CLI](https://developers.openai.com/codex/cli),
   [adapter](https://github.com/agentclientprotocol/codex-acp).
 
 ```bash
-npm install --global @openai/codex@0.178.0 @agentclientprotocol/codex-acp@2.16.1
+npm install --global @openai/codex@0.179.0 @agentclientprotocol/codex-acp@2.16.1
 ```
 
 ### DeepSeek Harness: `deepseek`
 
 - Needs `dsh`. ACP support is part of the CLI.
-- Tested: CLI `0.3.0-rc.3` with Node 24.24.0. It needs Node 24.22.3 or newer in
+- Tested: CLI `0.3.0-rc.4` with Node 24.24.0. It needs Node 24.22.3 or newer in
   24.x, or 26.13.1 or newer.
 - `0.2.2-rc.5` is the newest release for Node 24.9.0 up to those versions.
 - Vendor: [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
 ```bash
-npm install --global @deepseek-ai/dsh@0.3.0-rc.3
+npm install --global @deepseek-ai/dsh@0.3.0-rc.4
 ```
 
 If your default Node is older, give `dsh` its own Node. Desktop runs `dsh` with
@@ -135,7 +135,7 @@ lookup ambiguous, which can move other agents to the system Node.
 ```bash
 dsh_node="$HOME/.local/share/deepseek-harness/node-24.24.0"
 mise install-into node@24.24.0 "$dsh_node"
-PATH="$dsh_node/bin:$PATH" npm install --global --prefix "$dsh_node" @deepseek-ai/dsh@0.3.0-rc.3
+PATH="$dsh_node/bin:$PATH" npm install --global --prefix "$dsh_node" @deepseek-ai/dsh@0.3.0-rc.4
 ln -s "$dsh_node/bin/dsh" "$HOME/.local/bin/dsh"
 ```
 
@@ -151,22 +151,22 @@ alias dsh="$HOME/.local/share/deepseek-harness/node-24.24.0/bin/node $HOME/.loca
 ### Grok Build: `grok-build`
 
 - Needs `grok`. No separate adapter.
-- Tested: CLI `1.0.112`.
+- Tested: CLI `1.0.116`.
 - Vendor: [Grok Build](https://github.com/xai-org/grok-build).
 
 ```bash
-npm install --global @xai-official/grok@1.0.112
+npm install --global @xai-official/grok@1.0.116
 ```
 
 ### MiniMax Code: `mcode`
 
 - Needs `mcode`. ACP support is part of the CLI. The integration also needs
   Node.js when the CLI comes from the vendor script.
-- Tested: CLI `0.8.8`.
+- Tested: CLI `0.8.9`.
 - Vendor: [MiniMax Code](https://github.com/MiniMax-AI/minimax-code).
 
 ```bash
-npm install --global @minimax-ai/code@0.8.8
+npm install --global @minimax-ai/code@0.8.9
 ```
 
 If the vendor installer manages the existing CLI, rerun the vendor installer
@@ -192,24 +192,24 @@ the [MiMo Code 0.1.18 release](https://github.com/XiaomiMiMo/MiMo-Code/releases/
 - Needs `muse` and the globally installed Node.js SDK, which the app's ACP
   bridge uses. Use an SDK version compatible with the CLI. `council-agents`
   detects only the `muse` command, so check the SDK yourself.
-- Tested: CLI `1.5.0`, SDK `1.5.0`.
+- Tested: CLI `1.5.1`, SDK `1.5.1`.
 - Vendors: [Muse Code CLI](https://dev.meta.ai/docs/muse-code),
   [SDK](https://github.com/meta-models/muse-code-sdk).
 
 ```bash
 curl -fsSL https://dev.meta.ai/install.sh | bash
-npm install --global @muse-code/sdk@1.5.0
+npm install --global @muse-code/sdk@1.5.1
 ```
 
 ### OpenCode: `opencode`
 
 - Needs `opencode`. No separate adapter. Model discovery runs the installed
   `opencode models` command as your desktop user.
-- Tested: CLI `2.6.0`.
+- Tested: CLI `2.6.4`.
 - Vendor: [OpenCode](https://opencode.ai/docs/).
 
 ```bash
-npm install --global @opencode/cli@2.6.0
+npm install --global @opencode/cli@2.6.4
 ```
 
 ### Pi: `pi`
@@ -227,21 +227,21 @@ npm install --global pi-acp@0.0.36
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.30.5`.
+- Tested: CLI `0.30.6`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.30.5
+npm install --global @qwen-code/qwen-code@0.30.6
 ```
 
 ### Mistral Vibe: `vibe`
 
 - Needs `vibe-acp`. The Vibe package supplies both `vibe` and `vibe-acp`.
-- Tested: CLI `3.2.4`.
+- Tested: CLI `3.2.7`.
 - Vendor: [Mistral Vibe](https://github.com/mistralai/mistral-vibe).
 
 ```bash
-uv tool install 'mistral-vibe==3.2.4'
+uv tool install 'mistral-vibe==3.2.7'
 ```
 
 ## Retry eligibility

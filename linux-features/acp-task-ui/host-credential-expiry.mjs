@@ -18,8 +18,8 @@ const OPENCODE_PROVIDER = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 // that renews it. A route absent from this table reports no deadline at all
 // rather than an invented one.
 export const CREDENTIAL_EXPIRY_ROUTES = Object.freeze({
-  "claude-code": Object.freeze({ file: ".claude/.credentials.json", source: "json",
-    scope: "claudeAiOauth", reauth: "claude, then /login" }),
+  "claude-code": Object.freeze({ file: ".claude/.credentials.json", source: "claude-oauth",
+    reauth: "claude, then /login" }),
   "grok-build": Object.freeze({ file: ".grok/auth.json", source: "json",
     reauth: "grok, then sign in" }),
   mcode: Object.freeze({ file: ".minimax/auth/prod/en/mcode-public/auth-state.json", source: "json",
@@ -87,6 +87,24 @@ function entryFor(label, value) {
   return at === null ? null : { label, expiresAt: new Date(at).toISOString() };
 }
 
+// Claude Code normally replaces its short-lived access token on its next call
+// when a refresh token is saved, so only the refresh token's own expiry is a
+// login deadline. The access expiry is reported separately: it moving forward
+// shows a renewal, but it passing does not mean the login ended. Other blocks in
+// this file, such as MCP server sign-ins, say nothing about the Claude login.
+function claudeDeadline(parsed) {
+  const oauth = parsed?.claudeAiOauth;
+  if (oauth === null || typeof oauth !== "object") return { entries: [] };
+  const renewable = typeof oauth.refreshToken === "string" && oauth.refreshToken.trim() !== "";
+  const entry = entryFor("claude-code", renewable ? { expiresAt: oauth.refreshTokenExpiresAt } : oauth);
+  const access = renewable ? expiryMs(oauth.expiresAt) : null;
+  return {
+    entries: entry === null ? [] : [entry],
+    ...(access === null ? {} : { accessExpiresAt: new Date(access).toISOString() }),
+    ...(renewable ? { emptyReason: "no login deadline recorded" } : {}),
+  };
+}
+
 // A provider map: one deadline per provider entry, so the shortest one is
 // visible next to the provider that owns it.
 function providerEntries(parsed, disabledProviders) {
@@ -130,9 +148,11 @@ export async function readRouteCredentialExpiry(kind, {
   const file = path.join(home, route.file);
   const display = `~/${route.file}`;
   const base = { kind, file: display, reauth: route.reauth, observedAt: new Date(now).toISOString() };
-  let entries;
+  let entries, accessExpiresAt, emptyReason = "no expiry recorded";
   try {
-    if (route.source === "opencode-db") {
+    if (route.source === "claude-oauth") {
+      ({ entries, accessExpiresAt, emptyReason = emptyReason } = claudeDeadline(await readBoundedJson(file)));
+    } else if (route.source === "opencode-db") {
       const sqlitePath = sqlite ?? await (async () => {
         const store = await import(pathToFileURL(path.join(featureDir ?? path.dirname(new URL(import.meta.url).pathname),
           "host-opencode-oauth-credential-store.mjs")).href);
@@ -142,9 +162,7 @@ export async function readRouteCredentialExpiry(kind, {
     } else if (route.source === "json-providers") {
       entries = providerEntries(await readBoundedJson(file), disabledProviders);
     } else {
-      const parsed = await readBoundedJson(file);
-      const scoped = route.scope == null ? parsed : parsed?.[route.scope] ?? parsed;
-      const single = entryFor(kind, scoped);
+      const single = entryFor(kind, await readBoundedJson(file));
       entries = single === null ? [] : [single];
     }
   } catch (error) {
@@ -159,5 +177,6 @@ export async function readRouteCredentialExpiry(kind, {
     expiresAt: earliest?.expiresAt ?? null,
     minutesLeft: earliest?.minutesLeft ?? null,
     entries: withMinutes,
-    reason: earliest === null ? "no expiry recorded" : null };
+    ...(accessExpiresAt === undefined ? {} : { accessExpiresAt }),
+    reason: earliest === null ? emptyReason : null };
 }

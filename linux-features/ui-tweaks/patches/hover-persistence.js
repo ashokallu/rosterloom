@@ -9,8 +9,29 @@ const TRIGGER_ATTRIBUTE = "data-codex-files-changed-trigger";
 const HOVER_ATTRIBUTE = "data-codex-files-changed-hover";
 const SCROLL_MARKER = "codexLinuxFilesChangedHoverV1";
 const triggerPattern = /\(0,[\w$]+\.jsx\)\([\w$]+\.m\.Trigger,\{children:\(0,[\w$]+\.jsxs\)\("button",\{type:"button",(?=[\s\S]{0,500}\.formatMessage\([\w$]+\.filesChanged,\{fileCount:)/g;
+// Official 26.1215+ (React Compiler) hoists the formatMessage(filesChanged) call
+// above the Tooltip.Root (disableHoverableContent:!1) and passes the memoized
+// string variable into the trigger button's truncate-text span alongside the
+// diff linesAdded/linesRemoved summary.
+const hoistedTriggerPattern = /\.formatMessage\([\w$]+\.filesChanged,\{fileCount:[\s\S]{0,600}disableHoverableContent:!1[\s\S]{0,120}(\(0,[\w$]+\.jsx\)\([\w$]+\.m\.Trigger,\{children:\(0,[\w$]+\.jsxs\)\("button",\{type:"button",)(?=[\s\S]{0,400}className:"truncate-text",children:[\s\S]{0,200}linesAdded:[\s\S]{0,80}linesRemoved:)/g;
 const contentPattern = /\(0,[\w$]+\.jsx\)\([\w$]+\.m\.Content,\{(?=align:"center",side:"top",sideOffset:4,onMouseDown:)/g;
 const scrollPattern = /([\w$]+)\.target instanceof Node&&\1\.target\.contains\(([\w$]+)\.trigger\)&&([\w$]+)\(\)/g;
+
+function findFilesChangedTriggers(source) {
+  const inline = [...source.matchAll(triggerPattern)].map(match => ({
+    index: match.index,
+    text: match[0],
+  }));
+  const hoisted = [...source.matchAll(hoistedTriggerPattern)].map(match => ({
+    index: match.index + match[0].length - match[1].length,
+    text: match[1],
+  }));
+  const byIndex = new Map();
+  for (const hit of [...inline, ...hoisted]) {
+    byIndex.set(hit.index, hit);
+  }
+  return [...byIndex.values()];
+}
 
 function patchFilesChangedTrigger(source) {
   if (typeof source !== "string") {
@@ -21,7 +42,7 @@ function patchFilesChangedTrigger(source) {
     recordStrategy("files-changed-hover-trigger", "already-applied");
     return source;
   }
-  const matches = [...source.matchAll(triggerPattern)];
+  const matches = findFilesChangedTriggers(source);
   if (matches.length !== 1) {
     recordStrategy("files-changed-hover-trigger", "none");
     return source;
@@ -37,9 +58,9 @@ function patchFilesChangedTrigger(source) {
   const hoverEvents = `onPointerEnter:e=>e.currentTarget.setAttribute("${HOVER_ATTRIBUTE}",""),` +
     `onPointerLeave:e=>e.currentTarget.removeAttribute("${HOVER_ATTRIBUTE}"),`;
   const blurClear = `onBlur:e=>e.currentTarget.removeAttribute("${HOVER_ATTRIBUTE}"),`;
-  const marked = match[0].replace('type:"button",', `"${TRIGGER_ATTRIBUTE}":"",${hoverEvents}${blurClear}type:"button",`);
+  const marked = match.text.replace('type:"button",', `"${TRIGGER_ATTRIBUTE}":"",${hoverEvents}${blurClear}type:"button",`);
   recordStrategy("files-changed-hover-trigger", "upstream");
-  return source.slice(0, match.index) + marked + source.slice(match.index + match[0].length, content.index) +
+  return source.slice(0, match.index) + marked + source.slice(match.index + match.text.length, content.index) +
     content[0] + hoverEvents + source.slice(content.index + content[0].length);
 }
 
@@ -79,7 +100,7 @@ const descriptors = [
     pattern: /^(?:\d+\.[^.]+)\.js$/,
     assetNeedles: [".filesChanged,{fileCount:", "disableHoverableContent:!1"],
     assetMatch: source => {
-      return source.includes(TRIGGER_ATTRIBUTE) || [...source.matchAll(triggerPattern)].length === 1;
+      return source.includes(TRIGGER_ATTRIBUTE) || findFilesChangedTriggers(source).length === 1;
     },
     missingDescription: "files-changed tooltip trigger",
     skipDescription: "files-changed tooltip trigger marked",

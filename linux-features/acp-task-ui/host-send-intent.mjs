@@ -98,9 +98,60 @@ export function decideSendIntent(existing, claim, { bootId }) {
   };
 }
 
+// Proofs, minted by Council custody, that this host never called the adapter.
+function provesNoContact(proof) {
+  if (proof?.kind === "live_stop_before_call") return true;
+  return proof?.kind === "recovery_existing_marker_only" && proof.intactLog === true &&
+    proof.enforceRecord === true && proof.contraryEvidence !== true;
+}
+
+// Phase 4 §6.7: lowers the contact marker without settling, so the operation that owns the intent still records
+// its own outcome, and an intent left by a stopped host is no longer held against replay.
+function retractContactMarker(record, patch) {
+  if (!provesNoContact(patch.hostProof) || patch.settled !== undefined || patch.invoked !== undefined ||
+      patch.contactPossible !== undefined) {
+    throw journalError("CONFLICT", "Contact retraction requires a host proof of no contact and nothing else");
+  }
+  // A settled intent is never dispatched again; its receipt stands.
+  if (record.state === "settled") return record;
+  if (record.contactPinned === true) {
+    throw journalError("CONFLICT", "A later attempt restored this contact marker");
+  }
+  if (!["preparing", "reserved", "contact-possible"].includes(record.state) ||
+      !["not-dispatched", "invoked-unconfirmed"].includes(record.delivery)) {
+    throw journalError("CONFLICT", "Only an uninvoked send intent can retract its contact marker");
+  }
+  if (record.contactPossible !== true) return record;
+  return { ...record, updatedAt: patch.at, contactPossible: false, delivery: "not-dispatched",
+    state: record.state === "contact-possible" ? "reserved" : record.state };
+}
+
+/**
+ * Adapts a send-intent ledger to the custody `sendIntentRetractor` callback. `ok: false` keeps the custody
+ * record's retraction pending, which leaves the intent held against replay.
+ */
+export function createSendIntentRetractor({ ledger }) {
+  return async ({ intentId, parentTaskId, taskId, provenNoContact, proof } = {}) => {
+    const parent = parentTaskId ?? taskId;
+    if (provenNoContact !== true) return { ok: false, reason: "unproven" };
+    if (typeof parent !== "string" || !parent || typeof intentId !== "string" || !intentId) {
+      return { ok: false, reason: "intent-unidentified" };
+    }
+    try {
+      const view = await ledger.updateSendIntent(parent, intentId, { provenNoContact: true, hostProof: proof ?? null });
+      return { ok: true, status: view.state === "settled" ? "settled" : "retracted" };
+    } catch (error) {
+      // Without a send intent there is no older marker to retract.
+      if (error?.code === "NOT_FOUND") return { ok: true, status: "absent" };
+      return { ok: false, reason: error?.code === "CONFLICT" ? "conflict" : "unavailable" };
+    }
+  };
+}
+
 export function transitionSendIntent(record, patch) {
   if (!record || record.tombstone === true) throw journalError("CONFLICT", "Send intent is expired");
   if (record.schema !== 1) throw journalError("CONTRACT_UNSUPPORTED", "Unknown send-intent version cannot execute");
+  if (patch.provenNoContact === true && patch.hostProof !== undefined) return retractContactMarker(record, patch);
   if (patch.requireNoContact === true && (patch.settled !== true ||
       !["preparing", "reserved"].includes(record.state) || record.contactPossible === true ||
       record.followUpPublished === true)) {
@@ -180,6 +231,7 @@ export function transitionSendIntent(record, patch) {
     if (record.state === "settled") throw journalError("CONFLICT", "Settled intent cannot be recontacted");
     next.contactPossible = true;
     if (record.state === "preparing" || record.state === "reserved") next.state = "contact-possible";
+    if (patch.contactPinned === true) next.contactPinned = true;
     // Contact may already have reached the provider. The intent can no longer
     // claim that it was definitely not dispatched: a caller that reads
     // "not-dispatched" after contact treats an uncertain delivery as safe to

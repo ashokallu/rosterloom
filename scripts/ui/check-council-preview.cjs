@@ -13,8 +13,11 @@ function memberFieldProblems() {
   const rows = [...document.querySelectorAll('[data-acp-member-role] [data-acp-model-chip]')].filter(row => row.checkVisibility());
   const add = (key, node) => seen.set(key, (seen.get(key) || new Set()).add(getComputedStyle(node).color));
   for (const row of rows) {
-    for (const field of ['model', 'effort'])
+    for (const field of ['model', 'effort', 'access'])
       if (!row.querySelector('[data-acp-member-field=' + field + ']')?.textContent) problems.push('Row without a ' + field + ' field');
+    const access = row.querySelector('[data-acp-member-field=access]');
+    if (access?.dataset.acpMemberFieldState !== 'pending' && !row.querySelector('[data-acp-member-field=workspace]')?.textContent)
+      problems.push('Row without a workspace field');
     for (const node of row.querySelectorAll('[data-acp-member-field]'))
       add([node.dataset.acpMemberField, node.dataset.acpMemberFieldState].filter(Boolean).join(':'), node);
     for (const node of row.querySelectorAll('[data-acp-member-separator]')) add('separator', node);

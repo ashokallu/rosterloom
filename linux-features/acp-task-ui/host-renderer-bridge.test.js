@@ -1431,6 +1431,29 @@ test("a Claude sign-in check is recorded for the account while the active projec
   assert.equal(seen("/work/second"), later);
 });
 
+test("a Claude status read replaces a past deadline and follows later access renewals", async () => {
+  const at = (hours) => new Date(Date.now() + hours * 3_600_000).toISOString();
+  const [past, renewed] = [at(-1), at(1)], reason = "no login deadline recorded";
+  const row = { kind: "claude-code", label: "Claude Code", eligible: true, status: "ready",
+    modelOptions: [{ id: "model", label: "Model", effortOptions: [{ id: "high", label: "High" }] }],
+    credentialExpiry: { expiresAt: past, reason: null } };
+  let current;
+  const { bridge } = installBridge(async (route) => route === ROUTES.readAgentAuthStatus
+    ? { ok: true, json: { entries: [{ kind: "claude-code", credentialExpiry: current }] } }
+    : { ok: true, json: { agents: [row], eligibleAgents: [row] } });
+  const seen = () => bridge.agentInventoryForProject("/work/first").agents
+    .find((agent) => agent.kind === "claude-code").credentialExpiry;
+  bridge.setAgentProjectRoot("/work/first");
+  await bridge.refreshEligibleAgents({ force: true });
+  for (const accessExpiresAt of [past, renewed]) {
+    current = { expiresAt: null, accessExpiresAt, reason };
+    await bridge.refreshAgentAuthStatus();
+    assert.equal(seen().expiresAt, null);
+    assert.equal(seen().accessExpiresAt, accessExpiresAt);
+    assert.equal(seen().reason, reason);
+  }
+});
+
 test("a restored project view shows the latest account sign-in without another sign-in read", async () => {
   const expired = new Date(Date.now() - 60_000).toISOString(), renewed = new Date(Date.now() + 3_600_000).toISOString();
   const claude = (expiresAt) => ({ kind: "claude-code", label: "Claude Code", eligible: true, status: "ready",
@@ -1469,4 +1492,26 @@ test("a restored project view shows the latest account sign-in without another s
     assert.equal(calls.some(({ route }) => route === ROUTES.checkClaudeSignIn || route === ROUTES.refreshAgentAuth), false);
     await bridge.refreshEligibleAgents();
   }
+});
+
+test("expired Claude limited discovery bypasses the automatic model quiet window", async () => {
+  const kind = "claude-code";
+  const agent = { kind, label: "Claude Code", eligible: true, status: "ready",
+    modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString(),
+      limitedUntilMs: Date.now() - 1 },
+    modelOptions: [{ id: "default", label: "Default", effortOptions: [{ id: "high", label: "High" }] }] };
+  let refreshes = 0;
+  const { bridge } = installBridge(route => {
+    if (route === ROUTES.refreshAgentModels) {
+      refreshes++;
+      return { ok: true, json: { refreshed: true, kind, eligibleAgent: { kind, label: agent.label },
+        agent: { ...agent, modelDiscovery: null } } };
+    }
+    return { ok: true, json: { agents: [agent], eligibleAgents: [agent] } };
+  });
+  await bridge.refreshEligibleAgents({ force: true });
+  assert.equal(bridge.agents[0].modelDiscovery.limitedUntilMs, agent.modelDiscovery.limitedUntilMs);
+  assert.equal((await bridge.refreshAgentModels({ kind, automatic: true })).refreshed, true);
+  assert.equal((await bridge.refreshAgentModels({ kind, automatic: true })).cached, true);
+  assert.equal(refreshes, 1);
 });

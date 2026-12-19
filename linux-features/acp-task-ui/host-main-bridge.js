@@ -28,6 +28,9 @@ const FEATURE_DIR_ENV = "CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR";
 const STAGED_FEATURE_RELATIVE_DIR = ".codex-linux/features/acp-task-ui";
 const RUNTIME_MODULE = "host-runtime.mjs";
 const COUNCIL_DEFAULTS_MODULE = "host-council-defaults.mjs";
+const COUNCIL_VIEW_MODULE = "host-council-view.mjs";
+const EVIDENCE_POLICY_MODULE = "host-evidence-policy.mjs";
+const WORKSPACE_TRUST_MODULE = "host-workspace-trust.mjs";
 const CONNECTION_SHAPE_MODULE = "connection-shape.js";
 
 const {
@@ -102,6 +105,8 @@ const ROUTES = Object.freeze({
   setTaskAttentionAlerts: `${ROUTE_PREFIX}-task-attention-alerts-set`,
   readTaskCouncil: `${ROUTE_PREFIX}-task-council-read`,
   revokeTaskCouncil: `${ROUTE_PREFIX}-task-council-revoke`,
+  readCouncilActivityView: `${ROUTE_PREFIX}-council-activity-view-read`,
+  subscribeCouncilActivityAuthzInvalidation: `${ROUTE_PREFIX}-council-activity-authz-subscribe`,
   inspectWorkflowReadiness: `${ROUTE_PREFIX}-readiness-inspect`,
   codexHostDiagnosticsGrant: `${ROUTE_PREFIX}-codex-host-diagnostics-grant`,
   codexHostDiagnostics: `${ROUTE_PREFIX}-codex-host-diagnostics`,
@@ -287,7 +292,7 @@ function createLoadWitness(moduleApi, featureDirectory) {
 function hostLoaderSource() {
   return `
 ;globalThis.${ROUTE_GLOBAL}=(function ${HOST_MARKER}(){
-var pending=null,storedActivityPending=null;
+var pending=null,storedActivityPending=null,storedCouncilViewPending=null;
 var quitDrain=null,allowQuit=false,quitHookInstalled=false;
 // This is process-local: every Desktop start requires a fresh opt-in.
 // The app-wide bit stays the capability ceiling; the per-chat map scopes
@@ -537,6 +542,76 @@ if(storedActivityPending!==null)return storedActivityPending;
 storedActivityPending=createStoredActivity().catch(function(error){storedActivityPending=null;throw error;});
 return storedActivityPending;
 }
+// Phase 5B stored-state Council activity projector wired to Phase 5A
+// host-evidence-policy.mjs (G02), host-workspace-trust.mjs (trust epochs +
+// revocation invalidation), and the host-owned stored activity reader.
+// Nothing here calls load(), starts ACP, or contacts a provider.
+async function createStoredCouncilView(){
+var nodePath=require("node:path"),nodeUrl=require("node:url"),dir=stagedFeatureDir();
+if(dir===null)throw Error("the council activity view module is not staged");
+var loadMod=function(name){return import(nodeUrl.pathToFileURL(nodePath.join(dir,name)).href);};
+var module=await loadMod(${JSON.stringify(COUNCIL_VIEW_MODULE)});
+if(!module||typeof module.createStoredCouncilActivityView!=="function")throw Error("the council activity view projector is unavailable");
+var evidencePolicyMod=null,workspaceTrustMod=null;
+try{evidencePolicyMod=await loadMod(${JSON.stringify(EVIDENCE_POLICY_MODULE)});}catch(error){evidencePolicyMod=null;}
+try{workspaceTrustMod=await loadMod(${JSON.stringify(WORKSPACE_TRUST_MODULE)});}catch(error){workspaceTrustMod=null;}
+var trustStore=globalThis.__codexLinuxAcpWorkspaceTrustStoreV1||null;
+if(!trustStore&&workspaceTrustMod&&typeof workspaceTrustMod.createWorkspaceTrustStore==="function"){
+trustStore=workspaceTrustMod.createWorkspaceTrustStore();
+globalThis.__codexLinuxAcpWorkspaceTrustStoreV1=trustStore;
+}
+var evidencePolicy=typeof module.createEvidencePolicyAdapter==="function"
+?module.createEvidencePolicyAdapter(evidencePolicyMod)
+:null;
+var workspaceTrust=typeof module.createWorkspaceTrustAdapter==="function"
+?module.createWorkspaceTrustAdapter({trustStore:trustStore,onInvalidated:function(){if(typeof globalThis.__codexLinuxAcpCouncilAuthzInvalidateV1==="function")globalThis.__codexLinuxAcpCouncilAuthzInvalidateV1();}})
+:null;
+var readStoredFacts=typeof module.createStoredCouncilFactsAdapter==="function"
+?module.createStoredCouncilFactsAdapter({
+readActivity:async function(params){var reader=await loadStoredActivity();return reader.list({conversationId:params.conversationId});},
+getAcpEnabled:function(){return typeof acpStartupEnabled==="boolean"?acpStartupEnabled:null;}
+})
+:null;
+return module.createStoredCouncilActivityView({readStoredFacts:readStoredFacts,evidencePolicy:evidencePolicy,workspaceTrust:workspaceTrust});
+}
+function loadStoredCouncilView(){
+if(storedCouncilViewPending!==null)return storedCouncilViewPending;
+storedCouncilViewPending=createStoredCouncilView().catch(function(error){storedCouncilViewPending=null;throw error;});
+return storedCouncilViewPending;
+}
+// Host-derived viewer identity for the Council activity view. The renderer
+// payload carries only the view target; viewer authority comes exclusively
+// from the live local sender (owner/webContents). A foreign, destroyed or
+// unbound sender fails closed as denied.
+function councilViewerOf(owner,webContents){
+if(!webContents||(typeof webContents.isDestroyed==="function"&&webContents.isDestroyed()))return null;
+var contentsId=typeof webContents.id==="number"&&Number.isSafeInteger(webContents.id)?webContents.id:null;
+if(contentsId===null||owner==null)return null;
+var registry=owner.appServerConnectionRegistry;
+if(!registry||typeof registry.getMaybeConnection!=="function")return null;
+var registered=registry.getMaybeConnection("local");
+if(!registered||registered.disposed===true||typeof registered.isLocalAppServerConnection!=="function"||!registered.isLocalAppServerConnection())return null;
+if(registered.hostId!=="local")return null;
+var digest=require("node:crypto").createHash("sha256").update("council-view-viewer-v1|"+String(contentsId)).digest("hex").slice(0,16);
+return{principalDigest:digest,authorizedProjects:[]};
+}
+var councilViewSubscribers=new Map();
+function registerCouncilViewSubscriber(conversationId,owner,webContents){
+var prior=councilViewSubscribers.get(conversationId);
+if(prior&&prior.owner===owner&&prior.webContents===webContents)return;
+councilViewSubscribers.set(conversationId,{owner:owner,webContents:webContents});
+// A caller-to-task change advances the monotonic generation so the prior
+// viewer's held invalidation subscription resolves and purges; the payload
+// stays opaque ({ authzGeneration } only).
+if(prior)advanceCouncilAuthz();
+}
+function advanceCouncilAuthz(){
+return loadStoredCouncilView().then(function(projector){projector.advanceAuthzGeneration();}).catch(function(){});
+}
+// Host-workspace-trust integration seam (Phase 5A): revocation advances the
+// generation and pushes the disclosure-safe invalidation through the held
+// subscriptions, working with ACP off as well.
+globalThis.__codexLinuxAcpCouncilAuthzInvalidateV1=function(){return advanceCouncilAuthz();};
 if(electronApp&&typeof electronApp.on==="function"&&typeof electronApp.quit==="function"){
 electronApp.on("before-quit",function(event){
 if(allowQuit||pending===null)return;
@@ -651,6 +726,46 @@ if(action==="writeAcpCouncilLayout"){var nextLayout=params&&params.layout;if(nex
 if(action==="list"&&params?.storedFallback===true&&params?.grantOnly!==true){
 try{return await (await loadStoredActivity()).list(params);}
 catch(error){return{ok:false,error:"Stored ACP activity is unavailable"};}
+}
+// Phase 5B read-only Council activity projection: a stored-state
+// short-circuit that answers while ACP is off app-wide, while startup is
+// in progress and with a cold router. Zero router boot, zero auth refresh,
+// zero catalog probes, zero grants/sessions/worktrees and zero provider
+// contact. Format validation and sender-to-task ownership checks run inside
+// this short-circuit; renderer-supplied viewer or project-authority fields
+// are rejected (B07, B11).
+if(action==="readCouncilActivityView"||action==="subscribeCouncilActivityAuthzInvalidation"){
+var councilConversation=null,councilTask=null;
+if(typeof params?.conversationId==="string"&&/^[A-Za-z0-9:._-]{1,256}$/.test(params.conversationId))councilConversation=params.conversationId;
+if(councilConversation===null)return{ok:false,error:"An exact task is required"};
+if(params?.taskId!==undefined&&params?.taskId!==null){
+if(typeof params.taskId!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(params.taskId))return{ok:false,error:"An exact task is required"};
+councilTask=params.taskId;
+}
+if(params?.viewerContext!==undefined||params?.authorizedProjects!==undefined||params?.authzGeneration!==undefined)
+return{ok:false,error:"Viewer authority is host-derived"};
+var councilViewer=councilViewerOf(owner,webContents);
+if(councilViewer===null)return{ok:false,error:"The task view is not available for this caller"};
+registerCouncilViewSubscriber(councilConversation,owner,webContents);
+if(action==="readCouncilActivityView"){
+try{
+var councilProjector=await loadStoredCouncilView();
+return await councilProjector.readStoredView({conversationId:councilConversation,taskId:councilTask,viewerContext:councilViewer});
+}catch(error){return{ok:false,error:"Council activity view is unavailable"};}
+}
+// Opaque invalidation subscription: resolves only with { authzGeneration }
+// (or a benign heartbeat) and is bound to this sender. It is the disclosure-
+// safe push channel; it can never dispatch work or leak root identities.
+try{
+var subProjector=await loadStoredCouncilView();
+var subGeneration=subProjector.currentAuthzGeneration();
+return await new Promise(function(resolve){
+var settled=false,timer=null,unsubscribe=null;
+function finish(payload){if(settled)return;settled=true;if(timer!==null)clearTimeout(timer);if(typeof unsubscribe==="function")unsubscribe();resolve(payload);}
+timer=setTimeout(function(){finish({ok:true,json:{authzGeneration:subGeneration,heartbeat:true}});},25000);
+unsubscribe=subProjector.subscribeInvalidation(function(signal){finish({ok:true,json:{authzGeneration:signal.authzGeneration}});});
+});
+}catch(error){return{ok:false,error:"Council activity view is unavailable"};}
 }
 if(action==="chooseFolder")return await chooseFolder(params);
 // Project checkout metadata is a read-only stat and Git query, never an ACP authority,

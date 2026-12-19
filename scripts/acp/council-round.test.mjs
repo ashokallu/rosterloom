@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { initCouncilDirectory, parseCouncilConfig, ROLE_NAMES } from "./council-config.mjs";
+import { initCouncilDirectory, parseCouncilConfig, parseCouncilRolePolicy, ROLE_NAMES } from "./council-config.mjs";
 import { checkCouncilGate, inspectLegacyRound as checkCouncilRound, checkCouncilRound as checkCurrentRound, inspectLegacyPlan as planCouncilRound, planCouncilRound as planCurrentRound, planDemandRound, resolveCouncil, validateSlices, councilRoleIntent, boundCheckOutput, stringifyCheckOutput } from "./council-round.mjs";
 import { continuitySnapshotUsable } from "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-continuity.mjs";
 
@@ -13,9 +13,21 @@ const writer = { agent: "claude-code", model: "model-a", "reasoning-effort": "hi
 const reviewer = { agent: "codex-acp", model: "model-b", "reasoning-effort": "" };
 const second = { agent: "pi", model: "model-c", "reasoning-effort": "" };
 function config(overrides = {}) {
-  return parseCouncilConfig(JSON.stringify({ version: 2, roles: Object.fromEntries(ROLE_NAMES.map((role) =>
+  const declaration = { version: 2, roles: Object.fromEntries(ROLE_NAMES.map((role) =>
     [role, overrides[role] ?? { quorum: role === "architect" ? 0 : 1, width: 2,
-      seats: [role === "critic" || role === "code-reviewer" ? reviewer : writer] }])) }));
+      seats: [role === "critic" || role === "code-reviewer" ? reviewer : writer] }])) };
+  // Production loads membership and policy separately. Keep omitted caps
+  // absent for legacy caller fixtures exercising the bounded tier.
+  const limits = Object.fromEntries(ROLE_NAMES.map(role => {
+    const { seats, ...policy } = declaration.roles[role];
+    return [role, { "parallel-agents": policy.width, ...policy }];
+  }));
+  const policy = parseCouncilRolePolicy(JSON.stringify({ version: 1, roles: limits }));
+  if (!policy.ok) return policy;
+  for (const role of ROLE_NAMES) {
+    if (!Object.hasOwn(declaration.roles[role], "parallel-agents")) delete policy.roles[role]["parallel-agents"];
+  }
+  return parseCouncilConfig(JSON.stringify(declaration), { rolePolicy: policy.roles });
 }
 function grantSeat(seat, targetMode = "read-only") {
   return { kind: seat.agent, modelId: seat.model, effortId: seat["reasoning-effort"],
@@ -97,6 +109,40 @@ test("owner turn role counts bound planning without waiving quorum or changing p
   }
   assert.match(result.roles.workhorse.reason, /not requested.*required gates remain held/);
   assert.deepEqual(c, before);
+  const limited = structuredClone(c);
+  const membershipOnly = structuredClone(c);
+  for (const role of ROLE_NAMES) {
+    membershipOnly.roles[role] = { seats: c.roles[role].seats };
+  }
+  const defaults = resolveCouncil(membershipOnly, round.grant, round);
+  assert.equal(defaults.ok, true);
+  assert.equal(defaults.roles.planner.configuredWidth, 4);
+  assert.equal(defaults.roles.critic.configuredParallel, 2);
+  const obsolete = parseCouncilConfig(JSON.stringify({ version: 2, roles: c.roles }));
+  assert.equal(obsolete.roles.critic.width, 2);
+  for (const version of [2, 3]) {
+    const bounded = structuredClone(c);
+    const request = { ...structuredClone(round), tier: "bounded", version };
+    delete request.grant.councilWorkflow.turnPreferences.parallelAgents.planner;
+    Object.assign(bounded.roles.planner, { width: 4, quorum: 2, "parallel-agents": undefined });
+    const result = resolveCouncil(bounded, request.grant, request);
+    assert.equal(result.roles.planner.width, 2);
+    assert.equal(result.roles.planner.quorum, 2);
+    assert.equal(result.roles.planner["parallel-agents"], 1);
+    assert.equal(result.roles.planner.usable, version === 3);
+  }
+  Object.assign(limited.roles.critic, { quorum: 3, "parallel-agents": 2 });
+  const capped = resolveCouncil(limited, round.grant, round);
+  assert.equal(capped.ok, true);
+  assert.equal(capped.roles.critic.quorum, 3);
+  assert.equal(capped.roles.critic.reason, null);
+  assert.equal(capped.roles.critic.configuredParallel, 2);
+  assert.equal(capped.roles.critic.seats.length, 2);
+  const tooWide = structuredClone(round);
+  tooWide.grant.councilWorkflow.turnPreferences.parallelAgents.critic = 3;
+  assert.equal(resolveCouncil(limited, tooWide.grant, tooWide).ok, false);
+  limited.roles.critic.quorum = 4;
+  assert.equal(resolveCouncil(limited, round.grant, round).ok, false);
   const noExplicitParallel = structuredClone(c); delete noExplicitParallel.roles.planner['parallel-agents'];
   assert.equal(resolveCouncil(noExplicitParallel, round.grant, round).roles.planner.seats.length, 2, 'owner count overrides the one-Planner heuristic');
   for (const invalid of [-1, 4, '2', 0.5, null]) {

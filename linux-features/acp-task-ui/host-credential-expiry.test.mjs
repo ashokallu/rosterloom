@@ -84,6 +84,36 @@ test("Grok's deadline is read from an ISO string and seconds are normalized", as
   assert.equal((await readRouteCredentialExpiry("grok-build", { home: seconds, now: NOW })).minutesLeft, 120);
 });
 
+test("a renewable Claude access token is not reported as a login deadline", async (t) => {
+  const past = NOW - 60 * 60_000, future = NOW + 24 * 60 * 60_000, iso = (at) => new Date(at).toISOString();
+  const refreshToken = "must-not-be-read";
+  for (const [name, oauth, expiresAt, accessExpiresAt, reason] of [
+    ["login deadline ahead", { refreshToken, expiresAt: past, refreshTokenExpiresAt: future }, iso(future), iso(past), null],
+    ["login deadline passed", { refreshToken, expiresAt: past, refreshTokenExpiresAt: past }, iso(past), iso(past), null],
+    ["no login deadline", { refreshToken, expiresAt: past }, null, iso(past), "no login deadline recorded"],
+    ["unusable login deadline", { refreshToken, expiresAt: past, refreshTokenExpiresAt: null },
+      null, iso(past), "no login deadline recorded"],
+    ["no refresh token", { expiresAt: past }, iso(past), undefined, null],
+    ["blank refresh token", { refreshToken: " ", expiresAt: past }, iso(past), undefined, null],
+  ]) {
+    const home = await credentialHome(t, { ".claude/.credentials.json": {
+      claudeAiOauth: { accessToken: "must-not-be-read", ...oauth } } });
+    const row = await readRouteCredentialExpiry("claude-code", { home, now: NOW });
+    assert.equal(row.expiresAt, expiresAt, name);
+    assert.equal(row.accessExpiresAt, accessExpiresAt, name);
+    assert.equal(row.reason, reason, name);
+    assert.equal(row.entries.length, expiresAt === null ? 0 : 1, name);
+    assert.equal(JSON.stringify(row).includes("must-not-be-read"), false, name);
+  }
+});
+
+test("another sign-in in Claude's credential file is not the Claude login deadline", async (t) => {
+  const home = await credentialHome(t, { ".claude/.credentials.json": { mcpOAuth: { server: { expiresAt: NOW - 1000 } } } });
+  const row = await readRouteCredentialExpiry("claude-code", { home, now: NOW });
+  assert.equal(row.expiresAt, null);
+  assert.equal(row.reason, "no expiry recorded");
+});
+
 test("Pi reports one deadline per provider, soonest first", async (t) => {
   const home = await credentialHome(t, {
     ".pi/agent/auth.json": {

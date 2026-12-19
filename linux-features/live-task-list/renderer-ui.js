@@ -381,11 +381,19 @@ function patchDraftReminderFirstSend(source, requestSpec) {
       submitArgs[submitArgs.length - 2] !== "void 0" ||
       !/^\{isCurrentAccount:[\w$.]+(?:,[^{}]*)?\}$/.test(submitArgs[submitArgs.length - 1])) return null;
   const creation = body.slice(from, creationClose);
-  const callbacks = [...creation.matchAll(/artifactChatSubmitDiagnostics:[\w$]+\.artifactChatSubmitDiagnostics,afterConversationCreated:(null==[\w$]+\|\|null==[\w$]+\?void 0:[\w$]+=>\{[^{}]+,([\w$]+)\.threadCreationHostId\)\)\}),onMessageAdded:/g)];
+  const callbacks = [...creation.matchAll(/artifactChatSubmitDiagnostics:[\w$]+\.artifactChatSubmitDiagnostics,afterConversationCreated:(\(?null==[\w$]+\|\|null==[\w$]+\?void 0:[\w$]+=>\{[^{}]+,([\w$]+(?:\.threadCreationHostId)?)\)\)\}?\)?),onMessageAdded:/g)];
   if (callbacks.length !== 1) return null;
-  const [anchor, callback, destination] = callbacks[0];
+  const [anchor, callback, hostTarget] = callbacks[0];
+  let hostExpr;
+  if (hostTarget.endsWith(".threadCreationHostId")) {
+    hostExpr = hostTarget;
+  } else {
+    const binding = new RegExp(`(?:^|[;,])\\{[^{}]{0,80}threadCreationHostId:${escapeRegExp(hostTarget)}(?=[,}])[^{}]{0,80}\\}=`, "g");
+    if ([...creation.matchAll(binding)].length !== 1) return null;
+    hostExpr = hostTarget;
+  }
   const target = from + callbacks[0].index;
-  const chained = "(codexDraftReminderTransfer&&" + destination + ".threadCreationHostId==='local'" +
+  const chained = "(codexDraftReminderTransfer&&" + hostExpr + "==='local'" +
     "?async threadId=>{await (" + callback + ")?.(threadId);" +
     "await codexDraftReminderTransfer(threadId," + hostRequest + ")}:(" + callback + "))";
   const patched = body.slice(0, from - 4) + ",codexDraftReminderTransfer)=>{" + DRAFT_HANDOFF_MARKER +

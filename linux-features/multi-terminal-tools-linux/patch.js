@@ -1006,8 +1006,7 @@ function rspackReverseWriteProved(body, { scope, reverse, client, server }) {
   if (writes.length !== 1) return false;
   const alias = writes[0][1];
   const headers = [...body.matchAll(new RegExp(
-    `function\\((${RSPACK_IDENT}),(${RSPACK_IDENT}),(${RSPACK_IDENT})\\)\\{let\\{clientThreadId:${escapeRegExp(alias)},[\\w$:,]*\\}=\\3,`, "g"))];
-  if (headers.length !== 1) return false;
+    `function\\((${RSPACK_IDENT}),(${RSPACK_IDENT}),(${RSPACK_IDENT})\\)\\{let\\{clientThreadId:${escapeRegExp(alias)}(?:,[\\w$:,]*)?\\}=\\3[,;]`, "g"))];
   const holders = [...body.matchAll(new RegExp(
     `(?<![\\w$])(${RSPACK_IDENT})=\\{clientThreadId:${escapeRegExp(client)},`, "g"))];
   if (holders.length !== 1) return false;
@@ -1015,12 +1014,15 @@ function rspackReverseWriteProved(body, { scope, reverse, client, server }) {
   // The write and the holder invocation must belong to the same function: the
   // write sits inside the header function's body and the call to the checked
   // holder directly follows that function's closing brace.
-  const open = headers[0].index + headers[0][0].indexOf("){") + 1;
-  const close = findMatchingBrace(body, open);
-  if (typeof close !== "number" || close <= open) return false;
-  if (writes[0].index <= open || writes[0].index >= close) return false;
   const invocation = new RegExp(`^\\}\\(${RSPACK_IDENT},${RSPACK_IDENT},${escapeRegExp(holder)}\\)`);
-  return invocation.test(body.slice(close));
+  const invoked = headers.filter((header) => {
+    const open = header.index + header[0].indexOf("){") + 1;
+    const close = findMatchingBrace(body, open);
+    return typeof close === "number" && close > open &&
+      writes[0].index > open && writes[0].index < close &&
+      invocation.test(body.slice(close));
+  });
+  return invoked.length === 1;
 }
 
 // The manager keeps the last 16e3 characters of each session and derives the
@@ -1037,8 +1039,14 @@ function snapshotCapacityLiteralCount(body) {
     // The retained tail.
     [`function ${id}\\((${id})\\)\\{if\\(\\1\\.length<=${limit}\\)return \\1;let ${id}=\\1\\.slice\\(-${limit}\\);`, 2],
     // Append: clear offsets shift by exactly the characters that fall off.
-    [`(${id})=Math\\.min\\(${limit},${id}\\.buffer\\.length\\+\\(${id}\\?\\.length\\?\\?0\\)\\),${id}=this\\.sessionScreens\\(${id}\\),` +
-      `(${id})=Math\\.max\\(0,\\1\\+${id}\\.length-${limit}\\);if\\(\\2>0&&this\\.shiftClearOffsets\\(`, 2],
+    // Official 26.1215 simplifies the remaining-room calculation to a single
+    // `Math.max(0, 16e3 - (buffer.length + (pending?.length ?? 0)))` literal.
+    [[
+      [`(${id})=Math\\.min\\(${limit},${id}\\.buffer\\.length\\+\\(${id}\\?\\.length\\?\\?0\\)\\),${id}=this\\.sessionScreens\\(${id}\\),` +
+        `(${id})=Math\\.max\\(0,\\1\\+${id}\\.length-${limit}\\);if\\(\\2>0&&this\\.shiftClearOffsets\\(`, 2],
+      [`(${id})=Math\\.max\\(0,${limit}-\\(${id}\\.buffer\\.length\\+\\(${id}\\?\\.length\\?\\?0\\)\\)\\),${id}=this\\.sessionScreens\\(${id}\\),` +
+        `(${id})=(${id})\\.length>\\1;if\\(\\2&&this\\.shiftClearOffsets\\(${id},\\1-\\3\\.length\\),`, 1],
+    ]],
     // Append: output that replaces the whole tail.
     [`(${id})\\.length>=${limit}\\)\\{let ${id}=${id}\\(\\1\\);(${id})\\.start=${id}\\(\\2\\.end,\\1\\.slice\\(0,-${limit}\\)\\)`, 2],
     // Append: pending output is folded in once it could fill the tail.
@@ -1049,9 +1057,16 @@ function snapshotCapacityLiteralCount(body) {
     [`truncated:${id}\\.length>${limit}\\}\\),this\\.notifySessionSnapshotListeners\\(`, 1],
   ];
   let literals = 0;
-  for (const [pattern, held] of owners) {
-    if (uniqueMatches(body, new RegExp(pattern, "g")).length !== 1) return null;
-    literals += held;
+  for (const entry of owners) {
+    if (Array.isArray(entry[0])) {
+      const matched = entry[0].filter(([pattern]) => uniqueMatches(body, new RegExp(pattern, "g")).length === 1);
+      if (matched.length !== 1) return null;
+      literals += matched[0][1];
+    } else {
+      const [pattern, held] = entry;
+      if (uniqueMatches(body, new RegExp(pattern, "g")).length !== 1) return null;
+      literals += held;
+    }
   }
   return literals;
 }
@@ -1152,7 +1167,9 @@ function applyMultiTerminalRspackAssets(extractedDir) {
   const reverseExport = rspackExport(mapping.body, reverse.reverse);
   if (!reverseExport) return fail("Rspack reverse thread mapping is not exported");
   const summaryOwners = modules.filter(module => module.id !== execution.id && module.asset.assetName === execution.asset.assetName &&
-    module.body.includes("App actions are unavailable in this host") && module.body.includes(".runInPrimaryWindow("));
+    module.body.includes(".appServices.appActions") &&
+    (module.body.includes("App actions are unavailable in this host") || module.body.includes('"actionsUnavailable"')) &&
+    module.body.includes(".runInPrimaryWindow("));
   if (summaryOwners.length !== 1) return fail("Rspack primary-window runner unavailable");
   const summary = summaryOwners[0];
   const runnerMatches = uniqueMatches(summary.body, new RegExp(
@@ -1163,7 +1180,7 @@ function applyMultiTerminalRspackAssets(extractedDir) {
     `(?<exportName>${RSPACK_IDENT}):function\\((?<action>${RSPACK_IDENT}),` +
     `\\{sourceHostId:(?<host>${RSPACK_IDENT}),sourceThreadId:(?<thread>${RSPACK_IDENT})\\}=\\{\\}\\)` +
     `\\{let (?<service>${RSPACK_IDENT})=${RSPACK_IDENT}\\.appServices\\.appActions;` +
-    `if\\(null==\\k<service>\\)throw Error\\("App actions are unavailable in this host"\\);` +
+    `if\\(null==\\k<service>\\)throw (?:Error\\("App actions are unavailable in this host"\\)|${RSPACK_IDENT}\\.${RSPACK_IDENT}\\("actionsUnavailable"\\));` +
     `return \\k<service>\\.runInPrimaryWindow\\(\\{action:\\k<action>,` +
     `sourceHostId:\\k<host>,sourceThreadId:\\k<thread>\\}\\)\\}`, "g"));
   const summaryAlias = rspackImport(execution, summary.id);

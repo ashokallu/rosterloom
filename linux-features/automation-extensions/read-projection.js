@@ -162,6 +162,20 @@ function conversationProjectionPatternQuoted(patched) {
   );
 }
 
+// Official 26.1215+ spreads the validated automation result object into the
+// conversation projection: `result:{...e,mode:e.mode??null,snapshot:e.snapshot??null,deleteStatus:e.deleteStatus}`.
+function conversationSpreadProjectionPatternQuoted(patched) {
+  const extra = patched
+    ? "exists:\\1\\.exists,status:\\1\\.status,hasNextRun:\\1\\.hasNextRun,"
+    : "";
+  return new RegExp(
+    `result:\\{\\.\\.\\.(${ID}),mode:\\1\\.mode\\?\\?null,snapshot:\\1\\.snapshot\\?\\?null,` +
+      extra +
+      "deleteStatus:\\1\\.deleteStatus\\}",
+    "g",
+  );
+}
+
 // The current bundle builds its boolean schema through a member of the same
 // schema library the result schema uses. The library is only provable when
 // the module id bound to it inside its own module scope is also bound to an
@@ -302,7 +316,11 @@ function templateReadProjectionPoints(source, patched = false) {
 function quotedReadProjectionPoints(source, patched = false) {
   const schema = uniqueMatch(source, resultSchemaPatternQuoted(patched));
   if (schema == null) return null;
-  const projection = uniqueMatch(source, conversationProjectionPatternQuoted(patched));
+  const legacyProjection = uniqueMatch(source, conversationProjectionPatternQuoted(patched));
+  const spreadProjection = legacyProjection == null
+    ? uniqueMatch(source, conversationSpreadProjectionPatternQuoted(patched))
+    : null;
+  const projection = legacyProjection ?? spreadProjection;
   if (projection == null) return null;
   let booleanCall;
   if (patched) {
@@ -335,13 +353,17 @@ function quotedReadProjectionPoints(source, patched = false) {
     `snapshot:${snapshot}.nullable().optional()}).strip()/*${AUTOMATION_READ_PROJECTION_MARKER}*/`;
 
   const result = projection[1];
-  const unpatchedProjection =
-    `result:null==${result}?null:{automationId:${result}.automationId,mode:${result}.mode??null,` +
-    `deleteStatus:${result}.deleteStatus,snapshot:${result}.snapshot}`;
-  const patchedProjection =
-    `result:null==${result}?null:{automationId:${result}.automationId,mode:${result}.mode??null,` +
-    `exists:${result}.exists,status:${result}.status,hasNextRun:${result}.hasNextRun,` +
-    `deleteStatus:${result}.deleteStatus,snapshot:${result}.snapshot}`;
+  const unpatchedProjection = spreadProjection != null
+    ? `result:{...${result},mode:${result}.mode??null,snapshot:${result}.snapshot??null,deleteStatus:${result}.deleteStatus}`
+    : `result:null==${result}?null:{automationId:${result}.automationId,mode:${result}.mode??null,` +
+      `deleteStatus:${result}.deleteStatus,snapshot:${result}.snapshot}`;
+  const patchedProjection = spreadProjection != null
+    ? `result:{...${result},mode:${result}.mode??null,snapshot:${result}.snapshot??null,` +
+      `exists:${result}.exists,status:${result}.status,hasNextRun:${result}.hasNextRun,` +
+      `deleteStatus:${result}.deleteStatus}`
+    : `result:null==${result}?null:{automationId:${result}.automationId,mode:${result}.mode??null,` +
+      `exists:${result}.exists,status:${result}.status,hasNextRun:${result}.hasNextRun,` +
+      `deleteStatus:${result}.deleteStatus,snapshot:${result}.snapshot}`;
 
   return [
     ["result schema", unpatchedSchema, patchedSchema],

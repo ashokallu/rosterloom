@@ -872,11 +872,18 @@ function applyCoreIngressSource(source) {
     return source;
   }
   // Semantic main decoder boundary, before all internal handlers and broadcast.
-  const pattern = /this\.requestUserInputAutoResolution\.observeServerRequest\(([$\w]+)\);for\(let\{methods:([$\w]+),handler:([$\w]+)\}of this\.internalServerRequestHandlers\)/g;
+  const observeServerRequestArgs = String.raw`\(([$\w]+)(?:,[^()]*?(?:\([^()]*\)[^()]*?)*)?\)`;
+  const pattern = new RegExp(
+    `this\\.requestUserInputAutoResolution\\.observeServerRequest${observeServerRequestArgs};for\\(let\\{methods:([$\\w]+),handler:([$\\w]+)\\}of this\\.internalServerRequestHandlers\\)`,
+    "g",
+  );
   const matches = [...source.matchAll(pattern)];
   // Current rspack bundles put the same upstream observations in the
   // iterable's comma expression immediately before the handler loop.
-  const rspackPattern = /for\(let\{methods:([$\w]+),handler:([$\w]+)\}of\(([^;]{0,2000}?this\.requestUserInputAutoResolution\.observeServerRequest\(([$\w]+)\),)this\.internalServerRequestHandlers\)\)/g;
+  const rspackPattern = new RegExp(
+    `for\\(let\\{methods:([$\\w]+),handler:([$\\w]+)\\}of\\(([^;]{0,2000}?this\\.requestUserInputAutoResolution\\.observeServerRequest${observeServerRequestArgs},)this\\.internalServerRequestHandlers\\)\\)`,
+    "g",
+  );
   const rspackMatches = [...source.matchAll(rspackPattern)];
   const notificationPattern = /this\.requestUserInputAutoResolution\.observeServerNotification\(([$\w]+)\)/g;
   const notifications = [...source.matchAll(notificationPattern)];

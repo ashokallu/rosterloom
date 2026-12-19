@@ -9,7 +9,7 @@ export async function dispatchNative(host, origin, args, witnesses) {
       "include_history", "history_view", "history_before_seq", "history_limit", "artifact_sha256", "artifact_bytes", "artifact_offset"] :
     ["agent_kind", "model_id", "effort_id", "session_effort_id", "message", "purpose_label", "child_id",
       "reopen_child_id", "recovery_first", "resume_child_id", "target_mode", "access_mode", "council_role", "phase_id", "source_revision",
-      "completion", "intent_id", "inputs", "write_scope", "refresh_workspace", "project_folder", "read_only_branch"];
+      "completion", "intent_id", "inputs", "write_scope", "replace_write_scope", "refresh_workspace", "project_folder", "read_only_branch"];
   if (Object.keys(args).some((key) => !allowed.includes(key))) {
     const failure = { ok: false, error: "unknown native ACP argument", code: "native_argument_invalid",
       operation: origin.tool, projection: "compact-failure",
@@ -109,13 +109,22 @@ export async function dispatchNative(host, origin, args, witnesses) {
     }
     if (checkout) {
       const activeOrigin = origin;
-      origin = Object.freeze({ ...activeOrigin, checkout,
+      const bindOrigin = (pinnedCheckout) => Object.freeze({ ...activeOrigin, checkout: pinnedCheckout,
       assertCheckout: async ({ allowHeadChange = false } = {}) => {
         await activeOrigin.assertSource?.();
         const current = await resolve(claim);
-        if (current.checkoutIdentity !== checkout.checkoutIdentity || (!allowHeadChange && current.head !== checkout.head))
+        if (current.checkoutIdentity !== pinnedCheckout.checkoutIdentity || (!allowHeadChange && current.head !== pinnedCheckout.head))
           throw Error("native source checkout changed");
         await activeOrigin.assertSource?.();
+      },
+      rebindCheckoutForQueuedFollowUp: async () => {
+        await activeOrigin.assertSource?.();
+        const current = await resolve(claim);
+        if (current.checkoutIdentity !== pinnedCheckout.checkoutIdentity ||
+            current.checkoutRoot !== pinnedCheckout.checkoutRoot)
+          throw Error("native source checkout changed");
+        await activeOrigin.assertSource?.();
+        return bindOrigin(current);
       },
       retainFollowUpTurn: async (getCommittedTurnId) => {
         activeOrigin.assertCurrent();
@@ -123,22 +132,31 @@ export async function dispatchNative(host, origin, args, witnesses) {
         if (typeof activeOrigin.acquireFollowUpTurnLease !== "function")
           throw Error("native follow-up turn lease is unavailable");
         const lease = activeOrigin.acquireFollowUpTurnLease(getCommittedTurnId);
-        const bind = (view) => {
+        const bind = (view, leaseCheckout = pinnedCheckout) => {
           const resolveLease = createHostTaskContextResolver({
             getAuthenticatedCall: () => { view.assertCurrent(); return claim; },
             readLocalThread: view.readThread,
           });
-          return { checkout, assertCurrent: view.assertCurrent,
+          return { checkout: leaseCheckout, assertCurrent: view.assertCurrent,
             assertCheckout: async ({ allowHeadChange = false } = {}) => {
               const current = await resolveLease(claim);
-              if (current.checkoutIdentity !== checkout.checkoutIdentity || (!allowHeadChange && current.head !== checkout.head))
+              if (current.checkoutIdentity !== leaseCheckout.checkoutIdentity || (!allowHeadChange && current.head !== leaseCheckout.head))
                 throw Error("native source checkout changed");
               view.assertCurrent();
+            },
+            rebindCheckoutForQueuedFollowUp: async () => {
+              const current = await resolveLease(claim);
+              if (current.checkoutIdentity !== leaseCheckout.checkoutIdentity ||
+                  current.checkoutRoot !== leaseCheckout.checkoutRoot)
+                throw Error("native source checkout changed");
+              view.assertCurrent();
+              return Object.freeze(bind(view, current));
             } };
         };
         return Object.freeze({ ...bind(lease), release: lease.release,
           forQueuedFollowUpTurn: (turnId) => Object.freeze(bind(lease.forQueuedFollowUpTurn(turnId))) });
       } });
+      origin = bindOrigin(checkout);
     }
   }
   const params = { conversationId: origin.threadId, sourceThreadId: origin.threadId,
@@ -147,7 +165,7 @@ export async function dispatchNative(host, origin, args, witnesses) {
     purpose_label: "label", child_id: "childId", reopen_child_id: "reopenChildId", recovery_first: "recoveryFirst", resume_child_id: "resumeChildId",
     target_mode: "targetMode", access_mode: "accessMode", council_role: "councilRole", phase_id: "phaseId",
     source_revision: "sourceRevision", read_only_branch: "readOnlyBranch", message: "message", completion: "completion",
-    intent_id: "intentId", inputs: "inputs", write_scope: "writeScope", transfer_id: "transferId",
+    intent_id: "intentId", inputs: "inputs", write_scope: "writeScope", replace_write_scope: "replaceWriteScope", transfer_id: "transferId",
     refresh_workspace: "refreshWorkspace", project_folder: "projectFolder", action: "action", limit: "limit", offset: "offset", cursor: "cursor",
     until_ready: "untilReady", wait_seconds: "waitSeconds", complete: "complete", prompt_message_id: "promptMessageId",
     include_history: "includeHistory", history_view: "historyView", history_before_seq: "historyBeforeSeq",

@@ -37,7 +37,7 @@ function virtualizedTurnListSlots(source) {
     ",listRef:" + id + ",scrollController:" + id + ",usesNativeHistoryTimeline:" + id +
     ",children:" + id + "\\?\\(0,\\k<jsx>\\.jsx\\)\\(" + member +
     ",\\{conversationId:(?<conversation>" + id + "),entries:(?<entries>" + id +
-    "),initialScrollOffset:" + id + ",[^{}]{1,1200}\\}\\):\\(0,\\k<jsx>\\.jsx\\)\\(" + member +
+    "),(?:retainedTurnKeys:" + id + ",)?initialScrollOffset:" + id + ",[^{}]{1,1200}\\}\\):\\(0,\\k<jsx>\\.jsx\\)\\(" + member +
     ',\\{mode:"virtualized",rows:\\k<entries>,[^{}]{1,1200}\\}\\)\\},\\k<conversation>\\)\\}\\)(?=\\]\\}\\))',
     "g");
   return [...source.matchAll(pattern), ...source.matchAll(nativeTimeline)];

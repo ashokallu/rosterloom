@@ -54,11 +54,11 @@ function patchService(source, requireName) {
   const intro = unique(source, `\\(function\\((?<host>${ID}),(?<options>${ID})\\)\\{(?<log>${ID}(?:\\.${ID})*)\\.info\\("\\[desktop-notifications\\] service starting"\\)`);
   const abort = intro && unique(source, `\\.info\\("\\[desktop-notifications\\] service starting"\\);let\\{scope:${ID}\\}=${escape(intro.groups.options)},(?<abort>${ID})=new AbortController,`);
   const teardown = abort && unique(source, `(?<=[;}]\\s*)return\\(\\)=>\\{${escape(abort.groups.abort)}\\.abort\\(\\),`);
-  const turn = unique(source, `(?<upstream>${ID})=(?<subscribe>${ID})\\(\\((?<source>${ID}),(?<listener>${ID})\\)=>\\k<source>\\.subscribe\\(\\{type:"event",key:\\{hostId:(?<host>${ID})\\},event:"turn-completed",includeReadyResult:!0,listener:\\k<listener>\\}\\),function\\((?<event>${ID}),(?<thread>${ID}),${ID}\\)\\{var ${ID}(?:,${ID})*;let ${ID}="summary"in \\k<event>;if\\((?<hard>${ID})\\(\\k<event>,\\k<thread>\\)\\)return void ${ID}(?:\\.${ID})*\\.debug\\("\\[desktop-notifications\\] suppressed task notification",`);
-  const hard = turn && unique(source, `function ${escape(turn.groups.hard)}\\((?<event>${ID}),(?<thread>${ID})\\)\\{return(?<predicate>[\\s\\S]{1,1200}?)\\|\\|(?<focus>${ID})\\(\\)\\}`);
+  const turn = unique(source, `(?<upstream>${ID})=(?<subscribe>${ID})\\(\\((?<source>${ID}),(?<listener>${ID})\\)=>\\k<source>\\.subscribe\\(\\{type:"event",key:\\{hostId:(?<host>${ID})\\},event:"turn-completed",includeReadyResult:!0,listener:\\k<listener>\\}\\),function\\((?<event>${ID}),(?<thread>${ID}),${ID}\\)\\{(?:var ${ID}(?:,${ID})*;|let\\{conversationId:(?<convId>${ID}),turnId:(?<turnId>${ID})\\}=\\k<event>,)(?:let )?${ID}="summary"in \\k<event>;if\\((?<hard>${ID})\\(\\k<event>,\\k<thread>\\)\\)return void ${ID}(?:\\.${ID})*\\.debug\\("\\[desktop-notifications\\] suppressed task notification",`);
+  const hard = turn && unique(source, `function ${escape(turn.groups.hard)}\\((?<event>${ID}),(?<thread>${ID})\\)\\{(?<preamble>(?:if\\("status"in \\k<event>&&\\(\\k<event>\\.stoppedByUser\\|\\|\\k<event>\\.hasPendingContinuation\\)\\)return!0;)?(?:let\\{[^}]+\\}=\\k<thread>\\?\\?\\{\\};)?)return(?<predicate>[\\s\\S]{1,1200}?)\\|\\|(?<focus>${ID})\\(\\)(?<postPredicate>(?:\\|\\|[\\s\\S]{1,300}?)?)\\}`);
   // The trailing clause must be the off/focused mode check, which the sound
   // deliberately ignores so that focused tasks still alert.
-  const focus = hard && intro && unique(source, `function ${escape(hard.groups.focus)}\\(\\)\\{let (?<mode>${ID})=${escape(intro.groups.options)}\\.getTurnMode\\?\\.\\(\\)\\?\\?"unfocused";return"off"===\\k<mode>\\|\\|"always"!==\\k<mode>&&${escape(intro.groups.options)}\\.getIsWindowFocused\\(\\)\\}`);
+  const focus = hard && intro && unique(source, `function ${escape(hard.groups.focus)}\\(\\)\\{let (?<mode>${ID})=${escape(intro.groups.options)}\\.getTurnMode\\?\\.\\(\\)\\?\\?"unfocused";return"off"===\\k<mode>\\|\\|(?:"always"!==|"unfocused"===)\\k<mode>&&${escape(intro.groups.options)}\\.getIsWindowFocused\\(\\)\\}`);
   const quiet = turn && unique(source, `:\\{body:(?<fn>${ID})\\(${escape(turn.groups.event)}\\),fallbackTitle:"Turn complete",idPrefix:"turn",replyPlaceholder:"[^"]*"\\};if\\(null==${ID}\\)return void ${ID}(?:\\.${ID})*\\.debug\\("\\[desktop-notifications\\] suppressed quiet turn-complete"`);
   const quietDefinition = quiet && unique(source, `function ${escape(quiet.groups.fn)}\\((?<arg>${ID})\\)\\{`);
   const hidden = unique(source, `${ID}\\.signal\\.aborted\\|\\|(?<thread>${ID})\\?\\.threadAccess==="shared"\\|\\|\\k<thread>\\?\\.isSubagent\\|\\|`);
@@ -67,17 +67,19 @@ function patchService(source, requireName) {
   const stop = unique(source, `(?<request>${ID})=>\\{for\\(let ${ID} of\\["approval","question"\\]\\)`);
   const questionCall = unique(source, `(?<![\\w$.])(?<alias>${ID})\\.(?<export>${ID})\\(\\{scope:(?<scope>${ID}),hostId:(?<host>${ID}),shouldSuppress:(?<guard>${ID}),getNavigation:(?<nav>${ID}),showNotification:(?<show>${ID})\\}\\)`);
   const bus = hostMessageBus(source, requireName);
-  const localField = unique(source, `id:\x60\\$\\{${ID}\\}-\\$\\{JSON\\.stringify\\(\\[[^\\]]{1,500},(?<event>${ID})\\.conversationId,\\k<event>\\.turnId\\]\\)\\}\\x60,deduplicate:!0,kind:"turn-complete",`);
+  const localField = turn && (turn.groups.convId && turn.groups.turnId
+    ? unique(source, `id:\x60\\$\\{${ID}\\}-\\$\\{JSON\\.stringify\\(\\[[^\\]]{1,500},${escape(turn.groups.convId)},${escape(turn.groups.turnId)}(?:,${ID})?\\]\\)\\}\\x60,deduplicate:!0,kind:"turn-complete",`)
+    : unique(source, `id:\x60\\$\\{${ID}\\}-\\$\\{JSON\\.stringify\\(\\[[^\\]]{1,500},(?<event>${ID})\\.conversationId,\\k<event>\\.turnId\\]\\)\\}\\x60,deduplicate:!0,kind:"turn-complete",`));
   if (![intro, abort, teardown, turn, hard, focus, quiet, quietDefinition, hidden, approval, question, stop,
     questionCall, bus, localField].every(Boolean) ||
       approval.groups.guard !== question.groups.guard || question.groups.guard !== questionCall.groups.guard ||
       questionCall.groups.host !== intro.groups.host || turn.groups.host !== intro.groups.host ||
-      localField.groups.event !== turn.groups.event) return null;
+      (localField.groups?.event != null && localField.groups.event !== turn.groups.event)) return null;
   const quietOpen = quietDefinition.index + quietDefinition[0].length - 1;
   const quietClose = findMatchingBrace(source, quietOpen);
   const quietBody = quietClose < 0 ? "" : source.slice(quietOpen, quietClose);
   if (!quietBody.includes("lastAgentMessage") || !quietBody.includes("DONT_NOTIFY") ||
-      !hard.groups.predicate.includes("hasPendingContinuation")) return null;
+      !`${hard.groups.preamble ?? ""}${hard.groups.predicate}`.includes("hasPendingContinuation")) return null;
   const { host, options } = intro.groups;
   // Injected code reads the service's own host, subscription helper and quiet
   // check from several handlers. Each must still reach the binding the turn
@@ -95,7 +97,7 @@ function patchService(source, requireName) {
   const importMatch = unique(source, `(?<![\\w$])${escape(questionCall.groups.alias)}=${escape(requireName)}\\("(?<id>[^"\\\\]+)"\\)`);
   if (!importMatch) return null;
   const h = hard.groups;
-  const helper = `function codexLinuxAttentionTurnHard(${h.event},${h.thread}){return${h.predicate}}` +
+  const helper = `function codexLinuxAttentionTurnHard(${h.event},${h.thread}){${h.preamble ?? ""}return${h.predicate}${h.postPredicate ?? ""}}` +
     `function codexLinuxAttentionTurnModeOff(){return(${options}.getTurnMode?.()??"unfocused")==="off"}` +
     `function codexLinuxAttentionRequestDisabled(codexLinuxKind){return(codexLinuxKind==="permission"?${options}.getPermissionsEnabled?.():${options}.getQuestionsEnabled?.())===!1}` +
     `function codexLinuxAttentionHidden(codexLinuxThread){return codexLinuxThread?.threadAccess==="shared"||codexLinuxThread?.isSubagent===!0}`;
@@ -110,7 +112,7 @@ function patchService(source, requireName) {
   const edits = [
     [intro[0], intro[0].replace(`{${intro.groups.log}.info`, () => `{${helper}${intro.groups.log}.info`)],
     [teardown[0], `${outcomeSubscription}${teardown[0]}${OUTCOME_STOP}(),`],
-    [localField[0], `${localField[0]}codexLinuxTaskStatus:${localField.groups.event}.status,`],
+    [localField[0], `${localField[0]}codexLinuxTaskStatus:${localField.groups?.event ?? turn.groups.event}.status,`],
   ];
   for (const [item, kind] of [[approval, "permission"], [question, "question"]]) {
     const g = item.groups;

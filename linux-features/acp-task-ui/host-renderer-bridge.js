@@ -348,10 +348,70 @@ return json?.conversationId===conversationId&&typeof json.enabled==="boolean"&&(
 ?{conversationId:conversationId,enabled:json.enabled}:bridgeError("the host did not confirm the task's attention alerts preference");
 });
 }
+// Opaque authz invalidation channel (Phase 5B). One stored-state subscription
+// per conversation re-arms on every settlement; the only cross-IPC payload is
+// { authzGeneration } (plus a benign heartbeat), never root identities or
+// trust metadata. Display surfaces call the stored read route only: this
+// channel cannot dispatch work, start ACP or refresh auth (B11).
+var councilAuthzListeners=[],councilAuthzRefCount=new Map(),councilAuthzArmed=new Set(),councilAuthzRetry=new Map(),councilAuthzLastGen=null;
+function signalCouncilAuthzInvalidation(authzGeneration){
+if(!Number.isSafeInteger(authzGeneration))return;
+try{
+if(typeof document!=="undefined"&&document&&typeof document.dispatchEvent==="function"&&typeof CustomEvent==="function")
+document.dispatchEvent(new CustomEvent("codex-council-activity-authz-invalidated",{detail:{authzGeneration:authzGeneration}}));
+}catch(_){/* A detached renderer has no listeners. */}
+for(var i=0;i<councilAuthzListeners.length;i++){try{councilAuthzListeners[i]({authzGeneration:authzGeneration});}catch(_){}}
+}
+function observeCouncilAuthzGeneration(authzGeneration,heartbeat){
+if(!Number.isSafeInteger(authzGeneration))return;
+if(councilAuthzLastGen===null){
+councilAuthzLastGen=authzGeneration;
+if(!heartbeat)signalCouncilAuthzInvalidation(authzGeneration);
+return;
+}
+if(authzGeneration>councilAuthzLastGen){
+councilAuthzLastGen=authzGeneration;
+signalCouncilAuthzInvalidation(authzGeneration);
+return;
+}
+if(!heartbeat&&authzGeneration===councilAuthzLastGen)signalCouncilAuthzInvalidation(authzGeneration);
+}
+function pollCouncilActivityAuthzSubscription(conversationId){
+if((councilAuthzRefCount.get(conversationId)||0)<=0||councilAuthzArmed.has(conversationId))return;
+councilAuthzArmed.add(conversationId);
+bridge.subscribeCouncilActivityAuthzInvalidation({conversationId:conversationId}).then(function(result){
+councilAuthzArmed.delete(conversationId);
+if(result&&Number.isSafeInteger(result.authzGeneration))observeCouncilAuthzGeneration(result.authzGeneration,result.heartbeat===true);
+if((councilAuthzRefCount.get(conversationId)||0)>0)pollCouncilActivityAuthzSubscription(conversationId);
+},function(){
+councilAuthzArmed.delete(conversationId);
+if((councilAuthzRefCount.get(conversationId)||0)>0&&councilAuthzRetry.get(conversationId)==null&&typeof setTimeout==="function"){
+councilAuthzRetry.set(conversationId,setTimeout(function(){councilAuthzRetry.delete(conversationId);if((councilAuthzRefCount.get(conversationId)||0)>0)pollCouncilActivityAuthzSubscription(conversationId);},15000));
+}
+});
+}
+function armCouncilActivityAuthzSubscription(conversationId){
+if(typeof conversationId!=="string"||conversationId.length===0)return;
+councilAuthzRefCount.set(conversationId,(councilAuthzRefCount.get(conversationId)||0)+1);
+pollCouncilActivityAuthzSubscription(conversationId);
+}
+function stopCouncilActivityAuthzSubscription(conversationId){
+if(typeof conversationId!=="string"||conversationId.length===0)return;
+var next=(councilAuthzRefCount.get(conversationId)||0)-1;
+if(next>0){councilAuthzRefCount.set(conversationId,next);return;}
+councilAuthzRefCount.delete(conversationId);
+var retry=councilAuthzRetry.get(conversationId);
+if(retry!=null){clearTimeout(retry);councilAuthzRetry.delete(conversationId);}
+}
+function onCouncilActivityAuthzInvalidation(listener){
+if(typeof listener!=="function")return function(){};
+councilAuthzListeners.push(listener);
+return function(){var index=councilAuthzListeners.indexOf(listener);if(index>=0)councilAuthzListeners.splice(index,1);};
+}
 function call(action,params){
 var storedRead=action==="turnHistory"||(!acpStartupEnabled&&acpGlobalStartupPending()===null&&
   (action==="read"||(action==="list"&&params?.grantOnly!==true)));
-if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","reconcileSession","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence","rebindCheckout"].includes(action))
+if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","reconcileSession","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence","rebindCheckout","readCouncilActivityView","subscribeCouncilActivityAuthzInvalidation"].includes(action))
 return Promise.resolve({ok:false,error:"ACP is off; enable it to use the council"});
 var preparing=action==="prepareGrant";
 if(preparing)foregroundGrantRequests++;
@@ -435,7 +495,8 @@ function startupCatalogNeedsRefresh(row){
 if(!row||row.kind==="pi")return false; // Pi owns its provider discovery and retry lifecycle.
 if(row.catalogBootstrapReady===true&&["model-discovery-required","readiness-check-timed-out"].includes(row.status))return true;
 var observed=Date.parse(row.modelDiscovery&&row.modelDiscovery.observedAt);
-return row.eligible===true&&Number.isFinite(observed)&&observed<rendererStartedAt&&!inQuietWindow(observed);
+return row.eligible===true&&Number.isFinite(observed)&&observed<rendererStartedAt&&
+  (Number.isFinite(row.modelDiscovery?.limitedUntilMs)?Date.now()>=row.modelDiscovery.limitedUntilMs:!inQuietWindow(observed));
 }
 function startupCatalogRetryable(reason){
 return typeof reason==="string"&&!/credential|auth|confinement|identity|revision|signature|cleanup/i.test(reason)&&
@@ -554,7 +615,10 @@ models.forEach(function(model){var slash=model.id.indexOf("/");if(slash>0)piProv
 (Array.isArray(item.routeStates)?item.routeStates:[]).forEach(function(row){if(row&&typeof row.providerId==="string")piProviderIds.add(row.providerId);});
 (Array.isArray(item.availableProviderCatalog)?item.availableProviderCatalog:[]).forEach(function(row){if(row&&typeof row.id==="string")piProviderIds.add(row.id);});
 entries=entries.filter(function(entry){return piProviderIds.has(entry.label);});earliestAt=entries.reduce(function(at,entry){return at===null||Date.parse(entry.expiresAt)<Date.parse(at)?entry.expiresAt:at;},null);}
-expiry={file:firstText(rawExpiry.file),reauth:firstText(rawExpiry.reauth),observedAt:firstText(rawExpiry.observedAt),expiresAt:earliestAt,entries:entries,reason:firstText(rawExpiry.reason)};}
+expiry={file:firstText(rawExpiry.file),reauth:firstText(rawExpiry.reauth),observedAt:firstText(rawExpiry.observedAt),expiresAt:earliestAt,entries:entries,reason:firstText(rawExpiry.reason)};
+// Shows a Claude access renewal only; it is never a login deadline.
+var accessAt=item.kind==="claude-code"?firstText(rawExpiry.accessExpiresAt):null;
+if(accessAt!==null&&isFinite(Date.parse(accessAt)))expiry.accessExpiresAt=accessAt;}
 var rawCatalog=Array.isArray(item.availableModelCatalog)?item.availableModelCatalog:[],catalog=[];
 // Claude marks a context-window variant with a bracketed suffix, such as
 // claude-fable-5-2[1m]. Keep in step with the host service's catalog check.
@@ -573,7 +637,7 @@ var pause={state:pauseState,scope:pauseScope};
 var dCaps=item.dispatchCapabilities&&item.dispatchCapabilities.followUps;
 var steerCap=typeof caps.followUpSteering==="boolean"?caps.followUpSteering:(caps.steering===true||caps.steer===true||(dCaps&&(dCaps.steer===true||dCaps.steering===true)));
 var queueCap=typeof caps.followUpQueue==="boolean"?caps.followUpQueue:(caps.queueing===true||caps.queue===true||(dCaps&&(dCaps.queue===true||dCaps.queueing===true)));
-return{offered:offered,row:{kind:item.kind,label:item.label,pausePolicy:pause,eligible:offered,status:firstText(item.status),reason:firstText(item.reason),projectlessCheckRequired:item.projectlessCheckRequired===true,projectlessBlocked:item.projectlessBlocked===true,evaluated:item.evaluated?{blocked:item.evaluated.blocked===true,versionState:firstText(item.evaluated.versionState),reason:firstText(item.evaluated.reason)}:null,catalogBootstrapReady:item.catalogBootstrapReady===true,writeState:piWriteState,routeStates:piRouteStates,expectedVersion:firstText(item.expectedVersion),installedVersion:firstText(item.installedVersion),expectedCliVersion:firstText(cli.expectedVersion),cliInstalledVersion:firstText(item.cliInstalledVersion)||firstText(cli.installedVersion),serverInstalledVersion:firstText(server.installedVersion),expectedServerVersion:firstText(server.expectedVersion),modelOptions:models,availableModelCatalog:catalog,availableProviderCatalog:providers,availableModelCatalogObservedAt:firstText(item.availableModelCatalogObservedAt),modelDiscovery:discoverySource===null?null:{source:discoverySource,observedAt:firstText(discovery.observedAt)},catalogRevision:firstText(item.catalogRevision),runtimeRevision:firstText(item.runtimeRevision),credentialExpiry:expiry,authRefresh:authState(item.authRefresh),ownerConnect:item.kind==="agy"?{available:false,phase:agyConnectPhase(item.ownerConnect),reason:agyConnectPhase(item.ownerConnect)==="ready"?agyConnectAdmitted:agyConnectUnavailable}:null,dispatchCapabilities:item.dispatchCapabilities||null,capabilities:{readOnly:caps.readOnly===true,sessionEffort:caps.sessionEffort===true,isolatedWorktree:caps.isolatedWorktree===true,currentBranch:caps.currentBranch===true,nativeCurrentBranch:caps.nativeCurrentBranch===true,assignedFolderWriter:caps.assignedFolderWriter===true,toolNetworkIsolation:caps.toolNetworkIsolation===true,toolNetworkPolicyPending:caps.toolNetworkPolicyPending===true,steering:steerCap,queueing:queueCap,autoCompact:normalizeAutoCompactProjection(caps.autoCompact)}}};
+return{offered:offered,row:{kind:item.kind,label:item.label,pausePolicy:pause,eligible:offered,status:firstText(item.status),reason:firstText(item.reason),projectlessCheckRequired:item.projectlessCheckRequired===true,projectlessBlocked:item.projectlessBlocked===true,evaluated:item.evaluated?{blocked:item.evaluated.blocked===true,versionState:firstText(item.evaluated.versionState),reason:firstText(item.evaluated.reason)}:null,catalogBootstrapReady:item.catalogBootstrapReady===true,writeState:piWriteState,routeStates:piRouteStates,expectedVersion:firstText(item.expectedVersion),installedVersion:firstText(item.installedVersion),expectedCliVersion:firstText(cli.expectedVersion),cliInstalledVersion:firstText(item.cliInstalledVersion)||firstText(cli.installedVersion),serverInstalledVersion:firstText(server.installedVersion),expectedServerVersion:firstText(server.expectedVersion),modelOptions:models,availableModelCatalog:catalog,availableProviderCatalog:providers,availableModelCatalogObservedAt:firstText(item.availableModelCatalogObservedAt),modelDiscovery:discoverySource===null?null:{source:discoverySource,observedAt:firstText(discovery.observedAt),...(item.kind==="claude-code"&&Number.isFinite(discovery.limitedUntilMs)?{limitedUntilMs:discovery.limitedUntilMs}:{})},catalogRevision:firstText(item.catalogRevision),runtimeRevision:firstText(item.runtimeRevision),credentialExpiry:expiry,authRefresh:authState(item.authRefresh),ownerConnect:item.kind==="agy"?{available:false,phase:agyConnectPhase(item.ownerConnect),reason:agyConnectPhase(item.ownerConnect)==="ready"?agyConnectAdmitted:agyConnectUnavailable}:null,dispatchCapabilities:item.dispatchCapabilities||null,capabilities:{readOnly:caps.readOnly===true,sessionEffort:caps.sessionEffort===true,isolatedWorktree:caps.isolatedWorktree===true,currentBranch:caps.currentBranch===true,nativeCurrentBranch:caps.nativeCurrentBranch===true,assignedFolderWriter:caps.assignedFolderWriter===true,toolNetworkIsolation:caps.toolNetworkIsolation===true,toolNetworkPolicyPending:caps.toolNetworkPolicyPending===true,steering:steerCap,queueing:queueCap,autoCompact:normalizeAutoCompactProjection(caps.autoCompact)}}};
 }
 var inventoryObservedAtMs=0;
 var trustedHostRoutesRevision=0;
@@ -1162,7 +1226,8 @@ return modelRefreshes[kind].then(function(){return bridge.refreshAgentModels(pay
 if(modelRefreshes[kind]&&(kind!=="opencode"||modelRefreshKeys[kind]===refreshKey||
   (!exactOpenCode&&payload&&(payload.automatic===true||payload.startup===true))))return modelRefreshes[kind];
 // A success timestamp is reusable only while its checked catalog is still offered.
-var usableCatalog=inventory.some(function(row){return row.kind===kind&&row.eligible===true&&true;});
+var usableCatalog=inventory.some(function(row){return row.kind===kind&&row.eligible===true&&
+  Date.now()<(row.modelDiscovery?.limitedUntilMs??Infinity);});
 if(payload?.automatic===true&&payload.startup!==true&&!exactOpenCode&&usableCatalog&&inQuietWindow(modelSuccessAt[kind]))return Promise.resolve({cached:true,fresh:true,kind:kind});
 var operation=++operationSequence,epoch=acpStartupEpoch,authVersion=authVersions[kind]||0;
 modelOperations[kind]=operation;
@@ -1275,7 +1340,7 @@ var current=inventory.find(function(item){return item.kind===row.kind;});
 if(row.kind==="claude-code"){
 var expiry=row.credentialExpiry;
 var known=knownAuth(row.kind);
-if(expiry&&((expiry.expiresAt??null)!==(known?.credentialExpiry?.expiresAt??null)||(expiry.reason??null)!==(known?.credentialExpiry?.reason??null)))updateAuth(row.kind,known?.authRefresh,expiry);
+if(expiry&&((expiry.expiresAt??null)!==(known?.credentialExpiry?.expiresAt??null)||(expiry.accessExpiresAt??null)!==(known?.credentialExpiry?.accessExpiresAt??null)||(expiry.reason??null)!==(known?.credentialExpiry?.reason??null)))updateAuth(row.kind,known?.authRefresh,expiry);
 return;
 }
 if(!["grok-build","mcode"].includes(row.kind)||!authState(row.authRefresh))return;
@@ -2020,6 +2085,36 @@ dispatchAuthorized:false,revalidationRequired:true,
 reason:firstText(value.reason),savedAt:firstText(value.savedAt),revokedAt:firstText(value.revokedAt)};
 });
 },
+readCouncilActivityView:function(payload){
+var conversationId=firstText(payload&&payload.conversationId),taskId=payload&&payload.taskId!=null?firstText(payload.taskId):null;
+if(conversationId===null)return Promise.resolve(bridgeError("an exact task is required"));
+if(payload&&payload.taskId!=null&&taskId===null)return Promise.resolve(bridgeError("an exact task is required"));
+return call("readCouncilActivityView",taskId===null?{conversationId:conversationId}:{conversationId:conversationId,taskId:taskId}).then(function(result){
+if(!result.ok)return bridgeError(result.error);
+var value=result.json;
+if(!value||value.schema!=="CouncilActivityView.v1"||!value.binding||value.binding.taskId!==(taskId===null?conversationId:taskId)||
+!Number.isSafeInteger(value.binding.snapshotRevision)||!Number.isSafeInteger(value.binding.authzGeneration)||
+!Array.isArray(value.binding.authorizedTrustEpochs)||value.binding.sourceCapabilities===null||typeof value.binding.sourceCapabilities!=="object"||
+value.quiet===null||typeof value.quiet!=="object"||typeof value.quiet.inlineQuiet!=="boolean")
+return bridgeError("the host did not confirm the council activity view");
+if(councilAuthzLastGen===null)councilAuthzLastGen=value.binding.authzGeneration;
+else if(value.binding.authzGeneration>councilAuthzLastGen){councilAuthzLastGen=value.binding.authzGeneration;signalCouncilAuthzInvalidation(value.binding.authzGeneration);}
+return value;
+});
+},
+subscribeCouncilActivityAuthzInvalidation:function(payload){
+var conversationId=firstText(payload&&payload.conversationId);
+if(conversationId===null)return Promise.resolve(bridgeError("an exact task is required"));
+return call("subscribeCouncilActivityAuthzInvalidation",{conversationId:conversationId}).then(function(result){
+if(!result.ok)return bridgeError(result.error);
+var value=result.json;
+if(!value||!Number.isSafeInteger(value.authzGeneration))return bridgeError("the host did not confirm the authz invalidation subscription");
+return{authzGeneration:value.authzGeneration,heartbeat:value.heartbeat===true};
+});
+},
+onCouncilActivityAuthzInvalidation:function(listener){return onCouncilActivityAuthzInvalidation(listener);},
+armCouncilActivityAuthzInvalidation:function(conversationId){armCouncilActivityAuthzSubscription(conversationId);},
+stopCouncilActivityAuthzInvalidation:function(conversationId){stopCouncilActivityAuthzSubscription(conversationId);},
 revokeTaskCouncil:function(payload){
 var conversationId=firstText(payload&&payload.conversationId);
 var expectedRevision=payload&&payload.expectedRevision==null?null:firstText(payload.expectedRevision);

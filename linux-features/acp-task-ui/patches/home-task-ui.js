@@ -48,7 +48,7 @@ function applyRspackAcpHomeTaskUiPatch(source) {
   const id = "[A-Za-z_$][\\w$]*";
   const ref = `${id}(?:\\.${id})*`;
   const starts = [...source.matchAll(new RegExp(
-    `function ${id}\\(e\\)\\{let [^;]{0,1500}\\{[^}]{0,1500}isCodexHome:(${id}),chatHomeState:(${id}),[^}]{0,1500}homeComposerMode:(${id})`, "g"))];
+    `function ${id}\\(e\\)\\{(?:var [^;]{1,200};)?let [\\s\\S]{0,1500}?\\{[^}]{0,1500}isCodexHome:(${id}),chatHomeState:(${id}),[^}]{0,1500}homeComposerMode:(${id})`, "g"))];
   if (starts.length !== 1) return source;
   const match = starts[0], open = source.indexOf("{", match.index);
   const { findMatchingBrace } = require("../../../scripts/patches/lib/minified-js.js");

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
 import { createClaudeReadOnlyAdapter } from './host-claude-adapter.mjs';
-import { CLAUDE_TRUSTED_HOST_ROUTE_ID as ROUTE, claudeUpdateIdentity, createClaudeRuntime } from './host-claude-runtime.mjs';
+import { CLAUDE_TRUSTED_HOST_ROUTE_ID as ROUTE, claudeLaunchUpdateAnchor, claudeUpdateIdentity, createClaudeRuntime } from './host-claude-runtime.mjs';
 import { createTrustedHostRoutes, evaluateRuntimeUpdate } from './host-trusted-host-access.mjs';
 import { createTrustedHostTransportForSelection, mintTrustedHostRuntimeDescriptor,
   registerTrustedHostRuntimeRoute } from './host-trusted-host-launch.mjs';
@@ -89,7 +89,7 @@ function sandboxedPeer(root, version, sessionId) {
   return pair.client;
 }
 
-async function fixture(t, { sandboxed = false } = {}) {
+async function fixture(t, { sandboxed = false, launchUpdates = false } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'claude-up-')));
   const node = path.join(root, 'node'), versions = path.join(root, '.local/share/claude/versions');
   const adapterPackage = path.join(root, 'lib/node_modules/adapter');
@@ -104,17 +104,19 @@ async function fixture(t, { sandboxed = false } = {}) {
   // Install one observed Claude runtime the way the native installer does:
   // a new versioned CLI path, and adapter bytes replaced in place.
   const install = async (cliVersion, { system: changed = {}, config = CONFIG, account = ACCOUNT, env = {} } = {}) => {
+    const adapterVersion = changed.adapterVersion ?? '0.118.0';
     const system = { root: path.join(root, 'lib'), adapterPackage, adapter: path.join(adapterPackage, 'index.js'),
       cli: path.join(versions, cliVersion), node, bwrap: '/usr/bin/bwrap', socat: '/usr/bin/socat',
       nodeSha256, bwrapSha256: hash('bwrap'), socatSha256: hash('socat'), cliSha256: hash(cliVersion),
-      adapterTreeSha256: hash(`adapter for ${cliVersion}`), adapterVersion: '0.118.0', cliVersion, ...changed };
-    await Promise.all([writeFile(system.cli, cliVersion), writeFile(system.adapter, cliVersion)]);
+      adapterSha256: hash(`adapter-entry-${adapterVersion}`), packageSha256: hash(`adapter-pkg-${adapterVersion}`), adapterTreeSha256: hash(`adapter for ${adapterVersion}`), adapterVersion, cliVersion, ...changed };
+    await Promise.all([writeFile(system.cli, cliVersion), writeFile(system.adapter, adapterVersion)]);
     const identity = hash(JSON.stringify(system));
     const runtimeRevision = hash(JSON.stringify({ identity, config, account }));
     const updateIdentity = await claudeUpdateIdentity(system, { home: root, config, account });
     const minted = mintTrustedHostRuntimeDescriptor({ agentKind: 'claude-code', command: node, args: ['-e', peer],
       cwd: root, cwdMode: 'workspace', executableSha256: nodeSha256, dependencyClosureDigest: identity, runtimeRevision,
-      env: { PATH: '/usr/bin:/bin', PEER_ROOT: root, CLAUDE_CODE_EXECUTABLE: system.cli, ...env }, updateIdentity });
+      env: { PATH: '/usr/bin:/bin', PEER_ROOT: root, CLAUDE_CODE_EXECUTABLE: system.cli, ...env }, updateIdentity,
+      updateSystem: system, updateAnchor: launchUpdates ? claudeLaunchUpdateAnchor(updateIdentity) : null });
     assert.equal(minted.ok, true, minted.reason);
     const registered = await registerTrustedHostRuntimeRoute({ routes, routeId: ROUTE,
       descriptor: minted.descriptor, replaceExisting: true });
@@ -198,10 +200,10 @@ async function fixture(t, { sandboxed = false } = {}) {
     } };
 }
 
-const start = async f => {
+const start = async (f, version = '2.1.347') => {
   const first = await f.send();
   assert.equal(first.ok, true, first.error);
-  return f.replied(first.json.childId, 'cli 2.1.347 turn 1');
+  return f.replied(first.json.childId, `cli ${version} turn 1`);
 };
 const bound = child => ({ model: child.modelId, effort: child.effortId, route: child.trustedHostRouteId,
   workspace: child.trustedWorkspaceIdentity, target: child.target, runtimeRevision: child.runtimeRevision,
@@ -235,7 +237,19 @@ test('a Claude follow-up queued before the update is delivered once after it', {
   assert.equal(f.launches(), 1);
 });
 
-test('a Claude update does not let the earlier grant launch the new runtime', { skip: !linux }, async t => {
+test('Claude model refresh keeps the exact trusted grant usable for a compatible new launch', { skip: !linux }, async t => {
+  const f = await fixture(t, { launchUpdates: true });
+  await f.install('2.1.348');
+  const refreshed = await f.refresh();
+  assert.equal(refreshed.ok, true);
+  assert.equal(refreshed.json.grantMatches, true);
+  assert.equal(refreshed.json.trustedHostRouteReady, true);
+  assert.equal(f.launches(), 0);
+  await start(f, '2.1.348');
+  assert.equal(f.launches(), 1);
+});
+
+test('a Claude update without a launch anchor does not let the earlier grant launch the new runtime', { skip: !linux }, async t => {
   const f = await fixture(t);
   await start(f);
   await f.install('2.1.348');
@@ -336,4 +350,21 @@ test('a Claude prompt lost after contact stays uncertain and is never replayed',
   assert.equal(replay.ok, false);
   assert.notEqual(replay.delivery, 'not-dispatched');
   assert.equal(await f.prompts(), 2);
+});
+
+test('a live Claude follow-up refuses same-version CLI/adapter tampering and version downgrades', { skip: !linux }, async t => {
+  for (const [label, upgrade] of [
+    ['same-version-cli-tamper', f => f.install('2.1.100', { system: { cliSha256: hash('tampered-cli') } })],
+    ['same-version-adapter-tamper', f => f.install('2.1.100', { system: { adapterTreeSha256: hash('tampered-adapter') } })],
+    ['cli-downgrade', f => f.install('2.1.99')],
+  ]) {
+    await t.test(label, async st => {
+      const f = await fixture(st);
+      const child = await start(f);
+      await upgrade(f);
+      const sent = await f.send({ childId: child.childId, message: 'follow-up after tamper or downgrade' });
+      assert.equal(sent.ok, false);
+      assert.equal(sent.delivery, 'not-dispatched');
+    });
+  }
 });

@@ -2783,6 +2783,36 @@ test("passive renewal retires an earlier signed-out or expired verdict, and noth
   assert.equal(phase(), "check-failed");
 });
 
+test("a renewed access token retires a signed-out verdict when no login deadline is recorded", async () => {
+  const deadline = (accessExpiresAt) => ({ expiresAt: null, accessExpiresAt, entries: [],
+    reason: "no login deadline recorded" });
+  const past = "2000-01-01T00:00:00.000Z", future = "2099-01-01T00:00:00.000Z";
+  const claude = codexAgent({ kind: "claude-code", label: "Claude Code", credentialExpiry: deadline(past) });
+  const f = fixture({ agents: [claude], host: {
+    openClaudeSignIn: async () => ({ ok: true, json: { opened: true } }),
+    checkClaudeSignIn: async () => ({ ok: true, json: { loggedIn: false } }),
+  } });
+  await f.settle();
+  async function repaint(accessExpiresAt) {
+    claude.credentialExpiry = deadline(accessExpiresAt);
+    for (const checked of [false, true]) {
+      const toggle = find(f.mount, node => node.tagName === "INPUT" && node.value === "claude-code");
+      toggle.checked = checked;
+      toggle.fire("change");
+      await f.settle();
+    }
+  }
+  const phase = () => find(f.mount, hasAttr("data-acp-claude-sign-in-status"))
+    ?.getAttribute("data-acp-claude-sign-in-status") ?? null;
+  await repaint(past);
+  f.byFocus("claude-code:check-sign-in").fire("click");
+  await f.settle();
+  await repaint(past);
+  assert.equal(phase(), "signed-out");
+  await repaint(future);
+  assert.equal(phase(), null);
+});
+
 test("a sign-in verdict that settles while its chat is away is retired only by a later renewal", async () => {
   const past = "2000-01-01T00:00:00.000Z", future = "2099-01-01T00:00:00.000Z";
   // A renewal already known when the check settles is older than the verdict. So
@@ -4951,8 +4981,7 @@ test("grouping a role by agent draws a labelled box per agent and keeps its sele
   const grouping = () => find(f.mount, node => node.getAttribute?.("data-acp-focus") === "role-group-by-agent-critic");
   assert.equal(critic().checked, true);
   assert.ok(grouping(), "the role offers grouping by agent");
-  setPickerCheck(grouping(), true);
-  await f.settle();
+  assert.equal(grouping().checked, true, "single-member role defaults to grouped by agent");
   const groups = findAll(f.mount, hasAttr("data-acp-role-agent-group"));
   assert.ok(groups.length >= 1);
   for (const group of groups) {
@@ -4992,11 +5021,318 @@ test("agent boxes share a lone role's width and keep their members and access", 
   assert.ok(columns()[0].children.every(box => box.hasAttribute("data-acp-role-agent-group")));
   const css = find(f.mount, node => node.tagName === "STYLE").textContent;
   assert.match(css, /:only-child \[data-acp-role-agent-columns\]\{display:grid;grid-template-columns:repeat\(auto-fit,minmax\(min\(100%,20rem\),1fr\)\)/);
-  assert.match(css, /:only-child ol:not\(\[data-acp-role-agent-columns\] ol\)\{grid-template-columns:repeat\(2,/,
-    "models stack inside side-by-side boxes; other lists keep two columns");
+  assert.match(css, /:only-child\[data-acp-role-span=wide\] ol:not\(\[data-acp-role-agent-group\] ol\)\{grid-template-columns:repeat\(2,/,
+    "models stack inside agent boxes; ungrouped wide lone lists keep two columns");
   const grouping = () => find(f.mount, node => node.getAttribute?.("data-acp-focus") === "role-group-by-agent-critic");
   setPickerCheck(grouping(), false);
   await f.settle();
   assert.equal(columns().length, 0, "ungrouped members use no agent boxes");
   assert.ok(JSON.stringify(picked()) === JSON.stringify(before), "ungrouping changes no member or access");
+});
+
+test("Refresh models sits in the agent header immediately before settings toggle beside readiness badges", async () => {
+  let refreshed = [];
+  let finishRefresh = null;
+  const agy = {
+    ...accessAgent(),
+    kind: "agy",
+    label: "Antigravity CLI",
+    ownerConnect: { phase: "ready" },
+    modelOptions: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", effortOptions: [{ id: "high", label: "High" }] }],
+    nativeWriteTuples: [{ modelId: "gemini-4-neon", effortId: "high", revision: REVISION }],
+  };
+  const f = fixture({
+    agents: [agy],
+    projectRoot: ROOT,
+    host: accessHost([accessRoute], {
+      refreshAgentModels: (kind) => new Promise((resolve) => {
+        refreshed.push(kind);
+        finishRefresh = () => resolve({ refreshed: true, agents: [agy] });
+      }),
+    }),
+  });
+  await f.settle();
+  const toggle = () => f.byFocus("agy:settings-toggle");
+  toggle().fire("click");
+  await f.settle();
+
+  const card = find(f.mount, node => node.getAttribute?.("data-acp-agent-card") === "agy");
+  const headerActions = find(card, hasAttr("data-acp-agent-header-actions"));
+  const badges = find(headerActions, hasAttr("data-acp-readiness-badges"));
+  const refresh = f.byFocus("agy:refresh-models");
+  const bodyActions = find(card, hasAttr("data-acp-agent-actions"));
+  const authHelp = find(card, node => node.tagName === "SUMMARY" && node.textContent === "Auth help");
+
+  assert.ok(headerActions && badges && refresh && toggle(), "header actions, readiness badges, Refresh models, and Hide settings render");
+  assert.ok(authHelp, "Auth help remains intact in the agent body");
+  assert.equal(toggle().textContent, "Hide settings");
+  assert.ok(headerActions.children.includes(refresh), "Refresh models lives in the agent header actions");
+  assert.equal(headerActions.children.indexOf(refresh) + 1, headerActions.children.indexOf(toggle()),
+    "Refresh models sits immediately before Hide settings");
+  assert.ok(headerActions.children.indexOf(badges) < headerActions.children.indexOf(refresh),
+    "Refresh models sits beside readiness badges");
+  assert.ok(!bodyActions.children.includes(refresh), "Refresh models no longer occupies the row below Auth help");
+  assert.equal(bodyActions.children.length, 0, "empty agent-actions row has no stray buttons");
+
+  const css = find(f.mount, node => node.tagName === "STYLE").textContent;
+  assert.match(css, /\[data-acp-agent-header-actions\]\{[^}]*flex-wrap:wrap/);
+  assert.match(css, /\[data-acp-agent-header-actions\] \[data-acp-agent-toggle\]\{margin-inline-start:0\}/);
+  assert.match(css, /\[data-acp-agent-actions\]:empty\{display:none\}/);
+  assert.equal(refresh.getAttribute("aria-label"), "Refresh models for Antigravity CLI",
+    "Refresh models accessible name identifies its agent");
+
+  refresh.fire("click");
+  await f.settle();
+  const loadingRefresh = f.byFocus("agy:refresh-models");
+  assert.equal(loadingRefresh.textContent, "Loading models…");
+  assert.equal(loadingRefresh.getAttribute("aria-label"), "Loading models for Antigravity CLI",
+    "loading Refresh models accessible name identifies its agent");
+  finishRefresh();
+  await f.settle();
+  assert.equal(f.byFocus("agy:refresh-models").getAttribute("aria-label"), "Refresh models for Antigravity CLI");
+  assert.equal(refreshed.length, 1, "Refresh models invokes refreshAgentModels once");
+  assert.equal(refreshed[0]?.kind, "agy", "Refresh models targets the exact agent kind");
+  assert.equal(refreshed[0]?.automatic, false);
+});
+
+test("Group by agent defaults checked for fresh and reopened single-member roles and honors explicit opt-out", async () => {
+  const agy = {
+    ...accessAgent(),
+    kind: "agy",
+    label: "Antigravity CLI",
+    modelOptions: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", effortOptions: [{ id: "high", label: "High" }] }],
+    nativeWriteTuples: [{ modelId: "gemini-4-neon", effortId: "high", revision: REVISION }],
+  };
+  const agySeat = { kind: "agy", modelId: "gemini-4-neon", effortId: "high", roles: ["workhorse"], access: sandboxReadOnly };
+  const f = fixture({
+    agents: [agy],
+    projectRoot: ROOT,
+    host: accessHost([accessRoute], {
+      loadCouncilDefaults: async () => councilReply([agySeat]),
+    }),
+  });
+  await f.settle();
+  await press(f, "load-project-council");
+
+  const roleCard = () => find(f.mount, node => node.getAttribute?.("data-acp-member-role") === "workhorse");
+  const roleToggle = () => find(roleCard(), hasAttr("data-acp-role-toggle"));
+  const grouping = () => f.byFocus("role-group-by-agent-workhorse");
+  const member = () => find(f.mount, node => node.getAttribute?.("data-acp-role-member") === "workhorse");
+
+  // Fresh single-member role defaults checked.
+  assert.equal(grouping().checked, true, "fresh single-member Workhorse role defaults to Group by agent checked");
+  assert.equal(findAll(roleCard(), hasAttr("data-acp-role-agent-group")).length, 1);
+  assert.equal(member().checked, true);
+
+  // Expanding, collapsing, and reopening without opt-out stays checked.
+  roleToggle().fire("click");
+  await f.settle();
+  assert.equal(roleCard().getAttribute("data-acp-expanded"), "true");
+  assert.equal(grouping().checked, true);
+  roleToggle().fire("click");
+  await f.settle();
+  roleToggle().fire("click");
+  await f.settle();
+  assert.equal(grouping().checked, true, "reopened role remains grouped by agent");
+
+  // Disabling and re-enabling (reopening) the role without opt-out stays checked.
+  const roleEnable = () => {
+    const label = find(f.mount, node => node.getAttribute?.("data-acp-preview-role") === "workhorse");
+    return label ? find(label, node => node.tagName === "INPUT") : null;
+  };
+  assert.ok(roleEnable(), "Workhorse role enable toggle renders");
+  setPickerCheck(roleEnable(), false);
+  await f.settle();
+  setPickerCheck(roleEnable(), true);
+  await f.settle();
+  assert.equal(grouping().checked, true, "re-enabled role remains grouped by agent");
+
+  // Explicit opt-out ungroups and survives collapse/reopen without dropping selection.
+  setPickerCheck(grouping(), false);
+  await f.settle();
+  assert.equal(grouping().checked, false);
+  assert.equal(findAll(roleCard(), hasAttr("data-acp-role-agent-group")).length, 0);
+  assert.equal(member().checked, true, "opt-out preserves role member selection");
+  roleToggle().fire("click");
+  await f.settle();
+  roleToggle().fire("click");
+  await f.settle();
+  assert.equal(grouping().checked, false, "reopened role honors explicit opt-out");
+  assert.equal(findAll(roleCard(), hasAttr("data-acp-role-agent-group")).length, 0);
+
+  // Resetting the council restores default-checked grouping for fresh reloaded roles.
+  const resetBtn = find(f.mount, node => node.tagName === "BUTTON" && node.textContent === "Reset all");
+  assert.ok(resetBtn);
+  resetBtn.fire("click");
+  await f.settle();
+  await press(f, "load-project-council");
+  assert.equal(grouping().checked, true, "reloaded role after council reset defaults back to grouped");
+});
+
+test("single role with one agent group uses compact half-width layout while multi-agent role stays wide", async () => {
+  const agy = {
+    ...accessAgent(),
+    kind: "agy",
+    label: "Antigravity CLI",
+    modelOptions: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", effortOptions: [{ id: "high", label: "High" }] }],
+    nativeWriteTuples: [{ modelId: "gemini-4-neon", effortId: "high", revision: REVISION }],
+  };
+  const codex = { ...accessAgent(), kind: "codex-acp", label: "Codex CLI" };
+  const agySeat = { kind: "agy", modelId: "gemini-4-neon", effortId: "high", roles: ["workhorse"], access: sandboxReadOnly };
+  const codexSeat = { kind: "codex-acp", modelId: "gpt-fast", effortId: "medium", roles: ["workhorse"], access: sandboxReadOnly };
+
+  // 1) Single role + single agent group -> compact (half-width on wide screens, full-width on narrow).
+  const single = fixture({
+    agents: [agy],
+    projectRoot: ROOT,
+    host: accessHost([accessRoute], { loadCouncilDefaults: async () => councilReply([agySeat]) }),
+  });
+  await single.settle();
+  await press(single, "load-project-council");
+  const singleCard = () => find(single.mount, node => node.getAttribute?.("data-acp-member-role") === "workhorse");
+  assert.equal(singleCard().getAttribute("data-acp-role-span"), "compact",
+    "collapsed single-agent role already uses compact width to avoid width jump on expand");
+  find(singleCard(), hasAttr("data-acp-role-toggle")).fire("click");
+  await single.settle();
+  assert.equal(singleCard().getAttribute("data-acp-role-span"), "compact",
+    "single role with one agent group stays compact instead of spanning full width");
+  assert.equal(findAll(singleCard(), hasAttr("data-acp-role-agent-group")).length, 1);
+  assert.equal(findAll(singleCard(), hasAttr("data-acp-role-agent-columns")).length, 0);
+
+  // Explicit opt-out with 1 member still stays compact (no empty right column).
+  setPickerCheck(single.byFocus("role-group-by-agent-workhorse"), false);
+  await single.settle();
+  assert.equal(singleCard().getAttribute("data-acp-role-span"), "compact");
+
+  const css = find(single.mount, node => node.tagName === "STYLE").textContent;
+  assert.match(css, /\[data-acp-role-detail-list\]>\[data-acp-member-role\]:only-child\[data-acp-role-span=wide\]\{grid-column:1\/-1\}/);
+  assert.doesNotMatch(css, /\[data-acp-role-detail-list\]>\[data-acp-member-role\]:only-child\{grid-column:1\/-1\}/,
+    "single compact role is no longer forced to grid-column:1/-1");
+  assert.match(css, /:only-child\[data-acp-role-span=wide\] ol:not\(\[data-acp-role-agent-group\] ol\)>\[data-acp-model-chip\]\{padding-top:6px\}[^}]*:only-child\[data-acp-role-span=wide\] ol:not\(\[data-acp-role-agent-group\] ol\)>\[data-acp-model-chip\]:nth-child\(2\)\{border-top:0;margin-top:0\}/,
+    "two-column nth-child(2) divider reset matches wide ungrouped scope so stacked models in a single agent box keep their divider");
+  assert.doesNotMatch(css, /:only-child ol:not\(\[data-acp-role-agent-columns\] ol\)>\[data-acp-model-chip\]:nth-child\(2\)/,
+    "legacy :only-child divider reset no longer strips the divider between stacked models in a single-agent group");
+  assert.match(css, /@container \(max-width:620px\)\{\[data-codex-acp-turn-picker\] \[data-acp-role-detail-list\]\{grid-template-columns:minmax\(0,1fr\)\}\}/);
+
+  // 2) Single role + multiple agent groups -> wide so agent boxes sit side by side where fit.
+  const multi = fixture({
+    agents: [agy, codex],
+    projectRoot: ROOT,
+    host: accessHost([accessRoute], { loadCouncilDefaults: async () => councilReply([agySeat, codexSeat]) }),
+  });
+  await multi.settle();
+  await press(multi, "load-project-council");
+  const multiCard = () => find(multi.mount, node => node.getAttribute?.("data-acp-member-role") === "workhorse");
+  assert.equal(multiCard().getAttribute("data-acp-role-span"), "wide",
+    "collapsed multi-agent lone role keeps wide span to avoid width jump on expand/collapse");
+  find(multiCard(), hasAttr("data-acp-role-toggle")).fire("click");
+  await multi.settle();
+  assert.equal(multiCard().getAttribute("data-acp-role-span"), "wide",
+    "single role with multiple agent boxes spans wide to place boxes side by side");
+  const cols = findAll(multiCard(), hasAttr("data-acp-role-agent-columns"));
+  assert.equal(cols.length, 1);
+  assert.equal(cols[0].children.length, 2);
+});
+
+test("role roster always shows access and workspace on singleton rows across selected, unselected, grouped, and ungrouped views", async () => {
+  const agy = {
+    ...accessAgent(),
+    kind: "agy",
+    label: "Antigravity CLI",
+    modelOptions: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", effortOptions: [{ id: "high", label: "High" }] }],
+    nativeWriteTuples: [{ modelId: "gemini-4-neon", effortId: "high", revision: REVISION }],
+  };
+  const codex = { ...accessAgent(), kind: "codex-acp", label: "Codex CLI" };
+  const agySeat = { kind: "agy", modelId: "gemini-4-neon", effortId: "high", roles: ["workhorse"], access: sandboxWorktree };
+  const codexSeat = { kind: "codex-acp", modelId: "gpt-fast", effortId: "medium", roles: ["workhorse", "critic"], access: hostCheckout };
+  const f = fixture({
+    agents: [agy, codex],
+    projectRoot: ROOT,
+    host: accessHost([accessRoute], { loadCouncilDefaults: async () => councilReply([agySeat, codexSeat]) }),
+  });
+  await f.settle();
+  await press(f, "load-project-council");
+
+  const roleCard = (role) => find(f.mount, node => node.getAttribute?.("data-acp-member-role") === role);
+  const chipsOf = (role) => findAll(roleCard(role), hasAttr("data-acp-model-chip"));
+  const fieldOf = (chip, kind) => find(chip, node => node.getAttribute?.("data-acp-member-field") === kind);
+
+  // Selected singleton rows in Workhorse (grouped by default).
+  const workhorseChips = chipsOf("workhorse");
+  assert.equal(workhorseChips.length, 2);
+  const agyChip = workhorseChips.find(chip => fieldOf(chip, "model")?.textContent === "Gemini 4 Neon");
+  const codexChip = workhorseChips.find(chip => fieldOf(chip, "model")?.textContent === "GPT Fast");
+  assert.ok(agyChip && codexChip);
+  assert.equal(fieldOf(agyChip, "access")?.textContent, "Sandboxed");
+  assert.equal(fieldOf(agyChip, "access")?.getAttribute("data-acp-member-field-state"), "sandboxed");
+  assert.equal(fieldOf(agyChip, "workspace")?.textContent, "isolated-worktree");
+  assert.equal(fieldOf(agyChip, "workspace")?.getAttribute("data-acp-member-field-state"), "set");
+  assert.equal(fieldOf(codexChip, "access")?.textContent, "Trusted full host");
+  assert.equal(fieldOf(codexChip, "access")?.getAttribute("data-acp-member-field-state"), "trusted");
+  assert.equal(fieldOf(codexChip, "workspace")?.textContent, "current-branch");
+  assert.equal(fieldOf(codexChip, "workspace")?.getAttribute("data-acp-member-field-state"), "set");
+  assert.equal(find(agyChip, hasAttr("data-acp-role-member"))?.getAttribute("aria-label"), "Allow Gemini 4 Neon / High as Workhorse",
+    "singleton checkbox aria-label stays unchanged");
+
+  // Unselected singleton row revealed under Edit members in Critic also shows access and workspace.
+  const editCritic = find(roleCard("critic"), hasAttr("data-acp-edit-members"));
+  assert.ok(editCritic);
+  editCritic.fire("click");
+  await f.settle();
+  const criticChips = chipsOf("critic");
+  assert.equal(criticChips.length, 2);
+  const unselectedAgy = criticChips.find(chip => fieldOf(chip, "model")?.textContent === "Gemini 4 Neon");
+  assert.equal(find(unselectedAgy, hasAttr("data-acp-role-member"))?.checked, false, "unselected member stays unchecked");
+  assert.equal(fieldOf(unselectedAgy, "access")?.textContent, "Sandboxed");
+  assert.equal(fieldOf(unselectedAgy, "workspace")?.textContent, "isolated-worktree");
+
+  // Ungrouped view preserves access and workspace fields alongside the agent sub-line.
+  setPickerCheck(f.byFocus("role-group-by-agent-workhorse"), false);
+  await f.settle();
+  for (const chip of chipsOf("workhorse")) {
+    assert.ok(fieldOf(chip, "access")?.textContent, "ungrouped singleton row keeps access field");
+    assert.ok(fieldOf(chip, "workspace")?.textContent, "ungrouped singleton row keeps workspace field");
+    assert.ok(find(chip, hasAttr("data-acp-member-agent"))?.textContent, "ungrouped row keeps agent label");
+  }
+
+  // Semantic accent and responsive wrapping CSS stay intact.
+  const css = find(f.mount, node => node.tagName === "STYLE").textContent;
+  assert.match(css, /\[data-acp-member-name\]\{display:flex;flex-wrap:wrap;[^}]*min-width:0;overflow-wrap:anywhere/);
+  assert.match(css, /\[data-acp-member-access\]\{display:inline-flex;flex-wrap:wrap;[^}]*max-width:100%/);
+  assert.match(css, /\[data-acp-member-field=access\]\{color:/);
+  assert.match(css, /\[data-acp-member-field=workspace\]\{color:/);
+  assert.match(css, /\[data-acp-member-field-state=trusted\],\[data-codex-acp-turn-picker\] \[data-acp-member-field-state=pending\]\{color:var\(--acp-status-warning\)\}/);
+});
+
+test("role roster shows pending access and pending workspace states on singleton rows", async () => {
+  const f = fixture({
+    agents: [accessAgent()],
+    projectRoot: ROOT,
+    host: accessHost([accessRoute], {
+      loadCouncilDefaults: async () => councilReply([seat("medium", { roles: ["critic"] })]),
+    }),
+  });
+  await f.settle();
+  await press(f, "load-project-council");
+  const criticChips = () => {
+    const card = find(f.mount, node => node.getAttribute?.("data-acp-member-role") === "critic");
+    return card ? findAll(card, hasAttr("data-acp-model-chip")) : [];
+  };
+  const fieldOf = (chip, kind) => find(chip, node => node.getAttribute?.("data-acp-member-field") === kind);
+
+  // Pending access on a singleton row (no access mode selected yet).
+  assert.equal(criticChips().length, 1);
+  assert.equal(fieldOf(criticChips()[0], "access")?.textContent, "No access selected");
+  assert.equal(fieldOf(criticChips()[0], "access")?.getAttribute("data-acp-member-field-state"), "pending");
+  assert.equal(fieldOf(criticChips()[0], "workspace"), null);
+
+  // Pending workspace on a singleton row (Trusted full host checked, no workspace chosen yet).
+  await openAccess(f);
+  setPickerCheck(modeInput(f, true), true);
+  await f.settle();
+  assert.equal(criticChips().length, 1);
+  assert.equal(fieldOf(criticChips()[0], "access")?.textContent, "Trusted full host");
+  assert.equal(fieldOf(criticChips()[0], "access")?.getAttribute("data-acp-member-field-state"), "trusted");
+  assert.equal(fieldOf(criticChips()[0], "workspace")?.textContent, "No workspace selected");
+  assert.equal(fieldOf(criticChips()[0], "workspace")?.getAttribute("data-acp-member-field-state"), "pending");
 });

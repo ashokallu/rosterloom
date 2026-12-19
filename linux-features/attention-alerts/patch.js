@@ -147,6 +147,14 @@ const RSPACK_AUTO_RESOLUTION_PATTERN = new RegExp(
     `\\(\\2,(${IDENTIFIER}\\.${IDENTIFIER})\\(\\1\\.id\\),"empty-user-input"\\)\\}`,
   "gu",
 );
+const RSPACK_REPLAY_AUTO_RESOLUTION_PATTERN = new RegExp(
+  `observeServerRequest\\((${IDENTIFIER}),(${IDENTIFIER})\\)\\{if\\("item/tool/requestUserInput"===\\1\\.method\\)` +
+    `\\{let (${IDENTIFIER})=(${IDENTIFIER}\\.${IDENTIFIER})\\(\\1\\.params\\.threadId\\);` +
+    `return"skip"===\\2\\|\\|"retry"===\\2&&this\\.pendingRequestByConversationId\\.has\\(\\3\\)\\?void 0:` +
+    `!0===\\1\\.params\\.isBlocking\\?void this\\.removePendingRequest\\(\\3\\):void this\\.trackRequest` +
+    `\\(\\3,(${IDENTIFIER}\\.${IDENTIFIER})\\(\\1\\.id\\),"empty-user-input"\\)\\}`,
+  "gu",
+);
 const HOST_AUTO_RESOLUTION_PATTERN = new RegExp(
   `observeServerRequest\\((${IDENTIFIER})\\)\\{if\\("item/tool/requestUserInput"===\\1\\.method\\)` +
     `\\{let (${IDENTIFIER})=\\1\\.params\\.threadId;` +
@@ -155,7 +163,7 @@ const HOST_AUTO_RESOLUTION_PATTERN = new RegExp(
   "gu",
 );
 const AUTO_RESOLUTION_PATTERNS = [
-  CURRENT_AUTO_RESOLUTION_PATTERN, RSPACK_AUTO_RESOLUTION_PATTERN, HOST_AUTO_RESOLUTION_PATTERN,
+  CURRENT_AUTO_RESOLUTION_PATTERN, RSPACK_AUTO_RESOLUTION_PATTERN, RSPACK_REPLAY_AUTO_RESOLUTION_PATTERN, HOST_AUTO_RESOLUTION_PATTERN,
 ];
 
 const ATTENTION_SOUND_HELPER =
@@ -504,17 +512,31 @@ function applyAttentionUserInputAutoResolutionPatch(source) {
   const pattern = AUTO_RESOLUTION_PATTERNS.find(candidate => countMatches(source, candidate) === 1);
   pattern.lastIndex = 0;
   const isHost = pattern === HOST_AUTO_RESOLUTION_PATTERN;
-  const patchedRequest = source.replace(
-    pattern,
-    (match, requestVar, conversationVar, conversationFn, requestIdFn) =>
-      `observeServerRequest(${requestVar}){if(${requestVar}.method===\`item/tool/requestUserInput\`)` +
-      `{let ${conversationVar}=${isHost ? `${requestVar}.params.threadId` : `${conversationFn}(${requestVar}.params.threadId)`},` +
-      `codexLinuxAttentionAutoResolveMs=${AUTO_RESOLUTION_MARKER}();` +
-      `if(${requestVar}.params.isBlocking===!0||codexLinuxAttentionAutoResolveMs===null)` +
-      `{this.removePendingRequest(${conversationVar});return}` +
-      `this.trackRequest(${conversationVar},${isHost ? `${requestVar}.id` : `${requestIdFn}(${requestVar}.id)`},\`empty-user-input\`,` +
-      `codexLinuxAttentionAutoResolveMs===void 0?void 0:codexLinuxAttentionAutoResolveMs);return}`,
-  );
+  const isReplay = pattern === RSPACK_REPLAY_AUTO_RESOLUTION_PATTERN;
+  const patchedRequest = isReplay
+    ? source.replace(
+      pattern,
+      (match, requestVar, replayVar, conversationVar, conversationFn, requestIdFn) =>
+        `observeServerRequest(${requestVar},${replayVar}){if(${requestVar}.method===\`item/tool/requestUserInput\`)` +
+        `{let ${conversationVar}=${conversationFn}(${requestVar}.params.threadId);` +
+        `if("skip"===${replayVar}||"retry"===${replayVar}&&this.pendingRequestByConversationId.has(${conversationVar}))return;` +
+        `let codexLinuxAttentionAutoResolveMs=${AUTO_RESOLUTION_MARKER}();` +
+        `if(${requestVar}.params.isBlocking===!0||codexLinuxAttentionAutoResolveMs===null)` +
+        `{this.removePendingRequest(${conversationVar});return}` +
+        `this.trackRequest(${conversationVar},${requestIdFn}(${requestVar}.id),\`empty-user-input\`,` +
+        `codexLinuxAttentionAutoResolveMs===void 0?void 0:codexLinuxAttentionAutoResolveMs);return}`,
+    )
+    : source.replace(
+      pattern,
+      (match, requestVar, conversationVar, conversationFn, requestIdFn) =>
+        `observeServerRequest(${requestVar}){if(${requestVar}.method===\`item/tool/requestUserInput\`)` +
+        `{let ${conversationVar}=${isHost ? `${requestVar}.params.threadId` : `${conversationFn}(${requestVar}.params.threadId)`},` +
+        `codexLinuxAttentionAutoResolveMs=${AUTO_RESOLUTION_MARKER}();` +
+        `if(${requestVar}.params.isBlocking===!0||codexLinuxAttentionAutoResolveMs===null)` +
+        `{this.removePendingRequest(${conversationVar});return}` +
+        `this.trackRequest(${conversationVar},${isHost ? `${requestVar}.id` : `${requestIdFn}(${requestVar}.id)`},\`empty-user-input\`,` +
+        `codexLinuxAttentionAutoResolveMs===void 0?void 0:codexLinuxAttentionAutoResolveMs);return}`,
+    );
   const patched = insertAfterStrictDirective(patchedRequest, AUTO_RESOLUTION_HELPER);
   return autoResolutionContract(patched) === "patched" ? patched : source;
 }

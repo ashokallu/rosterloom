@@ -43,6 +43,22 @@ const APPLIED_HELPER = new RegExp(
   `null==\\5\\|\\|!0===\\5\\?\\.${SELECT_FLAG}${HELPER_TAIL}`,
   "g",
 );
+// Official 26.1215+ runs the home.route fast-path in a block and delegates the
+// conversation-creation path to an inline IIFE receiving (store, mode, target, opts).
+const HELPER_CHAT_IIFE =
+  `(&&"chatgpt"===\\4&&"chat"===${ID}\\.get\\(${MEMBER}\\)&&!${MEMBER}\\(\\3\\)\\)` +
+  `\\{[^{}]{0,260}\\}!function\\(${ID},${ID},(${ID}),(${ID})\\)\\{let ${ID}=\\{\\.\\.\\.\\8,selectChat:)`;
+const HELPER_TAIL_IIFE =
+  `(\\};if\\(${MEMBER}\\(${ID},"new_thread"\\),"codex"===${ID}&&null==\\7\\)[\\s\\S]{0,420}\\}\\(\\3,\\4,\\5,${ID}\\)\\})`;
+const TARGET_HELPER_IIFE = new RegExp(
+  `${HELPER_HEAD}null==\\5${HELPER_CHAT_IIFE}null==\\7${HELPER_TAIL_IIFE}`,
+  "g",
+);
+const APPLIED_HELPER_IIFE = new RegExp(
+  `${HELPER_HEAD}\\(null==\\5\\|\\|\\5\\.${SELECT_FLAG}\\)${HELPER_CHAT_IIFE}` +
+  `null==\\7\\|\\|!0===\\7\\?\\.${SELECT_FLAG}${HELPER_TAIL_IIFE}`,
+  "g",
+);
 const BUTTON_HEAD =
   `(animatedIcon:"sidebar-new-chat",excludeFromNavigation:!0,icon:${MEMBER},isActive:${ID},label:${ID},onClick:)`;
 const BUTTON = new RegExp(`${BUTTON_HEAD}(${ID})(,interactiveTrailing:)`, "g");
@@ -81,8 +97,12 @@ function provesButtonUsesHelper(source, helper, click, button) {
 }
 
 function isApplied(source) {
-  return [APPLIED_HELPER, APPLIED_BUTTON, APPLIED_DROP]
-    .every(pattern => [...source.matchAll(pattern)].length === 1) &&
+  const appliedHelpers =
+    [...source.matchAll(APPLIED_HELPER)].length +
+    [...source.matchAll(APPLIED_HELPER_IIFE)].length;
+  return appliedHelpers === 1 &&
+    [APPLIED_BUTTON, APPLIED_DROP]
+      .every(pattern => [...source.matchAll(pattern)].length === 1) &&
     source.split(`"${MARKER}"===${SOURCE_PARAMETER}?${BUTTON_TARGET}:void 0`).length === 2;
 }
 
@@ -92,8 +112,10 @@ function applySidebarNewChatPatch(source) {
     return source;
   }
 
-  const [clicks, helpers, buttons, drops] =
-    [CLICK_HANDLER, TARGET_HELPER, BUTTON, DROP_ROUTE].map(pattern => [...source.matchAll(pattern)]);
+  const [clicks, legacyHelpers, iifeHelpers, buttons, drops] =
+    [CLICK_HANDLER, TARGET_HELPER, TARGET_HELPER_IIFE, BUTTON, DROP_ROUTE]
+      .map(pattern => [...source.matchAll(pattern)]);
+  const helpers = [...legacyHelpers, ...iifeHelpers];
   if ([clicks, helpers, buttons, drops].some(matches => matches.length !== 1) ||
       source.includes(MARKER) || source.includes(SELECT_FLAG) ||
       !provesButtonUsesHelper(source, helpers[0], clicks[0], buttons[0])) {
@@ -103,13 +125,28 @@ function applySidebarNewChatPatch(source) {
   }
 
   recordStrategy(PATCH_ID, "upstream");
-  return source
-    .replace(CLICK_HANDLER, (_match, handler, object, method, scope, mode, stores, registration) =>
+  let patched = source.replace(
+    CLICK_HANDLER,
+    (_match, handler, object, method, scope, mode, stores, registration) =>
       `(${handler}=${SOURCE_PARAMETER}=>${object}.${method}(${scope},{sidebarMode:${mode},target:` +
-      `"${MARKER}"===${SOURCE_PARAMETER}?${BUTTON_TARGET}:void 0}),${stores}${registration}`)
-    .replace(TARGET_HELPER, (_match, head, _name, _scope, _mode, target, chat, tail) =>
-      `${head}(null==${target}||${target}.${SELECT_FLAG})${chat}` +
-      `null==${target}||!0===${target}?.${SELECT_FLAG}${tail}`)
+      `"${MARKER}"===${SOURCE_PARAMETER}?${BUTTON_TARGET}:void 0}),${stores}${registration}`,
+  );
+  if (legacyHelpers.length === 1) {
+    patched = patched.replace(
+      TARGET_HELPER,
+      (_match, head, _name, _scope, _mode, target, chat, tail) =>
+        `${head}(null==${target}||${target}.${SELECT_FLAG})${chat}` +
+        `null==${target}||!0===${target}?.${SELECT_FLAG}${tail}`,
+    );
+  } else {
+    patched = patched.replace(
+      TARGET_HELPER_IIFE,
+      (_match, head, _name, _scope, _mode, target, chat, innerTarget, _innerOpts, tail) =>
+        `${head}(null==${target}||${target}.${SELECT_FLAG})${chat}` +
+        `null==${innerTarget}||!0===${innerTarget}?.${SELECT_FLAG}${tail}`,
+    );
+  }
+  return patched
     .replace(BUTTON, (_match, head, callback, tail) => `${head}()=>${callback}("${MARKER}")${tail}`)
     .replace(DROP_ROUTE, (_match, head, _result, tail) => `${head}${PROJECTLESS}${tail}`);
 }

@@ -6,7 +6,11 @@ import { writerHandoff, continuitySnapshotUsable, targetModeCovered, sessionSati
 const a={agent:'pi',model:'a','reasoning-effort':'high',rank:1};
 const b={agent:'codex-acp',model:'b','reasoning-effort':'high',rank:2};
 function fixture(){
- const config=parseCouncilConfig(JSON.stringify({version:2,roles:Object.fromEntries(ROLE_NAMES.map(r=>[r,{quorum:1,width:2,'parallel-agents':1,seats:[a,b],...(r==='planner'?{'reuse-from':['investigator']}:{})}]))}));
+ const config=parseCouncilConfig(JSON.stringify({version:2,roles:Object.fromEntries(ROLE_NAMES.map(r=>[r,{seats:[a,b],...(r==='planner'?{'reuse-from':['investigator']}:{})}]))}), {
+    rolePolicy: Object.fromEntries(ROLE_NAMES.map(role => [role, {
+      quorum: 1, width: 2, "parallel-agents": 1,
+    }])),
+  });
  const grant={threadId:'task',turnId:'turn2',agents:[a,b].map(s=>({kind:s.agent,modelId:s.model,effortId:s['reasoning-effort'],targetMode:'read-only',runtimeRevision:'a',catalogRevision:'c'}))};
  const session={childId:'ct_b',parentTaskId:'task',projectRoot:'/repo',agentKind:b.agent,modelId:b.model,effortId:'high',targetMode:'read-only',runtimeRevision:'a',catalogRevision:'c',status:'running',progress:{status:'idle'},lastActivity:{stage:'complete'},continuity:{version:1,lineageId:'ct_b',rolesSeen:['planner'],history:[{role:'planner',phaseId:'plan',sourceRevision:'head:diff',messageId:'m'}]}};
  const input={threadId:'task',turnId:'turn2',grant,continuity:{projectRoot:'/repo',objectiveId:'fix',sourceRevision:'head:diff',briefDigest:'brief',phaseIds:{planner:'plan'},sessions:[session]}};

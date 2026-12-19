@@ -588,9 +588,9 @@ function inlineCreationForms({ source, receipts, queued, host, args, failed, cre
   };
 }
 const RSPACK_INLINE_WAIT_RESULT =
-  /let (?<result>[\w$]+)=await codexLinuxNativeWaitThreads\(\{scope:e,targets:(?<targets>[\w$]+),signal:r,timeoutMs:(?<holder>[\w$]+)\.timeoutMs\?\?12e4\}\);return (?<receipts>[\w$]+)\.(?<key>[\w$]+)\(\k<result>\)/gu;
+  /let (?<result>[\w$]+)=await codexLinuxNativeWaitThreads\(\{scope:e,targets:(?<targets>[\w$]+),signal:r,timeoutMs:(?<holder>[\w$]+)\.timeoutMs\?\?12e4\}\);return (?<receipts>[\w$]+(?:\.[\w$]+)*)\.(?<key>[\w$]+)\(\k<result>\)/gu;
 const RSPACK_INLINE_PATCHED_WAIT_RESULT =
-  /let (?<result>[\w$]+)=await codexLinuxNativeWaitThreads\(\{scope:e,targets:(?<targets>[\w$]+),signal:r,timeoutMs:(?<holder>[\w$]+)\.timeoutMs\?\?12e4\}\);codexLinuxUpdateNativeCreatedThreadCursors\(\{sourceHostId:[\w$]+,sourceThreadId:[\w$]+,waitResult:\k<result>\}\);return (?<receipts>[\w$]+)\.(?<key>[\w$]+)\(\k<result>\)/gu;
+  /let (?<result>[\w$]+)=await codexLinuxNativeWaitThreads\(\{scope:e,targets:(?<targets>[\w$]+),signal:r,timeoutMs:(?<holder>[\w$]+)\.timeoutMs\?\?12e4\}\);codexLinuxUpdateNativeCreatedThreadCursors\(\{sourceHostId:[\w$]+,sourceThreadId:[\w$]+,waitResult:\k<result>\}\);return (?<receipts>[\w$]+(?:\.[\w$]+)*)\.(?<key>[\w$]+)\(\k<result>\)/gu;
 function inlineWaitForms({ result, targets, holder, receipts, key }, caller) {
   const call = `let ${result}=await codexLinuxNativeWaitThreads({scope:e,targets:${targets},signal:r,timeoutMs:${holder}.timeoutMs??12e4});`;
   const answer = `return ${receipts}.${key}(${result})`;

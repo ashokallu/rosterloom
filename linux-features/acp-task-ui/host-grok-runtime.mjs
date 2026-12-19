@@ -17,7 +17,7 @@ import { pathToFileURL } from "node:url";
 
 const execFileAsync = promisify(execFile);
 // Tested baseline, used only for the version-drift indicator.
-export const CLI_VERSION = "1.0.112";
+export const CLI_VERSION = "1.0.116";
 // The fallback identity is the tested Linux x86-64 executable. Live routes
 // bind the digest observed from the installed executable on this machine.
 export const CLI_SHA256 = "ceafd11e39f97a608b7ff467bc7830a4f2102ae5ca2465445f032c12e2233145";

@@ -493,8 +493,8 @@ test("default loaders fill 44 active rows to capacity without counting archive o
     { type: "delete", itemId: read().items.find(item => item.text === custom[0]).id }]);
   draft.loadDefaults();
   assert.equal(mutate([{ type: "load-defaults" }]).addedIds.length, 1);
-  assert.deepEqual(omitted(draft.snapshot()), []);
-  assert.deepEqual(omitted(read().items), []);
+  assert.deepEqual(omitted(draft.snapshot()), texts.slice(21));
+  assert.deepEqual(omitted(read().items), texts.slice(21));
   assert.equal(Boolean(draft.snapshot().find(item => item.id === draftPin.id).pinned), false);
   assert.equal(Boolean(read().items.find(item => item.id === savedPin.id).pinned), false);
 });

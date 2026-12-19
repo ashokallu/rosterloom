@@ -5,7 +5,11 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const test = require("node:test");
-const { applyAuthoredMessageVisibilityPatch: apply, descriptors } = require("./patch.js");
+const {
+  applyAuthoredMessageVisibilityPatch: apply,
+  descriptors,
+  matchesAuthoredMessageVisibilityContract: matchesContract,
+} = require("./patch.js");
 const { loadLinuxFeaturePatchDescriptors } = require("../../scripts/lib/linux-features.js");
 const { applyWebviewAssetPatchDescriptors } = require("../../scripts/patches/engine.js");
 const { createPatchReport, captureWarnings, enabledFeatureFailuresFromReport } = require("../../scripts/lib/patch-report.js");
@@ -16,6 +20,7 @@ const { drainStrategies } = require("../../scripts/patches/strategy-telemetry.js
 // aliases. The current signed package uses inlineFixture below instead; this
 // shape stays covered because the patch keeps both anchors fail-closed.
 const fixture = 'function xO(e,{hasFollowingFinalAnswer:t=!1,isTurnInProgress:turn=!1,keepMcpAppEntriesPersistent:s=!1,mcpServerStatuses:a,renderMcpApps:render=!0}={}){let r=[],o=[],l=[],c=[],d=null;for(let m of e){l.push(m),function({unit:e,hasFollowingFinalAnswer:t,keepMcpAppEntriesPersistent:n,mcpServerStatuses:s,renderMcpApps:r}){if("standalone"!==e.kind)return!1;let i=e.item.item;return"user-input-response"===i.type?!i.completed:!!("mcp-tool-call"===i.type&&g.o(i))||("assistant-message"===i.type?p.Yr(i):!!("dynamic-tool-call"===i.type&&h.Q1(i)||n&&r&&"mcp-tool-call"===i.type&&function({item:e,mcpServerStatuses:t}){return e.interactive}({item:i,mcpServerStatuses:s}))||"user-message"===i.type&&("pending"===i.steeringStatus||!0===i.followsInterruptedFinalAnswer||"accepted"===i.steeringStatus&&null==i.questionReplies&&null==i.codexDelegation&&!i.isToolOutput&&!i.isHistoricalSteering||!0===i.wasInHistoryPreview||"not-sent"===i.deliveryStatus||!0===i.hookFeedback||!t))}({unit:m,hasFollowingFinalAnswer:t,keepMcpAppEntriesPersistent:s,mcpServerStatuses:a,renderMcpApps:render})?r.push(m):o.push(m)}return{collapsibleUnits:o,expandedUnits:l,persistentUnits:r,preToggleUnits:c,workedForItem:d}}';
+const upstreamOwnedFixture = 'function m(e){return!e.isToolOutput&&null==e.questionReplies}function f(e,t,n=!1){return s.E(e)?{kind:"subagents"}:"keep"===t&&"user-message"===e.type&&m(e)?{kind:"input"}:"work"===t&&n?{kind:"pending-answer"}:"commentary"===t&&"assistant-message"===e.type?{kind:"commentary",streaming:!e.completed}:{kind:t}}function g(e,t=!1){return"not-sent"===e.deliveryStatus||"pending"===e.steeringStatus||!t&&(e.isToolOutput||null!=e.codexDelegation)||null!=e.questionReplies?"keep":"bubble"}function b(e){return s.E(e)?"keep":"assistant-message"===e.type?r.v(e):"user-message"===e.type?g(e):void 0}';
 function partition(source, units, options) {
   return vm.runInNewContext(source + ";xO", { g: { o: item => item.persist }, p: { Yr: item => item.final }, h: { Q1: item => item.interactive } })(units, options);
 }
@@ -173,6 +178,21 @@ test("inline partition drift, duplication and mixed states stay byte-identical w
   }
 });
 
+test("current activity roles already keep authored rows outside collapsible work", () => {
+  assert.equal(matchesContract(upstreamOwnedFixture), true);
+  assert.equal(apply(upstreamOwnedFixture), upstreamOwnedFixture);
+  for (const drifted of [
+    upstreamOwnedFixture.replace('?"keep":"bubble"', '?"keep":"work"'),
+    upstreamOwnedFixture.replace('{kind:"commentary",streaming:!e.completed}', '{kind:"work"}'),
+    upstreamOwnedFixture + upstreamOwnedFixture,
+  ]) {
+    assert.equal(matchesContract(drifted), false);
+    const result = captureWarnings(() => apply(drifted));
+    assert.equal(result.value, drifted);
+    assert.equal(result.warnings.length, 1);
+  }
+});
+
 test("feature registration, duplicate chunk copies and enabled drift enforcement", () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),"authored-visibility-"));
   try {
@@ -186,31 +206,30 @@ test("feature registration, duplicate chunk copies and enabled drift enforcement
     const loaded = loadLinuxFeaturePatchDescriptors(options);
     assert.equal(loaded.length,1);
     const file = path.join(assets,"async","366297.f0d89078fe.js");
-    for (const scenario of ["valid","already","missing","drift","duplicated","mixed"]) {
+    const routedFixture = upstreamOwnedFixture;
+    for (const scenario of ["valid","already","missing","drift","duplicated","noise"]) {
       fs.rmSync(assets,{recursive:true,force:true}); fs.mkdirSync(assets,{recursive:true});
-      const source = scenario === "already" ? apply(fixture) : scenario === "drift" ? fixture.replace('"not-sent"===i.deliveryStatus','"queued"===i.deliveryStatus') : fixture;
+      const source = scenario === "drift" ? routedFixture.replace('?"keep":"bubble"', '?"keep":"work"') : routedFixture;
       fs.mkdirSync(path.dirname(file),{recursive:true});
       if (scenario !== "missing") fs.writeFileSync(file,source);
-      // rspack can copy one module into several async chunks: patch every copy,
-      // and fail when any needle-matching chunk lacks the complete contract.
+      // Rspack can duplicate the current role module, so every semantic owner
+      // is accepted while needle-only noise fails enabled-feature enforcement.
       const other = path.join(assets,"async","918273.0a1b2c3d4e.js");
-      if (["duplicated","mixed"].includes(scenario)) {
+      if (["duplicated","noise"].includes(scenario)) {
         fs.mkdirSync(path.dirname(other),{recursive:true});
-        fs.writeFileSync(other,scenario === "mixed" ? "persistentUnits:collapsibleUnits:keepMcpAppEntriesPersistent:" : source);
+        fs.writeFileSync(other,scenario === "noise" ? descriptors[0].assetNeedles.join(";") : source);
       }
       const report = createPatchReport(); report.enabledFeatures=["authored-message-visibility"];
       captureWarnings(() => applyWebviewAssetPatchDescriptors(temp,loaded,{},report));
       if (["valid","already","duplicated"].includes(scenario)) {
         assert.equal(enabledFeatureFailuresFromReport(report).length,0);
-        const expectedStrategy = scenario === "already" ? "already-applied" : "upstream";
-        assert.ok(report.patches[0].strategies.length > 0);
-        assert.ok(report.patches[0].strategies.every(({ group, strategy }) =>
-          group === "persistent-messages" && strategy === expectedStrategy));
-        assert.equal(fs.readFileSync(file,"utf8"),apply(fixture));
-        if (scenario === "duplicated") assert.equal(fs.readFileSync(other,"utf8"),apply(fixture));
+      assert.ok(report.patches.length > 0);
+      assert.ok(report.patches.every((entry) => entry.strategies.some((s) => s.group === "persistent-messages" && s.strategy === "already-applied")));
+        assert.equal(fs.readFileSync(file,"utf8"),apply(routedFixture));
+        if (scenario === "duplicated") assert.equal(fs.readFileSync(other,"utf8"),routedFixture);
       } else {
         assert.equal(enabledFeatureFailuresFromReport(report).length,1);
-        if (!["missing","mixed"].includes(scenario)) assert.equal(fs.readFileSync(file,"utf8"),source);
+        if (scenario !== "missing") assert.equal(fs.readFileSync(file,"utf8"),source);
       }
     }
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
@@ -226,7 +245,7 @@ test("official signed webview has one complete classifier that patches to valid 
     const source = fs.readFileSync(path.join(signedApp, "webview", "assets", name), "utf8");
     const result = captureWarnings(() => apply(source));
     assert.deepEqual(result.warnings, [], name);
-    assert.notEqual(result.value, source, name);
+    assert.equal(result.value, source, name);
     assert.equal(apply(result.value), result.value, name);
     assert.equal(patchBreaksJavaScriptSyntax(source, result.value), false, name);
   }

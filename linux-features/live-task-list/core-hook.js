@@ -32,8 +32,10 @@ function responseHook(response) {
   return `/*${markers.response}*/if(globalThis.__codexLinuxLiveTaskListIngressV1?.allowResponse(this,${response})===!1)return;`;
 }
 
+const OBSERVE_SERVER_REQUEST_ARGS = `(?:,[^()]*?(?:\\([^()]*\\)[^()]*?)*)?`;
+
 function applyCoreHookSource(source) {
-  const requestObservations = all(source, new RegExp(`this\\.requestUserInputAutoResolution\\.observeServerRequest\\((${ID})\\)`, "g"));
+  const requestObservations = all(source, new RegExp(`this\\.requestUserInputAutoResolution\\.observeServerRequest\\((${ID})${OBSERVE_SERVER_REQUEST_ARGS}\\)`, "g"));
   const notifications = all(source, new RegExp(`this\\.requestUserInputAutoResolution\\.observeServerNotification\\((${ID})\\)`, "g"));
   const responses = all(source, new RegExp(`async handleClientResponse\\((${ID})(?:,${ID}){1,2}\\)\\{`, "g"));
   if (requestObservations.length !== 1 || notifications.length !== 1 || responses.length !== 1) {
@@ -50,7 +52,8 @@ function applyCoreHookSource(source) {
   if (present.some(Boolean)) {
     const requestTail = source.slice(requestObservations[0].index + requestObservations[0][0].length);
     const requestBound = requestTail.startsWith(`;${hook}for(`) ||
-      requestTail.startsWith(`;observePlanApproval(this,${request});${hook}let codexAcpCoreWork=coreIngress(this,${request},`);
+      requestTail.startsWith(`;observePlanApproval(this,${request});${hook}let codexAcpCoreWork=coreIngress(this,${request},`) ||
+      requestTail.startsWith(`;codexAcpUtilityRelay.observe(this,${request},"request");${hook}let codexAcpCoreWork=coreIngress(this,${request},`);
     const intact = present.every(value => value === 1) && count(source, hook) === 1 &&
       requestBound &&
       source.includes(`(${notify},${notifications[0][0]})`) && source.includes(responses[0][0] + guard);
@@ -60,8 +63,8 @@ function applyCoreHookSource(source) {
   if (["codexTaskIngress", "codexTaskWork", "codexTaskTransport"].some(name => source.includes(name))) return source;
 
   const acp = all(source, new RegExp(`let codexAcpCoreWork=coreIngress\\(this,(${ID}),`, "g"));
-  const ordinary = all(source, new RegExp(`this\\.requestUserInputAutoResolution\\.observeServerRequest\\((${ID})\\);for\\(let\\{methods:(${ID}),handler:(${ID})\\}of this\\.internalServerRequestHandlers\\)`, "g"));
-  const rspack = all(source, new RegExp(`for\\(let\\{methods:(${ID}),handler:(${ID})\\}of\\(([^;]{0,2000}?this\\.requestUserInputAutoResolution\\.observeServerRequest\\((${ID})\\),)this\\.internalServerRequestHandlers\\)\\)`, "g"));
+  const ordinary = all(source, new RegExp(`this\\.requestUserInputAutoResolution\\.observeServerRequest\\((${ID})${OBSERVE_SERVER_REQUEST_ARGS}\\);for\\(let\\{methods:(${ID}),handler:(${ID})\\}of this\\.internalServerRequestHandlers\\)`, "g"));
+  const rspack = all(source, new RegExp(`for\\(let\\{methods:(${ID}),handler:(${ID})\\}of\\(([^;]{0,2000}?this\\.requestUserInputAutoResolution\\.observeServerRequest\\((${ID})${OBSERVE_SERVER_REQUEST_ARGS}\\),)this\\.internalServerRequestHandlers\\)\\)`, "g"));
   if (acp.length + ordinary.length + rspack.length !== 1 ||
       (acp[0]?.[1] ?? ordinary[0]?.[1] ?? rspack[0]?.[4]) !== request) return source;
   let next;

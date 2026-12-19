@@ -116,14 +116,16 @@ function rspackJsxModule(modules) {
 // The closure is found by the objects it destructures and its archive action;
 // other modules with an archive item (pending worktrees) do not match.
 function rspackMenuOwners(body) {
-  const head = /function\(([\w$]+),[\w$]+,[\w$]+\)\{let [\w$]+,\{scope:[\w$]+,target:([\w$]+),surface:([\w$]+)[^{}]*\}=\1,\{conversationId:([\w$]+),hostId:([\w$]+)\}=\2,/g;
+  const head = /function(?: [\w$]+)?\(([\w$]+),[\w$]+,([\w$]+)\)\{let(?: [\w$]+,|\s*)\{scope:[\w$]+,target:([\w$]+),surface:([\w$]+)[^{}]*\}=\1,\{conversationId:([\w$]+),hostId:([\w$]+)\}=\3,/g;
   return [...body.matchAll(head)].flatMap(match => {
-    const [, props, , surface, id, hostId] = match;
+    const [, firstParam, thirdParam, , surface, id, hostId] = match;
     const open = body.indexOf("){", match.index) + 1, end = findMatchingBrace(body, open);
     if (end < 0) return [];
     const text = body.slice(open, end + 1);
-    return text.includes(`{id:"archive-thread",onSelect:${props}.onArchive}`)
-      ? [{ open, end, text, surface, id, hostId }] : [];
+    const hasArchive =
+      text.includes(`{id:"archive-thread",onSelect:${firstParam}.onArchive}`) ||
+      new RegExp(`\\{id:"archive-thread",(?:enabled:(?:[^,()]|\\((?:[^()]|\\([^()]*\\))*\\))+?,)?onSelect:(?:${firstParam.replace(/[$]/g, "\\$")}|${thirdParam.replace(/[$]/g, "\\$")})\\.onArchive\\}`).test(text);
+    return hasArchive ? [{ open, end, text, surface, id, hostId }] : [];
   });
 }
 
@@ -132,7 +134,10 @@ function rspackMenu(module, jsxModule) {
   const jsxLoader = "__codexLinuxDesktopAppsMenuJsxV1";
   if (owners.length !== 1 || !jsxModule || !module.params[2] || body.includes(jsxLoader)) return null;
   const { open, end, text, surface, id, hostId } = owners[0];
-  const lists = [...text.matchAll(new RegExp(`let (${IDENT})=${IDENT}\\.map\\(${IDENT}\\);return `, "g"))];
+  const lists = [
+    ...text.matchAll(new RegExp(`let (${IDENT})=${IDENT}\\.map\\(${IDENT}\\);return `, "g")),
+    ...text.matchAll(new RegExp(`,(${IDENT})=${IDENT}\\(${IDENT}\\?Object\\.values\\(${IDENT}\\)\\.flat\\(\\):${IDENT}(?:\\.${IDENT})?\\(${IDENT}\\)\\);return `, "g")),
+  ];
   if (lists.length !== 1) return null;
   const [statement, items] = lists[0], returned = lists[0].index + statement.length;
   // The closure must end by returning that exact list.
@@ -148,7 +153,7 @@ function rspackMenu(module, jsxModule) {
 function patchAssets(extractedDir, pattern, contract, rspackKind) {
   const root = path.join(extractedDir, "webview", "assets"), names = listWebviewScriptAssets(extractedDir);
   const assets = names.map(name => ({ name, file: path.join(root, name), source: fs.readFileSync(path.join(root, name), "utf8") }));
-  const needle = rspackKind === "setup" ? 'id:"composer.newTask.thisComputer"' : 'id:"archive-thread",onSelect:';
+  const needle = rspackKind === "setup" ? 'id:"composer.newTask.thisComputer"' : 'id:"archive-thread",';
   const candidates = assets.filter(asset => asset.source.includes("__webpack_modules__={") && asset.source.includes(needle));
   if (candidates.length) {
     const writes = [], existing = [];

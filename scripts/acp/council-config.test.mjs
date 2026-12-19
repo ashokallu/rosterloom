@@ -33,7 +33,7 @@ test("six fixed contracts distinguish producers from judges", () => {
   assert.deepEqual(ROLES.critic.takes, ["investigation", "plan", "architecture"]);
   assert.deepEqual(ROLES.critic.verdicts, ["accept", "revise", "reject"]);
   assert.deepEqual(ROLES["code-reviewer"].verdicts, ["approve", "changes-requested", "blocking"]);
-  assert.deepEqual(ROLES["code-reviewer"].takes, ["diff", "branch", "commit"]);
+  assert.deepEqual(ROLES["code-reviewer"].takes, ["diff", "branch", "commit", "files", "candidate"]);
   assert.deepEqual(ROLE_NAMES.filter((name) => ROLES[name].mayWriteOwnWorktree),
     ["planner", "critic", "architect", "workhorse", "code-reviewer"]);
   assert.equal(ROLES["code-reviewer"].access, "read-only", "reviewers default to read-only");

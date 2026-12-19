@@ -730,3 +730,23 @@ test("chronicle-skysight rejects unsupported and failed Linux controller request
     /Unsupported Linux Chronicle method/,
   );
 });
+
+test("chronicle-skysight bridges activity-memory through windowManager sender", () => {
+  const baseFixture = currentChronicleMainFixture();
+  const windowManagerFixture = baseFixture.replaceAll("chunkedMessageSender;", "windowManager;");
+  assert.notEqual(windowManagerFixture, baseFixture);
+  const { value: patched, warnings } = captureWarns(() =>
+    applyChronicleSkysightMainBridgePatch(windowManagerFixture),
+  );
+  assert.deepEqual(warnings, []);
+  assert.notEqual(patched, windowManagerFixture);
+  assert.ok(patched.includes("owner.windowManager.sendInlineMessageForView("));
+  assert.equal(applyChronicleSkysightMainBridgePatch(patched), patched);
+
+  const missingSender = baseFixture.replaceAll("chunkedMessageSender;", "");
+  const { value: rejected, warnings: rejectWarnings } = captureWarns(() =>
+    applyChronicleSkysightMainBridgePatch(missingSender),
+  );
+  assert.equal(rejected, missingSender);
+  assert.ok(rejectWarnings.length > 0);
+});

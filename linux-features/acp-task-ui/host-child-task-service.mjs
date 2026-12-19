@@ -23,7 +23,7 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync,
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, readFile, readlink, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createCatalogLease, isCatalogSelectionRefused, isBeforeTransportRefusal, isDrainedResumeRefusal,
-  isConfinedAttemptDrained, isCodexSessionInUse, codexResumeScope } from './host-catalog-lease.mjs';
+  isConfinedAttemptDrained, isCodexSessionInUse, codexResumeScope, claudeLimitedUntil } from './host-catalog-lease.mjs';
 import { contextWindow, hasDurableResume } from "./child-task-store.mjs";
 import { createHostDiagnostics, DIAGNOSTIC_OPERATIONS } from './host-diagnostics.mjs';
 import { createLocalHostDiagnosticsBroker } from './host-diagnostics-broker.mjs';
@@ -83,6 +83,7 @@ import { recordStartupPhase, startupMilestone } from "./host-startup-timing.mjs"
 import { deriveSessionLifecycle, promptStagesFor, isoTime } from "./host-session-lifecycle.mjs";
 import { recordRouteTiming, routeStage } from "./host-route-timing.mjs";
 import { createChildTransferLedger, matchesLegacyCheckoutActivation } from "./host-child-transfer-ledger.mjs";
+import { createSendIntentRetractor } from "./host-send-intent.mjs";
 import { declaredFieldDigests, requestDigest, serializedPromptExceeds, healthyContinuationDecision, sha256, DISPATCH_CAPABILITIES, normalizeWriteScope, differingDigestFields, DISPATCH_ACK_TIMEOUT_MS, MAX_DISPATCH_ACK_TIMEOUT_MS, readVersionedRecord } from "./host-release-contracts.mjs";
 import { freezeInputs, loadFrozenInputs, stageFrozenInputs, verifyHarnessView, verifyFrozenSources } from "./host-input-staging.mjs";
 import { waitForInvocationAck, ackReceipt } from "./host-dispatch-ack.mjs";
@@ -1049,6 +1050,35 @@ function writerScopeChangeAllowed(retainedScope, suppliedScope, wholeTargetScope
     JSON.stringify(suppliedScope) === JSON.stringify(retainedScope) ||
     (wholeTargetScope != null &&
       JSON.stringify(normalizeWriteScope(wholeTargetScope)) === JSON.stringify(retainedScope));
+}
+
+function scopesOverlap(left, right) {
+  return left.prefixes.some(a => right.prefixes.some(b =>
+    a === "." || b === "." || a === b || a.startsWith(b + "/") || b.startsWith(a + "/")));
+}
+
+// A missing suffix may be created. Existing components must remain inside
+// this checkout without crossing a link, another checkout or a special file.
+async function replacementPathsSafe(root, scope) {
+  if (!path.isAbsolute(root) || await realpath(root) !== root) return false;
+  for (const prefix of [...scope.prefixes, ...scope.ignoredPrefixes]) {
+    let current = root;
+    for (const component of prefix.split("/")) {
+      current = path.join(current, component);
+      const stat = await lstat(current).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      if (!stat) break;
+      if (stat.isDirectory()) {
+        if (await lstat(path.join(current, ".git")).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        })) return false;
+      } else if (!stat.isFile() || stat.nlink !== 1) return false;
+    }
+  }
+  return true;
 }
 
 function hasRecordedWriterScope(child, lock = null) {
@@ -2364,6 +2394,11 @@ export function createAcpChildTaskHost(options = {}) {
   // refuses before any prompt is delivered.
   async function assertPromptDispatchCurrent(adapter, request, childId, startup = null, childProjectRoot = null,
     retainedCompactRevision = null) {
+    if (councilRoutes !== null) await councilRoutes.preparePrompt(request);
+    if (scopeConflict(request, childId) || (request.scopeReplacement &&
+        (!scopeReplacementMatches(request) ||
+         !await replacementPathsSafe(request.scopeReplacement.root, request.writeScope))))
+      throw Object.assign(new Error("The writer scope or checkout changed before contact."), { code: "scope_changed" });
     const projectProblem = await projectAgentsProblem(request.projectRoot ?? childProjectRoot ??
       request.isolatedWorktreeSource?.checkoutPath, [adapter.kind]);
     if (projectProblem) throw Object.assign(new Error(projectProblem), { code: 'project_agent_unavailable' });
@@ -2385,6 +2420,9 @@ export function createAcpChildTaskHost(options = {}) {
       throw Object.assign(new Error('ACP prompt authority changed before dispatch'),
         { code: 'ACP_PROMPT_AUTHORITY_REVOKED' });
     }
+    // Last and synchronous: the existing checks above decide first.
+    const councilRefusal = councilRoutes?.assertPrompt(request) ?? null;
+    if (councilRefusal !== null) throw councilError(councilRefusal, 'ACP_PROMPT_AUTHORITY_REVOKED');
   }
   function pausedConfigsReason(configs) {
     for (const config of configs) {
@@ -2807,6 +2845,21 @@ export function createAcpChildTaskHost(options = {}) {
   const trustedHostEpochByThread = new Map();
   const transferLedger = typeof passiveStore.readHistory === "function"
     ? createChildTransferLedger({ rootDir }) : null;
+  // Isolated Council tests only. No production caller sets this option, and no request,
+  // file or environment value can supply it. Without it every Council step is skipped.
+  const councilRoutes = options.councilRoutes ?? null;
+  // Bound before connect, because recovery may retract. Only routes that accept the retractor (active Phase 4
+  // custody) change anything below: a Council refusal raised before any provider call then counts as this
+  // host's no-contact proof (Phase 4 §6.7).
+  const sendIntentRetractionBound = transferLedger !== null && councilRoutes?.bindSendIntentRetractor?.(
+    createSendIntentRetractor({ ledger: transferLedger })) === true;
+  const noteCouncilNoContact = (request, contacted) => {
+    if (sendIntentRetractionBound && !contacted && request.dispatchState) request.dispatchState.provenNoContact = true;
+  };
+  councilRoutes?.connect({ state: councilHostState, authority: councilAuthority,
+    retryQueue: childId => scheduleFollowUpDrain(childId, { retryWorkspaceHold: true }), child: async childId => {
+    try { return (await store.read({ childId })).child; } catch { return null; }
+  } });
   // Production release observation is a host-only constructor seam. Renderer
   // request data never supplies one of these observers, and the producer still
   // holds every dimension that the host cannot observe.
@@ -3040,7 +3093,14 @@ export function createAcpChildTaskHost(options = {}) {
     set(key, value) { return super.set(readinessKey(key), value); }
     delete(key) { return super.delete(readinessKey(key)); }
   }
-  const readinessCatalogCache = new ProjectReadinessMap();
+  // Neither a new inventory read nor grant preparation renews discovery.
+  class CatalogCache extends ProjectReadinessMap {
+    get(key) {
+      const entry = super.get(key);
+      return Date.now() >= (entry?.ready?.modelDiscovery?.limitedUntilMs ?? Infinity) ? undefined : entry;
+    }
+  }
+  const readinessCatalogCache = new CatalogCache();
   const desktopInventory = options.desktopInventory === true;
   const desktopInventorySnapshots = new ProjectReadinessMap();
   const childOperationGeneration=new Map();
@@ -3057,7 +3117,7 @@ export function createAcpChildTaskHost(options = {}) {
   // Reuse the five-hour host-verified catalog at prepare/commit instead of
   // making Send repeat slow discovery. Write signatures are checked separately
   // for every writable selection; dispatch rechecks current runtime readiness.
-  const grantReadinessCache = new ProjectReadinessMap();
+  const grantReadinessCache = new CatalogCache();
   const readinessGenerations = new ProjectReadinessMap();
   // Latest completed runtime observation, independent of the catalog cache.
   // A live session can reuse its bound catalog, but not ignore a later
@@ -3132,6 +3192,16 @@ export function createAcpChildTaskHost(options = {}) {
             return null;
           const ready = entry && cachedReadinessForAdapter(adapter, entry.readiness);
           if (ready === null) return null;
+          if (adapter.kind === "claude-code") {
+            const discovery = entry.readiness.modelDiscovery;
+            if (discovery.restricted === true) ready.modelDiscovery.restricted = true;
+            const until = claudeLimitedUntil(ready);
+            // Old built-in-only entries predate the retry. Require a new probe.
+            if (until !== null) {
+              if (discovery.limitedUntilMs !== until || Date.now() >= until) return null;
+              ready.modelDiscovery.limitedUntilMs = until;
+            }
+          }
           const observedAt = Date.parse(entry.readinessObservedAt);
           readinessCatalogCache.set(adapter.kind, { ready, cachedAt: observedAt });
           if (adapter.kind === "opencode") openCodeCatalogLease().remember(ready);
@@ -3530,6 +3600,9 @@ export function createAcpChildTaskHost(options = {}) {
   // the admission/preparation window before a prompt is actually in flight;
   // `followUpQueues` holds messages accepted behind the current turn.
   const followUpClaims = new Map();
+  // Pending/unreconciled current-branch scope replacements stay reserved until
+  // clean settled publication, proven pre-contact non-delivery, or reconciliation.
+  const heldReplacementScopes = new Map();
   // Prompt-carrying resume split handoff: while a nested /compact runs and
   // until the original caller prompt begins, this fence makes the window
   // exclusive so no concurrent follow-up or drain can run between them.
@@ -5216,6 +5289,8 @@ export function createAcpChildTaskHost(options = {}) {
     followUpSteering.set(child.childId, steeringSettlement.promise);
     const jobId = live.jobId;
     let refused = false;
+    // `refused` describes the prompt. Only a stop before the adapter could write proves no contact.
+    let noContact = true, promptReleased = false;
     const item = {
       ordinal: request.followUpOrdinal ?? ++followUpOrdinal,
       messageId, childId: child.childId, parentTaskId: request.parentTaskId,
@@ -5245,6 +5320,10 @@ export function createAcpChildTaskHost(options = {}) {
         return fail(readinessRefusal.reason, { childId: child.childId, messageId,
           delivery: "not-dispatched", code: "follow_up_admission_unavailable" });
       }
+      if (councilRoutes !== null) {
+        const councilHold = await councilRoutes.prepareContact(request);
+        if (councilHold !== null) throw councilError(councilHold);
+      }
       if (request.sendIntent) {
         try {
           await transferLedger.updateSendIntent(request.parentTaskId, request.intentId,
@@ -5257,7 +5336,10 @@ export function createAcpChildTaskHost(options = {}) {
             { childId: child.childId, messageId, code: "intent-pending", delivery: "uncertain" });
         }
       }
+      const councilRefusal = councilRoutes?.assertContact(request) ?? null;
+      if (councilRefusal !== null) throw councilError(councilRefusal);
       request.dispatchState.attempted = true;
+      noContact = false;
       const result = await adapter.steerMessage({
         childId: child.childId,
         parentTaskId: request.parentTaskId,
@@ -5268,6 +5350,8 @@ export function createAcpChildTaskHost(options = {}) {
         targetMode: child.targetMode,
         target: child.target,
         assertPromptRouteNotPaused: async () => {
+          // A check that throws here stops the write, unless an earlier one already released it.
+          noContact = !promptReleased;
           const staleAtContact = await prepareRetainedWorkspace(request, child, { allowRefresh: false });
           if (staleAtContact) {
             refused = true;
@@ -5280,10 +5364,15 @@ export function createAcpChildTaskHost(options = {}) {
             refused = true;
             throw new Error("the selected turn is no longer running");
           }
+          promptReleased = true;
+          noContact = false;
         },
       });
       refused = result?.notDispatched === true;
+      // The adapter's answer follows the release, so by itself it proves nothing about contact.
+      noContact = refused && result.provenNoContact === true;
       if (refused) throw new Error("the selected turn is no longer accepting steering");
+      if (result?.steered === true) councilRoutes?.steerDelivered(request);
       if (result?.steered !== true) throw new Error(result?.reason ?? "the agent did not accept in-flight steering");
       await store.recordActivity({ childId: child.childId, messageId, stage: "steered",
         steeredTurnMessageId: request.steerTurnMessageId });
@@ -5305,7 +5394,14 @@ export function createAcpChildTaskHost(options = {}) {
       }
       return receipt;
     } catch (error) {
+      // A Council refusal is raised only before the steer is written.
+      if (error?.council !== undefined) refused = true;
       const reason = "in-flight steering was not accepted: " + errorMessage(error);
+      // Settles the attempt once and puts a Council refusal on the stored receipt and the answer alike.
+      const explained = failure => {
+        councilRoutes?.finish(request, failure, { noContact });
+        return failure;
+      };
       // The refusal may have occurred before the contact marker (transcript
       // write, admission) or after it (the adapter rejected the steer). Only
       // the pre-contact branch may claim a definite non-delivery, and only the
@@ -5318,8 +5414,8 @@ export function createAcpChildTaskHost(options = {}) {
       // pre-contact intent must stay immutable afterwards.
       let settlementFailure = null;
       if (request.sendIntent) {
-        const refused = fail(reason, { childId: child.childId, messageId, delivery,
-          code: "follow_up_steering_failed" });
+        const refused = explained(fail(reason, { childId: child.childId, messageId, delivery,
+          code: "follow_up_steering_failed" }));
         try {
           await transferLedger.updateSendIntent(request.parentTaskId, request.intentId, contacted
             // The intent already crossed the contact boundary, so it cannot be
@@ -5331,15 +5427,16 @@ export function createAcpChildTaskHost(options = {}) {
             // refuses if any dispatcher marked contact in the meantime.
             : { settled: true, requireNoContact: true, requireCurrentDispatcher: true, receipt: refused });
         } catch {
-          settlementFailure = fail("the steering failure could not be durably recorded; reconcile its intent before retrying",
-            { childId: child.childId, messageId, code: "intent-settlement-unavailable", delivery: "uncertain" });
+          settlementFailure = explained(fail("the steering failure could not be durably recorded; reconcile its intent before retrying",
+            { childId: child.childId, messageId, code: "intent-settlement-unavailable", delivery: "uncertain" }));
         }
       }
       await failQueuedFollowUp(item, reason, delivery);
       if (settlementFailure !== null) return settlementFailure;
-      return fail(reason, { childId: child.childId, messageId, delivery,
-        code: "follow_up_steering_failed", status: child.status });
+      return explained(fail(reason, { childId: child.childId, messageId, delivery,
+        code: "follow_up_steering_failed", status: child.status }));
     } finally {
+      councilRoutes?.finish(request, null, { noContact });
       followUpSteering.delete(child.childId);
       steeringSettlement.resolve();
       scheduleFollowUpDrain(child.childId);
@@ -5558,6 +5655,23 @@ export function createAcpChildTaskHost(options = {}) {
           { childId, delivery: "not-dispatched", code: "follow_up_authority_unavailable" });
       }
     }
+    let queuedCheckoutBaseline = null;
+    if (child.targetMode === "current-branch" && child.assignedWorkspace == null && child.projectFolder == null &&
+        request.assignedWorkspace == null && request.projectFolder == null &&
+        typeof child.target === "string" && path.isAbsolute(child.target)) {
+      const observed = await observeCheckoutIdentity(child.target).catch(() => null);
+      const queuedHead = request.nativeOrigin?.checkout?.head ?? observed?.headCommit ?? null;
+      if (observed !== null && typeof queuedHead === "string") {
+        queuedCheckoutBaseline = Object.freeze({
+          checkoutPath: observed.checkoutPath,
+          headCommit: queuedHead,
+          branchRef: observed.branchRef ?? null,
+          rootIdentity: observed.rootIdentity,
+          checkoutIncarnation: observed.checkoutIncarnation ?? null,
+          priorPromptMessageId: activePromptMessages.get(childId) ?? null,
+        });
+      }
+    }
     const item = {
       ordinal: request.followUpOrdinal ?? ++followUpOrdinal,
       messageId, childId, parentTaskId: request.parentTaskId,
@@ -5572,6 +5686,7 @@ export function createAcpChildTaskHost(options = {}) {
       projectRoot: request.projectRoot ?? child.projectRoot ?? null,
       originTurnId: request.originTurnId ?? null,
       originCallId: request.originCallId ?? null,
+      ...(queuedCheckoutBaseline === null ? {} : { queuedCheckoutBaseline }),
     };
     const prospective = [...currentQueue, item].sort((a, b) => a.ordinal - b.ordinal);
     const position = prospective.findIndex(entry => entry.messageId === messageId) + 1;
@@ -5789,6 +5904,248 @@ export function createAcpChildTaskHost(options = {}) {
     return codexDispatchAllowedInner(request);
   }
 
+  function latestSettledCurrentCheckoutPrompt(child, excludeMessageId = null) {
+    const messages = Array.isArray(child?.messages) ? child.messages : [];
+    const activity = Array.isArray(child?.activity) ? child.activity : [];
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const candidate = messages[index];
+      if (!candidate || candidate.actor === "agent" || candidate.messageId === excludeMessageId) continue;
+      const entries = activity.filter(entry => entry && entry.messageId === candidate.messageId);
+      const last = entries.at(-1);
+      if (last?.stage === "failed-unconfirmed" && last.prelaunchInterrupted === true &&
+          (entries.length === 1 || (entries.length === 2 && entries[0]?.stage === "recorded"))) {
+        continue;
+      }
+      let prompt = candidate;
+      let promptEntries = entries;
+      if (last?.stage === "steered") {
+        const targetId = typeof last.steeredTurnMessageId === "string" ? last.steeredTurnMessageId : null;
+        const target = targetId === null ? null
+          : messages.find(message => message && message.actor !== "agent" && message.messageId === targetId);
+        if (!target || target === prompt) return null;
+        prompt = target;
+        promptEntries = activity.filter(entry => entry && entry.messageId === prompt.messageId);
+      }
+      return { messageId: prompt.messageId, latestStage: promptEntries.at(-1)?.stage ?? null };
+    }
+    return null;
+  }
+
+  async function hasInProgressGitOperation(gitDirectory) {
+    if (!isNonEmptyString(gitDirectory)) return true;
+    const markers = ["MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply",
+      "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"];
+    for (const marker of markers) {
+      try {
+        await lstat(path.join(gitDirectory, marker));
+        return true;
+      } catch (error) {
+        if (error?.code !== "ENOENT") return true;
+      }
+    }
+    return false;
+  }
+
+  function sameCurrentCheckoutTarget(other, target, rootIdentity, gitCommonIdentity) {
+    if (!other || other.targetMode !== "current-branch") return false;
+    if (other.target === target) return true;
+    if (rootIdentity && other.currentCheckout?.rootIdentity === rootIdentity) return true;
+    if (gitCommonIdentity && other.currentCheckout?.gitCommonIdentity === gitCommonIdentity) return true;
+    return false;
+  }
+
+  async function otherCurrentCheckoutWriterUnresolved(otherId, otherRecord, { alreadyFull = false } = {}) {
+    if ([STATUS_STARTING, STATUS_CANCELLING, STATUS_RECONCILIATION_REQUIRED].includes(otherRecord.status) ||
+        hasUnresolvedRecoveryEvidence(otherRecord) || unexpectedOutputHolds.has(otherId) ||
+        reconciliationRequired.has(otherId) || liveChildren.get(otherId)?.retainedFailure != null) {
+      return true;
+    }
+    if (otherRecord.status === STATUS_RUNNING) {
+      if (!(otherRecord.progress?.kind === "status" && otherRecord.progress?.status === "idle")) return true;
+      let fullOther = otherRecord;
+      if (!alreadyFull) {
+        try { fullOther = (await store.read({ childId: otherId })).child; }
+        catch { return true; }
+      }
+      if (!fullOther) return true;
+      if (hasUnresolvedRecoveryEvidence(fullOther)) return true;
+      const otherPrompt = latestSettledCurrentCheckoutPrompt(fullOther, null);
+      if (otherPrompt !== null &&
+          (otherPrompt.latestStage !== "complete" || fullOther.lastFailure?.promptMessageId === otherPrompt.messageId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function hasOverlappingCurrentCheckoutWriter(childId, child, observed) {
+    if (workspaceTurnConflicts(childId).length > 0) return true;
+    const gitCommonIdentity = child.currentCheckout?.gitCommonIdentity ?? null;
+    const activeOtherIds = new Set([
+      ...activePromptMessages.keys(), ...sendingChildren, ...startingChildren,
+      ...cancellingChildren, ...reconciliationRequired, ...unexpectedOutputHolds.keys(),
+      ...followUpClaims.keys(), ...followUpDraining, ...followUpSteering.keys(),
+      ...promptSettlements.keys(), ...interruptingTurns,
+    ]);
+    const checkedIds = new Set([childId]);
+    for (const otherId of activeOtherIds) {
+      if (checkedIds.has(otherId)) continue;
+      checkedIds.add(otherId);
+      const otherLive = liveChildren.get(otherId);
+      if (otherLive && otherLive.targetMode !== "current-branch") continue;
+      const other = (await store.read({ childId: otherId }).catch(() => null))?.child ?? null;
+      if (!other) {
+        if (otherLive?.targetMode === "current-branch" || otherLive?.projectRoot === child.target) return true;
+        continue;
+      }
+      if (sameCurrentCheckoutTarget(other, child.target, observed.rootIdentity, gitCommonIdentity)) return true;
+    }
+    for (const [otherId, otherLive] of liveChildren.entries()) {
+      if (checkedIds.has(otherId)) continue;
+      if (otherLive?.targetMode !== "current-branch") continue;
+      checkedIds.add(otherId);
+      const fullOther = (await store.read({ childId: otherId }).catch(() => null))?.child ?? null;
+      if (!fullOther) {
+        if (otherLive.projectRoot === child.target) return true;
+        continue;
+      }
+      if (!sameCurrentCheckoutTarget(fullOther, child.target, observed.rootIdentity, gitCommonIdentity)) continue;
+      if (await otherCurrentCheckoutWriterUnresolved(otherId, fullOther, { alreadyFull: true })) return true;
+    }
+    let siblings;
+    try { siblings = (await store.list({ parentTaskId: child.parentTaskId }))?.children ?? []; }
+    catch { return true; }
+    for (const other of siblings) {
+      if (!other || checkedIds.has(other.childId)) continue;
+      checkedIds.add(other.childId);
+      if (!sameCurrentCheckoutTarget(other, child.target, observed.rootIdentity, gitCommonIdentity)) continue;
+      if (await otherCurrentCheckoutWriterUnresolved(other.childId, other, { alreadyFull: false })) return true;
+    }
+    return false;
+  }
+
+  // A follow-up queued behind a running current-branch turn may wake after that
+  // prior turn committed normally on the same branch and checkout. Always verify
+  // checkout identity, branch identity, and absence of in-progress Git
+  // operations even when HEAD did not move. Only rebind the queued request to
+  // the live HEAD when the prior turn settled cleanly, no overlapping active or
+  // unresolved writes exist, checkout identity and branch are unchanged, and
+  // HEAD advanced strictly forward without history rewrites.
+  async function verifyQueuedCurrentCheckoutEvolution(item, childId) {
+    const request = item?.request;
+    if (!request || request.targetMode !== "current-branch" ||
+        request.assignedWorkspace != null || request.projectFolder != null) return { ok: true };
+    const changedError = { error: "the authenticated current checkout changed during verification" };
+    let child;
+    try { child = (await store.read({ childId })).child; }
+    catch { return changedError; }
+    if (!child || child.targetMode !== "current-branch" ||
+        child.assignedWorkspace != null || child.projectFolder != null) return { ok: true };
+    const pinnedHead = request.nativeOrigin?.checkout?.head ?? item.queuedCheckoutBaseline?.headCommit ?? null;
+    if (pinnedHead === null) return { ok: true };
+    const observed = await observeCheckoutIdentity(child.target).catch(() => null);
+    if (!observed) return changedError;
+
+    const recorded = child.currentCheckout ?? null;
+    const baseline = item.queuedCheckoutBaseline ?? null;
+    if (recorded !== null) {
+      if (observed.checkoutPath !== child.target ||
+          ["checkoutPath", "rootIdentity", "gitEntryIdentity", "gitEntrySha256", "linkedWorktree"]
+            .some(key => recorded[key] !== observed[key])) {
+        return changedError;
+      }
+      if (recorded.checkoutIncarnation != null && recorded.checkoutIncarnation !== observed.checkoutIncarnation) {
+        return changedError;
+      }
+      if (recorded.branchRef !== undefined && recorded.branchRef !== observed.branchRef) {
+        return changedError;
+      }
+    }
+    if (baseline?.rootIdentity != null && baseline.rootIdentity !== observed.rootIdentity) return changedError;
+    if (baseline?.checkoutIncarnation != null && baseline.checkoutIncarnation !== observed.checkoutIncarnation) {
+      return changedError;
+    }
+    if (baseline?.branchRef !== undefined && baseline.branchRef !== observed.branchRef) {
+      return changedError;
+    }
+    if (recorded?.gitDirectory != null && await hasInProgressGitOperation(recorded.gitDirectory)) {
+      return changedError;
+    }
+    if (observed.headCommit === pinnedHead) return { ok: true };
+
+    if (child.status !== STATUS_RUNNING || recorded === null ||
+        hasUnresolvedRecoveryEvidence(child) || unexpectedOutputHolds.has(childId) ||
+        reconciliationRequired.has(childId) || cancellingChildren.has(childId) ||
+        activePromptMessages.has(childId) || sendingChildren.has(childId) ||
+        interruptingTurns.has(childId) || followUpSteering.has(childId) ||
+        recoveryInProgress(childId) || liveChildren.get(childId)?.retainedFailure != null ||
+        !(child.progress?.kind === "status" && child.progress?.status === "idle")) {
+      return changedError;
+    }
+
+    const priorPromptId = baseline?.priorPromptMessageId ?? null;
+    if (priorPromptId !== null) {
+      const priorEntries = (child.activity ?? []).filter(entry => entry && entry.messageId === priorPromptId);
+      if (priorEntries.at(-1)?.stage !== "complete" || child.lastFailure?.promptMessageId === priorPromptId) {
+        return changedError;
+      }
+    }
+    const latestPrompt = latestSettledCurrentCheckoutPrompt(child, item.messageId);
+    if (!latestPrompt || latestPrompt.latestStage !== "complete" ||
+        child.lastFailure?.promptMessageId === latestPrompt.messageId) {
+      return changedError;
+    }
+
+    if (await hasOverlappingCurrentCheckoutWriter(childId, child, observed)) return changedError;
+
+    if (typeof observed.branchRef !== "string" || !observed.branchRef.startsWith("refs/heads/") ||
+        recorded.branchRef !== observed.branchRef) {
+      return changedError;
+    }
+
+    let reboundOrigin = null;
+    if (request.actor === "codex") {
+      const origin = request.nativeOrigin;
+      if (typeof origin?.rebindCheckoutForQueuedFollowUp !== "function") return changedError;
+      try { reboundOrigin = await origin.rebindCheckoutForQueuedFollowUp(); }
+      catch { return changedError; }
+      if (reboundOrigin?.checkout?.checkoutRoot !== child.target ||
+          reboundOrigin.checkout?.head !== observed.headCommit) {
+        return changedError;
+      }
+    }
+
+    const targetHead = reboundOrigin?.checkout?.head ?? observed.headCommit;
+    if (typeof pinnedHead !== "string" || typeof targetHead !== "string") return changedError;
+    const advancedFromQueued = await probeRecordedCheckoutHistory({
+      checkoutPath: child.target, rootIdentity: observed.rootIdentity,
+      recordedHead: pinnedHead, observedHead: targetHead,
+    });
+    if (advancedFromQueued !== true) return changedError;
+    if (typeof recorded.headCommit === "string" && recorded.headCommit !== pinnedHead) {
+      const advancedFromRecorded = await probeRecordedCheckoutHistory({
+        checkoutPath: child.target, rootIdentity: observed.rootIdentity,
+        recordedHead: recorded.headCommit, observedHead: targetHead,
+      });
+      if (advancedFromRecorded !== true) return changedError;
+    }
+
+    const rechecked = await observeCheckoutIdentity(child.target).catch(() => null);
+    if (!rechecked || rechecked.headCommit !== targetHead || rechecked.branchRef !== observed.branchRef ||
+        rechecked.rootIdentity !== observed.rootIdentity ||
+        rechecked.gitEntryIdentity !== observed.gitEntryIdentity ||
+        rechecked.gitEntrySha256 !== observed.gitEntrySha256 ||
+        rechecked.checkoutIncarnation !== observed.checkoutIncarnation) {
+      return changedError;
+    }
+
+    if (reboundOrigin !== null) {
+      request.nativeOrigin = reboundOrigin;
+      if (request.autopilotCapability) request.autopilotCapability.origin = reboundOrigin;
+    }
+    return { ok: true };
+  }
+
   function workspaceFollowUpHeld(result) {
     return result?.delivery === "not-dispatched" && (result.code === WORKSPACE_SESSION_BUSY ||
       /^workspace_(repair|refresh|freshness)_/.test(result.code ?? ""));
@@ -5955,6 +6312,13 @@ export function createAcpChildTaskHost(options = {}) {
           let peekedHead = peekedQueue[0];
           for (const entry of peekedQueue) if (entry.ordinal < peekedHead.ordinal) peekedHead = entry;
           if (peekedHead?.state === "held") {
+            if (councilRoutes !== null && peekedHead.councilHold === true) {
+              // Evaluate again from current facts. A head that holds again stays idle.
+              peekedHead.councilHold = false;
+              peekedHead.reason = null;
+              peekedHead.state = "queued";
+              continue;
+            }
             if (peekedHead.workspaceHold?.code === WORKSPACE_SESSION_BUSY && workspaceTurnConflicts(childId).length) {
               scheduleWorkspaceHoldRecheck(childId);
               break;
@@ -6074,6 +6438,29 @@ export function createAcpChildTaskHost(options = {}) {
             break;
           }
         }
+        if (councilRoutes !== null) {
+          const councilRefusal = await councilRoutes.claim(item.request);
+          if (councilRefusal?.council.result === "refuse") {
+            await failQueuedFollowUp(item, councilRefusal.error, "not-dispatched", { retainDraft: true });
+            await failFollowUpQueue(childId, "an earlier queued follow-up was refused by Council admission",
+              "not-dispatched", { retainDraft: true });
+            break;
+          }
+          if (councilRefusal !== null) {
+            // No marker exists yet, so the durable row stays queued. The held state
+            // only stops this drain from scheduling itself again at once.
+            item.councilHold = true;
+            item.state = "held"; item.reason = councilRefusal.error; item.startedAt = null; item.delivery = "not-dispatched";
+            if (item.position == null) item.position = 0;
+            updateFollowUp(item);
+            await withFollowUpQueueLock(childId, async () => {
+              const queue = followUpQueues.get(childId) ?? [];
+              followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
+            });
+            item.resolveCompletion?.(councilRefusal);
+            break;
+          }
+        }
         // Custody pre-check before the dispatch marker: a release racing after
         // the drain's claim must hold without leaving a never-dispatched item
         // durable as dispatching/uncertain. Check the ledger before persisting.
@@ -6123,6 +6510,17 @@ export function createAcpChildTaskHost(options = {}) {
               const queue = followUpQueues.get(childId) ?? [];
               followUpQueues.set(childId, [...queue, item].sort((a, b) => a.ordinal - b.ordinal));
             });
+            break;
+          }
+        }
+        if (item.request.targetMode === "current-branch" &&
+            item.request.assignedWorkspace == null && item.request.projectFolder == null) {
+          const evolved = await verifyQueuedCurrentCheckoutEvolution(item, childId);
+          if (evolved?.error != null) {
+            const disposition = { retainDraft: item.authorization?.kind === "turn-grant" };
+            await failQueuedFollowUp(item, evolved.error, "not-dispatched", disposition);
+            await failFollowUpQueue(childId, "an earlier queued follow-up failed; this message was not dispatched",
+              "not-dispatched", disposition);
             break;
           }
         }
@@ -6745,7 +7143,7 @@ export function createAcpChildTaskHost(options = {}) {
       return h;
     })();
     if (pendingHead?.state === "held" &&
-        !(retryWorkspaceHold && pendingHead.workspaceHold?.schema === 1) &&
+        !(retryWorkspaceHold && (pendingHead.workspaceHold?.schema === 1 || pendingHead.councilHold === true)) &&
         pendingHead.workspaceHold?.code !== "checkout_writer_busy") return;
     // A rehydrated row is fenced until its exact production Resume proves
     // ownership; scheduling here would only spin on the fenced barrier.
@@ -6992,9 +7390,161 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }).catch(() => {});
   }
+  // A replacement uses the existing serialized follow-up claim. Until the
+  // dispatch settles, both its old live paths and proposed paths are busy.
+  // Unreconciled/held replacements remain reserved even after followUpClaims clears.
+  function scopeConflict(request, childId) {
+    if (request.targetMode !== "current-branch") return false;
+    for (const [peerId, live] of liveChildren) {
+      if (peerId === childId || live.targetMode !== "current-branch" ||
+          live.projectRoot !== request.projectRoot) continue;
+      const pending = followUpClaims.get(peerId)?.request;
+      if (pending?.scopeReplacement &&
+          (!request.writeScope || scopesOverlap(request.writeScope, pending.writeScope))) return true;
+      if (request.scopeReplacement &&
+          (!live.authorizedWriteScope || scopesOverlap(request.writeScope, live.authorizedWriteScope))) return true;
+    }
+    for (const [peerId, held] of heldReplacementScopes) {
+      if (peerId === childId || held.targetMode !== "current-branch" ||
+          held.projectRoot !== request.projectRoot) continue;
+      if (!reconciliationRequired.has(peerId) && !unexpectedOutputHolds.has(peerId) &&
+          !followUpClaims.has(peerId)) {
+        heldReplacementScopes.delete(peerId);
+        continue;
+      }
+      if (!request.writeScope || scopesOverlap(request.writeScope, held.scope) ||
+          (held.previousScope && scopesOverlap(request.writeScope, held.previousScope))) return true;
+    }
+    return false;
+  }
+
+  function replacementScopeMessage(scope, message) {
+    return "Host assignment change. The previous write scope is retired. Preserve all prior work. " +
+      "Only this replacement write scope is authorized for edits: " +
+      JSON.stringify(scope) + "\n\n" + message;
+  }
+
+  async function replayScopeReplacementIntent({ parentTaskId, childId, intentId, writeScope, message,
+    label = null, agentKind = null, modelId = null, effortId = null,
+    alreadyWrappedMessage = false, preloadedIntent = undefined }) {
+    const expectedMessage = alreadyWrappedMessage ? message : replacementScopeMessage(writeScope, message);
+    const expectedDigests = declaredFieldDigests({
+      message: expectedMessage,
+      purposeLabel: label ?? null,
+      completion: "settled",
+      writeScope,
+      childId,
+      ...(agentKind ? { agentKind } : {}),
+      ...(modelId ? { modelId } : {}),
+      ...(effortId ? { effortId } : {}),
+    });
+    let existing = preloadedIntent !== undefined
+      ? preloadedIntent
+      : (intentId && transferLedger ? await transferLedger.readSendIntent(parentTaskId, intentId) : null);
+    if (existing) {
+      const differing = Object.keys(expectedDigests)
+        .filter(key => existing.fieldDigests?.[key] !== expectedDigests[key]);
+      if (existing.childId && existing.childId !== childId && !differing.includes("childId")) {
+        differing.push("childId");
+      }
+      if (differing.length) {
+        differing.sort();
+        return fail(`Send intent conflicts on: ${differing.join(", ")}`,
+          { code: "intent-conflict", fields: differing, childId, intentId });
+      }
+      existing = await recoverScopePublication(parentTaskId, existing);
+      const observed = withLocalDispatchHold(existing);
+      const replayed = replayContactedSendIntent(observed, observed.fieldDigests);
+      if (replayed !== null) return replayed;
+      if (observed.held === true || observed.state === "held") {
+        return fail("intent requires reconciliation", {
+          ...observed,
+          code: "intent-held",
+          delivery: observed.delivery === "not-dispatched" ? "uncertain" : observed.delivery,
+          uncertain: true,
+        });
+      }
+      return fail("this scope replacement intent is already in flight",
+        { code: "intent-in-flight", childId, intentId, delivery: "uncertain", uncertain: true });
+    }
+    const activeClaim = followUpClaims.get(childId)?.request;
+    if (activeClaim?.intentId === intentId) {
+      if (activeClaim.scopeReplacement && activeClaim.message === expectedMessage &&
+          JSON.stringify(activeClaim.writeScope) === JSON.stringify(writeScope)) {
+        return fail("this scope replacement intent is already in flight",
+          { code: "intent-in-flight", childId, intentId, delivery: "uncertain", uncertain: true });
+      }
+      return fail("Send intent conflicts with an in-flight send intent",
+        { code: "intent-conflict", childId, intentId });
+    }
+    return null;
+  }
+
+  function scopeReplacementMatches(request) {
+    const proof = request.scopeReplacement;
+    const live = liveChildren.get(request.childId);
+    return proof && live === proof.live && live.sessionId === proof.sessionId &&
+      live.connectionId === proof.connectionId && live.jobId === proof.jobId &&
+      JSON.stringify(live.authorizedWriteScope) === JSON.stringify(proof.previous) &&
+      JSON.stringify(request.writeScope) === proof.next && !reconciliationRequired.has(request.childId) &&
+      !unexpectedOutputHolds.has(request.childId);
+  }
+
+  function scopeRefusal(code, error) {
+    return fail(error, { code, delivery: "not-dispatched" });
+  }
+
+  function replacementBusy(id) {
+    return hasUnsettledTurn(id) || interruptingTurns.has(id) || cancellingChildren.has(id) ||
+      compactGapFences.has(id) || followUpReconnects.has(id) || sessionEffortQueuePending(id) ||
+      resumingPriorChildren.has(id) || followUpSteering.has(id) ||
+      ["preparing", "waiting", "attempting"].includes(autoResume.status(id)?.status);
+  }
+
+  async function claimScopeReplacement(request) {
+    const id = request.childId;
+    const refuse = (code, error) => ({ handled: true, receipt: scopeRefusal(code, error) });
+    const proof = request.scopeReplacement;
+    const existing = await transferLedger.readSendIntent(request.parentTaskId, request.intentId);
+    if (existing != null) {
+      const receipt = await replayScopeReplacementIntent({
+        parentTaskId: request.parentTaskId, childId: id, intentId: request.intentId,
+        writeScope: request.writeScope, message: request.message, label: request.label ?? null,
+        alreadyWrappedMessage: true, preloadedIntent: existing,
+      });
+      return { handled: true, receipt: receipt ?? fail("this scope replacement intent is already recorded",
+        { code: "intent-conflict", childId: id, intentId: request.intentId }) };
+    }
+    if (replacementBusy(id) || await pendingWorkspaceRecoveryMessages(id))
+      return refuse("scope_queue_busy", "Scope replacement needs an idle writer with no pending messages.");
+    if (!await replacementPathsSafe(proof.root, request.writeScope).catch(() => false))
+      return refuse("invalid_write_scope", "The replacement paths are unsafe for this checkout.");
+    if (!await store.scopeProofHeadMatches({ childId: id, head: proof.head }) ||
+        !scopeReplacementMatches(request))
+      return refuse("scope_changed", "The proven writer scope changed before admission.");
+    if (replacementBusy(id) || scopeConflict(request, id))
+      return refuse("scope_conflict", "The writer or requested paths are already in use.");
+    const claim = { request };
+    followUpClaims.set(id, claim);
+    if (request.targetMode === "current-branch") {
+      heldReplacementScopes.set(id, {
+        projectRoot: request.projectRoot,
+        targetMode: request.targetMode,
+        scope: structuredClone(request.writeScope),
+        previousScope: structuredClone(proof.previous),
+      });
+    }
+    return { claimed: claim };
+  }
+
   async function admitFollowUp(request) {
     const childId = request.childId;
     if (draining) return { handled: true, receipt: refuseWhileDraining() };
+    if (followUpClaims.get(childId)?.request.scopeReplacement)
+      return { handled: true, receipt: scopeRefusal("scope_busy", "This writer is changing scope.") };
+    if (request.scopeReplacement) return claimScopeReplacement(request).catch(() => ({
+      handled: true, receipt: scopeRefusal("scope_changed", "The writer claim could not be verified."),
+    }));
     if (request.sessionEffortId != null &&
         (childPromptActive(childId) || sendingChildren.has(childId) || followUpClaims.has(childId) ||
          followUpSteering.has(childId) || compactGapFences.has(childId) ||
@@ -11276,6 +11826,70 @@ export function createAcpChildTaskHost(options = {}) {
     return false;
   }
 
+  const councilError = (refusal, code = refusal.code) =>
+    Object.assign(new Error(refusal.error), { code, council: refusal.council });
+
+  async function prepareCouncilWorkspace(request) {
+    const refusal = councilRoutes?.prepareWorkspace
+      ? await councilRoutes.prepareWorkspace(request)
+      : null;
+    if (refusal !== null) throw councilError(refusal);
+  }
+
+  function assertCouncilWorkspace(request) {
+    const refusal = councilRoutes?.assertWorkspace(request) ?? null;
+    if (refusal !== null) throw councilError(refusal);
+  }
+
+  // Current host records for one Council check. Synchronous and without side effects.
+  function councilHostState(request, { queued = false } = {}) {
+    const { parentTaskId, agentConfig } = request, capability = request.autopilotCapability ?? null;
+    const owner = request.actor !== "codex", activeKey = activeTurnByThread.get(parentTaskId) ?? null;
+    // A queued item is dispatched under the current turn's grant, not its original one.
+    const key = queued || request.originTurnId == null ? activeKey : `${parentTaskId}\u0000${request.originTurnId}`;
+    const grant = owner || capability !== null || key === null ? null : turnGrants.get(key) ?? null;
+    let state = "live";
+    if (capability !== null) {
+      try { capability.assertCurrent(); } catch { state = "revoked"; }
+    } else if (owner) state = derivedGrantStillCurrent(request) ? "live" : "revoked";
+    else if (grant === null) state = "lost";
+    else if (grant.revoked === true || grant.superseded === true || key !== activeKey || !currentCouncilPolicy(grant)) state = "revoked";
+    if (state === "live" && request.automaticResumeGuard && !request.automaticResumeGuard()) state = "revoked";
+    const childId = request.childId ?? request.resumeChildId ?? null;
+    return {
+      control: { enabled: readAcpControlState(parentTaskId).enabled,
+        paused: routePauseStatus(request.agentKind, agentConfig?.modelId, agentConfig?.effortId).state !== "unpaused" },
+      authority: { state, source: capability ?? grant ?? (owner ? "owner-direct" : null) },
+      covered: grant === null ? owner || capability !== null : grantedChoice(grant.agentConfigs, request.agentKind,
+        agentConfig?.modelId, agentConfig?.effortId, requestChoice(request)) !== undefined,
+      roles: councilRoles(grant),
+      uncertainDelivery: childId !== null && reconciliationRequired.has(childId),
+    };
+  }
+
+  function councilRoles(grant) {
+    const chosen = grant?.councilPreferences ?? null, selected = councilRoleIntent(chosen);
+    return selected.mode === "unassigned" ? null
+      : { known: Object.keys(chosen.parallelAgents ?? {}), enabled: selected.enabledRoles, main: selected.mainRoles ?? [] };
+  }
+
+  // The grant behind a host action that is not a send. Without a turn it is the active one.
+  function councilAuthority(parentTaskId, originTurnId = null) {
+    const activeKey = activeTurnByThread.get(parentTaskId) ?? null;
+    const key = originTurnId === null ? activeKey : `${parentTaskId}\u0000${originTurnId}`;
+    const grant = key === null ? null : turnGrants.get(key) ?? null;
+    const current = grant !== null && grant.revoked !== true && grant.superseded !== true && key === activeKey && currentCouncilPolicy(grant);
+    return { state: grant === null ? "lost" : current ? "live" : "revoked", source: grant, roles: councilRoles(grant) };
+  }
+
+  function councilTransferRefusal(params, selected, manifest, stage) {
+    const { agentKind, modelId, effortId, targetMode = manifest.targetMode } = manifest.destination ?? {};
+    return councilRoutes.check({ parentTaskId: params.conversationId, originTurnId: params.sourceTurnId, actor: "codex",
+      childId: null, resumeChildId: null, agentKind, targetMode, projectRoot: selected.projectRoot, message: manifest.objective,
+      agentConfig: grantedChoice(selected.agentConfigs, agentKind, modelId, effortId, { targetMode }) ?? { modelId, effortId },
+      transfer: { role: manifest.role }, intentId: `transfer-${stage}/${manifest.sourceChildId}` }, "EP11");
+  }
+
   function codexDispatchAllowed(request) {
     // Final synchronous gate: never contact a provider after an off toggle
     // that landed during pre-dispatch I/O, even if other checks pass.
@@ -11951,6 +12565,11 @@ export function createAcpChildTaskHost(options = {}) {
           /^[0-9a-f]{64}$/.test(runtimeRevision ?? "");
       const baseAdmitted = result?.eligible === true && result?.status === "ready" && runtimeVerified;
       if (baseAdmitted && modelOptions !== null && modelDiscovery !== null && boundCatalogVerified) {
+        if (adapter.kind === "claude-code") {
+          if (result.modelDiscovery.restricted === true) modelDiscovery.restricted = true;
+          const until = claudeLimitedUntil({ modelDiscovery, availableModelCatalog, modelOptions });
+          if (until !== null) modelDiscovery.limitedUntilMs = until;
+        }
         const ready = { eligible: true, status: "ready", expectedVersion, installedVersion,
           modelOptions, modelDiscovery, catalogRevision: boundCatalogRevision ?? catalogRevision(modelOptions), runtimeRevision,
           verifiedRuntimeInputs: runtimeInputs,
@@ -12338,6 +12957,12 @@ export function createAcpChildTaskHost(options = {}) {
   function desktopInventoryEntry(adapter, policyState) {
     const snapshot = desktopInventorySnapshots.get(adapter.kind);
     if (snapshot) {
+      if (Date.now() >= (snapshot.readiness.modelDiscovery?.limitedUntilMs ?? Infinity)) {
+        return inventoryRowForAdapter(adapter, { ...snapshot.readiness, eligible: false,
+          status: "model-discovery-required", reason: "Refresh models to check the limited Claude Code list.",
+          modelOptions: [], availableModelCatalog: [], modelDiscovery: null, catalogRevision: null },
+          snapshot.deadline, policyState);
+      }
       // Pi can publish partial results while its existing provider checks finish.
       // Read those results directly, without starting another readiness probe.
       const latestPi = adapter.kind === "pi" && snapshot.readiness.routeStates?.some(route => route.state === "pending")
@@ -15250,8 +15875,11 @@ export function createAcpChildTaskHost(options = {}) {
         } };
       let result;
       repairStage = "repair-turn";
+      // The repair copies the original request, so it needs its own evaluation.
+      const councilRefusal = councilRoutes === null ? null : await councilRoutes.admit(repair, "EP10");
+      if (councilRefusal !== null) return { ...held(), council: councilRefusal.council };
       try { result = await continueChild(adapter, repair); }
-      finally { finishPrompt(childId); }
+      finally { finishPrompt(childId); councilRoutes?.finish(repair, result); }
       if (result?.ok !== true || repair.workspaceRepairCompleted !== true || result.json?.status !== STATUS_RUNNING) return held();
       repairStage = "readback";
       await check(true);
@@ -17271,7 +17899,8 @@ export function createAcpChildTaskHost(options = {}) {
       const liveScope = liveChildren.get(continuedChild.childId)?.authorizedWriteScope ?? null;
       const wholeScope = hasScopedWorkspace(continuedChild) ? null
         : grantedWholeTargetWriteScope(request.agentConfig, continuedChild.targetMode, request);
-      if (!writerScopeChangeAllowed(liveScope, request.writeScope, wholeScope)) {
+      if (!(request.scopeReplacement ? wholeScope && scopeReplacementMatches(request) :
+          writerScopeChangeAllowed(liveScope, request.writeScope, wholeScope))) {
         return fail("The requested write scope must match the session's proven scope.",
           { code: "scope_changed", delivery: "not-dispatched" });
       }
@@ -18356,8 +18985,15 @@ export function createAcpChildTaskHost(options = {}) {
           ...(targetBinding ? { targetBindingEvidence: ref(targetBinding) } : {}) },
       });
     }
-    if (proposed && patch.settled === true && intent.state === "settled" && !custodyRebindPending) {
-      proposed.live.authorizedWriteScope = structuredClone(request.writeScope);
+    if (proposed && patch.settled === true && intent.state === "settled") {
+      if (!custodyRebindPending) {
+        proposed.live.authorizedWriteScope = structuredClone(request.writeScope);
+        heldReplacementScopes.delete(childId);
+      } else {
+        // Custody rebind failed after the provider observed the replacement:
+        // never leave the retired scope active for ordinary follow-ups.
+        proposed.live.authorizedWriteScope = null;
+      }
     }
     return intent;
   }
@@ -18446,7 +19082,13 @@ export function createAcpChildTaskHost(options = {}) {
         if (settledTerminal) {
           const settledIntent = await persistIntentPhase(request,childId,{settled:true,delivery:"response-observed",receipt});
           const publicationHold = scopePublicationHold(settledIntent);
-          if (publicationHold) return { ...publicationHold, childId, intentId: request.intentId };
+          if (publicationHold) {
+            if (request.scopedFollowUp?.scopeChanged || request.scopeReplacement) {
+              if (request.scopedFollowUp?.live) request.scopedFollowUp.live.authorizedWriteScope = null;
+              await markReconciliationRequired(childId, "follow-up scope custody rebind is unconfirmed");
+            }
+            return { ...publicationHold, childId, intentId: request.intentId };
+          }
           if (settledFailure) await recordRouteHealthSettlement(request, failureClass);
           return receipt;
         }
@@ -18459,7 +19101,13 @@ export function createAcpChildTaskHost(options = {}) {
       }
       const settledIntent = await persistIntentPhase(request,childId,{settled:true,delivery:"response-observed",receipt});
       const publicationHold = scopePublicationHold(settledIntent);
-      if (publicationHold) return { ...publicationHold, childId, intentId: request.intentId };
+      if (publicationHold) {
+        if (request.scopedFollowUp?.scopeChanged || request.scopeReplacement) {
+          if (request.scopedFollowUp?.live) request.scopedFollowUp.live.authorizedWriteScope = null;
+          await markReconciliationRequired(childId, "follow-up scope custody rebind is unconfirmed");
+        }
+        return { ...publicationHold, childId, intentId: request.intentId };
+      }
       await recordRouteHealthSettlement(request);
       return receipt;
     } catch(error) {
@@ -19455,6 +20103,11 @@ export function createAcpChildTaskHost(options = {}) {
       return fail(bound.error, { delivery: "not-dispatched", ...(bound.status == null ? {} : { status: bound.status }) });
     }
     const child = bound.child;
+    if (request.scopeReplacement && (child.target !== request.scopeReplacement.root ||
+        queuedFollowUpBinding(child) !== request.scopeReplacement.binding ||
+        !scopeReplacementMatches(request) || scopeConflict(request, child.childId) ||
+        !await store.scopeProofHeadMatches({ childId: child.childId, head: request.scopeReplacement.head })))
+      return scopeRefusal("scope_changed", "The writer, checkout or scope changed before dispatch.");
     if (request.queuedFollowUpBinding != null && queuedFollowUpBinding(child) !== request.queuedFollowUpBinding)
       return fail("the queued follow-up's live session binding changed; it was not dispatched",
         { delivery: "not-dispatched" });
@@ -19605,6 +20258,7 @@ export function createAcpChildTaskHost(options = {}) {
 
     const freshnessFailure = await prepareRetainedWorkspace(request, child);
     if (freshnessFailure) {
+      if (request.scopeReplacement) return freshnessFailure;
       const repairFailure = await repairRetainedWorkspace(adapter, request, child, freshnessFailure);
       if (repairFailure) return repairFailure;
     }
@@ -19863,7 +20517,8 @@ export function createAcpChildTaskHost(options = {}) {
       if (request.useIntent && request.writeScope != null) {
         const wholeScope = hasScopedWorkspace(child) ? null
           : grantedWholeTargetWriteScope(request.agentConfig, child.targetMode, request);
-        if (!writerScopeChangeAllowed(live.authorizedWriteScope, request.writeScope, wholeScope)) {
+        if (!(request.scopeReplacement ? wholeScope && scopeReplacementMatches(request) :
+            writerScopeChangeAllowed(live.authorizedWriteScope, request.writeScope, wholeScope))) {
           await recordFailedActivity(child.childId, messageId);
           return fail("The requested write scope must match the session's proven scope.",
             { childId: child.childId, messageId, code: "scope_changed", delivery: "not-dispatched" });
@@ -19955,7 +20610,21 @@ export function createAcpChildTaskHost(options = {}) {
         return fail("the queued follow-up's authorization is no longer current; it was not dispatched",
           { code: "follow_up_authority_revoked", delivery: "not-dispatched" });
       }
+      if (councilRoutes !== null) {
+        const councilHold = await councilRoutes.prepareContact(request);
+        if (councilHold !== null) {
+          noteCouncilNoContact(request, request.dispatchState.attempted);
+          return await refusePrecontact(councilHold);
+        }
+      }
       if (request.workspaceRepairContact) await request.workspaceRepairContact();
+      // An effort change can reach the provider before the prompt does.
+      const councilRefusal = councilRoutes?.assertContact(request,
+        { configures: request.sessionEffortId != null || live.sessionEffortOverride != null }) ?? null;
+      if (councilRefusal !== null) {
+        noteCouncilNoContact(request, request.dispatchState.attempted);
+        return await refusePrecontact(councilRefusal);
+      }
       if (request.inheritedResumeEffort) {
         if (!sessionEffortAuthorized(request, child)) return await refusePrecontact(sessionEffortGrantFailure());
       } else if (request.sessionEffortId != null || live.sessionEffortOverride != null) {
@@ -20018,6 +20687,7 @@ export function createAcpChildTaskHost(options = {}) {
       // The adapter has been invoked, but its ACP transport write/receipt is
       // not proven. Observe its rejection even if the activity write fails.
       Promise.resolve(operation).catch(() => {});
+      councilRoutes?.promptStarted(request, operation);
       if (request.acceptedCompletion) {
         return await acknowledgeAcceptedPrompt(request, child.childId, messageId, operation, {
           continued: true, ...(child.label == null ? {} : { label: child.label }),
@@ -20503,6 +21173,7 @@ export function createAcpChildTaskHost(options = {}) {
       const prefix = Buffer.byteLength(context + request.message) <= 64 * 1024 ? context : compact;
       request.message = prefix + request.message;
     }
+    councilRoutes?.framed(request);
 
     if (request.useIntent || initialRole !== undefined) {
       const limit = serializedPromptExceeds(request.message);
@@ -20919,6 +21590,8 @@ export function createAcpChildTaskHost(options = {}) {
               reusedHandoff.retainedStateDigest = current.lock.sameChildResume.retainedStateDigest;
             }
           }
+          await prepareCouncilWorkspace(request);
+          assertCouncilWorkspace(request);
           isolatedCopy = await reuseRecordedIsolatedWorktree({
             rootDir: reusedHandoff.cloneRoot,
             childId,
@@ -20984,6 +21657,8 @@ export function createAcpChildTaskHost(options = {}) {
           const sourceInfo = request.migratedReopenSource;
           const branch = `acp/child/${childId}`;
           const cloneParent = cloneRoot(sourceInfo.sourcePath);
+          await prepareCouncilWorkspace(request);
+          assertCouncilWorkspace(request);
           isolatedCopy = await createIsolatedWorktree({
             rootDir: cloneParent,
             childId,
@@ -21069,6 +21744,8 @@ export function createAcpChildTaskHost(options = {}) {
           recordStartupPhase(rootDir, childId, "isolated-worktree-migrated-reopen");
         } else if (request.projectFolder != null && typeof request.projectFolder === "object") {
           const branch = `acp/child/${childId}`;
+          await prepareCouncilWorkspace(request);
+          assertCouncilWorkspace(request);
           isolatedCopy = await createScopedIsolatedWorktree({ rootDir: cloneRoot(proof.checkoutPath), childId,
             sourcePath: proof.checkoutPath, baseHead: proof.headCommit, branch,
             projectFolder: request.projectFolder });
@@ -21110,6 +21787,8 @@ export function createAcpChildTaskHost(options = {}) {
         } else {
           const branch = `acp/child/${childId}`;
           if (request.freshReopenSource) await assertFreshReopenSource(request);
+          await prepareCouncilWorkspace(request);
+          assertCouncilWorkspace(request);
           isolatedCopy = await createIsolatedWorktree({ rootDir: cloneRoot(proof.checkoutPath), childId,
             sourcePath: proof.checkoutPath, baseHead: proof.headCommit, branch,
             ...(request.freshReopenSource ? { expectedWorktreesIdentity: proof.expectedWorktreesIdentity,
@@ -21852,6 +22531,19 @@ export function createAcpChildTaskHost(options = {}) {
           if (!await startupStillAuthorized())
             throw Object.assign(new Error("authorization retired before adapter invocation"), { code: "ACP_STARTUP_RETIRED" });
           invokeCheckedSync();
+          if (councilRoutes !== null) {
+            const councilHold = await councilRoutes.prepareContact(request);
+            if (councilHold !== null) {
+              noteCouncilNoContact(request, sessionCreationInvoked);
+              throw councilError(councilHold, "ACP_STARTUP_RETIRED");
+            }
+          }
+          // A fallback: settling the first attempt may have retracted the marker written for it. Restore it
+          // and pin it, so no late retraction for that attempt can remove the next attempt's replay hold.
+          if (sendIntentRetractionBound && sessionCreationInvoked && request.sendIntent?.contactPossible === true) {
+            await transferLedger.updateSendIntent(request.parentTaskId, request.intentId,
+              { contactPossible: true, contactPinned: true, requireCurrentDispatcher: true });
+          }
           if (isResume && request.resumeContactMarked !== true) {
             if (reusedHandoff?.sameChildRecovery) {
               const retained = request.resumePrior;
@@ -21888,6 +22580,11 @@ export function createAcpChildTaskHost(options = {}) {
           }
           const invokeChecked = () => {
             invokeCheckedSync();
+            const councilRefusal = councilRoutes?.assertContact(request) ?? null;
+            if (councilRefusal !== null) {
+              noteCouncilNoContact(request, sessionCreationInvoked);
+              throw councilError(councilRefusal, "ACP_STARTUP_RETIRED");
+            }
             writerSessionAttempted ||= isolatedCopy !== null;
             request.dispatchState.attempted = true;
             sessionCreationInvoked = true;
@@ -21920,8 +22617,10 @@ export function createAcpChildTaskHost(options = {}) {
             const notEffective = error?.code === "CAPABILITY_DENIED" ||
               /capability is not effective/i.test(error?.message ?? "");
             if (isResume && sessionMethod === "resumeSession" && notEffective &&
-                typeof adapter.loadSession === "function")
+                typeof adapter.loadSession === "function") {
+              councilRoutes?.fallback(request, error);
               return invokeSession(adapter.loadSession.bind(adapter));
+            }
             throw error;
           }
         };
@@ -21981,6 +22680,7 @@ export function createAcpChildTaskHost(options = {}) {
         try { adapterProfile?.finish(); } catch {}
         stopSessionCreation();
       }
+      councilRoutes?.sessionOpened(request);
       recordStartupPhase(rootDir, childId, request.resumeChildId !== null ? "session-resume" : "session-create");
       // The adapter publishes the child's own artifact home. The host reads
       // that home during the turn to publish an in-progress measurement; an
@@ -22742,6 +23442,12 @@ export function createAcpChildTaskHost(options = {}) {
         return await settleInterruptedStart(adapter, request, childId, session,
           "authorization changed during output setup; no prompt was sent", true);
       }
+      const councilRefusal = councilRoutes?.previewPrompt(request) ?? null;
+      if (councilRefusal !== null) {
+        await flushOutput(childId);
+        const stopped = await settleInterruptedStart(adapter, request, childId, session, councilRefusal.error, true);
+        return { ...stopped, ...councilRefusal };
+      }
       // No await between the final authorization check and provider invocation.
       startingChildren.delete(childId);
       if (compactGapFences.get(childId)?.request === request) {
@@ -22807,6 +23513,7 @@ export function createAcpChildTaskHost(options = {}) {
       // and publish the measurement it holds so far.
       startLiveUsageSampling(childId, adapter);
       Promise.resolve(operation).catch(() => {});
+      councilRoutes?.promptStarted(request, operation);
       if (request.useIntent) {
         const acknowledged = await acknowledgeInvokedPrompt(request, childId, created.messageId, operation, {
           continued: false, label: childLabel,
@@ -22982,7 +23689,7 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function sendInternal(params, actor, { attemptId = null, followUpAdmission = null, resumeCompact = null,
-    linkedReplacementSourceHeld = false, ownerFollowUpWriteScope = null } = {}) {
+    linkedReplacementSourceHeld = false, ownerFollowUpWriteScope = null, scopeReplacement = null } = {}) {
     if (draining) return refuseWhileDraining();
     const directBranchConfirmed = actor === "user" && params?.acknowledgedDirectBranch !== true
       ? await ownerDirectBranchConfirmation(params) : false;
@@ -22992,6 +23699,7 @@ export function createAcpChildTaskHost(options = {}) {
         validated.code ? { code: validated.code, delivery: validated.delivery ?? "not-dispatched" } : undefined);
     }
     const request = validated.request;
+    if (scopeReplacement) request.scopeReplacement = scopeReplacement;
     if (ownerFollowUpWriteScope != null) inheritWriterScope(request, ownerFollowUpWriteScope);
     if (resumeCompact !== null) {
       const source = resumeCompact.request;
@@ -22999,6 +23707,7 @@ export function createAcpChildTaskHost(options = {}) {
         return fail("the resume /compact lost its session claim", { code: "compact_handoff_lost", delivery: "not-dispatched" });
       request.resumeCompactClaim = resumeCompact;
       request.resumeCompactSource = source;
+      councilRoutes?.nestedCompaction?.(request, source);
       request.directBranchProof = source.directBranchProof;
       request.grantProjectRoot = source.grantProjectRoot;
     }
@@ -23064,6 +23773,11 @@ export function createAcpChildTaskHost(options = {}) {
     request.routeChildRef = null;
     if (request.childId !== null && request.completion == null)
       request.completion = defaultFollowUpCompletion;
+    // Every actor's send is evaluated here, before a queue entry, lane or child exists.
+    if (councilRoutes !== null && !request.replayOnly) {
+      const councilRefusal = await councilRoutes.admit(request);
+      if (councilRefusal !== null) return councilRefusal;
+    }
     // Arrival order is reserved before admission. A later message that reaches
     // the store lock before an earlier one still queues in this order.
     if (request.childId !== null && !request.replayOnly) {
@@ -23097,6 +23811,9 @@ export function createAcpChildTaskHost(options = {}) {
           if (request.completion === "accepted") await retainFollowUpTurn(request);
           return await sendAdmitted(request);
         } catch (error) {
+          if (request.scopeReplacement && request.dispatchState?.attempted) {
+            await markReconciliationRequired(request.childId, "scope replacement delivery is uncertain");
+          }
           return fail("the follow-up could not retain its authority: " + errorMessage(error),
             { childId: request.childId, delivery: request.dispatchState?.attempted ? "uncertain" : "not-dispatched" });
         }
@@ -23104,6 +23821,11 @@ export function createAcpChildTaskHost(options = {}) {
           if (!request.dispatchAckOwned) releaseFollowUpTurn(request);
           if (followUpClaims.get(request.childId) === admission.claimed)
             followUpClaims.delete(request.childId);
+          if (request.scopeReplacement && request.targetMode === "current-branch" &&
+              !request.dispatchState?.attempted && !reconciliationRequired.has(request.childId) &&
+              !unexpectedOutputHolds.has(request.childId)) {
+            heldReplacementScopes.delete(request.childId);
+          }
           scheduleFollowUpDrain(request.childId);
         }
       }
@@ -24503,6 +25225,10 @@ export function createAcpChildTaskHost(options = {}) {
     recordRouteTiming(rootDir, "send", "admission", Date.now() - admissionStartedAt,
       routeTimingContext(request, request.childId));
     try {
+    if (councilRoutes !== null) {
+      const councilRefusal = await councilRoutes.admit(request);
+      if (councilRefusal !== null) { sendResult = councilRefusal; return sendResult; }
+    }
     if (request.childId !== null) {
       if (draining) { sendResult = refuseWhileDraining(); return sendResult; }
       if (sendingChildren.has(request.childId) &&
@@ -24586,6 +25312,8 @@ export function createAcpChildTaskHost(options = {}) {
     }
     return sendResult;
     } finally {
+      councilRoutes?.finish(request, sendResult, { noContact: dispatchState.provenNoContact === true });
+      if (councilRoutes !== null) await councilRoutes.submitted(request, sendResult);
       if (request.sendIntent && !request.dispatchAckOwned) {
         // One fenced settlement step, shared with the focused two-host tests.
         // It mirrors another dispatcher's settled receipt, never writes under a
@@ -26586,6 +27314,33 @@ export function createAcpChildTaskHost(options = {}) {
   async function codexSend(params, nativeOrigin = null, autopilot = null) {
     const call = codexCallIdentity(params);
     if (call.error != null) return fail(call.error);
+    const replaceScope = Object.hasOwn(params, "replaceWriteScope");
+    let scopeReplacement = null;
+    if (replaceScope && (nativeOrigin?.tool !== "acp_send_child_task" || autopilot ||
+        !trimmed(params.childId) || params.reopenChildId != null || params.resumeChildId != null ||
+        params.recoveryFirst || params.refreshWorkspace || params.sessionEffortId != null ||
+        params.inputs != null || !validWriteIntent(params.intentId) || params.writeScope == null ||
+        !trimmed(params.message) || SLASH_COMMAND_PATTERN.test(params.message.trim()) ||
+        (params.completion ?? "settled") !== "settled"))
+      return scopeRefusal("invalid_write_scope",
+        "Replace scope only on a live child with a new intent, a task message and settled completion.");
+    if (replaceScope) {
+      let replacementNextScope;
+      try { replacementNextScope = normalizeWriteScope(params.writeScope); }
+      catch { return scopeRefusal("invalid_write_scope", "Supply a valid replacement write scope."); }
+      const replayed = await replayScopeReplacementIntent({
+        parentTaskId: params.conversationId,
+        childId: params.childId,
+        intentId: params.intentId,
+        writeScope: replacementNextScope,
+        message: params.message,
+        label: params.label ?? null,
+        agentKind: trimmed(params.agentKind),
+        modelId: trimmed(params.modelId),
+        effortId: trimmed(params.effortId),
+      });
+      if (replayed !== null) return replayed;
+    }
     if (params?.sessionEffortId !== undefined && (normalizeSessionEffort(params.sessionEffortId) === undefined ||
         (params.childId == null && params.resumeChildId == null &&
           (trimmed(params.modelId) === null || trimmed(params.effortId) === null)) ||
@@ -26599,11 +27354,15 @@ export function createAcpChildTaskHost(options = {}) {
         { code: "unattested_source", delivery: "not-dispatched" });
     }
     if (!autopilot && nativeOrigin?.tool === "acp_send_child_task" && params?.childId != null) {
+      if (replaceScope && (replacementBusy(params.childId) || followUpAdmissions.has(params.childId)))
+        return scopeRefusal("scope_busy", "Scope replacement cannot queue behind another turn.");
       await awaitGrantCommitSettlement(params);
       let retainedChild = null;
       try { retainedChild = (await store.read({ childId: params.childId })).child; } catch {}
       const currentCovers = retainedChild != null && currentGrantCoversChild(params, retainedChild);
       if (!currentCovers) {
+        if (replaceScope) return scopeRefusal("scope_changed",
+          "A retained prompt grant cannot reassign a writer. Grant this exact current choice first.");
         let retained;
         try { retained = await bindPromptFork(params, nativeOrigin); }
         catch {
@@ -26657,6 +27416,8 @@ export function createAcpChildTaskHost(options = {}) {
     const followUpAdmission = reserveFollowUpAdmission(trimmed(params?.childId));
     let linkedReplacementSourceRelease = null;
     try {
+      if (replaceScope && (followUpAdmission.previous || replacementBusy(params.childId)))
+        return scopeRefusal("scope_busy", "Scope replacement cannot queue behind another turn.");
       const stopGrantRead = routeStage(rootDir, "send", "grant-read");
       let selected;
       try { selected = autopilot ? { agentKinds: new Set([autopilot.config.kind]),
@@ -26852,6 +27613,10 @@ export function createAcpChildTaskHost(options = {}) {
       const promptFreeResume = isResume && typeof params?.message === "string" &&
         params.message.trim().length === 0;
       const projectlessWriter = targetMode === "isolated-worktree" && selected.projectRoot === null && nativeOrigin?.checkout === null;
+      if (replaceScope && (!linkedChild || linkedChild.targetMode !== targetMode ||
+          !["current-branch", "isolated-worktree"].includes(targetMode) || projectlessWriter ||
+          hasScopedWorkspace(linkedChild) || !grantedWholeTargetWriteScope(candidates[0], targetMode, params)))
+        return scopeRefusal("scope_changed", "Scope replacement needs a current whole-target writer grant.");
       if (["isolated-worktree", "current-branch"].includes(targetMode)) {
         if (candidates[0].targetMode !== targetMode || candidates[0].assignedWorkspace == null && !projectlessWriter &&
             (selected.projectRoot === null || nativeOrigin.checkout?.checkoutRoot !== selected.projectRoot))
@@ -26899,7 +27664,36 @@ export function createAcpChildTaskHost(options = {}) {
                 { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched", childId: linkedChild.childId,
                   intentId: typeof params.intentId === "string" ? params.intentId : null });
             }
-            if (!writerScopeChangeAllowed(retainedScope, suppliedScope,
+            if (replaceScope) {
+              let previous;
+              try { previous = normalizeWriteScope(params.replaceWriteScope); }
+              catch { return scopeRefusal("invalid_write_scope", "Supply the exact previous scope to retire."); }
+              const id = linkedChild.childId;
+              const live = liveChildren.get(id);
+              if (!live || linkedChild.status !== STATUS_RUNNING || !retainedScope ||
+                  JSON.stringify(previous) !== JSON.stringify(retainedScope) ||
+                  scopesOverlap(previous, suppliedScope) || followUpLiveIdleProblem(linkedChild))
+                return scopeRefusal("scope_changed", "Retire the exact live scope and supply disjoint new paths.");
+              const op = await store.readContract({ childId: id, kind: "dispatch-operation" }).catch(() => null);
+              const output = writerJournalObservations.get(id);
+              if (op?.state !== "settled" || op.delivery !== "response-observed" || !output ||
+                  hasUnresolvedWriterReleaseEvidence(linkedChild) || linkedChild.durableOutput?.pendingCharacter ||
+                  outputSinks.has(id) || output.promptMessageId !== op.promptMessageId ||
+                  output.pendingWrites !== 0 || output.acceptedThrough !== output.flushedThrough ||
+                  !(output.classified || output.cleanPartial))
+                return scopeRefusal("scope_delivery_unsettled", "The previous writer delivery has not settled.");
+              if (latestSubmittedPrompt(linkedChild)?.messageId !== op.promptMessageId)
+                return scopeRefusal("scope_prompt_changed", "The previous scope is not bound to the latest prompt.");
+              const proof = await replacementWriterScopeProof(linkedChild, trustedHostSelection != null)
+                .catch(() => null);
+              if (!proof?.head || JSON.stringify(proof.scope) !== JSON.stringify(previous))
+                return scopeRefusal("scope_changed", "The previous scope or checkout could not be proven.");
+              scopeReplacement = { previous, next: JSON.stringify(suppliedScope), live,
+                sessionId: live.sessionId, connectionId: live.connectionId, jobId: live.jobId,
+                root: linkedChild.target, head: proof.head, binding: queuedFollowUpBinding(linkedChild) };
+              params = { ...params, completion: "settled",
+                message: replacementScopeMessage(suppliedScope, params.message) };
+            } else if (!writerScopeChangeAllowed(retainedScope, suppliedScope,
                 isResume || isReopen || hasScopedWorkspace(linkedChild) ? null : wholeTargetScope)) {
               return fail("The requested write scope must match the session's proven scope.",
                 { code: "scope_changed", delivery: "not-dispatched" });
@@ -26929,6 +27723,21 @@ export function createAcpChildTaskHost(options = {}) {
       let readOnlyBranchPin = null;
       const existingIntent = params.intentId && transferLedger ?
         await transferLedger.readSendIntent(params.conversationId, params.intentId) : null;
+      if (replaceScope && existingIntent) {
+        const replayed = await replayScopeReplacementIntent({
+          parentTaskId: params.conversationId,
+          childId: params.childId,
+          intentId: params.intentId,
+          writeScope: params.writeScope,
+          message: params.message,
+          label: params.label ?? null,
+          alreadyWrappedMessage: scopeReplacement !== null,
+          preloadedIntent: existingIntent,
+        });
+        if (replayed !== null) return replayed;
+      }
+      if (replaceScope && (!scopeReplacement || existingIntent))
+        return scopeRefusal("scope_stale", "Scope replacement needs a fresh, unused intent.");
       {
         const rawReadOnlyBranch = params?.readOnlyBranch ?? params?.read_only_branch ?? null;
         if (rawReadOnlyBranch !== null && rawReadOnlyBranch !== undefined) {
@@ -27136,7 +27945,7 @@ export function createAcpChildTaskHost(options = {}) {
       pending.modelId = safeRequestedTuple(candidates[0]?.modelId);
       pending.effortId = safeRequestedTuple(candidates[0]?.effortId);
       pendingPhase("host-admission");
-      const result = await sendInternal(requestParams, "codex", { attemptId: pending.attemptId, followUpAdmission,
+      const result = await sendInternal(requestParams, "codex", { attemptId: pending.attemptId, followUpAdmission, scopeReplacement,
         linkedReplacementSourceHeld: replacementAdmission != null });
       if (replacementAdmission && result?.ok === true && result.json && typeof result.json === "object") {
         return { ...result, json: { ...result.json, linkedReplacement: true,
@@ -27380,6 +28189,8 @@ export function createAcpChildTaskHost(options = {}) {
         ...(transferWriteScope ? { writeScope: transferWriteScope } : {}),
       } : {}),
       executionAuthorized: false, automaticReplay: false };
+    const councilRefusal = councilRoutes === null ? null : await councilTransferRefusal(params, selected, manifest, "prepare");
+    if (councilRefusal !== null) return councilRefusal;
     try {
       const receipt = await transferLedger.prepare({ key: idempotencyKey, manifest, requestDigest,
         sourceHead: source.historyHead,
@@ -27589,6 +28400,8 @@ export function createAcpChildTaskHost(options = {}) {
     const compact = `[Linked checkpoint replacement for ${manifest.checkpoint.sourceChildId}; digest ${manifest.checkpoint.digest}; history head ${manifest.checkpoint.historyHead?.seq ?? "unknown"}. This is not protocol resume. Do not replay previous operations. The current prompt must specify the next work.]\n`;
     if (Buffer.byteLength(bootstrap + councilRoleBriefInstruction(manifest.role, null, roleBrief.relativePath) + briefing + compact) > 64 * 1024)
       return fail('transfer role brief and task exceed the 64 KiB prompt envelope; no provider call was made');
+    const councilRefusal = councilRoutes === null ? null : await councilTransferRefusal(params, selected, manifest, "dispatch");
+    if (councilRefusal !== null) return councilRefusal;
     let reservation;
     try { reservation = await transferLedger.reserveDispatch(id,
       async () => (await store.read({ childId: manifest.sourceChildId })).child); }
@@ -32290,6 +33103,7 @@ export function createAcpChildTaskHost(options = {}) {
     pruneTerminalSessionHome,
     registerAgentAdapter,
     hasAgentAdapter: (kind) => adapters.has(kind),
+    ...(councilRoutes === null ? {} : { councilControls: councilRoutes.controls }),
     agentRetryStatus: (kind) => pausedRefreshStatus(kind),
     updateAgentCandidate,
     registerCheckoutWriterProver,

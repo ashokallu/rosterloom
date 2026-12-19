@@ -1190,7 +1190,7 @@ function notificationDispatchAsset(source) {
 const ACTIVE_LOCATION_GETTER = "get location(){return this.active.history.entries[this.active.history.index]}";
 // publish(next) installs the new active tab before notifying listeners.
 const ACTIVE_HISTORY_PUBLISH =
-  /publish\(([A-Za-z_$][\w$]*)\)\{this\.previous=this\.active,this\.active=\1,(?=this\.listeners\.forEach\()/g;
+  /publish\(([A-Za-z_$][\w$]*)\)\{this\.previous=this\.active,this\.active=\1,(?=this\.listeners\.(?:forEach|emit)\()/g;
 const ACTIVE_ROUTE_MARKER = `globalThis.${ACTIVE_PATH_GLOBAL}=()=>`;
 
 function activeRouteAsset(source) {

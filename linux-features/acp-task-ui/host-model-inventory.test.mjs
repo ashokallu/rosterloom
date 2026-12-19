@@ -560,3 +560,48 @@ test("model refresh caps hung post-discovery readiness checks", async () => {
   assert.match(third.error, /readiness checks remain busy/i);
   assert.equal(checks, 2);
 });
+
+test("Claude limited discovery expires across inventory caches and rejects legacy unmarked fallback", async () => {
+  const kind = "claude-code";
+  const adapter = deadlineAdapter(kind);
+  const proof = await adapter.readinessCheck();
+  const models = ["default", "opus", "sonnet", "haiku", "claude-fable-5-1"]
+    .map(id => ({ ...proof.modelOptions[0], id, label: id }));
+  let checks = 0;
+  let saved;
+  const readinessCache = {
+    read: async () => saved,
+    save: async (_, entry) => {
+      saved = structuredClone({ ...entry, readinessObservedAt: new Date().toISOString() });
+      return true;
+    },
+  };
+  function host() {
+    const service = inventoryService({ readinessCache, desktopInventory: true });
+    service.registerAgentAdapter({ ...adapter, inventoryRuntimeRevision: proof.runtimeRevision,
+      readinessCheck: async () => {
+        checks++;
+        return checks === 1 ? { ...proof, modelOptions: models } :
+          { eligible: false, status: "model-discovery-required", runtimeIdentityVerified: true,
+            confinementVerified: true, runtimeRevision: proof.runtimeRevision };
+      } });
+    return async options => (await service.eligibleAgents(options)).json.agents[0];
+  }
+  const read = host();
+  const first = await read();
+  const until = Date.parse(proof.modelDiscovery.observedAt) + 5 * 60_000;
+  assert.equal(first.modelDiscovery.limitedUntilMs, until);
+  assert.equal((await read({ preferCached: true })).eligible, true);
+  assert.equal((await host()()).eligible, true);
+  assert.equal(checks, 1);
+  delete saved.readiness.modelDiscovery.limitedUntilMs;
+  assert.equal((await host()()).eligible, false);
+  assert.equal(checks, 2);
+  const originalNow = Date.now;
+  try {
+    Date.now = () => until;
+    assert.equal((await read({ snapshotOnly: true })).status, "model-discovery-required");
+    assert.equal((await read({ preferCached: true })).eligible, false);
+    assert.equal(checks, 3);
+  } finally { Date.now = originalNow; }
+});

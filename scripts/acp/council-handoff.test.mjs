@@ -35,7 +35,7 @@ const roles = Object.fromEntries(ROLE_NAMES.map((role) => [role, {
       ? { agent: "codex-acp", model: "gpt-6-astra", "reasoning-effort": "medium" }
       : { agent: "pi", model: "test-model", "reasoning-effort": "high" }],
 }]));
-fs.writeFileSync(path.join(projectRoot, ".codex-council", "config.jsonc"), JSON.stringify({ version: 2, roles }, null, 2));
+fs.writeFileSync(path.join(projectRoot, ".codex-council", "config", "config.jsonc"), JSON.stringify({ version: 2, roles }, null, 2));
 const loaded = loadCouncilDirectory(projectRoot);
 if (!loaded.ok) throw new Error(loaded.errors.join("\n"));
 after(() => fs.rmSync(projectRoot, { recursive: true, force: true }));

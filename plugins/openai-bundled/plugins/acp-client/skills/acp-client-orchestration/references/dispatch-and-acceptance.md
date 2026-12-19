@@ -15,6 +15,9 @@ and acknowledgment in Main's chat.
 
 ## Run Independent Work Concurrently
 
+Before starting a council child, bind `council_role`, `phase_id` and
+`source_revision` together. Verify the source commit before dispatch.
+
 Run independent ready sessions together only for distinct questions/deliverables
 with a clear integration point, within budget/ceilings. Writers need disjoint
 ownership and admitted isolation. Use the host's supported steering or queueing
@@ -148,6 +151,21 @@ Review grants no effects. When separately authorized, commit only reviewed
 artifact through its responsible admitted writer or expressly authorized mechanical Main action;
 changed bytes need review. Fallback review is not independent ACP approval.
 
+### When a runtime changes
+
+Pause affected launches and reconcile each outstanding send. For a runtime
+refusal before dispatch, use `acp_refresh_agent_models` once for that agent
+kind when available. A successful refresh only confirms discovery. Match the
+exact model, effort, access and target in `selections`. Require that row's
+`offered` and `grantMatches` to be true. For Trusted full host also require
+`trustedHostRouteReady: true`. If readiness is missing or false, report the
+blocked choice and the host's next action. Do not retry the batch.
+
+Recheck the current grant and retry only confirmed undelivered assignments
+with unchanged authority. A compatible update for new launches does not
+rebind an existing provider session. Check continuity separately before a
+follow-up. Reconcile uncertain delivery before sending anything again.
+
 ### After An Interruption
 
 Reconcile from saved send receipts and the suspended-resumable ledger first.
@@ -202,6 +220,17 @@ reconciliation obligation exists. Acceptance requires a settled owner, complete
 scope-bound inventory and exact review/check evidence for the accepted version.
 To request that inventory, include both `child_id` and the exact send's
 `intent_id`; a prompt-message ID alone does not bind its baseline.
+
+Ordinary follow-ups keep the writer's existing scope. When the owner assigns
+a different folder, first verify that the live writer is idle, the last
+delivery and writes have settled, and the new assignment fits the grant.
+If `acp_send_child_task` exposes `replace_write_scope`, use the same
+`child_id`, a fresh `intent_id`, a message and `completion: settled`.
+Pass the exact old scope as `replace_write_scope` and the disjoint new
+scope as `write_scope`, including any exclusions. Never combine the two
+sets of paths. Keep refresh, resume and queued work separate. If refused,
+reconcile the current scope and any outstanding work before trying again.
+Verify the new scope and delivery before counting the reassignment.
 
 For a follow-up result, read with `child_id`, `complete:true`, and the accepted
 receipt's `messageId` as `prompt_message_id`. With `child_id` and `complete:true`,

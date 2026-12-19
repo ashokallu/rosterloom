@@ -766,7 +766,7 @@ test('an isolated Vibe session uses its recorded worktree and approves only this
     const launch = f.state.peers.at(-1).options;
     assert.equal(launch.target, target);
     assert.deepEqual(launch.worktree, worktree);
-    assert.deepEqual(launch.selection, selected);
+    assert.deepEqual(launch.selection, { ...selected, toolNetworkDisabled: false });
     assert.equal(launch.diagnostics, diagnostics);
     f.state.requestPermission = true;
     const result = await adapter.sendMessage({ childId: 'child-1', sessionId: child.sessionId,

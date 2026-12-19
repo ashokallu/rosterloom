@@ -120,7 +120,7 @@ module.exports = [
     order: 20_145,
     ciPolicy: "optional",
     // The current webview duplicates the app-action module in two chunks.
-    assetNeedles: ["App actions are unavailable in this host", "runInPrimaryWindow("],
+    assetNeedles: ["appServices.appActions", "runInPrimaryWindow("],
     assetMatch: matchesLinuxComputerUseDesktopContextContract,
     allowMultipleAssets: true,
     missingDescription: "current primary-window app-action contract",

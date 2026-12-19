@@ -24,6 +24,7 @@ const required = [...new Set(["SKILL.md", "references/council-setup.md", "refere
   "references/authority-and-targets.md", "references/dispatch-and-acceptance.md",
   "scripts/council-config.mjs", "scripts/council-migrate-layout.mjs",
   "scripts/council-round.mjs", "scripts/council-handoff.mjs",
+  "scripts/council-adapters.mjs", "scripts/council-obligations.mjs", "scripts/council-judgment.mjs",
   "scripts/council-continuity.mjs", "scripts/council-demand.mjs", "scripts/workspace-progress.mjs", "briefs/orchestrator.md",
   "briefs/README.md", "briefs/ACP-INSTALL.md", "briefs/local.jsonc.example", "briefs/principles.md", "briefs/references/paired-role-workflow.md",
   "briefs/references/authority-and-targets.md", "briefs/references/parallel-dispatch.md",

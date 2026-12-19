@@ -11,7 +11,7 @@
 // back to the confined launcher, and a confined launch never becomes a host one.
 
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
-import { isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
+import { claudeLimitedUntil, isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -394,6 +394,7 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     const proof = await verifyRuntime(context);
     if (cachedCatalog !== null && cachedCatalog.runtimeRevision === proof?.runtimeRevision &&
         cachedCatalog.observedCliVersion === proof?.cliVersion &&
+        Date.now() < (claudeLimitedUntil(cachedCatalog) ?? Infinity) &&
         Date.now() - Date.parse(cachedCatalog.modelDiscovery.observedAt) <= MODEL_CATALOG_TTL_MS) {
       return { ...proof, ...cachedCatalog };
     }
@@ -401,6 +402,10 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
   }
 
   async function discoverModelOptions() {
+    return discoverCatalog(true);
+  }
+
+  async function discoverCatalog(mayRetry) {
     if (shuttingDown) return { refreshed: false, reason: "Claude ACP adapter is shutting down" };
     const runtime = await verifyRuntime({ fresh: true });
     if (!exactVersionProof(runtime)) return { refreshed: false, reason: failureReason(runtime) };
@@ -422,6 +427,10 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
       observedCliVersion: runtime.cliVersion,
       runtimeRevision: catalog.runtimeRevision,
       catalogRevision: createHash("sha256").update(JSON.stringify(modelOptions)).digest("hex") };
+    // Keep the first verified result on retry failure, without suppressing
+    // probe errors. currentProof still enforces its original expiry and identity.
+    // A successful fresh confined session replaces the whole list.
+    if (mayRetry && claudeLimitedUntil(cachedCatalog) !== null) return discoverCatalog(false);
     return { refreshed: true };
   }
 

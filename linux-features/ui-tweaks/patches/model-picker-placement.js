@@ -290,7 +290,10 @@ const SHARED_OWNER_PREFIX =
   `align:${MEMBER_EXPR},(?:sideOffset:${MEMBER_EXPR},)?` +
   `contentClassName:${MEMBER_EXPR},contentRef:${MEMBER_EXPR},` +
   `portalContainer:${MEMBER_EXPR},contentStyle:${MEMBER_EXPR},disabled:${MEMBER_EXPR},` +
-  `open:${MEMBER_EXPR},triggerButton:${MEMBER_EXPR},onCloseAutoFocus:${MEMBER_EXPR},` +
+  `open:${MEMBER_EXPR},` +
+  // Official 26.1215 forwards capture handlers before triggerButton.
+  `(?:onContentKeyDownCapture:${MEMBER_EXPR},)?(?:onContentPointerDownCapture:${MEMBER_EXPR},)?` +
+  `triggerButton:${MEMBER_EXPR},onCloseAutoFocus:${MEMBER_EXPR},` +
   `onEscapeKeyDown:${MEMBER_EXPR},onInteractOutside:${MEMBER_EXPR},` +
   `onOpenChange:${MEMBER_EXPR},`;
 const SHARED_OWNER_SUFFIX = "children:";

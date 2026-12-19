@@ -1285,6 +1285,26 @@ function acpTaskUiFactory() {
     status.style.margin = "0 0 1rem";
     dlg.appendChild(status);
 
+    // Phase 5B Council activity availability band: the explicitly opened
+    // panel shows enabled availability separately from duties, assignments
+    // and usage (B02). Read-only projection only; opening the panel never
+    // dispatches work (B11).
+    var councilHost = globalThis.__codexLinuxAcpCouncilActivityView || null;
+    if (councilHost && typeof councilHost.mountPanelAvailability === "function") {
+      var councilBandRoot = makeEl("div", { "data-acp-council-activity-band": "" }, null);
+      dlg.appendChild(councilBandRoot);
+      var councilBand = councilHost.mountPanelAvailability(councilBandRoot, {
+        conversationId: taskKey,
+        host: globalThis.__codexLinuxAcpTaskUiBridge || null,
+        doc: document
+      });
+      if (councilBand && typeof councilBand.release === "function") {
+        dlg.addEventListener("close", function () {
+          try { councilBand.release(); } catch (err) { }
+        }, { once: true });
+      }
+    }
+
     var optics = makeEl("section", { "aria-label": "ACP client calls" }, null);
     optics.style.border = "1px solid color-mix(in srgb,CanvasText 20%,transparent)";
     optics.style.borderRadius = "8px";

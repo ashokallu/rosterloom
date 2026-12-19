@@ -29,11 +29,11 @@ const count = (source, needle) => source.split(needle).length - 1;
 
 // Appended verbatim to the main chunk. It resolves the route from the request
 // URL, refuses every unregistered route and every malformed request id, and
-// always answers through the owner's chunked message sender.
-function hostBridgeSource() {
+// always answers through the owner's view message sender.
+function hostBridgeSource(sender = "chunkedMessageSender") {
   return `async function codexLinuxHostBridge(owner,webContents,message){` +
     `var requestId=message==null?null:message.requestId;` +
-    `function reply(payload){try{owner.chunkedMessageSender.sendInlineMessageForView(webContents,` +
+    `function reply(payload){try{owner.${sender}.sendInlineMessageForView(webContents,` +
     `Object.assign({type:${JSON.stringify(HOST_RESPONSE_TYPE)},requestId:requestId},payload));}catch(sendError){}}` +
     `if(typeof requestId!=="string"||requestId.length===0||requestId.length>128)return;` +
     `var url=message.url,prefix=${JSON.stringify(ROUTE_PREFIX)};` +
@@ -60,8 +60,8 @@ function hostBridgeCaseSource({ webContents, message }) {
 }
 
 // The window message handler is the class method that switches on the message
-// type for a web contents. Its class must own the chunked message sender and
-// the global state, so the reply path is the signed one.
+// type for a web contents. Its class must own the global state and either the
+// chunked message sender or window manager, so the reply path is the signed one.
 function findHostBridgeClause(source) {
   const matches = [...source.matchAll(new RegExp(
     `async handleMessage\\((${ID}),(${ID})\\)\\{switch\\(\\2\\.type\\)\\{${LINUX_ROUTE_CASES}` +
@@ -72,29 +72,37 @@ function findHostBridgeClause(source) {
   const owners = [...source.slice(0, match.index)
     .matchAll(/class [A-Za-z_$][\w$]*(?: extends [A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)?\{/g)]
     .map((owner) => owner.index + owner[0].length - 1)
-    .filter((open) => {
-      const fields = source.slice(open, open + 1000).split(/[(=]/, 1)[0];
-      return ["globalState;", "chunkedMessageSender;"].every((field) => fields.includes(field)) &&
-        findMatchingBrace(source, open) > match.index;
-    });
+    .map((open) => {
+      const close = findMatchingBrace(source, open);
+      if (close <= match.index) return null;
+      const fields = source.slice(open, Math.min(open + 2000, close)).split(/[(=]/, 1)[0];
+      if (!fields.includes("globalState;")) return null;
+      const sender = fields.includes("chunkedMessageSender;") ||
+          source.slice(open, Math.min(open + 5000, close)).includes("this.chunkedMessageSender.sendInlineMessageForView(")
+        ? "chunkedMessageSender"
+        : fields.includes("windowManager;") ? "windowManager" : null;
+      return sender == null ? null : { open, sender };
+    })
+    .filter(Boolean);
   if (owners.length !== 1) return null;
-  return { index: match.index + match[0].indexOf('case"log-message":'), webContents: match[1], message: match[2] };
+  return { index: match.index + match[0].indexOf('case"log-message":'), webContents: match[1], message: match[2], sender: owners[0].sender };
 }
 
 // Returns the patched chunk, the unchanged chunk when the bridge is already
 // complete, or null when the signed handler cannot be proved.
 function applyHostBridge(source) {
-  const bridge = hostBridgeSource();
   const markerCount = count(source, HOST_BRIDGE_MARKER);
   if (markerCount !== 0) {
     const clause = findHostBridgeClause(source);
-    const complete = markerCount === 1 && count(source, bridge) === 1 && clause != null &&
+    const bridge = clause == null ? null : hostBridgeSource(clause.sender);
+    const complete = markerCount === 1 && bridge != null && count(source, bridge) === 1 &&
       source.includes(hostBridgeCaseSource(clause));
     return complete ? source : null;
   }
   if (source.includes("codexLinuxHostBridge") || source.includes(HOST_ROUTES_GLOBAL)) return null;
   const clause = findHostBridgeClause(source);
   if (clause == null) return null;
+  const bridge = hostBridgeSource(clause.sender);
   return source.slice(0, clause.index) + hostBridgeCaseSource(clause) + source.slice(clause.index) + "\n" + bridge;
 }
 

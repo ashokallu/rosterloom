@@ -1411,6 +1411,40 @@ test("collapsed council heading surfaces selected-agent auth and readiness probl
   fixture.detach();
 });
 
+test("a renewable Claude login raises no expiry notice, while a passed login deadline still does", async () => {
+  const fixture = timedCouncilPicker();
+  fixture.select();
+  await fixture.advance(0);
+  const past = new Date(fixture.now() - 1000).toISOString();
+  const claude = { ...fixture.agent, kind: "claude-code", label: "Claude Code" };
+  async function show(expiry) {
+    claude.credentialExpiry = { reauth: "claude, then /login", entries: [], ...expiry };
+    fixture.bridge.agents = [{ ...fixture.agent, credentialExpiry: null }, { ...claude }];
+    fixture.bridge.eligibleAgents = fixture.bridge.agents.map(({ kind, label }) => ({ kind, label }));
+    fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
+    await settlePicker();
+  }
+  const renewable = { expiresAt: null, accessExpiresAt: past, reason: "no login deadline recorded" };
+  await show(renewable);
+  const checkbox = findNode(fixture.mount, n => n.tagName === "input" && n.value === "claude-code");
+  checkbox.checked = true; checkbox.fire("change");
+  await show(renewable);
+  const notices = () => findNode(fixture.mount, n => n.attributes?.["data-acp-council-notices"] !== undefined);
+  const deadline = () => findNode(fixture.mount, n => /login/i.test(n.textContent) &&
+    n.attributes?.["data-acp-auth-expiry"] !== undefined);
+  assert.doesNotMatch(notices()?.textContent ?? "", /Claude Code auth/);
+  assert.match(deadline().textContent, /^No login deadline recorded/);
+  assert.equal(deadline().attributes["data-acp-severity"], "neutral");
+  assert.doesNotMatch(deadline().textContent, /\/login|expired/);
+
+  await show({ expiresAt: past, accessExpiresAt: past, reason: null });
+  assert.match(notices().textContent, /Claude Code auth expired/);
+  assert.equal(notices().open, true);
+  assert.match(deadline().textContent, /^Login expired .*claude, then \/login/);
+  assert.equal(deadline().attributes["data-acp-severity"], "error");
+  fixture.detach();
+});
+
 test("council notices stay separate, preserve their disclosure and clear renewed auth", async () => {
   const fixture = timedCouncilPicker();
   fixture.select();
@@ -4468,13 +4502,20 @@ test("Grok and MiniMax render independent automatic session refresh controls", a
     const picker = acpTurnPickerFactory(), mount = new Element("div");
     picker.Entry({ jsx: (_, props) => props, submitKey() {} }).ref(mount);
     await settlePicker();
+    function cardOf(kind) {
+      return findNode(mount, node => node.getAttribute?.("data-acp-agent-card") === kind);
+    }
     function controls(kind) {
-      const card = findNode(mount, node => node.getAttribute?.("data-acp-agent-card") === kind);
-      return findNode(card, node => node.getAttribute?.("data-acp-agent-actions") === "");
+      return findNode(cardOf(kind), node => node.getAttribute?.("data-acp-agent-actions") === "");
     }
     for (const kind of ["grok-build", "mcode"]) {
+      const headerActions = findNode(cardOf(kind), node => node.getAttribute?.("data-acp-agent-header-actions") === "");
+      const refresh = findNode(headerActions, node => node.getAttribute?.("data-acp-agent-action") === "models");
+      const toggle = findNode(headerActions, node => node.getAttribute?.("data-acp-agent-toggle") === "");
+      assert.ok(refresh, "Refresh models renders in agent header actions");
+      assert.equal(headerActions.children.indexOf(refresh) + 1, headerActions.children.indexOf(toggle),
+        "Refresh models sits immediately before the settings toggle");
       const actions = controls(kind);
-      assert.ok(findNode(actions, node => node.getAttribute?.("data-acp-agent-action") === "models"));
       assert.ok(findNode(actions, node => node.getAttribute?.("data-acp-agent-action") === "session"));
       assert.equal(findNode(actions, node => node.getAttribute?.("aria-label") === "Auto refresh")?.checked, true);
     }

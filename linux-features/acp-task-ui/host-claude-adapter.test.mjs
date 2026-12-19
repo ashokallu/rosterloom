@@ -1660,3 +1660,69 @@ test("Claude ACP native report write permission follows the active job and outpu
     });
   }
 });
+
+test("Claude retries only the unrestricted built-in catalog and expires a repeated fallback", async () => {
+  const model = (id, label) => ({ ...offered[0], id, label });
+  const base = [model("default", "Default (recommended)"), model("opus", "Opus 5.5"),
+    model("sonnet", "Sonnet 5.5"), model("haiku", "Haiku 5.5")];
+  const pinned = [...base, model("claude-fable-5-1", "Fable 5.1")];
+  const alias = [...base, model("fable", "Fable 5.1")];
+  const expanded = [...pinned.slice(0, 2), model("fable", "Fable 5.2"), ...pinned.slice(2)];
+  let probes = 0;
+  let restricted = false;
+  let runtimeRevision = revision;
+  let rows = pinned;
+  let next = expanded;
+  let advertised = null;
+  const observedAt = new Date().toISOString();
+  const adapter = await createClaudeReadOnlyAdapter({
+    featureDir: scriptsDir,
+    runtimeRole: { roleId: "claude-readonly-contributor" },
+    verifyRuntime: async () => ({ eligible: true, adapterVersion: "1", cliVersion: "1",
+      runtimeRevision, runtimeIdentityVerified: true, confinementVerified: true }),
+    shutdownRuntime: async () => ({ confirmedEmpty: true }),
+    resolveReadOnlyTarget: async () => null,
+    createConfinedTransport: async () => assert.fail(),
+    probeModelOptions: async () => {
+      probes++;
+      if (rows === null) throw new Error("probe failed");
+      const modelOptions = rows;
+      rows = next;
+      return { modelOptions, availableModelCatalog: advertised ?? modelOptions, runtimeRevision: revision,
+        modelDiscovery: { source: "acp-session-config", observedAt, restricted } };
+    },
+  });
+  const refresh = async count => {
+    assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+    assert.equal(probes, count);
+    return adapter.readinessCheck();
+  };
+  assert.deepEqual((await refresh(2)).modelOptions.map(row => row.id), expanded.map(row => row.id));
+  rows = pinned;
+  advertised = expanded;
+  assert.equal((await refresh(3)).modelOptions.length, pinned.length);
+  advertised = null;
+  rows = next = pinned;
+  restricted = true;
+  assert.equal((await refresh(4)).eligible, true);
+  restricted = false;
+  rows = next = alias;
+  assert.equal((await refresh(6)).eligible, true);
+  rows = pinned;
+  next = null;
+  await assert.rejects(adapter.discoverModelOptions(), /probe failed/);
+  assert.equal(probes, 8);
+  const fallback = await adapter.readinessCheck({ fresh: true });
+  assert.deepEqual(fallback.modelOptions.map(row => row.id), pinned.map(row => row.id));
+  assert.equal(fallback.modelDiscovery.observedAt, observedAt);
+  runtimeRevision = createHash("sha256").update(revision).digest("hex");
+  const changed = await adapter.readinessCheck({ fresh: true });
+  assert.equal(changed.eligible, false);
+  assert.deepEqual(changed.modelOptions, []);
+  runtimeRevision = revision;
+  const originalNow = Date.now;
+  try {
+    Date.now = () => Date.parse(observedAt) + 5 * 60_000;
+    assert.equal((await adapter.readinessCheck()).status, "model-discovery-required");
+  } finally { Date.now = originalNow; }
+});

@@ -116,22 +116,31 @@ const RSPACK_KNOWN_HOST_MUTATION_HEAD = new RegExp(
   `let (?<host>${ID})=(?<known>${ID})\\?\\?\\(await (?<resolve>${ID}\\.${ID})\\(\\{scope:e,preferredHostId:(?<preferred>${ID}),` +
   `requestOptions:\\{priority:"background",source:"tail_history",timeoutMs:15e3\\},threadId:(?<thread>${ID})\\}\\)\\)\\.hostId,` +
   `(?<threadId>${ID})=(?<normalize>${ID}\\.${ID})\\(\\k<thread>\\);return (?<archived>${ID})\\?\\(await (?<manager>${ID}\\.${ID})\\(e,\\k<host>\\)` +
-  `\\.hydrateBackgroundThreads\\(\\[\\k<threadId>\\]\\),await \\k<manager>\\(e,\\k<host>\\)\\.archiveConversation\\(\\k<threadId>,\\{useAppServerPins:(?<pins>${ID}\\.${ID}\\(\\)),source:"dynamic_tool"\\}\\)\\)`, "gu");
+  `\\.hydrateBackgroundThreads\\(\\[\\k<threadId>\\]\\),await (?:\\k<manager>\\(e,\\k<host>\\)\\.archiveConversation\\(\\k<threadId>,\\{useAppServerPins:(?<pins>${ID}\\.${ID}\\(\\)),source:"dynamic_tool"\\}\\)|(?<archHelper>${ID}\\.${ID})\\(e,\\{conversationId:\\k<threadId>,hostId:\\k<host>,source:"dynamic_tool"\\}\\)\\.archive\\(\\))\\):` +
+  `await \\k<manager>\\(e,\\k<host>\\)\\.unarchiveConversation\\(\\k<threadId>,\\{useAppServerPins:(?<unarchivePins>${ID}\\.${ID}\\(\\))\\}\\)`, "gu");
 const RSPACK_KNOWN_HOST_PATCHED_MUTATION_HEAD = new RegExp(
   `let codexLinuxArchiveHostId=(?<known>${ID})\\?\\?\\(await (?<resolve>${ID}\\.${ID})\\(\\{scope:e,preferredHostId:(?<preferred>${ID}),` +
   `requestOptions:\\{priority:"background",source:"tail_history",timeoutMs:15e3\\},threadId:(?<thread>${ID})\\}\\)\\)\\.hostId,` +
   `codexLinuxArchiveThreadId=(?<normalize>${ID}\\.${ID})\\(\\k<thread>\\),codexLinuxArchiveManager=(?<manager>${ID}\\.${ID})\\(e,codexLinuxArchiveHostId\\);` +
-  `(?<archived>${ID})\\?\\(await codexLinuxArchiveManager\\.hydrateBackgroundThreads\\(\\[codexLinuxArchiveThreadId\\]\\),await codexLinuxArchiveManager\\.archiveConversation\\(` +
-  `codexLinuxArchiveThreadId,\\{useAppServerPins:(?<pins>${ID}\\.${ID}\\(\\)),source:"dynamic_tool"\\}\\)\\)`, "gu");
+  `(?<archived>${ID})\\?\\(await codexLinuxArchiveManager\\.hydrateBackgroundThreads\\(\\[codexLinuxArchiveThreadId\\]\\),await (?:codexLinuxArchiveManager\\.archiveConversation\\(` +
+  `codexLinuxArchiveThreadId,\\{useAppServerPins:(?<pins>${ID}\\.${ID}\\(\\)),source:"dynamic_tool"\\}\\)|(?<archHelper>${ID}\\.${ID})\\(e,\\{conversationId:codexLinuxArchiveThreadId,hostId:codexLinuxArchiveHostId,source:"dynamic_tool"\\}\\)\\.archive\\(\\))\\):` +
+  `\\(await codexLinuxArchiveManager\\.unarchiveConversation\\(codexLinuxArchiveThreadId,\\{useAppServerPins:(?<unarchivePins>${ID}\\.${ID}\\(\\))\\}\\)`, "gu");
 
 function knownHostMutationForms(g) {
   const resolve = `${g.known}??(await ${g.resolve}({scope:e,preferredHostId:${g.preferred},requestOptions:{priority:"background",source:"tail_history",timeoutMs:15e3},threadId:${g.thread}})).hostId`;
+  const pins = g.pins ?? g.unarchivePins;
+  const archiveCall = g.archHelper
+    ? `await ${g.archHelper}(e,{conversationId:${g.threadId},hostId:${g.host},source:"dynamic_tool"}).archive()`
+    : `await ${g.manager}(e,${g.host}).archiveConversation(${g.threadId},{useAppServerPins:${pins},source:"dynamic_tool"})`;
+  const patchedArchiveCall = g.archHelper
+    ? `await ${g.archHelper}(e,{conversationId:codexLinuxArchiveThreadId,hostId:codexLinuxArchiveHostId,source:"dynamic_tool"}).archive()`
+    : `await codexLinuxArchiveManager.archiveConversation(codexLinuxArchiveThreadId,{useAppServerPins:${pins},source:"dynamic_tool"})`;
   const mutation = `let ${g.host}=${resolve},${g.threadId}=${g.normalize}(${g.thread});return ${g.archived}?` +
-    `(await ${g.manager}(e,${g.host}).hydrateBackgroundThreads([${g.threadId}]),await ${g.manager}(e,${g.host}).archiveConversation(${g.threadId},{useAppServerPins:${g.pins},source:"dynamic_tool"})):` +
-    `await ${g.manager}(e,${g.host}).unarchiveConversation(${g.threadId},{useAppServerPins:${g.pins}}),{threadId:${g.thread},archived:${g.archived}}`;
+    `(await ${g.manager}(e,${g.host}).hydrateBackgroundThreads([${g.threadId}]),${archiveCall}):` +
+    `await ${g.manager}(e,${g.host}).unarchiveConversation(${g.threadId},{useAppServerPins:${pins}}),{threadId:${g.thread},archived:${g.archived}}`;
   const patchedMutation = `let codexLinuxArchiveHostId=${resolve},codexLinuxArchiveThreadId=${g.normalize}(${g.thread}),codexLinuxArchiveManager=${g.manager}(e,codexLinuxArchiveHostId);` +
-    `${g.archived}?(await codexLinuxArchiveManager.hydrateBackgroundThreads([codexLinuxArchiveThreadId]),await codexLinuxArchiveManager.archiveConversation(codexLinuxArchiveThreadId,{useAppServerPins:${g.pins},source:"dynamic_tool"})):` +
-    `(await codexLinuxArchiveManager.unarchiveConversation(codexLinuxArchiveThreadId,{useAppServerPins:${g.pins}}),codexLinuxNativeArchiveOverlayDelete(codexLinuxArchiveHostId,codexLinuxArchiveThreadId));` +
+    `${g.archived}?(await codexLinuxArchiveManager.hydrateBackgroundThreads([codexLinuxArchiveThreadId]),${patchedArchiveCall}):` +
+    `(await codexLinuxArchiveManager.unarchiveConversation(codexLinuxArchiveThreadId,{useAppServerPins:${pins}}),codexLinuxNativeArchiveOverlayDelete(codexLinuxArchiveHostId,codexLinuxArchiveThreadId));` +
     "let codexLinuxArchiveDeadline=Date.now()+5e3;for(;;){let codexLinuxArchivePresent=(await codexLinuxArchiveManager.listArchivedThreads()).some(e=>e?.id===codexLinuxArchiveThreadId||e?.threadId===codexLinuxArchiveThreadId||" +
     `e?.id===${g.thread}||e?.threadId===${g.thread});${g.archived}&&!codexLinuxArchivePresent&&(codexLinuxArchivePresent=(await codexLinuxNativeArchiveOverlayCapture(codexLinuxArchiveManager,codexLinuxArchiveHostId,codexLinuxArchiveThreadId))!=null);` +
     `if(codexLinuxArchivePresent===${g.archived})return{threadId:${g.thread},archived:${g.archived}};if(Date.now()>=codexLinuxArchiveDeadline)throw Error("Archive acknowledgement did not converge to the public archived task inventory.");await new Promise(e=>setTimeout(e,250))}`;
@@ -151,13 +160,25 @@ function knownHostMutation(source, patched = false) {
 // keeps both verbatim and moves the projection into the unarchived branch.
 const LISTING_GUARD = /async function\(\{scope:e,hostId:t,cursor:r,limit:(?<limit>[\w$]+),archived:(?<archived>[\w$]+)\}\)\{if\(!(?<hosts>[\w$]+)\(e\)\.includes\(t\)\|\|null==e\.get\((?<host>[\w$]+\.[\w$]+),t\)\.client\)throw Error\(`No connected Codex thread host found for hostId: \$\{t\}`\);/u.source;
 const LISTING_PROJECTION = String.raw`let (?<result>[\w$]+)=await (?<query>[\w$]+)\(e,t,\{archived:\k<archived>,cursor:r\?\?null,limit:\k<limit>\}\),(?<context>[\w$]+)=(?<contextRead>[\w$]+\.[\w$]+\(e\));return\{threads:\k<result>\.threads\.map\(r=>(?<project>[\w$]+)\(e,(?<normalize>[\w$]+)\(t,r\),\k<context>,\k<archived>\)\),nextCursor:\k<result>\.nextCursor\}`;
+const LISTING_PROJECTION_META = String.raw`let (?<result>[\w$]+)=await (?<query>[\w$]+)\(e,t,\{archived:\k<archived>,cursor:r\?\?null,limit:\k<limit>\}\),(?<items>[\w$]+)=\k<result>\.threads\.map\((?<itemVar>[\w$]+)=>(?<normalize>[\w$]+)\(t,\k<itemVar>\)\),(?<meta>[\w$]+)=await (?<metaRead>[\w$]+(?:\.[\w$]+)?)\(e,\k<items>\);return\{threads:\k<items>\.map\((?<projVar>[\w$]+)=>(?<project>[\w$]+)\(e,\k<projVar>,\k<meta>,\k<archived>\)\),nextCursor:\k<result>\.nextCursor\}`;
 const CURRENT_LISTING = new RegExp(`(?<guard>${LISTING_GUARD})(?<projection>${LISTING_PROJECTION})\\}`, "gu");
 const PATCHED_LISTING = new RegExp(
   `(?<guard>${LISTING_GUARD})if\\(!\\k<archived>\\)\\{(?<projection>${LISTING_PROJECTION})\\}`, "gu");
+const CURRENT_LISTING_META = new RegExp(`(?<guard>${LISTING_GUARD})(?<projection>${LISTING_PROJECTION_META})\\}`, "gu");
+const PATCHED_LISTING_META = new RegExp(
+  `(?<guard>${LISTING_GUARD})if\\(!\\k<archived>\\)\\{(?<projection>${LISTING_PROJECTION_META})\\}`, "gu");
 
 // Every injected binding is prefixed: an unprefixed one could shadow a minified
 // name the guard or projection reads and put it in its temporal dead zone.
-function patchedArchiveListing({ guard, projection, archived, limit, contextRead, project, normalize }, manager) {
+function patchedArchiveListing({ guard, projection, archived, limit, contextRead, metaRead, project, normalize }, manager) {
+  const tail = metaRead
+    ? `codexLinuxArchiveNormalized=codexLinuxArchivePage.map(r=>${normalize}(t,r)),` +
+      `codexLinuxArchiveProjectionContext=await ${metaRead}(e,codexLinuxArchiveNormalized);` +
+      `return{threads:codexLinuxArchiveNormalized.map(r=>${project}(e,r,codexLinuxArchiveProjectionContext,${archived})),` +
+      `nextCursor:codexLinuxArchiveNextOffset<codexLinuxArchiveTasks.length?"${CURSOR_PREFIX}"+codexLinuxArchiveNextOffset:null}}`
+    : `codexLinuxArchiveProjectionContext=${contextRead};` +
+      `return{threads:codexLinuxArchivePage.map(r=>${project}(e,${normalize}(t,r),codexLinuxArchiveProjectionContext,${archived})),` +
+      `nextCursor:codexLinuxArchiveNextOffset<codexLinuxArchiveTasks.length?"${CURSOR_PREFIX}"+codexLinuxArchiveNextOffset:null}}`;
   return `${guard}if(!${archived}){${projection}}` +
     `let codexLinuxArchiveOffset=r==null?0:r.startsWith("${CURSOR_PREFIX}")?Number(r.slice(${CURSOR_PREFIX.length})):NaN;` +
     `if(!Number.isSafeInteger(codexLinuxArchiveOffset)||codexLinuxArchiveOffset<0)throw Error("Invalid archived task cursor.");` +
@@ -165,14 +186,17 @@ function patchedArchiveListing({ guard, projection, archived, limit, contextRead
     `codexLinuxArchivePages=await Promise.all([codexLinuxArchiveManager.listArchivedThreads(),codexLinuxNativeArchiveOverlayValidated(codexLinuxArchiveManager,t)]),` +
     `codexLinuxArchiveTasks=Array.from(new Map(codexLinuxArchivePages.flat().map(e=>[e.id,e])).values()).sort(${RECENCY_COMPARATOR}),` +
     `codexLinuxArchivePage=codexLinuxArchiveTasks.slice(codexLinuxArchiveOffset,codexLinuxArchiveOffset+${limit}),` +
-    `codexLinuxArchiveNextOffset=codexLinuxArchiveOffset+codexLinuxArchivePage.length,codexLinuxArchiveProjectionContext=${contextRead};` +
-    `return{threads:codexLinuxArchivePage.map(r=>${project}(e,${normalize}(t,r),codexLinuxArchiveProjectionContext,${archived})),` +
-    `nextCursor:codexLinuxArchiveNextOffset<codexLinuxArchiveTasks.length?"${CURSOR_PREFIX}"+codexLinuxArchiveNextOffset:null}}`;
+    `codexLinuxArchiveNextOffset=codexLinuxArchiveOffset+codexLinuxArchivePage.length,` +
+    tail;
 }
 
 function inlineArchiveContracts(source, patched = false) {
   const feature = SPLIT_FEATURE;
-  const list = chunkSupport.uniqueMatch(source, patched ? PATCHED_LISTING : CURRENT_LISTING, "active history owner", feature);
+  const legacyMatches = [...source.matchAll(patched ? PATCHED_LISTING : CURRENT_LISTING)];
+  const metaMatches = [...source.matchAll(patched ? PATCHED_LISTING_META : CURRENT_LISTING_META)];
+  const combined = [...legacyMatches, ...metaMatches];
+  if (combined.length !== 1) throw chunkSupport.nativeChunkError(feature, "active history owner is missing or ambiguous");
+  const list = combined[0];
   const query = chunkSupport.uniqueMatch(source, /async function (?<name>[\w$]+)\(e,t,\{archived:r,cursor:(?<cursor>[\w$]+),limit:(?<limit>[\w$]+)\}\)\{let (?<list>[\w$]+)=\[\],(?<cursorVar>[\w$]+)=\k<cursor>;for\(;\k<list>\.length<\k<limit>;\)\{let (?<response>[\w$]+)=await (?<manager>[\w$]+\.[\w$]+)\(e,t\)\.sendRequest\("thread\/list",\{archived:r,cursor:\k<cursorVar>,limit:\k<limit>-\k<list>\.length,modelProviders:null,sortKey:"updated_at",useStateDbOnly:!0\},\{priority:"background",source:"thread_list"\}\);if\(\k<list>\.push\(\.\.\.\k<response>\.data\.filter\([\w$]+\.[\w$]+\)\),null==\(\k<cursorVar>=\k<response>\.nextCursor\)\)break\}return\{threads:\k<list>,nextCursor:\k<cursorVar>\}\}/gu, "history query owner", feature);
   if (list.groups.query !== query.groups.name) throw chunkSupport.nativeChunkError(feature, "active history query binding changed");
   const patchedListing = patchedArchiveListing(list.groups, query.groups.manager);

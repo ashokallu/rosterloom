@@ -200,7 +200,7 @@ test("linux-performance-workarounds remains an opt-in renderer-only feature", ()
       ["browser-page-performance", "extracted-app:post-webview"],
       ["image-editor-cursor", "webview-asset"],
       ["sidebar-pagination", "webview-asset"],
-      ["worked-for-disclosure", "webview-asset"],
+      ["worked-for-disclosure", "extracted-app:post-webview"],
       ["scroll-fade", "extracted-app:post-webview"],
     ],
   );
@@ -822,12 +822,32 @@ test("Worked for disclosure workaround fails closed on drift, ambiguity and half
   assert.deepEqual(unrelated, { value: "var y=2;", warnings: [] });
 });
 
-test("Worked for disclosure descriptor targets the single disclosure bundle", () => {
+test("Worked for disclosure descriptor patches CSS disclosure stylesheets idempotently and fails closed", () => {
   const descriptor = descriptors.find(({ id }) => id === "worked-for-disclosure");
-  const source = workedForDisclosureFixture();
-  assert.equal(descriptor.assetMatch(source), true);
-  assert.deepEqual(descriptor.assetNeedles, WORKED_FOR_DISCLOSURE_ASSET_NEEDLES);
-  withExtractedApp({ "async/a.js": source, "async/b.js": "var y=2;" }, (root) => {
-    assert.deepEqual(findWebviewAssetsContaining(root, WORKED_FOR_DISCLOSURE_ASSET_NEEDLES), ["async/a.js"]);
-  });
+  assert.equal(descriptor.phase, "extracted-app:post-webview");
+  const cssSample = ".region-abc123{interpolate-size:allow-keywords;min-width:0;height:auto;transition:height var(--transition-duration-basic) var(--ease-enter-snappy), opacity var(--transition-duration-basic) var(--ease-enter-snappy)}.region-abc123[hidden]{display:none}.region-abc123[data-open=false]{opacity:0;height:0;transition:none;overflow-y:clip}.region-abc123[data-closing]{filter:blur(1px);max-height:100vh;transition:height var(--transition-duration-basic) var(--ease-enter-snappy) calc(var(--transition-duration-moderate) - var(--transition-duration-basic)), opacity var(--transition-duration-basic) ease-in, visibility var(--transition-duration-moderate)}.region-abc123[data-instant]{transition:none}";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-worked-for-css-"));
+  try {
+    const asyncDir = path.join(root, "webview", "assets", "async");
+    fs.mkdirSync(asyncDir, { recursive: true });
+    const cssPath = path.join(asyncDir, "a.css");
+    fs.writeFileSync(cssPath, cssSample, "utf8");
+    const first = descriptor.apply(root);
+    assert.equal(first.matched, 1);
+    assert.equal(first.changed, 1);
+    const patched = fs.readFileSync(cssPath, "utf8");
+    assert.ok(patched.includes("transition:height 0s, opacity var(--transition-duration-basic)"));
+    assert.ok(!patched.includes("filter:blur(1px)"));
+    const second = descriptor.apply(root);
+    assert.equal(second.matched, 1);
+    assert.equal(second.changed, 0);
+    assert.equal(fs.readFileSync(cssPath, "utf8"), patched);
+    // Negative fail-closed case: drifted stylesheet writes nothing.
+    fs.writeFileSync(cssPath, ".region-abc123{interpolate-size:allow-keywords}[data-closing]{opacity:0}[data-instant]{transition:none}", "utf8");
+    const drifted = descriptor.apply(root);
+    assert.equal(drifted.matched, 0);
+    assert.equal(drifted.changed, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

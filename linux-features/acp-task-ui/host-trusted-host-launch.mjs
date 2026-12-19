@@ -185,14 +185,41 @@ export function isTrustedHostRuntimeDescriptor(value) {
   return value !== null && typeof value === "object" && RUNTIME_DESCRIPTORS.has(value);
 }
 
+// Package updates are independent. A CLI upgrade cannot excuse a changed
+// adapter dependency tree at the previous version, or vice versa.
+const PACKAGE_VERSION = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
+export function packageUpdateEvidence(system) {
+  if (!isObject(system) || !PACKAGE_VERSION.test(system.cliVersion ?? "") ||
+      !PACKAGE_VERSION.test(system.adapterVersion ?? "") ||
+      !HASH.test(system.cliSha256 ?? "") || !HASH.test(system.adapterTreeSha256 ?? "")) {
+    return null;
+  }
+  const optionalDigests = [system.commandSha256, system.codeModeHostSha256,
+    system.adapterSha256, system.packageSha256];
+  if (optionalDigests.some(value => value !== undefined && !HASH.test(value ?? ""))) {
+    return null;
+  }
+  const digest = values => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+  return Object.freeze({
+    cliVersion: system.cliVersion,
+    cliDigest: digest([system.cliSha256, system.commandSha256, system.codeModeHostSha256]),
+    adapterVersion: system.adapterVersion,
+    adapterDigest: digest([system.adapterSha256, system.packageSha256, system.adapterTreeSha256]),
+  });
+}
+
 export function mintTrustedHostRuntimeDescriptor({ agentKind, command, args = [], cwd, env = {},
   cwdMode = "fixed", executableSha256, dependencyClosureDigest, updateAnchor = null, runtimeRevision = null,
-  updateIdentity = null } = {}) {
+  updateIdentity = null, updateSystem = null } = {}) {
   const identityEvidence = updateIdentity === null ? null : normalizeRuntimeUpdateIdentity(updateIdentity);
   if (updateIdentity !== null && identityEvidence === null) {
     return { ok: false, reason: "malformed-runtime", descriptor: null };
   }
   if ([updateAnchor, runtimeRevision].some(value => value !== null && !HASH.test(value))) {
+    return { ok: false, reason: "malformed-runtime", descriptor: null };
+  }
+  const updatePackages = updateSystem === null ? null : packageUpdateEvidence(updateSystem);
+  if (updateAnchor !== null && updateSystem !== null && updatePackages === null) {
     return { ok: false, reason: "malformed-runtime", descriptor: null };
   }
   if (!ID.test(agentKind ?? "") || !HASH.test(executableSha256 ?? "") ||
@@ -209,6 +236,7 @@ export function mintTrustedHostRuntimeDescriptor({ agentKind, command, args = []
     // Not part of the launch identity. Digest of everything that must stay
     // fixed for a verified in-place executable update.
     ...(updateAnchor === null ? {} : { updateAnchor }),
+    ...(updatePackages === null ? {} : { updatePackages }),
     // Lets a session already live on this runtime outlast an official update.
     ...(identityEvidence === null ? {} : { updateIdentity: identityEvidence }),
     // The adapter runtime revision observed with exactly these bytes.

@@ -42,7 +42,7 @@ function assertModule(source) {
   assert.equal(result.status, 0, result.stderr);
 }
 
-test("native ACP tools bind the unique claimed loader after it moves to app-initial", () => {
+function splitToolDefinitions() {
   const input = chunks();
   const boundary = input.shared.source.indexOf("function mft()");
   const loader = input.shared.source.slice(0, boundary);
@@ -57,6 +57,20 @@ test("native ACP tools bind the unique claimed loader after it moves to app-init
   const end = result.value.initial.indexOf("function ", start + "function ".length);
   assert.ok(start >= 0 && end > start);
   const definitions = vm.runInNewContext(result.value.initial.slice(start, end) + ";codexLinuxAcpToolDefinitions()");
+  return { definitions, input, loader };
+}
+
+test("native ACP send exposes explicit previous-scope replacement", () => {
+  const { definitions } = splitToolDefinitions();
+  const send = definitions.find(tool => tool.name === "acp_send_child_task");
+  assert.equal(send.inputSchema.properties.replace_write_scope.type, "object");
+  assert.equal(send.inputSchema.properties.replace_write_scope.required.join(","), "prefixes");
+  assert.equal(send.inputSchema.properties.replace_write_scope.additionalProperties, false);
+  assert.match(send.description, /replace_write_scope .*exact old scope/);
+});
+
+test("native ACP tools bind the unique claimed loader after it moves to app-initial", () => {
+  const { definitions, input, loader } = splitToolDefinitions();
   const grant = definitions.find(tool => tool.name === "acp_get_turn_grant");
   assert.match(grant.description, /At task start, inspect this turn's exact ACP agent\/model\/effort grants/);
   assert.match(grant.description, /Refresh on turn or selection changes; the host checks each send/);

@@ -11,7 +11,8 @@ const ROOT_KEY = "codexLinuxCuaPluginRoot";
 const CONTEXT_KEY = "codexLinuxCuaContext";
 const ROOT_PLACEHOLDER = "\u0000ROOT\u0000";
 // rspack chunk modules: `exports.modules={123(e,t,r){...},456(e){...}}`.
-const MODULE_HEADER = /(?:modules=\{|\},)\d+\([\w$]+(?:,[\w$]+){0,2}\)\{/g;
+const MODULE_HEADER = /(?:modules=\{|\},)(?<id>\d+)\((?<module>[\w$]+)(?:,(?<exports>[\w$]+))?(?:,(?<require>[\w$]+))?\)\{/g;
+const CACHE_ROOT_KEYS = ["codexHome", "localVersion", "marketplaceName", "pluginName"];
 
 function drift(description) {
   return new Error(`Linux unified Computer Use contract drift: ${description}`);
@@ -312,12 +313,302 @@ function selectorPattern() {
   return /(?<native>[\w$]+)=(?<ready>[\w$]+)&&(?<features>[\w$]+)\.computerUse&&(?<legacy>[\w$]+)\.computerUseEnabled&&\("win32"===(?<runtime>[\w$]+)\.platform\|\|"darwin"===\k<runtime>\.platform&&null!=\k<legacy>\.paths\.serviceAppPath\)(?<linux>\|\|\k<ready>&&"linux"===\k<runtime>\.platform&&\k<features>\.computerUse&&\k<legacy>\.computerUseEnabled)?,(?<mode>[\w$]+)=(?<modeLinux>"linux"===\k<runtime>\.platform\?\k<native>:)?(?<modeValue>\k<features>\.computerUse&&\(!\k<features>\.browserUseTinysky\|\|"darwin"!==\k<runtime>\.platform\|\|\k<legacy>\.computerUseEnabled\))(?=,)/g;
 }
 
+function extractTopLevelObjectKeys(body) {
+  const keys = [];
+  let start = 0;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i <= body.length; i += 1) {
+    const ch = i < body.length ? body[i] : ",";
+    if (quote != null) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (ch === "," && depth === 0) {
+      const part = body.slice(start, i).trim();
+      start = i + 1;
+      if (!part) return null;
+      const match = part.match(/^([A-Za-z_$][\w$]*)(?::|$)/u);
+      if (!match) return null;
+      keys.push(match[1]);
+    }
+  }
+  return depth === 0 && quote == null ? keys : null;
+}
+
+function hasExactCacheRootKeys(body) {
+  const keys = extractTopLevelObjectKeys(body);
+  if (!keys || keys.length !== CACHE_ROOT_KEYS.length) return false;
+  const keySet = new Set(keys);
+  return CACHE_ROOT_KEYS.every(key => keySet.has(key));
+}
+
+function collectChunkModules(source) {
+  const headers = [...source.matchAll(MODULE_HEADER)];
+  return headers.map((header, index) => ({
+    id: header.groups.id,
+    moduleVar: header.groups.module,
+    exportsVar: header.groups.exports || null,
+    requireVar: header.groups.require || null,
+    start: header.index,
+    end: index + 1 < headers.length ? headers[index + 1].index : source.length,
+  }));
+}
+
+function stripInjectedSelectionStatement(source, marker) {
+  if (!source.includes(marker)) return source;
+  return source.replace(new RegExp(`${escapeRegExp(marker)}[^;]*;`, "gu"), "");
+}
+
+function collectCacheRootCalls(source, namespaceVar, found) {
+  const callPattern = new RegExp(
+    `(?:^|[^.\\w$])${escapeRegExp(namespaceVar)}\\.(?<fn>${ID})\\(\\{(?<body>[^{}]*)\\}\\)`,
+    "gu",
+  );
+  for (const match of source.matchAll(callPattern)) {
+    if (hasExactCacheRootKeys(match.groups.body)) {
+      found.add(match.groups.fn);
+    }
+  }
+}
+
+function collectCacheRootDefinitions(source, exportsVar, found) {
+  if (!exportsVar) return;
+  const exportTables = source.matchAll(new RegExp(
+    `\\.d\\(${escapeRegExp(exportsVar)},\\{(?<table>[^{}]*)\\}\\)`,
+    "gu",
+  ));
+  for (const table of exportTables) {
+    for (const entry of table.groups.table.matchAll(new RegExp(`(?<exp>${ID}):\\(\\)=>(?<local>${ID})`, "gu"))) {
+      const local = escapeRegExp(entry.groups.local);
+      const defMatch = source.match(new RegExp(
+        `(?:function ${local}\\(\\{(?<fnParams>[^{}]*)\\}\\)\\{|(?:const|let|var)\\s+${local}=\\(\\{(?<arrowParams>[^{}]*)\\}\\)=>\\{?)`,
+        "u",
+      ));
+      const params = defMatch?.groups.fnParams ?? defMatch?.groups.arrowParams;
+      if (params != null && hasExactCacheRootKeys(params)) {
+        found.add(entry.groups.exp);
+      }
+    }
+  }
+}
+
+function resolveCacheRootExport(chunk, selectionBounds, constantsVar, marker) {
+  const modules = collectChunkModules(chunk);
+  const selectionMod = modules.find(mod => mod.start === selectionBounds.start && mod.end === selectionBounds.end);
+  const selectionClean = stripInjectedSelectionStatement(
+    chunk.slice(selectionBounds.start, selectionBounds.end),
+    marker,
+  );
+  const found = new Set();
+
+  if (selectionMod?.requireVar) {
+    const reqBindings = [...selectionClean.matchAll(new RegExp(
+      `(?:^|[^.\\w$])${escapeRegExp(constantsVar)}=${escapeRegExp(selectionMod.requireVar)}\\((?<id>\\d+)\\)`,
+      "gu",
+    ))];
+    if (reqBindings.length > 1) {
+      throw drift("current unified plugin cache root module binding");
+    }
+    if (reqBindings.length === 1) {
+      const targetModId = reqBindings[0].groups.id;
+      for (const mod of modules) {
+        const modSource = stripInjectedSelectionStatement(chunk.slice(mod.start, mod.end), marker);
+        if (mod.id === targetModId) {
+          collectCacheRootDefinitions(modSource, mod.exportsVar, found);
+        }
+        if (!mod.requireVar) continue;
+        const nsBindings = [...modSource.matchAll(new RegExp(
+          `(?:^|[^.\\w$])(?<ns>${ID})=${escapeRegExp(mod.requireVar)}\\(${escapeRegExp(targetModId)}\\)`,
+          "gu",
+        ))];
+        for (const ns of new Set(nsBindings.map(match => match.groups.ns))) {
+          collectCacheRootCalls(modSource, ns, found);
+        }
+      }
+      if (found.size !== 1) {
+        throw drift("current unified plugin cache root helper");
+      }
+      return [...found][0];
+    }
+  }
+
+  collectCacheRootCalls(selectionClean, constantsVar, found);
+  if (found.size !== 1) {
+    throw drift("current unified plugin cache root helper");
+  }
+  return [...found][0];
+}
+
+function applyCurrentSplitArchitecture(chunk) {
+  const marker = "/*codex-linux-current-unified-cua*/";
+  const selectors = [...chunk.matchAll(selectorPattern())];
+  if (selectors.length !== 1) return null;
+  const selector = selectors[0];
+  const bounds = moduleBounds(chunk, selector.index);
+  const selectionModule = chunk.slice(bounds.start, bounds.end);
+  const selectionOwnerPattern = new RegExp(
+    `async function\\(\\{appServerConnection:${ID},desktopFeatureAvailability:${ID},marketplaces:(?<marketplaces>${ID}),` +
+      `shouldUseWslPaths:${ID},\\.\\.\\.${ID}\\}\\)\\{`, "gu");
+  const selectionOwners = [...selectionModule.matchAll(selectionOwnerPattern)];
+  // The previous unified owner shares the native surface selector, but not the
+  // current split selection function. Let the legacy semantic contract inspect
+  // it instead of misclassifying it as a drifted current owner.
+  if (selectionOwners.length === 0) return null;
+  if (selectionOwners.length !== 1) throw drift("current split selection owner");
+  const selectionOwner = selectionOwners[0];
+  const selectionOwnerClose = findMatchingBrace(selectionModule, selectionOwner.index + selectionOwner[0].length - 1);
+  if (selectionOwnerClose < 0) throw drift("current split selection owner");
+  const selectorInModule = selector.index - bounds.start;
+  if (selectorInModule < selectionOwner.index || selectorInModule >= selectionOwnerClose) {
+    throw drift("current split selection owner");
+  }
+  const selectionOwnerSource = selectionModule.slice(selectionOwner.index, selectionOwnerClose + 1);
+  const selectionReturnMatch = uniqueMatch(selectionOwnerSource, new RegExp(
+    `\\{codexHome:(?<home>${ID}),marketplaceName:(?<market>${ID}),` +
+    `browserServicePluginVersion:${ID}\\.browserServicePluginVersion,desktopFeatureAvailability:(?<features>${ID}),` +
+    `runtimePaths:(?<runtime>${ID}),shouldUseWslPaths:${ID},browserBackends:${ID},computerUse:(?<computer>${ID}),` +
+    `computerUsePaths:${ID}\\.paths,cuaReplSurfaces:(?<surfaceList>${ID})(?<selectionRoot>,${ROOT_KEY}:${ID})?\\}`, "gu"),
+  "current split selection return");
+  const selectionReturnIndexInModule = selectionOwner.index + selectionReturnMatch.index;
+  if (selectionReturnIndexInModule <= selectorInModule) {
+    throw drift("current split selection return ordering");
+  }
+  uniqueMatch(
+    selectionModule.slice(selectorInModule + selector[0].length, selectionReturnIndexInModule),
+    new RegExp(
+      `(?:${escapeRegExp(selector.groups.native)}&&|if\\(${escapeRegExp(selector.groups.native)}\\))` +
+        `${escapeRegExp(selectionReturnMatch.groups.surfaceList)}\\.push\\("computer"\\)`,
+      "gu",
+    ),
+    "current split native computer surface push",
+  );
+  const lookup = uniqueMatch(selectionOwnerSource, new RegExp(
+    `let (?!codexLinuxCuaPlugin\\b)${ID}=(?<lookup>${ID})\\.(?<lookupFn>${ID})\\(\\{marketplaceName:${ID},marketplaces:${ID},pluginName:(?<constants>${ID})\\.(?<pluginConst>${ID})\\}\\);`, "gu"),
+  "current unified plugin lookup");
+  const cacheRootExport = resolveCacheRootExport(chunk, bounds, lookup.groups.constants, marker);
+  const selectionReturn = selectionReturnMatch;
+  const builders = [...chunk.matchAll(new RegExp(
+    `function (?<builder>${ID})\\(\\{browserBackends:(?<backends>${ID}),deferTools:(?<defer>${ID}),` +
+      `confirmationPolicyConfig:(?<confirmation>${ID})="\\{\\}",omitCuaConfirmationPolicyBySku:(?<omit>${ID}),` +
+      `surfaces:(?<builderSurfaces>${ID}),nodeRepl:(?<nodeRepl>${ID}),sharedPlugin:(?<shared>${ID})=!1` +
+      `(?<root>,${ROOT_KEY})?\\}\\)\\{`, "gu"))];
+  if (builders.length !== 1) return null;
+  const builder = builders[0];
+  const builderClose = findMatchingBrace(chunk, builder.index + builder[0].length - 1);
+  if (builderClose < 0) throw drift("current split builder owner");
+  const builderSource = chunk.slice(builder.index, builderClose + 1);
+  const service = uniqueMatch(builderSource, new RegExp(
+    `${escapeRegExp(builder.groups.builderSurfaces)}\\.includes\\("computer"\\)&&\\((?<services>${ID})\\.sky=` +
+      `(?<patched>"linux"===process\\.platform\\?${escapeRegExp(pluginFile(ROOT_KEY, "native-service.mjs"))}:)?"@oai/sky/service"\\)`, "gu"),
+  "current split native service");
+  const environment = uniqueMatch(builderSource, new RegExp(
+    `CUA_REPL_ENABLED_SURFACES:${escapeRegExp(builder.groups.builderSurfaces)}\\.join\\(","\\),` +
+      `(?<patched>\\.\\.\\.\\("linux"===process\\.platform&&${escapeRegExp(builder.groups.builderSurfaces)}\\.includes\\("computer"\\)\\?\\{` +
+      `CODEX_LINUX_CUA_HOST_SOCKET:process\\.env\\.CODEX_LINUX_CUA_HOST_SOCKET,NODE_REPL_JS_BANNER:[^}]+\\}:\\{\\}\\),)?`, "gu"),
+  "current split builder environment");
+  const sharedCall = uniqueMatch(chunk, new RegExp(
+    `${escapeRegExp(builder.groups.builder)}\\(\\{\\.\\.\\.(?<options>${ID}),sharedPlugin:!0` +
+      `(?<root>,${ROOT_KEY}:(?:\\("linux"===process\\.platform&&\\k<options>\\?\\.surfaces\\?\\.includes\\("computer"\\)\\?codexLinuxPinNativeRuntime\\((?<pinnedRoot>${ID})\\):\\k<pinnedRoot>\\)|(?<pluginRoot>${ID})))?\\}\\)`, "gu"),
+  "current split shared plugin builder");
+  const sharedOwner = enclosingFunction(chunk, sharedCall.index);
+  if (sharedOwner == null) throw drift("current split shared plugin synchronizer owner");
+  const sharedOwnerSource = chunk.slice(sharedOwner.start, sharedOwner.end);
+  const sharedOwnerHeader = sharedOwnerSource.match(new RegExp(
+    `^async function ${ID}\\((?<pluginRoot>${ID}),(?<options>${ID})\\)\\{`, "u"));
+  if (sharedOwnerHeader == null || sharedOwnerHeader.groups.options !== sharedCall.groups.options) {
+    throw drift("current split shared plugin synchronizer parameters");
+  }
+  uniqueMatch(sharedOwnerSource, new RegExp(
+    `${ID}(?:\\(\\))?\\.join\\(${escapeRegExp(sharedOwnerHeader.groups.pluginRoot)},"\\.mcp\\.json"\\)`, "gu"),
+  "current split shared plugin root ownership");
+  const daemonCall = uniqueMatch(chunk, new RegExp(
+    `${ID}\\.${ID}\\(\\{browserBackends:(?<selection>${ID})\\.browserBackends,` +
+      `deferTools:\\k<selection>\\.desktopFeatureAvailability\\.deferCuaTools,confirmationPolicyConfig:${ID}\\.confirmationPolicyConfig,` +
+      `omitCuaConfirmationPolicyBySku:\\k<selection>\\.desktopFeatureAvailability\\.omitCuaConfirmationPolicyBySku,` +
+      `surfaces:\\k<selection>\\.cuaReplSurfaces,nodeRepl:${ID}(?<root>,${ROOT_KEY}:\\k<selection>\\.${ROOT_KEY})?\\}\\)`, "gu"),
+  "current split daemon builder");
+  const root = `codexLinuxCuaPluginRoot`;
+  const cacheRoot = `${lookup.groups.constants}.${cacheRootExport}({codexHome:${selectionReturn.groups.home},` +
+    `localVersion:codexLinuxCuaPlugin.plugin.localVersion,marketplaceName:codexLinuxCuaPlugin.marketplace.name,` +
+    `pluginName:codexLinuxCuaPlugin.plugin.name})`;
+  const selectionInjection = `${marker}let codexLinuxCuaPlugin=${lookup.groups.lookup}.${lookup.groups.lookupFn}({marketplaceName:${selectionReturn.groups.market},` +
+    `marketplaces:${selectionOwner.groups.marketplaces},pluginName:${lookup.groups.constants}.${lookup.groups.pluginConst}}),${root}=` +
+    `codexLinuxCuaPlugin?.plugin.installed?("linux"===process.platform&&${selector.groups.native}?codexLinuxPinNativeRuntime(${cacheRoot}):${cacheRoot}):null;`;
+  const helperSource = pinNativeRuntimeGeneration.toString().replace("pinNativeRuntimeGeneration", "codexLinuxPinNativeRuntime");
+  const patched = selector.groups.linux != null || builder.groups.root != null || service.groups.patched != null ||
+    environment.groups.patched != null || sharedCall.groups.root != null || daemonCall.groups.root != null ||
+    chunk.includes(marker) || chunk.includes("codexLinuxPinNativeRuntime");
+  if (patched) {
+    if (selector.groups.linux != null && selector.groups.modeLinux != null && selectionReturn.groups.selectionRoot != null && builder.groups.root != null &&
+        service.groups.patched != null && environment.groups.patched != null && sharedCall.groups.root != null &&
+        sharedCall.groups.pinnedRoot === sharedOwnerHeader.groups.pluginRoot && daemonCall.groups.root != null &&
+        chunk.split(marker).length === 2 && selectionModule.includes(selectionInjection) &&
+        chunk.includes("\n;" + helperSource + "\n") &&
+        chunk.split("function codexLinuxPinNativeRuntime(").length === 2) {
+      recordStrategy("unified-runtime", "already-applied");
+      return chunk;
+    }
+    throw drift("partial current split unified Computer Use patch");
+  }
+  const g = selector.groups;
+  const selectorReplacement =
+    `${g.native}=${g.ready}&&${g.features}.computerUse&&${g.legacy}.computerUseEnabled&&("win32"===${g.runtime}.platform||"darwin"===${g.runtime}.platform&&null!=${g.legacy}.paths.serviceAppPath)` +
+    `||${g.ready}&&"linux"===${g.runtime}.platform&&${g.features}.computerUse&&${g.legacy}.computerUseEnabled,` +
+    `${g.mode}="linux"===${g.runtime}.platform?${g.native}:${g.modeValue}`;
+  const returnReplacement = selectionReturn[0].replace(/\}$/, `,${ROOT_KEY}:${root}}`);
+  const selectionReturnIndex = selectionModule.lastIndexOf("return ", selectionReturnIndexInModule);
+  if (selectionReturnIndex < 0 || selectionReturnIndexInModule - selectionReturnIndex > 200) {
+    throw drift("current split selection return owner");
+  }
+  const builderHeader = builder[0].replace(`${builder.groups.shared}=!1}){`, `${builder.groups.shared}=!1,${ROOT_KEY}}){`);
+  const serviceReplacement = `${builder.groups.builderSurfaces}.includes("computer")&&(${service.groups.services}.sky=` +
+    `"linux"===process.platform?${pluginFile(ROOT_KEY, "native-service.mjs")}:"@oai/sky/service")`;
+  const environmentReplacement = `CUA_REPL_ENABLED_SURFACES:${builder.groups.builderSurfaces}.join(","),` +
+    `...("linux"===process.platform&&${builder.groups.builderSurfaces}.includes("computer")?{` +
+    `CODEX_LINUX_CUA_HOST_SOCKET:process.env.CODEX_LINUX_CUA_HOST_SOCKET,NODE_REPL_JS_BANNER:${bannerExpression(ROOT_KEY)}}:{}),`;
+  const sharedReplacement = sharedCall[0].replace(
+    /\}\)$/,
+    `,${ROOT_KEY}:("linux"===process.platform&&${sharedCall.groups.options}?.surfaces?.includes("computer")?codexLinuxPinNativeRuntime(${sharedOwnerHeader.groups.pluginRoot}):${sharedOwnerHeader.groups.pluginRoot})})`,
+  );
+  const daemonReplacement = daemonCall[0].replace(/\}\)$/, `,${ROOT_KEY}:${daemonCall.groups.selection}.${ROOT_KEY}})`);
+  const edits = [
+    { index: selector.index, length: selector[0].length, replacement: selectorReplacement },
+    { index: bounds.start + selectionReturnIndex, length: 0, replacement: selectionInjection },
+    { index: bounds.start + selectionReturnIndexInModule, length: selectionReturn[0].length, replacement: returnReplacement },
+    { index: builder.index, length: builder[0].length, replacement: builderHeader },
+    { index: builder.index + service.index, length: service[0].length, replacement: serviceReplacement },
+    { index: builder.index + environment.index, length: environment[0].length, replacement: environmentReplacement },
+    { index: sharedCall.index, length: sharedCall[0].length, replacement: sharedReplacement },
+    { index: daemonCall.index, length: daemonCall[0].length, replacement: daemonReplacement },
+  ];
+  let result = chunk;
+  for (const edit of edits.sort((a, b) => b.index - a.index)) {
+    result = result.slice(0, edit.index) + edit.replacement + result.slice(edit.index + edit.length);
+  }
+  recordStrategy("unified-runtime", "upstream");
+  return result + "\n;" + helperSource + "\n";
+}
+
 function applyUnifiedComputerUsePatchSource(chunk) {
   if (!chunk.includes("cuaReplSurfaces")) {
     // The rspack main process spans several chunks; only one owns CUA setup.
     console.warn("WARN: Could not find the unified Computer Use surface selector - skipping Linux unified Computer Use patch");
     return chunk;
   }
+  const current = applyCurrentSplitArchitecture(chunk);
+  if (current != null) return current;
   // Match the current selector, including variable relationships. Both pristine
   // and patched forms must have exactly one owner; drift must abort the build.
   const ownersPattern = /[\w$]+=[\w$]+&&[\w$]+\.computerUse&&[\w$]+\.computerUseEnabled&&\("win32"===[\w$]+\.platform\|\|"darwin"===[\w$]+\.platform&&null!=[\w$]+\.paths\.serviceAppPath/g;

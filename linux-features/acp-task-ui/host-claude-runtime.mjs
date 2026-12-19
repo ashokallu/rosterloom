@@ -722,7 +722,8 @@ const CLAUDE_VERSION = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
 export async function claudeUpdateIdentity(system, { home, config, account }) {
   if (!CLAUDE_VERSION.test(system.cliVersion) || !CLAUDE_VERSION.test(system.adapterVersion)) return null;
   const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-  const [cli, adapter] = await Promise.all([stat(system.cli), stat(system.adapter)]);
+  const [cli, adapter] = await Promise.all([lstat(system.cli), lstat(system.adapter)]);
+  if (!cli.isFile() || !adapter.isFile()) return null;
   // The native installer names each executable after its version, so an update
   // moves the path inside this one directory.
   const versions = path.join(home, ".local/share/claude/versions");
@@ -737,6 +738,14 @@ export async function claudeUpdateIdentity(system, { home, config, account }) {
         slot: system.adapterPackage },
     ],
   });
+}
+
+export function claudeLaunchUpdateAnchor(identity) {
+  if (identity?.account == null) return null;
+  return createHash('sha256').update(JSON.stringify({
+    fixed: identity.fixed, account: identity.account,
+    locations: identity.components.map(({ name, slot, owner }) => [name, slot, owner]),
+  })).digest('hex');
 }
 
 export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir, "acp"), home = os.homedir(),
@@ -1210,6 +1219,8 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
       return { modelOptions: models,
         availableModelCatalog: claudeDiscoveryModelCatalog(model.options, selectionFailures),
         modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString(),
+          restricted: modelSelectionSettings?.availableModels !== undefined ||
+            modelSelectionSettings?.modelPicker?.replaceBuiltInOptions === true,
           connectCount: cleanup.networkAccepted,
           authorities: cleanup.networkAuthorities,
           deniedCount: cleanup.networkDenied,
@@ -1254,11 +1265,14 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
       CLAUDE_CODE_EXECUTABLE: system.cli, DISABLE_AUTOUPDATER: '1',
       DISABLE_ERROR_REPORTING: '1', NO_COLOR: '1', XDG_CONFIG_HOME: path.join(home, '.config'),
       XDG_CACHE_HOME: path.join(home, '.cache'), XDG_STATE_HOME: path.join(home, '.local/state') };
+    // Retain each account/configuration under its own route digest. Otherwise
+    // a probe of the same installation could replace the grant's evidence.
+    const updateAnchor = claudeLaunchUpdateAnchor(proof.updateIdentity);
     return mintTrustedHostRuntimeDescriptor({ agentKind: 'claude-code', command: system.node,
       args: [system.adapter], cwd: home, cwdMode: 'workspace', env: launchEnv,
       executableSha256: system.nodeSha256, runtimeRevision: proof.runtimeRevision,
-      updateIdentity: proof.updateIdentity,
-      dependencyClosureDigest: createHash('sha256').update(JSON.stringify({ sourceDigest,
+      updateIdentity: proof.updateIdentity, updateAnchor, updateSystem: system,
+      dependencyClosureDigest: createHash('sha256').update(JSON.stringify({ sourceDigest, updateAnchor,
         systemIdentityDigest: proof.systemIdentityDigest, adapterTreeDigest })).digest('hex') });
   }
   return Object.freeze({ verifyRuntime, createConfinedTransport,

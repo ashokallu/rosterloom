@@ -1,4 +1,19 @@
 const DAY_MS = 24 * 60 * 60_000;
+
+// A freshness hint only. Never manufacture a choice or infer that a model
+// should be selectable. Check all offered rows, including refused selections.
+const claudeBaseRows = ["default", "opus", "sonnet", "haiku"];
+export function claudeLimitedUntil({ modelDiscovery, availableModelCatalog, modelOptions }) {
+  if (modelDiscovery?.restricted === true) return null;
+  const rows = availableModelCatalog?.length ? availableModelCatalog : modelOptions;
+  // The lone Fable row can be the family alias or the explicit 5.1 entry.
+  // A catalog containing both is already beyond the observed fallback.
+  if (rows?.length !== claudeBaseRows.length + 1 ||
+      !claudeBaseRows.every(id => rows.some(row => row?.id === id)) ||
+      !rows.some(row => row?.id === "fable" || row?.id === "claude-fable-5-1")) return null;
+  return Date.parse(modelDiscovery.observedAt) + 5 * 60_000;
+}
+
 const refusals = new WeakSet();
 const beforeTransportRefusals = new WeakSet();
 const drainedResumeRefusals = new WeakSet();

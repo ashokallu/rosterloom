@@ -4,7 +4,7 @@ import { beginHeldWriterScope, createWriterJobGateFacility, createWriterJobRegis
   readScopeGateBytes } from "./host-writer-scope.mjs";
 import { bwrapBoundaryIndex } from "./host-bwrap-argv.mjs";
 import { TRUSTED_HOST_LAUNCH_READY } from "./host-trusted-host-access.mjs";
-import { hostRetainedRuntimeDigest } from "./host-trusted-host-launch.mjs";
+import { hostRetainedRuntimeDigest, packageUpdateEvidence } from "./host-trusted-host-launch.mjs";
 import { assertSystemAdapterTree, CODEX_CODE_MODE_HOST_NAME, inspectSystemCodex,
   systemCodexIdentityDigest } from './host-codex-system.mjs';
 import { systemFileDigest, TESTED_ACP_VERSIONS } from './host-system-runtime.mjs';
@@ -62,6 +62,12 @@ const FEATURE_SOURCE_FILES = Object.freeze(["host-catalog-lease.mjs", "host-code
   "host-assignment-mcp.mjs", "host-assignment-witness.mjs", "host-assignment-launch.mjs",
   "host-assignment-qwen-permission.mjs", "host-assignment-peer.mjs", "host-qwen-assignment.mjs",
   "host-assignment-registration.mjs", "host-council-continuity.mjs", "host-council-demand.mjs",
+  "contract.v1.json", "council-adapters.mjs", "council-demand.mjs", "council-judgment.mjs", "council-obligations.mjs",
+  "host-council-admission.mjs", "host-council-attempts.mjs", "host-council-policy.mjs", "host-council-routes.mjs", "host-council-integration.mjs",
+  "host-resource-identity.mjs", "host-council-scheduler.mjs", "host-council-store.mjs", "host-resource-custody.mjs", "host-council-phase4.mjs",
+  "host-workspace-trust.mjs", "host-evidence-policy.mjs", "host-council-brief-compat.mjs", "host-council-view.mjs",
+  "host-council-compat.mjs", "host-council-observation.mjs",
+  "host-candidate-observation.mjs", "host-council-task-state.mjs", "host-owner-decisions.mjs",
   "host-input-staging.mjs", "host-live-usage-companion.mjs", "host-trusted-host-access.mjs",
   "host-trusted-host-launch.mjs", "host-trusted-host-scopes.mjs", "host-usage-tokens.mjs"]);
 const SOURCE_CORE_FILES = Object.freeze(["core.mjs", "protocol-v1.mjs", "stdio-transport.mjs",
@@ -267,9 +273,99 @@ export function isCodexTrustedHostRuntimeDescriptor(value) {
     TRUSTED_HOST_RUNTIME_DESCRIPTORS.has(value);
 }
 
+// Extract a stable, non-secret account digest from ~/.codex/auth.json so
+// routine same-account OAuth token refreshes preserve the grant identity while
+// account switches, missing credentials, symlinks or lax permissions fail closed.
+function decodeJwtPayload(token) {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch { return null; }
+}
+
+function nonEmptyIdentity(value) {
+  return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 512
+    ? value.trim() : null;
+}
+
+async function codexAccountDigest(auth) {
+  const file = await lstat(auth, { bigint: true });
+  if (!file.isFile() || file.uid !== BigInt(process.getuid()) || (file.mode & 0o077n) !== 0n ||
+      file.size > 256n * 1024n || await realpath(auth) !== auth) return null;
+  let parsed;
+  try { parsed = JSON.parse(await readFile(auth, 'utf8')); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const tokens = parsed.tokens && typeof parsed.tokens === 'object' && !Array.isArray(parsed.tokens)
+    ? parsed.tokens : null;
+  if (tokens) {
+    const jwt = decodeJwtPayload(tokens.id_token);
+    const jwtAuth = jwt?.['https://api.openai.com/auth'];
+    const authClaims = jwtAuth && typeof jwtAuth === 'object' && !Array.isArray(jwtAuth) ? jwtAuth : null;
+    const accountId = nonEmptyIdentity(tokens.account_id) ?? nonEmptyIdentity(authClaims?.chatgpt_account_id);
+    const userId = nonEmptyIdentity(authClaims?.chatgpt_user_id) ?? nonEmptyIdentity(jwt?.sub);
+    if (accountId || userId) {
+      return createHash('sha256').update(JSON.stringify({
+        schema: 'codex-chatgpt-account-v1',
+        ...(accountId ? { accountId } : {}),
+        ...(userId ? { userId } : {}),
+      })).digest('hex');
+    }
+  }
+  const apiKey = nonEmptyIdentity(parsed.OPENAI_API_KEY);
+  if (apiKey) {
+    return createHash('sha256').update(JSON.stringify({
+      schema: 'codex-apikey-account-v1',
+      keyDigest: createHash('sha256').update(`codex-apikey-v1:${apiKey}`).digest('hex'),
+    })).digest('hex');
+  }
+  return null;
+}
+
+// The CLI package owns its wrapper, native binary and optional Code Mode
+// host. An update may replace these and the ACP package in their existing
+// locations. Bind only a stable non-secret account digest, never volatile file
+// stat metadata that changes on routine OAuth token refresh.
+async function codexLaunchUpdateAnchor(system, { home, sourceDigest }) {
+  const version = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
+  if (!version.test(system.cliVersion) || !version.test(system.adapterVersion) ||
+      !SHA256.test(sourceDigest)) return null;
+  try {
+    const auth = path.join(home, '.codex/auth.json');
+    const accountDigest = await codexAccountDigest(auth);
+    if (!accountDigest) return null;
+    const locations = await Promise.all([system.adapterPackage, system.adapter, system.command,
+      system.cli, ...(system.codeModeHost ? [system.codeModeHost] : [])].map(async entry => {
+      const info = await lstat(entry);
+      if (entry === system.adapterPackage ? !info.isDirectory() : !info.isFile())
+        throw new Error('Codex installation changed');
+      return [entry, info.uid];
+    }));
+    return systemCodexIdentityDigest({
+      sourceDigest, root: system.root, locations,
+      node: system.node, nodeSha256: system.nodeSha256, nodeVersion: system.nodeVersion,
+      bwrap: system.bwrap, bwrapSha256: system.bwrapSha256,
+      socat: system.socat, socatSha256: system.socatSha256,
+      profile: [auth, accountDigest],
+    });
+  } catch { return null; } // Missing evidence requires a fresh grant after drift.
+}
+
 // Project the observed system installation and adapter dependency tree into
 // a host launch descriptor. Runtime files are still the user's installation.
-export function createCodexTrustedHostRuntimeDescriptor({ proof, files, home, systemEnv = process.env } = {}) {
+export async function createObservedCodexTrustedHostRuntimeDescriptor({ proof, system, home, systemEnv }) {
+  if (systemCodexIdentityDigest(system) !== proof.systemIdentityDigest) return null;
+  const updateAnchor = await codexLaunchUpdateAnchor(system, { home, sourceDigest: proof.sourceDigest });
+  return codexDescriptor({ proof, files: { ...system, codex: system.cli }, home, systemEnv }, updateAnchor);
+}
+
+export function createCodexTrustedHostRuntimeDescriptor(options = {}) {
+  return codexDescriptor(options, null);
+}
+
+function codexDescriptor({ proof, files, home, systemEnv = process.env }, updateAnchor) {
   if (!proof || proof.prerequisitesVerified !== true ||
       !SHA256.test(proof.sourceDigest ?? "") || !SHA256.test(proof.systemIdentityDigest ?? "") ||
       !SHA256.test(proof.runtimeRevision ?? "") ||
@@ -294,11 +390,14 @@ export function createCodexTrustedHostRuntimeDescriptor({ proof, files, home, sy
     XDG_STATE_HOME: path.join(home, ".local", "state"),
   });
   const args = Object.freeze([files.adapter]);
+  const updatePackages = updateAnchor ? packageUpdateEvidence(files) : null;
+  if (updateAnchor && updatePackages === null) return null;
   const observedDigest = createHash('sha256').update(JSON.stringify({ sourceDigest: proof.sourceDigest,
-    systemIdentityDigest: proof.systemIdentityDigest })).digest('hex');
+    systemIdentityDigest: proof.systemIdentityDigest, ...(updateAnchor ? { updateAnchor } : {}) })).digest('hex');
   const identity = Object.freeze({
     schemaVersion: 1,
     agentKind: "codex-acp",
+    ...(updateAnchor ? { updateAnchor, updatePackages } : {}),
     adapterVersion: proof.adapterVersion,
     cliVersion: proof.cliVersion,
     nodeVersion: proof.nodeVersion,
@@ -901,11 +1000,10 @@ export function createCodexRuntime({ featureDir, coreDir = path.join(featureDir,
     let current;
     try { current = await inspectSystemCodex({ home, env }); }
     catch (error) { return { ok: false, reason: error instanceof Error ? error.message : 'Codex system runtime is unavailable', descriptor: null }; }
-    if (systemCodexIdentityDigest(current) !== proof.systemIdentityDigest)
-      return { ok: false, reason: 'Codex system installation changed; refresh models', descriptor: null };
-    const descriptor = createCodexTrustedHostRuntimeDescriptor({ proof, files, home, systemEnv: env });
+    const descriptor = await createObservedCodexTrustedHostRuntimeDescriptor({
+      proof, system: current, home, systemEnv: env });
     return descriptor === null
-      ? { ok: false, reason: "Codex trusted-host runtime descriptor is incomplete", descriptor: null }
+      ? { ok: false, reason: "Codex system installation changed or is incomplete; refresh models", descriptor: null }
       : { ok: true, reason: null, descriptor };
   }
   return Object.freeze({ verifyRuntime, verifiedReadOnlyInputsIdentity,

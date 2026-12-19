@@ -8,7 +8,7 @@ const ID = "[A-Za-z_$][\\w$]*";
 // repair below must leave other menus' refresh semantics untouched.
 const THREAD_REFRESH_MARKER = "codexLinuxThreadMenuRefreshOptInV1";
 const THREAD_REFRESH_FLAG = "__codexLinuxKeepMenuItems";
-const THREAD_REFRESH_CALLBACK = /onBeforeOpen:(\(\)=>\{[^{}]{1,500}\}),shortcuts:([A-Za-z_$][\w$]*),trigger:"click"/g;
+const THREAD_REFRESH_CALLBACK = /onBeforeOpen:(\(\)=>\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}),shortcuts:([A-Za-z_$][\w$]*),trigger:"click"/g;
 
 // Find the innermost function body that declares at `declaration` and still
 // encloses `use`. Brace depth is tokenized, so closed sibling scopes never count.
@@ -209,6 +209,9 @@ const COPY_HOVER_ATTRIBUTE = "data-codex-copy-hover";
 // `defaultOpen:<id>.id===<id>,label:` comparison as the identifying anchor.
 const COPY_ITEM = /\(0,[\w$]+\.jsx\)\([\w$]+\.[\w$]+\.FlyoutSubmenuItem,\{[^{}]{0,200}?defaultOpen:([\w$]+)\.id===[\w$]+,label:/g;
 const COPY_TRIGGER = /onPointerEnter:([\w$]+),onPointerMove:\1,onPointerLeave:([\w$]+)=>\{([\w$]+)\(\),([\w$]+)&&\2\.preventDefault\(\)\}/g;
+// Official 26.1215+ (React Compiler) hoists the onPointerLeave arrow into a
+// memo-cached local variable assigned just above the trigger element.
+const COPY_TRIGGER_HOISTED = /onPointerEnter:([\w$]+),onPointerMove:\1,onPointerLeave:([\w$]+)(?=,onKeyDown:)/g;
 const COPY_CONTENT = /onInteractOutside:([\w$]+),onEscapeKeyDown:/g;
 const COPY_REF = /let [\w$]+=[\w$]+,([\w$]+)=[\w$]+\.P\(([\w$]+),([\w$]+)\);return/g;
 const COPY_FUNCTION = /function\s+([\w$]+)\(([\w$]+)\)\{/g;
@@ -216,22 +219,36 @@ const COPY_FUNCTION = /function\s+([\w$]+)\(([\w$]+)\)\{/g;
 function applyCopyHoverPatch(source) {
   if (typeof source !== "string" || source.includes(COPY_HOVER_MARKER)) return source;
   const items = [...source.matchAll(COPY_ITEM)];
-  const triggers = [...source.matchAll(COPY_TRIGGER)];
-  if (items.length !== 1 || triggers.length !== 1) return source;
-  const trigger = triggers[0];
+  const inlineTriggers = [...source.matchAll(COPY_TRIGGER)];
+  const hoistedTriggers = inlineTriggers.length === 0 ? [...source.matchAll(COPY_TRIGGER_HOISTED)] : [];
+  if (items.length !== 1 || inlineTriggers.length + hoistedTriggers.length !== 1) return source;
+  const isHoisted = hoistedTriggers.length === 1;
+  const trigger = isHoisted ? hoistedTriggers[0] : inlineTriggers[0];
   const contents = [...source.matchAll(COPY_CONTENT)].filter(match =>
     match.index > trigger.index && match.index - trigger.index < 5000);
   if (contents.length !== 1) return source;
-  const beforeTrigger = source.slice(Math.max(0, trigger.index - 7000), trigger.index);
+  const beforeStart = Math.max(0, trigger.index - 7000);
+  const beforeTrigger = source.slice(beforeStart, trigger.index);
   const refs = [...beforeTrigger.matchAll(COPY_REF)];
   const functions = [...beforeTrigger.matchAll(COPY_FUNCTION)];
   if (refs.length !== 1 || functions.some(match => match.index > refs[0].index)) return source;
   const owner = functions.filter(match => match.index < refs[0].index).at(-1);
   if (!owner) return source;
+  if (isHoisted) {
+    const leaveName = trigger[2].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const ownerBody = beforeTrigger.slice(owner.index);
+    const leaveDefs = [...ownerBody.matchAll(new RegExp(
+      `(?<![\\w$.])${leaveName}=([\\w$]+)=>\\{([\\w$]+)\\(\\),([\\w$]+)&&\\1\\.preventDefault\\(\\)\\}`,
+      "g",
+    ))];
+    if (leaveDefs.length !== 1) return source;
+  }
   const triggerRef = refs[0][3], content = contents[0];
   const hover = `"${COPY_HOVER_ATTRIBUTE}"`;
   const onEnter = `codexPointerEvent=>{if(codexPointerEvent.pointerType==="mouse")codexPointerEvent.currentTarget.setAttribute(${hover},"");${trigger[1]}(codexPointerEvent)}`;
-  const onLeave = `${trigger[2]}=>{${trigger[2]}.currentTarget.removeAttribute(${hover}),${trigger[3]}(),${trigger[4]}&&${trigger[2]}.preventDefault()}`;
+  const onLeave = isHoisted
+    ? `codexPointerEvent=>{codexPointerEvent.currentTarget.removeAttribute(${hover});return ${trigger[2]}(codexPointerEvent)}`
+    : `${trigger[2]}=>{${trigger[2]}.currentTarget.removeAttribute(${hover}),${trigger[3]}(),${trigger[4]}&&${trigger[2]}.preventDefault()}`;
   const focusGuard = `onPointerEnter:codexPointerEvent=>{if(codexPointerEvent.pointerType==="mouse")codexPointerEvent.currentTarget.setAttribute(${hover},"")},` +
     `onPointerLeave:codexPointerEvent=>{codexPointerEvent.currentTarget.removeAttribute(${hover})},` +
     `onFocusOutside:codexFocusEvent=>{/*${COPY_HOVER_MARKER}*/let codexTrigger=${triggerRef}.current,` +

@@ -640,14 +640,74 @@ export function isTrustedHostSuccessor(successor, selection) {
   return selection != null && TRUSTED_HOST_SUCCESSORS.get(successor) === selection;
 }
 
-// True only when two retained runtimes of one route differ in nothing but the
-// executable bytes an in-place update rewrites.
+const PACKAGE_SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
+
+// Deterministic SemVer 2.0.0 precedence comparison (build metadata ignored).
+function comparePackageSemver(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string') return null;
+  const a = PACKAGE_SEMVER.exec(left), b = PACKAGE_SEMVER.exec(right);
+  if (!a || !b) return null;
+  for (let i = 1; i <= 3; i++) {
+    const la = BigInt(a[i]), lb = BigInt(b[i]);
+    if (la !== lb) return la > lb ? 1 : -1;
+  }
+  const pa = a[4] ?? null, pb = b[4] ?? null;
+  if (pa === null && pb === null) return 0;
+  if (pa === null) return 1;
+  if (pb === null) return -1;
+  const ia = pa.split('.'), ib = pb.split('.');
+  for (let i = 0; i < Math.min(ia.length, ib.length); i++) {
+    if (ia[i] === ib[i]) continue;
+    const na = /^\d+$/.test(ia[i]), nb = /^\d+$/.test(ib[i]);
+    if (na && nb) {
+      const va = BigInt(ia[i]), vb = BigInt(ib[i]);
+      if (va !== vb) return va > vb ? 1 : -1;
+    } else if (na !== nb) {
+      return na ? -1 : 1;
+    } else {
+      return ia[i] > ib[i] ? 1 : -1;
+    }
+  }
+  return ia.length === ib.length ? 0 : (ia.length > ib.length ? 1 : -1);
+}
+
+// Package updates must never downgrade, and a digest change at the same
+// precedence (including build-metadata-only swaps) fails closed.
+function packageUpdateCompatible(before, after) {
+  if (!before || !after || before.agentKind !== after.agentKind) return false;
+  if (!HASH.test(before.executableSha256 ?? '') || before.executableSha256 !== after.executableSha256) return false;
+  const from = before.updatePackages, to = after.updatePackages;
+  const validPackages = value => value !== null && typeof value === 'object' &&
+    HASH.test(value.cliDigest ?? '') && HASH.test(value.adapterDigest ?? '');
+  if (!validPackages(from) || !validPackages(to)) return false;
+  const cliCmp = comparePackageSemver(to.cliVersion, from.cliVersion);
+  const adapterCmp = comparePackageSemver(to.adapterVersion, from.adapterVersion);
+  if (cliCmp === null || cliCmp < 0 || (cliCmp === 0 && from.cliDigest !== to.cliDigest)) return false;
+  if (adapterCmp === null || adapterCmp < 0 || (adapterCmp === 0 && from.adapterDigest !== to.adapterDigest)) return false;
+  return true;
+}
+
+// Only the native Claude installer changes a launch path on update. Accept
+// exactly its observed CLI, within the installer slot bound by both proofs.
 function sameRouteAfterUpdate(before, after) {
   if (!before?.updateAnchor || !after?.updateAnchor) return false;
-  const fixed = value => JSON.stringify([value.agentKind, value.updateAnchor, value.command,
-    value.args, value.cwd, value.cwdMode ?? 'fixed',
-    Object.entries(value.env).sort(([left], [right]) => left.localeCompare(right))]);
-  return fixed(before) === fixed(after);
+  if (before.agentKind !== after.agentKind) return false;
+  const claude = before.agentKind === 'claude-code';
+  if ((claude || before.agentKind === 'codex-acp') && !packageUpdateCompatible(before, after)) return false;
+  if (claude && !evaluateRuntimeUpdate(before.updateIdentity, after.updateIdentity).ok) return false;
+  const fixed = value => {
+    const env = { ...value.env };
+    if (claude) {
+      const cli = value.updateIdentity.components.find(entry => entry.name === 'cli');
+      if (!cli || cli.path !== env.CLAUDE_CODE_EXECUTABLE) return null;
+      env.CLAUDE_CODE_EXECUTABLE = cli.slot;
+    }
+    return JSON.stringify([value.agentKind, value.updateAnchor, value.command,
+      value.args, value.cwd, value.cwdMode ?? 'fixed',
+      Object.entries(env).sort(([left], [right]) => left.localeCompare(right))]);
+  };
+  const original = fixed(before);
+  return original !== null && original === fixed(after);
 }
 
 // What an adapter's runtime observation says an official update may and may not
@@ -693,6 +753,7 @@ export function evaluateRuntimeUpdate(before, after) {
 // may move with it wherever the launch names them; nothing else may.
 function sameLaunchAfterUpdate(before, after) {
   if (!evaluateRuntimeUpdate(before?.updateIdentity, after?.updateIdentity).ok) return false;
+  if (before.agentKind === 'claude-code' && !packageUpdateCompatible(before, after)) return false;
   const shape = ({ updateIdentity: { components }, ...launch }) => {
     const moved = new Map(components.flatMap(entry =>
       [[entry.path, `component:${entry.name}`], [entry.sha256, `component:${entry.name}:sha256`]]));

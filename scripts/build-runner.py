@@ -94,6 +94,20 @@ def owner_command(spec, args, **kwargs):
     return subprocess.run(command, cwd=ROOT, **kwargs)
 
 
+def install_command(spec):
+    run = Path(spec["runDirectory"])
+    plan = load(run / "plan.json")
+    receipt = load(run / "verification.json")
+    if (receipt.get("ok") is not True or receipt.get("stage") != "verification"
+            or receipt.get("sourceCommit") != spec["sourceCommit"]
+            or receipt.get("planSha256") != digest(run / "plan.json")
+            or receipt.get("packageSha256") != digest(plan["deb"])):
+        raise ValueError("Unverified APT handoff package")
+    staged = owner_command(spec, ["/usr/bin/python3", "-I", ROOT / "scripts/lib/stage-apt-package.py",
+                                  plan["deb"], receipt["packageSha256"]], stdout=subprocess.PIPE, text=True)
+    return "sudo apt install " + shlex.quote(staged.stdout.strip())
+
+
 def source_commit():
     if subprocess.check_output(["git", "status", "--porcelain=v1"], cwd=ROOT, text=True).strip():
         raise ValueError("Commit the intended source before preparing a build")
@@ -404,15 +418,13 @@ def run_locked(spec, spec_file, state_dir, through_build=False):
         stage(command, lambda command=command: checkpoint(command),
               lambda command=command: checked_receipt(spec, command, "cleanup-after" in state["completed"]))
     if through_build:
-        plan = load(Path(spec["runDirectory"]) / "plan.json")
-        print(json.dumps({"state": "PACKAGE_VERIFIED_CLEANUP_PENDING", "installCommand": "sudo apt install " + shlex.quote(plan["deb"]),
+        print(json.dumps({"state": "PACKAGE_VERIFIED_CLEANUP_PENDING", "installCommand": install_command(spec),
             "cleanupCommand": shlex.join(["sudo", "python3", str(ROOT / "scripts/build-runner.py"), "run", "--spec", str(spec_file), "--cleanup-approved"]),
             "installed": False}), flush=True)
         return
     stage("cleanup-after", lambda: artifacts.execute("post", spec), lambda: artifacts.verify_postcleanup(spec))
     checkpoint("handoff")
-    plan = load(Path(spec["runDirectory"]) / "plan.json")
-    print(json.dumps({"state": "PACKAGE_VERIFIED_STORAGE_READY", "installCommand": "sudo apt install " + shlex.quote(plan["deb"]),
+    print(json.dumps({"state": "PACKAGE_VERIFIED_STORAGE_READY", "installCommand": install_command(spec),
                       "plan": str(Path(spec["runDirectory"]) / "plan.json"), "installed": False}), flush=True)
 
 
@@ -450,6 +462,7 @@ def resume_cleanup(spec_file, cleanup_approved):
         if not artifacts.verify_postcleanup(spec):
             raise ValueError('Cleanup recovery did not verify')
         plan=load(Path(spec['runDirectory'])/'plan.json')
+        install = install_command(spec)
         capacity=json.loads(owner_command(spec,[spec['node']['file'],'--input-type=module','-e',
             "import fs from 'node:fs';import{nextBuildCapacity}from'./scripts/build-workflow.mjs';console.log(JSON.stringify(nextBuildCapacity(JSON.parse(fs.readFileSync(process.argv[1])))));",
             str(Path(spec['runDirectory'])/'plan.json')],stdout=subprocess.PIPE,text=True).stdout)
@@ -461,7 +474,7 @@ def resume_cleanup(spec_file, cleanup_approved):
         receipt=Path(spec['runDirectory'])/('cleanup-resume-'+spec['controlSourceCommit']+'.json')
         if not receipt.exists():save(receipt,dict(sourceCommit=spec['sourceCommit'],controlCommit=spec['controlSourceCommit'],packageSha256=digest(plan['deb']),capacity=capacity,providerModelPrompts=0),spec['owner'])
         print(json.dumps({'state':'PACKAGE_VERIFIED_STORAGE_READY','sourceCommit':spec['sourceCommit'],
-            'controlCommit':spec['controlSourceCommit'],'installCommand':'sudo apt install '+shlex.quote(plan['deb']),
+            'controlCommit':spec['controlSourceCommit'],'installCommand':install,
             'installed':False,'providerModelPrompts':0}),flush=True)
     finally:
         os.close(fd)

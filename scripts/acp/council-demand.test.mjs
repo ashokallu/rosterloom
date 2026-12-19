@@ -21,6 +21,12 @@ const binding=a=>JSON.stringify([a.sha256,a.bytes,a.baseRevision,a.sourceRevisio
 test('an architectural assignment can start without a Planner or accepted plan',()=>{
  const p=packet();p.architectureRequired=true;p.demand={architect:1};p.assignments=[assignment('design','architect')];
  const result=planDemandRound(config(),p);assert.equal(result.ok,true,result.errors?.join(';'));
+  const disabled = config();
+  disabled.roles.architect.quorum = 0;
+  const blocked = planDemandRound(disabled, p);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.held, true);
+  assert.match(blocked.coverage.architect.reason, /disabled/);
  assert.deepEqual(result.assignments[0].dependsOn,[]);assert.equal(result.assignments[0].role,'architect');
 });
 function complete(p,c=config()){const plan=planDemandRound(c,p);assert.equal(plan.ok,true,plan.errors?.join(';'));return {...p,completion:{grant:structuredClone(p.grant),effectsReconciled:true,verification:[{command:'node --test',passed:true,evidence:'test receipt',targets:Object.fromEntries(plan.assignments.filter(a=>!a.reviews.length).map(a=>[a.id,binding(artifact())]))}],results:plan.assignments.map((a,i)=>({id:a.id,seat:a.seat,childId:plan.council.mainMayExecute?'parent:codex':'child-'+i,lineageId:'lineage-'+i,promptMessageId:'prompt-'+i,complete:true,artifact:artifact(),inputs:Object.fromEntries(a.dependsOn.map(id=>[id,binding(artifact())])),...(a.reviews.length?{verdict:'approve',coverage:'whole target',limits:'source only'}:{})}))}};}
@@ -102,9 +108,58 @@ test('host config and continuity consume the checked canonical demand contract',
 });
 test('coverage quorum may exceed simultaneous capacity without losing declared demand',()=>{
  const c=config();c.roles['code-reviewer'].quorum=3;
- const checked=parseCouncilConfig(JSON.stringify({version:2,roles:c.roles}));assert.equal(checked.ok,true,checked.errors?.join(';'));
  const p=packet();p.demand['code-reviewer']=3;p.assignments.push(...[1,2,3].map(n=>assignment('review-'+n,'code-reviewer',['build'],['build'])));
- const planned=planDemandRound(checked,p);assert.equal(planned.ok,true,planned.errors?.join(';'));assert.deepEqual(planned.coverage['code-reviewer'].waves.map(w=>w.length),[2,1]);
+ const planned=planDemandRound(c,p);assert.equal(planned.ok,true,planned.errors?.join(';'));assert.deepEqual(planned.coverage['code-reviewer'].waves.map(w=>w.length),[2,1]);
+  assert.equal(checkCouncilRound(c, complete(p)).ok, true);
+  const role = "code-reviewer";
+  for (const continuity of [undefined, {
+    projectRoot: "/project", objectiveId: "review", sourceRevision: "baseline",
+    briefDigest: "brief", phaseIds: {}, sessions: [],
+  }]) {
+    const packetWithRoute = { ...p, continuity };
+    const partial = structuredClone(c);
+    partial.roles[role].seats.pop();
+    const held = planDemandRound(partial, packetWithRoute);
+    assert.equal(held.ok, false);
+    assert.equal(held.held, true);
+    assert.equal(checkCouncilRound(partial, { ...complete(p), continuity }).ok, false);
+
+    // Even a single requested judgment needs an eligible quorum.
+    const one = structuredClone(packetWithRoute);
+    one.demand[role] = 1;
+    one.assignments.splice(-2);
+    partial.roles[role].quorum = 2;
+    partial.roles[role]["parallel-agents"] = 1;
+    one.grant.councilWorkflow.turnPreferences.parallelAgents[role] = 1;
+    const sequential = structuredClone(one);
+    sequential.demand[role] = 2;
+    sequential.assignments = packetWithRoute.assignments.slice(0, -1);
+    const waves = planDemandRound(partial, sequential);
+    assert.equal(waves.ok, true);
+    assert.deepEqual(waves.coverage[role].waves.map(wave => wave.length), [1, 1]);
+    if (continuity) {
+      const ranked = structuredClone(c);
+      Object.assign(ranked.roles[role], { width: 2, quorum: 2, "parallel-agents": 1 });
+      const [first, second] = ranked.roles[role].seats;
+      const busy = structuredClone(sequential);
+      busy.continuity.sessions.push({
+        childId: role + first.rank, parentTaskId: busy.threadId, projectRoot: continuity.projectRoot,
+        agentKind: first.agent, modelId: first.model, effortId: first["reasoning-effort"],
+        status: "running", continuity: { history: [{ role }] },
+      });
+      const plannedBusy = planDemandRound(ranked, busy);
+      assert.equal(plannedBusy.ok, true);
+      const reviewers = plannedBusy.assignments.filter(row => row.role === role);
+      assert.deepEqual(reviewers.map(row => row.seat), [first, second]);
+      assert.equal(reviewers[0].action, "queue");
+    }
+    assert.equal(planDemandRound(partial, one).ok, true);
+    partial.roles[role].seats.pop();
+    const tooFew = planDemandRound(partial, one);
+    assert.equal(tooFew.ok, false);
+    assert.equal(tooFew.held, true);
+    assert.match(tooFew.coverage[role].reason, /quorum/);
+  }
 });
 
 test('positive host-captured role counts keep the same enabled-role plan',()=>{
@@ -361,4 +416,21 @@ test('changing selected role members invalidates completion even when counts sta
  const checked=checkCouncilRound(config(),changed);
  assert.equal(checked.readyToClose,false);
  assert.match(checked.errors.join(' '),/completion grant differs/);
+});
+
+test("v4 round routes a configured seat but never converts a proposal to host authority", async () => {
+  const { CONTRACT: contract } = await import("./council-contract/index.mjs");
+  const { migrateRoundV3 } = await import("../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-adapters.mjs");
+  const proposal = migrateRoundV3({ packet: packet() }).packet;
+  proposal.assignments[0].effects = [{ kind: "product_write", target: "src" }];
+  const oldClient = checkCouncilRound(config(), proposal);
+  assert.equal(oldClient.dispatchBlocked, true);
+  const checked = checkCouncilRound(config(), proposal, { contract });
+  assert.equal(checked.ok, true);
+  assert.equal(checked.advisory, true);
+  assert.equal(checked.dispatchAuthorized, false);
+  assert.equal(checked.readyToClose, false);
+  const unknown = checkCouncilRound(config(), { ...proposal, mandatoryRules: ["future"] }, { contract });
+  assert.equal(unknown.dispatchBlocked, true);
+  assert.equal(unknown.ok, false);
 });

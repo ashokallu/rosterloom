@@ -9,11 +9,20 @@ const { acpTaskUiFactory } = require("./task-ui.js");
 const { acpTaskInlineFactory } = require("./task-inline.js");
 const { acpTurnPickerFactory } = require("./turn-picker.js");
 const { acpSlashMenuFactory } = require("./slash-menu.js");
+const { acpCouncilActivityViewFactory } = require("./council-activity-view.js");
 const { workbenchRuntimeSource } = require("./workbench-runtime.js");
 
 function markdownRendererSource() {
   return ";if(!globalThis.__codexLinuxAcpMarkdown)globalThis.__codexLinuxAcpMarkdown=(" +
     acpMarkdownFactory.toString() + ")();";
+}
+
+// The Phase 5B read-only Council activity surface. Both the inline seam and
+// the task panel delegate to it, so every slice that mounts one of those
+// surfaces publishes the factory first.
+function councilActivityViewRendererSource() {
+  return ";if(!globalThis.__codexLinuxAcpCouncilActivityView)globalThis.__codexLinuxAcpCouncilActivityView=(" +
+    acpCouncilActivityViewFactory.toString() + ")();";
 }
 
 // The session slash menu serves the activity cards' follow-up composers, so
@@ -31,6 +40,7 @@ function rendererSource() {
     PATCH_MARKER +
     "*/" + markdownRendererSource() +
     slashMenuRendererSource() +
+    councilActivityViewRendererSource() +
     "if(!globalThis.__codexLinuxAcpTaskUi)globalThis.__codexLinuxAcpTaskUi=(" +
     acpTaskUiFactory.toString() +
     ")();"
@@ -40,6 +50,7 @@ function rendererSource() {
 function homeRendererSource() {
   return "\n;/*" + HOME_PATCH_MARKER +
     "*/" + markdownRendererSource() +
+    councilActivityViewRendererSource() +
     "if(!globalThis.__codexLinuxAcpTaskUi)globalThis.__codexLinuxAcpTaskUi=(" +
     acpTaskUiFactory.toString() + ")();";
 }
@@ -59,6 +70,7 @@ function inlineRendererSource() {
   return "\n;/*" + INLINE_PATCH_MARKER +
     "*/" + markdownRendererSource() +
     slashMenuRendererSource() +
+    councilActivityViewRendererSource() +
     "globalThis.__codexLinuxAcpTaskInline=(" +
     acpTaskInlineFactory.toString() + ")();" +
     // The activity row carries the activity Workbench button.
@@ -67,6 +79,7 @@ function inlineRendererSource() {
 
 module.exports = {
   markdownRendererSource,
+  councilActivityViewRendererSource,
   rendererSource,
   homeRendererSource,
   composerRendererSource,

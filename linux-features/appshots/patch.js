@@ -36,9 +36,12 @@ const PATCHED_APPSHOT_AVAILABILITY = new RegExp(
 const APPSHOT_HOST_GATE = new RegExp(
   `(?<prefix>function (?<gate>${IDENT})\\((?<platform>${IDENT})\\)\\{return)` +
     `(?<patched>"linux"===\\k<platform>\\/\\*${APPSHOT_AVAILABILITY_MARKER}\\*\\/\\|\\|)?` +
-    `"macOS"===\\k<platform>\\|\\|"windows"===\\k<platform>\\}` +
-    `${IDENT}\\.d\\(${IDENT},\\{\\},\\{[^{};]{1,100}async function\\(\\{scope:${IDENT},hostId:${IDENT},queryClient:(?<client>${IDENT})\\}\\)` +
-    `\\{let (?<hostPlatform>${IDENT})=[^;]{1,100};if\\(!\\k<gate>\\(\\k<hostPlatform>\\)\\|\\|[^;]+\\)return!1;` +
+    `(?<predicate>[^{};]{0,200}?"macOS"[^{};]{0,120}?"windows"[^{};]{0,120}?)\\}`,
+  "g",
+);
+const APPSHOT_HOST_USE = new RegExp(
+  `async function\\(\\{scope:${IDENT},hostId:${IDENT},queryClient:(?<client>${IDENT})\\}\\)` +
+    `\\{let (?<hostPlatform>${IDENT})=[^;]{1,100};if\\(!(?<gate>${IDENT})\\(\\k<hostPlatform>\\)\\|\\|[^;]+\\)return!1;` +
     `let (?<data>${IDENT})=await \\k<client>\\.ensureQueryData\\([^;]+\\);return \\k<data>\\.requirements\\?\\.allowAppshots!==!1\\}`,
   "g",
 );
@@ -169,8 +172,8 @@ function matchesLinuxAppshotAvailabilityContract(source) {
 function appshotCurrentWindowMenuPatterns() {
   return {
     menu: new RegExp(
-      `\\[((?:${IDENT}\\.)?${IDENT})\\(\\{disabled:(${IDENT})\\|\\|(${IDENT}),` +
-        `intl:(${IDENT}),key:(["\\x60])chatgpt-context:attach-appshot\\5,target:(${IDENT})\\}\\)\\]`,
+      `\\[((?:${IDENT}\\.)?${IDENT})\\(\\{disabled:(${IDENT}(?:\\|\\|${IDENT})?),` +
+        `intl:(${IDENT}),key:(["\\x60])chatgpt-context:attach-appshot\\4,target:(${IDENT})\\}\\)\\]`,
       "g",
     ),
     helper: new RegExp(
@@ -283,10 +286,10 @@ function applyLinuxAppshotCurrentWindowMenuPatch(menuSource, helperSources, hand
     return null;
   }
 
-  const [menuCall, helper, busy, blocked, intl] = state.menuMatch;
-  const selfItem = `{...${helper}({disabled:${busy}||${blocked},intl:${intl},` +
+  const [menuCall, helper, disabledExpr, intl] = state.menuMatch;
+  const selfItem = `{...${helper}({disabled:${disabledExpr},intl:${intl},` +
     `key:\`chatgpt-context:attach-current-community-appshot\`/*${APPSHOT_CURRENT_WINDOW_MARKER}*/,` +
-    `target:null,codexLinuxAppshotTarget:\`self\`}),disabled:${busy}||${blocked},` +
+    `target:null,codexLinuxAppshotTarget:\`self\`}),disabled:${disabledExpr},` +
     `label:${intl}.formatMessage({id:\`composer.appshotCapture.attachCurrentCommunity\`,` +
     `defaultMessage:\`Attach current ChatGPT Community window\`,` +
     `description:\`Dropdown item label to attach an appshot from the current ChatGPT Community window\`}),` +
@@ -491,10 +494,13 @@ function patchLinuxAppshotCodexComposerAssets(extractedDir) {
 function appshotAvailabilityOwner(source) {
   const accounts = [...source.matchAll(APPSHOT_ACCOUNT)];
   const gates = [...source.matchAll(APPSHOT_HOST_GATE)];
-  if (accounts.length !== 1 || gates.length !== 1) return null;
+  const hostUses = [...source.matchAll(APPSHOT_HOST_USE)];
+  if (accounts.length !== 1 || gates.length !== 1 || hostUses.length !== 1) return null;
   const [account] = accounts;
   const [gate] = gates;
-  if (account.groups.gate !== gate.groups.gate || account.index >= gate.index) return null;
+  if (account.groups.gate !== gate.groups.gate || hostUses[0].groups.gate !== gate.groups.gate ||
+      account.index >= gate.index || gate.index >= hostUses[0].index ||
+      (gate.groups.patched == null && gate.groups.predicate.includes('"linux"'))) return null;
 
   // Intervening atoms now contain statements and callbacks. They must balance
   // without leaving the factory, where the same minified name could be reused.
@@ -565,12 +571,22 @@ function appshotHotkeyPatterns(source) {
     {
       // Saving a chat shortcut must not implicitly claim a second, modifier-only
       // Dot shortcut on Linux. A stored Dot shortcut is still restored.
+      // 26.1215 already gates the default Dot shortcut to darwin (`"darwin"!==process.platform||...`),
+      // so recognize that upstream-owned contract as already satisfied without rewriting it.
       current: new RegExp(`(getStored\\((["\\x60])appshotDotHotkey\\2\\),${IDENT}=void 0===(${IDENT})\\?)` +
         `(null==\\((${IDENT})=this\\.hotkeys\\.chat\\)\\?null:(["\\x60])DoubleShift\\6===\\5\\?${IDENT}:` +
         `\\6DoubleShift\\6:\\3;)`, "g"),
       patched: new RegExp(`(getStored\\((["\\x60])appshotDotHotkey\\2\\),${IDENT}=void 0===(${IDENT})\\?)` +
         `process\\.platform==="linux"\\|\\|(null==\\((${IDENT})=this\\.hotkeys\\.chat\\)\\?null:` +
         `(["\\x60])DoubleShift\\6===\\5\\?${IDENT}:\\6DoubleShift\\6:\\3;)`, "g"),
+      upstreamOwned: new RegExp(
+        `getStored\\((["\\x60])appshotDotHotkey\\1\\);if\\(this\\.dotEnabled&&this\\.enabled\\)\\{` +
+          `(?:var ${IDENT}(?:,${IDENT})*;)?let ${IDENT}=void 0===${IDENT}\\?` +
+          `\\(${IDENT}=this\\.hotkeys\\.chat,${IDENT}=this\\.hotkeys\\.otherChat,"darwin"!==process\\.platform\\|\\|` +
+          `null==${IDENT}\\|\\|\\[${IDENT},${IDENT}\\]\\.some\\(${IDENT}=>null!=${IDENT}&&"DoubleOption"===${normalizerCall}\\(${IDENT}\\)\\)` +
+          `\\?null:"DoubleOption"\\):${IDENT};`,
+        "g",
+      ),
       replace: (_match, prefix, _quote, _stored, rest) => `${prefix}process.platform==="linux"||${rest}`,
     },
     {
@@ -593,16 +609,20 @@ function appshotHotkeyPatterns(source) {
 
 function appshotHotkeyState(source) {
   const patterns = appshotHotkeyPatterns(source);
-  const currentCounts = patterns.map(({ current }) => [...source.matchAll(current)].length);
-  const patchedCounts = patterns.map(({ patched }) => [...source.matchAll(patched)].length);
+  const currentCounts = patterns.map(({ current, upstreamOwned }) =>
+    [...source.matchAll(current)].length + (upstreamOwned ? [...source.matchAll(upstreamOwned)].length : 0));
+  const patchedCounts = patterns.map(({ patched, upstreamOwned }) =>
+    [...source.matchAll(patched)].length + (upstreamOwned ? [...source.matchAll(upstreamOwned)].length : 0));
+  const needsRewrite = patterns.map(({ current }) => [...source.matchAll(current)].length);
+  const alreadyRewritten = patterns.map(({ patched }) => [...source.matchAll(patched)].length);
   const helper = linuxAppshotWaylandHelperSource();
   const helperCount = source.split(helper).length - 1;
   if (currentCounts.every((count) => count === 1) &&
-      patchedCounts.every((count) => count === 0) && helperCount === 0) {
+      alreadyRewritten.every((count) => count === 0) && helperCount === 0) {
     return { kind: "current", patterns };
   }
-  if (currentCounts.every((count) => count === 0) &&
-      patchedCounts.every((count) => count === 1) && helperCount === 1) {
+  if (patchedCounts.every((count) => count === 1) &&
+      needsRewrite.every((count) => count === 0) && helperCount === 1) {
     return { kind: "patched", patterns };
   }
   return { kind: "invalid" };

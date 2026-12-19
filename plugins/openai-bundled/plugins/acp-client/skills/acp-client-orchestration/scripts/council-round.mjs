@@ -2,11 +2,14 @@
 // Offline council planning and evidence checks. No providers, admission writes,
 // child creation or Git effects. Supplied snapshots are evidence to inspect,
 // never capabilities: the host must recheck the live grant before every send.
+import * as adapters from "./council-adapters.mjs";
+import * as obligations from "./council-obligations.mjs";
+import * as judgment from "./council-judgment.mjs";
 import { routeContinuity, continuitySnapshotUsable } from "./council-continuity.mjs";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { loadCouncilDirectory, parseCouncilConfig, CONFIG_VERSION, ROLES, ROLE_NAMES } from "./council-config.mjs";
+import { loadCouncilDirectory, parseCouncilConfig, parseCouncilRolePolicy, CONFIG_VERSION, ROLES, ROLE_NAMES } from "./council-config.mjs";
 
 import { classifyEffectiveCouncil, demandWaves as computeDemandWaves, scheduleDemandWaves,
   seatConcurrencyKey } from "./council-demand.mjs";
@@ -128,10 +131,39 @@ function seatUnavailable(seat, role, grant, context) {
     ? null : "write access was not selected for this agent";
 }
 
+function revalidateCouncil(config) {
+  // The loader has already merged role-policy.jsonc. The membership parser
+  // deliberately ignores inline limits, so revalidate the effective policy
+  // separately instead of replacing it with the project creation defaults.
+  const limits = {};
+  const implicitCaps = [];
+  const defaults = parseCouncilRolePolicy(null).roles;
+  for (const role of ROLE_NAMES) {
+    const block = config.roles?.[role];
+    if (!block || typeof block !== "object") return failure("invalid council role");
+    if (block.width === undefined && block.quorum === undefined &&
+        block["parallel-agents"] === undefined && block["auto-writes"] === undefined) {
+      limits[role] = defaults[role];
+      continue;
+    }
+    if (block["parallel-agents"] === undefined) implicitCaps.push(role);
+    limits[role] = {
+      quorum: block.quorum, width: block.width,
+      "parallel-agents": block["parallel-agents"] === undefined ? block.width : block["parallel-agents"],
+      ...(Object.hasOwn(block, "auto-writes") ? { "auto-writes": block["auto-writes"] } : {}),
+    };
+  }
+  const policy = parseCouncilRolePolicy(JSON.stringify({ version: 1, roles: limits }));
+  if (!policy.ok) return failure(...policy.errors);
+  // Legacy programmatic inputs without an explicit cap use the tier heuristic.
+  for (const role of implicitCaps) delete policy.roles[role]["parallel-agents"];
+  return parseCouncilConfig(JSON.stringify({ version: CONFIG_VERSION, roles: config.roles }),
+    { rolePolicy: policy.roles });
+}
+
 export function resolveCouncil(config, grant, context) {
   if (config?.ok !== true) return failure("council configuration is invalid");
-  // Revalidate the public shape so direct callers cannot bypass the loader.
-  const checked = parseCouncilConfig(JSON.stringify({ version: CONFIG_VERSION, roles: config.roles }));
+  const checked = revalidateCouncil(config);
   if (!checked.ok) return checked;
   if (!text(context?.threadId) || !text(context?.turnId) ||
       grant?.threadId !== context.threadId || grant?.turnId !== context.turnId ||
@@ -175,8 +207,11 @@ export function resolveCouncil(config, grant, context) {
     const parallelExplicit = Object.hasOwn(block, "parallel-agents");
     const boundedPlanner = role === "planner" && context.tier === "bounded";
     const requestedParallel = grant.councilWorkflow?.turnPreferences?.parallelAgents?.[role];
-    const width = boundedPlanner && !parallelExplicit && requestedParallel === undefined ? 1 : block.width;
-    const configuredParallel = parallelExplicit ? block["parallel-agents"] : width;
+    const legacyBound = boundedPlanner && !parallelExplicit && requestedParallel === undefined;
+    // Keep the legacy single-start ceiling. V3 may meet quorum in waves;
+    // a legacy one-shot round must hold rather than silently start more.
+    const width = legacyBound ? Math.max(1, block.quorum) : block.width;
+    const configuredParallel = parallelExplicit ? block["parallel-agents"] : legacyBound ? 1 : width;
     if (requestedParallel !== undefined && (!Number.isSafeInteger(requestedParallel) ||
         requestedParallel < 0 || requestedParallel > (block["parallel-agents"] ?? block.width)))
       return failure(`invalid turn parallel count for ${role}`);
@@ -187,10 +222,10 @@ export function resolveCouncil(config, grant, context) {
     const seats = chosen.map((row) => row.seat);
     const skipped = role === "architect" && block.quorum === 0;
     // Quorum never excuses a missing selected result or lowers an owner's gate.
-    const usable = !off && !skipped && (context.version===3 ? eligible.length : seats.length) >= Math.max(1, block.quorum);
+    const usable = !off && !skipped && (context.version === 3 ? candidates.length : seats.length) >= Math.max(1, block.quorum);
     const reason = off ? "role not requested for this turn; required gates remain held"
       : skipped ? "architecture disabled by quorum zero"
-      : block.quorum > parallel ? "quorum exceeds effective parallel"
+      : !usable && block.quorum > parallel ? "quorum exceeds effective parallel"
       : !usable ? "eligible selected seats below quorum" : null;
     for (const row of eligible) {
       row.status = skipped ? "skipped" : !candidates.includes(row) ? "beyond-width"
@@ -202,11 +237,11 @@ export function resolveCouncil(config, grant, context) {
     roles[role] = { quorum: block.quorum, width, seats: usable ? seats : [],
       availableSeats: seats, availableCount: eligible.length, usable, skipped,
       configuredWidth: block.width, "parallel-agents": parallel, parallelExplicit,
-      configuredParallel: block["parallel-agents"] ?? block.width,
+      configuredParallel,
       rankingSource: "project", rankingReason: "configured project order",
       selectionReason: requestedParallel !== undefined ? "owner turn parallel limit" : boundedPlanner ? parallelExplicit
         ? "explicit parallel-agents overrides bounded planner heuristic"
-        : "legacy bounded planner selects at most one" : "rank then configuration order",
+        : "legacy bounded planner selects the minimum qualifying width" : "rank then configuration order",
       reason, candidates: candidates.map((row) => row.seat),
       standby: skipped ? [] : candidates.slice(parallel).map((row) => row.seat),
       selection: decisions };
@@ -310,7 +345,7 @@ function demandWaves(seats,required,capacity,width,independent) {
 function eligibleSeats(resolved, role) {
   if(resolved.roles[role]?.sessionChoices)return resolved.roles[role].candidates;
   return (resolved.roles[role]?.selection ?? [])
-    .filter((row) => row.status === "selected" || row.status === "standby" || row.status === "quorum-blocked")
+    .filter((row) => row.status === "selected" || row.status === "standby")
     .map((row) => row.seat);
 }
 
@@ -573,6 +608,15 @@ export function planDemandRound(config, input) {
       return { ...failure(`${role}: ${ROLE_NOT_ENABLED_THIS_TURN}: ${reason}`),
         council, coverage, roleIntent, held: true };
     }
+    // A role must qualify before any wave or retained session can be used.
+    // Quorum counts eligible candidates within width, not simultaneous starts.
+    if (block.skipped || !block.usable) {
+      const reason = block.skipped ? "architecture disabled by quorum zero" : "eligible candidates below quorum";
+      const code = block.availableCount === 0 ? NO_ELIGIBLE_SEAT : INSUFFICIENT_ELIGIBLE_COVERAGE;
+      coverage[role] = { ok: false, code, required: demand[role], capacity,
+        assigned: [], waves: [], held: true, reason };
+      return { ...failure(`${role}: ${code}: ${reason}`), council, coverage, roleIntent, held: true };
+    }
     const wave = demandWaves(eligibleSeats(resolved, role), demand[role], capacity, block.width,
       ["critic","code-reviewer"].includes(role)||input.comparison===true);
     coverage[role] = { ...wave, code: wave.ok ? null
@@ -648,7 +692,19 @@ export function planDemandRound(config, input) {
       : "Codex orchestrates required demand in a capacity-bounded rolling queue; specialists own the assigned work." };
 }
 
-export function planCouncilRound(config,input) {
+function routeRound(config, input, context, legacy) {
+  return adapters.checkRound({
+    ...context, obligations, judgment, packet: input,
+    checkLegacy: packet => legacy(config, packet),
+    planSeats: packet => planDemandRound(config, packet),
+  });
+}
+
+export function planCouncilRound(config, input, context = {}) {
+  return routeRound(config, input, context, planLegacyRound);
+}
+
+function planLegacyRound(config,input) {
   if(input?.version===3)return planDemandRound(config,input);
   return {...inspectLegacyPlan(config,input),firstLine:"Historical inspection only; do not dispatch or accept.",legacyInspection:true,executable:false,dispatchBlocked:true,closeBlocked:true,readyToClose:false};
 }
@@ -782,7 +838,11 @@ export function checkCouncilGate({ kind, artifact, judgements, seats, quorum }) 
     overrideReason: null };
 }
 
-export function checkCouncilRound(config,input) {
+export function checkCouncilRound(config, input, context = {}) {
+  return routeRound(config, input, context, checkLegacyRound);
+}
+
+function checkLegacyRound(config,input) {
   if(input?.version===3)return checkDemandRound(config,input);
   return {...failure("legacy v2 rounds are inspection-only; declare version 3 demand before execution or acceptance"),legacyInspection:true};
 }
@@ -1074,14 +1134,14 @@ export function stringifyCheckOutput(result) {
     outputTruncated: true, message: "Check result exceeded the output limit." });
 }
 
-export function runCouncilRoundCli(args = process.argv.slice(2)) {
+export function runCouncilRoundCli(args = process.argv.slice(2), context = {}) {
   try {
     const [mode, directory, packet, ...extra] = args;
     const requireReady = extra.length === 1 && extra[0] === "--require-ready";
     if (mode !== "--check" || !directory || !packet || (extra.length && !requireReady)) {
       throw new Error("usage: council-round.mjs --check <project-root-or-council-dir> <round.json> [--require-ready]");
     }
-    const result = checkCouncilRound(loadCouncilDirectory(directory), JSON.parse(readFileSync(packet, "utf8")));
+    const result = checkCouncilRound(loadCouncilDirectory(directory), JSON.parse(readFileSync(packet, "utf8")), context);
     process.stdout.write(stringifyCheckOutput(result) + "\n");
     if (!result.ok || (requireReady && result.readyToClose !== true)) process.exitCode = 1;
   } catch (error) {

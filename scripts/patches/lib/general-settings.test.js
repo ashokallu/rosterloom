@@ -52,3 +52,23 @@ test("General settings selector rejects a repeated preference owner", () => {
   const owner = source.slice(start, source.indexOf("function state"));
   assert.equal(settingsContract(source.slice(0, start) + owner + source.slice(start)), null);
 });
+
+test("General settings selector accepts a React-compiler lifted General header", () => {
+  const base = fixture();
+  const headerCall = base.match(/\(0,[A-Za-z_$][\w$]*\.jsx\)\([A-Za-z_$][\w$.]*\.Header,\{title:\(0,[A-Za-z_$][\w$]*\.jsx\)\([A-Za-z_$][\w$.]*,\{id:"settings\.general\.groupTitle"\}\)\}\)/);
+  assert.ok(headerCall, "fixture should contain a General header call");
+  const lifted = base
+    .replace(headerCall[0], "(0,jsx.jsx)(LiftedGeneralHeader,{})")
+    .replace("function general(){", `function LiftedGeneralHeader(){return ${headerCall[0]}}function general(){`);
+  assert.notEqual(lifted, base);
+  const baseContract = settingsContract(base);
+  const liftedContract = settingsContract(lifted);
+  assert.ok(baseContract && liftedContract);
+  assert.equal(liftedContract.section, baseContract.section);
+
+  const duplicateLifted = lifted.replace(
+    "function LiftedGeneralHeader(){",
+    `function DuplicateGeneralHeader(){return ${headerCall[0]}}function LiftedGeneralHeader(){`,
+  );
+  assert.equal(settingsContract(duplicateLifted), null);
+});

@@ -376,7 +376,7 @@ function sidebarContainers(source) {
     const className = tail.slice(0, props.index + 1);
     if (!className.includes("contain-pane-overscroll") || !className.includes("[contain:layout_paint]") ||
         !className.includes(".threadScroller") || !className.includes(".footerFadeMask") ||
-        !className.includes(".headerFadeMask") || !className.includes(".withoutFooterFade")) continue;
+        !className.includes(".headerFadeMask")) continue;
     const open = anchor.index + props.index + props[0].lastIndexOf("{");
     const close = findMatchingBrace(source, open);
     if (close === -1) continue;
@@ -695,10 +695,103 @@ function applyLinuxWorkedForDisclosurePatch(source) {
   const transition =
     `${animate}&&(${collapsed}?!${reduced}&&{height:{delay:.15,duration:0},opacity:{duration:.15,ease:"easeIn"}}` +
     ":{height:{duration:0}})";
+  recordStrategy("worked-for-disclosure", "upstream");
   return (
     source.slice(0, match.index) + head + "void 0" + middle + transition +
     source.slice(match.index + match[0].length)
   );
+}
+
+// Official 26.1215+ moves the Worked for disclosure height interpolation and
+// collapse blur from Framer Motion JS into CSS module `.region-<hash>` rules.
+const WORKED_FOR_DISCLOSURE_STYLESHEET_NEEDLES = [
+  "interpolate-size:allow-keywords",
+  "[data-closing]{",
+  "[data-instant]{transition:none}",
+];
+const WORKED_FOR_DISCLOSURE_CSS_RULE = new RegExp(
+  String.raw`(?<head>\.(?<cls>region-[A-Za-z0-9_-]+)\{interpolate-size:allow-keywords;min-width:0;height:auto;transition:)` +
+  String.raw`(?<openHeight>height var\(--transition-duration-basic\) var\(--ease-enter-snappy\)|height 0s)` +
+  String.raw`(?<mid>, ?opacity var\(--transition-duration-basic\) var\(--ease-enter-snappy\)\}` +
+  String.raw`\.\k<cls>\[hidden\]\{display:none\}` +
+  String.raw`\.\k<cls>\[data-open=false\]\{opacity:0;height:0;transition:none;overflow-y:clip\}` +
+  String.raw`\.\k<cls>\[data-closing\]\{)` +
+  String.raw`(?<blur>filter:blur\(1px\);|)` +
+  String.raw`(?<closeHead>max-height:100vh;transition:)` +
+  String.raw`(?<closeHeight>height var\(--transition-duration-basic\) var\(--ease-enter-snappy\)|height 0s)` +
+  String.raw`(?<tail> calc\(var\(--transition-duration-moderate\) - var\(--transition-duration-basic\)\), ?opacity var\(--transition-duration-basic\) ease-in, ?visibility var\(--transition-duration-moderate\)\})`,
+  "gu",
+);
+
+function workedForDisclosureStylesheetRule(source) {
+  if (!WORKED_FOR_DISCLOSURE_STYLESHEET_NEEDLES.every((needle) => source.includes(needle))) return null;
+  const matches = [...source.matchAll(WORKED_FOR_DISCLOSURE_CSS_RULE)];
+  if (matches.length !== 1) return null;
+  const { openHeight, blur, closeHeight } = matches[0].groups;
+  const openApplied = openHeight === "height 0s";
+  const blurApplied = blur === "";
+  const closeApplied = closeHeight === "height 0s";
+  if (openApplied !== blurApplied || openApplied !== closeApplied) return null;
+  return { match: matches[0], applied: openApplied };
+}
+
+function matchesLinuxWorkedForDisclosureStylesheetContract(source) {
+  return workedForDisclosureStylesheetRule(source) !== null;
+}
+
+function applyLinuxWorkedForDisclosureStylesheetRule(source) {
+  const rule = workedForDisclosureStylesheetRule(source);
+  if (!rule) return source;
+  if (rule.applied) return source;
+  const { match } = rule;
+  const { head, mid, closeHead, tail } = match.groups;
+  return (
+    source.slice(0, match.index) +
+    head + "height 0s" + mid + closeHead + "height 0s" + tail +
+    source.slice(match.index + match[0].length)
+  );
+}
+
+function applyLinuxWorkedForDisclosureStylesheetPatch(extractedDir) {
+  const assetsDir = path.join(extractedDir, "webview", "assets");
+  const owners = listWebviewStylesheets(extractedDir)
+    .map((assetName) => ({ assetName, source: fs.readFileSync(path.join(assetsDir, assetName), "utf8") }))
+    .filter(({ source }) => WORKED_FOR_DISCLOSURE_STYLESHEET_NEEDLES.every((needle) => source.includes(needle)));
+  const analyzed = owners.map((owner) => ({
+    ...owner,
+    rule: workedForDisclosureStylesheetRule(owner.source),
+  }));
+  const drifted = analyzed.filter(({ rule }) => rule === null);
+  if (owners.length === 0 || drifted.length > 0) {
+    console.warn(
+      `WARN: Could not identify the Worked for disclosure stylesheets in ${assetsDir} ` +
+        `(${owners.length} found, ${drifted.length} drifted${drifted.length ? `: ${drifted.map(({ assetName }) => assetName).join(", ")}` : ""}) — skipping the Worked for disclosure workaround`,
+    );
+    recordStrategy("worked-for-disclosure", "none");
+    return { matched: 0, changed: 0, assetNames: [] };
+  }
+  const allApplied = analyzed.every(({ rule }) => rule.applied);
+  const noneApplied = analyzed.every(({ rule }) => !rule.applied);
+  if (!allApplied && !noneApplied) {
+    console.warn(
+      `WARN: Mixed patched and unpatched Worked for disclosure stylesheets in ${assetsDir} — skipping`,
+    );
+    recordStrategy("worked-for-disclosure", "none");
+    return { matched: 0, changed: 0, assetNames: [] };
+  }
+  if (allApplied) {
+    recordStrategy("worked-for-disclosure", "already-applied");
+    return { matched: owners.length, changed: 0, assetNames: owners.map(({ assetName }) => assetName) };
+  }
+  const writes = analyzed.map(({ assetName, source }) => ({
+    assetName,
+    patched: applyLinuxWorkedForDisclosureStylesheetRule(source),
+  }));
+  for (const { assetName, patched } of writes) {
+    fs.writeFileSync(path.join(assetsDir, assetName), patched, "utf8");
+  }
+  recordStrategy("worked-for-disclosure", "upstream");
+  return { matched: writes.length, changed: writes.length, assetNames: writes.map(({ assetName }) => assetName) };
 }
 
 module.exports = {
@@ -716,6 +809,7 @@ module.exports = {
   SIDEBAR_PAGINATION_ASSET_NEEDLES,
   TAB_ASSET_NEEDLES,
   WORKED_FOR_DISCLOSURE_ASSET_NEEDLES,
+  WORKED_FOR_DISCLOSURE_STYLESHEET_NEEDLES,
   applyLinuxAppShellTabLayoutPerformancePatch,
   applyLinuxBackdropBlurStylesheetPatch,
   applyLinuxBrowserPagePerformancePatch,
@@ -728,6 +822,8 @@ module.exports = {
   applyLinuxSidebarPaginationPatch,
   applyLinuxSidebarScrollPerformancePatch,
   applyLinuxWorkedForDisclosurePatch,
+  applyLinuxWorkedForDisclosureStylesheetPatch,
+  applyLinuxWorkedForDisclosureStylesheetRule,
   matchesLinuxAppShellTabLayoutPerformanceContract,
   matchesLinuxImageEditorCursorContract,
   matchesLinuxMarkdownAnimationPerformanceContract,
@@ -735,5 +831,6 @@ module.exports = {
   matchesLinuxSidebarPaginationContract,
   matchesLinuxSidebarScrollPerformanceContract,
   matchesLinuxWorkedForDisclosureContract,
+  matchesLinuxWorkedForDisclosureStylesheetContract,
   patchBackdropBlurStylesheet,
 };

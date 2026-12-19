@@ -97,7 +97,13 @@ failed-run evidence, and perform cleanup only within the authorized scope.
 
 ## Handoff
 
-Report the actual package path, package verification result and a copyable
-`sudo apt install /absolute/path/to/package.deb` command. Do not claim installed
+Report the retained package path and verification result. Copy the handoff's
+`ownerInstallCommand` or runner's `installCommand` verbatim. It points to a
+checksum-verified copy under `/var/tmp` that grants `_apt` directory traversal
+and file read access. Keep the build tree private. If staging fails, check
+free space, the `acl` tools and filesystem ACL support before retrying handoff.
+Do not substitute the private package path or disable APT sandboxing.
+
+Do not claim installed
 or live-provider behavior from source or package checks. Installation, restart,
 provider calls and destructive cleanup require their own task authority.

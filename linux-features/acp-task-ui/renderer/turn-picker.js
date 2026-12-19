@@ -450,6 +450,7 @@ function acpTurnPickerFactory() {
   ];
   var memoryPresets = { favourite: null, previous: null };
   var INVENTORY_FRESH_MS = 5 * 60 * 60 * 1000;
+  var CLAUDE_LIMITED_NOTICE = "Claude Code returned only built-in models. Use Refresh models to check again.";
   var MODEL_REFRESH_TIMEOUT_MS = 90 * 1000;
   // Successful catalogs stay quiet for five hours, including unoffered saved
   // choices. Failed attempts may retry only after that successful lease ends.
@@ -2823,6 +2824,7 @@ function acpTurnPickerFactory() {
     if (state.writerTargets) state.writerTargets.clear();
     if (state.outputFolders) state.outputFolders.clear();
     if (state.writePreferences) state.writePreferences.clear();
+    if (state.roleGrouping) state.roleGrouping.clear();
     state.note = note;
     state.noteTone = "neutral";
     render(key);
@@ -4199,6 +4201,11 @@ function acpTurnPickerFactory() {
       var item = all[j];
       if (!item || typeof item.kind !== "string" || !item.kind || typeof item.label !== "string" || !item.label || seen.has(item.kind)) continue;
       seen.add(item.kind);
+      if (item.eligible && Date.now() >= (item.modelDiscovery?.limitedUntilMs ?? Infinity)) {
+        item = Object.assign({}, item, { eligible: false, status: "model-discovery-required",
+          reason: "Refresh models to check the limited Claude Code list.", modelOptions: [],
+          availableModelCatalog: [], catalogRefreshedAtMs: null });
+      }
       var options = pickerModels(item.kind, item.modelOptions);
       var revised = typeof item.catalogRevision === "string" && /^[0-9a-f]{64}$/.test(item.catalogRevision) &&
         typeof item.runtimeRevision === "string" && /^[0-9a-f]{64}$/.test(item.runtimeRevision);
@@ -4677,6 +4684,14 @@ function acpTurnPickerFactory() {
       if (result && result.refreshed === true) {
         openCodeOutcome = "checked";
         inventoryLastSuccessAt = Date.now();
+        if (kind === "claude-code" && catalog(state).rows.some(function (row) {
+          return row.kind === kind && Number.isFinite(row.modelDiscovery?.limitedUntilMs);
+        })) {
+          state.autoModelRefreshAttempted.delete(kind);
+          state.noteTone = "warning";
+          state.note = CLAUDE_LIMITED_NOTICE;
+          return;
+        }
       }
       state.noteTone = result && result.refreshed === true ? "success" : "error";
       state.note = result && result.refreshed === true ? (state.selected.has(kind) ? "Model options loaded for " + kind + ". Existing choices stay selected if still offered; review before sending." : "Model options loaded for " + kind + ". No agent is selected.") :
@@ -6026,7 +6041,7 @@ function acpTurnPickerFactory() {
       var remaining = Date.parse(expiry.expiresAt) - now;
       state = remaining <= 0 ? "expired" : remaining <= 30 * 60000 ? "soon" : "ok";
       var owner = entries.length > 1 && entries[0] ? " (" + entries[0].label + ")" : "";
-      var expiryLabel = agent.kind === "claude-code" ? "Access token" : "Auth";
+      var expiryLabel = agent.kind === "claude-code" ? "Login" : "Auth";
       parts.push(expiryLabel + (remaining <= 0 ? " expired " : " expires ") +
         localDeadline(expiry.expiresAt, now) + owner + " · " + remainingLabel(remaining));
       for (var i = 1; i < entries.length && i < 6; i++) {
@@ -6034,6 +6049,8 @@ function acpTurnPickerFactory() {
       }
     } else if (expiry.reason === "no credential file yet") parts.push("No credential file yet");
     else if (expiry.reason === "no expiry recorded") parts.push("No auth deadline recorded");
+    else if (expiry.reason === "no login deadline recorded")
+      parts.push("No login deadline recorded · Claude Code normally renews access when it runs");
     else parts.push("Auth deadline unavailable");
     var loginNeeded = agent.authRefresh ? agent.authRefresh.ownerLoginRequired === true :
       state === "expired" || state === "soon" || expiry.reason === "no credential file yet";
@@ -6059,10 +6076,13 @@ function acpTurnPickerFactory() {
     }
     var expiresAt = typeof value.expiresAt === "string" && isFinite(Date.parse(value.expiresAt))
       ? value.expiresAt : null;
-    return { file: typeof value.file === "string" ? value.file : null,
+    var deadline = { file: typeof value.file === "string" ? value.file : null,
       reauth: typeof value.reauth === "string" ? value.reauth : null,
       expiresAt: expiresAt, entries: kept,
       reason: typeof value.reason === "string" ? value.reason : null };
+    if (typeof value.accessExpiresAt === "string" && isFinite(Date.parse(value.accessExpiresAt)))
+      deadline.accessExpiresAt = value.accessExpiresAt;
+    return deadline;
   }
   // One model choice is one cohesive block. Its model-led header names the
   // selected model and effort with a concise secondary access/workspace
@@ -6882,14 +6902,20 @@ function acpTurnPickerFactory() {
     }
   }
 
+  // A renewable Claude login reports its access expiry apart from any login
+  // deadline. Renewal moves the access expiry, so that is the one to compare.
+  function claudeRenewalMark(expiry) {
+    return Date.parse(expiry?.accessExpiresAt || expiry?.expiresAt || "") || 0;
+  }
+
   // A signed-out or expired verdict is as old as its check. A local deadline
   // that later moves forward and is still ahead (passive renewal) retires it.
   // It does not prove a sign-in, so nothing replaces it.
   function dropSupersededClaudeSignIn(state, expiry) {
     var status = state.claudeSignInStatus;
     if (status?.phase !== "signed-out" && status?.phase !== "expired") return;
-    var deadline = Date.parse(expiry?.expiresAt || "");
-    if (status.deadlineAtCheck === undefined) status.deadlineAtCheck = deadline || 0;
+    var deadline = claudeRenewalMark(expiry);
+    if (status.deadlineAtCheck === undefined) status.deadlineAtCheck = deadline;
     else if (deadline > Date.now() && deadline > status.deadlineAtCheck) state.claudeSignInStatus = null;
   }
 
@@ -6903,7 +6929,7 @@ function acpTurnPickerFactory() {
       if (status && (status.phase === "signed-out" || status.phase === "expired")) {
         var row = catalog(state).rows.find(function (item) { return item.kind === "claude-code"; });
         // Without a loaded row the next observed deadline becomes the baseline.
-        if (row) status.deadlineAtCheck = Date.parse(row.credentialExpiry?.expiresAt || "") || 0;
+        if (row) status.deadlineAtCheck = claudeRenewalMark(row.credentialExpiry);
       }
       state.claudeSignInStatus = status;
       render(key, null, true);
@@ -10194,8 +10220,8 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-projectless-roles] label{opacity:.62;cursor:not-allowed}" +
       "[data-codex-acp-turn-picker] [data-acp-role-detail-list]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:10px;margin-top:10px}" +
       "[data-codex-acp-turn-picker] [data-acp-role-detail-list]:empty{display:none}" +
-      "[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child{grid-column:1/-1}" +
-      "@container (min-width:621px){[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child ol:not([data-acp-role-agent-columns] ol){grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}}" +
+      "[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child[data-acp-role-span=wide]{grid-column:1/-1}" +
+      "@container (min-width:621px){[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child[data-acp-role-span=wide] ol:not([data-acp-role-agent-group] ol){grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}}" +
       "@container (max-width:620px){[data-codex-acp-turn-picker] [data-acp-role-detail-list]{grid-template-columns:minmax(0,1fr)}}" +
       "[data-codex-acp-turn-picker] [data-acp-access-preview]{display:grid;gap:10px;margin:12px 2px 10px;font-size:.75rem;line-height:1.5;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-access-group=checkout]>legend,[data-codex-acp-turn-picker] [data-acp-access-group=panel-view]>legend,[data-codex-acp-turn-picker] [data-acp-access-group=availability]>legend{font-size:.75rem;line-height:1.3}" +
@@ -10407,14 +10433,17 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-shortcuts] [data-acp-presets]{margin:0;padding:0;border:0}" +
       "[data-codex-acp-turn-picker] [data-acp-startup-switch][aria-checked=true]{color:light-dark(#166534,#86efac);border-color:color-mix(in srgb,#22c55e 55%,var(--acp-border));background:color-mix(in srgb,#22c55e 12%,var(--acp-control));font-weight:650}" +
       "[data-codex-acp-turn-picker] [data-acp-member-role] ol > [data-acp-model-chip] + [data-acp-model-chip]{border-top:1px dotted color-mix(in srgb,CanvasText 14%,transparent);padding-top:8px;margin-top:2px}" +
-      "@container (min-width:621px){[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child ol:not([data-acp-role-agent-columns] ol)>[data-acp-model-chip]{padding-top:6px}[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child ol:not([data-acp-role-agent-columns] ol)>[data-acp-model-chip]:nth-child(2){border-top:0;margin-top:0}}" +
+      "@container (min-width:621px){[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child[data-acp-role-span=wide] ol:not([data-acp-role-agent-group] ol)>[data-acp-model-chip]{padding-top:6px}[data-codex-acp-turn-picker] [data-acp-role-detail-list]>[data-acp-member-role]:only-child[data-acp-role-span=wide] ol:not([data-acp-role-agent-group] ol)>[data-acp-model-chip]:nth-child(2){border-top:0;margin-top:0}}" +
       "[data-codex-acp-turn-picker] [data-acp-model-chip] [data-acp-role-member]{margin:2px 0 0;justify-self:center;width:14px;height:14px}" +
       "[data-codex-acp-turn-picker] [data-acp-model-chip]{position:relative;box-sizing:border-box;display:grid;grid-template-columns:1.5rem minmax(0,1fr) auto auto;align-items:start;gap:6px 8px;min-width:0;min-height:44px;padding:7px 0;font-size:.76rem;line-height:1.35;color:CanvasText}" +
       "[data-codex-acp-turn-picker] [data-acp-member-info]{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;margin-top:-1px;padding:0;border:0;border-radius:999px;background:transparent;color:var(--acp-muted);font-size:.82rem;line-height:1;cursor:help}" +
       "[data-codex-acp-turn-picker] [data-acp-member-info]:hover,[data-codex-acp-turn-picker] [data-acp-member-info]:focus-visible{color:var(--acp-accent);background:color-mix(in srgb,var(--acp-accent) 12%,transparent)}" +
       "[data-codex-acp-turn-picker] [data-acp-member-rank]{color:color-mix(in srgb,CanvasText 58%,Canvas);font-variant-numeric:tabular-nums;text-align:right;padding-top:1px;font-size:.7rem;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-member-name]{min-width:0;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-member-agent]{display:block;color:var(--acp-muted);font-size:.68rem;line-height:1.3;margin-top:2px}" +
+      "[data-codex-acp-turn-picker] [data-acp-member-name]{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;min-width:0;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-member-identity]{min-width:0;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-member-access]{display:inline-flex;flex-wrap:wrap;align-items:baseline;min-width:0;max-width:100%;font-size:.71rem;line-height:1.35}" +
+      "[data-codex-acp-turn-picker] [data-acp-member-access] [data-acp-member-separator]{white-space:pre}" +
+      "[data-codex-acp-turn-picker] [data-acp-member-agent]{flex:1 0 100%;display:block;color:var(--acp-muted);font-size:.68rem;line-height:1.3;margin-top:0}" +
       "[data-codex-acp-turn-picker] [data-acp-member-effort]{font-size:.7rem;font-weight:400;color:inherit}" +
       "[data-codex-acp-turn-picker] [data-acp-role-write-state]{max-width:5.5rem;font-size:.62rem;line-height:1.5;text-align:right;overflow-wrap:anywhere;margin:1px 0 0}" +
       "[data-codex-acp-turn-picker] [data-acp-member-empty]{color:color-mix(in srgb,CanvasText 60%,Canvas);font-size:.73rem}" +
@@ -10576,14 +10605,19 @@ function acpTurnPickerFactory() {
       // only hook, so no behavior or label changes occur.
       "[data-codex-acp-turn-picker] [data-acp-agent-card][data-acp-agent-selected=true][data-acp-expanded=false] [data-acp-agent-toggle]:not(:disabled)[aria-expanded=false]{border-color:var(--acp-accent);background:color-mix(in srgb,var(--acp-accent) 24%,var(--acp-control));font-weight:700;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--acp-accent) 45%,transparent)}" +
       "[data-codex-acp-turn-picker] [data-acp-agent-settings][hidden]{display:none}" +
-      "[data-codex-acp-turn-picker] [data-acp-agent-header-actions]{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;margin-inline-start:auto;max-width:100%}" +
+      "[data-codex-acp-turn-picker] [data-acp-agent-header-actions]{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px 8px;margin-inline-start:auto;max-width:100%}" +
+      "[data-codex-acp-turn-picker] [data-acp-agent-header-actions] [data-acp-agent-toggle]{margin-inline-start:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-agent-header-actions] button[data-acp-agent-action=models]{font-size:.75rem;line-height:1.3;padding:4px 8px}" +
+      "[data-codex-acp-turn-picker] [data-acp-agent-header-actions] button[data-acp-agent-action=models]:disabled{opacity:.6;cursor:not-allowed}" +
       "[data-codex-acp-turn-picker] [data-acp-agent-header-actions] button[data-acp-agent-action=check-eligibility]:disabled{opacity:.6;cursor:not-allowed}" +
       "[data-codex-acp-turn-picker] [data-acp-readiness-badges]{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:5px}" +
       "[data-codex-acp-turn-picker] [data-acp-readiness-badges] span{border:1px solid color-mix(in srgb,currentColor 38%,transparent);border-radius:999px;padding:2px 6px;font-size:.68rem;line-height:1.3}" +
       "[data-codex-acp-turn-picker] [data-acp-agent-actions]{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin-top:8px}" +
+      "[data-codex-acp-turn-picker] [data-acp-agent-actions]:empty{display:none}" +
       "[data-codex-acp-turn-picker] [data-acp-auth-controls]{display:contents}" +
       "[data-codex-acp-turn-picker] [data-acp-agent-actions] button{font-size:.75rem;line-height:1.3;padding:6px 10px}" +
       "[data-codex-acp-turn-picker] [data-acp-agent-action=models]{color:var(--acp-accent);border-color:color-mix(in srgb,var(--acp-accent) 45%,var(--acp-border));background:color-mix(in srgb,var(--acp-accent) 9%,var(--acp-control))}" +
+      "[data-codex-acp-turn-picker] [data-acp-agent-action=models]:hover:not(:disabled){border-color:color-mix(in srgb,var(--acp-accent) 65%,var(--acp-border));background:color-mix(in srgb,var(--acp-accent) 15%,var(--acp-control))}" +
       "[data-codex-acp-turn-picker] [data-acp-agent-action=session]{color:light-dark(#006875,#65dce8);border-color:color-mix(in srgb,light-dark(#006875,#65dce8) 45%,var(--acp-border));background:color-mix(in srgb,light-dark(#006875,#65dce8) 9%,var(--acp-control))}" +
       "[data-codex-acp-turn-picker] [data-acp-auth-toggle]{display:inline-flex;align-items:center;gap:7px;min-height:30px;box-sizing:border-box;padding:5px 9px;border:1px solid var(--acp-border);border-radius:7px;background:var(--acp-control);font-size:.75rem;line-height:1.3;cursor:pointer}" +
       "[data-codex-acp-turn-picker] [data-acp-auth-toggle]:has(input:checked){color:var(--acp-status-success);border-color:color-mix(in srgb,var(--acp-status-success) 45%,var(--acp-border));background:color-mix(in srgb,var(--acp-status-success) 8%,var(--acp-control))}" +
@@ -10941,7 +10975,7 @@ function acpTurnPickerFactory() {
         var accessLabel = accessFields.map(function (field) { return field[1]; }).join(" · ");
         members.push({ ...member, agentLabel: agent.label, modelSortLabel: label,
           modelLabel: repeated ? label + " · " + accessLabel : label,
-          accessFields: repeated ? accessFields : [],
+          accessFields: accessFields,
           effortLabel: reasoning.id === "acp-effort-unavailable" ? "" : reasoning.label || reasoning.id,
           label: (selected.label || selected.id) + " / " + (reasoning.label || reasoning.id) });
       });
@@ -12571,7 +12605,7 @@ function acpTurnPickerFactory() {
         var visibleMembers = entries.filter(function (choice) {
           return !projectView || editingMembers || roleMemberSelected(state, role, choice);
         });
-        var groupedByAgent = state.roleGrouping?.get(role) ?? (visibleMembers.length > 1);
+        var groupedByAgent = state.roleGrouping?.get(role) !== false;
         if (visibleMembers.length) {
           var groupLabel = el("label"), groupCheckbox = el("input");
           groupLabel.setAttribute("data-acp-role-group-control", "");
@@ -12638,11 +12672,19 @@ function acpTurnPickerFactory() {
             if (field[2]) part.setAttribute("data-acp-member-field-state", field[2]);
             parent.appendChild(part);
           }
-          var name = el("span"); name.setAttribute("data-acp-model-name", ""); content.appendChild(name);
+          var identity = el("span"); identity.setAttribute("data-acp-member-identity", "");
+          var name = el("span"); name.setAttribute("data-acp-model-name", ""); identity.appendChild(name);
           appendMemberField(name, "", ["model", choice.modelSortLabel]);
-          choice.accessFields.forEach(function (field) { appendMemberField(name, " · ", field); });
           if (choice.effortLabel) {
-            var effortName = el("span"); appendMemberField(effortName, " / ", ["effort", choice.effortLabel]); effortName.setAttribute("data-acp-member-effort", ""); content.appendChild(effortName);
+            var effortName = el("span"); appendMemberField(effortName, " / ", ["effort", choice.effortLabel]); effortName.setAttribute("data-acp-member-effort", ""); identity.appendChild(effortName);
+          }
+          content.appendChild(identity);
+          if (choice.accessFields && choice.accessFields.length) {
+            content.appendChild(typeof document !== "undefined" && typeof document.createTextNode === "function"
+              ? document.createTextNode(" ") : el("span", " "));
+            var accessGroup = el("span"); accessGroup.setAttribute("data-acp-member-access", "");
+            choice.accessFields.forEach(function (field, index) { appendMemberField(accessGroup, index ? " · " : "", field); });
+            content.appendChild(accessGroup);
           }
           if (!groupedByAgent) {
             var agentName = el("span", choice.agentLabel); agentName.setAttribute("data-acp-member-agent", ""); content.appendChild(agentName);
@@ -12683,6 +12725,7 @@ function acpTurnPickerFactory() {
           }
           (groupedByAgent ? agentRosters.get(choice.kind) : roster).appendChild(chip);
         });
+        box.setAttribute("data-acp-role-span", (groupedByAgent ? agentRosters.size > 1 : visibleMembers.length > 1) ? "wide" : "compact");
         if (!entries.some(function (entry) { return roleMemberSelected(state, role, entry); })) { var empty = el("span", "No selected members"); empty.setAttribute("data-acp-member-empty", ""); roleBody.appendChild(empty); }
         if (mainOwnsRole(state, role)) {
           box.setAttribute('data-acp-role-owner', 'main');
@@ -13330,8 +13373,10 @@ function acpTurnPickerFactory() {
       row.appendChild(agentBody);
       var meta = el("small");
       var parts = [];
+      var limitedModels = agent.eligible && Number.isFinite(agent.modelDiscovery?.limitedUntilMs);
       if (pauseAll) parts.push(pauseInvalid ? "Pause policy unavailable; ACP routes are held" : "Paused by owner");
       else if (waitingForEligibility) parts.push(eligibilitySetupMessage);
+      else if (limitedModels) parts.push(CLAUDE_LIMITED_NOTICE);
       else if (agent.eligible) parts.push("Eligible");
       else if (agent.status === "model-discovery-required") {
         // An adapter that is blocked on sign-in keeps this status so Refresh models
@@ -13370,9 +13415,9 @@ function acpTurnPickerFactory() {
       }
       var hasEligibilityError = eligibilityErrors.some(function (error) { return error.kind === agent.kind; });
       text(meta, hasEligibilityError ? "Check the Errors section." : parts.join(" · "));
-      meta.setAttribute("data-acp-severity", pauseAll || eligibilitySetupError ? "warning" : waitingForEligibility ? "neutral" : agent.eligible ? "success" : checkingAgent || canDiscover ? "warning" : "error");
+      meta.setAttribute("data-acp-severity", pauseAll || eligibilitySetupError || limitedModels ? "warning" : waitingForEligibility ? "neutral" : agent.eligible ? "success" : checkingAgent || canDiscover ? "warning" : "error");
       // The snapshot still describes the previous probe until the new check settles.
-      if (!eligibilityPending) (pauseAll || !agent.eligible || checkingAgent ? agentAlerts : agentBody).appendChild(meta);
+      if (!eligibilityPending) (pauseAll || limitedModels || !agent.eligible || checkingAgent ? agentAlerts : agentBody).appendChild(meta);
       var versionDifferences = [];
       if (agent.expectedVersion && agent.installedVersion && agent.expectedVersion !== agent.installedVersion)
         versionDifferences.push((agent.kind === 'agy' ? (agyUsesCli ? 'ACP CLI ' : 'ACP server ') : 'adapter ') + agent.installedVersion + ' (tested ' + agent.expectedVersion + ')');
@@ -13447,6 +13492,7 @@ function acpTurnPickerFactory() {
       refreshModels.setAttribute("data-acp-agent-action", "models");
       refreshModels.setAttribute("data-acp-focus", agent.kind + ":refresh-models");
       var modelsLoading = state.loadingModels.has(agent.kind);
+      refreshModels.setAttribute("aria-label", (modelsLoading ? "Loading models for " : "Refresh models for ") + agent.label);
       if (modelsLoading) {
         text(refreshModels, "Loading models…");
         row.setAttribute("aria-busy", "true");
@@ -13463,9 +13509,9 @@ function acpTurnPickerFactory() {
         });
         loadModels(key, kind, false, true);
       }; })(agent.kind));
+      agentHeaderActions.insertBefore(refreshModels, agentToggle);
       var agentActions = el("div");
       agentActions.setAttribute("data-acp-agent-actions", "");
-      agentActions.appendChild(refreshModels);
       if (!showProjectCheck && needsAgentRetry(agent) && list.host && typeof list.host.retryAgent === 'function') {
         var retryButton = el('button', modelsLoading ? 'Retrying…' : 'Retry agent'); retryButton.type = 'button';
         retryButton.setAttribute('data-acp-agent-action', 'retry');

@@ -51,6 +51,7 @@ export function continuitySnapshotUsable(session, input) {
 function routeDemandContinuity(resolved,config,input,sessions) {
  const c=input.continuity;
  for(const [role,block] of Object.entries(resolved.roles)){
+  if (!block.usable) continue;
   const eligible=block.selection.filter(r=>!["rejected","skipped"].includes(r.status));
   const incumbents=sessions.filter(s=>s.continuity.history.at(-1).role===role&&s.continuity.history.at(-1).phaseId===c.phaseIds[role]&&sessionSatisfiesRoleAccess(s,role)&&eligible.some(r=>key(r.seat)===key(tuple(s))));
   if(incumbents.length>block.width||new Set(incumbents.map(s=>key(tuple(s)))).size!==incumbents.length)
@@ -59,8 +60,13 @@ function routeDemandContinuity(resolved,config,input,sessions) {
     ["running","starting","cancelling","reconciliation-required"].includes(s.status)&&!continuitySnapshotUsable(s,input)&&s.continuity?.history?.at(-1)?.role===role);
   const occupied=seat=>busy.filter(s=>key(tuple(s))===key(seat));
   const pinned=incumbents.map(s=>eligible.find(r=>key(r.seat)===key(tuple(s))).seat);
-  const rest=eligible.map(r=>r.seat).filter(seat=>!pinned.some(p=>key(p)===key(seat)));
-  block.candidates=[...pinned,...rest.filter(s=>!occupied(s).length),...rest.filter(s=>occupied(s).length)].slice(0,block.width);
+  // Lock incumbents and the authorized ranked pool before considering
+  // availability. A busy reviewer keeps their place and queues.
+  const rest=eligible.map(r=>r.seat).filter(seat=>!pinned.some(p=>key(p)===key(seat)))
+    .slice(0,block.width-pinned.length);
+  const judge=role==="critic"||role==="code-reviewer";
+  block.candidates=judge ? [...pinned,...rest]
+    : [...pinned,...rest.filter(s=>!occupied(s).length),...rest.filter(s=>occupied(s).length)];
   block.sessionChoices=block.candidates.map(seat=>{
     const existing=incumbents.find(s=>key(tuple(s))===key(seat));
     const compatible=sessions.filter(s=>key(tuple(s))===key(seat)&&sessionSatisfiesRoleAccess(s,role)&&config.roles[role]["reuse-from"]?.includes(s.continuity.history.at(-1).role));
@@ -72,7 +78,8 @@ function routeDemandContinuity(resolved,config,input,sessions) {
   block.seats=block.sessionChoices.filter(c=>c.action!=="queue").slice(0,block["parallel-agents"]).map(c=>c.seat);
   block.runnableCount=block.sessionChoices.filter(c=>c.action!=="queue").length;
   block.standby=block.candidates.filter(s=>!block.seats.some(p=>key(p)===key(s)));
-  block.selectionReason="healthy incumbent, available ranked tuples, then queued eligible tuples";
+  block.selectionReason=judge ? "healthy incumbent, then ranked reviewers including busy seats"
+    : "healthy incumbent, available ranked tuples, then queued eligible tuples";
  }
  return {...resolved,continuity:{version:1,sourceRevision:c.sourceRevision,objectiveId:c.objectiveId,projectRoot:c.projectRoot,
    configDigest:hash(config.roles),briefDigest:c.briefDigest}};

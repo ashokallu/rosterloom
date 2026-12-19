@@ -4145,11 +4145,133 @@ function acpTaskInlineFactory() {
     return { status: st, reason: reason, text: text, waiting: waiting,
       severity: uncertain ? "warning" : failed ? "error" : reply || observed ? "success" : st === "queued" ? "queued" : "neutral" };
   }
+  function followUpEventTime(itm) {
+    if (!itm || typeof itm !== "object") return 0;
+    return Math.max(
+      timeValue(itm.settledAt), timeValue(itm.updatedAt), timeValue(itm.startedAt),
+      timeValue(itm.queuedAt), timeValue(itm.createdAt), timeValue(itm.at), timeValue(itm.time)
+    );
+  }
+  function followUpStartTime(itm) {
+    if (!itm || typeof itm !== "object") return 0;
+    var candidates = [timeValue(itm.startedAt), timeValue(itm.queuedAt), timeValue(itm.createdAt),
+      timeValue(itm.at), timeValue(itm.time)].filter(Boolean);
+    if (!candidates.length) return Math.max(timeValue(itm.settledAt), timeValue(itm.updatedAt));
+    return Math.max.apply(null, candidates);
+  }
+  function isSupersedableFollowUpFailure(itm, presentation) {
+    if (!itm || !presentation) return false;
+    var st = presentation.status;
+    var uncertain = st === "interrupted-uncertain" ||
+      ["uncertain", "invoked-unconfirmed", "local-write-unconfirmed"].includes(itm.delivery);
+    if (uncertain) return false;
+    return st === "failed" || st === "interrupted-not-dispatched" || Boolean(itm.error);
+  }
+  function followUpSupersedesFailure(failedItem, failedAt, other) {
+    if (!failedItem || !other || other === failedItem || !(failedAt > 0)) return false;
+    var failedId = failedItem.messageId || failedItem.id || null;
+    var otherId = other.messageId || other.id || null;
+    if (failedId && otherId && failedId === otherId) return false;
+    var otherPresentation = followUpPresentation(other);
+    var otherSt = otherPresentation.status;
+    var otherUncertain = otherSt === "interrupted-uncertain" ||
+      ["uncertain", "invoked-unconfirmed", "local-write-unconfirmed"].includes(other.delivery);
+    if (otherUncertain || other.error) return false;
+    var dispatched = ["sending", "sent", "delivered", "local-write-complete", "reply", "replied", "completed"].includes(otherSt) ||
+      Boolean(other.replyMessageId);
+    if (!dispatched) return false;
+    return followUpStartTime(other) > failedAt;
+  }
+  function followUpConversationMessages(card, detail) {
+    var detailMsgs = Array.isArray(detail && detail.messages) ? detail.messages : [];
+    var cardMsgs = Array.isArray(card && card.allMessages) ? card.allMessages : [];
+    if (cardMsgs.length && detailMsgs.length) return mergeMessages(cardMsgs, detailMsgs);
+    return detailMsgs.length ? detailMsgs : cardMsgs;
+  }
+  var PROMPT_START_STAGES = ["recorded", "adapter-invoked", "local-write-complete", "local-write-unconfirmed", "steered"];
+  function findSupersedingPrompt(itm, messages, activity) {
+    if (!itm || !Array.isArray(messages) || !messages.length) return null;
+    var itemId = itm.messageId || itm.id || null;
+    var itemAt = followUpEventTime(itm);
+    var targetIdx = itemId ? messages.findIndex(function (m) { return m && m.messageId === itemId; }) : -1;
+    if (targetIdx === -1 && !itemAt) return null;
+    var acts = Array.isArray(activity) ? activity : [];
+    var minIdx = targetIdx >= 0 ? targetIdx + 1 : 0;
+    for (var i = messages.length - 1; i >= minIdx; i--) {
+      var msg = messages[i];
+      if (!msg || msg.actor === "agent") continue;
+      if (itemId && msg.messageId === itemId) continue;
+      var promptEvents = acts.filter(function (entry) { return entry && entry.messageId === msg.messageId; });
+      var promptAt = timeValue(msg.createdAt);
+      if (!promptAt) {
+        for (var eIdx = 0; eIdx < promptEvents.length; eIdx++) {
+          var ev = promptEvents[eIdx];
+          if (!PROMPT_START_STAGES.includes(ev.stage)) continue;
+          var eventAt = timeValue(ev.at);
+          if (eventAt > 0 && (!promptAt || eventAt < promptAt)) promptAt = eventAt;
+        }
+      }
+      if (targetIdx === -1 && !(itemAt > 0 && promptAt > itemAt)) continue;
+      var latestEvent = promptEvents.length ? promptEvents[promptEvents.length - 1] : null;
+      var latestStage = latestEvent ? latestEvent.stage : "";
+      if (latestStage === "steered") {
+        var steeredTargetId = typeof latestEvent.steeredTurnMessageId === "string" ? latestEvent.steeredTurnMessageId : null;
+        var ownerIdx = steeredTargetId ? messages.findIndex(function (m) {
+          return m && m.actor !== "agent" && m.messageId === steeredTargetId;
+        }) : -1;
+        if (ownerIdx >= 0 && steeredTargetId !== msg.messageId) {
+          var ownerEvents = acts.filter(function (entry) { return entry && entry.messageId === steeredTargetId; });
+          var ownerLatest = ownerEvents.length ? ownerEvents[ownerEvents.length - 1] : null;
+          var ownerStage = ownerLatest ? ownerLatest.stage : "";
+          var ownerEventAt = ownerLatest ? timeValue(ownerLatest.at) : 0;
+          var ownerCompletedAfterSteer = ownerStage === "complete" && (!promptAt || !ownerEventAt || ownerEventAt >= promptAt);
+          var ownerResponseProven = Boolean(ownerLatest && (ownerCompletedAfterSteer ||
+            (ownerStage === "response-observed" && (!promptAt || !ownerEventAt || ownerEventAt >= promptAt))));
+          var steeredHasReply = false;
+          for (var sj = i + 1; sj < messages.length; sj++) {
+            var sSub = messages[sj];
+            if (sSub && sSub.actor !== "agent") ownerResponseProven = false;
+            if (sSub && sSub.actor === "agent") {
+              if (sSub.replyToMessageId === steeredTargetId || sSub.parentMessageId === steeredTargetId ||
+                  sSub.replyToMessageId === msg.messageId || sSub.parentMessageId === msg.messageId || ownerResponseProven) {
+                steeredHasReply = true;
+                break;
+              }
+            }
+          }
+          var resolvedStage = (steeredHasReply || ownerCompletedAfterSteer) ? "complete"
+            : ["local-write-unconfirmed", "failed-unconfirmed", "failed-after-response", "write-denied", "response-observed"].includes(ownerStage)
+              ? ownerStage
+              : "steered";
+          return { message: msg, index: i, latestEvent: ownerLatest || latestEvent, latestStage: resolvedStage,
+            hasReply: steeredHasReply, steered: true, steeredTurnMessageId: steeredTargetId };
+        }
+        return { message: msg, index: i, latestEvent: latestEvent, latestStage: "steered-unlinked",
+          hasReply: false, steered: true, steeredTurnMessageId: steeredTargetId };
+      }
+      var responseProven = Boolean(latestEvent && ["response-observed", "complete"].includes(latestStage));
+      var hasReply = false;
+      for (var j = i + 1; j < messages.length; j++) {
+        var sub = messages[j];
+        if (sub && sub.actor !== "agent") responseProven = false;
+        if (sub && sub.actor === "agent") {
+          if (sub.replyToMessageId === msg.messageId || sub.parentMessageId === msg.messageId || responseProven) {
+            hasReply = true;
+            break;
+          }
+        }
+      }
+      return { message: msg, index: i, latestEvent: latestEvent, latestStage: latestStage, hasReply: hasReply, steered: false };
+    }
+    return null;
+  }
   function updateSendStatusOnDetail(state, card, detail) {
     if (!card.sendStatus) return;
     if (card.sending) return;
 
     var items = getFollowUpItems(detail, card.data);
+    var detailMessages = followUpConversationMessages(card, detail);
+    var detailActivity = Array.isArray(detail && detail.activity) ? detail.activity : [];
     // Pending or busy recovery is queue state, not a queue item. Without
     // settled evidence the durable queue is unverified: surface it even
     // when no items are verified, and alongside verified items when the
@@ -4211,12 +4333,27 @@ function acpTaskInlineFactory() {
         var rawText = itm.text || itm.message || "";
         if (rawText) row.setAttribute("data-acp-followup-text", rawText);
         if (reason) row.setAttribute("data-acp-followup-reason", reason);
+        var rowItemAt = followUpEventTime(itm);
+        var rowSupersedingPrompt = isSupersedableFollowUpFailure(itm, presentation)
+          ? findSupersedingPrompt(itm, detailMessages, detailActivity) : null;
+        var rowSupersededByPrompt = Boolean(rowSupersedingPrompt &&
+          !(rowSupersedingPrompt.latestStage === "failed-unconfirmed" &&
+            rowSupersedingPrompt.latestEvent && rowSupersedingPrompt.latestEvent.prelaunchInterrupted === true) &&
+          rowSupersedingPrompt.latestStage !== "write-denied");
+        var rowSuperseded = isSupersedableFollowUpFailure(itm, presentation) && (
+          rowSupersededByPrompt ||
+          (rowItemAt > 0 && items.some(function (other, otherIdx) {
+            return otherIdx !== k && followUpSupersedesFailure(itm, rowItemAt, other);
+          }))
+        );
+        if (rowSuperseded) row.setAttribute("data-acp-followup-historical", "true");
 
+        var rowSeverity = rowSuperseded ? "neutral" : presentation.severity;
         row.style.cssText = "font-size:.82em;padding:3px 6px;margin:2px 0;border-radius:4px;overflow-wrap:anywhere;" +
-          (presentation.severity === "warning" ? "color:color-mix(in srgb,#f59e0b 85%,CanvasText);background:color-mix(in srgb,#f59e0b 10%,transparent)" :
-           presentation.severity === "error" ? "color:color-mix(in srgb,#ef4444 85%,CanvasText);background:color-mix(in srgb,#ef4444 10%,transparent)" :
-           presentation.severity === "success" ? "color:color-mix(in srgb,#10b981 85%,CanvasText);background:color-mix(in srgb,#10b981 10%,transparent)" :
-           presentation.severity === "queued" ? "color:color-mix(in srgb,#8b5cf6 85%,CanvasText);background:color-mix(in srgb,#8b5cf6 10%,transparent)" :
+          (rowSeverity === "warning" ? "color:color-mix(in srgb,#f59e0b 85%,CanvasText);background:color-mix(in srgb,#f59e0b 10%,transparent)" :
+           rowSeverity === "error" ? "color:color-mix(in srgb,#ef4444 85%,CanvasText);background:color-mix(in srgb,#ef4444 10%,transparent)" :
+           rowSeverity === "success" ? "color:color-mix(in srgb,#10b981 85%,CanvasText);background:color-mix(in srgb,#10b981 10%,transparent)" :
+           rowSeverity === "queued" ? "color:color-mix(in srgb,#8b5cf6 85%,CanvasText);background:color-mix(in srgb,#8b5cf6 10%,transparent)" :
            "color:color-mix(in srgb,CanvasText 80%,transparent);background:color-mix(in srgb,CanvasText 6%,transparent)");
         // A timing-view item carries no text. Its text is unknown, not empty: it
         // is labelled as not loaded and kept incomplete, so Edit loads the full
@@ -4240,7 +4377,8 @@ function acpTaskInlineFactory() {
         }
         var timeLabel = node("span", timeText || "Time not recorded");
         timeLabel.setAttribute("data-acp-followup-time", itemId);
-        var statusLabel = node("span", presentation.text);
+        var rowStatusText = rowSuperseded ? (presentation.text + " (historical)") : presentation.text;
+        var statusLabel = node("span", rowStatusText);
         statusLabel.setAttribute("data-acp-followup-delivery", st);
         row.appendChild(messageText);
         row.appendChild(timeLabel);
@@ -4494,6 +4632,95 @@ function acpTaskInlineFactory() {
       var targetPresentation = followUpPresentation(targetItem);
       var recStatus = targetPresentation.status;
       var reason = targetPresentation.reason;
+      if (isSupersedableFollowUpFailure(targetItem, targetPresentation)) {
+        var supersededBy = findSupersedingPrompt(targetItem, detailMessages, detailActivity);
+        if (supersededBy) {
+          var supPrompt = supersededBy.message;
+          var supLabel = supPrompt.actor === "codex" || supPrompt.actor === "agent"
+            ? "Latest orchestrator follow-up" : "Follow-up";
+          var supStage = supersededBy.latestStage;
+          var supEvent = supersededBy.latestEvent;
+          if (supStage === "failed-unconfirmed" && supEvent && supEvent.prelaunchInterrupted === true) {
+            card.sendStatus.setAttribute("data-acp-send-state", "failed");
+            card.sendStatus.textContent = supLabel + " interrupted before dispatch: not dispatched";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          if (supStage === "local-write-unconfirmed" || supStage === "failed-unconfirmed" || supStage === "failed-after-response") {
+            card.sendStatus.setAttribute("data-acp-send-state", "uncertain");
+            card.sendStatus.textContent = supLabel + " delivery uncertain (" + stage(supStage, supEvent) + "). Earlier follow-up failure is historical.";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          if (supStage === "write-denied") {
+            card.sendStatus.setAttribute("data-acp-send-state", "failed");
+            card.sendStatus.textContent = supLabel + " failed: write denied.";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          if (supersededBy.hasReply || supStage === "complete") {
+            card.sendStatus.setAttribute("data-acp-send-state", "reply");
+            var replyText = supersededBy.steered
+              ? (supLabel === "Follow-up" ? "Steered follow-up reply received." : supLabel + " (steered) reply received.")
+              : (supLabel === "Follow-up" ? "Agent reply received." : supLabel + " reply received.");
+            card.sendStatus.textContent = replyText + " Earlier follow-up failure is historical.";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          if (supStage === "steered" && supersededBy.steered) {
+            if ((detail && detail.status === "failed") || (card.data && card.data.status === "failed")) {
+              card.sendStatus.setAttribute("data-acp-send-state", "failed");
+              card.sendStatus.textContent = "Follow-up failed: child session terminated.";
+              card.lastSentMessageId = null;
+              card.lastSentAt = null;
+              return;
+            }
+            card.sendStatus.setAttribute("data-acp-send-state", "delivered");
+            card.sendStatus.textContent = supLabel + " steered into active turn; waiting for reply. Earlier follow-up failure is historical.";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          if (supStage === "response-observed") {
+            card.sendStatus.setAttribute("data-acp-send-state", "delivered");
+            card.sendStatus.textContent = "Agent response observed. Earlier follow-up failure is historical.";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          if (supStage === "local-write-complete") {
+            card.sendStatus.setAttribute("data-acp-send-state", "delivered");
+            card.sendStatus.textContent = supLabel + " delivered to local transport; provider receipt unconfirmed. Earlier follow-up failure is historical.";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          if (supStage === "adapter-invoked" || supStage === "recorded") {
+            if ((detail && detail.status === "failed") || (card.data && card.data.status === "failed")) {
+              card.sendStatus.setAttribute("data-acp-send-state", "failed");
+              card.sendStatus.textContent = "Follow-up failed: child session terminated.";
+              card.lastSentMessageId = null;
+              card.lastSentAt = null;
+              return;
+            }
+            card.sendStatus.setAttribute("data-acp-send-state", "sending");
+            card.sendStatus.textContent = (supLabel === "Follow-up" ? "Sending follow-up…" : supLabel + " sending…") +
+              " Earlier follow-up failure is historical.";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          card.sendStatus.setAttribute("data-acp-send-state", "uncertain");
+          card.sendStatus.textContent = supLabel + " delivery unconfirmed; earlier follow-up failure is historical.";
+          card.lastSentMessageId = null;
+          card.lastSentAt = null;
+          return;
+        }
+      }
       var confirmed = !["uncertain", "invoked-unconfirmed", "local-write-unconfirmed"].includes(targetItem.delivery) &&
         (recStatus === "delivered" || recStatus === "reply" || recStatus === "replied" ||
         recStatus === "completed" || targetItem.replyMessageId ||
@@ -4566,7 +4793,13 @@ function acpTaskInlineFactory() {
     var subsequent = messages.slice(promptIdx + 1);
     var activity = Array.isArray(detail && detail.activity) ? detail.activity : [];
     var promptActivity = activity.filter(function (event) { return event && event.messageId === card.lastSentMessageId; }).at(-1);
-    var responseProven = promptActivity && ["response-observed", "complete"].includes(promptActivity.stage);
+    var steeredTargetId = promptActivity && promptActivity.stage === "steered" &&
+      typeof promptActivity.steeredTurnMessageId === "string" && promptActivity.steeredTurnMessageId !== card.lastSentMessageId
+      ? promptActivity.steeredTurnMessageId : null;
+    var effectiveActivity = steeredTargetId
+      ? activity.filter(function (event) { return event && event.messageId === steeredTargetId; }).at(-1)
+      : promptActivity;
+    var responseProven = effectiveActivity && ["response-observed", "complete"].includes(effectiveActivity.stage);
     var hasReply = false;
     for (var j = 0; j < subsequent.length; j++) {
       var msg = subsequent[j];
@@ -4576,7 +4809,9 @@ function acpTaskInlineFactory() {
         responseProven = false;
       }
       if (msg && msg.actor === "agent") {
-        if (msg.replyToMessageId === card.lastSentMessageId || msg.parentMessageId === card.lastSentMessageId || responseProven) {
+        if (msg.replyToMessageId === card.lastSentMessageId || msg.parentMessageId === card.lastSentMessageId ||
+            (steeredTargetId && (msg.replyToMessageId === steeredTargetId || msg.parentMessageId === steeredTargetId)) ||
+            responseProven) {
           hasReply = true;
           break;
         }
@@ -10813,6 +11048,10 @@ function acpTaskInlineFactory() {
     if (!state.alive) return;
     if (state.details) rememberExpanded(state.preferenceKey, state.details.open);
     state.alive = false;
+    if (state.councilBand && typeof state.councilBand.release === "function") {
+      try { state.councilBand.release(); } catch (err) { }
+      state.councilBand = null;
+    }
     leavePoll(state);
     for (var card of state.cards.values()) detachSlashMenu(card);
     if (state.activityRefreshTimer != null) clearTimeout(state.activityRefreshTimer);
@@ -12490,6 +12729,22 @@ function acpTaskInlineFactory() {
     state.body.append(overviewSection, state.toolbar, state.resumeDetails, sessionsSection, footer, state.turnDiagnostics);
     state.details.append(state.summary, state.body);
     root.append(scopedStyle, state.details);
+    // Phase 5B Council activity band: a narrow delegation to the read-only
+    // view surface. It sits at the top of the seam, renders nothing on a
+    // quiet direct lookup (B01), and its display events never dispatch work
+    // (B11).
+    var councilHost = globalThis.__codexLinuxAcpCouncilActivityView || null;
+    if (councilHost && typeof councilHost.mountInlineBand === "function") {
+      var councilBandRoot = root.ownerDocument.createElement("div");
+      councilBandRoot.setAttribute("data-acp-council-activity-band", "");
+      root.insertBefore(councilBandRoot, state.details);
+      state.councilBand = councilHost.mountInlineBand(councilBandRoot, {
+        conversationId: taskId,
+        host: globalThis.__codexLinuxAcpTaskUiBridge || null,
+        doc: root.ownerDocument,
+        surface: inWorkbench ? "workbench" : "inline"
+      });
+    }
     state.release = function () { if (state.alive) dispose(state); };
     mounts.set(root, state);
     syncTurn(state, entries);

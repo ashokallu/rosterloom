@@ -292,9 +292,7 @@ The remaining defaults are:
       one cell. Verify and record each intent, session startup, and prompt
       delivery before unrelated work or routine waits. Reconcile missing,
       failed, or unconfirmed starts immediately. Retry the same intent only
-      after confirmed non-dispatch and only if the host permits reuse.
-      For `newIntentIdRequired: true`, apply the
-      [busy refusal checks](references/parallel-dispatch.md#recover-an-uncertain-send).
+      after confirmed non-dispatch.
       Monitor through a verified result or
       concrete blocker.
   11. Do not hand off or end the turn while any ACP session is open and
@@ -338,6 +336,13 @@ The remaining defaults are:
       violating an applicable authoritative reminder is P0 (code red). Stop
       the affected action, report its impact on the owner's money, energy,
       and time, and verify the correction before resuming.
+  18. For every ACP role and unassigned agent, Main calls
+      acp_refresh_agent_models only after a launch, follow-up or resume error
+      indicates runtime or model catalog drift. Skip refresh on healthy
+      requests and unrelated errors. Refresh the affected provider before
+      switching or seeking replacement. Verify the exact granted choice and
+      retained runtime binding. Reconcile delivery before retrying. Reuse
+      compatible sessions and follow replacement permission rules.
 
 The 10–15 minute interval above applies to discretionary progress checks.
 Follow the [completion decision table](references/parallel-dispatch.md#choose-the-wait-by-what-is-pending)
@@ -730,8 +735,14 @@ Honor an explicit request to omit receipts. Receipts grant no authority.
 
 ## Dispatch, Observe, And Join
 
-When a selected agent's runtime or model catalog has changed, call
-`acp_refresh_agent_models` for that agent. This sends no child prompt. A ready
+Retry the same intent only after confirmed non-dispatch and only if
+the host permits reuse. For `newIntentIdRequired: true`, apply the
+[busy refusal checks](references/parallel-dispatch.md#recover-an-uncertain-send).
+
+Only when a launch, follow-up or resume error indicates runtime or model
+catalog drift, call `acp_refresh_agent_models` for the affected agent.
+This applies to every role and unassigned agent. Skip automatic refresh
+on healthy requests and unrelated errors. This sends no child prompt. A ready
 result means an approved choice can launch on the verified current runtime
 with its original model, effort, access, and target. Check the exact choice's
 result when the agent has several selections. Resolve an uncertain prior send

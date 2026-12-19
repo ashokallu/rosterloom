@@ -16,6 +16,14 @@ import { shellQuote } from './lib/build-workflow.mjs';
 
 const require = createRequire(import.meta.url);
 const repository = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+
+export function aptHandoff(deb, sha256) {
+  const staged = spawnSync('/usr/bin/python3', ['-I', path.join(repository, 'scripts/lib/stage-apt-package.py'),
+    deb, sha256], { encoding: 'utf8' });
+  if (staged.status !== 0 || !staged.stdout.trim()) throw Error('BUILD_APT_STAGING_FAILED');
+  const installPackage = staged.stdout.trim();
+  return { installPackage, ownerInstallCommand: 'sudo apt install ' + shellQuote(installPackage) };
+}
 const skill = path.join(repository, '.codex/skills/codex-desktop-custom-build');
 const space = require(path.join(skill, 'scripts/check-build-space.js'));
 const upstream = require('./lib/upstream-linux-package.js');
@@ -400,6 +408,7 @@ export async function main(argv) {
   } else if (command === 'handoff') {
     checkpoint(plan, 'preflight'); checkpoint(plan, 'finalization'); const verified = checkpoint(plan, 'verification');
     if (verified.packageSha256 !== fileHash(plan.deb)) throw Error('BUILD_PACKAGE_CHANGED');
+    const install = aptHandoff(plan.deb, verified.packageSha256);
     const nextBuild = nextBuildCapacity(plan);
     const capacityFile = path.join(fs.mkdtempSync(path.join(plan.run, 'handoff-')), 'capacity.json');
     writeNew(capacityFile, { schemaVersion: 1, stage: 'handoff-capacity', checkedAt: new Date().toISOString(),
@@ -407,7 +416,7 @@ export async function main(argv) {
     console.log(JSON.stringify({ state: !nextBuild.passed ? 'PACKAGE_VERIFIED_NEXT_BUILD_CAPACITY_HELD' : 'PACKAGE_VERIFIED_NOT_INSTALLED',
       package: plan.deb, sha256: verified.packageSha256, installedAcceptance: 'pending',
       nextBuildStorageReady: nextBuild.passed, nextBuildCapacityEvidence: capacityFile,
-      ownerInstallCommand: 'sudo apt install ' + shellQuote(plan.deb),
+      ...install,
       installedCheckCommand: `node scripts/build-workflow.mjs installed-check --plan ${shellQuote(file)}`,
       providerModelPrompts: 0, automaticInstall: false, automaticRestart: false }));
     if (!nextBuild.passed) throw Error('BUILD_NEXT_BUILD_CAPACITY_HELD');

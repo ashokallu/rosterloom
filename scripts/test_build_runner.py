@@ -128,7 +128,8 @@ class BuildRunnerTests(unittest.TestCase):
         fake=FakeArtifacts()
         def command(s,args,**kwargs):
             return subprocess.CompletedProcess(args,0,stdout='' if args[0]=='git' else '{"passed":true}')
-        with patch.object(runner.os,'geteuid',return_value=0),patch.object(runner.os,'chown'),\
+        with patch.object(runner, "install_command", return_value="sudo apt install /var/tmp/example.deb"), \
+             patch.object(runner.os,'geteuid',return_value=0),patch.object(runner.os,'chown'),\
              patch.object(runner,'build_control_spec',return_value=(control_file,spec)),\
              patch.object(runner,'checked_receipt',return_value=True),patch.object(runner,'artifact_module',return_value=fake),\
              patch.object(runner,'owner_command',side_effect=command):
@@ -455,7 +456,8 @@ class BuildRunnerTests(unittest.TestCase):
             if step=='init':
                 run.mkdir();(run/'plan.json').write_text(json.dumps({'deb':str(self.root/'built.deb')}))
             return subprocess.CompletedProcess(args,0)
-        with patch.object(runner,'verify_spec'),patch.object(runner,'artifact_module',return_value=FakeArtifacts()),\
+        with patch.object(runner, "install_command", return_value="sudo apt install /var/tmp/example.deb"), \
+             patch.object(runner,'verify_spec'),patch.object(runner,'artifact_module',return_value=FakeArtifacts()),\
              patch.object(runner,'owner_command',side_effect=command),patch.object(runner,'checked_receipt',return_value=True),\
              patch.object(runner.os,'geteuid',return_value=0) as effective_uid,patch.object(runner.os,'chown'):
             with self.assertRaises(artifacts.AuditBlocked): runner.run(spec_file,True)

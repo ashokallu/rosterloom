@@ -1,0 +1,881 @@
+"use strict";
+
+// Frozen revision 04 `CouncilActivityView.v1` read-only projector (Phase 5B).
+//
+// Pure host-side projection: it derives one immutable, caller-authorized,
+// G02-filtered, revision-bound snapshot from stored Phases 1-4 state, or from
+// honest degraded baseline facts when those phases are absent. It has zero
+// side effects, never starts ACP, never contacts providers, and never
+// dispatches work. Evidence and workspace-trust decisions arrive as injected
+// callbacks; while Phase 5A is un-integrated those callbacks fail closed
+// (unknown sensitivity holds detail, unknown trust never authorizes an
+// overlay) instead of guessing.
+//
+// The field contract below is the accepted revision 04 schema (Phase-5
+// Design-04 §4.1) and must not drift: ten structurally separated dimensions
+// plus an explicit custody summary, bound to
+// { taskId, viewerPrincipalDigest, snapshotRevision, authzGeneration,
+//   authorizedTrustEpochs, generatedAt, sourceCapabilities }.
+
+export const COUNCIL_ACTIVITY_VIEW_SCHEMA = "CouncilActivityView.v1";
+export const COUNCIL_ACTIVITY_VIEW_VERSION = 1;
+
+// Presence states for dimensions whose derivation source may be absent
+// (Phase-3 policy-provider stub vocabulary).
+export const PRESENCE_STATES = Object.freeze(["none", "not_applicable", "unsupported", "unavailable"]);
+
+export const AVAILABILITY_ELIGIBILITY_STATES = Object.freeze(["observational", "checked"]);
+export const DUTY_ORIGINS = Object.freeze(["baseline", "overlay", "selected"]);
+export const POLICY_PROVENANCE = Object.freeze(["baseline_only", "overlay_applied"]);
+export const ASSIGNMENT_OWNER_TYPES = Object.freeze(["external", "main_explicit", "skipped", "unassigned"]);
+export const PROGRESS_STAGES = Object.freeze(["queuedDemand", "reserved", "contacting", "active", "reconciling", "settled", "uncertain"]);
+export const COVERAGE_STATES = Object.freeze(["covered", "pending", "stale", "selfReviewedNotIndependent"]);
+export const DIVERSITY_STATES = Object.freeze(["diverse", "same_family_fallback", "unknown_family"]);
+export const ACTIVE_ROUND_STATES = Object.freeze(["reserved", "active_consumed", "closing", "none"]);
+export const HOLD_MODES = Object.freeze(["off", "observe", "enforce", "unsupported"]);
+export const COMPLETION_STATES = Object.freeze(["open", "held", "partially_verified", "verified", "owner_accepted", "cancelled"]);
+export const COMPLETION_QUALIFIERS = Object.freeze([
+  "without independent review",
+  "with open findings",
+  "with recorded local exception",
+]);
+
+// Contract-04 C10.2: a reserved round before its first assessment is shown
+// without implying consumption or an extra available round. The doctrine cap
+// is shown separately whenever a stricter effective limit applies.
+export const DOCTRINE_ROUND_MAX = 3;
+
+// One opaque push invalidation channel. The payload never carries root
+// identities, trust-change metadata or project names (Phase-5 Design-04 §4.1).
+export const AUTHZ_INVALIDATION_MESSAGE_TYPE = "codex-linux-council-activity-authz-invalidated";
+export const AUTHZ_INVALIDATION_EVENT = "codex-council-activity-authz-invalidated";
+
+const VIEWER_DIGEST_PATTERN = /^[a-z0-9]{8,64}$/;
+// Safe display labels: plain-language text (including the em/en dashes used
+// by the frozen §4.3 copy) with no identifier-like or path characters.
+const SAFE_LABEL_PATTERN = /^[\p{L}\p{N} _.,:;()\/'’"“”+–—-]{1,400}$/u;
+const REDACTED = "redacted";
+
+function freeze(value) {
+  return Object.freeze(value);
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function safeLabel(value, fallback) {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  return SAFE_LABEL_PATTERN.test(trimmed) ? trimmed.slice(0, 400) : fallback;
+}
+
+// Passes non-null unsafe strings and structured evidence objects through the
+// injected evidence filter instead of silently collapsing them to `null`
+// (which would falsely imply absence instead of redaction).
+function filteredLabel(filter, field, value, fallback = null) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "string") {
+    const safe = safeLabel(value, null);
+    if (safe === null) {
+      const verdict = filter(field, value);
+      return verdict === null || verdict === undefined ? REDACTED : safeLabel(verdict, REDACTED);
+    }
+    return filter(field, safe);
+  }
+  return filter(field, value);
+}
+
+function safeCount(value, fallback) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
+function shortDigest(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return /^[a-f0-9]{6,16}$/.test(trimmed) ? trimmed : null;
+}
+
+function oneOf(value, allowed, fallback) {
+  return allowed.includes(value) ? value : fallback;
+}
+
+function presenceOf(value, fallback = "unavailable") {
+  return PRESENCE_STATES.includes(value) ? value : fallback;
+}
+
+// Fail-closed evidence filter used until host-evidence-policy.mjs (Phase 5A)
+// is injected. Only neutral structural facts and safe labels cross the
+// projection boundary; everything else is held behind the opaque marker.
+function failClosedEvidenceFilter(viewer, field, value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : REDACTED;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") return safeLabel(value, REDACTED);
+  return REDACTED;
+}
+
+// Fail-closed workspace-trust provider used until host-workspace-trust.mjs
+// (Phase 5A) is injected: trust is never inferred, overlays never activate.
+function failClosedWorkspaceTrust() {
+  return freeze({ trustState: "unavailable", authorizedTrustEpochs: [] });
+}
+
+function normalizeViewer(viewer) {
+  if (!isPlainObject(viewer)) return null;
+  const principalDigest = typeof viewer.principalDigest === "string" &&
+    VIEWER_DIGEST_PATTERN.test(viewer.principalDigest) ? viewer.principalDigest : null;
+  if (principalDigest === null) return null;
+  const authorizedProjects = Array.isArray(viewer.authorizedProjects)
+    ? viewer.authorizedProjects.map((entry) => safeLabel(entry, null)).filter((entry) => entry !== null)
+    : [];
+  return freeze({ principalDigest, authorizedProjects: freeze(authorizedProjects) });
+}
+
+function projectionFailure(error) {
+  return freeze({ ok: false, error: "Council activity view is unavailable", code: "view_unavailable", detail: String(error) });
+}
+
+function availabilityDimension(facts, filter) {
+  const source = isPlainObject(facts.availability) ? facts.availability : null;
+  if (source === null) {
+    return freeze({ presence: "unavailable", enabledCount: 0, roles: freeze([]), acpEnabled: null, eligibilityState: "observational" });
+  }
+  const roles = Array.isArray(source.roles)
+    ? source.roles.map((role) => filteredLabel(filter, "availability.roles", role, null)).filter((role) => role !== null && role !== REDACTED)
+    : [];
+  return freeze({
+    presence: presenceOf(source.presence, "none"),
+    enabledCount: safeCount(source.enabledCount, roles.length),
+    roles: freeze(roles),
+    acpEnabled: typeof source.acpEnabled === "boolean" ? source.acpEnabled : null,
+    eligibilityState: oneOf(source.eligibilityState, AVAILABILITY_ELIGIBILITY_STATES, "observational"),
+  });
+}
+
+function dutiesDimension(facts, filter) {
+  const source = isPlainObject(facts.duties) ? facts.duties : null;
+  if (source === null || presenceOf(source.presence, "unavailable") === "unavailable") {
+    // Never collapse an unavailable derivation into a genuine zero-duty
+    // result (B09): the absence of a duty source is itself the answer.
+    return freeze({ presence: source === null ? "unavailable" : presenceOf(source.presence, "unavailable"), obligations: freeze([]) });
+  }
+  const obligations = (Array.isArray(source.obligations) ? source.obligations : []).map((duty) => freeze({
+    ruleId: filteredLabel(filter, "duties.ruleId", duty?.ruleId, null),
+    origin: oneOf(duty?.origin, DUTY_ORIGINS, "baseline"),
+    scope: filteredLabel(filter, "duties.scope", duty?.scope, null),
+    status: filteredLabel(filter, "duties.status", duty?.status, null),
+    policyProvenance: oneOf(duty?.policyProvenance, POLICY_PROVENANCE, "baseline_only"),
+  }));
+  return freeze({ presence: presenceOf(source.presence, "none"), obligations: freeze(obligations) });
+}
+
+function assignmentsDimension(facts, filter) {
+  const source = isPlainObject(facts.assignments) ? facts.assignments : null;
+  if (source === null) {
+    return freeze({ presence: "unavailable", roles: freeze([]) });
+  }
+  const roles = (Array.isArray(source.roles) ? source.roles : []).map((entry) => freeze({
+    role: filteredLabel(filter, "assignments.role", entry?.role, null),
+    ownerType: oneOf(entry?.ownerType, ASSIGNMENT_OWNER_TYPES, "unassigned"),
+    selfReviewFlag: entry?.selfReviewFlag === true,
+    reason: filteredLabel(filter, "assignments.reason", entry?.reason, null),
+  }));
+  return freeze({ presence: presenceOf(source.presence, "none"), roles: freeze(roles) });
+}
+
+function progressDimension(facts, filter) {
+  const source = isPlainObject(facts.progress) ? facts.progress : null;
+  if (source === null) {
+    return freeze({ presence: "unavailable" });
+  }
+  const stages = {};
+  for (const stage of PROGRESS_STAGES) stages[stage] = safeCount(source[stage], 0);
+  return freeze({ presence: presenceOf(source.presence, "none"), ...stages });
+}
+
+function coverageDimension(facts, filter) {
+  const source = isPlainObject(facts.coverage) ? facts.coverage : null;
+  if (source === null) {
+    return freeze({ presence: "unavailable", subjects: freeze([]) });
+  }
+  const subjects = (Array.isArray(source.subjects) ? source.subjects : []).map((entry) => freeze({
+    subject: filteredLabel(filter, "coverage.subject", entry?.subject, null),
+    state: oneOf(entry?.state, COVERAGE_STATES, "pending"),
+    candidateDigestPrefix: shortDigest(entry?.candidateDigestPrefix),
+  }));
+  return freeze({ presence: presenceOf(source.presence, "none"), subjects: freeze(subjects) });
+}
+
+function diversityDimension(facts, filter) {
+  const source = isPlainObject(facts.diversity) ? facts.diversity : null;
+  if (source === null) {
+    // Diversity is never synthesized (Phase-5 Design-04 §5.1): unknown stays
+    // unknown and distinct from a shared-family fallback (B04).
+    return freeze({ presence: "unavailable", state: "unknown_family", catalogBasis: null, correlatedBlindSpotNote: null });
+  }
+  const state = oneOf(source.state, DIVERSITY_STATES, "unknown_family");
+  return freeze({
+    presence: presenceOf(source.presence, "none"),
+    state,
+    catalogBasis: filteredLabel(filter, "diversity.catalogBasis", source.catalogBasis, null),
+    correlatedBlindSpotNote: state === "same_family_fallback"
+      ? filteredLabel(filter, "diversity.note", source.correlatedBlindSpotNote ?? "Shared model family: correlated blind spots possible", "Shared model family: correlated blind spots possible")
+      : null,
+  });
+}
+
+function critiqueAccountingDimension(facts, filter) {
+  const source = isPlainObject(facts.critiqueAccounting) ? facts.critiqueAccounting : null;
+  if (source === null) {
+    return freeze({ presence: "unavailable", activeRoundState: "none" });
+  }
+  const activeRoundState = oneOf(source.activeRoundState, ACTIVE_ROUND_STATES, "none");
+  const roundConsumed = safeCount(source.roundConsumed, 0);
+  const roundLimitEffective = safeCount(source.roundLimitEffective, 0);
+  const roundRemaining = Math.max(0, roundLimitEffective - roundConsumed);
+  return freeze({
+    presence: presenceOf(source.presence, "none"),
+    activeRoundOrdinal: safeCount(source.activeRoundOrdinal, 0),
+    activeRoundState,
+    roundConsumed,
+    roundLimitEffective,
+    roundRemaining: safeCount(source.roundRemaining, roundRemaining),
+    roundExhausted: source.roundExhausted === true || (roundLimitEffective > 0 && roundRemaining === 0),
+    doctrineRoundMax: safeCount(source.doctrineRoundMax, DOCTRINE_ROUND_MAX),
+    assessmentsArrived: safeCount(source.assessmentsArrived, 0),
+    assessmentsRequired: safeCount(source.assessmentsRequired, 0),
+    assessmentsPending: safeCount(source.assessmentsPending,
+      Math.max(0, safeCount(source.assessmentsRequired, 0) - safeCount(source.assessmentsArrived, 0))),
+    assessmentsDelayedOrIncomplete: safeCount(source.assessmentsDelayedOrIncomplete, 0),
+  });
+}
+
+function operationalUsageDimension(facts, filter) {
+  const source = isPlainObject(facts.operationalUsage) ? facts.operationalUsage : null;
+  if (source === null) {
+    return freeze({ presence: "unavailable" });
+  }
+  return freeze({
+    presence: presenceOf(source.presence, "none"),
+    callsActual: safeCount(source.callsActual, 0),
+    callsReserved: safeCount(source.callsReserved, 0),
+    callsUncertain: safeCount(source.callsUncertain, 0),
+    spendActual: typeof source.spendActual === "number" && Number.isFinite(source.spendActual) ? source.spendActual : null,
+    spendBounded: typeof source.spendBounded === "number" && Number.isFinite(source.spendBounded) ? source.spendBounded : null,
+    spendUncertain: typeof source.spendUncertain === "number" && Number.isFinite(source.spendUncertain) ? source.spendUncertain : null,
+    tokenSummary: filteredLabel(filter, "operationalUsage.tokenSummary", source.tokenSummary, null),
+    speedSummary: filteredLabel(filter, "operationalUsage.speedSummary", source.speedSummary, null),
+  });
+}
+
+function holdsDimension(facts, filter) {
+  const source = isPlainObject(facts.holds) ? facts.holds : null;
+  if (source === null) {
+    return freeze({ presence: "unavailable", list: freeze([]) });
+  }
+  const list = (Array.isArray(source.list) ? source.list : []).map((hold) => freeze({
+    boundaryId: filteredLabel(filter, "holds.boundaryId", hold?.boundaryId, null),
+    code: filteredLabel(filter, "holds.code", hold?.code, null),
+    mode: oneOf(hold?.mode, HOLD_MODES, "unsupported"),
+    evidenceBasis: filteredLabel(filter, "holds.evidenceBasis", hold?.evidenceBasis, null),
+    summary: filteredLabel(filter, "holds.summary", hold?.summary, null),
+    releasePath: filteredLabel(filter, "holds.releasePath", hold?.releasePath, null),
+    unaffectedWork: filteredLabel(filter, "holds.unaffectedWork", hold?.unaffectedWork, null),
+  }));
+  return freeze({ presence: presenceOf(source.presence, "none"), list: freeze(list) });
+}
+
+function completionDimension(facts, filter) {
+  const source = isPlainObject(facts.completion) ? facts.completion : null;
+  if (source === null) {
+    return freeze({ state: "open", qualifiers: freeze([]) });
+  }
+  const state = oneOf(source.state, COMPLETION_STATES, "open");
+  // Qualified owner acceptance is never rendered as verified, and every
+  // applicable qualifier is shown together (B10).
+  const qualifiers = (Array.isArray(source.qualifiers) ? source.qualifiers : [])
+    .map((qualifier) => oneOf(qualifier, COMPLETION_QUALIFIERS, null))
+    .filter((qualifier) => qualifier !== null);
+  return freeze({ state, qualifiers: freeze([...new Set(qualifiers)]) });
+}
+
+function custodyDimension(facts, filter) {
+  const source = isPlainObject(facts.custody) ? facts.custody : null;
+  if (source === null) {
+    return freeze({ presence: "unavailable", claimState: null, dirtyCustodyHolder: null, attributionClass: null, releasePath: null });
+  }
+  return freeze({
+    presence: presenceOf(source.presence, "none"),
+    claimState: filteredLabel(filter, "custody.claimState", source.claimState, null),
+    dirtyCustodyHolder: filteredLabel(filter, "custody.dirtyCustodyHolder", source.dirtyCustodyHolder, null),
+    attributionClass: filteredLabel(filter, "custody.attributionClass", source.attributionClass, null),
+    releasePath: filteredLabel(filter, "custody.releasePath", source.releasePath, null),
+  });
+}
+
+// B01/B02 quiet rule: with duty derivation available and no duties, no
+// Council assignments, no active or uncertain Council work and no holds, the
+// ordinary inline thread surface renders nothing. Availability alone never
+// re-enables inline chrome; it is panel-only content. An unavailable or
+// unsupported duty source is never quiet by misadventure: it reports its own
+// status so the user can tell "nothing is required" from "nothing is known".
+function computeQuiet(view) {
+  const dutiesEmpty = view.duties.presence !== "unavailable" && view.duties.presence !== "unsupported" &&
+    view.duties.obligations.length === 0;
+  const assignmentsEmpty = view.assignments.roles.length === 0;
+  const progressQuiet = view.progress.presence === "unavailable" ||
+    (view.progress.queuedDemand === 0 && view.progress.reserved === 0 && view.progress.contacting === 0 &&
+      view.progress.active === 0 && view.progress.reconciling === 0 && view.progress.uncertain === 0);
+  const holdsEmpty = view.holds.list.length === 0;
+  const quiet = dutiesEmpty && assignmentsEmpty && progressQuiet && holdsEmpty;
+  return freeze({
+    inlineQuiet: quiet,
+    reason: quiet
+      ? "No Council duties, assignments, active work or holds for this task"
+      : (dutiesEmpty && assignmentsEmpty && progressQuiet && !holdsEmpty ? "holds" : "council-state"),
+  });
+}
+
+function projectDimensions(facts, filter) {
+  return freeze({
+    availability: availabilityDimension(facts, filter),
+    duties: dutiesDimension(facts, filter),
+    assignments: assignmentsDimension(facts, filter),
+    progress: progressDimension(facts, filter),
+    coverage: coverageDimension(facts, filter),
+    diversity: diversityDimension(facts, filter),
+    critiqueAccounting: critiqueAccountingDimension(facts, filter),
+    operationalUsage: operationalUsageDimension(facts, filter),
+    holds: holdsDimension(facts, filter),
+    completion: completionDimension(facts, filter),
+    custody: custodyDimension(facts, filter),
+  });
+}
+
+function sourceCapabilitiesOf(facts) {
+  const source = isPlainObject(facts.sourceCapabilities) ? facts.sourceCapabilities : {};
+  return freeze({
+    dutyDerivation: oneOf(source.dutyDerivation, PRESENCE_STATES, "unavailable"),
+    diversityCatalog: oneOf(source.diversityCatalog, PRESENCE_STATES, "unavailable"),
+    roundAccounting: oneOf(source.roundAccounting, PRESENCE_STATES, "unavailable"),
+    completionAuthority: oneOf(source.completionAuthority, PRESENCE_STATES, "unavailable"),
+  });
+}
+
+/**
+ * Build the projector. All state sources are injected so this module keeps
+ * zero side effects and the un-integrated Phase 5A providers fail closed.
+ *
+ * options:
+ *  - readStoredFacts(params) -> facts | Promise<facts>: stored Phases 1-4
+ *    state (or null for the honest degraded baseline).
+ *  - evidencePolicy: { filter(viewer, field, value) } — G02 pre-assembly
+ *    filtering of data AND metadata. Absent => fail-closed default.
+ *  - workspaceTrust: { readTrust(viewer) } -> { trustState,
+ *    authorizedTrustEpochs[] }. Absent => fail-closed default.
+ *  - now() -> ms timestamp, injectable for tests.
+ */
+export function createStoredCouncilActivityView(options = {}) {
+  const readStoredFacts = typeof options.readStoredFacts === "function" ? options.readStoredFacts : null;
+  const evidencePolicy = isPlainObject(options.evidencePolicy) && typeof options.evidencePolicy.filter === "function"
+    ? options.evidencePolicy
+    : { filter: failClosedEvidenceFilter };
+  const workspaceTrust = isPlainObject(options.workspaceTrust) && typeof options.workspaceTrust.readTrust === "function"
+    ? options.workspaceTrust
+    : { readTrust: failClosedWorkspaceTrust };
+  const now = typeof options.now === "function" ? options.now : () => Date.now();
+
+  let authzGeneration = 0;
+  let snapshotRevision = 0;
+  const invalidationListeners = new Set();
+
+  function currentAuthzGeneration() {
+    return authzGeneration;
+  }
+
+  function subscribeInvalidation(listener) {
+    if (typeof listener !== "function") return () => {};
+    invalidationListeners.add(listener);
+    return () => invalidationListeners.delete(listener);
+  }
+
+  // Monotonic: advances on viewer-access revocation, caller-to-task change,
+  // G02 disclosure-permission change or workspace-trust revocation — including
+  // with ACP off and without any task-state change.
+  function advanceAuthzGeneration() {
+    authzGeneration += 1;
+    const signal = freeze({ type: AUTHZ_INVALIDATION_MESSAGE_TYPE, authzGeneration });
+    for (const listener of [...invalidationListeners]) {
+      try { listener(signal); } catch { /* a detached listener never blocks the projection */ }
+    }
+    return authzGeneration;
+  }
+
+  async function readStoredView(params) {
+    try {
+      const conversationId = typeof params?.conversationId === "string" &&
+        /^[A-Za-z0-9:._-]{1,256}$/.test(params.conversationId) ? params.conversationId : null;
+      if (conversationId === null) return freeze({ ok: false, error: "An exact task is required", code: "bad_request" });
+      const taskId = params.taskId == null ? conversationId
+        : (typeof params.taskId === "string" && /^[A-Za-z0-9:._-]{1,256}$/.test(params.taskId) ? params.taskId : null);
+      if (taskId === null) return freeze({ ok: false, error: "An exact task is required", code: "bad_request" });
+
+      const viewer = normalizeViewer(params.viewerContext);
+      if (viewer === null) {
+        // Caller-to-task ownership could not be established host-side: fail
+        // closed as denied, never trust a renderer-supplied identity.
+        return freeze({ ok: false, error: "The task view is not available for this caller", code: "denied" });
+      }
+
+      const trust = await workspaceTrust.readTrust({ viewer, conversationId, taskId });
+      // Trust is never inferred (§5.2): an unreadable or absent provider is
+      // `unavailable`, and only a provider-reported state survives.
+      const trustState = isPlainObject(trust) && typeof trust.trustState === "string" &&
+        safeLabel(trust.trustState, null) !== null ? safeLabel(trust.trustState, null) : "unavailable";
+      const authorizedTrustEpochs = isPlainObject(trust) && Array.isArray(trust.authorizedTrustEpochs)
+        ? trust.authorizedTrustEpochs.map((epoch) => safeLabel(epoch, null)).filter((epoch) => epoch !== null)
+        : [];
+
+      let facts = null;
+      if (readStoredFacts !== null) {
+        facts = await readStoredFacts({ conversationId, taskId, viewer });
+      }
+      if (!isPlainObject(facts)) facts = {};
+
+      const filter = (field, value) => evidencePolicy.filter(viewer, field, value);
+      const dimensions = projectDimensions(facts, filter);
+      const view = freeze({
+        ...dimensions,
+        sourceCapabilities: sourceCapabilitiesOf(facts),
+      });
+      const quiet = computeQuiet(view);
+      snapshotRevision += 1;
+
+      return freeze({
+        ok: true,
+        json: freeze({
+          schema: COUNCIL_ACTIVITY_VIEW_SCHEMA,
+          version: COUNCIL_ACTIVITY_VIEW_VERSION,
+          conversationId,
+          taskId,
+          binding: freeze({
+            taskId,
+            viewerPrincipalDigest: viewer.principalDigest,
+            snapshotRevision,
+            authzGeneration,
+            // Only opaque handles/epochs for roots currently authorized for
+            // this viewer; zero root identities or trust-change metadata.
+            authorizedTrustEpochs: freeze(authorizedTrustEpochs),
+            trustState,
+            generatedAt: now(),
+            sourceCapabilities: view.sourceCapabilities,
+          }),
+          availability: view.availability,
+          duties: view.duties,
+          assignments: view.assignments,
+          progress: view.progress,
+          coverage: view.coverage,
+          diversity: view.diversity,
+          critiqueAccounting: view.critiqueAccounting,
+          operationalUsage: view.operationalUsage,
+          holds: view.holds,
+          completion: view.completion,
+          custody: view.custody,
+          quiet,
+        }),
+      });
+    } catch (error) {
+      return projectionFailure(error);
+    }
+  }
+
+  return freeze({
+    readStoredView,
+    advanceAuthzGeneration,
+    currentAuthzGeneration,
+    subscribeInvalidation,
+  });
+}
+
+// ===========================================================================
+// Phase 5A <-> 5B integrated adapters (MiMo-51 gaps 2–3, Design-04 §§3.7, 4.1)
+// Pure factories accepting injected Phase 5A modules and stored-activity
+// readers so host-council-view.mjs stays import-free and never calls load().
+// ===========================================================================
+
+const SAFE_CHILD_ACTIVE = new Set(["running", "active", "starting", "streaming", "working"]);
+const SAFE_CHILD_QUEUED = new Set(["queued", "pending", "waiting"]);
+const SAFE_CHILD_CONTACTING = new Set(["contacting", "connecting", "dispatching"]);
+const SAFE_CHILD_RECONCILING = new Set(["reconciling", "cleanup_pending", "recovering"]);
+const SAFE_CHILD_SETTLED = new Set(["completed", "settled", "stopped", "cancelled", "closed", "done"]);
+const SAFE_CHILD_UNCERTAIN = new Set(["uncertain", "unknown", "failed_uncertain", "orphaned"]);
+
+/**
+ * Adapts host-evidence-policy.mjs to the { filter(viewer, field, value) }
+ * contract consumed by createStoredCouncilActivityView. Fails closed to
+ * REDACTED on missing module, errors, G02.a:unclassified, G02.b:prohibited,
+ * or strings altered by sensitive-text redaction.
+ */
+export function createEvidencePolicyAdapter(evidencePolicyMod = null) {
+  const hasRedact = typeof evidencePolicyMod?.redactSensitiveText === "function";
+  const hasEval = typeof evidencePolicyMod?.evaluateEvidenceAccess === "function";
+  if (!hasRedact || !hasEval) {
+    return freeze({ filter: failClosedEvidenceFilter });
+  }
+  return freeze({
+    filter(viewer, _field, value) {
+      try {
+        if (value === null || value === undefined) return null;
+        if (typeof value === "number") return Number.isFinite(value) ? value : REDACTED;
+        if (typeof value === "boolean") return value;
+        if (typeof value === "string") {
+          const cleaned = evidencePolicyMod.redactSensitiveText(value, { maxChars: 400 });
+          if (cleaned !== value.replace(/\s+/gu, " ").trim()) return REDACTED;
+          return safeLabel(cleaned, REDACTED);
+        }
+        if (isPlainObject(value) && (
+          value.evidenceId !== undefined
+          || value.sensitivity !== undefined
+          || value.allowedAudiences !== undefined
+          || value.sourceProjectCanonical !== undefined
+        )) {
+          const authorizedProjects = Array.isArray(viewer?.authorizedProjects) ? viewer.authorizedProjects : [];
+          const sameAuthProject = typeof value.sourceProjectCanonical === "string"
+            && authorizedProjects.includes(value.sourceProjectCanonical);
+          const verdict = evidencePolicyMod.evaluateEvidenceAccess({
+            item: value,
+            movement: "display",
+            recipient: typeof viewer?.principalDigest === "string" ? viewer.principalDigest : null,
+            recipientProject: sameAuthProject ? value.sourceProjectCanonical : null,
+            transport: "ui_projection",
+          });
+          if (!verdict || verdict.allowed !== true) return REDACTED;
+          const summary = typeof verdict.redactedSummary === "string" ? verdict.redactedSummary : "";
+          return summary ? safeLabel(summary, REDACTED) : null;
+        }
+        return REDACTED;
+      } catch {
+        return REDACTED;
+      }
+    },
+  });
+}
+
+/**
+ * Adapts host-workspace-trust.mjs to the { readTrust({ viewer }) } contract
+ * consumed by createStoredCouncilActivityView, subscribing once to monotonic
+ * trust invalidation so revocation wakes held subscriptions with opaque
+ * { authzGeneration } only. Zero unauthorized root identities cross the seam.
+ */
+export function createWorkspaceTrustAdapter({
+  trustStore = null,
+  onInvalidated = null,
+} = {}) {
+  if (!trustStore || typeof trustStore.getAuthorizedTrustEpochs !== "function") {
+    return freeze({
+      readTrust: failClosedWorkspaceTrust,
+      dispose() {},
+    });
+  }
+  let unsubscribe = null;
+  if (typeof trustStore.subscribeAuthzInvalidation === "function" && typeof onInvalidated === "function") {
+    unsubscribe = trustStore.subscribeAuthzInvalidation(() => {
+      try { onInvalidated(); } catch { /* notification error never rolls back revocation */ }
+    });
+  }
+  return freeze({
+    readTrust({ viewer } = {}) {
+      try {
+        const authorizedProjects = Array.isArray(viewer?.authorizedProjects)
+          ? viewer.authorizedProjects.filter((item) => typeof item === "string" && item.trim().length > 0)
+          : [];
+        if (authorizedProjects.length === 0) {
+          return freeze({ trustState: "unavailable", authorizedTrustEpochs: freeze([]) });
+        }
+        const filtered = trustStore.getAuthorizedTrustEpochs({ authorizedRootKeys: authorizedProjects });
+        if (!filtered || filtered.available !== true || !isPlainObject(filtered.epochs)) {
+          return freeze({ trustState: "unavailable", authorizedTrustEpochs: freeze([]) });
+        }
+        const epochs = [];
+        let sawTrusted = false;
+        let sawRevoked = false;
+        let sawUnavailable = false;
+        for (const key of authorizedProjects) {
+          const entry = filtered.epochs[key];
+          if (!isPlainObject(entry)) continue;
+          if (entry.state === "trusted") sawTrusted = true;
+          else if (entry.state === "revoked") sawRevoked = true;
+          else if (entry.state === "unavailable") sawUnavailable = true;
+          if (typeof entry.handle === "string" && Number.isSafeInteger(entry.trustEpoch)) {
+            const label = safeLabel(`${entry.handle}:${entry.trustEpoch}`, null);
+            if (label !== null) epochs.push(label);
+          }
+        }
+        let trustState = "untrusted";
+        if (sawUnavailable) trustState = "unavailable";
+        else if (sawRevoked) trustState = "revoked";
+        else if (sawTrusted) trustState = "trusted";
+        return freeze({
+          trustState,
+          authorizedTrustEpochs: freeze(epochs),
+        });
+      } catch {
+        return freeze({ trustState: "unavailable", authorizedTrustEpochs: freeze([]) });
+      }
+    },
+    dispose() {
+      if (typeof unsubscribe === "function") {
+        const fn = unsubscribe;
+        unsubscribe = null;
+        fn();
+      }
+    },
+  });
+}
+
+/**
+ * Pure mapping from real stored child-session records (createStoredAcpActivityReader)
+ * and optional observational councilWorkflow state (`S:29560-29640`) into
+ * CouncilActivityView.v1 facts. Never fabricates duties, diversity, round
+ * limits, or verified completion.
+ */
+export function buildStoredCouncilFacts({
+  children = null,
+  councilWorkflow = null,
+  acpEnabled = null,
+} = {}) {
+  const hasChildren = Array.isArray(children);
+  const childList = hasChildren ? children.filter(isPlainObject) : [];
+  const wf = isPlainObject(councilWorkflow) ? councilWorkflow : null;
+
+  // Availability (observational only — never "checked" without a stored check).
+  const wfRoles = wf && Array.isArray(wf.enabledRoles)
+    ? wf.enabledRoles.filter((item) => typeof item === "string" && item.trim().length > 0)
+    : [];
+  const wfSeatCount = wf && isPlainObject(wf.seats) ? Object.keys(wf.seats).length : 0;
+  const availability = (wf !== null || typeof acpEnabled === "boolean")
+    ? freeze({
+        presence: wfRoles.length > 0 || wfSeatCount > 0 ? "none" : "unavailable",
+        enabledCount: wfRoles.length > 0 ? wfRoles.length : wfSeatCount,
+        roles: freeze(wfRoles),
+        acpEnabled: typeof acpEnabled === "boolean" ? acpEnabled : null,
+        eligibilityState: "observational",
+      })
+    : null;
+
+  // Assignments (explicit Main-owned roles from S + stored child roles).
+  const assignmentsList = [];
+  if (wf && Array.isArray(wf.mainExecutionRoles)) {
+    for (const role of wf.mainExecutionRoles) {
+      if (typeof role !== "string" || role.trim().length === 0) continue;
+      assignmentsList.push(freeze({
+        role: role.trim(),
+        ownerType: "main_explicit",
+        selfReviewFlag: wf.selfReview === true,
+        reason: wf.selfReview === true ? "Main executes with self-review flag" : "Main-owned role",
+      }));
+    }
+  }
+  for (const child of childList) {
+    const label = typeof child.label === "string" && child.label.trim().length > 0
+      ? child.label.trim()
+      : (typeof child.currentPurpose === "string" && child.currentPurpose.trim().length > 0 ? child.currentPurpose.trim() : null);
+    if (!label) continue;
+    assignmentsList.push(freeze({
+      role: label,
+      ownerType: "external",
+      selfReviewFlag: false,
+      reason: "Stored child session",
+    }));
+  }
+  const assignments = (wf !== null || hasChildren)
+    ? freeze({ presence: assignmentsList.length > 0 ? "none" : "none", roles: freeze(assignmentsList) })
+    : null;
+
+  // Progress counts derived strictly from real stored child statuses.
+  const counts = {
+    queuedDemand: 0,
+    reserved: 0,
+    contacting: 0,
+    active: 0,
+    reconciling: 0,
+    settled: 0,
+    uncertain: 0,
+  };
+  let spendSum = 0;
+  let sawSpend = false;
+  let callsActual = 0;
+  let callsReserved = 0;
+  let callsUncertain = 0;
+  let custodyState = null;
+  let dirtyHolder = null;
+  let releasePath = null;
+  const holdsList = [];
+
+  if (wf && wf.held === true) {
+    holdsList.push(freeze({
+      boundaryId: "workflow",
+      code: typeof wf.state === "string" ? safeLabel(wf.state, "held") : "held",
+      mode: "unsupported",
+      evidenceBasis: "stored council workflow",
+      summary: "Council workflow is held in stored state",
+      releasePath: null,
+    }));
+  }
+
+  for (const child of childList) {
+    const status = typeof child.status === "string" ? child.status.trim().toLowerCase() : "";
+    if (SAFE_CHILD_QUEUED.has(status)) { counts.queuedDemand += 1; callsReserved += 1; }
+    else if (status === "reserved") { counts.reserved += 1; callsReserved += 1; }
+    else if (SAFE_CHILD_CONTACTING.has(status)) { counts.contacting += 1; callsReserved += 1; }
+    else if (SAFE_CHILD_ACTIVE.has(status)) { counts.active += 1; callsActual += 1; }
+    else if (SAFE_CHILD_RECONCILING.has(status)) { counts.reconciling += 1; callsUncertain += 1; }
+    else if (SAFE_CHILD_SETTLED.has(status)) { counts.settled += 1; callsActual += 1; }
+    else if (SAFE_CHILD_UNCERTAIN.has(status)) {
+      counts.uncertain += 1;
+      callsUncertain += 1;
+      holdsList.push(freeze({
+        boundaryId: "delivery",
+        code: "uncertain",
+        mode: "unsupported",
+        evidenceBasis: "stored session status",
+        summary: "Stored session outcome is uncertain",
+        releasePath: "Reconcile stored session before retry",
+      }));
+    }
+    if (typeof child.usageUsd === "number" && Number.isFinite(child.usageUsd)) {
+      spendSum += child.usageUsd;
+      sawSpend = true;
+    }
+    if (isPlainObject(child.worktree) && typeof child.worktree.lifecycleState === "string") {
+      custodyState = safeLabel(child.worktree.lifecycleState, null);
+      if (child.worktreeVerification === "unavailable") {
+        dirtyHolder = "stored worktree unavailable";
+        releasePath = "Inspect worktree state before reuse";
+      }
+    }
+    if (child.cleanupReconciliation && child.cleanupReconciliation !== "clean") {
+      custodyState = safeLabel(String(child.cleanupReconciliation), custodyState);
+      dirtyHolder = dirtyHolder ?? "reconciliation pending";
+    }
+  }
+
+  const progress = hasChildren ? freeze({ presence: "none", ...counts }) : null;
+  const operationalUsage = hasChildren
+    ? freeze({
+        presence: childList.length > 0 ? "none" : "unavailable",
+        callsActual,
+        callsReserved,
+        callsUncertain,
+        spendActual: sawSpend ? spendSum : null,
+        spendBounded: null,
+        spendUncertain: null,
+        tokenSummary: null,
+        speedSummary: null,
+      })
+    : null;
+  const custody = (hasChildren && custodyState !== null)
+    ? freeze({
+        presence: "none",
+        claimState: custodyState,
+        dirtyCustodyHolder: dirtyHolder,
+        attributionClass: null,
+        releasePath,
+      })
+    : null;
+  const holds = (hasChildren || wf !== null)
+    ? freeze({ presence: holdsList.length > 0 ? "none" : "none", list: freeze(holdsList) })
+    : null;
+
+  return freeze({
+    sourceCapabilities: freeze({
+      dutyDerivation: "unavailable",
+      diversityCatalog: "unavailable",
+      roundAccounting: "unavailable",
+      completionAuthority: "unavailable",
+    }),
+    ...(availability !== null ? { availability } : {}),
+    duties: null,
+    assignments,
+    progress,
+    coverage: null,
+    diversity: null,
+    critiqueAccounting: null,
+    operationalUsage,
+    holds,
+    completion: null,
+    custody,
+  });
+}
+
+/**
+ * Host-owned stored-facts adapter wrapping a stored activity reader (never
+ * calling load() or reopening the ACP runtime). Errors degrade cleanly to
+ * honest `unavailable` dimensions.
+ */
+export function createStoredCouncilFactsAdapter({
+  readActivity = null,
+  readCouncilWorkflow = null,
+  getAcpEnabled = null,
+} = {}) {
+  return async function readStoredFacts({ conversationId, taskId, viewer } = {}) {
+    let children = null;
+    if (typeof readActivity === "function") {
+      try {
+        const res = await readActivity({ conversationId, taskId, viewer });
+        if (res?.ok === true && Array.isArray(res?.json?.children)) {
+          children = res.json.children;
+        }
+      } catch {
+        children = null;
+      }
+    }
+    let councilWorkflow = null;
+    if (typeof readCouncilWorkflow === "function") {
+      try {
+        const wf = await readCouncilWorkflow({ conversationId, taskId, viewer });
+        if (isPlainObject(wf)) councilWorkflow = wf;
+      } catch {
+        councilWorkflow = null;
+      }
+    }
+    let acpEnabled = null;
+    if (typeof getAcpEnabled === "function") {
+      try {
+        const flag = getAcpEnabled();
+        if (typeof flag === "boolean") acpEnabled = flag;
+      } catch {
+        acpEnabled = null;
+      }
+    }
+    return buildStoredCouncilFacts({ children, councilWorkflow, acpEnabled });
+  };
+}
+
+/**
+ * Renderer-side snapshot acceptance rules (shared by tests and the bridge):
+ * a delayed or out-of-order response must never restore revoked details or a
+ * superseded completion badge.
+ */
+export function acceptSnapshot(snapshot, state) {
+  if (!isPlainObject(snapshot) || !isPlainObject(snapshot.binding) || !isPlainObject(state)) return false;
+  const generation = snapshot.binding.authzGeneration;
+  const revision = snapshot.binding.snapshotRevision;
+  if (!Number.isSafeInteger(generation) || !Number.isSafeInteger(revision)) return false;
+  if (generation < state.minAcceptedAuthzGeneration) return false;
+  if (generation === state.authzGeneration && Number.isSafeInteger(state.highestSnapshotRevision) &&
+    revision < state.highestSnapshotRevision) return false;
+  if (state.expectedTaskId != null && snapshot.binding.taskId !== state.expectedTaskId) return false;
+  if (state.expectedViewerDigest != null && snapshot.binding.viewerPrincipalDigest !== state.expectedViewerDigest) return false;
+  return true;
+}
+
+/**
+ * The quiet-by-default rule as pure policy, so both the renderer surface and
+ * focused tests share one definition (B01/B02).
+ */
+export function shouldRenderInlineBand(view) {
+  if (!isPlainObject(view) || !isPlainObject(view.quiet)) return false;
+  return view.quiet.inlineQuiet !== true;
+}

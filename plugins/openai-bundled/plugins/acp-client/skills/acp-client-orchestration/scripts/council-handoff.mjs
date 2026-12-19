@@ -4,6 +4,9 @@
 // still requires Main to refresh live authority before acting.
 "use strict";
 
+import * as adapters from "./council-adapters.mjs";
+import * as obligations from "./council-obligations.mjs";
+import * as judgment from "./council-judgment.mjs";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -264,7 +267,15 @@ function validateCandidateTuples(config, value, errors) {
   }
 }
 
-export function renderBootstrap(config, role, ctx) {
+export function renderBootstrap(config, role, ctx, context = {}) {
+  const hold = adapters.packetVersionHold({ packet: ctx, roundVersion: context.roundVersion });
+  if (hold) return hold;
+  if (ctx?.schema === adapters.BOOTSTRAP_SCHEMA_V2) {
+    return adapters.renderBootstrapV2({
+      ...context, obligations, judgment, packet: ctx, role,
+      renderLegacy: (name, legacy) => renderBootstrap(config, name, legacy),
+    });
+  }
   const errors = configFailure(config);
   const warnings = [];
   if (!ROLE_NAMES.includes(role)) errors.push("role must be a council role");
@@ -534,7 +545,15 @@ function measureEnvelope(envelope, errors, label = "envelope") {
   }
 }
 
-export function checkHandoff(config, envelope, budget, opts = {}) {
+export function checkHandoff(config, envelope, budget, opts = {}, context = {}) {
+  const hold = adapters.packetVersionHold({ packet: envelope, roundVersion: context.roundVersion });
+  if (hold) return hold;
+  if (envelope?.schema === adapters.HANDOFF_SCHEMA_V2) {
+    return adapters.checkHandoffV2({
+      packet: envelope, budget, options: opts, judgment, obligations,
+      checkLegacy: (old, limits, options) => checkHandoff(config, old, limits, options),
+    });
+  }
   const errors = configFailure(config);
   const warnings = [];
   if (opts === undefined) opts = {};
@@ -679,7 +698,7 @@ function writeResult(result) {
   if (!result.ok) process.exitCode = 1;
 }
 
-export function runCouncilHandoffCli(args = process.argv.slice(2)) {
+export function runCouncilHandoffCli(args = process.argv.slice(2), context = {}) {
   const usage = "usage: council-handoff.mjs --bootstrap <project> <role> <ctx.json> | --check-handoff <project> <envelope.json> <budget.json> [--artifact-file <path>] | --judge-packet <project> <input.json>\n";
   const mode = args[0];
   const bootstrap = mode === "--bootstrap" && args.length === 4;
@@ -693,7 +712,7 @@ export function runCouncilHandoffCli(args = process.argv.slice(2)) {
   try {
     if (bootstrap) {
       const ctx = readBoundedJson(args[3]);
-      writeResult(renderBootstrap(loadCouncilDirectory(args[1]), args[2], ctx));
+      writeResult(renderBootstrap(loadCouncilDirectory(args[1]), args[2], ctx, context));
     } else if (judge) {
       const input = readBoundedJson(args[2]);
       writeResult(renderJudgePacket(loadCouncilDirectory(args[1]), input));
@@ -701,7 +720,7 @@ export function runCouncilHandoffCli(args = process.argv.slice(2)) {
       const envelope = readBoundedJson(args[2]);
       const budget = readBoundedJson(args[3]);
       const opts = args.length === 6 ? { artifactFile: args[5] } : {};
-      writeResult(checkHandoff(loadCouncilDirectory(args[1]), envelope, budget, opts));
+      writeResult(checkHandoff(loadCouncilDirectory(args[1]), envelope, budget, opts, context));
     }
   } catch (error) {
     writeResult(finish(mode === "--bootstrap" ? BOOTSTRAP_SCHEMA : mode === "--judge-packet" ? JUDGE_PACKET_SCHEMA : HANDOFF_SCHEMA, [error.message], []));
