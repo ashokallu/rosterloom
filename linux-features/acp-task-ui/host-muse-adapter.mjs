@@ -27,7 +27,7 @@ const PROMPT_IDLE_TIMEOUT_MS = null;
 const REQUEST_TIMEOUT_MS = 60_000;
 // Bounded, non-sensitive failure shapes: raw tool output and stderr text never
 // reach evidence. Only sizes, hashes and a small classification survive.
-const FAILURE_SHAPE_LIMIT = 8, STDERR_TAIL_BYTES = 8 * 1024;
+const FAILURE_SHAPE_LIMIT = 8, STDERR_TAIL_BYTES = 8 * 1024, FAILURE_CAPTURE_LIMIT = 64;
 
 // The request measurements a set of Muse usage rows carries.
 //
@@ -144,6 +144,34 @@ function stderrFailureShape(sink) {
       classification: classifyFailureText(tail.toString("utf8")),
     },
   }).stderr;
+}
+
+// The core strips rawOutput from retained tool updates, so failure shapes must be
+// captured from the live notification. Keep only the bounded shape, never raw output.
+function recordToolFailureShape(entries, update, owner) {
+  if (!Array.isArray(entries) || typeof owner?.jobId !== "string") return;
+  if (!["tool_call", "tool_call_update"].includes(update?.sessionUpdate)) return;
+  const jobId = owner.jobId;
+  const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : null;
+  const index = toolCallId === null ? -1
+    : entries.findIndex(entry => entry.jobId === jobId && entry.toolCallId === toolCallId);
+  if (update.status !== "failed") {
+    if (update.status !== undefined && index >= 0) entries.splice(index, 1);
+    else if (update.status === undefined && index >= 0 && update.rawOutput !== undefined)
+      entries[index] = { ...entries[index], shape: failureShape(update.rawOutput) };
+    return;
+  }
+  const shape = update.rawOutput === undefined && index >= 0
+    ? entries[index].shape : failureShape(update.rawOutput);
+  const kind = typeof update.kind === "string" ? update.kind.slice(0, 32)
+    : (index >= 0 ? entries[index].kind : null);
+  const entry = {
+    jobId, toolCallId,
+    callId: createHash("sha256").update(String(update.toolCallId ?? "")).digest("hex"),
+    kind, shape,
+  };
+  if (index >= 0) entries[index] = entry;
+  else if (entries.length < FAILURE_CAPTURE_LIMIT) entries.push(entry);
 }
 
 function exactProof(proof) {
@@ -457,6 +485,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
         throw new Error("Muse containment changed before session creation");
       }
       const updates = [];
+      const failureCalls = [];
       let promptRequestId = null, remoteFailure = null;
       // Trusted-full-host assignment channel (token-gated host socket; OS
       // trust, not isolation). Registered by send interception before the
@@ -516,6 +545,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
         maxEventsPerJob: 16_384, compactDiagnosticEvents: true,
         onSessionUpdate(update, owner) {
           appendSessionUpdate(updates, { update, jobId: owner.jobId, at: new Date().toISOString() });
+          recordToolFailureShape(failureCalls, update, owner);
           if (typeof onOutputChunk === "function" && update?.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") {
             return onOutputChunk(update.content.text, owner.jobId);
           }
@@ -539,7 +569,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
       job = await core.setConfigOption(job.jobId, effort.id, selection.effortId);
       if (!echoed(job, model.id, selection.modelId) || !echoed(job, effort.id, selection.effortId))
         throw new Error("Muse ACP did not echo the owner's model and effort");
-      session = { childId, core, instance, jobId: job.jobId, sessionId: job.sessionId, updates,
+      session = { childId, core, instance, jobId: job.jobId, sessionId: job.sessionId, updates, failureCalls,
         assignment: sessionAssignment, assignmentHolder,
         museRequests: [], museCountedRows: new WeakSet(), museReasoningTokens: 0, museReasoningComplete: true, museCacheComplete: true,
         outputLimit: typeof onOutputChunk === "function" ? 16 * 1024 * 1024 : MAX_OUTPUT_BYTES,
@@ -623,6 +653,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
         clearStderrTail(session);
         const providerBefore = providerSnapshot(session);
         if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
+        session.failureCalls.length = 0;
         session.instance.authorizePrompt?.();
         session.active = session.core.prompt(jobId, text, { allowSilentCompact: text.trim() === "/compact", expectedEffort: session.promptEffort });
         const terminal = await session.active;
@@ -641,17 +672,15 @@ export async function createMuseReadOnlyAdapter(options = {}) {
         // The core retains settlement codes, not arbitrary provider text.
         const tail = session.stderrTail;
         const failureSignals = sanitizeAgentSignals({
-          calls: updates.filter(({ update }) => ["tool_call", "tool_call_update"].includes(update?.sessionUpdate) && update.status === "failed")
-            .slice(0, FAILURE_SHAPE_LIMIT).map(({ update }) => ({
-              callId: createHash("sha256").update(String(update.toolCallId ?? "")).digest("hex"),
-              kind: typeof update.kind === "string" ? update.kind.slice(0, 32) : null,
-              shape: failureShape(update.rawOutput) })),
+          calls: session.failureCalls.filter(entry => entry.jobId === jobId).slice(0, FAILURE_SHAPE_LIMIT)
+            .map(({ callId, kind, shape }) => ({ callId, kind, shape })),
           stderr: session.stderrBytes ? { bytes: session.stderrBytes, tailBytes: tail.length,
             sha256: tail.length ? createHash("sha256").update(tail).digest("hex") : null,
             classification: classifyFailureText(tail.toString("utf8")) } : null,
           ...(session.remoteFailure() ? { rpc: session.remoteFailure() } : {}),
           ...(providerBefore && providerAfter ? { provider: agentProviderTurnSignals(providerBefore, providerAfter) } : {}),
         });
+        session.failureCalls.length = 0;
         clearStderrTail(session);
         const terminalSummary = { outcome: terminal?.outcome ?? null, completeness: terminal?.completeness ?? null,
           reason: terminal?.reason ?? null, stopReason: terminal?.stopReason ?? null, cleanup: terminal?.cleanup ?? null,

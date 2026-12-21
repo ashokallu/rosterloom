@@ -437,7 +437,16 @@ test("one OpenCode extended host catalog dispatches old and OAuth models exactly
           effortId: model.effortOptions[0].id,
           runtimeRevision: ready.runtimeRevision,
           catalogRevision: ready.catalogRevision } });
-      assert.equal(opened.observedModelId, model.id);
+      // OAuth verifies the model echo even when no effort control exists.
+      assert.equal(opened.model, model.id);
+      if (oauthRoutes.some(route => route.modelId === model.id) && opened.observedEffortId === undefined) {
+        assert.equal(model.effortOptions[0].id, "default");
+        assert.equal(opened.observedConfigSource, undefined);
+        assert.equal(opened.observedModelId, undefined);
+      } else {
+        assert.equal(opened.observedModelId, model.id);
+        assert.equal(opened.observedEffortId, model.effortOptions[0].id);
+      }
       // The host persists exactly this shape as the child binding before any
       // prompt is dispatched; a shape the store rejects settles the start into
       // reconciliation with no agent reached.

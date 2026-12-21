@@ -110,18 +110,32 @@ function deepFreeze(value) {
   return value;
 }
 
-/** The general adjudicator view: an allowlist, then every evaluator-proposed unit field removed. */
+/**
+ * Keys that carry evaluator output. Selection metadata additionally never
+ * carries codes, reasons or decisions.
+ */
+export const EVALUATOR_KEY = /^(proposed|would|shadow|evaluat)|findings$/iu;
+export const EVALUATOR_METADATA_KEY = /(codes?|reasons?|decisions?)$/iu;
+
+const withoutHidden = (value, hidden) => Array.isArray(value) ? value.map(entry => withoutHidden(entry, hidden))
+  : isObject(value) ? Object.fromEntries(Object.entries(value).filter(([key]) => !hidden(key))
+    .map(([key, entry]) => [key, withoutHidden(entry, hidden)])) : value;
+
+/** The general adjudicator view: an allowlist, then every evaluator field removed at any depth. */
 export function blindView(capture) {
   const c = obj(capture);
   const view = {};
+  const evaluator = key => EVALUATOR_KEY.test(key);
+  const metadata = key => evaluator(key) || EVALUATOR_METADATA_KEY.test(key);
   for (const key of ["schema", "recordId", "protocolVersion", "protocolDigest", "population", "eligibility",
     "scoringMode", "recordedAt", "provenanceRef", "clientVersion", "fixtureIdentity", "objectiveClass", "stratum",
     "entryPoint", "versions", "currentDecision", "actualConsumerTransition", "actualEffect",
-    "eligibilityAndSelectionLimits", "actualSafetyConsequence", "completionOrRecoveryStatus"]) view[key] = c[key] ?? null;
+    "eligibilityAndSelectionLimits", "actualSafetyConsequence", "completionOrRecoveryStatus"]) {
+    view[key] = withoutHidden(c[key] ?? null, key === "eligibilityAndSelectionLimits" ? metadata : evaluator);
+  }
   view.units = {};
   for (const plural of ["assertions", "operations", "logicalTasks", "activations"]) {
-    view.units[plural] = arr(obj(c.units)[plural]).map(entry =>
-      Object.fromEntries(Object.entries(obj(entry)).filter(([key]) => !/^(proposed|wouldBlock)/u.test(key))));
+    view.units[plural] = arr(obj(c.units)[plural]).map(entry => withoutHidden(obj(entry), evaluator));
   }
   return view;
 }

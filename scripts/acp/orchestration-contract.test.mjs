@@ -118,18 +118,18 @@ test("ACP delegation prefers healthy grants and permits native fallback when una
   assert.match(routing, /If it is `true`, dispatch within the grant without posting an approval\s+plan or requesting a decision/);
   assert.match(routing, /If it is `false`, scope the assignment, post the standalone\s+`ACP round plan`, and request the owner's decision/);
   assert.match(routing, /Only an explicit Decline\s+or owner direction to Main transfers the assignment to Main/);
-  assert.match(routing, /When ACP is confirmed off or no usable ACP grant is available, Main may\s+choose native subagents/);
+  assert.match(routing, /When the runtime has no ACP capability, keep any explicit ACP requirement in force and follow the task's native-tool permissions/);
   assert.match(routing, /If the grant state is unknown, resolve it before delegating/);
   assert.match(routing, /Pending or\s+refused ACP approval does not authorize substituting native subagents/);
-  assert.match(read(base + "briefs/orchestrator.md"), /delegate through the selected ACP council only/);
+  assert.match(read(base + "briefs/orchestrator.md"), /enabled ACP roles .*are executed by their selected ACP agents/);
   assert.match(read(".codex/skills/work-orchestration/SKILL.md"), /current-turn routing check before applying this skill's subagent guidance/);
   assert.match(read("AGENTS.md"), /complete its current-turn\s+routing check before choosing a delegation surface/);
-  assert.doesNotMatch(skill, /it may use a small subagent team/);
+  assert.match(skill, /Native child tasks stay native\. Main may use a small subagent team for a substantial review when permitted/);
   const reuse = read(base + "references/round-execution.md");
   assert.match(reuse, /A possible\s+write-scope mismatch alone does not justify a fresh session/);
   assert.match(reuse, /use a bounded follow-up within its current\s+access to identify the path/);
-  assert.match(reuse, /Workhorse, omit `write_scope` to use the host's whole-checkout default within\s+the owner's grant/);
-  assert.match(reuse, /Set a narrower path\s+restriction only when the owner specifies it or the route requires it/);
+  assert.match(reuse, /Omit `write_scope` only when the selected writable grant covers the whole target and the assignment can use that scope/);
+  assert.match(reuse, /Supply the exact narrower restriction when the assignment, grant, or approval limits the paths/);
   assert.match(skill, /Automatic\s+round-plan approval does not select a session for this decision/);
   assert.match(skill, /On every new user prompt, identify what the owner is asking for and read\s+`desktop_task_list_read` when available before routing it/);
   assert.match(reuse, /Read its exact `acpChildId` with `acp_read_child_task` in the same chat, using `session_preflight: true`/);
@@ -186,16 +186,16 @@ test("rolling concurrency refills independent slots without crossing safety barr
   const bundledCouncil = read(base + "briefs/orchestrator.md");
   assert.match(bundledCouncil, /refill each freed prompt slot after its exact terminal signal instead of waiting for a whole batch/);
   const parallel = read(base + "references/parallel-dispatch.md");
-  assert.match(parallel, /refill a freed prompt slot after the exact prompt reaches a terminal state/);
+  assert.match(parallel, /refill a freed prompt slot as soon as its exact prompt reaches a terminal state and the next assignment is ready/);
   assert.match(parallel, /Count active prompts and unconfirmed dispatches against the cap/);
-  assert.match(parallel, /Include earlier-role sessions when their prompt or dispatch may still be active/);
+  assert.match(parallel, /including prompts from earlier roles/);
   assert.match(parallel, /Tool errors can be non-JSON text: check the content shape and catch parsing failures/);
   assert.match(parallel, /Never print those objects whole, even after successful decoding/);
   assert.match(parallel, /Do not cancel or replay a session to manufacture capacity/);
   const bundledParallel = read(base + "briefs/references/parallel-dispatch.md");
-  assert.match(bundledParallel, /refill a freed prompt slot after the exact prompt reaches a terminal state/);
+  assert.match(bundledParallel, /refill a freed prompt slot as soon as its exact prompt reaches a terminal state and the next assignment is ready/);
   assert.match(bundledParallel, /Count active prompts and unconfirmed dispatches against the cap/);
-  assert.match(bundledParallel, /Include earlier-role sessions when their prompt or dispatch may still be active/);
+  assert.match(bundledParallel, /including prompts from earlier roles/);
   assert.match(bundledParallel, /Tool errors can be non-JSON text: check the content shape and catch parsing failures/);
   assert.match(bundledParallel, /Never print those objects whole, even after successful decoding/);
   assert.match(bundledParallel, /Writable new-child sends use `completion: "settled"`/);
@@ -217,7 +217,7 @@ test("ACP starts use independent cells and reconcile a missing launch before res
   assert.match(skill, /Do not batch launches with `Promise.all` or `Promise.allSettled`/);
   assert.match(dispatch, /use `acp_get_session_startup_status` to look for that launch/);
   assert.match(dispatch, /look up the original `intent_id` with `acp_read_child_task`/);
-  assert.match(dispatch, /same intent and identical send inputs only after the original send is proven not dispatched/);
+  assert.match(dispatch, /identical send inputs and the .*host-permitted intent.*only after the original send is proven not dispatched and no matching start is in flight/);
 });
 test("ACP wait guidance distinguishes dispatch receipts from prompt completion", () => {
   const skill = read(base + "SKILL.md");
@@ -358,4 +358,18 @@ test("explicit owner tuples are preserved without using stale roster defaults", 
   assert.match(planning, /use the members and exact model\/effort choices the owner names/);
   assert.match(planning, /Do not replace an explicitly requested tuple/);
   assert.match(planning, /old repository model list as proof of availability/);
+});
+
+test("the packaged skill and Desktop defaults require blocking ACP observation", () => {
+  const source = file => readFileSync(new URL("../../" + file, import.meta.url), "utf8");
+  const defaults = JSON.parse(source("linux-features/live-task-list/default-reminders.json"));
+  const reminders = defaults.map(row => typeof row === "string" ? row : row.text);
+  const rule = reminders.find(row => row.includes("acp_observe_child_task"));
+  assert.ok(rule && Buffer.byteLength(rule) <= 512);
+  assert.match(rule, /Never loop over acp_peek_child_task/);
+  const root = "plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/";
+  for (const instructions of [rule, source(root + "SKILL.md"), source(root + "references/parallel-dispatch.md")]) {
+    assert.ok(instructions.includes("child_ids") && instructions.includes("until_ready:true"));
+    assert.ok(!instructions.includes("Use a timer or sleep"));
+  }
 });

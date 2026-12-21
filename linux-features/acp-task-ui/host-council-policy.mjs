@@ -5,13 +5,16 @@
 // dispute separation, and X2 gating (Design-04 §§3.1–3.8).
 //
 // Every mode is `off` unless the caller passes an activation object made in
-// this process, so no file, environment value, packet or model argument can
-// turn a rule on.
+// this process, so no environment value, packet or model argument can turn a
+// rule on. The one file that can is the owner-private production config read by
+// loadProductionActivation, and it can only ask for `observe`.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { adaptLegacyClientRequest, buildBriefCompat } from "./host-council-brief-compat.mjs";
+import { checkPreTakeoverCompatibility, ROLLOUT_EVALUATOR_VERSION } from "./host-council-rollout.mjs";
 import { isCanonicalResource, overlaps as canonicalResourceOverlaps } from "./host-resource-identity.mjs";
-import { canonicalProjectRootKey, resolveWorkspaceTrust } from "./host-workspace-trust.mjs";
+import { canonicalProjectRootKey, resolveWorkspaceTrust, WORKSPACE_TRUST_CODES } from "./host-workspace-trust.mjs";
 
 export { resolveWorkspaceTrust };
 
@@ -130,19 +133,23 @@ export function isolatedActivation({ mode, boundaries = BOUNDARIES } = {}) {
 }
 
 export function createPolicySnapshot({ contract: supplied = loadContract(), lookup, targets, activation = null, acceptedPolicyVersion } = {}) {
-  const active = activations.has(activation) && ["observe", "enforce"].includes(activation.mode) ? activation : null;
+  // The mode is read once, so one snapshot is one point in time: a decision made
+  // under it stays the same when the owner changes the mode afterwards.
+  const activationMode = activations.has(activation) ? activation.mode : null;
+  const active = ["observe", "enforce"].includes(activationMode) ? activation : null;
+  const mode = active ? activationMode : "off";
   const overlay = overlayStatus({ lookup, targets }), contractDigest = digest(supplied);
-  const modeAt = boundary => active?.boundaries.includes(boundary) ? active.mode : "off";
+  const modeAt = boundary => active?.boundaries.includes(boundary) ? mode : "off";
   // Without a contract, one entry per boundary still lets the evaluator see an enforced boundary.
   const subs = Array.isArray(supplied?.subObligations) ? supplied.subObligations : [{ id: null, ruleId: null }];
   const modes = (active?.boundaries ?? []).flatMap(boundary => subs.map(sub =>
-    ({ rule: sub.ruleId, subObligation: sub.id, boundary, mode: active.mode, qualified: overlay.qualified })));
-  return Object.freeze({ mode: active?.mode ?? "off", modeAt, modes, contract: supplied, overlay,
+    ({ rule: sub.ruleId, subObligation: sub.id, boundary, mode, qualified: overlay.qualified })));
+  return Object.freeze({ mode, modeAt, modes, contract: supplied, overlay,
     capability: { version: COUNCIL_HOST_CAPABILITY, active: active !== null, isolated: active !== null },
     policy: { version: contractDigest, ...(acceptedPolicyVersion === undefined ? {} : { acceptedVersion: acceptedPolicyVersion }) },
     overlays: { state: lookup?.trusted === false && overlay.status === "not_applicable" ? "untrusted" : OVERLAY_STATES[overlay.status] },
     unsupported: overlay.status === "unsupported" ? ["P06.a"] : [],
-    digest: digest({ contractDigest, overlay, mode: active?.mode ?? "off", boundaries: active?.boundaries ?? [], acceptedPolicyVersion, capability: COUNCIL_HOST_CAPABILITY }) });
+    digest: digest({ contractDigest, overlay, mode, boundaries: active?.boundaries ?? [], acceptedPolicyVersion, capability: COUNCIL_HOST_CAPABILITY }) });
 }
 
 // ===========================================================================
@@ -1139,8 +1146,11 @@ export function resolvePolicySnapshot({
   const legacyClient = legacyClientVersion !== null && legacyClientVersion !== undefined
     ? adaptLegacyClientRequest(projectContext?.request ?? {}, { clientVersion: legacyClientVersion })
     : null;
-  const active = activations.has(activation) && ["observe", "enforce"].includes(activation.mode) ? activation : null;
-  const modeAt = boundary => active?.boundaries.includes(boundary) ? active.mode : "off";
+  // One point in time, like the base snapshot: the mode in force when the policy was read.
+  const activationMode = activations.has(activation) ? activation.mode : null;
+  const active = ["observe", "enforce"].includes(activationMode) ? activation : null;
+  const mode = active ? activationMode : "off";
+  const modeAt = boundary => active?.boundaries.includes(boundary) ? mode : "off";
 
   const targetList = Array.isArray(targets) ? targets : [];
   const isProjectless = projectContext?.projectless === true || targetList.length === 0;
@@ -1180,7 +1190,7 @@ export function resolvePolicySnapshot({
       })]),
       jointComposition: null,
       legacyClient,
-      mode: active?.mode ?? "off",
+      mode,
       modeAt,
       capability: Object.freeze({ version: COUNCIL_HOST_CAPABILITY, active: active !== null, isolated: active !== null }),
       evaluatedAt: now,
@@ -1504,7 +1514,7 @@ export function resolvePolicySnapshot({
     projectPolicies: Object.freeze(projectPolicies),
     jointComposition,
     legacyClient,
-    mode: active?.mode ?? "off",
+    mode,
     modeAt,
     capability: Object.freeze({ version: COUNCIL_HOST_CAPABILITY, active: active !== null, isolated: active !== null }),
     evaluatedAt: now,
@@ -2137,5 +2147,200 @@ export function evaluateLocalExceptionX2({
     releasesPortableDuties: false,
     held: !otherDutiesComplete,
     reason: otherDutiesComplete ? "valid_X2_recorded_local_exception" : "valid_X2_waiting_on_other_duties",
+  });
+}
+
+// ===========================================================================
+// Production wiring (M1): observe-only activation and the global policy source.
+// ===========================================================================
+
+export const PRODUCTION_DIR = "council-production";
+export const PRODUCTION_CONFIG_FILE = "config.json";
+export const MAX_PRODUCTION_CONFIG_BYTES = 1024;
+/**
+ * The owner's three private modes. One mode covers the whole application: no
+ * project, request, environment variable or CLI flag can widen or narrow it.
+ */
+export const PRODUCTION_MODES = Object.freeze(["off", "observe", "enforce"]);
+
+/** Owned by this user and closed to group and others. */
+export const isOwnerPrivate = stat =>
+  (typeof process.getuid !== "function" || stat.uid === process.getuid()) && (stat.mode & 0o077) === 0;
+
+/**
+ * Reads a single-link regular file only when it and its folder are owner-private and it is at
+ * most `maxBytes`. Throws ENOENT when it is absent and another error when it is not trusted.
+ */
+export function readOwnerPrivate(directory, name, maxBytes) {
+  const file = join(directory, name), refuse = () => new Error("owner file is not trusted");
+  const parent = lstatSync(directory), named = lstatSync(file);
+  if (!parent.isDirectory() || !isOwnerPrivate(parent) || !named.isFile() || named.nlink !== 1
+    || !isOwnerPrivate(named) || named.size > maxBytes) throw refuse();
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = fstatSync(fd);
+    if (opened.dev !== named.dev || opened.ino !== named.ino) throw refuse();
+    const bytes = readFileSync(fd);
+    if (bytes.length > maxBytes) throw refuse();
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const MAX_ROLLOUT_STARTUP_CACHE = 64;
+const consultedRolloutRoots = new Map();
+
+/**
+ * Inspects `<rootDir>/council-production/rollout/state.json` as an untrusted
+ * advisory pre-takeover compatibility check. Never enables enforcement, never
+ * blocks startup, and never alters existing protections.
+ */
+export function consultProductionRollout({ rootDir, evaluatorVersion = ROLLOUT_EVALUATOR_VERSION } = {}) {
+  try {
+    return checkPreTakeoverCompatibility({ rootDir, evaluatorVersion });
+  } catch {
+    return Object.freeze({
+      status: "untrusted_or_invalid",
+      safeToMutate: false,
+      advisory: true,
+      blockLaunch: false,
+      dropProtections: false,
+      enforcementEnabled: false,
+      reason: "rollout_check_failed",
+      evaluatorVersion: Number.isSafeInteger(evaluatorVersion) && evaluatorVersion >= 0 ? evaluatorVersion : null,
+      minimumEvaluatorVersion: null,
+      warning: "Council rollout compatibility guard failed; state mutation must stay held, launch continues, and existing protections remain unchanged.",
+    });
+  }
+}
+
+function consultRolloutAdvisoryOnce(rootDir) {
+  if (typeof rootDir !== "string" || !isAbsolute(rootDir)) return null;
+  if (consultedRolloutRoots.has(rootDir)) return consultedRolloutRoots.get(rootDir);
+  const advisory = consultProductionRollout({ rootDir });
+  if (consultedRolloutRoots.size >= MAX_ROLLOUT_STARTUP_CACHE) {
+    consultedRolloutRoots.delete(consultedRolloutRoots.keys().next().value);
+  }
+  consultedRolloutRoots.set(rootDir, advisory);
+  if (advisory.warning) console.warn(advisory.warning);
+  return advisory;
+}
+
+/**
+ * The owner's private request, read once. The status is `off`, `observe`,
+ * `enforce` or `invalid`: a missing file is off, and an unsafe, unreadable or
+ * unknown file is invalid, which the host treats as off. The mode is the
+ * application-wide one; nothing in a request or a working tree can change it.
+ */
+function readProductionConfig(rootDir) {
+  const none = { status: "off", mode: "off", version: null, protocolDigest: null };
+  if (typeof rootDir !== "string" || !isAbsolute(rootDir)) return none;
+  let text;
+  try {
+    text = readOwnerPrivate(join(rootDir, PRODUCTION_DIR), PRODUCTION_CONFIG_FILE,
+      MAX_PRODUCTION_CONFIG_BYTES).toString("utf8");
+  } catch (error) {
+    return error?.code === "ENOENT" ? none : { ...none, status: "invalid" };
+  }
+  try {
+    assertNoDuplicateJsonKeys(text);
+    const config = JSON.parse(text);
+    if (!isObject(config)) return { ...none, status: "invalid" };
+    const keys = Object.keys(config).sort().join();
+    const pinned = config.version === 2 && keys === "mode,protocolDigest,version"
+      && typeof config.protocolDigest === "string" && /^[0-9a-f]{64}$/u.test(config.protocolDigest)
+      ? { version: 2, protocolDigest: config.protocolDigest } : null;
+    const plain = keys === "mode,version" && (config.version === 1 || (config.version === 2 && config.mode === "off"));
+    if (!pinned && !plain) return { ...none, status: "invalid" };
+    if (!PRODUCTION_MODES.includes(config.mode)) return { ...none, status: "invalid" };
+    return { status: config.mode, mode: config.mode, version: pinned?.version ?? config.version ?? null,
+      protocolDigest: pinned?.protocolDigest ?? null };
+  } catch {
+    return { ...none, status: "invalid" };
+  }
+}
+
+/**
+ * The only production source of an activation. It reads
+ * `<rootDir>/council-production/config.json` and takes no mode argument.
+ * Answers { status, activation } with status `off`, `observe`, `enforce` or
+ * `invalid`. Version 1 asks for one mode. Version 2 also pins, by digest, the one protocol that
+ * host-council-capture.mjs may collect under, and answers { version, protocolDigest } too.
+ * Anything but an exact, owner-private request leaves Council off.
+ * Rollout state is consulted once per root as advisory only and cannot enable enforcement.
+ */
+export function loadProductionActivation({ rootDir } = {}) {
+  const answer = (status, activation = null, pinned = null) => Object.freeze({ status, activation, ...pinned });
+  if (typeof rootDir !== "string" || !isAbsolute(rootDir)) return answer("off");
+  consultRolloutAdvisoryOnce(rootDir);
+  const config = readProductionConfig(rootDir);
+  if (config.status === "invalid") return answer("invalid");
+  if (config.status === "off") return answer("off");
+  const activation = Object.freeze({ mode: config.mode, boundaries: Object.freeze([...BOUNDARIES]) });
+  activations.add(activation);
+  return answer(config.mode, activation, config.version === 2 ? { version: 2, protocolDigest: config.protocolDigest } : null);
+}
+
+/**
+ * The owner's mode right now. The config is read again for every decision, so a
+ * fallback to observe or off applies to the next send without a restart, and an
+ * upgrade never changes the mode on its own. A missing or unsafe config is off.
+ */
+export function readProductionMode({ rootDir } = {}) {
+  const config = readProductionConfig(rootDir);
+  return config.status === "invalid" ? "off" : config.mode;
+}
+
+/**
+ * A production activation whose mode follows the owner's live config. The
+ * boundaries are the packaged baseline: production trusts no project and
+ * applies no overlay, so the one mode covers every project.
+ */
+export function createLiveProductionActivation({ rootDir, mode = null } = {}) {
+  const read = () => (typeof mode === "function" ? mode() : readProductionMode({ rootDir }));
+  const activation = Object.freeze({
+    get mode() { const value = read(); return PRODUCTION_MODES.includes(value) ? value : "off"; },
+    boundaries: Object.freeze([...BOUNDARIES]),
+  });
+  activations.add(activation);
+  return activation;
+}
+
+/** What the request itself says about its project. It never says anything about trust. */
+export function projectScopeOf(request) {
+  if (!isObject(request)) return "unknown";
+  if (request.projectRoot === null) return "projectless";
+  return typeof request.projectRoot === "string" && isAbsolute(request.projectRoot) ? "project" : "unknown";
+}
+
+// Production holds no workspace trust decisions, so no project is trusted.
+const NO_TRUST_DECISIONS = Object.freeze({
+  resolve: () => Object.freeze({ state: "untrusted", trustEpoch: 0, acceptingDecisionId: null, authzGeneration: 0,
+    projectRootKey: null, reason: WORKSPACE_TRUST_CODES.UNTRUSTED }),
+});
+
+/**
+ * The `lookup` and `policyProvider` options of createCouncilRoutes. The packaged
+ * baseline applies to every request. No project overlay applies: trust and
+ * accepted bases have no production source, and nothing in a request or a
+ * working tree can stand in for one.
+ */
+export function createGlobalCouncilPolicy({ activation = null } = {}) {
+  return Object.freeze({
+    lookup(request) {
+      if (!isObject(request)) return { ok: false };
+      const none = { overlay: null, acceptance: { known: false, accepted: false } };
+      return projectScopeOf(request) === "projectless"
+        ? { ok: true, projectless: true, ...none }
+        : { ok: true, projectless: false, trusted: false, ...none };
+    },
+    policyProvider(request) {
+      if (!isObject(request)) return null;
+      const projectless = projectScopeOf(request) === "projectless";
+      // The project path is left out: an untrusted project needs no identity.
+      return resolvePolicySnapshot({ activation, workspaceTrustStore: NO_TRUST_DECISIONS,
+        projectContext: { projectless }, targets: projectless ? [] : [{ projectRootCanonical: null }] });
+    },
   });
 }

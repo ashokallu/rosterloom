@@ -5,13 +5,16 @@ const { lexicalScope } = require("../../scripts/patches/lib/lexical-bindings.js"
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
 const IDENT = "[A-Za-z_$][\\w$]*";
 const MARKER = "codexLinuxConfiguredDefaultV1";
+// The configured pair is bound separately from upstream's own default binding,
+// so the picker's other consumers of that binding keep their upstream value.
+const CONFIGURED = "__cdpConfigured";
 const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // The configured choice for the composer's Default entry. An unavailable
 // configured pair yields no choice rather than another model.
-const configuredChoice = (selected, choose) =>
-  `${selected}?.__codexConfiguredDefault?${selected}.__codexUnavailable?void 0:` +
-  `{model:${selected}.model,reasoningEffort:${selected}.defaultReasoningEffort}:${choose}()`;
+const configuredChoice = (configured, choose) =>
+  `${configured}?.__codexConfiguredDefault?${configured}.__codexUnavailable?void 0:` +
+  `{model:${configured}.model,reasoningEffort:${configured}.defaultReasoningEffort}:${choose}()`;
 
 // A pick in a local unsent chat applies to that draft. Upstream passes
 // persistAsDefault:true explicitly, so the draft override has to come last.
@@ -19,12 +22,14 @@ const draftOverride = (context, options) =>
   `/*${MARKER}*/if("local"===${context.host}&&null==${context.conversation})` +
   `${options}={...${options},persistAsDefault:!1};`;
 
-// The default model upstream recommends, or the configured pair for a local
-// host. The pair must be one of the enabled models: the raw catalog also lists
-// models that the current access mode, plan or sign-in disables.
-const configuredDefault = (context, selected, enabled, predicate) =>
-  `${selected}=/*${MARKER}*/(()=>{if("local"!==${context.host}||null==${context.config}?.model)` +
-  `return ${context.models}?.find(${predicate});` +
+// The configured pair for a local host, or nothing when the host is remote or
+// no model is configured. The pair must be one of the enabled models: the raw
+// catalog also lists models that the current access mode, plan or sign-in
+// disables. It is bound separately from upstream's own default binding, so the
+// picker's other consumers of that binding keep the upstream value.
+const configuredDefault = (context, enabled) =>
+  `/*${MARKER}*/(()=>{if("local"!==${context.host}||null==${context.config}?.model)` +
+  `return void 0;` +
   `let __cdpModel=${enabled}?.find(__cdpItem=>__cdpItem.model===${context.config}.model);` +
   `if(null==__cdpModel)return{__codexConfiguredDefault:!0,__codexUnavailable:!0};` +
   `let __cdpEffort=${context.config}.model_reasoning_effort??__cdpModel.defaultReasoningEffort;` +
@@ -55,15 +60,28 @@ function enabledModels(source, models, visible, use) {
   return scope.declaration(name, use) === enabled.value - name.length - 1 ? name : null;
 }
 
+// The lexical scope that holds both the context site and the select callback.
+// Upstream may move either into another module factory, and then the two
+// identifiers cannot be compared at all.
+function bindingScope(source, from, to) {
+  const factory = rspackModules(source).find(({ start, end }) => start < from && from < end);
+  if (!factory || !(factory.start < to && to < factory.end)) return null;
+  return lexicalScope(source, factory.start, factory.params);
+}
+
 function pickerState(source) {
   // Bind the current composer, its effective configuration, model list and
   // selection callbacks as one contract. An ambiguous upstream change fails the
   // enabled feature rather than patching an unrelated picker.
   const all = pattern => [...source.matchAll(new RegExp(pattern, "g"))];
+  // The composer context reaches the select callback through a forwarder that
+  // adds the pick source. That forwarder is the daybreak-toggle call's
+  // argument object, so the anchor only harvests the identifiers it names.
   const contexts = all(
     `hostId:(?<host>${IDENT}),cwd:${IDENT}\\.cwd,config:(?<config>${IDENT}),models:(?<models>${IDENT}),` +
     `currentModel:\\{model:${IDENT},reasoningEffort:${IDENT}\\},conversationId:(?<conversation>${IDENT}),` +
-    `selectModel:(?<select>${IDENT}),setDefaultModel:${IDENT}`);
+    `selectModel:\\((?<selectModel>${IDENT}),(?<selectEffort>${IDENT}),(?<selectOptions>${IDENT})\\)=>` +
+    `(?<select>${IDENT})\\([^)]*\\),setDefaultModel:${IDENT}`);
   if (contexts.length !== 1) return null;
   const c = contexts[0].groups;
 
@@ -76,35 +94,55 @@ function pickerState(source) {
   const { choose, powers, selected } = helpers[0].groups;
 
   const patched = source.includes(MARKER);
-  const choice = patched ? escape(configuredChoice(selected, choose)) : `${escape(choose)}\\(\\)`;
+  const choice = patched ? escape(configuredChoice(CONFIGURED, choose)) : `${escape(choose)}\\(\\)`;
   // Default needs both callbacks: the click and whether it is offered.
   const handlers = all(
     (patched
-      ? `onSelectDefault:0===${escape(powers)}\\.length&&!${escape(selected)}\\?\\.__codexConfiguredDefault` +
-        `\\?void 0:\\(\\)=>\\{if\\(${escape(selected)}\\?\\.__codexUnavailable\\)return;`
+      ? `onSelectDefault:0===${escape(powers)}\\.length&&!${CONFIGURED}\\?\\.__codexConfiguredDefault` +
+        `\\?void 0:\\(\\)=>\\{if\\(${CONFIGURED}\\?\\.__codexUnavailable\\)return;`
       : `onSelectDefault:0===${escape(powers)}\\.length\\?void 0:\\(\\)=>\\{`) +
     `let ${IDENT}=${choice};`);
   const eligibility = all(`canSelectDefault:\\(\\)=>\\{let ${IDENT}=${choice};`);
-  const selectHead = `function ${escape(c.select)}\\((?<model>${IDENT}),(?<effort>${IDENT}),(?<options>${IDENT})\\)\\{`;
+  // Upstream's select callback now carries the pick source next to the options.
+  const selectHead = `function ${escape(c.select)}\\((?<model>${IDENT}),(?<effort>${IDENT}),(?<source>${IDENT}),(?<options>${IDENT})\\)\\{`;
   const selections = all(patched
     ? `${selectHead}/\\*${MARKER}\\*/if\\("local"===${escape(c.host)}&&null==${escape(c.conversation)}\\)` +
       `\\k<options>=\\{\\.\\.\\.\\k<options>,persistAsDefault:!1\\};if\\("auto"===\\k<model>`
     : `${selectHead}if\\("auto"===\\k<model>`);
   if (handlers.length !== 1 || eligibility.length !== 1 || selections.length !== 1) return null;
 
+  // The draft override reads the host and the conversation from the enclosing
+  // scope. A select function whose own parameters shadow either name would
+  // compare against itself and silently keep persisting the draft, so that
+  // shape is refused instead of patched.
+  const selectNames = [selections[0].groups.model, selections[0].groups.effort,
+    selections[0].groups.source, selections[0].groups.options];
+  if (selectNames.includes(c.host) || selectNames.includes(c.conversation)) return null;
+
+  // The context names the host and the conversation, and the patch reads both
+  // names at the default assignment and inside the select callback. A nested
+  // scope that rebinds either name would give the patch another value, so
+  // both sites must reach the same declaration.
+  const scope = bindingScope(source, contexts[0].index, selections[0].index);
+  if (scope == null) return null;
+  for (const name of [c.host, c.conversation]) {
+    const declared = scope.declaration(name, contexts[0].index);
+    if (declared == null || scope.declaration(name, selections[0].index) !== declared) return null;
+  }
+
   if (patched) {
     const wrapped = all(
-      `${escape(selected)}=/\\*${MARKER}\\*/\\(\\(\\)=>\\{[^;]*?\\.find\\((?<predicate>(?<item>${IDENT})=>\\k<item>\\.isDefault)\\);` +
+      `(?<defaultAssign>${escape(selected)}=${escape(c.models)}\\?\\.find\\((?<predicate>(?<item>${IDENT})=>\\k<item>\\.isDefault)\\)),` +
+      `${CONFIGURED}=/\\*${MARKER}\\*/\\(\\(\\)=>\\{` +
       `[\\s\\S]{0,700}?\\}\\)\\(\\),${escape(powers)}=${IDENT}\\.Q\\((?<visible>${IDENT}),`);
     if (source.split(MARKER).length !== 3 || wrapped.length !== 1) return null;
     const { index, groups } = wrapped[0];
     const enabled = enabledModels(source, c.models, groups.visible, index);
     return enabled != null && wrapped[0][0].startsWith(
-      `${configuredDefault(c, selected, enabled, groups.predicate)},${powers}=`) ? { kind: "patched" } : null;
+      `${groups.defaultAssign},${CONFIGURED}=${configuredDefault(c, enabled)},${powers}=`) ? { kind: "patched" } : null;
   }
   const defaults = all(
-    `(?<![\\w$])${escape(selected)}=${escape(c.models)}\\?\\.find\\(` +
-    `(?<predicate>(?<item>${IDENT})=>\\k<item>\\.isDefault)\\),` +
+    `(?<![\\w$])(?<defaultAssign>${escape(selected)}=${escape(c.models)}\\?\\.find\\((?<predicate>(?<item>${IDENT})=>\\k<item>\\.isDefault)\\)),` +
     `(?<powers>${escape(powers)})=${IDENT}\\.Q\\((?<visible>${IDENT}),`);
   if (defaults.length !== 1) return null;
   const enabled = enabledModels(source, c.models, defaults[0].groups.visible, defaults[0].index);
@@ -119,13 +157,14 @@ function applyPickerPatch(source) {
   const state = pickerState(source);
   recordStrategy("desktop-provider-picker-default", state?.kind === "current" ? "upstream" : state?.kind === "patched" ? "already-applied" : "none");
   if (!state || state.kind !== "current") return source;
-  const { context: c, choose, selected, enabled } = state;
+  const { context: c, choose, enabled } = state;
   const list = state.defaults[0].slice(state.defaults[0].indexOf(`),${state.defaults.groups.powers}=`) + 1);
-  const configured = configuredDefault(c, selected, enabled, state.defaults.groups.predicate) + list;
-  const useChoice = text => text.replace(`=${choose}();`, () => `=${configuredChoice(selected, choose)};`);
+  const configured = `${state.defaults.groups.defaultAssign},${CONFIGURED}=` +
+    `${configuredDefault(c, enabled)}${list}`;
+  const useChoice = text => text.replace(`=${choose}();`, () => `=${configuredChoice(CONFIGURED, choose)};`);
   const handler = useChoice(state.handler[0]
     .replace(`.length?void 0:()=>{`, () =>
-      `.length&&!${selected}?.__codexConfiguredDefault?void 0:()=>{if(${selected}?.__codexUnavailable)return;`));
+      `.length&&!${CONFIGURED}?.__codexConfiguredDefault?void 0:()=>{if(${CONFIGURED}?.__codexUnavailable)return;`));
   const eligibility = useChoice(state.eligibility[0]);
   const select = state.select[0].replace(`{if(`, () => `{${draftOverride(c, state.select.groups.options)}if(`);
   return source.replace(state.defaults[0], () => configured).replace(state.handler[0], () => handler)

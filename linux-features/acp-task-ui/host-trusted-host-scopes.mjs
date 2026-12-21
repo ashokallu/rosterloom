@@ -551,7 +551,7 @@ export async function createTrustedHostScopeManager({ rootDir, env = process.env
   // and empty below.
   async function withAlreadyDrainedProof(childId, operation, {
     expectedBindingDigest = null, allowStaleBound = false, allowCurrentOwner = false, persistDrainIf = null,
-    resumeAttempt = null,
+    resumeAttempt = null, historicalUnbound = false,
   } = {}) {
     if (!ID.test(childId ?? '') || typeof operation !== 'function') return null;
     return locked(childId, async () => {
@@ -572,7 +572,9 @@ export async function createTrustedHostScopeManager({ rootDir, env = process.env
       }
       const staleBound = record.state === 'bound';
       if (staleBound) {
-        if (resumeAttempt === null && (!allowStaleBound || !DIGEST.test(expectedBindingDigest ?? ''))) return null;
+      const legacyUnbound = historicalUnbound && record.bindingDigest == null &&
+        record.resumeAttemptId === undefined && record.drainedPriorBindingDigest === undefined;
+      if (!legacyUnbound && resumeAttempt === null && (!allowStaleBound || !DIGEST.test(expectedBindingDigest ?? ''))) return null;
         const owner = await processIdentity(record.ownerPid);
         if (owner && owner.startTicks === record.ownerStartTicks && owner.state !== 'Z' &&
             !(allowCurrentOwner && record.ownerPid === process.pid)) return null;

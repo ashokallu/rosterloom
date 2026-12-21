@@ -353,14 +353,37 @@ return json?.conversationId===conversationId&&typeof json.enabled==="boolean"&&(
 // { authzGeneration } (plus a benign heartbeat), never root identities or
 // trust metadata. Display surfaces call the stored read route only: this
 // channel cannot dispatch work, start ACP or refresh auth (B11).
-var councilAuthzListeners=[],councilAuthzRefCount=new Map(),councilAuthzArmed=new Set(),councilAuthzRetry=new Map(),councilAuthzLastGen=null;
-function signalCouncilAuthzInvalidation(authzGeneration){
+var councilAuthzListeners=[],councilAuthzRefCount=new Map(),councilAuthzArmed=new Set(),councilAuthzRetry=new Map(),councilAuthzBurst=new Map(),councilAuthzLastGen=null;
+// Long-poll discipline for the Council activity authorization subscription.
+//
+// The host answers a caller that has no viewer authority immediately, so a
+// fulfilled denial (or any reply that does not confirm the subscription) must
+// never re-arm the poll: that turns one denied request into a tight host loop.
+// A denial purges the stale view and backs off like a transport failure; only
+// a confirmed subscription re-arms at once.
+//
+// A burst of replies is bounded by a short backoff, never by the denial
+// backoff: while the poll is parked the host holds no subscriber, so a long
+// park would hide a revocation until the poll resumes.
+var COUNCIL_AUTHZ_RETRY_MS=15000;
+var COUNCIL_AUTHZ_BURST_MS=1000;
+var COUNCIL_AUTHZ_MIN_HOLD_MS=1000;
+var COUNCIL_AUTHZ_MAX_RAPID=5;
+var councilAuthzRapid=new Map();
+// A host invalidation advances the shared generation and stays global. A
+// renderer-local purge (this caller lost authority for one task) is scoped to
+// that conversation and is marked as a purge: it must not clear another
+// task's view, and it must cancel that view's reads.
+function signalCouncilAuthzInvalidation(authzGeneration,scope){
 if(!Number.isSafeInteger(authzGeneration))return;
+var detail={authzGeneration:authzGeneration};
+if(scope&&typeof scope.conversationId==="string")detail.conversationId=scope.conversationId;
+if(scope&&scope.purge===true)detail.purge=true;
 try{
 if(typeof document!=="undefined"&&document&&typeof document.dispatchEvent==="function"&&typeof CustomEvent==="function")
-document.dispatchEvent(new CustomEvent("codex-council-activity-authz-invalidated",{detail:{authzGeneration:authzGeneration}}));
+document.dispatchEvent(new CustomEvent("codex-council-activity-authz-invalidated",{detail:detail}));
 }catch(_){/* A detached renderer has no listeners. */}
-for(var i=0;i<councilAuthzListeners.length;i++){try{councilAuthzListeners[i]({authzGeneration:authzGeneration});}catch(_){}}
+for(var i=0;i<councilAuthzListeners.length;i++){try{councilAuthzListeners[i]({authzGeneration:detail.authzGeneration,conversationId:detail.conversationId,purge:detail.purge});}catch(_){}}
 }
 function observeCouncilAuthzGeneration(authzGeneration,heartbeat){
 if(!Number.isSafeInteger(authzGeneration))return;
@@ -376,18 +399,65 @@ return;
 }
 if(!heartbeat&&authzGeneration===councilAuthzLastGen)signalCouncilAuthzInvalidation(authzGeneration);
 }
+// "confirmed" is the only reply that proves the host still holds the
+// subscription. A reply that carries an error is a denial; anything else is
+// malformed. Neither is a confirmation, and neither may re-arm the poll.
+function councilAuthzReplyKind(result){
+if(!result||typeof result!=="object")return "malformed";
+if(typeof result.error==="string"&&result.error.length>0)return "denied";
+if(!Number.isSafeInteger(result.authzGeneration))return "malformed";
+return "confirmed";
+}
+// The caller is not authorized for this task any more: the last rendered view
+// is stale for this caller and must not survive the denial.
+function purgeCouncilAuthzView(conversationId){
+signalCouncilAuthzInvalidation(Number.isSafeInteger(councilAuthzLastGen)?councilAuthzLastGen:0,{conversationId:conversationId,purge:true});
+}
+function scheduleCouncilAuthzRetry(conversationId){
+if((councilAuthzRefCount.get(conversationId)||0)<=0)return;
+if(councilAuthzRetry.get(conversationId)!=null)return;
+if(typeof setTimeout!=="function")return;
+councilAuthzRetry.set(conversationId,setTimeout(function(){
+councilAuthzRetry.delete(conversationId);
+councilAuthzRapid.delete(conversationId);
+if((councilAuthzRefCount.get(conversationId)||0)>0)pollCouncilActivityAuthzSubscription(conversationId);
+},COUNCIL_AUTHZ_RETRY_MS));
+}
+// The burst backoff is short on purpose. The host holds no subscriber while
+// the poll is parked, so a long park would keep a revocation unobserved.
+function scheduleCouncilAuthzBurst(conversationId){
+if((councilAuthzRefCount.get(conversationId)||0)<=0)return;
+if(councilAuthzBurst.get(conversationId)!=null)return;
+if(typeof setTimeout!=="function")return;
+councilAuthzBurst.set(conversationId,setTimeout(function(){
+councilAuthzBurst.delete(conversationId);
+councilAuthzRapid.delete(conversationId);
+if((councilAuthzRefCount.get(conversationId)||0)>0)pollCouncilActivityAuthzSubscription(conversationId);
+},COUNCIL_AUTHZ_BURST_MS));
+}
 function pollCouncilActivityAuthzSubscription(conversationId){
 if((councilAuthzRefCount.get(conversationId)||0)<=0||councilAuthzArmed.has(conversationId))return;
+if(councilAuthzRetry.get(conversationId)!=null||councilAuthzBurst.get(conversationId)!=null)return;
 councilAuthzArmed.add(conversationId);
+var startedAt=Date.now();
 bridge.subscribeCouncilActivityAuthzInvalidation({conversationId:conversationId}).then(function(result){
 councilAuthzArmed.delete(conversationId);
-if(result&&Number.isSafeInteger(result.authzGeneration))observeCouncilAuthzGeneration(result.authzGeneration,result.heartbeat===true);
+if(councilAuthzReplyKind(result)!=="confirmed"){
+// Not a confirmation: purge the stale view and back off instead of re-arming
+// into an immediate denial loop.
+purgeCouncilAuthzView(conversationId);
+scheduleCouncilAuthzRetry(conversationId);
+return;
+}
+var rapid=Date.now()-startedAt<COUNCIL_AUTHZ_MIN_HOLD_MS;
+var rapidCount=rapid?(councilAuthzRapid.get(conversationId)||0)+1:0;
+councilAuthzRapid.set(conversationId,rapidCount);
+observeCouncilAuthzGeneration(result.authzGeneration,result.heartbeat===true);
+if(rapidCount>=COUNCIL_AUTHZ_MAX_RAPID){scheduleCouncilAuthzBurst(conversationId);return;}
 if((councilAuthzRefCount.get(conversationId)||0)>0)pollCouncilActivityAuthzSubscription(conversationId);
 },function(){
 councilAuthzArmed.delete(conversationId);
-if((councilAuthzRefCount.get(conversationId)||0)>0&&councilAuthzRetry.get(conversationId)==null&&typeof setTimeout==="function"){
-councilAuthzRetry.set(conversationId,setTimeout(function(){councilAuthzRetry.delete(conversationId);if((councilAuthzRefCount.get(conversationId)||0)>0)pollCouncilActivityAuthzSubscription(conversationId);},15000));
-}
+scheduleCouncilAuthzRetry(conversationId);
 });
 }
 function armCouncilActivityAuthzSubscription(conversationId){
@@ -400,8 +470,11 @@ if(typeof conversationId!=="string"||conversationId.length===0)return;
 var next=(councilAuthzRefCount.get(conversationId)||0)-1;
 if(next>0){councilAuthzRefCount.set(conversationId,next);return;}
 councilAuthzRefCount.delete(conversationId);
+councilAuthzRapid.delete(conversationId);
 var retry=councilAuthzRetry.get(conversationId);
 if(retry!=null){clearTimeout(retry);councilAuthzRetry.delete(conversationId);}
+var burst=councilAuthzBurst.get(conversationId);
+if(burst!=null){clearTimeout(burst);councilAuthzBurst.delete(conversationId);}
 }
 function onCouncilActivityAuthzInvalidation(listener){
 if(typeof listener!=="function")return function(){};
@@ -411,7 +484,7 @@ return function(){var index=councilAuthzListeners.indexOf(listener);if(index>=0)
 function call(action,params){
 var storedRead=action==="turnHistory"||(!acpStartupEnabled&&acpGlobalStartupPending()===null&&
   (action==="read"||(action==="list"&&params?.grantOnly!==true)));
-if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","reconcileSession","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence","rebindCheckout","readCouncilActivityView","subscribeCouncilActivityAuthzInvalidation"].includes(action))
+if((!acpStartupEnabled||acpGlobalStartupPending()!==null)&&!storedRead&&!["interruptTurn","reconcileSession","setAcpStartupEnabled","acpStartupStatus","readAcpCouncilLayout","writeAcpCouncilLayout","abortGrant","revokeGrant","disablePlanAutoApproval","readAutopilotMode","setAutopilotMode","readCouncilProductionMode","setCouncilProductionMode","readQueuedFollowUpText","deleteQueuedFollowUp","chooseFolder","projectCouncilPresence","rebindCheckout","readCouncilActivityView","subscribeCouncilActivityAuthzInvalidation"].includes(action))
 return Promise.resolve({ok:false,error:"ACP is off; enable it to use the council"});
 var preparing=action==="prepareGrant";
 if(preparing)foregroundGrantRequests++;
@@ -1018,7 +1091,10 @@ syncAcpEnabled:syncAcpEnabled,
 setAcpEnabled:function(payload){
 var enabled=payload&&payload.enabled;
 if(typeof enabled!=="boolean")return Promise.resolve(bridgeError("ACP startup selection must be true or false"));
-var priorityKinds=payload&&Array.isArray(payload.priorityKinds)?payload.priorityKinds:[];
+// An app-wide change from the application settings carries no chat
+// selection, so it keeps the startup order the owner already has instead
+// of clearing it.
+var priorityKinds=payload&&Array.isArray(payload.priorityKinds)?payload.priorityKinds:startupPriorityKinds.slice();
 if(priorityKinds.length>64||new Set(priorityKinds).size!==priorityKinds.length||priorityKinds.some(function(kind){return typeof kind!=="string"||!/^[a-z][a-z0-9-]{0,63}$/.test(kind);}))return Promise.resolve(bridgeError("ACP startup priority is malformed"));
 var chatKey=payload&&typeof payload.conversationId==="string"?payload.conversationId:null;
 if(chatKey!==null&&!/^[A-Za-z0-9:._-]{1,256}$/.test(chatKey))return Promise.resolve(bridgeError("ACP chat scope is invalid"));
@@ -1026,11 +1102,18 @@ var scopeKey=chatKey!==null?chatKey:"global";
 var scopeExisting=acpStartups.get(scopeKey)??null;
 if(scopeExisting!==null)return scopeExisting.promise;
 acpStartupError=null;
+// A caller that names no root and no priority keeps the host values: the
+// app-wide switch in the settings must not clear what the owner chose.
 var root=payload&&Object.prototype.hasOwnProperty.call(payload,"projectRoot")?payload.projectRoot:agentProjectRoot;
+var namedRoot=payload&&Object.prototype.hasOwnProperty.call(payload,"projectRoot");
+var namedPriority=payload&&Object.prototype.hasOwnProperty.call(payload,"priorityKinds");
 if(root!==null&&(typeof root!=="string"||root.charAt(0)!=="/"||root.length>4096||/[\\0\\r\\n]/.test(root)))return Promise.resolve(bridgeError("ACP project must be an absolute path or null"));
 if(enabled&&!acpStartupEnabled)bridge.setAgentProjectRoot(root);
 var scope=chatKey!==null?{conversationId:chatKey}:payload?.draftOnly===true?{draftOnly:true}:{};
-var operation=call("setAcpStartupEnabled",Object.assign({enabled:enabled,priorityKinds:priorityKinds,projectRoot:root},scope)).then(function(result){
+var request={enabled:enabled};
+if(namedPriority)request.priorityKinds=priorityKinds;
+if(namedRoot)request.projectRoot=root;
+var operation=call("setAcpStartupEnabled",Object.assign(request,scope)).then(function(result){
 if(!result.ok){acpStartupError=result.error||"the host did not confirm the ACP switch";return bridgeError(acpStartupError);}
 if(chatKey!==null){
 var chatConfirm=typeof result.json.chatIntent==="boolean"?result.json.chatIntent:(result.json.chatEnabled!==undefined?result.json.chatEnabled===true:result.json.enabled===true);
@@ -1957,8 +2040,24 @@ return Array.isArray(decisions)&&decisions.length<=256&&decisions.every(function
 ?{version:2,decisions:decisions,migratedFromVersion1:json.migratedFromVersion1===true}:bridgeError("the host did not confirm auto-compact preferences");
 });
 },
-readAcpCouncilLayout:function(){
-return call("readAcpCouncilLayout",{}).then(function(result){
+readAcpAppWideState:function(){
+// The application settings need the app-wide ACP state in one answer. It
+// is the host's own startup status without a chat scope, so it is never a
+// per-chat answer.
+return call("acpStartupStatus",{}).then(function(result){
+if(!result.ok)return bridgeError(result.error);
+var json=result.json;
+if(!json||typeof json.enabled!=="boolean"||typeof json.defaultEnabled!=="boolean"||
+!Number.isSafeInteger(json.revision)||json.revision<0)
+return bridgeError("the host did not confirm the app-wide ACP state");
+// Keep the bridge cache on the revision the host just reported, and
+// answer the freshest state it holds, so a caller never sees an older
+// revision than the bridge already has.
+applyAcpStartup(json.enabled,json.revision,json.defaultEnabled);
+return {enabled:acpStartupEnabled,defaultEnabled:acpDefaultEnabled,revision:acpStartupRevision};
+});
+},
+readAcpCouncilLayout:function(){return call("readAcpCouncilLayout",{}).then(function(result){
 if(!result.ok)return bridgeError(result.error);
 var layout=result.json&&result.json.layout;
 var out={layout:layout};
@@ -1977,6 +2076,31 @@ if(result.json&&["default","file","memory"].includes(result.json.source))out.sou
 return confirmed==="classic"||confirmed==="ledger"
 ?out
 :bridgeError("the host did not confirm the ACP council layout");
+});
+},
+readCouncilProductionMode:function(){
+return call("readCouncilProductionMode",{}).then(function(result){
+if(!result.ok)return bridgeError(result.error);
+var json=result.json;
+var mode=json&&json.mode;
+if(!["off","observe","enforce"].includes(mode))return bridgeError("the host did not confirm the Council mode");
+var out={mode:mode,status:["off","observe","enforce","invalid"].includes(json.status)?json.status:"off"};
+if(typeof json.version==="number")out.version=json.version;
+out.protocolPinned=json.protocolPinned===true;
+return out;
+});
+},
+setCouncilProductionMode:function(payload){
+var mode=payload&&payload.mode;
+if(!["off","observe","enforce"].includes(mode))return Promise.resolve(bridgeError("the Council mode must be off, observe or enforce"));
+var confirmEnforce=payload&&payload.confirmEnforce===true;
+return call("setCouncilProductionMode",{mode:mode,confirmEnforce:confirmEnforce}).then(function(result){
+if(!result.ok)return bridgeError(result.error);
+var json=result.json;
+if(!["off","observe","enforce"].includes(json&&json.mode))return bridgeError("the host did not confirm the new Council mode");
+return {mode:json.mode,status:["off","observe","enforce","invalid"].includes(json.status)?json.status:"off",
+changed:json.changed===true,previous:["off","observe","enforce"].includes(json.previous)?json.previous:null,
+version:typeof json.version==="number"?json.version:null,protocolPinned:json.protocolPinned===true};
 });
 },
 readContextOccupancy:function(payload){

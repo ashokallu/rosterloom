@@ -512,7 +512,14 @@ test("both ACP surfaces publish the Workbench button", () => {
   const inline = acpTaskInlineFactory.toString();
   assert.match(inline, /workbenchHelper\.action\("activity", state\.taskId\)/);
   const picker = acpTurnPickerFactory.toString();
-  assert.match(picker, /councilWorkbench\.action\("council", typeof key === "string" \? key : null\)/);
+  // The council surface asks the helper for its button with the chat's own key (or the
+  // draft Workbench id), and acts on the confirmation only for that id and surface.
+  assert.match(picker, /var workbenchId = draftWorkbench \? getDraftWorkbenchId\(\) : key;/);
+  assert.match(picker, /councilWorkbench\.action\("council", workbenchId, function \(confirmation\) \{/);
+  assert.match(picker, /confirmation\.threadId !== workbenchId \|\| confirmation\.surface !== "council"/);
+  assert.match(picker, /\}, draftWorkbench\);/);
+  // The button is absent from a Workbench copy of the surface.
+  assert.match(picker, /if \(!workbenchCopy && councilWorkbench && typeof councilWorkbench\.action === "function"\)/);
   // Drafts have no pre-Send Workbench row at all.
   const runtime = workbenchRuntimeSource();
   assert.doesNotMatch(runtime, /data-acp-workbench-draft/);

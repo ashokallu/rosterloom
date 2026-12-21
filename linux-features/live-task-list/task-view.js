@@ -6,7 +6,8 @@
 // bundles execute the exact same renderer and state machine.
 
 function buildTaskListViewModule() {
-  const MAX_ITEMS_PER_CHAT = 256;
+  const MAX_ITEMS_PER_CHAT = 512;
+  const MAX_PAGE_ITEMS = 256;
   const MAX_AUTO_PAGES = 16;
   // Reminders ceiling shared by the controller and the view. The view factory
   // keeps its own copy (`MAX_REMINDERS`) because it is serialized standalone
@@ -458,7 +459,8 @@ function buildTaskListViewModule() {
     /* The toolbar and renderer meet here. Only the outer ends round and close the outline. */
     [data-codex-task-list-panel] .ctl-panel-topbar,
     [data-codex-task-list-panel] > [role="status"]:not(:empty),
-    [data-codex-task-list-panel] .ctl-header {
+    [data-codex-task-list-panel] .ctl-header,
+    [data-codex-task-list-panel] .ctl-status-section {
       border-inline: 1.2px solid var(--ctl-task-outline);
     }
     [data-codex-task-list-panel] .ctl-panel-topbar {
@@ -524,6 +526,7 @@ function buildTaskListViewModule() {
     }
     [data-codex-task-list-panel] .ctl-status-section {
       padding: 9px 12px 10px;
+      border-bottom: 1.2px solid var(--ctl-task-outline);
     }
     [data-codex-task-list-panel] .ctl-reminders {
       border-width: 1.2px;
@@ -4281,7 +4284,7 @@ function buildTaskListViewModule() {
         while (pageCount < maxPages && collected.length < maxItems) {
           pageCount += 1;
           const remaining = maxItems - collected.length;
-          const limit = Math.max(1, Math.min(remaining, MAX_ITEMS_PER_CHAT));
+          const limit = Math.max(1, Math.min(remaining, MAX_PAGE_ITEMS));
           perf.fetches += 1;
           const raw = await fetchPage({ threadId: targetThreadId, offset, limit, signal });
           if (disposed || seq !== requestSeq || targetThreadId !== activeThreadId) {

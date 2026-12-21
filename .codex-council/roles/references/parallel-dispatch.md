@@ -6,6 +6,48 @@ is sufficient. A send can await provider completion before returning its receipt
 unestablished: never claim every batch serializes or that a receipt proves
 overlap.
 
+## Choose the wait by what is pending
+
+| Observed state | Main's next action |
+| --- | --- |
+| Dispatch exec cell yielded and the send has not returned | Wait on that exec cell in bounded calls. Keep the exact intent if the receipt is lost. |
+| Send returned a running or accepted receipt without a terminal prompt | Keep the exact child and expected prompt or intent. Observe the child with `acp_observe_child_task` and `until_ready: true`. Session status cannot establish prompt completion. |
+| An ACP observation cell yielded | Wait on that observation cell in bounded calls. It is already watching ACP readiness. |
+| Prompt completion is reported while the reusable session says `running` | Call `acp_read_child_task` with `complete: true` and the expected `prompt_message_id` or bound `intent_id`. Require `completeResult.identity.promptId` to match and `completeResult.complete` before marking the assignment Done. Check delivery, cleanup, and the acceptance criteria separately. |
+| Observation reports `prompt-changed`, `cursor-reset`, or a different prompt identity | Read or reconcile the original prompt first. A later prompt's completion belongs to that later assignment. An attention wake also calls for immediate exact readback. |
+| Group observation returned `STORE_BUSY` or retryable member errors | Read returned ready prompts immediately. Leave unread members pending, let the original waiter release its slots, then use individual completion observations after contention clears. A full or still-owned wait calls for reconciling the original waiter before taking another slot. No observation outcome authorizes a repeat send. |
+
+### Recover an uncertain send
+
+Use the exact attempt, intent, child, and message binding. A typed
+`delivery: "not-dispatched"` refusal applies only to the identified attempt.
+Check the original intent, startup status, exact child, queue and any transfer
+for earlier uncertain delivery or an active writer before correcting it.
+Reuse the same intent for identical inputs only after proven non-dispatch and
+when the host permits a retry. An existing settled receipt is idempotent.
+Changed payload or source is a different operation.
+
+A settled `checkout_writer_busy` receipt describes the earlier attempt.
+Recheck the blocker live before asking to close or cancel anything. When
+the host reports `newIntentIdRequired: true` and confirms non-dispatch,
+reconcile the original attempt as above. Once readiness passes and no
+matching launch, queued prompt or uncertain delivery remains, use a fresh
+`intent_id` for the retry. Reusing the old one replays the refusal.
+Never replace a held queue entry with a new send.
+If `intentDeliveryUnresolved: true`, reconcile delivery first even when
+the host also returns `newIntentIdRequired: true`.
+
+Receiver loss, generic errors, missing startup or intent rows, and a local
+transport write leave delivery unresolved. Read the original intent and
+pending queue. Keep its writer fence until exact evidence resolves it.
+After verifying a busy original child and current access, queue needed
+steering once with `completion: "accepted"` and retain the queued message
+ID independently of the preceding prompt. Edit using the exact child,
+message, and current `expected_revision` only while the queue permits it.
+Sending or uncertain entries are held. Reconcile the queue head before
+sending anything behind a failure. An owner steering message changes the
+plan within its grant and does not clear earlier uncertainty.
+
 ## Scope The Batch
 
 Parallelize only independently scoped, authorized work: distinct
@@ -162,6 +204,25 @@ writers sharing a checkout or capacity slot, and unavailable capacity,
 grant or runtime readiness. Never substitute a
 raw provider CLI, internal/native-task call or permission bypass.
 
+## Startup Checkpoint
+
+Retain the standalone cell ID and immutable send inputs, including the intent
+ID, exact assignment, tuple, role, phase and revision. Capture both structured
+refusals and unstructured tool errors. A response that cannot be decoded is an
+unknown result.
+
+After submission, use `acp_get_session_startup_status` to look for that launch.
+If the receipt or session is missing, look up the original `intent_id` with
+`acp_read_child_task` and check a bounded all-status session list for the exact
+tuple, role, phase and assignment. Reconcile an admitted launch by its recorded
+child ID. A missing row, absent intent or a pending cell alone cannot establish
+non-dispatch. Keep monitoring admitted peers while resolving the missing start.
+
+Retry in a new standalone cell with identical send inputs and the
+[host-permitted intent](#recover-an-uncertain-send)
+only after the original send is proven not dispatched and no matching start is
+in flight. If delivery is uncertain, hold that intent for reconciliation.
+
 ## Receipts And Reconciliation
 
 - A receipt is not completion and may arrive late; later launches never
@@ -172,6 +233,11 @@ raw provider CLI, internal/native-task call or permission bypass.
   `"all"`, paging `nextOffset` to null; `open` omits reconciliation-required
   sessions). Match tuple/phase/source/purpose/history; no guessed IDs or
   duplicate sends; a missing row is not proof of failure.
+- Resolve a missing launch while its peers run. Check the send's own
+  result or receipt and the matching startup and child records. Once the
+  host confirms non-dispatch and no matching launch remains in flight,
+  repair the refusal or retry using the [intent rules](#recover-an-uncertain-send).
+  Keep uncertain sends under reconciliation.
 - One pending invocation per child.
 
 ## Observe, Prove, Join

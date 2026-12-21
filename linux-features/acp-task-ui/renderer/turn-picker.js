@@ -311,64 +311,8 @@ function acpTurnPickerFactory() {
     pendingLayoutFocusNode = null;
     return normalized;
   }
-  function createClassicSwitchButton(ownerNode, compact) {
-    var button = el("button");
-    button.type = "button";
-    button.setAttribute("data-acp-layout-switch", "to-ledger");
-    button.setAttribute("data-acp-focus", "acp-layout-switch");
-    button.setAttribute("data-focus-key", "acp-layout-switch");
-    if (compact) button.setAttribute("data-acp-layout-compact", "true");
-    button.setAttribute("aria-pressed", "false");
-    button.setAttribute("aria-label", "New ACP council layout");
-    button.title = "Switch to the New Ledger V2 ACP Agents layout across Composer and Workbench";
-    var badge = el("span", "✦ New");
-    badge.setAttribute("data-acp-layout-pill-badge", "true");
-    var label = el("span", " · ACP council");
-    label.setAttribute("data-acp-layout-pill-label", "true");
-    button.appendChild(badge);
-    button.appendChild(label);
-    button.addEventListener("click", function (event) {
-      if (event && typeof event.preventDefault === "function") event.preventDefault();
-      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-      setCouncilLayout("ledger", { ownerNode: ownerNode });
-    });
-    return button;
-  }
-  function createNewLayoutBackControls(ownerNode, compact) {
-    var wrap = el("div");
-    wrap.setAttribute("data-acp-layout-controls", "new");
-    if (compact) wrap.setAttribute("data-acp-layout-compact", "true");
-    var badge = el("span", "✦ New");
-    badge.setAttribute("data-acp-new-indicator", "true");
-    badge.setAttribute("aria-hidden", "true");
-    var backBtn = el("button", "Back to classic");
-    backBtn.type = "button";
-    backBtn.setAttribute("data-acp-layout-switch", "to-classic");
-    backBtn.setAttribute("data-acp-focus", "acp-layout-switch");
-    backBtn.setAttribute("data-focus-key", "acp-layout-switch");
-    backBtn.setAttribute("aria-pressed", "true");
-    backBtn.title = "Switch back to Classic ACP Agents layout across Composer and Workbench";
-    backBtn.addEventListener("click", function (event) {
-      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-      setCouncilLayout("classic", { ownerNode: ownerNode });
-    });
-    wrap.appendChild(badge);
-    wrap.appendChild(backBtn);
-    return wrap;
-  }
   function layoutSwitchCss() {
     return "[data-codex-acp-turn-picker] [data-acp-layout-live]{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}" +
-      "[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-ledger\"]{display:inline-flex;align-items:center;gap:2px;flex:none;max-width:100%;min-height:28px;padding:3px 11px;border-radius:999px;border:1.2px solid var(--acp-agent-card-border);background-color:light-dark(#fdf8ea,#211c10);background-image:none;color:light-dark(#7c520d,#ead086);font:inherit;font-size:11.5px;font-weight:650;line-height:1.25;white-space:nowrap;box-shadow:none;cursor:pointer}" +
-      "[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-ledger\"][data-acp-layout-compact=\"true\"]{min-height:26px;padding:2px 9px;font-size:11px}" +
-      "[data-codex-acp-turn-picker] [data-acp-layout-pill-badge]{font-weight:700;color:light-dark(#8a5a10,#ecd07c)}" +
-      "[data-codex-acp-turn-picker] [data-acp-layout-pill-label]{color:inherit}" +
-      "[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-ledger\"]:not(:disabled):hover{border-color:light-dark(#9a7122,#b3913e);background-color:light-dark(#faefc9,#2a2314);box-shadow:none}" +
-      "[data-codex-acp-turn-picker] button[data-acp-layout-switch]:focus-visible{outline:2px solid light-dark(#1d4ed8,#7dd3fc);outline-offset:2px}" +
-      "[data-codex-acp-turn-picker] [data-acp-layout-controls=\"new\"]{display:inline-flex;align-items:center;gap:6px;flex:none;max-width:100%}" +
-      "[data-codex-acp-turn-picker] [data-acp-new-indicator]{display:inline-flex;align-items:center;box-sizing:border-box;min-height:28px;padding:3px 10px;border-radius:999px;border:1.2px solid var(--acp-agent-card-border);background:light-dark(#fdf8ea,#211c10);color:light-dark(#7c520d,#ead086);font-size:11px;font-weight:650;line-height:1.25;white-space:nowrap}" +
-      "[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-classic\"]{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:3px 10px;border-radius:999px;border:1.2px solid var(--acp-overview-subborder);background:var(--acp-overview-subbg);color:var(--acp-ink,CanvasText);font:inherit;font-size:11.5px;font-weight:600;line-height:1.25;white-space:nowrap;cursor:pointer}" +
-      "[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-classic\"]:not(:disabled):hover{border-color:light-dark(#2563eb,#60a5fa);color:light-dark(#1d4ed8,#bfdbfe)}" +
-      "@media (prefers-reduced-motion:reduce){[data-codex-acp-turn-picker] button[data-acp-layout-switch=\"to-ledger\"]{transition:none}}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind]{display:grid;gap:6px;justify-items:start;box-sizing:border-box;min-width:0;margin:6px 0;padding:8px 12px;border:1.2px solid light-dark(#b4c0d0,rgb(255 255 255 / 30%));border-radius:12px;font-size:.75rem;line-height:1.4}" +
       "[data-codex-acp-turn-picker] [data-acp-rebind][hidden]{display:none}" +
       "[data-codex-acp-turn-picker] :is([data-acp-access-group=checkout],[data-acp-ledger-section=checkout])>[data-acp-rebind]{margin:0;padding:0;border:0;background:transparent}" +
@@ -3184,6 +3128,9 @@ function acpTurnPickerFactory() {
   // The durable role draft outlives the short-lived write preferences. Only
   // restore an exact saved checkout preference, never infer it from a role
   // alone. Route readiness and grant preparation still happen on Send.
+  // A trusted choice needs its saved host route. A sandboxed choice needs its
+  // own explicit Sandboxed access and current-checkout target in the saved
+  // choice, so an older record without them is never read as an edit.
   function restoreSavedRoleTargets(state) {
     var members = state.councilPreferences?.selectedMembers;
     if (!members || !(state.projectRoot || state.savedProjectScope) || !state.writerTargets?.size) return;
@@ -3196,14 +3143,20 @@ function acpTurnPickerFactory() {
       var choices = [config].concat(config.alternatives || []);
       choices.forEach(function (choice) {
         var key = choiceStateKey(kind, choice);
-        if (state.writePreferences.has(key) || !state.trustedHostChoices?.has(key) ||
+        var trusted = !!state.trustedHostChoices?.has(key);
+        if (state.writePreferences.has(key) ||
             state.writerTargets.get(key) !== "current-branch" || folderChoiceRequired(state, key) ||
             assignedFolderFor(state, key) || projectFolderEntry(state, key) || state.outputFolders?.has(key)) return;
+        // A choice that names no mode, or one that disagrees with its own host
+        // route, is not evidence of a sandboxed edit.
+        if (!trusted && (choiceAccessMode(state, kind, choice) !== "sandboxed" ||
+            choice.targetMode !== "current-branch")) return;
         var member = roleMemberForChoice(state, kind, choice);
         member.targetMode = "current-branch";
         if (!savedRoles.has(roleMemberKey(member))) return;
         var matches = accessRows(state, kind, config, choice).filter(function (row) {
-          return row.trusted && state.writerTargets.get(row.key) === "current-branch";
+          return (trusted ? row.trusted : !row.trusted && row.mode === "sandboxed") &&
+            state.writerTargets.get(row.key) === "current-branch";
         });
         if (matches.length !== 1) return;
         state.writePreferences.set(key, true);
@@ -3421,32 +3374,11 @@ function acpTurnPickerFactory() {
     hint.setAttribute("data-acp-council-hint", "");
     return explainCouncilControl(hint, description);
   }
-  // App-wide availability: one visible switch in every scope (composer
-  // row, header dialog, workbench copy all mount the same picker). It
-  // uses the host's unscoped setAcpEnabled form, which sets the
-  // process-wide ceiling without touching per-chat intents, grants, or
-  // the draft setup action's draftOnly warm semantics.
+  // App-wide availability is not a picker control. The owner changes it in
+  // the application settings, which use the host's unscoped setAcpEnabled
+  // form: the process-wide ceiling, without touching per-chat intents,
+  // grants, or the draft setup action's draftOnly warm semantics.
   var APP_WIDE_ACP_HELP = "Turning this on makes ACP available by default. Chats you turned off stay off. Turning it off disables ACP and Autopilot across the app, and you can then enable ACP in individual chats. Saved council choices are kept. Access for a new prompt is granted on Send.";
-  function createGlobalSwitch(host, originKey, consolidatedHelp) {
-    var enabled = acpAppWideIsEnabled();
-    var control = el("span");
-    control.setAttribute("data-acp-global-control", "");
-    var button = el("button", enabled ? "App-wide ACP · Turn off" : "App-wide ACP · Turn on");
-    button.type = "button";
-    button.setAttribute("role", "switch");
-    button.setAttribute("aria-checked", enabled ? "true" : "false");
-    button.setAttribute("aria-label", enabled ? "Turn off ACP app-wide" : "Turn on ACP app-wide");
-    button.setAttribute("data-acp-global-switch", "");
-    button.disabled = !host || typeof host.setAcpEnabled !== "function" || host.acpStartupPending === true;
-    button.addEventListener("click", function (event) {
-      if (event && event.stopPropagation) event.stopPropagation();
-      if (event && event.preventDefault) event.preventDefault();
-      changeAcpGlobal(!acpAppWideIsEnabled(), originKey);
-    });
-    control.appendChild(button);
-    if (!consolidatedHelp) control.appendChild(createHelpButton("App-wide ACP", APP_WIDE_ACP_HELP, "global-switch-help"));
-    return control;
-  }
   function appendHelpRow(parent, label, description, focusId, ariaLabel) {
     var row = el("div");
     row.setAttribute("data-acp-help-row", "");
@@ -3956,6 +3888,42 @@ function acpTurnPickerFactory() {
         });
     } else { control.revocationUnconfirmed = true; control.readUnconfirmed = true; }
   }
+  // Only a host-confirmed choice and a matching, chat-local successful Send
+  // can seed a new launch. Never use the cross-chat Previous preset here.
+  function rememberAutopilotSend(state, grantState, root, configs, settings) {
+    if (state.projectRoot !== root || (grantState.projectRoot != null && grantState.projectRoot !== root)) return;
+    grantState.autopilotLastSend = JSON.parse(JSON.stringify({ root: root, configs: configs, settings: settings }));
+  }
+
+  function autopilotLaunchDraft(control, last, root) {
+    if (!control.enabled || control.pending || control.error || !last || last.root !== root ||
+        control.allowAllLapsed || !Array.isArray(control.choices)) return null;
+    var wanted = control.choices.filter(function (row) { return row.selected; });
+    if (!wanted.length) return null;
+    var configs = [], seen = new Set();
+    for (var pair of last.configs) {
+      var choices = [];
+      for (var choice of [pair[1]].concat(pair[1].alternatives || [])) {
+        var item = wanted.find(function (row) {
+          return (row.accessMode === "ordinary" || row.accessMode === "trusted-full-host") &&
+            row.kind === pair[0] && row.modelId === choice.modelId && row.effortId === choice.effortId &&
+            choice.access && row.targetMode === choice.access.target &&
+            (row.accessMode === "trusted-full-host" ? "trusted-full-host" : "sandboxed") === choice.access.mode;
+        });
+        if (!item) continue;
+        // Presets cannot reproduce local folders or these per-choice overrides.
+        if (seen.has(item) || item.toolNetworkDisabled || item.deepSeekTeamwork) return null;
+        seen.add(item);
+        var copy = Object.assign({}, choice);
+        delete copy.alternatives;
+        choices.push(copy);
+      }
+      if (choices.length) configs.push([pair[0], Object.assign({}, choices[0], { alternatives: choices.slice(1) })]);
+    }
+    if (seen.size !== wanted.length) return null;
+    return JSON.parse(JSON.stringify({ selected: configs.map(function (p) { return p[0]; }),
+      configs: configs, turnSettings: last.settings }));
+  }
   function loadTaskAutopilot(key, state, preserveError) {
     var control = state.autopilot, host = bridge();
     if (typeof key !== "string" || !acpIsEnabled(key) || !host || typeof host.readAutopilotMode !== "function") return;
@@ -4153,8 +4121,26 @@ function acpTurnPickerFactory() {
       rosterActions.append(refreshChoices, autopilotRoster.toggle);
       autopilotRoster.header.replaceChildren(autopilotRoster.summary, rosterActions);
       box.appendChild(autopilotRoster.section);
+      var launch = el("button", "Use selected agents for new sessions");
+      launch.type = "button";
+      launch.setAttribute("data-acp-autopilot-launch-draft", "");
+      launch.disabled = state.councilSelectionScope === "turn" ||
+        !autopilotLaunchDraft(control, state.autopilotLastSend, state.projectRoot);
+      launch.addEventListener("click", function () {
+        if (!acpIsEnabled(key) || state.councilSelectionScope === "turn") return;
+        var draft = autopilotLaunchDraft(control, state.autopilotLastSend, state.projectRoot);
+        if (draft) fillPreset(state, key, "Autopilot", draft);
+      });
+      // The launch control and its explanation own a block below the roster,
+      // so the space before it reads as a separation and not as a gap.
+      var launchGroup = el("div");
+      launchGroup.setAttribute("data-acp-autopilot-launch", "");
+      launchGroup.append(launch, el("small", launch.disabled
+        ? "Select matching agents from a successful Send in this chat and use task scope. Set folder, network or teamwork overrides manually."
+        : "Replaces this chat's Council draft. Review roles and access before Send. Future sends can launch these agents until you change the draft, even if Autopilot is off."));
+      box.append(launchGroup);
     }
-    box.appendChild(el("small", "Preselected agents become available to Autopilot when their sessions start under an ACP grant. Autopilot controls live sessions using their existing workspace and access. Turning ACP off in this chat turns Autopilot off in this chat only. It resets when this host stops."));
+    box.appendChild(el("small", "Autopilot controls live sessions with their existing workspace and access. To allow new starts, use selected agents in the Council draft before Send. Autopilot resets when you turn ACP off here or the host stops."));
     if (control.pending) {
       var pending = el("small", "Checking Autopilot…"); pending.setAttribute("role", "status"); box.appendChild(pending);
       var stop = el("button", "Turn Autopilot off"); stop.type = "button";
@@ -7800,31 +7786,6 @@ function acpTurnPickerFactory() {
       renderMountedCouncils();
     }, function () { startupActiveKey = null; renderMountedCouncils(); });
   }
-  function changeAcpGlobal(enabled, originKey) {
-    var host = bridge();
-    if (!host || typeof host.setAcpEnabled !== "function" || host.acpStartupPending) return;
-    // App-wide flips use the host's unscoped form (neither conversationId
-    // nor draftOnly), unlike changeAcpStartup's per-chat scope and the
-    // draft setup action's draftOnly warm. Snapshot the pre-change
-    // observation so applyStartupChange can detect the transition once
-    // the bridge already reflects it, then re-render every mounted scope.
-    observedStartupEnabled = acpAppWideIsEnabled();
-    startupActiveKey = null;
-    var state = stateFor(originKey);
-    var restore = state && state.startupRestore;
-    var selected = restore && restore.saved ? restore.saved.selected : state && state.selected;
-    var previous = state && state.projectRoot && !state.blockHomeAdoption
-      ? restore && restore.previous ? restore.previous : readPreset("previous") : null;
-    var kinds = enabled && selected instanceof Set && selected.size ? Array.from(selected) :
-      enabled && previous && Array.isArray(previous.selected) ? previous.selected.slice() : [];
-    var pending = host.setAcpEnabled({ enabled: enabled, priorityKinds: kinds, projectRoot: state && state.projectRoot || null });
-    renderMountedCouncils();
-    Promise.resolve(pending).then(function (result) {
-      var confirmed = result && !result.error && result.enabled === enabled;
-      if (confirmed && acpAppWideIsEnabled() === enabled) applyStartupChange(enabled, null);
-      renderMountedCouncils();
-    }, function () { renderMountedCouncils(); });
-  }
   function grantPreparationFeedback(error) {
     var raw = typeof error === "string" && error.trim() ? error.trim() : "The host did not confirm the selection.";
     var mixed = /^workhorse:\s*the selected Workhorse tuple\(s\)\s+([\s\S]*?)\s+have mixed write access\b/i.exec(raw);
@@ -8703,12 +8664,9 @@ function acpTurnPickerFactory() {
     node.setAttribute("data-acp-layout", layout);
     text(style, "[data-codex-acp-turn-picker]{margin:6px 0 4px;--acp-agent-card-border:light-dark(#64748b,rgb(255 255 255 / 65%));--acp-overview-border:light-dark(#b4c0d0,rgba(238,242,246,.22));--acp-overview-subborder:light-dark(#a4b2c4,rgba(238,242,246,.26));--acp-overview-bg:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas));--acp-overview-subbg:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas));container-type:inline-size}" +
       "[data-codex-acp-turn-picker] [data-acp-startup-off]{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;box-sizing:border-box;width:100%;min-width:0;max-width:100%;margin:0;min-height:40px;padding:6px 12px 6px 18px;border:1px solid var(--token-border,color-mix(in srgb,CanvasText 18%,transparent));border-radius:999px;background:color-mix(in srgb,CanvasText 4%,Canvas);color:CanvasText;font:inherit;font-size:.8rem}" +
-      "[data-codex-acp-turn-picker] :is([data-acp-startup-switch],[data-acp-global-switch]){max-width:100%;min-height:28px;white-space:normal;overflow-wrap:anywhere;font:inherit;font-size:11.5px;line-height:1.25;border:1.2px solid light-dark(#5c82b8,#4a6d9c);border-radius:999px;padding:4px 12px;background:light-dark(#eef4fc,#17202c);color:light-dark(#1e40af,#9fc4f2);font-weight:650;cursor:pointer}" +
+      "[data-codex-acp-turn-picker] [data-acp-startup-switch]{max-width:100%;min-height:28px;white-space:normal;overflow-wrap:anywhere;font:inherit;font-size:11.5px;line-height:1.25;border:1.2px solid light-dark(#5c82b8,#4a6d9c);border-radius:999px;padding:4px 12px;background:light-dark(#eef4fc,#17202c);color:light-dark(#1e40af,#9fc4f2);font-weight:650;cursor:pointer}" +
       "[data-codex-acp-turn-picker] [data-acp-startup-switch][aria-checked=true]:not(:disabled){color:light-dark(#166534,#86efac);border-color:light-dark(#2a7a4b,#4ea670);background:light-dark(#ecfdf3,#13261c)}" +
       "[data-codex-acp-turn-picker] [data-acp-startup-switch]:not([aria-checked=true]):not(:disabled){color:light-dark(#1d4ed8,#93c5fd);border-color:light-dark(#2563eb,#60a5fa);background:light-dark(#eff6ff,#17263a)}" +
-      "[data-codex-acp-turn-picker] [data-acp-global-switch][aria-checked=true]:not(:disabled){color:light-dark(#115e59,#5eead4);border-color:light-dark(#0d9488,#2dd4bf);background:light-dark(#f0fdfa,#122927)}" +
-      "[data-codex-acp-turn-picker] [data-acp-global-switch][aria-checked=false]:not(:disabled){color:light-dark(#075985,#7dd3fc);border-color:light-dark(#0284c7,#38bdf8);background:light-dark(#f0f9ff,#132536)}" +
-      "[data-codex-acp-turn-picker] [data-acp-global-control]{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;max-width:100%}" +
       "[data-codex-acp-turn-picker] [data-acp-startup-actions]{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 8px;min-width:0;max-width:100%;margin-left:auto}" +
       "[data-codex-acp-turn-picker] [data-acp-startup-actions]>*{min-width:0;max-width:100%}" +
       "[data-codex-acp-turn-picker] [data-acp-startup-error]{display:block;margin:6px 18px 0;color:light-dark(#b4233c,#ff6b7a)}" +
@@ -8783,7 +8741,6 @@ function acpTurnPickerFactory() {
     var tasksButton = createDraftTasksButton(key);
     if (tasksButton) actions.appendChild(tasksButton);
     actions.appendChild(button);
-    if (host && typeof host.setAcpEnabled === "function") actions.appendChild(createGlobalSwitch(host, key, true));
     row.appendChild(actions);
     var startupError = stateFor(key).firstSendActivationError || host?.acpStartupError;
     if (startupError) {
@@ -8858,7 +8815,7 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker][data-acp-layout=classic]>[data-acp-classic-action-bar]{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 8px;padding:8px 12px;border:1.2px solid var(--acp-overview-border);border-bottom:1px solid color-mix(in srgb,var(--acp-overview-border) 75%,transparent);border-radius:12px 12px 0 0;background:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas));box-sizing:border-box;min-width:0;max-width:100%}" +
       "[data-codex-acp-turn-picker][data-acp-layout=classic]>[data-acp-classic-action-bar]>[data-acp-picker-summary-title]{margin-inline-end:auto;font-size:13px;font-weight:600;line-height:1.35}" +
       "[data-codex-acp-turn-picker][data-acp-layout=classic]>[data-acp-classic-action-bar] [data-acp-workbench-action]{margin-left:0}" +
-      "[data-codex-acp-turn-picker][data-acp-layout=classic]>[data-acp-classic-action-bar] :is(button[data-acp-layout-switch=\"to-ledger\"],[data-acp-workbench-button],[data-acp-classic-collapse]){display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-height:28px;padding:4px 12px;border-width:1.2px;border-radius:999px;font-size:11.5px;line-height:1.3;font-weight:600;white-space:nowrap}" +
+      "[data-codex-acp-turn-picker][data-acp-layout=classic]>[data-acp-classic-action-bar] :is([data-acp-workbench-button],[data-acp-classic-collapse]){display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-height:28px;padding:4px 12px;border-width:1.2px;border-radius:999px;font-size:11.5px;line-height:1.3;font-weight:600;white-space:nowrap}" +
       "[data-codex-acp-turn-picker][data-acp-layout=classic]>[data-acp-classic-action-bar] [data-acp-classic-collapse]{border-color:var(--acp-overview-subborder);background:var(--acp-control);color:CanvasText}" +
       "[data-codex-acp-turn-picker][data-acp-layout=classic]>details[open]{border:1.2px solid var(--acp-overview-border);border-radius:12px;background:var(--color-token-main-surface-primary,var(--app-color-background-surface,Canvas))}" +
       "[data-codex-acp-turn-picker][data-acp-layout=classic]>[data-acp-classic-action-bar]+details[open]{border-top:0;border-radius:0 0 12px 12px}" +
@@ -8923,7 +8880,6 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-workbench-action] button:not(:disabled){border:1.2px solid light-dark(#8d74cc,#806bb8);background:light-dark(#f5f3ff,#201b2e);color:light-dark(#5227a8,#d2c4fa);font-weight:600;border-radius:999px;padding:4px 12px;min-height:28px}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-toggle=expand]{min-height:28px;padding:4px 12px;border-radius:999px;border:1.2px solid var(--acp-v2-brass-border);background:var(--acp-v2-brass-bg);color:var(--acp-v2-brass-ink);font-size:11.5px;font-weight:650}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-toggle=collapse]{min-height:28px;padding:4px 11px;border:1.2px solid var(--acp-v2-overview-subborder);border-radius:999px;background:var(--acp-v2-ctrl-bg);color:var(--acp-v2-ink);font-size:11.5px;font-weight:600}" +
-      "[data-codex-acp-turn-picker][data-acp-layout=ledger] button[data-acp-layout-switch=\"to-classic\"]{min-height:28px;padding:4px 11px;border:1.2px solid var(--acp-v2-btn-border);background:var(--acp-v2-ctrl-bg);color:var(--acp-v2-ink)}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-boundary]{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;min-width:0}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-boundary-cell]{display:grid;align-content:start;gap:7px;min-width:0;padding:10px 12px;border:1.2px solid var(--acp-v2-overview-subborder);border-radius:9px;background:var(--acp-v2-overview-subbg);font-size:12px;line-height:1.45;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-next-send-rows]{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0}" +
@@ -8967,10 +8923,6 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] button[data-acp-startup-switch][aria-checked=true]:not(:disabled):hover{border-color:light-dark(#15803d,#6ee7b7);background:light-dark(#dcfce7,#193528)}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] button[data-acp-startup-switch]:not([aria-checked=true]):not(:disabled){border-radius:999px;border-color:light-dark(#2563eb,#60a5fa);background:light-dark(#eff6ff,#17263a);color:light-dark(#1d4ed8,#93c5fd);font-weight:650}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] button[data-acp-startup-switch]:not([aria-checked=true]):not(:disabled):hover{border-color:light-dark(#1e40af,#93c5fd);background:light-dark(#dbeafe,#1f334d)}" +
-      "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] button[data-acp-global-switch][aria-checked=true]:not(:disabled){border-radius:999px;border-color:light-dark(#0d9488,#2dd4bf);background:light-dark(#f0fdfa,#122927);color:light-dark(#115e59,#5eead4);font-weight:650}" +
-      "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] button[data-acp-global-switch][aria-checked=true]:not(:disabled):hover{border-color:light-dark(#0f766e,#5eead4);background:light-dark(#ccfbf1,#173734)}" +
-      "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] button[data-acp-global-switch][aria-checked=false]:not(:disabled){border-radius:999px;border-color:light-dark(#0284c7,#38bdf8);background:light-dark(#f0f9ff,#132536);color:light-dark(#075985,#7dd3fc);font-weight:650}" +
-      "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] button[data-acp-global-switch][aria-checked=false]:not(:disabled):hover{border-color:light-dark(#0369a1,#7dd3fc);background:light-dark(#e0f2fe,#19334a)}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section-toggle]{min-height:26px;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:600;border-color:var(--acp-v2-overview-subborder);background:var(--acp-v2-ctrl-bg);color:var(--acp-v2-ink)}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section=roles] [data-acp-ledger-section-toggle]{border-color:var(--acp-role-outline);background:color-mix(in srgb,var(--acp-role-accent) 12%,var(--acp-v2-ctrl-bg));color:var(--acp-role-accent);font-weight:700}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section=roles] [data-acp-ledger-section-toggle]:hover{background:color-mix(in srgb,var(--acp-role-accent) 20%,var(--acp-v2-ctrl-bg))}" +
@@ -9022,7 +8974,6 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] [data-acp-access-group=current-access]{border:0;padding:0;background:transparent}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] [data-acp-access-group=current-access]>legend{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-footer]{display:flex;flex:0 0 auto;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:7px 12px;border-top:1.2px solid var(--acp-v2-line);background:var(--acp-v2-overview-bg);border-radius:0 0 13px 13px;min-width:0}" +
-      "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-collapsed-bar] [data-acp-layout-controls]{display:none}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-footer-left]{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-empty]{margin:0;font-size:12px;color:var(--acp-v2-muted);line-height:1.45}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] :focus-visible{outline:2px solid var(--acp-v2-focus);outline-offset:2px}" +
@@ -9048,7 +8999,6 @@ function acpTurnPickerFactory() {
         "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-jump-rail]{padding:8px 10px}" +
         "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-boundary],[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-scroll]{padding-inline:10px}" +
         "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-footer]{padding:5px 10px}" +
-        "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-layout-controls=\"new\"][data-acp-layout-compact=\"true\"] [data-acp-new-indicator]{display:none}" +
       "}" +
       "@container (max-width:339px){" +
         "[data-codex-acp-turn-picker][data-acp-layout=classic]>details[open]>summary [data-acp-picker-summary-pills]{grid-template-columns:minmax(0,1fr)}" +
@@ -9310,7 +9260,6 @@ function acpTurnPickerFactory() {
     headActions.setAttribute("data-acp-ledger-head-actions", "true");
     headActions.setAttribute("role", "group");
     headActions.setAttribute("aria-label", "ACP panel header actions");
-    headActions.appendChild(createNewLayoutBackControls(node, false));
     if (tasksButton) headActions.appendChild(tasksButton);
     if (ctx.workbenchAction && !ctx.workbenchCopy) {
       ctx.workbenchAction.style.marginLeft = "";
@@ -10209,7 +10158,10 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-turn-status]>[data-acp-preview-part=selection]:empty{display:none}" +
       "[data-codex-acp-turn-picker] [data-acp-turn-details]{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px 6px;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-turn-status] [data-acp-preview-part]{display:inline-flex;align-items:baseline;max-width:100%;box-sizing:border-box;min-width:0;padding:2px 8px;border:1px solid color-mix(in srgb,currentColor 34%,transparent);border-radius:999px;background:color-mix(in srgb,currentColor 8%,var(--acp-control));font-size:.72rem;font-weight:580;line-height:1.35;white-space:normal;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-next-role-list]{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:5px 0 9px;padding:10px;min-width:0;max-width:820px;border:1px solid var(--acp-agent-card-border);border-radius:10px;background:color-mix(in srgb,var(--acp-control) 58%,var(--acp-surface));box-sizing:border-box}" +
+      // The role grid fills the width it is given. A capped width left the
+      // right side of the panel empty, and a fixed column count kept the
+      // same three columns at every size.
+      "[data-codex-acp-turn-picker] [data-acp-next-role-list]{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.75rem,1fr));gap:8px;margin:5px 0 9px;padding:10px;min-width:0;max-width:100%;width:100%;border:1px solid var(--acp-agent-card-border);border-radius:10px;background:color-mix(in srgb,var(--acp-control) 58%,var(--acp-surface));box-sizing:border-box}" +
       "[data-codex-acp-turn-picker] [data-acp-next-role-list] label{width:100%;min-width:0;min-height:40px;display:flex;align-items:center;gap:5px 7px;box-sizing:border-box;margin:0;padding:7px 10px;border:1px solid var(--acp-border);border-radius:8px;background:var(--acp-control);cursor:pointer;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-next-role-list] label>span:not([data-acp-preview-role-state]){flex:1;min-width:0}" +
       "[data-codex-acp-turn-picker] [data-acp-next-role-list] [data-acp-preview-role-state]{margin-inline-start:auto}" +
@@ -10232,7 +10184,6 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-access-group=availability]>[data-acp-startup-draft]{flex:1 1 15rem;min-width:0;margin:0;text-align:end;color:light-dark(#1e40af,#9dc9ff);font-weight:600}" +
       "[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-access-group=availability]>[data-acp-startup-draft]{flex:0 1 100%;text-align:start;color:var(--acp-v2-muted);font-size:.75rem;font-weight:400;line-height:1.4;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-access-group=availability]>[data-acp-startup-actions]{display:flex;flex:0 0 auto;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:8px 10px;min-width:0;max-width:100%;margin-inline-start:0}" +
-      "[data-codex-acp-turn-picker] [data-acp-access-group=availability]>[data-acp-startup-actions]>[data-acp-global-control]{justify-content:flex-start}" +
       "[data-codex-acp-turn-picker] [data-acp-access-group=availability]>legend{color:light-dark(#166534,#86efac)}" +
       "[data-codex-acp-turn-picker] [data-acp-shortcuts]>legend{color:light-dark(#6041a8,#c4b5fd)}" +
       "[data-codex-acp-turn-picker] [data-acp-access-group=next-send]>legend{color:light-dark(#075985,#7dd3fc)}" +
@@ -10357,6 +10308,9 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] :is([data-acp-plan-approval], [data-acp-layout=classic] [data-acp-attention-alerts])>small{display:block;margin:7px 0 0;color:var(--acp-muted)}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot]{margin:10px 2px;padding:12px 14px;border:var(--acp-section-outline);border-radius:12px;background:var(--acp-overview-bg);font-size:.75rem;line-height:1.45}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] legend{font-weight:600}" +
+      // The launch control sits below the roster with its own space, so it
+      // never reads as one more entry of the roster list.
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-launch]{display:flex;flex-direction:column;align-items:flex-start;gap:7px;margin-top:14px;padding-top:12px;border-top:1px solid var(--acp-overview-subborder)}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] label{display:flex;align-items:flex-start;gap:7px;margin:5px 0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] small{display:block;margin:7px 0 0;color:var(--acp-muted)}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] [data-acp-autopilot-master]{padding:9px 10px;margin:2px 0 8px;border:1px solid var(--acp-border);border-radius:7px;background:var(--acp-bg);font-weight:600}" +
@@ -10439,7 +10393,10 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-member-info]{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;margin-top:-1px;padding:0;border:0;border-radius:999px;background:transparent;color:var(--acp-muted);font-size:.82rem;line-height:1;cursor:help}" +
       "[data-codex-acp-turn-picker] [data-acp-member-info]:hover,[data-codex-acp-turn-picker] [data-acp-member-info]:focus-visible{color:var(--acp-accent);background:color-mix(in srgb,var(--acp-accent) 12%,transparent)}" +
       "[data-codex-acp-turn-picker] [data-acp-member-rank]{color:color-mix(in srgb,CanvasText 58%,Canvas);font-variant-numeric:tabular-nums;text-align:right;padding-top:1px;font-size:.7rem;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-member-name]{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;min-width:0;overflow-wrap:anywhere}" +
+      // The row stacks: the identity on the first line, the access mode and
+      // the workspace mode on the line below it.
+      "[data-codex-acp-turn-picker] [data-acp-member-name]{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-member-line]{display:inline;min-width:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-member-identity]{min-width:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-member-access]{display:inline-flex;flex-wrap:wrap;align-items:baseline;min-width:0;max-width:100%;font-size:.71rem;line-height:1.35}" +
       "[data-codex-acp-turn-picker] [data-acp-member-access] [data-acp-member-separator]{white-space:pre}" +
@@ -10775,8 +10732,6 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker]>details:not([open]){min-width:0;padding:0;border:0;border-radius:0;background:transparent;scrollbar-gutter:auto}" +
       "[data-codex-acp-turn-picker]>details:not([open])>summary{position:static;margin:0;padding:0;background:transparent;white-space:normal;line-height:1.35;min-width:0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker]>[data-acp-open-panel]{display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:11.5px;line-height:1.3;min-height:28px;max-width:100%;white-space:normal;overflow-wrap:anywhere;border:1.2px solid light-dark(#1d4ed8,#60a5fa);border-radius:999px;padding:4px 12px;background:color-mix(in srgb,#3b82f6 12%,Canvas);color:light-dark(#1d4ed8,#93c5fd);font-weight:600;cursor:pointer}" +
-      "[data-codex-acp-turn-picker] [data-acp-global-control]{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;max-width:100%;min-width:0;margin-inline-start:4px;vertical-align:middle}" +
-      "[data-codex-acp-turn-picker] [data-acp-global-switch]{max-width:100%;white-space:normal;overflow-wrap:anywhere;font:inherit;border:1px solid light-dark(#1d4ed8,#60a5fa);border-radius:8px;padding:4px 8px;background:color-mix(in srgb,#3b82f6 12%,Canvas);color:light-dark(#1d4ed8,#93c5fd);font-weight:600;cursor:pointer;font-size:.75rem;line-height:1.3}" +
       "[data-codex-acp-turn-picker]>details[open]+[data-acp-open-panel]{display:none}" +
       "@container (max-width:560px){" +
       "[data-codex-acp-turn-picker]>:is(details:not([open]),[data-acp-open-panel],[data-acp-workbench-action]){grid-column:1/-1}" +
@@ -10868,7 +10823,6 @@ function acpTurnPickerFactory() {
         });
         startupActions.appendChild(startupSwitch);
       }
-      startupActions.appendChild(createGlobalSwitch(startupHost, key));
       if (startupHost.acpStartupError) {
         var startupError = el("small", startupHost.acpStartupError);
         startupError.setAttribute("data-acp-severity", "error"); startupError.setAttribute("role", "alert");
@@ -11143,7 +11097,6 @@ function acpTurnPickerFactory() {
     // until the first Send creates a chat.
     var councilWorkbench = globalThis.__codexLinuxAcpWorkbenchV1;
     var workbenchAction = null;
-    var classicSwitchBtn = layout === "classic" ? createClassicSwitchButton(node, false) : null;
     var classicSummaryActions = null;
     var classicHeader = layout === "classic";
     var classicTasksButton = classicHeader ? createDraftTasksButton(key) : null;
@@ -11171,16 +11124,13 @@ function acpTurnPickerFactory() {
         render(key, node, true);
       }, draftWorkbench);
     }
-    classicHeaderSync.fn = (function (node, details, summary, workbenchAction, announcer, classicSwitchBtn, classicSummaryActions, classicCollapse, layout) {
+    classicHeaderSync.fn = (function (node, details, summary, workbenchAction, announcer, classicSummaryActions, classicCollapse, layout) {
       return function (isOpen) {
         if (layout !== "classic" || !classicSummaryActions) return;
         if (isOpen) {
           if (classicSummaryTitle.parentNode !== classicSummaryActions) {
             classicSummaryActions.insertBefore(classicSummaryTitle, classicSummaryActions.firstChild);
             summary.setAttribute("aria-label", classicSummaryTitle.textContent);
-          }
-          if (classicSwitchBtn && classicSwitchBtn.parentNode !== classicSummaryActions) {
-            classicSummaryActions.appendChild(classicSwitchBtn);
           }
           if (classicTasksButton && classicTasksButton.parentNode !== classicSummaryActions)
             classicSummaryActions.appendChild(classicTasksButton);
@@ -11209,9 +11159,6 @@ function acpTurnPickerFactory() {
           if (classicSummaryActions.parentNode === summary || classicSummaryActions.parentNode === node) {
             classicSummaryActions.parentNode.removeChild(classicSummaryActions);
           }
-          if (classicSwitchBtn && classicSwitchBtn.parentNode === classicSummaryActions) {
-            classicSummaryActions.removeChild(classicSwitchBtn);
-          }
           if (classicCollapse && classicCollapse.parentNode === classicSummaryActions) {
             classicSummaryActions.removeChild(classicCollapse);
           }
@@ -11238,7 +11185,7 @@ function acpTurnPickerFactory() {
           }
         }
       };
-    })(node, details, summary, workbenchAction, announcer, classicSwitchBtn, classicSummaryActions, classicCollapse, layout);
+    })(node, details, summary, workbenchAction, announcer, classicSummaryActions, classicCollapse, layout);
     if (layout === "classic") {
       classicHeaderSync.fn(details.open);
     } else if (workbenchAction) {
@@ -12672,22 +12619,29 @@ function acpTurnPickerFactory() {
             if (field[2]) part.setAttribute("data-acp-member-field-state", field[2]);
             parent.appendChild(part);
           }
+          // The roster row always reads the same way: the model and its
+          // reasoning on the first line, the access mode and the workspace
+          // mode on the line below. A short name does not pull the access
+          // back up onto the first line.
+          var firstLine = el("span"); firstLine.setAttribute("data-acp-member-line", "identity");
+          if (!groupedByAgent) {
+            var agentName = el("span", choice.agentLabel); agentName.setAttribute("data-acp-member-agent", "");
+            firstLine.appendChild(agentName);
+            var agentSeparator = el("span", " · "); agentSeparator.setAttribute("data-acp-member-separator", "");
+            firstLine.appendChild(agentSeparator);
+          }
           var identity = el("span"); identity.setAttribute("data-acp-member-identity", "");
           var name = el("span"); name.setAttribute("data-acp-model-name", ""); identity.appendChild(name);
           appendMemberField(name, "", ["model", choice.modelSortLabel]);
           if (choice.effortLabel) {
             var effortName = el("span"); appendMemberField(effortName, " / ", ["effort", choice.effortLabel]); effortName.setAttribute("data-acp-member-effort", ""); identity.appendChild(effortName);
           }
-          content.appendChild(identity);
+          firstLine.appendChild(identity);
+          content.appendChild(firstLine);
           if (choice.accessFields && choice.accessFields.length) {
-            content.appendChild(typeof document !== "undefined" && typeof document.createTextNode === "function"
-              ? document.createTextNode(" ") : el("span", " "));
             var accessGroup = el("span"); accessGroup.setAttribute("data-acp-member-access", "");
             choice.accessFields.forEach(function (field, index) { appendMemberField(accessGroup, index ? " · " : "", field); });
             content.appendChild(accessGroup);
-          }
-          if (!groupedByAgent) {
-            var agentName = el("span", choice.agentLabel); agentName.setAttribute("data-acp-member-agent", ""); content.appendChild(agentName);
           }
           chip.appendChild(content);
           if (policy && state.councilPreferences) {
@@ -15073,6 +15027,7 @@ function acpTurnPickerFactory() {
         render(key);
         throw new Error(state.note);
       }
+      var submittedProjectRoot = state.projectRoot;
       var submissionGeneration = (state.submissionGeneration || 0) + 1;
       state.submissionGeneration = submissionGeneration;
       state.submitting = true;
@@ -15843,6 +15798,7 @@ function acpTurnPickerFactory() {
         if (chosen.length) writePreset("previous", chosen, presetConfigs, submittedDraftSettings);
         if (state.grant) state.grant.revoked = true;
         var grantState = stateFor(result.threadId);
+        if (chosen.length) rememberAutopilotSend(state, grantState, submittedProjectRoot, presetConfigs, submittedDraftSettings);
         // Carry a council only if the confirmed task has no settings of its
         // own. Never overwrite choices made there while the Send was pending.
         if (typeof key !== "string" && grantState !== state && state.adoptedBy !== grantState && !grantState.blockHomeAdoption &&
@@ -16047,6 +16003,7 @@ function acpTurnPickerFactory() {
   }
   // A chat that moves to another checkout drops everything bound to the old one.
   function resetForProjectChange(key, taskId, state, projectRoot, removedHomeProject, confirmedProjectless) {
+    state.autopilotLastSend = null;
     if (!taskId && state.workbenchDraftId) {
       clearDraftWorkbenchId(state);
     }

@@ -97,7 +97,9 @@ measured speed.
 [ACP Autopilot](../../docs/acp-access-and-sandbox.md#acp-autopilot) controls
 selected live sessions independently of plan approval. The optional unstarted
 agent picker lets the owner preselect models from the latest grant before their
-sessions start; it does not itself start sessions.
+sessions start. **Use selected agents for new sessions** copies matching
+choices from this chat's last successful Send into the task draft. Review
+the draft before Send. Launches use the ordinary grant and approval checks.
 
 Closed bound children show a **Resume session** button beside
 **Refresh details**. Resume reopens the same record, conversation and ACP
@@ -142,17 +144,20 @@ instead of reporting live idle.
 
 In session activity, **Resume sessions** offers the current turn, the previous
 completed turn, or the most recent earlier ACP turn. Exact session states are
-checked only when you press the explicit check — **Check eligibility** when no
-rows are selected and **Check selected (n)** for `n` selected rows — which runs
-an exact, history-free read that never replays a prompt; opening the section,
-regrouping, changing turns and quiet polling check nothing. Select a saved row
-to see whether it can resume, or leave the selection empty to check every
-candidate in the scope. The check marks each row eligible or blocked and keeps
-uncertain delivery and unconfirmed cleanup held: a blocked saved connection
-reports its cleanup gate (the previous connection owner could not be verified,
-or the host cannot verify cleanup for the saved connection), and broader
-fences, unresolved output or invalidated durable output still block. Eligible
-rows can then be resumed with **Resume selected** or **Resume all**; scope
+checked only when you press an explicit action — **Check eligibility** when no
+rows are selected and **Check selected (n)** for `n` selected rows, or **Resume
+selected** and **Resume all**, which verify before they send — and each check
+runs an exact, history-free read that never replays a prompt; opening the
+section, regrouping, changing turns and quiet polling check nothing. Select a
+saved row to see whether it can resume, or leave the selection empty to check
+every candidate in the scope. The check marks each row eligible or blocked and
+keeps uncertain delivery and unconfirmed cleanup held: a blocked saved
+connection reports its cleanup gate (the previous connection owner could not be
+verified, or the host cannot verify cleanup for the saved connection), and
+broader fences, unresolved output or invalidated durable output still block.
+Rows can be resumed in one click with **Resume selected** or **Resume all**:
+each valid row is read exactly first and only the sessions that verify are
+resumed, so a row whose exact read failed or that the host blocks is never sent; scope
 drain and settlement happen only on that resume, never during the check. A
 resume whose outcome is unconfirmed needs a fresh live session check before
 retrying. Neither option replays a prompt.
@@ -270,6 +275,286 @@ no project shows no warning and offers a private workspace for writes.
 Assigned roles need enabled selections. See the
 [operating reference](operating-reference.md#council-and-ownership).
 
+## Production Council Mode
+
+Council admission rules are off by default. The owner has one private switch
+for the whole application, and it has three positions:
+
+- `off` (the default): the host runs without Council. Nothing is checked and
+  nothing is recorded.
+- `observe`: the host records what the rules would have decided and changes no
+  routing result.
+- `enforce`: the same decisions hold the send. The message is not sent, the
+  session is not created, and the host answers the caller with the hold.
+
+There is no enrolment, pilot or escalation. No request, project file,
+environment variable or CLI flag can turn enforcement on, and an upgrade never
+changes the mode by itself.
+
+### The Setting
+
+The setting lives under the child task root, by default
+`$XDG_STATE_HOME/codex-desktop/acp-child-tasks` (normally
+`~/.local/state/codex-desktop/acp-child-tasks`). As your own user, create:
+
+- the directory `council-production/`, mode `0700`
+- the file `council-production/config.json`, mode `0600`, containing exactly
+  `{"version":1,"mode":"observe"}`, `{"version":1,"mode":"enforce"}` or
+  `{"version":1,"mode":"off"}`
+
+Version 2 asks for the same one mode and also pins, by digest, the single
+protocol that the Phase 6 capture may collect under:
+`{"version":2,"mode":"observe","protocolDigest":"<64 hex characters>"}`.
+
+The helper `host-council-mode.mjs` reads and writes this file for you. Run it
+from the installed feature folder:
+
+```bash
+node .codex-linux/features/acp-task-ui/host-council-mode.mjs "${XDG_STATE_HOME:-$HOME/.local/state}/codex-desktop/acp-child-tasks" enforce
+```
+
+It writes the file atomically and privately, keeps an existing protocol pin,
+and prints the mode now in force. Without a mode it only reads.
+
+### The Host Setting API
+
+The host can also read and change the mode for the application settings,
+through one narrow trusted API. `host-council-settings.mjs` is that API. It
+reads and writes the same private file, and it is the only place that decides
+where that file lives.
+
+One mode covers the whole application, so it belongs in `Settings > General`
+and not in the ACP control panel. The picker keeps the chat-scoped choices
+only. The settings surface reaches the host through the renderer bridge, which
+exposes the same two operations as `readCouncilProductionMode()` and
+`setCouncilProductionMode({ mode, confirmEnforce })`.
+
+- `readCouncilProductionMode({ rootDir })` answers the mode now in force, the
+  status of the file (`off`, `observe`, `enforce` or `invalid`) and whether
+  the capture protocol is pinned.
+- `setCouncilProductionMode({ rootDir, mode, confirmEnforce })` writes one
+  mode and answers the mode that is in force afterwards. It reads the file
+  back before it reports, so a mode the host could not confirm is an error
+  and not a reported success.
+
+The host owns the root: it is the child task root, the same place the helper
+writes to. A request can not name another folder and can not scope the mode
+to a chat, so one mode stays application-wide. `enforce` additionally needs
+`confirmEnforce`, so nothing but a deliberate action reaches it.
+
+### Reading It Live
+
+The host reads the mode again for every decision, so a change applies to the
+next send without a restart. A first enablement is the same: a host that
+started with Council off stays wired and follows the file from then on. A
+fallback to `observe` or `off` therefore takes effect at once, and a decision
+already made is not changed afterwards: a send held under `enforce` stays held,
+and an observed send is not replayed or re-decided. Nothing is granted,
+expanded or replayed by a mode change.
+
+To turn Council off, set `"mode":"off"` or delete the file. A missing file
+means off. An unsafe, unreadable or unrecognized file also means off, with a
+console warning, and the host stays off until the file is corrected.
+
+Under `enforce` a check that cannot finish holds the send. A fault in the
+diagnostics never decides: it is recorded, not obeyed.
+
+### Scope
+
+- One mode covers every project. No project is trusted and no project overlay
+  applies. Production has no source of workspace trust or accepted-base
+  decisions.
+- The packaged policy baseline applies to ordinary, projectless and unknown
+  requests alike. A request cannot ask for a wider mode.
+
+### What Is Still Open
+
+- The rules that enforce are the packaged contract's own boundaries. There is
+  no per-project overlay, no project trust, and no project-specific mode.
+- The Phase 6 capture collects shadow decisions, so it belongs to
+  `observe`. Under `enforce` the local diagnostic journal is the record.
+- The offline qualification and rollout tooling under
+  `scripts/council-qualification/` stays available and optional. Nothing it
+  produces promotes anything, and the host does not read it.
+- The mode is not in the ACP control panel. The picker keeps the chat-scoped
+  choices only. The mode is set in `Settings > General`, by the private file,
+  or by `host-council-mode.mjs`.
+
+### Evidence And Recovery
+
+`council-production/evidence/` holds hash-chained `.jsonl` segments, one per
+host run, and `gaps.json` with cumulative counts of events that could not be
+recorded. Records hold codes, enums and per-process numbers. They hold no
+prompts, paths or identifiers; a reason that is not a short code is stored as
+`unrecognized`.
+
+One host process writes at a time. A `writer-<n>.lock` file names it by process
+id and start time. A second host counts its events as `concurrent_host` and
+takes over once the writer has exited, including after a crash.
+
+The evidence is a diagnostic, never a prerequisite. If the directory cannot be
+used, the mode is unaffected, nothing is written there, and the host says so
+once. While the mode is off nothing is written there at all.
+
+Every record is an `unqualified_diagnostic`. It cannot qualify for D10 or
+promotion, and it is not Phase 6 capture evidence.
+
+After a restart the host writes a new linked segment and never appends to an
+old one. `readProductionEvidence({ rootDir })` in `host-council-production.mjs`
+reports `integrity` (`absent`, `intact`, `torn`, `corrupt` or `unsafe`),
+segment, record and gap counts, and a `completeness` that is always
+`indeterminate`.
+
+- `torn` (an interrupted write) and `corrupt` (an edit or a missing
+  predecessor) stay reported while observation continues.
+- `unsafe` (wrong owner, permissions or file type) leaves Council off.
+- Recording stops at 5,000 records, 4 MiB or 512 segments, across all runs.
+  Nothing is rotated out, and later losses are still counted.
+
+To start over, close the app, then move or delete the whole `evidence/`
+directory.
+
+### Limits
+
+- Deleting the newest segment, or cutting it at a line boundary, is not
+  detected. The journal is not tamper-proof against software running as the
+  same user, which can also write the config.
+- Time with Council off leaves no record.
+- Results reflect only the facts the host supplies. A `would_hold` can mean a
+  fact was missing, not that a rule was broken.
+- A second host that exits before the writer leaves only a marker, so its
+  `concurrent_host` count can read low.
+- Writes are synchronous, so a stalled filesystem can delay a send. Startup
+  also verifies the whole journal, which the limits above bound.
+
+## Production Council Capture
+
+Capture hands production decisions and their outcomes to the Phase 6 observer
+for a later offline audit. It is off by default, changes no send, calls no
+provider and enforces nothing. A version 1 config keeps diagnostics only. It
+collects the decisions the rules *would* make, so it belongs to `observe`: under
+`enforce` the capture stays off and the local diagnostic journal keeps
+working.
+
+**Today every production send is ineligible.** The host does not yet measure
+which instructions and brief bind a send, and several host facts are unknown.
+Turning capture on therefore records excluded sends and gaps, not evidence.
+
+### Turning it on
+
+Put three files in the `council-production` folder described above. The folder
+must be mode `0700`, each file mode `0600`, and all owned by you.
+
+- `provenance.json`: the candidate record the offline audit reads,
+  `{schema, identity, digest, candidateDigest}`, with schema
+  `ObservationCandidateProvenance.v1` and both digests the SHA-256 of the
+  canonical `identity`.
+- `protocol.json`: your protocol, as `freezeObservationProtocol` accepts it.
+- `config.json`:
+  `{"version":2,"mode":"observe","protocolDigest":"<frozen digest>"}`.
+
+`identity` holds:
+
+- `sourceCommit`, and `sourceDigests`, `stagedDigests`, `packageDigests`,
+  `installedDigests` and `executingDigests`. Each holds the SHA-256 of every
+  file in `PRODUCTION_CONSUMER_FILES`. `packageDigests` equals
+  `installedDigests`.
+- `executingDigests` also names the roles in `CAPTURE_EXECUTING_ROLES`, and
+  `moduleFiles` maps each role to the consumer file that was measured for it.
+- `policy`: the contract's `contractId` as `ruleCatalogVersion`, and
+  `council-production-observe.v2` as `activationVersion`.
+- `instructions`: the `{instructionVersion, boundBriefDigest}` pairs that may
+  bind a send.
+- `clientVersion`, listed in the protocol's `supportedClientVersions`.
+- `rollback`: `null`, or the rollback build.
+
+The protocol must have a `frozenAt` in the past, a sampling window that opens
+no earlier, `shadow_observation` in `eligiblePopulation`,
+`permittedRuntimeTransitions`, and `candidateProvenanceRef` set to the
+candidate digest.
+
+A send's task class comes only from the protocol. Give each
+`shadow_observation` stratum exactly one `taskClasses` entry and the
+`entryPoints` it covers. List `EP07` with `EP06`: a queued send is recorded
+under the entry point that drains it.
+
+Any input that does not verify leaves capture off, with one warning naming the
+reason. Module roles and the client version are your statement. The capture
+measures the files on disk, not the code already loaded into the process.
+
+### Host interface
+
+`createProductionCapture({ rootDir })` returns `null` or:
+
+- `decided({ request, facts, answer, route, stage, binding })` for each
+  decision. `binding` is what the host measured, never what the request says.
+- `settled(request, { route, stage, outcome })` once for each attempt.
+  `queued` and `not_dispatched` leave the send open for its drain or retry,
+  `accepted` means it is still running, and any other outcome closes it.
+- `flush()` before the process stops.
+- `queued()`, the storage jobs still waiting.
+
+No method throws. Only `flush` waits for storage.
+
+`readCaptureRuntime(captureRoot, { authorizationId })` returns the audit's
+`runtimeObservations` for the stored captures. `captureRoot` is
+`council-production/capture/<protocolDigest>`.
+
+### What is stored
+
+Under `captureRoot`:
+
+- `captures`: eligible records, one for each logical send.
+- `excluded`: every other record, with its reasons. These never reach the
+  audit.
+- `gaps`: missing observations. A send of the pinned population with no
+  eligible record counts as one, so you can account for it.
+- `runtime`: the measured runtime binding of each capture.
+- `pending`: unfinished sends, so that a restart does not lose them.
+
+A send is excluded when its entry point is not in the protocol, its binding is
+unmeasured or changed, a decision or a host fact is unknown, its outcome is
+unknown, a consumer file changed, or it outlived its process without a new
+decision. A transfer check is recorded as excluded and is not a gap.
+
+No request text, path or task identifier is stored. Send keys are an HMAC under
+`capture/key`.
+
+### Limits
+
+Capture alone does not qualify anything. Owner decisions, authorizations,
+cohort, accounting, blind views and adjudications come from the owner and the
+evidence assembler. `host-council-capture.fixture.mjs` builds synthetic inputs
+for tests only.
+
+## Production Council Rollout (optional offline tooling)
+
+`host-council-rollout.mjs` adds host-side rollout readiness evaluation,
+stage-to-boundary mapping (`S01`–`S06`), controlled-test policy planning,
+recovery/containment decisions (`T01`–`T07`), and a pre-takeover compatibility
+guard. It is optional tooling for a staged rollout, and it is not a runtime
+prerequisite: the owner's private mode is the only runtime switch, and the
+sample windows, adjudication and per-build requalification that
+`scripts/council-qualification/` implements are optional offline work.
+
+- **Staged path stays locked:** `PRODUCTION_ENFORCEMENT_LOCKED` is `true`
+  and `enforcementEnabled` is always `false`. No request field, file,
+  environment variable, CLI flag, or caller option can enable live enforcement
+  through this module.
+- **Advisory state:** `<rootDir>/council-production/rollout/state.json` is an
+  optional owner-private (`0700` for `council-production/` and subdirectories,
+  `0600` single-link regular file, no symlinks, bounded read `<= 1 MiB` /
+  `1048576` bytes) `CouncilRollout.v1` summary with extra fields permitted only
+  under `details`.
+  `loadProductionActivation({ rootDir })` consults it once per `rootDir` as
+  untrusted advisory data only; the owner's mode, grants, and live routes are
+  unchanged by it.
+- **Pre-takeover guard:** `checkPreTakeoverCompatibility` lives outside
+  `evaluateRolloutReadiness` and flags an older evaluator below
+  `minimumEvaluatorVersion` (or untrusted/corrupt/forged state) before durable
+  state mutation. When inactive or disabled it is strictly advisory: it emits
+  one warning, never prevents app launch, and never drops existing protections.
+
 ## Responsive Follow-ups
 
 Follow-ups to a busy child use supported live steering or a bounded,
@@ -287,6 +572,22 @@ The MiniMax Code account-limits card adds a countdown to each reported reset and
 a line with the plan, its expiry date and remaining credits. A value MiniMax
 does not report is left out rather than estimated. A reset time that has already
 passed reads **Reset pending** until the next check.
+
+## App-wide Settings
+
+The app-wide ACP switch and the ACP layout choice live in `Settings > General`,
+not in the ACP control panel. The picker keeps the chat-scoped choices: the
+per-chat ACP switch, the council roles, the agent cards, the Next Send draft and
+the current access.
+
+`General` reads and writes the same host settings the picker used to expose:
+the app-wide ACP default through the host startup switch, and the Classic or
+Ledger layout through the layout preference. The host keeps the startup
+priority kinds and the project context when an app-wide change does not name
+them, so turning ACP on from the settings never clears what the owner chose.
+
+The Council production mode is an app-wide setting too, and it is set in
+`Settings > General` as well.
 
 ## Workbench Tabs
 

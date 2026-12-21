@@ -487,13 +487,13 @@ const SIDEBAR_PAGINATION_ASSET_NEEDLES = [
 ];
 const SIDEBAR_PAGINATION_OBSERVER_SOURCE =
   String.raw`new IntersectionObserver\((?<entries>${JS_IDENT})=>(?:\{)` +
-  String.raw`\k<entries>\.some\((?<argument>[^()]{0,64})\)` +
+  // Only the two predicate forms that are known to test intersection: a named
+  // function (the shipped, hoisted form) and an inline arrow. Anything else is
+  // left as upstream wrote it.
+  String.raw`(?<test>\k<entries>\.some\((?:${JS_IDENT}|(?<entry>${JS_IDENT})=>\k<entry>\.isIntersecting)\))` +
   String.raw`&&\((?<observer>${JS_IDENT})\.disconnect\(\),(?<load>${JS_IDENT})\(\)\)\}` +
   String.raw`,\{root:(?<root>${JS_IDENT})\?\.current,rootMargin:(?<margin>${JS_IDENT})\}\)`;
 const SIDEBAR_PAGINATION_MARKER = "__codexLinuxSidebarPaginationRows";
-const SIDEBAR_PAGINATION_INTERSECTING = new RegExp(
-  `^${JS_IDENT}=>${JS_IDENT}\\.isIntersecting$`,
-);
 const SIDEBAR_PAGINATION_WARNING =
   "WARN: Could not identify the sidebar pagination contract — skipping the sidebar pagination retry guard";
 
@@ -507,32 +507,35 @@ function matchesLinuxSidebarPaginationContract(source) {
     || source.includes(SIDEBAR_PAGINATION_MARKER);
 }
 
-// Rebuild the observer so the page request only goes out when the owning
-// list has grown since the last attempt. The owner is the list container the
-// sentinel sits in; the row count is stable while the spinner and the spacer
-// trade places, so an unchanged count means the last request delivered
-// nothing and asking again would only repeat it. The rows are counted rather
-// than the owner's element children, because the sidebar groups its threads
-// under section containers and the element children do not change when the
-// list grows.
+// Gate the request behind the upstream intersection test, which is kept byte
+// for byte: the shipped chunks pass a hoisted predicate by name, so rewriting
+// the callback around that name would drop the test and load offscreen.
+// The gate only holds back a repeat request for a sentinel owned by a list.
+// The owner is the list container the sentinel sits in; its row count is stable
+// while the spinner and the spacer trade places, so an unchanged count means the
+// last request delivered nothing. Rows are counted rather than element children
+// because the sidebar groups its threads under section containers. A list with
+// no `role="listitem"` rows may use other markup for them, so there the total
+// descendant count has to stay unchanged too before a request is held back.
 function sidebarPaginationReplacement(match) {
-  const { entries, argument, observer, load, root, margin } = match.groups;
-  const parameter = argument.split("=>")[0];
-  const guard = SIDEBAR_PAGINATION_INTERSECTING.test(argument)
-    ? `if(!${parameter}.isIntersecting)return!1;`
-    : "";
-  return (
-    `new IntersectionObserver(${entries}=>{${entries}.some(${parameter}=>{${guard}` +
-    `let codexLinuxPaginationElement=${parameter}.target,` +
-    "codexLinuxPaginationOwner=codexLinuxPaginationElement&&codexLinuxPaginationElement.parentElement" +
+  const { entries, test, observer, load, root, margin } = match.groups;
+  const gate =
+    "(codexLinuxPaginationElement=>{" +
+    "let codexLinuxPaginationOwner=codexLinuxPaginationElement&&codexLinuxPaginationElement.parentElement" +
     "&&codexLinuxPaginationElement.parentElement.parentElement;" +
-    `if(!codexLinuxPaginationOwner||"list"!==codexLinuxPaginationOwner.getAttribute("role"))` +
-    `return(${observer}.disconnect(),${load}()),!0;` +
-    "let codexLinuxPaginationRows=codexLinuxPaginationOwner.querySelectorAll('[role=\"listitem\"]').length;" +
+    `if(!codexLinuxPaginationOwner||"list"!==codexLinuxPaginationOwner.getAttribute("role"))return!0;` +
+    "let codexLinuxPaginationRows=codexLinuxPaginationOwner.querySelectorAll('[role=\"listitem\"]').length," +
+    "codexLinuxPaginationSize=codexLinuxPaginationRows?0:codexLinuxPaginationOwner.querySelectorAll(\"*\").length;" +
     "if(null!=codexLinuxPaginationOwner.__codexLinuxSidebarPaginationRows" +
-    "&&codexLinuxPaginationRows<=codexLinuxPaginationOwner.__codexLinuxSidebarPaginationRows)return!1;" +
+    "&&codexLinuxPaginationRows<=codexLinuxPaginationOwner.__codexLinuxSidebarPaginationRows" +
+    "&&(codexLinuxPaginationRows||codexLinuxPaginationSize<=codexLinuxPaginationOwner.__codexLinuxSidebarPaginationSize))" +
+    "return!1;" +
     "codexLinuxPaginationOwner.__codexLinuxSidebarPaginationRows=codexLinuxPaginationRows;" +
-    `return(${observer}.disconnect(),${load}()),!0})},{root:${root}?.current,rootMargin:${margin}})`
+    "codexLinuxPaginationOwner.__codexLinuxSidebarPaginationSize=codexLinuxPaginationSize;" +
+    `return!0})(${entries}[0].target)`;
+  return (
+    `new IntersectionObserver(${entries}=>{${test}&&${gate}&&(${observer}.disconnect(),${load}())}` +
+    `,{root:${root}?.current,rootMargin:${margin}})`
   );
 }
 

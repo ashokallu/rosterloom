@@ -28,6 +28,7 @@ const FEATURE_DIR_ENV = "CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR";
 const STAGED_FEATURE_RELATIVE_DIR = ".codex-linux/features/acp-task-ui";
 const RUNTIME_MODULE = "host-runtime.mjs";
 const COUNCIL_DEFAULTS_MODULE = "host-council-defaults.mjs";
+const COUNCIL_SETTINGS_MODULE = "host-council-settings.mjs";
 const COUNCIL_VIEW_MODULE = "host-council-view.mjs";
 const EVIDENCE_POLICY_MODULE = "host-evidence-policy.mjs";
 const WORKSPACE_TRUST_MODULE = "host-workspace-trust.mjs";
@@ -96,6 +97,8 @@ const ROUTES = Object.freeze({
   setAutoCompactPreference: `${ROUTE_PREFIX}-auto-compact-preference-set`,
   readAcpCouncilLayout: `${ROUTE_PREFIX}-council-layout-read`,
   writeAcpCouncilLayout: `${ROUTE_PREFIX}-council-layout-write`,
+  readCouncilProductionMode: `${ROUTE_PREFIX}-council-production-mode-read`,
+  setCouncilProductionMode: `${ROUTE_PREFIX}-council-production-mode-set`,
   readContextOccupancy: `${ROUTE_PREFIX}-context-occupancy-read`,
   setPlanAutoApproval: `${ROUTE_PREFIX}-plan-auto-approval-set`,
   disablePlanAutoApproval: `${ROUTE_PREFIX}-plan-auto-approval-disable`,
@@ -289,11 +292,80 @@ function createLoadWitness(moduleApi, featureDirectory) {
 
 // Appended verbatim to the main bundle. Plain ES5-compatible source: it is
 // spliced into an already-bundled file, so nothing transforms it.
+// Serialized into the Electron main process. Only display allowlisted
+// counters and provider categories. Shutdown errors can contain prompts.
+async function resolveDesktopQuit(app, dialog, router) {
+  let restore = false;
+  let inFlight = null;
+  while (true) {
+    let timer, result;
+    try {
+      // Reuse a slow shutdown on retry. A timeout never authorizes exit.
+      inFlight ??= Promise.resolve().then(() => router.shutdown({ deadlineMs: 45000 }));
+      result = await Promise.race([inFlight, new Promise(resolve => {
+        timer = setTimeout(() => resolve({ timedOut: true }), 50000);
+      })]);
+      if (!result?.timedOut) inFlight = null;
+    } catch {
+      inFlight = null;
+    } finally { clearTimeout(timer); }
+    const detached = router.supervised === true && result?.detached === true &&
+      result.durable === true && typeof result.generationId === "string" && result.generationId.length > 0;
+    if (result?.confirmedEmpty === true || result?.confirmedDrainedWithHostHolds === true || detached)
+      return restore ? "restore" : "quit";
+
+    const reasons = [];
+    if (result?.timedOut) reasons.push("Cleanup is still running.");
+    if (result?.outputDurable === false) reasons.push("Agent output has not been saved.");
+    if (result?.queueRetirementUnconfirmed) reasons.push("Queued follow-ups still need reconciliation.");
+    if (result?.hostGroupsEmpty === false) reasons.push("Trusted host processes may still be running.");
+    if (result?.cacheSettled === false) reasons.push("Readiness checks are still running.");
+    for (const [key, label] of Object.entries({ pendingChildren: "Sessions", pendingStarts: "Starts",
+      pendingOperations: "Operations", pendingDiagnostics: "Diagnostics", hostHoldCount: "Host holds" })) {
+      if (Number.isSafeInteger(result?.[key]) && result[key] > 0) reasons.push(label + " " + result[key] + ".");
+    }
+    const providers = ["mcode","qwen-code","claude","codex","opencode","agy","grok","mimo","deepseek","pi","muse","vibe"];
+    if (Array.isArray(result?.unconfirmedAdapters) && result.unconfirmedAdapters.length) {
+      const names = providers.filter(name => result.unconfirmedAdapters.includes(name));
+      reasons.push("Adapters awaiting cleanup " + (names.join(", ") || result.unconfirmedAdapters.length) + ".");
+    }
+    for (const name of ["openCode","grok","pi","muse","claude","codex","agy","native","mimo"]) {
+      const rows = result?.runtimeCleanup?.[name];
+      if (Array.isArray(rows) && rows.some(row => row?.confirmedEmpty !== true))
+        reasons.push(name + " runtime cleanup is incomplete.");
+    }
+    if (!reasons.length) reasons.push("The ACP host could not confirm safe shutdown.");
+    const detail = reasons.join(" ");
+    console.error("ACP Desktop quit held for exact child cleanup: " + detail);
+    if (!dialog?.showMessageBox) return "held";
+    const choice = await dialog.showMessageBox({
+      type: "warning", title: "Rosterloom", message: "Agent cleanup is incomplete",
+      detail: detail + "\n\nNew ACP requests are paused. Retry to quit safely or finish cleanup and return to Desktop. Closed sessions will stay closed.",
+      buttons: ["Retry Quit", "Recover ACP and Stay", "Keep Paused", "Force Quit…"],
+      defaultId: 1, cancelId: 2, noLink: true,
+    });
+    if (choice.response === 0 || choice.response === 1) {
+      restore = choice.response === 1;
+      continue;
+    }
+    if (choice.response === 3) {
+      const confirmation = await dialog.showMessageBox({
+        type: "warning", title: "Rosterloom", message: "Force Quit Rosterloom?",
+        detail: "Unsaved work may be lost. Agent processes may continue writing files. Check their status before retrying any work.",
+        buttons: ["Cancel", "Force Quit"], defaultId: 0, cancelId: 0, noLink: true,
+      });
+      if (confirmation.response === 1) { app.exit(1); return "forced"; }
+      continue;
+    }
+    return "held";
+  }
+}
+
 function hostLoaderSource() {
   return `
 ;globalThis.${ROUTE_GLOBAL}=(function ${HOST_MARKER}(){
-var pending=null,storedActivityPending=null,storedCouncilViewPending=null;
-var quitDrain=null,allowQuit=false,quitHookInstalled=false;
+var pending=null,activeHostRouter=null,storedActivityPending=null,storedCouncilViewPending=null;
+var quitDrain=null,allowQuit=false,quitHookInstalled=false,quitHeld=false;
 // This is process-local: every Desktop start requires a fresh opt-in.
 // The app-wide bit stays the capability ceiling; the per-chat map scopes
 // the chat panel switch. Runtime startup provides shared discovery without
@@ -396,6 +468,54 @@ function refuse(reason){return{available:false,reason:reason,route:function(acti
     "eligibleAgents",
   )})return Promise.resolve({ok:true,json:{eligibleAgents:[],unavailable:reason}});return Promise.resolve({ok:false,error:reason});}};}
 function describe(error){return error&&typeof error.message==="string"&&error.message.length>0?error.message:String(error);}
+// The app-wide Council mode. The root is the host's own child task root, so a
+// request can never point the mode at another folder, and the mode is not
+// scoped to a chat. Enforce needs an explicit confirmation beside the mode.
+async function councilProductionSettings(){
+var nodePath=require("node:path"),nodeUrl=require("node:url"),dir=stagedFeatureDir();
+if(dir===null)return null;
+var module=await import(nodeUrl.pathToFileURL(nodePath.join(dir,"host-council-settings.mjs")).href);
+if(!module||typeof module.readCouncilProductionMode!=="function"||typeof module.setCouncilProductionMode!=="function")return null;
+return module;
+}
+function councilModeRoot(){
+return typeof childStateRoot==="string"&&childStateRoot!==""?childStateRoot:null;
+}
+async function readCouncilProductionMode(){
+var rootDir=councilModeRoot();
+if(rootDir===null)return{ok:false,error:"the Council mode is unavailable"};
+try{
+var module=await councilProductionSettings();
+if(module===null)return{ok:false,error:"the Council mode is unavailable"};
+return{ok:true,json:module.readCouncilProductionMode({rootDir:rootDir})};
+}catch(error){
+// An unexpected file error can carry a host path, so the surface gets a generic reason.
+try{console.warn("the Council mode could not be read: " + describe(error));}catch(_){}
+return{ok:false,error:"the Council mode could not be read"};
+}
+}
+async function setCouncilProductionMode(params){
+if(params===null||typeof params!=="object"||Array.isArray(params))return{ok:false,error:"the Council mode must be off, observe or enforce"};
+if(params.rootDir!==undefined||params.path!==undefined||params.stateRoot!==undefined||params.childTaskRoot!==undefined)
+return{ok:false,error:"the Council mode root is owned by the host"};
+if(params.conversationId!==undefined||params.threadId!==undefined||params.childId!==undefined)
+return{ok:false,error:"the Council mode is application-wide"};
+var mode=params.mode;
+if(mode!=="off"&&mode!=="observe"&&mode!=="enforce")return{ok:false,error:"the Council mode must be off, observe or enforce"};
+var confirmEnforce=params.confirmEnforce===true;
+if(mode==="enforce"&&confirmEnforce!==true)return{ok:false,error:"enforcement needs an explicit confirmation"};
+var rootDir=councilModeRoot();
+if(rootDir===null)return{ok:false,error:"the Council mode is unavailable"};
+try{
+var module=await councilProductionSettings();
+if(module===null)return{ok:false,error:"the Council mode is unavailable"};
+return{ok:true,json:module.setCouncilProductionMode({rootDir:rootDir,mode:mode,confirmEnforce:confirmEnforce})};
+}catch(error){
+// An unexpected file error can carry a host path, so the surface gets a generic reason.
+try{console.warn("the Council mode could not be changed: " + describe(error));}catch(_){}
+return{ok:false,error:"the Council mode could not be changed"};
+}
+}
 async function loadCouncilDefaults(params){
 var nodePath=require("node:path"),nodeUrl=require("node:url"),dir=stagedFeatureDir();
 if(dir===null)return{ok:false,error:"project council import is not staged in this runtime"};
@@ -522,11 +642,13 @@ var nodePath=require("node:path"),nodeUrl=require("node:url"),dir=stagedFeatureD
 if(dir===null)return refuse("the ACP child-task host runtime is not staged");
 var runtime=await import(nodeUrl.pathToFileURL(nodePath.join(dir,${JSON.stringify(RUNTIME_MODULE)})).href);
 if(!runtime||typeof runtime.createAcpChildTaskRouter!=="function")return refuse("the staged ACP child-task host runtime is not usable");
-return await runtime.createAcpChildTaskRouter({featureDir:dir,loadWitness:loadWitness,enableAuthRefresh:true,paceDesktopStartup:true,startupPriorityKinds:acpStartupPriorityKinds,projectRoot:acpStartupProjectRoot,startupStartedAt:acpStartupStartedAt,
+var activeRouter=await runtime.createAcpChildTaskRouter({featureDir:dir,loadWitness:loadWitness,enableAuthRefresh:true,paceDesktopStartup:true,startupPriorityKinds:acpStartupPriorityKinds,projectRoot:acpStartupProjectRoot,startupStartedAt:acpStartupStartedAt,
 readAcpControlState:function(threadId){var key=typeof threadId==="string"?threadId:undefined;return{enabled:acpChatEffective(key),generation:acpChatGen(key)};},
 checkPlanApproval:function(params,context){return typeof globalThis.__codexLinuxAcpCheckPlanApprovalV1==="function"&&globalThis.__codexLinuxAcpCheckPlanApprovalV1(params,undefined,context)===true;},
 checkPlanFolderApproval:function(params,context){if(typeof globalThis.__codexLinuxAcpCheckPlanFolderApprovalV1!=="function")return false;var approved=globalThis.__codexLinuxAcpCheckPlanFolderApprovalV1(params,context);if(approved===true)return true;return context&&context.wantGeneration===true&&typeof approved==="string"&&/^sha256:[a-f0-9]{64}$/.test(approved)?approved:false;},
 explainPlanApproval:function(params){return typeof globalThis.__codexLinuxAcpExplainPlanApprovalV1==="function"?globalThis.__codexLinuxAcpExplainPlanApprovalV1(params):"diagnostic-unavailable";}});
+if(activeRouter&&activeRouter.available!==false&&((activeRouter.host&&typeof activeRouter.host.list==="function")||typeof activeRouter.route==="function"))activeHostRouter=activeRouter;
+return activeRouter;
 })().catch(function(error){pending=null;return refuse("the ACP child-task host runtime failed to load: "+describe(error));});
 return pending;
 }
@@ -541,6 +663,24 @@ function loadStoredActivity(){
 if(storedActivityPending!==null)return storedActivityPending;
 storedActivityPending=createStoredActivity().catch(function(error){storedActivityPending=null;throw error;});
 return storedActivityPending;
+}
+// Read the already-running host's exact conversation list when a router has
+// loaded; a cold host falls back to the stored reader and never starts ACP,
+// a provider, or recovery work.
+async function readActiveCouncilActivity(params){
+var router=activeHostRouter;
+if(!router||router.available===false)return null;
+var conversationId=params&&typeof params==="object"?params.conversationId:null;
+if(typeof conversationId!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(conversationId))return null;
+try{
+var result;
+if(router.host&&typeof router.host.list==="function")result=await router.host.list({conversationId:conversationId},{deferRecovery:true,reconcileFirstLoad:false});
+else if(typeof router.route==="function")result=await router.route("list",{conversationId:conversationId});
+else return null;
+if(!result||result.ok!==true||!result.json||!Array.isArray(result.json.children))return null;
+var children=result.json.children.filter(function(child){return child&&typeof child==="object"&&(child.parentTaskId===undefined||child.parentTaskId===conversationId);});
+return {ok:true,json:{children:children}};
+}catch(_){return null;}
 }
 // Phase 5B stored-state Council activity projector wired to Phase 5A
 // host-evidence-policy.mjs (G02), host-workspace-trust.mjs (trust epochs +
@@ -568,7 +708,7 @@ var workspaceTrust=typeof module.createWorkspaceTrustAdapter==="function"
 :null;
 var readStoredFacts=typeof module.createStoredCouncilFactsAdapter==="function"
 ?module.createStoredCouncilFactsAdapter({
-readActivity:async function(params){var reader=await loadStoredActivity();return reader.list({conversationId:params.conversationId});},
+readActivity:async function(params){var active=await readActiveCouncilActivity(params);if(active!==null)return active;var reader=await loadStoredActivity();return reader.list({conversationId:params.conversationId});},
 getAcpEnabled:function(){return typeof acpStartupEnabled==="boolean"?acpStartupEnabled:null;}
 })
 :null;
@@ -590,8 +730,18 @@ if(contentsId===null||owner==null)return null;
 var registry=owner.appServerConnectionRegistry;
 if(!registry||typeof registry.getMaybeConnection!=="function")return null;
 var registered=registry.getMaybeConnection("local");
-if(!registered||registered.disposed===true||typeof registered.isLocalAppServerConnection!=="function"||!registered.isLocalAppServerConnection())return null;
-if(registered.hostId!=="local")return null;
+if(!registered)return null;
+// Prove the local app-server host through the shared connection shape. The
+// current Desktop build registers a public client facade that no longer
+// carries the raw connection identity surface, so probing the raw registry
+// entry denied every live local caller. The adapter refuses anything it
+// cannot prove, so an unknown, foreign or disposed host still fails closed.
+var shape=globalThis.__codexLinuxAcpConnectionShapeV1;
+var connection=shape&&typeof shape.adaptConnection==="function"?shape.adaptConnection(registered):registered;
+if(!connection)return null;
+if(typeof connection.isLocalAppServerConnection!=="function"||!connection.isLocalAppServerConnection())return null;
+if(connection.hostId!=="local")return null;
+if(connection.disposed===true)return null;
 var digest=require("node:crypto").createHash("sha256").update("council-view-viewer-v1|"+String(contentsId)).digest("hex").slice(0,16);
 return{principalDigest:digest,authorizedProjects:[]};
 }
@@ -614,24 +764,24 @@ return loadStoredCouncilView().then(function(projector){projector.advanceAuthzGe
 globalThis.__codexLinuxAcpCouncilAuthzInvalidateV1=function(){return advanceCouncilAuthz();};
 if(electronApp&&typeof electronApp.on==="function"&&typeof electronApp.quit==="function"){
 electronApp.on("before-quit",function(event){
-if(allowQuit||pending===null)return;
+if(allowQuit||pending===null||event.defaultPrevented)return;
 event.preventDefault();
 if(quitDrain!==null)return;
+quitHeld=true;
 quitDrain=load().then(function(router){
-if(typeof router.shutdown!=="function")throw new Error("ACP host has no exact shutdown route");
-return Promise.resolve(router.shutdown({deadlineMs:45000})).then(function(result){if(router.supervised===true&&result?.detached===true&&result?.durable===true&&typeof result.generationId==="string")return {confirmedDetached:true};return result;});
-}).then(function(result){
-if(result?.confirmedEmpty!==true&&result?.confirmedDrainedWithHostHolds!==true&&result?.confirmedDetached!==true)throw new Error("ACP child cleanup or authorized supervisor detach was not confirmed");
-allowQuit=true;electronApp.quit();
-}).catch(function(error){
-console.error("ACP Desktop quit held for exact child cleanup: "+describe(error));
-quitDrain=null;
-});
+return (${resolveDesktopQuit.toString()})(electronApp,require("electron").dialog,router);
+}).then(function(action){
+if(action==="restore"){pending=null;activeHostRouter=null;quitHeld=false;advanceCouncilAuthz();return;}
+if(action!=="quit")return;
+allowQuit=true;
+try{electronApp.quit();}finally{allowQuit=false;}
+}).catch(function(){console.error("ACP Desktop quit held. Retry Quit to recover ACP.");})
+.finally(function(){quitDrain=null;});
 });
 quitHookInstalled=true;
 }
 globalThis.__codexLinuxAcpCoreDispatchV1=async function(origin,args,witnesses){
-if(!quitHookInstalled||quitDrain!==null)throw Error("ACP host is draining or unavailable");
+if(!quitHookInstalled||quitDrain!==null||quitHeld)throw Error("ACP is paused. Choose Quit again to retry cleanup or recover ACP.");
 if(!acpChatEffective(origin.threadId)&&(origin.tool!=="acp_cancel_child_task"||pending===null))throw Error("ACP is off; enable it before using Autopilot or starting an agent");
 origin.assertCurrent();var router=await load();origin.assertCurrent();
 if(!acpChatEffective(origin.threadId)&&origin.tool==="acp_autopilot")throw Error("ACP is off; Autopilot is disabled");
@@ -640,7 +790,7 @@ return router.dispatchNative(origin,args,witnesses);
 };
 return async function(action,params,owner,webContents){
 if(!quitHookInstalled)return await refuse("the ACP Desktop quit hook is unavailable").route(action);
-if(quitDrain!==null)return await refuse("the ACP host is draining for Desktop shutdown").route(action);
+if(quitHeld||quitDrain!==null)return await refuse("ACP is paused for shutdown. Choose Quit again to retry cleanup or recover ACP.").route(action);
 if(action==="readTaskAttentionAlerts"||action==="setTaskAttentionAlerts"){
 var conversationId=acpChatAvailabilityKey(params?.conversationId);
 if(conversationId===null)return{ok:false,error:"An exact task is required"};
@@ -708,7 +858,7 @@ if(pending!==null)pending.then(function(router){router.setAuthMaintenanceActive?
 }
 return{ok:true,json:{enabled:acpStartupEnabled,defaultEnabled:acpDefaultEnabled,revision:acpStartupRevision,chats:acpChatAvailabilitySnapshot()}};
 }
-if(params.enabled){acpStartupProjectRoot=params.projectRoot||null;acpStartupPriorityKinds=Array.isArray(params.priorityKinds)?params.priorityKinds.slice():[];if(!acpStartupEnabled)acpStartupStartedAt=Date.now();}
+if(params.enabled){if(params.projectRoot!==undefined)acpStartupProjectRoot=params.projectRoot;if(params.priorityKinds!==undefined)acpStartupPriorityKinds=params.priorityKinds.slice();if(!acpStartupEnabled)acpStartupStartedAt=Date.now();}
 if(!params.enabled){acpAutopilotGeneration++;acpActiveChats.clear();}
 acpDefaultEnabled=params.enabled;
 acpStartupEnabled=params.enabled;acpStartupRevision++;
@@ -723,6 +873,8 @@ return{ok:true,json:{enabled:acpStartupEnabled,defaultEnabled:acpDefaultEnabled,
 }
 if(action==="readAcpCouncilLayout")return{ok:true,json:{layout:acpCouncilLayout,source:acpCouncilLayoutSource}};
 if(action==="writeAcpCouncilLayout"){var nextLayout=params&&params.layout;if(nextLayout!=="classic"&&nextLayout!=="ledger")return{ok:false,error:"ACP council layout must be classic or ledger"};var layoutPersisted=persistAcpCouncilLayout(nextLayout);acpCouncilLayout=nextLayout;acpCouncilLayoutSource=layoutPersisted?"file":"memory";return{ok:true,json:{layout:acpCouncilLayout,source:acpCouncilLayoutSource,persisted:layoutPersisted}};}
+if(action==="readCouncilProductionMode")return await readCouncilProductionMode();
+if(action==="setCouncilProductionMode")return await setCouncilProductionMode(params);
 if(action==="list"&&params?.storedFallback===true&&params?.grantOnly!==true){
 try{return await (await loadStoredActivity()).list(params);}
 catch(error){return{ok:false,error:"Stored ACP activity is unavailable"};}
@@ -745,7 +897,13 @@ councilTask=params.taskId;
 if(params?.viewerContext!==undefined||params?.authorizedProjects!==undefined||params?.authzGeneration!==undefined)
 return{ok:false,error:"Viewer authority is host-derived"};
 var councilViewer=councilViewerOf(owner,webContents);
-if(councilViewer===null)return{ok:false,error:"The task view is not available for this caller"};
+if(councilViewer===null){
+// An unauthorized caller is answered immediately. Pace the denied
+// subscription: a client that re-arms on a denial (an older renderer bundle)
+// must not turn one denied request into a host loop. The read stays fast.
+if(action==="subscribeCouncilActivityAuthzInvalidation")await new Promise(function(resolve){setTimeout(resolve,1000);});
+return{ok:false,error:"The task view is not available for this caller"};
+}
 registerCouncilViewSubscriber(councilConversation,owner,webContents);
 if(action==="readCouncilActivityView"){
 try{

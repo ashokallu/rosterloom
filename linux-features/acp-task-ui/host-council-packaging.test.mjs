@@ -31,13 +31,17 @@ const EXPORTS = {
   'council-demand.mjs': ['selectJudges'],
   'council-obligations.mjs': ['evaluateBoundary'],
   'host-council-demand.mjs': ['selectJudges'],
+  'host-council-observation.mjs': ['createCouncilObservation', 'freezeObservationProtocol'],
+  'host-council-capture.mjs': ['createProductionCapture', 'readCaptureRuntime'],
   'host-council-policy.mjs': ['createPolicySnapshot', 'loadContract'],
+  'host-council-mode.mjs': ['currentMode', 'writeProductionMode'],
   'host-council-attempts.mjs': ['HOST_JUDGMENT', 'createAttemptStore'],
   'host-council-admission.mjs': ['captureFacts', 'createHostAdmission', 'evaluateHostBoundary'],
   'host-council-task-state.mjs': ['createCouncilTaskState'],
   'host-owner-decisions.mjs': ['createOwnerDecisions', 'createRevisionLog'],
   'host-candidate-observation.mjs': ['mergeHostFacts', 'observeCandidate'],
   'host-council-compat.mjs': ['evaluateCompatibility', 'mergedCritiqueAllowance', 'checkMigrationFence', 'checkRollbackSafety'],
+  'host-council-rollout.mjs': ['evaluateRolloutReadiness', 'resolveStageBoundaries', 'planRolloutActivation', 'checkPreTakeoverCompatibility', 'evaluateRecoveryContainment', 'PRODUCTION_ENFORCEMENT_LOCKED'],
 };
 
 async function stage(t) {

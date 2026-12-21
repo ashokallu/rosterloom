@@ -93,10 +93,10 @@ test("integrated: real stored facts + 5A trust/evidence show authorized dimensio
   assert.equal(before.json.availability.acpEnabled, false);
   assert.equal(before.json.availability.eligibilityState, "observational");
   assert.equal(before.json.assignments.roles.some(r => r.role === "architect" && r.ownerType === "main_explicit" && r.selfReviewFlag === true), true);
-  assert.equal(before.json.assignments.roles.some(r => r.role === "Workhorse" && r.ownerType === "external"), true);
+  assert.ok(before.json.assignments.roles.some(r => r.recorded && r.ownerType === "external" && r.role === "Unassigned"));
   assert.equal(before.json.progress.active, 1);
   assert.equal(before.json.progress.uncertain, 1);
-  assert.equal(before.json.operationalUsage.spendActual, 0.2);
+  assert.equal(before.json.operationalUsage.presence, "unavailable");
   assert.equal(before.json.holds.list.length, 1);
   assert.equal(before.json.duties.presence, "unavailable");
   assert.equal(before.json.diversity.presence, "unavailable");
@@ -246,4 +246,21 @@ test("main bridge wires 5A modules + stored facts adapter + revocation without c
   assert.ok(sources.has("renderer/council-activity-view.js"));
   assert.ok(readFileSync(path.join(here, "host-codex-runtime.mjs"), "utf8").includes('"host-council-view.mjs"'));
   assert.ok(readFileSync(path.join(here, "host-deepseek-runtime.mjs"), "utf8").includes('"host-council-view.mjs"'));
+});
+
+test("stored sessions never supply task descriptions or fabricated call totals", () => {
+  const children = Array.from({ length: 55 }, (_, index) => ({
+    label: "private assignment description",
+    currentPurpose: "private fallback",
+    status: index ? "cancelled" : "completed",
+    council: { assignments: [{ current: true, role: "workhorse" }] },
+    modelId: "Example Model"
+  }));
+  const facts = buildStoredCouncilFacts({ children, acpEnabled: false });
+  assert.equal(facts.progress.active, 0);
+  assert.equal(facts.progress.settled, 55);
+  assert.equal(facts.assignments.roles.length, 55);
+  assert.ok(facts.assignments.roles.every(row => row.recorded && row.role === "workhorse" && row.model === "Example Model"));
+  assert.ok(!JSON.stringify(facts).includes("private"));
+  assert.equal(facts.operationalUsage, null);
 });

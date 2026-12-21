@@ -198,6 +198,7 @@ export const DEEPSEEK_SOURCE_FILES = Object.freeze([
   "host-resource-identity.mjs", "host-council-scheduler.mjs", "host-council-store.mjs", "host-resource-custody.mjs", "host-council-phase4.mjs",
   "host-workspace-trust.mjs", "host-evidence-policy.mjs", "host-council-brief-compat.mjs", "host-council-view.mjs",
   "host-council-compat.mjs", "host-council-observation.mjs",
+  "host-council-production.mjs", "host-council-production-routes.mjs", "host-council-capture.mjs", "host-council-rollout.mjs",
   "host-candidate-observation.mjs", "host-council-task-state.mjs", "host-owner-decisions.mjs", "host-deepseek-broker.mjs",
   "host-deepseek-custom-providers.mjs", "host-deepseek-prompt-budget.mjs", "host-deepseek-runtime.mjs",
   "host-deepseek-upstream.mjs", "host-input-staging.mjs", "host-live-usage-companion.mjs",

@@ -13,6 +13,7 @@ overlap.
 | Dispatch exec cell yielded and the send has not returned | Wait on that exec cell in bounded calls. Keep the exact intent if the receipt is lost. |
 | Send returned a running or accepted receipt without a terminal prompt | Keep the exact child and expected prompt or intent. Observe the child with `acp_observe_child_task` and `until_ready: true`. Session status cannot establish prompt completion. |
 | An ACP observation cell yielded | Wait on that observation cell in bounded calls. It is already watching ACP readiness. |
+| One or more prompts are pending after the send returns | Use a single blocking observation with `child_ids` and `until_ready:true`, even for one child. Never schedule a loop of peek, list, read or short observation calls. |
 | Prompt completion is reported while the reusable session says `running` | Call `acp_read_child_task` with `complete: true` and the expected `prompt_message_id` or bound `intent_id`. Require `completeResult.identity.promptId` to match and `completeResult.complete` before marking the assignment Done. Check delivery, cleanup, and the acceptance criteria separately. |
 | Observation reports `prompt-changed`, `cursor-reset`, or a different prompt identity | Read or reconcile the original prompt first. A later prompt's completion belongs to that later assignment. An attention wake also calls for immediate exact readback. |
 | Group observation returned `STORE_BUSY` or retryable member errors | Read returned ready prompts immediately. Leave unread members pending, let the original waiter release its slots, then use individual completion observations after contention clears. A full or still-owned wait calls for reconciling the original waiter before taking another slot. No observation outcome authorizes a repeat send. |
@@ -248,7 +249,7 @@ in flight. If delivery is uncertain, hold that intent for reconciliation.
 
 ## Observe, Prove, Join
 
-For multiple children, use one host wait with `child_ids` in the task ledger,
+For one or more children, use one host wait with `child_ids` in the task ledger,
 not a sleep/read loop or serial waits. Prefer `until_ready:true` and omit `wait_seconds` for the host-selected model wait window; no initial cursor is needed. Read a ready child immediately and
 wait again on the remaining IDs. Token/progress traffic does not wake Main in this mode. A bounded wait
 timeout is not a failed task; never cancel a slow or healthy session for it.

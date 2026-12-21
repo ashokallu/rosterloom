@@ -67,6 +67,7 @@ const FEATURE_SOURCE_FILES = Object.freeze(["host-catalog-lease.mjs", "host-code
   "host-resource-identity.mjs", "host-council-scheduler.mjs", "host-council-store.mjs", "host-resource-custody.mjs", "host-council-phase4.mjs",
   "host-workspace-trust.mjs", "host-evidence-policy.mjs", "host-council-brief-compat.mjs", "host-council-view.mjs",
   "host-council-compat.mjs", "host-council-observation.mjs",
+  "host-council-production.mjs", "host-council-production-routes.mjs", "host-council-capture.mjs", "host-council-rollout.mjs",
   "host-candidate-observation.mjs", "host-council-task-state.mjs", "host-owner-decisions.mjs",
   "host-input-staging.mjs", "host-live-usage-companion.mjs", "host-trusted-host-access.mjs",
   "host-trusted-host-launch.mjs", "host-trusted-host-scopes.mjs", "host-usage-tokens.mjs"]);

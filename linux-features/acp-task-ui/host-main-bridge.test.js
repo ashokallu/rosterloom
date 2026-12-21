@@ -277,7 +277,7 @@ test("Desktop quit accepts a durable host hold but still rejects an unfinished d
       `export async function createAcpChildTaskRouter(){return {route:async()=>({ok:true}), shutdown:async()=>(${JSON.stringify(shutdownResult)})}}`);
     let beforeQuit, quits = 0, prevented = 0;
     const app = { on(name, handler) { if (name === "before-quit") beforeQuit = handler; }, quit() { quits++; } };
-    const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+    const sandbox = { setTimeout, clearTimeout, exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
       console: { error() {}, warn() {} },
       require(name) { if (name === "electron") return { app }; if (name === "node:module") return {}; return require(name); } };
     sandbox.require.cache = {};
@@ -1200,4 +1200,299 @@ test("historical ACP Activity recovery requires local Desktop confirmation for a
   assert.equal(dialogs[3]?.parent, window);
   assert.equal(replies[0]?.contents, sender);
   assert.equal(JSON.parse(replies[0].reply.bodyJsonString).ok, true);
+});
+
+// --- Council activity viewer authority ------------------------------------
+//
+// The viewer proof must recognize the local app-server host in both registry
+// shapes. The current Desktop build registers a public client facade that no
+// longer carries the raw connection identity surface, so probing the raw
+test("the council activity view reuses an already-loaded host router for scoped live usage", async (t) => {
+  const stateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "acp-council-live-root-"));
+  const staged = await fs.mkdtemp(path.join(os.tmpdir(), "acp-council-live-stage-"));
+  t.after(() => Promise.all([
+    fs.rm(stateRoot, { recursive: true, force: true }),
+    fs.rm(staged, { recursive: true, force: true }),
+  ]));
+  for (const module of ["host-council-view.mjs", "connection-shape.js", "host-evidence-policy.mjs",
+    "host-workspace-trust.mjs", "host-resource-identity.mjs"]) {
+    await fs.copyFile(path.join(__dirname, module), path.join(staged, module));
+  }
+  const fakeRuntime = [
+    'import { appendFileSync } from "node:fs";',
+    'const log = (entry) => appendFileSync(new URL("calls.jsonl", import.meta.url), JSON.stringify(entry) + "\\n");',
+    'export async function createStoredAcpActivityReader() {',
+    '  return {',
+    '    list: async params => {',
+    '      log({ kind: "storedList", conversationId: params.conversationId });',
+    '      return { ok: true, json: { children: [{ childId: "ct_stored_fixture", parentTaskId: params.conversationId, status: "completed", modelId: "Stored Model", council: { version: 1, assignments: [{ role: "workhorse", current: true }] } }], storedOnly: true } };',
+    '    },',
+    '    read: async () => ({ ok: false, error: "unused" }),',
+    '  };',
+    '}',
+    'export async function createAcpChildTaskRouter() {',
+    '  log({ kind: "router" });',
+    '  return {',
+    '    available: true,',
+    '    host: {',
+    '      list: async (params, options) => {',
+    '        log({ kind: "hostList", conversationId: params.conversationId, deferRecovery: options && options.deferRecovery, reconcileFirstLoad: options && options.reconcileFirstLoad });',
+    '        const children = params.conversationId === "task-one" ? [{',
+    '          childId: "ct_live_fixture", parentTaskId: "task-one", status: "running",',
+    '          modelId: "minimax/MiniMax-M3.1-Flash",',
+    '          activityState: "working", activityObservedAt: "2026-12-20T15:05:00Z",',
+    '          usageTokens: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, observedAt: "2026-12-20T15:00:00Z" },',
+    '          usageSpeed: { meanTokensPerSecond: 50, requestCount: 1, observedAt: "2026-12-20T15:00:00Z" },',
+    '          usageLive: { tokens: { inputTokens: 120, outputTokens: 24, cacheReadTokens: 0, observedAt: "2026-12-20T15:05:00Z" }, speed: { meanTokensPerSecond: 68.7, requestCount: 2, observedAt: "2026-12-20T15:05:00Z" }, observedAt: "2026-12-20T15:05:00Z" },',
+    '          council: { version: 1, assignments: [{ role: "workhorse", current: true }] },',
+    '        }] : params.conversationId === "task-two" ? [{',
+    '          childId: "ct_foreign_fixture", parentTaskId: "task-one", status: "running",',
+    '          modelId: "Foreign Model", activityState: "working", activityObservedAt: "2026-12-20T15:05:00Z",',
+    '          council: { version: 1, assignments: [{ role: "workhorse", current: true }] },',
+    '        }] : [];',
+    '        return { ok: true, json: { children } };',
+    '      },',
+    '    },',
+    '    route: async (action, params) => {',
+    '      log({ kind: "route", action, conversationId: params && params.conversationId });',
+    '      return { ok: true, json: { action: action } };',
+    '    },',
+    '    shutdown: async () => ({ confirmedEmpty: true }),',
+    '  };',
+    '}',
+  ].join("\n");
+  await fs.writeFile(path.join(staged, "host-runtime.mjs"), fakeRuntime);
+  const sandbox = {
+    exports: {},
+    process: { env: { CODEX_LINUX_ACP_CHILD_TASK_ROOT: stateRoot, CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: staged } },
+    Buffer,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (handle) => clearTimeout(handle),
+    require(name) {
+      if (name === "electron") return { app: { on() {}, quit() {} } };
+      if (name === "node:module") return {};
+      return require(name);
+    },
+  };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  const enabled = await route("setAcpStartupEnabled", { conversationId: "task-one", enabled: true });
+  assert.equal(enabled.ok, true);
+  // Sessions loads the router first; the council read must reuse it instead of
+  // constructing another host or starting a provider.
+  const listed = await route("list", { conversationId: "task-one" });
+  assert.equal(listed.ok, true);
+  const sender = { id: 7 };
+  const owner = { appServerConnectionRegistry: { getMaybeConnection: () => ({
+    hostId: "local", hostConfig: { id: "local", display_name: "Local", kind: "local" },
+    isLocal: true, getConnectionState: () => "connected",
+    captureRequestLifetime: () => () => {},
+    registerInternalNotificationHandler: () => () => {},
+  }) } };
+  const view = await route("readCouncilActivityView", { conversationId: "task-one" }, owner, sender);
+  assert.equal(view.ok, true);
+  const row = view.json.assignments.roles.find(entry => entry.recorded === true);
+  assert.ok(row);
+  assert.equal(row.live, true);
+  assert.equal(row.telemetry.tokensLive, true);
+  assert.equal(row.telemetry.speedLive, true);
+  assert.equal(row.telemetry.inputTokens, 120);
+  assert.equal(row.telemetry.meanTokensPerSecond, 68.7);
+  assert.equal(JSON.stringify(view.json).includes("ct_live_fixture"), false);
+  assert.equal(JSON.stringify(view.json).includes("ct_stored_fixture"), false);
+  const other = await route("readCouncilActivityView", { conversationId: "task-two" }, owner, sender);
+  assert.equal(other.ok, true);
+  assert.equal(other.json.assignments.roles.length, 0);
+  assert.equal(JSON.stringify(other.json).includes("ct_foreign_fixture"), false);
+  assert.equal(JSON.stringify(other.json).includes("Foreign Model"), false);
+  const calls = (await fs.readFile(path.join(staged, "calls.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(calls.filter(call => call.kind === "router").length, 1);
+  assert.equal(calls.some(call => call.kind === "storedList"), false);
+  const hostLists = calls.filter(call => call.kind === "hostList");
+  assert.equal(hostLists.length, 2);
+  assert.equal(hostLists[0].conversationId, "task-one");
+  assert.equal(hostLists[0].deferRecovery, true);
+  assert.equal(hostLists[0].reconcileFirstLoad, false);
+  assert.equal(hostLists[1].conversationId, "task-two");
+});
+
+// registry entry denied every live local caller and turned the denied poll
+// into a host loop. An unprovable, foreign or disposed host still fails
+// closed: no fallback access is granted.
+
+test("the council activity view proves the local app-server host in both registry shapes", async (t) => {
+  const stateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "acp-council-viewer-"));
+  const staged = await fs.mkdtemp(path.join(os.tmpdir(), "acp-council-stage-"));
+  t.after(() => Promise.all([
+    fs.rm(stateRoot, { recursive: true, force: true }),
+    fs.rm(staged, { recursive: true, force: true }),
+  ]));
+  // The staged directory carries the real council view, connection shape and
+  // policy modules. The runtime is stubbed so the stored read stays hermetic
+  // and never touches the real ACP state.
+  for (const module of ["host-council-view.mjs", "connection-shape.js", "host-evidence-policy.mjs",
+    "host-workspace-trust.mjs", "host-resource-identity.mjs"]) {
+    await fs.copyFile(path.join(__dirname, module), path.join(staged, module));
+  }
+  await fs.writeFile(path.join(staged, "host-runtime.mjs"), `
+    export async function createStoredAcpActivityReader() {
+      return {
+        list: async params => ({ ok: true, json: { children: [], storedOnly: true } }),
+        read: async params => ({ ok: true, json: { child: { childId: params.childId }, storedOnly: true } }),
+      };
+    }
+    export async function createAcpChildTaskRouter() { throw Error("router must not start"); }
+  `);
+  const sandbox = {
+    exports: {},
+    process: { env: { CODEX_LINUX_ACP_CHILD_TASK_ROOT: stateRoot, CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: staged } },
+    Buffer,
+    // A VM context carries no host timers; the patched host route paces a
+    // denied subscription with one, exactly as the Electron main process does.
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (handle) => clearTimeout(handle),
+    require(name) {
+      if (name === "electron") return { app: { on() {}, quit() {} } };
+      if (name === "node:module") return {};
+      return require(name);
+    },
+  };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  const sender = { id: 7 };
+  const denied = "The task view is not available for this caller";
+  const facade = {
+    hostId: "local", hostConfig: { id: "local", display_name: "Local", kind: "local" },
+    isLocal: true, getConnectionState: () => "connected",
+    captureRequestLifetime: () => () => {},
+    registerInternalNotificationHandler: () => () => {},
+  };
+  const raw = {
+    hostId: "local", connection: {}, isLocalAppServerConnection: () => true,
+    captureRequestLifetime: () => () => {},
+    registerInternalNotificationHandler: () => () => {},
+  };
+  const read = async (connection) => {
+    const owner = { appServerConnectionRegistry: { getMaybeConnection: () => connection } };
+    return await route("readCouncilActivityView", { conversationId: "task-one" }, owner, sender);
+  };
+
+  // The positive path must be a served view, not merely "not denied".
+  const throughFacade = await read(facade);
+  assert.equal(throughFacade.ok, true, "the public client facade proves the local host");
+  assert.equal(throughFacade.json.schema, "CouncilActivityView.v1");
+  assert.equal(throughFacade.json.binding.taskId, "task-one");
+  assert.match(throughFacade.json.binding.viewerPrincipalDigest, /^[a-z0-9]{16}$/);
+  const throughRaw = await read(raw);
+  assert.equal(throughRaw.ok, true, "the raw app-server connection still proves the local host");
+  assert.match(throughRaw.json.binding.viewerPrincipalDigest, /^[a-z0-9]{16}$/);
+  const foreign = await read({ ...facade, hostId: "ssh-1" });
+  assert.equal(foreign.error, denied, "a remote host fails closed");
+  const disconnected = await read({ ...facade, getConnectionState: () => "disconnected" });
+  assert.equal(disconnected.error, denied, "a disconnected local host fails closed");
+  const unprovable = await read({ hostId: "local" });
+  assert.equal(unprovable.error, denied, "an unprovable connection shape fails closed");
+});
+
+test("a denied council subscription is paced so a client that re-arms on a denial cannot hot-loop", async (t) => {
+  const stateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "acp-council-pace-"));
+  const staged = await fs.mkdtemp(path.join(os.tmpdir(), "acp-council-pace-stage-"));
+  t.after(() => Promise.all([
+    fs.rm(stateRoot, { recursive: true, force: true }),
+    fs.rm(staged, { recursive: true, force: true }),
+  ]));
+  for (const module of ["host-council-view.mjs", "connection-shape.js", "host-evidence-policy.mjs",
+    "host-workspace-trust.mjs", "host-resource-identity.mjs"]) {
+    await fs.copyFile(path.join(__dirname, module), path.join(staged, module));
+  }
+  await fs.writeFile(path.join(staged, "host-runtime.mjs"), `
+    export async function createStoredAcpActivityReader() {
+      return { list: async params => ({ ok: true, json: { children: [], storedOnly: true } }) };
+    }
+    export async function createAcpChildTaskRouter() { throw Error("router must not start"); }
+  `);
+  const sandbox = {
+    exports: {},
+    process: { env: { CODEX_LINUX_ACP_CHILD_TASK_ROOT: stateRoot, CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: staged } },
+    Buffer,
+    // A VM context carries no host timers; the patched host route paces a
+    // denied subscription with one, exactly as the Electron main process does.
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (handle) => clearTimeout(handle),
+    require(name) {
+      if (name === "electron") return { app: { on() {}, quit() {} } };
+      if (name === "node:module") return {};
+      return require(name);
+    },
+  };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamously: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  const owner = { appServerConnectionRegistry: { getMaybeConnection: () => ({ hostId: "local" }) } };
+
+  const startedAt = Date.now();
+  const denied = await route("subscribeCouncilActivityAuthzInvalidation", { conversationId: "task-one" }, owner, { id: 7 });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error, "The task view is not available for this caller");
+  assert.ok(elapsed >= 900, `a denied subscription is paced (elapsed ${elapsed} ms)`);
+});
+
+test("Quit holds requests until a verified recovery and requires a separate Force Quit confirmation", async t => {
+  const bridge = require("./host-main-bridge.js");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "quit-bridge-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, bridge.RUNTIME_MODULE), `
+    let generation = 0;
+    export function createAcpChildTaskRouter() {
+      const instance = ++generation;
+      let attempts = 0;
+      return {
+        route: async () => ({ok:true, instance}),
+        shutdown: async () => ++attempts === 3 ? {confirmedEmpty:true} :
+          {confirmedEmpty:false, unconfirmedAdapters:["mcode","sensitive-fixture"], pendingChildren:1}
+      };
+    }`);
+  const clicks = [2, 1, 3, 0, 3, 1], boxes = [], exits = [];
+  let handler, quits = 0;
+  const app = { on(name, fn) { if (name === "before-quit") handler = fn; },
+    quit() { quits++; }, exit(code) { exits.push(code); } };
+  const dialog = { async showMessageBox(options) {
+    boxes.push(options);
+    return { response: clicks.shift() };
+  }};
+  const sandbox = { setTimeout, clearTimeout, process: { env: { [bridge.FEATURE_DIR_ENV]: dir } },
+    console: { error() {}, warn() {} },
+    require(name) { return name === "electron" ? {app, dialog} : require(name); } };
+  sandbox.require.cache = require.cache;
+  new vm.Script(bridge.hostLoaderSource(), {
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+  }).runInNewContext(sandbox);
+  const route = sandbox[bridge.ROUTE_GLOBAL];
+  await route("setAcpStartupEnabled", { enabled: true });
+  assert.equal((await route("eligibleAgents", {})).instance, 1);
+  const quit = async () => {
+    handler({ preventDefault() {} });
+    handler({ preventDefault() {} });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await quit();
+  assert.equal(boxes.length, 1);
+  assert.match(boxes[0].detail, /mcode/);
+  assert.doesNotMatch(boxes[0].detail, /sensitive-fixture/);
+  assert.match((await route("eligibleAgents", {})).json.unavailable, /paused/);
+  await quit();
+  assert.equal((await route("eligibleAgents", {})).instance, 2);
+  assert.equal(exits.length, 0);
+  await quit();
+  assert.equal(quits, 0);
+  assert.deepEqual(exits, [1]);
+  assert.equal(boxes.length, 6);
+  assert.equal(boxes[3].cancelId, 0);
+  assert.equal(boxes[3].defaultId, 0);
 });

@@ -54,7 +54,7 @@ for (const provider of PI_API_KEY_PROVIDERS.filter(row => !roles[row.id])) {
 async function stageCore() {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-api-key-adapter-test-"));
   await mkdir(path.join(root, "acp"));
-  for (const relative of ["core.mjs", "evidence.mjs", "protocol-v1.mjs", "muse-approval-policy.mjs",
+  for (const relative of ["core.mjs", "claude-usage-limit-policy.mjs", "evidence.mjs", "protocol-v1.mjs", "muse-approval-policy.mjs",
     "schema-v1-validator.mjs", "verify-schema-pin.mjs", "schema-pin.json",
     "schema/v1/meta.json", "schema/v1/schema.json"]) {
     const destination = path.join(root, "acp", relative);
@@ -659,12 +659,14 @@ test("Pi cold inventory shares overlapping discovery and rejects a mismatched re
   admitted.runtime.probeModelOptions = async () => { probes++; return probe(); };
   const adapter = await createPiExtendedMultiReadOnlyAdapter({ featureDir, apiKeyRoutes: [admitted] });
   try {
-    const results = await Promise.all([adapter.readinessCheck(), adapter.readinessCheck(),
+    const results = await Promise.all([adapter.readinessCheck({ fresh: true }), adapter.readinessCheck({ fresh: true }),
       adapter.discoverModelOptions()]);
     assert.equal(results[0].eligible, true);
     assert.equal(results[1].eligible, true);
     assert.equal(results[2].refreshed, true);
     assert.equal(probes, 1);
+    // One shared route check verifies identity before discovery, at the
+    // metadata probe and again before publishing the discovered catalog.
     assert.equal(proofs, 3);
     revoked = true;
     assert.equal((await adapter.readinessCheck()).eligible, true, "warm catalog is not dispatch authority");

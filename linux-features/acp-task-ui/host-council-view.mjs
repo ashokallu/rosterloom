@@ -17,6 +17,8 @@
 // { taskId, viewerPrincipalDigest, snapshotRevision, authzGeneration,
 //   authorizedTrustEpochs, generatedAt, sourceCapabilities }.
 
+import { createHash } from "node:crypto";
+
 export const COUNCIL_ACTIVITY_VIEW_SCHEMA = "CouncilActivityView.v1";
 export const COUNCIL_ACTIVITY_VIEW_VERSION = 1;
 
@@ -170,17 +172,119 @@ function dutiesDimension(facts, filter) {
   return freeze({ presence: presenceOf(source.presence, "none"), obligations: freeze(obligations) });
 }
 
+// The stored session status that may cross the projection boundary. An open
+// session (running, waiting, starting) and a closed one (completed, failed,
+// cancelled) stay distinct, and a status outside this list is absent rather
+// than passed through.
+const ASSIGNMENT_STATUSES = Object.freeze([
+  // The lifecycle values the child task store writes.
+  "starting", "running", "cancelling", "reconciliation-required", "succeeded", "failed", "cancelled",
+  // The aliases older records may still carry.
+  "active", "working", "waiting", "queued", "pending", "idle",
+  "completed", "settled", "done", "closed", "stopped", "uncertain",
+]);
+
+/** The allowlisted status of a stored session, or null. */
+function assignmentStatus(filter, value) {
+  if (typeof value !== "string") return null;
+  const raw = value.trim().toLowerCase();
+  if (!ASSIGNMENT_STATUSES.includes(raw)) return null;
+  return filteredLabel(filter, "assignments.status", raw, null);
+}
+
+// The states a stored status alone cannot tell apart. Null is not listed: it
+// leaves the stored status to speak for itself.
+const DISPLAY_STATES = Object.freeze([
+  "waiting-follow-up", "idle", "stale", "cancelling", "recovering", "saved", "failed",
+]);
+
+/**
+ * The measurements of a stored session.
+ *
+ * Only whole token counts and a non-negative rate cross the boundary, and
+ * the rate keeps its fraction. No child metadata, no source and no free text
+ * is projected. A value the provider did not report stays null, and a
+// session with no usage at all is unavailable.
+ */
+function telemetryDimension(filter, telemetry) {
+  if (!isPlainObject(telemetry)) return null;
+  const count = (field, value) => {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    const filtered = filter(field, value);
+    return Number.isSafeInteger(filtered) && filtered >= 0 ? filtered : null;
+  };
+  const rate = (field, value) => {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+    const filtered = filter(field, value);
+    return typeof filtered === "number" && Number.isFinite(filtered) && filtered >= 0 ? filtered : null;
+  };
+  const flag = (field, value) => {
+    if (typeof value !== "boolean") return false;
+    return filter(field, value) === true;
+  };
+  const inputTokens = count("assignments.telemetry.inputTokens", telemetry.inputTokens);
+  const outputTokens = count("assignments.telemetry.outputTokens", telemetry.outputTokens);
+  const cacheReadTokens = count("assignments.telemetry.cacheReadTokens", telemetry.cacheReadTokens);
+  // Only a share denominator: it never makes an otherwise empty sample reported.
+  const cacheWriteTokens = count("assignments.telemetry.cacheWriteTokens", telemetry.cacheWriteTokens);
+  const meanTokensPerSecond = rate("assignments.telemetry.meanTokensPerSecond", telemetry.meanTokensPerSecond);
+  const requestCount = count("assignments.telemetry.requestCount", telemetry.requestCount);
+  const tokensLive = flag("assignments.telemetry.tokensLive", telemetry.tokensLive);
+  const speedLive = flag("assignments.telemetry.speedLive", telemetry.speedLive);
+  const reported = [inputTokens, outputTokens, cacheReadTokens].some((value) => value !== null);
+  if (!reported && meanTokensPerSecond === null) {
+    return freeze({
+      presence: "unavailable", inputTokens: null, outputTokens: null, cacheReadTokens: null,
+      cacheWriteTokens: null, meanTokensPerSecond: null, requestCount: null, tokensLive: false, speedLive: false,
+    });
+  }
+  return freeze({
+    presence: "none", inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+    meanTokensPerSecond, requestCount, tokensLive, speedLive,
+  });
+}
+
+const SESSION_KEY = /^[0-9a-f]{64}$/;
+
+// An opaque per-conversation name for one stored session, so a surface that
+// already holds the child identifiers can find that exact session while the
+// view carries none of them. It grants nothing.
+export function councilSessionKey(conversationId, childId) {
+  if (![conversationId, childId].every(id => typeof id === "string" && id.length > 0 && id.length <= 256)) return null;
+  return createHash("sha256").update(JSON.stringify([conversationId, childId]), "utf8").digest("hex");
+}
+
 function assignmentsDimension(facts, filter) {
   const source = isPlainObject(facts.assignments) ? facts.assignments : null;
   if (source === null) {
     return freeze({ presence: "unavailable", roles: freeze([]) });
   }
-  const roles = (Array.isArray(source.roles) ? source.roles : []).map((entry) => freeze({
+  const roles = (Array.isArray(source.roles) ? source.roles : []).map((entry) => {
+    const model = entry?.recorded === true ? filteredLabel(filter, "assignments.model", entry.model, null) : null;
+    // The key travels only with a model the policy shows, and only if allowed.
+    const linkable = typeof model === "string" && model !== REDACTED
+      && typeof entry.sessionKey === "string" && SESSION_KEY.test(entry.sessionKey)
+      && filter("assignments.sessionKey", true) === true;
+    return freeze({
+    ...(entry?.recorded === true ? {
+      recorded: true,
+      model,
+      ...(linkable ? { sessionKey: entry.sessionKey } : {}),
+      // The live status and the measurements of a stored session. Both are
+      // re-projected here, so the final view is what the renderer receives.
+      status: assignmentStatus(filter, entry?.status),
+      live: entry?.live === true && filter("assignments.live", true) === true,
+      ...(DISPLAY_STATES.includes(entry?.displayState)
+        ? { displayState: filteredLabel(filter, "assignments.displayState", entry.displayState, null) }
+        : {}),
+      telemetry: telemetryDimension(filter, entry?.telemetry),
+    } : {}),
     role: filteredLabel(filter, "assignments.role", entry?.role, null),
     ownerType: oneOf(entry?.ownerType, ASSIGNMENT_OWNER_TYPES, "unassigned"),
     selfReviewFlag: entry?.selfReviewFlag === true,
     reason: filteredLabel(filter, "assignments.reason", entry?.reason, null),
-  }));
+    });
+  });
   return freeze({ presence: presenceOf(source.presence, "none"), roles: freeze(roles) });
 }
 
@@ -323,7 +427,7 @@ function custodyDimension(facts, filter) {
 function computeQuiet(view) {
   const dutiesEmpty = view.duties.presence !== "unavailable" && view.duties.presence !== "unsupported" &&
     view.duties.obligations.length === 0;
-  const assignmentsEmpty = view.assignments.roles.length === 0;
+  const assignmentsEmpty = !view.assignments.roles.some(entry => !entry.recorded);
   const progressQuiet = view.progress.presence === "unavailable" ||
     (view.progress.queuedDemand === 0 && view.progress.reserved === 0 && view.progress.contacting === 0 &&
       view.progress.active === 0 && view.progress.reconciling === 0 && view.progress.uncertain === 0);
@@ -504,7 +608,10 @@ export function createStoredCouncilActivityView(options = {}) {
 // readers so host-council-view.mjs stays import-free and never calls load().
 // ===========================================================================
 
+const STORED_ROLES = new Set(["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]);
 const SAFE_CHILD_ACTIVE = new Set(["running", "active", "starting", "streaming", "working"]);
+const LIVE_ACTIVITY_STATES = new Set(["starting", "working", "cancelling", "idle"]);
+const OPEN_CHILD_STATUSES = new Set(["starting", "running", "cancelling", "active", "working", "waiting", "queued", "pending", "idle"]);
 const SAFE_CHILD_QUEUED = new Set(["queued", "pending", "waiting"]);
 const SAFE_CHILD_CONTACTING = new Set(["contacting", "connecting", "dispatching"]);
 const SAFE_CHILD_RECONCILING = new Set(["reconciling", "cleanup_pending", "recovering"]);
@@ -640,10 +747,110 @@ export function createWorkspaceTrustAdapter({
  * CouncilActivityView.v1 facts. Never fabricates duties, diversity, round
  * limits, or verified completion.
  */
+/**
+ * The telemetry a stored session really reported.
+ *
+ * Only counts the provider reported are projected. A value it did not report
+ * stays null, so a surface can tell a missing value from a reported zero and
+ * from a partly reported row. Nothing is summed here: the per-session rows
+ * are the only numbers, so no total can count them twice. No prompt text and
+ * no free text is projected.
+ */
+function projectChildTelemetry(child) {
+  const settledTokens = isPlainObject(child.usageTokens) ? child.usageTokens : null;
+  const settledSpeed = isPlainObject(child.usageSpeed) ? child.usageSpeed : null;
+  const live = isPlainObject(child.usageLive) ? child.usageLive : null;
+  // Mirror renderer/task-inline.js currentUsage: tokens and speed are chosen
+  // separately, and a live measurement replaces its settled counterpart only
+  // when its timestamp is parseable and strictly newer. A tie keeps settled.
+  const newer = (partial, settled) => {
+    if (!isPlainObject(partial)) return false;
+    const partialAt = partial.observedAt || (live !== null ? live.observedAt : null);
+    const partialTime = typeof partialAt === "string" ? Date.parse(partialAt) : NaN;
+    const settledAt = settled !== null ? settled.observedAt : null;
+    const settledTime = typeof settledAt === "string" ? Date.parse(settledAt) : NaN;
+    return Number.isFinite(partialTime) && (!Number.isFinite(settledTime) || partialTime > settledTime);
+  };
+  const tokensLive = live !== null && newer(live.tokens, settledTokens);
+  const speedLive = live !== null && newer(live.speed, settledSpeed);
+  const tokens = tokensLive ? live.tokens : settledTokens;
+  const speed = speedLive ? live.speed : settledSpeed;
+  const count = value => (Number.isSafeInteger(value) && value >= 0) ? value : null;
+  // The rate is a rate: it keeps its fraction.
+  const rate = value => (typeof value === "number" && Number.isFinite(value) && value >= 0) ? value : null;
+  const input = tokens ? count(tokens.inputTokens) : null;
+  const output = tokens ? count(tokens.outputTokens) : null;
+  const cached = tokens ? count(tokens.cacheReadTokens) : null;
+  // From the same sample as the read count, never from the other one.
+  const cacheWrite = tokens ? count(tokens.cacheWriteTokens) : null;
+  const mean = speed ? rate(speed.meanTokensPerSecond) : null;
+  const requests = speed ? count(speed.requestCount) : null;
+  const reported = [input, output, cached].some(value => value !== null);
+  if (!reported && mean === null) {
+    return freeze({
+      presence: "unavailable", inputTokens: null, outputTokens: null, cacheReadTokens: null,
+      cacheWriteTokens: null, meanTokensPerSecond: null, requestCount: null, tokensLive: false, speedLive: false,
+    });
+  }
+  // No child metadata and no source cross the projection boundary.
+  return freeze({
+    presence: "none", inputTokens: input, outputTokens: output, cacheReadTokens: cached,
+    cacheWriteTokens: cacheWrite, meanTokensPerSecond: mean, requestCount: requests,
+    tokensLive: tokensLive && reported,
+    speedLive: speedLive && mean !== null,
+  });
+}
+function childHasLiveActivityProof(child, status) {
+  if (!OPEN_CHILD_STATUSES.has(status)) return false;
+  if (!isPlainObject(child)) return false;
+  const activityState = typeof child.activityState === "string" ? child.activityState.trim().toLowerCase() : "";
+  if (!LIVE_ACTIVITY_STATES.has(activityState)) return false;
+  const observedAt = child.activityObservedAt;
+  if (typeof observedAt !== "string" || observedAt.trim() === "") return false;
+  return Number.isFinite(Date.parse(observedAt));
+}
+
+const ACTIVITY_FRESH_MS = 45_000;
+const BUSY_ACTIVITY_STATES = new Set(["starting", "working", "cancelling"]);
+
+function childRetainedFailedTurn(child) {
+  if (child.turnStatus === "failed" || child.needsAttention === true) return true;
+  if (child.phaseScope === "prompt" && typeof child.phase === "string") {
+    return child.phase === "failed" && child.phaseTerminalCause !== "cancelled";
+  }
+  return isPlainObject(child.lastActivity) && child.lastActivity.prelaunchInterrupted !== true &&
+    ["failed-unconfirmed", "failed-after-response", "write-denied"].includes(child.lastActivity.stage);
+}
+
+// Mirrors the Sessions cards in renderer/task-inline.js (sessionCardStatusLabel,
+// waitingForFollowUpSession and authoritativeStatusBucket), so history never
+// calls a waiting, stale, saved or failed session "Running".
+function childDisplayState(child, status, { storedOnly, now }) {
+  const open = status === "starting" || status === "running" || status === "cancelling";
+  const saved = storedOnly || child.savedFallback === true || child.recoveryPending === true;
+  if (!saved && ["preparing", "waiting", "attempting"].includes(child.automaticResume?.status)) return "recovering";
+  if (saved && open) return "saved";
+  if (childRetainedFailedTurn(child)) return "failed";
+  if (!open) return null;
+  const activity = typeof child.activityState === "string" ? child.activityState : "";
+  const observed = typeof child.activityObservedAt === "string" ? Date.parse(child.activityObservedAt) : NaN;
+  const fresh = Number.isFinite(observed) && now >= observed && now - observed <= ACTIVITY_FRESH_MS;
+  const busy = BUSY_ACTIVITY_STATES.has(activity);
+  if (fresh && busy) return activity === "cancelling" && status !== "cancelling" ? "cancelling" : null;
+  const idle = !busy && (activity === "idle" || child.progress?.status === "idle");
+  // The card badge does not age this out: an idle open session keeps waiting.
+  if (status === "running" && idle) return "waiting-follow-up";
+  if (!fresh && (Number.isFinite(observed) || idle)) return "stale";
+  return fresh && activity === "idle" ? "idle" : null;
+}
+
 export function buildStoredCouncilFacts({
   children = null,
   councilWorkflow = null,
   acpEnabled = null,
+  storedOnly = false,
+  now = Date.now(),
+  conversationId = null,
 } = {}) {
   const hasChildren = Array.isArray(children);
   const childList = hasChildren ? children.filter(isPlainObject) : [];
@@ -677,20 +884,35 @@ export function buildStoredCouncilFacts({
       }));
     }
   }
+  // A stored record is never proof of live execution. Only the activity
+  // snapshot knows which sessions are fresh. Never project prompt labels.
+  // A repeated identifier names no exact session, so none of its rows is linked.
+  const childIdCounts = new Map();
+  for (const child of childList) childIdCounts.set(child.childId, (childIdCounts.get(child.childId) ?? 0) + 1);
   for (const child of childList) {
-    const label = typeof child.label === "string" && child.label.trim().length > 0
-      ? child.label.trim()
-      : (typeof child.currentPurpose === "string" && child.currentPurpose.trim().length > 0 ? child.currentPurpose.trim() : null);
-    if (!label) continue;
+    const sessionKey = childIdCounts.get(child.childId) === 1 ? councilSessionKey(conversationId, child.childId) : null;
+    const rows = Array.isArray(child.council?.assignments) ? child.council.assignments : [];
+    const role = (rows.find(row => row?.current === true) ?? rows.at(-1))?.role;
+    const status = typeof child.status === "string" ? child.status.trim().toLowerCase() : "";
+    const displayState = childDisplayState(child, status, { storedOnly, now });
     assignmentsList.push(freeze({
-      role: label,
+      role: STORED_ROLES.has(role) ? role : "Unassigned",
       ownerType: "external",
       selfReviewFlag: false,
-      reason: "Stored child session",
+      recorded: true,
+      model: typeof child.modelId === "string" ? child.modelId.slice(0, 96) : null,
+      // The stored session status, so a live "running" or "waiting" session is
+      // not flattened into "recorded".
+      status: status === "" ? null : status.slice(0, 32),
+      reason: SAFE_CHILD_SETTLED.has(status) || status === "failed" ? status : "recorded",
+      live: childHasLiveActivityProof(child, status),
+      ...(displayState === null ? {} : { displayState }),
+      ...(sessionKey === null ? {} : { sessionKey }),
+      telemetry: projectChildTelemetry(child),
     }));
   }
   const assignments = (wf !== null || hasChildren)
-    ? freeze({ presence: assignmentsList.length > 0 ? "none" : "none", roles: freeze(assignmentsList) })
+    ? freeze({ presence: "none", roles: freeze(assignmentsList) })
     : null;
 
   // Progress counts derived strictly from real stored child statuses.
@@ -703,11 +925,6 @@ export function buildStoredCouncilFacts({
     settled: 0,
     uncertain: 0,
   };
-  let spendSum = 0;
-  let sawSpend = false;
-  let callsActual = 0;
-  let callsReserved = 0;
-  let callsUncertain = 0;
   let custodyState = null;
   let dirtyHolder = null;
   let releasePath = null;
@@ -726,15 +943,18 @@ export function buildStoredCouncilFacts({
 
   for (const child of childList) {
     const status = typeof child.status === "string" ? child.status.trim().toLowerCase() : "";
-    if (SAFE_CHILD_QUEUED.has(status)) { counts.queuedDemand += 1; callsReserved += 1; }
-    else if (status === "reserved") { counts.reserved += 1; callsReserved += 1; }
-    else if (SAFE_CHILD_CONTACTING.has(status)) { counts.contacting += 1; callsReserved += 1; }
-    else if (SAFE_CHILD_ACTIVE.has(status)) { counts.active += 1; callsActual += 1; }
-    else if (SAFE_CHILD_RECONCILING.has(status)) { counts.reconciling += 1; callsUncertain += 1; }
-    else if (SAFE_CHILD_SETTLED.has(status)) { counts.settled += 1; callsActual += 1; }
+    if (SAFE_CHILD_QUEUED.has(status)) { counts.queuedDemand += 1; }
+    else if (status === "reserved") { counts.reserved += 1; }
+    else if (SAFE_CHILD_CONTACTING.has(status)) { counts.contacting += 1; }
+    else if (SAFE_CHILD_ACTIVE.has(status)) {
+      // A waiting, stale, saved or failed session is not counted as active.
+      const shown = childDisplayState(child, status, { storedOnly, now });
+      if (shown === null || shown === "cancelling") counts.active += 1;
+    }
+    else if (SAFE_CHILD_RECONCILING.has(status)) { counts.reconciling += 1; }
+    else if (SAFE_CHILD_SETTLED.has(status)) { counts.settled += 1; }
     else if (SAFE_CHILD_UNCERTAIN.has(status)) {
       counts.uncertain += 1;
-      callsUncertain += 1;
       holdsList.push(freeze({
         boundaryId: "delivery",
         code: "uncertain",
@@ -743,10 +963,6 @@ export function buildStoredCouncilFacts({
         summary: "Stored session outcome is uncertain",
         releasePath: "Reconcile stored session before retry",
       }));
-    }
-    if (typeof child.usageUsd === "number" && Number.isFinite(child.usageUsd)) {
-      spendSum += child.usageUsd;
-      sawSpend = true;
     }
     if (isPlainObject(child.worktree) && typeof child.worktree.lifecycleState === "string") {
       custodyState = safeLabel(child.worktree.lifecycleState, null);
@@ -762,19 +978,9 @@ export function buildStoredCouncilFacts({
   }
 
   const progress = hasChildren ? freeze({ presence: "none", ...counts }) : null;
-  const operationalUsage = hasChildren
-    ? freeze({
-        presence: childList.length > 0 ? "none" : "unavailable",
-        callsActual,
-        callsReserved,
-        callsUncertain,
-        spendActual: sawSpend ? spendSum : null,
-        spendBounded: null,
-        spendUncertain: null,
-        tokenSummary: null,
-        speedSummary: null,
-      })
-    : null;
+  // Session counts cannot measure calls. The activity ledger owns
+  // provider-reported costs, estimates and overlapping session usage.
+  const operationalUsage = null;
   const custody = (hasChildren && custodyState !== null)
     ? freeze({
         presence: "none",
@@ -821,11 +1027,13 @@ export function createStoredCouncilFactsAdapter({
 } = {}) {
   return async function readStoredFacts({ conversationId, taskId, viewer } = {}) {
     let children = null;
+    let storedOnly = false;
     if (typeof readActivity === "function") {
       try {
         const res = await readActivity({ conversationId, taskId, viewer });
         if (res?.ok === true && Array.isArray(res?.json?.children)) {
           children = res.json.children;
+          storedOnly = res.json.storedOnly === true;
         }
       } catch {
         children = null;
@@ -849,7 +1057,7 @@ export function createStoredCouncilFactsAdapter({
         acpEnabled = null;
       }
     }
-    return buildStoredCouncilFacts({ children, councilWorkflow, acpEnabled });
+    return buildStoredCouncilFacts({ children, councilWorkflow, acpEnabled, storedOnly, conversationId });
   };
 }
 

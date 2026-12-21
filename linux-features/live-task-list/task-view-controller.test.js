@@ -192,27 +192,28 @@ test("task groups prioritize active work and retain expansion, focus and scroll 
   };
   render(mount, view);
   const list = mount.querySelector('[data-testid="live-task-list-groups"]');
+  const scroll = () => mount.querySelector('[data-testid="live-task-list-scroll"]');
   assert.deepEqual(list.children.map((group) => group.getAttribute("data-status")),
     ["in_progress", "blocked", "pending", "completed", "cancelled"]);
   assert.deepEqual(list.children.map((group) => group.open), [true, true, true, false, false]);
 
   mount.querySelector('[data-testid="live-task-group-pending"]').open = false;
   mount.querySelector('[data-testid="live-task-group-completed"]').open = true;
-  list.scrollTop = 120;
+  scroll().scrollTop = 120;
   mount.querySelector('[data-testid="live-task-group-summary-completed"]').focus();
   render(mount, { ...view, refreshing: true });
-  assert.equal(mount.querySelector('[data-testid="live-task-list-groups"]').scrollTop, 120);
+  assert.equal(scroll().scrollTop, 120);
   assert.equal(mount.querySelector('[data-testid="live-task-group-pending"]').open, false);
   assert.equal(mount.querySelector('[data-testid="live-task-group-completed"]').open, true);
   assert.equal(document.activeElement, mount.querySelector('[data-testid="live-task-group-summary-completed"]'));
 
   render(mount, { ...view, status: "loading" });
   render(mount, view);
-  assert.equal(mount.querySelector('[data-testid="live-task-list-groups"]').scrollTop, 120);
+  assert.equal(scroll().scrollTop, 120);
   assert.equal(mount.querySelector('[data-testid="live-task-group-completed"]').open, true);
 
   render(mount, { ...view, threadId: "chat-b" });
-  assert.equal(mount.querySelector('[data-testid="live-task-list-groups"]').scrollTop, 0);
+  assert.equal(scroll().scrollTop, 0);
   assert.equal(mount.querySelector('[data-testid="live-task-group-pending"]').open, true);
   assert.equal(mount.querySelector('[data-testid="live-task-group-completed"]').open, false);
 });
@@ -584,13 +585,13 @@ test("controller stop unsubscribes notifications and resume re-subscribes and re
   assert.equal(listeners.size, 0);
 });
 
-test("the coordinator persists and the controller reads 256 realistic task descriptions with ownership metadata", async t => {
+test("the coordinator persists and the controller reads 512 realistic task descriptions with ownership metadata", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "task-list-capacity-"));
   t.after(() => fs.rmSync(root, { recursive: true }));
   const coordinator = createTaskListCoordinator({ root });
   const scope = { profile: "capacity-profile", rootTask: "capacity-chat" };
   const request = (kind, input) => coordinator.start({ kind, scope, input, assertCurrent() {} }).result;
-  const expected = Array.from({ length: 256 }, (_, index) => ({
+  const expected = Array.from({ length: 512 }, (_, index) => ({
     type: "add",
     text: `Task ${index + 1} — Review the retry behavior for the "pending approval" path and verify that the UI preserves the original workspace. Compare the recorded result against the request, reproduce the timing window in a fixture, and summarize the evidence. Record the selected model and the verification output in the handoff notes.`,
     owner: ["Main", "Reviewer", "Implementation agent"][index % 3],
@@ -598,20 +599,32 @@ test("the coordinator persists and the controller reads 256 realistic task descr
     status: index % 2 === 0 ? "pending" : "in_progress",
   }));
   let generation = null;
-  for (let batch = 0; batch < 4; batch++) {
+  for (let batch = 0; batch < 8; batch++) {
     const result = await request("update", { expectedGeneration: generation, expectedRevision: batch,
       operationId: `capacity-${batch}`, operations: expected.slice(batch * 64, (batch + 1) * 64) });
     assert.equal(result.ok, true, result.code);
     generation = result.value.generation;
   }
-  const full = await request("read", { limit: 256 });
-  assert.equal(full.ok, true, full.code);
-  assert.equal(full.value.complete, true);
-  assert.equal(full.value.nextOffset, null);
-  assert.ok(Buffer.byteLength(JSON.stringify(full.value.items)) > 64 * 1024);
+  const firstPage = await request("read", { limit: 256 });
+  assert.equal(firstPage.ok, true, firstPage.code);
+  assert.equal(firstPage.value.items.length, 256);
+  assert.equal(firstPage.value.complete, false);
+  assert.equal(firstPage.value.nextOffset, 256);
+  const secondPage = await request("read", { offset: 256, limit: 256 });
+  assert.equal(secondPage.ok, true, secondPage.code);
+  assert.equal(secondPage.value.items.length, 256);
+  assert.equal(secondPage.value.complete, false);
+  assert.equal(secondPage.value.nextOffset, null);
+  const tooLarge = await request("read", { limit: 257 });
+  assert.equal(tooLarge.ok, false);
+  assert.equal(tooLarge.code, "invalid_page");
+  assert.ok(Buffer.byteLength(JSON.stringify([...firstPage.value.items, ...secondPage.value.items])) > 64 * 1024);
+  let pageCount = 0;
   const ctrl = createLiveTaskListController({
     threadId: scope.rootTask,
     async fetchPage({ offset, limit }) {
+      assert.ok(limit >= 1 && limit <= 256);
+      pageCount += 1;
       const result = await request("read", { offset, limit });
       assert.equal(result.ok, true, result.code);
       return result.value;
@@ -619,6 +632,7 @@ test("the coordinator persists and the controller reads 256 realistic task descr
   });
   t.after(() => ctrl.dispose());
   await ctrl.refresh();
+  assert.equal(pageCount, 2);
   const state = ctrl.getState();
   assert.equal(state.status, "ready");
   assert.equal(state.complete, true);

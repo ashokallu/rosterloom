@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Interruption-safe runtime handover for generated ChatGPT Community apps.
+"""Interruption-safe runtime handover for ChatGPT Community and Rosterloom apps.
 
 The controller prepares one private operation directory, starts ``supervise``
 as a restartable transient user service, waits for a generation-bound READY
 state, and then writes COMMIT.  The supervisor is the only process allowed to
 signal the original app.  It holds a pidfd before READY and uses only
 ``pidfd_send_signal`` after COMMIT.
+
+Two modes share that machinery.  ``generated`` moves a generated candidate app
+onto an installed app and keeps the installed app as the rollback target.
+``installed-restart`` restarts one already installed app in place: every app
+role resolves to the same install path, the window identity and the AppArmor
+profile are matched exactly, and a failed verification rolls back by relaunching
+that same install.
 """
 
 from __future__ import annotations
@@ -27,7 +34,10 @@ import time
 from typing import Any
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MODE_GENERATED = "generated"
+MODE_INSTALLED_RESTART = "installed-restart"
+OPERATION_MODES = {MODE_GENERATED, MODE_INSTALLED_RESTART}
 OPERATION_MARKER = ".codex-runtime-handover"
 REQUEST_NAME = "request.json"
 STATE_NAME = "state.json"
@@ -71,6 +81,11 @@ DEFAULT_STOP_TIMEOUT_SECONDS = 60
 UNIT_PATTERN = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
 OPERATION_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{7,79}$")
 SAFE_WINDOW_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+APP_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+WINDOW_APP_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.desktop$")
+CPU_PROFILE_ADDRESS = "127.0.0.1"
+CPU_PROFILE_PORT_MIN = 1024
+CPU_PROFILE_PORT_MAX = 65535
 DESKTOP_CONTEXT_PENDING = "candidate renderer desktop context is not ready"
 DESKTOP_CONTEXT_TIMEOUT_PENDING = "candidate renderer desktop context probe timed out"
 
@@ -183,6 +198,169 @@ def canonical_app_dir(raw: str, role: str) -> Path:
     return resolved
 
 
+def safe_token(value: Any) -> str:
+    """Return a printable token, or an empty string for anything else."""
+    return value if isinstance(value, str) else ""
+
+
+def app_id_for_app_dir(app_dir: Path) -> str:
+    """The product identity that an install directory carries.
+
+    The launcher derives ``CHROME_DESKTOP`` and the Electron ``--class`` from
+    one app id, and the package installs its AppArmor policy under that same
+    id.  The install directory name is therefore the one stable source for the
+    window identity and the confinement profile of an installed app.
+    """
+    app_id = app_dir.name
+    if APP_ID_PATTERN.fullmatch(app_id) is None:
+        raise HandoverError(f"Install directory name is not a usable app id: {app_id}")
+    return app_id
+
+
+def default_window_identity(app_id: str) -> dict[str, str]:
+    return {"app_id": f"{app_id}.desktop", "wm_class": app_id}
+
+
+def validate_window_identity(identity: Any) -> dict[str, str]:
+    if not isinstance(identity, dict) or set(identity) != {"app_id", "wm_class"}:
+        raise HandoverError("Runtime handover window identity is invalid")
+    app_id = safe_token(identity.get("app_id"))
+    wm_class = safe_token(identity.get("wm_class"))
+    if WINDOW_APP_ID_PATTERN.fullmatch(app_id) is None:
+        raise HandoverError("Runtime handover window app id is invalid")
+    if APP_ID_PATTERN.fullmatch(wm_class) is None:
+        raise HandoverError("Runtime handover window class is invalid")
+    return {"app_id": app_id, "wm_class": wm_class}
+
+
+def launched_desktop_identity(identity: dict[str, Any] | None) -> dict[str, str]:
+    """The app id and desktop entry the running app was launched with.
+
+    The launcher exports the app id and derives the desktop entry from it, so
+    the environment of the running process is the authoritative record of the
+    identity that the installed app really uses.
+    """
+    if identity is None:
+        return {}
+    try:
+        raw = Path(f"/proc/{int(identity['pid'])}/environ").read_bytes()
+    except (OSError, PermissionError, KeyError, TypeError, ValueError):
+        return {}
+    values: dict[str, str] = {}
+    for entry in raw.split(b"\0"):
+        name, _, value = entry.partition(b"=")
+        if name in (b"CODEX_LINUX_APP_ID", b"CHROME_DESKTOP"):
+            values[name.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return values
+
+
+def running_confinement_profile(identity: dict[str, Any] | None) -> str | None:
+    """The AppArmor profile that the running app is actually confined by.
+
+    The confinement of the running process is the authoritative source for the
+    profile a restart must reuse.  A path-attached profile carries no policy
+    name, so it cannot name a loadable profile.
+    """
+    if identity is None:
+        return None
+    try:
+        raw = Path(f"/proc/{int(identity['pid'])}/attr/apparmor/current").read_text(encoding="utf-8").strip()
+    except (OSError, PermissionError, KeyError, TypeError, ValueError):
+        return None
+    name = raw.split(" ", 1)[0].strip()
+    if not name or name.startswith("/") or re.fullmatch(r"[A-Za-z0-9_.-]+", name) is None:
+        return None
+    return name
+
+
+def verify_apparmor_profile(profile: str) -> None:
+    """Refuse a profile the kernel cannot load, before any app is stopped.
+
+    The probe is harmless: it loads the profile and runs a program that does
+    nothing.  A profile that cannot be loaded would fail the relaunch and the
+    rollback alike, so it has to be refused before the transition starts.
+    """
+    for program in ("/usr/bin/true", "/bin/true"):
+        if not Path(program).is_file():
+            continue
+        try:
+            result = subprocess.run(
+                ["aa-exec", "-p", profile, "--", program],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise HandoverError(f"Could not verify the AppArmor profile {profile}: {error}") from error
+        if result.returncode != 0:
+            raise HandoverError(
+                f"The AppArmor profile {profile} could not be loaded: {result.stderr.strip()}"
+            )
+        return
+    raise HandoverError(f"The AppArmor profile {profile} could not be verified")
+
+
+def resolve_app_identity(
+    install_app: Path,
+    running_identity: dict[str, Any] | None,
+    requested_app_id: str | None,
+    requested_wm_class: str | None,
+) -> tuple[str, dict[str, str]]:
+    """Resolve the app id and the exact window identity of one operation.
+
+    The identity belongs to the installed app, not to the directory a generated
+    candidate happens to live in.  The running app reports the id it was
+    launched with and the install directory name is the fallback source, so a
+    candidate directory whose basename is not the app id keeps the original
+    product identity.  An identity that cannot be resolved is refused; there
+    is no upstream default to fall back to.
+    """
+    launched = launched_desktop_identity(running_identity)
+    app_id = launched.get("CODEX_LINUX_APP_ID", "")
+    authoritative = bool(app_id)
+    if not authoritative:
+        app_id = app_id_for_app_dir(install_app)
+        authoritative = True
+    window_identity = default_window_identity(app_id)
+    desktop = launched.get("CHROME_DESKTOP")
+    if desktop:
+        window_identity["app_id"] = desktop
+    if requested_app_id:
+        window_identity["app_id"] = requested_app_id
+    if requested_wm_class:
+        window_identity["wm_class"] = requested_wm_class
+    window_identity = validate_window_identity(window_identity)
+    if authoritative and window_identity["wm_class"] != app_id:
+        raise HandoverError("The requested window class does not match the installed app identity")
+    if authoritative and window_identity["app_id"] != (desktop or f"{app_id}.desktop"):
+        raise HandoverError("The requested window app id does not match the installed app identity")
+    return app_id, window_identity
+
+
+def profiled_launch_args(request: dict[str, Any]) -> list[str]:
+    """The validated argv that one explicitly profiled launch may append.
+
+    Only a loopback DevTools endpoint is allowed, and each argument is passed
+    as its own argv entry after the launcher script.  No configuration file is
+    written, so the endpoint exists for that one launch only.
+    """
+    profile = request.get("cpu_profile")
+    if not isinstance(profile, dict):
+        return []
+    arguments = profile.get("args")
+    if not isinstance(arguments, list) or not arguments:
+        raise HandoverError("Runtime handover CPU profile arguments are missing")
+    allowed = {
+        f"--remote-debugging-address={CPU_PROFILE_ADDRESS}",
+        f"--remote-debugging-port={profile.get('port')}",
+    }
+    for argument in arguments:
+        if not isinstance(argument, str) or argument not in allowed:
+            raise HandoverError("Runtime handover CPU profile argument is not allowed")
+    return list(arguments)
+
+
 def proc_start_ticks(pid: int) -> int:
     try:
         rest = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(") ", 1)[1].split()
@@ -221,6 +399,14 @@ def proc_cmdline(pid: int) -> list[str]:
 
 def is_electron_helper(argv: list[str]) -> bool:
     return any(argument.startswith("--type=") or " --type=" in argument for argument in argv)
+
+
+def process_carries_flag(pid: int, flag: str) -> bool:
+    """Whether a running process was started with one exact argument."""
+    try:
+        return flag in proc_cmdline(pid)
+    except (ProcessLookupError, PermissionError):
+        return False
 
 
 def read_identity(pid: int) -> dict[str, Any]:
@@ -496,7 +682,13 @@ def unit_identity_detail(unit: str, app_dir: Path) -> str:
     )
 
 
-def start_app_unit(unit: str, app_dir: Path, profile: str, timeout_seconds: float) -> None:
+def start_app_unit(
+    unit: str,
+    app_dir: Path,
+    profile: str,
+    timeout_seconds: float,
+    extra_arguments: list[str] | None = None,
+) -> None:
     validate_unit_name(unit)
     if systemctl_show(unit).get("LoadState") not in {"", "not-found"}:
         return
@@ -506,6 +698,7 @@ def start_app_unit(unit: str, app_dir: Path, profile: str, timeout_seconds: floa
         f"--property=TimeoutStopSec={max(1, int(timeout_seconds))}s",
         "--description=Codex generated runtime handover app",
         "--", "aa-exec", "-p", profile, "--", str(app_dir / "start.sh"),
+        *(extra_arguments or []),
     ]
     result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=10)
     if result.returncode != 0:
@@ -528,6 +721,7 @@ def fixed_window_probe(
     identity: dict[str, Any],
     unit: str | None,
     require_desktop_context: bool,
+    window_identity: dict[str, str],
 ) -> tuple[bool, str]:
     if unit is not None and not identity_owned_by_unit(unit, app_dir, identity):
         return False, "launch ownership disagreement"
@@ -558,8 +752,8 @@ def fixed_window_probe(
     matches = [
         window for window in exact_pid_windows
         if window.get("pid") == identity["pid"]
-        and window.get("app_id") == "rosterloom.desktop"
-        and window.get("wm_class") == "rosterloom"
+        and window.get("app_id") == window_identity["app_id"]
+        and window.get("wm_class") == window_identity["wm_class"]
         and window.get("hidden") is False
     ]
     if len(matches) != 1:
@@ -580,7 +774,7 @@ def fixed_window_probe(
             })
         detail = json.dumps(safe_windows, separators=(",", ":"), sort_keys=True)
         return False, (
-            "expected exactly one visible Community window; "
+            f"expected exactly one visible {window_identity['wm_class']} window; "
             f"exact_pid_window_count={len(exact_pid_windows)} exact_pid_windows={detail}"
         )
     if require_desktop_context:
@@ -640,11 +834,17 @@ def operation_request(
     if request.get("operation_id") != operation_id:
         raise HandoverError("Runtime handover request does not match its operation marker")
     required = {
-        "schema_version", "operation_id", "created_at_ms", "apps", "old_identity", "old_launcher_identity",
-        "units", "timeouts", "apparmor_profile", "python", "helper", "helper_sha256",
+        "schema_version", "operation_id", "created_at_ms", "mode", "apps", "old_identity",
+        "old_launcher_identity", "units", "timeouts", "apparmor_profile", "window_identity",
+        "cpu_profile", "python", "helper", "helper_sha256",
     }
     if set(request) != required:
         raise HandoverError("Runtime handover request is incomplete")
+    if request["schema_version"] != SCHEMA_VERSION:
+        raise HandoverError("Runtime handover request schema version is not supported")
+    if request["mode"] not in OPERATION_MODES:
+        raise HandoverError("Runtime handover mode is invalid")
+    request["window_identity"] = validate_window_identity(request["window_identity"])
     if set(request["apps"]) != {"old", "candidate", "fallback"}:
         raise HandoverError("Runtime handover app roles are invalid")
     if set(request["units"]) != {"supervisor", "candidate", "fallback"}:
@@ -657,6 +857,30 @@ def operation_request(
         raise HandoverError("Runtime handover original identity is not a main process")
     if not isinstance(request["apparmor_profile"], str) or re.fullmatch(r"[A-Za-z0-9_.-]+", request["apparmor_profile"]) is None:
         raise HandoverError("Runtime handover AppArmor profile is invalid")
+    cpu_profile = request["cpu_profile"]
+    if cpu_profile is not None:
+        if not isinstance(cpu_profile, dict) or set(cpu_profile) != {"port", "args"}:
+            raise HandoverError("Runtime handover CPU profile request is invalid")
+        port = cpu_profile.get("port")
+        if (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not CPU_PROFILE_PORT_MIN <= port <= CPU_PROFILE_PORT_MAX
+        ):
+            raise HandoverError("Runtime handover CPU profile port is invalid")
+        arguments = cpu_profile.get("args")
+        if not isinstance(arguments, list) or not arguments:
+            raise HandoverError("Runtime handover CPU profile arguments are invalid")
+        allowed = {
+            f"--remote-debugging-address={CPU_PROFILE_ADDRESS}",
+            f"--remote-debugging-port={port}",
+        }
+        if any(not isinstance(argument, str) or argument not in allowed for argument in arguments):
+            raise HandoverError("Runtime handover CPU profile argument is not allowed")
+        if request["mode"] != MODE_INSTALLED_RESTART:
+            # A profiled launch is only ever an explicitly requested installed
+            # restart, so a generated handover can never carry it.
+            raise HandoverError("Runtime handover CPU profiling requires an installed restart")
     if request["python"] != os.path.realpath(request["python"]) or not os.access(request["python"], os.X_OK):
         raise HandoverError("Runtime handover Python path is invalid")
     helper_path = Path(request["helper"])
@@ -672,7 +896,12 @@ def operation_request(
         role: canonical_app_dir(request["apps"][role], role)
         for role in ("old", "candidate", "fallback")
     }
-    if apps["candidate"] in {apps["old"], apps["fallback"]}:
+    if request["mode"] == MODE_INSTALLED_RESTART:
+        if len({apps["old"], apps["candidate"], apps["fallback"]}) != 1:
+            raise HandoverError(
+                "Runtime handover installed restart must use one exact install path for every app role"
+            )
+    elif apps["candidate"] in {apps["old"], apps["fallback"]}:
         raise HandoverError("Runtime handover candidate app must differ from old and fallback apps")
     identity = request["old_identity"]
     if (
@@ -799,11 +1028,15 @@ def write_state(paths: dict[str, Path], request: dict[str, Any], phase: str, **f
         "sequence": int(previous.get("sequence", 0)) + 1,
         "updated_at_ms": now_ms(),
         "units": request["units"],
+        "mode": request["mode"],
+        "apparmor_profile": request["apparmor_profile"],
+        "window_identity": request["window_identity"],
     }
     for key in (
-        "generation", "committed_at_ms", "original_stop_deadline_ms",
+        "generation", "committed_at_ms", "commit_deadline_ms", "original_stop_deadline_ms",
         "candidate_deadline_ms", "candidate_probation_until_ms", "candidate_identity",
         "fallback_deadline_ms", "fallback_probation_until_ms", "fallback_identity",
+        "cpu_profile_enabled", "cpu_profile_port",
     ):
         if key in previous:
             state[key] = previous[key]
@@ -924,6 +1157,40 @@ def manual_fallback_identity(request: dict[str, Any]) -> dict[str, Any] | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def unowned_instance_identity(app_dir: Path, excluded: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """One main instance of an app that this operation has not bound."""
+    matches = [
+        identity for identity in find_main_identities(app_dir)
+        if not any(identities_match(identity, item) for item in excluded)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def manual_candidate_identity(
+    request: dict[str, Any],
+    unit: str | None,
+    bound_identity: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """A main instance of the app that this operation did not launch.
+
+    A generated handover owns a separate candidate path, so any other main
+    process of the installed fallback path is a manual relaunch.  A same
+    install restart reuses one path for every role, so only an instance that
+    the launch unit does not own and that the operation has not bound counts.
+    """
+    if request.get("mode") != MODE_INSTALLED_RESTART:
+        return manual_fallback_identity(request)
+    app_dir = Path(request["apps"]["candidate"])
+    excluded = [request["old_identity"]]
+    if bound_identity is not None:
+        excluded.append(bound_identity)
+    elif unit is not None and unit_has_processes(unit):
+        # The launch unit is still settling its ownership binding, so an
+        # unbound instance is not yet evidence of a manual relaunch.
+        return None
+    return unowned_instance_identity(app_dir, excluded)
+
+
 def stored_role_identity(paths: dict[str, Path], request: dict[str, Any], role: str) -> dict[str, Any] | None:
     state = read_state(paths) or {}
     identity = state.get(f"{role}_identity")
@@ -1027,7 +1294,7 @@ def verify_app_probation(
     probation_started = probation_until_ms > 0
     last_detail = unit_identity_detail(unit, app_dir) if unit is not None else "no exact app process appeared"
     while now_ms() < deadline_ms:
-        if role == "candidate" and manual_fallback_identity(request) is not None:
+        if role == "candidate" and manual_candidate_identity(request, unit, expected_identity) is not None:
             return False, "manual fallback appeared during candidate verification"
         identity = exact_owned_main_identity(unit, app_dir) if unit is not None else None
         if unit is None:
@@ -1049,11 +1316,38 @@ def verify_app_probation(
             )
         elif not identities_match(identity, expected_identity):
             return False, "app process identity changed after launch ownership was bound"
+        profile = request.get("cpu_profile")
+        if isinstance(profile, dict):
+            # The endpoint lives in the launch argv, so the bound process reports
+            # whether that one launch really carries it.
+            current = read_state(paths) or {}
+            enabled = process_carries_flag(
+                int(identity["pid"]), f"--remote-debugging-port={profile['port']}"
+            )
+            if (
+                current.get("cpu_profile_enabled") != enabled
+                or current.get("cpu_profile_port") != int(profile["port"])
+            ):
+                current_phase = str(current.get("phase") or "")
+                if not current_phase.startswith(f"{phase_prefix}_"):
+                    current_phase = f"{phase_prefix}_verifying"
+                write_state(
+                    paths,
+                    request,
+                    current_phase,
+                    **{
+                        deadline_key: deadline_ms,
+                        f"{phase_prefix}_identity": identity,
+                        "cpu_profile_enabled": enabled,
+                        "cpu_profile_port": int(profile["port"]),
+                    },
+                )
         ready, detail = fixed_window_probe(
             app_dir,
             identity,
             unit,
             require_desktop_context=role == "candidate",
+            window_identity=request["window_identity"],
         )
         if not ready:
             if detail in {DESKTOP_CONTEXT_PENDING, DESKTOP_CONTEXT_TIMEOUT_PENDING}:
@@ -1096,7 +1390,19 @@ def verify_app_probation(
 def launch_or_resume_unit(request: dict[str, Any], role: str) -> str:
     unit = request["units"][role]
     if systemctl_show(unit).get("LoadState") in {"", "not-found"}:
-        start_app_unit(unit, Path(request["apps"][role]), request["apparmor_profile"], timeout_value(request, "stop"))
+        extra_arguments: list[str] = []
+        if role == "candidate" and request["mode"] == MODE_INSTALLED_RESTART:
+            # A profiled endpoint exists for exactly one installed candidate
+            # launch.  It is never given to a fallback or a generated launch,
+            # and it changes no persistent setting.
+            extra_arguments = profiled_launch_args(request)
+        start_app_unit(
+            unit,
+            Path(request["apps"][role]),
+            request["apparmor_profile"],
+            timeout_value(request, "stop"),
+            extra_arguments,
+        )
     return unit
 
 
@@ -1123,7 +1429,13 @@ def rollback(paths: dict[str, Path], request: dict[str, Any], reason: str) -> No
             write_state(paths, request, "candidate_stop_timeout", reason=f"{reason}; {stop_detail}")
             return
         candidate_stop_detail = stop_detail
-    manual = manual_fallback_identity(request)
+    state = read_state(paths) or {}
+    bound_candidate = state.get("candidate_identity")
+    manual = manual_candidate_identity(
+        request,
+        candidate_unit,
+        bound_candidate if isinstance(bound_candidate, dict) else None,
+    )
     if manual is not None:
         ready, detail = verify_app_probation(paths, request, "fallback", None, "fallback")
         if ready:
@@ -1209,7 +1521,12 @@ def continue_post_commit(paths: dict[str, Path], request: dict[str, Any], pidfd:
                 )
                 return
         write_state(paths, request, "original_stopped")
-    manual = manual_fallback_identity(request)
+    bound_candidate = state.get("candidate_identity")
+    manual = manual_candidate_identity(
+        request,
+        request["units"]["candidate"],
+        bound_candidate if isinstance(bound_candidate, dict) else None,
+    )
     if manual is not None:
         ready, detail = verify_app_probation(paths, request, "fallback", None, "fallback")
         if ready:
@@ -1280,7 +1597,12 @@ def supervise(args: argparse.Namespace) -> None:
             if state is not None and state.get("phase") not in {None, READY_PHASE}:
                 continue_post_commit(paths, request, None)
                 return
-            if find_main_identities(Path(request["apps"]["candidate"])):
+            if (
+                request["mode"] != MODE_INSTALLED_RESTART
+                and find_main_identities(Path(request["apps"]["candidate"]))
+            ):
+                # A same install restart reuses the running install path, so
+                # only a generated handover can see a candidate appear early.
                 write_state(paths, request, "rejected", reason="candidate app appeared before COMMIT")
                 return
             if (
@@ -1299,8 +1621,15 @@ def supervise(args: argparse.Namespace) -> None:
                 continue_post_commit(paths, request, pidfd)
                 return
             generation = secrets.token_hex(16)
-            ready = write_state(paths, request, READY_PHASE, generation=generation, supervisor_pid=os.getpid())
             commit_deadline = now_ms() + int(timeout_value(request, "commit") * 1000)
+            ready = write_state(
+                paths,
+                request,
+                READY_PHASE,
+                generation=generation,
+                supervisor_pid=os.getpid(),
+                commit_deadline_ms=commit_deadline,
+            )
             while now_ms() < commit_deadline:
                 if paths["commit"].exists():
                     commit = read_commit(paths, request)
@@ -1382,17 +1711,60 @@ def prepare(args: argparse.Namespace) -> None:
         with paths["supervisor"].open("rb") as supervisor_handle:
             os.fsync(supervisor_handle.fileno())
         old_app = canonical_app_dir(args.old_app, "old")
-        candidate_app = canonical_app_dir(args.candidate_app, "candidate")
-        fallback_app = canonical_app_dir(args.fallback_app, "fallback")
-        if candidate_app in {old_app, fallback_app}:
+        mode = args.mode
+        if mode == MODE_INSTALLED_RESTART:
+            candidate_app = canonical_app_dir(args.candidate_app or str(old_app), "candidate")
+            fallback_app = canonical_app_dir(args.fallback_app or str(old_app), "fallback")
+        else:
+            if not args.candidate_app or not args.fallback_app:
+                raise HandoverError("Generated handover requires a candidate app and a fallback app")
+            candidate_app = canonical_app_dir(args.candidate_app, "candidate")
+            fallback_app = canonical_app_dir(args.fallback_app, "fallback")
+        if mode == MODE_INSTALLED_RESTART:
+            if len({old_app, candidate_app, fallback_app}) != 1:
+                raise HandoverError(
+                    "Installed restart must use one exact install path for the old, candidate and fallback app"
+                )
+        elif candidate_app in {old_app, fallback_app}:
             raise HandoverError("Candidate app must differ from old and fallback apps")
         old_matches = find_main_identities(old_app)
         if len(old_matches) != 1:
             raise HandoverError(f"Expected exactly one old main process, found {len(old_matches)}")
-        if find_main_identities(candidate_app):
-            raise HandoverError("Candidate app is already running")
-        if fallback_app != old_app and find_main_identities(fallback_app):
-            raise HandoverError("Fallback app is already running from a different path")
+        # The installed app is the rollback target of a generated handover and
+        # the one install of a same-install restart.  Its identity, not the
+        # directory a generated candidate lives in, names the window.
+        app_id, window_identity = resolve_app_identity(
+            fallback_app,
+            old_matches[0],
+            args.window_app_id,
+            args.window_wm_class,
+        )
+        # The confinement of the running app names the profile a restart must
+        # reuse, and the profile has to load before any app is stopped.
+        confinement = running_confinement_profile(old_matches[0])
+        apparmor_profile = args.apparmor_profile or confinement or app_id
+        verify_apparmor_profile(apparmor_profile)
+        if mode != MODE_INSTALLED_RESTART:
+            # A same install restart replaces the running install itself, so
+            # the candidate path is expected to be running.
+            if find_main_identities(candidate_app):
+                raise HandoverError("Candidate app is already running")
+            if fallback_app != old_app and find_main_identities(fallback_app):
+                raise HandoverError("Fallback app is already running from a different path")
+        cpu_profile = None
+        if args.cpu_profile_port is not None:
+            if mode != MODE_INSTALLED_RESTART:
+                raise HandoverError("CPU profiling requires an installed restart")
+            port = int(args.cpu_profile_port)
+            if not CPU_PROFILE_PORT_MIN <= port <= CPU_PROFILE_PORT_MAX:
+                raise HandoverError("CPU profiling port is invalid")
+            cpu_profile = {
+                "port": port,
+                "args": [
+                    f"--remote-debugging-address={CPU_PROFILE_ADDRESS}",
+                    f"--remote-debugging-port={port}",
+                ],
+            }
         pidfd = open_verified_pidfd(old_matches[0])
         os.close(pidfd)
         required_environment = {"DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"}
@@ -1410,6 +1782,7 @@ def prepare(args: argparse.Namespace) -> None:
             "schema_version": SCHEMA_VERSION,
             "operation_id": operation_id,
             "created_at_ms": now_ms(),
+            "mode": mode,
             "apps": {"old": str(old_app), "candidate": str(candidate_app), "fallback": str(fallback_app)},
             "old_identity": old_matches[0],
             "old_launcher_identity": find_launcher_identity(old_matches[0], old_app),
@@ -1421,7 +1794,9 @@ def prepare(args: argparse.Namespace) -> None:
                 "probation": float(args.probation),
                 "poll": float(args.poll),
             },
-            "apparmor_profile": args.apparmor_profile,
+            "apparmor_profile": apparmor_profile,
+            "window_identity": window_identity,
+            "cpu_profile": cpu_profile,
             "python": os.path.realpath(sys.executable),
             "helper": str(paths["supervisor"]),
             "helper_sha256": sha256_file(paths["supervisor"]),
@@ -1430,7 +1805,15 @@ def prepare(args: argparse.Namespace) -> None:
             timeout_value(request, name)
         atomic_write_json(paths["request"], request)
         fsync_directory(operation_dir)
-        print(json.dumps({"operation_dir": str(operation_dir), "operation_id": operation_id, "units": units, "old_identity": old_matches[0]}, sort_keys=True))
+        print(json.dumps({
+            "operation_dir": str(operation_dir),
+            "operation_id": operation_id,
+            "units": units,
+            "mode": mode,
+            "window_identity": window_identity,
+            "apparmor_profile": apparmor_profile,
+            "old_identity": old_matches[0],
+        }, sort_keys=True))
     except BaseException:
         shutil.rmtree(operation_dir, ignore_errors=True)
         raise
@@ -1530,10 +1913,14 @@ def parser() -> argparse.ArgumentParser:
     prepare_parser = commands.add_parser("prepare")
     prepare_parser.add_argument("--state-root", required=True)
     prepare_parser.add_argument("--operation-id")
+    prepare_parser.add_argument("--mode", choices=sorted(OPERATION_MODES), default=MODE_GENERATED)
     prepare_parser.add_argument("--old-app", required=True)
-    prepare_parser.add_argument("--candidate-app", required=True)
-    prepare_parser.add_argument("--fallback-app", required=True)
-    prepare_parser.add_argument("--apparmor-profile", default="rosterloom")
+    prepare_parser.add_argument("--candidate-app")
+    prepare_parser.add_argument("--fallback-app")
+    prepare_parser.add_argument("--apparmor-profile")
+    prepare_parser.add_argument("--window-app-id")
+    prepare_parser.add_argument("--window-wm-class")
+    prepare_parser.add_argument("--cpu-profile-port", type=int)
     prepare_parser.add_argument("--commit-timeout", type=float, default=30)
     prepare_parser.add_argument(
         "--stop-timeout", type=float, default=DEFAULT_STOP_TIMEOUT_SECONDS,

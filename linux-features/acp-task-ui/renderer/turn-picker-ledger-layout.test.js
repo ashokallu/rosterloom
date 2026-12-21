@@ -574,10 +574,10 @@ test("Classic keeps Open council before Workbench and shows the layout switch in
   const summary = classicDetails.children.find((c) => c.tagName === "SUMMARY");
   const actionBar = env.composerNode.querySelector("[data-acp-classic-action-bar]");
   assert.ok(actionBar, "expanded Classic must expose its action bar");
-  const switchBtn = actionBar.querySelector('[data-acp-layout-switch="to-ledger"]');
-  assert.ok(switchBtn, "expanded Classic action bar must expose New · ACP council switch");
-  assert.equal(switchBtn.getAttribute("data-acp-focus"), "acp-layout-switch");
-  assert.equal(switchBtn.getAttribute("data-focus-key"), "acp-layout-switch");
+  // The layout choice moved to the application settings, so the picker
+  // exposes no layout switch at all.
+  assert.equal(actionBar.querySelector("[data-acp-layout-switch]"), null,
+    "the picker exposes no layout switch");
 
   const collapseBtn = env.composerNode.querySelector("[data-acp-classic-collapse]");
   assert.ok(collapseBtn, "expanded Classic composer must expose an explicit Collapse button");
@@ -593,7 +593,8 @@ test("Classic keeps Open council before Workbench and shows the layout switch in
   summary.click();
   env.ui.flushToggles();
   assert.equal(classicDetails.open, false);
-  assert.equal(env.composerNode.querySelector("[data-acp-layout-switch]"), null, "re-collapsed Classic hides switch");
+  assert.equal(env.composerNode.querySelector("[data-acp-layout-switch]"), null,
+    "the picker exposes no layout switch when collapsed");
   const reCollapsedOrder = env.composerNode.children;
   assert.ok(
     reCollapsedOrder.indexOf(openPanelBtn) < reCollapsedOrder.indexOf(env.composerNode.querySelector("[data-acp-workbench-action]")),
@@ -612,12 +613,11 @@ test("switching syncs Composer and Workbench, persists cleanly, announces change
   // Open Classic Composer so New · ACP council sits inside expanded Classic summary.
   env.composerNode.querySelector("[data-acp-open-panel]").click();
   env.ui.flushToggles();
-  const composerSwitch = env.composerNode.querySelector('[data-acp-layout-switch="to-ledger"]');
-  assert.ok(composerSwitch);
-  composerSwitch.focus();
-  assert.equal(env.ui.document.activeElement, composerSwitch);
-
-  composerSwitch.click();
+  // The layout is chosen in the application settings now. The picker keeps
+  // the same API, so both surfaces still follow the stored choice.
+  assert.equal(env.composerNode.querySelector("[data-acp-layout-switch]"), null,
+    "the picker offers no layout switch");
+  env.picker.setCouncilLayout("ledger", { ownerNode: env.composerNode });
 
   assert.equal(env.picker.getCouncilLayout(), "ledger");
   assert.equal(env.composerNode.getAttribute("data-acp-layout"), "ledger");
@@ -636,11 +636,10 @@ test("switching syncs Composer and Workbench, persists cleanly, announces change
   assert.match(liveComposer.textContent, /New ACP council layout in Composer and Workbench/);
 
   // Composer stays expanded in New and exposes Back to classic; Workbench remains collapsed without layout switches.
-  const composerBack = env.composerNode.querySelector('[data-acp-layout-switch="to-classic"]');
-  assert.ok(composerBack, "expanding the surface exposes Back to classic");
-  assert.equal(composerBack.getAttribute("data-focus-key"), "acp-layout-switch");
-  assert.equal(env.ui.document.activeElement, composerBack, "Focus stays on layout switch in expanded New");
-  assert.equal(env.workbenchNode.querySelector('[data-acp-layout-switch]'), null);
+  // No surface exposes a layout switch any more.
+  assert.equal(env.composerNode.querySelector('[data-acp-layout-switch="to-classic"]'), null,
+    "the expanded surface exposes no Back to classic");
+  assert.equal(env.workbenchNode.querySelector("[data-acp-layout-switch]"), null);
 
   // Resolve pre-toggle read with "classic": stale read must NOT revert "ledger"!
   resolveStaleRead({ layout: "classic", source: "file" });
@@ -652,16 +651,13 @@ test("switching syncs Composer and Workbench, persists cleanly, announces change
   assert.ok(workbenchOpen);
   workbenchOpen.click();
   await flushMicrotasks();
-  const workbenchBack = env.workbenchNode.querySelector('[data-acp-layout-switch="to-classic"]');
-  assert.ok(workbenchBack);
-  workbenchBack.focus();
-  workbenchBack.click();
+  env.picker.setCouncilLayout("classic", { ownerNode: env.workbenchNode });
 
   assert.equal(env.picker.getCouncilLayout(), "classic");
   assert.equal(env.composerNode.getAttribute("data-acp-layout"), "classic");
   assert.equal(env.workbenchNode.getAttribute("data-acp-layout"), "classic");
-  const workbenchNewSwitch = env.workbenchNode.querySelector('[data-acp-layout-switch="to-ledger"]');
-  assert.equal(env.ui.document.activeElement, workbenchNewSwitch);
+  assert.equal(env.workbenchNode.querySelector("[data-acp-layout-switch]"), null,
+    "the workbench exposes no layout switch");
   assert.match(env.workbenchNode.querySelector("[data-acp-layout-live]").textContent, /Classic ACP council layout in Composer and Workbench/);
 
   // Storage sync event from another window
@@ -722,7 +718,7 @@ test("classic <-> ledger round trip preserves selections, fastMode, roles, scope
   const beforeSelection = JSON.stringify(env.picker.getSelection("task-1"));
 
   // Round-trip: classic -> ledger -> classic -> ledger
-  env.composerNode.querySelector('[data-acp-layout-switch="to-ledger"]').click();
+  env.picker.setCouncilLayout("ledger", { ownerNode: env.composerNode });
   assert.equal(env.composerNode.getAttribute("data-acp-layout"), "ledger");
   assert.equal(env.storage.getItem("codex-linux-acp-turn-picker-drafts-v1"), beforeDrafts);
   assert.equal(JSON.stringify(env.picker.getSelection("task-1")), beforeSelection);
@@ -730,11 +726,11 @@ test("classic <-> ledger round trip preserves selections, fastMode, roles, scope
   assert.equal(env.composerNode.querySelector('[data-acp-focus="selection-scope-turn"]').getAttribute("aria-pressed"), "true");
   assert.equal(env.composerNode.querySelector('[data-acp-focus="main-critic"]').checked, true);
 
-  env.composerNode.querySelector('[data-acp-layout-switch="to-classic"]').click();
+  env.picker.setCouncilLayout("classic", { ownerNode: env.composerNode });
   assert.equal(env.composerNode.getAttribute("data-acp-layout"), "classic");
   assert.equal(JSON.stringify(env.picker.getSelection("task-1")), beforeSelection);
 
-  env.composerNode.querySelector('[data-acp-layout-switch="to-ledger"]').click();
+  env.picker.setCouncilLayout("ledger", { ownerNode: env.composerNode });
   assert.equal(env.composerNode.getAttribute("data-acp-layout"), "ledger");
   assert.equal(JSON.stringify(env.picker.getSelection("task-1")), beforeSelection);
   const fastInLedger = env.composerNode.querySelector('[data-acp-focus="codex-acp:fast-mode"]');
@@ -750,8 +746,10 @@ test("ACP-off preview omits New and Back to classic in both Classic and New layo
 
     assert.equal(env.composerNode.querySelector('[data-acp-layout-switch="to-ledger"]'), null, `${initialHostLayout} ACP-off must omit to-ledger`);
     assert.equal(env.composerNode.querySelector('[data-acp-layout-switch="to-classic"]'), null, `${initialHostLayout} ACP-off must omit to-classic`);
-    assert.ok(env.composerNode.querySelector("[data-acp-startup-switch]"), "startup toggle remains reachable");
-    assert.ok(env.composerNode.querySelector("[data-acp-global-switch]"), "app-wide toggle remains reachable");
+    assert.ok(env.composerNode.querySelector("[data-acp-startup-switch]"), "the per-chat startup toggle remains reachable");
+    // The app-wide choice moved to the application settings.
+    assert.equal(env.composerNode.querySelector("[data-acp-global-switch]"), null,
+      "the picker exposes no app-wide toggle");
   }
 });
 
@@ -773,11 +771,11 @@ test("Classic Next Send keeps role controls with the status while reloading the 
   assert.equal(load().disabled, false);
 });
 
-test("a first Send draft shows Check eligibility before project council discovery finishes", async () => {
+test("a first Send draft shows an enabled Check eligibility without waiting for project council discovery", async () => {
   for (const initialHostLayout of ["classic", "ledger"]) {
     let resolvePresence;
     const pendingPresence = new Promise(resolve => { resolvePresence = resolve; });
-    let presenceRequests = 0;
+    const presenceRequests = [];
     const agent = {
       ...buildRichAgents()[0],
       eligible: false,
@@ -787,7 +785,7 @@ test("a first Send draft shows Check eligibility before project council discover
     const env = mountEnvironment({
       taskId: null, acpEnabled: false, acpAppWideEnabled: false,
       initialHostLayout, initialHostLayoutSource: "file", agents: [agent],
-      projectCouncilPresence: () => { presenceRequests += 1; return pendingPresence; },
+      projectCouncilPresence: request => { presenceRequests.push(request); return pendingPresence; },
     });
     await flushMicrotasks();
     env.composerNode.querySelector("[data-acp-startup-switch]").click();
@@ -798,20 +796,58 @@ test("a first Send draft shows Check eligibility before project council discover
 
     const check = () => env.composerNode.querySelector('[data-acp-agent-action="check-eligibility"]');
     assert.ok(check(), "the existing action is visible before the project lookup settles");
-    assert.equal(check().disabled, true);
+    // A known project runs the check on demand; it needs no council discovery.
+    assert.equal(check().disabled, false, "the project check does not wait for council discovery");
     assert.match(check().textContent, /Check eligibility/);
-    assert.match(env.composerNode.textContent, /Preparing eligibility check/);
-    assert.equal(presenceRequests, 1, "enabling the draft starts one project lookup");
+    assert.doesNotMatch(env.composerNode.textContent, /Preparing eligibility check/);
+    // Enabling the draft asks about the project once for council discovery and
+    // once for its branch; both go to the same project and neither reads files.
+    assert.equal(presenceRequests.length, 2, "enabling the draft starts one council lookup and one branch lookup");
+    assert.equal(new Set(presenceRequests.map(request => request.projectRoot)).size, 1);
+    assert.ok(presenceRequests.every(request => !request.checkFiles));
     check().click();
     await flushMicrotasks();
-    assert.deepEqual(env.calls.retryAgent, []);
+    assert.deepEqual(env.calls.retryAgent.map(request => request.kind), [agent.kind],
+      "the check runs while council discovery is still pending");
 
     resolvePresence({ present: true });
     await flushMicrotasks();
     assert.equal(check().disabled, false);
     check().click();
     await flushMicrotasks();
-    assert.deepEqual(env.calls.retryAgent.map(request => request.kind), [agent.kind]);
+    assert.deepEqual(env.calls.retryAgent.map(request => request.kind), [agent.kind, agent.kind]);
+  }
+});
+
+test("a first Send draft keeps Check eligibility disabled while the check cannot run yet", async () => {
+  for (const initialHostLayout of ["classic", "ledger"]) {
+    const agent = {
+      ...buildRichAgents()[0],
+      eligible: false,
+      status: "project-check-required",
+      reason: "Choose Check eligibility to verify this agent.",
+    };
+    const env = mountEnvironment({
+      taskId: null, acpEnabled: false, acpAppWideEnabled: false,
+      initialHostLayout, initialHostLayoutSource: "file", agents: [agent],
+    });
+    // Without a host check the action can only wait for eligibility to be prepared.
+    delete env.bridge.retryAgent;
+    await flushMicrotasks();
+    env.composerNode.querySelector("[data-acp-startup-switch]").click();
+    await flushMicrotasks();
+    const open = env.composerNode.querySelector("[data-acp-open-panel]") ||
+      env.composerNode.querySelector('[data-acp-ledger-toggle="expand"]');
+    open.click();
+    await flushMicrotasks();
+    const check = () => env.composerNode.querySelector('[data-acp-agent-action="check-eligibility"]');
+    assert.ok(check(), "the action is visible while eligibility is prepared");
+    assert.equal(check().disabled, true);
+    assert.match(check().textContent, /Check eligibility/);
+    assert.match(env.composerNode.textContent, /Preparing eligibility check/);
+    check().click();
+    await flushMicrotasks();
+    assert.deepEqual(env.calls.retryAgent, []);
   }
 });
 
@@ -832,7 +868,9 @@ test("a prepared first Send draft can turn ACP off without writing a host settin
     const availability = env.composerNode.querySelector('[data-acp-access-group="availability"]');
     const actions = availability.querySelector("[data-acp-startup-actions]");
     assert.ok(actions && startup().parentNode === actions);
-    assert.ok(actions.querySelector("[data-acp-global-switch]"));
+    // The app-wide choice moved to the application settings.
+    assert.equal(actions.querySelector("[data-acp-global-switch]"), null,
+      "the availability row exposes no app-wide switch");
     startup().click();
     assert.equal(startup().textContent, "Set up ACP for first Send");
     assert.equal(env.calls.startup.length, 1);
@@ -1010,11 +1048,11 @@ test("ACP off shows one How it works trigger with both help texts and two reacha
     assert.match(tooltip.textContent, /Turning this on makes ACP available by default/,
       "the app-wide text is folded into the same outer tooltip");
     const setup = off.querySelector("[data-acp-startup-switch]");
-    const global = off.querySelector("[data-acp-global-switch]");
-    assert.ok(setup && global, "both setup controls render");
+    assert.ok(setup, "the per-chat setup control renders");
     assert.equal(setup.disabled, false, "the setup control stays reachable");
-    assert.equal(global.disabled, false, "the app-wide switch stays reachable");
-    assert.equal(global.getAttribute("aria-checked"), "false");
+    // The app-wide choice moved to the application settings.
+    assert.equal(off.querySelector("[data-acp-global-switch]"), null,
+      "the ACP-off surface exposes no app-wide switch");
   }
 });
 
@@ -1038,8 +1076,9 @@ test("New layout keeps New and Back out of the collapsed preview and exposes the
     assert.equal(node.querySelector("[data-acp-ledger-collapsed-bar]"), null, "expansion replaces the preview");
     const head = node.querySelector("[data-acp-ledger-head]");
     assert.ok(head, "the expanded head renders");
-    assert.ok(head.querySelector('[data-acp-layout-switch="to-classic"]'),
-      "expanded head offers the path back to classic");
+    // The layout choice moved to the application settings.
+    assert.equal(head.querySelector("[data-acp-layout-switch]"), null,
+      "the expanded head offers no path back to classic");
   }
 });
 
@@ -1188,7 +1227,7 @@ test("Six UI polish fixes: choice/roster dotted dividers, badge states, Current 
   await flushMicrotasks();
 
   const css = env.composerNode.querySelector("style").textContent;
-  assert.match(css, /\[data-acp-choice-access-workspace\]\) > :is\(span,\[data-acp-choice-heading\]\) \+ span\{[^}]*border-top:1px dotted/);
+  assert.match(css, /\[data-acp-choice-access-workspace\]\) > :is\(span,\[data-acp-choice-heading\]\) \+ span:where\(:not\(\[data-acp-choice-twin\]\)\)\{[^}]*border-top:1px dotted/);
   assert.match(css, /\[data-acp-choice-card\]\[data-acp-expanded=true\] \[data-acp-model-choice-body\]\{[^}]*border-top:1px dotted/);
   assert.match(css, /\[data-acp-member-role\] ol > \[data-acp-model-chip\] \+ \[data-acp-model-chip\]\{[^}]*border-top:1px dotted/);
   assert.match(css, /\[data-acp-ledger-section\] button\[data-acp-member-info\]\{[^}]*width:20px;min-width:20px;height:20px;min-height:20px/);
@@ -1241,7 +1280,11 @@ test("Six UI polish fixes: choice/roster dotted dividers, badge states, Current 
   assert.equal(rolesChip?.textContent, "0 enabled");
   assert.equal(rolesChip?.getAttribute("data-acp-chip-state"), "inactive");
 
-  env.composerNode.querySelector('[data-acp-layout-switch="to-classic"]').click();
+  // The layout choice moved to the application settings, so the picker offers
+  // no layout switch. The surface still follows the stored choice.
+  assert.equal(env.composerNode.querySelector("[data-acp-layout-switch]"), null,
+    "the picker exposes no layout switch");
+  env.picker.setCouncilLayout("classic", { ownerNode: env.composerNode });
   await flushMicrotasks();
   assert.equal(env.composerNode.querySelector("[data-acp-agents-roster-count]")?.getAttribute("data-acp-count-state"), "inactive");
 });

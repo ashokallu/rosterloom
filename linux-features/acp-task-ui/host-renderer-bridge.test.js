@@ -112,14 +112,16 @@ test("projectless Check eligibility routes one agent and preserves the blocked r
   assert.equal(bridge.eligibleAgents.length, 0);
 });
 
-function installBridge(post, setInterval = () => ({ unref() {} })) {
+function installBridge(post, setInterval = () => ({ unref() {} }), options = {}) {
   const source = rendererBridgeSource({
     requestAsset: "request-fixture.js",
     requestExportName: "createHostRequest",
     requestModuleId: "request-fixture-module",
     requestChunkId: 0,
     requireName: "__fixtureRequire",
-    initialEnabledForTests: true,
+    // A fixture can start with ACP off, so a setting that must answer while
+    // ACP is off is exercised on the real allowlist.
+    initialEnabledForTests: options.acpEnabled !== false,
   });
   assert.doesNotThrow(() => new vm.Script(source), "the generated bridge parses");
   const calls = [], requestOptions = [];
@@ -1069,6 +1071,43 @@ test("council layout preference reads and writes even while ACP is off", async (
     [ROUTES.readAcpCouncilLayout, ROUTES.writeAcpCouncilLayout]
   );
 });
+test("the app-wide Council mode reads and writes while ACP is off and needs an explicit enforce confirmation", async () => {
+  const { bridge, calls } = installBridge((route, params) => {
+    if (route === ROUTES.readCouncilProductionMode)
+      return { ok: true, json: { mode: "off", status: "off", version: 1, protocolPinned: false } };
+    if (route === ROUTES.setCouncilProductionMode)
+      return { ok: true, json: { mode: params.mode, status: params.mode, previous: "off",
+        changed: params.mode !== "off", version: 1, protocolPinned: false } };
+    return { ok: false, error: "ACP is off" };
+  }, { acpEnabled: false });
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const initial = await bridge.readCouncilProductionMode();
+  assert.deepEqual(plain(initial), { mode: "off", status: "off", version: 1, protocolPinned: false });
+
+  // A mode the owner does not have never leaves the renderer.
+  const unknown = await bridge.setCouncilProductionMode({ mode: "strict" });
+  assert.match(unknown.error, /off, observe or enforce/);
+
+  const saved = await bridge.setCouncilProductionMode({ mode: "observe" });
+  assert.deepEqual(plain(saved), { mode: "observe", status: "observe", changed: true, previous: "off",
+    version: 1, protocolPinned: false });
+  const savedCall = calls.find((entry) => entry.route === ROUTES.setCouncilProductionMode);
+  assert.equal(savedCall.params.mode, "observe");
+  assert.equal(savedCall.params.confirmEnforce, false);
+
+  // Enforce carries the explicit confirmation beside the mode.
+  const enforced = await bridge.setCouncilProductionMode({ mode: "enforce", confirmEnforce: true });
+  assert.equal(enforced.mode, "enforce");
+  const enforceCall = calls.filter((entry) => entry.route === ROUTES.setCouncilProductionMode).pop();
+  assert.equal(enforceCall.params.confirmEnforce, true);
+  assert.equal(enforceCall.params.mode, "enforce");
+});
+
+test("the renderer bridge refuses a Council mode the host did not confirm", async () => {
+  const { bridge } = installBridge(() => ({ ok: true, json: { mode: "strict" } }), { acpEnabled: false });
+  const refused = await bridge.readCouncilProductionMode();
+  assert.match(refused.error, /did not confirm the Council mode/);
+});
 
 test("renderer interrupt requires the exact child and confirmed retained session", async () => {
   const { bridge } = installBridge((_route, params) => response(params));
@@ -1514,4 +1553,83 @@ test("expired Claude limited discovery bypasses the automatic model quiet window
   assert.equal((await bridge.refreshAgentModels({ kind, automatic: true })).refreshed, true);
   assert.equal((await bridge.refreshAgentModels({ kind, automatic: true })).cached, true);
   assert.equal(refreshes, 1);
+});
+
+test("the General settings surface reads the app-wide ACP state in one answer", async () => {
+  const { bridge, calls } = installBridge((route) => {
+    if (route === ROUTES.acpStartupStatus)
+      return { ok: true, json: { enabled: true, defaultEnabled: true, revision: 7, chats: {} } };
+    return { ok: false, error: "ACP is off" };
+  }, undefined, { acpEnabled: false });
+  const state = await bridge.readAcpAppWideState();
+  assert.equal(state.enabled, true);
+  assert.equal(state.defaultEnabled, true);
+  assert.equal(state.revision, 7);
+  const call = calls.find((entry) => entry.route === ROUTES.acpStartupStatus);
+  assert.ok(call, "the app-wide read uses the host startup status");
+  assert.equal(call.params.conversationId, undefined, "the app-wide read has no chat scope");
+});
+
+test("the app-wide ACP read refuses a reply the host did not confirm", async () => {
+  const { bridge } = installBridge(() => ({ ok: true, json: { enabled: "yes" } }), undefined, { acpEnabled: false });
+  const refused = await bridge.readAcpAppWideState();
+  assert.match(refused.error, /did not confirm the app-wide ACP state/);
+});
+
+test("the app-wide ACP write carries no chat scope and keeps the startup order", async () => {
+  const { bridge, calls } = installBridge((route, params) => {
+    if (route === ROUTES.setAcpStartupEnabled)
+      return { ok: true, json: { enabled: params.enabled, defaultEnabled: params.enabled, revision: 3, chats: {} } };
+    return { ok: false, error: "ACP is off" };
+  }, undefined, { acpEnabled: false });
+  const result = await bridge.setAcpEnabled({ enabled: true });
+  assert.equal(result.enabled, true);
+  const call = calls.find((entry) => entry.route === ROUTES.setAcpStartupEnabled);
+  assert.ok(call, "the app-wide write uses the host startup switch");
+  assert.equal(call.params.conversationId, undefined, "the app-wide write has no chat scope");
+  assert.equal(call.params.draftOnly, undefined, "the app-wide write is not a draft warm");
+  // A caller that names no priority and no project keeps the host values.
+  assert.equal(call.params.priorityKinds, undefined, "the startup order is not sent when it is not named");
+  assert.equal(call.params.projectRoot, undefined, "the project root is not sent when it is not named");
+  // A caller that names them still delivers them.
+  await bridge.setAcpEnabled({ enabled: true, priorityKinds: ["muse"], projectRoot: "/fixture/project" });
+  const named = calls.filter((entry) => entry.route === ROUTES.setAcpStartupEnabled).pop();
+  assert.deepEqual(named.params.priorityKinds, ["muse"], "a named startup order is delivered");
+  assert.equal(named.params.projectRoot, "/fixture/project", "a named project root is delivered");
+});
+
+test("every app-wide setting reaches its own host route without a chat scope", async () => {
+  const { bridge, calls } = installBridge((route, params) => {
+    if (route === ROUTES.acpStartupStatus)
+      return { ok: true, json: { enabled: true, defaultEnabled: true, revision: 2, chats: {} } };
+    if (route === ROUTES.setAcpStartupEnabled)
+      return { ok: true, json: { enabled: params.enabled, defaultEnabled: params.enabled, revision: 3, chats: {} } };
+    if (route === ROUTES.readAcpCouncilLayout)
+      return { ok: true, json: { layout: "classic", source: "default" } };
+    if (route === ROUTES.writeAcpCouncilLayout)
+      return { ok: true, json: { layout: params.layout, source: "file", persisted: true } };
+    if (route === ROUTES.readCouncilProductionMode)
+      return { ok: true, json: { mode: "observe", status: "observe", version: 1, protocolPinned: false } };
+    if (route === ROUTES.setCouncilProductionMode)
+      return { ok: true, json: { mode: params.mode, status: params.mode, changed: true, previous: "observe",
+        version: 1, protocolPinned: false } };
+    return { ok: false, error: "ACP is off" };
+  }, undefined, { acpEnabled: false });
+
+  await bridge.readAcpAppWideState();
+  await bridge.setAcpEnabled({ enabled: false });
+  await bridge.readAcpCouncilLayout();
+  await bridge.writeAcpCouncilLayout({ layout: "ledger" });
+  await bridge.readCouncilProductionMode();
+  await bridge.setCouncilProductionMode({ mode: "enforce", confirmEnforce: true });
+
+  const seen = calls.map((entry) => entry.route);
+  for (const route of [ROUTES.acpStartupStatus, ROUTES.setAcpStartupEnabled, ROUTES.readAcpCouncilLayout,
+    ROUTES.writeAcpCouncilLayout, ROUTES.readCouncilProductionMode, ROUTES.setCouncilProductionMode])
+    assert.ok(seen.includes(route), `${route} was reached`);
+  for (const entry of calls) {
+    if (entry.route !== ROUTES.setAcpStartupEnabled && entry.route !== ROUTES.writeAcpCouncilLayout &&
+        entry.route !== ROUTES.setCouncilProductionMode) continue;
+    assert.equal(entry.params.conversationId, undefined, "no app-wide setting carries a chat scope");
+  }
 });

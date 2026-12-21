@@ -1,6 +1,13 @@
 // Full result custody is distinct from a bounded projection and from delivery.
 import { sha256 } from './host-release-contracts.mjs';
 const INLINE_BYTES=6000,MAX_BYTES=16*1024*1024;
+export function isPreWritePromptRefusal(result) {
+  const terminal = result?.terminalSummary;
+  return result?.turnComplete === false && result.sessionClosed === false && result.sessionRetained === true &&
+    terminal?.outcome === "BLOCKED" && terminal.completeness === "COMPLETE" &&
+    terminal.reason === "PROMPT_PRE_WRITE_REFUSED" && terminal.failure?.code === "PROMPT_PRE_WRITE_REFUSED";
+}
+
 export function pageText(text,pageUnits=16000) {
   if(typeof text!=='string'||!Number.isSafeInteger(pageUnits)||pageUnits<1)throw new TypeError('text and a positive UTF-16 page bound required');
   const pages=[];let offset=0;

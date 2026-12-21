@@ -2,7 +2,9 @@
 // contact boundary; this module keeps the state of that send and asks host-council-admission.
 //
 // The service does not import this file. An isolated test builds the object and passes it to
-// the host factory as `councilRoutes`. Production passes nothing, so every step is skipped.
+// the host factory as `councilRoutes`. Production builds it through
+// host-council-production-routes.mjs, which follows the owner's private mode: off skips every
+// step, observe records the answers, and enforce lets them hold the send.
 //
 // Steps return null to continue, or a service failure: { ok: false, error, code, delivery, council }.
 //
@@ -33,6 +35,8 @@ const FACT_KEYS = ["candidate", "inspection", "observedEffects", "priorTriggers"
 const OPERATION_KEYS = ["output", "destination", "purpose", "performs", "judge", "consequence", "stableRead"];
 const ACTIONS = ["openTask", "readTask", "observeCandidate", "transition", "prepareDecision", "recordPosting", "redeemDecision", "withdrawDecision",
   "applyDecision", "reportCost", "expose"];
+// Observation only: how many attempts of unknown delivery are still asked about.
+const UNRESOLVED_LIMIT = 256;
 const PURPOSE = { EP04: "follow_up", EP06: "follow_up", EP07: "follow_up", EP08: "automatic", EP09: "compaction", EP10: "repair", EP11: "replacement", EP16: "qualification", STEER: "steer" };
 
 /** Effects this host does not mediate. They stay unqualified in every mode. */
@@ -87,8 +91,19 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     if (!effectivePolicy) return mergePolicySnapshotIntoBase(base, null, { providerError: true });
     return mergePolicySnapshotIntoBase(base, effectivePolicy);
   };
-  const { mode, capability } = createPolicySnapshot({ activation }), active = mode !== "off";
-  const p4 = active && phase4?.active === true ? phase4 : null;
+  // The mode is the owner's live choice. A production activation answers with the mode
+  // in force right now, so the owner can fall back to observe or off without a
+  // restart, and every decision below is taken under the mode of its own turn.
+  const modeOf = () => {
+    const value = activation?.mode;
+    return value === "enforce" ? "enforce" : value === "observe" ? "observe" : "off";
+  };
+  const activeOf = () => modeOf() !== "off";
+  // The mode a turn was decided under. It never changes while that turn runs.
+  const modeOfTurn = turn => (turn?.mode === "enforce" || turn?.mode === "observe" ? turn.mode : modeOf());
+  const capabilityVersion = createPolicySnapshot({ activation }).capability.version;
+  let p4 = activeOf() && phase4?.active === true ? phase4 : null;
+  const syncMode = () => { p4 = activeOf() && phase4?.active === true ? phase4 : null; };
   const admission = createHostAdmission({ store, onObservation, ...(evaluate ? { evaluate } : {}) });
   const revisions = new WeakMap(), unresolved = new Map(), pendingPhase4 = new Set(), nestedCompactParents = new WeakMap();
   const trackPhase4 = promise => {
@@ -136,7 +151,9 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
   function unresolvedFor(turn) {
     const ids = [...unresolved].filter(([id, actor]) => actor === turn.actor && id !== turn.reservation?.attemptId).map(([id]) => id);
     if (!ids.length) return [];
-    const states = new Map(store.snapshot().records.flatMap(record => array(record.attempts)).map(({ id, state }) => [id, state]));
+    // A store that answers for one attempt spares a copy of every record.
+    const states = typeof store.stateOf === "function" ? new Map(ids.map(id => [id, store.stateOf(id)]))
+      : new Map(store.snapshot().records.flatMap(record => array(record.attempts)).map(({ id, state }) => [id, state]));
     for (const id of ids) if (states.get(id) === "settled") unresolved.delete(id);
     return ids.filter(id => unresolved.has(id)).map(id => ({ id, state: "uncertain" }));
   }
@@ -172,8 +189,14 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
 
     // Only the child's own checkout is proven here. Current-branch claims need the hook.
     const ownCheckout = isolated && (turn.child === null || turn.child.worktree?.lifecycleState === "active");
+    const ownGeneration = ownCheckout ? digest(JSON.stringify([target, turn.child?.worktree?.path ?? turn.child?.worktree?.worktreePath ?? null,
+      turn.child?.worktree?.branch ?? turn.child?.worktree?.branchName ?? null,
+      turn.child?.worktree?.headCommit ?? turn.child?.worktree?.head ?? null,
+      turn.child?.worktree?.baseCommit ?? null, turn.child?.worktree?.lifecycleState ?? null,
+      revisionOf(state.authority.source)])) : null;
+    if (ownCheckout && turn.ownGeneration === undefined) turn.ownGeneration = ownGeneration;
     const custody = told.custody ?? (!writes ? { claims: [], dirty: [] } : ownCheckout
-      ? { claims: [{ resource: target, holder: actor, state: "held", generation: 1, currentGeneration: 1 }], dirty: [] } : undefined);
+      ? { claims: [{ resource: target, holder: actor, state: "held", generation: turn.ownGeneration, currentGeneration: ownGeneration }], dirty: [] } : undefined);
 
     return captureFacts({ route: turn.route, policy, now: now(),
       request: { intent: turn.intent, message: digest(request.message === turn.sent ? turn.asked : request.message ?? ""), purpose: turn.purpose, existingChild: turn.child !== null, claimedRole: request.councilAssignment?.role,
@@ -197,13 +220,25 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
         attempt: { id: `${turn.intent}/${randomUUID()}`, lineage: told.lineage ?? turn.actor, seat: told.seat, maxSpend: told.maxSpend, parent: turn.parent } } };
   }
 
+  // Reports one decision as it was made, before the route acts on it. The hook gets copies, so it
+  // cannot change the answer, and nothing it throws or rejects with reaches the route.
+  // `site` tells apart the checks that share a stage.
+  function decided(turn, request, stage, facts, answer, site = stage) {
+    if (typeof hooks.decided !== "function") return;
+    try {
+      const reported = hooks.decided({ request, view: viewOf(turn, request), facts: Object.freeze({ ...facts }),
+        answer: Object.freeze({ ...answer }), route: turn.route, stage, site });
+      if (typeof reported?.then === "function") reported.then(undefined, () => {});
+    } catch { /* capturing never affects the route */ }
+  }
+
   async function open(request, route) {
     const outer = request[TURN], childId = request.childId ?? request.resumeChildId ?? null;
     const child = childId === null ? null : await host.child(childId), rows = array(child?.councilAssignments);
     request[INTENT] ??= request.intentId ?? randomUUID();
     const intent = route === "EP10" ? `${request[INTENT]}/repair` : request[INTENT];
     const parent = route === "EP10" ? outer : route === "EP09" ? request.resumeCompactSource?.[TURN] : null;
-    const turn = { route, intent, child, purpose: PURPOSE[route] ?? "launch", actor: childId ?? `new/${intent}`, mode,
+    const turn = { route, intent, child, purpose: PURPOSE[route] ?? "launch", actor: childId ?? `new/${intent}`, mode: modeOf(),
       role: (rows.findLast(row => row.current === true) ?? rows.at(-1))?.role ?? request.transfer?.role ?? request.councilAssignment?.role ?? "neutral",
       parent: parent?.reservation?.attemptId ?? null, quiet: compacts(request) || request.resumeWithoutPrompt === true,
       asked: request.message ?? "", sent: null, sessionStep: request.childId === null && route !== "EP10", admission: null, reservation: null };
@@ -224,7 +259,7 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     const refused = answer.result === "refuse", reason = answer.primaryCode ?? answer.reasons?.[0] ?? "not_evaluable";
     turn.refusal = { ok: false, error: `Council admission ${refused ? "refused" : "held"} this request (${reason}). The message was not sent.`,
       code: refused ? "council_admission_refused" : "council_admission_held", delivery: "not-dispatched",
-      council: { route: turn.route, boundary: answer.boundary ?? turn.boundary ?? null, mode, result: refused ? "refuse" : "hold", primaryCode: answer.primaryCode ?? null,
+      council: { route: turn.route, boundary: answer.boundary ?? turn.boundary ?? null, mode: modeOfTurn(turn), result: refused ? "refuse" : "hold", primaryCode: answer.primaryCode ?? null,
         codes: answer.codes ?? [], reasons: answer.reasons ?? [], basis: answer.basis ?? null, releasePath: answer.releasePath ?? null,
         unaffectedWork: answer.unaffectedWork ?? null, alternative: answer.alternative ?? null, missingVersion: answer.missingVersion ?? null } };
     return turn.refusal;
@@ -232,8 +267,14 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
 
   // `observe` must never fail a send. `enforce` holds when a check cannot finish.
   function guarded(request, work) {
-    if (!active) return null;
-    const failed = () => mode === "enforce" ? refuse(request[TURN] ?? { route: routeOf(request) }, hold("council_check_failed")) : null;
+    syncMode();
+    if (!activeOf()) return null;
+    const failed = () => {
+      // Observing routes answer null for a fault too, so the host is told separately.
+      try { hooks.fault?.(request); } catch { /* reporting a fault changes nothing */ }
+      const turn = request[TURN];
+      return modeOfTurn(turn) === "enforce" ? refuse(turn ?? { route: routeOf(request) }, hold("council_check_failed")) : null;
+    };
     try {
       const value = work(request[TURN]);
       return value instanceof Promise ? value.catch(failed) : value;
@@ -242,7 +283,7 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
   // A step after reservation. A path that skipped admission cannot contact anyone in `enforce`.
   const step = (request, work) => guarded(request, turn => {
     if (turn?.mode === "off") return null;
-    if (!turn?.reservation) return mode === "enforce" ? refuse(turn ?? { route: routeOf(request) }, hold("not_admitted")) : null;
+    if (!turn?.reservation) return modeOfTurn(turn) === "enforce" ? refuse(turn ?? { route: routeOf(request) }, hold("not_admitted")) : null;
     return work(turn);
   });
 
@@ -255,12 +296,14 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     turn.closed = true;
     turn.outcome = admission.stop(turn.reservation, { ...(proof ? { contact: "none", evidenceRef: proof } : {}), workspace: workspaceOf(turn, request) });
     if ([turn.outcome.contact, turn.outcome.prompt].includes("unknown")) unresolved.set(turn.reservation.attemptId, turn.actor);
+    // Enforcing routes keep every hold. Observing ones must stay bounded in a long-running host.
+    if (modeOfTurn(turn) === "observe" && unresolved.size > UNRESOLVED_LIMIT) unresolved.delete(unresolved.keys().next().value);
   }
 
   function complete(turn, request, summary) {
     const view = viewOf(turn, request);
     let told = {};
-    try { told = object(hooks.result?.(view, summary)); } catch { /* unknown spend stays uncertain */ }
+    try { told = object(hooks.result?.(view, summary, request)); } catch { /* unknown spend stays uncertain */ }
     admission.recordAttemptEvent(turn.reservation, { type: "prompt_confirmed" });
     admission.recordAttemptEvent(turn.reservation, { type: "completed", spend: told.spend, judgment: told.judgment });
     turn.closed = true;
@@ -268,24 +311,24 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     // The result is preserved whatever the observer does. A failed observer leaves it labelled held.
     const failed = () => ({ state: "held", codes: ["council_submission_unavailable"], notices: [], candidate: null });
     try {
-      turn.submission = Promise.resolve(hooks.observed({ view, attemptId: turn.reservation.attemptId, summary, snapshot: turn.snapshot,
+      turn.submission = Promise.resolve(hooks.observed({ view, request, attemptId: turn.reservation.attemptId, summary, snapshot: turn.snapshot,
         evaluate: evaluateHostBoundary })).catch(failed);
     } catch { turn.submission = Promise.resolve(failed()); }
   }
 
   const unsupported = action => ({ ok: false, code: "council_boundary_unsupported", boundary: action, error: `This host has no Council mechanism for ${action}.` });
   const controls = Object.freeze({
-    status: () => ({ active, mode, capability: capability.version, isolated: true, unmediated: UNMEDIATED,
+    status: () => ({ active: activeOf(), mode: modeOf(), capability: capabilityVersion, isolated: true, unmediated: UNMEDIATED,
       unsupported: ACTIONS.filter(action => typeof hooks[action] !== "function") }),
     /** Isolated B07 test consumer. Agent tool writes do not pass through it. */
-    commitMutation: request => active ? admission.commitMutation(request) : unsupported("commitMutation"),
+    commitMutation: request => activeOf() ? admission.commitMutation(request) : unsupported("commitMutation"),
     /** Evaluates a queue again whose head Council held. The claim still decides. */
     retryQueue: async childId => {
-      if (!active || typeof host?.retryQueue !== "function") return unsupported("retryQueue");
+      if (!activeOf() || typeof host?.retryQueue !== "function") return unsupported("retryQueue");
       host.retryQueue(childId);
       return { ok: true };
     },
-    ...Object.fromEntries(ACTIONS.map(action => [action, async params => active && typeof hooks[action] === "function"
+    ...Object.fromEntries(ACTIONS.map(action => [action, async params => activeOf() && typeof hooks[action] === "function"
       ? hooks[action](params, { evaluate: evaluateHostBoundary, policy: snapshot(params) }) : unsupported(action)])),
   });
 
@@ -363,7 +406,7 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
 
     /** Records parent request for nested compaction (EP09) so prepareContact borrows its claim and capacity. */
     nestedCompaction(request, parentRequest) {
-      if (active && isObject(request) && isObject(parentRequest)) {
+      if (activeOf() && isObject(request) && isObject(parentRequest)) {
         nestedCompactParents.set(request, parentRequest);
       }
       return null;
@@ -373,7 +416,8 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     connect(reader) {
       if (host !== null) throw new TypeError("Council routes serve one host");
       host = reader;
-      if (active) {
+      syncMode();
+      if (activeOf()) {
         admission.recover();
         if (p4) trackPhase4(p4.recover());
       }
@@ -386,9 +430,10 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     admit: (request, route = routeOf(request)) => guarded(request, async held => {
       if (held?.route === route && held.admission && !held.reservation) {
         await refresh(held, request);
-        if (mode === "observe" || admission.recheck({ admission: held.admission, facts: capture(held, request) }).status === "current") return null;
+        if (modeOf() === "observe" || admission.recheck({ admission: held.admission, facts: capture(held, request) }).status === "current") return null;
       }
-      const turn = await open(request, route), answer = admission.admit({ facts: capture(turn, request), ...lifecycleOf(turn, request) });
+      const turn = await open(request, route), facts = capture(turn, request), answer = admission.admit({ facts, ...lifecycleOf(turn, request) });
+      decided(turn, request, "admission", facts, answer);
       request[TURN] = Object.assign(turn, { mode: answer.mode, boundary: answer.boundary, admission: answer.admission });
       return refuse(turn, answer);
     }),
@@ -396,14 +441,18 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     /** T6: evaluates and reserves nothing. */
     check: (request, route) => guarded(request, async () => {
       const turn = await open(request, route);
-      return refuse(turn, admission.preview({ facts: capture(turn, request), ...lifecycleOf(turn, request) }));
+      const facts = capture(turn, request), answer = admission.preview({ facts, ...lifecycleOf(turn, request) });
+      decided(turn, request, "transfer_check", facts, answer);
+      return refuse(turn, answer);
     }),
 
     /** T5: a fresh evaluation of a queued item. Stored answers are dropped. */
     claim: request => guarded(request, async () => {
       const turn = await open(request, "EP07");
       request[TURN] = undefined;
-      return refuse(turn, admission.preview({ facts: capture(turn, request), ...lifecycleOf(turn, request) }));
+      const facts = capture(turn, request), answer = admission.preview({ facts, ...lifecycleOf(turn, request) });
+      decided(turn, request, "queue_claim", facts, answer);
+      return refuse(turn, answer);
     }),
 
     /**
@@ -424,7 +473,7 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     prepareWorkspace: request => guarded(request, async turn => {
       if (turn?.mode === "off" || !p4) return null;
       if (!turn?.admission && !turn?.reservation) {
-        return mode === "enforce" ? refuse(turn ?? { route: routeOf(request) }, hold("not_admitted")) : null;
+        return modeOfTurn(turn) === "enforce" ? refuse(turn ?? { route: routeOf(request) }, hold("not_admitted")) : null;
       }
       if (turn.admission) {
         await refresh(turn, request);
@@ -492,7 +541,7 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     /** T2w, immediately before a checkout is created or reused (synchronous, no await). */
     assertWorkspace: request => guarded(request, turn => {
       if (turn?.mode === "off") return null;
-      if (!turn?.admission) return mode === "enforce" ? refuse(turn ?? { route: routeOf(request) }, hold("not_admitted")) : null;
+      if (!turn?.admission) return modeOfTurn(turn) === "enforce" ? refuse(turn ?? { route: routeOf(request) }, hold("not_admitted")) : null;
       const refusal = refuse(turn, admission.recheck({ admission: turn.admission, facts: capture(turn, request) }));
       if (refusal !== null) {
         if (p4 && turn.phase4 && !turn.phase4.c2Committed) {
@@ -510,7 +559,7 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
       }
       if (p4) {
         if (!turn.phase4) {
-          return mode === "enforce" ? phase4Refuse(turn, { code: "G04.a:uncertain", reason: "workspace-c1-missing" }) : null;
+          return modeOfTurn(turn) === "enforce" ? phase4Refuse(turn, { code: "G04.a:uncertain", reason: "workspace-c1-missing" }) : null;
         }
         const p4Fail = p4.assertWorkspaceSync(turn.phase4);
         if (p4Fail) {
@@ -533,13 +582,15 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     /** T3, first half: reserve (C2 when C1 ran at T2w, or C1+C2 otherwise) and commit the marker. */
     prepareContact: request => guarded(request, async turn => {
       if (turn?.mode === "off" || turn?.reservation) return null;
-      if (!turn) return mode === "enforce" ? refuse({ route: routeOf(request) }, hold("not_admitted")) : null;
+      if (!turn) return modeOfTurn(null) === "enforce" ? refuse({ route: routeOf(request) }, hold("not_admitted")) : null;
       if (p4 && turn.phase4FallbackPromise) {
         await turn.phase4FallbackPromise;
         turn.phase4FallbackPromise = null;
       }
       await refresh(turn, request);
-      const answer = admission.admitAndReserve({ capture: () => capture(turn, request), admission: turn.admission, ...lifecycleOf(turn, request) });
+      let facts;
+      const answer = admission.admitAndReserve({ capture: () => (facts = capture(turn, request)), admission: turn.admission, ...lifecycleOf(turn, request) });
+      decided(turn, request, "contact", facts, answer, "reservation");
       turn.admission = null;
       turn.reservation = answer.reservation ?? null;
       if (!turn.reservation) {
@@ -664,7 +715,9 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
     /** T3, second half. Call the adapter next, with no await between. */
     assertContact: (request, { configures = false } = {}) => step(request, turn => {
       turn.configures = configures;
-      const refusal = refuse(turn, admission.checkBeforeContact({ reservation: turn.reservation, facts: capture(turn, request) }));
+      const facts = capture(turn, request), answer = admission.checkBeforeContact({ reservation: turn.reservation, facts });
+      decided(turn, request, "contact", facts, answer, "before_contact");
+      const refusal = refuse(turn, answer);
       if (refusal !== null) return refusal;
       if (p4 && turn.phase4) {
         const p4Fail = p4.assertContactSync(turn.phase4);
@@ -720,7 +773,9 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
 
     /** The same checks as T4 without releasing the prompt, while the host can still stop cleanly. */
     previewPrompt: request => step(request, turn => {
-      const refusal = refuse(turn, admission.checkCurrent({ reservation: turn.reservation, facts: capture(turn, request) }));
+      const facts = capture(turn, request), answer = admission.checkCurrent({ reservation: turn.reservation, facts });
+      decided(turn, request, "prompt", facts, answer, "prompt_preview");
+      const refusal = refuse(turn, answer);
       if (refusal !== null) return refusal;
       if (p4 && turn.phase4) {
         const p4Fail = p4.assertPromptSync(turn.phase4);
@@ -731,13 +786,15 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
 
     /** T4, synchronous. */
     assertPrompt: request => step(request, turn => {
-      let refusal = turn.refreshFailed && mode === "enforce" ? refuse(turn, hold("candidate_refresh_failed")) : null;
+      let refusal = turn.refreshFailed && modeOfTurn(turn) === "enforce" ? refuse(turn, hold("candidate_refresh_failed")) : null;
       if (refusal === null && p4 && turn.phase4PromptError) {
         refusal = phase4Refuse(turn, turn.phase4PromptError);
       }
       if (refusal === null) {
         admission.markPromptPossible(turn.reservation);
-        refusal = refuse(turn, admission.checkBeforePrompt({ reservation: turn.reservation, facts: capture(turn, request) }));
+        const facts = capture(turn, request), answer = admission.checkBeforePrompt({ reservation: turn.reservation, facts });
+        decided(turn, request, "prompt", facts, answer, "before_prompt");
+        refusal = refuse(turn, answer);
       }
       if (refusal === null && p4 && turn.phase4) {
         const p4Fail = p4.assertPromptSync(turn.phase4);
@@ -752,12 +809,20 @@ export function createCouncilRoutes({ activation, store, lookup, policyProvider 
       turn.pending = true;
       Promise.resolve(operation).then(result => {
         turn.pending = false;
-        complete(turn, request, { turnComplete: result?.turnComplete === true, outcome: result?.terminalSummary?.outcome ?? null });
+        const delivery = hooks.delivery?.(result);
+        if (delivery === "not_dispatched" || delivery === "uncertain") {
+          // The session itself may already have contacted the provider.
+          close(turn, request, delivery === "not_dispatched" && !turn.sessionStep && !turn.configures
+            ? "prompt_not_dispatched" : null);
+        } else {
+          complete(turn, request, { turnComplete: result?.turnComplete === true, outcome: result?.terminalSummary?.outcome ?? null });
+        }
         releasePhase4OnSettle(turn, request, { ok: result?.ok !== false, noContact: false });
         persistPhase3Snapshot("prompt_settled");
-      }, () => {
+      }, error => {
         turn.pending = false;
-        close(turn, request);
+        close(turn, request, hooks.delivery?.(error, true) === "not_dispatched" &&
+          !turn.sessionStep && !turn.configures ? "prompt_not_dispatched" : null);
         releasePhase4OnSettle(turn, request, { ok: false, noContact: false });
         persistPhase3Snapshot("prompt_rejected");
       }).catch(() => {});

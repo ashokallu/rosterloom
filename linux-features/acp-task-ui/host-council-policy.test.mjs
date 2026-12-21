@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { createPolicySnapshot, digest, isolatedActivation, loadContract, overlayStatus } from "./host-council-policy.mjs";
+import { createGlobalCouncilPolicy, createPolicySnapshot, digest, isolatedActivation, loadContract, loadProductionActivation,
+  mergePolicySnapshotIntoBase, overlayStatus } from "./host-council-policy.mjs";
 
 const clean = { ok: true, trusted: true, overlay: null, acceptance: { known: true, accepted: false } };
 
@@ -65,4 +68,62 @@ test("the digest ignores key order and changes with policy", () => {
   assert.equal(createPolicySnapshot({ lookup: clean }).digest, before);
   assert.notEqual(createPolicySnapshot({ lookup: { ok: false } }).digest, before);
   assert.notEqual(createPolicySnapshot({ lookup: clean, activation: isolatedActivation({ mode: "observe" }) }).digest, before);
+});
+
+async function productionRoot(t, config) {
+  const rootDir = mkdtempSync(join(tmpdir(), "council-policy-"));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  mkdirSync(join(rootDir, "council-production"), { mode: 0o700 });
+  if (config !== null) writeFileSync(join(rootDir, "council-production", "config.json"), config, { mode: 0o600 });
+  return rootDir;
+}
+
+test("the production config asks for one application-wide mode", async t => {
+  for (const [config, status] of [[null, "off"], ['{"version":1,"mode":"off"}', "off"], ['{"version":1,"mode":"observe"}', "observe"],
+    ['{"version":1,"mode":"enforce"}', "enforce"], ['{"version":1,"mode":"observe","boundaries":["B02"]}', "invalid"]]) {
+    const loaded = loadProductionActivation({ rootDir: await productionRoot(t, config) });
+    assert.equal(loaded.status, status, `config ${config}`);
+    assert.equal(createPolicySnapshot({ lookup: clean, activation: loaded.activation }).mode,
+      ["observe", "enforce"].includes(status) ? status : "off");
+  }
+  const rootDir = await productionRoot(t, null);
+  writeFileSync(join(rootDir, "target.json"), '{"version":1,"mode":"observe"}', { mode: 0o600 });
+  symlinkSync(join(rootDir, "target.json"), join(rootDir, "council-production", "config.json"));
+  assert.equal(loadProductionActivation({ rootDir }).status, "invalid");
+});
+
+test("the global policy applies to every request and trusts no project", () => {
+  const global = createGlobalCouncilPolicy();
+  const claims = { trusted: true, trustState: "trusted", overlay: {}, workingTreeOverlayText: "{}", activation: { mode: "enforce" } };
+  for (const [request, overlay] of [
+    [{ projectRoot: null }, "baseline_only"],
+    [{ projectRoot: "/synthetic/project" }, "untrusted"],
+    [{ projectRoot: "/synthetic/project", ...claims }, "untrusted"],
+    [{}, "untrusted"],
+  ]) {
+    const merged = mergePolicySnapshotIntoBase(createPolicySnapshot({ lookup: global.lookup(request) }), global.policyProvider(request));
+    assert.deepEqual([merged.mode, merged.overlay.status, merged.overlay.qualified, merged.overlays.state, merged.unsupported],
+      ["off", "not_applicable", true, overlay, []]);
+    assert.ok(merged.effectivePolicy.projectPolicies.every(policy => policy.overlayStatus === "not_applicable"));
+  }
+  assert.deepEqual([global.lookup(null), global.policyProvider(null)], [{ ok: false }, null]);
+});
+
+test("a version 2 request pins one protocol and leaves version 1 as it was", async t => {
+  const protocolDigest = "a".repeat(64);
+  const load = async config => loadProductionActivation({ rootDir: await productionRoot(t, JSON.stringify(config)) });
+  const pinned = await load({ version: 2, mode: "observe", protocolDigest });
+  assert.equal(pinned.status, "observe");
+  assert.equal(pinned.version, 2);
+  assert.equal(pinned.protocolDigest, protocolDigest);
+  assert.equal((await load({ version: 1, mode: "observe" })).protocolDigest, undefined);
+  assert.equal((await load({ version: 2, mode: "off" })).status, "off");
+  for (const config of [{ version: 2, mode: "observe" }, { version: 2, mode: "observe", protocolDigest: "short" },
+    { version: 1, mode: "observe", protocolDigest },
+    { version: 3, mode: "observe", protocolDigest }, { version: 2, mode: "observe", protocolDigest, extra: true }])
+    assert.equal((await load(config)).status, "invalid");
+  const enforced = await load({ version: 2, mode: "enforce", protocolDigest });
+  assert.equal(enforced.status, "enforce");
+  assert.equal(enforced.version, 2);
+  assert.equal(enforced.protocolDigest, protocolDigest);
 });

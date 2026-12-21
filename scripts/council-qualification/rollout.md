@@ -137,9 +137,35 @@ this check. Incident ids must be unique.
 
 ## Test
 
+Use the supported runner, which runs `process.execPath` directly through
+`scripts/ci/acp-test-slot.sh` (disk-backed `TMPDIR` and serialization) and adds `--jitless` on
+`linux`/`x64` via CLI only when the declared scope includes `rollout`:
+
+```bash
+node scripts/council-qualification/run-rollout-tests.mjs
+# Combined allowlisted scope:
+node scripts/council-qualification/run-rollout-tests.mjs rollout rollout-store recovery
+# Dry-run readback of exact driver, version, flags, and command:
+node scripts/council-qualification/run-rollout-tests.mjs --dry-run
+```
+
+The runner defaults to all 26 checks in `rollout.test.mjs`, allows only `rollout`, `rollout-store`,
+and `recovery` scopes, performs no version guessing, override, or fallback, sets no global options,
+prints transparent driver/version/flags readback to stderr, and propagates exit codes and signals
+(including `SIGSEGV` as `128 + signal`) with zero retries or skips.
+
+Both Node `v24.18.0` and bundled `/opt/rosterloom/resources/node` (`v24.24.0`) hit `SIGSEGV` in
+`rollout.test.mjs`; switching Node versions is not an adequate mitigation. On project Node
+`v24.18.0`, `--jitless` passed 26/26 in `271s` vs `140s` normal — an observed mitigation that is
+slower, with no proven root cause. See
+[the accepted-risk record](../../docs/acp-pi-test-worker-sigsegv-accepted-risk.md) and the
+JavaScript worker `SIGSEGV` row in
+[failure-signatures.md](../../.codex/skills/codex-desktop-custom-build/references/failure-signatures.md).
+
+Direct forensic reproduction remains untouched and exposed to the `SIGSEGV`:
+
 ```bash
 node --test scripts/council-qualification/rollout.test.mjs
 ```
 
-Run it with a private disk-backed `TMPDIR`. It takes about two minutes, because each case re-runs
-the verifier and scorer. Its data is synthetic and qualifies nothing.
+Its data is synthetic and qualifies nothing.

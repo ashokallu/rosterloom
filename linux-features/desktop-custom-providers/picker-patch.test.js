@@ -20,17 +20,17 @@ const { drainStrategies } = require("../../scripts/patches/strategy-telemetry.js
 // current access mode, plan or sign-in disables it.
 const source = `
 var __webpack_modules__={Pick:(function(e,t,n){function picker({host,config,models,powers,conversation=null,blocked=null,disabled=[]}) {
-  let lv=host,lP=config,nn=models,l=conversation,lp={cwd:'/fixture'},nl='current',n1='medium',calls=[],modes=[];
-  const eG={Q:()=>powers,P:(values,id)=>values.find(x=>x.id===id)??values[0]},ei={set:(key,value)=>modes.push(value)},ea={E:'selection'},nD=blocked;
+  let lv=host,lP=config,nn=models,lq=conversation,lp={cwd:'/fixture'},nl='current',n1='medium',calls=[],modes=[];
+  const eG={Q:()=>powers,P:(values,id)=>values.find(x=>x.id===id)??values[0]},ei=(value)=>modes.push(value),nD=blocked;
   const {getModelOptions:nd}={getModelOptions:list=>list?.map(model=>({model,disabledReason:disabled.includes(model.model)?"daybreak":null}))};
   let nv=({hidden:e})=>!e,ny=nd(nn),n5=ny?.filter(({disabledReason:e})=>null==e).map(({model:e})=>e),n2=n5?.filter(nv);
-  let tt=nn?.find(e=>e.isDefault),to=eG.Q(n2,{});
+  let tt=nn?.find(e=>e.isDefault),to=eG.Q(n2,{}),lX=[{id:"gpt-5.6-sol:light",model:"gpt-5.6-sol",reasoningEffort:"light"},{id:"gpt-6.1-terra:max",model:"gpt-6.1-terra",reasoningEffort:"max"}];
   function tC(e=to){return eG.P(e,null==tt?void 0:\x60\${tt.model}:\${tt.defaultReasoningEffort}\x60)}
   function tI(){return!0}
-  function tL(e,n,t){if("auto"===e&&!0!==true)return!1;calls.push({model:e,effort:n,options:t});return!0}
+  function tL(e,n,l,o){if("auto"===e&&!0!==true)return!1;calls.push({model:e,effort:n,options:o});return!0}
   let lD=()=>{};
-  const context={hostId:lv,cwd:lp.cwd,config:lP,models:nn,currentModel:{model:nl,reasoningEffort:n1},conversationId:l,selectModel:tL,setDefaultModel:lD};
-  const props={onSelectModel:(e,l)=>{tL(e,l,e!==nl?{persistAsDefault:!0}:void 0)},canSelectDefault:()=>{let e=tC();return null!=e&&e.model!==nD},onSelectDefault:0===to.length?void 0:()=>{let e=tC();if((null==e||tI(e.model))&&(ei.set(ea.E,"default"),null!=e))return tL(e.model,e.reasoningEffort,{persistAsDefault:!0}),e.model}};
+  const context={hostId:lv,cwd:lp.cwd,config:lP,models:nn,currentModel:{model:nl,reasoningEffort:n1},conversationId:lq,selectModel:(e,t,r)=>tL(e,t,"manual_daybreak_toggle",r),setDefaultModel:lD};
+  const props={onSelectModel:(e,r)=>{tL(e,r,"manual_model_picker",e!==nl?{persistAsDefault:!0}:void 0)},canSelectDefault:()=>{let e=tC();return null!=e&&e.model!==nD},onSelectDefault:0===to.length?void 0:()=>{let e=tC();if((null==e||tI(e.model))&&(ei("default"),null!=e))return tL(e.model,e.reasoningEffort,"manual_model_picker_default",{persistAsDefault:!0}),e.model},fallback:tC(lX)};
   return {...props,calls,modes,context};
 }
 globalThis.picker=picker;})};__webpack_modules__.Pick();
@@ -155,6 +155,67 @@ test("picker patch rejects missing or ambiguous contracts", () => {
   assert.equal(applyPickerPatch(raw), raw);
 });
 
+test("the current composer contract is patched and the superseded shapes are refused", () => {
+  // The signed composer reaches the select callback through a forwarder that
+  // adds the pick source, and the select callback itself takes the options last.
+  assert.equal(pickerState(source).kind, "current");
+  const patched = applyPickerPatch(source);
+  assert.match(patched, /function tL\(e,n,l,o\)\{\/\*codexLinuxConfiguredDefaultV1\*\//);
+  assert.equal(pickerState(patched).kind, "patched");
+  assert.equal(applyPickerPatch(patched), patched);
+
+  // The superseded contract named the select callback directly. It is refused
+  // instead of patched, so the feature cannot reach an unrelated picker.
+  const superseded = source.replace(
+    'selectModel:(e,t,r)=>tL(e,t,"manual_daybreak_toggle",r)', "selectModel:tL");
+  assert.notEqual(superseded, source);
+  assert.equal(pickerState(superseded), null);
+  assert.equal(applyPickerPatch(superseded), superseded);
+
+  // A select callback that shadows the conversation identifier would compare
+  // the draft against its own parameter, so that shape is refused as well.
+  const shadowed = source.replace("function tL(e,n,l,o)", "function tL(e,n,lq,o)");
+  assert.notEqual(shadowed, source);
+  assert.equal(pickerState(shadowed), null);
+  assert.equal(applyPickerPatch(shadowed), shadowed);
+});
+
+test("the configured pair leaves upstream's own default binding in place", () => {
+  // Upstream's default binding also feeds the picker's fallback entry, so the
+  // configured pair is bound separately and that entry keeps the upstream
+  // value instead of following the configured model.
+  const patched = applyPickerPatch(source);
+  assert.ok(patched.includes("tt=nn?.find(e=>e.isDefault),"), "upstream's default binding must stay in place");
+  assert.ok(patched.includes("__cdpConfigured="), "the configured pair must use its own binding");
+  const picker = setup()({ host: "local", config, models, powers });
+  picker.onSelectDefault();
+  assert.equal(picker.calls[0].model, "gpt-6.1-terra");
+  assert.equal(picker.fallback.id, "gpt-5.6-sol:light");
+});
+
+test("the picker refuses select callbacks that break the contract", () => {
+  // The options are the last parameter of the select callback.
+  const third = source.replace("function tL(e,n,l,o)", "function tL(e,n,o)");
+  assert.notEqual(third, source);
+  assert.equal(pickerState(third), null);
+  assert.equal(applyPickerPatch(third), third);
+
+  // A select callback that shadows the host identifier is refused too.
+  const hostShadow = source.replace("function tL(e,n,l,o)", "function tL(e,n,l,lv)");
+  assert.notEqual(hostShadow, source);
+  assert.equal(pickerState(hostShadow), null);
+  assert.equal(applyPickerPatch(hostShadow), hostShadow);
+
+  // A nested scope that rebinds the conversation identifier would give the
+  // draft override another value, so that shape is refused.
+  const rebound = source
+    .replace("  function tL(e,n,l,o){", "  {let lq=\"rebound\";function tL(e,n,l,o){")
+    .replace("calls.push({model:e,effort:n,options:o});return!0}", "calls.push({model:e,effort:n,options:o});return!0}}");
+  assert.notEqual(rebound, source);
+  assert.equal(pickerState(rebound), null);
+  assert.equal(applyPickerPatch(rebound), rebound);
+});
+
 test("picker patch reports its matched and refused strategies", () => {
   drainStrategies();
   const patched = applyPickerPatch(source);
@@ -178,7 +239,7 @@ test("the enabled feature refuses missing or partial picker owners", t => {
     return enabledFeatureFailuresFromReport(report);
   };
   assert.equal(descriptors.length, 1); assert.equal(run().length, 0); assert.equal(run().length, 0);
-  const partial = fs.readFileSync(file, "utf8").replace("if(tt?.__codexUnavailable)return;", "");
+  const partial = fs.readFileSync(file, "utf8").replace("if(__cdpConfigured?.__codexUnavailable)return;", "");
   fs.writeFileSync(file, partial);
   const originalWarn = console.warn; console.warn = () => {};
   try { assert.equal(run().length, 1); } finally { console.warn = originalWarn; }
@@ -203,7 +264,8 @@ test("the signed composer callbacks select the configured default and keep the d
   // Run the signed default assignment and both rewritten callbacks.
   const { context: c, selected, choose, enabled } = state;
   const block = (start, open) => patched.slice(start, findMatchingBrace(patched, open) + 1);
-  const assignStart = patched.indexOf(`${selected}=/*codexLinuxConfiguredDefaultV1*/`);
+  const assignStart = patched.indexOf("__cdpConfigured=/*codexLinuxConfiguredDefaultV1*/");
+  assert.ok(patched.includes(`${selected}=${c.models}?.find(`), "the upstream default binding must stay in place");
   const assignment = patched.slice(assignStart, patched.indexOf("})(),", assignStart) + 4);
   const callback = name => {
     const start = patched.indexOf(`${name}:`);
@@ -211,15 +273,16 @@ test("the signed composer callbacks select the configured default and keep the d
     return block(patched.indexOf("()=>{", start), open);
   };
   const click = callback("onSelectDefault"), eligible = callback("canSelectDefault");
-  const names = click.match(/\(null==[\w$]+\|\|([\w$]+)\([\w$]+\.model\)\)&&\(([\w$]+)\.set\(([\w$]+)\.([\w$]+),"default"\)/);
+  const names = click.match(/\(null==[\w$]+\|\|([\w$]+)\([\w$]+\.model\)\)&&\(([\w$]+)\("default"\)/);
   const selectName = click.match(/return ([\w$]+)\([\w$]+\.model,/)[1];
   const blockedName = eligible.match(/\.model!==([\w$]+)\}/)[1];
-  const [, available, store, atoms, atom] = names;
+  assert.ok(names, "the signed default handler must record the picked mode");
+  const [, available, store] = names;
   const run = (config, host = "local", enabledEntries = models) => {
     const calls = [], modes = [];
     const env = {
       [c.host]: host, [c.config]: config, [c.models]: models, [enabled]: enabledEntries,
-      [available]: () => true, [store]: { set: (_key, value) => modes.push(value) }, [atoms]: { [atom]: 0 },
+      [available]: () => true, [store]: (value) => modes.push(value),
       [selectName]: (model, effort) => calls.push({ model, effort }),
       [choose]: () => ({ model: "gpt-5.6-sol", reasoningEffort: "light" }),
       [blockedName]: "gpt-5.6-sol",

@@ -530,6 +530,7 @@ test(`after a host crash, scoped recovery handles ${scenario} without replaying 
   let refreshes = 0;
   const host = createAcpChildTaskHost({ rootDir, storeFactory: createChildTaskStore, trustedHostRoutes: routes,
     trustedHostScopes: scopes,
+      canConfirmTrustedHostScopeRetired: (id, proof) => id === childId && proof.childId === id && proof.scopeEmpty === true && !resumedProcess,
     refreshTrustedHostRouteForResume: async (kind, projectRoot) => {
       refreshes++;
       assert.equal(kind, before.agentKind);
@@ -1229,7 +1230,7 @@ for (const mode of ['verified', 'uncertain', 'historical', 'pending-messages', '
       const retry = await resume();
       assert.equal(resumeCalls, 1, 'recovery-only action sends no resume RPC');
       const settled = (await store.read({ childId: saved.childId })).child;
-      if (mode === 'historical' || mode === 'drain-only' || mode === 'restart-projection') {
+      if (mode === 'historical' || mode === 'drain-only' || mode === 'restart-projection' || mode === 'restart-recovery-fence') {
         assert.equal(retry.code, 'resume_recovered_retry', retry.reconciliationReason);
         assert.equal(settled.resumeState, undefined);
         assert.equal(settled.status, before.status);
@@ -2893,7 +2894,11 @@ for (const mode of ['positive-proven-not-dispatched', 'negative-contact-possible
       message: 'Turn 1',
     });
     const childId = started.json.childId;
-    assert.equal(started.json.status, 'reconciliation-required');
+    // Modern closed failures settle. Recreate the older durable hold before
+    // seeding the historical queue and its custody evidence.
+    assert.equal(started.json.status, 'failed');
+    await f.store.fenceInProcessReconciliation({ childId });
+    await f.store.setStatus({ childId, status: 'reconciliation-required' });
 
     // Mint historical P2 failed/uncertain queue row whose pre-dispatch send-intent records non-contact,
     // plus prelaunch-interrupted P3.
@@ -2961,7 +2966,7 @@ for (const mode of ['positive-proven-not-dispatched', 'negative-contact-possible
   });
 }
 
-test('same-scope retained failure does not fence while changed-scope retained failure still fences (#18 forward fix)', async t => {
+test('same-scope retained failure does not fence while changed scope is refused before dispatch (#18 forward fix)', async t => {
   const runFollowUpCase = async (followUpScope, suffix) => {
     const f = await setupIsolatedWriterSessionFixture(t, { agentKind: 'claude-code', modelId: 'opus', effortId: 'high' });
     await f.commitTurn(`turn-1-${suffix}`);
@@ -2987,6 +2992,7 @@ test('same-scope retained failure does not fence while changed-scope retained fa
       };
     });
 
+    const priorPrompts = f.stats.prompts;
     await f.commitTurn(`turn-2-${suffix}`);
     const followUp = await f.callChatAcp(`turn-2-${suffix}`, `call-2-${suffix}`, {
       agent_kind: 'claude-code', model_id: 'opus', effort_id: 'high',
@@ -2994,7 +3000,7 @@ test('same-scope retained failure does not fence while changed-scope retained fa
       write_scope: followUpScope, intent_id: `intent_p2_${suffix}`,
       message: 'Follow-up turn',
     });
-    return { f, childId, followUp, child: (await f.store.read({ childId })).child };
+    return { priorPrompts, f, childId, followUp, child: (await f.store.read({ childId })).child };
   };
 
   const sameScope = await runFollowUpCase({ prefixes: ['src'] }, 'same_18');
@@ -3005,9 +3011,9 @@ test('same-scope retained failure does not fence while changed-scope retained fa
 
   const changedScope = await runFollowUpCase({ prefixes: ['docs'] }, 'changed_18');
   assert.equal(changedScope.followUp.json.ok, false);
-  assert.equal(changedScope.f.stats().prompts, 2);
-  assert.equal(changedScope.child.status, 'reconciliation-required');
-  assert.equal(changedScope.child.recoveryFence?.reason, 'IN_PROCESS_RECONCILIATION');
+  assert.equal(changedScope.followUp.json.code, 'scope_changed');
+  assert.equal(changedScope.f.stats.prompts, changedScope.priorPrompts);
+  assert.equal(changedScope.child.recoveryFence ?? null, null);
 });
 
 test('Claude remote-error envelope keeps explicit usage-limit evidence and the reconciliation write hold', async t => {
@@ -3451,6 +3457,7 @@ for (const scenario of ['positive-same-scope-fenced', 'negative-changed-scope', 
       };
     });
     await f.commitTurn('turn-2');
+    const priorPrompts = f.stats.prompts;
     const followUpScope = scenario === 'negative-changed-scope' ? { prefixes: ['docs'] } : { prefixes: ['src'] };
     const p2 = await f.callChatAcp('turn-2', 'call-2', {
       agent_kind: 'claude-code', model_id: 'opus', effort_id: 'high',
@@ -3459,6 +3466,15 @@ for (const scenario of ['positive-same-scope-fenced', 'negative-changed-scope', 
       message: 'Turn 2',
     });
     assert.equal(p2.json.ok, false);
+    if (scenario === 'negative-changed-scope') {
+      assert.equal(p2.json.code, 'scope_changed');
+      assert.equal(p2.json.delivery, 'not-dispatched');
+      assert.equal(f.stats.prompts, priorPrompts);
+      const saved = (await f.store.read({ childId })).child;
+      assert.equal(saved.recoveryFence ?? null, null);
+      assert.equal(saved.lastFailure ?? null, null);
+      return;
+    }
     assert.equal((await f.store.read({ childId })).child.status, 'reconciliation-required');
 
     // Append trailing prelaunchInterrupted P3 just like #18.
@@ -3809,7 +3825,7 @@ async function exerciseUnboundAgyCleanup(t, includeOwnedGroupProbe, oneClick = n
   });
   await f.ledger.bindInitialCheckout({
     parentTaskId: f.taskId, childId, worktreePath: created.worktreePath,
-    ...(oneClick ? { scopeDigest: 'a'.repeat(64) } : {}),
+    scopeDigest: null,
     sourcePath: f.root, sourceBranch: created.sourceBranch, baseHead: f.initialHead, branch: `acp/child/${childId}`,
   });
   await f.store.fenceInProcessReconciliation({ childId });

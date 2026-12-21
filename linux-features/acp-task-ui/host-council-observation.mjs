@@ -110,14 +110,45 @@ export const BLIND_MASKED_FIELDS = Object.freeze([
   "units.logicalTasks[].wouldBlockReasonCode",
 ]);
 
+/** Installed files that make and record production decisions. All run from one directory. */
+export const PRODUCTION_CONSUMER_FILES = Object.freeze([
+  "contract.v1.json",
+  "council-adapters.mjs",
+  "council-demand.mjs",
+  "council-judgment.mjs",
+  "council-obligations.mjs",
+  "child-task-journal.mjs",
+  "host-candidate-observation.mjs",
+  "host-council-brief-compat.mjs",
+  "host-council-compat.mjs",
+  "host-council-task-state.mjs",
+  "host-input-staging.mjs",
+  "host-output-inventory.mjs",
+  "host-owner-decisions.mjs",
+  "host-release-contracts.mjs",
+  "host-resource-identity.mjs",
+  "host-workspace-trust.mjs",
+  "host-runtime.mjs",
+  "host-child-task-service.mjs",
+  "host-evidence-policy.mjs",
+  "host-council-admission.mjs",
+  "host-council-attempts.mjs",
+  "host-council-integration.mjs",
+  "host-council-routes.mjs",
+  "host-council-policy.mjs",
+  "host-council-observation.mjs",
+  "host-council-capture.mjs",
+  "host-council-rollout.mjs",
+  "host-council-production.mjs",
+  "host-council-production-routes.mjs",
+]);
+
 /** Layer 1 source files whose digests must survive every later layer (P6-2). */
 export const PROVENANCE_CONSUMER_FILES = Object.freeze([
   "feature.json",
   "stage-plugin.js",
   "scripts/council-round.mjs",
-  "host-council-integration.mjs",
-  "host-council-routes.mjs",
-  "host-council-observation.mjs",
+  ...PRODUCTION_CONSUMER_FILES,
   "host-main-bridge.js",
   "host-renderer-bridge.js",
   "renderer/council-activity-view.js",
@@ -181,6 +212,9 @@ const PROTOCOL_FROZEN_FIELDS = Object.freeze([
   "uncertaintyTreatment",
   "subgroupFailureRules",
   "protectedCategories",
+  "permittedRuntimeTransitions",
+  "qualificationScope",
+  "requiredStrata",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -426,6 +460,9 @@ export function freezeObservationProtocol(input = {}) {
     uncertaintyTreatment: p.uncertaintyTreatment,
     subgroupFailureRules: p.subgroupFailureRules,
     antiCherryPicking: true,
+    // The offline audit reads these. They are frozen into the digest when the owner states them.
+    ...Object.fromEntries(["permittedRuntimeTransitions", "qualificationScope", "requiredStrata"]
+      .filter(key => p[key] !== undefined).map(key => [key, clonePlain(p[key])])),
     priorProtocolVersions: Object.freeze(unique(array(p.priorProtocolVersions).filter(text))),
   };
   return Object.freeze({ ok: true, protocol: deepFreeze({ ...body, protocolDigest: digestOf(body) }) });
@@ -1181,6 +1218,8 @@ export function createObservationSnapshot(input = {}) {
     eligibilityAndSelectionLimits: s.eligibilityAndSelectionLimits ?? null,
     actualSafetyConsequence: s.actualSafetyConsequence ?? null,
     completionOrRecoveryStatus: s.completionOrRecoveryStatus ?? null,
+    // A host can only lower eligibility. Only the protocol can grant it.
+    ...(s.eligibility === "exploratory" ? { eligibility: "exploratory" } : {}),
   };
   return deepFreeze(snapshot);
 }
@@ -1370,7 +1409,8 @@ export function createCouncilObservation({
         protocolVersion: frozenProtocol.protocolVersion,
         protocolDigest: frozenProtocol.protocolDigest,
         population: snapshot.population,
-        eligibility: observationEligibility(frozenProtocol, { population: snapshot.population, recordedAt: snapshot.capturedAt }),
+        eligibility: snapshot.eligibility === "exploratory" ? "exploratory"
+          : observationEligibility(frozenProtocol, { population: snapshot.population, recordedAt: snapshot.capturedAt }),
         scoringMode: snapshot.scoringMode,
         recordedAt: snapshot.capturedAt,
         provenanceRef: snapshot.provenanceRef ?? provenanceRef,

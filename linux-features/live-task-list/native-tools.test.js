@@ -24,10 +24,11 @@ test("task-list catalog names the scoped read and revisioned update contracts", 
   assert.match(tools[0].description, /read that exact child in this chat/);
   assert.equal(tools[0].annotations.readOnlyHint, true);
   assert.equal(tools[1].annotations.destructiveHint, true);
-  // The read page cap matches the store/controller cap: 256, not 128.
+  // The read page cap stays at 256; 512-row chats are read through pages.
   assert.equal(tools[0].inputSchema.properties.limit.maximum, 256);
   const { limit, query, updatedAfterMs, updatedBeforeMs } = tools[0].inputSchema.properties;
   assert.match(limit.description, /Summary defaults to 8 rows and allows up to 20/);
+  assert.match(limit.description, /Full defaults to 50 rows and allows up to 256/);
   const nonblank = new RegExp(query.pattern);
   assert.equal(nonblank.test(" \t\n"), false);
   assert.equal(nonblank.test("  task  "), true);

@@ -19,7 +19,7 @@ remain readable.
 
 The store binds its private state to a host-provided profile and task scope,
 uses host-minted row IDs and revisioned operations, and keeps durable
-idempotency receipts (≤4,096 per receipt page). The list holds up to 256
+idempotency receipts (≤4,096 per receipt page). The list holds up to 512
 rows, with up to 2,048 UTF-8 bytes of text per row and a 512 KiB budget for
 the serialized item array. The host-generated `createdAt`, `updatedAt`, and
 `completedAt` timestamps are excluded from that budget so legacy lists retain
@@ -28,13 +28,32 @@ The complete stored record, including timestamps and receipts, is capped at
 4 MiB. An update can contain up to 64 operations within a 64 KiB normalized
 request budget.
 
+**Rolling back.** Earlier builds hold at most 256 rows. A list with 257 or more
+rows is intact, but an earlier build cannot display any part of it: it rejects
+the whole ledger as `corrupt_state` on every read and update, before it
+publishes anything. That build never truncates, resets or edits the ledger, the
+receipts or the reason sidecar (it only removes its own abandoned temporary
+files), so no row is lost and an older client cannot overwrite one. Opening the
+list with this build or a newer one shows every row again. To read a list in an
+earlier build, first bring it back to 256 rows with this build. There is no
+supported way to view rows 257 and above in an older build. Status reasons
+live in an advisory sidecar that an earlier build ignores, and drops when it
+changes the row they describe.
+
+The sidecar is sized from the largest reason entry that JSON can encode, for
+every entry the reader accepts, so the entries of the stored rows and of an
+update in flight always fit together. An update whose sidecar cannot fit is
+refused as `reason_unavailable` before anything is replaced, so an interrupted
+write cannot cost a stored reason its row.
+
 Rows may record an ACP child link (`acpChildId`) with an optional `acpRole` and
 `acpAgent`. The link records an assignment and grants no session access.
 Older rows may lack these fields or timestamps.
 
-Full snapshot pages default to 50 rows and allow up to 256. Summary pages
-default to 8 rows and allow up to 20, with task text excerpted to 180 Unicode
-code points. The host applies filters and sort before pagination. Filtered
+Full snapshot pages default to 50 rows and allow up to 256; a 512-row list
+is read through pages. Summary pages default to 8 rows and allow up to 20,
+with task text excerpted to 180 Unicode code points. The host applies filters
+and sort before pagination. Filtered
 reads report `totalMatching`, and `nextOffset` is relative to that filtered
 order. The response budget is 512 KiB plus 256 bytes for the
 envelope, with the same timestamp allowance as the item budget.

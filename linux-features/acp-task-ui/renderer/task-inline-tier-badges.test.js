@@ -402,10 +402,12 @@ test("collapsed session cards and Cost breakdown session cards render independen
       return { fast, slow };
     };
 
-    const costCards = findAll(f.mount, n => n.getAttribute("data-acp-cost-card") !== null && n.getAttribute("data-acp-cost-kind") === "session");
-    assert.equal(costCards.length, 5);
+    // A model-wait change re-renders the page, so cost cards are looked up
+    // again for every read instead of reusing nodes that were replaced.
+    const currentCostCards = () => findAll(f.mount, n => n.getAttribute("data-acp-cost-card") !== null && n.getAttribute("data-acp-cost-kind") === "session");
+    assert.equal(currentCostCards().length, 5);
     const costBadges = titleText => {
-      const card = costCards.find(c => find(c, n => n.hasAttribute("data-acp-cost-card-title"))?.textContent.includes(titleText));
+      const card = currentCostCards().find(c => find(c, n => n.hasAttribute("data-acp-cost-card-title"))?.textContent.includes(titleText));
       assert.ok(card, `missing cost session card for ${titleText}`);
       const harness = find(card, n => n.getAttribute("data-acp-cost-card-row") === "harness");
       const fast = find(harness, n => n.hasAttribute("data-acp-cost-card-fast"));

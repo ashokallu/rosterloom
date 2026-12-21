@@ -5,7 +5,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectCurrentCheckout } from './host-current-checkout-target.mjs';
+import { inspectCheckoutCustody, inspectCheckoutCustodySync, inspectCurrentCheckout, inspectPlainCheckout } from './host-current-checkout-target.mjs';
 import { currentCheckoutMountArgs, verifyCurrentCheckoutForLaunch, attestProjectMount } from './host-project-context.mjs';
 import { codexSandboxArgs } from './host-codex-runtime.mjs';
 import { agyWriteTargetArgs } from './host-agy-runtime.mjs';
@@ -193,7 +193,7 @@ test('physical checkout observations match distinct bind aliases in one mount vi
     '--unshare-pid', '--unshare-net', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib',
     '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev',
     '--ro-bind', git, '/usr/bin/git', '--ro-bind', sourceRoot, '/repo',
-    '--bind', f.main, '/first', '--bind', f.main, '/second', '--chdir', '/', '--',
+    '--bind', f.main, '/first', '--bind', f.main, '/second', '--setenv', 'HOME', '/', '--chdir', '/', '--',
     '/usr/bin/node', '--input-type=module', '-e', script, f.head],
   { encoding: 'utf8', timeout: 30000, env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } });
   assert.deepEqual(JSON.parse(output), { sameKey: true, sameRoot: true, distinctMounts: true,
@@ -317,4 +317,247 @@ test('linked checkout mount preserves dirty work, exposes Git metadata read-only
   } finally {
     child.stdin.end('done\n'); const [code] = await done; assert.equal(code, 0, errors);
   }
+});
+
+test('inspectCheckoutCustody proves clean, scope-separated, conflicting dirty, stale HEAD, and plain assigned folders', async t => {
+  const dir = await mkdtemp(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'tmp-custody-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo');
+  await mkdir(path.join(repo, 'src'), { recursive: true });
+  await writeFile(path.join(repo, 'src', 'a.js'), 'export const a = 1;\n');
+  await writeFile(path.join(repo, 'other.txt'), 'initial\n');
+  const git = (...args) => execFileSync('/usr/bin/git', ['-C', repo, '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'initial');
+  const head = git('rev-parse', 'HEAD');
+  const proof = await inspectCurrentCheckout({ checkoutPath: repo, headCommit: head, writerId: 'writer-1' });
+
+  // 1. Clean Git checkout -> dirty: [], reversible: true, scopeIsolated: true.
+  const clean = await inspectCheckoutCustody({ checkoutPath: repo, proof });
+  assert.equal(clean.ok, true);
+  assert.equal(clean.stale, false);
+  assert.deepEqual(clean.dirty, []);
+  assert.equal(clean.recovery.reversible, true);
+  assert.equal(clean.recovery.headCommit, head);
+
+  // 2. Dirty file outside explicit writeScope -> separated: true, reversible: true.
+  await writeFile(path.join(repo, 'other.txt'), 'owner dirty outside scope\n');
+  const separated = await inspectCheckoutCustody({ checkoutPath: repo, proof, writeScope: { prefixes: ['src/'] } });
+  assert.equal(separated.ok, true);
+  assert.equal(separated.dirty.length, 1);
+  assert.equal(separated.dirty[0].path, 'other.txt');
+  assert.equal(separated.dirty[0].attribution, 'owner_baseline');
+  assert.equal(separated.dirty[0].separated, true);
+  assert.equal(separated.recovery.reversible, true);
+  assert.equal(separated.recovery.scopeIsolated, true);
+
+  // 3. Same dirty checkout without writeScope (unscoped) -> separated: false, reversible: false.
+  const unscoped = await inspectCheckoutCustody({ checkoutPath: repo, proof });
+  assert.equal(unscoped.ok, true);
+  assert.equal(unscoped.dirty[0].separated, false);
+  assert.equal(unscoped.recovery.reversible, false);
+
+  // 4. Dirty file inside writeScope -> separated: false, reversible: false.
+  await writeFile(path.join(repo, 'src', 'a.js'), 'owner dirty in scope\n');
+  const conflict = await inspectCheckoutCustody({ checkoutPath: repo, proof, writeScope: { prefixes: ['src/'] } });
+  assert.equal(conflict.ok, true);
+  const inScope = conflict.dirty.find(item => item.path === 'src/a.js');
+  assert.equal(inScope.separated, false);
+  assert.equal(conflict.recovery.reversible, false);
+
+  // 5. Moved HEAD makes proof stale -> ok: false, stale: true.
+  git('add', 'other.txt');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'advance');
+  const stale = await inspectCheckoutCustody({ checkoutPath: repo, proof });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.stale, true);
+
+  // 6. Plain assigned folder: empty is clean/reversible; non-empty unbacked is reversible: false.
+  const plain = path.join(dir, 'plain');
+  await mkdir(plain);
+  const plainProof = await inspectPlainCheckout({ checkoutPath: plain, writerId: 'folder-writer-1' });
+  const emptyPlain = await inspectCheckoutCustody({ checkoutPath: plain, proof: plainProof });
+  assert.equal(emptyPlain.ok, true);
+  assert.deepEqual(emptyPlain.dirty, []);
+  assert.equal(emptyPlain.recovery.kind, 'empty_folder_baseline');
+  assert.equal(emptyPlain.recovery.reversible, true);
+
+  await writeFile(path.join(plain, 'notes.txt'), 'unbacked content\n');
+  const nonEmptyPlain = await inspectCheckoutCustody({ checkoutPath: plain, proof: plainProof });
+  assert.equal(nonEmptyPlain.ok, true);
+  assert.equal(nonEmptyPlain.dirty.length, 1);
+  assert.equal(nonEmptyPlain.dirty[0].separated, false);
+  assert.equal(nonEmptyPlain.recovery.kind, 'plain_folder_unbacked');
+  assert.equal(nonEmptyPlain.recovery.reversible, false);
+
+  // 7. Missing/mismatched proof fails closed.
+  const mismatched = await inspectCheckoutCustody({ checkoutPath: plain, proof });
+  assert.equal(mismatched.ok, false);
+  assert.equal(mismatched.stale, true);
+});
+
+test('inspectCheckoutCustodySync revalidates proof identity, dirty scope, content, and stale HEAD without trusting a prior snapshot', async t => {
+  const dir = await mkdtemp(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'tmp-custody-sync-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo');
+  await mkdir(path.join(repo, 'src'), { recursive: true });
+  await writeFile(path.join(repo, 'src', 'a.js'), 'export const a = 1;\n');
+  await writeFile(path.join(repo, 'other.txt'), 'initial\n');
+  const git = (...args) => execFileSync('/usr/bin/git', ['-C', repo, '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'initial');
+  const head = git('rev-parse', 'HEAD');
+  const proof = await inspectCurrentCheckout({ checkoutPath: repo, headCommit: head, writerId: 'sync-writer' });
+
+  const clean = inspectCheckoutCustodySync({ checkoutPath: repo, proof });
+  assert.equal(clean.ok, true);
+  assert.equal(clean.stale, false);
+  assert.deepEqual(clean.dirty, []);
+  assert.equal(clean.recovery.reversible, true);
+
+  // Scope separation is derived from live dirty files, not a cached list.
+  await writeFile(path.join(repo, 'other.txt'), 'owner dirty outside scope\n');
+  const separated = inspectCheckoutCustodySync({ checkoutPath: repo, proof, writeScope: { prefixes: ['src/'] } });
+  assert.equal(separated.ok, true);
+  assert.equal(separated.dirty.length, 1);
+  assert.equal(separated.dirty[0].path, 'other.txt');
+  assert.equal(separated.dirty[0].separated, true);
+  assert.equal(separated.recovery.reversible, true);
+  const unscoped = inspectCheckoutCustodySync({ checkoutPath: repo, proof });
+  assert.equal(unscoped.dirty[0].separated, false);
+  assert.equal(unscoped.recovery.reversible, false);
+
+  // A file inside the declared scope conflicts; a malformed scope never proves separation.
+  await writeFile(path.join(repo, 'src', 'a.js'), 'owner dirty inside scope\n');
+  const conflict = inspectCheckoutCustodySync({ checkoutPath: repo, proof, writeScope: { prefixes: ['src/'] } });
+  assert.equal(conflict.ok, true);
+  assert.equal(conflict.dirty.find(item => item.path === 'src/a.js')?.separated, false);
+  assert.equal(conflict.recovery.reversible, false);
+  const malformed = inspectCheckoutCustodySync({ checkoutPath: repo, proof, writeScope: { prefixes: ['../escape'] } });
+  assert.equal(malformed.ok, true);
+  assert.equal(malformed.dirty.every(item => item.separated === false), true);
+  assert.equal(malformed.recovery.reversible, false);
+
+  // A proof for a different HEAD or checkout path fails closed before reading state.
+  const forgedHead = inspectCheckoutCustodySync({ checkoutPath: repo, proof: { ...proof, headCommit: 'f'.repeat(head.length) } });
+  assert.equal(forgedHead.ok, false);
+  assert.equal(forgedHead.stale, true);
+  const wrongPath = inspectCheckoutCustodySync({ checkoutPath: dir, proof });
+  assert.equal(wrongPath.ok, false);
+  assert.equal(wrongPath.stale, true);
+
+  // HEAD drift makes the recorded proof stale.
+  git('add', 'other.txt');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'advance');
+  const drifted = inspectCheckoutCustodySync({ checkoutPath: repo, proof });
+  assert.equal(drifted.ok, false);
+  assert.equal(drifted.stale, true);
+  assert.match(drifted.reason, /HEAD_CHANGED/u);
+
+  // Plain assigned folder: empty is clean; unbacked files and empty directories are dirty.
+  const plain = path.join(dir, 'plain');
+  await mkdir(plain);
+  const plainProof = await inspectPlainCheckout({ checkoutPath: plain, writerId: 'sync-folder-writer' });
+  const emptyPlain = inspectCheckoutCustodySync({ checkoutPath: plain, proof: plainProof });
+  assert.equal(emptyPlain.ok, true);
+  assert.deepEqual(emptyPlain.dirty, []);
+  assert.equal(emptyPlain.recovery.reversible, true);
+  await writeFile(path.join(plain, 'notes.txt'), 'unbacked\n');
+  await mkdir(path.join(plain, 'empty-dir'));
+  const nonEmptyPlain = inspectCheckoutCustodySync({ checkoutPath: plain, proof: plainProof });
+  assert.equal(nonEmptyPlain.ok, true);
+  assert.equal(nonEmptyPlain.dirty.some(item => item.path === 'notes.txt'), true);
+  assert.equal(nonEmptyPlain.dirty.some(item => item.path.startsWith('empty-dir')), true);
+  assert.equal(nonEmptyPlain.recovery.reversible, false);
+});
+
+async function ignoredFixture(t, label) {
+  const dir = await mkdtemp(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', `tmp-custody-${label}-`));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo');
+  await mkdir(path.join(repo, 'src'), { recursive: true });
+  await writeFile(path.join(repo, 'src', 'a.js'), 'export const a = 1;\n');
+  await writeFile(path.join(repo, '.gitignore'), '*.local\n');
+  const git = (...args) => execFileSync('/usr/bin/git', ['-C', repo, '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'initial');
+  const head = git('rev-parse', 'HEAD');
+  const proof = await inspectCurrentCheckout({ checkoutPath: repo, headCommit: head, writerId: `writer-${label}` });
+  return { repo, git, proof };
+}
+
+test('an ignored file the write scope covers is unbacked owner data, in both the async and the sync inspection', async t => {
+  const { repo, git, proof } = await ignoredFixture(t, 'ignored');
+  const scope = { prefixes: ['src'], ignoredPrefixes: ['src'] };
+  const both = async writeScope => [
+    await inspectCheckoutCustody({ checkoutPath: repo, proof, writeScope }),
+    inspectCheckoutCustodySync({ checkoutPath: repo, proof, writeScope }),
+  ];
+
+  // Nothing ignored yet: the covered scope reads clean and reversible.
+  for (const result of await both(scope)) {
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.dirty, []);
+    assert.equal(result.recovery.reversible, true);
+  }
+
+  // Git reports a clean status while an ignored owner file sits inside the covered scope.
+  await writeFile(path.join(repo, 'src', 'owner.local'), 'unbacked\n');
+  assert.equal(git('status', '--porcelain'), '');
+  for (const result of await both(scope)) {
+    assert.equal(result.ok, true);
+    const entry = result.dirty.find(item => item.path === 'src/owner.local');
+    assert.ok(entry, 'the ignored file is part of the custody inventory');
+    assert.equal(entry.separated, false);
+    assert.equal(result.recovery.reversible, false);
+  }
+
+  // The same file with a scope that does not cover ignored paths, or lies elsewhere, is not counted.
+  for (const result of await both({ prefixes: ['src'] })) {
+    assert.deepEqual(result.dirty, []);
+    assert.equal(result.recovery.reversible, true);
+  }
+  for (const result of await both({ prefixes: ['docs'], ignoredPrefixes: ['docs'] })) {
+    assert.deepEqual(result.dirty, []);
+    assert.equal(result.recovery.reversible, true);
+  }
+
+  // An ignored path outside the covered scope never conflicts; an unreadable coverage list holds.
+  await writeFile(path.join(repo, 'outside.local'), 'owner data elsewhere\n');
+  await rm(path.join(repo, 'src', 'owner.local'));
+  for (const result of await both(scope)) assert.deepEqual(result.dirty, []);
+  for (const bad of [{ prefixes: ['src'], ignoredPrefixes: ['../escape'] }, { prefixes: ['src'], ignoredPrefixes: 'src' }]) {
+    for (const result of await both(bad)) {
+      assert.equal(result.ok, false);
+      assert.equal(result.reason, 'ignored_scope_invalid');
+    }
+  }
+});
+
+test('custody reads file content only where a baseline compares it and stops when the aggregate budget is spent', async t => {
+  const { repo, proof } = await ignoredFixture(t, 'budget');
+  await writeFile(path.join(repo, 'src', 'a.js'), 'owner dirty content that is larger than the budget\n');
+
+  // With no baseline there is nothing to compare a digest to, so a zero budget still succeeds.
+  const unbaselined = await inspectCheckoutCustody({ checkoutPath: repo, proof, maxDigestBytes: 0 });
+  assert.equal(unbaselined.ok, true);
+  const unbaselinedSync = inspectCheckoutCustodySync({ checkoutPath: repo, proof, maxDigestBytes: 0 });
+  assert.equal(unbaselinedSync.ok, true);
+
+  // A baseline needs the digests, and an exhausted budget is an incomplete inventory that holds.
+  const baselineEntries = [];
+  const bounded = await inspectCheckoutCustody({ checkoutPath: repo, proof, baselineEntries, maxDigestBytes: 8 });
+  assert.equal(bounded.ok, false);
+  assert.equal(bounded.reason, 'dirty_inventory_work_exceeded');
+  assert.equal(bounded.stale, false);
+  const boundedSync = inspectCheckoutCustodySync({ checkoutPath: repo, proof, baselineEntries, maxDigestBytes: 8 });
+  assert.equal(boundedSync.ok, false);
+  assert.equal(boundedSync.reason, 'dirty_inventory_work_exceeded');
+
+  // The default budget is ample for ordinary content.
+  const ample = await inspectCheckoutCustody({ checkoutPath: repo, proof, baselineEntries });
+  assert.equal(ample.ok, true);
 });

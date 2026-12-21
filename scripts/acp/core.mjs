@@ -267,27 +267,124 @@ function streamShape(update) {
 function streamBytes(update) {
   return Buffer.byteLength(JSON.stringify(update.content.text)) - 2;
 }
+const TOOL_UPDATE_TYPES = new Set(["tool_call", "tool_call_update"]);
+
+// The form of an update that counts against the retention bounds. Tool output
+// is still delivered to the observer in full, but no adapter reads it back from
+// its turn buffer and core evidence omits string values, so retaining it only
+// fills the bounds. Its encoded size is returned; nothing else is removed.
+function retainedSessionUpdate(update) {
+  if (!TOOL_UPDATE_TYPES.has(update?.sessionUpdate)) return { update, omittedBytes: 0 };
+  let omittedBytes = 0;
+  const without = (source, keys) => {
+    const kept = { ...source };
+    for (const key of keys) {
+      if (kept[key] === undefined) continue;
+      omittedBytes += Buffer.byteLength(JSON.stringify(kept[key]));
+      delete kept[key];
+    }
+    return kept;
+  };
+  const kept = without(update, ["content", "rawOutput"]);
+  if (isRecord(kept._meta)) {
+    kept._meta = without(kept._meta, ["terminal_output", "terminal_output_delta"]);
+    if (isRecord(kept._meta.claudeCode)) kept._meta.claudeCode = without(kept._meta.claudeCode, ["toolResponse"]);
+  }
+  return { update: kept, omittedBytes };
+}
+
+// A cost the adapters can report: a finite, non-negative USD amount.
+function usableUsdCost(update) {
+  return update?.cost?.currency === "USD" && typeof update.cost.amount === "number"
+    && Number.isFinite(update.cost.amount) && update.cost.amount >= 0;
+}
+
+// Repeated progress for one tool call, and repeated usage reports, share one
+// retained record per turn. Later fields win, as the adapters already merge them.
+function replaceableSlot(update, jobId) {
+  if (update?.sessionUpdate === "usage_update") return JSON.stringify([jobId, "usage"]);
+  return TOOL_UPDATE_TYPES.has(update?.sessionUpdate) && typeof update.toolCallId === "string"
+    ? JSON.stringify([jobId, "tool", update.toolCallId]) : null;
+}
+
+function updateBufferBound(bound) {
+  return Object.assign(new AcpCoreError("UPDATE_BOUND_EXCEEDED",
+    `adapter update buffer exceeded its ${bound === "count" ? "count" : "byte"} bound`), { bound });
+}
+
 export function appendSessionUpdate(buffer, record) {
-  const prior = buffer.length === 0 ? { count: 0, bytes: 0 } : updateBuffers.get(buffer);
+  const prior = buffer.length === 0
+    ? { count: 0, bytes: 0, slots: new Map() } : updateBuffers.get(buffer);
   if (!prior || prior.count !== buffer.length) {
     throw new AcpCoreError("UPDATE_BOUND_EXCEEDED", "update buffer changed outside its turn boundary");
   }
-  const shape = streamShape(record.update);
+  const { update, omittedBytes } = retainedSessionUpdate(record.update);
+  const slot = replaceableSlot(update, record.jobId);
+  let existing = slot === null ? undefined : prior.slots.get(slot);
+  let previous = existing ? buffer[existing.index] : undefined;
+  const costSlot = JSON.stringify([record.jobId, "usage-cost"]);
+  let carryCost = true;
+  // A later report with no usable cost must not move the last usable cost to its own time,
+  // because the cost was observed when it was reported. That report stays a record of its own
+  // and the new one becomes the latest observation. A job holds at most these two usage
+  // records. At a bound the report merges and carries the cost instead.
+  if (update?.sessionUpdate === "usage_update" && !usableUsdCost(update) && existing && usableUsdCost(previous.update)) {
+    const keeper = prior.slots.get(costSlot);
+    if (keeper) {
+      const size = Buffer.byteLength(JSON.stringify(previous));
+      const bytes = prior.bytes - keeper.bytes + size;
+      if (bytes <= MAX_UPDATE_BYTES_PER_JOB) {
+        buffer[keeper.index] = previous;
+        keeper.bytes = size;
+        prior.bytes = bytes;
+        carryCost = false;
+      }
+    } else if (buffer.length < MAX_UPDATES_PER_JOB) {
+      prior.slots.set(costSlot, existing);
+      prior.slots.delete(slot);
+      existing = undefined;
+      previous = undefined;
+    }
+  }
+  const omitted = (previous?.omittedOutputBytes ?? 0) + omittedBytes;
+  let stored = update === record.update ? record : { ...record, update };
+  if (omitted > 0) stored = { ...stored, omittedOutputBytes: omitted };
+  if (existing) {
+    const next = { ...previous.update, ...update };
+    // Progress on a tool call does not turn the record of that call into progress only.
+    if (previous.update.sessionUpdate === "tool_call") next.sessionUpdate = "tool_call";
+    // A usage report without a cost does not withdraw the last reported cost.
+    if (update.sessionUpdate === "usage_update" && update.cost == null && previous.update.cost != null) {
+      if (carryCost) next.cost = previous.update.cost;
+      else delete next.cost;
+    }
+    stored = { ...previous, ...stored, update: next };
+    const size = Buffer.byteLength(JSON.stringify(stored));
+    const bytes = prior.bytes - existing.bytes + size;
+    if (bytes > MAX_UPDATE_BYTES_PER_JOB) throw updateBufferBound("bytes");
+    buffer[existing.index] = stored;
+    existing.bytes = size;
+    // The record keeps its place, so an adjacent text stream stays adjacent.
+    updateBuffers.set(buffer, { ...prior, bytes });
+    return;
+  }
+  const shape = streamShape(update);
   // Both timestamp spellings are observation times, not stream identity.
   // Retain the latest timestamp just as we already do for `at`.
   const key = shape === null ? null : JSON.stringify({ ...record, at: undefined, observedAt: undefined, update: shape });
   const merge = key !== null && key === prior.streamKey;
-  const bytes = prior.bytes + (merge ? streamBytes(record.update) : Buffer.byteLength(JSON.stringify(record)));
-  if ((!merge && buffer.length >= MAX_UPDATES_PER_JOB) || bytes > MAX_UPDATE_BYTES_PER_JOB) {
-    throw new AcpCoreError("UPDATE_BOUND_EXCEEDED", "adapter update buffer exceeded its count or byte bound");
-  }
+  const size = merge ? streamBytes(update) : Buffer.byteLength(JSON.stringify(stored));
+  const bytes = prior.bytes + size;
+  if (!merge && buffer.length >= MAX_UPDATES_PER_JOB) throw updateBufferBound("count");
+  if (bytes > MAX_UPDATE_BYTES_PER_JOB) throw updateBufferBound("bytes");
   if (merge) {
-    const previous = buffer.at(-1);
-    buffer[buffer.length - 1] = { ...previous, ...record,
-      update: { ...record.update, content: { ...record.update.content,
-        text: previous.update.content.text + record.update.content.text } } };
-  } else buffer.push(record);
-  updateBuffers.set(buffer, { count: buffer.length, bytes, streamKey: key });
+    const tail = buffer.at(-1);
+    buffer[buffer.length - 1] = { ...tail, ...record,
+      update: { ...update, content: { ...update.content,
+        text: tail.update.content.text + update.content.text } } };
+  } else buffer.push(stored);
+  if (slot !== null) prior.slots.set(slot, { index: buffer.length - 1, bytes: size });
+  updateBuffers.set(buffer, { count: buffer.length, bytes, streamKey: key, slots: prior.slots });
 }
 
 function toSet(values, label) {
@@ -388,6 +485,9 @@ function publicJob(job, { includePermissionDecisions = true } = {}) {
     } } : {}),
     updateCount: job.updateCount,
     updateBytes: job.updateBytes,
+    retainedUpdateCount: job.retainedUpdateCount,
+    retainedUpdateBytes: job.retainedUpdateBytes,
+    ...(job.updateBound ? { updateBound: job.updateBound } : {}),
     limits: job.limits,
     events: job.events,
     ...(includePermissionDecisions && job.permissionDecisions.length > 0
@@ -1445,6 +1545,9 @@ export class AcpControlCore {
       updateCount: 0,
       updateBytes: 0,
       retainedUpdateCount: 0,
+      retainedUpdateBytes: 0,
+      updateSlots: new Set(),
+      updateBound: null,
       lastUpdateStream: null,
       textResponseObserved: false,
       toolProgress: new Map(),
@@ -1944,18 +2047,29 @@ export class AcpControlCore {
           (type === "tool_call_update" && ["pending", "in_progress", "completed"].includes(update.status)));
       if (continuedText || continuedTool) job.hostPermissionRefused = null;
     }
-    // Every notification is still validated and delivered. The retained-record
-    // bound counts a text stream once, not once per tokenizer fragment.
+    // Every notification is still validated and delivered in full. The bounds
+    // charge what is retained: tool output is not charged, and a text stream,
+    // tool call or usage report counts once rather than once per notification.
+    // Every notification still adds bytes, so a flood stays finite.
     const shape = streamShape(update);
     const merge = shape !== null && shape === job.lastUpdateStream;
     const bytes = merge ? streamBytes(update) : Buffer.byteLength(JSON.stringify(update));
     if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" &&
         typeof update.content.text === "string" && update.content.text.trim()) job.textResponseObserved = true;
+    const retained = retainedSessionUpdate(update).update;
+    const slot = replaceableSlot(retained, job.jobId);
+    const repeated = slot !== null && job.updateSlots.has(slot);
+    if (slot !== null) job.updateSlots.add(slot);
     job.updateCount += 1;
     job.updateBytes += bytes;
-    if (!merge) job.retainedUpdateCount += 1;
-    job.lastUpdateStream = shape;
-    if (job.retainedUpdateCount > MAX_UPDATES_PER_JOB || job.updateBytes > MAX_UPDATE_BYTES_PER_JOB) {
+    job.retainedUpdateBytes += retained === update ? bytes : Buffer.byteLength(JSON.stringify(retained));
+    if (!merge && !repeated) job.retainedUpdateCount += 1;
+    // A repeated slot update is an event of its own, so it ends a text run just as a new one does.
+    if (!merge) job.lastUpdateStream = shape;
+    const exceeded = job.retainedUpdateCount > MAX_UPDATES_PER_JOB ? "count"
+      : job.retainedUpdateBytes > MAX_UPDATE_BYTES_PER_JOB ? "bytes" : null;
+    if (exceeded !== null) {
+      job.updateBound = exceeded;
       job.evidenceComplete = false;
       job.incompleteReason = "UPDATE_BOUND_EXCEEDED";
       this.#fault("UPDATE_BOUND_EXCEEDED", { jobId: job.jobId });
@@ -2013,10 +2127,16 @@ export class AcpControlCore {
     }
     this.#observePromptProgress(job, update);
     if (this.#onSessionUpdate) {
-      const persistence = this.#onSessionUpdate(structuredClone(update), Object.freeze({
-        eventSeq: event.seq, jobId: job.jobId, sessionId: job.sessionId,
-        phase: job.phase, stopIntent: job.stopIntent,
-      }));
+      let persistence;
+      try {
+        persistence = this.#onSessionUpdate(structuredClone(update), Object.freeze({
+          eventSeq: event.seq, jobId: job.jobId, sessionId: job.sessionId,
+          phase: job.phase, stopIntent: job.stopIntent,
+        }));
+      } catch (error) {
+        if (error?.bound === "count" || error?.bound === "bytes") job.updateBound = error.bound;
+        throw error;
+      }
       this.#trackOutputCallback(job, persistence);
     }
   }
@@ -2061,6 +2181,7 @@ export class AcpControlCore {
     const message = error instanceof Error ? error.message : "output persistence failed";
     job.outputCallbackFailure ??= { code: "OUTPUT_PERSISTENCE_FAILED", message };
     if (job.terminal?.outcome === "SUCCEEDED") {
+      job.updateSlots.clear();
       job.terminal = Object.freeze({
         ...job.terminal,
         outcome: "FAILED",
@@ -2110,6 +2231,7 @@ export class AcpControlCore {
     if (!job.terminal) return;
     const complete = job.terminal.completeness === "COMPLETE" && job.evidenceComplete;
     const cleanup = job.cleanup.status === "PENDING" ? "UNPROVEN" : job.cleanup.status;
+    job.updateSlots.clear();
     job.terminal = Object.freeze({
       ...job.terminal,
       completeness: complete ? "COMPLETE" : "INCOMPLETE",
@@ -2360,6 +2482,7 @@ export class AcpControlCore {
     const cleanup = job.cleanup.status === "PENDING" ? "UNPROVEN" : job.cleanup.status;
     if (job.cleanup.status === "PENDING") job.cleanup = { ...job.cleanup, status: "UNPROVEN" };
     job.phase = "TERMINAL";
+    job.updateSlots.clear();
     job.terminal = Object.freeze({
       outcome,
       completeness: isComplete ? "COMPLETE" : "INCOMPLETE",

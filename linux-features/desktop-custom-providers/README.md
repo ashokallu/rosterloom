@@ -671,14 +671,25 @@ end to end: every creation route sends the disabled choice, carries the
 custom-provider mapping, records it for the task, shows it again after the
 renderer is recreated, and reports a failed save. The feature patches the
 request-routing and
-reasoning projection owners in the initial asset; the native picker bundle is
-left byte-identical.
+reasoning projection owners in the initial asset. The configured-default and
+draft owner is the native composer chunk, patched by its own descriptor; the
+routing and reasoning owners leave that chunk byte-identical.
 On signed upstream `26.1016.51333`, Codex-home discovery uses the native
 `executionPaths.readCodexHome` owner while file reads retain their filesystem
 RPC. Missing or ambiguous owners reject the patch. The signed excerpts are in
 `fixtures/routing-contract-26.1016.json`.
 The reasoning projection and visibility excerpts are in
 `fixtures/reasoning-contract-26.1016.json`.
+On signed upstream `26.1215.41732`, that owner is
+`async/440541.e375b050fa.js`, the only webview asset that satisfies the full
+composer contract. The matched `selectModel` member is the argument object of
+the composer's daybreak-toggle call rather than a prop handed to the picker:
+the anchor only harvests the component-scope identifiers it names. The select
+callback takes the pick source before the options, so the draft override is
+written to the options argument. The configured pair is bound separately from
+upstream's own default binding, so the picker's fallback entry keeps the
+upstream value. Missing, ambiguous, shadowed or rebound owners reject the patch
+instead of reaching an unrelated picker.
 
 Feature-only and full-enabled official builds, cross-format packaging,
 installation, native task creation, provider-authenticated generation,

@@ -1,4 +1,4 @@
-use crate::atspi_tree::{AccessibilityNode, Bounds};
+use crate::atspi_tree::{AccessibilityAction, AccessibilityNode, Bounds};
 use crate::windowing::WindowBounds;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rmcp::model::RequestMetaObject as Meta;
@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 
 const MARKER_PREFIX: &str = "codex-linux-desktop-context:v1:";
 const MARKER_DESCRIPTION: &str = "Codex Linux desktop task context v1";
+/// Chromium exposes the off-screen marker node with exactly two context-menu
+/// metadata actions. Neither of them is a direct activation of the marker node,
+/// so the pair stays acceptable, but only in this exact order and with empty
+/// descriptions and keybindings. Chromium action names are stable identifiers,
+/// while descriptions and keybindings are localized, so a populated one fails
+/// closed.
+const MARKER_CHROMIUM_ACTION_NAMES: [&str; 2] = ["clickAncestor", "showContextMenu"];
 const CONTEXT_CURSOR_DOMAIN_V2: &[u8] = b"codex-linux-desktop-context-cursor:v2\0";
 const MAX_MARKER_NAME_BYTES: usize = 1_536;
 const MAX_CONTEXT_COMPONENT_BYTES: usize = 256;
@@ -507,14 +514,28 @@ fn validate_marker_node<'a>(
 }
 
 fn marker_actions_are_noninteractive(node: &AccessibilityNode) -> bool {
-    node.actions.is_empty()
-        || (node.actions.len() == 2
-            && node.actions.iter().enumerate().all(|(index, action)| {
-                action.index == index as i32
-                    && action.name.is_empty()
-                    && action.description.is_empty()
-                    && action.keybinding.is_empty()
-            }))
+    node.actions.is_empty() || marker_actions_are_metadata_only(&node.actions)
+}
+
+/// The marker may expose no action at all, two unnamed metadata actions, or the
+/// exact Chromium metadata pair. Every other shape leaves the marker directly
+/// activatable, reordered, localized, or ambiguous, and fails closed.
+fn marker_actions_are_metadata_only(actions: &[AccessibilityAction]) -> bool {
+    if actions.len() != 2 {
+        return false;
+    }
+    if !actions.iter().enumerate().all(|(index, action)| {
+        action.index == index as i32
+            && action.description.is_empty()
+            && action.keybinding.is_empty()
+    }) {
+        return false;
+    }
+    let names = actions
+        .iter()
+        .map(|action| action.name.as_str())
+        .collect::<Vec<_>>();
+    names.iter().all(|name| name.is_empty()) || names == MARKER_CHROMIUM_ACTION_NAMES
 }
 
 fn validate_payload(payload: &MarkerPayload) -> Result<(), DesktopContextError> {
@@ -614,7 +635,6 @@ fn desktop_context_error_message(error: &DesktopContextError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atspi_tree::AccessibilityAction;
     use serde_json::json;
 
     const CALLER: &str = "00dc7289-3600-7000-8000-000000000001";
@@ -737,6 +757,54 @@ mod tests {
             },
         ];
         nodes.extend([frame, document, section, marker]);
+        nodes
+    }
+
+    /// The metadata pair the live Chromium marker exposes: index 0 is
+    /// `clickAncestor`, index 1 is `showContextMenu`, and both descriptions and
+    /// keybindings are empty.
+    fn chromium_marker_actions() -> Vec<AccessibilityAction> {
+        vec![
+            AccessibilityAction {
+                index: 0,
+                name: "clickAncestor".to_string(),
+                description: String::new(),
+                keybinding: String::new(),
+            },
+            AccessibilityAction {
+                index: 1,
+                name: "showContextMenu".to_string(),
+                description: String::new(),
+                keybinding: String::new(),
+            },
+        ]
+    }
+
+    /// The unnamed metadata pair that a toolkit reports when it does not answer
+    /// the indexed action-name read.
+    fn unnamed_marker_actions() -> Vec<AccessibilityAction> {
+        vec![
+            AccessibilityAction {
+                index: 0,
+                name: String::new(),
+                description: String::new(),
+                keybinding: String::new(),
+            },
+            AccessibilityAction {
+                index: 1,
+                name: String::new(),
+                description: String::new(),
+                keybinding: String::new(),
+            },
+        ]
+    }
+
+    fn tree_with_marker_actions(
+        marker_name: &str,
+        actions: Vec<AccessibilityAction>,
+    ) -> Vec<AccessibilityNode> {
+        let mut nodes = tree(marker_name);
+        nodes[4].actions = actions;
         nodes
     }
 
@@ -1029,5 +1097,153 @@ mod tests {
         assert_eq!(mismatched.visible_thread_id, None);
         assert_eq!(mismatched.route_token, None);
         assert_eq!(mismatched.context_cursor, None);
+    }
+
+    #[test]
+    fn observed_chromium_context_menu_metadata_pair_is_accepted() {
+        let marker = encoded_marker(7, Some(CALLER));
+        let nodes = tree_with_marker_actions(&marker, chromium_marker_actions());
+        let context = parse_desktop_context(&nodes, &target_bounds()).unwrap();
+        assert_eq!(context.visible_thread_id.as_deref(), Some(CALLER));
+        assert_eq!(context.route_kind, "local-thread");
+
+        let ready = inspect_desktop_context(
+            &nodes,
+            &meta(json!({"threadId": CALLER})),
+            Some(&target_window_bounds()),
+        );
+        assert!(ready.available);
+        assert!(matches!(ready.status_code, DesktopContextStatusCode::Ready));
+        assert_eq!(ready.matches_caller, Some(true));
+        assert_eq!(ready.visible_thread_id.as_deref(), Some(CALLER));
+    }
+
+    #[test]
+    fn unnamed_metadata_action_pair_is_still_accepted() {
+        let marker = encoded_marker(7, Some(CALLER));
+        let nodes = tree_with_marker_actions(&marker, unnamed_marker_actions());
+        let context = parse_desktop_context(&nodes, &target_bounds()).unwrap();
+        assert_eq!(context.visible_thread_id.as_deref(), Some(CALLER));
+    }
+
+    #[test]
+    fn marker_action_shapes_other_than_the_metadata_pairs_fail_closed() {
+        let marker = encoded_marker(3, Some(CALLER));
+
+        // A real direct click on the marker is never acceptable.
+        let direct_click = vec![AccessibilityAction {
+            index: 0,
+            name: "click".to_string(),
+            description: String::new(),
+            keybinding: String::new(),
+        }];
+        assert!(matches!(
+            parse_desktop_context(
+                &tree_with_marker_actions(&marker, direct_click),
+                &target_bounds()
+            ),
+            Err(DesktopContextError::Invalid(_))
+        ));
+
+        // The Chromium pair may not carry a direct click in either slot.
+        let mut click_first = chromium_marker_actions();
+        click_first[0].name = "click".to_string();
+        assert!(matches!(
+            parse_desktop_context(
+                &tree_with_marker_actions(&marker, click_first),
+                &target_bounds()
+            ),
+            Err(DesktopContextError::Invalid(_))
+        ));
+
+        let mut click_last = chromium_marker_actions();
+        click_last[1].name = "click".to_string();
+        assert!(matches!(
+            parse_desktop_context(
+                &tree_with_marker_actions(&marker, click_last),
+                &target_bounds()
+            ),
+            Err(DesktopContextError::Invalid(_))
+        ));
+
+        // The pair order is fixed: clickAncestor is index 0.
+        let reordered = vec![
+            AccessibilityAction {
+                index: 0,
+                name: "showContextMenu".to_string(),
+                description: String::new(),
+                keybinding: String::new(),
+            },
+            AccessibilityAction {
+                index: 1,
+                name: "clickAncestor".to_string(),
+                description: String::new(),
+                keybinding: String::new(),
+            },
+        ];
+        assert!(matches!(
+            parse_desktop_context(
+                &tree_with_marker_actions(&marker, reordered),
+                &target_bounds()
+            ),
+            Err(DesktopContextError::Invalid(_))
+        ));
+
+        // A keybinding or a description makes the metadata shape ambiguous.
+        let mut keyed = chromium_marker_actions();
+        keyed[1].keybinding = "Menu".to_string();
+        assert!(matches!(
+            parse_desktop_context(&tree_with_marker_actions(&marker, keyed), &target_bounds()),
+            Err(DesktopContextError::Invalid(_))
+        ));
+
+        let mut described = chromium_marker_actions();
+        described[0].description = "Activates the ancestor".to_string();
+        assert!(matches!(
+            parse_desktop_context(
+                &tree_with_marker_actions(&marker, described),
+                &target_bounds()
+            ),
+            Err(DesktopContextError::Invalid(_))
+        ));
+
+        // A half-named pair matches neither supported shape.
+        let mut half_named = chromium_marker_actions();
+        half_named[1].name = String::new();
+        assert!(matches!(
+            parse_desktop_context(
+                &tree_with_marker_actions(&marker, half_named),
+                &target_bounds()
+            ),
+            Err(DesktopContextError::Invalid(_))
+        ));
+
+        // The reported indices must match the action positions.
+        let mut misindexed = chromium_marker_actions();
+        misindexed[0].index = 1;
+        misindexed[1].index = 0;
+        assert!(matches!(
+            parse_desktop_context(
+                &tree_with_marker_actions(&marker, misindexed),
+                &target_bounds()
+            ),
+            Err(DesktopContextError::Invalid(_))
+        ));
+
+        // An extra action alongside the pair is not the observed shape.
+        let mut extended = chromium_marker_actions();
+        extended.push(AccessibilityAction {
+            index: 2,
+            name: "click".to_string(),
+            description: String::new(),
+            keybinding: String::new(),
+        });
+        assert!(matches!(
+            parse_desktop_context(
+                &tree_with_marker_actions(&marker, extended),
+                &target_bounds()
+            ),
+            Err(DesktopContextError::Invalid(_))
+        ));
     }
 }

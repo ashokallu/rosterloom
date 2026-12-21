@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -990,7 +990,9 @@ test('renderer task-inline action buttons, badges, and guidance agree with backe
     const followupDetails = find(card, n => n.hasAttribute('data-acp-followup-details'));
     return {
       mount, card, closeCalls, unmount,
-      cancelBtn: cancelZone ? find(cancelZone, n => n.tagName === 'button') : null,
+      // The cancel zone also carries the interrupt control, so the cancel
+      // action is selected by what it is and not by its position in the zone.
+      cancelBtn: cancelZone ? find(cancelZone, n => n.tagName === 'button' && !n.hasAttribute('data-acp-action-interrupt')) : null,
       sendBtn: followupDetails ? find(followupDetails, n => n.tagName === 'button') : null,
     };
   }
@@ -1498,15 +1500,6 @@ test('Close & fence drains and durably fences an orphaned running trusted-host s
 // 10. Host entry points: checkout custody and partial-output settlement
 // ---------------------------------------------------------------------------
 
-async function reservedCheckoutIds(rootDir) {
-  try {
-    const data = JSON.parse(await readFile(path.join(rootDir, 'checkout-reservations.json'), 'utf8'));
-    return new Set((data.entries ?? []).map(entry => entry.childId));
-  } catch {
-    return new Set();
-  }
-}
-
 test('current-branch checkout custody is released only for provably pre-write failures', async t => {
   const { root, rootDir } = await withTempWorkspace(t);
   const store = createChildTaskStore({ rootDir });
@@ -1537,9 +1530,8 @@ test('current-branch checkout custody is released only for provably pre-write fa
   }
 
   // Unsafe writer: observed delivery with unreconciled checkout effects keeps
-  // its custody lock and refuses verified closure.
+  // its reconciliation hold and refuses verified closure.
   const unsafe = await seedWriter('observed', { reason: 'UPDATE_BOUND_EXCEEDED', failedStage: 'failed-unconfirmed' });
-  assert.ok((await reservedCheckoutIds(rootDir)).has(unsafe.childId), 'the writer holds the checkout reservation');
   const unsafeRead = (await host.read({ conversationId: 'parent-1', childId: unsafe.childId })).json.child;
   assert.equal(unsafeRead.recoveryDecision.proof.checkoutWriteEffectsUnreconciled, true);
   assert.equal(unsafeRead.recoveryDecision.actions.closeForReplacement.allowed, false);
@@ -1549,19 +1541,27 @@ test('current-branch checkout custody is released only for provably pre-write fa
   assert.equal(refused.ok, false);
   assert.equal(refused.code, 'checkout_write_effects_unreconciled');
   assert.equal((await store.read({ childId: unsafe.childId })).child.status, 'reconciliation-required');
-  assert.ok((await reservedCheckoutIds(rootDir)).has(unsafe.childId),
-    'an unreconciled checkout must keep its custody reservation');
+  // Concurrent writers may share the current checkout, so the hold is the
+  // durable proof rather than an exclusive reservation: the unreconciled
+  // write effects survive the refused closure and still refuse resume.
+  const heldRead = (await host.read({ conversationId: 'parent-1', childId: unsafe.childId })).json.child;
+  assert.equal(heldRead.recoveryDecision.proof.checkoutWriteEffectsUnreconciled, true,
+    'an unreconciled checkout keeps its reconciliation hold after a refused closure');
+  assert.equal(heldRead.recoveryDecision.actions.resume.allowed, false,
+    'a held writer still refuses resume while its write effects are unreconciled');
 
   // Safe writer: a provably pre-write failure may settle and release custody.
   const safe = await seedWriter('prewrite', { reason: 'PROMPT_PRE_WRITE_REFUSED', failedStage: 'failed-unconfirmed' });
-  assert.ok((await reservedCheckoutIds(rootDir)).has(safe.childId));
   const safeRead = (await host.read({ conversationId: 'parent-1', childId: safe.childId })).json.child;
   assert.equal(safeRead.recoveryDecision.proof.checkoutWriteEffectsUnreconciled, false);
   const closed = await host.closeFailedTurn({ conversationId: 'parent-1', childId: safe.childId });
   assert.equal(closed.ok, true, closed.error);
   assert.equal(closed.json.status, 'failed');
-  assert.ok(!(await reservedCheckoutIds(rootDir)).has(safe.childId),
-    'a pre-write failure releases its checkout reservation');
+  const settled = (await store.read({ childId: safe.childId })).child;
+  assert.equal(settled.status, 'failed', 'a provably pre-write failure releases the reconciliation hold');
+  const settledRead = (await host.read({ conversationId: 'parent-1', childId: safe.childId })).json.child;
+  assert.notEqual(settledRead.recoveryDecision?.proof?.checkoutWriteEffectsUnreconciled, true,
+    'the settled writer no longer holds unreconciled checkout effects');
 });
 
 test('store settlement uses durable output, accepts pre-dispatch proof, and refuses an unsafe pre-write title', async t => {

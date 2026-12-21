@@ -30,7 +30,8 @@ import { createLocalHostDiagnosticsBroker } from './host-diagnostics-broker.mjs'
 import { bindTrustedHostCheckoutReservation, createTrustedHostRoutes, createTrustedHostSelection,
   describeEffectiveAccess, trustedWorkspaceIdentity, assertTrustedWorkspaceIdentity, TRUSTED_HOST_LAUNCH_HOLD,
   TRUSTED_HOST_LAUNCH_READY, evaluateRuntimeUpdate, normalizeRuntimeUpdateIdentity, isTrustedHostRuntimeUpdate, isTrustedHostSuccessor, succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
-import { inspectPlainCheckout } from "./host-current-checkout-target.mjs";
+import { inspectCheckoutCustody, inspectCheckoutCustodySync, inspectPlainCheckout } from "./host-current-checkout-target.mjs";
+import { createProtectedActEvidenceProducer } from "./host-council-production.mjs";
 import { assertAssignedFolderRoute, assignedFolderMountArgs, verifyAssignedFolderForLaunch,
   validateAssignedFolder, writableWorkspaceProof } from './host-assigned-folder.mjs';
 import { PROJECT_FOLDER_SCHEMA, assertProjectFolderMatchesGrant, assertProjectFolderPreserved,
@@ -90,7 +91,7 @@ import { waitForInvocationAck, ackReceipt } from "./host-dispatch-ack.mjs";
 import { publishFile, readFileBounded, digest as journalDigest, safeDirectory,
   syncDirectory, withJournalLock } from "./child-task-journal.mjs";
 import { createLockHoldRecorder } from "./journal-lock-holds.mjs";
-import { collectPromptResult, resultEdition } from "./host-complete-result.mjs";
+import { collectPromptResult, resultEdition, isPreWritePromptRefusal } from "./host-complete-result.mjs";
 import { evaluateProjectlessCandidate, projectlessCheckRequiredReason } from "./host-projectless-eligibility.mjs";
 import { captureBaseline, inventoryCheckout } from "./host-output-inventory.mjs";
 import { sanitizeAgentSignals } from './agent-failure-signals.mjs';
@@ -166,6 +167,17 @@ async function readProjectRoleBrief(projectRoot, role) {
   } finally {
     await handle.close();
   }
+}
+
+// What the host sent with a role brief: the version of its wrapper text and the digest of the
+// verified brief. Both come from this host's own code and reads, never from a request. An owner
+// protocol pins these two values; this is how the current wrapper version is found.
+let councilBriefWrapperVersion = null;
+export function councilRoleBriefBinding(briefSha256) {
+  councilBriefWrapperVersion ??= `council-role-brief.${createHash("sha256")
+    .update(JSON.stringify([councilRoleBriefInstruction("role", "brief", "path"),
+      councilRoleBriefInstruction("role", null, "path")])).digest("hex").slice(0, 8)}`;
+  return Object.freeze({ instructionVersion: councilBriefWrapperVersion, boundBriefDigest: briefSha256 });
 }
 
 function councilRoleBriefInstruction(role, inlineText = null, relativePath = `.codex-council/${role}.md`) {
@@ -523,13 +535,6 @@ function isVerifiedEmptyReply(result) {
   const terminal = result?.terminalSummary;
   return terminal?.reason === "EMPTY_RESULT" && terminal.outcome === "FAILED" &&
     terminal.completeness === "COMPLETE" && terminal.stopReason === "NORMAL_COMPLETION";
-}
-
-function isPreWritePromptRefusal(result) {
-  const terminal = result?.terminalSummary;
-  return result?.turnComplete === false && result.sessionClosed === false && result.sessionRetained === true &&
-    terminal?.outcome === "BLOCKED" && terminal.completeness === "COMPLETE" &&
-    terminal.reason === "PROMPT_PRE_WRITE_REFUSED" && terminal.failure?.code === "PROMPT_PRE_WRITE_REFUSED";
 }
 
 function isStoredPreWritePromptRefusal(child, messageId) {
@@ -2845,8 +2850,9 @@ export function createAcpChildTaskHost(options = {}) {
   const trustedHostEpochByThread = new Map();
   const transferLedger = typeof passiveStore.readHistory === "function"
     ? createChildTransferLedger({ rootDir }) : null;
-  // Isolated Council tests only. No production caller sets this option, and no request,
-  // file or environment value can supply it. Without it every Council step is skipped.
+  // Host code only: no request, file or environment value can supply it. Production passes the
+  // observe-only routes of host-council-production-routes.mjs; isolated tests may pass enforcing
+  // routes. Without it every Council step is skipped.
   const councilRoutes = options.councilRoutes ?? null;
   // Bound before connect, because recovery may retract. Only routes that accept the retractor (active Phase 4
   // custody) change anything below: a Council refusal raised before any provider call then counts as this
@@ -2856,10 +2862,36 @@ export function createAcpChildTaskHost(options = {}) {
   const noteCouncilNoContact = (request, contacted) => {
     if (sendIntentRetractionBound && !contacted && request.dispatchState) request.dispatchState.provenNoContact = true;
   };
+  // Host-private custody proofs and inspected custody snapshots for Council checks.
+  // Never ingested from caller params; only populated after host checkout verification.
+  const verifiedCheckoutProofs = new WeakMap();
+  const lastCustodySnapshots = new WeakMap();
+  // The last verified custody result of the current synchronous turn. One decision then reads
+  // the checkout once instead of repeating the proof verification and Git inspection.
+  let syncCustodyMemo = null;
+  const workspaceRepairRequests = new WeakMap();
+  const councilEvidenceFacts = new WeakMap();
+  const protectedEvidenceProducer = options.protectedEvidence ?? createProtectedActEvidenceProducer();
+  const recordVerifiedCheckoutProof = (request, proof, extra = {}) => {
+    if (!request || typeof request !== "object" || !proof || typeof proof !== "object") return;
+    const assignedIdentity = extra.assignedIdentity ?? request.assignedWorkspace?.identity ?? null;
+    verifiedCheckoutProofs.set(request, Object.freeze({
+      proof: Object.freeze({ ...proof }),
+      checkoutPath: proof.checkoutPath ?? extra.checkoutPath ?? null,
+      targetMode: extra.targetMode ?? request.targetMode ?? null,
+      isAssignedFolder: extra.isAssignedFolder ?? (request.assignedWorkspace != null),
+      assignedIdentity: assignedIdentity && typeof assignedIdentity === "object"
+        ? Object.freeze({ ...assignedIdentity }) : assignedIdentity,
+    }));
+  };
+
   councilRoutes?.connect({ state: councilHostState, authority: councilAuthority,
+    history: async parentTaskId => (await store.list({ parentTaskId }))?.children,
     retryQueue: childId => scheduleFollowUpDrain(childId, { retryWorkspaceHold: true }), child: async childId => {
     try { return (await store.read({ childId })).child; } catch { return null; }
-  } });
+  }, custody: councilCheckoutCustody, custodySync: councilCheckoutCustodySync,
+    protectedFacts: councilProtectedFacts, repairLedger: councilRepairLedger,
+    evidence: councilEvidence });
   // Production release observation is a host-only constructor seam. Renderer
   // request data never supplies one of these observers, and the producer still
   // holds every dimension that the host cannot observe.
@@ -6502,6 +6534,7 @@ export function createAcpChildTaskHost(options = {}) {
             updateFollowUp(item);
             try { await persistFollowUpRecord(item, { state: "held", delivery: "not-dispatched", reason: item.reason, custodyHold: item.custodyHold }); }
             catch (persistError) {
+              councilRoutes?.note?.(item.request, "send", { result: { ok: false, delivery: "not-dispatched" } });
               await failQueuedFollowUp(item, "the held follow-up could not be persisted; it was not dispatched: " + errorMessage(persistError), "not-dispatched");
               await failFollowUpQueue(childId, "an earlier queued follow-up could not be marked as held");
               break;
@@ -6518,6 +6551,7 @@ export function createAcpChildTaskHost(options = {}) {
           const evolved = await verifyQueuedCurrentCheckoutEvolution(item, childId);
           if (evolved?.error != null) {
             const disposition = { retainDraft: item.authorization?.kind === "turn-grant" };
+            councilRoutes?.note?.(item.request, "send", { result: { ok: false, delivery: "not-dispatched" } });
             await failQueuedFollowUp(item, evolved.error, "not-dispatched", disposition);
             await failFollowUpQueue(childId, "an earlier queued follow-up failed; this message was not dispatched",
               "not-dispatched", disposition);
@@ -6543,6 +6577,7 @@ export function createAcpChildTaskHost(options = {}) {
             item.request.queueWorkspaceHold = markWorkspaceHold;
           } else await markDispatch();
         } catch (error) {
+          councilRoutes?.note?.(item.request, "send", { result: { ok: false, delivery: "not-dispatched" } });
           await failQueuedFollowUp(item, "the dispatch marker could not be persisted; nothing was dispatched: " +
             errorMessage(error), "not-dispatched");
           await failFollowUpQueue(childId, "an earlier queued follow-up could not be marked for dispatch");
@@ -11143,7 +11178,9 @@ export function createAcpChildTaskHost(options = {}) {
   function trustedSelectionProjectRoot(request) {
     // The owner panel omits the source checkout when reopening. Its
     // admission has already verified the exact saved target's grant root.
-    if (request.resumeWithoutPrompt === true && request.grantProjectRoot !== undefined)
+    // Automatic retries must recover the original selection root even when
+    // the generated prompt-free request has a null panel root.
+    if (request.resumeWithoutPrompt === true && !request.automaticResumeGuard && request.grantProjectRoot !== undefined)
       return request.grantProjectRoot;
     return request.actor === 'user' && request.targetMode === 'isolated-worktree' && request.projectRoot === null
       ? request.sourceCheckout : request.grantProjectRoot !== undefined ? request.grantProjectRoot : request.projectRoot;
@@ -11882,12 +11919,431 @@ export function createAcpChildTaskHost(options = {}) {
     return { state: grant === null ? "lost" : current ? "live" : "revoked", source: grant, roles: councilRoles(grant) };
   }
 
+  function checkoutIdentityKey(identity) {
+    if (typeof identity === "string" && identity.length > 0) return identity;
+    if (identity && typeof identity === "object" && identity.dev != null && identity.ino != null)
+      return `${String(identity.dev)}:${String(identity.ino)}`;
+    return null;
+  }
+
+  function checkoutProofGeneration(proof) {
+    if (!proof || typeof proof !== "object") return null;
+    if (![proof.checkoutPath, proof.rootIdentity, proof.headCommit, proof.checkoutIncarnation]
+      .some(value => typeof value === "string" && value.trim() !== "")) return null;
+    return createHash("sha256").update(JSON.stringify([
+      "checkout-proof",
+      proof.writerId ?? null, proof.checkoutPath ?? null, proof.headCommit ?? null,
+      proof.branchRef ?? null, proof.checkoutIncarnation ?? null, proof.rootIdentity ?? null,
+      proof.gitEntryIdentity ?? null, proof.gitEntrySha256 ?? null, proof.gitDirectory ?? null,
+      proof.gitDirectoryIdentity ?? null, proof.gitCommonDirectory ?? null,
+      proof.gitCommonIdentity ?? null, proof.linkedWorktree ?? null,
+    ])).digest("hex");
+  }
+
+  function councilEvidenceItemId(kind, parts) {
+    return `${kind}:${createHash("sha256").update(JSON.stringify(parts)).digest("hex")}`;
+  }
+
+  function frozenCouncilEvidenceItems(frozen, retainedEvidence) {
+    if (!frozen || frozen.ok !== true || !Array.isArray(frozen.manifest?.entries) || frozen.manifest.entries.length === 0) return null;
+    const kind = retainedEvidence ? "retained-input" : "staged-input";
+    return Object.freeze(frozen.manifest.entries.map(entry => Object.freeze({
+      id: councilEvidenceItemId(kind, [entry.destination ?? null, entry.sha256 ?? null, entry.bytes ?? null,
+        frozen.inputsDigest ?? null]),
+      movement: "access",
+    })));
+  }
+
+  function recordFrozenCouncilEvidence(request, frozen, retainedEvidence = request?.retainedEvidence === true) {
+    if (!request || typeof request !== "object") return;
+    const items = frozenCouncilEvidenceItems(frozen, retainedEvidence);
+    if (items === null) { councilEvidenceFacts.delete(request); return; }
+    councilEvidenceFacts.set(request, Object.freeze({ items, kind: retainedEvidence ? "retained-evidence" : "frozen-inputs",
+      inputsDigest: frozen.inputsDigest ?? null }));
+  }
+
+  function recordStagedCouncilEvidence(request, manifest, extra = {}) {
+    if (!request || typeof request !== "object" || !manifest || !Array.isArray(manifest.entries)) return;
+    const frozen = { ok: true, manifest, inputsDigest: extra.inputsDigest ?? request.frozenInputs?.inputsDigest ?? null };
+    const items = frozenCouncilEvidenceItems(frozen, extra.retainedEvidence === true);
+    if (items === null) return;
+    councilEvidenceFacts.set(request, Object.freeze({ items, kind: extra.kind ?? "staged-evidence",
+      staged: true, targetRoot: extra.targetRoot ?? null, childId: extra.childId ?? null,
+      inputsDigest: frozen.inputsDigest }));
+  }
+
+  function transferCouncilEvidenceItems(manifest) {
+    if (!manifest || typeof manifest !== "object") return null;
+    const items = [];
+    const add = (kind, value) => {
+      if (value == null) return;
+      items.push(Object.freeze({ id: councilEvidenceItemId(kind, [value]), movement: "transfer" }));
+    };
+    add("transfer-checkpoint", manifest.checkpoint?.digest ?? null);
+    add("transfer-role-brief", manifest.roleBriefSha256 ?? null);
+    add("transfer-source-identity", manifest.sourceIdentity?.contentSha256 ?? manifest.sourceIdentity?.head ?? null);
+    if (items.length === 0) return null;
+    return Object.freeze(items);
+  }
+
+  function recordTransferCouncilEvidence(request, manifest) {
+    if (!request || typeof request !== "object") return;
+    const items = transferCouncilEvidenceItems(manifest);
+    if (items === null) councilEvidenceFacts.delete(request);
+    else councilEvidenceFacts.set(request, Object.freeze({ items, kind: "transfer" }));
+  }
+
+  function councilEvidence(request, view = null) {
+    if (!request || typeof request !== "object") return undefined;
+    const direct = councilEvidenceFacts.get(request) ??
+      (request.transfer && typeof request.transfer === "object" ? councilEvidenceFacts.get(request.transfer) : undefined);
+    const hasInputs = Array.isArray(request.inputs) ? request.inputs.length > 0 : request.inputs != null;
+    const hasTransfer = request.transfer != null || request.reopenChildId != null;
+    if (hasInputs || request.retainedEvidence === true || hasTransfer) {
+      if (!direct || !Array.isArray(direct.items)) return undefined;
+      return direct.items;
+    }
+    if (request.attachments != null || request.evidence !== undefined) return undefined;
+    return Object.freeze([]);
+  }
+
+  function sameCheckoutResource(other, checkoutPath, rootIdentity, assignedIdentity) {
+    if (!other || typeof other !== "object") return false;
+    if (other.targetMode === "read-only" || other.targetMode === "isolated-worktree") return false;
+    const rootKey = checkoutIdentityKey(rootIdentity);
+    if (rootKey !== null && checkoutIdentityKey(other.currentCheckout?.rootIdentity) === rootKey) return true;
+    const assignedKey = checkoutIdentityKey(assignedIdentity);
+    if (assignedKey !== null && checkoutIdentityKey(other.assignedWorkspace?.identity) === assignedKey) return true;
+    const base = typeof checkoutPath === "string" ? checkoutPath.replace(/\/+$/u, "") || "/" : "";
+    if (base === "") return false;
+    const candidates = [other.currentCheckout?.checkoutPath, other.assignedWorkspace?.path, other.target, other.projectRoot]
+      .filter(p => typeof p === "string" && p.length > 0)
+      .map(p => p.replace(/\/+$/u, "") || "/");
+    return candidates.some(p => p === base || p.startsWith(`${base}/`) || base.startsWith(`${p}/`));
+  }
+
+  function collectLiveRivalClaims(request, { target, checkoutPath, rootIdentity, assignedIdentity, isAssignedFolder, persisted = [] }) {
+    const selfIds = new Set([request?.childId, request?.resumeChildId, request?.resolvedChildId, request?.reservedChildId].filter(Boolean));
+    const rivals = new Map();
+    const generationOf = holder => {
+      const child = persisted.find(item => item?.childId === holder) ?? liveChildren.get(holder) ?? null;
+      const proof = child?.currentCheckout && typeof child.currentCheckout === "object" ? child.currentCheckout : null;
+      return proof ? checkoutProofGeneration(proof) : null;
+    };
+    const recordRival = (holder, state) => {
+      if (!holder || selfIds.has(holder)) return;
+      const prior = rivals.get(holder);
+      if (prior?.state === "held") return;
+      const generation = generationOf(holder);
+      rivals.set(holder, Object.freeze({ resource: target, holder, state, generation, currentGeneration: generation }));
+    };
+    const consider = (id, child) => {
+      if (!id || selfIds.has(id) || !child) return;
+      if (!sameCheckoutResource(child, checkoutPath, rootIdentity, assignedIdentity)) return;
+      const unreconciled = reconciliationRequired.has(id);
+      const active = liveChildren.has(id) || startingChildren.has(id) || sendingChildren.has(id) ||
+        [STATUS_STARTING, STATUS_RUNNING].includes(child.status);
+      if (unreconciled) recordRival(id, "uncertain");
+      else if (active) recordRival(id, "held");
+    };
+    for (const [id, child] of liveChildren.entries()) consider(id, child);
+    for (const child of persisted) consider(child?.childId, child);
+    const assignedKey = assignedIdentity && typeof assignedIdentity === "object" &&
+      assignedIdentity.dev != null && assignedIdentity.ino != null ? assignedFolderKey(assignedIdentity) : null;
+    if (isAssignedFolder && assignedKey !== null) {
+      const existingToken = assignedWriterReservations.get(assignedKey);
+      if (existingToken !== undefined && existingToken !== request?.assignedWriterReservation?.token) {
+        recordRival("starting-assigned-writer", "held");
+      }
+      const claimant = assignedWriterClaims.get(assignedKey);
+      if (typeof claimant === "string" && !selfIds.has(claimant) &&
+          (liveChildren.has(claimant) || startingChildren.has(claimant) || sendingChildren.has(claimant)))
+        recordRival(claimant, "held");
+    }
+    return Object.freeze([...rivals.values()]);
+  }
+
+  async function ensurePreGateCheckoutProof(request) {
+    if (!request || typeof request !== "object" || request.replayOnly) return;
+    if (verifiedCheckoutProofs.has(request)) return;
+    if (request.targetMode !== "current-branch") return;
+    const adapter = adapters.get(request.agentKind);
+    if (!adapter) return;
+    try {
+      if (request.assignedWorkspace != null) {
+        const granted = request.assignedWorkspace;
+        if (granted.access !== "read-write") return;
+        assertAssignedFolderRoute(granted, { targetMode: request.targetMode, trustedHost: request.trustedHostSelection != null });
+        if (adapter.assignedFolderWriterRole == null) return;
+        const verified = await verifyAssignedFolderForLaunch(granted, assignedFolderContext);
+        if (verified?.proof) {
+          const boundPath = verified.current?.path ?? verified.proof.checkoutPath;
+          if (request.projectRoot === null && request.childId === null && request.resumeChildId === null &&
+              request.nativeOrigin == null && boundPath) {
+            request.projectRoot = boundPath;
+          }
+          recordVerifiedCheckoutProof(request, verified.proof, {
+            checkoutPath: boundPath,
+            targetMode: request.targetMode,
+            isAssignedFolder: true,
+            assignedIdentity: verified.current?.identity ?? granted.identity ?? null,
+          });
+        }
+        return;
+      }
+      if (request.projectFolder != null) {
+        const savedProof = request.directBranchProof;
+        const savedFolderProof = request.projectFolderProof;
+        const savedFolder = request.projectFolder;
+        const savedRoot = request.projectRoot;
+        const folder = await authorizeProjectFolder(adapter, request);
+        const produced = folder?.error == null ? request.directBranchProof : null;
+        request.directBranchProof = savedProof;
+        request.projectFolderProof = savedFolderProof;
+        request.projectFolder = savedFolder;
+        request.projectRoot = savedRoot;
+        if (produced) recordVerifiedCheckoutProof(request, produced, { targetMode: "current-branch", isAssignedFolder: false });
+        return;
+      }
+      const savedRoot = request.projectRoot;
+      const authorized = await authorizeDirectBranch(adapter, request);
+      request.projectRoot = savedRoot;
+      if (authorized?.error == null && authorized?.proof) {
+        recordVerifiedCheckoutProof(request, authorized.proof, { targetMode: "current-branch", isAssignedFolder: false });
+      }
+    } catch { /* missing/invalid checkout leaves verifiedCheckoutProofs absent -> fail-closed */ }
+  }
+
+  function sameProofIdentity(a, b) {
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    return ["writerId", "checkoutPath", "headCommit", "branchRef", "checkoutIncarnation", "rootIdentity",
+      "gitEntryIdentity", "gitEntrySha256", "gitDirectory", "gitDirectoryIdentity", "gitCommonDirectory",
+      "gitCommonIdentity", "linkedWorktree"].every(key => (a[key] ?? null) === (b[key] ?? null));
+  }
+
+  async function councilCheckoutCustody(request, view = null) {
+    const failure = (reason, stale = true) => {
+      const failed = Object.freeze({ ok: false, stale, reason, custody: null, recovery: null, rivalCount: 0 });
+      if (request && typeof request === "object") lastCustodySnapshots.set(request, failed);
+      return failed;
+    };
+    if (!request || typeof request !== "object") return failure("request_missing", true);
+    const recorded = verifiedCheckoutProofs.get(request);
+    if (!recorded || !recorded.proof) return failure("checkout_proof_missing", false);
+    if (request.directBranchProof != null && !sameProofIdentity(request.directBranchProof, recorded.proof))
+      return failure("checkout_proof_unverified_or_changed", true);
+    const hostState = councilHostState(request, { queued: view?.route === "EP07" });
+    if (hostState.authority.state !== "live" || hostState.covered !== true ||
+        hostState.control.enabled !== true || hostState.control.paused === true)
+      return failure("write_authorization_not_live", true);
+    if (!recorded.isAssignedFolder && request.acknowledgedDirectBranch !== true)
+      return failure("direct_branch_ack_missing", false);
+    const checkoutPath = recorded.checkoutPath ?? recorded.proof.checkoutPath;
+    let inspected;
+    try {
+      inspected = await inspectCheckoutCustody({
+        checkoutPath,
+        proof: recorded.proof,
+        writeScope: request.writeScope ?? null,
+        trustedFullHost: request.trustedHostSelection != null || request.agentConfig?.accessMode === "trusted-full-host",
+      });
+    } catch { inspected = null; }
+    if (!inspected?.ok)
+      return failure(inspected?.reason ?? "checkout_recheck_failed", inspected ? inspected.stale === true : true);
+    const generation = checkoutProofGeneration(inspected.proof);
+    if (generation === null) return failure("checkout_proof_invalid", true);
+    let persisted;
+    try {
+      if (typeof request.parentTaskId !== "string" || request.parentTaskId.length === 0) throw new Error("parent_missing");
+      const listed = await store.list({ parentTaskId: request.parentTaskId });
+      persisted = Array.isArray(listed?.children) ? listed.children : null;
+    } catch { persisted = null; }
+    if (persisted === null) return failure("rival_inventory_unavailable", true);
+    const target = request.projectRoot ?? checkoutPath;
+    const actor = view?.actor ?? request.childId ?? request.resumeChildId ?? `new/${view?.intent ?? request.intentId ?? "send"}`;
+    const rivalClaims = collectLiveRivalClaims(request, {
+      target,
+      checkoutPath,
+      rootIdentity: inspected.proof.rootIdentity,
+      assignedIdentity: recorded.assignedIdentity,
+      isAssignedFolder: recorded.isAssignedFolder,
+      persisted,
+    });
+    const ownClaim = Object.freeze({ resource: target, holder: actor, state: "held", generation, currentGeneration: generation });
+    const custody = Object.freeze({
+      claims: Object.freeze([ownClaim, ...rivalClaims]),
+      dirty: inspected.dirty,
+    });
+    const result = Object.freeze({
+      ok: true,
+      stale: false,
+      reason: null,
+      targetMode: recorded.targetMode,
+      isAssignedFolder: recorded.isAssignedFolder,
+      target,
+      checkoutPath,
+      proof: inspected.proof,
+      custody,
+      recovery: inspected.recovery,
+      rivalCount: rivalClaims.length,
+    });
+    lastCustodySnapshots.set(request, result);
+    return result;
+  }
+
+  function councilCheckoutCustodySync(request, view = null) {
+    const failure = (reason, stale = true) => {
+      const failed = Object.freeze({ ok: false, stale, reason, custody: null, recovery: null, rivalCount: 0 });
+      if (request && typeof request === "object") lastCustodySnapshots.set(request, failed);
+      return failed;
+    };
+    if (!request || typeof request !== "object") return failure("request_missing", true);
+    const prior = lastCustodySnapshots.get(request);
+    const recorded = verifiedCheckoutProofs.get(request);
+    if (!prior || !prior.ok || !recorded || !sameProofIdentity(recorded.proof, prior.proof))
+      return failure("checkout_custody_not_current", true);
+    if (request.directBranchProof != null && !sameProofIdentity(request.directBranchProof, recorded.proof))
+      return failure("checkout_proof_changed", true);
+    const hostState = councilHostState(request, { queued: view?.route === "EP07" });
+    if (hostState.authority.state !== "live" || hostState.covered !== true ||
+        hostState.control.enabled !== true || hostState.control.paused === true)
+      return failure("write_authorization_not_live", true);
+    if (!recorded.isAssignedFolder && request.acknowledgedDirectBranch !== true)
+      return failure("direct_branch_ack_missing", false);
+    const checkoutPath = prior.checkoutPath ?? recorded.checkoutPath ?? recorded.proof.checkoutPath;
+    let inspected;
+    try {
+      inspected = inspectCheckoutCustodySync({
+        checkoutPath,
+        proof: recorded.proof,
+        writeScope: request.writeScope ?? null,
+        trustedFullHost: request.trustedHostSelection != null || request.agentConfig?.accessMode === "trusted-full-host",
+      });
+    } catch { inspected = null; }
+    if (!inspected?.ok)
+      return failure(inspected?.reason ?? "checkout_recheck_failed", inspected ? inspected.stale === true : true);
+    const generation = checkoutProofGeneration(inspected.proof);
+    if (generation === null) return failure("checkout_proof_invalid", true);
+    const target = prior.target ?? (recorded.isAssignedFolder ? checkoutPath : request.projectRoot ?? checkoutPath);
+    const actor = view?.actor ?? request.childId ?? request.resumeChildId ?? `new/${view?.intent ?? request.intentId ?? "send"}`;
+    const liveRivals = collectLiveRivalClaims(request, {
+      target,
+      checkoutPath,
+      rootIdentity: inspected.proof.rootIdentity,
+      assignedIdentity: recorded.assignedIdentity,
+      isAssignedFolder: recorded.isAssignedFolder,
+    });
+    const mergedRivals = new Map();
+    for (const claim of Array.isArray(prior.custody?.claims) ? prior.custody.claims : [])
+      if (claim?.holder !== actor) mergedRivals.set(claim.holder, claim);
+    for (const claim of liveRivals) mergedRivals.set(claim.holder, claim);
+    const rivalClaims = Object.freeze([...mergedRivals.values()]);
+    const ownClaim = Object.freeze({ resource: target, holder: actor, state: "held", generation, currentGeneration: generation });
+    const result = Object.freeze({
+      ok: true,
+      stale: false,
+      reason: null,
+      targetMode: recorded.targetMode,
+      isAssignedFolder: recorded.isAssignedFolder,
+      target,
+      checkoutPath,
+      proof: inspected.proof,
+      custody: Object.freeze({ claims: Object.freeze([ownClaim, ...rivalClaims]), dirty: inspected.dirty }),
+      recovery: inspected.recovery,
+      rivalCount: rivalClaims.length,
+    });
+    lastCustodySnapshots.set(request, result);
+    // The result stays reusable only inside this synchronous decision. Any await or later task
+    // finds the memo gone, so a checkout change after the decision is always inspected again.
+    syncCustodyMemo = { request, view, result };
+    queueMicrotask(() => { if (syncCustodyMemo?.result === result) syncCustodyMemo = null; });
+    return result;
+  }
+
+  function councilProtectedFacts(request, view = null, { candidate = null, policyVersion = null, operation = null, destination = null, mediated = false, now = Date.now() } = {}) {
+    const validRequest = Boolean(request && typeof request === "object");
+    const confined = Boolean(validRequest &&
+      request.trustedHostSelection == null && request.agentConfig?.accessMode !== "trusted-full-host");
+    let authorized = false;
+    if (validRequest) {
+      try {
+        const hostState = councilHostState(request, { queued: view?.route === "EP07" });
+        authorized = hostState.authority.state === "live" && hostState.covered === true &&
+          hostState.control.enabled === true && hostState.control.paused !== true;
+      } catch { authorized = false; }
+    }
+    let custody = null;
+    if (validRequest && confined && authorized && verifiedCheckoutProofs.has(request)) {
+      const memo = syncCustodyMemo;
+      if (memo !== null && memo.request === request && memo.view === view && memo.result?.ok === true) {
+        custody = memo.result;
+      } else {
+        try { custody = councilCheckoutCustodySync(request, view); } catch { custody = null; }
+      }
+    }
+    const checkoutRecovery = protectedEvidenceProducer.classifyCheckoutRecovery({
+      custody,
+      confined: confined && authorized,
+    });
+    const assessed = protectedEvidenceProducer.readFacts({
+      taskId: view?.parentTaskId ?? request?.parentTaskId ?? null,
+      candidate,
+      policyVersion,
+      operation,
+      destination,
+      mediated: mediated === true && confined && authorized,
+      now,
+    });
+    return Object.freeze({ ...assessed, checkoutRecovery });
+  }
+
+  async function councilRepairLedger(request, view = null) {
+    const untracked = reason => Object.freeze({ ok: false, known: false, ledger: null, reason });
+    if (!request || typeof request !== "object") return untracked("repair_ledger_untracked");
+    const context = workspaceRepairRequests.get(request);
+    if (!context) return untracked("repair_ledger_untracked");
+    if (typeof transferLedger?.readCheckoutOwnership !== "function")
+      return untracked("repair_ledger_unavailable");
+    let lock;
+    try {
+      lock = await transferLedger.readCheckoutOwnership({ parentTaskId: context.parentTaskId,
+        creatorChildId: context.creatorChildId, worktreePath: context.worktreePath });
+    } catch { return untracked("repair_ledger_unavailable"); }
+    const repair = lock?.workspaceRepair;
+    if (!lock || lock.activeChildId !== context.childId || lock.ownerEpoch !== context.expectedEpoch ||
+        repair?.id !== context.id || repair.sourceHead !== context.sourceHead ||
+        repair.evidence?.scopeDigest !== context.scopeDigest ||
+        repair.evidence?.checkoutHead !== context.checkoutHead ||
+        repair.evidence?.target !== context.target ||
+        !["pending", "held", "verified"].includes(repair.state))
+      return untracked("repair_ledger_mismatch");
+    const invariant = `workspace_repair:${sha256(JSON.stringify([context.parentTaskId, context.creatorChildId, context.worktreePath]))}`;
+    const premise = repair.sourceHead;
+    const check = repair.evidence.target;
+    const attempts = repair.state === "held"
+      ? Object.freeze([Object.freeze({ premise, check, outcome: repair.settled === true ? "failed" : "interrupted" })])
+      : repair.state === "verified"
+        ? Object.freeze([Object.freeze({ premise, check, outcome: "succeeded" })])
+        : Object.freeze([]);
+    const entry = Object.freeze({ invariant, aliases: Object.freeze([]), budget: null, attempts, handoffs: Object.freeze([]) });
+    const ledger = Object.freeze([entry]);
+    const repairFact = Object.freeze({ ledger, invariant, premise, check });
+    return Object.freeze({ ok: true, known: true, ledger, repair: repairFact, invariant, premise, check, reason: null });
+  }
+
   function councilTransferRefusal(params, selected, manifest, stage) {
-    const { agentKind, modelId, effortId, targetMode = manifest.targetMode } = manifest.destination ?? {};
-    return councilRoutes.check({ parentTaskId: params.conversationId, originTurnId: params.sourceTurnId, actor: "codex",
-      childId: null, resumeChildId: null, agentKind, targetMode, projectRoot: selected.projectRoot, message: manifest.objective,
-      agentConfig: grantedChoice(selected.agentConfigs, agentKind, modelId, effortId, { targetMode }) ?? { modelId, effortId },
-      transfer: { role: manifest.role }, intentId: `transfer-${stage}/${manifest.sourceChildId}` }, "EP11");
+    try {
+      const { agentKind, modelId, effortId, targetMode = manifest.targetMode } = manifest.destination ?? {};
+      const request = { parentTaskId: params.conversationId, originTurnId: params.sourceTurnId, actor: "codex",
+        childId: null, resumeChildId: null, agentKind, targetMode, projectRoot: selected.projectRoot, message: manifest.objective,
+        agentConfig: grantedChoice(selected.agentConfigs, agentKind, modelId, effortId, { targetMode }) ?? { modelId, effortId },
+        transfer: { role: manifest.role }, intentId: `transfer-${stage}/${manifest.sourceChildId}` };
+      recordTransferCouncilEvidence(request, manifest);
+      return councilRoutes.check(request, "EP11");
+    } catch (error) {
+      if (councilRoutes.observeOnly !== true) throw error;
+      return null;
+    }
   }
 
   function codexDispatchAllowed(request) {
@@ -14078,7 +14534,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     const freshCheckout = canStartFresh && request.writeScope != null;
-    if (!freshCheckout && (resolvedScope === null ||
+    if (!freshCheckout && (canStartFresh || resolvedScope === null ||
         (resolvedScope.scope == null && (hasScopedWorkspace(child) || hasRecordedWriterScope(child, lock))))) {
       return { error: 'The saved write scope could not be proven before migrating isolated checkout changes.',
         code: 'reopen_workspace_migration_scope_unverified' };
@@ -14535,7 +14991,12 @@ export function createAcpChildTaskHost(options = {}) {
         catch { scopeState = null; }
       }
       const drainedResult = await options.trustedHostScopes?.withAlreadyDrainedProof?.(
-        childId, proof => consumeScopeProof(proof, scopeState?.sameBoot ?? null));
+      childId, proof => consumeScopeProof(proof, scopeState?.sameBoot ?? null), {
+        historicalUnbound: !inspectOnly && isExplicitPromptFreeResume(request) &&
+          child.resumeState.automaticBoundResume !== true && fenceCheck.requiresExactResumeDrain !== true &&
+          fenceCheck.priorBindingClosedBeforeClaim === true,
+        persistDrainIf: result => result === 'restored',
+      });
       if (drainedResult != null) return drainedResult;
       const manual = inspectOnly || isExplicitPromptFreeResume(request);
       const verifyDrain = manual ? options.trustedHostScopes?.withAlreadyDrainedProof
@@ -15874,6 +16335,10 @@ export function createAcpChildTaskHost(options = {}) {
           } catch { return held(); }
         } };
       let result;
+      workspaceRepairRequests.set(repair, Object.freeze({ id, childId,
+        parentTaskId: key.parentTaskId, creatorChildId: key.creatorChildId, worktreePath: key.worktreePath,
+        expectedEpoch, sourceHead: plan.sourceHead, checkoutHead: plan.checkoutHead,
+        target: plan.target, scopeDigest }));
       repairStage = "repair-turn";
       // The repair copies the original request, so it needs its own evaluation.
       const councilRefusal = councilRoutes === null ? null : await councilRoutes.admit(repair, "EP10");
@@ -18396,6 +18861,7 @@ export function createAcpChildTaskHost(options = {}) {
       : !captureAttempted || retryDurableCodexCapture ? await readChildUsageArtifactBounded(result.usageArtifact) : null;
     const usageTokens = mergeUsageTokens(wireTokens, artifact?.tokens ?? undefined) ?? undefined;
     const usageSpeed = usableUsageSpeed(result.usageSpeed) ?? usableUsageSpeed(captured?.speed) ?? usableUsageSpeed(artifact?.speed);
+    let costFromArtifact = false;
     const artifactCost = captured?.cost ?? artifact?.cost;
     if (artifactCost && typeof artifactCost.amount === "number" && Number.isFinite(artifactCost.amount) &&
         artifactCost.amount >= 0 && ["provider-reported", "estimated"].includes(artifactCost.source) &&
@@ -18408,6 +18874,7 @@ export function createAcpChildTaskHost(options = {}) {
         (wireIsReported === artifactIsReported &&
           Date.parse(artifactCost.observedAt) >= Date.parse(usageObservedAt));
       if (shouldAdoptArtifactCost) {
+        costFromArtifact = true;
         usageUsd = artifactCost.amount;
         usageSource = artifactCost.source;
         usageObservedAt = artifactCost.observedAt;
@@ -18588,6 +19055,11 @@ export function createAcpChildTaskHost(options = {}) {
         ...(usageTokens === undefined ? {} : { usageTokens }),
         ...(usageSpeed === undefined ? {} : { usageSpeed }),
       });
+      // Publish normalized cost evidence only after the store accepted it.
+      // An observer must never turn delivered work into a failed turn.
+      try { councilRoutes?.usageObserved?.(request, { usageUsd, usageSource, usageObservedAt,
+        usageScope: costFromArtifact || result.usageObservation?.update?.cost ? "session" : result.usageScope }); }
+      catch { /* diagnostic only */ }
       // Turn attribution is published only at final fenced success (below);
       // a refused reopen that fails before then must not be classified as resumed.
       if (status === STATUS_RECONCILIATION_REQUIRED && typeof store.fenceInProcessReconciliation === "function") {
@@ -19384,6 +19856,17 @@ export function createAcpChildTaskHost(options = {}) {
       ...extras,
     });
   }
+  function migrationReceipt(request, isolatedWorktree) {
+    const migration = request.workspaceMigration;
+    return migration ? {
+      workspaceMigrated: true,
+      workspaceMigratedCount: migration.migratedCount,
+      migrationDigest: migration.migrationDigest,
+      relocatedFromPath: migration.oldPath,
+      worktreePath: isolatedWorktree?.path ?? null,
+    } : {};
+  }
+
   async function acknowledgeInvokedPrompt(request,childId,messageId,operation,extras) {
     // Dispatch acknowledgements may return before the provider finishes. Keep
     // the original turn lease available for a later safe, prompt-free resume.
@@ -19664,6 +20147,7 @@ export function createAcpChildTaskHost(options = {}) {
     request.reservedMessageId = reserved.promptMessageId;
     request.sendIntent = reserved;
     request.frozenInputs = frozen;
+    if (frozen?.ok) recordFrozenCouncilEvidence(request, frozen, request.retainedEvidence === true);
     request.recoveredFrozenInputs=reserved.disposition==="resumed";
     request.inputsDigest = reserved.inputsDigest;
     return null;
@@ -20297,6 +20781,8 @@ export function createAcpChildTaskHost(options = {}) {
         await adapter.attestRetainedInputs({ childId: child.childId, sessionId: binding.sessionId,
           targetRoot: child.worktree.path, preparedInputs: prepared });
       } catch { return refuse("retained-evidence-guest-unverified", "the live guest could not be proved to see the staged files"); }
+      recordStagedCouncilEvidence(request, frozen.manifest,
+        { retainedEvidence: true, kind: "retained-evidence-staged", targetRoot: child.worktree.path, childId: child.childId });
     }
     if(request.useIntent && child.targetMode==="isolated-worktree") {
       if (!request.retainedEvidence) request.inputsDigest=child.releaseContracts?.["input-manifest"]?.inputsDigest??null;
@@ -20687,7 +21173,7 @@ export function createAcpChildTaskHost(options = {}) {
       // The adapter has been invoked, but its ACP transport write/receipt is
       // not proven. Observe its rejection even if the activity write fails.
       Promise.resolve(operation).catch(() => {});
-      councilRoutes?.promptStarted(request, operation);
+      councilRoutes?.promptStarted(request, operation, { childId: child.childId, root: child.target, sessionId: binding.sessionId });
       if (request.acceptedCompletion) {
         return await acknowledgeAcceptedPrompt(request, child.childId, messageId, operation, {
           continued: true, ...(child.label == null ? {} : { label: child.label }),
@@ -21841,6 +22327,8 @@ export function createAcpChildTaskHost(options = {}) {
           });
           if(!view.ok)throw Object.assign(new Error(`host input verification refused: ${view.reason}`),{code:view.reason});
           await store.appendEvidence({childId,kind:"input-manifest",...request.frozenInputs.manifest});
+          recordStagedCouncilEvidence(request, request.frozenInputs.manifest,
+            { kind: "staged-inputs", targetRoot: resolvedTarget, childId });
           recordStartupPhase(rootDir, childId, "inputs-staged");
         }
         if (initialRole !== undefined && roleBriefInline === null) {
@@ -21952,6 +22440,10 @@ export function createAcpChildTaskHost(options = {}) {
           code: /^[a-z0-9_-]{1,100}$/i.test(error?.code ?? '') ? error.code : 'isolated_checkout_failed' });
       }
     }
+    // Every target mode has verified its brief by here. Continuations send none, so they
+    // report nothing and stay without a binding.
+    if (initialRole !== undefined)
+      councilRoutes?.briefed?.(request, councilRoleBriefBinding(roleBriefSha256));
     // A scoped current checkout uses a plain-directory proof, like an assigned
     // folder. Git discovery here would scan the parent repository.
     if (request.useIntent && request.targetMode === "current-branch" && request.assignedWorkspace == null &&
@@ -23513,12 +24005,13 @@ export function createAcpChildTaskHost(options = {}) {
       // and publish the measurement it holds so far.
       startLiveUsageSampling(childId, adapter);
       Promise.resolve(operation).catch(() => {});
-      councilRoutes?.promptStarted(request, operation);
+      councilRoutes?.promptStarted(request, operation, { childId, root: resolvedTarget, sessionId });
       if (request.useIntent) {
         const acknowledged = await acknowledgeInvokedPrompt(request, childId, created.messageId, operation, {
           continued: false, label: childLabel,
           ...(request.reopenChildId === null ? {} : { reopenedFromChildId: request.reopenChildId }),
           ...(request.resumeChildId == null ? {} : { resumed: true, sessionHomeChildId: request.resumePrior?.sessionHomeChildId ?? request.resumePrior?.resumedFromChildId ?? request.resumeChildId }),
+          ...migrationReceipt(request, isolatedWorktree),
           ...(reusedHandoff === null ? {} : {
             worktreeReused: true,
             creatorChildId: reusedHandoff.creatorChildId,
@@ -23577,13 +24070,7 @@ export function createAcpChildTaskHost(options = {}) {
       label: childLabel,
       ...(request.reopenChildId === null ? {} : { reopenedFromChildId: request.reopenChildId }),
       ...(request.resumeChildId == null ? {} : { resumed: true, sessionHomeChildId: request.resumePrior?.sessionHomeChildId ?? request.resumePrior?.resumedFromChildId ?? request.resumeChildId }),
-      ...(request.workspaceMigration ? {
-        workspaceMigrated: true,
-        workspaceMigratedCount: request.workspaceMigration.migratedCount,
-        migrationDigest: request.workspaceMigration.migrationDigest,
-        relocatedFromPath: request.workspaceMigration.oldPath,
-        worktreePath: isolatedWorktree?.path ?? null,
-      } : {}),
+      ...migrationReceipt(request, isolatedWorktree),
       ...(reusedHandoff === null ? {} : {
         worktreeReused: true,
         creatorChildId: reusedHandoff.creatorChildId,
@@ -23709,6 +24196,7 @@ export function createAcpChildTaskHost(options = {}) {
       request.resumeCompactSource = source;
       councilRoutes?.nestedCompaction?.(request, source);
       request.directBranchProof = source.directBranchProof;
+      if (source.directBranchProof != null) recordVerifiedCheckoutProof(request, source.directBranchProof);
       request.grantProjectRoot = source.grantProjectRoot;
     }
     request.autopilotCapability = autopilotRequests.get(params) ?? null;
@@ -23775,6 +24263,8 @@ export function createAcpChildTaskHost(options = {}) {
       request.completion = defaultFollowUpCompletion;
     // Every actor's send is evaluated here, before a queue entry, lane or child exists.
     if (councilRoutes !== null && !request.replayOnly) {
+      // Off performs no Council check, so it pays for no checkout proof either.
+      if (councilRoutes.mode !== "off") await ensurePreGateCheckoutProof(request);
       const councilRefusal = await councilRoutes.admit(request);
       if (councilRefusal !== null) return councilRefusal;
     }
@@ -23803,14 +24293,19 @@ export function createAcpChildTaskHost(options = {}) {
       finally {
         followUpAdmission.release();
       }
-      if (admission.handled === true) return request.followUpCompletionPromise
-        ? await request.followUpCompletionPromise : admission.receipt;
+      if (admission.handled === true) {
+        councilRoutes?.note?.(request, "queue", { result: admission.receipt });
+        return request.followUpCompletionPromise
+          ? await request.followUpCompletionPromise : admission.receipt;
+      }
       if (admission.claimed != null) {
         request.followUpClaim = admission.claimed;
         try {
           if (request.completion === "accepted") await retainFollowUpTurn(request);
           return await sendAdmitted(request);
         } catch (error) {
+          // Already told when the send itself threw; this covers a failure before it.
+          councilRoutes?.note?.(request, "send", { error });
           if (request.scopeReplacement && request.dispatchState?.attempted) {
             await markReconciliationRequired(request.childId, "scope replacement delivery is uncertain");
           }
@@ -23846,6 +24341,20 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function sendAdmitted(request) {
+    // Routes without `note` keep the direct path, with no added turn of the event loop.
+    if (councilRoutes?.note === undefined) return sendUnderLineage(request);
+    let result;
+    try {
+      result = await sendUnderLineage(request);
+    } catch (error) {
+      councilRoutes?.note?.(request, "send", { error });
+      throw error;
+    }
+    councilRoutes?.note?.(request, "send", { result });
+    return result;
+  }
+
+  async function sendUnderLineage(request) {
     if (request.reopenChildId === null || request.linkedReplacementSourceHeld === true)
       return sendAdmittedInner(request);
     const release = await acquireLinkedReplacementSource(request.parentTaskId, request.reopenChildId);
@@ -24113,8 +24622,8 @@ export function createAcpChildTaskHost(options = {}) {
       if (request.targetMode !== "read-only") {
         let proof, fresh = false;
         try {
-          proof = await replacementWriterScopeProof(prior.child, request.trustedHostSelection != null);
-          fresh = proof?.scope == null && await replacementHasNoSavedWriteScope(prior.child);
+          fresh = await replacementHasNoSavedWriteScope(prior.child);
+          if (!fresh) proof = await replacementWriterScopeProof(prior.child, request.trustedHostSelection != null);
         } catch {}
         if (!proof && !fresh) {
           return fail("The predecessor's write scope could not be confirmed at dispatch.",
@@ -24446,6 +24955,7 @@ export function createAcpChildTaskHost(options = {}) {
           request.rebaselineProof = authorized.proof;
         }
         request.directBranchProof = authorized.proof;
+        recordVerifiedCheckoutProof(request, authorized.proof, { targetMode: "current-branch", isAssignedFolder: false });
         currentCheckoutVerified = true;
       }
       if (prior.child.targetMode === 'current-branch') {
@@ -25120,6 +25630,12 @@ export function createAcpChildTaskHost(options = {}) {
       if (authorized.error != null) return fail(authorized.error, { code: authorized.code, delivery: "not-dispatched" });
       request.projectRoot = authorized.binding.path;
       request.directBranchProof = authorized.proof;
+      recordVerifiedCheckoutProof(request, authorized.proof, {
+        checkoutPath: authorized.binding.path,
+        targetMode: request.targetMode,
+        isAssignedFolder: true,
+        assignedIdentity: authorized.binding.identity ?? request.assignedWorkspace?.identity ?? null,
+      });
     } else if (request.targetMode === "current-branch") {
       const folder = await authorizeProjectFolder(adapter, request);
       if (folder?.error != null) return fail(folder.error, { code: folder.code, delivery: "not-dispatched" });
@@ -25141,6 +25657,7 @@ export function createAcpChildTaskHost(options = {}) {
         return fail('the current checkout changed during reauthorization',
           { code: 'resume_checkout_changed', delivery: 'not-dispatched' });
       request.directBranchProof = authorized.proof;
+      recordVerifiedCheckoutProof(request, authorized.proof, { targetMode: "current-branch", isAssignedFolder: false });
     } else if (request.targetMode === "isolated-worktree") {
       if (request.acknowledgedDirectBranch === true) {
         return fail("a direct current-branch acknowledgement does not apply to an isolated worktree");
@@ -26744,7 +27261,18 @@ export function createAcpChildTaskHost(options = {}) {
       { code: "native_branch_busy", delivery: "not-dispatched" });
     nativeBranchClaims.add(homeChildId);
     try {
-      return await branchNativeSessionInHome({ parentTaskId, agentKind, adapter, source, sourceSessionId, homeChildId });
+      // A branch contacts the provider without a send, so it has no admission step of its own.
+      const branch = { parentTaskId, childId: homeChildId, agentKind };
+      councilRoutes?.note?.(branch, "branch", { route: "branch", outcome: "attempted" });
+      let branched;
+      try {
+        branched = await branchNativeSessionInHome({ parentTaskId, agentKind, adapter, source, sourceSessionId, homeChildId });
+      } catch (error) {
+        councilRoutes?.note?.(branch, "branch", { route: "branch", outcome: "uncertain", error });
+        throw error;
+      }
+      councilRoutes?.note?.(branch, "branch", { route: "branch", result: branched });
+      return branched;
     } finally {
       nativeBranchClaims.delete(homeChildId);
     }
@@ -27612,6 +28140,9 @@ export function createAcpChildTaskHost(options = {}) {
       // whole-target default below must not replace the saved scope.
       const promptFreeResume = isResume && typeof params?.message === "string" &&
         params.message.trim().length === 0;
+      if (promptFreeResume && (params.writeScope != null || params.intentId != null))
+        return fail("A prompt-free resume uses the saved workspace authority. Omit write_scope and intent_id.",
+          { code: "resume_workspace_reconstruction_authority", delivery: "not-dispatched" });
       const projectlessWriter = targetMode === "isolated-worktree" && selected.projectRoot === null && nativeOrigin?.checkout === null;
       if (replaceScope && (!linkedChild || linkedChild.targetMode !== targetMode ||
           !["current-branch", "isolated-worktree"].includes(targetMode) || projectlessWriter ||
@@ -27636,6 +28167,9 @@ export function createAcpChildTaskHost(options = {}) {
           }
           let retainedScope = null;
           if (linkedChild !== null) {
+            if (isResume && retainedFailureFacts(linkedChild) !== null)
+              return fail("Resume this retained failure without a prompt before sending a message.",
+                { code: "resume_not_prompt_free", delivery: "not-dispatched" });
             try {
               retainedScope = await retainedWriterScope(linkedChild, {
                 trustedFullHost: trustedHostSelection != null, replacement: isReopen,
@@ -28428,6 +28962,7 @@ export function createAcpChildTaskHost(options = {}) {
       sourceContinuity: source.continuity, checkpoint: manifest.checkpoint,
       role: manifest.role, roleBriefSha256: manifest.roleBriefSha256,
       ...(reconciledHandoff ? { handoff: reconciledHandoff } : {}) };
+    recordTransferCouncilEvidence(transferMarker, manifest);
     transferRequests.set(request, transferMarker);
     let result;
     try { result = await codexSend(request, effectiveOrigin); }
@@ -32665,8 +33200,8 @@ export function createAcpChildTaskHost(options = {}) {
           }
           confirmed = outcome.value?.confirmedEmpty === true;
           ownedEmpty = confirmed || outcome.value?.ownedProcessesConfirmedEmpty === true;
-          unconfirmedChildren = Array.isArray(outcome.value?.unconfirmedChildIds)
-            ? outcome.value.unconfirmedChildIds : null;
+          const remaining = outcome.value?.unconfirmedChildIds ?? outcome.value?.unreconciledChildIds;
+          unconfirmedChildren = Array.isArray(remaining) ? remaining : null;
           if (ownedEmpty || outcome.timedOut) break;
         }
         if (confirmed) emptyAdapterKinds.add(adapter.kind);
@@ -32698,8 +33233,9 @@ export function createAcpChildTaskHost(options = {}) {
           } else {
             emptyAdapterKinds.delete(adapter.kind);
             if (!unconfirmedAdapters.includes(adapter.kind)) unconfirmedAdapters.push(adapter.kind);
-            if (Array.isArray(outcome.value?.unconfirmedChildIds))
-              adapterUnconfirmedChildren.set(adapter.kind, outcome.value.unconfirmedChildIds);
+            const remaining = outcome.value?.unconfirmedChildIds ?? outcome.value?.unreconciledChildIds;
+            if (Array.isArray(remaining))
+              adapterUnconfirmedChildren.set(adapter.kind, remaining);
             else adapterUnconfirmedChildren.delete(adapter.kind);
           }
           if (outcome.value?.confirmedEmpty === true || outcome.value?.ownedProcessesConfirmedEmpty === true)
@@ -32804,6 +33340,32 @@ export function createAcpChildTaskHost(options = {}) {
       for (const kind of unconfirmedTrustedHostChildren.values())
         if (!unconfirmedAdapters.includes(kind)) unconfirmedAdapters.push(kind);
       const allOwnedAdaptersEmpty = [...adapters.keys()].every(kind => ownedEmptyAdapterKinds.has(kind));
+      // Trusted adapters retain launch IDs even after an exact cancellation
+      // retired the host session. Recheck the terminal record and its bound
+      // scope under the scope lock. Never stop a unit or infer cleanup from
+      // a missing child, a PID, or an empty adapter process group.
+      if (hostGroupsEmpty && allOwnedAdaptersEmpty && !activeOperations.size) {
+        for (const [kind, ids] of adapterUnconfirmedChildren) {
+          for (const childId of ids) {
+            if (settledTrustedChildren.has(childId) || liveChildren.has(childId) ||
+                startingChildren.has(childId) || unconfirmedTrustedHostChildren.has(childId) ||
+                reconciliationRequired.has(childId)) continue;
+            if (Date.now() >= deadlineAt) break;
+            try {
+              const { child } = await store.read({ childId });
+              if (child.childId !== childId || child.agentKind !== kind || child.accessMode !== "trusted-full-host" ||
+                  ![STATUS_CANCELLED, STATUS_FAILED, STATUS_SUCCEEDED].includes(child.status)) continue;
+              const expectedBindingDigest = trustedHostBindingDigest(child.binding);
+              if (!expectedBindingDigest) continue;
+              const checked = await waitWithin(options.trustedHostScopes.withAlreadyDrainedProof(childId,
+                proof => isTrustedHostScopeReceipt(proof) && proof.childId === childId &&
+                  proof.scopeEmpty === true && proof.bindingDigest === expectedBindingDigest,
+                { expectedBindingDigest }), deadlineAt);
+              if (checked.value === true) settledTrustedChildren.set(childId, kind);
+            } catch { /* Missing or unreadable proof must continue to hold Quit. */ }
+          }
+        }
+      }
       const baseDrained = outputDurable && allOwnedAdaptersEmpty && activeOperations.size === 0 &&
         !queueRetirementUnconfirmed && pendingFollowUpRetirements.size === 0 && followUpAdmissions.size === 0 &&
         ![...followUpQueues.values()].some(queue => queue.length > 0) &&
@@ -32811,13 +33373,17 @@ export function createAcpChildTaskHost(options = {}) {
         pendingDiagnostics === 0 && startingChildren.size === 0 && liveChildren.size === 0;
       let confirmedEmpty = baseDrained && unconfirmedAdapters.length === 0 &&
         (typeof options.trustedHostOwnedGroupsEmpty !== "function" || hostGroupsEmpty);
-      const adaptersOnlyAwaitSettledTrusted = settledTrustedChildren.size > 0 && unconfirmedAdapters.length > 0 &&
+      const adaptersOnlyAwaitSettledTrusted = unconfirmedAdapters.length > 0 &&
         unconfirmedAdapters.every(kind => {
+          // A durable host hold can outlive the adapter's own inventory.
+          if (emptyAdapterKinds.has(kind) && [...unconfirmedTrustedHostChildren.values()].includes(kind))
+            return true;
           const ids = adapterUnconfirmedChildren.get(kind);
-          return Array.isArray(ids) && ids.length > 0 && ids.every(childId => settledTrustedChildren.get(childId) === kind);
+          return Array.isArray(ids) && ids.length > 0 && ids.every(childId =>
+            settledTrustedChildren.get(childId) === kind || unconfirmedTrustedHostChildren.get(childId) === kind);
         });
       let confirmedDrainedWithHostHolds = baseDrained &&
-        (unconfirmedTrustedHostChildren.size > 0 || adaptersOnlyAwaitSettledTrusted) &&
+        adaptersOnlyAwaitSettledTrusted &&
         hostGroupsEmpty && hostHoldsDurable;
       let queueOwnershipReleased = queueOwnerState?.owner !== true;
       if ((confirmedEmpty || confirmedDrainedWithHostHolds) && !queueOwnershipReleased) {
@@ -32847,7 +33413,8 @@ export function createAcpChildTaskHost(options = {}) {
       return Object.freeze({ confirmedEmpty, confirmedDrainedWithHostHolds, hostHoldCount: unconfirmedTrustedHostChildren.size,
         outputDurable, pendingChildren: liveChildren.size,
         pendingStarts: startingChildren.size, pendingOperations: activeOperations.size,
-        pendingDiagnostics, unconfirmedAdapters, queueOwnershipReleased });
+        pendingDiagnostics, unconfirmedAdapters, queueOwnershipReleased, hostGroupsEmpty,
+        queueRetirementUnconfirmed, cacheSettled, hostHoldsDurable });
     })();
     try {
       const result = await drainPromise;
@@ -33103,7 +33670,7 @@ export function createAcpChildTaskHost(options = {}) {
     pruneTerminalSessionHome,
     registerAgentAdapter,
     hasAgentAdapter: (kind) => adapters.has(kind),
-    ...(councilRoutes === null ? {} : { councilControls: councilRoutes.controls }),
+    ...(councilRoutes?.controls ? { councilControls: councilRoutes.controls } : {}),
     agentRetryStatus: (kind) => pausedRefreshStatus(kind),
     updateAgentCandidate,
     registerCheckoutWriterProver,
@@ -33245,7 +33812,11 @@ export function createAcpChildTaskHost(options = {}) {
         ...(worktree.scopeKind !== "scoped-isolated" ? {} : { scopeKind: worktree.scopeKind, scopedHead: worktree.scopedHead,
           subtreeOid: worktree.subtreeOid, projectFolder: worktree.projectFolder }) };
     },
-    shutdown,
+    // Council evidence is flushed after the drain, so turns it ends are recorded first.
+    // It is flushed in every mode, so an enforcing host leaves the same diagnostics behind.
+    shutdown: councilRoutes === null ? shutdown : async options => {
+      try { return await shutdown(options); } finally { await councilRoutes.flush?.(); }
+    },
     prepareDetach,
   });
 }

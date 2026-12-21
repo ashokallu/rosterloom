@@ -1,6 +1,6 @@
 // Journal-backed store. The legacy state-machine validators remain authoritative;
 // only a bounded projection is passed to them. All history stays in the journal.
-import { constants as fsConstants, promises as fs } from 'node:fs';
+import fsSync, { constants as fsConstants, promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { validAgentSignals } from './agent-failure-signals.mjs';
@@ -30,6 +30,12 @@ const MAX_VIEW_MEMO = 4096;
 // from the journal without being retained.
 const MAX_CACHE_SERIALIZED_BYTES = 32 * 1024 * 1024;
 const LIST_READ_CONCURRENCY = 4;
+// A list checks remembered records of other tasks with blocking stats. It yields after this many,
+// or sooner once they have held the event loop this long. One slow stat can still take longer.
+const LIST_STAT_BATCH = 128;
+const LIST_STAT_BUDGET_MS = 4;
+// What tells a record file apart from the one that was read before.
+const recordSignatureOf = info => `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 const MAX_OUTPUT_LOOKBACK_PAGES = 64;
 const MAX_SCOPE_GATES = 128;
 const GATE_ID = /^[A-Za-z0-9_-]{1,128}$/u;
@@ -1907,7 +1913,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       try {
         const info = await handle.stat({ bigint: true });
         if (!info.isFile()) throw journalError('STORE_CORRUPT', 'Child record is not a regular file');
-        recordSignature = `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+        recordSignature = recordSignatureOf(info);
         // An unchanged record keeps its parent. The remembered parent answers
         // the scope question without reading the header and the journal.
         const known = listParentCache.get(id);
@@ -1964,14 +1970,46 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     }
     function rememberListParent(id, signature, parentTaskId) {
       if (typeof parentTaskId !== 'string') return;
-      if (listParentCache.size >= LIST_PARENT_CACHE_LIMIT) listParentCache.clear();
+      // Once full, what is remembered stays and a newcomer is read each time. Dropping entries to
+      // make room would drop them just before the next scan, in the same order, needs them.
+      if (!listParentCache.has(id) && listParentCache.size >= LIST_PARENT_CACHE_LIMIT) return;
       listParentCache.set(id, { signature, parentTaskId });
+    }
+    // Records that are gone give their places back.
+    if (listParentCache.size >= LIST_PARENT_CACHE_LIMIT) {
+      const present = new Set(names.map(name => name.slice(0, -5)));
+      for (const id of listParentCache.keys()) if (!present.has(id)) listParentCache.delete(id);
+    }
+    // Most records in a long-lived store belong to other tasks. One that is remembered as
+    // another task's and has not changed needs one stat: no file handle and no thread-pool
+    // round trips. Anything else, including a stat that fails, takes the full read, which
+    // reports what is wrong with the record.
+    function sameRecord(id, signature) {
+      try {
+        const info = fsSync.lstatSync(pointer(id), { bigint: true });
+        return info.isFile() && recordSignatureOf(info) === signature;
+      } catch { return false; }
+    }
+    const pending = [];
+    let stats = 0, batchStartedAt = 0;
+    for (const name of names) {
+      const id = name.slice(0, -5), known = listParentCache.get(id);
+      if (!known || known.parentTaskId === parentTaskId) { pending.push(name); continue; }
+      // Yield only between stats, so a list with nothing to stat never does.
+      if (stats > 0 && (stats >= LIST_STAT_BATCH || performance.now() - batchStartedAt >= LIST_STAT_BUDGET_MS)) {
+        await new Promise(resolve => setImmediate(resolve));
+        stats = 0;
+      }
+      if (stats === 0) batchStartedAt = performance.now();
+      stats += 1;
+      if (sameRecord(id, known.signature)) { scanned += 1; skipped += 1; }
+      else pending.push(name);
     }
     // All workers remain inside the root journal lock. On failure, stop
     // scheduling and wait for every in-flight recovery before releasing it.
     async function worker() {
-      while (!failed && next < names.length) {
-        const name = names[next++];
+      while (!failed && next < pending.length) {
+        const name = pending[next++];
         const startedAt = performance.now();
         try { await readChildSummary(name); }
         catch (error) { if (!failed) { failed = true; failure = error; } }
@@ -1979,7 +2017,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         if (elapsed > slowestChildMs) slowestChildMs = elapsed;
       }
     }
-    await Promise.all(Array.from({ length: Math.min(LIST_READ_CONCURRENCY, names.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(LIST_READ_CONCURRENCY, pending.length) }, worker));
     if (failed) throw failure;
     return { children: children.sort((a, b) => a.childId.localeCompare(b.childId)),
       summaryCache: { reused, derived, scanned, skipped, deriveWorkerMs: Math.round(deriveWorkerMs),

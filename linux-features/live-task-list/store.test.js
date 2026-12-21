@@ -359,15 +359,30 @@ test("item and state limits reject additions without partially changing the list
   assert.equal(store.read(scope, live, { limit: 128 }).items.length, 128);
   const third = store.update(scope, live, { expectedGeneration: first.generation, expectedRevision: 2, operationId: "batch-3", operations: batch(128) });
   const fourth = store.update(scope, live, { expectedGeneration: first.generation, expectedRevision: 3, operationId: "batch-4", operations: batch(192) });
-  assert.equal(store.read(scope, live, { limit: 256 }).items.length, 256);
+  let last = fourth;
+  for (let revision = 4; revision < 8; revision++) {
+    last = store.update(scope, live, { expectedGeneration: first.generation, expectedRevision: revision,
+      operationId: "batch-" + (revision + 1), operations: batch(revision * 64) });
+  }
+  const firstPage = store.read(scope, live, { limit: 256 });
+  assert.equal(firstPage.items.length, 256);
+  assert.equal(firstPage.nextOffset, 256);
+  assert.equal(firstPage.complete, false);
+  const secondPage = store.read(scope, live, { offset: 256, limit: 256 });
+  assert.equal(secondPage.items.length, 256);
+  assert.equal(secondPage.nextOffset, null);
+  assert.equal(secondPage.complete, false);
   assert.equal(store.read(scope, live, { offset: 128, limit: 128 }).items.length, 128);
-  assert.equal(store.read(scope, live).revision, fourth.revision);
-  // One beyond the 256 cap is refused without partially changing the list.
-  assert.throws(() => store.update(scope, live, add("overflow", "One too many", first.generation, 4)), code("item_limit"));
-  assert.equal(store.read(scope, live, { limit: 256 }).items.length, 256);
-  assert.equal(store.read(scope, live).revision, fourth.revision);
-  // The page cap matches: limit 257 is rejected.
+  assert.equal(store.read(scope, live, { offset: 384, limit: 128 }).items.length, 128);
+  assert.equal(firstPage.revision, last.revision);
+  assert.equal(secondPage.revision, last.revision);
+  // One beyond the 512 cap is refused without partially changing the list.
+  assert.throws(() => store.update(scope, live, add("overflow", "One too many", first.generation, 8)), code("item_limit"));
+  assert.equal(store.read(scope, live, { offset: 0, limit: 256 }).items.length, 256);
+  assert.equal(store.read(scope, live).revision, last.revision);
+  // The wire page cap stays at 256; a 512-row list is read through pages.
   assert.throws(() => store.read(scope, live, { limit: 257 }), code("invalid_page"));
+  assert.throws(() => store.read(scope, live, { limit: 512 }), code("invalid_page"));
   assert.throws(() => store.read(scope, live, { limit: 0 }), code("invalid_page"));
   const other = { ...scope, rootTask: "large-text" };
   assert.throws(() => store.update(other, live, { expectedGeneration: null, expectedRevision: 0, operationId: "oversize",
@@ -390,6 +405,9 @@ test("the persisted item byte budget still rejects large rows below the request 
   assert.equal(snapshot.items.length, 240);
   assert.equal(snapshot.revision, 8);
   assert.equal(snapshot.complete, true);
+  const itemContentBytes = Buffer.byteLength(JSON.stringify(snapshot.items
+    .map(({ createdAt, updatedAt, completedAt, ...item }) => item)));
+  assert.ok(itemContentBytes <= 512 * 1024);
 });
 
 test("assignment storage has a larger envelope without changing native list limits", t => {
@@ -1044,10 +1062,10 @@ attempt();
 test("task-list capacity rejects a new row without evicting history or blocking updates", t => {
   const { store, scope } = fixture(t);
   let snapshot = store.read(scope, live, { view: "summary" });
-  assert.deepEqual(snapshot.capacity, { used: 0, limit: 256 });
+  assert.deepEqual(snapshot.capacity, { used: 0, limit: 512 });
   const ids = [];
   let lastInput, lastReceipt;
-  for (let start = 0; start < 256; start += 16) {
+  for (let start = 0; start < 512; start += 16) {
     lastInput = {
       expectedGeneration: snapshot.generation, expectedRevision: snapshot.revision,
       operationId: "fixture-capacity-" + start,
@@ -1059,7 +1077,7 @@ test("task-list capacity rejects a new row without evicting history or blocking 
     ids.push(...lastReceipt.addedIds);
     snapshot = store.read(scope, live, { view: "summary", limit: 1, query: "no match" });
   }
-  assert.deepEqual(snapshot.capacity, { used: 256, limit: 256 });
+  assert.deepEqual(snapshot.capacity, { used: 512, limit: 512 });
   assert.equal(snapshot.items.length, 0);
   assert.equal(snapshot.totalMatching, 0);
   const extra = add("fixture-capacity-overflow", "one more", snapshot.generation, snapshot.revision);
@@ -1075,9 +1093,140 @@ test("task-list capacity rejects a new row without evicting history or blocking 
   };
   store.update(scope, live, update);
   const readBack = store.read(scope, live, { view: "summary", limit: 2 });
-  assert.deepEqual(readBack.capacity, { used: 256, limit: 256 });
+  assert.deepEqual(readBack.capacity, { used: 512, limit: 512 });
   assert.deepEqual(readBack.items.map(row => row.id), ids.slice(0, 2));
   assert.equal(readBack.items[0].status, "completed");
+});
+
+test("a pre-change 256-row ledger accepts 257 and 512, reopens and paginates, and refuses 513 atomically", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-task-list-test-"));
+  t.after(() => {
+    assert.equal(path.dirname(root), os.tmpdir());
+    assert.match(path.basename(root), /^codex-task-list-test-/);
+    fs.rmSync(root, { recursive: true, force: false });
+  });
+  const crypto = require("node:crypto");
+  const scope = { profile: "profile-a", rootTask: "root-a" };
+  const generation = "a".repeat(32);
+  const key = "b".repeat(64);
+  const ids = Array.from({ length: 256 }, (_, index) => (index + 1).toString(16).padStart(32, "0"));
+  const legacyOperations = ids.map((_, index) => ({ type: "add", text: "Legacy task " + (index + 1) }));
+  const receipts = Array.from({ length: 4 }, (_, batch) => {
+    const normalized = legacyOperations.slice(batch * 64, (batch + 1) * 64)
+      .map(({ type, text }) => ({ type, text, status: "pending" }));
+    const canonical = JSON.stringify({ expectedGeneration: batch === 0 ? null : generation,
+      expectedRevision: batch, operations: normalized });
+    return { operationId: "legacy-batch-" + batch,
+      fingerprint: crypto.createHmac("sha256", Buffer.from(key, "hex")).update(canonical).digest("hex"),
+      revision: batch + 1, addedIds: ids.slice(batch * 64, (batch + 1) * 64) };
+  });
+  const name = crypto.createHash("sha256").update(JSON.stringify([scope.profile, scope.rootTask])).digest("hex");
+  const ledger = path.join(root, name + ".json");
+  fs.writeFileSync(ledger, JSON.stringify({ version: 1, generation, revision: 4,
+    items: ids.map((id, index) => ({ id, text: "Legacy task " + (index + 1),
+      status: index % 2 === 0 ? "in_progress" : "pending" })), key, receipts }), { mode: 0o600 });
+  const store = createTaskListStore(root);
+  const legacyReplay = store.update(scope, live, { expectedGeneration: null, expectedRevision: 0,
+    operationId: "legacy-batch-0", operations: legacyOperations.slice(0, 64) });
+  assert.equal(legacyReplay.replayed, true);
+  assert.equal(legacyReplay.generation, generation);
+  assert.equal(legacyReplay.revision, 1);
+  assert.deepEqual(legacyReplay.addedIds, ids.slice(0, 64));
+  const page = store.read(scope, live, { limit: 50 });
+  assert.equal(page.generation, generation);
+  assert.equal(page.revision, 4);
+  assert.deepEqual(page.capacity, { used: 256, limit: 512 });
+  assert.equal(page.items.length, 50);
+  assert.equal(page.nextOffset, 50);
+  assert.equal(page.complete, false);
+  assert.deepEqual(page.items.map(item => item.id), ids.slice(0, 50));
+  const legacyFull = store.read(scope, live, { limit: 256 });
+  assert.equal(legacyFull.generation, generation);
+  assert.equal(legacyFull.revision, 4);
+  assert.equal(legacyFull.items.length, 256);
+  assert.equal(legacyFull.nextOffset, null);
+  assert.equal(legacyFull.complete, true);
+  assert.deepEqual(legacyFull.capacity, { used: 256, limit: 512 });
+  assert.ok(Buffer.byteLength(JSON.stringify(legacyFull.items)) <= 512 * 1024);
+  assert.throws(() => store.read(scope, live, { limit: 257 }), code("invalid_page"));
+  const added257 = store.update(scope, live, { expectedGeneration: generation, expectedRevision: 4,
+    operationId: "extend-257", operations: [{ type: "add", text: "Task 257" }] });
+  assert.equal(added257.generation, generation);
+  assert.equal(added257.revision, 5);
+  assert.equal(added257.addedIds.length, 1);
+  const addedIds = [added257.addedIds[0]];
+  let revision = 5;
+  for (let start = 0; start < 255; start += 64) {
+    const count = Math.min(64, 255 - start);
+    const operations = Array.from({ length: count }, (_, index) => ({ type: "add",
+      text: "Task " + (258 + start + index) }));
+    const result = store.update(scope, live, { expectedGeneration: generation, expectedRevision: revision,
+      operationId: "extend-" + start, operations });
+    addedIds.push(...result.addedIds);
+    revision = result.revision;
+  }
+  assert.equal(addedIds.length, 256);
+  assert.equal(revision, 9);
+  const expectedIds = [...ids, ...addedIds];
+  assert.equal(new Set(expectedIds).size, 512);
+  const reopened = createTaskListStore(root);
+  const seen = [];
+  let cursor = reopened.read(scope, live, { limit: 50 });
+  assert.equal(cursor.generation, generation);
+  assert.equal(cursor.revision, revision);
+  assert.deepEqual(cursor.capacity, { used: 512, limit: 512 });
+  while (true) {
+    seen.push(...cursor.items.map(item => item.id));
+    if (cursor.nextOffset === null) break;
+    cursor = reopened.read(scope, live, { offset: cursor.nextOffset, limit: 50 });
+  }
+  assert.equal(cursor.nextOffset, null);
+  assert.deepEqual(seen, expectedIds);
+  const readAll = storeToRead => {
+    const first = storeToRead.read(scope, live, { limit: 256 });
+    assert.equal(first.items.length, 256);
+    assert.equal(first.nextOffset, 256);
+    assert.equal(first.complete, false);
+    const second = storeToRead.read(scope, live, { offset: 256, limit: 256 });
+    assert.equal(second.items.length, 256);
+    assert.equal(second.nextOffset, null);
+    assert.equal(second.complete, false);
+    return { first, second, items: [...first.items, ...second.items] };
+  };
+  const full = readAll(reopened);
+  assert.equal(full.first.generation, generation);
+  assert.equal(full.first.revision, revision);
+  assert.deepEqual(full.first.capacity, { used: 512, limit: 512 });
+  assert.deepEqual(full.items.map(item => item.id), expectedIds);
+  assert.throws(() => reopened.read(scope, live, { limit: 257 }), code("invalid_page"));
+  assert.throws(() => reopened.read(scope, live, { limit: 512 }), code("invalid_page"));
+  const replayed = reopened.update(scope, live, { expectedGeneration: generation, expectedRevision: 4,
+    operationId: "extend-257", operations: [{ type: "add", text: "Task 257" }] });
+  assert.equal(replayed.replayed, true);
+  assert.equal(replayed.revision, 5);
+  assert.deepEqual(replayed.addedIds, [addedIds[0]]);
+  const beforeOverflow = readAll(reopened);
+  assert.throws(() => reopened.update(scope, live, { expectedGeneration: generation, expectedRevision: revision,
+    operationId: "overflow-513", operations: [
+      { type: "update", itemId: ids[0], status: "completed" },
+      { type: "add", text: "Task 513" }] }), code("item_limit"));
+  const afterOverflow = readAll(reopened);
+  assert.equal(afterOverflow.first.generation, generation);
+  assert.equal(afterOverflow.first.revision, revision);
+  assert.equal(afterOverflow.second.revision, revision);
+  assert.deepEqual(afterOverflow.items, beforeOverflow.items);
+  assert.deepEqual(afterOverflow.first.capacity, { used: 512, limit: 512 });
+  const persisted = JSON.parse(fs.readFileSync(ledger, "utf8"));
+  assert.equal(persisted.version, 1);
+  assert.equal(persisted.generation, generation);
+  assert.equal(persisted.revision, revision);
+  assert.equal(persisted.receipts.length, revision);
+  assert.equal(persisted.items.length, 512);
+  const finalReopen = createTaskListStore(root);
+  const finalRead = readAll(finalReopen);
+  assert.equal(finalRead.first.revision, revision);
+  assert.equal(finalRead.second.revision, revision);
+  assert.deepEqual(finalRead.items.map(item => item.id), expectedIds);
 });
 
 test("a status reason follows its waiting, blocked or cancelled state", t => {
@@ -1220,7 +1369,7 @@ test("an invalid or hostile reason sidecar never makes the task list unreadable"
     ineligibleState: document({ entries: [entry({ status: "completed" })] }),
     identifier: document({ entries: [entry({ reason: `see ct_${"a".repeat(32)}` })] }),
     control: document({ entries: [entry({ reason: "two\nlines" })] }), long: document({ entries: [entry({ reason: "é".repeat(200) })] }),
-    many: document({ entries: Array.from({ length: 600 }, () => entry()) }), oversized: Buffer.alloc(400 * 1024, 0x20),
+    many: document({ entries: Array.from({ length: 1200 }, () => entry()) }), oversized: Buffer.alloc(800 * 1024, 0x20),
   };
   for (const [label, bytes] of Object.entries(damaged)) {
     fs.writeFileSync(sidecarPath(root, scope), bytes, { mode: 0o600 });
@@ -1328,4 +1477,49 @@ test("an abandoned sidecar staging file is reclaimed for its own scope only", t 
   apply([{ type: "update", itemId: ids.Row, text: "Row" }]);
   assert.equal(fs.existsSync(ours), false, "the abandoned staging file is reclaimed");
   assert.equal(fs.existsSync(other), true, "another scope's file is left alone");
+});
+
+test("an interrupted update of a full board of escape-heavy reasons keeps every prior reason and revision", t => {
+  // 512 blocked rows, each with a longest reason made only of characters JSON doubles.
+  const reasonFor = index => '"'.repeat(270) + String(index).padStart(10, "0");
+  const rowFor = index => ({ type: "add", text: `row-${index}`, status: "blocked", statusReason: reasonFor(index) });
+  const context = reasonFixture(t, ["row-0", "blocked", reasonFor(0)]);
+  const { store, scope, apply, generation, revision, root } = context;
+  for (let start = 1; start < 512; start += 64) {
+    apply(Array.from({ length: Math.min(64, 512 - start) }, (_, offset) => rowFor(start + offset)));
+  }
+  const readAll = reader => {
+    const rows = [];
+    let page = reader.read(scope, live, { limit: 256 });
+    for (;;) {
+      rows.push(...page.items);
+      if (page.nextOffset === null) break;
+      page = reader.read(scope, live, { offset: page.nextOffset, limit: 256 });
+    }
+    return rows;
+  };
+  const before = readAll(store);
+  assert.equal(before.length, 512);
+  assert.ok(before.every((item, index) => item.statusReason === reasonFor(Number(item.text.slice(4)))), "every reason is stored");
+  const sidecarSteady = fs.statSync(sidecarPath(root, scope)).size;
+  assert.ok(sidecarSteady > 300 * 1024, "the steady sidecar is large");
+  const expectedRevision = revision();
+  // Change the text of 64 rows, so each digest moves, and fail the ledger write after the
+  // sidecar was staged. The sidecar then holds 512 new and 64 prior entries.
+  const edits = before.slice(0, 64).map(item => ({ type: "update", itemId: item.id, text: item.text + "!" }));
+  assert.throws(() => store.update(scope, phase => (phase === "before_publish" ? false : undefined),
+    { expectedGeneration: generation, expectedRevision, operationId: "interrupted-large", operations: edits }),
+  code("invalid_authority"));
+  assert.ok(fs.statSync(sidecarPath(root, scope)).size > 384 * 1024, "the staged union exceeds the old limit");
+  const reopened = createTaskListStore(root);
+  const after = readAll(reopened);
+  assert.deepEqual(after.map(item => [item.id, item.text, item.revision ?? null, item.statusReason]),
+    before.map(item => [item.id, item.text, item.revision ?? null, item.statusReason]),
+    "every prior row, revision and reason survives the interrupted update");
+  assert.equal(reopened.read(scope, live, { limit: 1 }).revision, expectedRevision);
+  // The retry lands, and every reason follows its edited row.
+  reopened.update(scope, live, { expectedGeneration: generation, expectedRevision, operationId: "interrupted-large", operations: edits });
+  const landed = readAll(reopened);
+  assert.equal(landed.length, 512);
+  assert.ok(landed.every(item => item.statusReason === reasonFor(Number(item.text.replace("!", "").slice(4)))));
 });

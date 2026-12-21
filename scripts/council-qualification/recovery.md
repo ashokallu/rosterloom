@@ -186,7 +186,14 @@ other than the candidate's first.
 
 ## Tests
 
+When combining with `rollout` on `linux`/`x64`, use the supported runner in
+[rollout.md](rollout.md#test) (which applies `--jitless` via CLI only when `rollout` is included):
+
 ```bash
+node scripts/council-qualification/run-rollout-tests.mjs recovery
+# Combined (applies --jitless on linux/x64):
+node scripts/council-qualification/run-rollout-tests.mjs rollout rollout-store recovery
+# Direct:
 node --test scripts/council-qualification/recovery.test.mjs
 ```
 

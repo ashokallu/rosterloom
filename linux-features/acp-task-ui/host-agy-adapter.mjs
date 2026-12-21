@@ -295,6 +295,11 @@ export function createAgyWorktreePermissionController(cloneRoot, { projectTools 
         (recorded.name === AGY_PROJECT_TOOL_PREFIX + "web_search" && ["search", "fetch"].includes(recorded.kind))) &&
         (recorded._meta?.mcp?.server === "codex-project-tools" ||
           (typeof recorded.name === "string" && recorded.name.startsWith(AGY_PROJECT_TOOL_PREFIX)));
+
+      // A permission request cannot introduce a location the pending native
+      // command never advertised. Reject it before consuming the one-shot call.
+      if (recorded.kind === "execute" && recorded.locations === undefined && tool.locations !== undefined)
+        return null;
       const fields = { ...recorded, ...tool };
       for (const field of ["name", "kind", "rawInput", "locations", "_meta", "title"]) {
         if (recorded[field] === undefined || tool[field] === undefined) continue;

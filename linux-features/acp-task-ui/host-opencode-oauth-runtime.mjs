@@ -46,7 +46,7 @@ export async function prepareOpenCodeSessionHomeAt(home = os.homedir(), sessionH
 
 
 import { requireCurrentOpenCodeOauthModel } from "./host-opencode-oauth-candidate.mjs";
-import { observedSystemPackageVersion, resolveSystemExecutable, systemFileDigest, TESTED_ACP_VERSIONS } from "./host-system-runtime.mjs";
+import { observedOpenCodeCliVersion, resolveSystemExecutable, systemFileDigest, TESTED_ACP_VERSIONS } from "./host-system-runtime.mjs";
 import { readActiveOpenCodeOauthAccess } from "./host-opencode-oauth-credential-store.mjs";
 
 const SOURCE_FILES = Object.freeze([
@@ -191,7 +191,7 @@ export function createOpenCodeCurrentOauthRuntime({ featureDir, providerId,
         typeof launcher.drainFailedOpenCodeOauthStartups !== "function") {
       throw new Error("OpenCode current OAuth sandbox or staged launcher identity is incomplete");
     }
-    const cliVersion = await observedSystemPackageVersion(binary, '@opencode/cli') ?? 'unknown';
+    const cliVersion = await observedOpenCodeCliVersion(binary) ?? 'unknown';
     return { route, binary, binarySha256, cliVersion, source,
       credential, launcher, bwrap, socat, bwrapSha256, socatSha256 };
   }

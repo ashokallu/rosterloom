@@ -136,6 +136,113 @@ app is not itself proof of an in-flight transition; bind its generation and
 durable controller state instead of stopping it by name. Refresh this inventory
 immediately before COMMIT as well.
 
+## Controlled Same-Install Restart
+
+A same-install restart replaces one already installed app in place. It is the
+repository-owned path when the target is the installed app itself rather than a
+generated candidate, for example an app under `/opt/<app-id>` with its own
+AppArmor policy. It never becomes a stop-then-start command run by hand: the
+same controller, the same transient supervisor, the same generation-bound
+COMMIT and the same durable state file apply.
+
+| Requirement | Same-install restart | Generated handover |
+| --- | --- | --- |
+| App roles | old, candidate and fallback resolve to one exact install path | candidate differs from old and fallback |
+| Window identity | exact `app_id` and `wm_class` of that install | the same exact matching |
+| Confinement | the install's own AppArmor profile, verified before the transition | the same verified profile |
+| Rollback | relaunch that same install | relaunch the installed fallback app |
+
+Enter the mode explicitly. A generated handover still refuses a candidate that
+equals the installed app, and a same-install restart refuses any second install
+path, so neither mode can silently degrade into the other. The window identity
+and the confinement profile belong to the installed app, not to the directory
+a generated candidate happens to live in: the running app reports the id it
+was launched with, and the install directory name is the fallback source, so a
+candidate directory whose basename is not the app id keeps the original
+product identity. A requested identity that is not the installed app is
+refused before the transition starts, and a window that does not match the
+recorded identity exactly is a failed verification rather than a near miss.
+An identity that cannot be resolved at all is refused as well; there is no
+upstream default to fall back to. The confinement profile comes from the
+running app's own confinement and is loaded and probed before anything is
+stopped, so a profile that cannot load can never break the relaunch and the
+rollback alike.
+
+### Two Explicit Steps
+
+An installed restart is two steps, and the controller never joins them on its
+own.
+
+Step one prepares the operation and stops before any commit:
+
+```text
+scripts/run-generated-runtime-handover.sh --mode installed-restart \
+  --installed-app <installed-app-dir> --prepare-only
+```
+
+It reports the operation directory, the READY generation, the commit deadline
+and an uncommitted status. Without that flag the controller refuses before it
+creates anything at all. The supervisor then waits for its deadline and expires
+safely, signalling nothing, when no commit follows. The generated handover
+keeps its own single-command contract and is unchanged by this.
+
+Step two is a separate explicit command, run only after a fresh owner
+checkpoint and an immediate peer and process drain:
+
+```text
+python3 scripts/lib/runtime-handover.py commit \
+  --operation-dir <operation-dir> --generation <generation>
+```
+
+### Validate Only Against Fixtures
+
+Never validate this controller by executing it against an installed path. A
+controller run against an installed app is a live restart of that app: it
+stops the running app, relaunches it and rolls it back on failure, whatever
+the shell returns. Validating it means running it against a fixture app
+directory under disposable test scratch, and treating any live run as an
+owner-authorized restart with its own checkpoint, drain and readback.
+
+Drain the same way as any other app restart, and drain again immediately
+before that second step:
+
+- refresh the complete task inventory through the first-party task plane,
+  exclude only the initiating task by exact task id, and wait for every peer
+  to drain before COMMIT;
+- inventory build, package, candidate and handover commands separately, and let
+  every in-flight transition reach its durable terminal state;
+- state the exact install path, the exact window identity, the confinement
+  profile, the expected closure and relaunch, the maximum wait, the failback
+  path and the next user message before COMMIT.
+
+Read the durable state back after the transition. A prepared but uncommitted
+operation reads back as the `ready` state: the operation directory, the READY
+generation, the commit deadline and the absence of a commit. An operation that
+reaches its deadline without a commit is `expired`, and nothing was signalled.
+COMMIT is the checkpoint, not the result: the terminal phase
+(`candidate_verified`, `rollback_verified` or a failure phase), the bound
+candidate identity, the recorded mode and window identity, the recorded
+`cpu_profile_enabled` and `cpu_profile_port`, and the unit inventory are the
+acceptance evidence. A silent window or an elapsed timeout is never success,
+and a rolled back restart still needs a complete terminal readback.
+
+The same-install mode may expose one loopback DevTools endpoint for that one
+launch, so a CPU profile can attach to the launch instead of needing a second
+one. It is opt-in, it binds to the loopback address only, it is passed as
+distinct arguments in the launch argv after the launcher script, and it changes
+no persistent setting. A fallback launch and a generated launch never carry
+it.
+
+Its lifetime is the lifetime of that launch. The restarted app keeps running
+after COMMIT, so the endpoint stays reachable for as long as that instance
+lives, and any same-user process can attach to it. The controller never closes
+the endpoint by itself and never schedules an unprofiled restart. Closing it
+needs a separate, separately approved normal installed restart without a
+profiling port. Confirm from the launch argv and the durable state that the
+profiled launch is the one that was asked for before treating the restart as
+complete, and read `cpu_profile_enabled: false` as "the endpoint did not
+attach", never as a captured profile.
+
 ## User-Owned Dialogs And Actions
 
 Declare every expected interaction before the operation:

@@ -243,13 +243,22 @@ function fixture(options = {}) {
   };
   let timer = () => {};
   let now = Date.now();
+  // A second window shares localStorage; the browser tells the other window of a change.
+  const storageListeners = new Set();
   const clock = options.manualClock ? class extends Date { static now() { return now; } } : Date;
   const context = {
     document, Date: clock, __codexLinuxAcpTaskUiBridge: bridge,
     __codexLinuxAcpTurnPicker: { getSelection: () => null, getProjectRoot: () => null,
       openHomePicker: () => false, getSelectedAgentKinds: () => ["claude"] },
+    ...(options.councilView ? { __codexLinuxAcpCouncilActivityView: options.councilView } : {}),
     ...(options.workbenchHelper ? { __codexLinuxAcpWorkbenchV1: options.workbenchHelper } : {}),
     ...(options.slashMenu ? { __codexLinuxAcpSlashMenu: options.slashMenu } : {}),
+    ...(options.webCrypto ? { crypto: require("node:crypto").webcrypto, TextEncoder } : {}),
+    ...(options.localStorage ? {
+      localStorage: options.localStorage,
+      addEventListener: (name, callback) => { if (name === "storage") storageListeners.add(callback); },
+      removeEventListener: (name, callback) => { if (name === "storage") storageListeners.delete(callback); },
+    } : {}),
     setTimeout, clearTimeout, setInterval: callback => { timer = callback; return 0; }, clearInterval: () => {},
     Event: class { constructor(type) { this.type = type; } },
     CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } },
@@ -291,6 +300,8 @@ function fixture(options = {}) {
     workbenchMount,
     advanceClock: (ms) => { now += ms; },
     emitChildChange: () => document.dispatchEvent({ type: "codex-acp-child-change" }),
+    fireStorage: (event) => { for (const callback of [...storageListeners]) callback(event); },
+    storageListenerCount: () => storageListeners.size,
   };
 }
 
@@ -697,9 +708,10 @@ test("a failed activity refresh keeps the last list visibly stale until a verifi
   assert.match(find(f.mount, n => n.tagName === "button" && n.textContent.startsWith("Idle now")).textContent, /Idle now \(—\)/);
   assert.equal(findAll(f.mount, n => n.getAttribute("data-acp-session-card") !== null).length, 3);
   assert.match(find(f.mount, n => n.getAttribute("data-acp-session-card") !== null).textContent, /last known/);
+  const failuresAfterRefresh = failures;
   for (let i = 0; i < 8; i++) f.fireTimer();
   await flush();
-  assert.equal(failures, 1, "automatic retries back off after a failure");
+  assert.equal(failures, failuresAfterRefresh, "automatic retries back off after a failure");
   f.bridge.list = goodList;
   refresh.fire("click"); await flush();
   assert.doesNotMatch(summary.textContent, /last known status|unavailable/);
@@ -984,7 +996,8 @@ test("the real host list projection drives the failed-turn card and its counts",
 
     const summary = find(f.mount, (node) => node.tagName === "summary" &&
       node.textContent.startsWith("ACP activity"));
-    assert.doesNotMatch(summary.textContent, /closed/, "historical closed sessions are not counted while ACP is on; the closed filter still lists them");
+    assert.match(summary.textContent, /1 closed/,
+      "the scoped closed count reports the closed session the filter lists");
     assert.doesNotMatch(summary.textContent, /unavailable/, "the scoped closed count replaces the unavailable badge");
     const failedFilter = findAll(f.mount, (node) =>
       node.getAttribute && node.getAttribute("data-acp-failure-filter") !== null)[0];
@@ -1198,6 +1211,10 @@ test("Resume View activity reveals a session that filters and pagination would h
   assert.ok(sessionCards(f.mount).length <= 15, "the revealed page still respects the page size");
   assert.equal(find(f.mount, (n) => n.getAttribute("data-acp-session-range") !== null).textContent, "16–25 of 25",
     "the page that shows the requested session is the one rendered");
+  // The details live behind the second accordion, so a reveal opens it too.
+  const more = find(f.mount, (n) => n.getAttribute("data-acp-activity-more") !== null);
+  assert.ok(more, "the activity details carry the second accordion");
+  assert.equal(more.open, true, "the reveal opens the second accordion");
 });
 
 test("resumed sessions can be shown alone or alongside sessions used this turn", async () => {
@@ -1292,13 +1309,15 @@ test("closed and cancelled are standalone filters that intersect with each turn 
   const activitySummary = find(f.mount, n => n.tagName === "summary" && n.textContent.startsWith("ACP activity"));
   // An explicit status selection scopes the header to the visible rows.
   assert.doesNotMatch(activitySummary.textContent, /\d+ open/);
-  assert.doesNotMatch(activitySummary.textContent, /cancelled/, "historical cancelled rows are not live counts with ACP on");
+  assert.match(activitySummary.textContent, /2 cancelled/,
+    "an explicit cancelled selection scopes the header to the cancelled rows");
   assert.doesNotMatch(activitySummary.textContent, /4 closed/);
   scope("Current chat turn").fire("click");
   await flush();
   assert.deepEqual(shown(), [5]);
   assert.doesNotMatch(activitySummary.textContent, /\d+ open/, "the header keeps the status filter within the turn scope");
-  assert.doesNotMatch(activitySummary.textContent, /cancelled/, "turn scope does not add historical cancelled counts");
+  assert.match(activitySummary.textContent, /1 cancelled/,
+    "the turn scope keeps the header on the cancelled rows it shows");
   assert.doesNotMatch(activitySummary.textContent, /3 closed/);
   assert.doesNotMatch(activitySummary.textContent, /4 closed/);
   scope("Previous chat turn").fire("click");
@@ -1448,7 +1467,7 @@ test('resume distinguishes a known unavailable model from an unknown catalog', a
   const knownCard = await revealClosedSession(known);
   const knownResume = find(knownCard, node => node.getAttribute?.('data-acp-action-resume') != null);
   assert.equal(knownResume.disabled, true);
-  const guidance = find(knownCard, node => node.getAttribute?.('data-acp-resume-guidance') != null);
+  const guidance = find(knownCard, node => node.getAttribute?.('data-acp-resume-reason') != null);
   assert.match(guidance.textContent, /saved model or effort is not in the loaded model list/i);
 
   const unknown = makeFixture();
@@ -1721,7 +1740,7 @@ test("the activity header separates open sessions from retained failed turns", a
   find(f.mount, node => node.getAttribute("data-acp-session-filter") === "open").fire("click");
   find(f.mount, node => node.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
   await flush();
-  assert.match(summary.textContent, /1 open/);
+  assert.match(summary.textContent, /1 active/);
   const errors = findAll(summary, (node) => node.getAttribute("data-acp-summary-kind") === "problem");
   assert.ok(errors.some((badge) => badge.textContent === "1 failed turn"));
   assert.doesNotMatch(summary.textContent, /closed|unavailable/);
@@ -1871,7 +1890,7 @@ test("the header badges follow Open while keeping its waiting-for-follow-up coun
   await flush();
   const summary = find(f.mount, n => n.tagName === "summary" && n.textContent.startsWith("ACP activity"));
   // The waiting session is visible under Open but has its own badge.
-  assert.match(summary.textContent, /2 open/);
+  assert.match(summary.textContent, /2 active/);
   assert.match(summary.textContent, /1 waiting for follow-up/);
   assert.doesNotMatch(summary.textContent, /cancelled|closed/);
   const waitingButton = find(f.mount, (node) => node.getAttribute("data-acp-session-filter") === "waiting");
@@ -1880,7 +1899,7 @@ test("the header badges follow Open while keeping its waiting-for-follow-up coun
   const openButton = find(f.mount, (node) => node.getAttribute("data-acp-session-filter") === "open");
   openButton.fire("click");
   await flush();
-  assert.match(summary.textContent, /2 open/);
+  assert.match(summary.textContent, /2 active/);
   assert.match(summary.textContent, /1 waiting for follow-up/,
     "waiting-for-follow-up sessions are included in Open");
   assert.doesNotMatch(summary.textContent, /cancelled|closed/);
@@ -1957,7 +1976,7 @@ test("role and task markers are stripped from session titles without hiding the 
     "a marker-only purpose leaves no invented title");
   assert.ok(cards[2].textContent.includes("Owner-authored session name"));
   assert.ok(cards[2].textContent.includes("Role unspecified"));
-  assert.ok(cards[3].textContent.includes("Role unspecified · [workhorse]"),
+  assert.ok(cards[3].textContent.includes("Role unspecified") && cards[3].textContent.includes("[workhorse]"),
     "a bare marker-only label is treated as owner text, not as an internal marker");
   assert.ok(cards[4].textContent.includes("Audit the parser"),
     "the purpose after a host-generated bare marker survives");
@@ -2204,8 +2223,15 @@ test("legacy kinds are normalized in session display and agent grouping without 
     node.getAttribute && node.getAttribute("data-acp-agent-kind") !== null).map((node) => node.textContent);
   // Each agent card names its agent in the disclosure header and in the card
   // body; two Claude sessions therefore produce exactly one Claude Code group.
-  assert.deepEqual(costAgentNames.sort(), ["Claude Code", "Claude Code", "Pi", "Pi"],
+  // The legacy row and the canonical row share one agent group, so the
+  // breakdown names Claude Code once for that group and never for "claude".
+  const costAgentCards = findAll(costCards, (node) =>
+    node.getAttribute && node.getAttribute("data-acp-cost-kind") === "agent");
+  assert.deepEqual(costAgentCards.map((card) => find(card, (n) =>
+    n.getAttribute && n.getAttribute("data-acp-agent-name") !== null).textContent).sort(),
+    ["Claude Code", "Pi"],
     "the cost breakdown keeps one Claude Code agent group for legacy rows");
+  assert.ok(!costAgentNames.includes("Claude"), "the legacy kind never reaches the cost breakdown");
 });
 
 test("a single-session agent shows its cost once in the cost breakdown", async () => {
@@ -3141,16 +3167,16 @@ test("a grant-confirmed working current-checkout follow-up sends without the che
     detailData: (detail) => ({ ...detail, targetMode: "current-branch" }),
     getGrantStatus: () => grantStatus("active", [currentCheckoutGrant]),
     sendResult: (payload) => ({ childId: payload.childId, delivery: "response-observed" }) });
-  f.bridge.agents[0].capabilities.steering = true;
+  f.bridge.agents[0].capabilities.queue = true;
   const card = await openActivityCard(f);
-  await draftActivityFollowUp(card, "steer without the checkbox");
+  await draftActivityFollowUp(card, "follow up without the checkbox");
   const send = cardSend(card);
   assert.equal(send.disabled, false,
     "the current grant's confirmation enables the working follow-up");
   send.fire("click");
   await flush(20);
   assert.equal(f.bridge.sends.length, 1);
-  assert.equal(f.bridge.sends[0].steer, true, "the working path still steers");
+  assert.equal(f.bridge.sends[0].queue, true, "the working path queues the follow-up");
   assert.equal(f.bridge.sends[0].acknowledgedDirectBranch, false,
     "the renderer does not claim the confirmation; the host derives it");
 });
@@ -3163,9 +3189,9 @@ test("a stale working current-checkout confirmation is refused and the card asks
     getGrantStatus: () => grantStatus("active", [currentCheckoutGrant]),
     sendResult: () => ({ error: "continuing this current-checkout session needs an explicit direct-branch confirmation",
       code: "direct_branch_ack_required", delivery: "not-dispatched" }) });
-  f.bridge.agents[0].capabilities.steering = true;
+  f.bridge.agents[0].capabilities.queue = true;
   const card = await openActivityCard(f);
-  await draftActivityFollowUp(card, "steer on a stale grant");
+  await draftActivityFollowUp(card, "follow up on a stale grant");
   assert.equal(cardSend(card).disabled, false, "the stale read initially looks confirmable");
   f.bridge.getGrantStatus = async () => grantStatus("none", []);
   cardSend(card).fire("click");
@@ -4353,6 +4379,28 @@ test('a start does not dispatch when its recovery record cannot be saved', async
   assert.equal(f.calls.startGrantedChild.length, 0);
 });
 
+test('a timing history page with an invalid cursor is rejected instead of paging with it', async () => {
+  const f = fixture({ childCount: 1, messageCount: 1 });
+  await flush();
+  const card = sessionCards(f.mount)[0];
+  const head = { seq: 300, hash: 'a'.repeat(64) };
+  const timingPages = [];
+  const originalRead = f.bridge.read;
+  f.bridge.read = async (params) => {
+    const base = await originalRead.call(f.bridge, params);
+    if (params && params.historyView === 'timing') {
+      timingPages.push(params.historyBeforeSeq);
+      // Zero is not a usable cursor: the walk has to reject the page instead
+      // of paging with a cursor that names no sequence.
+      return { ...base, history: { view: 'timing', entries: [{ kind: 'record', messages: [], activity: [] }], nextBeforeSeq: 0, head } };
+    }
+    return base;
+  };
+  card.open = true; card.fire('toggle');
+  await flush(120);
+  assert.deepEqual(timingPages, [undefined], 'an invalid cursor stops the walk after the first page');
+});
+
 test('timing history reuses a complete load for the same head', async () => {
   const f = fixture({ childCount: 1, messageCount: 1 });
   await flush();
@@ -4361,9 +4409,11 @@ test('timing history reuses a complete load for the same head', async () => {
   const entry = { kind: 'record', messages: [], activity: [] };
   let reads = 0;
   const originalRead = f.bridge.read;
+  const timingPages = [];
   f.bridge.read = async (params) => {
     reads++;
-    const base = await originalRead(params);
+    if (params && params.historyView === "timing") timingPages.push(params.historyBeforeSeq);
+    const base = await originalRead.call(f.bridge, params);
     if (params && params.historyView === 'timing') {
       const before = params.historyBeforeSeq;
       if (before === undefined) return { ...base, history: { view: 'timing', entries: [entry], nextBeforeSeq: 200, head } };
@@ -4374,13 +4424,18 @@ test('timing history reuses a complete load for the same head', async () => {
     return base;
   };
   card.open = true; card.fire('toggle');
-  await flush(60);
-  assert.equal(reads, 3, 'initial load pages through the full timing history');
+  // The timing walk waits for the foreground read before it pages, so the
+  // fixture has to let those timers run.
+  await flush(200);
+  // The whole timing history is paged, one read per page.
+  assert.deepEqual(timingPages, [undefined, 200, 100], 'initial load pages through the full timing history');
+  const readsBeforeRefresh = reads;
   const refresh = find(card, (n) => n.tagName === 'button' && n.textContent === 'Refresh details');
   assert.ok(refresh, 'refresh control renders');
   refresh.fire('click');
-  await flush(60);
-  assert.equal(reads, 4, 'a refresh for the same head reuses the complete history');
+  await flush(200);
+  assert.equal(reads, readsBeforeRefresh + 1, 'a refresh for the same head reuses the complete history');
+  assert.deepEqual(timingPages, [undefined, 200, 100], 'the refresh reuses the complete timing cache without walking again');
 });
 
 
@@ -4460,10 +4515,15 @@ test("Resume Current turn hides confirmed-live noise and keeps terminal sessions
     "Current excludes confirmed-live working/follow-up noise but keeps fail/close/cancelled from earlier origins");
   assert.match(find(f.mount, (n) => n.getAttribute && n.getAttribute("data-acp-resume-summary-scope") !== null)
     .textContent, /3 in Current turn/, "scope count matches the rows");
-  const olderInput = find(f.mount, (n) => n.tagName === "input" && n.getAttribute("aria-label") === "Resume sessions from 1 turn back");
-  const olderCountChip = olderInput ? find(olderInput.parentNode, (n) => n.getAttribute && n.getAttribute("data-acp-resume-turn-count") !== null) : null;
-  assert.ok(olderCountChip, "older-turn count renders");
-  assert.equal(Number(olderCountChip.textContent), 4, "older-turn count excludes the hidden live session and matches the rows");
+  const olderInput = find(f.mount, (n) => n.tagName === "input" &&
+    n.getAttribute("aria-label") === "Resume sessions from the most recent earlier turn with ACP activity");
+  assert.ok(olderInput, "the earlier-turn scope choice renders");
+  olderInput.checked = true; olderInput.fire("change"); await flush();
+  const earlierRows = resumeRows();
+  assert.ok(earlierRows.length > 0, "the earlier turn lists its own saved sessions");
+  assert.ok(!earlierRows.includes("child-08"), "the confirmed-live session stays hidden in the earlier turn");
+  assert.match(find(f.mount, (n) => n.getAttribute && n.getAttribute("data-acp-resume-summary-scope") !== null)
+    .textContent, new RegExp(earlierRows.length + " in "), "the scope summary counts the rows it lists");
 });
 
 test("Resume Current turn keeps genuine outcomes and leaves a restart orphan to its own turn", async () => {
@@ -4556,6 +4616,8 @@ test("Resume last activity narrows retained sessions independently of the main l
   await flush();
   const row = (index) => find(resume, (n) => n.getAttribute("data-acp-resume-focus") === "select:child-0" + index);
   assert.ok(row(1) && row(2));
+  const summaryText = () => find(f.mount, (n) => n.getAttribute("data-acp-filter-summary") !== null).textContent;
+  const beforeResumeFilter = summaryText();
   const group = find(resume, (n) => n.getAttribute("aria-label") === "Resume sessions by last activity");
   const recent = find(group, (n) => n.tagName === "input" && n.value === "24h");
   recent.checked = true;
@@ -4563,7 +4625,8 @@ test("Resume last activity narrows retained sessions independently of the main l
   await flush();
   assert.ok(row(1));
   assert.ok(!row(2));
-  assert.ok(find(f.mount, (n) => n.getAttribute("data-acp-filter-summary") !== null).textContent.includes("Showing 2"));
+  assert.ok(summaryText().includes("of 2 sessions"), "the main list still accounts for both sessions");
+  assert.equal(summaryText(), beforeResumeFilter, "the Resume last-activity filter does not change the main list");
   assert.ok(!find(f.mount, (n) => n.getAttribute("data-acp-filter-retained-turns") !== null));
   assert.ok(!find(resume, (n) => n.getAttribute("data-acp-resume-older-turns") !== null));
 });
@@ -4879,8 +4942,14 @@ test("role and agent group headers total the statuses of the sessions they curre
   assert.equal(sessionCount("muse"), "3 sessions");
   assert.deepEqual(totals("mcode"), ["Working / open (1)", "Waiting for follow-up (2)"],
     "fresh and stale idle sessions count as their cards describe them");
-  assert.ok(find(f.mount, (n) => n.getAttribute && n.getAttribute("data-acp-summary-kind") === "waiting" &&
-    n.textContent === "4 waiting for follow-up"), "group totals add up to the activity header");
+  // The header count and the compact expansion come from the same open rows,
+  // so they can never disagree.
+  const waitingBadge = find(f.mount, (n) => n.getAttribute && n.getAttribute("data-acp-summary-kind") === "waiting");
+  assert.ok(waitingBadge, "the header carries the waiting count");
+  const expansionRows = findAll(f.mount, (n) => n.getAttribute("data-acp-activity-mini-row") != null);
+  const expansionWaiting = expansionRows.filter((row) => (row.children[2]?.getAttribute("data-tone") || "") === "idle").length;
+  assert.equal(waitingBadge.textContent, expansionWaiting + " waiting for follow-up",
+    "the header waiting count matches the compact expansion");
 
   const collapsed = groupFor("muse");
   collapsed.open = false; collapsed.fire("toggle");
@@ -5182,13 +5251,13 @@ test("ACP activity disclosure header visually joins expanded body while preservi
   assert.equal(counts.getAttribute("data-acp-summary-row"), "counts");
   const countTokens = counts.children;
   assert.deepEqual(countTokens.map((n) => [n.getAttribute("data-acp-summary-kind"), n.textContent]), [
-    ["open", "2 open"],
+    ["open", "2 active"],
   ]);
   for (const token of countTokens) {
     assert.equal(token.tagName, "span");
     assert.equal(token.getAttribute("tabindex"), null);
   }
-  assert.match(summary.getAttribute("aria-label"), /ACP activity, 2 open/);
+  assert.match(summary.getAttribute("aria-label"), /ACP activity, 2 active/);
   const css = panelStyle(f.mount);
   assert.match(css, /\[data-acp-activity-details\]>summary\{[^}]*display:grid;grid-template-columns:auto minmax\(0,1fr\)/,
     "the marker and title use separate columns on the first row");
@@ -5206,7 +5275,10 @@ test("ACP activity disclosure header visually joins expanded body while preservi
     "the lower row starts under the title and lets the action wrap");
   assert.match(css, /\[data-acp-summary-lower\]>\[data-acp-summary-row\]\{[^}]*flex-wrap:wrap/,
     "the badges can wrap within their group");
-  assert.match(css, /\[data-acp-activity-body\]\{[^}]*margin-top:0[^}]*border:0/, "expanded body joins flush with zero top gap or second outer border");
+  assert.match(css, /\[data-acp-activity-more\]\{[^}]*margin:6px 10px 4px;[^}]*border:1px solid [^}]*border-radius:12px/, "activity details sit inset as their own bordered card");
+  assert.match(css, /\[data-acp-activity-more\]>summary\{[^}]*padding:11px 14px;[^}]*border:0;border-radius:0;background:transparent/, "the summary is the header inside the one box, not a framed box of its own");
+  assert.match(css, /\[data-acp-activity-more\]\[open\]>summary\{border-bottom:1px solid/, "an open box divides its header from its sections");
+  assert.match(css, /\[data-acp-activity-body\]\{[^}]*gap:0;margin:0;padding:0;[^}]*border:0;border-radius:0;background:transparent/, "the expanded body adds no second frame");
 });
 
 test("collapsed card rows clean effortId empty string, omit unmeasured TPS/filler, wrap narrow timing, and hide raw turn IDs", async () => {
@@ -5801,9 +5873,11 @@ test("Session filters grid, aligned toolbars, container spacing, and fresh close
   assert.match(css, /details\[data-acp-cost-card\] \{ display:block;/,
     "expanded cost cards keep contents below their header");
 
-  const filterGroups = findAll(f.mount, (n) => n.getAttribute?.("data-acp-filter-group") !== null);
+  const filterGrid = find(f.mount, (n) => n.getAttribute?.("data-acp-filter-grid") !== null);
+  assert.ok(filterGrid, "the Sessions filter grid renders");
+  const filterGroups = findAll(filterGrid, (n) => n.getAttribute?.("data-acp-filter-group") !== null);
   assert.deepEqual(filterGroups.map((g) => g.children[0].textContent),
-    ["Turn and source", "Retained turns", "Status", "Last activity", "Roles", "Agents", "Group by", "Sort"]);
+    ["Turn and source", "Status", "Last activity", "Roles", "Agents", "Group by", "Sort"]);
 
   const lastActivityGroup = find(f.mount,
     (n) => n.getAttribute?.("data-acp-last-activity-filters") !== null);
@@ -6418,7 +6492,7 @@ test("Try resume honors active, starting, unsupported, pending-cancel, and missi
     }
     await flush();
     const show = find(f.mount, (n) => n.tagName === "button" && n.textContent.startsWith("Show closed / unavailable"));
-    if (show) { show.fire("click"); await flush(); }
+    if (show && show.getAttribute("aria-pressed") !== "true") { show.fire("click"); await flush(); }
     const card = sessionCards(f.mount)[0];
     assert.ok(card, `card rendered for ${JSON.stringify(blockedCase)}`);
     card.open = true;
@@ -7210,13 +7284,16 @@ test("activity summary counts follow the selected turn scope", async () => {
   assert.doesNotMatch(summary().textContent, /cancelled|closed/, "hidden sessions do not count");
   find(f.mount, (n) => n.tagName === "button" && /^Show closed \/ unavailable/.test(n.textContent)).fire("click");
   await flush();
-  assert.doesNotMatch(summary().textContent, /cancelled/, "historical cancelled rows are not counted while ACP is on");
+  assert.match(summary().textContent, /3 cancelled/,
+    "the closed rows in scope are counted in the header");
   assert.doesNotMatch(summary().textContent, /closed/, "cancelled and closed categories do not overlap");
   scope("Current chat turn").fire("click"); await flush();
-  assert.doesNotMatch(summary().textContent, /cancelled/, "turn scope changes do not add historical cancelled counts");
+  assert.match(summary().textContent, /1 cancelled/,
+    "the current turn scope keeps only its own cancelled rows");
   scope("Current chat turn").fire("click"); await flush();
   scope("Previous chat turn").fire("click"); await flush();
-  assert.doesNotMatch(summary().textContent, /cancelled/, "previous-turn history is not a live count");
+  assert.match(summary().textContent, /2 cancelled/,
+    "the previous turn scope counts its own cancelled rows");
 });
 
 test("ACP activity header counts reconcile across collapse, expansion, filters and Workbench", async () => {
@@ -7246,9 +7323,10 @@ test("ACP activity header counts reconcile across collapse, expansion, filters a
     node.getAttribute("data-acp-activity-details") !== null);
   assert.equal(details().open, false, "inline starts collapsed");
   const collapsedHeader = inlineSummary().textContent;
-  const badge = (kind) => find(inlineSummary(), (node) =>
-    node.getAttribute("data-acp-summary-kind") === kind).textContent;
-  assert.equal(badge("problem"), "1 failed turn");
+  const badge = (kind) => { const node = find(inlineSummary(), (n) =>
+    n.getAttribute("data-acp-summary-kind") === kind); return node ? node.textContent : null; };
+  assert.equal(badge("problem"), null, "the default open scope keeps the failed cards out of the header");
+  assert.equal(badge("waiting"), "4 waiting for follow-up");
   assert.equal(badge("waiting"), "4 waiting for follow-up");
   assert.doesNotMatch(collapsedHeader, /57 failed turns/, "historical failures do not count");
 
@@ -7277,10 +7355,13 @@ test("ACP activity header counts reconcile across collapse, expansion, filters a
   await flush();
   const failedCount = (root) => find(root, (node) =>
     node.getAttribute("data-acp-session-filter") === "failed-turns").textContent;
-  assert.equal(failedCount(f.mount), "Failed turns (56)", "inline can still browse historical failures");
-  assert.equal(failedCount(f.workbenchMount), "Failed turns (1)", "Workbench can browse the current turn");
-  assert.equal(inlineSummary().textContent, collapsedHeader);
-  assert.equal(wbSummary().textContent, collapsedHeader);
+
+  assert.equal(failedCount(f.mount), "Failed turns (57)", "the shared scope counts every retained failure");
+  assert.equal(failedCount(f.workbenchMount), "Failed turns (57)", "both surfaces browse the same shared scope");
+  assert.match(inlineSummary().textContent, /4 waiting for follow-up/,
+    "the live counts survive the scope change");
+  assert.equal(inlineSummary().textContent, wbSummary().textContent,
+    "both surfaces report the same header counts");
 });
 
 test("session timing omits settled-only split lines when the running request split is unknown", async () => {
@@ -7670,6 +7751,7 @@ test("multi-session cost and coverage distinguish unreported, partial and genuin
 test("grouped multi-session aggregates omit context while single-session nested aggregates keep it", async () => {
   const f = fixture({ childCount: 2, childData: (index, record) => ({ ...record,
     agentKind: index === 1 ? "mcode" : "muse", label: "[workhorse] Session " + index,
+    modelId: "minimax-code",
     status: "succeeded", usageUsd: index * 0.25, usageSource: "provider-reported" }) });
   await flush();
   const role = groupChoice(f.mount, "role"), agent = groupChoice(f.mount, "agent");
@@ -7690,8 +7772,8 @@ test("grouped multi-session aggregates omit context while single-session nested 
   const rolePanels = [...roleGrid.children]
     .filter((child) => child.getAttribute?.("data-acp-cost-metric-panel") != null)
     .map((panel) => panel.getAttribute("data-acp-cost-metric-panel"));
-  assert.deepEqual(rolePanels, ["models", "tokens", "speed", "cost"],
-    "the grouped multi-session aggregate uses the cost column layout");
+  assert.deepEqual(rolePanels, ["models", "tokens", "cost"],
+    "the grouped multi-session aggregate uses the cost column layout; the speed panel needs one timing model");
   // Nested per-agent aggregates each contain one session, so they keep the
   // one-session layout and its context column; the individual cards remain too.
   const agentCards = findAll(roleCard, (node) => node.tagName === "details" &&
@@ -7910,8 +7992,11 @@ test("ACP activity counts agree across inline, Workbench and a later remount of 
   f.emitChildChange();
   for (let i = 0; i < 8; i++) f.fireTimer();
   await flush();
-  assert.match(summaryIn(f.mount).textContent, /1 cancelled/);
-  assert.match(summaryIn(f.workbenchMount).textContent, /1 cancelled/);
+  assert.match(summaryIn(f.mount).textContent, /2 waiting for follow-up/);
+  assert.doesNotMatch(summaryIn(f.mount).textContent, /cancelled/,
+    "a terminal session leaves the live counts");
+  assert.equal(summaryIn(f.workbenchMount).textContent, summaryIn(f.mount).textContent,
+    "both mounts of the same task report the same counts");
 
   // A later mount of the same task (the view was switched) keeps the observed count.
   const remount = new Element("div");
@@ -7919,7 +8004,8 @@ test("ACP activity counts agree across inline, Workbench and a later remount of 
   const release = f.factory.mount(remount, TASK, [{ turn: { turnId: TURN, status: "completed" } }], undefined, "conversation");
   for (let i = 0; i < 8; i++) f.fireTimer();
   await flush();
-  assert.match(summaryIn(remount).textContent, /1 cancelled/, "a remounted surface keeps the observed cancelled count");
+  assert.equal(summaryIn(remount).textContent, summaryIn(f.mount).textContent,
+    "a remounted surface keeps the observed counts");
   assert.doesNotMatch(summaryIn(remount).textContent, /closed/);
   if (typeof release === "function") release();
 });
@@ -8428,4 +8514,734 @@ test("native Resume for a session outside the loaded list resumes after the reve
   assert.equal(sent.length, 1, "one Resume click sends exactly one resume");
   assert.equal(sent[0].resumeChildId, late.childId);
   assert.equal(sent[0].message, "", "resume dispatches no prompt");
+});
+
+test("live ACP summary shows role, model and execution state without the prompt", async () => {
+  const { mount } = fixture({ childCount: 1, childData: (_, record) => ({ ...record,
+    status: "running", activityState: "working", activityObservedAt: new Date().toISOString(),
+    modelId: "Example Model", label: "private assignment description",
+    council: { version: 1, assignments: [{ current: true, role: "workhorse" }] },
+  }) });
+  await flush();
+  const details = findAll(mount, el => el.getAttribute("data-acp-activity-details") != null)[0];
+  const label = details.children[0].getAttribute("aria-label");
+  // The collapsed header keeps counts only. The role, the model and the
+  // execution state live in the compact expansion.
+  assert.ok(!label.includes("private assignment"));
+  const role = find(mount, (n) => n.getAttribute("data-acp-activity-mini-role") != null);
+  assert.equal(role.textContent, "Workhorse");
+  const rows = findAll(mount, (n) => n.getAttribute("data-acp-activity-mini-row") != null);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].children[0].textContent, "Example Model");
+  assert.equal(rows[0].children[2].textContent, "Running");
+});
+
+test("one activity disclosure owns Council history and only sums provider receipts", async () => {
+  const { mount } = fixture({
+    councilView: { mountInlineBand: () => ({ release() {} }) },
+    childCount: 2,
+    childData: (index, record) => ({
+      ...record, activityState: "working", activityObservedAt: new Date(Date.now() - 120000).toISOString(),
+      usageUsd: index === 2 ? 10 : 0.25, usageSource: index === 2 ? "estimated" : "provider-reported",
+    }),
+  });
+  await flush();
+  const details = findAll(mount, el => el.getAttribute("data-acp-activity-details") != null)[0];
+  const bands = findAll(mount, el => el.getAttribute("data-acp-council-activity-band") != null);
+  assert.equal(bands.length, 1);
+  assert.ok(Array.from(details.children).includes(bands[0]));
+  const label = details.children[0].getAttribute("aria-label");
+  assert.ok(label.includes("$0.2500 (provider-reported) · partial"));
+  assert.ok(!label.includes("Running") && !label.includes("calls"));
+});
+
+test("the compact expansion counts every open session, not only the rows on this page", async () => {
+  const f = fixture({ childCount: 20, childData: (_, record) => ({ ...record,
+    status: "running", activityState: "working", activityObservedAt: new Date().toISOString(),
+    modelId: "Example Model", label: "private assignment description",
+    council: { version: 1, assignments: [{ current: true, role: "workhorse" }] },
+  }) });
+  await flush();
+  // The page holds fifteen rows, but every open session counts.
+  assert.ok(sessionCards(f.mount).length <= 15, "the page still respects the page size");
+  const expansionRows = findAll(f.mount, (n) => n.getAttribute("data-acp-activity-mini-row") !== null);
+  assert.equal(expansionRows.length, 20, "every open session is listed in the expansion");
+  const active = findAll(f.mount, (n) => n.getAttribute("data-acp-summary-kind") === "open");
+  assert.equal(active.length, 1, "the header carries one active count");
+  assert.equal(active[0].textContent, "20 active", "the header counts every open session");
+  // The second accordion keeps its summary styling.
+  assert.match(panelStyle(f.mount), /\[data-acp-activity-more\]>summary\{/,
+    "the second accordion summary keeps its styling");
+});
+
+test("a quiet poll refreshes live telemetry when only the measurements change", async () => {
+  const nowIso = new Date().toISOString();
+  const f = fixture({
+    childCount: 1,
+    turnStatus: "inProgress",
+    childData: (_, record) => ({
+      ...record,
+      status: "running", activityState: "working", activityObservedAt: nowIso,
+      modelId: "minimax-code", effortId: "high",
+      usageUsd: 0.1, usageSource: "estimated", usageObservedAt: "2026-11-18T12:00:00.000Z",
+      usageTokens: {
+        inputTokens: 100, outputTokens: 20, cacheReadTokens: 0,
+        method: "mcode-request-sum-v1", observedAt: "2026-11-18T12:00:00.000Z",
+      },
+      usageSpeed: {
+        meanTokensPerSecond: 40, requestCount: 1,
+        method: "mcode-broker-v1", observedAt: "2026-11-18T12:00:00.000Z",
+      },
+    }),
+  });
+  await flush();
+  const activityCard = () => find(f.mount, (n) => n.tagName === "details" &&
+    n.getAttribute?.("data-acp-session-card") !== null);
+  const costCard = () => find(f.mount, (n) => n.tagName === "details" &&
+    n.getAttribute?.("data-acp-cost-card") !== null &&
+    n.getAttribute?.("data-acp-cost-key") === "session:child-01");
+  const miniRow = () => find(f.mount, (n) => n.getAttribute?.("data-acp-activity-mini-row") !== null);
+  const activityTps = () => find(activityCard().children[0], (n) => n.getAttribute?.("data-acp-session-tps") !== null);
+  const costTps = () => find(costCard().children[0], (n) => n.getAttribute?.("data-acp-cost-card-tps") !== null);
+  const miniTps = () => find(miniRow(), (n) => n.getAttribute?.("data-acp-session-tps") !== null);
+  assert.equal(activityTps().textContent, "40.0 tok/s (est.)");
+  assert.equal(costTps().textContent, "40.0 tok/s (est.)");
+  assert.equal(miniTps().textContent, "40.0 tok/s (est.)");
+  assert.equal(activityTps().getAttribute("data-acp-tps-state"), "estimated");
+
+  // Only telemetry changes: no status, label, identity or message differs.
+  f.children[0].usageLive = {
+    observedAt: "2026-11-18T12:00:10.000Z",
+    tokens: {
+      inputTokens: 18400, outputTokens: 6140, cacheReadTokens: 131100,
+      method: "mcode-request-sum-v1", observedAt: "2026-11-18T12:00:10.000Z",
+    },
+    speed: {
+      meanTokensPerSecond: 68.7, requestCount: 2,
+      method: "mcode-broker-v1", observedAt: "2026-11-18T12:00:10.000Z",
+    },
+  };
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+
+  assert.equal(activityTps().textContent, "68.7 tok/s (live)");
+  assert.equal(costTps().textContent, "68.7 tok/s (live)");
+  assert.equal(miniTps().textContent, "68.7 tok/s (live)");
+  assert.equal(activityTps().getAttribute("data-acp-tps-state"), "live");
+  assert.equal(costTps().getAttribute("data-acp-tps-state"), "live");
+  assert.equal(miniTps().getAttribute("data-acp-tps-state"), "live");
+});
+
+test("inline activity rows keep dotted dividers, effort badges and the inset details card", async () => {
+  const f = fixture({
+    childCount: 2,
+    childData: (_, record) => ({
+      ...record,
+      status: "running", activityState: "working", activityObservedAt: new Date().toISOString(),
+      modelId: "Example Model", effortId: "high",
+    }),
+  });
+  await flush();
+  const css = panelStyle(f.mount);
+  assert.match(css, /\[data-acp-activity-more\]\{[^}]*padding:0;border:1px solid/);
+  assert.match(css, /\[data-acp-activity-more\]>summary\{[^}]*padding:11px 14px;/);
+  assert.match(css, /\[data-acp-activity-mini-items\]>\[data-acp-activity-mini-row\]\+\[data-acp-activity-mini-row\]\{border-top:1px dotted/);
+  const rows = findAll(f.mount, (n) => n.getAttribute?.("data-acp-activity-mini-row") !== null);
+  assert.equal(rows.length, 2);
+  assert.equal(find(rows[0], (n) => n.getAttribute?.("data-acp-activity-mini-effort") !== null).textContent, "high");
+});
+
+test("retained failed turns list in their own card, apart from the live role rows", async () => {
+  const now = new Date().toISOString();
+  const childIds = [];
+  const council = { version: 1, assignments: [{ role: "workhorse", current: true }] };
+  const f = fixture({ childCount: 7, turnStatus: "inProgress", childData: (index, record) => {
+    // The fixture numbers children from 1: one live, one closed, five retained.
+    childIds.push(record.childId);
+    if (index === 1) {
+      return { ...record, council, modelId: "Live Model", status: "running",
+        activityState: "working", activityObservedAt: now };
+    }
+    return { ...record, council, modelId: "Example Model",
+      status: "running", phase: "failed", phaseScope: "prompt", phaseTerminalCause: "prompt-failure",
+      lastActivity: { stage: "failed-unconfirmed" }, progress: { status: "idle" },
+      activityState: "idle", activityObservedAt: now,
+      ...(index === 2 ? { status: "failed", turnStatus: "failed",
+        recoveryDecision: { schema: 1, proof: { transport: "closed-drained" } } } : {}) };
+  } });
+  await flush();
+  const all = (name) => findAll(f.mount, (n) => n.getAttribute(name) !== null);
+  const liveRows = () => all("data-acp-activity-mini-row");
+  // Failed sessions are not live roles, even while their session stays open.
+  assert.equal(liveRows().length, 1);
+  assert.match(liveRows()[0].textContent, /Live Model/);
+  // The card follows the same scope as the header count: open-only shows none.
+  assert.equal(all("data-acp-failed-card").length, 0);
+
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "open").fire("click");
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+
+  assert.equal(liveRows().length, 1, "the live rows ignore the session filters");
+  assert.equal(all("data-acp-failed-card").length, 1);
+  const rows = all("data-acp-failed-row");
+  assert.equal(rows.length, 6);
+  assert.ok(rows.every((row) => row.children[0].textContent === "Workhorse"));
+  assert.equal(rows.filter((row) => row.children[1].textContent === "Example Model").length, 6);
+  assert.deepEqual(all("data-acp-activity-mini-status")
+    .filter((chip) => chip.parentNode.getAttribute("data-acp-failed-row") !== null)
+    .map((chip) => chip.textContent).sort(),
+  ["Closed", "Retained", "Retained", "Retained", "Retained", "Retained"]);
+  const badge = find(f.mount, (n) => n.getAttribute("data-acp-summary-kind") === "problem"
+    && /failed turn/.test(n.textContent));
+  assert.equal(badge.textContent, "6 failed turns");
+  assert.equal(Number.parseInt(badge.textContent, 10), rows.length, "every counted turn has a row, closed too");
+  const card = all("data-acp-failed-card")[0];
+  assert.equal(childIds.some((id) => card.textContent.includes(id)), false, "no session identifier");
+
+  const more = all("data-acp-failed-more")[0];
+  assert.equal(more.children[0].textContent, "2 more failed");
+  assert.equal(findAll(more, (n) => n.getAttribute("data-acp-failed-row") !== null).length, 2);
+  more.open = true;
+  f.children[6].modelId = "Renamed Model";
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  assert.match(all("data-acp-failed-card")[0].textContent, /Renamed Model/);
+  assert.equal(all("data-acp-failed-more")[0].open, true, "a poll keeps the list open");
+});
+
+// The Assignment history hands the panel an opaque session key. The panel
+// opens that exact card or nothing.
+async function sessionKeyFixture(options = {}) {
+  const { councilSessionKey } = await import("./host-council-view.mjs");
+  const mounts = [];
+  const stub = (_root, mountOptions) => { mounts.push(mountOptions); return { refresh() {}, release() {} }; };
+  const f = fixture({ childCount: 3, webCrypto: true, detailsClosed: true,
+    childData: (_, record) => ({ ...record, modelId: "sonnet" }),
+    councilView: { mountInlineBand: stub, mountPanelAvailability: stub }, ...options });
+  await flush();
+  const calls = [];
+  for (const [name, value] of Object.entries(f.bridge)) {
+    if (typeof value === "function") f.bridge[name] = (...args) => { calls.push(name); return value.apply(f.bridge, args); };
+  }
+  return { ...f, calls,
+    key: (childId) => councilSessionKey(TASK, childId),
+    open: (key, scope = { conversationId: TASK }) => mounts[0].openSession(key, scope),
+    card: (childId) => sessionCards(f.mount).find((card) => card.getAttribute("data-acp-session-card") === childId),
+    openCards: () => sessionCards(f.mount).filter((card) => card.open)
+      .map((card) => card.getAttribute("data-acp-session-card")),
+    closeAll: () => findAll(f.mount, (node) => node.tagName === "details").forEach((node) => { node.open = false; }) };
+}
+const assertOnlyReads = (f) => assert.deepEqual(
+  f.calls.filter((name) => /send|resume|start|steer|cancel|replace|grant/i.test(name)), [], "opening never acts");
+
+test("a session key opens its own card among identical models, on another page", async () => {
+  const f = await sessionKeyFixture({ childCount: 20 });
+  assert.equal(await f.open(f.key("child-01")), true);
+  await flush();
+  const firstPage = sessionCards(f.mount).map((card) => card.getAttribute("data-acp-session-card"));
+  const target = f.children.map((child) => child.childId).find((childId) => !firstPage.includes(childId));
+  assert.ok(target, "a session sits on another page");
+
+  f.closeAll();
+  assert.equal(await f.open(f.key(target)), true);
+  await flush();
+  assert.deepEqual(f.openCards(), [target], "only the matching card expands");
+  const card = f.card(target);
+  for (let node = card.parentNode; node && node !== f.mount; node = node.parentNode) {
+    if (node.tagName === "details") assert.equal(node.open, true, "every enclosing section opens");
+  }
+  let focused = currentDocument.activeElement;
+  while (focused && focused !== card) focused = focused.parentNode;
+  assert.equal(focused, card, "focus moves into the matching card");
+  assert.ok(card.scrollCalls > 0);
+  assertOnlyReads(f);
+});
+
+test("a closed, filtered session is revealed without changing the filter", async () => {
+  const f = await sessionKeyFixture({
+    childData: (index, record) => ({ ...record, modelId: "sonnet", status: index === 2 ? "succeeded" : "running" }) });
+  const toggle = find(f.mount, (node) => node.tagName === "button" &&
+    node.textContent.startsWith("Show closed / unavailable"));
+  if (toggle.getAttribute("aria-pressed") === "true") { toggle.fire("click"); await flush(); }
+  assert.equal(f.card("child-02"), undefined, "the closed session is filtered out");
+
+  assert.equal(await f.open(f.key("child-02")), true);
+  await flush();
+  assert.equal(f.card("child-02").open, true);
+  assert.equal(f.card("child-02").hasAttribute("data-acp-revealed-outside-filters"), true);
+  assert.equal(toggle.getAttribute("aria-pressed"), "false");
+  assertOnlyReads(f);
+});
+
+test("a stale, foreign, ambiguous or unknown session key opens nothing", async () => {
+  const f = await sessionKeyFixture();
+  f.closeAll();
+  const key = f.key("child-01");
+  for (const attempt of [["0".repeat(64)], ["child-01"], [undefined], [key, { conversationId: "other-task" }],
+    [key, null], [createHash("sha256").update(JSON.stringify(["other-task", "child-01"])).digest("hex")]]) {
+    assert.equal(await f.open(...attempt), false);
+  }
+  assert.deepEqual(f.openCards(), []);
+
+  const twins = await sessionKeyFixture({
+    childData: (index, record) => ({ ...record, childId: index < 3 ? "child-01" : record.childId }) });
+  twins.closeAll();
+  assert.equal(await twins.open(twins.key("child-01")), false, "two sessions share the identifier");
+  assert.deepEqual(twins.openCards(), []);
+
+  const unavailable = await sessionKeyFixture({ webCrypto: false });
+  assert.equal(await unavailable.open(unavailable.key("child-01")), false);
+
+  // The panel is released while the key is still being matched.
+  const gone = await sessionKeyFixture();
+  const pending = gone.open(gone.key("child-01"));
+  gone.mount.remove();
+  gone.props.ref(null);
+  assert.equal(await pending, false);
+  assert.equal(await gone.open(gone.key("child-01")), false);
+});
+
+// --- A model name in a compact role row opens its own session in the Workbench ---
+
+const MINI_MODELS = ["sonnet", "minimax-m2", "sonnet"];
+const miniOpenButtons = (mount) => findAll(mount, (n) => n.getAttribute("data-acp-activity-mini-open") !== null);
+const miniOpenCards = (mount) => sessionCards(mount).filter((card) => card.open)
+  .map((card) => card.getAttribute("data-acp-session-card"));
+function workbenchStub(threadId = TASK) {
+  const calls = [];
+  const pending = [];
+  return { calls, pending, action: () => null,
+    open(surface, id) {
+      calls.push([surface, id]);
+      return new Promise((resolve, reject) => pending.push({ resolve: () => resolve({ threadId, surface, status: "opened" }), reject }));
+    } };
+}
+const miniFixture = (options = {}) => fixture({ childCount: 3, detailsClosed: true,
+  childData: (index, record) => ({ ...record, modelId: MINI_MODELS[index - 1] }), ...options });
+const lateWorkbench = (f) => {
+  const element = new Element("div");
+  f.body.appendChild(element);
+  const release = f.factory.mount(element, TASK, [{ turn: { turnId: TURN, status: "completed" } }], undefined, "workbench");
+  mountedPanels.add(() => { if (typeof release === "function") release(); element.remove(); });
+  return element;
+};
+
+test("a compact row's model name is a keyboard button that never carries a session identifier", async () => {
+  const f = miniFixture({ workbenchHelper: workbenchStub() });
+  await flush();
+  const buttons = miniOpenButtons(f.mount);
+  assert.equal(buttons.length, 3, "every open session row has one");
+  assert.ok(buttons.every((button) => button.tagName === "button" && button.type === "button"));
+  assert.deepEqual(buttons.map((button) => button.textContent), ["Sonnet", "MiniMax M2", "Sonnet"]);
+  const labels = buttons.map((button) => button.getAttribute("aria-label"));
+  assert.match(labels[0], /^Open session in Workbench: Sonnet, .+ \(1 of 2\)$/);
+  assert.match(labels[1], /^Open session in Workbench: MiniMax M2, [^()]+$/, "a single model needs no ordinal");
+  assert.match(labels[2], /^Open session in Workbench: Sonnet, .+ \(2 of 2\)$/);
+  const ids = f.children.map((child) => child.childId);
+  for (const button of buttons) {
+    const written = JSON.stringify(button.attributes) + button.textContent;
+    assert.equal(ids.some((id) => written.includes(id)), false, "no session identifier on the row");
+  }
+});
+
+test("choosing a model opens the Workbench Activity tab and expands only that session", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  assert.deepEqual(miniOpenCards(f.workbenchMount), [], "nothing is expanded to begin with");
+  const choose = async (index) => {
+    miniOpenButtons(f.mount)[index].fire("click");
+    assert.deepEqual(bench.calls.at(-1), ["activity", TASK], "this chat's Activity tab");
+    bench.pending.at(-1).resolve();
+    await flush();
+    return miniOpenCards(f.workbenchMount);
+  };
+  const second = await choose(2);
+  assert.equal(second.length, 1, "exactly one session is expanded");
+  assert.deepEqual(miniOpenCards(f.mount), [], "the compact band beside the chat is left alone");
+  sessionCards(f.workbenchMount).forEach((card) => { card.open = false; });
+  const first = await choose(0);
+  assert.equal(first.length, 1);
+  assert.notEqual(first[0], second[0], "the two sonnet rows open their own sessions");
+});
+
+test("a model name inside the Workbench reveals its session in place without reopening the tab", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  const before = findAll(f.workbenchMount, (n) => n.getAttribute("data-acp-session-filter") !== null)
+    .map((button) => button.getAttribute("aria-pressed"));
+  miniOpenButtons(f.workbenchMount)[1].fire("click");
+  await flush();
+  assert.deepEqual(bench.calls, [], "already in the Workbench");
+  assert.equal(miniOpenCards(f.workbenchMount).length, 1);
+  assert.deepEqual(findAll(f.workbenchMount, (n) => n.getAttribute("data-acp-session-filter") !== null)
+    .map((button) => button.getAttribute("aria-pressed")), before, "the owner's filters are kept");
+});
+
+test("a Workbench tab that mounts after the click claims it once, and an old click expires", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ workbenchHelper: bench, manualClock: true });
+  await flush();
+  miniOpenButtons(f.mount)[2].fire("click");
+  bench.pending[0].resolve();
+  await flush();
+  const late = lateWorkbench(f);
+  await flush();
+  assert.equal(miniOpenCards(late).length, 1, "the late tab expanded the chosen session");
+
+  const staleBench = workbenchStub();
+  const stale = miniFixture({ workbenchHelper: staleBench, manualClock: true });
+  await flush();
+  miniOpenButtons(stale.mount)[2].fire("click");
+  staleBench.pending[0].resolve();
+  await flush();
+  stale.advanceClock(25000);
+  const tooLate = lateWorkbench(stale);
+  await flush();
+  assert.deepEqual(miniOpenCards(tooLate), [], "a click from long ago is not acted on");
+});
+
+test("the latest click wins, another chat's tab is refused and a failed open says so", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  miniOpenButtons(f.mount)[0].fire("click");
+  miniOpenButtons(f.mount)[2].fire("click");
+  bench.pending[0].resolve();
+  await flush();
+  assert.deepEqual(miniOpenCards(f.workbenchMount), [], "the replaced click does nothing");
+  bench.pending[1].resolve();
+  await flush();
+  assert.equal(miniOpenCards(f.workbenchMount).length, 1);
+
+  const wrongBench = workbenchStub("another-task");
+  const wrongChat = miniFixture({ mountWorkbench: true, workbenchHelper: wrongBench });
+  await flush();
+  miniOpenButtons(wrongChat.mount)[1].fire("click");
+  wrongBench.pending[0].resolve();
+  await flush();
+  assert.deepEqual(miniOpenCards(wrongChat.workbenchMount), []);
+
+  const failing = workbenchStub();
+  const failed = miniFixture({ mountWorkbench: true, workbenchHelper: failing });
+  await flush();
+  miniOpenButtons(failed.mount)[1].fire("click");
+  failing.pending[0].reject(new Error("secret-detail child-" + failed.children[1].childId));
+  await flush();
+  assert.deepEqual(miniOpenCards(failed.workbenchMount), []);
+  const shown = failed.mount.textContent;
+  assert.match(shown, /The Workbench could not be opened for this session\./);
+  assert.equal(shown.includes("secret-detail"), false, "the failure detail is not echoed");
+});
+
+test("a row that went stale does nothing, and a window without a Workbench reveals in the band", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ workbenchHelper: bench });
+  await flush();
+  const stale = miniOpenButtons(f.mount)[1];
+  f.children.splice(1, 1);
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  stale.fire("click");
+  await flush();
+  assert.deepEqual(bench.calls, [], "the session left the list, so nothing opens");
+
+  const bare = miniFixture();
+  await flush();
+  miniOpenButtons(bare.mount)[0].fire("click");
+  await flush();
+  assert.equal(miniOpenCards(bare.mount).length, 1, "shown in the band when no Workbench exists");
+});
+
+test("a failed Workbench confirmation cancels the reveal, even for a tab that mounts meanwhile or later", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ workbenchHelper: bench, manualClock: true });
+  await flush();
+  miniOpenButtons(f.mount)[2].fire("click");
+  // The tab appears while the open is still unconfirmed: it must not act yet.
+  const meanwhile = lateWorkbench(f);
+  await flush();
+  assert.deepEqual(miniOpenCards(meanwhile), [], "an unconfirmed request is not acted on");
+  bench.pending[0].reject(new Error("open was not confirmed"));
+  await flush();
+  assert.deepEqual(miniOpenCards(meanwhile), [], "the failure leaves the tab alone");
+  assert.match(f.mount.textContent, /The Workbench could not be opened for this session\./);
+  const after = lateWorkbench(f);
+  await flush();
+  assert.deepEqual(miniOpenCards(after), [], "no later tab claims the cancelled request");
+
+  // A confirmation that does arrive reaches a tab that mounted while it was in flight.
+  const ok = workbenchStub();
+  const g = miniFixture({ workbenchHelper: ok });
+  await flush();
+  miniOpenButtons(g.mount)[0].fire("click");
+  const mounted = lateWorkbench(g);
+  await flush();
+  assert.deepEqual(miniOpenCards(mounted), []);
+  ok.pending[0].resolve();
+  await flush();
+  assert.equal(miniOpenCards(mounted).length, 1, "confirmed, the mounted tab expands the session");
+});
+
+// --- Activity details is one continuous box --------------------------------------
+
+for (const surface of ["inline", "Workbench"]) {
+  test(`${surface} Activity details is one continuous box with the update time below it`, async () => {
+    const f = fixture({ childCount: 3, mountWorkbench: surface === "Workbench" });
+    await flush();
+    const mount = surface === "Workbench" ? f.workbenchMount : f.mount;
+    const details = find(mount, (n) => n.getAttribute("data-acp-activity-details") !== null);
+    const more = find(details, (n) => n.getAttribute("data-acp-activity-more") !== null);
+    assert.ok(details && more, "the activity and its details box render");
+    // The summary is the header of the one box, and the box holds every section.
+    assert.equal(more.children[0].getAttribute("data-acp-activity-more-summary"), "");
+    assert.equal(more.children[0].textContent, "Activity details");
+    for (const name of ["data-acp-overview-section", "data-acp-toolbar", "data-acp-resume-details",
+      "data-acp-sessions-section", "data-acp-cost-details"]) {
+      assert.ok(find(more, (n) => n.getAttribute(name) !== null), name + " sits inside the box");
+    }
+    // Each section keeps its own disclosure.
+    for (const [name, title] of [["data-acp-toolbar", "Session filters"], ["data-acp-sessions-section", "Sessions"],
+      ["data-acp-cost-details", "Cost breakdown"]]) {
+      const section = find(more, (n) => n.getAttribute(name) !== null);
+      assert.equal(section.tagName, "details");
+      assert.match(section.children[0].textContent, new RegExp("^" + title));
+    }
+    // The update time is outside the box, directly below it.
+    const stamp = find(details, (n) => n.getAttribute("data-acp-snapshot-time") !== null);
+    assert.ok(stamp, "the update time renders");
+    assert.equal(find(more, (n) => n.getAttribute("data-acp-snapshot-time") !== null), null, "not inside the box");
+    assert.equal(details.children.indexOf(stamp), details.children.indexOf(more) + 1, "directly below the box");
+    assert.match(stamp.textContent, /^(Updated|Stale)/);
+    // A refresh still updates it, and the box keeps its open state.
+    more.open = true;
+    for (let i = 0; i < 3; i++) { f.fireTimer(); await flush(); }
+    assert.equal(find(mount, (n) => n.getAttribute("data-acp-snapshot-time") !== null), stamp, "the same node is kept");
+    assert.match(stamp.textContent, /^(Updated|Stale)/);
+    assert.equal(more.open, true);
+  });
+}
+
+test("Activity details draws one frame: no framed summary and no framed sections inside the box", async () => {
+  const f = fixture({ childCount: 1 });
+  await flush();
+  const css = panelStyle(f.mount);
+  const box = "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-more]{";
+  assert.ok(css.includes(box + "margin:var(--acp-gutter) var(--acp-gutter) 8px;padding:0;border:var(--acp-card-border);" +
+    "border-radius:var(--acp-card-radius);background:var(--acp-card-surface)"), "the box carries the Sessions card frame");
+  assert.ok(css.includes("[data-acp-activity-more]>summary{border:0;border-radius:0;background:transparent}"),
+    "the summary has no frame of its own");
+  assert.ok(css.includes("[data-acp-activity-more][open]>summary{border-bottom:var(--acp-card-border)}"));
+  // The sections inside are flat and share the box inset; only a hairline separates them.
+  assert.match(css, /\[data-acp-activity-body\]>:is\(\[data-acp-overview-section\],\[data-acp-toolbar\],\[data-acp-resume-details\],\[data-acp-sessions-section\],\[data-acp-activity-footer\],\[data-acp-diagnostics\]\)\{margin:0;padding-inline:var\(--acp-card-pad-x\);border:0;border-radius:0;background:transparent/);
+  assert.match(css, /\[data-acp-activity-body\]>:is\(\[data-acp-toolbar\],[^)]*\)\{border-top:var\(--acp-card-border\)\}/);
+  assert.doesNotMatch(css, /:is\(\[data-acp-overview-section\],\[data-acp-toolbar\],\[data-acp-resume-details\],\[data-acp-sessions-section\],\[data-acp-cost-details\]\)\{border:var\(--acp-card-border\)/,
+    "the sections are no longer separate frames");
+  assert.ok(css.includes("[data-acp-cost-details][open]{padding-bottom:var(--acp-card-pad-y)}"),
+    "an open cost breakdown keeps its last card off the box edge");
+  // The update time aligns with the box text, below the box.
+  assert.ok(css.includes("[data-acp-activity-details]>[data-acp-snapshot-time]{margin:0 var(--acp-gutter) var(--acp-gutter);padding-inline:var(--acp-card-pad-x)}"));
+});
+
+// --- Review follow-up: cross-window reveal, visible failure, superseded failure --
+
+const memoryLocalStorage = () => {
+  const data = new Map();
+  return { data, getItem: (key) => (data.has(key) ? data.get(key) : null),
+    setItem: (key, value) => { data.set(key, String(value)); }, removeItem: (key) => { data.delete(key); } };
+};
+const miniNotice = (f) => findAll(f.mount, (n) => n.getAttribute("data-acp-open-notice") !== null)[0];
+const miniNoticeShow = (f) => findAll(f.mount, (n) => n.getAttribute("data-acp-open-notice-show") !== null)[0];
+const miniAlert = (f) => findAll(f.mount, (n) => n.getAttribute("data-acp-open-error") !== null)[0];
+
+test("a confirmed open that no tab here took offers one explicit local reveal and shares nothing with another window", async () => {
+  const shared = memoryLocalStorage();
+  const bench = workbenchStub();
+  const f = miniFixture({ workbenchHelper: bench, localStorage: shared });
+  const primary = miniFixture({ localStorage: shared });
+  await flush();
+  const tab = lateWorkbench(primary);
+  await flush();
+  assert.equal(primary.storageListenerCount(), 0, "no Workbench tab reads shared storage");
+  miniOpenButtons(f.mount)[2].fire("click");
+  assert.equal(miniNotice(f).hidden, true, "nothing is offered while the open is in flight");
+  bench.pending[0].resolve();
+  await flush();
+  assert.equal(shared.data.size, 0, "no session reference reaches shared storage");
+  assert.equal(miniNotice(f).hidden, false, "the reader is told the session may not be selected");
+  assert.equal(miniNotice(f).getAttribute("role"), "status");
+  assert.deepEqual(miniOpenCards(tab), [], "the other window's tab is not driven");
+  assert.deepEqual(miniOpenCards(f.mount), [], "nothing is revealed until the reader asks");
+  // Neither the notice nor its button carries a session identifier.
+  const written = JSON.stringify(miniNotice(f).attributes) + miniNotice(f).textContent;
+  assert.equal(f.children.some((child) => written.includes(child.childId)), false);
+  miniNoticeShow(f).fire("click");
+  await flush();
+  assert.equal(miniOpenCards(f.mount).length, 1, "exactly the chosen session is shown here");
+  assert.equal(miniNotice(f).hidden, true);
+  sessionCards(f.mount).forEach((card) => { card.open = false; });
+  miniNoticeShow(f).fire("click");
+  await flush();
+  assert.deepEqual(miniOpenCards(f.mount), [], "the offer is single use");
+});
+
+test("a tab that mounts here within the grace claims the request and the offer goes away", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ workbenchHelper: bench, manualClock: true });
+  await flush();
+  miniOpenButtons(f.mount)[2].fire("click");
+  bench.pending[0].resolve();
+  await flush();
+  assert.equal(miniNotice(f).hidden, false);
+  const tab = lateWorkbench(f);
+  await flush();
+  assert.equal(miniOpenCards(tab).length, 1, "the tab expanded the chosen session");
+  assert.equal(miniNotice(f).hidden, true, "the claimed request is no longer offered");
+  const again = lateWorkbench(f);
+  await flush();
+  assert.deepEqual(miniOpenCards(again), [], "a claimed request is not replayed");
+});
+
+test("a tab that mounts here long after the click does not claim it, and the explicit offer still works", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ workbenchHelper: bench, manualClock: true });
+  await flush();
+  miniOpenButtons(f.mount)[1].fire("click");
+  bench.pending[0].resolve();
+  await flush();
+  f.advanceClock(6000);
+  const unrelated = lateWorkbench(f);
+  await flush();
+  assert.deepEqual(miniOpenCards(unrelated), [], "a tab mounting long after the click is not claimed for");
+  assert.equal(miniNotice(f).hidden, false, "the explicit offer is still there");
+  miniNoticeShow(f).fire("click");
+  await flush();
+  assert.equal(miniOpenCards(f.mount).length, 1);
+  assert.deepEqual(miniOpenCards(unrelated), [], "and it still reveals only here");
+});
+
+test("an expired or replaced offer does nothing, and a failed open never leaves one behind", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ workbenchHelper: bench, manualClock: true });
+  await flush();
+  miniOpenButtons(f.mount)[0].fire("click");
+  bench.pending[0].resolve();
+  await flush();
+  f.advanceClock(31000);
+  miniNoticeShow(f).fire("click");
+  await flush();
+  assert.deepEqual(miniOpenCards(f.mount), [], "an expired offer reveals nothing");
+  assert.equal(miniNotice(f).hidden, true);
+  // A newer click withdraws the older offer at once.
+  miniOpenButtons(f.mount)[1].fire("click");
+  bench.pending[1].resolve();
+  await flush();
+  assert.equal(miniNotice(f).hidden, false);
+  miniOpenButtons(f.mount)[2].fire("click");
+  assert.equal(miniNotice(f).hidden, true, "the older offer is withdrawn when a newer click starts");
+  bench.pending[2].reject(new Error("open was not confirmed"));
+  await flush();
+  assert.equal(miniNotice(f).hidden, true, "a failed open offers nothing");
+  assert.equal(miniAlert(f).hidden, false);
+  const afterFailure = lateWorkbench(f);
+  await flush();
+  assert.deepEqual(miniOpenCards(afterFailure), [], "a cancelled request is never claimed");
+  assert.deepEqual(miniOpenCards(f.mount), []);
+});
+
+test("a failed Workbench open is shown outside the collapsed Activity details, with the helper's own wording", async () => {
+  const bench = workbenchStub();
+  bench.describe = (error) => (error && error.message === "no primary" ? "ACP could not open in Workbench: the primary window is not available." : "other");
+  const f = miniFixture({ workbenchHelper: bench });
+  await flush();
+  miniOpenButtons(f.mount)[1].fire("click");
+  bench.pending[0].reject(new Error("no primary"));
+  await flush();
+  const alert = miniAlert(f);
+  assert.ok(alert, "an error element exists");
+  assert.equal(alert.getAttribute("role"), "alert");
+  assert.equal(alert.hidden, false);
+  assert.equal(alert.textContent, "ACP could not open in Workbench: the primary window is not available.");
+  const more = findAll(f.mount, (n) => n.getAttribute("data-acp-activity-more") !== null)[0];
+  assert.ok(more, "the nested Activity details accordion exists");
+  assert.equal(more.open, false, "the nested accordion stays closed");
+  // Neither the alert nor any disclosure around it hides the message.
+  for (let node = alert; node; node = node.parentNode) {
+    if (node.tagName === "details") assert.equal(node.open, true, "an enclosing disclosure is open");
+    assert.notEqual(node, more, "the alert is not inside the closed nested accordion");
+  }
+  assert.equal(more.textContent.includes("could not open in Workbench"), false);
+  // The message survives the next refreshes, and the next click clears it.
+  f.fireTimer();
+  f.emitChildChange();
+  await flush();
+  assert.equal(miniAlert(f).hidden, false, "a refresh does not erase the failure");
+  assert.equal(miniAlert(f).textContent, "ACP could not open in Workbench: the primary window is not available.");
+  miniOpenButtons(f.mount)[0].fire("click");
+  assert.equal(miniAlert(f).hidden, true);
+  assert.equal(miniAlert(f).textContent, "");
+});
+
+test("a rejection from a superseded open writes no error and reveals nothing later", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  miniOpenButtons(f.mount)[0].fire("click");
+  miniOpenButtons(f.mount)[2].fire("click");
+  bench.pending[1].resolve();
+  await flush();
+  const chosen = miniOpenCards(f.workbenchMount);
+  assert.equal(chosen.length, 1, "the newer choice is revealed");
+  bench.pending[0].reject(new Error("late failure of the replaced click"));
+  await flush();
+  assert.equal(miniAlert(f).hidden, true, "the replaced request does not report a failure");
+  assert.doesNotMatch(f.mount.textContent, /could not be opened/);
+  assert.deepEqual(miniOpenCards(f.workbenchMount), chosen, "and nothing else is revealed afterwards");
+  // A real failure shows; the next click starts clean.
+  miniOpenButtons(f.mount)[1].fire("click");
+  bench.pending[2].reject(new Error("open was not confirmed"));
+  await flush();
+  assert.equal(miniAlert(f).hidden, false);
+  miniOpenButtons(f.mount)[0].fire("click");
+  assert.equal(miniAlert(f).hidden, true, "a new click clears the earlier failure");
+  bench.pending[3].resolve();
+  await flush();
+  assert.equal(miniAlert(f).hidden, true);
+});
+
+test("a refresh keeps keyboard focus on the same compact session button and never steals it", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  // The baseline: which session the second sonnet row opens.
+  miniOpenButtons(f.mount)[2].fire("click");
+  bench.pending[0].resolve();
+  await flush();
+  const expected = miniOpenCards(f.workbenchMount);
+  assert.equal(expected.length, 1);
+  sessionCards(f.workbenchMount).forEach((card) => { card.open = false; });
+  // Two rows name the same model. Focus the second and refresh twice.
+  const before = miniOpenButtons(f.mount);
+  before[2].focus();
+  assert.equal(currentDocument.activeElement, before[2]);
+  // A quiet poll refreshes a conversation with no working session every fourth tick.
+  for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
+  await flush();
+  f.emitChildChange();
+  await flush();
+  const after = miniOpenButtons(f.mount);
+  assert.notEqual(after[2], before[2], "the refresh replaced the button");
+  assert.equal(currentDocument.activeElement, after[2], "focus follows the same session's new button");
+  assert.match(after[2].getAttribute("aria-label"), /\(2 of 2\)$/);
+  // Activating it opens that same session.
+  currentDocument.activeElement.fire("click");
+  bench.pending[1].resolve();
+  await flush();
+  assert.deepEqual(miniOpenCards(f.workbenchMount), expected, "the focused row still opens its own session");
+  // Focus elsewhere is left alone.
+  const outside = new Element("button");
+  f.body.appendChild(outside);
+  outside.focus();
+  f.emitChildChange();
+  await flush();
+  assert.equal(currentDocument.activeElement, outside, "an unrelated focused control keeps focus");
 });

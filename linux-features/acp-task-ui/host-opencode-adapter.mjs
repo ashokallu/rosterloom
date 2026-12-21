@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // The tested OpenCode CLI this read-only route was verified against. The
 // feature's owning declaration is TESTED_ACP_VERSIONS.opencode.cli in
 // host-system-runtime.mjs; the adapter test pins this value to it.
-const EXPECTED_VERSION = "2.4.1";
+const EXPECTED_VERSION = "2.6.6";
 const CATALOG_TTL_MS = 24 * 60 * 60_000;
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const WRITE_OBSERVATION_GRACE_MS = 1_000;

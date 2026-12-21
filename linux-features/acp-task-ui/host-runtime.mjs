@@ -36,6 +36,8 @@ import { registerTrustedHostRuntimeRoute } from './host-trusted-host-launch.mjs'
 import { createTrustedHostScopeManager, isTrustedHostScopeReceipt } from './host-trusted-host-scopes.mjs';
 import { createCouncilStartupTiming } from './host-startup-timing.mjs';
 import { loadStagedMemoryReader } from './host-memory-access.mjs';
+import { createProductionCouncil } from './host-council-production.mjs';
+import { createProductionCouncilRoutes } from './host-council-production-routes.mjs';
 import { hasDurableResume } from './child-task-store.mjs';
 
 function canConfirmTrustedHostScopeRetired(registry, childId, proof, { allowUnbound = false, brokerCleanupConfirmed = false } = {}) {
@@ -2295,7 +2297,18 @@ export async function createAcpChildTaskRouter(options = {}) {
       try { memoryReader = await loadStagedMemoryReader({ featureDir, env: runtimeEnv }); }
       catch { console.warn('ACP memory tools are unavailable: the staged reader could not be loaded.'); }
     }
+    // Council follows the owner's private mode, and a fault while building it must not stop the host.
+    let council = null;
+    let councilRoutes = null;
+    if (options.readOnlyDiagnostics !== true) {
+      try {
+        council = (options.createProductionCouncil ?? createProductionCouncil)({ rootDir });
+        councilRoutes = createProductionCouncilRoutes(council);
+      } catch { console.warn('ACP Council is unavailable; ACP runs without it.'); }
+    }
     host = createHost({ storeFactory, rootDir, planApprovalStore, memoryReader, supervised: options.supervisorInternal === true,
+      councilRoutes,
+      protectedEvidence: council?.protectedEvidence ?? null,
       desktopInventory: startupPacer !== null,
       readPiInventorySnapshot: () => piAdapter?.readinessSnapshot?.(),
       readAcpControlState: options.readAcpControlState,

@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Nix: the NixOS and Home Manager modules expose a read-only
+  `programs.codexDesktopLinux.bundledCliPackage`, the Codex CLI bundled in the
+  Desktop build the module selects. With custom `linuxFeatures`, Home Manager's
+  `programs.codex.package` can follow that build instead of the `codex-cli`
+  flake output, which pulled in a second, default Desktop derivation.
 - Bring standalone Computer Use v0.7.72 backend changes into the Community
   variant. The GNOME extension checks caller executables, and the backend
   probes the authenticated GNOME Shell owner over D-Bus. Screenshot readiness

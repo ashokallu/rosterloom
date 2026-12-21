@@ -1,3 +1,4 @@
+import { TESTED_ACP_VERSIONS } from "./host-system-runtime.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -343,12 +344,12 @@ test("Codex shutdown retains an unproven child, then reaps it by exact identity"
   assert.equal((await adapter.discoverModelOptions()).refreshed, true);
   const ready = await adapter.readinessCheck();
   assert.equal(ready.eligible, true);
-  assert.equal(ready.expectedVersion, '2.10.0');
-  assert.equal(ready.expectedCliVersion, '0.171.0');
+  assert.equal(ready.expectedVersion, TESTED_ACP_VERSIONS['codex-acp'].adapter);
+  assert.equal(ready.expectedCliVersion, TESTED_ACP_VERSIONS['codex-acp'].cli);
   const child = await adapter.createSession({ childId: "codex-child", targetMode: "read-only",
     target: "/workspace", selection: { modelId: "gpt-6-luna", effortId: "low",
-      runtimeRevision: revision,
-      catalogRevision: createHash("sha256").update(JSON.stringify(offered)).digest("hex") } });
+      runtimeRevision: ready.runtimeRevision,
+      catalogRevision: ready.catalogRevision } });
   // The host persists exactly this shape as the child binding before any
   // prompt is dispatched; a shape the store rejects settles the start into
   // reconciliation with no agent reached.
@@ -362,8 +363,8 @@ test("Codex shutdown retains an unproven child, then reaps it by exact identity"
   const writeChild = await adapter.createSession({ childId: "codex-write-child",
     parentTaskId: "parent-task", targetMode: "isolated-worktree", target: worktree.path,
     worktree, selection: { modelId: "gpt-6-luna", effortId: "low",
-      runtimeRevision: revision,
-      catalogRevision: createHash("sha256").update(JSON.stringify(offered)).digest("hex") } });
+      runtimeRevision: ready.runtimeRevision,
+      catalogRevision: ready.catalogRevision } });
   assert.deepEqual(launchOptions[2], { childId: "codex-write-child", parentTaskId: "parent-task",
     targetMode: "isolated-worktree", target: worktree.path, worktree });
   const empty = await adapter.sendMessage({ childId: "codex-write-child",
@@ -382,8 +383,8 @@ test("Codex shutdown retains an unproven child, then reaps it by exact identity"
   const checkoutWriterProof = { checkoutPath: worktree.path }, verifyCurrentCheckout = async () => checkoutWriterProof;
   const direct = await adapter.createSession({ childId: 'codex-direct-child', parentTaskId: 'parent-task',
     targetMode: 'current-branch', target: worktree.path, projectRoot: worktree.path, checkoutWriterProof, verifyCurrentCheckout,
-    selection: { modelId: 'gpt-6-luna', effortId: 'low', runtimeRevision: revision,
-      catalogRevision: createHash('sha256').update(JSON.stringify(offered)).digest('hex') } });
+    selection: { modelId: 'gpt-6-luna', effortId: 'low', runtimeRevision: ready.runtimeRevision,
+      catalogRevision: ready.catalogRevision } });
   assert.equal(launchOptions.at(-1).modelId, 'gpt-6-luna'); assert.equal(launchOptions.at(-1).effortId, 'low');
   assert.equal((await adapter.cancel({ childId: 'codex-direct-child', sessionId: direct.sessionId, jobId: direct.jobId })).reconciled, true);
   const shutdown = await adapter.shutdown();

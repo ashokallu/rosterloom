@@ -103,16 +103,32 @@ description: Use before routing or editing a task when ACP grant tools are avail
   agents within their exact access grants. Briefly give the reason for
   delegation or Main doing the work. A saved preference or a grant diff
   supplies context only.
-- Check live usage before selecting new ACP agents, dispatching a round, or
-  resuming a held session. Use `acp_check_provider_usage` for supported
+- Check live usage before selecting agents and immediately before every
+  launch, replacement, resume, retry and follow-up, including queued sends
+  and retained sessions. Apply this to every role and unassigned agent.
+  Use `acp_check_provider_usage` for supported
   providers and `get_usage_limits` for Codex when the signed-in account
   applies to the selected session. Read the five-hour and weekly windows,
   including any model-specific limits. Match the reported account and model
   family to the route. Treat missing, stale, or mismatched usage as unknown.
+  Hold for low capacity only when the **same hourly or five-hour window**
+  has **less than 10% remaining** and its next reset is **more than five
+  minutes away**. Compare the fresh reset timestamp with the current time
+  in seconds. Exactly 10% remaining or 300 seconds to reset does not trigger
+  this hold. Weekly capacity below 10% alone is fine, including weekly
+  model limits. Never use a weekly reset time for an hourly window. If a
+  low window lacks reset data, refresh usage and report uncertainty rather
+  than assuming a distant reset. Actual exhaustion is handled separately.
+  When the low-capacity hold applies, tell the
+  owner which limit applies, ask them to select other eligible models and
+  update Main, and wait for their reply. Do not silently substitute another
+  model. Only an explicit owner request to use the low-quota route for this
+  specific action overrides the 10% hold. Existing sessions, standing model
+  preferences, grants and auto-approved plans do not override it. Recheck
+  before dispatch. Unknown usage is not proof of headroom.
   Count simultaneous seats on the same account and provider against shared
-  headroom. Choose the smallest useful roster and stagger starts or use
-  another eligible granted provider when headroom is limited and substitution
-  fits the owner's request. Hold an exhausted route until its reset, report
+  headroom. Choose the smallest useful roster and stagger starts where
+  appropriate. Hold an exhausted route until its reset, report
   the time in the owner's timezone when known, then verify fresh headroom
   and exact session continuation readiness. A grant or plan approval does
   not establish capacity, and a new session on the same exhausted account
@@ -250,12 +266,13 @@ The remaining defaults are:
   3. Main owns changes to orchestration workflows and packaged orchestration
      skills. Apply the change yourself with the context that triggered it,
      verify it, and commit locally when requested.
-  4. For open ACP sessions with work pending, wait 10–15 minutes between
-     routine progress checks. Use a timer or sleep that makes no ACP calls
-     during the wait. At the end, check each pending session once, then choose
-     the next wait. A loop or background script does not exempt its calls.
-     Check sooner only on a completion or attention signal, a verified
-     near-finish state, or an owner request.
+  4. Wait on the same running send or observation cell. For pending ACP
+     work use one blocking acp_observe_child_task with child_ids (even for
+     one) and until_ready:true. Omit wait_seconds for model policy. Match
+     prompt identity, read ready results once and wait again for pending
+     work. Never loop over acp_peek_child_task, reads, lists or short
+     observations, including in scripts. Reserve targeted checks for
+     startup or delivery problems, attention signals or owner requests.
   5. Name the owner and why Main acts directly when applicable.
      Main alone acknowledges reminders on each request. Report
      task-list updates and grant changes. Name each ACP agent
@@ -343,8 +360,16 @@ The remaining defaults are:
       switching or seeking replacement. Verify the exact granted choice and
       retained runtime binding. Reconcile delivery before retrying. Reuse
       compatible sessions and follow replacement permission rules.
+  19. Main checks fresh usage before each ACP launch, follow-up (including
+      queued), retry, resume or replacement for all roles and unassigned
+      agents. Hold only if an applicable hourly or 5-hour window has less
+      than 10% left AND resets in more than 5 minutes. Exactly 10% or 5
+      minutes does not trigger this hold. Weekly capacity below 10% alone is
+      fine. If held, ask the owner to select other eligible models and
+      update Main. Wait unless they explicitly override for this action.
+      Recheck before sending.
 
-The 10–15 minute interval above applies to discretionary progress checks.
+Use readiness signals instead of scheduled progress checks.
 Follow the [completion decision table](references/parallel-dispatch.md#choose-the-wait-by-what-is-pending)
 to join an observer and read a ready or attention result immediately.
 
@@ -603,12 +628,15 @@ the amount needed for a complete reply or artifact; above that bound a complete
 read exports `export.artifact.path`, a host-chosen file to read once with its
 bytes and SHA-256 instead of paging. Do not scan history one event per tool
 call.
-For multiple working children, call `acp_observe_child_task` once with their
+For one or more working children, call `acp_observe_child_task` once with their
 `child_ids` and `until_ready:true`, omitting `wait_seconds` to use the selected models' wait policy. It returns when any one
 is ready: its row names the exact prompt identity, final byte size and checkout
 verdict; read that child's complete reply immediately, then wait again on the
-remaining IDs. Do not wait serially on separate cells or poll with reads. For
-a single child, use `child_id`. Process proven ready rows even when the group
+remaining IDs. Use a one-element list for a single pending child.
+Never poll with `acp_peek_child_task`, reads, lists or short observations,
+including in a timer, script or background loop. Reserve targeted checks for
+startup or delivery problems, attention signals or owner requests.
+Process proven ready rows even when the group
 also returns retryable `STORE_BUSY` member errors. If the group call fails
 before returning any rows, keep every child pending. After the original
 wait releases its slots and contention clears, reconcile the exact unresolved

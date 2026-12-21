@@ -2723,11 +2723,12 @@ test("no trusted offer without a ready route or room for another choice", async 
   const held = await trustedView(async () => routeInventory([trustedRoute({ launchState: "held", launchReason: "held" })]));
   assert.deepEqual(offerModes(held.f), [null]);
   const full = await trustedView(async () => routeInventory());
-  for (let count = 1; count < 10; count += 1) {
+  // The Send limit is 64 choices, so the offer disappears only at the 64th.
+  for (let count = 1; count < 64; count += 1) {
     full.f.byFocus("codex-acp:add-choice").click();
     await full.f.settle();
   }
-  assert.equal(cardsIn(full.f.mount).length, 10);
+  assert.equal(cardsIn(full.f.mount).length, 64);
   assert.equal(offersIn(full.f.mount).length, 0);
 });
 
@@ -5295,9 +5296,17 @@ test("role roster always shows access and workspace on singleton rows across sel
     assert.ok(find(chip, hasAttr("data-acp-member-agent"))?.textContent, "ungrouped row keeps agent label");
   }
 
-  // Semantic accent and responsive wrapping CSS stay intact.
+  // The roster row stacks its identity line above its access line, even for a
+  // short model name, and keeps its semantic accents and responsive CSS.
+  assert.ok(find(agyChip, node => node.getAttribute?.("data-acp-member-line") === "identity"),
+    "the model and effort share one identity line");
+  assert.ok(find(agyChip, hasAttr("data-acp-member-access")),
+    "the access and workspace share a separate line below");
+  assert.equal(fieldOf(agyChip, "access")?.parentNode?.getAttribute("data-acp-member-access"), "",
+    "access sits on the access line, not the identity line");
   const css = find(f.mount, node => node.tagName === "STYLE").textContent;
-  assert.match(css, /\[data-acp-member-name\]\{display:flex;flex-wrap:wrap;[^}]*min-width:0;overflow-wrap:anywhere/);
+  assert.match(css, /\[data-acp-member-name\]\{display:flex;flex-direction:column;align-items:flex-start;[^}]*min-width:0;overflow-wrap:anywhere/);
+  assert.match(css, /\[data-acp-member-line\]\{display:inline;min-width:0;overflow-wrap:anywhere/);
   assert.match(css, /\[data-acp-member-access\]\{display:inline-flex;flex-wrap:wrap;[^}]*max-width:100%/);
   assert.match(css, /\[data-acp-member-field=access\]\{color:/);
   assert.match(css, /\[data-acp-member-field=workspace\]\{color:/);
@@ -5335,4 +5344,179 @@ test("role roster shows pending access and pending workspace states on singleton
   assert.equal(fieldOf(criticChips()[0], "access")?.getAttribute("data-acp-member-field-state"), "trusted");
   assert.equal(fieldOf(criticChips()[0], "workspace")?.textContent, "No workspace selected");
   assert.equal(fieldOf(criticChips()[0], "workspace")?.getAttribute("data-acp-member-field-state"), "pending");
+});
+
+// Restart restore of saved edit access. The role draft outlives the 24-hour
+// draft cache, so after it lapses only the durable role and access records
+// remain. Each test builds those records through the real picker, ages the
+// short-lived write consent out, and restarts on the persisted rows.
+const sandboxCurrentCheckout = { mode: "sandboxed", target: "current-branch" };
+const DAY_MS = 24 * 60 * 60 * 1000;
+const roleRestartHost = (extra = {}, access = sandboxCurrentCheckout) => accessHost([accessRoute], {
+  agentStates: { "codex-acp": "enabled" },
+  projectCouncilPresence: async () => ({ present: true, gitCheckout: true, projectBranch: "topic/example" }),
+  loadCouncilDefaults: async () => councilReply([
+    seat("medium", { roles: ["architect"], access }),
+    seat("high", { roles: ["architect"], access }),
+  ]),
+  ...extra,
+});
+const openRoleRestart = (rows, host) => fixture({ agents: [accessAgent()], projectRoot: ROOT, host,
+  globals: { localStorage: memoryStorage(rows), sessionStorage: memoryStorage() } });
+async function savedRoleEdits({ exactMembers = true, access = sandboxCurrentCheckout } = {}) {
+  const storage = memoryStorage();
+  const first = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: roleRestartHost({}, access),
+    globals: { localStorage: storage, sessionStorage: memoryStorage() } });
+  await first.settle();
+  await press(first, "load-project-council");
+  if (exactMembers) {
+    // Choosing each member again records its exact access and workspace.
+    find(first.mount, node => node.getAttribute?.("data-acp-edit-members") === "architect").fire("click");
+    await first.settle();
+    const boxes = () => findAll(first.mount, node => /^Allow .* as Architect/.test(node.getAttribute?.("aria-label") || ""));
+    for (const checked of [false, true]) for (const box of boxes()) {
+      box.checked = checked; box.fire("change"); await first.settle();
+    }
+  }
+  assert.deepEqual((await sentAccess(first)).targets,
+    [["codex-acp", "medium", "current-branch"], ["codex-acp", "high", "current-branch"]], "the edits are sent before the restart");
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await first.settle();
+  return Object.fromEntries(storage.rows);
+}
+// The 24-hour draft cache has lapsed, but the role record is still current.
+function lapseDraftCache(rows, change = () => {}) {
+  const next = { ...rows };
+  const drafts = JSON.parse(next[KEYS.drafts]);
+  for (const entry of Object.values(drafts)) entry.savedAt -= 2 * DAY_MS;
+  next[KEYS.drafts] = JSON.stringify(drafts);
+  const role = JSON.parse(next[KEYS.role]);
+  role.savedAt -= 60 * 1000;
+  next[KEYS.role] = JSON.stringify(role);
+  const access = JSON.parse(next[KEYS.access]);
+  change({ role, access });
+  next[KEYS.role] = JSON.stringify(role);
+  next[KEYS.access] = JSON.stringify(access);
+  return next;
+}
+const staleNotices = view => view.mount.textContent.match(/was saved as/g) || [];
+
+test("a restart keeps a saved Sandboxed current-checkout edit once the draft cache has lapsed", async () => {
+  const rows = await savedRoleEdits();
+  const restarted = openRoleRestart(lapseDraftCache(rows), roleRestartHost());
+  await restarted.settle();
+  assert.equal(staleNotices(restarted).length, 0, "no saved edit assignment is reported as read-only");
+  assert.deepEqual(await sentAccess(restarted),
+    { targets: [["codex-acp", "medium", "current-branch"], ["codex-acp", "high", "current-branch"]], hosts: [] });
+  // The restored edit is the same Sandboxed choice, never a trusted route.
+  assert.deepEqual(JSON.parse(await sendGrant(restarted)).agentConfigs.map(config => config.accessMode ?? "sandboxed"),
+    ["sandboxed", "sandboxed"]);
+});
+
+test("a restart never restores a write the saved record does not name exactly", async () => {
+  const exact = await savedRoleEdits();
+  const rolesOnly = await savedRoleEdits({ exactMembers: false });
+  const cases = [
+    // The roles name no access, so the role alone says nothing about editing.
+    ["a role with no saved access", rolesOnly, () => {}],
+    // The saved checkout target disagrees with the saved edit.
+    ["a different saved target", exact, ({ access }) => {
+      access.writerTargets = access.writerTargets.map(([key]) => [key, "isolated-worktree"]);
+    }],
+    // No durable host record supports the edit.
+    ["no saved target", exact, ({ access }) => { access.writerTargets = []; }],
+    // Another project's record is never applied to this one.
+    ["another project's record", exact, ({ access }) => { access.projectRoot = PRIVATE + "/other-project"; }],
+    // The choice itself no longer says it is a sandboxed edit.
+    ["a choice without a recorded mode", exact, ({ role }) => {
+      for (const [, config] of role.configs) for (const choice of [config, ...(config.alternatives || [])]) {
+        delete choice.accessMode; delete choice.targetMode;
+      }
+    }],
+    // A trusted choice is never turned into a Sandboxed edit, or the reverse.
+    ["a trusted-mode choice", exact, ({ role }) => {
+      for (const [, config] of role.configs) for (const choice of [config, ...(config.alternatives || [])]) choice.accessMode = "trusted-full-host";
+    }],
+  ];
+  for (const [label, saved, change] of cases) {
+    const restarted = openRoleRestart(lapseDraftCache(saved, change), roleRestartHost());
+    await restarted.settle();
+    const sent = await attemptSend(restarted);
+    assert.ok(!sent || !sent.agentConfigs.some(config => config.targetMode === "current-branch"), label + " grants no edit");
+    assert.equal(sent?.trustedHosts?.length ?? 0, 0, label + " grants no trusted host");
+  }
+});
+
+test("a restart keeps warning when a saved edit assignment cannot be restored", async () => {
+  const rows = await savedRoleEdits();
+  const restarted = openRoleRestart(lapseDraftCache(rows, ({ access }) => { access.writerTargets = []; }), roleRestartHost());
+  await restarted.settle();
+  assert.ok(staleNotices(restarted).length > 0 || /read-only this turn|write access/i.test(restarted.mount.textContent),
+    "an unrestorable edit stays visible as a warning");
+});
+
+test("a restart still restores a saved trusted current-checkout request only for its saved host route", async () => {
+  const rows = await savedRoleEdits({ access: hostCheckout });
+  const restarted = openRoleRestart(lapseDraftCache(rows), roleRestartHost({}, hostCheckout));
+  await restarted.settle();
+  assert.equal(staleNotices(restarted).length, 0);
+  assert.deepEqual((await sentAccess(restarted)).targets,
+    [["codex-acp", "medium", "current-branch"], ["codex-acp", "high", "current-branch"]]);
+  assert.deepEqual((await sentAccess(restarted)).hosts.map(host => host[1]), ["codex-trusted-host", "codex-trusted-host"]);
+  // The same records with the trusted route removed restore no edit at all.
+  const unrouted = lapseDraftCache(rows, ({ access }) => { access.trustedHostChoices = []; });
+  const held = openRoleRestart(unrouted, roleRestartHost({}, hostCheckout));
+  await held.settle();
+  const sent = await attemptSend(held);
+  assert.ok(!sent || !sent.agentConfigs.some(config => config.targetMode === "current-branch"), "no edit without its trusted route");
+});
+
+const storedRoleAccess = storage => {
+  const access = JSON.parse(storage.getItem(KEYS.access)), role = JSON.parse(storage.getItem(KEYS.role));
+  const choices = role.configs.flatMap(([, config]) => [config, ...(config.alternatives || [])]);
+  return { writerTargets: access.writerTargets,
+    members: role.councilPreferences.selectedMembers.architect.map(member => [member.effortId, member.accessMode, member.targetMode]).sort(),
+    choices: choices.map(choice => [choice.effortId, choice.accessMode, choice.targetMode]).sort() };
+};
+const persisted = async view => { await new Promise(resolve => setTimeout(resolve, 50)); await view.settle(); };
+
+const openOn = (storage, host = roleRestartHost()) => fixture({ agents: [accessAgent()], projectRoot: ROOT, host,
+  globals: { localStorage: storage, sessionStorage: memoryStorage() } });
+const SENT_EDITS = [["codex-acp", "medium", "current-branch"], ["codex-acp", "high", "current-branch"]];
+
+test("a restored Sandboxed edit survives re-persisting and further restarts, and a prior grant is only a comparison", async () => {
+  const rows = lapseDraftCache(await savedRoleEdits());
+  const before = storedRoleAccess(memoryStorage(rows));
+  // The previous grant names a workspace folder; it never becomes a choice's workspace.
+  rows[KEYS.grant] = JSON.stringify({ threadId: TASK_ID, tuples: [{ workspace: { path: FOLDER, access: "read-write" }, outputFolder: OUTPUT }] });
+  let storage = memoryStorage(rows);
+  for (let restart = 1; restart <= 2; restart += 1) {
+    const view = openOn(storage);
+    await view.settle();
+    assert.deepEqual((await sentAccess(view)).targets, SENT_EDITS, "restart " + restart);
+    assert.equal(view.mount.textContent.includes("no workspace chosen"), false, "no restored choice is incomplete");
+    // Re-open the card so the restored draft is saved again.
+    setExpanded(cardsIn(view.mount)[0], true);
+    await persisted(view);
+    assert.deepEqual(storedRoleAccess(storage), before, "re-persisting leaves the exact saved access and workspace untouched");
+    // The 24-hour draft cache lapses again before the next restart.
+    storage = memoryStorage(lapseDraftCache(Object.fromEntries(storage.rows)));
+  }
+});
+
+test("an intentional clear to read-only is kept across restarts and never restored as an edit", async () => {
+  const rows = lapseDraftCache(await savedRoleEdits());
+  const storage = memoryStorage(rows);
+  const view = openOn(storage);
+  await view.settle();
+  assert.deepEqual((await sentAccess(view)).targets, SENT_EDITS);
+  await chooseSandboxReadOnly(view, 0);
+  await clearCheck(view, "data-acp-writer-target-choice", "current-branch");
+  const cleared = (await sentAccess(view)).targets;
+  assert.deepEqual(cleared.map(target => target[2]).sort(), ["current-branch", "read-only"], "one choice is cleared, the other stays an edit");
+  await persisted(view);
+  const restarted = openOn(memoryStorage(lapseDraftCache(Object.fromEntries(storage.rows))));
+  await restarted.settle();
+  assert.deepEqual((await sentAccess(restarted)).targets.slice().sort(), cleared.slice().sort(),
+    "the cleared choice stays read-only and the other edit is restored");
 });

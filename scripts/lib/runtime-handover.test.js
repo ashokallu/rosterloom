@@ -9,7 +9,7 @@ const test = require("node:test");
 
 const repoRoot = path.resolve(__dirname, "../..");
 const helper = path.join(repoRoot, "scripts/lib/runtime-handover.py");
-const installedApp = "/opt/rosterloom";
+const installedApp = "/opt/codex-desktop";
 const testUnitPattern = /^codex-handover-(?:test-[a-z0-9-]+|handover-[0-9]+-[0-9a-f]+)-(?:supervisor|candidate|fallback|old|manual)\.service$/u;
 
 function run(command, args, options = {}) {
@@ -26,7 +26,7 @@ function helperCommand(args, options = {}) {
 
 function systemdReady() {
   const manager = run("systemctl", ["--user", "is-system-running"]);
-  const appArmor = run("aa-exec", ["-p", "rosterloom", "--", "/bin/true"]);
+  const appArmor = run("aa-exec", ["-p", "codex-desktop", "--", "/bin/true"]);
   return manager.status === 0 && appArmor.status === 0;
 }
 
@@ -112,6 +112,9 @@ function makeDummyApp(root, name, {
   startDelayMs = 0,
   holdLauncherAfterExit = false,
   migrateMainCgroup = false,
+  windowIdentity = { app_id: "codex-desktop.desktop", wm_class: "codex-desktop" },
+  launchedAppId = null,
+  launchedDesktop = undefined,
 } = {}) {
   const appDir = path.join(root, name);
   const helperDir = path.join(appDir, "resources/plugins/openai-bundled/plugins/unified-computer-use/bin");
@@ -123,6 +126,12 @@ function makeDummyApp(root, name, {
   fs.writeFileSync(path.join(appDir, "start-delay-ms"), `${startDelayMs}\n`);
   fs.writeFileSync(path.join(appDir, "hold-launcher"), `${holdLauncherAfterExit ? "yes" : "no"}\n`);
   fs.writeFileSync(path.join(appDir, "migrate-main-cgroup"), `${migrateMainCgroup ? "yes" : "no"}\n`);
+  fs.writeFileSync(path.join(appDir, "window-identity"), `${JSON.stringify(windowIdentity)}\n`);
+  fs.writeFileSync(path.join(appDir, "launched-app-id"), `${launchedAppId ?? path.basename(appDir)}\n`);
+  const desktopId = launchedDesktop === undefined
+    ? `${launchedAppId ?? path.basename(appDir)}.desktop`
+    : launchedDesktop;
+  fs.writeFileSync(path.join(appDir, "launched-desktop"), `${desktopId ?? ""}\n`);
   fs.writeFileSync(path.join(appDir, "dummy-main.sh"), [
     "#!/bin/bash",
     "set -u",
@@ -148,12 +157,16 @@ function makeDummyApp(root, name, {
     "app_dir=\"$(cd \"$(dirname \"$0\")\" && pwd)\"",
     "delay=\"$(tr -d '\\n' < \"$app_dir/start-delay-ms\")\"",
     "if [ \"$delay\" != 0 ]; then python3 -c 'import sys,time; time.sleep(float(sys.argv[1])/1000)' \"$delay\"; fi",
+    "export CODEX_LINUX_APP_ID=\"$(tr -d '\\n' < \"$app_dir/launched-app-id\")\"",
+    "desktop_id=\"$(tr -d '\\n' < \"$app_dir/launched-desktop\")\"",
+    "if [ -n \"$desktop_id\" ]; then export CHROME_DESKTOP=\"$desktop_id\"; fi",
+    "printf 'launch:%s\\n' \"$*\" >> \"$app_dir/argv.log\"",
     "if [ \"$(tr -d '\\n' < \"$app_dir/migrate-main-cgroup\")\" = yes ]; then",
-    "  systemd-run --user --scope --collect --unit=app-org.chromium.Chromium-$$.scope -- \"$app_dir/ChatGPT\" \"$app_dir/dummy-main.sh\"",
+    "  systemd-run --user --scope --collect --unit=app-org.chromium.Chromium-$$.scope -- \"$app_dir/ChatGPT\" \"$app_dir/dummy-main.sh\" \"$@\"",
     "elif [ \"$(tr -d '\\n' < \"$app_dir/hold-launcher\")\" = yes ]; then",
-    "  \"$app_dir/ChatGPT\" \"$app_dir/dummy-main.sh\"",
+    "  \"$app_dir/ChatGPT\" \"$app_dir/dummy-main.sh\" \"$@\"",
     "else",
-    "  exec \"$app_dir/ChatGPT\" \"$app_dir/dummy-main.sh\"",
+    "  exec \"$app_dir/ChatGPT\" \"$app_dir/dummy-main.sh\" \"$@\"",
     "fi",
     "if [ \"$(tr -d '\\n' < \"$app_dir/hold-launcher\")\" = yes ]; then",
     "  while [ ! -e \"$app_dir/release-launcher\" ]; do sleep 0.05; done",
@@ -192,9 +205,10 @@ function makeDummyApp(root, name, {
     "windows=[]",
     "if mode != 'empty':",
     "  hidden = mode == 'hidden' or (mode == 'visible-then-hidden' and count > 1)",
+    "  identity=json.loads((app/'window-identity').read_text())",
     "  for pid in pids:",
-    "    windows.append({'pid':pid,'app_id':'rosterloom.desktop','wm_class':'rosterloom','hidden':hidden,'window_id':pid,'bounds':{'x':10,'y':20,'width':1000,'height':700}})",
-    "    if mode == 'duplicate': windows.append({'pid':pid,'app_id':'rosterloom.desktop','wm_class':'rosterloom','hidden':False,'window_id':pid+1000000,'bounds':{'x':10,'y':20,'width':1000,'height':700}})",
+    "    windows.append({'pid':pid,'app_id':identity['app_id'],'wm_class':identity['wm_class'],'hidden':hidden,'window_id':pid,'bounds':{'x':10,'y':20,'width':1000,'height':700}})",
+    "    if mode == 'duplicate': windows.append({'pid':pid,'app_id':identity['app_id'],'wm_class':identity['wm_class'],'hidden':False,'window_id':pid+1000000,'bounds':{'x':10,'y':20,'width':1000,'height':700}})",
     "print(json.dumps({'backend':'dummy-fixed-verifier','windows':windows}))",
   ].join("\n") + "\n", { mode: 0o755 });
   return appDir;
@@ -209,7 +223,7 @@ function startAppUnit(unit, appDir) {
   const result = run("systemd-run", [
     "--user", `--unit=${unit}`, "--collect", "--service-type=exec",
     "--property=KillMode=control-group", "--property=SendSIGKILL=no", "--property=TimeoutStopSec=1s",
-    "--", "aa-exec", "-p", "rosterloom", "--", path.join(appDir, "start.sh"),
+    "--", "aa-exec", "-p", "codex-desktop", "--", path.join(appDir, "start.sh"),
   ]);
   assert.equal(result.status, 0, result.stderr);
 }
@@ -219,23 +233,32 @@ function startElectronHelperUnit(unit, appDir) {
   const result = run("systemd-run", [
     "--user", `--unit=${unit}`, "--collect", "--service-type=exec",
     "--property=KillMode=control-group", "--property=SendSIGKILL=no", "--property=TimeoutStopSec=1s",
-    "--", "aa-exec", "-p", "rosterloom", "--",
+    "--", "aa-exec", "-p", "codex-desktop", "--",
     path.join(appDir, "ChatGPT"), path.join(appDir, "dummy-helper.sh"), "--type=renderer",
   ]);
   assert.equal(result.status, 0, result.stderr);
 }
 
 function prepareOperation(fixture, overrides = {}) {
+  const mode = overrides.mode ?? "generated";
+  const installedRestart = mode === "installed-restart";
   const args = [
     "prepare", "--state-root", fixture.stateRoot, "--operation-id", fixture.operationId,
-    "--old-app", fixture.oldApp, "--candidate-app", fixture.candidateApp, "--fallback-app", fixture.fallbackApp,
+    "--mode", mode,
+    "--old-app", fixture.oldApp,
+    "--candidate-app", installedRestart ? fixture.oldApp : fixture.candidateApp,
+    "--fallback-app", installedRestart ? fixture.oldApp : fixture.fallbackApp,
     "--commit-timeout", String(overrides.commitTimeout ?? 1.2),
     "--stop-timeout", String(overrides.stopTimeout ?? 0.7),
     "--start-timeout", String(overrides.startTimeout ?? 0.8),
     "--probation", String(overrides.probation ?? 0.25),
     "--poll", String(overrides.poll ?? 0.03),
   ];
-  const result = helperCommand(args);
+  if (overrides.apparmorProfile) args.push("--apparmor-profile", overrides.apparmorProfile);
+  if (overrides.windowAppId) args.push("--window-app-id", overrides.windowAppId);
+  if (overrides.windowWmClass) args.push("--window-wm-class", overrides.windowWmClass);
+  if (overrides.cpuProfilePort) args.push("--cpu-profile-port", String(overrides.cpuProfilePort));
+  const result = helperCommand(args, overrides.environment ? { env: { ...process.env, ...overrides.environment } } : {});
   assert.equal(result.status, 0, result.stderr);
   const prepared = JSON.parse(result.stdout);
   fixture.operationDir = prepared.operation_dir;
@@ -322,8 +345,8 @@ async function createFixture(t, options = {}) {
     root,
     operationId,
     stateRoot: path.join(root, "state"),
-    oldApp: makeDummyApp(root, "old", options.old),
-    candidateApp: makeDummyApp(root, "candidate", options.candidate),
+    oldApp: makeDummyApp(root, options.oldAppName ?? "codex-desktop", options.old),
+    candidateApp: makeDummyApp(root, options.candidateAppName ?? "candidate", options.candidate),
     fallbackApp: null,
     operationDir: null,
     units: [],
@@ -776,7 +799,7 @@ test("window mismatch state contains only bounded secret-safe identity evidence"
   const terminal = await waitTerminal(fixture);
   assert.equal(terminal.phase, "rollback_verified", JSON.stringify(terminal));
   assert.match(terminal.reason, /exact_pid_window_count=1/u);
-  assert.match(terminal.reason, /"app_id":"rosterloom\.desktop"/u);
+  assert.match(terminal.reason, /"app_id":"codex-desktop\.desktop"/u);
   assert.match(terminal.reason, /"hidden":true/u);
   assert.doesNotMatch(terminal.reason, /title|windowTitle|text/u);
 });
@@ -850,3 +873,283 @@ for (const [label, targetPhase, options, expectedPhase] of [
     assert.equal(terminal.phase, expectedPhase, JSON.stringify(terminal));
   });
 }
+
+test("an installed restart reuses one install path and restarts the running app", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t);
+  const prepared = prepareOperation(fixture, { mode: "installed-restart" });
+  const request = JSON.parse(fs.readFileSync(path.join(prepared.operation_dir, "request.json"), "utf8"));
+  assert.equal(request.mode, "installed-restart");
+  assert.equal(request.apps.old, request.apps.candidate);
+  assert.equal(request.apps.candidate, request.apps.fallback);
+  assert.deepEqual(request.window_identity, { app_id: "codex-desktop.desktop", wm_class: "codex-desktop" });
+  assert.equal(request.apparmor_profile, "codex-desktop");
+  startSupervisor(prepared);
+  const ready = await waitPhase(fixture, "ready");
+  assert.equal(commitOperation(fixture, ready.generation).status, 0);
+  const terminal = await waitTerminal(fixture);
+  assert.equal(terminal.phase, "candidate_verified", JSON.stringify(terminal));
+  assert.equal(terminal.mode, "installed-restart");
+  const running = processIdentity(fixture.oldApp);
+  assert.equal(running.length, 1);
+  assert.notEqual(running[0].pid, request.old_identity.pid);
+});
+
+test("an installed restart refuses any second install path", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t);
+  const result = helperCommand([
+    "prepare", "--state-root", fixture.stateRoot, "--operation-id", fixture.operationId,
+    "--mode", "installed-restart",
+    "--old-app", fixture.oldApp, "--candidate-app", fixture.candidateApp, "--fallback-app", fixture.oldApp,
+  ]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /one exact install path/u);
+  assert.equal(processIdentity(fixture.oldApp).length, 1);
+});
+
+test("a generated handover still refuses a candidate that equals the installed app", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t);
+  const result = helperCommand([
+    "prepare", "--state-root", fixture.stateRoot, "--operation-id", fixture.operationId,
+    "--old-app", fixture.oldApp, "--candidate-app", fixture.oldApp, "--fallback-app", fixture.oldApp,
+  ]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /must differ from old and fallback/u);
+  assert.equal(processIdentity(fixture.oldApp).length, 1);
+});
+
+test("the window identity comes from the app id and the profile from the running confinement", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t, {
+    oldAppName: "rosterloom",
+    old: { launchedAppId: "rosterloom" },
+  });
+  const prepared = prepareOperation(fixture);
+  const request = JSON.parse(fs.readFileSync(path.join(prepared.operation_dir, "request.json"), "utf8"));
+  assert.deepEqual(request.window_identity, { app_id: "rosterloom.desktop", wm_class: "rosterloom" });
+  // The dummy app runs confined by the profile the harness launches it with,
+  // so the profile follows the confinement and not the app id.
+  assert.equal(request.apparmor_profile, "codex-desktop");
+  assert.equal(request.mode, "generated");
+});
+
+test("the generated identity does not depend on the candidate directory name", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t, { candidateAppName: "rosterloom-next" });
+  const prepared = prepareOperation(fixture);
+  const request = JSON.parse(fs.readFileSync(path.join(prepared.operation_dir, "request.json"), "utf8"));
+  assert.equal(path.basename(fixture.candidateApp), "rosterloom-next");
+  assert.deepEqual(request.window_identity, { app_id: "codex-desktop.desktop", wm_class: "codex-desktop" });
+  startSupervisor(prepared);
+  const ready = await waitPhase(fixture, "ready");
+  assert.equal(commitOperation(fixture, ready.generation).status, 0);
+  const terminal = await waitTerminal(fixture);
+  assert.equal(terminal.phase, "candidate_verified", JSON.stringify(terminal));
+});
+
+test("a requested window identity that is not the installed app is refused", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t);
+  const result = helperCommand([
+    "prepare", "--state-root", fixture.stateRoot, "--operation-id", fixture.operationId,
+    "--old-app", fixture.oldApp, "--candidate-app", fixture.candidateApp, "--fallback-app", fixture.fallbackApp,
+    "--window-wm-class", "rosterloom",
+  ]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /does not match the installed app identity/u);
+  assert.equal(processIdentity(fixture.oldApp).length, 1);
+});
+
+test("a Rosterloom install restarts under its own exact window identity", { skip: !hasSystemdHarness }, async (t) => {
+  const rosterloomIdentity = { app_id: "rosterloom.desktop", wm_class: "rosterloom" };
+  const fixture = await createFixture(t, {
+    oldAppName: "rosterloom",
+    old: { launchedAppId: "rosterloom", windowIdentity: rosterloomIdentity },
+  });
+  const prepared = prepareOperation(fixture, { mode: "installed-restart", apparmorProfile: "codex-desktop" });
+  startSupervisor(prepared);
+  const ready = await waitPhase(fixture, "ready");
+  assert.equal(commitOperation(fixture, ready.generation).status, 0);
+  const terminal = await waitTerminal(fixture);
+  assert.equal(terminal.phase, "candidate_verified", JSON.stringify(terminal));
+});
+
+test("a window identity that does not match the installed app fails closed", { skip: !hasSystemdHarness }, async (t) => {
+  const otherIdentity = { app_id: "codex-desktop.desktop", wm_class: "codex-desktop" };
+  const fixture = await createFixture(t, {
+    oldAppName: "rosterloom",
+    old: { launchedAppId: "rosterloom", windowIdentity: otherIdentity },
+  });
+  const prepared = prepareOperation(fixture, { mode: "installed-restart", apparmorProfile: "codex-desktop" });
+  startSupervisor(prepared);
+  const ready = await waitPhase(fixture, "ready");
+  assert.equal(commitOperation(fixture, ready.generation).status, 0);
+  const terminal = await waitTerminal(fixture);
+  assert.equal(terminal.phase, "rollback_failed", JSON.stringify(terminal));
+  assert.match(terminal.reason, /visible rosterloom window/u);
+});
+
+test("a profiled installed candidate carries one loopback endpoint in its launch argv", { skip: !hasSystemdHarness }, async (t) => {
+  const configHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-runtime-handover-config-"));
+  t.after(() => fs.rmSync(configHome, { recursive: true, force: true }));
+  const fixture = await createFixture(t);
+  const prepared = prepareOperation(fixture, {
+    mode: "installed-restart",
+    cpuProfilePort: 9222,
+    environment: { XDG_CONFIG_HOME: configHome },
+  });
+  const request = JSON.parse(fs.readFileSync(path.join(prepared.operation_dir, "request.json"), "utf8"));
+  // The immutable request pins the exact validated launch argv.
+  assert.deepEqual(request.cpu_profile, {
+    port: 9222,
+    args: ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9222"],
+  });
+  startSupervisor(prepared);
+  const ready = await waitPhase(fixture, "ready");
+  assert.equal(commitOperation(fixture, ready.generation).status, 0);
+  const terminal = await waitTerminal(fixture);
+  assert.equal(terminal.phase, "candidate_verified", JSON.stringify(terminal));
+  assert.equal(terminal.cpu_profile_enabled, true);
+  assert.equal(terminal.cpu_profile_port, 9222);
+  const launches = fs.readFileSync(path.join(fixture.oldApp, "argv.log"), "utf8")
+    .split("\n")
+    .filter((line) => line.startsWith("launch:"));
+  assert.ok(launches.length >= 2, launches.join(" | "));
+  const profiled = launches.filter((line) => line.includes("--remote-debugging-port=9222"));
+  assert.equal(profiled.length, 1, launches.join(" | "));
+  assert.equal(profiled[0].includes("--remote-debugging-address=127.0.0.1"), true, profiled[0]);
+  // No persistent configuration may exist for the app under test, whichever
+  // app id it uses.
+  const persistentFlags = [];
+  const collectFlags = (directory) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) collectFlags(full);
+      else if (entry.name === "electron-flags.conf") persistentFlags.push(full);
+    }
+  };
+  collectFlags(configHome);
+  assert.deepEqual(persistentFlags, []);
+});
+
+test("the fallback launch never carries the profiling endpoint", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t, { old: { windowMode: "empty" } });
+  const prepared = prepareOperation(fixture, { mode: "installed-restart", cpuProfilePort: 9222 });
+  startSupervisor(prepared);
+  const ready = await waitPhase(fixture, "ready");
+  assert.equal(commitOperation(fixture, ready.generation).status, 0);
+  const terminal = await waitTerminal(fixture);
+  assert.equal(terminal.phase, "rollback_failed", JSON.stringify(terminal));
+  // Every launch writes one marked record, so the fallback launch is visible
+  // even though it carries no arguments at all.
+  const launches = fs.readFileSync(path.join(fixture.oldApp, "argv.log"), "utf8")
+    .split("\n")
+    .filter((line) => line.startsWith("launch:"));
+  assert.ok(launches.length >= 3, launches.join(" | "));
+  // The durable state proves that the fallback launch was really attempted.
+  assert.equal(typeof terminal.fallback_deadline_ms, "number", JSON.stringify(terminal));
+  const profiled = launches.filter((line) => line.includes("--remote-debugging-port=9222"));
+  assert.equal(profiled.length, 1, launches.join(" | "));
+  const fallbackLaunch = launches[launches.length - 1];
+  assert.notEqual(fallbackLaunch, profiled[0], "the fallback must be a later launch than the profiled candidate");
+  assert.equal(fallbackLaunch.includes("--remote-debugging-port=9222"), false, fallbackLaunch);
+  assert.equal(fallbackLaunch.includes("--remote-debugging-address=127.0.0.1"), false, fallbackLaunch);
+});
+
+test("a confinement profile that cannot be loaded is refused before the app is stopped", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t);
+  const result = helperCommand([
+    "prepare", "--state-root", fixture.stateRoot, "--operation-id", fixture.operationId,
+    "--old-app", fixture.oldApp, "--candidate-app", fixture.candidateApp, "--fallback-app", fixture.fallbackApp,
+    "--apparmor-profile", "definitely-missing-handover-profile",
+  ]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /could not be loaded/u);
+  assert.equal(processIdentity(fixture.oldApp).length, 1);
+});
+
+test("a requested window app id is refused when the running app names no desktop entry", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t, { old: { launchedDesktop: null } });
+  const result = helperCommand([
+    "prepare", "--state-root", fixture.stateRoot, "--operation-id", fixture.operationId,
+    "--old-app", fixture.oldApp, "--candidate-app", fixture.candidateApp, "--fallback-app", fixture.fallbackApp,
+    "--window-app-id", "other.desktop",
+  ]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /does not match the installed app identity/u);
+  assert.equal(processIdentity(fixture.oldApp).length, 1);
+});
+
+test("a schema one request is rejected with durable evidence and no signal", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t);
+  const prepared = prepareOperation(fixture);
+  const requestPath = path.join(prepared.operation_dir, "request.json");
+  const request = JSON.parse(fs.readFileSync(requestPath, "utf8"));
+  request.schema_version = 1;
+  fs.writeFileSync(requestPath, `${JSON.stringify(request)}\n`, { mode: 0o600 });
+  const original = processIdentity(fixture.oldApp)[0];
+  startSupervisor(prepared);
+  const terminal = await waitTerminal(fixture);
+  assert.equal(terminal.phase, "rejected", JSON.stringify(terminal));
+  // The schema version is the only thing that changed, so the refusal is a
+  // version refusal: the state records the version of the controller that
+  // refused it, and the request still carries the older one.  The wording of
+  // the reason is not the contract.
+  assert.equal(request.schema_version, 1);
+  assert.notEqual(terminal.schema_version, request.schema_version);
+  // The refusal is durable and names the immutable request.
+  assert.equal(terminal.terminal, true);
+  assert.equal(typeof terminal.reason, "string");
+  assert.match(terminal.reason, /request/iu, JSON.stringify(terminal));
+  // A refused request must never have signalled the app.
+  assert.deepEqual(processIdentity(fixture.oldApp), [original]);
+});
+
+function assertFixtureOnly(fixture) {
+  // A shell level check must never be able to reach an installed app or the
+  // supervisor of a real install, even if the controller regresses.
+  for (const app of [fixture.oldApp, fixture.candidateApp, fixture.fallbackApp]) {
+    assert.ok(app.startsWith(`${fixture.root}${path.sep}`), `not a fixture path: ${app}`);
+    assert.equal(app.startsWith("/opt/"), false, `installed path in a test: ${app}`);
+  }
+}
+
+test("the production controller refuses an installed restart that is not prepare only", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t);
+  assertFixtureOnly(fixture);
+  const stateHome = path.join(fixture.root, "controller-state");
+  const result = run("bash", [
+    "scripts/run-generated-runtime-handover.sh",
+    "--mode", "installed-restart",
+    "--installed-app", fixture.oldApp,
+  ], { env: { ...process.env, XDG_STATE_HOME: stateHome } });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /requires --prepare-only/u);
+  // The refusal happens before any prepare or systemd side effect.
+  assert.equal(fs.existsSync(stateHome), false);
+  assert.equal(processIdentity(fixture.oldApp).length, 1);
+});
+
+test("the production controller prepares an installed restart without committing it", { skip: !hasSystemdHarness }, async (t) => {
+  const fixture = await createFixture(t);
+  assertFixtureOnly(fixture);
+  const stateHome = path.join(fixture.root, "controller-state");
+  const result = run("bash", [
+    "scripts/run-generated-runtime-handover.sh",
+    "--mode", "installed-restart",
+    "--installed-app", fixture.oldApp,
+    "--prepare-only",
+    "--commit-timeout", "3",
+  ], { env: { ...process.env, XDG_STATE_HOME: stateHome } });
+  assert.equal(result.status, 0, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.equal(output.committed, false);
+  assert.equal(output.status, "prepared-uncommitted");
+  assert.equal(output.mode, "installed-restart");
+  assert.ok(output.operation_dir.startsWith(`${stateHome}${path.sep}`), output.operation_dir);
+  assert.equal(typeof output.generation, "string");
+  assert.equal(typeof output.commit_deadline_ms, "number");
+  fixture.operationDir = output.operation_dir;
+  fixture.units.push(output.supervisor_unit);
+  // No commit was written, and the supervisor expires safely on its own.
+  assert.equal(fs.existsSync(path.join(output.operation_dir, "commit.json")), false);
+  const terminal = await waitTerminal(fixture, 20000);
+  assert.equal(terminal.phase, "expired", JSON.stringify(terminal));
+  assert.equal(processIdentity(fixture.oldApp).length, 1);
+});

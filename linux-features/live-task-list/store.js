@@ -24,7 +24,8 @@ const WORK_LOCATIONS = new Set(["unknown", "isolated-worktree", "main-checkout",
 const COMPLETION_ORIGINS = new Set(["unknown", "end-to-end", "after-handoff"]);
 const HANDOFF_KINDS = new Set(["reassigned", "takeover"]);
 const MAX_HANDOFFS = 16;
-const MAX_ITEMS = 256;
+const MAX_ITEMS = 512;
+const MAX_PAGE_ITEMS = 256;
 const TASK_LIST_REQUEST_BYTES = 64 * 1024;
 const TASK_LIST_ITEM_BYTES = 512 * 1024;
 const REMINDER_SOURCES = new Set(["owner", "main"]);
@@ -125,7 +126,15 @@ function validStatusReason(value) {
 // binds each reason to one exact stored row (id, status and a digest of the
 // row) of one ledger generation. Any mismatch, including an edit by an older
 // build, silently drops the reason; nothing in the sidecar can fail a read.
-const MAX_REASON_SIDECAR_BYTES = 384 * 1024;
+// The sidecar holds the entries of the stored rows beside those of the state
+// being replaced, and the reader accepts at most 2 * MAX_ITEMS of them. One entry
+// is sized at its worst: a longest reason made only of characters JSON doubles.
+// The limit is derived from that, so the union of both generations always fits
+// and an interrupted update can never cost a reason its row digest.
+const REASON_ENTRY_WORST_BYTES = Buffer.byteLength(JSON.stringify({
+  id: "f".repeat(32), status: "cancelled", row: "f".repeat(64), reason: "\"".repeat(MAX_STATUS_REASON_BYTES)
+})) + 1;
+const MAX_REASON_SIDECAR_BYTES = 2 * MAX_ITEMS * REASON_ENTRY_WORST_BYTES + 256;
 const stableJson = value => Array.isArray(value) ? `[${value.map(stableJson).join(",")}]` :
   value !== null && typeof value === "object"
     ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`
@@ -1085,8 +1094,10 @@ function createTaskListStore(root, { kind = "task-list", maxHistory = MAX_HISTOR
           const previous = view !== null && view.generation === next.generation ? reasonEntries(view.items) : [];
           const entries = [...after, ...previous.filter(old => !after.some(now => now.id === old.id && now.row === old.row))];
           let serialized = JSON.stringify({ version: 1, generation: next.generation, entries });
-          if (Buffer.byteLength(serialized) > MAX_REASON_SIDECAR_BYTES)
-            serialized = JSON.stringify({ version: 1, generation: next.generation, entries: after });
+          // Never shrink to the new entries alone: the ledger being replaced still
+          // binds its reasons to the old digests until the new ledger lands. If the
+          // union cannot fit, refuse before anything is replaced.
+          if (Buffer.byteLength(serialized) > MAX_REASON_SIDECAR_BYTES) fail("reason_unavailable");
           if (!(entries.length === 0 && reasonsRaw === null) && serialized !== reasonsRaw) {
             try { writeReasons(serialized); }
             catch (error) {
@@ -1139,7 +1150,7 @@ function createTaskListStore(root, { kind = "task-list", maxHistory = MAX_HISTOR
   function read(scope, assertCurrent, { offset = 0, limit, view = "full", itemId,
       query, statuses, roles, agentKinds, updatedAfterMs, updatedBeforeMs, sort = "task-order", includeArchived = false } = {}) {
     if (limit === undefined) limit = kind === "reminders" ? MAX_REMINDERS : view === "summary" ? 8 : 50;
-    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 256) fail("invalid_page");
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PAGE_ITEMS) fail("invalid_page");
     const validFilter = (values, valid) => values === undefined ||
       (Array.isArray(values) && values.length > 0 && values.length <= 20 && values.every(valid));
     const validTime = value => value === undefined || (Number.isSafeInteger(value) && value >= 0);

@@ -853,7 +853,7 @@ test("Floating and Workbench task groups use neutral borders and no left accents
       { id: "d".repeat(32), text: "Done task", status: "completed" },
       { id: "e".repeat(32), text: "Dropped task", status: "cancelled" },
     ],
-    reminders: { status: "ready", items: [{ id: "r1", source: "owner", text: "Owner note" }] },
+    reminders: { status: "ready", items: [{ id: "r1", source: "owner", text: "Owner note", priority: "owner" }] },
   });
   let root = findByTestId(mount, '[data-testid="live-task-list"]');
   let rem = findByTestId(mount, '[data-testid="live-task-reminders-section"]');
@@ -868,7 +868,7 @@ test("Floating and Workbench task groups use neutral borders and no left accents
     placement: "floating",
     collapsible: false,
     items: [{ id: "f".repeat(32), text: "Pending task", status: "pending" }],
-    reminders: { status: "ready", items: [{ id: "r2", source: "main", text: "Main note" }] },
+    reminders: { status: "ready", items: [{ id: "r2", source: "main", text: "Main note", priority: "default" }] },
   });
   root = findByTestId(mount, '[data-testid="live-task-list"]');
   rem = findByTestId(mount, '[data-testid="live-task-reminders-section"]');

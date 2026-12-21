@@ -525,7 +525,8 @@ test(
 // `isFetchingNextPage` changes. The fixture keeps the upstream shape so the
 // patch is exercised against the code the app actually ships.
 function paginationSentinelFixture() {
-  return [
+  // The shipped chunks hoist the predicate and pass it by name.
+  return "function s(e){return e.isIntersecting}" + [
     'var codexLinuxSpacer="min-h-px w-full";',
     'var v=function(){codexLinuxCalls++;};',
     'function codexLinuxSentinel({loadingPlaceholder:p,hasNextPage:f,isFetchingNextPage:m,',
@@ -576,7 +577,7 @@ test("sidebar pagination guard stops the next-page request when the list did not
   const { sandbox, owner, target } = paginationSentinelSandbox(3);
   vm.runInNewContext(patched, sandbox);
   sandbox.codexLinuxSentinel({ rootMargin: "200px", rootRef: { current: {} } });
-  const report = () => sandbox.codexLinuxObserver.callback([{ target }]);
+  const report = () => sandbox.codexLinuxObserver.callback([{ target, isIntersecting: true }]);
 
   report();
   assert.equal(sandbox.codexLinuxCalls, 1, "the first request still goes out");
@@ -597,7 +598,7 @@ test("sidebar pagination guard counts rows in a grouped sidebar list", () => {
   const { sandbox, owner, target } = paginationSentinelSandbox(11, 2);
   vm.runInNewContext(patched, sandbox);
   sandbox.codexLinuxSentinel({ rootMargin: "200px", rootRef: { current: {} } });
-  const report = () => sandbox.codexLinuxObserver.callback([{ target }]);
+  const report = () => sandbox.codexLinuxObserver.callback([{ target, isIntersecting: true }]);
   report();
   assert.equal(sandbox.codexLinuxCalls, 1);
   report();
@@ -615,7 +616,7 @@ test("sidebar pagination guard keeps upstream behaviour when the owner is not a 
   owner.getAttribute = () => null;
   vm.runInNewContext(patched, sandbox);
   sandbox.codexLinuxSentinel({ rootMargin: "200px", rootRef: { current: {} } });
-  const report = () => sandbox.codexLinuxObserver.callback([{ target }]);
+  const report = () => sandbox.codexLinuxObserver.callback([{ target, isIntersecting: true }]);
   report();
   report();
   assert.equal(sandbox.codexLinuxCalls, 2, "an unknown owner keeps the upstream request behaviour");
@@ -850,4 +851,113 @@ test("Worked for disclosure descriptor patches CSS disclosure stylesheets idempo
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// Repeated-observer reproduction for the sidebar pagination guard. The sentinel
+// is re-armed after every settled request, so each pass builds a new observer
+// from the generated code and reports one entry to it.
+const PAGINATION_PREDICATES = {
+  hoisted: { expression: "isShown", declaration: "function isShown(e){return e.isIntersecting}" },
+  inline: { expression: "e=>e.isIntersecting", declaration: "" },
+};
+
+function paginationReproductionSource({ expression, declaration }) {
+  return (
+    `${declaration};function arm({hasNextPage:p,isFetchingNextPage:g,onLoadNextPage:m,rootRef:v,rootMargin:f},el){` +
+    `let t=new IntersectionObserver(e=>{e.some(${expression})&&(t.disconnect(),m())},{root:v?.current,rootMargin:f});` +
+    `t.observe(el);return t}const spacer="min-h-px w-full";`
+  );
+}
+
+function runPaginationReproduction(source, scenario) {
+  const { passes = 50, role = "list", rows = 21, rowless = false, grow = false, visible, sameObserver = false } = scenario;
+  const owner = {
+    rows,
+    getAttribute: () => role,
+    querySelectorAll(selector) {
+      if (selector === "*") return { length: this.rows + 3 };
+      return { length: rowless ? 0 : this.rows };
+    },
+  };
+  const target = { parentElement: { parentElement: owner } };
+  let callback = null;
+  let connected = false;
+  const sandbox = {
+    IntersectionObserver: class {
+      constructor(report) { callback = report; }
+      observe() { connected = true; }
+      disconnect() { connected = false; }
+    },
+  };
+  vm.runInNewContext(source, sandbox);
+  const loadedOn = [];
+  let pass = 0;
+  const props = {
+    onLoadNextPage: () => {
+      loadedOn.push(pass);
+      if (grow) owner.rows += 1;
+    },
+    rootRef: { current: null },
+    rootMargin: "0px",
+  };
+  for (; pass < passes; pass += 1) {
+    if (pass === 0 || !sameObserver) sandbox.arm(props, target);
+    if (connected) callback([{ target, isIntersecting: visible(pass) }]);
+  }
+  return loadedOn;
+}
+
+for (const [form, predicate] of Object.entries(PAGINATION_PREDICATES)) {
+  const upstream = paginationReproductionSource(predicate);
+  const offscreen = () => false;
+  const onscreen = () => true;
+  const loads = (scenario) =>
+    runPaginationReproduction(applyLinuxSidebarPaginationPatch(upstream), scenario).length;
+
+  test(`sidebar pagination repeated observer never loads offscreen (${form} predicate)`, () => {
+    assert.notEqual(applyLinuxSidebarPaginationPatch(upstream), upstream);
+    for (const scenario of [
+      {},
+      { grow: true },
+      { role: null },
+      { rowless: true, grow: true },
+    ]) {
+      assert.equal(loads({ ...scenario, visible: offscreen }), 0);
+    }
+  });
+
+  test(`sidebar pagination repeated observer keeps legitimate loading (${form} predicate)`, () => {
+    // Proven list owner: an empty result is requested once, growth keeps paging.
+    assert.equal(loads({ visible: onscreen }), 1);
+    assert.equal(loads({ grow: true, visible: onscreen }), 50);
+    // Other callers keep the upstream cadence.
+    assert.equal(loads({ role: null, visible: onscreen }), 50);
+    // A list without listitem rows pages while its content grows.
+    assert.equal(loads({ rowless: true, grow: true, visible: onscreen }), 50);
+    assert.equal(loads({ rowless: true, visible: onscreen }), 1);
+    // One observer that starts offscreen loads when the sentinel scrolls in.
+    assert.deepEqual(
+      runPaginationReproduction(applyLinuxSidebarPaginationPatch(upstream), {
+        sameObserver: true,
+        visible: (pass) => pass >= 10,
+      }),
+      [10],
+    );
+  });
+}
+
+test("sidebar pagination guard leaves unknown predicate forms untouched", (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const unknown = [
+    "e=>!e.isIntersecting",
+    "e=>e.intersectionRatio>0",
+    "e=>e.isIntersecting&&armed",
+    "e=>other.isIntersecting",
+    "predicates.visible",
+  ];
+  for (const expression of unknown) {
+    const source = paginationReproductionSource({ expression, declaration: "" });
+    assert.equal(applyLinuxSidebarPaginationPatch(source), source);
+  }
+  assert.equal(warn.mock.callCount(), unknown.length);
 });

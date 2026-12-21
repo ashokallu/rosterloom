@@ -67,5 +67,12 @@
   ],
   "entrypoints": {
     "patchDescriptors": "./patch.js"
+  },
+  "runtimeHooks": {
+    "launcher": {
+      "source": "software-motion.sh",
+      "name": "software-motion.sh",
+      "mode": "0755"
+    }
   }
 }

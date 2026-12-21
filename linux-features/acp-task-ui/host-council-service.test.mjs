@@ -280,12 +280,17 @@ test("routes are told apart, and nested work keeps its own label", () => {
     assert.equal(routeOf(request), route);
 });
 
-test("production neither loads nor supplies Council routes, and the files are registered", async () => {
+test("production wires only the observe-only Council routes, and the files are registered", async () => {
   const read = name => fs.readFile(new URL(name, import.meta.url), "utf8");
-  assert.doesNotMatch(await read("./host-runtime.mjs"), /councilRoutes|host-council-routes/u);
+  const runtime = await read("./host-runtime.mjs");
+  assert.match(runtime, /from '\.\/host-council-production\.mjs';/u);
+  assert.match(runtime, /createProductionCouncilRoutes\(/u);
+  // Never the admission routes themselves, a test activation or an enforcing mode.
+  assert.doesNotMatch(runtime, /host-council-routes|createCouncilRoutes|isolatedActivation|mode:\s*["']enforce["']/u);
   assert.doesNotMatch(await read("./host-child-task-service.mjs"), /from "\.\/(?:host-council-(?:routes|admission|attempts|policy)|council-[a-z]+)\.mjs"/u);
   const files = ["contract.v1.json", ...["adapters", "demand", "judgment", "obligations"].map(name => `council-${name}.mjs`),
-    ...["admission", "attempts", "policy", "routes"].map(name => `host-council-${name}.mjs`)];
+    ...["admission", "attempts", "policy", "routes", "production", "production-routes", "observation", "capture", "rollout"]
+      .map(name => `host-council-${name}.mjs`)];
   const manifest = JSON.parse(await read("./feature.json"));
   for (const name of files) assert.ok(manifest.resources.some(row => row.source === name && row.target.endsWith(`/acp-task-ui/${name}`)), name);
   for (const runtime of ["./host-codex-runtime.mjs", "./host-deepseek-runtime.mjs"]) {

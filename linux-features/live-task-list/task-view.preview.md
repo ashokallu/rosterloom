@@ -15,7 +15,7 @@ from this text alone; render it and obtain the owner's approval.
   (display labels: Pending, In progress, Blocked, Completed, Cancelled).
   Colors are display-only: pending/cancelled CanvasText, in_progress
   Highlight, blocked #b45309, completed #13743c.
-- Bounds: the controller displays up to 256 rows and labels a longer list as
+- Bounds: the controller displays up to 512 rows and labels a longer list as
   partial. Internal row and snapshot identifiers are not shown in the Tasks panel.
 
 ## Host route (implemented; wired by `main-bridge.js`)

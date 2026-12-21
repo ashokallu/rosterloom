@@ -205,11 +205,11 @@ npm install --global @muse-code/sdk@1.5.1
 
 - Needs `opencode`. No separate adapter. Model discovery runs the installed
   `opencode models` command as your desktop user.
-- Tested: CLI `2.6.4`.
+- Tested: CLI `2.6.6`.
 - Vendor: [OpenCode](https://opencode.ai/docs/).
 
 ```bash
-npm install --global @opencode/cli@2.6.4
+npm install --global @opencode/cli@2.6.6
 ```
 
 ### Pi: `pi`
@@ -227,11 +227,11 @@ npm install --global pi-acp@0.0.36
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.30.6`.
+- Tested: CLI `0.30.9`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.30.6
+npm install --global @qwen-code/qwen-code@0.30.9
 ```
 
 ### Mistral Vibe: `vibe`

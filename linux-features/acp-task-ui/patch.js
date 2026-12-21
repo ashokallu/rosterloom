@@ -44,6 +44,7 @@ const {
   applyRecordedCopyHoverPatch,
 } = require("./patches/thread-menu.js");
 const { descriptors: acpWorkbenchDescriptors } = require("./patches/workbench.js");
+const { generalSettingsDescriptor } = require("./general-settings.js");
 
 const descriptors = [
   ...acpPluginGateDescriptors,
@@ -133,6 +134,7 @@ const descriptors = [
     apply: applyAcpTaskInlinePatch,
   },
   ...hostBridgeDescriptors,
+  generalSettingsDescriptor,
   ...acpWorkbenchDescriptors,
 ];
 

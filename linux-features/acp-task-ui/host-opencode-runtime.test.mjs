@@ -41,7 +41,7 @@ function stageRuntimeSource(featureRoot) {
   // The shared core also imports dependencies outside the route's protected
   // source list. Stage the same dependencies as the extended-adapter fixture.
   cpSync(path.resolve("scripts/acp/schema"), path.join(stage, "acp/schema"), { recursive: true });
-  for (const entry of ["muse-approval-policy.mjs"])
+  for (const entry of ["muse-approval-policy.mjs", "claude-usage-limit-policy.mjs"])
     copyFileSync(path.resolve("scripts/acp", entry), path.join(stage, "acp", entry));
   return stage;
 }

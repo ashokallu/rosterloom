@@ -341,6 +341,17 @@ effort, access, checkout and scope. Recheck after changes. A catalogue
 entry, an old successful turn or an open connection cannot establish
 readiness. Never issue a speculative send to test a blocked route.
 
+- Apply the packaged skill's live usage check to each role and unassigned
+  agent before every launch, follow-up (including queued), replacement,
+  resume and retry. Hold for low capacity only if the same applicable
+  hourly or five-hour window has less than 10% remaining and resets in
+  more than five minutes. Exactly 10%, a reset within five minutes, or
+  low weekly capacity alone does not trigger this hold. Respect actual
+  exhaustion separately. If held, ask the owner to select other eligible
+  models and update Main.
+  Wait for their reply. Only their explicit request for this low-quota
+  action overrides the hold. Recheck before sending.
+
 - For new sessions, including prompt-free starts, check the current grant,
   runtime, provider capacity, target and folder approval. For a council
   assignment supply the role, phase ID and source revision together.

@@ -74,6 +74,11 @@ roughly a sixth of the compositing work of a maximised one.
 
 On a guest using software rendering, open **Settings → Appearance** and set
 **Reduce motion** to **On** if continuous animations keep compositor CPU high.
+With this feature enabled, the launcher requests reduced motion automatically
+on X11 or explicit XWayland when GLX reports both SVGA3D and no acceleration.
+This targets continuous full-window software compositing. The bounded probe
+skips unsupported displays, explicit graphics overrides and missing tools.
+Set `ROSTERLOOM_SOFTWARE_MOTION=off` to keep the platform motion preference.
 To set the preference for ChatGPT Community at launch, add
 `--force-prefers-reduced-motion` on its own line in
 `~/.config/codex-desktop/electron-flags.conf`, restart the app, and set
@@ -130,12 +135,21 @@ and each swap changes the list height and forces a style and layout pass.
 Measured on the unaccelerated guest, that loop remounted the sentinel about
 36 times a second, producing roughly 59 style and layout passes and 170 DOM
 mutations a second while the renderer main thread was saturated and the whole
-process was pinned on one core. The `sidebar-pagination` patch rewrites the
-sentinel so a next-page request only goes out when the owning list has grown
-since the last attempt, so a request that delivers nothing stops the loop
-while real pagination still advances. The guard only applies when the sentinel
-sits in a `role="list"` container, so a list the patch cannot identify keeps
-the upstream behaviour.
+process was pinned on one core. The `sidebar-pagination` patch keeps the
+upstream intersection test unchanged, so an offscreen sentinel never requests
+a page, and adds a gate after it: a sentinel owned by a `role="list"`
+container only asks again when that list has grown since the last attempt. A
+request that delivers nothing therefore stops the loop while real pagination
+still advances. Growth is counted in `role="listitem"` rows; a list without
+any falls back to its total descendant count. Sentinels outside a list keep
+the upstream behaviour. The patch recognises a predicate passed by name or an
+inline `isIntersecting` arrow, and leaves any other form unpatched with a
+warning.
+
+The gate has two known limits. A request that fails leaves the row count
+unchanged, so it is not retried while the same list element stays mounted. A
+list that shrinks, for example after filtering, is not paged again until it
+grows past its previous count.
 
 The scroll-linked edge fades are scroll-driven animations, so the compositor
 re-evaluates them as the scroll position moves and keeps producing frames

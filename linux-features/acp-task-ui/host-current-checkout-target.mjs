@@ -1,11 +1,13 @@
 // Current-checkout identity. This module never grants admission; the caller
 // must already hold the host's exact live write lease.
 import path from 'node:path';
-import { constants } from 'node:fs';
-import { lstat, realpath, open, readdir, readFile, stat, statfs } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstat, open, readdir, readFile, readlink, realpath, stat, statfs } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isolatedGit } from './host-isolated-worktree.mjs';
 import { openVerifiedRoot } from './host-input-staging.mjs';
+import { classifyDirtyEntries } from './host-resource-custody.mjs';
 
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const MAX_GIT_ENTRY_BYTES = 16 * 1024;
@@ -287,6 +289,609 @@ export async function inspectPlainCheckout({ checkoutPath, writerId }) {
   return Object.freeze({ writerId, checkoutPath, headCommit: null, rootIdentity,
     gitEntryIdentity: null, gitEntrySha256: null, gitDirectory: null, gitDirectoryIdentity: null,
     gitCommonDirectory: null, gitCommonIdentity: null, linkedWorktree: false });
+}
+
+const MAX_CUSTODY_ENTRIES = 2048;
+const MAX_DIRTY_DIGEST_BYTES = 8 * 1024 * 1024;
+// One inspection reads at most this much across every dirty entry. A tree that needs more is
+// not inspected completely, which holds the write instead of blocking the host.
+const MAX_AGGREGATE_DIGEST_BYTES = 64 * 1024 * 1024;
+const PROOF_KEYS_GIT = Object.freeze(['writerId', 'checkoutPath', 'headCommit', 'branchRef', 'checkoutIncarnation',
+  'rootIdentity', 'gitEntryIdentity', 'gitEntrySha256', 'gitDirectory', 'gitDirectoryIdentity',
+  'gitCommonDirectory', 'gitCommonIdentity', 'linkedWorktree']);
+const PROOF_KEYS_PLAIN = Object.freeze(['writerId', 'checkoutPath', 'headCommit', 'rootIdentity', 'gitEntryIdentity', 'linkedWorktree']);
+const STALE_CHANGE = /HEAD_CHANGED|IDENTITY_CHANGED|ROOT_CHANGED|GIT_ENTRY_CHANGED|GIT_ENTRY_INVALID|GIT_ALIAS_UNSAFE|WRITABLE_ALIAS_UNSAFE|ALIAS_SCAN_LIMIT|PROOF_INVALID|LAYOUT_UNSUPPORTED|GIT_PATH_INVALID|MISMATCH/u;
+const UNSAFE_GIT_CONFIG_KEY = /^(?:include\.|includeif\.|filter\.|diff\..*\.(?:command|textconv)$|diff\.external$|core\.(?:sshcommand|gitproxy|worktree)$)/iu;
+const SYNC_GIT_FLAGS = Object.freeze(['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+  '-c', 'core.untrackedCache=false', '-c', 'core.attributesFile=/dev/null',
+  '-c', 'commit.gpgSign=false', '-c', 'tag.gpgSign=false', '-c', 'gc.auto=0',
+  '-c', 'maintenance.auto=false', '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always']);
+const SYNC_GIT_ENV = Object.freeze({ PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/nonexistent',
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
+  GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' });
+const sha256Hex = value => createHash('sha256').update(value).digest('hex');
+const custodyFailure = (reason, stale) => Object.freeze({ ok: false, stale, reason, dirty: null, recovery: null });
+
+function normalizeRelPath(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 4096) return null;
+  const cleaned = value.replace(/\\/gu, '/').replace(/^\/+/u, '').replace(/\/+$/u, '');
+  if (!cleaned || cleaned.split('/').some(part => !part || part === '.' || part === '..')) return null;
+  return cleaned;
+}
+
+function normalizeScopePrefix(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 4096 || raw.includes('\\') || raw.includes('\0') ||
+      raw.startsWith('/') || /[\r\n]/u.test(raw)) return null;
+  if (raw === '.' || raw === './') return '.';
+  const trimmed = raw.replace(/\/+$/u, '');
+  if (!trimmed) return null;
+  const parts = trimmed.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) return null;
+  return parts.join('/');
+}
+
+function pathOverlapsWriteScope(relPath, writeScope) {
+  if (writeScope == null) return true;
+  const prefixes = Array.isArray(writeScope?.prefixes) ? writeScope.prefixes : null;
+  if (!prefixes || prefixes.length === 0) return true;
+  const normalized = normalizeRelPath(relPath);
+  if (!normalized) return true;
+  for (const raw of prefixes) {
+    if (raw === '.' || raw === './') return true;
+    const prefix = normalizeScopePrefix(raw);
+    // A malformed scope prefix cannot prove separation; treat the whole tree as overlapping.
+    if (!prefix || prefix === '.') return true;
+    if (normalized === prefix || normalized.startsWith(`${prefix}/`) || prefix.startsWith(`${normalized}/`)) return true;
+  }
+  return false;
+}
+
+function parsePorcelainZ(stdout) {
+  const tokens = stdout.split('\0');
+  const paths = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry) continue;
+    if (entry.length < 4) return { complete: false, entries: [] };
+    const status = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    const norm = normalizeRelPath(filePath);
+    if (!norm) return { complete: false, entries: [] };
+    paths.push({ path: norm, status });
+    // Renames/copies emit an extra NUL-terminated original path right after.
+    if (status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C') {
+      const orig = tokens[i + 1];
+      if (orig === undefined) return { complete: false, entries: [] };
+      i += 1;
+      const origNorm = normalizeRelPath(orig);
+      if (!origNorm) return { complete: false, entries: [] };
+      if (origNorm !== norm) paths.push({ path: origNorm, status });
+    }
+    if (paths.length > MAX_CUSTODY_ENTRIES) return { complete: false, entries: [] };
+  }
+  const unique = new Map();
+  for (const item of paths) unique.set(item.path, item);
+  return { complete: true, entries: [...unique.values()].sort((a, b) => a.path.localeCompare(b.path)) };
+}
+
+function spendDigestBudget(budget, size) {
+  budget.used += Number(size);
+  if (budget.used > budget.limit) { budget.exhausted = true; return false; }
+  return true;
+}
+
+async function dirtyEntryDigest(checkoutPath, item, budget = null) {
+  const rel = normalizeRelPath(item?.path);
+  if (!rel) return null;
+  try {
+    const full = path.join(checkoutPath, ...rel.split('/'));
+    let info;
+    try { info = await lstat(full, { bigint: true }); }
+    catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+      return sha256Hex(`unreadable:${error?.code ?? 'error'}`);
+    }
+    if (info.isSymbolicLink()) {
+      let target = '';
+      try { target = await readlink(full); } catch { target = ''; }
+      return sha256Hex(`symlink:${target}`);
+    }
+    if (info.isDirectory()) {
+      return sha256Hex(`dir:${info.dev}:${info.ino}:${info.mode}:${info.mtimeNs}:${info.ctimeNs}`);
+    }
+    if (!info.isFile() || info.size > BigInt(MAX_DIRTY_DIGEST_BYTES)) return null;
+    if (budget && !spendDigestBudget(budget, info.size)) return null;
+    const handle = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await handle.stat({ bigint: true });
+      if (!before.isFile() || identity(before) !== identity(info) || before.size > BigInt(MAX_DIRTY_DIGEST_BYTES)) return null;
+      const hash = createHash('sha256');
+      const buffer = Buffer.alloc(64 * 1024);
+      let position = 0;
+      while (true) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+        if (!bytesRead) break;
+        position += bytesRead;
+        if (position > MAX_DIRTY_DIGEST_BYTES) return null;
+        hash.update(buffer.subarray(0, bytesRead));
+      }
+      const after = await handle.stat({ bigint: true });
+      if (BigInt(position) !== before.size || identity(after) !== identity(before) || after.size !== before.size ||
+          after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) return null;
+      return hash.digest('hex');
+    } finally { await handle.close(); }
+  } catch { return null; }
+}
+
+function dirtyEntryDigestSync(checkoutPath, item, budget = null) {
+  const rel = normalizeRelPath(item?.path);
+  if (!rel) return null;
+  try {
+    const full = path.join(checkoutPath, ...rel.split('/'));
+    let info;
+    try { info = lstatSync(full, { bigint: true }); }
+    catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+      return sha256Hex(`unreadable:${error?.code ?? 'error'}`);
+    }
+    if (info.isSymbolicLink()) {
+      let target = '';
+      try { target = readlinkSync(full); } catch { target = ''; }
+      return sha256Hex(`symlink:${target}`);
+    }
+    if (info.isDirectory()) {
+      return sha256Hex(`dir:${info.dev}:${info.ino}:${info.mode}:${info.mtimeNs}:${info.ctimeNs}`);
+    }
+    if (!info.isFile() || info.size > BigInt(MAX_DIRTY_DIGEST_BYTES)) return null;
+    if (budget && !spendDigestBudget(budget, info.size)) return null;
+    const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = fstatSync(fd, { bigint: true });
+      if (!before.isFile() || identity(before) !== identity(info) || before.size > BigInt(MAX_DIRTY_DIGEST_BYTES)) return null;
+      const hash = createHash('sha256');
+      const buffer = Buffer.alloc(64 * 1024);
+      let position = 0;
+      while (true) {
+        const bytesRead = readSync(fd, buffer, 0, buffer.length, position);
+        if (!bytesRead) break;
+        position += bytesRead;
+        if (position > MAX_DIRTY_DIGEST_BYTES) return null;
+        hash.update(buffer.subarray(0, bytesRead));
+      }
+      const after = fstatSync(fd, { bigint: true });
+      if (BigInt(position) !== before.size || identity(after) !== identity(before) || after.size !== before.size ||
+          after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) return null;
+      return hash.digest('hex');
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+async function listPlainFolderEntries(rootPath, limit = MAX_CUSTODY_ENTRIES) {
+  const entries = [];
+  let count = 0;
+  const walk = async (dirPath, relPrefix) => {
+    const dirents = await readdir(dirPath, { withFileTypes: true });
+    let hasChildren = false;
+    for (const dirent of dirents) {
+      if (dirent.isSymbolicLink()) throw Error('CURRENT_CHECKOUT_PLAIN_SYMLINK');
+      const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      const full = path.join(dirPath, dirent.name);
+      if (dirent.isDirectory()) {
+        hasChildren = true;
+        if (!await walk(full, rel)) return false;
+      } else {
+        hasChildren = true;
+        entries.push({ path: rel, status: '??' });
+        if (++count > limit) return false;
+      }
+    }
+    // An empty directory is unbacked work too, not an empty baseline.
+    if (!hasChildren && relPrefix) {
+      entries.push({ path: relPrefix, status: '??' });
+      if (++count > limit) return false;
+    }
+    return true;
+  };
+  const complete = await walk(rootPath, '');
+  return { complete, entries: entries.sort((a, b) => a.path.localeCompare(b.path)) };
+}
+
+function listPlainFolderEntriesSync(rootPath, limit = MAX_CUSTODY_ENTRIES) {
+  const entries = [];
+  let count = 0;
+  const walk = (dirPath, relPrefix) => {
+    const dirents = readdirSync(dirPath, { withFileTypes: true });
+    let hasChildren = false;
+    for (const dirent of dirents) {
+      if (dirent.isSymbolicLink()) throw Error('CURRENT_CHECKOUT_PLAIN_SYMLINK');
+      const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      const full = path.join(dirPath, dirent.name);
+      if (dirent.isDirectory()) {
+        hasChildren = true;
+        if (!walk(full, rel)) return false;
+      } else {
+        hasChildren = true;
+        entries.push({ path: rel, status: '??' });
+        if (++count > limit) return false;
+      }
+    }
+    if (!hasChildren && relPrefix) {
+      entries.push({ path: relPrefix, status: '??' });
+      if (++count > limit) return false;
+    }
+    return true;
+  };
+  const complete = walk(rootPath, '');
+  return { complete, entries: entries.sort((a, b) => a.path.localeCompare(b.path)) };
+}
+
+// Ignored files are not in the Git baseline, so HEAD cannot restore them. A scope that lets the
+// write touch ignored paths (ignoredPrefixes) must account for the ignored entries it covers,
+// and a scope that cannot be read cannot be accounted for.
+function ignoredCoverage(writeScope) {
+  const raw = writeScope?.ignoredPrefixes;
+  if (raw === undefined || raw === null) return { ok: true, covers: false, specs: [] };
+  if (!Array.isArray(raw) || raw.length > 64) return { ok: false, covers: false, specs: [] };
+  if (raw.length === 0) return { ok: true, covers: false, specs: [] };
+  const specs = [];
+  for (const item of raw) {
+    const prefix = normalizeScopePrefix(item);
+    if (!prefix) return { ok: false, covers: false, specs: [] };
+    if (prefix === '.') return { ok: true, covers: true, specs: [] };
+    specs.push(`:(literal)${prefix}`);
+  }
+  return { ok: true, covers: true, specs };
+}
+
+const ignoredStatusArgs = specs => ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching',
+  ...(specs.length > 0 ? ['--', ...specs] : [])];
+
+// Adds the ignored entries to the dirty listing. More entries than the inventory bound is an
+// incomplete inventory.
+function withIgnoredEntries(listed, ignored) {
+  if (!ignored.complete) return { complete: false, entries: [] };
+  const merged = new Map(listed.entries.map(item => [item.path, item]));
+  for (const item of ignored.entries) if (item.status === '!!' && !merged.has(item.path)) merged.set(item.path, item);
+  if (merged.size > MAX_CUSTODY_ENTRIES) return { complete: false, entries: [] };
+  return { complete: true, entries: [...merged.values()].sort((a, b) => a.path.localeCompare(b.path)) };
+}
+
+function buildCustodyResult({ isGit, proof, listed, digests, baselineEntries, recordedAuthors, assignmentId, writeScope }) {
+  let dirty;
+  if (Array.isArray(baselineEntries)) {
+    const currentEntries = listed.entries.map((item, index) => ({ path: item.path, digest: digests[index] ?? null }));
+    const classified = classifyDirtyEntries({
+      baselineEntries,
+      currentEntries,
+      recordedAuthors,
+      assignmentId,
+      inventoryComplete: true,
+    });
+    dirty = classified.entries.map(entry => Object.freeze({
+      path: entry.path,
+      attribution: entry.attribution,
+      separated: entry.attribution !== 'assignment' && !pathOverlapsWriteScope(entry.path, writeScope),
+    }));
+  } else {
+    dirty = listed.entries.map(item => Object.freeze({
+      path: item.path,
+      attribution: 'owner_baseline',
+      separated: !pathOverlapsWriteScope(item.path, writeScope),
+    }));
+  }
+  const clean = dirty.length === 0;
+  const scopeIsolated = dirty.every(item => item.attribution === 'assignment' || item.separated === true);
+  const recovery = isGit
+    ? Object.freeze({
+      kind: 'git_commit_baseline',
+      reversible: scopeIsolated,
+      headCommit: proof.headCommit,
+      branchRef: proof.branchRef ?? null,
+      clean,
+      scopeIsolated,
+    })
+    : Object.freeze({
+      kind: clean ? 'empty_folder_baseline' : 'plain_folder_unbacked',
+      reversible: clean,
+      headCommit: null,
+      branchRef: null,
+      clean,
+      scopeIsolated,
+    });
+  return Object.freeze({
+    ok: true,
+    stale: false,
+    reason: null,
+    isGit,
+    proof,
+    dirty: Object.freeze(dirty),
+    recovery,
+  });
+}
+
+let syncTrustedGit = null;
+function trustedGitSync() {
+  if (syncTrustedGit !== null) return syncTrustedGit;
+  for (const candidate of ['/usr/bin/git', '/run/current-system/sw/bin/git', '/nix/var/nix/profiles/default/bin/git']) {
+    try {
+      const resolved = realpathSync(candidate);
+      const info = lstatSync(resolved);
+      if ((resolved === '/usr/bin/git' || resolved.startsWith('/nix/store/')) && info.isFile() &&
+          info.uid === 0 && !(info.mode & 0o022) && (info.mode & 0o111)) {
+        syncTrustedGit = resolved;
+        return resolved;
+      }
+    } catch { /* try the next trusted executable */ }
+  }
+  throw Error('GIT_UNAVAILABLE');
+}
+
+function hostGitSync(cwd, args, { maxBuffer = 4 * 1024 * 1024 } = {}) {
+  const output = execFileSync(trustedGitSync(), ['-C', cwd, ...SYNC_GIT_FLAGS, ...args],
+    { encoding: 'utf8', maxBuffer, timeout: 30_000, env: SYNC_GIT_ENV });
+  return typeof output === 'string' ? output : String(output);
+}
+
+function assertSafeGitConfigSync(cwd) {
+  const names = hostGitSync(cwd, ['-c', 'extensions.worktreeConfig=false', 'config', '--local',
+    '--no-includes', '--name-only', '--null', '--list']);
+  if (names.split('\0').some(key => key && UNSAFE_GIT_CONFIG_KEY.test(key))) throw Error('UNSAFE_GIT_CONFIG');
+}
+
+function canonicalDirectorySync(value) {
+  if (!safePath(value)) throw Error('CURRENT_CHECKOUT_GIT_PATH_INVALID');
+  const info = lstatSync(value, { bigint: true });
+  if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(value) !== value)
+    throw Error('CURRENT_CHECKOUT_GIT_PATH_INVALID');
+  return identity(info);
+}
+
+function gitFileDigestSync(file, expected) {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(MAX_GIT_ENTRY_BYTES) || identity(before) !== identity(expected))
+      throw Error('CURRENT_CHECKOUT_GIT_ENTRY_CHANGED');
+    const buffer = Buffer.alloc(MAX_GIT_ENTRY_BYTES + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const bytesRead = readSync(fd, buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (offset > MAX_GIT_ENTRY_BYTES || BigInt(offset) !== before.size ||
+        identity(after) !== identity(before) || after.size !== before.size || after.nlink !== before.nlink ||
+        after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs)
+      throw Error('CURRENT_CHECKOUT_GIT_ENTRY_CHANGED');
+    return createHash('sha256').update(buffer.subarray(0, offset)).digest('hex');
+  } finally { closeSync(fd); }
+}
+
+function assertMetadataSymlinksSync(gitCommonDirectory) {
+  let entries = 0;
+  const seen = new Set();
+  const walk = directory => {
+    const info = lstatSync(directory, { bigint: true });
+    if (!info.isDirectory() || info.isSymbolicLink()) throw Error('CURRENT_CHECKOUT_GIT_ALIAS_UNSAFE');
+    const key = identity(info);
+    if (seen.has(key)) return;
+    seen.add(key);
+    for (const name of readdirSync(directory)) {
+      if (++entries > 250000) throw Error('CURRENT_CHECKOUT_ALIAS_SCAN_LIMIT');
+      const member = path.join(directory, name);
+      const child = lstatSync(member, { bigint: true });
+      if (child.isSymbolicLink()) throw Error('CURRENT_CHECKOUT_GIT_ALIAS_UNSAFE');
+      if (child.isDirectory()) walk(member);
+    }
+  };
+  walk(gitCommonDirectory);
+}
+
+/**
+ * Synchronous freshness proof for a previously issued host proof. The async
+ * inspection owns the full alias scan; this closes the last window before
+ * contact by rechecking root, Git entry, metadata identity, HEAD and local
+ * configuration without awaiting.
+ */
+function verifyProofSync({ checkoutPath, proof, isGit, trustedFullHost = false }) {
+  if (!safePath(checkoutPath) || proof.checkoutPath !== checkoutPath ||
+      typeof proof.writerId !== 'string' || !proof.writerId) throw Error('CURRENT_CHECKOUT_PROOF_INVALID');
+  const rootInfo = lstatSync(checkoutPath, { bigint: true });
+  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink() || realpathSync(checkoutPath) !== checkoutPath)
+    throw Error('CURRENT_CHECKOUT_ROOT_CHANGED');
+  if (identity(rootInfo) !== proof.rootIdentity) throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
+  const dotGit = path.join(checkoutPath, '.git');
+  let gitEntry = null;
+  try { gitEntry = lstatSync(dotGit, { bigint: true }); }
+  catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  if (!isGit) {
+    if (proof.headCommit !== null || proof.linkedWorktree !== false || proof.gitEntryIdentity != null ||
+        proof.gitEntrySha256 != null || proof.gitDirectory != null || proof.gitCommonDirectory != null)
+      throw Error('CURRENT_CHECKOUT_PROOF_INVALID');
+    if (gitEntry !== null) throw Error('CURRENT_CHECKOUT_GIT_LAYOUT_UNSUPPORTED');
+    return;
+  }
+  if (gitEntry === null || gitEntry.isSymbolicLink() || !(gitEntry.isDirectory() || gitEntry.isFile()) ||
+      gitEntry.isFile() && (gitEntry.nlink !== 1n || gitEntry.size > 16384n))
+    throw Error('CURRENT_CHECKOUT_GIT_ENTRY_CHANGED');
+  if (gitEntry.isDirectory() === (proof.linkedWorktree === true)) throw Error('CURRENT_CHECKOUT_GIT_ENTRY_CHANGED');
+  if (identity(gitEntry) !== proof.gitEntryIdentity) throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
+  if (typeof proof.checkoutIncarnation === 'string') {
+    const [rootBirthText, gitBirthText] = proof.checkoutIncarnation.split(':');
+    if (!/^\d+$/u.test(rootBirthText ?? '') || rootInfo.birthtimeNs !== BigInt(rootBirthText) ||
+        !/^\d+$/u.test(gitBirthText ?? '') || gitEntry.birthtimeNs !== BigInt(gitBirthText))
+      throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
+  }
+  const entryDigest = gitEntry.isFile() ? gitFileDigestSync(dotGit, gitEntry) : null;
+  if (entryDigest !== (proof.gitEntrySha256 ?? null) || gitEntry.isFile() !== (proof.gitEntrySha256 != null))
+    throw Error('CURRENT_CHECKOUT_GIT_ENTRY_CHANGED');
+  if (!safePath(proof.gitDirectory) || !safePath(proof.gitCommonDirectory))
+    throw Error('CURRENT_CHECKOUT_PROOF_INVALID');
+  if (trustedFullHost !== true) assertMetadataSymlinksSync(proof.gitCommonDirectory);
+  assertSafeGitConfigSync(checkoutPath);
+  const actualHead = hostGitSync(checkoutPath, ['rev-parse', '--verify', 'HEAD^{commit}']).trim();
+  if (actualHead !== proof.headCommit) throw Error('CURRENT_CHECKOUT_HEAD_CHANGED');
+  const symbolic = hostGitSync(checkoutPath, ['rev-parse', '--symbolic-full-name', 'HEAD']).trim();
+  const branchRef = symbolic.startsWith('refs/heads/') ? symbolic : null;
+  if ((proof.branchRef ?? null) !== branchRef) throw Error('CURRENT_CHECKOUT_HEAD_CHANGED');
+  const gitDirectory = hostGitSync(checkoutPath, ['rev-parse', '--path-format=absolute', '--git-dir']).trim();
+  const gitCommonDirectory = hostGitSync(checkoutPath, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim();
+  if (gitDirectory !== proof.gitDirectory || gitCommonDirectory !== proof.gitCommonDirectory)
+    throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
+  if (gitEntry.isDirectory()) {
+    if (gitDirectory !== dotGit || gitCommonDirectory !== dotGit) throw Error('CURRENT_CHECKOUT_GIT_LAYOUT_UNSUPPORTED');
+  } else if (!contained(path.join(gitCommonDirectory, 'worktrees'), gitDirectory) ||
+      contained(checkoutPath, gitCommonDirectory) || contained(gitCommonDirectory, checkoutPath) ||
+      RESERVED.some(reserved => contained(reserved, gitCommonDirectory) || contained(gitCommonDirectory, reserved))) {
+    throw Error('CURRENT_CHECKOUT_GIT_LAYOUT_UNSUPPORTED');
+  }
+  if (canonicalDirectorySync(gitDirectory) !== proof.gitDirectoryIdentity ||
+      canonicalDirectorySync(gitCommonDirectory) !== proof.gitCommonIdentity)
+    throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
+}
+
+/**
+ * Verifies checkout identity against a host-issued proof, inspects real Git or plain-folder
+ * dirty state (never assuming clean), classifies dirty attribution/scope separation, and
+ * derives real recovery/reversibility evidence.
+ */
+export async function inspectCheckoutCustody({
+  checkoutPath,
+  proof,
+  writeScope = null,
+  baselineEntries = null,
+  recordedAuthors = {},
+  assignmentId = null,
+  trustedFullHost = false,
+  maxDigestBytes = MAX_AGGREGATE_DIGEST_BYTES,
+} = {}) {
+  if (!proof || typeof proof !== 'object' || !safePath(checkoutPath) || proof.checkoutPath !== checkoutPath) {
+    return custodyFailure('checkout_proof_missing_or_mismatched', true);
+  }
+  const isGit = typeof proof.headCommit === 'string' && HEAD.test(proof.headCommit);
+  let currentProof;
+  try {
+    currentProof = isGit
+      ? await inspectCurrentCheckout({ checkoutPath, headCommit: proof.headCommit, writerId: proof.writerId }, { trustedFullHost })
+      : await inspectPlainCheckout({ checkoutPath, writerId: proof.writerId });
+  } catch (error) {
+    const code = typeof error?.message === 'string' ? error.message : 'checkout_recheck_failed';
+    const stale = STALE_CHANGE.test(code) || error?.code === 'ENOENT';
+    return custodyFailure(code, stale);
+  }
+  const proofKeys = isGit ? PROOF_KEYS_GIT : PROOF_KEYS_PLAIN;
+  if (proofKeys.some(key => (currentProof[key] ?? null) !== (proof[key] ?? null))) {
+    return custodyFailure('checkout_identity_changed', true);
+  }
+
+  let listed;
+  try {
+    if (isGit) {
+      const { stdout } = await isolatedGit(checkoutPath, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+      listed = parsePorcelainZ(stdout);
+    } else {
+      listed = await listPlainFolderEntries(checkoutPath);
+    }
+  } catch {
+    return custodyFailure(isGit ? 'git_status_failed' : 'folder_inventory_failed', false);
+  }
+  if (!listed.complete) return custodyFailure('dirty_inventory_incomplete', false);
+  if (isGit) {
+    const covered = ignoredCoverage(writeScope);
+    if (!covered.ok) return custodyFailure('ignored_scope_invalid', false);
+    if (covered.covers) {
+      let ignored;
+      try {
+        const { stdout } = await isolatedGit(checkoutPath, ignoredStatusArgs(covered.specs));
+        ignored = parsePorcelainZ(stdout);
+      } catch {
+        return custodyFailure('git_ignored_status_failed', false);
+      }
+      listed = withIgnoredEntries(listed, ignored);
+      if (!listed.complete) return custodyFailure('dirty_inventory_incomplete', false);
+    }
+  }
+
+  // Digests are read only where a baseline will compare them, and only within one budget.
+  const budget = { used: 0, limit: maxDigestBytes, exhausted: false };
+  const digests = Array.isArray(baselineEntries)
+    ? await Promise.all(listed.entries.map(item => dirtyEntryDigest(checkoutPath, item, budget))) : [];
+  if (budget.exhausted) return custodyFailure('dirty_inventory_work_exceeded', false);
+  try {
+    verifyProofSync({ checkoutPath, proof: currentProof, isGit, trustedFullHost });
+  } catch (error) {
+    const code = typeof error?.message === 'string' ? error.message : 'checkout_changed_during_inspection';
+    return custodyFailure(STALE_CHANGE.test(code) ? code : 'checkout_changed_during_inspection', true);
+  }
+  return buildCustodyResult({ isGit, proof: currentProof, listed, digests, baselineEntries, recordedAuthors,
+    assignmentId, writeScope });
+}
+
+/**
+ * Synchronous custody recheck for the last gate before contact. It verifies the
+ * same proof identity fields and dirty inventory as inspectCheckoutCustody; a
+ * mismatch, changed HEAD, changed content digest, or inventory failure holds.
+ */
+export function inspectCheckoutCustodySync({
+  checkoutPath,
+  proof,
+  writeScope = null,
+  baselineEntries = null,
+  recordedAuthors = {},
+  assignmentId = null,
+  trustedFullHost = false,
+  maxDigestBytes = MAX_AGGREGATE_DIGEST_BYTES,
+} = {}) {
+  if (!proof || typeof proof !== 'object' || !safePath(checkoutPath) || proof.checkoutPath !== checkoutPath) {
+    return custodyFailure('checkout_proof_missing_or_mismatched', true);
+  }
+  const isGit = typeof proof.headCommit === 'string' && HEAD.test(proof.headCommit);
+  try {
+    verifyProofSync({ checkoutPath, proof, isGit, trustedFullHost });
+  } catch (error) {
+    const code = typeof error?.message === 'string' ? error.message : 'checkout_recheck_failed';
+    return custodyFailure(code, STALE_CHANGE.test(code) || error?.code === 'ENOENT');
+  }
+  let listed;
+  try {
+    if (isGit) {
+      const stdout = hostGitSync(checkoutPath, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+      listed = parsePorcelainZ(stdout);
+    } else {
+      listed = listPlainFolderEntriesSync(checkoutPath);
+    }
+  } catch (error) {
+    const code = typeof error?.message === 'string' ? error.message : null;
+    if (code === 'CURRENT_CHECKOUT_PLAIN_SYMLINK') return custodyFailure(code, true);
+    return custodyFailure(isGit ? 'git_status_failed' : 'folder_inventory_failed', false);
+  }
+  if (!listed.complete) return custodyFailure('dirty_inventory_incomplete', false);
+  if (isGit) {
+    const covered = ignoredCoverage(writeScope);
+    if (!covered.ok) return custodyFailure('ignored_scope_invalid', false);
+    if (covered.covers) {
+      let ignored;
+      try {
+        ignored = parsePorcelainZ(hostGitSync(checkoutPath, ignoredStatusArgs(covered.specs)));
+      } catch {
+        return custodyFailure('git_ignored_status_failed', false);
+      }
+      listed = withIgnoredEntries(listed, ignored);
+      if (!listed.complete) return custodyFailure('dirty_inventory_incomplete', false);
+    }
+  }
+  const budget = { used: 0, limit: maxDigestBytes, exhausted: false };
+  const digests = Array.isArray(baselineEntries)
+    ? listed.entries.map(item => dirtyEntryDigestSync(checkoutPath, item, budget)) : [];
+  if (budget.exhausted) return custodyFailure('dirty_inventory_work_exceeded', false);
+  try {
+    verifyProofSync({ checkoutPath, proof, isGit, trustedFullHost });
+  } catch {
+    return custodyFailure('checkout_changed_during_inspection', true);
+  }
+  return buildCustodyResult({ isGit, proof, listed, digests, baselineEntries, recordedAuthors,
+    assignmentId, writeScope });
 }
 
 async function descriptorMountId(handle) {

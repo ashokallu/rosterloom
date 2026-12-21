@@ -760,6 +760,36 @@
       "mode": "0644"
     },
     {
+      "source": "host-council-mode.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-mode.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-settings.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-settings.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-production.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-production.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-production-routes.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-production-routes.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-capture.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-capture.mjs",
+      "mode": "0644"
+    },
+    {
+      "source": "host-council-rollout.mjs",
+      "target": ".codex-linux/features/acp-task-ui/host-council-rollout.mjs",
+      "mode": "0644"
+    },
+    {
       "source": "host-council-integration.mjs",
       "target": ".codex-linux/features/acp-task-ui/host-council-integration.mjs",
       "mode": "0644"

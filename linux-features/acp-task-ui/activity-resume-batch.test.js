@@ -473,7 +473,10 @@ test("a superseded exact read with changed status cannot refresh the list after 
     await flush(20);
     assert.equal(busyLists, 1, "the late changed status cannot trigger a live list");
     assert.equal(rowInput(f, "child-01").disabled, true);
-    assert.equal(batchButton(f, /^Resume all\b/).disabled, true);
+    // Resume all verifies each row exactly before it sends, so the changed
+    // status the late read reported keeps the row from being dispatched.
+    batchButton(f, /^Resume all\b/).fire("click");
+    await flush(40);
     assert.equal(f.bridge.sends.length, 0);
   } finally { release(); }
 });
@@ -530,7 +533,11 @@ test("a busy shared journal leaves a failed exact read unchecked, blocks batch r
   await flush(40);
   assert.match(resumeStatus(f), /2 sessions could not be checked/, "the summary names the unchecked sessions");
   assert.match(resumeRowReason(f, "child-02"), /Journal queue is full/, "the unchecked session keeps its own failure");
-  assert.equal(batchButton(f, /^Resume all\b/).disabled, true, "an incomplete check blocks batch resume");
+  // Resume all offers only the rows whose exact read completed; the two
+  // unchecked rows cannot be selected and stay out of its count.
+  assert.match(batchButton(f, /^Resume all\b/).textContent, /^Resume all \(2\)$/, "an incomplete check leaves the unchecked sessions out of batch resume");
+  assert.equal(rowInput(f, "child-02").disabled, true, "an unchecked session cannot be selected");
+  assert.equal(rowInput(f, "child-03").disabled, true, "an unchecked session cannot be selected");
   assert.equal(batchButton(f, /^Resume selected/).disabled, true, "an incomplete check blocks selected resume");
   assert.equal(checkButton(f).disabled, false, "the check stays available for a recheck");
   journalBusy = false;
@@ -538,6 +545,26 @@ test("a busy shared journal leaves a failed exact read unchecked, blocks batch r
   await flush(40);
   assert.doesNotMatch(resumeStatus(f), /could not be checked/, "a recheck that reads every session clears the summary");
   assert.equal(batchButton(f, /^Resume all\b/).disabled, false, "a complete recheck enables batch resume");
+});
+
+test("Resume all never dispatches a session whose exact read failed on a busy journal", async () => {
+  const f = fixture({ childCount: 4, ...RESUMABLE });
+  await flush();
+  await openResumeSection(f);
+  const original = f.bridge.read.bind(f.bridge);
+  f.bridge.read = async (params) => {
+    if (params.childId === "child-02" || params.childId === "child-03") {
+      throw Object.assign(new Error("Journal queue is full"), { code: "STORE_BUSY" });
+    }
+    return original(params);
+  };
+  checkButton(f).fire("click");
+  await flush(40);
+  batchButton(f, /^Resume all\b/).fire("click");
+  await flush(40);
+  assert.deepEqual(f.bridge.sends.map((payload) => payload.resumeChildId).sort(), ["child-01", "child-04"],
+    "only the sessions whose exact read completed are dispatched");
+  assert.match(resumeRowReason(f, "child-02"), /Journal queue is full/, "the unchecked session keeps its own failure");
 });
 
 test("a batch stops dispatching when a selected session leaves the candidate list", async () => {
@@ -569,10 +596,12 @@ test("a batch stops dispatching when a selected session leaves the candidate lis
   assert.equal(batchButton(f, /^Resume selected/).disabled, true, "a changed selection must be checked again");
 });
 
-// Verification is explicit. Opening the section, regrouping, changing the turn
-// and quiet polling must not read exact state, ask host readiness or send.
-// Valid candidate rows can be selected before any check, while Check eligibility
-// remains the only trigger that reads exact session state before Resume runs.
+// Verification is explicit for the Check actions. Opening the section,
+// regrouping, changing the turn and quiet polling must not read exact state, ask
+// host readiness or send. Valid candidate rows can be selected before any check,
+// and Check eligibility reads exact session state without sending. Resume all and
+// Resume selected are the one-click path: they read each exact session first and
+// send only to the sessions that verify.
 const panelStyle = (mount) => (find(mount, (n) => n.tagName === "style") || { textContent: "" }).textContent;
 const exactReads = (reads) => reads.filter((params) => params.historyView === undefined);
 const resumeRow = (f, childId) => find(f.mount, (node) => node.getAttribute("data-acp-resume-row") === childId);
@@ -664,7 +693,9 @@ test("Check eligibility is the only trigger: valid rows are selectable pre-check
   const readsBefore = reads.length, readinessBefore = readiness.length;
   assert.equal(rowInput(f, "child-01").disabled, false, "a valid closed session is selectable before any check");
   assert.equal(batchButton(f, /^Resume selected/).disabled, true, "Resume selected stays held until verified");
-  assert.equal(batchButton(f, /^Resume all\b/).disabled, true, "Resume all stays held until verified");
+  assert.match(batchButton(f, /^Resume all\b/).textContent, /^Resume all \(3\)$/, "Resume all offers the valid rows before a check and verifies them when pressed");
+  assert.equal(readiness.length, readinessBefore, "offering Resume all asks no host readiness");
+  assert.equal(reads.length, readsBefore, "offering Resume all reads nothing");
   checkButton(f).fire("click");
   await flush(40);
   const checkReads = reads.slice(readsBefore);
@@ -680,9 +711,33 @@ test("Check eligibility is the only trigger: valid rows are selectable pre-check
   assert.equal(rowSeverity(f, "child-01"), "success", "a fresh eligible check may be green");
 });
 
-test("a stale session is selectable for recheck but is not eligible to resume", async () => {
+test("Resume all reads each session exactly before it sends, without a prior Check eligibility", async () => {
+  const f = fixture({ childCount: 3, ...RESUMABLE });
+  const timeline = [];
+  const read = f.bridge.read.bind(f.bridge);
+  f.bridge.read = async (params) => {
+    if (params.historyView === undefined) timeline.push("read:" + params.childId);
+    return read(params);
+  };
+  const send = f.bridge.send.bind(f.bridge);
+  f.bridge.send = async (payload) => { timeline.push("send:" + payload.resumeChildId); return send(payload); };
+  await flush();
+  await openResumeSection(f);
+  assert.deepEqual(timeline, [], "opening the section reads and sends nothing");
+  batchButton(f, /^Resume all\b/).fire("click");
+  await flush(40);
+  for (const childId of childIds(3)) {
+    assert.ok(timeline.indexOf("read:" + childId) >= 0, childId + " is read exactly");
+    assert.ok(timeline.indexOf("read:" + childId) < timeline.indexOf("send:" + childId),
+      childId + " is verified before it is sent");
+  }
+  assert.equal(timeline.filter((entry) => entry.startsWith("send:")).length, 3, "each verified session is resumed once");
+});
+
+test("a stale session is selectable for recheck, is not counted eligible, and is re-verified before Resume all sends it", async () => {
   const f = fixture({ childCount: 3, ...RESUMABLE });
   const sends = holdSends(f);
+  const reads = recordReads(f);
   await flush();
   await openResumeSection(f);
   checkButton(f).fire("click");
@@ -695,9 +750,14 @@ test("a stale session is selectable for recheck but is not eligible to resume", 
   assert.equal(rowInput(f, "child-02").disabled, false, "a stale row can be selected for an individual check");
   assert.match(resumeStatus(f), /^2 eligible/, "only fresh rows count as eligible");
   assert.equal(statusSeverity(f), "warning", "a stale check is shown as a warning");
+  // Resume all re-verifies a changed row exactly instead of trusting the old
+  // check, so the stale session is read again before it can be dispatched.
+  const readsBeforeResume = reads.length;
   batchButton(f, /^Resume all\b/).fire("click");
   await flush(20);
-  assert.deepEqual(sends.started.slice().sort(), ["child-01", "child-03"], "only the fresh sessions are dispatched");
+  assert.ok(reads.slice(readsBeforeResume).some((params) => params.childId === "child-02" && params.historyView === undefined),
+    "the changed session is read exactly again before Resume all dispatches it");
+  assert.deepEqual(sends.started.slice().sort(), ["child-01", "child-02", "child-03"], "every session that verifies is dispatched");
 });
 
 test("a failed exact read is never green: its row cannot be selected and the status names it", async () => {
@@ -827,7 +887,12 @@ test("a scope change between the lane check and the deferred send prevents the s
   await flush(40);
   assert.equal(sends.started.length, 0, "no session sends after the scope moved in the deferred window");
   assert.equal(sends.inFlight(), 0, "no held send remains outstanding");
-  assert.match(resumeRowReason(f, "child-01"), /no longer eligible/, "an aborted slot reports that the session is no longer eligible");
+  // The batch verifies each session exactly before its lane starts, so the
+  // scope change can land during that check or in the later deferred window.
+  // Either way the batch stops: a slot that was already queued reports that the
+  // session is no longer eligible, and an earlier stop leaves the row unchecked
+  // in the new scope.
+  assert.match(resumeRowReason(f, "child-01"), /no longer eligible|Not checked yet/, "an aborted batch never leaves the session looking verified");
   assert.doesNotMatch(resumeStatus(f), /The selection changed/, "a superseded batch does not write its error into the newer turn");
 });
 
@@ -1009,7 +1074,7 @@ test("a busy list pauses raw-history continuations and restarts while leaving ex
   }
 });
 
-test("pre-check selection verifies only exact selected rows, preserves valid sibling evidence, and keeps Resume all explicit", async () => {
+test("pre-check selection verifies only exact selected rows, preserves valid sibling evidence, and leaves Resume all to verify the rest", async () => {
   const f = fixture({
     childCount: 4,
     childData: (index, record) => ({
@@ -1034,7 +1099,7 @@ test("pre-check selection verifies only exact selected rows, preserves valid sib
 
   // Select only child-01 before any check and click Check eligibility.
   await selectSessions(f, ["child-01"]);
-  assert.equal(batchButton(f, /^Resume selected/).disabled, true, "Resume selected requires an exact check first");
+  assert.equal(batchButton(f, /^Resume selected/).disabled, false, "a valid selected row can be resumed in one click; its exact check runs first");
   const readsBeforeFirst = reads.length;
   checkButton(f).fire("click");
   await flush(40);
@@ -1043,7 +1108,7 @@ test("pre-check selection verifies only exact selected rows, preserves valid sib
   assert.equal(rowSeverity(f, "child-01"), "success");
   assert.equal(rowSeverity(f, "child-02"), "info", "unselected sibling stays unchecked and untouched");
   assert.equal(batchButton(f, /^Resume selected/).disabled, false, "verified selected row enables Resume selected");
-  assert.equal(batchButton(f, /^Resume all\b/).disabled, true, "Resume all stays held while valid in-scope siblings remain unchecked");
+  assert.equal(batchButton(f, /^Resume all\b/).disabled, false, "Resume all stays available while valid in-scope siblings remain unchecked; pressing it verifies them first");
 
   // Deselect child-01, select only child-02, and verify child-02 without wiping child-01's valid evidence.
   rowInput(f, "child-01").checked = false;
@@ -1057,7 +1122,7 @@ test("pre-check selection verifies only exact selected rows, preserves valid sib
   assert.deepEqual(secondBatchReads, ["child-02"], "second Check eligibility reads only newly selected child-02");
   assert.equal(rowSeverity(f, "child-01"), "success", "child-01 preserves its still-valid eligibility evidence");
   assert.equal(rowSeverity(f, "child-02"), "success");
-  assert.equal(batchButton(f, /^Resume all\b/).disabled, true, "child-03 is still unchecked");
+  assert.equal(batchButton(f, /^Resume all\b/).disabled, false, "Resume all stays available while child-03 is unchecked");
 
   // Check child-03; once all valid candidates in scope have valid evidence, Resume all enables.
   rowInput(f, "child-02").checked = false;
@@ -1072,7 +1137,7 @@ test("pre-check selection verifies only exact selected rows, preserves valid sib
   assert.equal(f.bridge.sends.length, 0, "checking eligibility never replays or dispatches prompts");
 });
 
-test("Resume scope exposes All retained turns (including no-turn sessions) and bounded older-turn paging without eager reads", async () => {
+test("Resume scope exposes All retained turns, including no-turn sessions, without eager reads", async () => {
   const f = fixture({
     childCount: 8,
     turnIds: ["turn-current"],
@@ -1111,14 +1176,15 @@ test("Resume scope exposes All retained turns (including no-turn sessions) and b
   const scopeLabel = find(f.mount, (n) => n.getAttribute("data-acp-resume-scope-label") !== null);
   assert.equal(scopeLabel?.textContent, "Resume scope", "first controls are labeled Resume scope");
   const explanation = find(f.mount, (n) => n.getAttribute("data-acp-resume-explanation") !== null);
-  assert.match(explanation.textContent, /Resume scope.*Session filters/i,
+  assert.match(explanation.textContent, /Resume scope.*main Sessions filters.*separate/i,
     "adjacent guidance differentiates Resume scope from Session filters");
   const actionsRow = find(f.mount, (n) => n.getAttribute("data-acp-resume-actions") !== null);
   assert.ok(actionsRow, "three resume actions live in one dedicated action row");
   assert.deepEqual(actionsRow.children.map((b) => b.textContent.replace(/\s*\(\d+\)/, "")),
     ["Check eligibility", "Resume selected", "Resume all"]);
   const css = panelStyle(f.mount);
-  assert.match(css, /\[data-acp-resume-actions\]\{[^}]*flex-wrap:nowrap/, "the three action buttons stay on one row");
+  assert.match(css, /\[data-acp-resume-actions\]\{[^}]*display:flex[^}]*flex-wrap:wrap/, "the three action buttons share one flex row that wraps only when it is narrow");
+  assert.match(css, /\[data-acp-resume-actions\]>button\{[^}]*white-space:nowrap/, "each action label stays on one line");
 
   const allTurns = scopeInput(f, "Resume sessions across all retained turns, including sessions without a turn");
   assert.ok(allTurns, "All retained turns scope radio renders");
@@ -1130,26 +1196,13 @@ test("Resume scope exposes All retained turns (including no-turn sessions) and b
     assert.ok(resumeRow(f, "child-" + String(i).padStart(2, "0")), "All retained turns includes turn and no-turn sessions");
   }
 
-  // Bounded older-turn selection/paging across the 6 older turns (page size 5).
-  const olderTurnsPanel = find(f.mount, (n) => n.getAttribute("data-acp-resume-older-turns") !== null);
-  assert.ok(olderTurnsPanel && !olderTurnsPanel.hidden);
-  const firstPageRadios = findAll(olderTurnsPanel, (n) => n.tagName === "input" && n.type === "radio");
-  assert.equal(firstPageRadios.length, 5, "older turn list is bounded to 5 per page");
-  const olderPageBtn = find(olderTurnsPanel, (n) => n.getAttribute("data-acp-resume-focus") === "turn-page:older");
-  assert.equal(olderPageBtn.disabled, false);
-  olderPageBtn.fire("click");
-  await flush();
-  const secondPageRadios = findAll(olderTurnsPanel, (n) => n.tagName === "input" && n.type === "radio");
-  assert.equal(secondPageRadios.length, 1, "second page shows the remaining retained older turn");
-  secondPageRadios[0].checked = true;
-  secondPageRadios[0].fire("change");
-  await flush();
-  assert.equal(exactReads(reads).length, readsAtOpen, "paging and selecting older retained turns never eager-loads transcripts");
-  assert.equal(findAll(f.mount, (n) => n.getAttribute("data-acp-resume-row") !== null).length, 1,
-    "selecting a specific older retained turn filters resume rows to that turn");
+  // The older-turn picker and its paging were removed from the panel when the
+  // Resume filters were simplified; All retained turns is the way to reach
+  // sessions outside the current, previous and earlier ACP turn scopes.
+  assert.equal(find(f.mount, (n) => n.getAttribute("data-acp-resume-older-turns") !== null), null,
+    "there is no older-turn picker to page through");
+  assert.equal(exactReads(reads).length, readsAtOpen, "viewing every retained session never eager-loads transcripts");
 
-  allTurns.checked = true;
-  allTurns.fire("change");
   await selectSessions(f, ["child-08"]);
   checkButton(f).fire("click");
   await flush(40);
@@ -1236,7 +1289,7 @@ test("multi-page turnHistory indexes retained older turns without loading transc
   assert.doesNotMatch(f.mount.textContent, /raw-turn-id-page-2/, "raw internal turn IDs are not displayed in visible UI text");
 });
 
-test("older-turn picker updates the no-turn session hint on snapshot polls while visible turns stay constant", async () => {
+test("the Resume summary updates its no-turn session hint on snapshot polls while the All retained turns scope stays constant", async () => {
   const f = fixture({
     childCount: 2,
     turnIds: ["turn-old", "turn-current"],
@@ -1254,18 +1307,22 @@ test("older-turn picker updates the no-turn session hint on snapshot polls while
   await flush();
   await openResumeSection(f);
 
-  const olderTurnsPanel = find(f.mount, (n) => n.getAttribute("data-acp-resume-older-turns") !== null);
-  assert.ok(olderTurnsPanel && !olderTurnsPanel.hidden, "older-turn picker is visible");
+  // The older-turn picker was removed; the no-turn count now lives in the
+  // Resume summary and is shown only under All retained turns.
   const lastScope = scopeInput(f, "Resume sessions used in the previous completed turn");
   assert.equal(lastScope.checked, true, "default scope starts on previous completed turn");
-  const displayedTurns = () => findAll(olderTurnsPanel, (n) => n.tagName === "input" && n.type === "radio")
-    .map((input) => input.value);
-  const noTurnNote = () => find(olderTurnsPanel, (n) => n.getAttribute("data-acp-resume-no-turn-note") !== null);
-
-  assert.deepEqual(displayedTurns(), ["turn:turn-old"]);
+  const noTurnNote = () => find(f.mount, (n) => n.getAttribute("data-acp-resume-summary-age") !== null);
+  const summaryScope = () => find(f.mount, (n) => n.getAttribute("data-acp-resume-summary-scope") !== null)?.textContent ?? "";
+  assert.equal(noTurnNote(), null, "the no-turn hint is absent outside All retained turns");
+  const allTurns = scopeInput(f, "Resume sessions across all retained turns, including sessions without a turn");
+  allTurns.checked = true;
+  allTurns.fire("change");
+  await flush();
+  assert.equal(allTurns.checked, true, "All retained turns is the selected scope");
+  assert.match(summaryScope(), /^2 in /, "the summary counts both sessions under All retained turns");
   assert.equal(noTurnNote(), null, "no-turn hint is absent when zero no-turn sessions exist");
 
-  // Add a session with no retained turn while holding the visible older turns constant and keeping scope unchanged.
+  // Add a session with no retained turn while keeping scope unchanged.
   const listsBeforeAdd = f.bridge.lists;
   f.children.push({
     childId: "child-03",
@@ -1282,18 +1339,18 @@ test("older-turn picker updates the no-turn session hint on snapshot polls while
   });
   await pollActivity(f);
   assert.equal(f.bridge.lists, listsBeforeAdd + 1, "snapshot poll fetches the updated session list");
-  assert.equal(lastScope.checked, true, "scope stays unchanged across the poll");
-  assert.deepEqual(displayedTurns(), ["turn:turn-old"], "displayed older turns stay constant");
-  assert.match(noTurnNote()?.textContent ?? "", /1 without a turn \(included in All retained turns\)/,
+  assert.equal(allTurns.checked, true, "scope stays unchanged across the poll");
+  assert.match(summaryScope(), /^3 in /, "the summary counts the added session");
+  assert.match(noTurnNote()?.textContent ?? "", /includes 1 without a turn/,
     "no-turn hint appears when a no-turn session enters the snapshot");
 
-  // Remove the no-turn session again without switching scope or changing visible older turns.
+  // Remove the no-turn session again without switching scope.
   const listsBeforeRemove = f.bridge.lists;
   f.children.pop();
   await pollActivity(f);
   assert.equal(f.bridge.lists, listsBeforeRemove + 1, "second snapshot poll fetches the updated session list");
-  assert.equal(lastScope.checked, true, "scope stays unchanged after removing the no-turn session");
-  assert.deepEqual(displayedTurns(), ["turn:turn-old"], "displayed older turns stay constant");
+  assert.equal(allTurns.checked, true, "scope stays unchanged after removing the no-turn session");
+  assert.match(summaryScope(), /^2 in /, "the summary drops the removed session");
   assert.equal(noTurnNote(), null, "no-turn hint disappears when the no-turn count returns to zero");
 });
 
@@ -1309,7 +1366,7 @@ test("checked Resume evidence binds to the failure epoch so STORE_BUSY plus an u
   await flush();
   assert.equal(exactReads(reads).length, 1);
   assert.equal(rowSeverity(f, "child-01"), "success");
-  assert.equal(batchButton(f, /^Resume all/).disabled, true);
+  assert.equal(batchButton(f, /^Resume all/).disabled, false, "Resume all stays available for the unchecked valid siblings and verifies them when pressed");
 
   rowInput(f, "child-01").checked = false;
   rowInput(f, "child-01").fire("change");
@@ -1337,7 +1394,11 @@ test("checked Resume evidence binds to the failure epoch so STORE_BUSY plus an u
   // A transient STORE_BUSY list refresh advances snapshotFailureEpoch.
   f.bridge.list = async () => { throw Object.assign(new Error("Journal queue is full"), { code: "STORE_BUSY" }); };
   await pollActivity(f);
-  assert.equal(batchButton(f, /^Resume all/).disabled, true);
+  assert.match(resumeStatus(f), /Session activity could not be refreshed/, "the failed refresh asks for a new check");
+  const sendsBeforeBusy = f.bridge.sends.length;
+  batchButton(f, /^Resume all/).fire("click");
+  await flush(40);
+  assert.equal(f.bridge.sends.length, sendsBeforeBusy, "Resume all sends nothing while the list refresh keeps failing");
 
   // An unchanged successful list refresh recovers snapshot freshness without resurrecting prior-epoch checks.
   const readsBeforeRecover = exactReads(reads).length;
@@ -1345,7 +1406,7 @@ test("checked Resume evidence binds to the failure epoch so STORE_BUSY plus an u
   find(f.mount, (n) => n.getAttribute("aria-label") === "Refresh ACP activity").fire("click");
   await flush();
   assert.equal(exactReads(reads).length, readsBeforeRecover, "list recovery triggers zero automatic exact reads");
-  assert.equal(batchButton(f, /^Resume all/).disabled, true, "Resume all stays disabled across failure epochs even with identical list items");
+  assert.equal(batchButton(f, /^Resume all/).disabled, false, "Resume all only offers a fresh exact check across failure epochs, never the prior epoch's evidence");
   ["child-01", "child-02", "child-03"].forEach((id) => {
     assert.equal(rowSeverity(f, id), "info", id + " reverts to unchecked severity after failure epoch change");
   });
@@ -1398,7 +1459,8 @@ test("collapsed All retained turns avoids allocating off-page cards while preser
   await flush();
   assert.equal(allocatedCards().length, 15, "only the first page of 15 visible sessions allocates cards");
   assert.equal(findAll(bulk.mount, (n) => n.tagName === "details" && n.getAttribute("data-acp-session-card") !== null).length, 15);
-  assert.equal(batchButton(bulk, /^Resume all/).disabled, true);
+  // Collapsed, Resume offers only the cards that exist; its buttons are not shown until it is expanded.
+  assert.equal(batchButton(bulk, /^Resume all/).disabled, false);
 
   find(bulk.mount, (node) => node.tagName === "button" && node.getAttribute("aria-label") === "Older sessions").fire("click");
   await flush();
@@ -1416,8 +1478,9 @@ test("collapsed All retained turns avoids allocating off-page cards while preser
   assert.equal(allocatedCards().length, 215, "explicitly expanding Resume allocates the 185 remaining candidate cards");
   assert.equal(new Set(allocatedCards().map((n) => n.getAttribute("data-acp-session-card"))).size, 200);
   assert.ok(find(bulk.mount, (n) => n.getAttribute("data-acp-resume-row") === "child-200"));
+  assert.equal(batchButton(bulk, /^Resume all/).textContent, "Resume all (200)", "expanded Resume counts every retained candidate, not only the visible page");
 
-  // Part B: Checked and selected sessions keep Resume selected enabled off-page, while unchecked off-page arrivals disable Resume all.
+  // Part B: Checked and selected sessions keep Resume selected enabled off-page, and unchecked off-page arrivals never allocate cards.
   Element.created = [];
   const f = fixture({
     childCount: 20,
@@ -1468,8 +1531,8 @@ test("collapsed All retained turns avoids allocating off-page cards while preser
   ["child-18", "child-19", "child-20"].forEach((id) => {
     assert.equal(allocatedIds.has(id), false, "off-page retained session " + id + " is never allocated a card");
   });
-  assert.equal(batchButton(f, /^Resume all/).disabled, true,
-    "unchecked off-page candidate metadata keeps Resume all disabled");
+  assert.equal(batchButton(f, /^Resume all/).disabled, false,
+    "unchecked off-page candidates do not hold Resume all; pressing it verifies them first");
   assert.equal(batchButton(f, /^Resume selected/).textContent, "Resume selected (1)");
   assert.equal(batchButton(f, /^Resume selected/).disabled, false,
     "checked selected off-page session remains eligible for Resume selected");
@@ -1673,9 +1736,11 @@ test("Resumed this turn narrows strictly, composes additively, stays mutually ex
   const visibleCardIds = (f) =>
     findAll(f.mount, (node) => node.getAttribute("data-acp-session-card") !== null)
       .map((node) => node.getAttribute("data-acp-session-card"));
+  // Summary entries render as a label and a value ("Turns", "Resumed this turn"),
+  // so the value is what names the active scope.
   const summaryTexts = (f) =>
     findAll(f.mount, (node) => node.getAttribute("data-acp-filter-summary-item") !== null)
-      .map((node) => node.textContent);
+      .map((node) => find(node, (child) => child.getAttribute("data-acp-filter-summary-value") !== null)?.textContent ?? node.textContent);
 
   const f = fixture({
     childCount: 21,
@@ -1783,10 +1848,10 @@ test("Resumed this turn narrows strictly, composes additively, stays mutually ex
   failedBtn.fire("click");
   await flush(5);
 
-  // Additive union: Used this turn + Resumed this turn includes child-01 (resumed only) and child-21 (created only).
+  // Additive union: Current chat turn + Resumed this turn includes child-01 (resumed only) and child-21 (created only).
   currentTurnBtn.fire("click");
   await flush(5);
-  assert.ok(summaryTexts(f).includes("Used this turn or Resumed this turn"));
+  assert.ok(summaryTexts(f).includes("Current chat turn or Resumed this turn"));
   const unionIds = new Set(visibleCardIds(f));
   if (!olderPageBtn.disabled) {
     olderPageBtn.fire("click");
@@ -1796,11 +1861,14 @@ test("Resumed this turn narrows strictly, composes additively, stays mutually ex
     await flush(5);
   }
   assert.ok(unionIds.has("child-01") && unionIds.has("child-21"));
-  assert.equal(unionIds.has("child-18"), false);
+  // Current chat turn lists every session with an event of its own in the turn,
+  // so child-18 (failed in it, never resumed in it) joins the union even though
+  // Resumed this turn alone excludes it.
+  assert.equal(unionIds.has("child-18"), true);
   currentTurnBtn.fire("click");
   await flush(5);
 
-  // Same-turn poll preserves Resumed this turn; All retained turns resets; toggling Resumed sessions clears it; new turn resets it.
+  // Same-turn poll preserves Resumed this turn; turning it off returns to every retained turn; toggling Resumed sessions clears it; new turn resets it.
   await pollActivity(f);
   assert.equal(resumedTurnBtn.getAttribute("aria-pressed"), "true");
   resumedHistoryBtn.fire("click");
@@ -1808,9 +1876,12 @@ test("Resumed this turn narrows strictly, composes additively, stays mutually ex
   assert.equal(resumedTurnBtn.getAttribute("aria-pressed"), "false");
   resumedTurnBtn.fire("click");
   await flush(5);
-  find(f.mount, (node) => node.tagName === "button" && node.textContent === "All retained turns").fire("click");
+  // The All retained turns button was removed with the other scope shortcuts;
+  // turning the active scope off is what returns the list to every retained turn.
+  resumedTurnBtn.fire("click");
   await flush(5);
   assert.equal(resumedTurnBtn.getAttribute("aria-pressed"), "false");
+  assert.ok(summaryTexts(f).includes("All retained"), "with no scope selected the summary shows every retained turn");
 
   // Default batch selection still resumes child-18 cleanly and forwards originTurnId.
   await openResumeSection(f);
@@ -2049,7 +2120,9 @@ test("v2 journal, owner turn validation, and real prompt-free owner-panel and AC
   await flush(10);
   const showClosedBtn = find(mount, (node) => node.tagName === "button" && /^Show closed \/ unavailable \(1\)$/.test(node.textContent || ""));
   assert.ok(showClosedBtn, "cancelled current-turn resume counts toward Show closed / unavailable");
-  showClosedBtn.fire("click");
+  // Choosing Current chat turn already reveals closed sessions, so the count
+  // button is not pressed again; pressing it would hide them.
+  assert.equal(showClosedBtn.getAttribute("aria-pressed"), "true", "the turn scope already shows closed sessions");
   await flush(10);
   assert.deepEqual(
     findAll(mount, (node) => node.getAttribute("data-acp-session-card") !== null).map((n) => n.getAttribute("data-acp-session-card")),
@@ -2080,7 +2153,10 @@ test("a withdrawn isolated checkout blocks resume and names the checkout before 
       worktree: { lifecycleState: "active", path: "/tmp/acp-checkout-" + detail.childId },
       worktreeVerification: detail.childId === "child-01" ? "verified" : "unavailable",
       ...(detail.childId === "child-02"
-        ? { resumeUnavailable: true, resumeUnavailableReason: "checkout-unavailable" }
+        ? { resumeUnavailable: true, resumeUnavailableReason: "checkout-unavailable",
+            // The host's recovery decision names why Resume is refused; the
+            // row reports that reason rather than the generic refusal.
+            recoveryDecision: { schema: 1, actions: { resume: { allowed: false, reasonCode: "worktree-unavailable" } } } }
         : {}),
     }),
   });
@@ -2097,7 +2173,7 @@ test("a withdrawn isolated checkout blocks resume and names the checkout before 
     "a verified checkout names the cleanup step");
   assert.notEqual(rowSeverity(f, "child-02"), "success", "a withdrawn checkout is never green");
   const blockedReason = resumeRowReason(f, "child-02");
-  assert.match(blockedReason, /original checkout is unavailable/i,
+  assert.match(blockedReason, /original checkout or isolated worktree could not be verified/i,
     "the blocked row names the checkout refusal");
   assert.doesNotMatch(blockedReason, /Check the previous process cleanup/,
     "the checkout refusal precedes the cleanup guidance");
@@ -2172,7 +2248,16 @@ test("withdrawn summary worktree invalidates cached eligible resume state and bl
   activeWorktree = false;
   find(f.mount, (n) => n.getAttribute?.("aria-label") === "Refresh ACP activity").fire("click");
   await flush(40);
-  assert.equal(rowInput(f, "child-01").disabled, true, "removed summary worktree must override cached detail worktree");
+  // A changed row is offered for an individual recheck, so its checkbox stays
+  // usable; what the withdrawn worktree must remove is the cached eligibility.
+  assert.match(resumeRowReason(f, "child-01"), /Changed since it was checked/, "removed summary worktree must override cached detail worktree");
+  assert.notEqual(rowSeverity(f, "child-01"), "success", "the cached eligible check is no longer green");
+  assert.match(resumeStatus(f), /^0 eligible/, "the withdrawn session no longer counts as eligible");
+  assert.equal(batchButton(f, /^Resume selected/).disabled, true, "batch resume of the selection is blocked");
+  assert.equal(batchButton(f, /^Resume all\b/).disabled, true, "batch resume of the scope is blocked");
+  const manualResume = find(resumeRow(f, "child-01"), (n) => n.tagName === "button" && /^Resume$/.test(n.textContent));
+  assert.ok(!manualResume || manualResume.disabled, "manual resume is blocked");
+  assert.equal(f.bridge.sends.length, 0, "nothing was sent for the withdrawn worktree");
 });
 
 function resumeControl(f, attribute) {

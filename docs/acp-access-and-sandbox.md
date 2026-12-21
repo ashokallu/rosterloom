@@ -16,8 +16,13 @@ sessions from the latest committed granted selection, which may be empty, with t
 project, target and access. By default choices show models with matching live
 sessions. Enable **Include agents from the latest grant that have not started
 yet** to select individual granted models before their sessions start, or
-select all of them. They become controllable when started through the ordinary
-ACP grant; Autopilot itself cannot start, reopen, resume or transfer a session.
+select all of them. In task scope, **Use selected agents for new sessions**
+fills this chat's Council draft from the last successful Council Send in this
+window. Review the roles and access before sending. Future sends can start
+those agents through the normal grant and approval checks. The task draft
+persists independently of Autopilot. Clear the draft to stop granting launches.
+Folder, network and teamwork overrides require manual setup. The live-session
+tool itself cannot start, reopen, resume or transfer a session.
 Select all binds the eligible choices in that grant; newly added or re-added
 choices in a later grant require selection. Individual choices require the same
 access and workspace binding. Turning ACP off also turns Autopilot off and

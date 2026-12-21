@@ -65,7 +65,7 @@ function acpCouncilActivityViewFactory() {
     var usage = view.operationalUsage || {};
     var diversity = view.diversity || {};
     var holds = (view.holds && Array.isArray(view.holds.list)) ? view.holds.list : [];
-    var assignments = (view.assignments && Array.isArray(view.assignments.roles)) ? view.assignments.roles : [];
+    var assignments = currentRoles(view);
     var delayed = Number.isSafeInteger(accounting.assessmentsDelayedOrIncomplete) ? accounting.assessmentsDelayedOrIncomplete : 0;
 
     if (completion.state === "owner_accepted") {
@@ -93,8 +93,8 @@ function acpCouncilActivityViewFactory() {
       out.glyph = "▶";
       out.sentence = "Reduced reviewer diversity — selected reviewers share one model family.";
     } else if (assignments.length > 0) {
-      out.chip = "Active";
-      out.glyph = "▶";
+      out.chip = "Assigned";
+      out.glyph = "·";
       out.sentence = assignmentsSentence(assignments);
     } else if ((accounting.activeRoundState && accounting.activeRoundState !== "none") ||
       accounting.roundExhausted === true) {
@@ -105,10 +105,15 @@ function acpCouncilActivityViewFactory() {
       } else {
         out.sentence = quietSentence(view);
       }
-    } else if ((view.progress && view.progress.uncertain > 0)) {
+    } else if (view.progress && view.progress.uncertain > 0) {
       out.chip = "Uncertain";
       out.glyph = "⏳";
       out.sentence = "Delivery is uncertain for part of this task; completion stays withheld.";
+    } else if (recordedRoles(view).length) {
+      // The stored view is Council details, not History: the label named a
+      // storage mode the owner read as the whole council.
+      out.chip = "Council details";
+      out.sentence = "Stored assignments for this conversation.";
     } else {
       out.sentence = quietSentence(view);
     }
@@ -124,6 +129,1211 @@ function acpCouncilActivityViewFactory() {
     return out;
   }
 
+  function rolesFor(view) {
+    return view.assignments && Array.isArray(view.assignments.roles) ? view.assignments.roles : [];
+  }
+  function currentRoles(view) {
+    return rolesFor(view).filter(function (entry) { return entry && !entry.recorded; });
+  }
+  function recordedRoles(view) {
+    return rolesFor(view).filter(function (entry) { return entry && entry.recorded; });
+  }
+  // Bound both disclosures independently of the virtualized chat height.
+  // History can render alone, without the activity band's stylesheet.
+  function scrollRegion(doc, tag, label) {
+    return node(doc, tag, {
+      "data-council-scroll": "", tabindex: "0", "aria-label": label,
+      style: "max-height:min(36vh,24rem);overflow:auto;overflow-wrap:anywhere;" +
+        "overscroll-behavior:contain;scrollbar-gutter:stable;box-sizing:border-box;min-width:0"
+    });
+  }
+
+  function restoreDisclosure(state, element, region, name) {
+    var prior = state.disclosures && state.disclosures[name];
+    if (prior && prior.element.open && prior.generation === state.authzGeneration &&
+        prior.task === state.expectedTaskId) {
+      element.open = true;
+      if (name === "details") element.querySelector("summary")?.setAttribute("aria-expanded", "true");
+    }
+    state.nextDisclosures[name] = { element: element, region: region, generation: state.authzGeneration,
+      task: state.expectedTaskId };
+  }
+
+  // --- Assignment history presentation -----------------------------------
+  //
+  // A stored row is raw host data: a lowercase role id, a model id and the
+  // session state the host last recorded for that session. The surface shows
+  // the same human readable role names the other council surfaces use, keeps
+  // the model id readable, and moves the session state into its own aligned
+  // column. Nothing here turns a stored session state into an assignment
+  // outcome, and no prompt or free text is projected into the surface.
+
+  var ROLE_LABELS = {
+    investigator: "Investigator",
+    planner: "Planner",
+    architect: "Architect",
+    workhorse: "Workhorse",
+    critic: "Critic",
+    "code-reviewer": "Code reviewer",
+    unassigned: "Unassigned"
+  };
+
+  // Model ids are opaque strings. Only well known product tokens get a
+  // branded spelling; every other token keeps the casing the host sent.
+  var MODEL_TOKEN_LABELS = {
+    gpt: "GPT", chatgpt: "ChatGPT", codex: "Codex", claude: "Claude",
+    sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", gemini: "Gemini",
+    deepseek: "DeepSeek", minimax: "MiniMax", glm: "GLM", qwen: "Qwen",
+    kimi: "Kimi", llama: "Llama", mistral: "Mistral", grok: "Grok",
+    openai: "OpenAI", mcode: "MCode", mimo: "MiMo", gemma: "Gemma",
+    phi: "Phi", granite: "Granite", hermes: "Hermes", nexus: "Nexus"
+  };
+
+  // Session states the host records for a stored session. The tone is
+  // presentation only; a stored state never claims an assignment outcome.
+  var SESSION_STATES = {
+    // The lifecycle values the child task store writes.
+    succeeded: { label: "Completed", tone: "ended" },
+    cancelling: { label: "Cancelling", tone: "halted" },
+    "reconciliation-required": { label: "Needs reconciliation", tone: "failed" },
+    // The aliases older records may still carry.
+    completed: { label: "Completed", tone: "ended" },
+    done: { label: "Done", tone: "ended" },
+    settled: { label: "Settled", tone: "ended" },
+    closed: { label: "Closed", tone: "ended" },
+    stopped: { label: "Stopped", tone: "halted" },
+    cancelled: { label: "Cancelled", tone: "halted" },
+    failed: { label: "Failed", tone: "failed" },
+    recorded: { label: "Recorded", tone: "unknown" }
+  };
+
+  function roleLabel(value) {
+    var raw = safeText(value, "Unassigned").trim();
+    if (!raw) return "Unassigned";
+    var key = raw.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(ROLE_LABELS, key)) return ROLE_LABELS[key];
+    return raw.charAt(0).toUpperCase() + raw.slice(1);
+  }
+
+  function modelTokenLabel(token) {
+    var key = token.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(MODEL_TOKEN_LABELS, key)) return MODEL_TOKEN_LABELS[key];
+    // Version numbers keep their own spelling.
+    if (/^\d+(\.\d+)*$/.test(token)) return token;
+    // A token the host already spelled keeps its casing.
+    if (token !== token.toLowerCase()) return token;
+    return token.charAt(0).toUpperCase() + token.slice(1);
+  }
+
+  function modelLabel(value) {
+    var raw = safeText(value, "").trim();
+    var tokens = raw.split(/[-\/_]+/).filter(function (token) { return token.length > 0; });
+    if (tokens.length === 0) return { label: "Model unavailable", missing: true };
+    var parts = [];
+    for (var i = 0; i < tokens.length; i++) {
+      var token = tokens[i];
+      var label = modelTokenLabel(token);
+      if (parts.length > 0) {
+        var previous = parts[parts.length - 1];
+        // A vendor prefix that repeats the model name adds nothing.
+        if (label.toLowerCase() === previous.toLowerCase()) continue;
+        // A dotted version stays attached to the name it belongs to
+        // ("gpt-6.3" reads as "GPT-6.3"); a plain number stays a separate
+        // word ("gemini-4-neon" reads as "Gemini 4 Neon").
+        if (/^\d+\.\d+$/.test(token)) {
+          parts[parts.length - 1] = previous + "-" + label;
+          continue;
+        }
+      }
+      parts.push(label);
+    }
+    return { label: parts.join(" "), missing: false };
+  }
+
+  function sessionState(value) {
+    var raw = safeText(value, "").trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(SESSION_STATES, raw)) return SESSION_STATES[raw];
+    // An unreported or filtered state stays neutral; it never becomes an
+    // outcome claim about the assignment.
+    return { label: "Recorded", tone: "unknown" };
+  }
+
+  // The history renders on its own: the inline quiet rule returns before the
+  // activity band and its stylesheet exist, so the history carries its own
+  // scoped stylesheet and never depends on the band.
+  // One accent per role, carried by the role attribute.
+  function roleGroupAccentStyle() {
+    return Object.keys(ROLE_GROUP_ACCENTS).map(function (role) {
+      return "[data-council-role-group][data-acp-role-accent=\"" + role + "\"]" +
+        "{--acp-role-accent:" + ROLE_GROUP_ACCENTS[role] + "}";
+    }).join("");
+  }
+  var ROLE_GROUP_STYLE = "[data-council-role-groups]{display:grid;gap:6px;min-width:0;margin:6px 0}" +
+    "[data-council-role-groups-title]{margin:0;font-size:.92em;font-weight:600}" +
+    "[data-council-role-group]{display:grid;gap:4px;min-width:0;padding:6px 9px;border-radius:9px;" +
+    "border:1px solid color-mix(in srgb,var(--acp-role-accent,#94a3b8) 55%,transparent);" +
+    "background:color-mix(in srgb,var(--acp-role-accent,#94a3b8) 8%,transparent)}" +
+    "[data-council-role-group-head]{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;min-width:0}" +
+    "[data-council-role-group-role]{color:color-mix(in srgb,var(--acp-role-accent,#94a3b8) 78%,CanvasText)}" +
+    "[data-council-role-group-count]{color:color-mix(in srgb,CanvasText 66%,Canvas);font-size:.85em}" +
+    "[data-council-role-group-items]{display:grid;gap:3px;margin:0;padding:0;list-style:none}" +
+    "[data-council-role-row]{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;" +
+    "gap:2px 10px;min-width:0;font-size:.92em}" +
+    "[data-council-role-row-model]{min-width:0;overflow-wrap:anywhere;color:light-dark(#0369a1,#7dd3fc)}" +
+    "[data-council-role-row-model][data-missing]{font-style:italic;color:color-mix(in srgb,CanvasText 60%,Canvas)}" +
+    "[data-council-role-row-status]{justify-self:end;white-space:nowrap;font-size:.82em;line-height:1.45;padding:1px 8px;" +
+    "border-radius:999px;border:1px solid color-mix(in srgb,CanvasText 22%,transparent)}" +
+    "[data-council-role-row-status][data-tone=running]{color:light-dark(#075985,#7dd3fc);" +
+    "border-color:light-dark(#0284c7,#38bdf8);background:color-mix(in srgb,CanvasText 4%,Canvas)}" +
+    "[data-council-role-row-status][data-tone=waiting]{color:light-dark(#92400e,#fcd34d);" +
+    "border-color:light-dark(#d97706,#f59e0b);background:color-mix(in srgb,CanvasText 4%,Canvas)}" +
+    "[data-council-role-row-status][data-tone=ended]{color:color-mix(in srgb,CanvasText 70%,Canvas)}" +
+    "[data-council-role-row-status][data-tone=halted]{color:light-dark(#92400e,#fcd34d);" +
+    "border-color:light-dark(#d97706,#f59e0b)}" +
+    "[data-council-role-row-status][data-tone=failed]{color:light-dark(#9f1239,#fda4af);" +
+    "border-color:light-dark(#e11d48,#fb7185)}" +
+    "[data-council-role-row-status][data-tone=unknown]{color:color-mix(in srgb,CanvasText 62%,Canvas);" +
+    "border-style:dashed;background:transparent}" +
+    "@container council-history (max-width:30rem){[data-council-role-row]{grid-template-columns:minmax(0,1fr)}}";
+  // Assignment history and Council details are the same accordion as the ACP
+  // activity Sessions section: one outline, the same ▸/▾ marker, heading type,
+  // summary padding and radius, on the panel's own surface. Neither owns an
+  // outer margin; the hosting panel owns the inset and the gap between them.
+  var ACTIVITY_SURFACE = "var(--acp-activity-surface,var(--color-token-main-surface-primary," +
+    "var(--app-color-background-surface,Canvas)))";
+  function accordionStyle(card, summary) {
+    return card + "{display:block;box-sizing:border-box;width:100%;min-width:0;margin:0;padding:0;overflow:hidden;" +
+      "color:CanvasText;background:" + ACTIVITY_SURFACE + ";" +
+      "border:1px solid color-mix(in srgb,CanvasText 15%,transparent);border-radius:12px}" +
+      summary + "{display:flex;align-items:center;gap:8px;margin:0;padding:11px 14px;cursor:pointer;list-style:none;font-size:13px;" +
+      "color:CanvasText;background:transparent;border:0;overflow-wrap:anywhere}" +
+      summary + "::-webkit-details-marker{display:none}" +
+      summary + "::before{content:'▸';flex:none}" +
+      card + "[open]>summary::before{content:'▾'}" +
+      summary + ":focus-visible{outline:2px solid light-dark(#1d4ed8,#93c5fd);outline-offset:-2px;border-radius:11px}";
+  }
+  var HEADING_TYPE = "{font-size:14px;font-weight:700;line-height:1.4}";
+  var HISTORY_STYLE = accordionStyle("[data-council-history]", "[data-council-history]>summary") +
+    "[data-council-history]{font:inherit;line-height:1.4;container-type:inline-size;container-name:council-history;" +
+    // The same fluid tracks for the column names and the rows. The role and
+    // the model take the room they need, and the metrics share the rest,
+    // so a wide card never leaves the metrics crammed on the right.
+    "--acp-council-stat-columns:minmax(0,1.15fr) minmax(0,1.7fr) minmax(0,1.15fr)" +
+    " minmax(0,.85fr) minmax(0,.85fr) minmax(0,1.55fr) minmax(0,1.15fr) minmax(0,.85fr)}" +
+    "[data-council-history-title]" + HEADING_TYPE +
+    "[data-council-history-count]{display:inline-block;padding:0 8px;border-radius:999px;" +
+    "font-size:12px;font-weight:500;line-height:16px;color:color-mix(in srgb,CanvasText 70%,Canvas);" +
+    "border:1px solid color-mix(in srgb,CanvasText 20%,transparent)}" +
+    "[data-council-history-list]{margin:0;padding:0;list-style:none}" +
+    // The stored row is a stat strip. Every measured field has its own
+    // column, its own accent and its own name, so the row fills the width
+    // instead of leaving a gap between the model and the metrics.
+    "[data-council-history-head],[data-council-history-row]{display:grid;" +
+    "grid-template-columns:var(--acp-council-stat-columns);align-items:center;gap:2px 10px;padding:4px 14px;font-size:.92em}" +
+    "[data-council-history-head]{font-size:.7rem;letter-spacing:.05em;text-transform:uppercase;" +
+    "color:color-mix(in srgb,CanvasText 58%,Canvas);padding-block:7px;" +
+    "border-bottom:1px solid color-mix(in srgb,CanvasText 12%,transparent)}" +
+    "[data-council-history-head] span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+    // A sortable column name is a real button: keyboard reachable, with a
+    // visible focus ring and an arrow that names the direction.
+    "[data-council-history-sort]{display:inline-flex;align-items:center;gap:.35em;min-width:0;max-width:100%;" +
+    "margin:0;padding:2px 0;border:0;border-radius:3px;background:none;color:inherit;font:inherit;" +
+    "letter-spacing:inherit;text-transform:inherit;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden}" +
+    "[data-council-history-sort]:hover,[data-council-history-sort][data-sort]:not([data-sort=none]){color:CanvasText}" +
+    "[data-council-history-sort][data-sort]:not([data-sort=none]){font-weight:700}" +
+    "[data-council-history-sort]:focus-visible{outline:2px solid Highlight;outline-offset:2px}" +
+    "[data-council-history-sort-arrow]{flex:none;font-size:.9em;line-height:1}" +
+    // An unsorted column shows a full-contrast up-and-down pair of triangles, drawn
+    // by the two pseudo-elements. The glyph in the span is hidden (font-size:0), so
+    // the pair is legible at any text colour and a sorted column keeps its single triangle.
+    "[data-council-history-sort][data-sort=none] [data-council-history-sort-arrow]{opacity:1;color:CanvasText;" +
+    "font-size:0;display:inline-grid;gap:2px;align-content:center;width:12px;height:16px}" +
+    "[data-council-history-sort][data-sort=none] [data-council-history-sort-arrow]::before," +
+    "[data-council-history-sort][data-sort=none] [data-council-history-sort-arrow]::after{content:\"\";" +
+    "justify-self:center;border-left:5px solid transparent;border-right:5px solid transparent;" +
+    "border-bottom:5px solid currentColor}" +
+    "[data-council-history-sort][data-sort=none] [data-council-history-sort-arrow]::after{transform:rotate(180deg)}" +
+    "[data-council-history-row]+[data-council-history-row]{border-top:1px solid color-mix(in srgb,CanvasText 8%,transparent)}" +
+    "[data-council-history-role]{min-width:0;overflow-wrap:anywhere}" +
+    // A value may carry the cache share or the live tag; they wrap under the
+    // count instead of spilling into the next column.
+    "[data-council-history-metric]{min-width:0;font-variant-numeric:tabular-nums;" +
+    "font-size:.88em;color:color-mix(in srgb,CanvasText 82%,Canvas)}" +
+    "[data-council-history-share]{white-space:nowrap;color:color-mix(in srgb,#fbbf24 65%,CanvasText)}" +
+    "[data-council-history-metric][data-accent=input]{color:light-dark(#6d28d9,#c4b5fd)}" +
+    "[data-council-history-metric][data-accent=output]{color:light-dark(#15803d,#86efac)}" +
+    "[data-council-history-metric][data-accent=cached]{color:light-dark(#b45309,#fcd34d)}" +
+    "[data-council-history-metric][data-accent=speed]{color:light-dark(#c2410c,#fdba74)}" +
+    "[data-council-history-metric][data-accent=requests]{color:light-dark(#475569,#cbd5e1)}" +
+    "[data-council-history-metric][data-missing]{color:color-mix(in srgb,CanvasText 42%,Canvas);font-style:italic}" +
+    // A value the host marked as live says so, next to the value itself.
+    "[data-council-history-live]{margin-left:5px;padding:0 5px;border-radius:999px;font-size:.66em;letter-spacing:.04em;" +
+    "text-transform:uppercase;vertical-align:1px;color:light-dark(#0f7a4d,#6ee7b7);" +
+    "border:1px solid color-mix(in srgb,light-dark(#0f7a4d,#6ee7b7) 45%,transparent)}" +
+    // A grouped history is a set of separate bordered accordions, inset from
+    // the outer outline so no two borders touch.
+    "[data-council-history-list][data-council-history-grouped]{display:flex;flex-direction:column;gap:8px;" +
+    "padding:10px 14px 0;scrollbar-gutter:auto!important}" +
+    // The scroll area ends inside the outline, so a clipped group card never
+    // runs into the outer border.
+    "[data-council-history][open]:has(>[data-council-history-grouped]){padding-bottom:12px}" +
+    "[data-council-history-group-item]{flex:none;min-width:0}" +
+    "[data-council-history-group-card]{margin:0;overflow:hidden;" +
+    "border:1px solid color-mix(in srgb,CanvasText 15%,transparent);border-radius:10px}" +
+    "[data-council-history-group-card]>summary{display:flex;align-items:center;gap:8px;margin:0;padding:8px 12px;" +
+    "cursor:pointer;list-style:none;font-weight:700;line-height:1.4;overflow-wrap:anywhere}" +
+    "[data-council-history-group-card]>summary::-webkit-details-marker{display:none}" +
+    "[data-council-history-group-card]>summary::before{content:'▸';flex:none;font-weight:400}" +
+    "[data-council-history-group-card][open]>summary::before{content:'▾'}" +
+    "[data-council-history-group-card]>summary:focus-visible{outline:2px solid light-dark(#1d4ed8,#93c5fd);outline-offset:-2px;" +
+    "border-radius:9px}" +
+    "[data-council-history-group-card][data-accent-role]>summary{color:var(--acp-council-group-accent,CanvasText)}" +
+    "[data-council-history-group-count]{font-size:.85em;font-weight:400;color:color-mix(in srgb,CanvasText 70%,Canvas)}" +
+    "[data-council-history-group-list]{margin:0;padding:0;list-style:none}" +
+    "[data-council-history-group-list]>[data-council-history-head]{padding-inline:12px;" +
+    "border-top:1px solid color-mix(in srgb,CanvasText 12%,transparent)}" +
+    "[data-council-history-group-list]>[data-council-history-row]{padding-inline:12px}" +
+    // Group by, Status, Role and Model are each a labelled section: the name in
+    // its own column, the choices wrapping beside it. Grouping and filtering
+    // stay separate choices: the grouping groups the rows that pass.
+    "[data-council-history-group-by],[data-council-history-filter]{display:grid;" +
+    "grid-template-columns:5.5rem minmax(0,1fr);align-items:start;gap:4px 12px;padding:8px 14px;font-size:.85em;" +
+    "border-top:1px solid color-mix(in srgb,CanvasText 10%,transparent)}" +
+    "[data-council-history-group-by-label],[data-council-history-filter]>strong{font-weight:600;line-height:28px;" +
+    "color:color-mix(in srgb,CanvasText 88%,Canvas)}" +
+    "[data-council-history-options]{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}" +
+    "[data-council-history-options] label{display:inline-flex;align-items:center;gap:6px;box-sizing:border-box;" +
+    "max-width:100%;min-height:28px;padding:3px 10px 3px 8px;border-radius:7px;cursor:pointer;line-height:1.3;" +
+    "border:1px solid color-mix(in srgb,CanvasText 18%,transparent)}" +
+    "[data-council-history-options] label:hover{border-color:color-mix(in srgb,CanvasText 38%,transparent)}" +
+    "[data-council-history-options] label:has(input:checked){border-color:light-dark(#1d4ed8,#93c5fd);" +
+    "background:color-mix(in srgb,light-dark(#1d4ed8,#93c5fd) 12%,transparent)}" +
+    "[data-council-history-options] label:has(input:focus-visible){outline:2px solid light-dark(#1d4ed8,#93c5fd);outline-offset:1px}" +
+    "[data-council-history-options] input{flex:none;margin:0}" +
+    "[data-council-history-options] label span{min-width:0;overflow-wrap:anywhere}" +
+    "[data-council-history-filter-empty]{line-height:28px;font-style:italic;color:color-mix(in srgb,CanvasText 55%,Canvas)}" +
+    "[data-council-history-filters]{border-bottom:1px solid color-mix(in srgb,CanvasText 10%,transparent)}" +
+    "[data-council-history-actions]{display:grid;grid-template-columns:5.5rem minmax(0,1fr);gap:4px 12px;" +
+    "padding:10px 14px;font-size:.85em;border-top:1px solid color-mix(in srgb,CanvasText 10%,transparent)}" +
+    "[data-council-history-actions]>button{grid-column:2;justify-self:start}" +
+    "[data-council-history-actions]>button,[data-council-history-empty] button{font:inherit;line-height:1.3;min-height:30px;" +
+    "padding:4px 14px;border-radius:999px;color:CanvasText;cursor:pointer;" +
+    "border:1px solid color-mix(in srgb,CanvasText 22%,transparent);background:color-mix(in srgb,CanvasText 6%,transparent)}" +
+    "[data-council-history-actions]>button:disabled{opacity:.55;cursor:not-allowed}" +
+    "[data-council-history-empty]{margin:0;padding:12px 14px;font-size:.88em;display:flex;align-items:center;gap:10px;flex-wrap:wrap;" +
+    "color:color-mix(in srgb,CanvasText 72%,Canvas)}" +
+    // A stored status is drawn with a dashed edge, so it never reads as the
+    // live status of the same session.
+    "[data-council-history-state][data-stored]{border-style:dashed}" +
+    "[data-council-history-group-label]{color:color-mix(in srgb,CanvasText 88%,Canvas)}" +
+    "[data-council-history-model]{min-width:0;overflow-wrap:anywhere;" +
+    "color:light-dark(#0369a1,#7dd3fc)}" +
+    "[data-council-history-model][data-missing]{font-style:italic}" +
+    // Reads as the model label, underlined; the card's button chrome is undone.
+    "[data-council-history] [data-council-history-model]>button[data-council-history-open]{" +
+    "appearance:none;margin:0;padding:0;min-height:0;border:0;border-radius:2px;background:none;" +
+    "font:inherit;color:inherit;text-align:start;overflow-wrap:anywhere;cursor:pointer;" +
+    "text-decoration:underline;text-underline-offset:2px}" +
+    "[data-council-history] [data-council-history-model]>button[data-council-history-open]:hover{" +
+    "text-decoration-thickness:2px}" +
+    "[data-council-history] [data-council-history-model]>button[data-council-history-open]:focus-visible{" +
+    "outline:2px solid light-dark(#1d4ed8,#93c5fd);outline-offset:2px}" +
+    // The badge starts on the same track edge as the Status heading.
+    "[data-council-history-state]{justify-self:start;max-width:100%;box-sizing:border-box;font-size:.85em;line-height:1.45;" +
+    "padding:1px 8px;border-radius:999px;border:1px solid color-mix(in srgb,CanvasText 22%,transparent)}" +
+    "[data-council-history-state][data-tone=running]{color:light-dark(#075985,#7dd3fc);border-color:light-dark(#0284c7,#38bdf8)}" +
+    "[data-council-history-state][data-tone=waiting]{color:light-dark(#92400e,#fcd34d);border-color:light-dark(#d97706,#f59e0b)}" +
+    "[data-council-history-state][data-tone=ended]{border-color:color-mix(in srgb,CanvasText 34%,transparent)}" +
+    "[data-council-history-state][data-tone=halted]{color:light-dark(#92400e,#fcd34d);" +
+    "border-color:light-dark(#d97706,#f59e0b)}" +
+    "[data-council-history-state][data-tone=failed]{color:light-dark(#9f1239,#fda4af);" +
+    "border-color:light-dark(#e11d48,#fb7185)}" +
+    "[data-council-history-state][data-tone=unknown]{color:color-mix(in srgb,CanvasText 68%,Canvas);" +
+    "border-style:dashed}" +
+    "[data-council-history-hint]{margin:0;padding:0 14px 10px;font-size:.85em;line-height:1.35;" +
+    "color:color-mix(in srgb,CanvasText 66%,Canvas)}" +
+    // The narrow case stacks the strip: the role and the status share the
+    // first line, the model takes the second, and every metric keeps its
+    // own name so a value is never read without it. Eight columns need
+    // 46rem; below that the badges and headings collide.
+    "@container council-history (max-width:46rem){" +
+    // The column names fold away, but the five sortable ones stay reachable as
+    // a wrapping row of buttons under a "Sort by" lead-in.
+    "[data-council-history-head]{display:flex;flex-wrap:wrap;align-items:center;gap:2px 14px;text-transform:none;letter-spacing:0}" +
+    "[data-council-history-head]::before{content:'Sort by';font-size:.9em;" +
+    "color:color-mix(in srgb,CanvasText 55%,Canvas)}" +
+    "[data-council-history-head]>span{display:none}" +
+    "[data-council-history-row]{display:flex;flex-wrap:wrap;align-items:center;gap:3px 10px;padding-block:8px}" +
+    "[data-council-history-role]{order:1}" +
+    "[data-council-history-state]{order:2;margin-left:auto}" +
+    "[data-council-history-model]{order:3;flex:1 1 100%}" +
+    "[data-council-history-metric]{order:4;font-size:.82em}" +
+    "[data-council-history-metric]::before{content:attr(data-label) ' ';" +
+    "color:color-mix(in srgb,CanvasText 55%,Canvas)}}" +
+    "@container council-history (max-width:30rem){" +
+    "[data-council-history-group-by],[data-council-history-filter],[data-council-history-actions]{grid-template-columns:minmax(0,1fr)}" +
+    "[data-council-history-group-by-label],[data-council-history-filter]>strong{line-height:1.4}" +
+    "[data-council-history-actions]>button{grid-column:1}}";
+
+  /**
+   * The column names of the stored row. Every value below sits under its
+   * own name, and the narrow case drops the row and names every value
+   * instead.
+   */
+  function historyHead(doc, state, scope) {
+    var head = node(doc, "li", { "data-council-history-head": "", role: "presentation" });
+    ["Role", "Model", "Status"]
+      .forEach(function (label) { head.appendChild(node(doc, "span", null, label)); });
+    HISTORY_SORT_COLUMNS.forEach(function (column) {
+      head.appendChild(historySortButton(doc, state, scope, column));
+    });
+    return head;
+  }
+
+  // --- Sorting the stored rows --------------------------------------------
+  //
+  // Five columns carry a number the host reported: the three token counts
+  // (cached is the cache-read count, not its share), the average speed and the
+  // request count. A header button sorts by the raw number, never by the
+  // rounded or abbreviated text. The sort is a view of the same rows: it never
+  // changes which rows pass the filters or which group a row belongs to, and
+  // a row with no reported value stays below every row that has one, whichever
+  // direction is chosen. Clicking cycles ascending, descending, then back to
+  // the stored order, which is also the default.
+  var HISTORY_SORT_COLUMNS = [
+    { key: "input", label: "Input" },
+    { key: "output", label: "Output" },
+    { key: "cached", label: "Cached" },
+    { key: "speed", label: "Avg speed" },
+    { key: "requests", label: "Requests" }
+  ];
+
+  function validHistorySort(value) {
+    if (typeof value !== "string") return null;
+    var at = value.indexOf(":");
+    var key = value.slice(0, at), dir = value.slice(at + 1);
+    var known = HISTORY_SORT_COLUMNS.some(function (column) { return column.key === key; });
+    return known && (dir === "asc" || dir === "desc") ? { key: key, dir: dir } : null;
+  }
+
+  /** The raw number a record reported for a sort column, or null when it reported none. */
+  function historySortValue(record, key) {
+    var telemetry = telemetryOf(record);
+    if (!telemetry) return null;
+    var raw = key === "input" ? telemetry.inputTokens
+      : key === "output" ? telemetry.outputTokens
+      : key === "cached" ? telemetry.cacheReadTokens
+      : key === "speed" ? telemetry.meanTokensPerSecond
+      : telemetry.requestCount;
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+    // The cells treat a negative count or rate as not reported; so does the sort.
+    return key === "requests" || raw >= 0 ? raw : null;
+  }
+
+  function sortHistoryRows(rows, sort) {
+    var parsed = validHistorySort(sort);
+    if (!parsed) return rows;
+    var sign = parsed.dir === "asc" ? 1 : -1;
+    return rows.map(function (row, index) {
+      return { row: row, index: index, value: historySortValue(row, parsed.key) };
+    }).sort(function (a, b) {
+      // Missing last in both directions; equal values keep the stored order.
+      if (a.value === null || b.value === null) {
+        if (a.value === b.value) return a.index - b.index;
+        return a.value === null ? 1 : -1;
+      }
+      return a.value === b.value ? a.index - b.index : (a.value < b.value ? -sign : sign);
+    }).map(function (entry) { return entry.row; });
+  }
+
+  function historySortButton(doc, state, scope, column) {
+    var current = validHistorySort(state.historySort);
+    var dir = current && current.key === column.key ? current.dir : "none";
+    var button = node(doc, "button", {
+      "data-council-history-sort": column.key, "data-council-history-sort-scope": scope || "", "data-sort": dir
+    });
+    button.type = "button";
+    var next = dir === "none" ? "ascending" : dir === "asc" ? "descending" : "no sort";
+    var sentence = "Sort by " + column.label + ", " +
+      (dir === "none" ? "not sorted" : dir === "asc" ? "ascending" : "descending") +
+      ". Activate for " + next + ".";
+    button.setAttribute("aria-label", sentence);
+    button.setAttribute("title", sentence);
+    button.appendChild(node(doc, "span", null, column.label));
+    // The arrow names the direction: one triangle when sorted, and an up-and-down pair
+    // when not. The pair is drawn in CSS; the glyph here is only its hidden text.
+    var arrow = node(doc, "span", { "data-council-history-sort-arrow": "", "aria-hidden": "true" },
+      dir === "asc" ? "\u25B2" : dir === "desc" ? "\u25BC" : "\u21C5");
+    button.appendChild(arrow);
+    button.addEventListener("click", function () {
+      var active = validHistorySort(state.historySort);
+      var after = !active || active.key !== column.key ? column.key + ":asc"
+        : active.dir === "asc" ? column.key + ":desc" : null;
+      state.historySort = after;
+      saveHistoryPrefs(state, { sort: after });
+      render(state);
+      // The repaint replaces the header, so the key that was pressed gets its
+      // focus back and keyboard use continues from the same place.
+      var pressed = Array.prototype.filter.call(
+        state.container.querySelectorAll("[data-council-history-sort]"), function (entry) {
+          return entry.getAttribute("data-council-history-sort") === column.key &&
+            entry.getAttribute("data-council-history-sort-scope") === (scope || "");
+        })[0];
+      if (pressed && typeof pressed.focus === "function") pressed.focus();
+    });
+    return button;
+  }
+
+  function assignmentHistory(doc, records, state) {
+    var history = node(doc, "details", { "data-council-history": "" });
+    if (state.historyOpen) history.open = true;
+    history.addEventListener("toggle", function () {
+      if (isOnScreen(state, "[data-council-history]", history)) noteHistoryOpen(state, history.open === true);
+    });
+    var hintId = "council-history-hint-" + (state.serial || 0);
+    var header = node(doc, "summary", {
+      "data-council-history-summary": "", "aria-describedby": hintId
+    });
+    header.appendChild(node(doc, "span", { "data-council-history-title": "" }, "Assignment history "));
+    // The filters narrow the stored rows, and the count in the header is the
+    // count of the rows that pass them.
+    var filters = historyFilters(state);
+    var matching = filterHistoryRecords(records, filters);
+    var openable = state.openSession ? uniqueSessionKeys(records) : null;
+    header.appendChild(node(doc, "span", { "data-council-history-count": "" },
+      filtersActive(filters) ? "(" + matching.length + " of " + records.length + ")" : "(" + records.length + ")"));
+    history.appendChild(header);
+    // The clarification sits directly under the header, so a reader meets the
+    // meaning of the status column before the rows instead of after them.
+    history.appendChild(node(doc, "p", { id: hintId, "data-council-history-hint": "" },
+      "Statuses describe stored sessions and may differ from assignment outcomes. " +
+      "Live status is shown in the activity overview."));
+    // Group by. The stored rows are never reordered behind the owner's back:
+    // the choice only decides how the same rows are grouped.
+    var groupBy = node(doc, "div", {
+      "data-council-history-group-by": "", "role": "radiogroup", "aria-label": "Group assignment history by"
+    });
+    var groupByLabel = node(doc, "strong", null, "Group by");
+    groupByLabel.setAttribute("data-council-history-group-by-label", "");
+    groupBy.appendChild(groupByLabel);
+    var groupByOptions = node(doc, "div", { "data-council-history-options": "" });
+    groupBy.appendChild(groupByOptions);
+    [["none", "None"], ["role", "Role"], ["model", "Model"], ["status", "Status"]].forEach(function (option) {
+      var label = node(doc, "label", { "data-council-history-group-option": option[0] });
+      var input = node(doc, "input", { type: "radio",
+        name: "council-history-group-by-" + (state.serial || 0), value: option[0] });
+      input.checked = (state.historyGroupBy || "none") === option[0];
+      input.setAttribute("aria-label", "Group by " + option[1].toLowerCase());
+      input.addEventListener("change", function () {
+        state.historyGroupBy = option[0];
+        saveHistoryPrefs(state, { groupBy: option[0] });
+        render(state);
+      });
+      label.appendChild(input);
+      label.appendChild(node(doc, "span", null, option[1]));
+      groupByOptions.appendChild(label);
+    });
+    history.appendChild(groupBy);
+    // Filters. The status filter names the displayed status chip exactly,
+    // except Running only which also requires the host's live proof and the
+    // Cancelled option, which appears only when a stored row displays it. The
+    // role and the model filters narrow the same rows, and grouping stays its
+    // own choice: filtering never reorders and grouping never filters.
+    var filterArea = node(doc, "div", { "data-council-history-filters": "" });
+    var statusRow = node(doc, "div", { "data-council-history-filter": "status", role: "radiogroup",
+      "aria-label": "Filter assignment history by status" });
+    statusRow.appendChild(node(doc, "strong", null, "Status"));
+    var statusChoices = node(doc, "div", { "data-council-history-options": "" });
+    statusRow.appendChild(statusChoices);
+    var statusOptions = [["all", "All statuses"], ["running", "Running only"], ["waiting", "Waiting"],
+      ["completed", "Completed"], ["failed", "Failed"]];
+    if (filters.status === "cancelled" ||
+        records.some(function (entry) { return historyStatusKey(entry) === "cancelled"; }))
+      statusOptions.push(["cancelled", "Cancelled"]);
+    statusOptions.push(["recorded", "Recorded"]);
+    statusOptions.forEach(function (option) {
+      var label = node(doc, "label", { "data-council-history-filter-option": "status:" + option[0] });
+      var input = node(doc, "input", { type: "radio",
+        name: "council-history-status-" + (state.serial || 0), value: option[0] });
+      input.checked = (filters.status || "all") === option[0];
+      input.setAttribute("aria-label", option[1]);
+      input.addEventListener("change", function () {
+        filters.status = option[0];
+        saveHistoryPrefs(state, { status: option[0] });
+        render(state);
+      });
+      label.appendChild(input);
+      label.appendChild(node(doc, "span", null, option[1]));
+      statusChoices.appendChild(label);
+    });
+    filterArea.appendChild(statusRow);
+    var roleValues = distinctValues(records.map(function (entry) { return roleLabel(entry && entry.role); })
+      .concat(filters.role));
+    var modelValues = distinctValues(records.map(function (entry) {
+      var model = modelLabel(entry && entry.model);
+      return model.missing ? null : model.label;
+    }).concat(filters.model));
+    [["role", "Role", roleValues], ["model", "Model", modelValues]].forEach(function (group) {
+      var row = node(doc, "div", { "data-council-history-filter": group[0], role: "group",
+        "aria-label": "Filter assignment history by " + group[0] });
+      row.appendChild(node(doc, "strong", null, group[1]));
+      if (!group[2].length) {
+        var none = node(doc, "span", { "data-council-history-filter-empty": "" }, "None reported");
+        row.appendChild(none);
+        filterArea.appendChild(row);
+        return;
+      }
+      var choices = node(doc, "div", { "data-council-history-options": "" });
+      row.appendChild(choices);
+      group[2].forEach(function (value) {
+        var label = node(doc, "label", { "data-council-history-filter-option": group[0] + ":" + value });
+        var input = node(doc, "input", { type: "checkbox", value: value });
+        input.checked = filters[group[0]].indexOf(value) !== -1;
+        input.setAttribute("aria-label", group[1] + " " + value);
+        input.addEventListener("change", function () {
+          var list = filters[group[0]];
+          var index = list.indexOf(value);
+          if (index === -1) list.push(value); else list.splice(index, 1);
+          var patch = {};
+          patch[group[0]] = list;
+          saveHistoryPrefs(state, patch);
+          render(state);
+        });
+        label.appendChild(input);
+        label.appendChild(node(doc, "span", null, value));
+        choices.appendChild(label);
+      });
+      filterArea.appendChild(row);
+    });
+    var clear = node(doc, "button", null, "Clear filters");
+    clear.type = "button";
+    clear.setAttribute("data-acp-focus", "clear-history-filters");
+    clear.disabled = !filtersActive(filters);
+    clear.addEventListener("click", function () {
+      clearHistoryFilters(state, filters);
+    });
+    var actions = node(doc, "div", { "data-council-history-actions": "" });
+    actions.appendChild(clear);
+    filterArea.appendChild(actions);
+    history.appendChild(filterArea);
+    if (!matching.length) {
+      // Nothing matches. The card says so and offers the way back.
+      var empty = node(doc, "p", { "data-council-history-empty": "", role: "status" },
+        "No stored assignment matches these filters.");
+      var emptyClear = node(doc, "button", null, "Clear filters");
+      emptyClear.type = "button";
+      emptyClear.setAttribute("data-acp-focus", "clear-history-filters-empty");
+      emptyClear.addEventListener("click", function () {
+        clearHistoryFilters(state, filters);
+      });
+      empty.appendChild(emptyClear);
+      history.appendChild(empty);
+      history.appendChild(node(doc, "style", null, HISTORY_STYLE));
+      // The empty card has no list to scroll, so the disclosure keeps the
+      // card itself as its scroll region.
+      restoreDisclosure(state, history, history, "history");
+      return history;
+    }
+    var list = scrollRegion(doc, "ul", "Assignment history");
+    list.setAttribute("data-council-history-list", "");
+    // list-style:none removes the list semantics in some screen readers.
+    list.setAttribute("role", "list");
+    var groups = groupAssignmentHistory(matching, state.historyGroupBy || "none");
+    var grouped = (state.historyGroupBy || "none") !== "none";
+    if (grouped) list.setAttribute("data-council-history-grouped", "");
+    // The column names sit above the rows, so every value carries its name
+    // in the same column.
+    if (!grouped) list.appendChild(historyHead(doc, state, ""));
+    // Which stored row sits at each place. A measurement-only refill reuses the
+    // rows on screen, so it needs to know when a new value moves a row.
+    var rowOrder = "";
+    groups.forEach(function (group) {
+      // Rows are ordered inside their group; the groups keep their own order.
+      var stored = new Map();
+      group.rows.forEach(function (entry, at) { stored.set(entry, at); });
+      group.rows = sortHistoryRows(group.rows, state.historySort);
+      rowOrder += group.key + ":" + group.rows.map(function (entry) { return stored.get(entry); }).join(",") + ";";
+      var target = list;
+      if (group.label) {
+        // A group is a collapsible card with its own count. Its open state
+        // survives the next render, so a re-read never folds a card the
+        // owner opened. Without a grouping the rows stay flat.
+        var item = node(doc, "li", { "data-council-history-group-item": "" });
+        var card = node(doc, "details", { "data-council-history-group-card": group.key });
+        var summary = node(doc, "summary", { "data-council-history-group-summary": "" });
+        var label = node(doc, "span", { "data-council-history-group-label": "" }, group.label);
+        if (state.historyGroupBy === "role" && group.rows.length)
+          label.style.color = "color-mix(in srgb," + roleAccent(group.rows[0].role) + " 60%,CanvasText)";
+        summary.appendChild(label);
+        summary.appendChild(node(doc, "span", { "data-council-history-group-count": "" },
+          "(" + group.rows.length + ")"));
+        card.appendChild(summary);
+        var groupList = node(doc, "ul", { "data-council-history-group-list": "", role: "list" });
+        // The column names sit inside the card, directly above the rows they
+        // name, so a grouped row is never read against a header that belongs
+        // to another group.
+        groupList.appendChild(historyHead(doc, state, group.key));
+        card.appendChild(groupList);
+        item.appendChild(card);
+        list.appendChild(item);
+        card.open = state.historyGroupOpen[group.key] !== false;
+        card.addEventListener("toggle", function () {
+          if (isOnScreen(state, "[data-council-history-group-card]", card)) {
+            noteGroupOpen(state, group.key, card.open === true);
+          }
+        });
+        target = groupList;
+      }
+      group.rows.forEach(function (entry) {
+        var role = roleLabel(entry && entry.role);
+        var model = modelLabel(entry && entry.model);
+        // One state chip for the row and for the grouping: a settled reason
+        // wins over a stored status, so a finished session is never shown
+        // as running.
+        var stateChip = historyStateChip(entry);
+        var telemetry = telemetryOf(entry);
+        var tokens = telemetry ? telemetryTokens(telemetry) : null;
+        var speed = telemetry ? telemetrySpeed(telemetry) : null;
+        var row = node(doc, "li", { "data-council-history-row": "" });
+        // The role carries its own accent, so a column of roles reads at a
+        // glance and colour is never the only signal.
+        row.style.setProperty("--acp-council-role-accent", roleAccent(entry && entry.role));
+        row.appendChild(node(doc, "span", { "data-council-history-role": "" }, role));
+        var modelCell = node(doc, "span", {
+          "data-council-history-model": "", "data-missing": model.missing ? "" : null
+        });
+        if (openable && !model.missing && openable.has(entry.sessionKey)) {
+          var link = node(doc, "button", {
+            "data-council-history-open": "", "aria-label": "Open session: " + model.label + ", " + role
+          }, model.label);
+          link.type = "button";
+          // The opaque key stays out of the page; a repaint that swaps rows
+          // finds the same session's button again through this map.
+          historyOpenKeys.set(link, entry.sessionKey);
+          link.addEventListener("click", function () {
+            openHistorySession(state, entry.sessionKey, link);
+          });
+          modelCell.appendChild(link);
+        } else {
+          modelCell.textContent = model.label;
+        }
+        if (model.missing) modelCell.setAttribute("title", "The host reported no model");
+        row.appendChild(modelCell);
+        // The status is the one the host last recorded. It is marked as
+        // stored, so a stored "running" is never read as a live claim.
+        var stateCell = node(doc, "span", {
+          "data-council-history-state": "", "data-tone": stateChip.tone, "data-stored": "true"
+        }, stateChip.label);
+        stateCell.setAttribute("title", "Stored status: " + stateChip.label +
+          ". The host recorded it; the live status is in the activity overview.");
+        row.appendChild(stateCell);
+        // Only what the host reported. A missing value, a reported zero and a
+        // partly reported row stay three different things. Every count keeps
+        // its own name, its own accent and its own exact value.
+        // The host reports the live measurement of a session on the row
+        // itself, with a flag for the buckets that are live. The flag marks
+        // the value; the row is never joined to another session by model or
+        // by role.
+        var tokensLive = telemetry && telemetry.tokensLive === true;
+        var speedLive = telemetry && telemetry.speedLive === true;
+        var metric = function (key, label, text, exact, accent, missing, live) {
+          var cell = node(doc, "span", {
+            "data-council-history-metric": "", "data-accent": accent, "data-label": label
+          }, text);
+          if (missing) cell.setAttribute("data-missing", "");
+          // Unknown is omitted; a reported zero is shown.
+          var share = key === "cached" && !missing ? cacheReadShare(telemetry) : null;
+          var shareText = share === null ? null : share.toFixed(1) + "%";
+          if (shareText) {
+            cell.textContent = text + " ";
+            cell.appendChild(node(doc, "span", { "data-council-history-share": "" }, "(" + shareText + ")"));
+            exact += ", " + shareText + " cache read share";
+          }
+          if (live) {
+            cell.setAttribute("data-live", "");
+            cell.appendChild(node(doc, "span", { "data-council-history-live": "" }, "live"));
+          }
+          if (exact) cell.setAttribute("title", exact);
+          cell.setAttribute("aria-label", label + ": " + (exact || "not reported") + (live ? ", live" : ""));
+          row.appendChild(cell);
+        };
+        var partial = !!(tokens && tokens.partial);
+        var tokenParts = tokens ? [tokens.input, tokens.output, tokens.cached] : [null, null, null];
+        [["input", "Input"], ["output", "Output"], ["cached", "Cached"]].forEach(function (part, index) {
+          var value = tokenParts[index];
+          var missing = !value || value.missing;
+          metric(part[0], part[1], missing ? "—" : value.compact,
+            missing ? (partial ? "Not reported (partly reported row)" : "Not reported")
+              : (tokensLive ? "Live " : "") + value.exact + " " + part[1].toLowerCase() + " tokens",
+            part[0], missing, tokensLive);
+        });
+        var speedMissing = !speed || speed.missing;
+        metric("speed", "Avg speed", speedMissing ? "—" : speed.compact,
+          speedMissing ? "Speed not reported" : (speedLive ? "Live " : "") + speed.exact,
+          "speed", speedMissing, speedLive);
+        var requests = telemetry && typeof telemetry.requestCount === "number" && isFinite(telemetry.requestCount)
+          ? telemetry.requestCount : null;
+        metric("requests", "requests", requests === null ? "—" : String(requests),
+          requests === null ? "Request count not reported"
+            : requests + (requests === 1 ? " request" : " requests"),
+          "requests", requests === null);
+        target.appendChild(row);
+      });
+    });
+    state.historyRowOrder = rowOrder;
+    history.appendChild(list);
+    history.appendChild(node(doc, "style", null, HISTORY_STYLE));
+    restoreDisclosure(state, history, list, "history");
+    return history;
+  }
+
+  // --- Active role groups -------------------------------------------------
+  //
+  // One compact box per role, stacked vertically, one row per recorded
+  // session. The role, the model and the status each carry their own
+  // accent, and the status is named, so colour is never the only signal.
+  var ROLE_GROUP_ACCENTS = {
+    investigator: "#22d3ee", planner: "#60a5fa", architect: "#c084fc",
+    workhorse: "#4ade80", critic: "#fbbf24", "code-reviewer": "#fb7185"
+  };
+
+  // The stored session status the host projected. A status the host did not
+  // report stays "Recorded" and never becomes a claim about the assignment.
+  function statusPresentation(value) {
+    var raw = safeText(value, "").trim().toLowerCase();
+    if (raw === "running" || raw === "active" || raw === "working" || raw === "starting" || raw === "streaming")
+      return { label: "Running", tone: "running" };
+    if (raw === "waiting" || raw === "queued" || raw === "pending" || raw === "idle")
+      return { label: "Waiting", tone: "waiting" };
+    if (raw === "cancelling") return { label: "Cancelling", tone: "halted" };
+    if (raw === "stale") return { label: "Open · status stale", tone: "waiting" };
+    if (raw === "recovering") return { label: "Recovering", tone: "waiting" };
+    if (raw === "completed" || raw === "settled" || raw === "done" || raw === "closed")
+      return { label: "Completed", tone: "ended" };
+    if (raw === "stopped") return { label: "Stopped", tone: "halted" };
+    if (raw === "cancelled") return { label: "Cancelled", tone: "halted" };
+    if (raw === "failed") return { label: "Failed", tone: "failed" };
+    if (raw === "uncertain" || raw === "unknown") return { label: "Uncertain", tone: "unknown" };
+    return { label: "Recorded", tone: "unknown" };
+  }
+
+  function roleAccent(role) {
+    var key = safeText(role, "unassigned").trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(ROLE_GROUP_ACCENTS, key)) return ROLE_GROUP_ACCENTS[key];
+    return "#94a3b8";
+  }
+
+  /** A readable count: thousands separated, never rounded away. */
+  function formatCount(value) {
+    return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+
+  /**
+   * The compact count the composer stats bar already uses, so a narrow
+   * column reads the same way everywhere: k, M and B. The exact value never
+   * disappears: the cell keeps it in its title.
+   */
+  function compactCount(value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+    if (value >= 1000000000) return (value / 1000000000).toFixed(1).replace(/\.0$/, "") + "B";
+    if (value >= 1000000) return (value / 1000000).toFixed(1) + "M";
+    if (value >= 10000) return (value / 1000).toFixed(1) + "k";
+    if (value >= 1000) return (value / 1000).toFixed(2) + "k";
+    return String(Math.floor(value));
+  }
+
+  // The live status the host projected for a stored session.
+  var OPEN_STATUSES = new Set(["running", "active", "working", "starting", "waiting", "queued", "pending", "idle"]);
+  function isOpenStatus(status) {
+    return OPEN_STATUSES.has(safeText(status, "").trim().toLowerCase());
+  }
+  /** A settled, stopped or failed record is history, never an active session. */
+  function isSettledReason(reason) {
+    var chip = sessionState(reason);
+    return chip.tone === "ended" || chip.tone === "halted" || chip.tone === "failed";
+  }
+  /**
+   * A record belongs in the active groups only when the host reported an open
+   * status and the stored reason does not already say it settled. A record
+   * without a status is never claimed to be open.
+   */
+  function isOpenAssignment(entry) {
+    if (!entry) return false;
+    if (isSettledReason(entry.reason)) return false;
+    return isOpenStatus(entry.status);
+  }
+
+  /**
+   * The state a history row shows. A settled stored reason wins over a live
+   * status, so a contradiction never claims that a finished session runs.
+   */
+  function historyStateChip(entry) {
+    var reason = sessionState(entry && entry.reason);
+    var shown = entry && entry.displayState;
+    // A retained failed turn outranks a settled record, as on the Sessions cards.
+    if (shown === "failed") return sessionState("failed");
+    if (isSettledReason(entry && entry.reason)) return reason;
+    // The host's reading of the live session row outranks the stored status.
+    if (shown === "waiting-follow-up") return { label: "Waiting for follow-up", tone: "waiting" };
+    if (shown === "saved") return { label: "Saved", tone: "waiting" };
+    if (shown === "stale" || shown === "recovering" || shown === "idle" || shown === "cancelling") {
+      return statusPresentation(shown);
+    }
+    if (entry && entry.status) {
+      var live = statusPresentation(entry.status);
+      if (live.tone !== "unknown") return live;
+    }
+    return reason;
+  }
+
+  // A token count the host reported, a reported zero and a value the host
+  // never reported are three different things and stay different.
+  function tokenCell(value) {
+    if (value === null || value === undefined) return { text: "—", missing: true, compact: null, exact: null };
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+      return { text: "—", missing: true, compact: null, exact: null };
+    return { text: formatCount(value), compact: compactCount(value), exact: formatCount(value), missing: false };
+  }
+
+  function telemetryOf(record) {
+    var telemetry = record && record.telemetry && typeof record.telemetry === "object" ? record.telemetry : null;
+    if (!telemetry || telemetry.presence === "unavailable") return null;
+    return telemetry;
+  }
+
+  /**
+   * The Cost breakdown's cache-read share (renderer/task-inline.js and
+   * host-usage-tokens.mjs `cacheReadShare`): cache reads over the reported
+   * input buckets, cache writes included when reported. A host that does not
+   * project cache writes at all yields no share, never an inflated one.
+   */
+  function cacheReadShare(telemetry) {
+    var read = telemetry.cacheReadTokens, input = telemetry.inputTokens, write = telemetry.cacheWriteTokens;
+    var count = function (value) { return typeof value === "number" && isFinite(value) && value >= 0; };
+    if (!count(read) || !count(input) || write === undefined) return null;
+    var denominator = read + input + (count(write) ? write : 0);
+    return denominator > 0 ? (read / denominator) * 100 : null;
+  }
+
+  /** The tokens a stored session really reported, and what it did not. */
+  function telemetryTokens(telemetry) {
+    var input = tokenCell(telemetry.inputTokens);
+    var output = tokenCell(telemetry.outputTokens);
+    var cached = tokenCell(telemetry.cacheReadTokens);
+    var reported = [input, output, cached].filter(function (part) { return !part.missing; }).length;
+    return { input: input, output: output, cached: cached, reported: reported,
+      partial: reported > 0 && reported < 3 };
+  }
+
+  /**
+   * The average speed, with the basis it was measured over. The host owns
+   * the mean and the request count; the surface never recomputes it.
+   */
+  function telemetrySpeed(telemetry) {
+    var mean = telemetry.meanTokensPerSecond;
+    if (typeof mean !== "number" || !Number.isFinite(mean) || mean < 0)
+      return { text: "—", missing: true, compact: null, exact: null };
+    var rounded = Math.round(mean * 10) / 10;
+    // The request count is its own column now, so the rate carries no basis.
+    return { text: formatCount(rounded) + " tok/s", compact: formatCount(rounded) + " tok/s",
+      exact: rounded + " tokens per second", missing: false };
+  }
+
+  /**
+   * The canonical role id of a record or of a plain role string. The id keeps
+   * its dashes, so the accent lookup finds "code-reviewer" and not
+   * "code reviewer".
+   */
+  function roleGroupKey(value) {
+    var role = value && typeof value === "object" ? value.role : value;
+    var key = safeText(role, "unassigned").trim().toLowerCase();
+    return key === "" ? "unassigned" : key;
+  }
+
+  /**
+   * The filters the owner chose. They live with the surface, so a re-read
+   * keeps the choice: the rows come again, the narrowing stays.
+   */
+  function historyFilters(state) {
+    if (!state.historyFilters) state.historyFilters = { status: "all", role: [], model: [] };
+    if (!Array.isArray(state.historyFilters.role)) state.historyFilters.role = [];
+    if (!Array.isArray(state.historyFilters.model)) state.historyFilters.model = [];
+    return state.historyFilters;
+  }
+
+  // --- Remembered history selections -------------------------------------
+  //
+  // Only the owner's own choices are stored, per conversation: whether the
+  // history is open, its grouping, its filters and its folded groups. Never a
+  // stored record, a count or a usage number.
+  var HISTORY_PREFS_KEY = "codex-linux-acp-council-history-view-v1";
+  var HISTORY_PREFS_CONVERSATIONS = 50;
+  var HISTORY_PREFS_VALUES = 32;
+  var HISTORY_PREFS_CHARS = 32768;
+
+  function prefsList(value) {
+    return (Array.isArray(value) ? value : []).filter(function (item) {
+      return typeof item === "string" && item.length > 0 && item.length <= 128;
+    }).slice(-HISTORY_PREFS_VALUES);
+  }
+
+  function normalizeHistoryPrefs(value) {
+    var source = value && typeof value === "object" ? value : {};
+    return {
+      open: source.open === true,
+      // The authorization generation the history was opened under.
+      grant: Number.isSafeInteger(source.grant) ? source.grant : null,
+      groupBy: ["role", "model", "status"].indexOf(source.groupBy) !== -1 ? source.groupBy : "none",
+      status: ["running", "waiting", "completed", "failed", "cancelled", "recorded"]
+        .indexOf(source.status) !== -1 ? source.status : "all",
+      role: prefsList(source.role),
+      model: prefsList(source.model),
+      collapsed: prefsList(source.collapsed),
+      // "input:asc" and the like; anything else is the stored order.
+      sort: validHistorySort(source.sort) ? source.sort : null
+    };
+  }
+
+  function readHistoryEntries() {
+    try {
+      var raw = globalThis.localStorage.getItem(HISTORY_PREFS_KEY);
+      if (typeof raw !== "string" || raw.length > HISTORY_PREFS_CHARS) return [];
+      var parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter(function (entry) {
+        return Array.isArray(entry) && typeof entry[0] === "string";
+      }) : [];
+    } catch (err) { return []; }
+  }
+
+  // Only a panel carries the history, and a mount without a conversation
+  // remembers nothing.
+  function historyPrefsId(state) {
+    var id = state.conversationId;
+    return state.mode === "panel" && typeof id === "string" && id.length <= 256 ? id : null;
+  }
+
+  function storedHistoryPrefs(state) {
+    var id = historyPrefsId(state);
+    var found = id && readHistoryEntries().find(function (entry) { return entry[0] === id; });
+    return normalizeHistoryPrefs(found && found[1]);
+  }
+
+  // Only the changed fields are merged into what is stored now, so a second
+  // surface of the same conversation never writes older selections back.
+  function saveHistoryPrefs(state, patch) {
+    var id = historyPrefsId(state);
+    if (!id || state.unmounted) return;
+    var prefs = Object.assign(storedHistoryPrefs(state), patch);
+    var entries = readHistoryEntries().filter(function (entry) { return entry[0] !== id; });
+    entries.push([id, normalizeHistoryPrefs(prefs)]);
+    entries = entries.slice(-HISTORY_PREFS_CONVERSATIONS);
+    var raw = JSON.stringify(entries);
+    while (raw.length > HISTORY_PREFS_CHARS && entries.length > 1) {
+      entries.shift();
+      raw = JSON.stringify(entries);
+    }
+    // Without storage the selections still hold for this mount.
+    try { globalThis.localStorage.setItem(HISTORY_PREFS_KEY, raw); } catch (err) { }
+  }
+
+  function noteHistoryOpen(state, open) {
+    if (state.historyOpen === open) return;
+    state.historyOpen = open;
+    saveHistoryPrefs(state, { open: open, grant: state.historyGrant });
+  }
+
+  // An open history belongs to one grant: under another it starts closed, as the
+  // other disclosures do. The owner's filters and grouping stay.
+  function closeRevokedHistory(state) {
+    state.historyOpen = false;
+    // The models the earlier grant showed are withheld until the new projection names them
+    // again: a saved model choice or folded group would otherwise put a withheld model's text
+    // back into the controls and their accessible names. The role choice and the status stay.
+    if (state.historyFilters && typeof state.historyFilters === "object") state.historyFilters.model = [];
+    state.historyGroupOpen = Object.create(null);
+    saveHistoryPrefs(state, { model: [], collapsed: [] });
+    state.revokedRepaint = true;
+    var shown = state.container.querySelectorAll("[data-council-history]")[0];
+    // Closed before the repaint, which would otherwise read it as still open.
+    if (shown) shown.open = false;
+  }
+
+  function noteGroupOpen(state, key, open) {
+    if ((state.historyGroupOpen[key] !== false) === open) return;
+    state.historyGroupOpen[key] = open;
+    var collapsed = storedHistoryPrefs(state).collapsed.filter(function (value) { return value !== key; });
+    if (!open) collapsed.push(key);
+    saveHistoryPrefs(state, { collapsed: collapsed });
+  }
+
+  // A replaced or unmounted card reports nothing the owner chose.
+  function isOnScreen(state, selector, element) {
+    return !state.unmounted && state.container.isConnected !== false &&
+      Array.prototype.indexOf.call(state.container.querySelectorAll(selector), element) !== -1;
+  }
+
+  function clearHistoryFilters(state, filters) {
+    filters.status = "all";
+    filters.role = [];
+    filters.model = [];
+    saveHistoryPrefs(state, { status: "all", role: [], model: [] });
+    render(state);
+  }
+
+  // The key names one stored session. The panel only hands it back; whoever
+  // owns the cards resolves it, and an unresolved key opens nothing.
+  function openHistorySession(state, sessionKey, button) {
+    // A button that was repainted away, under another grant too, opens nothing.
+    if (!isOnScreen(state, "[data-council-history-open]", button)) return;
+    function failed() {
+      if (!isOnScreen(state, "[data-council-history-open]", button)) return;
+      button.setAttribute("title", "This session could not be opened");
+      var live = state.container.querySelector("[data-council-live]");
+      if (live) live.textContent = "This session could not be opened.";
+    }
+    var result;
+    try {
+      result = state.openSession(sessionKey, { conversationId: state.conversationId });
+    } catch (err) {
+      return failed();
+    }
+    Promise.resolve(result).then(function (opened) { if (opened !== true) failed(); }, failed);
+  }
+
+  /** The rows' session keys that name exactly one stored row. */
+  function uniqueSessionKeys(records) {
+    var counts = new Map();
+    records.forEach(function (entry) {
+      var key = entry && entry.sessionKey;
+      if (typeof key === "string" && /^[0-9a-f]{64}$/.test(key)) counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    return new Set(Array.from(counts.keys()).filter(function (key) { return counts.get(key) === 1; }));
+  }
+
+  function filtersActive(filters) {
+    return filters.status !== "all" || filters.role.length > 0 || filters.model.length > 0;
+  }
+
+  /** The distinct values of a list, in the order they first appear. */
+  function distinctValues(values) {
+    var seen = new Set(), out = [];
+    values.forEach(function (value) {
+      if (value === null || value === undefined || value === "") return;
+      if (seen.has(value)) return;
+      seen.add(value);
+      out.push(value);
+    });
+    return out;
+  }
+
+  /**
+   * The stored status group a filter matches on: the exact category the row's
+   * chip displays, so Cancelling, Recovering and Needs reconciliation keep
+   * their own state names. Running only also requires the host's live proof in
+   * filterHistoryRecords, so a stale stored run is never claimed live and a
+   * recovering session is never counted as running.
+   */
+  function historyStatusKey(entry) {
+    return String((historyStateChip(entry) || {}).label || "").toLowerCase();
+  }
+
+  /** The stored rows that pass every filter. Filtering never reorders. */
+  function filterHistoryRecords(records, filters) {
+    return records.filter(function (entry) {
+      if (filters.status && filters.status !== "all") {
+        if (filters.status === "running") {
+          if (!entry || entry.live !== true || historyStatusKey(entry) !== "running") return false;
+        } else if (filters.status === "waiting") {
+          var shown = historyStatusKey(entry);
+          if (shown !== "waiting" && shown !== "waiting for follow-up") return false;
+        } else if (historyStatusKey(entry) !== filters.status) return false;
+      }
+      if (filters.role.length && filters.role.indexOf(roleLabel(entry && entry.role)) === -1) return false;
+      if (filters.model.length) {
+        var model = modelLabel(entry && entry.model);
+        if (model.missing || filters.model.indexOf(model.label) === -1) return false;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * The stored rows, grouped the way the owner asked for. The rows themselves
+   * are never changed, only the headings between them.
+   */
+  function groupAssignmentHistory(records, mode) {
+    if (mode === "none") return [{ key: "", label: "", rows: records }];
+    var buckets = new Map();
+    records.forEach(function (entry) {
+      var key = mode === "role" ? roleGroupKey(entry)
+        : mode === "model" ? modelLabel(entry && entry.model).label
+        : historyStateChip(entry).label;
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(entry);
+    });
+    var groups = [];
+    buckets.forEach(function (rows, key) {
+      // The heading names the role the way the other surfaces name it.
+      var label = mode === "role" ? roleLabel(rows[0] && rows[0].role) : key;
+      groups.push({ key: key, label: label, rows: rows });
+    });
+    return groups;
+  }
+  /**
+   * The active role groups: one box per role, stacked, one row per session.
+   * Only recorded sessions are shown, and the rows keep the stored order.
+   */
+  /**
+   * The active role groups: one box per role, stacked, one row per session.
+   *
+   * Only a live session is active. A stored record is the last recorded
+   * state, never live evidence, so it stays in the Assignment history.
+   */
+  function activeRoleGroups(doc, records) {
+    var wrap = node(doc, "div", { "data-council-role-groups": "" });
+    var title = node(doc, "h4", { "data-council-role-groups-title": "" }, "Active roles");
+    wrap.appendChild(title);
+    var byRole = new Map();
+    (records || []).forEach(function (entry) {
+      if (!entry || entry.live !== true) return;
+      if (!isOpenStatus(entry.status)) return;
+      var key = roleGroupKey(entry.role);
+      if (!byRole.has(key)) byRole.set(key, []);
+      byRole.get(key).push(entry);
+    });
+    // No open session means no active group: the heading alone would be noise.
+    if (!byRole.size) return null;
+    byRole.forEach(function (rows, key) {
+      var role = rows.length ? roleLabel(rows[0].role) : "Unassigned";
+      var box = node(doc, "section", { "data-council-role-group": "", "data-role": key });
+      // The accent travels as an attribute, so the surface never depends on
+      // inline style support.
+      box.setAttribute("data-acp-role-accent", key);
+      var head = node(doc, "div", { "data-council-role-group-head": "" });
+      head.appendChild(node(doc, "strong", { "data-council-role-group-role": "" }, role));
+      head.appendChild(node(doc, "span", { "data-council-role-group-count": "" },
+        rows.length + (rows.length === 1 ? " session" : " sessions")));
+      box.appendChild(head);
+      var list = node(doc, "ul", { "data-council-role-group-items": "" });
+      list.setAttribute("role", "list");
+      rows.forEach(function (entry) {
+        var model = modelLabel(entry && entry.model);
+        var status = statusPresentation(entry && entry.status);
+        var row = node(doc, "li", { "data-council-role-row": "" });
+        row.appendChild(node(doc, "span", {
+          "data-council-role-row-model": "", "data-missing": model.missing ? "" : null
+        }, model.label));
+        row.appendChild(node(doc, "span", {
+          "data-council-role-row-status": "", "data-tone": status.tone
+        }, status.label));
+        list.appendChild(row);
+      });
+      box.appendChild(list);
+      wrap.appendChild(box);
+    });
+    wrap.appendChild(node(doc, "style", null, ROLE_GROUP_STYLE + roleGroupAccentStyle()));
+    return wrap;
+  }
   function assignmentsSentence(assignments) {
     var mainRoles = [], externalRoles = [], other = [], selfReview = false;
     for (var i = 0; i < assignments.length; i++) {
@@ -138,6 +1348,10 @@ function acpCouncilActivityViewFactory() {
     if (externalRoles.length > 0) parts.push(joinRoles(externalRoles) + (externalRoles.length === 1 ? " remains" : " remain") + " external");
     for (var j = 0; j < other.length; j++) parts.push(other[j]);
     var sentence = parts.length > 0 ? parts.join("; ") + "." : "Assignments are recorded for this task.";
+    if (sentence.length > 240) {
+      sentence = assignments.length + " current assignments. Main owns " + mainRoles.length +
+        " explicitly. External agents have " + externalRoles.length + ". See Details for individual roles.";
+    }
     if (selfReview) sentence += " · Self-review notice: Main cannot supply independent Critic coverage for its own edit";
     return sentence;
   }
@@ -185,20 +1399,41 @@ function acpCouncilActivityViewFactory() {
     return el;
   }
 
-  var BAND_STYLE = "[data-council-activity-view]{display:block;max-width:100%;margin:6px 0;font:inherit;line-height:1.45;" +
+  var BAND_STYLE = "[data-council-activity-view]{display:block;box-sizing:border-box;max-width:100%;margin:0;font:inherit;line-height:1.45;" +
     "border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:10px;" +
-    "padding:8px 12px;background:Canvas;color:CanvasText;color-scheme:light dark}" +
+    "padding:8px 12px;background:" + ACTIVITY_SURFACE + ";color:CanvasText}" +
     "[data-council-chip]{display:inline-flex;align-items:center;gap:6px;font-weight:600;" +
     "border:1px solid color-mix(in srgb,CanvasText 30%,transparent);border-radius:999px;" +
     "padding:2px 10px;margin:0 8px 4px 0}" +
-    "[data-council-summary]{margin:4px 0}" +
+    "[data-council-summary]{margin:4px 0;overflow-wrap:anywhere}" +
     "[data-council-counter]{display:inline-block;margin:2px 10px 2px 0;padding:1px 8px;" +
     "border:1px solid color-mix(in srgb,CanvasText 20%,transparent);border-radius:6px;font-size:.92em}" +
-    "[data-council-details]{margin-top:6px}" +
-    "[data-council-details]>summary{cursor:pointer;padding:2px 0}" +
-    "[data-council-section]{margin:8px 0;padding:6px 8px;border-left:3px solid " +
-    "color-mix(in srgb,CanvasText 18%,transparent)}" +
-    "[data-council-section] h4{margin:0 0 3px;font-size:.95em}" +
+    // The panel band is only a wrapper: the disclosure draws the one outline.
+    "[data-council-activity-view][data-council-panel]{padding:0;border:0;border-radius:0;background:transparent}" +
+    accordionStyle("[data-council-details]", "[data-council-details]>summary") +
+    "[data-council-details]>summary{flex-wrap:wrap;row-gap:4px}" +
+    "[data-council-details]>summary [data-council-title]{white-space:nowrap}" +
+    "[data-council-details]>summary [data-council-title]" + HEADING_TYPE +
+    "[data-council-details]>summary [data-council-summary]{flex:1 1 0;min-width:12ch;margin:0;font-size:12px;" +
+    "font-weight:400;line-height:1.4;color:color-mix(in srgb,CanvasText 72%,Canvas)}" +
+    "[data-council-details]>summary [data-council-counter]{margin:0 0 0 auto;padding:0 8px;font-size:12px;font-weight:400;line-height:16px}" +
+    // Too narrow for one line: the title keeps the same first row as the
+    // history, and the sentence takes a full row under it, indented to the title.
+    "[data-council-details]{container-type:inline-size;container-name:council-details}" +
+    "@container council-details (max-width:34rem){" +
+    "[data-council-details]>summary [data-council-summary]{order:1;flex-basis:100%;padding-left:15px}}" +
+    "[data-council-details]>[data-council-scroll]{display:flex;flex-direction:column;gap:8px;padding:0 14px;" +
+    "scrollbar-gutter:auto!important}" +
+    "[data-council-details][open]{padding-bottom:12px}" +
+    // Each section is a bordered card with its own accent, so the drawer
+    // reads as a set of named parts instead of one long column. The title
+    // stays, so colour is never the only signal.
+    "[data-council-section]{flex:none;margin:0;padding:8px 10px;" +
+    "border:1px solid color-mix(in srgb,CanvasText 14%,transparent);" +
+    "border-left:3px solid var(--acp-council-section-accent,color-mix(in srgb,CanvasText 18%,transparent));" +
+    "border-radius:10px}" +
+    "[data-council-section] h4{margin:0 0 4px;font-size:.95em;" +
+    "color:color-mix(in srgb,var(--acp-council-section-accent,CanvasText) 60%,CanvasText)}" +
     "[data-council-section] p,[data-council-section] dl{margin:2px 0;font-size:.92em}" +
     "[data-council-live]{position:absolute;width:1px;height:1px;overflow:hidden;" +
     "clip:rect(0 0 0 0);white-space:nowrap}";
@@ -219,6 +1454,18 @@ function acpCouncilActivityViewFactory() {
     { key: "completion", title: "Completion" },
     { key: "custody", title: "Custody" }
   ];
+
+  // One accent per section. The card keeps its title, so the colour only
+  // separates the parts and never carries the meaning alone.
+  var SECTION_ACCENTS = {
+    availability: "#22d3ee", duties: "#a78bfa", assignments: "#4ade80", progress: "#60a5fa",
+    coverage: "#fbbf24", diversity: "#f472b6", critiqueAccounting: "#38bdf8",
+    operationalUsage: "#bef264", holds: "#fb7185", completion: "#34d399", custody: "#94a3b8"
+  };
+
+  function sectionAccent(key) {
+    return Object.prototype.hasOwnProperty.call(SECTION_ACCENTS, key) ? SECTION_ACCENTS[key] : "#94a3b8";
+  }
 
   function sectionBody(doc, key, view) {
     var frag = doc.createDocumentFragment();
@@ -247,8 +1494,8 @@ function acpCouncilActivityViewFactory() {
       return frag;
     }
     if (key === "assignments") {
-      var roles = (view.assignments && Array.isArray(view.assignments.roles)) ? view.assignments.roles : [];
-      frag.appendChild(node(doc, "p", null, "Active assignments: " + (roles.length > 0 ? roles.length + " recorded" : "none")));
+      var roles = currentRoles(view);
+      frag.appendChild(node(doc, "p", null, "Current assignments: " + (roles.length > 0 ? roles.length + " recorded" : "none")));
       roles.forEach(function (entry) {
         frag.appendChild(node(doc, "p", null,
           safeText(entry.role, "role") + " = " + safeText(entry.ownerType, "unassigned") +
@@ -309,7 +1556,7 @@ function acpCouncilActivityViewFactory() {
     if (key === "operationalUsage") {
       var usage = view.operationalUsage || {};
       if (usage.presence === "unavailable") {
-        frag.appendChild(node(doc, "p", null, "Usage: 0 calls (records unavailable)"));
+        frag.appendChild(node(doc, "p", null, "Call count unavailable"));
         return frag;
       }
       frag.appendChild(node(doc, "p", null,
@@ -370,10 +1617,12 @@ function acpCouncilActivityViewFactory() {
   }
 
   function buildDrawer(doc, view, detailsId) {
-    var body = node(doc, "div", { id: detailsId });
+    var body = scrollRegion(doc, "div", "Council details");
+    body.setAttribute("id", detailsId);
     for (var i = 0; i < SECTIONS.length; i++) {
       if (!sectionHasContent(SECTIONS[i].key, view)) continue;
       var section = node(doc, "section", { "data-council-section": SECTIONS[i].key, "aria-label": SECTIONS[i].title });
+      section.style.setProperty("--acp-council-section-accent", sectionAccent(SECTIONS[i].key));
       section.appendChild(node(doc, "h4", null, SECTIONS[i].title));
       section.appendChild(sectionBody(doc, SECTIONS[i].key, view));
       body.appendChild(section);
@@ -381,11 +1630,70 @@ function acpCouncilActivityViewFactory() {
     return body;
   }
 
+  // A repaint replaces every control, so the one that held keyboard focus gets
+  // it back on its equivalent. A sort key is matched by column and scope, a
+  // session button by the opaque key it opens; neither goes into the page.
+  var historyOpenKeys = new WeakMap();
+  function focusedHistoryControl(container, doc) {
+    var focused = doc.activeElement;
+    if (!focused || typeof focused.getAttribute !== "function" ||
+        typeof container.contains !== "function" || !container.contains(focused)) return null;
+    var sortKey = focused.getAttribute("data-council-history-sort");
+    if (sortKey) return { sort: sortKey, scope: focused.getAttribute("data-council-history-sort-scope") || "" };
+    var openKey = historyOpenKeys.get(focused);
+    return openKey ? { open: openKey } : null;
+  }
+  function restoreHistoryFocus(container, target) {
+    if (!target) return;
+    var found = null;
+    if (target.sort) {
+      found = Array.prototype.filter.call(container.querySelectorAll("[data-council-history-sort]"), function (entry) {
+        return entry.getAttribute("data-council-history-sort") === target.sort &&
+          (entry.getAttribute("data-council-history-sort-scope") || "") === target.scope;
+      })[0];
+    } else {
+      found = Array.prototype.filter.call(container.querySelectorAll("[data-council-history-open]"), function (entry) {
+        return historyOpenKeys.get(entry) === target.open;
+      })[0];
+    }
+    if (found && typeof found.focus === "function") found.focus();
+  }
   function render(state) {
     var container = state.container;
     var doc = state.doc;
     if (!container || !doc) return;
-    container.replaceChildren();
+    // Commit one replacement. Never detach a tall open drawer and measure
+    // the chat at its collapsed height between refreshes.
+    var previous = state.disclosures || {};
+    var next = state.nextDisclosures = {};
+    var positions = {};
+    Object.keys(previous).forEach(function (name) {
+      positions[name] = previous[name].region.scrollTop;
+    });
+    var fragment = doc.createDocumentFragment();
+    renderContents(state, fragment, doc);
+    // The history and its group cards keep their open state across the next
+    // render, so a re-read never folds a card the owner opened.
+    var shown = container.querySelectorAll("[data-council-history]")[0];
+    if (shown) noteHistoryOpen(state, shown.open === true);
+    // The cards still on screen belong to the grant that was just revoked. Their folds were
+    // withheld with it, so the repaint must not write them back.
+    var revoked = state.revokedRepaint === true;
+    state.revokedRepaint = false;
+    var cards = revoked ? [] : container.querySelectorAll("[data-council-history-group-card]");
+    for (var card = 0; card < cards.length; card++) {
+      noteGroupOpen(state, cards[card].getAttribute("data-council-history-group-card"), cards[card].open === true);
+    }
+    var focusTarget = focusedHistoryControl(container, doc);
+    container.replaceChildren(...fragment.children);
+    restoreHistoryFocus(container, focusTarget);
+    state.disclosures = next;
+    Object.keys(next).forEach(function (name) {
+      if (next[name].element.open && positions[name]) next[name].region.scrollTop = positions[name];
+    });
+  }
+
+  function renderContents(state, container, doc) {
     if (state.error === true) {
       // Honest degradation: no synthetic verified badge, no dispatch (§5.2).
       container.appendChild(node(doc, "p", { "data-council-summary": "" }, "Status unavailable — re-read required."));
@@ -393,32 +1701,69 @@ function acpCouncilActivityViewFactory() {
     }
     var view = state.view;
     if (!view) return;
+    var records = recordedRoles(view);
+    // The Assignment history is a Workbench surface. The inline seam never
+    // carries it, and the compact expansion in the inline renderer owns the
+    // role groups there.
+    if (records.length && state.mode !== "inline") {
+      // The live role groups belong to the compact expansion of the ACP
+      // activity surface, which draws the same sessions from the same
+      // list. Drawing them here as well showed the owner the same role
+      // twice, so this surface keeps the stored history only.
+      container.appendChild(assignmentHistory(doc, records, state));
+    }
     if (state.mode === "inline") {
       // B01 quiet rule: the ordinary inline thread surface renders nothing.
       if (view.quiet && view.quiet.inlineQuiet === true) return;
+      // The enclosing ACP activity disclosure owns live status and costs.
+      // Keep safety holds visible even if a user disables new dispatch.
+      if (view.availability && view.availability.acpEnabled === false &&
+          !(view.holds && view.holds.list && view.holds.list.length) &&
+          !(view.progress && view.progress.uncertain)) return;
     }
     var style = node(doc, "style", null, BAND_STYLE);
     var band = node(doc, "div", {
       "data-council-activity-view": "v1",
+      "data-council-panel": state.mode === "inline" ? null : "",
       "data-council-state": view.completion ? safeText(view.completion.state, "open") : "open",
       role: "group",
       "aria-label": "Council activity"
     });
     var summary = summaryFor(view);
+    if (state.mode === "inline" && summary.chip === "Council details") return;
     band.appendChild(style);
-    band.appendChild(node(doc, "span", { "data-council-chip": "" }, summary.glyph + " " + summary.chip));
-    band.appendChild(node(doc, "p", { "data-council-summary": "" }, summary.sentence));
-    for (var i = 0; i < summary.counters.length; i++) {
-      band.appendChild(node(doc, "span", { "data-council-counter": "" }, summary.counters[i]));
+    if (state.mode === "inline") {
+      // The inline seam stays the concise band: one line, no disclosure.
+      band.appendChild(node(doc, "span", { "data-council-chip": "" }, summary.glyph + " " + summary.chip));
+      band.appendChild(node(doc, "p", { "data-council-summary": "" }, summary.sentence));
+      for (var i = 0; i < summary.counters.length; i++) {
+        band.appendChild(node(doc, "span", { "data-council-counter": "" }, summary.counters[i]));
+      }
+      band.appendChild(node(doc, "div", {
+        "data-council-live": "", "aria-live": "polite", "aria-atomic": "true"
+      }, ""));
+      container.appendChild(band);
+      return;
     }
+    // The panel is one padded accordion summary, the same shape as the
+    // inline session cards. The chip that named a storage mode and the
+    // separate "Details" pill are gone; the summary carries the title, the
+    // sentence and the counters.
     var detailsId = "council-activity-details-" + (state.serial || 0);
     var details = node(doc, "details", { "data-council-details": "" });
-    var disclosure = node(doc, "summary", { "aria-expanded": "false", "aria-controls": detailsId }, "Details");
+    var disclosure = node(doc, "summary", { "aria-expanded": "false", "aria-controls": detailsId });
+    disclosure.appendChild(node(doc, "span", { "data-council-title": "" }, summary.chip));
+    disclosure.appendChild(node(doc, "span", { "data-council-summary": "" }, summary.sentence));
+    for (var j = 0; j < summary.counters.length; j++) {
+      disclosure.appendChild(node(doc, "span", { "data-council-counter": "" }, summary.counters[j]));
+    }
     details.addEventListener("toggle", function () {
       disclosure.setAttribute("aria-expanded", details.open ? "true" : "false");
     });
     details.appendChild(disclosure);
-    details.appendChild(buildDrawer(doc, view, detailsId));
+    var drawer = buildDrawer(doc, view, detailsId);
+    details.appendChild(drawer);
+    restoreDisclosure(state, details, drawer, "details");
     band.appendChild(details);
     band.appendChild(node(doc, "div", {
       "data-council-live": "", "aria-live": "polite", "aria-atomic": "true"
@@ -434,7 +1779,91 @@ function acpCouncilActivityViewFactory() {
     }
   }
 
-  function refresh(state) {
+  // A shown status is only true while it is re-read: an idle session starts its
+  // next turn without any authorization event. Reads recur only while the panel
+  // history is on screen and a session can still change.
+  var STATUS_POLL_MS = 10000;
+  // Everything but the measurements. A change here needs a repaint.
+  function statusSignature(view) {
+    return JSON.stringify(view, function (key, value) {
+      return key === "binding" || key === "generatedAt" || key === "telemetry" ? undefined : value;
+    });
+  }
+  function hasLiveRecord(view) {
+    var rows = view && view.assignments && view.assignments.roles;
+    return Array.isArray(rows) && rows.some(function (entry) {
+      return !!entry && entry.recorded === true && isOpenStatus(entry.status) && !isSettledReason(entry.reason) &&
+        entry.displayState !== "saved" && (entry.displayState !== "failed" || entry.live === true);
+    });
+  }
+  function isShowing(state) {
+    var element = state.container;
+    if (state.mode === "inline" || state.unmounted === true || state.doc.visibilityState === "hidden" ||
+        element.isConnected === false) return false;
+    var history = element.querySelector("[data-council-history]");
+    if (history && !history.open) return false;
+    for (; element; element = element.parentNode) {
+      if (element.hidden === true || element.tagName === "DETAILS" && !element.open) return false;
+    }
+    return true;
+  }
+  function cancelPoll(state) {
+    if (state.poll) state.poll.view.clearTimeout(state.poll.id);
+    state.poll = null;
+  }
+  function schedulePoll(state) {
+    cancelPoll(state);
+    state.showing = isShowing(state);
+    var view = state.doc && state.doc.defaultView;
+    if (!state.showing || !state.pollWanted || state.flights.length ||
+        !view || typeof view.setTimeout !== "function") return;
+    state.poll = { view: view, id: view.setTimeout(function () {
+      state.poll = null;
+      state.showing = isShowing(state);
+      if (state.showing && !state.flights.length) refresh(state, true);
+    }, STATUS_POLL_MS) };
+  }
+  // Opening or reopening reads at once. Any other toggle changes nothing.
+  function syncShowing(state) {
+    var showing = isShowing(state);
+    var opened = showing && state.showing === false;
+    state.showing = showing;
+    if (!showing) cancelPoll(state);
+    else if (opened && !state.flights.length) refresh(state, true);
+  }
+  // Only measurements changed: refill the rows already on screen, so focus,
+  // scroll position and disclosures are left alone.
+  function patchMetrics(state) {
+    var history = state.container.querySelector("[data-council-history]");
+    if (!history) return;
+    var disclosures = state.nextDisclosures, chip = state.lastChip, sentence = state.lastSentence;
+    var order = state.historyRowOrder;
+    // The detached copy must not take over the record of what is on screen.
+    state.nextDisclosures = {};
+    var fragment = state.doc.createDocumentFragment();
+    renderContents(state, fragment, state.doc);
+    var reordered = state.historyRowOrder !== order;
+    state.nextDisclosures = disclosures;
+    state.lastChip = chip;
+    state.lastSentence = sentence;
+    state.historyRowOrder = order;
+    // A new value moved a row under the active sort: the rows on screen would
+    // keep their model buttons while the numbers changed places, so repaint.
+    if (reordered) return render(state);
+    var shown = history.querySelectorAll("[data-council-history-row]");
+    var fresh = fragment.querySelectorAll("[data-council-history-row]");
+    if (shown.length !== fresh.length) return render(state);
+    // Only the usage cells after role, model and status are swapped, so a
+    // focused model button stays where it is.
+    for (var i = 0; i < shown.length; i++) {
+      var row = shown[i];
+      Array.from(row.children).slice(3).forEach(function (cell) { row.removeChild(cell); });
+      Array.from(fresh[i].children).slice(3).forEach(function (cell) { row.appendChild(cell); });
+    }
+  }
+
+  function refresh(state, polled) {
+    cancelPoll(state);
     var host = state.host;
     if (!host || typeof host.readCouncilActivityView !== "function") {
       state.error = true;
@@ -446,37 +1875,89 @@ function acpCouncilActivityViewFactory() {
     host.readCouncilActivityView({ conversationId: state.conversationId }).then(function (view) {
       var index = state.flights.indexOf(flight);
       if (index >= 0) state.flights.splice(index, 1);
+      if (flight.cancelled) return;
+      // A denied or unusable read is not a snapshot: the last rendered view is
+      // stale for this caller and must not survive it. A read that was still
+      // in flight when the denial landed is unauthorized too, so it must
+      // never restore the view either.
+      if (view && typeof view === "object" && typeof view.error === "string" && view.error.length > 0) {
+        for (var d = 0; d < state.flights.length; d++) state.flights[d].cancelled = true;
+        state.flights = [];
+        state.view = null;
+        state.highestSnapshotRevision = 0;
+        state.error = true;
+        state.pollWanted = false;
+        closeRevokedHistory(state);
+        render(state);
+        return;
+      }
       // Stale or out-of-order responses are discarded and can never restore
       // revoked details or a superseded badge (B11).
-      if (flight.cancelled || !acceptSnapshot(view, state)) return;
+      if (!acceptSnapshot(view, state)) {
+        schedulePoll(state);
+        return;
+      }
+      var signature = statusSignature(view);
+      // A new grant always repaints, even over identical rows.
+      var unchanged = polled === true && !state.error && !!state.view && signature === state.statusSignature &&
+        view.binding.authzGeneration === state.authzGeneration;
+      state.statusSignature = signature;
+      state.pollWanted = hasLiveRecord(view);
       state.error = false;
       state.view = view;
+      if (view.binding.authzGeneration !== state.historyGrant) closeRevokedHistory(state);
+      state.historyGrant = view.binding.authzGeneration;
       state.authzGeneration = view.binding.authzGeneration;
       state.expectedTaskId = view.binding.taskId;
       state.highestSnapshotRevision = view.binding.snapshotRevision;
       state.minAcceptedAuthzGeneration = Math.max(state.minAcceptedAuthzGeneration, view.binding.authzGeneration);
-      render(state);
+      if (unchanged) patchMetrics(state);
+      else render(state);
+      schedulePoll(state);
     }, function () {
       var index = state.flights.indexOf(flight);
       if (index >= 0) state.flights.splice(index, 1);
       if (flight.cancelled) return;
+      // The transport failed: the last snapshot is not confirmed any more, so
+      // it must not survive the failure.
+      state.view = null;
+      state.highestSnapshotRevision = 0;
       state.error = true;
       render(state);
+      // A transport failure is often brief, so a live session is read again.
+      schedulePoll(state);
     });
   }
 
   function onAuthzInvalidation(state, signal) {
     if (!signal || !Number.isSafeInteger(signal.authzGeneration)) return;
-    // Raise the floor, invalidate in-flight responses started under the new
-    // generation, purge the cache, then re-read under the new generation.
-    state.minAcceptedAuthzGeneration = Math.max(state.minAcceptedAuthzGeneration, signal.authzGeneration);
-    for (var i = 0; i < state.flights.length; i++) {
-      if (state.flights[i].startedGeneration < signal.authzGeneration) state.flights[i].cancelled = true;
+    // A scoped purge belongs to one conversation: another task's view must
+    // not be cleared by it.
+    if (signal.conversationId != null && signal.conversationId !== state.conversationId) return;
+    if (signal.purge === true) {
+      // This caller lost authority for this task. Every read still in flight
+      // is unauthorized now, so none of them may restore a view the host no
+      // longer serves to it.
+      for (var p = 0; p < state.flights.length; p++) state.flights[p].cancelled = true;
+      state.flights = [];
+    } else {
+      // Raise the floor, invalidate in-flight responses started under the new
+      // generation, purge the cache, then re-read under the new generation.
+      state.minAcceptedAuthzGeneration = Math.max(state.minAcceptedAuthzGeneration, signal.authzGeneration);
+      for (var i = 0; i < state.flights.length; i++) {
+        if (state.flights[i].startedGeneration < signal.authzGeneration) state.flights[i].cancelled = true;
+      }
+      state.flights = state.flights.filter(function (flight) { return !flight.cancelled; });
     }
-    state.flights = state.flights.filter(function (flight) { return !flight.cancelled; });
     state.view = null;
     state.highestSnapshotRevision = 0;
-    if (state.unmounted !== true) refresh(state);
+    // Repaint at once: the cleared view must leave the surface before the
+    // re-read lands, so a revoked detail is never left on screen.
+    if (state.unmounted !== true) {
+      if (signal.purge === true || signal.authzGeneration !== state.historyGrant) closeRevokedHistory(state);
+      render(state);
+      refresh(state);
+    }
   }
 
   function mount(container, options) {
@@ -490,7 +1971,14 @@ function acpCouncilActivityViewFactory() {
       doc: doc,
       host: host,
       mode: mode,
+      // Opens one session card by its opaque key. Panel surfaces only.
+      openSession: mode === "panel" && options && options.conversationId &&
+        typeof options.openSession === "function" ? options.openSession : null,
       conversationId: (options && options.conversationId) || null,
+      // The live sessions the caller observed. They are the only active
+      // evidence; the stored records below are history.
+      liveRows: options && typeof options.liveRows === "function" ? options.liveRows
+        : (Array.isArray(options && options.liveRows) ? options.liveRows.slice() : []),
       expectedTaskId: (options && options.conversationId) || null,
       serial: serial,
       view: null,
@@ -501,9 +1989,19 @@ function acpCouncilActivityViewFactory() {
       highestSnapshotRevision: 0,
       lastChip: null,
       lastSentence: null,
+      // The open group cards, by group key.
+      historyGroupOpen: Object.create(null),
       unmounted: false,
       unbind: null
     };
+    // Restored before the first read, so the first paint already carries them.
+    var prefs = storedHistoryPrefs(state);
+    state.historyOpen = prefs.open;
+    state.historyGrant = prefs.grant;
+    state.historyGroupBy = prefs.groupBy;
+    state.historySort = prefs.sort;
+    state.historyFilters = { status: prefs.status, role: prefs.role, model: prefs.model };
+    prefs.collapsed.forEach(function (key) { state.historyGroupOpen[key] = false; });
     states.set(serial, state);
     if (host && typeof host.onCouncilActivityAuthzInvalidation === "function") {
       state.unbind = host.onCouncilActivityAuthzInvalidation(function (signal) {
@@ -513,12 +2011,24 @@ function acpCouncilActivityViewFactory() {
     if (host && typeof host.armCouncilActivityAuthzInvalidation === "function" && state.conversationId) {
       host.armCouncilActivityAuthzInvalidation(state.conversationId);
     }
+    if (mode === "panel" && typeof doc.addEventListener === "function" &&
+        typeof doc.removeEventListener === "function") {
+      state.onShowing = function () { syncShowing(state); };
+      // toggle does not bubble, so it is observed during capture.
+      doc.addEventListener("toggle", state.onShowing, true);
+      doc.addEventListener("visibilitychange", state.onShowing);
+    }
     refresh(state);
     return {
       refresh: function () { if (state.unmounted !== true) refresh(state); },
       release: function () {
         if (state.unmounted) return;
         state.unmounted = true;
+        cancelPoll(state);
+        if (state.onShowing) {
+          doc.removeEventListener("toggle", state.onShowing, true);
+          doc.removeEventListener("visibilitychange", state.onShowing);
+        }
         for (var i = 0; i < state.flights.length; i++) state.flights[i].cancelled = true;
         state.flights = [];
         if (typeof state.unbind === "function") { try { state.unbind(); } catch (err) { } }
@@ -526,6 +2036,7 @@ function acpCouncilActivityViewFactory() {
           try { host.stopCouncilActivityAuthzInvalidation(state.conversationId); } catch (err) { }
         }
         states.delete(serial);
+        state.disclosures = state.nextDisclosures = null;
         try { container.replaceChildren(); } catch (err) { }
       }
     };

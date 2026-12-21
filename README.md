@@ -14,20 +14,19 @@ checkout each can access.
   English | <a href="README.zh-CN.md">简体中文</a> | <a href="README.fa.md">فارسی</a>
 </p>
 
-Build **[Rosterloom v0.1.0-preview.19](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.19)**
-for the current source-only preview. It adds ACP role activation rules,
-offline qualification and recovery checks, and updated runtime pins.
-Live rollout requires separate approval.
+Build **[Rosterloom v0.1.0-preview.20](https://github.com/ashokallu/rosterloom/tree/v0.1.0-preview.20)**
+for the current source-only preview. It adds sortable Assignment history,
+links from role cards to individual sessions, and support for up to 512 tasks
+per chat. Live rollout requires separate approval.
 
-The maintainer build `2026.12.19.000416` from the development
+The maintainer build `2026.12.21.062700` from the development
 source passed strict preflight and Debian package verification on Ubuntu 24.04
-amd64. The staged Codex CLI also completed a code-mode call through the signed
-host. Live provider behavior remains unverified.
+amd64. Live provider behavior remains unverified.
 
-The verified OpenAI input is the signed amd64 package `26.1215.40051`.
+The verified OpenAI input is the signed amd64 package `26.1215.41732`.
 Use the standard build steps while the stable index lists that version. If
 the index has moved, use the package and its matching signed archive metadata.
-[Build preview.19 with the archived package](docs/build-ubuntu-24.04.md#build-preview19-with-the-archived-openai-package)
+[Build preview.20 with the archived package](docs/build-ubuntu-24.04.md#build-preview20-with-the-archived-openai-package)
 OpenAI publishes signed Linux packages for amd64 and arm64.
 Rosterloom on arm64 and the inherited recipes for other distributions remain
 unverified. Gentoo and Nix/NixOS are unsupported.
@@ -60,7 +59,7 @@ Start with Git installed (`sudo apt install git` if needed), then clone the
 preview tag.
 
 ```sh
-git clone --branch v0.1.0-preview.19 --single-branch https://github.com/ashokallu/rosterloom.git
+git clone --branch v0.1.0-preview.20 --single-branch https://github.com/ashokallu/rosterloom.git
 cd rosterloom
 ```
 
