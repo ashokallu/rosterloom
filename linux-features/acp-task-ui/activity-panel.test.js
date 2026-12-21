@@ -9245,3 +9245,208 @@ test("a refresh keeps keyboard focus on the same compact session button and neve
   await flush();
   assert.equal(currentDocument.activeElement, outside, "an unrelated focused control keeps focus");
 });
+
+const failedOpenButtons = (mount) => findAll(mount, (n) => n.getAttribute("data-acp-failed-card") !== null)
+  .flatMap((card) => findAll(card, (n) => n.getAttribute("data-acp-activity-mini-open") !== null));
+
+function failedMiniFixture(options = {}) {
+  const now = new Date().toISOString();
+  const specs = options.specs || [
+    { role: "workhorse", modelId: "sonnet", closed: false },
+    { role: "workhorse", modelId: "minimax-m2", closed: false },
+    { role: "workhorse", modelId: "sonnet", closed: true },
+    { role: "architect", modelId: "sonnet", closed: false },
+    { role: "workhorse", modelId: "sonnet", closed: false },
+  ];
+  return fixture({
+    childCount: specs.length,
+    detailsClosed: true,
+    turnStatus: "inProgress",
+    ...options,
+    childData: (index, record) => {
+      const spec = specs[index - 1];
+      return {
+        ...record,
+        council: { version: 1, assignments: [{ role: spec.role, current: true }] },
+        modelId: spec.modelId,
+        status: spec.closed ? "failed" : "running",
+        ...(spec.closed ? { turnStatus: "failed",
+          recoveryDecision: { schema: 1, proof: { transport: "closed-drained" } } } : {}),
+        phase: "failed",
+        phaseScope: "prompt",
+        phaseTerminalCause: "prompt-failure",
+        lastActivity: { stage: "failed-unconfirmed" },
+        progress: { status: "idle" },
+        activityState: "idle",
+        activityObservedAt: now,
+      };
+    },
+  });
+}
+
+test("failed turn model names reuse open-row button markup, accessible ordinals and omit session identifiers", async () => {
+  const f = failedMiniFixture({ workbenchHelper: workbenchStub() });
+  await flush();
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+  const buttons = failedOpenButtons(f.mount);
+  assert.equal(buttons.length, 5, "visible and overflow failed rows all render buttons");
+  assert.ok(buttons.every((button) => button.tagName === "button" && button.type === "button"));
+  assert.deepEqual(buttons.map((button) => button.textContent),
+    ["Sonnet", "MiniMax M2", "Sonnet", "Sonnet", "Sonnet"]);
+  const labels = buttons.map((button) => button.getAttribute("aria-label"));
+  assert.deepEqual(labels, [
+    "Open session in Workbench: Sonnet, Workhorse (1 of 3)",
+    "Open session in Workbench: MiniMax M2, Workhorse",
+    "Open session in Workbench: Sonnet, Workhorse (2 of 3)",
+    "Open session in Workbench: Sonnet, Architect",
+    "Open session in Workbench: Sonnet, Workhorse (3 of 3)",
+  ]);
+  const ids = f.children.map((child) => child.childId);
+  for (const button of buttons) {
+    const written = JSON.stringify(button.attributes) + button.textContent;
+    assert.equal(ids.some((id) => written.includes(id)), false, "no session identifier on the failed row");
+  }
+});
+
+test("inline failed turn model buttons open Workbench and expand only their exact retained, closed or overflow session", async () => {
+  const bench = workbenchStub();
+  const f = failedMiniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+  const wbFiltersBefore = findAll(f.workbenchMount, (n) => n.getAttribute("data-acp-session-filter") !== null)
+    .map((button) => button.getAttribute("aria-pressed"));
+  assert.deepEqual(miniOpenCards(f.workbenchMount), [], "nothing is expanded to begin with");
+
+  const choose = async (index) => {
+    failedOpenButtons(f.mount)[index].fire("click");
+    assert.deepEqual(bench.calls.at(-1), ["activity", TASK], "this chat's Activity tab");
+    bench.pending.at(-1).resolve();
+    await flush();
+    return miniOpenCards(f.workbenchMount);
+  };
+
+  // Duplicate Workhorse Sonnet #1 (retained)
+  const retained = await choose(0);
+  assert.deepEqual(retained, [f.children[0].childId], "opens only the exact retained session");
+  assert.deepEqual(miniOpenCards(f.mount), [], "the inline compact band is left alone");
+
+  // Duplicate Workhorse Sonnet #2 (closed)
+  sessionCards(f.workbenchMount).forEach((card) => { card.open = false; });
+  const closed = await choose(2);
+  assert.deepEqual(closed, [f.children[2].childId], "opens only the exact closed duplicate session");
+
+  // Duplicate Workhorse Sonnet #3 (overflow row inside 'more failed')
+  sessionCards(f.workbenchMount).forEach((card) => { card.open = false; });
+  const overflow = await choose(4);
+  assert.deepEqual(overflow, [f.children[4].childId], "opens only the exact overflow duplicate session");
+
+  assert.deepEqual(findAll(f.workbenchMount, (n) => n.getAttribute("data-acp-session-filter") !== null)
+    .map((button) => button.getAttribute("aria-pressed")), wbFiltersBefore, "Workbench filters are preserved");
+});
+
+test("Workbench failed turn model buttons expand only their exact retained or closed session in place", async () => {
+  const bench = workbenchStub();
+  const f = failedMiniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  find(f.workbenchMount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+  const filtersBefore = findAll(f.workbenchMount, (n) => n.getAttribute("data-acp-session-filter") !== null)
+    .map((button) => button.getAttribute("aria-pressed"));
+
+  failedOpenButtons(f.workbenchMount)[2].fire("click");
+  await flush();
+  assert.deepEqual(bench.calls, [], "already in the Workbench");
+  assert.deepEqual(miniOpenCards(f.workbenchMount), [f.children[2].childId],
+    "expands only the exact closed duplicate session in place");
+
+  sessionCards(f.workbenchMount).forEach((card) => { card.open = false; });
+  failedOpenButtons(f.workbenchMount)[0].fire("click");
+  await flush();
+  assert.deepEqual(bench.calls, [], "still does not reopen the Workbench tab");
+  assert.deepEqual(miniOpenCards(f.workbenchMount), [f.children[0].childId],
+    "expands only the exact retained duplicate session in place");
+  assert.deepEqual(findAll(f.workbenchMount, (n) => n.getAttribute("data-acp-session-filter") !== null)
+    .map((button) => button.getAttribute("aria-pressed")), filtersBefore, "Workbench filters stay untouched");
+});
+
+test("failed turn model buttons open their exact retained or closed session when ACP is off", async () => {
+  const bench = workbenchStub();
+  const f = failedMiniFixture({
+    acpEnabled: false,
+    storedOnly: true,
+    mountWorkbench: true,
+    workbenchHelper: bench,
+  });
+  await flush();
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+  const inlineButtons = failedOpenButtons(f.mount);
+  assert.equal(inlineButtons.length, 5, "failed rows remain clickable when ACP is off");
+
+  // Inline ACP off -> opens Workbench and expands exact closed duplicate session.
+  inlineButtons[2].fire("click");
+  assert.deepEqual(bench.calls, [["activity", TASK]]);
+  bench.pending[0].resolve();
+  await flush();
+  assert.deepEqual(miniOpenCards(f.workbenchMount), [f.children[2].childId],
+    "inline click opens exact closed session in Workbench while ACP is off");
+  assert.deepEqual(miniOpenCards(f.mount), [], "inline band stays collapsed");
+
+  // Workbench ACP off -> reveals exact retained duplicate session in place.
+  sessionCards(f.workbenchMount).forEach((card) => { card.open = false; });
+  find(f.workbenchMount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+  failedOpenButtons(f.workbenchMount)[0].fire("click");
+  await flush();
+  assert.equal(bench.calls.length, 1, "Workbench click does not reopen the tab when ACP is off");
+  assert.deepEqual(miniOpenCards(f.workbenchMount), [f.children[0].childId],
+    "Workbench click expands exact retained session in place while ACP is off");
+});
+
+test("a refresh keeps keyboard focus on the same failed turn model button and never steals it", async () => {
+  const bench = workbenchStub();
+  const f = failedMiniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+
+  // Focus the second duplicate Workhorse Sonnet (closed) and refresh.
+  const before = failedOpenButtons(f.mount);
+  before[2].focus();
+  assert.equal(currentDocument.activeElement, before[2]);
+  for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
+  await flush();
+  f.emitChildChange();
+  await flush();
+  const after = failedOpenButtons(f.mount);
+  assert.notEqual(after[2], before[2], "the refresh replaced the failed-row button");
+  assert.equal(currentDocument.activeElement, after[2], "focus follows the same failed session's new button");
+  assert.equal(after[2].getAttribute("aria-label"), "Open session in Workbench: Sonnet, Workhorse (2 of 3)");
+  currentDocument.activeElement.fire("click");
+  bench.pending[0].resolve();
+  await flush();
+  assert.deepEqual(miniOpenCards(f.workbenchMount), [f.children[2].childId],
+    "the refocused failed-row button still opens its exact session");
+
+  // Focus inside an open 'more failed' disclosure survives a refresh too.
+  const more = find(f.mount, (n) => n.getAttribute("data-acp-failed-more") !== null);
+  more.open = true;
+  const overflowBefore = failedOpenButtons(f.mount)[4];
+  overflowBefore.focus();
+  for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
+  await flush();
+  const overflowAfter = failedOpenButtons(f.mount)[4];
+  assert.notEqual(overflowAfter, overflowBefore, "the overflow button was replaced");
+  assert.equal(currentDocument.activeElement, overflowAfter, "focus follows the overflow session's new button");
+  assert.equal(find(f.mount, (n) => n.getAttribute("data-acp-failed-more") !== null).open, true);
+
+  // Focus elsewhere is left alone.
+  const outside = new Element("button");
+  f.body.appendChild(outside);
+  outside.focus();
+  for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
+  await flush();
+  assert.equal(currentDocument.activeElement, outside, "an unrelated focused control keeps focus");
+});

@@ -8367,6 +8367,10 @@ function acpTaskInlineFactory() {
     if (!host) return;
     var previous = host.querySelector("[data-acp-failed-more]");
     if (previous) state.miniFailedMoreOpen = previous.open;
+    // A refresh replaces every button. The one that held keyboard focus, if it is
+    // inside this card, is found again by its session, held in memory only.
+    var focusedChild = focusedMiniChild(host);
+    var focusAfter = null;
     host.replaceChildren();
     if (!items.length) return;
     var box = node("div");
@@ -8377,16 +8381,49 @@ function acpTaskInlineFactory() {
     title.setAttribute("data-acp-activity-mini-role", "");
     head.appendChild(title);
     box.appendChild(head);
-    function list(rows) {
+    // Count duplicate role + model pairs across the whole card (visible and
+    // overflow rows together) so every row keeps a distinct accessible label.
+    var modelTotals = new Map();
+    var modelSeen = new Map();
+    items.forEach(function (item) {
+      var roleLabel = roleNames[roleId(item)] || "Unspecified";
+      var name = miniModelName(item.modelId || item.observedModelId);
+      var key = roleLabel + "\0" + name;
+      modelTotals.set(key, (modelTotals.get(key) || 0) + 1);
+    });
+    function list(rows, focusable) {
       var element = node("ul");
       element.setAttribute("data-acp-failed-items", "");
       element.setAttribute("role", "list");
       rows.forEach(function (item) {
         var row = node("li");
         row.setAttribute("data-acp-failed-row", "");
-        row.appendChild(node("span", roleNames[roleId(item)] || "Unspecified"));
-        var model = node("span", miniModelName(item.modelId || item.observedModelId));
+        var roleLabel = roleNames[roleId(item)] || "Unspecified";
+        var modelLabel = miniModelName(item.modelId || item.observedModelId);
+        var key = roleLabel + "\0" + modelLabel;
+        var modelCount = modelTotals.get(key) || 1;
+        var modelPosition = (modelSeen.get(key) || 0) + 1;
+        modelSeen.set(key, modelPosition);
+        row.appendChild(node("span", roleLabel));
+        var model = node("span");
         model.setAttribute("data-acp-activity-mini-model", "");
+        if (typeof item.childId === "string" && item.childId) {
+          // The model name opens this one session. The row's own session is held
+          // in memory only, never written to the page, so two rows with the same
+          // model still open their own sessions.
+          var ordinal = modelCount > 1 ? " (" + modelPosition + " of " + modelCount + ")" : "";
+          var failedOpen = node("button", modelLabel);
+          failedOpen.type = "button";
+          failedOpen.setAttribute("data-acp-activity-mini-open", "");
+          failedOpen.setAttribute("aria-label", "Open session in Workbench: " + modelLabel + ", " +
+            roleLabel + ordinal);
+          failedOpen.addEventListener("click", function () { openSessionFromModel(state, item); });
+          miniOpenChildren.set(failedOpen, item.childId);
+          if (focusable && focusedChild && item.childId === focusedChild && !focusAfter) focusAfter = failedOpen;
+          model.appendChild(failedOpen);
+        } else {
+          model.textContent = modelLabel;
+        }
         row.appendChild(model);
         var closed = !openSession(item) && item.recoveryDecision && item.recoveryDecision.schema === 1 &&
           item.recoveryDecision.proof && item.recoveryDecision.proof.transport === "closed-drained";
@@ -8398,19 +8435,23 @@ function acpTaskInlineFactory() {
       return element;
     }
     var limit = 4;
-    box.appendChild(list(items.slice(0, limit)));
+    var moreOpen = state.miniFailedMoreOpen === true;
+    box.appendChild(list(items.slice(0, limit), true));
     if (items.length > limit) {
       var more = node("details");
       more.setAttribute("data-acp-failed-more", "");
-      more.open = state.miniFailedMoreOpen === true;
+      more.open = moreOpen;
       more.appendChild(node("summary", (items.length - limit) + " more failed"));
-      var rest = list(items.slice(limit));
+      var rest = list(items.slice(limit), moreOpen);
       rest.setAttribute("tabindex", "0");
       rest.setAttribute("aria-label", "More failed turns");
       more.appendChild(rest);
       box.appendChild(more);
     }
     host.appendChild(box);
+    if (focusAfter && typeof focusAfter.focus === "function") {
+      try { focusAfter.focus({ preventScroll: true }); } catch (focusError) { focusAfter.focus(); }
+    }
   }
   function updateMiniRoleGroups(state) {
     var host = state.miniExpansion;

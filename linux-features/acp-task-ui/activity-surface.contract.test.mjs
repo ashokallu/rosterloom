@@ -112,3 +112,18 @@ test("a compact row's model name is a button that opens its session without writ
   assert.match(inlineSource, /WORKBENCH_NOTICE_MS/);
   assert.doesNotMatch(inlineSource, /localStorage/);
 });
+
+test("a failed turn row's model name reuses the compact open button without writing an identifier", () => {
+  assert.match(inlineSource, /openSessionFromModel\(state, item\)/);
+  const start = inlineSource.indexOf('var failedOpen = node("button", modelLabel)');
+  const end = inlineSource.indexOf("model.appendChild(failedOpen)", start);
+  const button = start >= 0 && end > start ? inlineSource.slice(start, end) : "";
+  assert.ok(button.length > 0, "failed turn row renders a model button");
+  assert.match(button, /data-acp-activity-mini-open/);
+  assert.doesNotMatch(button, /setAttribute\([^)]*(childId|item\.)/);
+  assert.match(button, /miniOpenChildren\.set\(failedOpen, item\.childId\)/);
+  const withoutMemoryUses = button
+    .replace("miniOpenChildren.set(failedOpen, item.childId)", "")
+    .replace("item.childId === focusedChild", "");
+  assert.doesNotMatch(withoutMemoryUses, /childId|textContent\s*=.*item|dataset|\.id\s*=/);
+});
