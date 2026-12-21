@@ -81,3 +81,6 @@ tmp/
 .codex-council/model-catalog.jsonc
 # Only update-builder bundles carry the prebuilt SIGCHLD guard
 launcher/sigchld-guard/prebuilt/
+
+# Local preview captures and review artifacts
+/output/
