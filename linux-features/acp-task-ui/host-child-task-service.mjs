@@ -17281,10 +17281,19 @@ export function createAcpChildTaskHost(options = {}) {
                 return { child: withEffectiveAccess(marked),
                   worktreeVerification: child.worktreeVerification ?? null, reconciliationDeferred: true };
               } else if (marked.status === STATUS_RECONCILIATION_REQUIRED) {
-                child = withEffectiveAccess(marked);
+                // Report why the proof could not settle the session, such as the bounded history search
+                // reaching its limit, instead of leaving a silent hold.
+                child = { ...withEffectiveAccess(marked),
+                  ...(isNonEmptyString(orphanEvidence?.reason) ? { reconciliationReason: orphanEvidence.reason } : {}) };
               } else {
                 child = { ...child, resumeUnavailable: true, resumeUnavailableReason: "prior-owner-unverified" };
               }
+            }
+            // A child that was already held before this read (so no restart-orphan mark ran) still
+            // reports why its proof could not settle it.
+            if (child.status === STATUS_RECONCILIATION_REQUIRED && child.reconciliationReason === undefined &&
+                isNonEmptyString(orphanEvidence?.reason)) {
+              child = { ...child, reconciliationReason: orphanEvidence.reason };
             }
             if (orphanEvidence?.complete !== true && orphanEvidence?.reason === undefined &&
                 queueOwnerState?.owner === true && child.historyHead) {
@@ -20436,18 +20445,9 @@ export function createAcpChildTaskHost(options = {}) {
     return request.sessionEffortId ?? request.inheritedResumeEffort?.effortId ?? null;
   }
 
-  function sessionEffortAuthorized(request, child) {
-    const effortId = requestedSessionEffort(request);
-    const key = activeTurnByThread.get(request.parentTaskId);
-    const grant = key == null ? null : turnGrants.get(key);
-    const starting = !child && request.actor === "codex" && request.childId === null &&
-      request.resumeChildId === null && request.reopenChildId === null;
-    if ((!child && !starting) || !grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
-        (child && child.parentTaskId !== request.parentTaskId) || pendingIntentByThread.has(request.parentTaskId) ||
-        (request.originTurnId != null && key !== `${request.parentTaskId}\u0000${request.originTurnId}`) ||
-        (request.sessionEffortGrant != null && request.sessionEffortGrant !== grant) ||
-        request.autopilotCapability != null || request.ownerResumeAuthority != null ||
-        !codexDispatchAllowed(request)) return false;
+  // Whether this exact turn grant still covers the effort for the child's original choice and access. It reads
+  // state only; both the dispatch gate and the read-only preflight advertisement use it.
+  function sessionEffortGrantCovers(request, child, grant, effortId) {
     const choice = child ?? request.agentConfig;
     const agentKind = child?.agentKind ?? request.agentKind;
     const base = grantedChoice(grant.agentConfigs, agentKind, choice?.modelId, choice?.effortId,
@@ -20456,7 +20456,10 @@ export function createAcpChildTaskHost(options = {}) {
           JSON.stringify(projectFolderScopeIdentity(base.projectFolder)) !==
             JSON.stringify(projectFolderScopeIdentity(child.projectFolder)))) ||
         (base.targetMode ?? "read-only") !== (child?.targetMode ?? request.targetMode) ||
-        !effectiveReasoningEfforts(choice).includes(effortId) ||
+        // A retained session's saved extras are a snapshot from when it started; the current grant on the
+        // exact original base choice is the authority, so a legacy or older session may be raised to an
+        // effort that grant newly allows. A new start still has to carry the effort in its own request.
+        (!child && !effectiveReasoningEfforts(choice).includes(effortId)) ||
         !effectiveReasoningEfforts(base).includes(effortId)) return false;
     const role = (child?.councilAssignments?.findLast(row => row.current === true) ??
       child?.councilAssignments?.at(-1))?.role ?? request.councilAssignment?.role;
@@ -20477,6 +20480,40 @@ export function createAcpChildTaskHost(options = {}) {
     }
     if (request.inheritedResumeEffort && !resumeEffortStillBound(child, request.inheritedResumeEffort)) return false;
     if (routePauseStatus(agentKind, choice.modelId, effortId).state !== "unpaused") return false;
+    return true;
+  }
+
+  // A retained session may be raised only to efforts the active grant on its exact original choice allows;
+  // the extras saved when it started never widen or narrow that. A missing, revoked, superseded or pending
+  // grant advertises only the starting effort. Reads current state only: no waiting, no grant side effects.
+  function advertisedSessionEfforts(params, child) {
+    const starting = [child.effortId];
+    const identity = sourceIdentity(params);
+    if (identity.error != null || child.parentTaskId !== identity.threadId ||
+        pendingIntentByThread.has(identity.threadId) ||
+        activeTurnByThread.get(identity.threadId) !== identity.key) return starting;
+    const grant = turnGrants.get(identity.key);
+    if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant)) return starting;
+    const offered = new Set();
+    for (const config of grantedChoices(grant.agentConfigs, child.agentKind, child.modelId, child.effortId))
+      for (const id of effectiveReasoningEfforts(config)) offered.add(id);
+    return [child.effortId, ...[...offered].filter(id => id !== child.effortId &&
+      sessionEffortGrantCovers({}, child, grant, id))];
+  }
+
+  function sessionEffortAuthorized(request, child) {
+    const effortId = requestedSessionEffort(request);
+    const key = activeTurnByThread.get(request.parentTaskId);
+    const grant = key == null ? null : turnGrants.get(key);
+    const starting = !child && request.actor === "codex" && request.childId === null &&
+      request.resumeChildId === null && request.reopenChildId === null;
+    if ((!child && !starting) || !grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
+        (child && child.parentTaskId !== request.parentTaskId) || pendingIntentByThread.has(request.parentTaskId) ||
+        (request.originTurnId != null && key !== `${request.parentTaskId}\u0000${request.originTurnId}`) ||
+        (request.sessionEffortGrant != null && request.sessionEffortGrant !== grant) ||
+        request.autopilotCapability != null || request.ownerResumeAuthority != null ||
+        !codexDispatchAllowed(request)) return false;
+    if (!sessionEffortGrantCovers(request, child, grant, effortId)) return false;
     request.sessionEffortGrant = grant;
     request.sessionEffortChild = child;
     return true;
@@ -30912,7 +30949,7 @@ export function createAcpChildTaskHost(options = {}) {
         child: {
           childId: child.childId, label: reportLine(child.label, 120), status: child.status,
           agentKind: child.agentKind, modelId: child.modelId, effortId: child.effortId,
-          allowedReasoningEfforts: effectiveReasoningEfforts(child),
+          allowedReasoningEfforts: advertisedSessionEfforts(params, child),
           targetMode: child.targetMode, accessMode: child.accessMode, councilRole: assignment?.role ?? null,
           observationRevision: child.observationRevision,
         },

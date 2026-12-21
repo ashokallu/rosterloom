@@ -37,16 +37,34 @@ export const AGY_MODE_CONFIG_ID = "mode";
 export const AGY_MODEL_CONFIG_ID = "model";
 export const AGY_THINKING_CONFIG_ID = "thinking_level";
 const AGY_DEFAULT_EFFORT = 'default';
+// Fixed, data-free codes the host launch seam returns before a transport exists. Free-form launcher detail is
+// never surfaced, and an unlisted code still fails closed with no suffix.
 const SAFE_TRUSTED_HOST_LAUNCH_REASONS = new Set([
   "agy-runtime-changed-refresh-routes",
+  "agy-runtime-identity-unavailable",
   "command-digest-mismatch",
+  "command-not-resolved",
+  "command-unreadable",
+  "descriptor-not-host-minted",
   "host-scope-preparation-failed",
+  "isolated-copy-unverified",
+  "malformed-runtime",
+  "registration-retired",
   "route-mismatch",
+  "route-registration-refused",
+  "route-registry-unavailable",
   "route-unavailable",
   "runtime-digest-changed",
   "runtime-digest-mismatch",
+  "runtime-expired",
   "runtime-identity-changed",
+  "runtime-not-host-owned",
+  "runtime-was-altered",
   "selection-expired",
+  "trusted-host-launch-unavailable",
+  "trusted-host-mcp-cleanup-unconfirmed",
+  "trusted-host-mcp-unavailable",
+  "workspace-claim-not-canonical",
   "workspace-identity-changed",
 ]);
 // The vendor's own gate: prompt before edits and execution. Never a read-only

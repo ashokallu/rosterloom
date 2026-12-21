@@ -209,7 +209,7 @@ test("projectless OpenCode readiness keeps explicit null through eligibleAgents"
 
 async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTurn = false,
   resumeNeedsSessionHome = true, resumeUnsupported = false, automaticResumeClock, failedTurn = null,
-  hostCleanupOnly = false, failFirstOnly = false, failedReply = true, networkIsolation = false, providerProbe = null, readiness = null, discovery = null,
+  hostCleanupOnly = false, cleanupUnproven = false, failFirstOnly = false, failedReply = true, networkIsolation = false, providerProbe = null, readiness = null, discovery = null,
   fixtureKind = "test-agent", readAcpControlState, memoryReader = null, onMemoryAccess = () => {},
   onSendMessage = null, turnControlAdapter = null, hostOptions = {}, confinedRestartCleanup = null,
   onSessionProjectRoot = null, runtimeHooks = {} } = {}) {
@@ -226,11 +226,13 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
       const result = await inner.read(args);
       if (nextHostReadHook) {
         const hook = nextHostReadHook;
+        // A hook is consumed before it runs, like every other fixture hook, so a read issued while it is
+        // suspended (the host's own follow-on reads included) never re-enters it and waits on it.
         // A read hook may return true to stay installed for a later read;
-        // hooks that return falsy keep the existing one-shot behavior.
-        let keep = false;
-        try { keep = await hook(); }
-        finally { if (!keep) nextHostReadHook = null; }
+        // hooks that return falsy keep the one-shot behavior.
+        nextHostReadHook = null;
+        const keep = await hook();
+        if (keep && nextHostReadHook === null) nextHostReadHook = hook;
       }
       return result;
     }, async appendMessage(args) {
@@ -358,7 +360,7 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
       if (failedTurn && (!failFirstOnly || prompts.length === 1)) {
         if (beforeFailedResultRead) { nextHostReadHook = beforeFailedResultRead; beforeFailedResultRead = null; }
         if (beforeFailedProgress) progressCallback({ kind: 'status', title: 'fixture result progress', status: 'in_progress' });
-        return { turnComplete: false, sessionClosed: true, cleanupComplete: !hostCleanupOnly,
+        return { turnComplete: false, sessionClosed: true, cleanupComplete: !hostCleanupOnly && !cleanupUnproven,
         ...(hostCleanupOnly ? { hostCleanup: { scope: "owned-process-group", ownedProcessGroupEmpty: true,
           completeHostScope: false, descendantsOutsideScope: "not-observed" } } : {}),
         messages: failedReply ? [{ messageId: `partial-${prompts.length}`, actor: "agent", text: "partial work" }] : [],
@@ -660,8 +662,20 @@ test('orchestrator model refresh is limited to the current grant and reports sta
   readiness.runtimeRevision = 'b'.repeat(64);
   const changed = await f.host.codexRefreshAgentModels(source);
   assert.equal(changed.ok, true, changed.error);
-  assert.equal(changed.json.grantMatches, false);
-  assert.equal(changed.json.nextAction, 'selection-refresh-required');
+  // A runtime-revision change alone no longer voids the grant: a new launch adopts the verified runtime for
+  // the exact granted choice, so the stale selection is reported without demanding a new grant.
+  assert.equal(changed.json.grantMatches, true);
+  assert.equal(changed.json.selections[0].runtimeChanged, true);
+  assert.equal(changed.json.nextAction, 'ready');
+  // A choice the refreshed catalog no longer offers still fails closed and needs a new selection.
+  const offeredModels = readiness.modelOptions;
+  readiness.modelOptions = [{ ...offeredModels[0], id: 'a-different-model', label: 'A different model' }];
+  const withdrawn = await f.host.codexRefreshAgentModels({ ...source, sourceCallId: 'refresh-withdrawn' });
+  readiness.modelOptions = offeredModels;
+  assert.equal(withdrawn.ok, true, withdrawn.error);
+  assert.equal(withdrawn.json.selections[0].offered, false);
+  assert.equal(withdrawn.json.grantMatches, false);
+  assert.equal(withdrawn.json.nextAction, 'selection-refresh-required');
   assert.equal(f.prompts.length, 0, 'discovery does not send a child prompt');
   waitForDiscovery = true;
   const pending = f.host.codexRefreshAgentModels({ ...source, sourceCallId: 'refresh-revoked' });
@@ -1392,6 +1406,35 @@ test('cancellation at the first settled-result read does not cancel a closed job
   assert.equal(fake.pending.length, 0);
 });
 
+test('a one-shot read hook is consumed before it suspends so a nested read does not invoke it twice', async t => {
+  const f = await fixture(t, { storeKind: 'v2' });
+  const childId = await f.seedPrior();
+  let calls = 0, release, entered;
+  const held = new Promise(resolve => { release = resolve; });
+  const enteredHook = new Promise(resolve => { entered = resolve; });
+  t.after(() => release());
+  f.setNextHostReadHook(async () => { calls++; entered(); await held; });
+  const suspended = f.hostStore.read({ childId });
+  await enteredHook;
+  // A bounded race keeps a regression to the old behavior a prompt failure instead of a stalled run.
+  const nested = await Promise.race([f.hostStore.read({ childId }).then(() => 'read'),
+    new Promise(resolve => setTimeout(() => resolve('blocked'), 2000).unref())]);
+  assert.equal(nested, 'read', 'a read issued while the hook is suspended must not wait on it');
+  assert.equal(calls, 1);
+  release(); await suspended;
+  await f.hostStore.read({ childId });
+  assert.equal(calls, 1, 'a hook that returned falsy stays consumed');
+});
+
+test('a read hook that returns true stays installed for later reads until it returns falsy', async t => {
+  const f = await fixture(t, { storeKind: 'v2' });
+  const childId = await f.seedPrior();
+  let calls = 0;
+  f.setNextHostReadHook(async () => ++calls < 3);
+  for (let i = 0; i < 5; i++) await f.hostStore.read({ childId });
+  assert.equal(calls, 3);
+});
+
 test('cancellation while settled progress is flushed does not cancel a closed job', { timeout: 15_000 }, async t => {
   const fake = recoveryClock();
   const f = await fixture(t, { storeKind: 'v2', automaticResumeClock: fake.clock,
@@ -1463,11 +1506,23 @@ test('cancellation rechecks a session reopened after its initial snapshot', asyn
 
 test('uncertain cleanup never triggers an automatic retry or prompt replay', async t => {
   const fake = recoveryClock();
-  const f = await fixture(t, { storeKind: 'v2', automaticResumeClock: fake.clock,
+  const f = await fixture(t, { storeKind: 'v2', automaticResumeClock: fake.clock, cleanupUnproven: true,
     failedTurn: { completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const failed = await sendInitial(f);
   assert.equal(failed.status, 'reconciliation-required');
   assert.equal(fake.pending.length, 0);
+  assert.deepEqual(f.prompts, ['Do the work']);
+});
+
+test('a cleanly closed transport loss with proven cleanup settles as failed and stays recoverable', async t => {
+  const fake = recoveryClock();
+  const f = await fixture(t, { storeKind: 'v2', automaticResumeClock: fake.clock,
+    failedTurn: { completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
+  const failed = await sendInitial(f);
+  // Proven cleanup on a closed transport is not an uncertain hold: the child settles as failed and the
+  // automatic same-session recovery is armed once, without replaying the prompt.
+  assert.equal(failed.status, 'failed');
+  assert.equal(fake.pending.length, 1);
   assert.deepEqual(f.prompts, ['Do the work']);
 });
 
@@ -1499,8 +1554,10 @@ test('activity listing defers worktree verification until the exact child is rea
     'a status list does not touch the saved checkout');
   const detail = await f.host.read({ conversationId: 'parent', childId: prior });
   assert.equal(detail.ok, true);
-  assert.equal(detail.json.child.worktree.lifecycleState, 'invalid',
+  assert.equal(detail.json.child.worktreeVerification, 'unavailable',
     'an exact read still detects the missing or replaced checkout');
+  assert.equal((await f.store.read({ childId: prior })).child.worktree.lifecycleState, 'active',
+    'the foreground read reports the mismatch without writing the saved checkout state');
 });
 
 test('the quick activity snapshot defers orphan recovery until an exact read', async t => {
@@ -1534,6 +1591,8 @@ test('the ACP tool list returns retained sessions without walking their journals
   const f = await fixture(t, { storeKind: 'v2' });
   const orphan = await f.seedPrior({ status: 'running' });
   await f.seedPrior({ status: 'reconciliation-required' });
+  // A restart is recognised only from the previous owner's stale marker.
+  await writeStaleOwnerMarker(f);
   let reads = 0;
   const reader = createAcpChildTaskHost({ rootDir: f.rootDir, storeFactory: options => {
     const store = createChildTaskStoreV2(options);
@@ -1686,15 +1745,19 @@ test('the orchestrator can reopen a selected session without sending a message',
   assert.equal(result.json.status, 'running');
   assert.deepEqual(f.prompts, []);
   const secondPrior = await f.seedPrior({ status: 'cancelled' });
+  const messagesBefore = (await f.store.read({ childId: secondPrior })).child.messages.length;
   const withIntent = await f.host.codexSend({ conversationId: 'parent', sourceThreadId: 'parent', sourceTurnId: 'turn',
     sourceHostId: 'local', sourceCallId: 'resume-with-intent', agentKind: 'test-agent', modelId: 'test-model',
     effortId: 'high', resumeChildId: secondPrior, targetMode: 'read-only', message: '', intentId: 'resume_without_prompt', completion: 'settled' });
-  assert.equal(withIntent.ok, true, withIntent.error);
-  assert.equal(withIntent.json.ok, true);
-  const live = (await f.store.read({ childId: withIntent.json.childId })).child;
-  assert.equal(live.status, 'running', 'intent cleanup must not fail the reopened live child');
-  assert.equal(live.childId, secondPrior);
-  assert.equal(live.messages.length, 1);
+  // A prompt-free resume uses the saved workspace authority, so a caller-supplied intent is refused before
+  // any session opens and the saved child is left exactly as it was.
+  assert.equal(withIntent.ok, false);
+  assert.equal(withIntent.code, 'resume_workspace_reconstruction_authority');
+  assert.equal(withIntent.delivery, 'not-dispatched');
+  assert.deepEqual(f.prompts, []);
+  const untouched = (await f.store.read({ childId: secondPrior })).child;
+  assert.equal(untouched.status, 'cancelled', 'a refused resume must not reopen the saved child');
+  assert.equal(untouched.messages.length, messagesBefore);
 });
 
 test('the orchestrator resume adopts a verified runtime revision change', async t => {
@@ -1759,7 +1822,7 @@ test('the orchestrator resume still requires the current turn grant after a runt
   assert.equal(child.runtimeRevision, runtimeRevision);
 });
 
-test('the orchestrator resume still refuses a changed model catalog after a runtime change', async t => {
+test('the orchestrator resume adopts a changed catalog only while the saved model and effort stay offered', async t => {
   const readiness = {
     eligible: true, status: 'ready', expectedVersion: '1', installedVersion: '1',
     expectedCliVersion: '1', installedCliVersion: '1', runtimeIdentityVerified: true,
@@ -1768,23 +1831,36 @@ test('the orchestrator resume still refuses a changed model catalog after a runt
   };
   const f = await fixture(t, { storeKind: 'v2', readiness });
   const prior = await f.seedPrior({ status: 'failed' });
+  const refused = await f.seedPrior({ status: 'failed' });
   const choice = { conversationId: 'parent', agentKinds: ['test-agent'], agentConfigs: [agentConfig] };
   const prepared = await f.host.prepareGrant(choice);
   assert.equal(prepared.ok, true, prepared.error);
   const granted = await f.host.grantCommit({ ...choice, threadId: 'parent', turnId: 'turn', intentId: prepared.json.intentId });
   assert.equal(granted.ok, true, granted.error);
+  const resume = (childId, callId) => f.host.codexSend({ conversationId: 'parent', sourceThreadId: 'parent',
+    sourceTurnId: 'turn', sourceHostId: 'local', sourceCallId: callId, agentKind: 'test-agent',
+    modelId: 'test-model', effortId: 'high', resumeChildId: childId, targetMode: 'read-only', message: '' });
+  // The saved model and effort left the catalog: the resume refuses and never switches selection.
+  const savedOptions = readiness.modelOptions;
   readiness.runtimeRevision = 'd'.repeat(64);
-  readiness.modelOptions = [...modelOptions, { id: 'new-model', label: 'New model',
-    effortOptions: [{ id: 'high', label: 'High' }] }];
-  const result = await f.host.codexSend({ conversationId: 'parent', sourceThreadId: 'parent', sourceTurnId: 'turn',
-    sourceHostId: 'local', sourceCallId: 'resume-catalog-changed', agentKind: 'test-agent',
-    modelId: 'test-model', effortId: 'high', resumeChildId: prior, targetMode: 'read-only', message: '' });
-  assert.equal(result.ok, false, 'a changed catalog still refuses the resume');
-  assert.match(result.error, /catalog changed since this session was saved/);
+  readiness.modelOptions = [{ id: 'new-model', label: 'New model', effortOptions: [{ id: 'high', label: 'High' }] }];
+  const missing = await resume(refused, 'resume-catalog-missing');
+  assert.equal(missing.ok, false, 'a catalog that no longer offers the saved model still refuses the resume');
+  assert.match(missing.error, /no longer offered/);
   assert.equal(f.resumeCalls.length, 0);
   assert.deepEqual(f.prompts, []);
+  const untouched = (await f.store.read({ childId: refused })).child;
+  assert.equal(untouched.catalogRevision, catalogRevision);
+  assert.equal(untouched.runtimeRevision, runtimeRevision);
+  // Only unrelated catalog entries changed: the verified catalog still offers the saved tuple.
+  readiness.modelOptions = [...savedOptions, { id: 'new-model', label: 'New model',
+    effortOptions: [{ id: 'high', label: 'High' }] }];
+  const adopted = await resume(prior, 'resume-catalog-changed');
+  assert.equal(adopted.ok, true, adopted.error);
+  assert.equal(adopted.json.childId, prior);
   const child = (await f.store.read({ childId: prior })).child;
-  assert.equal(child.catalogRevision, catalogRevision);
+  assert.equal(child.runtimeRevision, readiness.runtimeRevision);
+  assert.notEqual(child.catalogRevision, catalogRevision);
 });
 
 for (const storeKind of ['v1', 'v2']) test(`a cross-build resume binds the current runtime before follow-up (${storeKind})`, async t => {
@@ -1837,7 +1913,7 @@ for (const storeKind of ['v1', 'v2']) test(`a saved-config resume adopts the ver
   assert.deepEqual(f.prompts, ['Continue after the runtime change']);
 });
 
-for (const storeKind of ['v1', 'v2']) test(`a saved-config resume still refuses a changed catalog instead of rebinding it (${storeKind})`, async t => {
+for (const storeKind of ['v1', 'v2']) test(`a saved-config resume adopts a changed catalog while the saved model and effort stay offered (${storeKind})`, async t => {
   const extendedOptions = [...modelOptions, { id: 'new-model', label: 'New model',
     effortOptions: [{ id: 'high', label: 'High' }] }];
   const f = await fixture(t, { storeKind, readiness: {
@@ -1848,13 +1924,12 @@ for (const storeKind of ['v1', 'v2']) test(`a saved-config resume still refuses 
   const childId = await f.seedPrior({ status: 'failed' });
   const savedConfig = { ...agentConfig };
   const resumed = await f.attemptResume({ resumeChildId: childId, message: '', agentConfig: savedConfig });
-  assert.equal(resumed.ok, false);
-  assert.match(resumed.error, /catalog changed since this session was saved/);
-  assert.equal(f.resumeCalls.length, 0, 'a changed catalog never reaches the adapter');
-  assert.deepEqual(f.prompts, []);
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.childId, childId, 'the same child is reopened');
+  assert.equal(f.resumeCalls.length, 1, 'the saved session is reopened through the adapter');
   const child = (await f.store.read({ childId })).child;
-  assert.equal(child.status, 'failed');
-  assert.equal(child.catalogRevision, catalogRevision);
+  assert.notEqual(child.catalogRevision, catalogRevision, 'the verified current catalog revision is adopted');
+  assert.equal(child.resumeState.previousCatalogRevision, catalogRevision);
 });
 
 test('a saved-config resume refuses a model or effort the current runtime no longer offers', async t => {
@@ -1930,21 +2005,34 @@ test('cancellation after a refused resume prevents the load fallback', async t =
   assert.deepEqual(f.prompts, []);
 });
 
-test('a prompt-free preflight refusal does not consume the original session', async t => {
+test('a prompt-free preflight refusal keeps the original session and holds its marked claim for verification', async t => {
   const f = await fixture(t, { storeKind: 'v2' });
   const prior = await f.seedPrior({ status: 'cancelled' });
   f.setResumeError(catalogSelectionRefused('fixture catalog changed before launch'));
   const refused = await f.attemptResume({ resumeChildId: prior, message: '' });
   assert.equal(refused.ok, false);
   assert.equal(refused.code, 'session_preflight_rejected');
+  assert.equal(refused.delivery, 'not-dispatched');
   const siblings = (await f.store.list({ parentTaskId: 'parent' })).children;
-  assert.equal(siblings.length, 1);
+  assert.equal(siblings.length, 1, 'the refusal never mints a replacement session');
   assert.equal(siblings[0].childId, prior);
   assert.equal(siblings[0].status, 'failed');
+  // The resume claim was marked as possible provider contact before the launch seam refused, so a
+  // later retry must prove that exact attempt drained instead of silently reopening the session.
+  const claim = (await f.store.read({ childId: prior })).child.resumeState;
+  assert.equal(claim.phase, 'starting');
+  assert.equal(claim.contactPossible, true);
+  const resumeCallsBefore = f.resumeCalls.length;
   f.setResumeError(null);
   const retried = await f.attemptResume({ resumeChildId: prior, message: '' });
-  assert.equal(retried.ok, true, retried.error);
+  assert.equal(retried.ok, false);
+  assert.equal(retried.code, 'resume_reconciliation_required');
+  assert.equal(retried.delivery, 'not-dispatched');
+  assert.equal(f.resumeCalls.length, resumeCallsBefore, 'the held claim never reaches the adapter again');
   assert.deepEqual(f.prompts, []);
+  const after = (await f.store.read({ childId: prior })).child;
+  assert.equal(after.childId, prior);
+  assert.equal(after.resumeState.attemptId, claim.attemptId, 'the exact interrupted attempt stays recorded');
 });
 
 test('the owner can resume a bound council session without minting a new council assignment', async t => {
@@ -2181,7 +2269,10 @@ test("resume validation matrix rejects fail-closed without minting a session", a
   // Prior existence / parent binding.
   const missing = await f.attemptResume({ resumeChildId: "ct_missing" });
   assert.equal(missing.ok, false);
-  assert.equal(missing.code, "resume_prior_unreadable");
+  // The owner-direct grant cannot prove the saved folder scope of an unknown child, so the refusal
+  // arrives before the send gate and still dispatches nothing.
+  assert.equal(missing.code, "NOT_FOUND");
+  assert.equal(missing.delivery, "not-dispatched");
   const crossParent = await f.attemptResume({ resumeChildId: wrongParent });
   assert.equal(crossParent.ok, false);
   assert.equal(crossParent.code, "resume_prior_unreadable");
@@ -2584,7 +2675,7 @@ test("a held child without a saved binding is classified before resume cleanup",
   assert.deepEqual(after.recoveryFence, before.recoveryFence);
 });
 
-test("an invalid worktree stamp self-heals when verification passes again", async (t) => {
+test("a stale invalid worktree stamp reads as verified without a write when verification passes again", async (t) => {
   const f = await fixture(t, { storeKind: "v2" });
   // Real source repo + isolated clone, so verification can pass for real.
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "acp-isolated-"));
@@ -2608,8 +2699,10 @@ test("an invalid worktree stamp self-heals when verification passes again", asyn
       objectsIdentity: created.objectsIdentity });
     const detail = await f.host.read({ conversationId: "parent", childId });
     assert.equal(detail.ok, true, detail.error);
-    assert.equal(detail.json.child.worktree.lifecycleState, "active",
-      "a passing re-verification restores active from a stale invalid stamp");
+    assert.equal(detail.json.child.worktreeVerification, "verified",
+      "a passing re-verification reports the checkout as verified despite a stale invalid stamp");
+    assert.equal((await f.store.read({ childId })).child.worktree.lifecycleState, "invalid",
+      "the foreground read is inspection-only; the repair is written by an explicit resume");
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -3253,6 +3346,12 @@ test("restart recovery checks an uncertain queued dispatch before settling", asy
   const f = await fixture(t, { storeKind: "v2" });
   const childId = await f.seedCompletedOrphan({ status: "reconciliation-required" });
   const messageId = await f.seedRecoveredFollowUp(childId, "dispatching");
+  // The foreground read reports the uncertain dispatch as evidence; the status route performs the
+  // recovery that merges it into the saved conversation and checkpoint.
+  const foreground = await f.host.read({ conversationId: "parent", childId });
+  assert.equal(foreground.ok, true, foreground.error);
+  assert.equal(foreground.json.followUps.recent.find(row => row.messageId === messageId).delivery, "uncertain");
+  await f.host.list({ conversationId: "parent" });
   const detail = await f.host.read({ conversationId: "parent", childId });
   assert.equal(detail.ok, true, detail.error);
   assert.equal(detail.json.child.status, "reconciliation-required");
@@ -3404,15 +3503,18 @@ test("a complete turn without cleanup proof stays held without rewriting its own
   await f.store.recordActivity({ childId, messageId: prompt.messageId, stage: "complete" });
   const detail = await host2.read({ conversationId: "parent", childId });
   assert.equal(detail.ok, true, detail.error);
-  assert.equal(detail.json.child.status, "reconciliation-required");
+  // A foreground read reports the committed status; the restart hold is the status route's to report.
+  assert.equal(detail.json.child.status, "running");
   const saved = (await f.store.read({ childId })).child;
   assert.equal(saved.status, "running", "observation cannot rewrite an unproven owner");
   assert.equal((await host2.list({ conversationId: "parent" })).json.children
     .find((child) => child.childId === childId).status, "reconciliation-required");
   const host3 = createAcpChildTaskHost({ rootDir: f.rootDir, storeFactory: createChildTaskStoreV2 });
   t.after(async () => { await host3.shutdown(); });
-  assert.equal((await host3.read({ conversationId: "parent", childId })).json.child.status,
-    "reconciliation-required");
+  assert.equal((await host3.list({ conversationId: "parent" })).json.children
+    .find((child) => child.childId === childId).status, "reconciliation-required");
+  assert.equal((await f.store.read({ childId })).child.status, "running",
+    "neither host rewrites the unproven owner's row");
 });
 
 for (const firstRead of ["read", "list"]) test(`a stale owner leaves a durable restart hold on ${firstRead}`, async (t) => {
@@ -3777,9 +3879,14 @@ test('a prior connection cleanup cannot settle an incomplete prompted resume', a
   await f.store.setStatus({ childId, status: 'running' });
   const restarted = createAcpChildTaskHost({ rootDir: f.rootDir, storeFactory: createChildTaskStoreV2 });
   t.after(async () => { await restarted.shutdown(); });
+  // The foreground read reports the committed status and never settles; the status route reports the hold.
   const read = await restarted.read({ conversationId: 'parent', childId });
   assert.equal(read.ok, true, read.error);
-  assert.equal(read.json.child.status, 'reconciliation-required');
+  assert.equal(read.json.child.status, 'running');
+  const listed = await restarted.list({ conversationId: 'parent' });
+  assert.equal(listed.json.children.find(child => child.childId === childId).status, 'reconciliation-required');
+  assert.equal((await f.store.read({ childId })).child.status, 'running',
+    'the earlier connection cleanup does not settle the prompted resume');
   assert.equal(f.resumeCalls.length, 0);
 });
 
@@ -3904,8 +4011,10 @@ test("cleanup proof search reports its limit instead of silently holding", async
     const store = createChildTaskStoreV2(options);
     return { ...store, readHistory: async () => ({ entries: [{ body: { kind: "checkpoint" } }], nextBeforeSeq: 10 }) };
   };
+  await writeStaleOwnerMarker(f);
   const restarted = createAcpChildTaskHost({ rootDir: f.rootDir, storeFactory });
   t.after(async () => { await restarted.shutdown(); });
+  // The restarted host must positively reclaim a stale owner before its recovery may search the cleanup proof.
   const detail = await restarted.read({ conversationId: "parent", childId });
   assert.equal(detail.ok, true, detail.error);
   assert.equal(detail.json.child.status, "reconciliation-required");
@@ -3919,6 +4028,8 @@ test("legacy stores explain why restart cleanup cannot be verified", async (t) =
   await f.store.recordActivity({ childId, messageId: prompt.messageId, stage: "adapter-invoked" });
   await f.store.appendMessage({ childId, messageId: "legacy-reply", actor: "agent", text: "answer" });
   await f.store.recordActivity({ childId, messageId: prompt.messageId, stage: "complete" });
+  // The restart is proven by a stale owner the host positively reclaims; only then does it probe the cleanup.
+  await writeStaleOwnerMarker(f);
   const detail = await f.host.read({ conversationId: "parent", childId });
   assert.equal(detail.ok, true, detail.error);
   assert.equal(detail.json.child.status, "reconciliation-required");
@@ -4282,26 +4393,22 @@ test('the owner browser grant is committed with the turn and cannot change at co
   assert.match(malformed.error, /browserAgents/);
 });
 
-test("foreground read reports queue recovery as pending until settled evidence", async t => {
+test("foreground read settles the bounded queue scan before it reports the queue", async t => {
   const f = await fixture(t, { storeKind: "v2" });
   const childId = await f.seedPrior({ status: "failed" });
   const messageId = await f.seedRecoveredFollowUp(childId, "queued");
   const first = await f.host.read({ conversationId: "parent", childId });
   assert.equal(first.ok, true, first.error);
-  // No settled recovery yet: the durable queue state is unknown, not empty.
-  assert.equal(first.json.followUps?.recoveryPending, true);
-  assert.equal(first.json.followUps?.journalError, "follow-up-recovery-pending");
-  assert.equal((first.json.followUps?.recent ?? []).some(row => row.messageId === messageId), false);
-  let settled = null;
-  for (let attempt = 0; attempt < 25 && !settled; attempt++) {
-    settled = await f.host.read({ conversationId: "parent", childId });
-    if ((settled.json.followUps?.recent ?? []).some(row => row.messageId === messageId)) break;
-    settled = null;
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  assert.ok(settled, "background recovery settles within the poll");
-  assert.equal(settled.json.followUps.recoveryPending, undefined);
-  assert.equal(settled.json.followUps.recent.find(row => row.messageId === messageId)?.delivery, "not-dispatched");
+  // The recovery decision runs the bounded scan before the response is built, so the first read
+  // already holds settled evidence. Pending is reserved for a scan that cannot settle, such as a
+  // busy store, which the STORE_BUSY test below keeps unknown instead of empty.
+  assert.equal(first.json.followUps?.recoveryPending, undefined);
+  assert.equal(first.json.followUps?.journalError, undefined);
+  assert.equal(first.json.followUps.recent.find(row => row.messageId === messageId)?.delivery, "not-dispatched");
+  const second = await f.host.read({ conversationId: "parent", childId });
+  assert.equal(second.ok, true, second.error);
+  assert.equal(second.json.followUps.recoveryPending, undefined);
+  assert.equal(second.json.followUps.recent.find(row => row.messageId === messageId)?.delivery, "not-dispatched");
 });
 
 test("foreground read reports a known empty queue as settled, not pending", async t => {
@@ -4309,10 +4416,9 @@ test("foreground read reports a known empty queue as settled, not pending", asyn
   const childId = await f.seedPrior({ status: "failed" });
   const first = await f.host.read({ conversationId: "parent", childId });
   assert.equal(first.ok, true, first.error);
-  assert.equal(first.json.followUps?.recoveryPending, true);
-  // After the background scan establishes the empty state, the next read is
-  // settled: no followUps view instead of a pending view.
-  await new Promise(resolve => setTimeout(resolve, 200));
+  // The bounded scan settles an empty queue before the first response: no followUps view at all
+  // instead of a pending view, and it stays that way on the next read.
+  assert.equal(first.json.followUps, undefined);
   const second = await f.host.read({ conversationId: "parent", childId });
   assert.equal(second.ok, true, second.error);
   assert.equal(second.json.followUps, undefined);
@@ -5586,12 +5692,18 @@ test("a retained failed session is reopened as the same child after a cleanup pr
   const f = await fixture(t, { storeKind: "v2" });
   const { childId, saved } = await seedRetainedFailure(f);
   await seedRetainedFailureCleanup(f, childId, saved);
+  // The retained failure was left by a host process that is gone. Without that positive proof of a stale
+  // owner the host holds the session as prior-owner-unverified instead of judging its cleanup evidence.
+  await writeStaleOwnerMarker(f);
   const checked = await f.host.read({ conversationId: "parent", childId, resumePreflight: true });
   assert.equal(checked.ok, true, checked.error);
   assert.equal(checked.json.child.retainedFailedResumeEligible, true,
     "the Retry check reports actionable eligibility");
-  assert.equal((await f.store.read({ childId })).child.status, "running",
-    "the Retry check never changes the durable child");
+  // The check may record the truthful restart hold, but it never touches the saved session or contacts it.
+  const held = (await f.store.read({ childId })).child;
+  assert.equal(held.status, "reconciliation-required", "the Retry check records the restart hold");
+  assert.equal(held.binding.sessionId, saved.binding.sessionId, "the Retry check keeps the saved session");
+  assert.equal(f.resumeCalls.length, 0, "the Retry check never contacts the provider");
   const resumed = await f.attemptResume({ resumeChildId: childId, message: "" });
   assert.equal(resumed.ok, true, resumed.error);
   assert.equal(resumed.json.childId, childId, "the same child is reacquired");
@@ -5605,6 +5717,7 @@ test("a retained failed session is reopened as the same child after a cleanup pr
 test("a retained failed session without a cleanup proof newer than the failure stays held", async (t) => {
   const f = await fixture(t, { storeKind: "v2" });
   const { childId } = await seedRetainedFailure(f);
+  await writeStaleOwnerMarker(f);
   const checked = await f.host.read({ conversationId: "parent", childId, resumePreflight: true });
   assert.equal(checked.ok, true, checked.error);
   assert.equal(checked.json.child.retainedFailedResumeEligible, undefined,
@@ -5613,7 +5726,8 @@ test("a retained failed session without a cleanup proof newer than the failure s
   assert.equal(refused.ok, false);
   assert.equal(f.resumeCalls.length, 0);
   assert.equal(f.prompts.length, 0);
-  assert.equal((await f.store.read({ childId })).child.status, "running");
+  assert.equal((await f.store.read({ childId })).child.status, "reconciliation-required",
+    "the restart hold stays in place without a newer cleanup proof");
 });
 
 test("a retained failed session with a mismatched model is refused and stays running", async (t) => {
@@ -5631,7 +5745,7 @@ test("a retained failed session with a mismatched model is refused and stays run
 // The owner case: a trusted-host session whose turn failed while the ACP
 // session was retained. The scope manager proves that the previous process is
 // gone and retires the scope before the same child is reopened.
-async function retainedTrustedHostFixture(t) {
+async function retainedTrustedHostFixture(t, { staleOwner = false } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "acp-retained-trusted-")));
   const rootDir = path.join(root, "state");
   await fs.mkdir(rootDir, { recursive: true, mode: 0o700 });
@@ -5653,14 +5767,21 @@ async function retainedTrustedHostFixture(t) {
     promptMessageId: saved.messages[0].messageId, jobId: "job-fixture",
     diagnostic: { outcome: "FAILED", completeness: "COMPLETE", reason: "REMOTE_ERROR",
       sessionClosed: false, cleanupComplete: true, sessionRetained: true, detail: "" } });
+  // A retained failure left by a host process that is gone. Without positive proof of a stale owner the host
+  // holds the session as prior-owner-unverified before it judges the scope cleanup.
+  if (staleOwner) await writeStaleOwnerMarker({ rootDir });
   const routes = createTrustedHostRoutes();
   routes.register("test-agent", { routeId: "test-agent-trusted-host", runtimeDigest: digest,
     runtimeDescriptor: { runtimeDigest: digest }, accessModes: ["trusted-full-host"], launchReady: true });
   const drainCalls = [];
+  const alreadyDrainedCalls = [];
   const host = createAcpChildTaskHost({
     rootDir, storeFactory: createChildTaskStoreV2, trustedHostRoutes: routes,
     isTrustedHostRouteCurrent: async (_kind, route) => route.runtimeDigest === digest,
-    trustedHostScopes: { async withDrainedProof(childId) { drainCalls.push(childId); return null; } },
+    trustedHostScopes: { async withDrainedProof(childId) { drainCalls.push(childId); return null; },
+      // The read-only Retry check consults an already drained proof without draining anything. The scope
+      // has no such proof, so it reports none and never counts as a drain.
+      async withAlreadyDrainedProof(childId) { alreadyDrainedCalls.push(childId); return null; } },
     confirmTrustedHostScopeRetired: () => true,
   });
   let prompts = 0;
@@ -5686,24 +5807,27 @@ async function retainedTrustedHostFixture(t) {
     await host.shutdown().catch(() => {});
     await fs.rm(root, { recursive: true, force: true });
   });
-  return { host, store, childId: prior.childId, drainCalls, prompts: () => prompts, root, rev };
+  return { host, store, childId: prior.childId, drainCalls, alreadyDrainedCalls, prompts: () => prompts, root, rev };
 }
 
-test("a retained failed trusted-host session reports actionable resume eligibility without changing the child", async (t) => {
-  const f = await retainedTrustedHostFixture(t);
+test("a retained failed trusted-host Retry check needs an already-drained scope proof and never drains", async (t) => {
+  // Positive eligibility needs a receipt only the real scope manager can mint; the trusted-host recovery
+  // integration suite covers that path. Here the manager reports no already-drained proof.
+  const f = await retainedTrustedHostFixture(t, { staleOwner: true });
   const checked = await f.host.read({ conversationId: "retained-parent", childId: f.childId, resumePreflight: true });
   assert.equal(checked.ok, true, checked.error);
-  assert.equal(checked.json.child.retainedFailedResumeEligible, true,
-    "the trusted-host Retry check reports actionable eligibility");
-  assert.equal(checked.json.child.resumeUnavailable, false);
+  assert.equal(checked.json.child.retainedFailedResumeEligible, undefined,
+    "without a drained scope proof the Retry check is not actionable");
+  assert.ok(f.alreadyDrainedCalls.length > 0, "the check consults the already-drained proof");
   const saved = (await f.store.read({ childId: f.childId })).child;
-  assert.equal(saved.status, "running", "the Retry check never changes the durable child");
-  assert.equal(saved.binding.sessionId, "retained-session");
+  assert.equal(saved.status, "reconciliation-required", "the Retry check records the restart hold");
+  assert.equal(saved.binding.sessionId, "retained-session", "the Retry check keeps the saved session");
   assert.equal(f.drainCalls.length, 0, "a Retry check never drains the trusted-host scope");
+  assert.equal(f.prompts(), 0);
 });
 
 test("a retained failed trusted-host session stays held while its scope cleanup is unproven", async (t) => {
-  const f = await retainedTrustedHostFixture(t);
+  const f = await retainedTrustedHostFixture(t, { staleOwner: true });
   const request = { conversationId: "retained-parent", agentKind: "test-agent",
     agentConfig: { ...agentConfig, runtimeRevision: f.rev }, targetMode: "read-only",
     projectRoot: f.root, resumeChildId: f.childId, message: "" };
@@ -5713,10 +5837,12 @@ test("a retained failed trusted-host session stays held while its scope cleanup 
   assert.equal(refused.ok, false);
   assert.equal(refused.code, "resume_reconciliation_required");
   assert.match(refused.error, /cleanup is not confirmed/);
-  assert.equal(f.drainCalls.length, 1, "the resume asks the scope manager for a fresh drained proof");
+  assert.ok(f.alreadyDrainedCalls.length > 0, "the resume asks the scope manager for an already-drained proof");
+  assert.equal(f.drainCalls.length, 0, "a normal resume never drains the trusted-host scope itself");
   assert.equal(f.prompts(), 0, "a refused resume never sends a prompt");
   const saved = (await f.store.read({ childId: f.childId })).child;
-  assert.equal(saved.status, "running", "an unproven scope leaves the retained session untouched");
+  assert.equal(saved.status, "reconciliation-required", "an unproven scope keeps the restart hold");
+  assert.equal(saved.binding.sessionId, "retained-session", "an unproven scope leaves the saved session untouched");
 });
 
 test("a prompt-carrying resume of a retained failed trusted-host session is refused before any scope drain", async (t) => {
@@ -6841,7 +6967,7 @@ test("same-session effort on prompt-free resume uses the reopened provider sessi
   assert.equal(f.prompts.length, 0);
 });
 
-for (const scenario of ["ungranted", "different-access", "legacy", "max", "ultra", "unsupported", "unconfirmed"]) {
+for (const scenario of ["ungranted", "different-access", "legacy-different-access", "max", "ultra", "unsupported", "unconfirmed"]) {
   test(`same-session effort refuses ${scenario} changes before a prompt`, async t => {
     let setterCalls = 0;
     const f = await fixture(t, { networkIsolation: true, turnControlAdapter: {
@@ -6850,11 +6976,11 @@ for (const scenario of ["ungranted", "different-access", "legacy", "max", "ultra
         return { outcome: scenario };
       },
     } });
-    const started = await sendInitial(f, scenario === "legacy" ? agentConfig : effortChoice);
+    const started = await sendInitial(f, scenario === "legacy-different-access" ? agentConfig : effortChoice);
     assert.equal(started.ok, true, started.error);
     const child = (await f.store.read({ childId: started.json.childId })).child;
     const scope = { conversationId: child.parentTaskId, childId: child.childId };
-    const grant = scenario === "different-access"
+    const grant = scenario.endsWith("different-access")
       ? { ...effortChoice, toolNetworkDisabled: true, allowedReasoningEfforts: ["low", "max"] }
       : effortChoice;
     await grantSessionEfforts(f, scope.conversationId, [scenario === "ungranted" ? agentConfig : grant]);
@@ -6871,6 +6997,134 @@ for (const scenario of ["ungranted", "different-access", "legacy", "max", "ultra
       assert.equal(next.ok, false);
       assert.equal(f.prompts.length, 1);
     }
+  });
+}
+
+for (const saved of ["legacy", "stale"]) {
+  for (const grantState of ["current", "revoked"]) {
+    test(`same-session effort upgrades a ${saved} retained session on a ${grantState} grant for the exact base choice`, async t => {
+      const events = [];
+      const changes = [];
+      const f = await fixture(t, {
+        onSendMessage: args => { events.push({ step: "prompt", sessionId: args.sessionId }); },
+        turnControlAdapter: { setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+          assert.equal(authorize(), true);
+          changes.push(effortId);
+          events.push({ step: "effort", sessionId });
+          return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+        } },
+      });
+      // The saved session predates the grant: it has no extras at all, or extras that do not list the effort.
+      const started = await sendInitial(f, saved === "legacy" ? agentConfig
+        : { ...agentConfig, allowedReasoningEfforts: ["max"] });
+      assert.equal(started.ok, true, started.error);
+      const before = (await f.store.read({ childId: started.json.childId })).child;
+      assert.equal(before.allowedReasoningEfforts?.includes(lowEffortConfig.effortId) ?? false, false);
+      const scope = { conversationId: before.parentTaskId, childId: before.childId };
+      await grantSessionEfforts(f, scope.conversationId, [effortChoice]);
+      events.length = 0;
+      if (grantState === "revoked")
+        await f.host.revokeGrant({ conversationId: scope.conversationId, threadId: scope.conversationId,
+          turnId: "effort-test-turn" });
+      const result = await f.host.sendGrantedFollowUp({ ...scope, message: "Use the newly granted effort.",
+        sessionEffortId: lowEffortConfig.effortId, idempotencyKey: "legacy-effort" });
+      const after = (await f.store.read({ childId: before.childId })).child;
+      // The grant never rewrites the saved session choice, and the same child and provider session continue.
+      assert.deepEqual(after.allowedReasoningEfforts, before.allowedReasoningEfforts);
+      assert.equal(after.binding.sessionId === before.binding.sessionId, true);
+      assert.equal(f.creates.length, 1);
+      if (grantState === "current") {
+        assert.equal(result.ok, true, result.error);
+        assert.equal(result.json.observedEffortId, lowEffortConfig.effortId);
+        assert.deepEqual(events.map(({ step }) => step), ["effort", "prompt"]);
+        assert.equal(events.every(({ sessionId }) => sessionId === before.binding.sessionId), true);
+        assert.deepEqual(changes, [lowEffortConfig.effortId]);
+      } else {
+        assert.equal(result.ok, false);
+        assert.equal(result.delivery, "not-dispatched");
+        assert.deepEqual(events, []);
+        assert.deepEqual(changes, []);
+      }
+    });
+  }
+}
+
+for (const grantState of ["current", "revoked"]) {
+  test(`same-session effort resumes a legacy retained session and holds its next prompt on a ${grantState} grant`, async t => {
+    const changes = [];
+    const atPrompt = [];
+    let configured;
+    const f = await fixture(t, {
+      onSendMessage: args => {
+        assert.equal(configured?.sessionId === args.sessionId, true);
+        atPrompt.push(configured.effortId);
+      },
+      turnControlAdapter: { setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+        assert.equal(authorize(), true);
+        configured = { sessionId, effortId: effortId ?? agentConfig.effortId };
+        changes.push(configured.effortId);
+        return { outcome: "confirmed", sessionId, jobId, observedEffortId: configured.effortId };
+      } },
+    });
+    const childId = await f.seedPrior();
+    const prior = (await f.store.read({ childId })).child;
+    assert.equal(prior.allowedReasoningEfforts, undefined);
+    await grantSessionEfforts(f, prior.parentTaskId, [effortChoice]);
+    const reopened = await f.attemptResume({ resumeChildId: childId, message: "",
+      sessionEffortId: lowEffortConfig.effortId });
+    assert.equal(reopened.ok, true, reopened.error);
+    assert.equal(reopened.json.promptFree, true);
+    assert.equal(reopened.json.observedEffortId, lowEffortConfig.effortId);
+    assert.deepEqual(changes, [lowEffortConfig.effortId]);
+    assert.equal(f.prompts.length, 0);
+    if (grantState === "revoked")
+      await f.host.revokeGrant({ conversationId: prior.parentTaskId, threadId: prior.parentTaskId,
+        turnId: "effort-test-turn" });
+    const sent = await f.host.sendGrantedFollowUp({ conversationId: prior.parentTaskId, childId,
+      message: "Next prompt.", idempotencyKey: "after-legacy-effort-resume" });
+    const after = (await f.store.read({ childId })).child;
+    assert.equal(after.binding.sessionId === prior.binding.sessionId, true);
+    assert.equal(after.allowedReasoningEfforts, undefined);
+    if (grantState === "current") {
+      assert.equal(sent.ok, true, sent.error);
+      assert.equal(sent.json.observedEffortId, lowEffortConfig.effortId);
+      assert.deepEqual(atPrompt, [lowEffortConfig.effortId]);
+    } else {
+      assert.equal(sent.ok, false);
+      assert.equal(sent.delivery, "not-dispatched");
+      assert.deepEqual(atPrompt, []);
+      assert.equal(f.prompts.length, 0);
+    }
+  });
+}
+
+for (const grantState of ["matching", "revoked", "different-access", "none"]) {
+  test(`session preflight advertises efforts from the ${grantState} grant, not the saved extras`, async t => {
+    const f = await fixture(t, { networkIsolation: true, turnControlAdapter: {
+      setSessionEffort: async () => { throw new Error("preflight must not change a session effort"); },
+    } });
+    const childId = await f.seedPrior({ allowedReasoningEfforts: ["max"] });
+    const before = (await f.store.read({ childId })).child;
+    const conversationId = before.parentTaskId;
+    if (grantState !== "none") {
+      await grantSessionEfforts(f, conversationId, [grantState === "different-access"
+        ? { ...effortChoice, toolNetworkDisabled: true } : effortChoice]);
+    }
+    if (grantState === "revoked")
+      await f.host.revokeGrant({ conversationId, threadId: conversationId, turnId: "effort-test-turn" });
+    const read = await f.host.codexRead({ sessionPreflight: true, conversationId, childId,
+      sourceThreadId: conversationId, sourceTurnId: "effort-test-turn", sourceHostId: "local",
+      sourceCallId: `preflight-${grantState}` });
+    if (grantState === "none") {
+      // Without any grant the read itself is refused, so no effort is advertised at all.
+      assert.equal(read.ok, false);
+    } else {
+      assert.equal(read.ok, true, read.error);
+      assert.deepEqual(read.json.child.allowedReasoningEfforts,
+        grantState === "matching" ? [agentConfig.effortId, lowEffortConfig.effortId] : [agentConfig.effortId]);
+    }
+    // Reporting never rewrites the saved session choice.
+    assert.deepEqual((await f.store.read({ childId })).child.allowedReasoningEfforts, ["max"]);
   });
 }
 

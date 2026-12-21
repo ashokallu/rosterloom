@@ -131,6 +131,11 @@ test('AGY host adapter sends to the selected isolated copy through real stdio', 
       catalogRevision: ready.catalogRevision, runtimeRevision: proof.runtimeRevision } });
   for (const [reason, expectedReason] of [
     ['command-digest-mismatch', 'command-digest-mismatch'],
+    // Fixed host launch-seam codes must name their cause instead of leaving a bare refusal.
+    ['agy-runtime-identity-unavailable', 'agy-runtime-identity-unavailable'],
+    ['trusted-host-mcp-unavailable', 'trusted-host-mcp-unavailable'],
+    ['workspace-claim-not-canonical', 'workspace-claim-not-canonical'],
+    ['route-registry-unavailable', 'route-registry-unavailable'],
     ['private-launcher-data', null],
   ]) {
     launchRefusal = { ok: false, reason, detail: 'private launcher detail' };
@@ -138,6 +143,7 @@ test('AGY host adapter sends to the selected isolated copy through real stdio', 
       assert.equal(error.code, 'AGY_TRUSTED_HOST_LAUNCH_REFUSED');
       assert.equal(error.launchReason, expectedReason);
       assert.match(error.message, /transport did not confirm trusted host access/);
+      assert.equal(error.message.endsWith(expectedReason === null ? 'access' : `access: ${expectedReason}`), true);
       assert.doesNotMatch(error.message, /private[- ]launcher/);
       return true;
     });
