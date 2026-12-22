@@ -339,12 +339,16 @@ test("an invalid Main template fails initialization before creating project file
   assert.equal(fs.existsSync(path.join(root, ".codex-council")), false);
 });
 
-test("template mode emits the packaged project config example byte-for-byte", (t) => {
-  const source = new URL("../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/briefs/config.jsonc.example", import.meta.url);
-  const result = cli(project(t), "--template");
-  assert.equal(result.status, 0);
-  assert.equal(result.stdout, fs.readFileSync(source, "utf8"));
-});
+for (const appRoot of ["/opt/codex-desktop", "/opt/rosterloom"]) {
+  test(`template mode preserves every byte except the install prefix for ${appRoot}`, (t) => {
+    const source = new URL("../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/briefs/config.jsonc.example", import.meta.url);
+    const result = spawnSync(process.execPath, [cliPath, "--template"], {
+      cwd: project(t), encoding: "utf8", env: { ...process.env, CODEX_LINUX_APP_DIR: appRoot },
+    });
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, fs.readFileSync(source, "utf8").replaceAll("/opt/rosterloom", appRoot));
+  });
+}
 
 test("directory load preserves comments and replaces whole roles from local overlay", (t) => {
   const root = project(t); initCouncilDirectory(root);
@@ -411,7 +415,7 @@ test("init rejects missing roots, symlink roots, symlink target and existing fil
 test("loader rejects directory, config, overlay and brief symlink escapes", (t) => {
   for (const name of ["config.jsonc", "local.jsonc", "planner.md"]) {
     const root = project(t); initCouncilDirectory(root);
-    const target = path.join(root, ".codex-council", name);
+    const target = councilFilePath(path.join(root, ".codex-council"), name);
     fs.rmSync(target, { force: true }); fs.symlinkSync("/etc/hosts", target);
     const result = loadCouncilDirectory(root);
     assert.equal(result.ok, false); assert.deepEqual(result.roles, {});
