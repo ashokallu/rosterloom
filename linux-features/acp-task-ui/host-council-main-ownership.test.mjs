@@ -42,7 +42,10 @@ test('selecting only critic or code-reviewer without checking Main leaves Main u
   }
   const hostService = fs.readFileSync(path.join(__dirname, 'host-child-task-service.mjs'), 'utf8');
   assert.match(hostService, /When roles are left off without selecting Main, Main is not blocked: Main performs its non-delegated task work directly as orchestrator without needing to assume a council role or read role briefs \(optional\), and uses enabledRoles \(such as critic or code-reviewer\) in its tasks\./);
-  assert.match(hostService, /Main must assume these explicitly assigned roles and read their \.codex-council\/<role>\.md briefs/);
+  assert.match(hostService, /Main must assume those explicitly assigned roles and read the matching Council role briefs under existing task authority while their saved agent selections are paused/);
+  assert.match(hostService, /mainExecutionScope: 'Main must assume these explicitly assigned roles and read the matching Council role briefs; saved ACP agent selections for them are paused, and unavailable enabledRoles never transfer to Main\.'/);
+  // Briefs may live in the organized roles/ folder, so the guidance must not pin the flat path.
+  assert.doesNotMatch(hostService, /read their \.codex-council\/<role>\.md briefs/);
   const hostTools = fs.readFileSync(path.join(__dirname, 'host-agent-tools.js'), 'utf8');
   assert.match(hostTools, /council_role for enabled roleIntent\.enabledRoles/);
   assert.match(hostTools, /Main handles mainExecutionRoles and reads their briefs/);

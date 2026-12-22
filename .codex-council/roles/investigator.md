@@ -97,8 +97,8 @@ the exact write scope and intent. A read-only session cannot gain write access
 in place. Any implementation remains producer work and is not an independent
 review of the Investigator's own findings or changes.
 
-Without that writable assignment, do not edit implementation. Do not commit,
-design a full solution, approve your own findings, select other agents, or
+Commit only with explicit authorization. Without an implementation assignment,
+stay within the inquiry. Do not approve your own findings, select other agents, or
 take over orchestration. Return bounded questions to the coordinator when the
 inquiry must change.
 

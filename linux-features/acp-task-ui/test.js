@@ -103,15 +103,24 @@ function withBridge(value, fn) {
 function fakePickerDocument() {
   class Element {
     constructor(tag) {
+      // A failed assertion inspects its operands' enumerable fields to depth
+      // 1000. Enumerable tree links make that walk visit every path through
+      // the picker, which exhausts host memory and kills the whole file.
+      Object.defineProperties(this, {
+        parentNode: { value: undefined, writable: true, configurable: true, enumerable: false },
+        children: { value: [], writable: true, configurable: true, enumerable: false },
+      });
       this.tagName = tag;
-      this.children = [];
       this.attributes = {};
       this.listeners = {};
       this.isConnected = true;
       this._text = "";
       this.value = "";
+      // Real controls start enabled. Product code writes a flag only when it changes.
+      this.disabled = false;
       this.style = {};
     }
+    get childElementCount() { return this.children.filter(child => child instanceof Element).length; }
     set textContent(value) { this._text = String(value); this.children = []; }
     get textContent() { return this._text + this.children.map((child) => child.textContent).join(""); }
     setAttribute(name, value) { this.attributes[name] = value; }
@@ -119,10 +128,18 @@ function fakePickerDocument() {
     hasAttribute(name) { return Object.hasOwn(this.attributes, name); }
     removeAttribute(name) { delete this.attributes[name]; }
     addEventListener(name, fn) { this.listeners[name] = fn; }
-    appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+    // Appending moves a node, as in a real DOM: it never stays in two parents.
+    appendChild(child) { if (child instanceof Element) child.remove(); child.parentNode = this; this.children.push(child); return child; }
     append(...children) { children.forEach(child => this.appendChild(child)); }
-    replaceChildren(...children) { this._text = ""; this.children = []; this.append(...children); }
-    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
+    replaceChildren(...children) {
+      this._text = "";
+      for (const child of this.children) if (child.parentNode === this) child.parentNode = null;
+      this.children = []; this.append(...children);
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+      this.parentNode = null;
+    }
     insertBefore(newNode, referenceNode) {
       newNode.remove();
       newNode.parentNode = this;
@@ -183,6 +200,13 @@ function fakePickerDocument() {
     removeEventListener() {},
   };
   return { document, Element };
+}
+
+// Activity coalesces host change events and refreshes the list on a 250 ms
+// timer that runs only while the page is visible.
+async function activityRefresh() {
+  await new Promise(resolve => setTimeout(resolve, 300));
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
 }
 
 // Cost cards follow the Group by controls. Tests that assert per-agent cards
@@ -303,6 +327,97 @@ function fakePlanApprovalBridge() {
   };
 }
 
+// The picker preselects no access: each model and effort needs a checked mode
+// and a checked workspace before Send. This ticks both through the rendered
+// controls for every choice of one agent, or of all agents, that has no mode yet. A project
+// workspace stays disabled until its context settles, so settle first there.
+function chooseSandboxed(mount, kind = null, target = "read-only") {
+  const boxes = () => accessBoxes(mount).filter(box => kind === null ||
+    box.attributes["data-acp-trusted-host-model"].startsWith(`[${JSON.stringify(kind)},`));
+  const count = boxes().length;
+  assert.ok(count > 0, `${kind} renders an access mode control`);
+  for (let index = 0; index < count; index++) {
+    if (boxes()[index].attributes["data-acp-execution-mode"] !== "none") continue;
+    const tick = (find, label) => {
+      const input = find();
+      assert.ok(input, `${kind} offers ${label}`);
+      if (input.checked) return;
+      assert.notEqual(input.disabled, true, `${kind} can select ${label}`);
+      input.checked = true; input.fire("change");
+      assert.equal(find()?.checked, true, `${kind} keeps ${label} selected`);
+    };
+    tick(() => findNode(boxes()[index], n => n.attributes?.["data-acp-trusted-host-choice"] === "read-only"),
+      "the Sandboxed mode");
+    tick(() => {
+      const section = findNode(boxes()[index], n => n.attributes?.["data-acp-mode-workspace"] === "sandboxed");
+      return section && findNode(section, n => n.attributes?.["data-acp-writer-target-choice"] === target);
+    }, `the ${target} workspace`);
+  }
+}
+
+// The control that removes one whole model choice. A complete choice removes its
+// access and workspace variants as a group; an incomplete one removes its row.
+function removeChoiceControl(mount, kind, number) {
+  const focus = `${kind}:choice:${number - 1}:remove`;
+  return findNode(mount, n => n.attributes?.["data-acp-focus"] === focus + "-group") ||
+    findNode(mount, n => n.attributes?.["data-acp-focus"] === focus);
+}
+
+// The settings body of one choice card. An expanded body sits in the editors
+// section below the cards; the card's own toggle names it.
+function choiceBodyFor(mount, card) {
+  const id = findNode(card, n => n.attributes?.["data-acp-model-choice-toggle"] !== undefined)?.getAttribute("aria-controls");
+  return id ? findNode(mount, n => n.id === id) : null;
+}
+
+// Access controls for one model and effort. Modes and workspaces are additive:
+// each checked pair is its own access row, so moving a choice to another
+// workspace checks the new one and clears the old one.
+function accessControls(mount, kind, modelId, effortId = "high") {
+  const prefix = JSON.stringify([kind, modelId, effortId]).slice(0, -1);
+  const box = () => accessBoxes(mount).find(item => item.attributes["data-acp-trusted-host-model"].startsWith(prefix));
+  const mode = choice => findNode(box(), n => n.attributes?.["data-acp-trusted-host-choice"] === choice);
+  const target = (value, run = "sandboxed") => {
+    const section = findNode(box(), n => n.attributes?.["data-acp-mode-workspace"] === run);
+    return section && findNode(section, n => n.attributes?.["data-acp-writer-target-choice"] === value);
+  };
+  const set = (find, checked) => {
+    const input = find();
+    assert.ok(input, `${kind} ${modelId} offers the access control`);
+    assert.notEqual(input.disabled, true, `${kind} ${modelId} can change the access control`);
+    if (input.checked === checked) return;
+    input.checked = checked; input.fire("change");
+    assert.equal(find()?.checked ?? false, checked, `${kind} ${modelId} keeps the access change`);
+  };
+  const setMode = (choice, checked) => set(() => mode(choice), checked);
+  const setTarget = (value, checked, run) => set(() => target(value, run), checked);
+  return { box, mode, target, setMode, setTarget,
+    // Give a choice with no access one trusted route and its workspace.
+    trust(route, value) { setMode(route, true); setTarget(value, true, "trusted-full-host"); },
+    // Replace sandboxed access with one trusted route and its workspace.
+    switchToTrusted(route, value = "read-only") {
+      this.trust(route, value); setMode("read-only", false);
+    },
+    moveTarget(from, to, run) { setTarget(to, true, run); setTarget(from, false, run); } };
+}
+
+// Folders come from the host's folder picker; no path is ever typed.
+async function pickFolder(fixture, kind, path, run = "sandboxed") {
+  const settings = findNode(fixture.mount, n => n.attributes?.["data-acp-workspace-mode"] === run);
+  const button = findNode(settings, n => n.attributes?.["data-acp-folder-choose"] === kind);
+  assert.equal(button.disabled, false, `the ${run} ${kind} folder can be chosen`);
+  fixture.bridge.chooseFolder = async request => ({ canceled: false, valid: true, kind: request.kind, path });
+  button.fire("click"); await settlePicker();
+}
+
+// The draft scope is a pair of pressed buttons: "task" or "turn".
+function chooseDraftScope(mount, scope) {
+  const button = () => findNode(mount, n => n.attributes?.["data-acp-draft-scope"] === scope);
+  assert.ok(button(), `the ${scope} draft scope is offered`);
+  if (button().attributes["aria-pressed"] !== "true") button().fire("click");
+  assert.equal(button().attributes["aria-pressed"], "true", `the ${scope} draft scope is selected`);
+}
+
 function timedCouncilPicker(kind = "opencode", modelId = "openrouter/deepseek", effortId = "low", initialRead = null, projectRoot = null, initialStorage = null) {
   const { document, Element } = fakePickerDocument();
   const listeners = new Map();
@@ -353,13 +468,15 @@ function timedCouncilPicker(kind = "opencode", modelId = "openrouter/deepseek", 
   const mount = new Element("div");
   const entry = picker.Entry({ jsx: (_, props) => props, taskId: "timed-council", projectRoot, submitKey: () => {} });
   entry.ref(mount);
-  function select() {
+  // Pass access: null to leave the choice as a new one renders, with no access.
+  function select({ access = "read-only" } = {}) {
     const box = findNode(mount, n => n.tagName === "input" && n.value === kind);
     box.checked = true; box.fire("change");
     const model = findNode(mount, n => n.attributes?.["aria-label"] === label + " model");
     model.value = modelId; model.fire("change");
     const effort = findNode(mount, n => n.attributes?.["aria-label"] === label + " reasoning effort");
     effort.value = effortId; effort.fire("change");
+    if (access !== null) chooseSandboxed(mount, kind, access);
   }
   async function advance(ms) {
     now += ms;
@@ -373,6 +490,46 @@ function timedCouncilPicker(kind = "opencode", modelId = "openrouter/deepseek", 
     detach() { mount.isConnected = false; entry.ref(null); },
   };
 }
+
+test("a failed assertion on a fake picker node stays bounded", () => {
+  const { Element } = fakePickerDocument();
+  const root = new Element("div");
+  // Small enough to stay cheap even if the tree links become enumerable again.
+  for (let i = 0; i < 3; i++) {
+    const branch = root.appendChild(new Element("section"));
+    for (let j = 0; j < 3; j++) branch.appendChild(new Element("input"));
+  }
+  assert.equal(root.children.length, 3);
+  assert.equal(root.children[0].parentNode, root);
+  root.children = [...root.children]; root.children[0].parentNode = root;
+  for (const link of ["children", "parentNode"])
+    assert.equal(Object.keys(root.children[0]).includes(link), false, `${link} stays out of inspection`);
+  assert.throws(() => assert.equal(root.children[0], null),
+    error => error.code === "ERR_ASSERTION" && error.message.length < 2000);
+});
+
+test("a new choice holds Send until its access mode and workspace are both selected", async () => {
+  const fixture = timedCouncilPicker();
+  const prepared = [];
+  fixture.bridge.prepareGrant = async params => {
+    prepared.push(structuredClone(params.agentConfigs)); return { prepared: true, intentId: "intent-fixture" };
+  };
+  const send = fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-access" }), "timed-council");
+  try {
+    await settlePicker(); fixture.select({ access: null }); await settlePicker();
+    await assert.rejects(send(), /OpenCode choice 1 has no access mode selected/);
+    const sandboxed = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "read-only");
+    sandboxed.checked = true; sandboxed.fire("change"); await settlePicker();
+    await assert.rejects(send(), /OpenCode choice 1 has no workspace selected/);
+    assert.equal(prepared.length, 0, "an incomplete choice never prepares a grant");
+    const workspace = findNode(fixture.mount, n => n.attributes?.["data-acp-writer-target-choice"] === "read-only");
+    workspace.checked = true; workspace.fire("change"); await settlePicker();
+    await send();
+    assert.equal(prepared.length, 1);
+    assert.equal(prepared[0].length, 1);
+    assert.equal(prepared[0][0].targetMode ?? "read-only", "read-only");
+  } finally { fixture.detach(); }
+});
 
 test("linked project agent cards check one agent with or without a project council", async () => {
   for (const present of [true, false]) {
@@ -490,12 +647,13 @@ test("missing project council warns without blocking unassigned Send; no project
       const setup = findNode(fixture.mount, n => n.attributes?.["data-acp-council-setup-command"] !== undefined);
       assert.ok(setup, "projectless warning shows the existing setup command");
       const code = findNode(setup, n => n.tagName === "code");
-      assert.match(code.textContent, /council-config\.mjs --init/);
+      assert.match(code.textContent, /council-config\.mjs" --init "\$PWD"$/);
       const copy = findNode(setup, n => n.tagName === "button" && n.textContent === "Copy command");
       assert.ok(copy, "Copy stays available without running the command");
       assert.notEqual(copy.disabled, true);
     }
-    assert.equal(presenceChecks, projectRoot ? 1 : 0);
+    // The council check and the checkout branch lookup each read presence once.
+    assert.equal(presenceChecks, projectRoot ? 2 : 0);
     fixture.select(); await settlePicker();
     const writeLabel = findNode(fixture.mount, n => n.attributes?.["data-acp-write-choice"] !== undefined);
     const writeBox = writeLabel && findNode(writeLabel, n => n.tagName === 'input');
@@ -539,6 +697,7 @@ test("Grant changes preview carries theme-aware identity accents", async () => {
     model.value = "openrouter/deepseek"; model.fire("change");
     const effort = findNode(root, n => n.attributes?.["aria-label"] === "OpenCode reasoning effort");
     effort.value = "low"; effort.fire("change");
+    chooseSandboxed(root, kind);
   };
   const draft = new fixture.Element("div");
   fixture.picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: null, submitKey: () => {} }).ref(draft);
@@ -547,9 +706,10 @@ test("Grant changes preview carries theme-aware identity accents", async () => {
   const parts = identitiesIn(draft);
   assert.ok(parts.includes("agent"), "agent identity is accented");
   assert.ok(parts.includes("model"), "model/effort identity is accented");
-  assert.ok(parts.includes("target"), "target identity is accented");
-  assert.ok(parts.includes("mode"), "target/access identity is accented");
-  assert.ok(parts.includes("diagnostics"), "diagnostics identity is accented");
+  const settings = findNode(draft, n => n.attributes?.["data-acp-initial-grant-settings"] !== undefined);
+  assert.match(settings.textContent, /WorkspaceRead-only/, "the first grant names its workspace");
+  assert.match(settings.textContent, /AccessOrdinary sandbox/, "the first grant names its access");
+  assert.ok(findNode(draft, n => n.attributes?.["data-acp-diff-diagnostics"] !== undefined), "the first grant lists diagnostics");
   const emptyFixture = timedCouncilPicker(kind, "openrouter/deepseek", "low");
   emptyFixture.agent.capabilities = { readOnly: true, isolatedWorktree: true, nativeCurrentBranch: true };
   await settlePicker();
@@ -628,9 +788,9 @@ test('removing the home project clears its council and allows project-free agent
     effort.value = 'max'; effort.fire('change');
     const write = findNode(findNode(chat, node => node.attributes?.['data-acp-write-choice'] !== undefined), node => node.tagName === 'input');
     assert.equal(write.disabled, false);
-    write.checked = true; write.fire('change');
-    const currentCheckout = findNode(chat, node => node.attributes?.['data-acp-writer-target-choice'] === 'current-branch');
-    assert.equal(currentCheckout.disabled, true, 'a current checkout is unavailable when no project is selected');
+    chooseSandboxed(chat, 'deepseek', 'isolated-worktree');
+    assert.equal(findNode(chat, node => node.attributes?.['data-acp-writer-target-choice'] === 'current-branch') === null, true,
+      'a current checkout is not offered when no project is selected');
     await picker.wrap(async () => ({ threadId: 'chat-free', turnId: 'first' }), 'chat-free')();
     assert.equal(prepared.projectRoot, null);
     assert.equal(prepared.councilPreferences, null);
@@ -703,7 +863,7 @@ test("stale role settings cannot block unassigned agents without a project counc
       const preferences = { version: 1, revision, rankWorkhorses: false, newPlanningTask: 'invalid',
         parallelAgents: Object.fromEntries(roles.map(role => [role, activeRole && role === 'investigator' ? 1 : 0])) };
       storage.set('codex-linux-acp-role-preferences-v1:role-free-stale', JSON.stringify({ savedAt: Date.now(),
-        selected: emptySelection ? [] : ['muse'], configs: emptySelection ? [] : [['muse', { modelId: 'wonder', effortId: 'max',
+        selected: emptySelection ? [] : ['muse'], configs: emptySelection ? [] : [['muse', { modelId: 'wonder', effortId: 'max', accessMode: 'sandboxed',
           catalogRevision: revision, runtimeRevision: revision }]], projectRoot,
         turnPolicy: policy, councilPreferences: preferences, projectRoleSeats: [] }));
       const agent = { kind: 'muse', label: 'Muse', eligible: true, status: 'ready',
@@ -733,6 +893,7 @@ test("stale role settings cannot block unassigned agents without a project counc
         model.value = 'wonder'; model.fire('change');
         const effort = findNode(mount, node => node.attributes?.['aria-label'] === 'Muse reasoning effort');
         effort.value = 'max'; effort.fire('change');
+        chooseSandboxed(mount, 'muse');
       }
       await picker.wrap(async () => ({ threadId: 'role-free-stale', turnId: 'direct' }), 'role-free-stale')();
       assert.deepEqual(prepared.agentKinds, ['muse']);
@@ -788,7 +949,7 @@ test("legacy turn migration keeps the saved chat council over the transient over
   const transient = { version: 1, revision, rankWorkhorses: false, mainRoles: [],
     parallelAgents: Object.fromEntries(roles.map(role => [role, role === "workhorse" ? 2 : 0])) };
   const record = { savedAt: 50_000_000, selected: ["muse"],
-    configs: [["muse", { modelId: "wonder", effortId: "max", catalogRevision: revision, runtimeRevision: revision }]],
+    configs: [["muse", { modelId: "wonder", effortId: "max", accessMode: "sandboxed", catalogRevision: revision, runtimeRevision: revision }]],
     projectRoot: "/work/project", projectRoleSeats: [], turnPolicy: rolePolicy,
     councilPreferences: transient, roleParallelCounts: { workhorse: 2 }, councilSelectionScope: "turn",
     taskCouncilPreferences: savedTask };
@@ -796,8 +957,8 @@ test("legacy turn migration keeps the saved chat council over the transient over
   const fixture = timedCouncilPicker("muse", "wonder", "max", null, "/work/project",
     { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) });
   let prepared;
-  fixture.bridge.projectCouncilPresence = async () => ({ present: false });
-  fixture.bridge.loadCouncilDefaults = async () => { throw Error("no project council"); };
+  fixture.bridge.projectCouncilPresence = async () => ({ present: true });
+  fixture.bridge.loadCouncilDefaults = async () => ({ loaded: true, defaults: [], roleSeats: [], turnPolicy: rolePolicy });
   fixture.bridge.prepareGrant = async params => { prepared = structuredClone(params); return { prepared: true, intentId: "fixture-intent" }; };
   await settlePicker();
   const taskScope = findNode(fixture.mount, node => node.attributes?.["data-acp-draft-scope"] === "task");
@@ -819,7 +980,7 @@ test("refreshing unassigned agents does not require a role policy", async () => 
   const agent = { kind: 'muse', label: 'Muse', eligible: true, status: 'ready', catalogRevision: revision, runtimeRevision: revision,
     modelOptions: [{ id: 'wonder', label: 'Wonder', effortOptions: [{ id: 'max', label: 'Max' }] }] };
   storage.set('codex-linux-acp-role-preferences-v1:refresh-role-free', JSON.stringify({ savedAt: Date.now(),
-    selected: ['muse'], configs: [['muse', { modelId: 'wonder', effortId: 'max', catalogRevision: revision, runtimeRevision: revision }]],
+    selected: ['muse'], configs: [['muse', { modelId: 'wonder', effortId: 'max', accessMode: 'sandboxed', catalogRevision: revision, runtimeRevision: revision }]],
     projectRoot: '/work/project', projectRoleSeats: [],
     turnPolicy: { revision, roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 2, parallelAgents: 2 }])) },
     councilPreferences: { version: 1, revision, rankWorkhorses: false,
@@ -858,7 +1019,7 @@ test("a saved favourite keeps its models usable when no project council exists",
       const agent = { kind: 'muse', label: 'Muse', eligible: true, status: 'ready', catalogRevision: revision, runtimeRevision: revision,
         modelOptions: [{ id: 'wonder', label: 'Wonder', effortOptions: [{ id: 'max', label: 'Max' }] }] };
       storage.set('codex-linux-acp-council-presets-v1', JSON.stringify({ favourite: { savedAt: Date.now(), selected: ['muse'],
-        configs: [['muse', { modelId: 'wonder', effortId: 'max', catalogRevision: revision, runtimeRevision: revision }]],
+        configs: [['muse', { modelId: 'wonder', effortId: 'max', accessMode: 'sandboxed', catalogRevision: revision, runtimeRevision: revision }]],
         turnSettings: { projectRoot: '/work/missing', preferences: { version: 1, revision, rankWorkhorses: false,
           parallelAgents: Object.fromEntries(roles.map(role => [role, role === 'investigator' ? 1 : 0])) } } } }));
       let checks = 0, prepared;
@@ -990,9 +1151,10 @@ test("Load project council applies a zero-seat project policy without replacing 
 
 test("failed council presence checks are visible and Refresh council retries them", async () => {
   const fixture = timedCouncilPicker("muse", "wonder", "max");
-  let checks = 0, prepared;
+  let checks = 0, failing = true, prepared;
   fixture.bridge.projectCouncilPresence = async () => {
-    if (++checks === 1) throw Error('temporary failure');
+    checks++;
+    if (failing) throw Error('temporary failure');
     return { present: false };
   };
   fixture.bridge.prepareGrant = async params => { prepared = structuredClone(params); return { prepared: true, intentId: "fixture-intent" }; };
@@ -1010,8 +1172,10 @@ test("failed council presence checks are visible and Refresh council retries the
   assert.equal(prepared.councilPreferences ?? null, null);
   const refresh = findNode(fixture.mount, n => n.tagName === "button" && n.textContent === "Refresh council");
   assert.ok(refresh);
+  const before = checks;
+  failing = false;
   refresh.fire("click"); await settlePicker();
-  assert.equal(checks, 2);
+  assert.ok(checks > before, "Refresh council checks presence again");
   assert.ok(findNode(fixture.mount, n => n.attributes?.["data-acp-council-missing-warning"] !== undefined));
   assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-council-check-warning"] !== undefined), null);
 });
@@ -1021,6 +1185,7 @@ test("unassigned Send does not wait for optional role metadata", async () => {
   let prepared;
   fixture.bridge.loadCouncilDefaults = async () => new Promise(() => {});
   fixture.bridge.prepareGrant = async params => { prepared = structuredClone(params); return { prepared: true, intentId: "fixture-intent" }; };
+  await settlePicker();
   fixture.select(); await settlePicker();
   await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "direct" }), "timed-council")();
   assert.deepEqual(Array.from(prepared.agentKinds), ["muse"]);
@@ -1089,6 +1254,7 @@ test("all host diagnostics reach sends even with legacy saved opt-outs", async (
     model.value = "openrouter/deepseek"; model.fire("change");
     const effort = findNode(legacy, node => node.attributes?.["aria-label"] === "OpenCode reasoning effort");
     effort.value = "low"; effort.fire("change");
+    chooseSandboxed(legacy, "opencode");
     await reloaded.wrap(async () => ({ threadId: "legacy-task", turnId: "turn-1" }), "legacy-task")();
     assert.deepEqual(requests, Array(6).fill(HOST_DIAGNOSTIC_TEST_CATEGORIES));
     assert.equal(storage.get("codex-linux-acp-host-diagnostics-v1:timed-council"), "[]", "legacy settings are not silently rewritten");
@@ -1345,12 +1511,13 @@ test("council keeps contextual help and role borders with vivid theme-aware mode
     assert.equal(findNode(hint(), n => n.attributes?.role === "tooltip").attributes.id, hint().attributes["aria-describedby"]);
     const css = findNode(fixture.mount, n => n.tagName === "style").textContent;
     const previewRule = css.match(/\[data-acp-access-group\]\{([^}]+)\}/)[1];
-    assert.match(previewRule, /border:1px solid/); assert.doesNotMatch(previewRule, /border-bottom/);
+    assert.match(previewRule, /border:var\(--acp-section-outline\)/);
+    assert.match(css, /--acp-section-outline:1\.2px solid var\(--acp-overview-border\)/); assert.doesNotMatch(previewRule, /border-bottom/);
     assert.match(css, /\[data-acp-council-hint\]\{[^}]*color:var\(--acp-accent\)/);
-    assert.match(css, /\[data-acp-member-role\]\{[^}]*border:1px solid var\(--acp-border\);border-radius:8px/);
-    assert.match(css, /--acp-status-success:light-dark\(#13743c,#32d875\)/);
-    assert.match(css, /--acp-status-error:light-dark\(#b91c1c,#ff626b\)/);
-    assert.match(css, /--acp-status-warning:light-dark\(#955500,#ffbf38\)/);
+    assert.match(css, /\[data-acp-member-role\]\{[^}]*border:1px solid var\(--acp-agent-card-border\);border-radius:8px/);
+    assert.match(css, /--acp-status-success:light-dark\(#1c6e42,#7ad39c\)/);
+    assert.match(css, /--acp-status-error:light-dark\(#b43c3c,#e68a8a\)/);
+    assert.match(css, /--acp-status-warning:light-dark\(#8f5710,#e8ba62\)/);
     assert.match(css, /\[data-acp-severity=success\]\{[^}]*opacity:1/);
     assert.equal((css.match(/data-acp-model-color='/g) || []).length, 12);
     assert.match(css, /\[data-acp-model-color='0'\]\{color:light-dark\(#b4233c,#ff6b7a\)\}/);
@@ -1358,10 +1525,10 @@ test("council keeps contextual help and role borders with vivid theme-aware mode
     assert.match(css, /\[data-acp-tooltip\]>\[role=tooltip\]\{[^}]*background:var\(--acp-tooltip\);color:CanvasText/);
     assert.match(css, /button:not\(:disabled\):hover\{filter:none;/);
     assert.doesNotMatch(css, /filter:brightness/);
-    assert.match(css, /\[data-acp-preset-action=project-council\]\{[^}]*background:#2563eb;color:#fff/);
+    assert.match(css, /\[data-acp-preset-action=project-council\]\{[^}]*background:light-dark\(#fcf3d7,#262010\);color:light-dark\(#6b470c,#f0d890\)/);
     assert.match(css, /\[data-acp-current-access\]\{[^}]*display:flex/);
     assert.match(css, /\[data-acp-current-access\] \[data-acp-preview-part=turn\]\{color:var\(--acp-muted\)/);
-    assert.match(css, /\[data-acp-preview-part=selection\]\{color:light-dark\(#00727d,#55d9ed\)/);
+    assert.match(css, /\[data-acp-preview-part=selection\]\{color:light-dark\(#006773,#55d9ed\)/);
     assert.match(css, /\[data-acp-access-state=active\] \[data-acp-preview-part=access\]\{color:var\(--acp-status-success\)/);
     assert.match(css, /\[data-acp-preview-part=draft\].*color:var\(--acp-status-warning\)/);
     await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "empty-turn" }), "timed-council")();
@@ -1381,32 +1548,39 @@ test("collapsed council heading surfaces selected-agent auth and readiness probl
   fixture.select();
   await fixture.advance(0);
   const heading = () => findNode(fixture.mount, node => node.tagName === "summary");
+  // The collapsed heading flags the problem; the notice beside it names the cause.
+  const problem = pattern => {
+    assert.match(heading().textContent, /Needs attention/);
+    const notice = findNode(fixture.mount, node => node.attributes?.["data-acp-council-notice"] !== undefined);
+    assert.match(notice?.textContent ?? "", pattern);
+    assert.equal(notice.attributes["data-acp-severity"], heading().attributes["data-acp-severity"]);
+  };
   assert.match(heading().textContent, /Ready for next Send/);
   assert.doesNotMatch(heading().textContent, /Control Panel|Custom council/);
   assert.equal(findNode(fixture.mount, node => node.attributes?.["data-acp-expanded-council-source"] !== undefined).textContent, "Custom council");
   fixture.agent.credentialExpiry = { expiresAt: new Date(fixture.now() + 20 * 60000).toISOString() };
   fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
   await settlePicker();
-  assert.match(heading().textContent, /OpenCode auth expires soon/);
+  problem(/OpenCode auth expires soon/);
   assert.equal(heading().attributes["data-acp-severity"], "warning");
   assert.equal(heading().attributes["aria-live"], "polite");
   fixture.agent.credentialExpiry = { expiresAt: new Date(fixture.now() - 1000).toISOString() };
   fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
   await settlePicker();
-  assert.match(heading().textContent, /OpenCode auth expired/);
+  problem(/OpenCode auth expired/);
   assert.equal(heading().attributes["data-acp-severity"], "error");
   fixture.agent.credentialExpiry = null;
   fixture.agent.eligible = false;
   fixture.agent.reason = "Readiness check timed out";
   fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
   await settlePicker();
-  assert.match(heading().textContent, /OpenCode unavailable: Readiness check timed out/);
+  problem(/OpenCode unavailable: Readiness check timed out/);
   assert.equal(heading().attributes["data-acp-severity"], "error");
   fixture.bridge.agents = [];
   fixture.bridge.eligibleAgents = [];
   fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
   await settlePicker();
-  assert.match(heading().textContent, /opencode unavailable/);
+  problem(/opencode unavailable/);
   assert.equal(heading().attributes["data-acp-severity"], "error");
   fixture.detach();
 });
@@ -1469,6 +1643,7 @@ test("council notices stay separate, preserve their disclosure and clear renewed
     model.value = agent.modelOptions[0].id; model.fire("change");
     const effort = findNode(fixture.mount, n => n.attributes?.["aria-label"] === agent.label + " reasoning effort");
     effort.value = "low"; effort.fire("change");
+    chooseSandboxed(fixture.mount, agent.kind);
   }
   const heading = () => findNode(fixture.mount, n => n.tagName === "summary");
   const notices = () => findNode(fixture.mount, n => n.attributes?.["data-acp-council-notices"] !== undefined);
@@ -1512,11 +1687,13 @@ test("council notices stay separate, preserve their disclosure and clear renewed
     /^Warning: OpenCode choice 2 is incomplete\. Select a model and reasoning effort, or remove this choice\.$/);
   assert.equal(findNode(fixture.mount, n => n.tagName === "details").attributes["data-acp-has-notices"], "");
   fixture.agent.credentialExpiry = null;
+  // A focused select defers the redraw, so leave the new choice's select first.
+  fixture.document.activeElement = null;
   fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
   await settlePicker();
   assert.equal(lines().length, 1);
   assert.equal(heading().attributes["data-acp-severity"], "warning");
-  findNode(fixture.mount, n => n.attributes?.["aria-label"] === "Remove OpenCode choice 2").fire("click");
+  removeChoiceControl(fixture.mount, "opencode", 2).fire("click");
   assert.match(heading().textContent, /Ready for next Send/);
   assert.equal(notices(), null);
   assert.equal(findNode(fixture.mount, n => n.tagName === "details").attributes["data-acp-has-notices"], undefined);
@@ -1583,6 +1760,10 @@ test("open direct panel renews eligibility after model refresh and clears revoke
     },
     send() { throw new Error("No provider calls in this fixture"); },
   };
+  const savedStorage = globalThis.localStorage, panelStorage = new Map();
+  // Start fails closed when previous start attempts cannot be read.
+  globalThis.localStorage = { getItem: key => panelStorage.get(key) ?? null,
+    setItem: (key, value) => { panelStorage.set(key, String(value)); }, removeItem: key => { panelStorage.delete(key); } };
   globalThis.document = document;
   globalThis.__codexLinuxAcpTaskUiBridge = bridge;
   globalThis.__codexLinuxAcpTurnPicker = {
@@ -1650,6 +1831,7 @@ test("open direct panel renews eligibility after model refresh and clears revoke
     assert.equal(refreshes, 2, "an already offered selection does not recheck every CLI");
     assert.equal(cachedReads, 1);
   } finally {
+    if (savedStorage === undefined) delete globalThis.localStorage; else globalThis.localStorage = savedStorage;
     ui.closePanel();
     [globalThis.document, globalThis.__codexLinuxAcpTaskUiBridge,
       globalThis.__codexLinuxAcpTurnPicker] = saved;
@@ -1692,6 +1874,10 @@ test("an active child switches agents and resets on council removal without losi
     read: () => ({ child }),
     send() { throw new Error("No provider calls in this fixture"); },
   };
+  const savedStorage = globalThis.localStorage, panelStorage = new Map();
+  // Start fails closed when previous start attempts cannot be read.
+  globalThis.localStorage = { getItem: key => panelStorage.get(key) ?? null,
+    setItem: (key, value) => { panelStorage.set(key, String(value)); }, removeItem: key => { panelStorage.delete(key); } };
   globalThis.document = document;
   globalThis.__codexLinuxAcpTaskUiBridge = bridge;
   globalThis.__codexLinuxAcpTurnPicker = {
@@ -1811,6 +1997,7 @@ test("an active child switches agents and resets on council removal without losi
     assert.match(pendingPanel.textContent, /Conversation loaded for inspection/);
     assertReleasedTarget(pendingPanel);
   } finally {
+    if (savedStorage === undefined) delete globalThis.localStorage; else globalThis.localStorage = savedStorage;
     ui.closePanel();
     [globalThis.document, globalThis.__codexLinuxAcpTaskUiBridge,
       globalThis.__codexLinuxAcpTurnPicker] = saved;
@@ -2101,9 +2288,11 @@ test("isolated-worktree owner sends bind a canonical committed repository snapsh
         const record = JSON.parse(fs.readFileSync(file, "utf8"));
         record.record.worktree.path = checkout;
         fs.writeFileSync(file, `${JSON.stringify(record)}\n`);
-        const sanitized = await reloaded.codexRead({ ...source("read-tampered-worktree"), childId });
-        assert.equal(sanitized.ok, true, sanitized.error);
-        assert.equal(sanitized.json.child.path, clonePath, "a warm reader keeps its verified journal state");
+        // Lock-free reads verify the projection every time and never warm the
+        // journal cache, so a host that read this child before still refuses it.
+        const altered = await reloaded.codexRead({ ...source("read-tampered-worktree"), childId });
+        assert.equal(altered.ok, false, "an earlier reader refuses the altered durable projection");
+        assert.equal(altered.json?.child, undefined, "a refused read returns no altered child details");
         const tampered = createAcpChildTaskHost({ rootDir: fixture.rootDir, storeFactory: createChildTaskStore });
         const refused = await tampered.read({ conversationId: "owner-thread", childId });
         assert.equal(refused.ok, false, "a cold reader refuses the altered durable projection");
@@ -2219,9 +2408,18 @@ test('automatic model refresh cooldown is scoped to each project', async () => {
     const picker = acpTurnPickerFactory(), first = new Element('div'), second = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: 'project-a', projectRoot: '/project-a', submitKey: () => {} }).ref(first);
     await settlePicker();
+    assert.deepEqual(calls, [], 'unselected agents are not discovered automatically');
+    const select = async mount => {
+      const box = findNode(mount, node => node.tagName === 'input' && node.value === 'pi');
+      box.checked = true; box.fire('change'); await settlePicker();
+    };
+    await select(first);
     picker.Entry({ jsx: (_, props) => props, taskId: 'project-b', projectRoot: '/project-b', submitKey: () => {} }).ref(second);
     await settlePicker();
-    assert.deepEqual(calls, [['/project-a', 'pi'], ['/project-b', 'pi']]);
+    await select(second);
+    assert.deepEqual(calls, [['/project-a', 'pi'], ['/project-b', 'pi']], 'one project does not cool down another');
+    document.dispatchEvent({ type: 'codex-acp-inventory-change' }); await settlePicker();
+    assert.equal(calls.length, 2, 'a recent attempt is not repeated automatically');
   } finally {
     if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument;
     if (previousBridge === undefined) delete globalThis.__codexLinuxAcpTaskUiBridge; else globalThis.__codexLinuxAcpTaskUiBridge = previousBridge;
@@ -2428,19 +2626,19 @@ test("ACP council names each agent and the missing model or reasoning effort", a
       const checkbox = findNode(mount, node => node.attributes?.["data-acp-focus"] === agent.kind + ":select-agent");
       checkbox.checked = true; checkbox.fire("change");
     }
-    let summary = findNode(mount, node => node.tagName === "summary");
-    assert.match(summary.textContent, /Antigravity CLI: Choose a model and reasoning effort/);
-    assert.match(summary.textContent, /MiniMax Code: Choose a model and reasoning effort/);
+    // The summary flags several concerns together; the notices name each one.
+    const notices = () => findNode(mount, node => node.attributes?.["data-acp-council-notices"] !== undefined).textContent;
+    assert.match(findNode(mount, node => node.tagName === "summary").textContent, /Needs attention/);
+    assert.match(notices(), /Antigravity CLI: Choose a model and reasoning effort/);
+    assert.match(notices(), /MiniMax Code: Choose a model and reasoning effort/);
     const model = findNode(mount, node => node.attributes?.["data-acp-focus"] === "agy:model");
     model.value = "agy-model"; model.fire("change");
-    summary = findNode(mount, node => node.tagName === "summary");
-    assert.match(summary.textContent, /Antigravity CLI: Choose a reasoning effort/);
-    assert.match(summary.textContent, /MiniMax Code: Choose a model and reasoning effort/);
+    assert.match(notices(), /Antigravity CLI: Choose a reasoning effort/);
+    assert.match(notices(), /MiniMax Code: Choose a model and reasoning effort/);
     const effort = findNode(mount, node => node.attributes?.["data-acp-focus"] === "agy:effort");
     effort.value = "high"; effort.fire("change");
-    summary = findNode(mount, node => node.tagName === "summary");
-    assert.doesNotMatch(summary.textContent, /Antigravity CLI: Choose/);
-    assert.match(summary.textContent, /MiniMax Code: Choose a model and reasoning effort/);
+    assert.doesNotMatch(notices(), /Antigravity CLI: Choose/);
+    assert.match(notices(), /MiniMax Code: Choose a model and reasoning effort/);
   } finally {
     if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument;
     if (previousBridge === undefined) delete globalThis.__codexLinuxAcpTaskUiBridge; else globalThis.__codexLinuxAcpTaskUiBridge = previousBridge;
@@ -2591,7 +2789,7 @@ test("Load project council is reusable, resets manual overrides, and fails atomi
     await settlePicker();
     assert.equal(picker.getSelection("task-project-council", "claude-code"), null);
     assert.equal(picker.getSelection("task-project-council", "pi")?.modelId, "xai/grok-4.7");
-    assert.match(findNode(mount, n => n.tagName === "summary").textContent, /skipped 1/);
+    assert.match(findNode(mount, n => n.attributes?.["data-acp-council-notices"] !== undefined).textContent, /skipped 1/);
     assert.match(findNode(mount, n => n.attributes?.["data-acp-council-warnings"] !== undefined).textContent, /claude-code.*retired-model.*low/);
     includeValidPi = false;
     stale = false;
@@ -2786,6 +2984,7 @@ test("ACP picker rebinds still-offered choices to refreshed host admission", asy
     assert.match(effortField.textContent, /^Reasoning effort/);
     effort.value = "high";
     effort.fire("change");
+    chooseSandboxed(mount, agent.kind);
     assert.equal(picker.getSelection("task-1", agent.kind)?.modelId, "opus");
     host.eligibleAgents = [];
     agent.eligible = false;
@@ -2813,14 +3012,13 @@ test("ACP picker rebinds still-offered choices to refreshed host admission", asy
     assert.match(mount.textContent, /grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
     assert.match(mount.textContent, /\[data-acp-field\] select\{box-sizing:border-box;width:100%;min-width:0;height:36px\}/);
     assert.match(mount.textContent, /@container \(max-width:520px\)/);
-    assert.match(mount.textContent, /\[data-acp-presets\]\{position:relative;display:grid;grid-template-columns:repeat\(3,minmax\(0,1fr\)\);align-items:stretch;gap:8px;margin:0 2px 12px;padding:0 0 12px;border-bottom:1px solid var\(--acp-border\)\}/);
-    assert.match(mount.textContent, /\[data-acp-presets\] \[data-acp-preset-action\]\{[^}]*display:inline-flex;align-items:center;justify-content:center;width:100%;height:100%;box-sizing:border-box/);
-    assert.match(mount.textContent, /\[data-acp-task-council-actions\]\{[^}]*grid-column:1\/-1;display:grid;grid-template-columns:repeat\(3,minmax\(0,1fr\)\)/);
-    assert.match(mount.textContent, /\[data-acp-next-role-list\]\{[^}]*display:grid;grid-template-columns:repeat\(3,minmax\(0,1fr\)\);gap:7px 8px;margin:5px 0 9px/);
-    assert.match(mount.textContent, /\[data-acp-next-role-list\] label\{[^}]*display:flex;align-items:center;gap:7px;min-height:36px/);
-    assert.match(mount.textContent, /@container \(max-width:620px\)[^}]*\[data-acp-presets\]/);
-    assert.match(mount.textContent, /@container \(max-width:360px\)[^}]*\[data-acp-presets\]/);
-    assert.match(mount.textContent, /@container \(max-width:340px\)[^}]*\[data-acp-next-role-list\]/);
+    assert.match(mount.textContent, /\[data-acp-presets\]\{position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 2px 12px;padding:0 0 12px;border-bottom:1px solid var\(--acp-border\);min-width:0\}/);
+    assert.match(mount.textContent, /\[data-acp-presets\] \[data-acp-preset-action\]\{width:auto;height:auto;box-sizing:border-box\}/);
+    assert.match(mount.textContent, /\[data-acp-task-council-actions\]\{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:8px/);
+    assert.match(mount.textContent, /\[data-acp-next-role-list\]\{display:grid;grid-template-columns:repeat\(auto-fit,minmax\(8\.75rem,1fr\)\);gap:8px;margin:5px 0 9px/);
+    assert.match(mount.textContent, /\[data-acp-next-role-list\] label\{[^}]*min-height:40px;display:flex;align-items:center;gap:5px 7px/);
+    // The preset row wraps, so it needs no column rule per container width.
+    assert.match(mount.textContent, /@container\(max-width:460px\)\{[^}]*\[data-acp-next-role-list\]\{gap:6px;padding:7px\}/);
     assert.match(mount.textContent, /\[data-acp-preset-action=clear-unavailable\]\{display:block;width:calc\(100% - 4px\)/);
     assert.match(mount.textContent, /\[data-acp-saved-config\] select:disabled\{cursor:not-allowed/);
   } finally {
@@ -2875,6 +3073,7 @@ test("ACP picker retains choices after Send but resets the draft on explicit res
     const effort = findNode(mount, (node) => node.attributes?.["aria-label"] === "Pi reasoning effort");
     effort.value = "xhigh";
     effort.fire("change");
+    chooseSandboxed(mount, "pi");
     const favourite = findNode(mount, (node) => node.tagName === "button" &&
       node.textContent === "Save current council as favourite");
     assert.equal(favourite?.disabled, false);
@@ -3199,6 +3398,7 @@ test("a host grant refusal preserves the draft and lets Refresh council reveal c
     const effort = findNode(mount, (node) => node.attributes?.["aria-label"] === "Claude Code reasoning effort");
     effort.value = "high";
     effort.fire("change");
+    chooseSandboxed(mount, agent.kind);
     assert.match(findNode(mount, n => n.tagName === "summary").textContent, /Ready for next Send/);
     const send = picker.wrap(async () => { submissions++; }, "task-stale-admission");
     await assert.rejects(send(), /runtime auth proof changed/);
@@ -3678,7 +3878,7 @@ test("a hung model refresh times out, keeps the saved choice, and ignores the la
   refresh().fire("click");
   await settlePicker();
   const summary = () => findNode(fixture.mount, (node) => node.tagName === "summary");
-  const note = () => findNode(fixture.mount, (node) => node.tagName === "small" &&
+  const note = () => findNode(fixture.mount, (node) => node.attributes?.["data-acp-council-note"] !== undefined &&
     node.attributes?.["data-acp-severity"] === "warning" && /timed out/.test(node.textContent));
   assert.match(summary().textContent, /Loading models/);
   await fixture.advance(89 * 1000);
@@ -3854,9 +4054,12 @@ test("OpenCode rechecks one stale exact choice before refusing Send", async () =
     fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
     return { refreshed: true };
   };
+  const rechecks = [];
+  fixture.bridge.retryAgent = async ({ kind, forSend }) => { rechecks.push([kind, forSend]); return { refreshed: true }; };
   let submitted = 0;
   await fixture.picker.wrap(async () => { submitted++; return { threadId: "timed-council", turnId: "recovered" }; }, "timed-council")();
   assert.equal(fixture.bridge.discoveryCalls, 1);
+  assert.ok(rechecks.every(([kind, forSend]) => kind === "opencode" && forSend === true));
   assert.equal(submitted, 1);
   assert.equal(fixture.picker.getSelection("timed-council", "opencode")?.modelId, exact.id);
   fixture.detach();
@@ -3873,6 +4076,7 @@ test("OpenCode rechecks a stale additional choice without substituting it", asyn
   provider.value = "openrouter"; provider.fire("change");
   const model = findNode(fixture.mount, n => n.attributes?.["aria-label"] === "OpenCode choice 2 model");
   model.value = "openrouter/second"; model.fire("change");
+  chooseSandboxed(fixture.mount, "opencode");
   const exact = fixture.agent.modelOptions.slice();
   fixture.agent.modelOptions = [exact[0]];
   fixture.bridge.refreshAgentModels = async function () {
@@ -4253,7 +4457,7 @@ test("a plain follow-up supersedes a needed inventory wait without preparing the
   fixture.setNow(fixture.now() + 5 * 60 * 60 * 1000 + 1);
   let release, submissions = 0;
   const preparations = [];
-  fixture.bridge.refreshEligibleAgents = async () => new Promise(resolve => { release = resolve; });
+  fixture.bridge.retryAgent = () => new Promise(resolve => { release = () => resolve({ refreshed: false }); });
   fixture.bridge.prepareGrant = async params => {
     preparations.push(Array.from(params.agentKinds));
     return { prepared: true, intentId: 'empty-intent' };
@@ -4262,7 +4466,7 @@ test("a plain follow-up supersedes a needed inventory wait without preparing the
   const first = send();
   try {
     await settlePicker();
-    assert.equal(typeof release, 'function', 'the unavailable selection needs a fresh inventory');
+    assert.equal(typeof release, 'function', 'the unavailable selection needs a fresh host check');
     findNode(fixture.mount, node => node.tagName === 'button' && node.textContent === 'Reset all').fire('click');
     await send();
     assert.equal(submissions, 1);
@@ -4467,6 +4671,7 @@ test("ACP picker offers available OpenCode models and disables CLI-only entries"
     const effort = findNode(mount, (node) => node.attributes?.["aria-label"] === "OpenCode reasoning effort");
     effort.value = "high";
     effort.fire("change");
+    chooseSandboxed(mount, "opencode");
     assert.equal(picker.getSelection("task-model-status", "opencode")?.modelId, "openrouter/new");
     assert.match(findNode(mount, n => n.tagName === "summary").textContent, /Ready for next Send/);
   } finally {
@@ -4679,7 +4884,7 @@ test("AGY row reports the owner terminal Connect phase without a hidden OAuth ac
     assert.doesNotMatch(status?.textContent, /agy-owner-connect\.mjs|agy-connect/);
     const authHelp = findNode(mount, (node) => node.attributes?.["data-acp-agy-auth-help"] === "");
     assert.ok(authHelp);
-    assert.match(authHelp.textContent, /Auth help.*agy-owner-connect\.mjs.*How it works/);
+    assert.match(authHelp.textContent, /Auth help.*agy-connect.*How it works.*agy-owner-connect\.mjs/);
     const terms = findNode(authHelp, (node) => node.attributes?.href === "https://antigravity.google/terms/");
     assert.equal(terms?.attributes?.rel, "noopener noreferrer");
     assert.match(mount.textContent, /ACP server 1\.4\.6.*Terminal AGY 1\.5\.6 \(separate\)/);
@@ -5324,6 +5529,10 @@ test("the owner panel scopes project context to new read-only and current-checko
     read: () => ({ child: oldChild }),
     send: payload => { sent.push(payload); return { childId: "ct_fixture", status: "running" }; },
   };
+  const savedStorage = globalThis.localStorage, panelStorage = new Map();
+  // Start fails closed when previous start attempts cannot be read.
+  globalThis.localStorage = { getItem: key => panelStorage.get(key) ?? null,
+    setItem: (key, value) => { panelStorage.set(key, String(value)); }, removeItem: key => { panelStorage.delete(key); } };
   globalThis.document = document;
   globalThis.__codexLinuxAcpTaskUiBridge = bridge;
   globalThis.__codexLinuxAcpTurnPicker = {
@@ -5357,6 +5566,7 @@ test("the owner panel scopes project context to new read-only and current-checko
       send.fire("click");
       assert.equal(sent.at(-1).projectRoot, mode === "isolated-worktree" ? null : "/work/project", mode);
       if (mode !== "read-only") assert.equal(sent.at(-1).sourceCheckout, "/work/project", mode);
+      await settlePicker(); // the receipt releases this conversation's start guard
       ui.closePanel();
     }
     oldChild = { childId: "ct_old", parentTaskId: "project-scoping", agentKind: "test-agent",
@@ -5372,6 +5582,7 @@ test("the owner panel scopes project context to new read-only and current-checko
     assert.equal(sent.at(-1).childId, "ct_old");
     assert.equal(sent.at(-1).projectRoot, null, "legacy follow-ups retain their original binding");
   } finally {
+    if (savedStorage === undefined) delete globalThis.localStorage; else globalThis.localStorage = savedStorage;
     ui.closePanel();
     [globalThis.document, globalThis.__codexLinuxAcpTaskUiBridge, globalThis.__codexLinuxAcpTurnPicker] = saved;
   }
@@ -5409,6 +5620,10 @@ test("direct-message send errors are red and a later success clears the error st
         : { childId: "ct_fixture" };
     },
   };
+  const savedStorage = globalThis.localStorage, panelStorage = new Map();
+  // Start fails closed when previous start attempts cannot be read.
+  globalThis.localStorage = { getItem: key => panelStorage.get(key) ?? null,
+    setItem: (key, value) => { panelStorage.set(key, String(value)); }, removeItem: key => { panelStorage.delete(key); } };
   globalThis.document = document;
   globalThis.__codexLinuxAcpTaskUiBridge = bridge;
   globalThis.__codexLinuxAcpTurnPicker = {
@@ -5440,6 +5655,7 @@ test("direct-message send errors are red and a later success clears the error st
     assert.equal(outcome.attributes["data-acp-severity"], "neutral");
     assert.match(outcome.textContent, /Child task created: ct_fixture/);
   } finally {
+    if (savedStorage === undefined) delete globalThis.localStorage; else globalThis.localStorage = savedStorage;
     ui.closePanel();
     [globalThis.document, globalThis.__codexLinuxAcpTaskUiBridge,
       globalThis.__codexLinuxAcpTurnPicker] = saved;
@@ -5533,6 +5749,7 @@ test("descriptors target Home and local-conversation assets", () => {
     ["linux-acp-client-plugin-gate", "main-bundle"],
     ["acp-home-new-task-entry", "webview-asset"],
     ["acp-task-composer-turn-picker", "extracted-app:post-webview"],
+    ["acp-new-chat-draft", "webview-asset"],
     ["acp-thread-menu-refresh-opt-in", "webview-asset"],
     ["acp-thread-menu-refresh-keeps-items", "webview-asset"],
     ["acp-thread-menu-copy-hover", "webview-asset"],
@@ -5545,6 +5762,7 @@ test("descriptors target Home and local-conversation assets", () => {
     ["acp-task-native-tool-context", "extracted-app:post-webview"],
     ["acp-task-core-origin", "extracted-app:post-webview"],
     ["acp-task-mcp-origin", "extracted-app:post-webview"],
+    ["acp-task-appwide-general-settings", "extracted-app:post-webview"],
     ["acp-task-workbench-tabs", "extracted-app:post-webview"],
   ]);
   const gate = descriptors.find(({ id }) => id === "linux-acp-client-plugin-gate");
@@ -5580,7 +5798,10 @@ test("descriptors target Home and local-conversation assets", () => {
 test("native ACP send schema permits one-click start and child-bound follow-up without repeating the grant", () => {
   const source = toolRuntimeSource({ requestAsset: "request.js",
     requestExportName: "post", routes: ROUTES });
-  assert.match(source, /required:\["message"\]/);
+  // A prompt-free reopen needs no message, so the runtime enforces it.
+  const send = source.slice(source.indexOf('name:"acp_send_child_task"'), source.indexOf('name:"acp_cancel_child_task"'));
+  assert.match(send, /required:\[\]/);
+  assert.match(source, /A non-empty message of at most 32,768 characters is required, unless reopening a session without a prompt or using recovery_first/);
   assert.doesNotMatch(source, /required:\["agent_kind","message"\]/);
   // The host derives the granted agent for a start, so the renderer-side tool
   // runtime no longer demands agent_kind when creating a new child.
@@ -6013,12 +6234,12 @@ test("ACP call row persists beside the task list without a latest-turn footer", 
   assert.equal(acpTaskInlineFactory.toString().includes("Copy ACP session ID"), false);
   assert.ok(patched.includes('node("details")'));
   assert.ok(patched.includes('node("summary", "ACP activity · loading…")'));
-  assert.ok(patched.includes('expandedTasks.get(taskId) === true'));
+  assert.ok(patched.includes('expandedTasks.get(preferenceKey) === true'));
   assert.ok(patched.includes('Show only ACP sessions for the current turn'));
   assert.ok(acpTaskInlineFactory.toString().includes("Start linked replacement child"));
   assert.ok(acpTaskInlineFactory.toString().includes("reopenedFromChildId"));
   assert.ok(acpTaskInlineFactory.toString().includes("Unlabelled ACP session"));
-  assert.ok(acpTaskInlineFactory.toString().includes("{ agentKind: item.agentKind, label: item.label || null }"));
+  assert.match(acpTaskInlineFactory.toString(), /identities\.set\(item\.childId, \{\s*agentKind: item\.agentKind,\s*label: item\.label \|\| null,/);
   assert.ok(patched.includes('originTurnId === turnId'));
   assert.ok(patched.includes('turnIds.includes(turnId)'));
   assert.ok(patched.includes('codex-acp-turn-change'));
@@ -6152,7 +6373,7 @@ test("ACP activity refresh keeps an open session and its message scroll position
     children[0].totalMessages = 2;
     messages.push({ messageId: 'next', actor: 'agent', text: 'New response', createdAt: '2026-11-06T12:00:00Z' });
     events['codex-acp-child-change']({ detail: { taskId: 'scroll-task' } });
-    await flush(); await flush(); await flush();
+    await activityRefresh();
     assert.deepEqual(cards(), ['one', 'two'], 'automatic activity updates do not move an open card');
     assert.equal(findNode(card, n => n._acpMessageId === 'reply'), reply, 'unchanged message DOM is retained');
     assert.equal(reply._acpMessageBody.scrollTop, 73);
@@ -6160,7 +6381,7 @@ test("ACP activity refresh keeps an open session and its message scroll position
     messages[0] = { ...messages[0], text: 'An updated long response' };
     children[0].historyHead = { seq: 1 };
     events['codex-acp-child-change']({ detail: { taskId: 'scroll-task' } });
-    await flush(); await flush(); await flush();
+    await activityRefresh();
     const updatedReply = findNode(card, n => n._acpMessageId === 'reply');
     assert.notEqual(updatedReply, reply);
     assert.equal(updatedReply._acpMessageBody.scrollTop, 73, 'a changed message preserves its inner scroll');
@@ -6216,7 +6437,7 @@ test("ACP activity separates current-turn team, live work, roles, timestamps and
     usageUsd: 1, usageSource: 'provider-reported' }));
   children.push({ ...children[1], childId: 'label-only', label: '[planner] Legacy label', originTurnId: 'current', council: null, messageTiming: null });
   children.push({ ...children[1], childId: 'cancelling', status: 'cancelling', activityState: 'cancelling', council: null });
-  children.push({ ...children[1], childId: 'unknown', activityState: 'unknown', council: null });
+  children.push({ ...children[1], childId: 'unknown', activityState: 'unknown', progress: null, council: null });
   children[5].progress.observedAt = '2026-10-15T07:59:00Z';
   children[0].messageTiming = { ...children[0].messageTiming, lastMessageActor: 'codex' };
   let rejectList = false, settleSend, sends = 0;
@@ -6320,7 +6541,7 @@ test("ACP activity separates current-turn team, live work, roles, timestamps and
     toggle('Show only sessions created in the ACP panel', false);
     failures.fire('click');
     const closed = findNode(root, n => n.tagName === 'button' && /closed \/ unavailable/.test(n.textContent));
-    closed.fire('click');
+    assert.equal(closed.getAttribute('aria-pressed'), 'true', 'choosing a chat turn already shows its closed sessions');
     assert.deepEqual(cards().slice().sort(), ['cancelled-critic', 'critic', 'panel-critic'], 'role filtering also intersects closed visibility');
     toggle('Show role-assigned sessions for the current turn', true);
     toggle('Include Investigator sessions', false);
@@ -6386,24 +6607,24 @@ test("ACP activity loads saved history while off and refreshes across opt-in", a
     const summary = findNode(root, n => n.tagName === "summary");
     assert.ok(summary, "summary element exists");
     assert.equal(findNode(summary, n => n.getAttribute?.("data-acp-summary-kind") === "title")?.textContent, "ACP activity");
-    assert.match(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "filters")?.textContent || "", /loading/);
-    assert.match(summary.getAttribute("aria-label") || "", /ACP activity,\s*loading/);
+    assert.equal(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "counts")?.textContent || "", "ACP off", "no session count is claimed before the first list");
+    assert.equal(summary.getAttribute("aria-label"), "ACP activity, ACP off");
+    assert.match(root.textContent, /Loading sessions/);
     assert.doesNotMatch(root.textContent, /no child calls/);
     assert.match(root.textContent, /Open \(—\)/);
     assert.equal(lists, 1);
     release({ children, storedOnly: true }); await flush(); await flush();
     assert.match(root.textContent, /142 sessions/);
-    assert.match(summary.getAttribute("aria-label") || "", /saved sessions,\s*ACP off/);
-    assert.match(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "filters")?.textContent || "", /saved sessions/);
-    assert.match(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "filters")?.textContent || "", /ACP off/);
+    assert.equal(summary.getAttribute("aria-label"), "ACP activity, ACP off, 142 closed");
+    assert.equal(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "counts")?.textContent || "", "ACP off142 closed");
     assert.match(root.textContent, /Saved · ACP off/);
     assert.match(root.textContent, /Idle now \(—\)/);
     const savedCard = findNode(root, n => n.getAttribute?.('data-acp-session-card') === 'child-0');
+    savedCard.open = true; savedCard.fire('toggle'); await flush(); await flush();
     const savedActivity = findNode(savedCard, n => n.getAttribute?.('data-acp-session-field') === 'Activity');
     assert.equal(savedActivity.children[1].textContent, 'Saved · ACP off');
     assert.match(savedActivity.children[1].title, /Enable ACP to check live activity/);
     assert.equal(savedActivity.children[1].getAttribute('data-acp-timing-state'), 'saved');
-    savedCard.open = true; savedCard.fire('toggle'); await flush(); await flush();
     assert.match(savedCard.textContent, /Saved answer/);
     assert.match(savedCard.textContent, /Saved conversation · live status unavailable/);
     assert.equal(findNode(savedCard, n => n.tagName === 'button' && n.textContent === 'Resume session').disabled, true);
@@ -6418,20 +6639,19 @@ test("ACP activity loads saved history while off and refreshes across opt-in", a
     assert.equal(findNode(root, n => n.tagName === 'button' && n.textContent === 'Resume selected').disabled, true);
     enabled = true; events["codex-acp-inventory-change"](); await flush();
     assert.equal(lists, 2);
-    assert.doesNotMatch(root.textContent, /saved sessions · ACP off/);
+    assert.doesNotMatch(root.textContent, /Saved · ACP off/);
+    assert.equal(summary.getAttribute("aria-label"), "ACP activity, 142 closed");
     enabled = false; events["codex-acp-inventory-change"](); await flush();
-    assert.match(summary.getAttribute("aria-label") || "", /saved sessions,\s*ACP off/);
-    assert.match(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "filters")?.textContent || "", /saved sessions/);
-    assert.match(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "filters")?.textContent || "", /ACP off/);
+    assert.equal(summary.getAttribute("aria-label"), "ACP activity, ACP off, 142 closed");
+    assert.equal(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "counts")?.textContent || "", "ACP off142 closed");
     assert.equal(lists, 3);
     holdNext = true; enabled = true; events["codex-acp-inventory-change"](); await flush();
     enabled = false; events["codex-acp-inventory-change"]();
     releaseHeld({ children: [], storedOnly: false }); await flush(); await flush();
     assert.equal(lists, 5, "a toggle during a list schedules a fresh read after the stale one settles");
     assert.match(root.textContent, /142 sessions/);
-    assert.match(summary.getAttribute("aria-label") || "", /saved sessions,\s*ACP off/);
-    assert.match(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "filters")?.textContent || "", /saved sessions/);
-    assert.match(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "filters")?.textContent || "", /ACP off/);
+    assert.equal(summary.getAttribute("aria-label"), "ACP activity, ACP off, 142 closed");
+    assert.equal(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "counts")?.textContent || "", "ACP off142 closed");
   } finally {
     root.isConnected = false; entry.ref(null); await flush();
     [globalThis.document, globalThis.__codexLinuxAcpTaskUiBridge,
@@ -6458,9 +6678,9 @@ test("an open saved session refreshes its binding when ACP is enabled even when 
   const liveList = new Promise(resolve => { releaseList = resolve; });
   globalThis.__codexLinuxAcpTaskUiBridge = { get acpEnabled() { return enabled; },
     list: () => enabled ? liveList : Promise.resolve({ children: [{ ...child, resumeUnavailable: true }], storedOnly: true }),
-    read: async () => ({ child: { ...child, ...(enabled ? { binding: { sessionId: 'fixture-session' } } : {}),
+    read: async ({ historyView }) => ({ child: { ...child, ...(enabled ? { binding: { sessionId: 'fixture-session' } } : {}),
       messages: [{ messageId: 'reply', actor: 'agent', text: 'Saved response' }] }, storedOnly: !enabled,
-      ...(enabled ? (liveReads++, {}) : {}) }),
+      ...(enabled && !historyView ? (liveReads++, {}) : {}) }),
     send: async () => ({}) };
   const root = new Element('div'); root.style = {};
   const entry = acpTaskInlineFactory().Entry({ conversationId: 'transition-task', entries: [], jsx: (_tag, props) => props });
@@ -6471,11 +6691,12 @@ test("an open saved session refreshes its binding when ACP is enabled even when 
     card.open = true; card.fire('toggle'); await flush(); await flush();
     assert.match(card.textContent, /Saved conversation · live status unavailable/);
     enabled = true; events['codex-acp-inventory-change'](); await flush(); await flush();
-    assert.equal(liveReads, 1, 'opening ACP requests this exact session without waiting for the full list');
+    assert.equal(liveReads, 0, 'the exact read waits until the live list confirms the session');
     assert.doesNotMatch(card.textContent, /enable ACP to check live activity|live status unavailable while ACP is off/i);
     const resume = findNode(card, node => node.tagName === 'button' && node.textContent === 'Resume session');
     assert.equal(resume.disabled, true, 'a saved-only list cannot authorize resume');
-    releaseList({ children: [{ ...child }], storedOnly: false }); await flush(); await flush();
+    releaseList({ children: [{ ...child }], storedOnly: false }); for (let i = 0; i < 6; i++) await flush();
+    assert.equal(liveReads, 1, 'the confirmed list triggers one exact read');
     assert.equal(resume.disabled, false, 'the refreshed live binding and list enable resume');
     assert.match(card.textContent, /Conversation up to date/);
     assert.doesNotMatch(card.textContent, /No stored ACP session binding/);
@@ -6504,7 +6725,7 @@ test("a detail read from an earlier ACP enablement cannot overwrite a later one"
   const oldRead = new Promise(resolve => { releaseOld = resolve; });
   globalThis.__codexLinuxAcpTaskUiBridge = { get acpEnabled() { return enabled; },
     list: async () => ({ children: [child], storedOnly: !enabled }),
-    read: () => ++reads === 1 ? oldRead : Promise.resolve({ child: { ...child,
+    read: ({ historyView }) => !historyView && ++reads === 1 ? oldRead : Promise.resolve({ child: { ...child,
       binding: { sessionId: 'current-fixture' }, messages: [{ messageId: 'current', actor: 'agent', text: 'Current answer' }] }, storedOnly: false }),
     send: async () => ({}) };
   const root = new Element('div'); root.style = {};
@@ -6545,7 +6766,7 @@ test("an open session refreshes resume availability when its agent becomes ready
   const events = {};
   document.addEventListener = (name, fn) => { events[name] = fn; };
   document.removeEventListener = name => { delete events[name]; };
-  document.visibilityState = 'hidden'; globalThis.document = document;
+  document.visibilityState = 'visible'; globalThis.document = document;
   const child = { childId: 'prior', parentTaskId: 'readiness-task', agentKind: 'deepseek',
     targetMode: 'read-only', status: 'cancelled', modelId: 'fixture-model', effortId: 'max' };
   let enabled = false, ready = false, lists = 0;
@@ -6565,10 +6786,10 @@ test("an open session refreshes resume availability when its agent becomes ready
     const resume = findNode(card, node => node.tagName === 'button' && node.textContent === 'Resume session');
     assert.equal(resume.disabled, true);
     const beforeReady = lists;
-    ready = true; events['codex-acp-inventory-change'](); await flush(); await flush();
+    ready = true; events['codex-acp-inventory-change'](); await activityRefresh();
     assert.equal(lists, beforeReady + 1, 'an agent readiness change refreshes the live session snapshot');
     assert.equal(resume.disabled, false);
-    events['codex-acp-inventory-change'](); await flush();
+    events['codex-acp-inventory-change'](); await activityRefresh();
     assert.equal(lists, beforeReady + 1, 'unchanged inventory does not cause another list');
   } finally {
     root.isConnected = false; entry.ref(null); await flush();
@@ -6672,13 +6893,13 @@ test("ACP activity open, idle and waiting filters compose and preserve task-loca
   const cost = () => findNode(root, n => n.getAttribute?.("data-acp-info-field") === "Known cost").children[1].textContent;
   try {
     await render();
-    assert.equal(cards().length, 9);
+    assert.equal(cards().length, 8, "a retained failed turn is not an open session");
     assert.match(statusFilter("open").textContent, /Open \(8\)/);
     assert.match(statusFilter("idle").textContent, /Idle now \(2\)/);
     assert.match(statusFilter("waiting").textContent, /Waiting for follow-up \(4\)/);
     assert.equal(filterSummary().getAttribute("role"), "status");
     assert.equal(filterSummary().getAttribute("aria-live"), "polite");
-    assert.match(filterSummary().textContent, /Showing 9 of 13 sessions · Status Open, recovering, and retained failed sessions · Turns All retained · Roles All · Sort Active first/);
+    assert.match(filterSummary().textContent, /Showing 8 of 13 sessions · Status Open and recovering sessions · Turns All retained · Roles All · Sort Active first/);
     // The strip is a read-only summary: explicit label/value pairs, no control
     // affordances, and no dependence on color to tell the fields apart.
     const summaryItems = () => {
@@ -6693,12 +6914,14 @@ test("ACP activity open, idle and waiting filters compose and preserve task-loca
     assert.deepEqual(["status", "turn", "roles", "sort"].map(summaryLabel),
       ["Status", "Turns", "Roles", "Sort"], "primary scopes expose their explicit labels");
     assert.deepEqual(["status", "turn", "roles", "sort"].map(summaryValue),
-      ["Open, recovering, and retained failed sessions", "All retained", "All", "Active first"]);
+      ["Open and recovering sessions", "All retained", "All", "Active first"]);
     assert.equal(findNode(filterSummary(), n => n.getAttribute?.("data-acp-filter-summary-count") != null)?.textContent,
-      "Showing 9 of 13 sessions", "the count stays a distinct first item");
+      "Showing 8 of 13 sessions", "the count stays a distinct first item");
     const summaryCss = findNode(root, n => n.tagName === "style").textContent;
-    assert.match(summaryCss, /\[data-acp-filter-summary\] \[data-acp-filter-summary-item\]\{[^}]*border:0;[^}]*background:transparent/,
-      "summary items do not keep toggle/chip surfaces");
+    assert.match(summaryCss, /\[data-acp-filter-summary\] \[data-acp-filter-summary-item\]\{[^}]*border:1px solid[^}]*border-radius:6px/,
+      "each summary field is framed on its own");
+    assert.doesNotMatch(summaryCss, /\[data-acp-filter-summary-item\](?:\[[^\]]*\])*\{[^}]*cursor:pointer/,
+      "a framed summary field does not look clickable");
     assert.match(summaryCss, /\[data-acp-filter-summary\] \[data-acp-filter-summary-label\]\{[^}]*font-weight:650/,
       "the neutral field label carries the emphasis instead of a color");
     assert.match(summaryCss, /\[data-acp-filter-summary-items\]\{[^}]*flex-wrap:wrap/,
@@ -6839,6 +7062,7 @@ test("ACP activity shows sessions used in the actual previous turn after restart
   const current = "Show only ACP sessions for the current turn";
   try {
     await render([turn("current")]);
+    assert.ok(!cards().includes("last-closed"), "closed sessions are hidden by default");
     assert.equal(control(last).disabled, false, "an idle chat can select its latest completed turn after restart");
     change(last, true);
     assert.deepEqual(cards(), ["this-turn"], "last turn is the latest completed turn when none is active");
@@ -6850,7 +7074,6 @@ test("ACP activity shows sessions used in the actual previous turn after restart
     const entries = [turn("older"), turn("previous"), turn("current", "inProgress"), turn("current", "inProgress")];
     await render(entries);
     assert.equal(control(last).disabled, false);
-    assert.ok(!cards().includes("last-closed"), "closed sessions are hidden by default");
     change(last, true);
     assert.deepEqual(cards(), ["last-closed", "last-reused"], "previous-turn scope includes unavailable and reused sessions");
     assert.match(root.textContent, /Previous chat turn/);
@@ -6937,7 +7160,9 @@ test("ACP activity finds the most recent earlier turn with recorded sessions", a
     const entries = [turn("old"), turn("recent"), turn("empty-one"), turn("empty-two"), turn("current", "inProgress")];
     await render(entries);
     assert.equal(control(recent).disabled, false);
-    assert.equal(filterState(control(recent)), true, "a new task defaults to the most recent ACP turn");
+    assert.equal(filterState(control(recent)), false, "a new task starts with every open session, not one turn");
+    assert.deepEqual(cards(), ["activity", "current", "older", "panel", "reused"]);
+    change(recent, true);
     assert.deepEqual(cards(), ["activity", "closed", "reused"], "skip empty turns, include reused and unavailable sessions");
     assert.match(root.textContent, /Earlier ACP turn \(3 turns back\)/);
     assert.equal(filterState(control(last)), false);
@@ -6950,15 +7175,18 @@ test("ACP activity finds the most recent earlier turn with recorded sessions", a
     for (const closeWorkbenchFirst of [true, false]) {
       const closeWorkbench = factory.mount(workbenchRoot, "recent-turn-task", entries, undefined, "workbench");
       setFilterState(workbenchControl(current), true);
+      assert.equal(filterState(control(current)), true, "both views of a chat share its turn scopes");
       change(last, true);
       if (closeWorkbenchFirst) closeWorkbench();
       await closeInline();
       if (!closeWorkbenchFirst) closeWorkbench();
       await render(entries);
-      assert.equal(filterState(control(last)), true, "closing either activity view preserves the inline choice");
-      assert.equal(filterState(control(current)), false);
+      assert.equal(filterState(control(last)), true, "closing either activity view preserves the shared choice");
+      assert.equal(filterState(control(current)), true);
+      change(current, false); change(last, false);
     }
-    assert.equal(filterState(control(recent)), true, "the default earlier chat-turn scope survives the union loop");
+    assert.equal(filterState(control(recent)), true, "the earlier chat-turn scope survives the union loop");
+    change(last, true);
     assert.equal(filterState(control(last)), true, "the previous chat turn stays independently selected");
     change(current, true);
     assert.equal(filterState(control(last)), true, "current joins the previous turn instead of replacing it");
@@ -7144,10 +7372,10 @@ test("Resume sessions retains exact history, scopes candidates, and reports each
     const sessionDisplay = findNode(root, n => n.getAttribute && n.getAttribute("data-acp-activity-toolbar") !== null);
     const resumeExplanation = findNode(root, n => n.getAttribute && n.getAttribute("data-acp-resume-explanation") !== null);
     assert.equal(filterDetails.tagName.toLowerCase(), "details");
-    assert.equal(filterDetails.open, true);
-    assert.equal(sessionDisplay.parentNode.getAttribute("data-acp-sessions-section"), "");
+    assert.equal(filterDetails.open, false, "session filters start collapsed");
+    assert.equal(sessionDisplay.parentNode.getAttribute("data-acp-sessions-content"), "");
     assert.equal(resumeDetails.parentNode.getAttribute("data-acp-activity-body"), "");
-    assert.match(resumeExplanation.textContent, /own turn selection/);
+    assert.match(resumeExplanation.textContent, /main Sessions filters are separate/);
     resumeDetails.open = true; resumeDetails.fire("toggle"); await settle();
     assert.equal(previous.checked, true);
     assert.match(visit(node => node.getAttribute && node.getAttribute("data-acp-resume-details") !== null).textContent, /0 in Previous completed turn/,
@@ -7158,7 +7386,7 @@ test("Resume sessions retains exact history, scopes candidates, and reports each
     assert.equal(rowFor("current-muse"), null, "current-turn sessions are outside the resume scope");
     assert.deepEqual(resumeAgentGroups(), ["claude-code", "codex-acp", "muse", "pi"],
       "resume sessions are presented under their ACP agent types");
-    assert.ok(reads.includes("safe"), "opening the section checks the chosen turn without an extra click");
+    assert.deepEqual(reads, [], "opening the section and changing its turn check nothing");
     const identity = findNode(rowFor("safe"), node => node.getAttribute && node.getAttribute("data-acp-resume-identity") !== null);
     assert.equal(identity.children[0].textContent, "Safe session", "role prefixes are not repeated in the session title");
     assert.match(identity.children[1].textContent, /Workhorse · Muse/, "the role and agent have their own identity line");
@@ -7178,10 +7406,14 @@ test("Resume sessions retains exact history, scopes candidates, and reports each
     assert.equal(findNode(rowFor("scope-restart"), node => node.tagName === "input").disabled, false);
     assert.equal(findNode(rowFor("read-error"), node => node.tagName === "input").disabled, true);
     assert.ok(reads.includes("batch-good"), "exact reads load a closed candidate even when it is outside visible activity cards");
-    assert.match(visit(node => node.getAttribute && node.getAttribute("data-acp-resume-status") !== null &&
-      /^\d+ eligible/.test(node.textContent)).textContent, /^5 eligible/);
+    assert.deepEqual(["safe", "batch-good", "failure", "uncertain", "scope-restart", "held", "read-error"].filter(id =>
+      /Ready to request resume|Check previous process cleanup before/.test(rowFor(id).textContent)),
+    ["safe", "batch-good", "failure", "uncertain", "scope-restart"], "exactly five sessions are eligible");
+    assert.ok(visit(node => node.getAttribute && node.getAttribute("data-acp-resume-status") !== null &&
+      /^1 session could not be checked after a failed exact read/.test(node.textContent)),
+    "the section reports the failed exact read");
 
-    const view = findNode(rowFor("safe"), node => node.getAttribute?.("data-acp-resume-view") !== null);
+    const view = findNode(rowFor("safe"), node => node.getAttribute?.("data-acp-resume-view") != null);
     view.fire("click"); await settle();
     const safeCard = visit(node => node.getAttribute?.("data-acp-session-card") === "safe");
     assert.ok(safeCard, "View activity restores the settled session to the activity list");
@@ -7198,8 +7430,9 @@ test("Resume sessions retains exact history, scopes candidates, and reports each
     assert.equal(sends[0].message, "", "resume does not replay the previous prompt");
     assert.equal(sends[0].conversationId, "resume-restart-task");
     assert.equal(sends[0].agentKind, "muse");
-    assert.match(safeCard.querySelector("summary").textContent, /session open/,
+    assert.match(safeCard.querySelector("summary").textContent, /Waiting for follow-up/,
       "the current host status replaces the closed snapshot after resume");
+    assert.doesNotMatch(safeCard.querySelector("summary").textContent, /Closed|Failed|Completed|Cancelled/);
     assert.equal(findNode(safeCard, node => node.tagName === "button" && node.textContent === "Resume session").disabled,
       true, "a confirmed resume is no longer presented as eligible");
 
@@ -7269,10 +7502,16 @@ test("resume eligibility restarts for a new turn after an in-flight check", asyn
     mount([turn("old", "completed"), turn("current", "inProgress")]); await settle();
     const details = findNode(root, n => n.getAttribute && n.getAttribute("data-acp-resume-details") !== null);
     details.open = true; details.fire("toggle"); await settle();
+    const check = findNode(root, n => n.tagName === "button" && n.textContent === "Check eligibility");
+    assert.deepEqual(reads, [], "opening the section checks nothing");
+    check.fire("click"); await settle();
     assert.equal(typeof releaseOld, "function", "the previous turn is being checked");
     mount([turn("old", "completed"), turn("current", "completed"), turn("next", "inProgress")]); await settle();
     releaseOld(detail("old-session")); await settle();
-    assert.ok(reads.includes("new-session"), "the newly selected turn is checked after the old read finishes");
+    assert.ok(!reads.includes("new-session"), "changing turns checks nothing by itself");
+    assert.equal(check.disabled, false, "the obsolete check releases the control");
+    check.fire("click"); await settle();
+    assert.ok(reads.includes("new-session"), "the newly selected turn can be checked after the old read finishes");
     const all = findNode(root, n => n.tagName === "button" && /^Resume all/.test(n.textContent));
     assert.equal(all.disabled, false, "an obsolete check cannot leave the new turn permanently disabled");
   } finally {
@@ -7281,7 +7520,7 @@ test("resume eligibility restarts for a new turn after an in-flight check", asyn
   }
 });
 
-test("an expanded session remains visible when restart reconciliation closes it", async () => {
+test("an expanded session keeps its card when restart reconciliation closes it and closed sessions are shown", async () => {
   const keys = ["document", "__codexLinuxAcpTaskUiBridge", "__codexLinuxAcpTurnLifecycle", "setInterval", "clearInterval"];
   const saved = keys.map(key => globalThis[key]);
   const { document, Element } = fakePickerDocument(), create = document.createElement;
@@ -7313,12 +7552,18 @@ test("an expanded session remains visible when restart reconciliation closes it"
   const card = () => findNode(root, n => n.getAttribute?.("data-acp-session-card") === "stale-session");
   try {
     entry.ref(root); await settle();
+    // A closed session leaves the default view even while expanded. Showing
+    // closed sessions keeps the same card, so the reader does not lose it.
+    const earlier = findNode(root, n => n.getAttribute?.("aria-label") === "Show ACP sessions from the most recent earlier turn with activity");
+    setFilterState(earlier, true);
+    const closed = findNode(root, n => n.tagName === "button" && /closed \/ unavailable/.test(n.textContent));
+    assert.equal(closed.getAttribute("aria-pressed"), "true", "choosing an earlier turn shows its closed sessions");
     const opened = card(); assert.ok(opened);
     opened.open = true; opened.fire("toggle"); await settle();
     assert.equal(card(), opened, "the opened card stays visible after its status is reconciled");
     assert.match(opened.textContent, /Saved work/, "its conversation stays visible");
-    opened.open = false; opened.fire("toggle"); await settle();
-    assert.equal(card(), null, "the normal closed-session filter applies after it is collapsed");
+    closed.fire("click"); await settle();
+    assert.equal(card(), null, "hiding closed sessions removes it from the list");
   } finally {
     root.isConnected = false; entry.ref(null); await settle();
     keys.forEach((key, index) => { globalThis[key] = saved[index]; });
@@ -7392,10 +7637,10 @@ test("ACP activity defaults to all open children, preserves filters and reveals 
     setFilterState(filter(), true);
     await render("task-a", "turn-a"); // Same-turn steering/rerender.
     assert.equal(filterState(filter()), true);
-    assert.doesNotMatch(headings(), /open-old|unavailable/);
+    assert.doesNotMatch(headings(), /open-old/);
+    assert.match(headings(), /unavailable/, "a chat-turn scope includes its closed sessions");
     assert.match(toggle().textContent, /\(1\)/);
     setFilterState(filter(), false);
-    toggle().fire("click");
     assert.equal(toggle().getAttribute("aria-pressed"), "true");
     assert.match(headings(), /unavailable/);
     assert.match(headings(), /closed/);
@@ -7415,18 +7660,23 @@ test("ACP activity defaults to all open children, preserves filters and reveals 
     assert.equal(filterState(filter()), false);
     assert.match(headings(), /open-old/);
     assert.doesNotMatch(headings(), /unavailable|closed|failed|cancelled/);
-    assert.match(root.querySelector("summary").textContent, /4 closed\/unavailable hidden/);
+    assert.match(toggle().textContent, /\(4\)/, "the control still counts the hidden sessions");
+    assert.equal(toggle().getAttribute("aria-pressed"), "false");
     // Only a succeeded child belongs to this turn. Its filtered total is complete.
     await render("task-a", "old", "completed");
     children.filter(child => child.originTurnId === "old").forEach(child => { child.status = "succeeded"; });
     setFilterState(filter(), true);
-    toggle().fire("click");
+    assert.equal(toggle().getAttribute("aria-pressed"), "true");
     assert.equal(findNode(root, n => n.getAttribute?.("data-acp-info-field") === "Known cost").children[1].textContent, "$4.0000");
     assert.match(root.textContent, /Complete for listed sessions/);
-    // A new active turn and its completion restore the default open-only view.
+    // An explicit choice survives a new active turn and its completion.
     children.find(child => child.childId === "open-old").status = "running";
     await render("task-a", "turn-final");
     await render("task-a", "turn-final", "completed");
+    assert.equal(filterState(filter()), true);
+    assert.equal(toggle().getAttribute("aria-pressed"), "true");
+    setFilterState(filter(), false);
+    toggle().fire("click");
 
     for (const entries of [[], [{ corrupted: true }], [{ turn: { turnId: "bad", status: "streaming" } }]]) {
       await render("task-a", null, null, entries);
@@ -7454,7 +7704,6 @@ test("ACP activity defaults to all open children, preserves filters and reveals 
     setFilterState(filter(), true);
     assert.match(headings(), /Panel child/, "a Codex follow-up can touch a panel-created child in its turn");
     setFilterState(panelFilter(), true);
-    toggle().fire("click");
     assert.match(headings(), /Panel child closed/, "creation origin survives the Codex follow-up");
     await render("task-a", "turn-later");
     setFilterState(filter(), true);
@@ -7558,7 +7807,10 @@ test("ACP activity failure filter composes with turn scope and preserves task-lo
     setFilterState(turn(), false);
     assert.deepEqual(cards(), ["cancelled", "panel-cancelled"], "cancellation can be selected without failures");
     cancelled().fire("click");
-    assert.deepEqual(cards(), ["denied", "healthy", "retained", "starting"]);
+    assert.deepEqual(cards(), children.map(child => child.childId).sort(),
+      "the chat-turn choice left closed sessions shown");
+    closed().fire("click");
+    assert.deepEqual(cards(), ["healthy", "starting"], "the open view excludes retained failed turns");
     assert.equal(closed().disabled, false);
     failures().fire("click");
     events["codex-acp-reveal-child"]({ detail: { taskId: "failure-task", childId: "healthy" } });
@@ -7576,7 +7828,7 @@ test("ACP activity failure filter composes with turn scope and preserves task-lo
     findNode(root, n => n.getAttribute?.("aria-label") === "Refresh ACP activity").fire("click"); await flush();
     const olderPages = findNode(root, n => n.getAttribute?.("aria-label") === "Older sessions");
     for (let page = 0; page < 12 && !olderPages.disabled; page++) olderPages.fire("click");
-    assert.match(root.textContent, /71–73 of 73/);
+    assert.match(root.textContent, /61–73 of 73/);
     setFilterState(turn(), true);
     assert.deepEqual(cards(), [], "a narrower scope resets pagination rather than leaking old results");
     await render("failure-task", "current");
@@ -7607,7 +7859,7 @@ test("open ACP conversations refresh replies, coalesce reads, retain failures an
   const events = {};
   document.addEventListener = (name, listener) => { events[name] = listener; };
   document.removeEventListener = name => { delete events[name]; };
-  document.visibilityState = "hidden";
+  document.visibilityState = "visible";
   globalThis.document = document;
   const item = { parentTaskId: "fresh-task", childId: "fresh-child", agentKind: "pi", targetMode: "read-only",
     label: "[code-reviewer] Review colors", status: "running",
@@ -7615,7 +7867,12 @@ test("open ACP conversations refresh replies, coalesce reads, retain failures an
   const reads = [];
   globalThis.__codexLinuxAcpTaskUiBridge = {
     list: async () => ({ children: [{ ...item }] }),
-    read: args => new Promise((resolve, reject) => { assert.equal(args.childId, "fresh-child"); reads.push({ resolve, reject }); }),
+    read: args => {
+      assert.equal(args.childId, "fresh-child");
+      // Timing metadata is a separate background read, not a transcript read.
+      if (args.historyView) return Promise.resolve({ error: "fixture timing unavailable" });
+      return new Promise((resolve, reject) => { reads.push({ resolve, reject }); });
+    },
   };
   const root = new Element("div"); root.style = {};
   const factory = acpTaskInlineFactory();
@@ -7633,11 +7890,11 @@ test("open ACP conversations refresh replies, coalesce reads, retain failures an
     reads[0].resolve(result([message("Initial prompt", 0)])); await flush();
     assert.match(card.textContent, /Messages 1–1 of 1/);
     item.lastActivity = { ...item.lastActivity, stage: "complete", at: "2026-09-25T07:01:00Z" };
-    events["codex-acp-child-change"]({ detail: { taskId: "fresh-task" } }); await flush();
+    events["codex-acp-child-change"]({ detail: { taskId: "fresh-task" } }); await activityRefresh();
     assert.equal(reads.length, 2);
     assert.match(card.textContent, /Initial prompt/); // Never blank the old snapshot.
     item.lastActivity = { ...item.lastActivity, at: "2026-09-25T07:02:00Z" }; // Same status, newer activity.
-    events["codex-acp-child-change"]({ detail: { taskId: "fresh-task" } }); await flush();
+    events["codex-acp-child-change"]({ detail: { taskId: "fresh-task" } }); await activityRefresh();
     assert.equal(reads.length, 2); // In-flight reads coalesce.
     reads[1].resolve(result([message("Initial prompt", 0), message("First review", 1)])); await flush();
     assert.equal(reads.length, 3); // Changed activity is not lost during the read.
@@ -7664,18 +7921,21 @@ test("open ACP conversations refresh replies, coalesce reads, retain failures an
     reads.at(-1).resolve(result([...many, message("new reply", 21)])); await flush();
     assert.match(card.textContent, /Messages 19–22 of 22/); // Keep the loaded earlier messages with new reply.
     card.open = false;
+    // The default view drops a retained failed turn; select both groups.
+    for (const filter of ["open", "failed-turns"])
+      findNode(root, n => n.getAttribute?.("data-acp-session-filter") === filter).fire("click");
     item.lastActivity.stage = 'failed-unconfirmed';
     item.progress = { status: 'idle', title: 'Agent turn failed: REMOTE_ERROR; session open for follow-up' };
     mainRefresh().fire('click'); await flush();
     assert.match(card.querySelector('summary').textContent, /failed turn · session retained/);
     assert.match(card.textContent, /failed turn; retained for review/);
     assert.match(findNode(root, n => n.tagName === 'summary' && n.textContent.startsWith('ACP activity')).textContent,
-      /failed turn · session retained/);
-    assert.doesNotMatch(card.querySelector('summary').textContent, /waiting for follow-up/);
+      /1 failed turn/);
+    assert.doesNotMatch(card.querySelector('summary').textContent, /waiting for follow-up/i);
     item.lastActivity.stage = 'complete';
     item.progress = { status: 'idle', title: 'Waiting for follow-up' };
     mainRefresh().fire('click'); await flush();
-    assert.match(card.querySelector('summary').textContent, /waiting for follow-up/);
+    assert.match(card.querySelector('summary').textContent, /waiting for follow-up/i);
     for (const [role, label] of Object.entries({ investigator: "Investigator", planner: "Planner", critic: "Critic",
       architect: "Architect", workhorse: "Workhorse", "code-reviewer": "Code reviewer" })) {
       item.label = "[" + role + "] Assigned purpose"; mainRefresh().fire("click"); await flush();
@@ -7683,7 +7943,7 @@ test("open ACP conversations refresh replies, coalesce reads, retain failures an
     }
     for (const label of ["Legacy review", "[unknown] Keep me", "[Critic] Keep case", "[critic]"]) {
       item.label = label; mainRefresh().fire("click"); await flush();
-      assert.ok(card.querySelector("summary").textContent.includes("Role unspecified · " + label));
+      assert.ok(card.querySelector("summary").textContent.includes("Role unspecified" + label));
     }
     card.open = true; card.fire("toggle"); await flush();
     const before = card.textContent;
@@ -7720,7 +7980,7 @@ test("council links refresh missing sessions and reveal closed conversations acr
   let nextList;
   globalThis.__codexLinuxAcpTaskUiBridge = {
     list: async () => { lists++; if (nextList) { const result = nextList; nextList = null; return result; } return { children: [...children] }; },
-    read: async args => { reads.push(args.childId); return { child: { ...children.find(c => c.childId === args.childId), messages: [] } }; },
+    read: async args => { if (!args.historyView) reads.push(args.childId); return { child: { ...children.find(c => c.childId === args.childId), messages: [] } }; },
   };
   const root = new Element("div"); root.style = {};
   const factory = acpTaskInlineFactory();
@@ -7748,7 +8008,7 @@ test("council links refresh missing sessions and reveal closed conversations acr
     let resolveOld;
     nextList = new Promise(resolve => { resolveOld = resolve; });
     const oldSnapshot = [...children];
-    events["codex-acp-child-change"]({ detail: { taskId: "link-task" } }); await flush();
+    findNode(root, n => n.getAttribute?.("aria-label") === "Refresh ACP activity").fire("click"); await flush();
     children.push({ ...children[0], childId: "child-100", label: "After old lookup" });
     const inFlightLists = lists;
     reveal("child-100");
@@ -7834,7 +8094,13 @@ test("ACP activity uses readable overview, exact session shortcuts and copyable 
     const statusRow = findNode(root, n => n.getAttribute?.("data-acp-toolbar-row") === "status");
     const viewRow = findNode(root, n => n.getAttribute?.("data-acp-toolbar-row") === "view");
     const scopeGroup = findNode(scopeRow, n => n.getAttribute?.("aria-label") === "Activity scope");
-    assert.equal(scopeGroup.children.length, 5, "all scope checkboxes remain grouped together");
+    assert.deepEqual(scopeGroup.children.filter(n => n.tagName === "button").map(n => n.getAttribute("aria-label")), [
+      "Show only ACP sessions for the current turn", "Show only ACP sessions for the last turn",
+      "Show ACP sessions from the most recent earlier turn with activity",
+      "Show role-assigned sessions for the current turn", "Show only sessions created in the ACP panel",
+      "Resumed sessions. Combine with a turn or source to show both.",
+      "Resumed this turn. Combine with a turn or source to show both.",
+    ], "all scope controls remain grouped together");
     assert.ok(findNode(scopeGroup, n => n.getAttribute?.("aria-label") === "Show only ACP sessions for the last turn"));
     assert.ok(findNode(scopeGroup, n => n.getAttribute?.("aria-label") === "Show ACP sessions from the most recent earlier turn with activity"));
     assert.ok(findNode(statusRow, n => n.getAttribute?.("aria-label") === "Show only ACP sessions working now"));
@@ -7842,7 +8108,10 @@ test("ACP activity uses readable overview, exact session shortcuts and copyable 
     assert.ok(findNode(statusRow, n => n.getAttribute?.("data-acp-failure-filter") != null));
     assert.ok(findNode(viewRow, n => n.getAttribute?.("data-acp-role-filters") != null));
     const footer = findNode(root, n => n.getAttribute?.("data-acp-activity-footer") != null);
-    assert.ok(findNode(footer, n => n.getAttribute?.("data-acp-snapshot-time") != null));
+    const snapshotTime = findNode(root, n => n.getAttribute?.("data-acp-snapshot-time") != null);
+    assert.notEqual(snapshotTime.parentNode.getAttribute("data-acp-activity-details"), null,
+      "the snapshot time stays visible while the nested details are collapsed");
+    assert.match(snapshotTime.textContent, /^Updated /);
     assert.ok(findNode(footer, n => n.getAttribute?.("data-acp-cost-details") != null));
     const activityCss = findNode(root, n => n.tagName === "style").textContent;
     assert.match(activityCss,
@@ -7854,7 +8123,7 @@ test("ACP activity uses readable overview, exact session shortcuts and copyable 
     assert.match(activityCss,
       /@container\(max-width:300px\)\{[^}]*\[data-acp-toolbar-row=scope\] \[data-acp-scope-filters\],\[data-acp-task-id\] \[data-acp-toolbar-row=status\]\{grid-template-columns:minmax\(0,1fr\)\}/,
       "narrow containers stack Turn and source and Status controls to a single column");
-    assert.equal(field(overview, "Latest turn").children[1].textContent, "Idle");
+    assert.equal(field(overview, "Chat turn").children[1].textContent, "Idle");
     assert.equal(field(overview, "Known cost").children[1].textContent, "Not reported", "unknown cost is not a zero total");
     const shortcuts = findNode(root, n => n.getAttribute?.("data-acp-session-shortcuts") != null);
     assert.equal(shortcuts.open, false, "session shortcuts start collapsed");
@@ -7881,7 +8150,15 @@ test("ACP activity uses readable overview, exact session shortcuts and copyable 
     assert.equal(field(meta, "Time").title, activity.at);
     assert.doesNotMatch(visibleText(root), /m_raw_request|raw-turn-id|raw-tool-call-id|2026-10-10T/);
     assert.doesNotMatch(visibleText(card.querySelector("summary")), /ct_raw_/);
-    assert.match(visibleText(card), /ct_raw_65/, "the requested session ID is visible in the expanded card");
+    // A browser reports the shortcut's programmatic open as a toggle, and the
+    // card body is built then.
+    card.fire("toggle"); await flush();
+    const sessionDetails = findNode(card, n => n.getAttribute?.("data-acp-session-details") != null);
+    assert.equal(sessionDetails.open, false, "identifiers stay folded away until asked for");
+    const sessionId = findNode(sessionDetails, n => n.getAttribute?.("data-acp-session-id") === "ct_raw_65");
+    assert.equal(sessionId.textContent, "ct_raw_65", "Session details lists the requested session ID");
+    assert.ok(findNode(sessionDetails, n => n.getAttribute?.("data-acp-copy-session-id") === "ct_raw_65"),
+      "the session ID can be copied");
     assert.match(card.textContent, /m_raw_request.*raw-turn-id.*raw-tool-call-id/);
     const readsBeforeDiagnostics = reads.length;
     card.listeners.toggle({ target: findNode(card, n => n.getAttribute?.("data-acp-diagnostics") != null) });
@@ -7894,7 +8171,7 @@ test("ACP activity uses readable overview, exact session shortcuts and copyable 
       assert.ok(field(findNode(card, n => n.getAttribute?.("data-acp-message-meta") != null), "Delivery").children[1].style.color.includes(color));
     }
     await render("inProgress");
-    assert.equal(field(overview, "Latest turn").children[1].textContent, "Active");
+    assert.equal(field(overview, "Chat turn").children[1].textContent, "Active");
     children[0].originTurnId = "raw-turn-id";
     async function expectShortcut(status, activityState, stage, label, badgeState, color, ageMs = 0) {
       children[0].status = status;
@@ -7941,12 +8218,14 @@ test("ACP activity uses readable overview, exact session shortcuts and copyable 
     assert.equal(filterState(findNode(root, n => n.getAttribute?.("aria-label") === "Show only ACP sessions for the current turn")), true);
     assert.equal(field(overview, "Sessions").children[1].textContent, "13 sessions");
     await render("completed", []);
-    assert.equal(field(overview, "Latest turn").children[1].textContent, "No turn loaded");
+    assert.equal(field(overview, "Chat turn").children[1].textContent, "No turn loaded");
     assert.equal(findNode(root, n => n.getAttribute?.("data-acp-session-links") != null).hidden, true);
 
     children[0].label = '[role:investigator] Check the review';
     children[0].currentPurpose = '[role:investigator]';
     await render();
+    // A redraw reuses the current snapshot; the renamed session arrives with the next list.
+    findNode(root, n => n.getAttribute?.("aria-label") === "Refresh ACP activity").fire("click"); await flush();
     assert.ok(root.textContent.includes('Check the review'), 'role-only purpose falls back to the session label');
     assert.equal(root.textContent.includes('[role:investigator]'), false, 'internal role marker is not displayed');
     const roleOnlyIdentity = globalThis.__codexLinuxAcpChildIdentity.get("readable-task").get(children[0].childId);
@@ -7976,20 +8255,27 @@ test('project-free and new-chat opt-in never resurrect previous choices after re
         setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
       const pi = { kind: 'pi', label: 'Pi', eligible: true, status: 'ready', catalogRevision: revision,
         runtimeRevision: revision, modelOptions: [{ id: 'pi-model', label: 'Pi', effortOptions: [{ id: 'max', label: 'Max' }] }] };
-      let enabled = false, priorities;
+      let enabled = false, priorities; const writes = [];
       globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), get acpEnabled() { return enabled; },
         agentInventoryReady: true, agentInventoryStartupSettled: true, agents: [pi], eligibleAgents: [pi],
         refreshEligibleAgents: async () => {}, projectCouncilPresence: async () => ({ present: true }),
-        setAcpEnabled: async ({ enabled: value, priorityKinds }) => { enabled = value; priorities = priorityKinds; return { enabled }; } };
+        setAcpEnabled: async payload => { const { enabled: value, priorityKinds } = payload; writes.push(payload); enabled = value; priorities = priorityKinds; return { enabled }; } };
       const picker = acpTurnPickerFactory(), mount = new Element('div');
       const entry = picker.Entry({ jsx: (_, props) => props, taskId, projectRoot, submitKey: () => {} });
       entry.ref(mount); await settlePicker();
       if (taskId === null) {
-        // Drafts withhold the toggle: no switch, no activation, no resurrection.
-        assert.ok(findNode(mount, node => node.attributes?.['data-acp-startup-draft'] !== undefined), 'draft shows withheld notice');
-        assert.equal(findNode(mount, node => node.attributes?.['data-acp-startup-switch'] !== undefined), null);
+        // A draft opts in for its first Send only. It has no chat switch.
+        const setup = findNode(mount, node => node.attributes?.['aria-label'] === 'Set up ACP for first Send');
+        assert.ok(setup, 'an ACP-off draft offers setup for its first Send');
+        assert.equal(setup.attributes.role, undefined, 'the setup action is not a chat availability switch');
+        assert.equal(findNode(mount, node => node.tagName === 'input' && node.value === 'pi'), null);
+        assert.deepEqual(writes, [], 'rendering a draft issues no availability write');
+        setup.fire('click'); await settlePicker();
+        assert.deepEqual(writes, [{ enabled: true, draftOnly: true, projectRoot }], 'setup is limited to this draft');
+        assert.ok(findNode(mount, node => node.attributes?.['data-acp-startup-draft'] !== undefined), 'the draft states when its council applies');
+        assert.equal(findNode(mount, node => node.attributes?.['aria-label'] === 'Turn off ACP council in this chat'), null);
         assert.equal(findNode(mount, node => node.tagName === 'input' && node.value === 'pi')?.checked ?? false, false, 'draft never resurrects previous choices');
-        assert.equal(priorities, undefined, 'draft issues no availability write');
+        assert.equal(priorities, undefined, 'the draft sends no agent priorities');
         entry.ref(null);
         continue;
       }
@@ -8093,7 +8379,7 @@ test("a saved task council is restored only after other startup checks settle", 
     runtimeRevision: revision, catalogRefreshedAtMs: Date.now(), capabilities: { isolatedWorktree: true },
     modelOptions: [{ id: modelId, label: modelId, effortOptions: [{ id: "high", label: "High" }] }] };
   const draft = JSON.stringify({ [taskId]: { savedAt: Date.now(), selected: ["pi"],
-    configs: [["pi", { modelId, effortId: "high", catalogRevision: revision, runtimeRevision: revision }]] } });
+    configs: [["pi", { modelId, effortId: "high", accessMode: "sandboxed", catalogRevision: revision, runtimeRevision: revision }]] } });
   globalThis.localStorage = { getItem: key => key === "codex-linux-acp-turn-picker-drafts-v1" ? draft : null, setItem() {} };
   const host = globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), acpEnabled: true,
     agentInventoryReady: true, agentInventoryInitializing: true, agentInventoryStartupSettled: false, agentInventoryObservedAtMs: Date.now(),
@@ -8195,7 +8481,7 @@ test("saved council waits for the initial model-discovery queue", async () => {
   document.dispatchEvent = event => { for (const listener of listeners.get(event.type) || []) listener(event); };
   const revision = "a".repeat(64), taskId = "startup-models";
   const draft = JSON.stringify({ [taskId]: { savedAt: Date.now(), selected: ["pi"], configs: [["pi", {
-    modelId: "model-pi", effortId: "high", catalogRevision: revision, runtimeRevision: revision,
+    modelId: "model-pi", effortId: "high", accessMode: "sandboxed", catalogRevision: revision, runtimeRevision: revision,
   }]] } });
   globalThis.localStorage = { getItem: key => key === "codex-linux-acp-turn-picker-drafts-v1" ? draft : null, setItem() {} };
   const rows = ["pi", "deepseek"].map(kind => ({ kind, label: kind, eligible: false,
@@ -8215,6 +8501,10 @@ test("saved council waits for the initial model-discovery queue", async () => {
   try {
     const picker = acpTurnPickerFactory(), mount = new Element("div");
     picker.Entry({ jsx: (_, props) => props, taskId, projectRoot: "/fixture/project", submitKey() {} }).ref(mount);
+    await settlePicker();
+    assert.equal(finish.size, 0, "a withheld council starts no discovery of its own");
+    for (const kind of ["pi", "deepseek"])
+      findNode(mount, node => node.attributes?.["data-acp-focus"] === kind + ":refresh-models").fire("click");
     await settlePicker();
     assert.equal(finish.size, 2);
     host.agentInventoryInitializing = false; host.agentInventoryStartupSettled = true;
@@ -8486,7 +8776,7 @@ test("the Home new-task entry corroborates on the Home composer wrapper", () => 
   assert.equal(patched.includes(HOME_COMPOSER_ROOT), true);
   assert.ok(patched.includes(
     "let kn=(0,Q.jsx)(XN,{start:En,startActions:(0,Q.jsxs)(Q.Fragment,{children:[Dn,hm===`local`?" +
-    "(0,Q.jsx)(globalThis.__codexLinuxAcpTaskUi.Entry,{conversationId:hs?.composerProps?.conversationId??null,jsx:Q.jsx,HeaderAction:hd.HeaderAction}):null]})})"
+    "(0,Q.jsx)(globalThis.__codexLinuxAcpTaskUi.Entry,{conversationId:hs?.composerProps?.conversationId??null,jsx:Q.jsx,HeaderAction:hd.HeaderAction,hideLegacyEntry:true}):null]})})"
   ));
   assert.equal(applyAcpHomeTaskUiPatch(patched), patched);
   // Without the Home composer wrapper the corroboration fails closed.
@@ -8944,6 +9234,7 @@ test("a new thread's first Send carries its council onto the canonical thread id
     findNode(mount, (node) => node.attributes?.["aria-label"] === "Pi model").fire("change");
     findNode(mount, (node) => node.attributes?.["aria-label"] === "Pi reasoning effort").value = "xhigh";
     findNode(mount, (node) => node.attributes?.["aria-label"] === "Pi reasoning effort").fire("change");
+    chooseSandboxed(mount, "pi");
 
     await picker.wrap(submit, null)();
 
@@ -9025,6 +9316,7 @@ test("a new chat keeps its council when the composer re-keys itself before Send"
     const effort = findNode(mount, (node) => node.attributes?.["aria-label"] === "Grok Build reasoning effort");
     effort.value = "high";
     effort.fire("change");
+    chooseSandboxed(mount, "grok-build");
   }
   // React keeps the composer's own node and calls the previous inline ref with
   // null before handing the same node to the new one.
@@ -9118,6 +9410,7 @@ test("a new chat keeps its council when its thread mounts a different composer",
     const effort = findNode(mount, (node) => node.attributes?.["aria-label"] === "Grok Build reasoning effort");
     effort.value = "high";
     effort.fire("change");
+    chooseSandboxed(mount, "grok-build");
   }
   try {
     const picker = acpTurnPickerFactory();
@@ -9196,6 +9489,7 @@ test("Send recovers the council when no composer ever drew the new thread", asyn
     findNode(home, (node) => node.attributes?.["aria-label"] === "Grok Build model").fire("change");
     findNode(home, (node) => node.attributes?.["aria-label"] === "Grok Build reasoning effort").value = "high";
     findNode(home, (node) => node.attributes?.["aria-label"] === "Grok Build reasoning effort").fire("change");
+    chooseSandboxed(home, "grok-build");
 
     const submit = async () => ({ threadId: "thread-late", turnId: "turn-1" });
     await picker.wrap(submit, "thread-late")();
@@ -9313,25 +9607,43 @@ test("Cursor appears in the council picker when its inventory is offered", () =>
   }
 });
 
+// The entry remains independently budgeted. Follow its required routes
+// for checks on the complete policy and resolve links relative to each file.
+function readAcpGuidance() {
+  const root = path.join(__dirname, "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration");
+  const entry = fs.readFileSync(path.join(root, "SKILL.md"), "utf8");
+  const sections = ["request-plane", "before-delegation", "default-reminders", "request-routing", "child-lifecycle"];
+  return [entry, ...sections.map(name => {
+    const file = "references/" + name + ".md";
+    assert.ok(entry.includes("](" + file + ")"), "Missing instruction route " + file);
+    return fs.readFileSync(path.join(root, file), "utf8")
+      .replace(/\]\(([-a-z]+\.md)(?=[)#])/gu, "](references/$1");
+  })].join("\n");
+}
+
 test("the compact ACP entry keeps native tasks distinct and checks the selected grant", () => {
-  const skill = fs.readFileSync(path.join(__dirname,
-    "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/SKILL.md"), "utf8");
+  const skill = readAcpGuidance();
   const prose = skill.replace(/\s+/g, " ");
   const frontMatter = /^---\n([\s\S]*?)\n---/.exec(skill);
   assert.ok(frontMatter);
-  assert.match(frontMatter[1], /Check the ACP grant when available/);
+  assert.match(frontMatter[1], /Use before routing or editing a task when ACP grant tools are available; coordinate selected councils with exact grants/);
   assert.match(prose, /Setup or saved configuration alone does not select a council/);
-  assert.match(prose, /A user-selected council with `orchestrationPolicy\.autoApprovePlans: true` is owner intent to use council work/);
+  assert.match(prose, /A user-selected council expresses owner intent to use the appropriate enabled roles\. `orchestrationPolicy\.autoApprovePlans` controls how the plan is approved/);
   assert.match(skill, /^## First: Request Plane$/m);
   for (const word of ["child task", "child thread", "subtask"]) assert.ok(skill.includes(word));
   assert.match(prose, /Unqualified task, thread, child task, child thread or subtask means a native Codex task/);
-  assert.match(prose, /For a substantial review, the lead may use a small subagent team/);
+  assert.match(prose, /Main may use a small subagent team for a substantial review/);
   assert.match(prose, /`spawn_agent` cannot satisfy native tasks/);
   assert.match(prose, /prior ACP context never changes identity/);
   assert.match(skill, /create_thread/);
-  assert.match(skill, /deliver the complete original unchanged/);
-  assert.match(skill, /Keep a reviewed checkout stable/);
-  assert.match(skill, /references\/round-execution\.md#review-handoffs-and-dispatch-details/);
+  assert.match(prose, /pass complete original reports and artifacts unchanged/);
+  assert.match(prose, /give it every complete original review that informs the assignment/);
+  assert.match(skill, /references\/workhorse-reuse-and-handoffs\.md#assignment-and-handoff-contract/);
+  const handoffs = fs.readFileSync(path.join(__dirname,
+    "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/workhorse-reuse-and-handoffs.md"), "utf8").replace(/\s+/g, " ");
+  assert.match(handoffs, /deliver the complete original unchanged/);
+  assert.match(handoffs, /Keep a reviewed checkout stable/);
+  assert.match(handoffs, /round-execution\.md#review-handoffs-and-dispatch-details/);
   assert.match(skill, /references\/round-execution\.md#host-diagnostics/);
   const execution = fs.readFileSync(path.join(__dirname,
     "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/round-execution.md"), "utf8").replace(/\s+/g, " ");
@@ -9348,7 +9660,7 @@ test("the compact ACP entry keeps native tasks distinct and checks the selected 
 test("the shipped ACP skill carries the six-role directory and gated council", () => {
   const root = path.join(__dirname,
     "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration");
-  const skill = fs.readFileSync(path.join(root, "SKILL.md"), "utf8");
+  const skill = readAcpGuidance();
   const loop = fs.readFileSync(path.join(root, "references/council-loop.md"), "utf8");
   const prose = loop.replace(/\s+/g, " ");
   const routing = fs.readFileSync(path.join(root, "references/role-routing.md"), "utf8");
@@ -9391,7 +9703,7 @@ test("the shipped ACP skill carries the six-role directory and gated council", (
 test("compact ACP guidance preserves judgment, joins and the renderable roster template", () => {
   const root = path.join(__dirname,
     "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration");
-  const skill = fs.readFileSync(path.join(root, "SKILL.md"), "utf8");
+  const skill = readAcpGuidance();
   const contract = fs.readFileSync(path.join(root, "references/orchestrator-contract.md"), "utf8");
   const contractProse = contract.replace(/\s+/g, " ");
   const details=fs.readFileSync(path.join(root,"references/dispatch-and-acceptance.md"),"utf8");
@@ -9460,7 +9772,7 @@ test("compact ACP send and observation descriptions retain action-local constrai
   assert.match(send, /Receipt is not completion/);
   assert.match(send, /read complete replies and verdicts before dependent work/);
   assert.match(send, /independent children may run concurrently/);
-  assert.match(send, /Same-child overlap is refused/);
+  assert.match(send, /For a follow-up to a busy child, use child_id, a unique intent_id, and completion: accepted to queue now/);
   assert.match(send, /Pending replies do not end the round/);
   assert.match(send, /Reconcile ambiguous delivery/);
   assert.match(observe, /without prompting or cancelling/);
@@ -9484,7 +9796,9 @@ test("an aborted ACP send reports an unknown origin instead of blaming the owner
   const source = toolRuntimeSource({ requestAsset: "asset.js",
     requestExportName: "post", routes: { grant: "/g", list: "/l", read: "/r", send: "/s", cancel: "/c" } });
   assert.match(source, /abortOrigin:"unknown"/);
-  assert.equal((source.match(/codexLinuxAcpAbortAnnotation\(/g) ?? []).length, 5,
+  const cancelled = source.match(/codexLinuxAcpToolFailure\("turn_cancelled"/g) ?? [];
+  assert.ok(cancelled.length >= 4);
+  assert.equal((source.match(/codexLinuxAcpAbortAnnotation\(/g) ?? []).length, cancelled.length + 1,
     "one definition and every turn_cancelled failure");
   assert.match(source, /This is not evidence that the owner interrupted it/);
   // The signal's own reason travels when the aborting side supplied one.
@@ -9501,20 +9815,14 @@ test("an aborted ACP send reports an unknown origin instead of blaming the owner
   assert.equal(context.read({ reason: { message: "descendant cleanup" } }), "descendant cleanup");
 });
 
-test("ACP descriptions preserve object, grant, write and cancellation boundaries within a byte budget", () => {
+test("ACP descriptions preserve object, grant, write and cancellation boundaries", () => {
   const source = toolRuntimeSource({ requestAsset: "asset.js", requestExportName: "post", routes: {} });
   const descriptions = new Map([...source.matchAll(/name:"(acp_[a-z_]+)",description:"([^"\\]*(?:\\.[^"\\]*)*)"/g)]
     .map(([, name, description]) => [name, JSON.parse('"' + description + '"')]));
-  assert.deepEqual([...descriptions.keys()], ["acp_get_turn_grant", "acp_get_grant_changes", "acp_refresh_agent_models", "acp_check_failed_turns", "acp_get_session_startup_status", "acp_list_child_tasks", "acp_read_child_task",
+  assert.deepEqual([...descriptions.keys()], ["acp_get_turn_grant", "acp_get_grant_changes", "acp_refresh_agent_models", "acp_check_failed_turns", "acp_check_provider_usage", "acp_get_session_startup_status", "acp_list_child_tasks", "acp_read_child_task",
     "acp_read_context_occupancy", "acp_observe_child_task", "acp_peek_child_task", "acp_send_child_task", "acp_cancel_child_task", "acp_manage_queued_followup", "acp_autopilot", "acp_prepare_child_transfer",
     "acp_dispatch_child_transfer", "acp_read_child_transfer", "acp_settle_child_transfer",
     "acp_grant_host_diagnostics", "acp_read_host_diagnostics", "acp_revoke_host_diagnostics"]);
-  const descriptionBytes = [...descriptions.values()].reduce((n, value) => n + Buffer.byteLength(value), 0);
-  // O-1 (P6-01/P6-02): restoring the round-1 contract text costs 334 B, and the
-  // one-click idempotency guidance adds 170 B, so the corrected 19-tool total
-  // is 9670 B. The 9.5 KiB (9728) cap keeps 58 B of headroom above the
-  // enforced 50 B floor for the next edit.
-  assert.ok(descriptionBytes <= 9728, `${descriptionBytes} decoded description bytes exceed 9728`);
   assert.match(descriptions.get("acp_peek_child_task"), /Not final evidence/);
   const grant = descriptions.get("acp_get_turn_grant"), send = descriptions.get("acp_send_child_task");
   assert.match(grant, /Configured seats are eligibility candidates, not role assignments/);
@@ -9526,7 +9834,7 @@ test("ACP descriptions preserve object, grant, write and cancellation boundaries
   assert.match(send, /not a native task/);
   assert.match(send, /Writable targets need the owner's selected write access and main-owned core ingress/);
   assert.match(send, /For every role, the exact selected access and target govern writes/);
-  assert.match(send, /unassigned tuples need no council plan/);
+  assert.match(send, /Unassigned tuples use the granted access and the same round-plan approval rule as roles/);
   assert.match(send, /Every role follows the selected access and target/);
   assert.match(send, /New writable sessions require settled; existing-child follow-ups may use accepted/);
   assert.match(send, /dispatch is read-only/);
@@ -9563,6 +9871,20 @@ test("ACP descriptions preserve object, grant, write and cancellation boundaries
   assert.match(source, /if\(action==="codexList"\)\{if\(input\.session_state!=null\)params\.sessionState=input\.session_state;/);
   assert.match(source, /if\(input\.offset!=null\)params\.offset=input\.offset\}/);
 });
+
+test("ACP tool descriptions stay within their byte budget", () => {
+  const source = toolRuntimeSource({ requestAsset: "asset.js", requestExportName: "post", routes: {} });
+  const descriptions = [...source.matchAll(/name:"(acp_[a-z_]+)",description:"([^"\\]*(?:\\.[^"\\]*)*)"/g)]
+    .map(([, name, description]) => [name, JSON.parse('"' + description + '"')]);
+  assert.equal(descriptions.length, TOOL_CASES.length);
+  const descriptionBytes = [...descriptions].reduce((n, [, value]) => n + Buffer.byteLength(value), 0);
+  // O-1 (P6-01/P6-02): restoring the round-1 contract text costs 334 B, and the
+  // one-click idempotency guidance adds 170 B, so the corrected 19-tool total
+  // is 9670 B. The 9.5 KiB (9728) cap keeps 58 B of headroom above the
+  // enforced 50 B floor for the next edit.
+  assert.ok(descriptionBytes <= 9728, `${descriptionBytes} decoded description bytes exceed 9728`);
+});
+
 test("ACP send help describes scope and intent for every role", () => {
   const source = toolRuntimeSource({ requestAsset: "request.js", requestExportName: "request", routes: {} });
   const send = source.match(/name:"acp_send_child_task",description:"([^"\\]*(?:\\.[^"\\]*)*)"/);
@@ -9625,6 +9947,7 @@ test("a model whose only reasoning effort is 'Not adjustable' is selectable with
     model.fire("change");
     // No effort interaction at all: the sole option is already adopted.
     assert.equal(picker.getSelection("task-haiku", "claude-code")?.effortId, "none");
+    chooseSandboxed(mount, "claude-code");
     await picker.wrap(async () => ({ threadId: "task-haiku", turnId: "turn-1" }), "task-haiku")();
     assert.deepEqual(commits, [["haiku/none"]]);
 
@@ -9677,6 +10000,7 @@ test("a Send that yields no turn ID tells the host why its selection was abandon
     findNode(home, (node) => node.attributes?.["aria-label"] === "Grok Build model").fire("change");
     findNode(home, (node) => node.attributes?.["aria-label"] === "Grok Build reasoning effort").value = "high";
     findNode(home, (node) => node.attributes?.["aria-label"] === "Grok Build reasoning effort").fire("change");
+    chooseSandboxed(home, "grok-build");
 
     await picker.wrap(async () => ({ threadId: "thread-created", turnId: null }), null)();
     assert.equal(commits, 0);
@@ -9696,6 +10020,7 @@ test("a Send that yields no turn ID tells the host why its selection was abandon
     findNode(task, (node) => node.attributes?.["aria-label"] === "Grok Build model").fire("change");
     findNode(task, (node) => node.attributes?.["aria-label"] === "Grok Build reasoning effort").value = "high";
     findNode(task, (node) => node.attributes?.["aria-label"] === "Grok Build reasoning effort").fire("change");
+    chooseSandboxed(task, "grok-build");
     await picker.wrap(async () => ({ threadId: "task-b", turnId: "turn-1" }), "task-a")();
     assert.equal(commits, 0);
     assert.match(aborts[0].reason, /^task-draft task-a; submit result thread=task-b turn=turn-1; note=Prompt outcome changed task identity/);
@@ -9718,7 +10043,10 @@ test("every ACP tool result leads with the host's plain report and carries its d
   // Derive the tool count from the one tool registry instead of a literal that
   // has to be edited beside every added tool.
   assert.equal(descriptions.length, TOOL_CASES.length);
-  assert.deepEqual(descriptions.map(([, name]) => name), TOOL_CASES.map(([name]) => name));
+  // Dispatch is by name, so the registry and the definitions may differ in order.
+  const defined = descriptions.map(([, name]) => name).sort();
+  assert.equal(new Set(defined).size, defined.length, "no tool is defined twice");
+  assert.deepEqual(defined, TOOL_CASES.map(([name]) => name).sort());
   assert.ok(descriptions.some(([, name]) => name === "acp_get_session_startup_status"));
   for (const [, name, description] of descriptions) {
     assert.ok(description.length > 0, name);
@@ -9766,20 +10094,20 @@ test("optional council policy and grant boundaries hold at eager entry points", 
   assert.match(skill, /ACP council is optional and specific to Codex Desktop/);
   assert.match(skill, /Codex CLI and runtimes without ACP use ordinary workflows/);
   assert.match(skill, /Setup or saved configuration alone does not select a council/);
-  assert.match(skill, /A user-selected council with `orchestrationPolicy\.autoApprovePlans: true` is owner intent to use council work/);
+  assert.match(skill, /A user-selected council expresses owner intent to use the appropriate enabled roles\. `orchestrationPolicy\.autoApprovePlans` controls how the plan is approved/);
   assert.match(grant, /This read grants no effects/);
   assert.match(grant, /recheck grant and readiness for dispatch/);
   assert.match(grant, /Use native task tools for native task requests/);
   const routing = fs.readFileSync(path.join(base, "references/role-routing.md"), "utf8").replace(/\s+/g, " ");
   const recovery = fs.readFileSync(path.join(base, "references/outage-recovery.md"), "utf8").replace(/\s+/g, " ");
-  assert.match(contract, /A selected council with automatic approval expresses the owner's choice to use it for the task/);
+  assert.match(contract, /A current owner-selected council expresses the owner's choice to use the enabled roles that fit the task/);
   assert.match(contract, /Setup or saved configuration alone does not select a council/);
   assert.match(contract, /invalid configuration or unavailable grant prevents the affected ACP route/);
-  assert.match(contract, /When the current grant explicitly assigns a role to Main in `mainExecutionRoles`, Main must assume that role and mandatorily read its `\.codex-council\/<role>\.md` brief/);
+  assert.match(contract, /When the current grant explicitly assigns a role to Main in `mainExecutionRoles`, Main must assume that role and mandatorily read the matching brief in `\.codex-council\/roles\/`/);
   assert.match(contract, /without needing to fit into a council role persona or read role briefs \(optional\), and uses the enabled ACP role agents/);
   assert.match(contract, /explicit owner task direction takes precedence/);
   assert.match(contract, /local.jsonc.*replaces whole role blocks/);
-  assert.match(contract, /do not duplicate delegated investigation, implementation, testing or review/);
+  assert.match(contract, /Avoid duplicating delegated investigation, implementation, testing or review/);
   assert.match(routing, /independent-approval effects remain held/);
   assert.match(routing, /Codex CLI.*Main Codex uses ordinary workflows within existing authority/);
   assert.match(skill, /never end while required replies remain pending/);
@@ -9848,6 +10176,7 @@ test("project council loads multiple pairs per agent and restores every pair bef
     await settlePicker();
     assert.match(mount.textContent, /opus \/ high/);
     assert.equal(grants.length, 0);
+    chooseSandboxed(mount, "claude-code");
     await picker.wrap(async () => ({ threadId: "multi-task", turnId: "turn-one" }), "multi-task")();
     assert.deepEqual(grants[0].agentKinds, ["claude-code"]);
     assert.deepEqual(grants[0].agentConfigs.map(x => x.modelId), ["sonnet", "opus"]);
@@ -10086,10 +10415,24 @@ test("renderer refuses a changed writer target or runtime in grant readback", as
   const bridge = context.__codexLinuxAcpTaskUiBridge;
   const selection = { conversationId: "task", projectRoot: "/fixture", agentKinds: ["pi"], agentConfigs: [config] };
   assert.equal((await bridge.prepareGrant(selection)).prepared, true);
-  for (const changed of [{ targetMode: "isolated-worktree" }, { runtimeRevision: "f".repeat(64) }, { toolNetworkDisabled: true }, { deepSeekTeamwork: true }]) {
+  const commit = { ...selection, threadId: "task", turnId: "turn", intentId: "intent" };
+  for (const changed of [{ targetMode: "isolated-worktree" }, { runtimeRevision: "unverified" },
+    { catalogRevision: "unverified" }, { toolNetworkDisabled: true }, { deepSeekTeamwork: true }]) {
     mutate = echo => ({ ...echo, ...changed });
     assert.match((await bridge.prepareGrant(selection)).error, /did not confirm/);
-    assert.match((await bridge.grantCommit({ ...selection, threadId: "task", turnId: "turn", intentId: "intent" })).error, /did not confirm/);
+    assert.match((await bridge.grantCommit(commit)).error, /did not confirm/);
+  }
+  // Prepare may return a freshly verified revision, which the commit then has
+  // to match exactly. The commit itself never accepts a different revision.
+  for (const field of ["runtimeRevision", "catalogRevision"]) {
+    mutate = echo => ({ ...echo, [field]: "f".repeat(64) });
+    const refreshed = await bridge.prepareGrant(selection);
+    assert.equal(refreshed.prepared, true);
+    assert.equal(refreshed.agentConfigs[0][field], "f".repeat(64));
+    assert.equal(refreshed.agentConfigs[0].targetMode, "current-branch");
+    assert.match((await bridge.grantCommit(commit)).error, /did not confirm/);
+    mutate = echo => echo;
+    assert.equal((await bridge.grantCommit({ ...commit, agentConfigs: refreshed.agentConfigs })).committed, true);
   }
   const team = { ...selection, agentKinds: ["deepseek"], agentConfigs: [{ ...config, kind: "deepseek", deepSeekTeamwork: true }] };
   mutate = echo => ({ ...echo, deepSeekTeamwork: false });
@@ -10181,14 +10524,22 @@ test("the workspace picker sends the selected folder, access and network policy 
     const effort = findNode(mount, n => n.attributes?.["aria-label"] === "DeepSeek reasoning effort");
     if (effort) { effort.value = "high"; effort.fire("change"); }
     await settlePicker();
-    const folder = findNode(mount, n => n.attributes?.["aria-label"] === "Workspace folder for DeepSeek");
+    const folderButton = () => findNode(mount, n => n.attributes?.["aria-label"] === "Choose workspace folder for DeepSeek");
+    const chooseFolder = async path => {
+      globalThis.__codexLinuxAcpTaskUiBridge.chooseFolder = async ({ kind }) => ({ canceled: false, valid: true, kind, path });
+      assert.equal(folderButton().disabled, false); folderButton().fire("click"); await settlePicker();
+    };
+    chooseSandboxed(mount, "deepseek"); await settlePicker();
+    assert.equal(folderButton().disabled, true, "a folder needs the existing-folder workspace");
+    const existing = findNode(mount, n => n.attributes?.["data-acp-writer-target-choice"] === "existing-folder");
+    existing.checked = true; existing.fire("change"); await settlePicker();
     const folderGroup = findNode(mount, n => n.attributes?.["data-acp-assigned-folder"] !== undefined);
     const networkGroup = findNode(mount, n => n.attributes?.["data-acp-tool-network-group"] !== undefined);
     assert.equal(folderGroup.tagName, "fieldset");
     assert.equal(networkGroup.tagName, "fieldset");
-    assert.equal(folderGroup.children[0].textContent, "Workspace folder");
+    assert.match(folderGroup.children[0].textContent, /^Workspace folder/);
     assert.equal(networkGroup.children[0].textContent, "Tool networking");
-    folder.value = "/work/existing"; folder.fire("change"); await settlePicker();
+    await chooseFolder("/work/existing");
     await picker.wrap(async () => ({ threadId: "folder-choice", turnId: "turn-one" }), "folder-choice")();
     assert.deepEqual(seen[0][0].workspace, { path: "/work/existing", access: "read-only" });
     const write = findNode(mount, n => n.attributes?.["data-acp-assigned-access"] === "read-write");
@@ -10204,8 +10555,7 @@ test("the workspace picker sends the selected folder, access and network policy 
     assert.deepEqual(seen[1][0].workspace, { path: "/work/existing", access: "read-write" });
     assert.equal(seen[1][0].targetMode, "current-branch");
     assert.equal(seen[1][0].toolNetworkDisabled, true);
-    const changedFolder = findNode(mount, n => n.attributes?.["aria-label"] === "Workspace folder for DeepSeek");
-    changedFolder.value = "/work/other"; changedFolder.fire("change"); await settlePicker();
+    await chooseFolder("/work/other");
     preview = findNode(mount, n => n.attributes?.["data-acp-grant-diff"] !== undefined);
     assert.match(preview.textContent, /Workspace folder changed/);
     assert.match(preview.textContent, /\/work\/existing.*\/work\/other/);
@@ -10236,18 +10586,30 @@ test("a separate output folder follows the isolated-worktree choice and appears 
     const effort = findNode(mount, n => n.attributes?.["aria-label"] === "Claude Code reasoning effort");
     if (effort) { effort.value = "high"; effort.fire("change"); }
     await settlePicker();
-    const output = () => findNode(mount, n => n.attributes?.["aria-label"] === "Output parent folder for Claude Code");
-    assert.equal(output().disabled, true);
-    const write = findNode(mount, n => n.attributes?.["data-acp-write-choice"] !== undefined).children.find(n => n.tagName === "input");
-    write.checked = true; write.fire("change"); await settlePicker();
-    assert.equal(output().disabled, false);
-    output().value = "/work/project/tmp/reviews"; output().fire("change"); await settlePicker();
+    chooseSandboxed(mount, agent.kind, "isolated-worktree"); await settlePicker();
+    const outputs = () => {
+      const found = [];
+      (function collect(node) {
+        for (const child of node.children || []) {
+          if (child.attributes?.["aria-label"] === "Choose report output folder for Claude Code") found.push(child);
+          collect(child);
+        }
+      })(mount);
+      return found;
+    };
+    globalThis.__codexLinuxAcpTaskUiBridge.chooseFolder = async ({ kind }) =>
+      ({ canceled: false, valid: true, kind, path: "/work/project/tmp/reviews" });
+    assert.deepEqual(outputs().map(button => button.disabled), [false]);
+    outputs()[0].fire("click"); await settlePicker();
     await picker.wrap(async () => ({ threadId: "output-choice", turnId: "turn-one" }), "output-choice")();
     assert.deepEqual(seen[0][0].outputFolder, { path: "/work/project/tmp/reviews" });
     const current = findNode(mount, n => n.attributes?.["data-acp-writer-target-choice"] === "current-branch");
     current.checked = true; current.fire("change"); await settlePicker();
-    await assert.rejects(picker.wrap(async () => ({ threadId: "output-choice", turnId: "turn-two" }), "output-choice")(), /sandboxed isolated worktree/);
-    assert.equal(seen.length, 1, "an incompatible change is refused before grant preparation");
+    assert.deepEqual(outputs().map(button => button.disabled), [false, true], "checkout edits offer no report folder");
+    await picker.wrap(async () => ({ threadId: "output-choice", turnId: "turn-two" }), "output-choice")();
+    assert.deepEqual(seen[1].map(config => [config.targetMode, config.outputFolder ?? null]),
+      [["isolated-worktree", { path: "/work/project/tmp/reviews" }], ["current-branch", null]],
+      "the report folder never reaches the checkout choice");
   } finally { globalThis.document = oldDocument; globalThis.__codexLinuxAcpTaskUiBridge = oldBridge; }
 });
 
@@ -10275,22 +10637,29 @@ test("isolated writes can replace an assigned folder for the exact model and eff
     model.value = "haiku"; model.fire("change");
     const chooseEffort = id => { const select = findNode(mount, n => n.attributes?.["aria-label"] === "Claude Code reasoning effort");
       select.value = id; select.fire("change"); };
-    const folder = () => findNode(mount, n => n.attributes?.["aria-label"] === "Workspace folder for Claude Code");
+    const folder = () => findNode(mount, n => n.attributes?.["data-acp-selected-folder"] === "workspace")?.textContent ?? "";
+    const chooseFolder = async path => {
+      globalThis.__codexLinuxAcpTaskUiBridge.chooseFolder = async ({ kind }) => ({ canceled: false, valid: true, kind, path });
+      findNode(mount, n => n.attributes?.["aria-label"] === "Choose workspace folder for Claude Code").fire("click");
+      await settlePicker();
+    };
     chooseEffort("high"); await settlePicker();
-    folder().value = "/work/other"; folder().fire("change"); await settlePicker();
+    chooseSandboxed(mount, agent.kind); await settlePicker();
+    await chooseFolder("/work/other");
+    assert.equal(folder(), "/work/other");
     chooseEffort("max"); await settlePicker();
+    chooseSandboxed(mount, agent.kind, "isolated-worktree"); await settlePicker();
     const writeBox = () => findNode(mount, n => n.attributes?.["data-acp-write-choice"] !== undefined)
       ?.children.find(n => n.tagName === "input");
-    writeBox().checked = true; writeBox().fire("change"); await settlePicker();
-    const current = findNode(mount, n => n.attributes?.["data-acp-writer-target-choice"] === "current-branch");
-    current.checked = true; current.fire("change"); await settlePicker();
-    folder().value = "/work/project"; folder().fire("change"); await settlePicker();
-    assert.equal(writeBox().disabled, false);
-    assert.equal(writeBox().checked, false);
+    assert.equal(folder(), "", "a new effort starts without the other effort's folder");
+    await chooseFolder("/work/project");
+    assert.equal(folder(), "/work/project");
+    const clear = findNode(mount, n => n.attributes?.["aria-label"] === "Clear workspace folder for Claude Code");
+    clear.fire("click"); await settlePicker();
+    if (!writeBox().checked) { chooseSandboxed(mount, agent.kind, "isolated-worktree"); await settlePicker(); }
+    assert.equal(folder(), "", "clearing removes only this assigned folder");
     assert.match(findNode(mount, n => n.attributes?.["data-acp-write-choice"] !== undefined).textContent,
-      /^Allow isolated-worktree writes/, "the switch is labelled for the target it will select");
-    writeBox().checked = true; writeBox().fire("change"); await settlePicker();
-    assert.equal(folder().value, "", "switching targets clears only this assigned folder");
+      /^Edit in an isolated worktree/, "the option names the target it selects");
     assert.equal(writeBox().checked, true);
     const isolated = findNode(mount, n => n.attributes?.["data-acp-writer-target-choice"] === "isolated-worktree");
     assert.equal(isolated.checked, true);
@@ -10298,7 +10667,7 @@ test("isolated writes can replace an assigned folder for the exact model and eff
     assert.equal(seen[0][0].targetMode, "isolated-worktree");
     assert.equal(seen[0][0].workspace, undefined);
     chooseEffort("high"); await settlePicker();
-    assert.equal(folder().value, "/work/other", "the other effort's folder is preserved");
+    assert.equal(folder(), "/work/other", "the other effort's folder is preserved");
   } finally { globalThis.document = oldDocument; globalThis.__codexLinuxAcpTaskUiBridge = oldBridge; }
 });
 
@@ -10329,15 +10698,17 @@ test("tool network choice follows the exact selected model and write mode", asyn
     const network = () => findNode(mount, n => n.attributes?.["data-acp-tool-network-disabled"] !== undefined);
     assert.equal(network().checked, false);
     assert.equal(network().disabled, false);
+    chooseSandboxed(mount, "deepseek");
     network().checked = true; network().fire("change");
     await picker.wrap(async () => ({ threadId: "network-choice", turnId: "turn-one" }), "network-choice")();
     assert.equal(seen[0][0].toolNetworkDisabled, true);
     assert.equal(seen[0][0].targetMode, undefined);
     const write = findNode(findNode(mount, n => n.attributes?.["data-acp-write-choice"] !== undefined), n => n.tagName === "input");
-    write.checked = true; write.fire("change");
+    write.checked = true; write.fire("change"); await settlePicker();
+    // Project workspaces are additive, so the second Send holds both choices.
     await picker.wrap(async () => ({ threadId: "network-choice", turnId: "turn-two" }), "network-choice")();
-    assert.equal(seen[1][0].toolNetworkDisabled, true);
-    assert.equal(seen[1][0].targetMode, "isolated-worktree");
+    assert.deepEqual(seen[1].map(config => [config.targetMode ?? "read-only", config.toolNetworkDisabled === true]),
+      [["read-only", true], ["isolated-worktree", false]], "the policy stays with the choice it was set on");
     agent.capabilities.toolNetworkIsolation = false;
     await assert.rejects(picker.wrap(async () => assert.fail("unavailable network policy reached Send"), "network-choice")(),
       /tool network isolation.*unavailable/i);
@@ -10368,6 +10739,7 @@ test("DeepSeek tool networking records a verified sandbox policy while models re
     const effort = findNode(mount, n => n.attributes?.["aria-label"] === "DeepSeek reasoning effort");
     if (effort) { effort.value = "high"; effort.fire("change"); }
     await settlePicker();
+    chooseSandboxed(mount, "deepseek"); await settlePicker();
     // The catalog is stale while the verified sandbox remains: only discovery is pending.
     const network = () => findNode(mount, n => n.attributes?.["data-acp-tool-network-disabled"] !== undefined);
     agent.eligible = false; agent.status = "model-discovery-required";
@@ -10381,6 +10753,7 @@ test("DeepSeek tool networking records a verified sandbox policy while models re
     assert.equal(network().checked, true);
     // Send still needs a ready runtime; the host decides the launch, not the renderer.
     // The catalog, not the network policy, blocks this send until models refresh.
+    globalThis.__codexLinuxAcpTaskUiBridge.retryAgent = async () => {};
     const sendError = await picker.wrap(async () => ({ threadId: "pending-network", turnId: "turn-pending" }), "pending-network")()
       .then(() => null, error => error);
     assert.doesNotMatch(String(sendError?.message ?? ""), /Tool network isolation/);
@@ -10441,8 +10814,11 @@ test("DeepSeek trusted full host explains why tool networking cannot be isolated
     assert.doesNotMatch(note.textContent, /\bconfined\b|\bprotected\b|\bsandboxed\b/i);
     const ordinary = findNode(mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "read-only");
     ordinary.checked = true; ordinary.fire("change"); await settlePicker();
+    // Access modes are separate choices, so leaving full host is explicit.
+    const trusted = findNode(mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
+    if (trusted.checked) { trusted.checked = false; trusted.fire("change"); await settlePicker(); }
     assert.equal(network().disabled, false, "ordinary sandbox access makes the policy selectable again");
-    assert.equal(findNode(mount, n => n.attributes?.["data-acp-tool-network-state"] === "trusted-full-host"), null);
+    assert.equal(findNode(mount, n => n.attributes?.["data-acp-tool-network-state"] === "trusted-full-host") === null, true);
   } finally { globalThis.document = oldDocument; globalThis.__codexLinuxAcpTaskUiBridge = oldBridge; }
 });
 
@@ -10475,19 +10851,21 @@ test("each model choice is one collapsible block with its own folder, write targ
     const choiceEffort = findNode(mount, n => n.attributes?.["aria-label"] === "DeepSeek choice 2 reasoning effort");
     choiceEffort.value = "high"; choiceEffort.fire("change"); await settlePicker();
 
+    chooseSandboxed(mount, "deepseek"); await settlePicker();
     const block = number => findNode(mount, n => n.attributes?.["data-acp-model-choice"] === String(number));
     const first = block(1), second = block(2);
     assert.ok(first && second, "two model choice blocks");
-    // Each block owns the write target and networking for its own model tuple.
+    // Each choice body owns the write target and networking for its own model tuple.
     const firstKey = JSON.stringify(["deepseek", "m1", "high"]), secondKey = JSON.stringify(["deepseek", "m2", "high"]);
-    assert.ok(findNode(first, n => n.attributes?.["data-acp-writer-target-key"] === firstKey), "first block write target");
-    assert.ok(findNode(second, n => n.attributes?.["data-acp-writer-target-key"] === secondKey), "second block write target");
-    assert.ok(findNode(first, n => n.attributes?.["data-acp-tool-network-group"] !== undefined), "first block networking");
-    assert.ok(findNode(second, n => n.attributes?.["data-acp-tool-network-group"] !== undefined), "second block networking");
-    assert.equal(findNode(second, n => n.attributes?.["data-acp-writer-target-key"] === firstKey), null);
+    const firstBody = choiceBodyFor(mount, first), secondBody = choiceBodyFor(mount, second);
+    assert.ok(findNode(firstBody, n => n.attributes?.["data-acp-writer-target-key"] === firstKey), "first body write target");
+    assert.ok(findNode(secondBody, n => n.attributes?.["data-acp-writer-target-key"] === secondKey), "second body write target");
+    assert.ok(findNode(firstBody, n => n.attributes?.["data-acp-tool-network-group"] !== undefined), "first body networking");
+    assert.ok(findNode(secondBody, n => n.attributes?.["data-acp-tool-network-group"] !== undefined), "second body networking");
+    assert.equal(findNode(secondBody, n => n.attributes?.["data-acp-writer-target-key"] === firstKey), null);
     // Collapsing one choice hides only its body and leaves the other open.
     const toggle = choiceBlock => findNode(choiceBlock, n => n.attributes?.["data-acp-model-choice-toggle"] !== undefined);
-    const bodyOf = choiceBlock => findNode(choiceBlock, n => n.attributes?.["data-acp-model-choice-body"] !== undefined);
+    const bodyOf = choiceBlock => choiceBodyFor(mount, choiceBlock);
     assert.equal(toggle(second).attributes["aria-expanded"], "true");
     assert.equal(toggle(second).textContent, "Collapse");
     // A real pointer click moves focus off the last select, which runs a deferred redraw.
@@ -10498,10 +10876,10 @@ test("each model choice is one collapsible block with its own folder, write targ
     assert.equal(bodyOf(block(2)).hidden, true);
     assert.equal(bodyOf(block(1)).hidden, false);
     // Per-choice networking is stored per tuple and survives the redraw of a collapsed choice.
-    const firstNetwork = findNode(block(1), n => n.attributes?.["data-acp-tool-network-disabled"] !== undefined);
+    const firstNetwork = findNode(bodyOf(block(1)), n => n.attributes?.["data-acp-tool-network-disabled"] !== undefined);
     firstNetwork.checked = true; firstNetwork.fire("change"); await settlePicker();
     assert.equal(bodyOf(block(2)).hidden, true, "collapse survives a redraw");
-    assert.equal(findNode(block(2), n => n.attributes?.["data-acp-tool-network-disabled"] !== undefined).checked, false);
+    assert.equal(findNode(bodyOf(block(2)), n => n.attributes?.["data-acp-tool-network-disabled"] !== undefined).checked, false);
     await picker.wrap(async () => ({ threadId: "choice-blocks", turnId: "turn-blocks" }), "choice-blocks")();
     const sent = seen[0];
     assert.equal(sent.find(config => config.modelId === "m1").toolNetworkDisabled, true);
@@ -10513,8 +10891,9 @@ test("each model choice is one collapsible block with its own folder, write targ
     assert.equal(toggle(block(2)).attributes["aria-expanded"], "true");
     toggle(block(1)).fire("click"); await settlePicker();
     toggle(block(2)).fire("click"); await settlePicker();
-    const last = block(2), siblings = last.parentNode.children, next = siblings[siblings.indexOf(last) + 1];
-    assert.ok(next && next.attributes?.["data-acp-add-choice"] !== undefined,
+    const cards = block(2).parentNode, siblings = cards.parentNode.children, footer = siblings[siblings.indexOf(cards) + 1];
+    assert.equal(cards.children.at(-1), block(2));
+    assert.ok(footer && findNode(footer, n => n.attributes?.["data-acp-add-choice"] !== undefined),
       "Add choice immediately follows the collapsed model cards");
   } finally { globalThis.document = oldDocument; globalThis.__codexLinuxAcpTaskUiBridge = oldBridge; }
 });
@@ -10545,27 +10924,28 @@ test("removing a choice does not hand its collapsed state to the next choice", a
       findNode(mount, n => n.attributes?.["aria-label"] === label).fire("click"); await settlePicker();
     }
     const block = number => findNode(mount, n => n.attributes?.["data-acp-model-choice"] === String(number));
-    const bodyOf = choiceBlock => findNode(choiceBlock, n => n.attributes?.["data-acp-model-choice-body"] !== undefined);
+    const bodyOf = choiceBlock => choiceBodyFor(mount, choiceBlock);
     const choicePart = (number, attribute) => findNode(block(number), node => node.attributes?.[attribute] !== undefined);
     for (const number of [1, 2]) {
       const actions = choicePart(number, "data-acp-model-choice-actions");
       const toggle = choicePart(number, "data-acp-model-choice-toggle");
-      const remove = choicePart(number, "data-acp-remove-choice");
-      assert.deepEqual(actions.children, [toggle, remove]);
+      const remove = removeChoiceControl(mount, "deepseek", number);
+      assert.equal(actions.children.length, 2);
+      assert.ok(actions.children.includes(toggle) && actions.children.includes(remove), "both controls stay in the card header");
       assert.equal(toggle.getAttribute("aria-controls"), bodyOf(block(number)).id);
       assert.equal(toggle.getAttribute("aria-expanded"), "true");
     }
-    assert.notEqual(choicePart(1, "data-acp-remove-choice").getAttribute("data-acp-focus"),
-      choicePart(2, "data-acp-remove-choice").getAttribute("data-acp-focus"));
+    assert.notEqual(removeChoiceControl(mount, "deepseek", 1).getAttribute("data-acp-focus"),
+      removeChoiceControl(mount, "deepseek", 2).getAttribute("data-acp-focus"));
     document.activeElement = null;
     findNode(block(2), n => n.attributes?.["data-acp-model-choice-toggle"] !== undefined).fire("click"); await settlePicker();
     assert.equal(choicePart(2, "data-acp-model-choice-toggle").getAttribute("aria-expanded"), "false");
-    assert.equal(choicePart(2, "data-acp-choice-summary-access").textContent, "Sandboxed");
-    assert.match(choicePart(2, "data-acp-choice-summary-workspace").textContent, /workspace writes off$/);
+    assert.equal(choicePart(2, "data-acp-choice-heading").textContent, "No model chosen");
+    assert.equal(choicePart(2, "data-acp-choice-summary-access"), null, "a choice without a model claims no access");
     assert.equal(bodyOf(block(2)).hidden, true, "choice 2 starts collapsed");
     document.activeElement = null;
-    const removeChoice2 = findNode(block(2), n => n.attributes?.["data-acp-remove-choice"] !== undefined);
-    assert.match(removeChoice2.attributes["aria-label"], /^Remove DeepSeek (?:.+ )?choice 2$/);
+    const removeChoice2 = removeChoiceControl(mount, "deepseek", 2);
+    assert.match(removeChoice2.attributes["aria-label"], /^Remove DeepSeek choice 2$/);
     removeChoice2.fire("click"); await settlePicker();
     assert.equal(block(3), null, "two choices remain");
     assert.equal(bodyOf(block(2)).hidden, false, "the choice that moved into slot 2 is expanded");
@@ -10574,8 +10954,8 @@ test("removing a choice does not hand its collapsed state to the next choice", a
     assert.ok(initialCount >= 2);
     const survivorHeading = findNode(block(2), node => typeof node.getAttribute === "function" && node.getAttribute("data-acp-choice-heading") !== null).textContent;
     const survivorSummary = findNode(block(2), node => typeof node.getAttribute === "function" && node.getAttribute("data-acp-model-choice-summary") !== null).textContent;
-    const removeFirst = () => findNode(block(1), node => node.attributes && node.attributes["data-acp-remove-choice"] !== undefined);
-    assert.match(removeFirst().attributes["aria-label"], new RegExp("^Remove " + agent.label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + " (?:.+ )?choice 1$"));
+    const removeFirst = () => removeChoiceControl(mount, agent.kind, 1);
+    assert.match(removeFirst().attributes["aria-label"], new RegExp("^Remove " + agent.label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + " .+ and its access and workspace variants$"));
     removeFirst().focus();
     removeFirst().fire("click");
     await settlePicker();
@@ -10601,8 +10981,8 @@ test("removing a choice does not hand its collapsed state to the next choice", a
     assert.ok(block(1));
     choicePart(1, "data-acp-model-choice-toggle").fire("click");
     assert.match(choicePart(1, "data-acp-choice-heading").textContent, /No model chosen/);
-    assert.equal(choicePart(1, "data-acp-choice-summary-access").textContent, "Access not set");
-    assert.equal(choicePart(1, "data-acp-choice-summary-workspace").textContent, "Workspace not set");
+    assert.equal(choicePart(1, "data-acp-choice-summary-access"), null);
+    assert.equal(choicePart(1, "data-acp-choice-summary-workspace"), null);
   } finally { globalThis.document = oldDocument; globalThis.__codexLinuxAcpTaskUiBridge = oldBridge; }
 });
 
@@ -10680,44 +11060,42 @@ test("DeepSeek teamwork is scoped to the lifetime of an exact draft choice", asy
       });
     });
     defaultModel = "deepseek-v4-pro";
-    await t.test("removing or editing either duplicate preserves the surviving tuple until its last removal", async () => {
+    await t.test("access variants share one tuple opt-in until the last removal or edit", async () => {
       await withPicker("teamwork-duplicate-choice", ({ mount, control, teamwork, enableTeamwork, changeModel }) => {
-        const addDuplicate = () => {
-          control("Add DeepSeek model choice").fire("click");
-          changeModel(2, "deepseek-v4-pro");
-          assert.equal(teamwork(2).checked, true);
-        };
-        const remove = number => {
-          const card = findNode(mount, node => node.attributes?.["data-acp-model-choice"] === String(number));
-          const btn = findNode(card, node => node.attributes?.["data-acp-remove-choice"] !== undefined);
-          assert.ok(btn, `DeepSeek choice ${number} remove button exists`);
-          assert.match(btn.attributes["aria-label"], new RegExp(`^Remove DeepSeek (?:.+ )?choice ${number}$`));
-          btn.fire("click");
-        };
+        const access = accessControls(mount, "deepseek", "deepseek-v4-pro");
+        const card = number => findNode(mount, node => node.attributes?.["data-acp-model-choice"] === String(number));
+        const addVariant = () => access.setTarget("isolated-worktree", true);
+        access.setMode("read-only", true);
+        access.setTarget("read-only", true);
         enableTeamwork(1);
-        addDuplicate();
-        remove(2);
+        addVariant();
         assert.equal(teamwork(1).checked, true);
-        addDuplicate();
-        remove(1);
+        access.setTarget("isolated-worktree", false);
+        assert.equal(teamwork(1).checked, true);
+        addVariant();
+        access.setTarget("read-only", false);
+        assert.equal(teamwork(1).checked, true, "removing either variant keeps the surviving tuple");
+
+        // Picking the same model again joins its card instead of adding a duplicate.
+        control("Add DeepSeek model choice").fire("click");
+        changeModel(2, "deepseek-v4-pro");
+        assert.equal(card(2), null);
         assert.equal(teamwork(1).checked, true);
 
-        addDuplicate();
-        changeModel(1, "deepseek-v4-flash");
-        assert.equal(teamwork(1).checked, false);
-        assert.equal(teamwork(2).checked, true);
-        changeModel(1, "deepseek-v4-pro");
+        control("Add DeepSeek model choice").fire("click");
         changeModel(2, "deepseek-v4-flash");
         assert.equal(teamwork(1).checked, true);
         assert.equal(teamwork(2).checked, false);
 
         enableTeamwork(2);
-        remove(1);
+        removeChoiceControl(mount, "deepseek", 1).fire("click");
         assert.equal(teamwork(1).checked, true);
         control("Add DeepSeek model choice").fire("click");
         changeModel(2, "deepseek-v4-pro");
         assert.equal(teamwork(1).checked, true);
-        assert.equal(teamwork(2).checked, false);
+        assert.equal(teamwork(2).checked, false, "a removed tuple returns without its old opt-in");
+        changeModel(1, "deepseek-v4-pro");
+        assert.equal(teamwork(1).checked, false, "editing the last holder away retires its opt-in");
       });
     });
   } finally {
@@ -10768,10 +11146,11 @@ test("DeepSeek teamwork follows only the exact choice through prepare, commit an
     node("Add DeepSeek model choice").fire("click");
     selectModel("DeepSeek choice 2 model", "alternate");
     await settlePicker();
+    chooseSandboxed(mount, "deepseek"); await settlePicker();
 
     assert.equal(teamwork(1).checked, false);
     assert.equal(teamwork(2).checked, false);
-    const secondCard = findNode(mount, n => n.attributes?.["data-acp-model-choice"] === "2");
+    const secondCard = choiceBodyFor(mount, findNode(mount, n => n.attributes?.["data-acp-model-choice"] === "2"));
     assert.equal(findNode(secondCard, n => n === teamwork(2)), teamwork(2));
     assert.match(secondCard.textContent, /share its workspace and process access.*increase model costs.*original mode/s);
     teamwork(2).checked = true; teamwork(2).fire("change");
@@ -10918,45 +11297,52 @@ test("native write consent defaults off and follows the selected access mode", a
     const effort = findNode(mount, (n) => n.attributes?.["aria-label"] === "Pi reasoning effort");
     if (effort) { effort.value = "high"; effort.fire("change"); }
     await settlePicker();
-    const writeBox = () => findNode(mount, (n) => n.tagName === "label" && n.textContent.startsWith("Allow isolated-worktree writes this turn:"))?.children.find((n) => n.tagName === "input");
-    assert.equal(writeBox()?.checked, false); assert.equal(writeBox()?.disabled, false);
-    assert.equal(findNode(mount, n => n.attributes?.["data-acp-writer-target"] !== undefined).hidden, true);
+    const access = accessControls(mount, "pi", "model");
+    const writeBox = () => access.target("isolated-worktree");
+    assert.equal(access.box().attributes["data-acp-execution-mode"], "none", "no access mode is preselected");
+    assert.equal(writeBox()?.checked ?? false, false);
+    chooseSandboxed(mount, "pi");
+    assert.equal(writeBox().checked, false); assert.equal(writeBox().disabled, false);
+    assert.equal(access.target("read-only").checked, true);
     const writeLabel = findNode(mount, n => n.attributes?.["data-acp-write-choice"] !== undefined);
-    assert.equal(writeLabel.textContent, "Allow isolated-worktree writes this turn: model / high");
-    assert.equal(findNode(writeLabel, n => n.attributes?.["data-acp-write-model"] !== undefined)?.textContent, "model");
-    assert.equal(findNode(writeLabel, n => n.attributes?.["data-acp-write-effort"] !== undefined)?.textContent, " / high");
-    assert.ok(findNode(writeLabel, n => n.attributes?.["data-acp-model-color"] !== undefined));
+    assert.match(writeLabel.textContent, /^Edit in an isolated worktree/);
+    assert.equal(findNode(writeLabel, n => n === writeBox()), writeBox());
+    assert.match(access.box().children[0].textContent, /^Access mode for next Send · model \/ high/, "the group names its model and effort");
+    const redraw = () => picker.Entry({ jsx: (_, props) => props, taskId: "write-consent", projectRoot: "/work/project", submitKey: () => {} }).ref(mount);
     agent.eligible = false;
-    writeBox().fire("change");
+    redraw(); await settlePicker();
     assert.equal(writeBox()?.disabled, true);
     assert.match(mount.textContent, /Writes are available after this agent becomes ready/);
     assert.doesNotMatch(mount.textContent, /This adapter does not currently provide a writable route/);
     agent.eligible = true;
-    writeBox().fire("change");
-    writeBox().checked = true; writeBox().fire("change");
-    assert.equal(findNode(mount, n => n.attributes?.["data-acp-writer-target"] !== undefined).hidden, false);
+    redraw(); await settlePicker();
+    access.moveTarget("read-only", "isolated-worktree");
     const selectedPi = () => findNode(mount, (n) => n.tagName === "input" && n.value === "pi");
     selectedPi().checked = false; selectedPi().fire("change");
     selectedPi().checked = true; selectedPi().fire("change");
     const reselectedModel = findNode(mount, (n) => n.attributes?.["aria-label"] === "Pi model");
     reselectedModel.value = "model"; reselectedModel.fire("change");
-    assert.equal(writeBox()?.checked, false, "reselecting a harness cannot restore old write consent");
-    writeBox().checked = true; writeBox().fire("change");
+    assert.equal(writeBox()?.checked ?? false, false, "reselecting a harness cannot restore old write consent");
+    if (access.box().attributes["data-acp-execution-mode"] === "none") access.setMode("read-only", true);
+    access.setTarget("isolated-worktree", true);
     agent.capabilities.isolatedWorktree = false;
     await assert.rejects(picker.wrap(async () => assert.fail("stale write consent reached dispatch"),
       "write-consent")(), /selected write target is unavailable/);
     assert.equal(seen.length, 0, "stale consent fails before preparing a grant");
-    assert.equal(writeBox()?.checked ?? false, false, "stale consent is cleared");
-    const errorNote = () => findNode(mount, (n) => n.textContent.startsWith("The selected write target is unavailable for pi"));
-    assert.equal(errorNote()?.attributes.role, "alert", "new failures are announced once");
+    assert.equal(writeBox().checked, true, "the refused workspace stays visible for review");
+    const refusal = /^Pi · Model \/ High — The selected write target is unavailable\. Review access before Send\./;
+    const errorNote = root => findNode(root, n => n.attributes?.["data-acp-council-note"] !== undefined && refusal.test(n.textContent));
+    assert.equal(errorNote(mount)?.attributes.role, "alert", "new failures are announced once");
     const remount = new Element("div");
     picker.Entry({ jsx: (_, props) => props, taskId: "write-consent", projectRoot: "/work/project", submitKey: () => {} }).ref(remount);
-    const repeatedNote = findNode(remount, (n) => n.textContent.startsWith("The selected write target is unavailable for pi"));
-    assert.equal(repeatedNote?.attributes.role, undefined, "unchanged failures are not announced again on render");
-    assert.equal(repeatedNote?.attributes["aria-live"], "off");
+    assert.ok(errorNote(remount), "the refusal stays visible after a redraw");
+    assert.notEqual(errorNote(remount).attributes.role, "alert", "unchanged failures are not announced again on render");
+    await assert.rejects(picker.wrap(async () => assert.fail("stale write consent reached dispatch"),
+      "write-consent")(), /selected write target is unavailable/);
+    assert.equal(seen.length, 0, "a repeated Send cannot use the unavailable workspace");
     agent.capabilities.isolatedWorktree = true;
-    reselectedModel.value = "model"; reselectedModel.fire("change");
-    writeBox().checked = true; writeBox().fire("change");
+    redraw(); await settlePicker();
+    access.setTarget("isolated-worktree", true);
     await picker.wrap(async () => ({ threadId: "write-consent", turnId: "write-turn" }), "write-consent")();
     assert.equal(seen[0][0].targetMode, "isolated-worktree");
     assert.equal(Object.hasOwn(seen[0][0], "writeRuntimeRevision"), false);
@@ -10987,14 +11373,12 @@ test("current checkout writer target follows adapter capability", async () => {
     model.value = "model"; model.fire("change");
     const effort = findNode(mount, n => n.attributes?.["aria-label"] === "Pi reasoning effort");
     if (effort) { effort.value = "high"; effort.fire("change"); }
-    const writeBox = () => findNode(mount, n => n.tagName === "label" && n.textContent.startsWith("Allow isolated-worktree writes this turn:"))?.children.find(n => n.tagName === "input");
-    writeBox().checked = true; writeBox().fire("change");
-    const target = mode => findNode(mount, n => n.attributes?.["data-acp-writer-target-choice"] === mode);
+    const access = accessControls(mount, "pi", "model"), target = mode => access.target(mode);
+    chooseSandboxed(mount, "pi", "isolated-worktree");
     assert.equal(target("isolated-worktree").checked, true);
     assert.equal(target("current-branch").disabled, false);
-    target("current-branch").checked = true; target("current-branch").fire("change");
-    assert.match(findNode(mount, n => n.attributes?.["data-acp-write-choice"] !== undefined).textContent,
-      /^Allow current-checkout writes this turn: model \/ high$/);
+    access.moveTarget("isolated-worktree", "current-branch");
+    assert.match(target("current-branch").parentNode.textContent, /^Edit current checkoutEdits go directly into your checked-out files/);
     await picker.wrap(async () => ({ threadId: taskId, turnId: "turn-1" }), taskId)();
     assert.equal(seen[0][0].targetMode, "current-branch");
     assert.equal(Object.hasOwn(seen[0][0], "writeRuntimeRevision"), false);
@@ -11031,9 +11415,7 @@ test("each model chooses its own supported write target", async () => {
       model.value = "model"; model.fire("change");
       const effort = findNode(mount, n => n.attributes?.["aria-label"] === agent.label + " reasoning effort");
       if (effort) { effort.value = "high"; effort.fire("change"); }
-      const card = findNode(mount, n => n.attributes?.["data-acp-agent-card"] === agent.kind);
-      const label = findNode(card, n => n.tagName === "label" && n.textContent.startsWith("Allow isolated-worktree writes this turn:"));
-      const toggle = findNode(label, n => n.tagName === "input"); toggle.checked = true; toggle.fire("change");
+      chooseSandboxed(mount, agent.kind, "isolated-worktree");
     }
     const target = (kind, mode) => {
       const card = findNode(mount, n => n.attributes?.["data-acp-agent-card"] === kind);
@@ -11041,8 +11423,7 @@ test("each model chooses its own supported write target", async () => {
     };
     assert.equal(target("pi", "current-branch").disabled, false);
     assert.equal(target("claude-code", "current-branch").disabled, true);
-    target("pi", "current-branch").checked = true;
-    target("pi", "current-branch").fire("change");
+    accessControls(mount, "pi", "model").moveTarget("isolated-worktree", "current-branch");
     assert.equal(target("pi", "current-branch").checked, true);
     assert.equal(target("claude-code", "isolated-worktree").checked, true);
     await picker.wrap(async () => ({ threadId: "multi-writer-consent", turnId: "turn-1" }), "multi-writer-consent")();
@@ -11086,55 +11467,33 @@ test("two models in one harness keep independent write targets and process acces
     const secondModel = findNode(mount, n => n.attributes?.["aria-label"] === "Pi choice 2 model");
     secondModel.value = "model-b"; secondModel.fire("change");
     document.activeElement = null;
-    function writeToggle(model) {
-      const label = findNode(mount, n => n.attributes?.["data-acp-write-choice"] !== undefined && n.textContent.includes(model));
-      return findNode(label, n => n.tagName === "input");
-    }
-    function assertModeBeforeWorkspace(model) {
+    const access = Object.fromEntries(["model-a", "model-b"].map(model => [model, accessControls(mount, "pi", model)]));
+    function assertWorkspaceInsideMode(model, run) {
       const key = JSON.stringify(["pi", model, "high"]);
-      // Workspace/write options are nested inside the selected access-mode card
-      // as a collapsed-by-default, keyboard-accessible accordion.
-      const group = findNode(mount, n => n.attributes?.["data-acp-sandbox-options-key"] === key);
-      assert.ok(group, "the sandboxed workspace and write options belong to this choice");
-      const target = findNode(group, n => n.attributes?.["data-acp-writer-target-key"] === key);
-      assert.ok(target, "the write target is grouped with the sandboxed options");
-      const box = findNode(mount, n => n.attributes?.["data-acp-trusted-host-model"] === key);
-      assert.ok(box, "process access belongs to this model choice");
-      const choiceBody = box.parentNode;
-      assert.ok(choiceBody?.attributes?.["data-acp-model-choice-body"] !== undefined, "process access belongs to the model choice body");
-      const workspaceAccordion = findNode(box, n => n.attributes?.["data-acp-workspace-key"] === key);
-      assert.ok(workspaceAccordion, "the selected mode owns a workspace accordion");
-      const workspaceBody = findNode(workspaceAccordion, n => n.attributes?.["data-acp-workspace-body"] !== undefined);
-      assert.ok(workspaceBody, "the workspace accordion body exists");
-      assert.equal(group.parentNode, workspaceBody, "workspace and write options sit inside the mode accordion");
-      assert.ok(findNode(box, n => n === group), "access cards wrap workspace and write options via the accordion");
-      const selectedCard = findNode(box, n => n.attributes?.["data-acp-mode-selected"] === "true");
-      assert.ok(selectedCard, "a mode card is selected");
-      assert.equal(findNode(selectedCard, n => n === workspaceAccordion) !== null, true, "the workspace accordion sits inside the selected mode card");
-      const toggle = findNode(workspaceAccordion, n => n.attributes?.["data-acp-workspace-toggle"] === key);
-      assert.ok(toggle, "the workspace toggle is present and keyboard-accessible");
-      assert.equal(toggle.tagName, "button", "the toggle is a button for keyboard access");
-      assert.equal(toggle.getAttribute("aria-expanded"), String(workspaceBody.hidden === false), "the toggle reflects the collapsed state");
+      const cards = Object.fromEntries([1, 2].map(number => findNode(mount, n => n.attributes?.["data-acp-model-choice"] === String(number)))
+        .map(card => [findNode(card, n => n.attributes?.["data-acp-choice-model"] !== undefined).textContent, card]));
+      const body = choiceBodyFor(mount, cards[model]);
+      assert.equal(findNode(body, n => n === access[model].box()), access[model].box(), "process access belongs to this model choice");
+      const mode = findNode(access[model].box(), n => n.attributes?.["data-acp-mode-card"] === run);
+      assert.equal(mode?.attributes["data-acp-mode-selected"], "true", "the selected mode has its own card");
+      const field = findNode(mode, n => n.attributes?.["data-acp-writer-target-key"] === key);
+      assert.ok(field, "the workspace options sit inside the selected mode card");
+      assert.equal(findNode(field, n => n.attributes?.["data-acp-writer-target-choice"] === "isolated-worktree").tagName, "input");
+      const collapse = findNode(mode, n => n.attributes?.["data-acp-mode-collapse"] === run);
+      assert.equal(collapse?.tagName, "button", "the mode settings collapse from the keyboard");
+      const content = findNode(mode, n => n.attributes?.["data-acp-mode-content"] !== undefined);
+      assert.equal(collapse.getAttribute("aria-controls"), content.id);
+      assert.equal(collapse.getAttribute("aria-expanded"), String(content.hidden !== true));
     }
-    assertModeBeforeWorkspace("model-a");
-    assertModeBeforeWorkspace("model-b");
     for (const model of ["model-a", "model-b"]) {
-      const toggle = writeToggle(model); toggle.checked = true; toggle.fire("change");
-      assert.equal(writeToggle(model).checked, true, model + " write selection persists");
+      access[model].setMode("read-only", true);
+      access[model].setTarget("isolated-worktree", true);
+      assertWorkspaceInsideMode(model, "sandboxed");
     }
-    assertModeBeforeWorkspace("model-a");
-    assertModeBeforeWorkspace("model-b");
-    assert.equal(writeToggle("model-a").checked, true, "first selection survives the second");
-    function target(model, mode) {
-      const key = JSON.stringify(["pi", model, "high"]);
-      const field = findNode(mount, n => n.attributes?.["data-acp-writer-target-key"] === key);
-      return findNode(field, n => n.attributes?.["data-acp-writer-target-choice"] === mode);
-    }
-    assert.equal(target("model-a", "current-branch").disabled, false);
-    target("model-a", "current-branch").checked = true;
-    target("model-a", "current-branch").fire("change");
-    assert.equal(target("model-a", "current-branch").checked, true);
-    assert.equal(target("model-b", "isolated-worktree").checked, true);
+    assert.equal(access["model-a"].target("isolated-worktree").checked, true, "first selection survives the second");
+    assert.equal(access["model-a"].target("current-branch").disabled, false);
+    access["model-a"].moveTarget("isolated-worktree", "current-branch");
+    assert.equal(access["model-b"].target("isolated-worktree").checked, true);
     const refreshKey = "refresh-trusted-host-routes-" + JSON.stringify(["pi", "model-b", "high"]);
     const secondRefresh = findNode(mount, n => n.attributes?.["data-acp-focus"] === refreshKey);
     assert.ok(secondRefresh, "each model has its own refresh focus identity");
@@ -11143,21 +11502,19 @@ test("two models in one harness keep independent write targets and process acces
     await settlePicker();
     assert.equal(document.activeElement?.getAttribute("data-acp-focus"), refreshKey,
       "refresh restores focus to the same model, not the first model");
-    const hostOption = (model, route) => {
-      const field = findNode(mount, n => n.attributes?.["data-acp-trusted-host-model"] === JSON.stringify(["pi", model, "high"]));
-      return findNode(field, n => n.attributes?.["data-acp-trusted-host-choice"] === route);
-    };
-    assert.equal(hostOption("model-a", "read-only").checked, true);
-    hostOption("model-a", "pi-host").checked = true; hostOption("model-a", "pi-host").fire("change");
-    assert.equal(hostOption("model-a", "pi-host").checked, true);
-    assert.equal(hostOption("model-b", "read-only").checked, true);
+    assert.equal(access["model-a"].mode("read-only").checked, true);
+    access["model-a"].trust("pi-host", "current-branch");
+    access["model-a"].setMode("read-only", false);
+    assertWorkspaceInsideMode("model-a", "trusted-full-host");
+    assert.equal(access["model-b"].mode("read-only").checked, true);
+    assert.equal(access["model-b"].mode("pi-host").checked, false, "trusting one model leaves its sibling sandboxed");
     await picker.wrap(async () => ({ threadId: taskId, turnId: "turn-1" }), taskId)();
-    assert.deepEqual(seen[0].configs.map(item => [item.modelId, item.targetMode]),
+    assert.deepEqual(seen[0].configs.map(item => [item.modelId, item.targetMode]).sort(),
       [["model-a", "current-branch"], ["model-b", "isolated-worktree"]]);
     assert.deepEqual(seen[0].trustedHosts, [{ agentKind: "pi", modelId: "model-a", effortId: "high",
       accessMode: "trusted-full-host", routeId: "pi-host" }]);
-    assert.equal(target("model-a", "current-branch").checked, true);
-    assert.equal(hostOption("model-a", "pi-host").checked, true);
+    assert.equal(access["model-a"].target("current-branch", "trusted-full-host").checked, true);
+    assert.equal(access["model-a"].mode("pi-host").checked, true);
     await picker.wrap(async () => ({ threadId: taskId, turnId: "turn-2" }), taskId)();
     assert.deepEqual(seen[1], seen[0], "the next Send rechecks and uses the same exact choices");
 
@@ -11167,11 +11524,9 @@ test("two models in one harness keep independent write targets and process acces
     await settlePicker();
     findNode(reloadedMount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
-    const key = JSON.stringify(["pi", "model-a", "high"]);
-    const reloadedTarget = findNode(reloadedMount, n => n.attributes?.["data-acp-writer-target-key"] === key);
-    const reloadedHost = findNode(reloadedMount, n => n.attributes?.["data-acp-trusted-host-model"] === key);
-    assert.equal(findNode(reloadedTarget, n => n.attributes?.["data-acp-writer-target-choice"] === "current-branch").checked, true);
-    assert.equal(findNode(reloadedHost, n => n.attributes?.["data-acp-trusted-host-choice"] === "pi-host").checked, true);
+    const reloadedAccess = accessControls(reloadedMount, "pi", "model-a");
+    assert.equal(reloadedAccess.target("current-branch", "trusted-full-host").checked, true);
+    assert.equal(reloadedAccess.mode("pi-host").checked, true);
     assert.equal(seen.length, 2, "restoring preferences does not create a grant");
     routeAvailable = false;
     findNode(reloadedMount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
@@ -11197,36 +11552,20 @@ test("two models in one harness keep independent write targets and process acces
     expiredAgent.checked = true; expiredAgent.fire("change");
     const expiredModel = findNode(expiredMount, n => n.attributes?.["aria-label"] === "Pi model");
     expiredModel.value = "model-a"; expiredModel.fire("change");
-    const expiredWrite = findNode(expiredMount, n => n.attributes?.["data-acp-write-choice"] !== undefined)?.children.find(n => n.tagName === "input");
-    assert.equal(expiredWrite.checked, false, "expired draft never restores write consent");
-    expiredWrite.checked = true; expiredWrite.fire("change");
-    findNode(expiredMount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
-    const expiredTarget = findNode(expiredMount, n => n.attributes?.["data-acp-writer-target-key"] === key);
-    const expiredHost = findNode(expiredMount, n => n.attributes?.["data-acp-trusted-host-model"] === key);
-    assert.equal(findNode(expiredTarget, n => n.attributes?.["data-acp-writer-target-choice"] === "current-branch").checked, true,
-      "the exact target preference outlives the draft");
-    assert.equal(findNode(expiredHost, n => n.attributes?.["data-acp-trusted-host-choice"] === "pi-host").checked, true,
-      "the exact trusted-host preference outlives the draft");
+    const expiredAccess = accessControls(expiredMount, "pi", "model-a");
+    assert.equal(expiredAccess.box().attributes["data-acp-execution-mode"], "none", "an expired draft never restores access");
+    expiredAccess.trust("pi-host", "current-branch");
     expiredEntry.ref(null);
 
     const changedProject = new Element("div");
     reloaded.Entry({ jsx: (_, props) => props, taskId, projectRoot: "/fixture/other", submitKey: () => {} }).ref(changedProject);
     await settlePicker();
-    const changedTarget = findNode(changedProject, n => n.attributes?.["data-acp-writer-target-key"] === key);
-    const changedHost = findNode(changedProject, n => n.attributes?.["data-acp-trusted-host-model"] === key);
-    assert.equal(findNode(changedTarget, n => n.attributes?.["data-acp-writer-target-choice"] === "isolated-worktree").checked, true);
-    assert.equal(findNode(changedHost, n => n.attributes?.["data-acp-trusted-host-choice"] === "read-only").checked, true,
+    const changedAccess = accessControls(changedProject, "pi", "model-a");
+    assert.equal(changedAccess.box().attributes["data-acp-execution-mode"], "none",
       "saved full-host access is not transferred to a different project");
-    const changedWriteLabel = findNode(changedProject, n => n.attributes?.["data-acp-write-choice"] !== undefined && n.textContent.includes("model-a"));
-    const changedWrite = findNode(changedWriteLabel, n => n.tagName === "input");
-    changedWrite.checked = true; changedWrite.fire("change");
-    const selectedTarget = findNode(changedProject, n => n.attributes?.["data-acp-writer-target-key"] === key);
-    const selectedCurrent = findNode(selectedTarget, n => n.attributes?.["data-acp-writer-target-choice"] === "current-branch");
-    selectedCurrent.checked = true; selectedCurrent.fire("change");
-    const selectedHost = findNode(changedProject, n => n.attributes?.["data-acp-trusted-host-model"] === key);
-    const selectedTrusted = findNode(selectedHost, n => n.attributes?.["data-acp-trusted-host-choice"] === "pi-host");
-    selectedTrusted.checked = true; selectedTrusted.fire("change");
+    assert.equal(changedAccess.mode("pi-host").checked, false);
+    changedAccess.trust("pi-host", "current-branch");
     const changedAgent = findNode(changedProject, n => n.attributes?.["data-acp-focus"] === "pi:select-agent");
     changedAgent.checked = false; changedAgent.fire("change");
     const reset = findNode(changedProject, n => n.attributes?.["data-acp-preset-action"] === "reset");
@@ -11291,7 +11630,7 @@ test("the checked new-chat auto-approval choice survives creation and applies on
   try {
     const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: '/work/project', submitKey: () => {} }).ref(home);
-    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
     const toggle = findNode(home, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
     toggle.checked = true; toggle.fire('change');
     await picker.wrap(async () => ({ threadId: 'new-task', turnId: 'first', creation: { status: 'created',
@@ -11333,15 +11672,11 @@ test("new-chat first Send carries its trusted host selection onto the created ta
     selected.checked = true; selected.fire("change");
     const model = findNode(home, n => n.attributes?.["aria-label"] === "Pi model");
     model.value = "model"; model.fire("change");
-    const write = findNode(findNode(home, n => n.attributes?.["data-acp-write-choice"] !== undefined), n => n.tagName === "input");
-    write.checked = true; write.fire("change");
-    const target = findNode(home, n => n.attributes?.["data-acp-writer-target-choice"] === "current-branch");
-    target.checked = true; target.fire("change");
     await settlePicker();
-    const draftHost = findNode(home, n => n.attributes?.["data-acp-trusted-host-choice"] === "pi-host");
-    assert.ok(draftHost, "new-chat drafts display trusted-host controls");
-    assert.equal(draftHost.disabled, false, "trusted host is selectable before the first Send");
-    draftHost.checked = true; draftHost.fire("change");
+    const draft = accessControls(home, "pi", "model");
+    assert.ok(draft.mode("pi-host"), "new-chat drafts display trusted-host controls");
+    assert.equal(draft.mode("pi-host").disabled, false, "trusted host is selectable before the first Send");
+    draft.trust("pi-host", "current-branch");
     await picker.wrap(async () => {
       picker.beginNewChatDraft();
       return { threadId: taskId, turnId: "turn-1",
@@ -11404,8 +11739,7 @@ test("new-chat host access is not committed for an unconfirmed creation or carri
       const model = findNode(home, n => n.attributes?.["aria-label"] === "Pi model");
       model.value = "model"; model.fire("change");
       await settlePicker();
-      const host = findNode(home, n => n.attributes?.["data-acp-trusted-host-choice"] === "pi-host");
-      host.checked = true; host.fire("change");
+      accessControls(home, "pi", "model").trust("pi-host", "read-only");
       if (outcome) {
         await picker.wrap(async () => outcome, null)();
         assert.equal(commits, 0, "an unconfirmed first turn must not create a host grant");
@@ -11415,8 +11749,17 @@ test("new-chat host access is not committed for an unconfirmed creation or carri
         const other = new Element("div");
         picker.Entry({ jsx: (_, props) => props, taskId: "unrelated-task", projectRoot: "/fixture/project", submitKey: () => {} }).ref(other);
         await settlePicker();
-        assert.equal(findNode(other, n => n.attributes?.["data-acp-trusted-host-choice"] === "read-only").checked, true,
+        const [box] = accessBoxes(other);
+        assert.ok(box, "the carried choice still offers its access control");
+        assert.doesNotMatch(box.attributes["data-acp-execution-mode"], /^trusted-full-host/,
           "an idle home draft does not transfer host access to a task it did not create");
+        let prepared = null;
+        globalThis.__codexLinuxAcpTaskUiBridge.prepareGrant = async payload => {
+          prepared = payload; return { prepared: true, intentId: "unrelated-intent" };
+        };
+        await picker.wrap(async () => ({ threadId: "unrelated-task", turnId: "turn-1" }), "unrelated-task")().catch(() => {});
+        assert.doesNotMatch(JSON.stringify(prepared?.agentConfigs ?? null), /trusted-full-host/,
+          "Send in that task does not ask for trusted host access");
       }
     }
   } finally {
@@ -12298,13 +12641,13 @@ test("removing an invalid additional choice targets its own agent and persists t
     const picker=acpTurnPickerFactory(),mount=new Element('div');
     picker.Entry({jsx:(_,p)=>p,taskId:'remove-task',projectRoot:'/work/project',submitKey:()=>{}}).ref(mount);
     await settlePicker();
-    findNode(mount,n=>n.textContent==='Load project council').fire('click');await settlePicker();
+    findNode(mount,n=>n.textContent==='Load project council').fire('click');await settlePicker();chooseSandboxed(mount);await settlePicker();
     // A catalog change invalidates only the non-last agent's extra choice.
     agents[0].modelOptions.pop();
     await assert.rejects(picker.wrap(async()=>assert.fail('invalid dispatch'),'remove-task')(),/openai\/extra/);
     assert.doesNotMatch(findNode(mount,n=>n.tagName==='summary').textContent,/Ready for next Send/);
     assert.match(findNode(mount, node => node.attributes && node.attributes["data-acp-council-notice"] !== undefined && node.textContent.includes("choice 2")).textContent,/opencode choice 2/);
-  const invalidExtraRemove = findNode(mount, node => node.attributes && /^Remove .* choice 2$/.test(node.attributes["aria-label"] || ""));
+  const invalidExtraRemove = removeChoiceControl(mount, "opencode", 2);
   invalidExtraRemove.focus();
   invalidExtraRemove.fire("click");
     await picker.wrap(async()=>({threadId:'remove-task',turnId:'removed-one'}),'remove-task')();
@@ -12313,7 +12656,7 @@ test("removing an invalid additional choice targets its own agent and persists t
     const restored=acpTurnPickerFactory(),remount=new Element('div');
     restored.Entry({jsx:(_,p)=>p,taskId:'remove-task',projectRoot:'/work/project',submitKey:()=>{}}).ref(remount);await settlePicker();
     assert.doesNotMatch(remount.textContent,/openai\/extra/);
-  const restoredExtraRemove = findNode(remount, node => node.attributes && /^Remove .* choice 2$/.test(node.attributes["aria-label"] || ""));
+  const restoredExtraRemove = removeChoiceControl(remount, "pi", 2);
   restoredExtraRemove.focus();
   restoredExtraRemove.fire("click");
     await restored.wrap(async()=>({threadId:'remove-task',turnId:'removed-two'}),'remove-task')();
@@ -12412,6 +12755,8 @@ test("extra council choices have independent dropdowns", async () => {
     await settlePicker();
     findNode(mount,n=>n.textContent==='Load project council').fire('click');await settlePicker();
     assert.match(findNode(mount,n=>n.tagName==='summary').textContent,/Project council/);
+    const expand=findNode(mount,n=>n.attributes?.['data-acp-agent-toggle']!==undefined);
+    if(expand.attributes['aria-expanded']!=='true'){expand.fire('click');await settlePicker();}
     const add=()=>findNode(mount,n=>n.attributes?.['aria-label']==='Add Codex CLI model choice');
     const select=(number,field,value)=>{
       const node=findNode(mount,n=>n.attributes?.['aria-label']===`Codex CLI choice ${number} ${field}`);
@@ -12441,14 +12786,15 @@ test("extra council choices have independent dropdowns", async () => {
     assert.equal(findNode(primaryCard,n=>n.attributes?.['data-acp-choice-effort']!==undefined)?.textContent,' / High');
     assert.match(findNode(primaryCard,n=>n.attributes?.['data-acp-model-choice-toggle']!==undefined)?.attributes?.['aria-label']||'',/^(?:Expand|Collapse) Codex CLI m1 \/ High choice 1$/);
     assert.equal(primaryCard.tagName, 'div');
-    // Each choice block opens with a header row; its heading is that row's first child.
-    assert.equal(primaryCard.children[0].children[0].tagName, 'strong');
+    // Each choice block opens with a header row; its preview leads with the heading.
+    assert.equal(primaryCard.children[0].children[0].children[0].children[0].tagName, 'strong');
     assert.equal(extraCard.attributes['data-acp-choice-card'],'');
     assert.equal(findNode(extraCard,n=>n.attributes?.['data-acp-choice-heading']!==undefined)?.textContent,'m2 / Medium');
-    assert.equal(findNode(extraCard,n=>n.attributes?.['data-acp-remove-choice']!==undefined)?.attributes?.['aria-label'],'Remove Codex CLI m2 / Medium choice 2');
+    assert.equal(removeChoiceControl(mount,'codex-acp',2)?.attributes?.['aria-label'],'Remove Codex CLI m2 / Medium and its access and workspace variants');
     assert.equal(extraCard.tagName, 'div');
-    assert.equal(extraCard.children[0].children[0].tagName, 'strong');
-    assert.equal(findNode(extraCard,n=>n.attributes?.['data-acp-remove-choice']!==undefined)?.textContent,'Remove choice');
+    assert.equal(extraCard.children[0].children[0].children[0].children[0].tagName, 'strong');
+    assert.equal(findNode(extraCard,n=>n===removeChoiceControl(mount,'codex-acp',2))?.textContent,'Remove choice');
+    chooseSandboxed(mount);
     const readySummary=findNode(mount,n=>n.tagName==='summary');
     assert.match(readySummary.textContent,/Ready for next Send/);
     assert.doesNotMatch(readySummary.textContent,/Control Panel|Custom council/);
@@ -12467,25 +12813,22 @@ test("extra council choices have independent dropdowns", async () => {
     const primary=findNode(mount,n=>n.attributes?.['aria-label']==='Codex CLI reasoning effort');
     primary.value='medium';primary.fire('change');
     select(3,'reasoning effort','high');
+    chooseSandboxed(mount);
     await picker.wrap(async()=>({threadId:'choice-task',turnId:'choice-turn'}),'choice-task')();
     assert.deepEqual(grants.at(-1).agentConfigs.map(c=>[c.modelId,c.effortId]),
       [['m1','medium'],['m2','medium'],['m3','high'],['m4','medium']]);
-    // Duplicating an exact tuple is visible and never reaches prepareGrant.
+    // Picking an exact tuple again joins its card, so Send never carries it twice.
     select(3,'model','m1');select(3,'reasoning effort','medium');
-    assert.match(mount.textContent,/Duplicate model and reasoning effort/);
-    assert.equal(findNode(mount,n=>n.textContent.includes('Duplicate model and reasoning effort'))
-      .getAttribute('role'),null,'persistent validation is not re-announced after each redraw');
-    assert.equal(findNode(mount,n=>n.tagName==='summary').textContent.includes('Ready for next Send'),false);
-    const before=grants.length;
-    await assert.rejects(picker.wrap(async()=>assert.fail('invalid dispatch'),'choice-task')(),/choices \d+ and \d+ both use /);
-    assert.equal(grants.length,before);
-    const choice3=findNode(mount,n=>n.attributes?.['data-acp-model-choice']==='3');
-    const remove3=findNode(choice3,n=>n.attributes?.['data-acp-remove-choice']!==undefined);
-    assert.match(remove3.attributes['aria-label'],/^Remove Codex CLI (?:.+ )?choice 3$/);
-    remove3.fire('click');
+    const headings=()=>[1,2,3,4].map(number=>findNode(mount,n=>n.attributes?.['data-acp-model-choice']===String(number)))
+      .filter(Boolean).map(card=>findNode(card,n=>n.attributes?.['data-acp-choice-heading']!==undefined).textContent);
+    assert.deepEqual(headings(),['m1 / Medium','m2 / Medium','m4 / Medium']);
+    await picker.wrap(async()=>({threadId:'choice-task',turnId:'joined-turn'}),'choice-task')();
+    assert.deepEqual(grants.at(-1).agentConfigs.map(c=>[c.modelId,c.effortId]),[['m1','medium'],['m2','medium'],['m4','medium']]);
+    removeChoiceControl(mount,'codex-acp',3).fire('click');
+    assert.deepEqual(headings(),['m1 / Medium','m2 / Medium']);
     assert.equal(add().disabled,false);
-    assert.equal(document.activeElement?.getAttribute('data-acp-focus'),'codex-acp:choice:1:model',
-      'Remove moves focus to the next surviving choice');
+    assert.match(document.activeElement?.getAttribute('data-acp-focus')||'',/^codex-acp:choice:0:toggle$/,
+      'Remove moves focus to a surviving choice');
   } finally {keys.forEach((k,i)=>{if(saved[i]===undefined)delete globalThis[k];else globalThis[k]=saved[i];});}
 });
 
@@ -12547,7 +12890,7 @@ test("unfinished AGY extra choice names the row and can be removed before Send",
     const picker=acpTurnPickerFactory(),mount=new Element('div');
     picker.Entry({jsx:(_,p)=>p,taskId:'agy-choice-task',projectRoot:'/work/project',submitKey:()=>{}}).ref(mount);
     await settlePicker();
-    findNode(mount,n=>n.textContent==='Load project council').fire('click');await settlePicker();
+    findNode(mount,n=>n.textContent==='Load project council').fire('click');await settlePicker();chooseSandboxed(mount);await settlePicker();
     findNode(mount,n=>n.attributes?.['aria-label']==='Add Antigravity CLI model choice').fire('click');
     assert.ok(findNode(mount,n=>n.attributes?.['data-acp-incomplete-choice']==='2'));
     await assert.rejects(picker.wrap(async()=>assert.fail('incomplete dispatch'),'agy-choice-task')(),
@@ -12966,8 +13309,8 @@ for (const familyMs of [8000, 24000]) test(familyMs === 8000
   // Execute the production scheduler. Host I/O costs are synthetic and explicit;
   // the separate real-router fixture proves these jobs are wired into startup.
   const runtime = fs.readFileSync(path.join(__dirname, "host-runtime.mjs"), "utf8");
-  const scheduling = runtime.slice(runtime.indexOf("async function runStartupFamilies("),
-    runtime.indexOf("export async function createAcpChildTaskRouter("));
+  const schedulingStart = runtime.indexOf("async function runStartupFamilies(");
+  const scheduling = runtime.slice(schedulingStart, runtime.indexOf("\nexport ", schedulingStart));
   const schedule = vm.runInNewContext(scheduling + "\nrunStartupFamilies");
   const agent = { kind: "claude-code", label: "Claude Code", eligible: false,
     status: "model-discovery-required", modelOptions: [], catalogRevision: revision, runtimeRevision: revision };
@@ -12984,7 +13327,7 @@ for (const familyMs of [8000, 24000]) test(familyMs === 8000
       await delay(8000);
       return { ok: true, json: { agents: [agent], eligibleAgents: agent.eligible ? [agent] : [] } };
     }
-    assert.equal(route, ROUTES.refreshAgentModels);
+    if (route !== ROUTES.refreshAgentModels) return { ok: false, json: {} };
     discoveryCalls++;
     await delay(8000);
     Object.assign(agent, { eligible: true, status: "ready",
@@ -13070,7 +13413,7 @@ test("composite warm refresh parks a durably unoffered choice instead of spinnin
   context.post = async route => {
     if (route === ROUTES.eligibleAgents)
       return { ok: true, json: { agents: [agent], eligibleAgents: [{ kind: agent.kind, label: agent.label }] } };
-    assert.equal(route, ROUTES.refreshAgentModels);
+    if (route !== ROUTES.refreshAgentModels) return { ok: false, json: {} };
     discoveryCalls++;
     return { ok: true, json: { kind: agent.kind, refreshed: true, agent,
       eligibleAgent: { kind: agent.kind, label: agent.label } } };
@@ -13097,7 +13440,7 @@ test("composite warm refresh parks a durably unoffered choice instead of spinnin
     await settlePicker();
   }
   await advanceTo(began + 20 * 60 * 60_000);
-  assert.equal(discoveryCalls, 4, "one startup refresh and three unoffered warm attempts park at the bounded cap, saw " + discoveryCalls);
+  assert.equal(discoveryCalls, 5, "one saved-provider check, three unoffered warm attempts and one bridge startup recheck park at the bounded cap, saw " + discoveryCalls);
   assert.doesNotMatch(mount.textContent, /Loading models/, "parked choice leaves no perpetual spinner");
   entry.ref(null);
 });
@@ -13111,7 +13454,8 @@ test("opencode provider dropdowns label CLI-listed providers that need a model c
     modelOptions: [{ id: "opencode-go/glm-5.3-flash", label: "opencode-go/glm-5.3-flash",
       effortOptions: [{ id: "max", label: "Max" }] }],
     availableModelCatalog: [{ id: "xiaomi-token-plan-sgp/mimo-v2.6-pro", label: "xiaomi-token-plan-sgp/mimo-v2.6-pro" },
-      { id: "opencode-go/glm-5.3-flash", label: "opencode-go/glm-5.3-flash" }] };
+      { id: "opencode-go/glm-5.3-flash", label: "opencode-go/glm-5.3-flash" },
+      { id: "unchecked/model", label: "unchecked/model" }] };
   globalThis.document = document;
   globalThis.localStorage = { getItem: () => JSON.stringify({ "dead-provider": { savedAt: Date.now(),
     selected: [agent.kind], configs: [[agent.kind, { modelId: "opencode-go/glm-5.3-flash", effortId: "max",
@@ -13133,7 +13477,11 @@ test("opencode provider dropdowns label CLI-listed providers that need a model c
     walk(mount);
     const xiaomi = options.filter((option) => option.value === "xiaomi-token-plan-sgp");
     assert.ok(xiaomi.length >= 2, "row and choice editors both list the CLI-listed provider, saw " + xiaomi.length);
-    for (const option of xiaomi) assert.match(option.textContent, /Select to check models/);
+    // The saved provider was checked on load and this host refused the check.
+    for (const option of xiaomi) assert.match(option.textContent, /Model check failed/);
+    const unchecked = options.filter((option) => option.value === "unchecked");
+    assert.ok(unchecked.length >= 2);
+    for (const option of unchecked) assert.match(option.textContent, /Select to check models/);
     const go = options.filter((option) => option.value === "opencode-go");
     assert.ok(go.length >= 1);
     for (const option of go) assert.equal(option.textContent, "opencode-go");
@@ -13176,7 +13524,8 @@ test("selected discovery stays a warning until success or a real failure", async
     agent.credentialExpiry = { expiresAt: new Date(Date.now() - 1000).toISOString() };
     entry.ref(mount); await settlePicker();
     assert.equal(summary().attributes["data-acp-severity"], "error");
-    assert.match(summary().textContent, /auth expired/);
+    assert.match(summary().textContent, /Needs attention/);
+    assert.match(findNode(mount, node => node.attributes?.["data-acp-council-notice"] !== undefined).textContent, /^Error: .*auth expired/);
     delete agent.credentialExpiry;
     finish({ refreshed: false, error: "catalog timed out" });
     await settlePicker();
@@ -13227,7 +13576,8 @@ test("first inventory is a warning; confirmed missing agents remain errors", asy
     assert.equal(picker.getSelection("cold", "codex-acp"), null);
     bridge.agentInventoryReady = true; finish({ ok: true }); await settlePicker();
     assert.equal(summary().attributes["data-acp-severity"], "error");
-    assert.match(summary().textContent, /codex-acp unavailable/);
+    assert.match(summary().textContent, /Needs attention/);
+    assert.match(findNode(mount, node => node.attributes?.["data-acp-council-notice"] !== undefined).textContent, /^Error: .*codex-acp unavailable/);
   } finally {
     entry.ref(null);
     for (const [name, value] of Object.entries({ document: previous.document, __codexLinuxAcpTaskUiBridge: previous.bridge, localStorage: previous.storage }))
@@ -13270,7 +13620,7 @@ test("Control Panel role settings reach Send, obey caps and clear on Reset all",
     const roleCard = findNode(mount,n=>n.attributes?.['data-acp-member-role']==='investigator');
     const agentCard = findNode(mount,n=>n.attributes?.['data-acp-agent-card']==='muse');
     assert.equal(roleCard.tagName, 'section');
-    assert.equal(findNode(roleCard,n=>n.attributes?.['data-acp-role-header']!==undefined).children[0].tagName, 'h3');
+    assert.equal(findNode(roleCard,n=>n.attributes?.['data-acp-role-header']!==undefined).children[0].children[0].tagName, 'h3');
     assert.equal(findNode(roleCard,n=>n.tagName==='h3').attributes['data-acp-role-title-color'], '0',
       'the card uses the same role color as the role selector');
     const shortcuts = findNode(mount,n=>n.attributes?.['data-acp-shortcuts']!==undefined);
@@ -13279,7 +13629,6 @@ test("Control Panel role settings reach Send, obey caps and clear on Reset all",
     assert.ok(shortcuts.parentNode.children.indexOf(shortcuts) < shortcuts.parentNode.children.indexOf(preview),
       'council shortcuts precede the next-send and current-access sections');
     assert.match(findNode(mount,n=>n.attributes?.['data-acp-council-roles-hint']!==undefined).textContent, /Selecting a role does not start an agent/);
-    assert.match(findNode(mount,n=>n.attributes?.['data-acp-council-scope-hint']!==undefined).textContent, /Next turn only.*restores the task selection/);
     const roleRoster = () => findNode(mount, n => n.attributes?.['data-acp-role-roster'] !== undefined);
     const roleRosterToggle = () => findNode(mount, n => n.attributes?.['data-acp-role-roster-toggle'] !== undefined);
     const roleRosterBody = () => findNode(mount, n => n.attributes?.['data-acp-role-detail-list'] !== undefined);
@@ -13314,16 +13663,19 @@ test("Control Panel role settings reach Send, obey caps and clear on Reset all",
     investigatorChoice().checked = false; investigatorChoice().fire('change');
     assert.equal(roleBody(), null);
     investigatorChoice().checked = true; investigatorChoice().fire('change');
-    assert.equal(roleBody().hidden, true, 'checking a role keeps its card collapsed until expanded');
-    roleToggle().fire('click');
-    assert.equal(roleBody().hidden, false, 'the owner can expand the selected role');
+    assert.equal(roleBody().hidden, false, 'checking a role opens its card for review');
     assert.equal(findNode(mount,n=>n.attributes?.['data-acp-role-body']==='planner').hidden, true,
-      'expanding one role leaves other roles under their own control');
+      'opening one role leaves other roles under their own control');
     roleToggle().fire('click');
     assert.equal(roleBody().hidden, true, 'the owner can collapse the selected role');
+    roleToggle().fire('click');
+    assert.equal(roleBody().hidden, false, 'the owner can expand the selected role');
+    roleToggle().fire('click');
+    assert.equal(roleBody().hidden, true);
     assert.equal(agentCard.tagName, 'section');
     assert.ok(findNode(agentCard,n=>n.attributes?.['data-acp-agent-header']!==undefined).children.some(n=>n.tagName==='label'));
     const parallel=role=>findNode(mount,n=>n.attributes?.['aria-label']===role+' parallel agents');
+    chooseSandboxed(mount);
     assert.deepEqual(parallel('Planner').children.map(n=>n.value),['0','1','2']);
     parallel('Planner').value='1';parallel('Planner').fire('change');
     assert.equal(findNode(mount,n=>n.attributes?.['data-acp-focus']==='rank-workhorses'),null);
@@ -13335,6 +13687,10 @@ test("Control Panel role settings reach Send, obey caps and clear on Reset all",
     picker.Entry({jsx:(_,p)=>p,taskId:'role-settings',projectRoot:'/work/project',submitKey:()=>{}}).ref(mount);
     await settlePicker();
     assert.equal(parallel('Planner').value,'1','new-chat adoption carries role settings');
+    assert.match(findNode(mount,n=>n.attributes?.['data-acp-council-scope-hint']!==undefined).textContent, /^Save these model, role, and access choices for later sends in this chat\.$/);
+    chooseDraftScope(mount, 'turn');
+    assert.match(findNode(mount,n=>n.attributes?.['data-acp-council-scope-hint']!==undefined).textContent, /next accepted Send, then restore the saved draft/);
+    chooseDraftScope(mount, 'task');
     assert.equal(findNode(mount,n=>n.attributes?.['data-acp-focus']==='rank-workhorses'),null);
     picker=acpTurnPickerFactory(); mount=new Element('div');
     picker.Entry({jsx:(_,p)=>p,taskId:'role-settings',projectRoot:'/work/project',submitKey:()=>{}}).ref(mount);
@@ -13346,10 +13702,11 @@ test("Control Panel role settings reach Send, obey caps and clear on Reset all",
     assert.equal(submitted.agentConfigs[0].targetMode,undefined,'hints never enable writes');
     parallel('Planner').value='0';parallel('Planner').fire('change');
     assert.equal(findNode(mount,n=>n.attributes?.['data-acp-focus']==='rank-workhorses'),null);
+    const loadsBeforeReset=loads;
     findNode(mount,n=>n.tagName==='button'&&n.textContent==='Reset all').fire('click');
     await picker.wrap(async()=>({threadId:'role-settings',turnId:'turn2'}),'role-settings')();
     assert.equal(submitted.councilPreferences,null);assert.deepEqual(submitted.agentKinds,[]);
-    assert.equal(loads,1,'Reset and Send cannot auto-load roles');
+    assert.equal(loads,loadsBeforeReset,'Reset and Send cannot auto-load roles');
   } finally { keys.forEach((k,i)=>{if(saved[i]===undefined)delete globalThis[k];else globalThis[k]=saved[i];}); }
 });
 
@@ -13367,7 +13724,7 @@ test("stale composer detach preserves the first loaded project council and its n
   globalThis.__codexLinuxAcpTaskUiBridge = { ...fakePlanApprovalBridge(), agents: [agent], eligibleAgents: [agent], agentInventoryReady: true,
     loadCouncilDefaults: async () => { loads++; return { loaded: true, autoWorkhorseWrites: true,
       defaults: [{ kind: 'muse', modelId: 'wonder', effortId: 'max', roles }],
-      turnPolicy: { revision, roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 3, parallelAgents: 2 }])) } }; },
+      turnPolicy: { revision, roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 3, parallelAgents: 2, autoWrites: true }])) } }; },
     prepareGrant: async params => { submitted = structuredClone(params); if (onPrepare) await onPrepare();
       return { prepared: true, intentId: 'detach-intent' }; },
     grantCommit: async params => ({ committed: true, threadId: params.threadId, turnId: params.turnId }),
@@ -13380,7 +13737,7 @@ test("stale composer detach preserves the first loaded project council and its n
     old.ref(new Element('div'));
     const current = entry('/work/project');
     current.ref(mount); await settlePicker();
-    findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount, 'muse', 'isolated-worktree');
     assert.equal(loads, 1);
     assert.ok(findNode(mount, node => node.attributes?.['aria-label'] === 'Use Workhorse role').checked);
     old.ref(null);
@@ -13392,7 +13749,7 @@ test("stale composer detach preserves the first loaded project council and its n
     assert.ok(submitted.councilPreferences, 'the first Send retains the explicit project role request');
     assert.equal(submitted.councilPreferences.parallelAgents.workhorse, 2);
     assert.equal(submitted.agentConfigs[0].targetMode, 'isolated-worktree');
-    assert.equal(loads, 1, 'the first Send does not need another project-council load');
+    assert.equal(loads, 2, 'the first Send only rechecks the project policy');
     // Task/CWD hydration can mount a live composer with missing metadata too.
     entry(null).ref(mount); await settlePicker();
     assert.ok(findNode(mount, node => node.attributes?.['aria-label'] === 'Use Workhorse role')?.checked,
@@ -13407,10 +13764,11 @@ test("stale composer detach preserves the first loaded project council and its n
     current.ref(mount); await settlePicker();
     assert.ok(findNode(mount, node => node.attributes?.['aria-label'] === 'Use Workhorse role')?.checked);
     assert.match(findNode(mount, node => node.tagName === 'summary').textContent, /Ready for next Send/);
+    const loadsBeforeSend = loads;
     await picker.wrap(async () => ({ threadId: 'detach-council', turnId: 'restored-project' }), 'detach-council')();
     assert.equal(submitted.councilPreferences.parallelAgents.workhorse, 2);
     assert.equal(submitted.agentConfigs[0].targetMode, 'isolated-worktree');
-    assert.equal(loads, 1, 'the same resolved project does not require manual reload');
+    assert.equal(loads, loadsBeforeSend + 1, 'the same resolved project needs only the policy recheck');
     onPrepare = async () => { entry(null).ref(mount); await settlePicker(); };
     await assert.rejects(picker.wrap(async () => { pendingSubmits++; }, 'detach-council')(), /project metadata/);
     assert.equal(pendingSubmits, 0, 'metadata lost during preparation cannot submit a prompt');
@@ -13422,11 +13780,13 @@ test("stale composer detach preserves the first loaded project council and its n
     assert.equal(aborted, 2);
     onPrepare = null;
     current.ref(mount); await settlePicker();
-    findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount, 'muse', 'isolated-worktree');
     // An actual mounted project change must still revoke the old role/write preferences.
     entry(null).ref(mount); await settlePicker();
     entry('/work/other-project').ref(mount); await settlePicker();
     assert.ok(findNode(mount, node => node.attributes?.['data-acp-role-intent'] === 'unassigned'));
+    await assert.rejects(picker.wrap(async () => { pendingSubmits++; }, 'detach-council')(), 'access picked for the old project cannot be sent');
+    chooseSandboxed(mount, 'muse');
     await picker.wrap(async () => ({ threadId: 'detach-council', turnId: 'other-project' }), 'detach-council')();
     assert.equal(submitted.councilPreferences, null);
     assert.equal(submitted.agentConfigs[0].targetMode, undefined);
@@ -13501,10 +13861,11 @@ test("project role checkboxes require matching enabled roles and model selection
     await assert.rejects(picker.wrap(async () => ({ threadId: 'role-checkboxes', turnId: 'invalid' }), 'role-checkboxes')(),
       /enabled but no model is selected/);
     for (const label of labels) setRole(label, false);
+    chooseSandboxed(mount);
     await picker.wrap(async () => ({ threadId: 'role-checkboxes', turnId: 'custom' }), 'role-checkboxes')();
     assert.equal(submitted.councilPreferences, null, 'all roles off leaves the turn unassigned');
     assert.equal(submitted.agentConfigs[0].targetMode, undefined, 'role settings cannot import project write permissions');
-    findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount);
     assert.equal(findNode(mount, node => node.attributes?.['data-acp-role-intent'] === 'unassigned'), null);
     assert.ok(labels.every(label => toggle(label).checked));
     parallel('Planner').value = '2'; parallel('Planner').fire('change');
@@ -13584,7 +13945,7 @@ test("dormant and paused role choices persist without blocking or entering a tur
   try {
     const picker = acpTurnPickerFactory(), mount = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: 'dormant-test', projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
-    await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount);
     let critic = findNode(mount, node => node.attributes?.['aria-label'] === 'Use Critic role');
     assert.ok(critic.checked);
     critic.checked = false; critic.fire('change');
@@ -13594,7 +13955,8 @@ test("dormant and paused role choices persist without blocking or entering a tur
     await picker.wrap(async () => ({ threadId: 'dormant-test', turnId: 'turn' }), 'dormant-test')();
     assert.deepEqual(submitted.agentKinds, ['muse']);
     assert.deepEqual(submitted.agentConfigs.map(config => config.kind), ['muse']);
-    assert.equal(submitted.councilPreferences.selectedMembers.critic[0].kind, 'deepseek', 'dormant choice remains saved');
+    assert.equal(JSON.parse(storage.get('codex-linux-acp-role-preferences-v1:dormant-test')).councilPreferences.selectedMembers.critic[0].kind, 'deepseek', 'dormant choice remains saved');
+    assert.deepEqual(submitted.councilPreferences.selectedMembers.critic, [], 'a dormant member never enters the turn grant');
     host.agentStates.deepseek = 'paused';
     const investigator = findNode(mount, node => node.attributes?.['aria-label'] === 'Use Investigator role');
     investigator.checked = false; investigator.fire('change'); await settlePicker();
@@ -13634,7 +13996,7 @@ test('an explicitly selected primary model stays in a grant when its saved role 
   try {
     const picker = acpTurnPickerFactory(), mount = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: 'same-agent', projectRoot: '/project', submitKey: () => {} }).ref(mount);
-    await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount);
     const investigator = findNode(mount, node => node.attributes?.['aria-label'] === 'Use Investigator role');
     investigator.checked = false; investigator.fire('change'); await settlePicker();
     await picker.wrap(async () => ({ threadId: 'same-agent', turnId: 'turn' }), 'same-agent')();
@@ -13738,9 +14100,12 @@ test("automatic plan approval defaults off, reaches the next Send and is not sav
     picker.Entry({ jsx: (_, props) => props, taskId: 'auto-plan', projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
     await settlePicker(); button('Load project council').fire('click'); await settlePicker();
     assert.equal(toggle().checked, false);
-    assert.match(mount.textContent, /Stays on for this task until unchecked/);
+    assert.match(findNode(mount, node => node.attributes?.['data-acp-plan-approval'] !== undefined).textContent,
+      /With this off, the orchestrator asks you to approve each round before dispatch/);
+    chooseSandboxed(mount);
     toggle().checked = true; toggle().fire('change'); await settlePicker();
-    assert.match(findNode(mount, node => node.tagName === 'summary').textContent, /Auto-approve selected/);
+    assert.equal(toggle().checked, true);
+    assert.match(findNode(mount, node => node.tagName === 'summary').textContent, /Ready for next Send/);
     button('Save current council as favourite').fire('click');
     const preset = [...storage.values()].map(value => { try { return JSON.parse(value); } catch { return null; } })
       .find(value => value?.favourite?.turnSettings);
@@ -13787,6 +14152,7 @@ test("a project favourite copied from another project is rebound to the current 
     assert.ok(policyReads > 0, 'the destination policy is read');
     assert.match(mount.textContent, /Restored models and verified role settings/);
     assert.ok(!mount.textContent.includes(policyError), 'a successful retry clears the earlier error');
+    chooseSandboxed(mount);
     await picker.wrap(async () => ({ threadId: 'copied-favourite', turnId: 'turn' }), 'copied-favourite')();
     assert.equal(submitted.councilPreferences.revision, current);
     assert.equal(submitted.councilPreferences.parallelAgents.investigator, 1);
@@ -13863,6 +14229,7 @@ test("an open picker follows Council files while keeping manual draft changes", 
     max = 3; policyRevision = 'b'.repeat(64); files.policy = '2';
     await tick();
     assert.equal(selected(), models[2]);
+    chooseSandboxed(mount);
     await picker.wrap(async () => ({ threadId: key, turnId: 'fixture-turn' }), key)();
     assert.equal(submitted.councilPreferences.revision, policyRevision);
     assert.equal(submitted.councilPreferences.parallelAgents[role], 3);
@@ -13913,9 +14280,11 @@ test("a project favourite omits agents the destination does not enable and keeps
     assert.match(mount.textContent, /Skipped agents not enabled here: deepseek, pi/i);
     preset = excluded; await use();
     assert.match(mount.textContent, /No agent in the project favourite is enabled.*Current choices were kept/);
+    chooseSandboxed(mount);
     await picker.wrap(async () => ({ threadId: 'filtered-favourite', turnId: 'turn' }), 'filtered-favourite')();
     assert.deepEqual(submitted.agentConfigs.map(config => config.kind), ['muse']);
-    assert.deepEqual(submitted.councilPreferences.selectedMembers.investigator, [member('muse')]);
+    assert.deepEqual(submitted.councilPreferences.selectedMembers.investigator,
+      [{ ...member('muse'), accessMode: 'sandboxed', targetMode: 'read-only' }]);
     assert.deepEqual(submitted.councilPreferences.selectedMembers.workhorse, []);
     assert.equal(submitted.councilPreferences.parallelAgents.investigator, 1);
     assert.equal(submitted.councilPreferences.parallelAgents.workhorse, 0);
@@ -13960,7 +14329,7 @@ test("host recovery and a newer panel choice are reflected during Send", async (
     try {
       const picker = acpTurnPickerFactory(), mount = new Element('div');
       picker.Entry({ jsx: (_, props) => props, taskId, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
-      await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+      await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount);
       assert.equal(findNode(mount, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans').checked, true);
       if (phase === 'before-send') await recover();
       await picker.wrap(async () => ({ threadId: taskId, turnId: 'turn' }), taskId)();
@@ -14102,7 +14471,7 @@ test("an older background approval read cannot undo a later Send reconciliation"
   try {
     const picker = acpTurnPickerFactory(), mount = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
-    await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount);
     delayRead = true; listeners.get('visibilitychange')(); await reached;
     const old = await plan.readPlanAutoApproval({ conversationId: taskId });
     await plan.disablePlanAutoApproval({ conversationId: taskId, expectedRevision: old.revision });
@@ -14200,7 +14569,7 @@ test("a failed older post-commit read cannot replace a newer turn in the panel",
   try {
     const picker = acpTurnPickerFactory(), mount = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
-    await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount);
     const first = picker.wrap(async () => ({ threadId: taskId, turnId: 'old-turn' }), taskId)(); await reached;
     await picker.wrap(async () => ({ threadId: taskId, turnId: 'new-turn' }), taskId)();
     release(); await first;
@@ -14249,7 +14618,7 @@ test("a home draft stays with its Send while role-policy preflight is pending", 
   try {
     const picker = acpTurnPickerFactory(), home = new Element('div'), other = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: '/work/project', submitKey: () => {} }).ref(home);
-    await settlePicker(); findNode(home, node => node.textContent === 'Select all').fire('click'); await reached;
+    await settlePicker(); findNode(home, node => node.textContent === 'Select all').fire('click'); await reached; chooseSandboxed(home);
     const first = picker.wrap(async () => ({ threadId: 'new-home-task', turnId: 'turn' }), null)();
     picker.Entry({ jsx: (_, props) => props, taskId: 'unrelated-task', projectRoot: '/work/project', submitKey: () => {} }).ref(other);
     await settlePicker(); assert.deepEqual(picker.getSelectedAgentKinds('unrelated-task'), []);
@@ -14278,12 +14647,12 @@ test("an older home Send does not rewrite an existing task's saved approval", as
   try {
     const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: '/work/project', submitKey: () => {} }).ref(home);
-    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
     let toggle = findNode(home, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans'); toggle.checked = true; toggle.fire('change');
     const older = picker.wrap(async () => { started(); await gate; return { threadId: taskId, turnId: 'older-home-turn' }; }, null)();
     await reached;
     picker.Entry({ jsx: (_, props) => props, taskId, projectRoot: '/work/project', submitKey: () => {} }).ref(task);
-    await settlePicker(); findNode(task, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(task, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(task);
     await picker.wrap(async () => ({ threadId: taskId, turnId: 'newer-task-turn' }), taskId)();
     release(); await older;
     assert.equal(writes, 0, 'a confirmed saved choice is read, not replayed as a new check');
@@ -14319,7 +14688,7 @@ test("a delayed home Send never changes an existing task's approval preference",
     try {
       const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
       const entry = (id, mount) => picker.Entry({ jsx: (_, props) => props, taskId: id, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
-      entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+      entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
       const toggle = findNode(home, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans'); toggle.checked = true; toggle.fire('change');
       const older = picker.wrap(async () => { started(); await gate; return { threadId: taskId, turnId: 'older' }; }, null)();
       await reached; entry(taskId, task); await settlePicker();
@@ -14355,10 +14724,10 @@ test("a delayed home Send cannot cancel a newer task-local approval check", asyn
       const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
       const entry = (id, mount) => picker.Entry({ jsx: (_, props) => props, taskId: id, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
       const toggle = mount => findNode(mount, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
-      entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+      entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
       toggle(home).checked = true; toggle(home).fire('change');
       const older = picker.wrap(async () => { submitStarted(); await submitGate; return outcome === 'missing-turn' ? { threadId: taskId } : { threadId: taskId, turnId: 'first' }; }, null)();
-      await submitReached; entry(taskId, task); await settlePicker(); findNode(task, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+      await submitReached; entry(taskId, task); await settlePicker(); findNode(task, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(task);
       toggle(task).checked = true; toggle(task).fire('change'); await readReached;
       releaseSubmit(); await older; releaseRead(); await settlePicker(); await settlePicker();
       assert.equal((await plan.readPlanAutoApproval({ conversationId: taskId })).enabled, true, outcome + ': the newer owner check is saved');
@@ -14391,10 +14760,10 @@ test("a delayed home Send cannot erase another task Send's exact pending intent"
     const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
     const entry = (id, mount) => picker.Entry({ jsx: (_, props) => props, taskId: id, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
     const toggle = mount => findNode(mount, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
-    entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
     toggle(home).checked = true; toggle(home).fire('change');
     const older = picker.wrap(async () => { homeStarted(); await homeGate; return { threadId: taskId, turnId: 'older' }; }, null)();
-    await homeReached; entry(taskId, task); await settlePicker(); findNode(task, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await homeReached; entry(taskId, task); await settlePicker(); findNode(task, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(task);
     newer = picker.wrap(async () => { taskStarted(); await taskGate; return { threadId: taskId, turnId: 'newer' }; }, taskId)();
     await taskReached; releaseHome(); await older; await settlePicker();
     toggle(task).checked = false; toggle(task).fire('change'); await settlePicker();
@@ -14515,19 +14884,19 @@ test("task autopilot survives council reset and role-scope restoration until man
     const open = () => picker.Entry({ jsx: (_, props) => props, taskId: 'autopilot-task', projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
     const button = name => findNode(mount, node => node.tagName === 'button' && node.textContent === name);
     const toggle = () => findNode(mount, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
-    const scope = () => findNode(mount, node => node.attributes?.['data-acp-focus'] === 'selection-scope');
     const set = checked => { toggle().checked = checked; toggle().fire('change'); };
     open(); await settlePicker(); button('Load project council').fire('click'); await settlePicker();
     set(true); await settlePicker(); button('Load project council').fire('click'); await settlePicker();
     assert.equal(toggle().checked, true, 'reloading the council cannot clear autopilot');
+    chooseSandboxed(mount);
     await picker.wrap(async () => ({ threadId: 'autopilot-task', turnId: 'armed' }), 'autopilot-task')();
     assert.equal(submitted.councilPreferences.autoApprovePlans, true);
-    scope().value = 'turn'; scope().fire('change'); set(false); await settlePicker();
+    chooseDraftScope(mount, 'turn'); set(false); await settlePicker();
     assert.ok(disables.some(value => value.conversationId === 'autopilot-task'), 'uncheck reaches the host immediately');
     await picker.wrap(async () => ({ threadId: 'autopilot-task', turnId: 'one' }), 'autopilot-task')();
     assert.equal(submitted.councilPreferences.autoApprovePlans, false);
     assert.equal(toggle().checked, false, 'restoring task roles cannot undo the uncheck');
-    scope().value = 'turn'; scope().fire('change'); set(true);
+    chooseDraftScope(mount, 'turn'); set(true);
     await picker.wrap(async () => ({ threadId: 'autopilot-task', turnId: 'two' }), 'autopilot-task')();
     assert.equal(submitted.councilPreferences.autoApprovePlans, true);
     assert.equal(toggle().checked, true, 'restoring task roles cannot undo the check');
@@ -14770,7 +15139,10 @@ test("clearing ACP shows removed agents and their permissions together", async (
     const name = findNode(card, node => node.attributes?.['data-acp-diff-agent-name'] === 'opencode');
     assert.equal(disclosure.tagName, 'details', 'each agent change card can be expanded');
     assert.equal(disclosure.open, false, 'a card without an access increase starts collapsed');
-    assert.match(name.style.cssText, /light-dark/, 'the agent name has a theme-aware colour');
+    assert.equal(name.attributes['data-acp-diff-identity'], 'agent');
+    const css = findNode(mount, node => node.tagName === 'style').textContent;
+    assert.match(css, /\[data-acp-diff-identity=agent\]\{color:var\(--acp-accent\)/, 'the agent name uses the theme-aware accent');
+    assert.match(css, /--acp-accent:light-dark\(/);
     assert.match(card.textContent, /Agent removed/);
     assert.match(card.textContent, /Trusted full host process access removed/);
     assert.match(card.textContent, /Write access \(isolated-worktree\) removed/);
@@ -14982,7 +15354,7 @@ test("a failed task setting read survives first-Send handoff to that task", asyn
   try {
     const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: '/work/project', submitKey: () => {} }).ref(home);
-    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
     await picker.wrap(async () => ({ threadId: 'existing-task', turnId: 'turn' }), null)();
     picker.Entry({ jsx: (_, props) => props, taskId: 'existing-task', projectRoot: '/work/project', submitKey: () => {} }).ref(task);
     await settlePicker();
@@ -15009,7 +15381,7 @@ test("a first Send without a turn requires a task re-check without blocking plai
     try {
       const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
       const entry = (id, mount) => picker.Entry({ jsx: (_, props) => props, taskId: id, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
-      entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+      entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
       let toggle = findNode(home, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
       toggle.checked = true; toggle.fire('change');
       await picker.wrap(async () => ({ threadId: 'ambiguous-task' }), null)();
@@ -15050,7 +15422,7 @@ test("unchecking autopilot while a grant is preparing retires that pending inten
   try {
     const picker = acpTurnPickerFactory(), mount = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: 'pending-autopilot-task', projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
-    await settlePicker(); findNode(mount, node => node.tagName === 'button' && node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(mount, node => node.tagName === 'button' && node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount);
     let toggle = findNode(mount, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
     toggle.checked = true; toggle.fire('change');
     const sending = picker.wrap(async () => ({ threadId: 'pending-autopilot-task', turnId: 'turn' }), 'pending-autopilot-task')();
@@ -15091,7 +15463,7 @@ test("a new-chat first Send needs a task re-check and retires its automatic inte
     try {
       const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
       picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: '/work/project', submitKey: () => {} }).ref(home);
-      await settlePicker(); findNode(home, node => node.tagName === 'button' && node.textContent === 'Load project council').fire('click'); await settlePicker();
+      await settlePicker(); findNode(home, node => node.tagName === 'button' && node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
       let toggle = findNode(home, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
       toggle.checked = true; toggle.fire('change');
       const sending = picker.wrap(async () => { if (phase === 'submit-keep') { started(); await gate; }
@@ -15101,7 +15473,7 @@ test("a new-chat first Send needs a task re-check and retires its automatic inte
       await settlePicker();
       toggle = findNode(task, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
       if (phase === 'prepare-uncheck' || phase === 'submit-keep') {
-        assert.equal(toggle, null, 'before identity is known no task inherits the home switch');
+        assert.equal(toggle.checked, false, 'before identity is known no task inherits the home switch');
         toggle = findNode(home, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
       } else assert.equal(toggle.checked, false, phase + ': the task needs its own check');
       if (phase === 'commit-keep')
@@ -15139,7 +15511,7 @@ test("new-chat autopilot never transfers to an unrelated existing task", async (
       const picker = acpTurnPickerFactory(), home = new Element('div'), other = new Element('div');
       const entry = (taskId, mount) => picker.Entry({ jsx: (_, props) => props, taskId, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
       const toggle = mount => findNode(mount, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
-      entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+      entry(null, home); await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
       if (phase !== 'idle-enabled') { toggle(home).checked = true; toggle(home).fire('change'); }
       let sending;
       if (phase !== 'idle' && phase !== 'idle-enabled') {
@@ -15150,14 +15522,14 @@ test("new-chat autopilot never transfers to an unrelated existing task", async (
       }
       entry('unrelated-task', other); await settlePicker();
       if (phase === 'pending' || phase === 'pending-enabled') {
-        if (phase === 'pending') assert.equal(toggle(other), null, 'an unrelated task does not inherit a provisional control');
+        if (phase === 'pending') assert.equal(toggle(other).checked, false, 'an unrelated task does not inherit a provisional choice');
         else {
           assert.equal(toggle(other).checked, true, 'the unrelated task keeps its own saved consent');
           toggle(other).checked = false; toggle(other).fire('change'); await settlePicker();
         }
         release(); await sending; await settlePicker();
       }
-      if (!toggle(other)) { findNode(other, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); }
+      if (!toggle(other)) { findNode(other, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(other); }
       assert.equal(toggle(other).checked, phase === 'idle-enabled', phase + ': unrelated task retains its own approval setting');
       assert.ok(!enabledTasks.includes('unrelated-task'), phase + ': no host consent was saved for the unrelated task');
       if (phase === 'idle') {
@@ -15168,7 +15540,7 @@ test("new-chat autopilot never transfers to an unrelated existing task", async (
           'the one-time notice clears after the setting is saved');
         await picker.wrap(async () => ({ threadId: 'unrelated-task', turnId: 'new-turn' }), 'unrelated-task')();
         assert.equal(sentSelection.councilPreferences.autoApprovePlans, true, 'one explicit re-check enables approval for this exact task');
-        findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+        findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
         assert.equal(toggle(home).checked, false, 'the consumed home draft cannot enable a later new chat');
       }
       if (phase !== 'idle' && phase !== 'idle-enabled') {
@@ -15216,7 +15588,7 @@ test("new-chat handoff respects independently configured task controls and pendi
       const picker = acpTurnPickerFactory(), home = new Element('div'), task = new Element('div');
       const entry = (id, mount) => picker.Entry({ jsx: (_, props) => props, taskId: id, projectRoot: '/work/project', submitKey: () => {} }).ref(mount);
       const toggle = mount => findNode(mount, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
-      const load = async mount => { findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); };
+      const load = async mount => { findNode(mount, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(mount); };
       entry(null, home); await settlePicker(); await load(home);
       if (['untouched', 'empty-target', 'enable-pending-home', 'disable-pending', 'task-roundtrip', 'reconcile-failed', 'uncheck-failed', 'uncheck-during-commit', 'grant-failed'].includes(phase)) { toggle(home).checked = true; toggle(home).fire('change'); }
       const sending = picker.wrap(async () => { submitStarted(); await submitGate; return { threadId: 'new-task', turnId: 'turn' }; }, null)();
@@ -15303,7 +15675,7 @@ test("a task Send waiting on its saved setting is not blocked by an unrelated ho
     const second = picker.wrap(async () => { taskSubmits++; return { threadId: 'existing-task', turnId: 'second' }; }, 'existing-task')();
     await readReached;
     picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: '/work/project', submitKey: () => {} }).ref(home);
-    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
     const first = picker.wrap(async () => { submitStarted(); await submitGate; return { threadId: 'new-task', turnId: 'first' }; }, null)();
     await submitReached; releaseRead();
     await second; assert.equal(taskSubmits, 1, 'the unrelated task can send while home identity is unknown');
@@ -15329,7 +15701,7 @@ test("inactive draft pruning retains the first-Send ordering fence", async () =>
   try {
     const picker = acpTurnPickerFactory(), home = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: '/work/project', submitKey: () => {} }).ref(home);
-    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
     const first = picker.wrap(async () => ({ threadId: 'first-task', turnId: 'first' }), null)();
     await waiting;
     for (let i = 0; i < 20; i++) {
@@ -15361,7 +15733,7 @@ test("a plain home Send supersedes stalled council preparation after Reset all",
   try {
     const picker = acpTurnPickerFactory(), home = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: '/work/project', submitKey: () => {} }).ref(home);
-    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(home, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(home);
     const send = picker.wrap(async () => { submissions++; return { threadId: 'plain-task', turnId: 'turn' }; }, null);
     const first = send(); await reached;
     findNode(home, node => node.textContent === 'Reset all').fire('click');
@@ -15392,7 +15764,7 @@ test("failed task-side uncheck stays visible after a pending grant succeeds", as
   try {
     const picker = acpTurnPickerFactory(), task = new Element('div');
     picker.Entry({ jsx: (_, props) => props, taskId: 'existing-task', projectRoot: '/work/project', submitKey: () => {} }).ref(task);
-    await settlePicker(); findNode(task, node => node.textContent === 'Load project council').fire('click'); await settlePicker();
+    await settlePicker(); findNode(task, node => node.textContent === 'Load project council').fire('click'); await settlePicker(); chooseSandboxed(task);
     let toggle = findNode(task, node => node.attributes?.['data-acp-focus'] === 'auto-approve-plans');
     toggle.checked = true; toggle.fire('change'); await settlePicker();
     const sending = picker.wrap(async () => ({ threadId: 'existing-task', turnId: 'turn' }), 'existing-task')();
@@ -15536,11 +15908,15 @@ test("council refresh checks policy without reintroducing removed controls or ch
     parallel.value = '1'; parallel.fire('change');
     button('Refresh council').fire('click'); await settlePicker(); await settlePicker();
     assert.equal(loads, 2); assert.equal(picker.getSelection('council-refresh', 'muse').modelId, 'fixture-model');
+    chooseSandboxed(mount);
     await picker.wrap(async () => ({ threadId: 'council-refresh', turnId: 'one' }), 'council-refresh')();
     assert.equal(submitted.councilPreferences.parallelAgents.planner, 1);
     assert.equal(Object.hasOwn(submitted.councilPreferences, 'useObservedRatings'), false);
     policyRevision = 'd'.repeat(64); button('Refresh council').fire('click'); await settlePicker(); await settlePicker();
-    await assert.rejects(picker.wrap(async () => assert.fail('changed policy submitted'), 'council-refresh')(), /Project policy changed/);
+    await picker.wrap(async () => ({ threadId: 'council-refresh', turnId: 'two' }), 'council-refresh')();
+    assert.equal(submitted.councilPreferences.revision, policyRevision, 'Send binds the refreshed project policy');
+    assert.equal(submitted.councilPreferences.parallelAgents.planner, 1, 'a refreshed policy keeps the reduced count');
+    assert.deepEqual(submitted.agentConfigs.map(config => [config.kind, config.modelId, config.effortId]), [['muse', 'fixture-model', 'high']]);
   } finally { keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; }); }
 });
 
@@ -15605,6 +15981,7 @@ test("New planning task is bounded by actual Planner choices, clears stale hints
     button('Reset all').fire('click'); assert.equal(newPlan(), null);
     button('Use favourite').fire('click'); await settlePicker(); await settlePicker();
     assert.equal(newPlan().checked, true, 'verified same-policy favourite may restore a valid preference');
+    chooseSandboxed(mount);
     await picker.wrap(async () => ({ threadId: 'planning-hint', turnId: 'hint-turn' }), 'planning-hint')();
     assert.equal(submitted.councilPreferences.newPlanningTask, true);
     assert.ok(submitted.agentConfigs.every(config => config.targetMode === undefined), 'hint grants no writes');
@@ -15644,13 +16021,13 @@ test("role readiness, saved settings and host access stay separate across Reset 
   const agent={kind:'muse',label:'Muse',eligible:true,status:'ready',catalogRevision:revision,runtimeRevision:revision,
     modelOptions:[{id:'wonder',label:'Wonder',effortOptions:[{id:'max',label:'Max'}]}],
     capabilities:{isolatedWorktree:true}};
-  let policyRevision=revision, finish, statusFailure=false, prepares=0;
+  let policyRevision=revision, finish, statusFailure=false, prepares=0, prepared;
   const policy=()=>({loaded:true,defaults:[{kind:'muse',modelId:'wonder',effortId:'max',roles}],
     turnPolicy:{revision:policyRevision,roles:Object.fromEntries(roles.map(role=>[role,{quorum:1,width:3,parallelAgents:2}]))}});
   const host={agents:[agent],eligibleAgents:[agent],agentInventoryReady:true,refreshEligibleAgents:async()=>{},
     loadCouncilDefaults:async()=>finish?new Promise(resolve=>{finish.resolve=resolve;}):policy(),
     getGrantStatus:async({conversationId})=>{if(statusFailure)throw Error('host unavailable');return {threadId:conversationId,turnId:'existing-turn',state:'active',observedAt:new Date().toISOString(),agents:[{kind:'muse',modelId:'wonder',effortId:'max',targetMode:'read-only'}]};},
-    prepareGrant:async()=>{prepares++;assert.fail('invalid saved settings reached prepare');},
+    prepareGrant:async params=>{prepares++;prepared=structuredClone(params);return {prepared:false,error:'fixture stops before the turn'};},
     grantCommit:async()=>{},abortGrant:async()=>{}};
   globalThis.__codexLinuxAcpTaskUiBridge=host;
   const picker=acpTurnPickerFactory(), mount=new Element('div');
@@ -15660,11 +16037,11 @@ test("role readiness, saved settings and host access stay separate across Reset 
   try {
     entry.ref(mount); await settlePicker();
     button('Load project council').fire('click'); await settlePicker();
-    assert.equal(roleState('planner').attributes['data-acp-role-state'],'Blocked');
+    assert.equal(roleState('planner').attributes['data-acp-role-state'],'Ready','a read-only choice blocks no role');
     assert.match(roleState('planner').textContent,/Selected 1.*Read ready 1/);
-    assert.match(roleState('planner').textContent,/Write available 1.*Writes selected 0.*Write access off/);
-    const writes=findNode(mount,n=>n.tagName==='label'&&n.textContent.startsWith('Allow isolated-worktree writes this turn:'));
-    const writeBox=findNode(writes,n=>n.tagName==='input'); writeBox.checked=true;writeBox.fire('change');
+    assert.match(roleState('planner').textContent,/Write available 1.*Writes selected 0/);
+    assert.doesNotMatch(roleState('planner').textContent,/Write access off/,'missing writes is not a role blocker');
+    chooseSandboxed(mount, null, 'isolated-worktree');
     assert.equal(roleState('planner').attributes['data-acp-role-state'],'Ready');
     assert.match(roleState('planner').textContent,/Writes selected 1/);
     let select=findNode(mount,n=>n.attributes?.['aria-label']==='Planner parallel agents');select.value='1';select.fire('change');
@@ -15692,14 +16069,24 @@ test("role readiness, saved settings and host access stay separate across Reset 
     button('Replace favourite with current council').fire('click');
     assert.equal(JSON.parse(storage.get(presetKey)).favourite.turnSettings.preferences.rankWorkhorses,false,
       'restoring an older favourite cannot revive retired ranking');
-    assert.match(roleState('planner').textContent,/Writes selected 0/,'favourites never restore write consent');
+    assert.match(roleState('planner').textContent,/Writes selected 1/,'a favourite restores the workspace saved with it as a draft');
+    assert.equal(findNode(access(), n => n.attributes?.['data-acp-preview-part'] === 'writes').attributes['data-acp-write-enabled'], 'false',
+      'loading a favourite leaves the current grant alone');
+    assert.equal(prepares,0,'loading a favourite grants nothing before Send');
     select=findNode(mount,n=>n.attributes?.['aria-label']==='Planner parallel agents');select.value='0';select.fire('change');
     assert.equal(roleState('planner'), null, 'off role details are hidden');
     assert.equal(findNode(mount,n=>n.attributes?.['aria-label']==='Use Planner role').checked,false);
     policyRevision='b'.repeat(64);
     button('Use favourite').fire('click'); await settlePicker(); await settlePicker();
-    await assert.rejects(picker.wrap(async()=>assert.fail('stale settings submitted'),'saved-role-settings')(),/policy changed/);
-    assert.equal(prepares,0);
+    // Send rereads the policy and binds the revision it finds, never the one
+    // the favourite was saved under. Access stays exactly what was saved.
+    policyRevision='c'.repeat(64);
+    await assert.rejects(picker.wrap(async()=>assert.fail('stale settings submitted'),'saved-role-settings')(),/fixture stops before the turn/);
+    assert.equal(prepares,1);
+    assert.equal(prepared.councilPreferences.revision,policyRevision,'Send binds the current policy revision');
+    assert.deepEqual(prepared.agentConfigs.map(config=>[config.kind,config.modelId,config.effortId,config.targetMode]),
+      [['muse','wonder','max','isolated-worktree']]);
+    assert.equal((prepared.trustedHosts||[]).length,0,'a policy change never adds trusted access');
     finish={}; button('Use favourite').fire('click'); await settlePicker();
     button('Reset all').fire('click'); finish.resolve(policy()); await settlePicker(); await settlePicker();
     assert.equal(findNode(mount,n=>n.attributes?.['aria-label']==='Planner parallel agents'),null,'late policy read cannot undo Reset');
@@ -15873,7 +16260,7 @@ test("saved council reaches the rendered ready state during progressive startup"
   const selected = { kind: 'deepseek', label: 'DeepSeek', eligible: false, status: 'startup-pending', modelOptions: [] };
   agents.push(selected);
   const draft = JSON.stringify({ [taskId]: { savedAt: Date.now(), selected: ['deepseek'], configs: [['deepseek', {
-    modelId: 'deepseek-flash', effortId: 'max', catalogRevision: revision, runtimeRevision: revision,
+    modelId: 'deepseek-flash', effortId: 'max', catalogRevision: revision, runtimeRevision: revision, accessMode: 'sandboxed', targetMode: 'read-only',
   }]] } });
   globalThis.localStorage = { getItem: key => key === 'codex-linux-acp-turn-picker-drafts-v1' ? draft : null, setItem() {} };
   let ready, recorded = 0; const rendered = new Promise(resolve => { ready = resolve; });
@@ -15930,7 +16317,7 @@ test('ACP enablement reaches a rendered ready council through the real renderer 
   document.dispatchEvent = event => (listeners.get(event.type) || []).forEach(callback => callback(event));
   const taskId = 'startup-bridge-e2e', revision = 'a'.repeat(64);
   const draft = JSON.stringify({ [taskId]: { savedAt: Date.now(), selected: ['deepseek'], configs: [['deepseek', {
-    modelId: 'deepseek-flash', effortId: 'max', catalogRevision: revision, runtimeRevision: revision,
+    modelId: 'deepseek-flash', effortId: 'max', catalogRevision: revision, runtimeRevision: revision, accessMode: 'sandboxed', targetMode: 'read-only',
   }]] } });
   globalThis.localStorage = { getItem: key => key === 'codex-linux-acp-turn-picker-drafts-v1' ? draft : null, setItem() {} };
   let enabled = false, switchRevision = 0, rowStatus = 'startup-pending', reported;
@@ -15945,7 +16332,7 @@ test('ACP enablement reaches a rendered ready council through the real renderer 
       chats: {}, chatEnabled: enabled, chatIntent: enabled, chatRevision: 0,
       conversationId: typeof params.conversationId === 'string' ? params.conversationId : null } };
     if (route === ROUTES.eligibleAgents) return { ok: true, json: { agents: [row()],
-      eligibleAgents: rowStatus === 'ready' ? [row()] : [], startupPending: rowStatus !== 'ready' } };
+      eligibleAgents: rowStatus === 'ready' ? [row()] : [], startupPending: rowStatus === 'startup-pending' } };
     if (route === ROUTES.refreshAgentModels) {
       await new Promise(resolve => setTimeout(resolve, 20)); rowStatus = 'ready';
       return { ok: true, json: { kind: 'deepseek', refreshed: true, agent: row(), eligibleAgent: row() } };
@@ -16004,10 +16391,13 @@ test("explicit OpenCode, Pi and Vibe selection retries a prior discovery without
       const entry = picker.Entry({ jsx: (_, props) => props, taskId: "retry-" + kind, submitKey() {} });
       try {
         entry.ref(root); await settlePicker();
-        assert.equal(calls, 1);
+        assert.equal(calls, 0, "an unselected agent waits for the owner");
         const check = () => findNode(root, n => n.attributes?.["data-acp-focus"] === kind + ":select-agent");
         check().checked = true; check().fire("change"); await settlePicker();
-        assert.equal(calls, 2, "owner selection is not suppressed by the eager-attempt marker");
+        assert.equal(calls, 1);
+        check().checked = false; check().fire("change"); await settlePicker();
+        check().checked = true; check().fire("change"); await settlePicker();
+        assert.equal(calls, 2, "owner selection is not suppressed by the earlier attempt");
         check().checked = false; check().fire("change");
         check().checked = true; check().fire("change"); await settlePicker();
         assert.equal(calls, 2, "a still-running discovery is joined, not duplicated");
@@ -16175,6 +16565,10 @@ test("council picker exposes every selected model choice without a catalog refre
 test("direct panel model dropdown sends the chosen tuple and never rebinds a session", async () => {
   const saved = [globalThis.document, globalThis.__codexLinuxAcpTaskUiBridge,
     globalThis.__codexLinuxAcpTurnPicker, globalThis.__codexLinuxAcpMarkdown];
+  // A start is refused unless earlier attempts can be checked in local storage.
+  const savedStorage = globalThis.localStorage, panelStorage = new Map();
+  globalThis.localStorage = { getItem: key => panelStorage.get(key) ?? null,
+    setItem: (key, value) => panelStorage.set(key, value), removeItem: key => panelStorage.delete(key) };
   const { document, Element } = fakePickerDocument();
   class PanelElement extends Element {
     constructor(tag) { super(tag); this.style = {}; }
@@ -16281,6 +16675,7 @@ test("direct panel model dropdown sends the chosen tuple and never rebinds a ses
     assert.equal(payloads[1].agentConfig.modelId, "deepseek");
     assert.equal(refreshes, refreshBaseline, "dropdown changes never refresh the catalog");
   } finally {
+    if (savedStorage === undefined) delete globalThis.localStorage; else globalThis.localStorage = savedStorage;
     if (saved[0] === undefined) delete globalThis.document; else globalThis.document = saved[0];
     if (saved[1] === undefined) delete globalThis.__codexLinuxAcpTaskUiBridge; else globalThis.__codexLinuxAcpTaskUiBridge = saved[1];
     if (saved[2] === undefined) delete globalThis.__codexLinuxAcpTurnPicker; else globalThis.__codexLinuxAcpTurnPicker = saved[2];
@@ -16509,40 +16904,52 @@ test("role member choices persist by task; a one-turn override restores only aft
       picker.Entry({ jsx: (_, p) => p, taskId: task, projectRoot: '/work/project', submitKey() {} }).ref(mount); };
     open('membership-task'); await settlePicker();
     findNode(mount, n => n.textContent === 'Load project council').fire('click'); await settlePicker();
+    // A member outside the role is hidden in the project view and unchecked in
+    // the custom view, which the access choices open.
+    const allowed = (role, model) => member(role, model)?.checked === true;
     const member = (role, model) => findNode(mount, n => n.attributes?.['aria-label'] === 'Allow ' + model + ' / Max as ' + role);
-    const scope = () => findNode(mount, n => n.attributes?.['aria-label'] === 'Council selection scope');
+    const scope = () => findNode(mount, n => n.attributes?.['data-acp-draft-scope'] !== undefined && n.attributes['aria-pressed'] === 'true')
+      ?.attributes['data-acp-draft-scope'] ?? null;
+    chooseSandboxed(mount);
     member('Planner', 'b').checked = false; member('Planner', 'b').fire('change');
-    assert.equal(member('Investigator', 'b').checked, true, 'membership is role-specific');
-    open('membership-task'); await settlePicker(); assert.equal(member('Planner', 'b'), null, 'task draft survives reload');
-    scope().value = 'turn'; scope().fire('change');
-    member('Planner', 'a').checked = false; member('Planner', 'a').fire('change');
+    assert.equal(allowed('Investigator', 'b'), true, 'membership is role-specific');
+    open('membership-task'); await settlePicker(); assert.equal(allowed('Planner', 'b'), false, 'task draft survives reload');
+    const override = () => { chooseDraftScope(mount, 'turn');
+      member('Planner', 'a').checked = false; member('Planner', 'a').fire('change'); };
+    override();
     assert.equal(findNode(mount, n => n.attributes?.['data-acp-role-readiness'] === 'planner').attributes['data-acp-role-state'], 'Blocked');
-    open('membership-task'); await settlePicker(); assert.equal(scope().value, 'turn');
-    assert.equal(member('Planner', 'a'), null, 'pending override survives reload');
+    // The one-prompt override is transient: only the chat draft under it is saved.
+    open('membership-task'); await settlePicker(); assert.equal(scope(), 'task');
+    assert.equal(allowed('Planner', 'a'), true, 'a reload drops the override and keeps the task choice');
+    assert.equal(allowed('Planner', 'b'), false, 'a reload keeps the saved task subset');
+    override();
     const oldDrafts = JSON.parse(storage.get('codex-linux-acp-turn-picker-drafts-v1'));
     oldDrafts['membership-task'].savedAt = Date.now() - 25 * 60 * 60 * 1000;
     storage.set('codex-linux-acp-turn-picker-drafts-v1', JSON.stringify(oldDrafts));
     open('membership-task'); await settlePicker();
-    assert.equal(scope().value, 'turn', 'the durable record retains the pending override scope');
-    assert.equal(member('Planner', 'a'), null, 'an expired short-lived draft does not turn the override into task defaults');
+    assert.equal(scope(), 'task', 'the durable record holds the task draft');
+    assert.equal(allowed('Planner', 'a'), true, 'an expired short-lived draft does not turn the override into task defaults');
+    assert.equal(allowed('Planner', 'b'), false, 'the durable record keeps the saved task subset');
+    override();
     const send = () => picker.wrap(async () => ({ threadId: 'membership-task', turnId: 't' + (++turn) }), 'membership-task')();
     await assert.rejects(send(), /Planner is enabled but no model is selected/);
     const plannerToggle = findNode(mount, n => n.attributes?.['aria-label'] === 'Use Planner role');
     plannerToggle.checked = false; plannerToggle.fire('change');
     committed = false; await send();
     assert.deepEqual(submitted.councilPreferences.selectedMembers.planner, []);
-    assert.equal(member('Planner', 'a'), null, 'failed commit preserves override');
-    assert.equal(scope().value, 'turn');
+    assert.equal(allowed('Planner', 'a'), false, 'failed commit preserves override');
+    assert.equal(scope(), 'turn');
     committed = true; await send();
     assert.deepEqual(submitted.councilPreferences.selectedMembers.planner, []);
-    assert.equal(scope().value, 'task'); assert.equal(member('Planner', 'a').checked, true);
-    assert.equal(member('Planner', 'b'), null, 'successful Send restores saved task subset');
+    assert.equal(scope(), 'task'); assert.equal(allowed('Planner', 'a'), true);
+    assert.equal(allowed('Planner', 'b'), false, 'successful Send restores saved task subset');
     await send(); assert.deepEqual(submitted.councilPreferences.selectedMembers.planner, [{ kind: 'muse', modelId: 'a', effortId: 'max' }]);
     open('unrelated-task'); await settlePicker();
-    assert.equal(scope(), null, 'new task does not inherit another task override');
-    open('membership-task'); await settlePicker(); assert.equal(member('Planner', 'b'), null);
-    findNode(mount, n => n.textContent === 'Restore project defaults').fire('click');
-    assert.equal(member('Planner', 'b').checked, true);
+    assert.equal(scope(), 'task', 'new task does not inherit another task override');
+    assert.equal(member('Planner', 'a'), null, 'new task does not inherit another task council');
+    open('membership-task'); await settlePicker(); assert.equal(allowed('Planner', 'b'), false);
+    findNode(mount, n => n.tagName === 'button' && n.textContent === 'Restore project defaults').fire('click');
+    assert.equal(allowed('Planner', 'b'), true);
   } finally { keys.forEach((k, i) => { if (saved[i] === undefined) delete globalThis[k]; else globalThis[k] = saved[i]; }); }
 });
 
@@ -16573,6 +16980,8 @@ test("a selected agent missing from inventory keeps its access controls and cann
     targetModes: ["read-only"], selectable: true, runtimeDigest: "a".repeat(64),
     launchState: "ready", launchReason: "fixture" }] : [] });
   let grants = 0;
+  const rechecks = [];
+  fixture.bridge.retryAgent = async request => { rechecks.push({ ...request }); };
   fixture.bridge.prepareGrant = async () => { grants += 1; return { prepared: true, intentId: "intent" }; };
   try {
     await settlePicker(); fixture.select();
@@ -16590,10 +16999,9 @@ test("a selected agent missing from inventory keeps its access controls and cann
     routesAvailable = false;
     findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
-    const inventoryCalls = fixture.bridge.inventoryCalls;
     await assert.rejects(fixture.picker.wrap(async () => assert.fail("missing agent reached Send"), "timed-council")(),
       /Complete .* choice 1|ACP selection cannot be sent/);
-    assert.ok(fixture.bridge.inventoryCalls > inventoryCalls, "a missing row triggers a fresh inventory check");
+    assert.deepEqual(rechecks, [{ kind: "deepseek", forSend: true }], "a missing row is rechecked once for this Send");
     const ordinaryAfter = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "read-only");
     assert.equal(ordinaryAfter.disabled, false, "refusal leaves process access editable");
     ordinaryAfter.checked = true; ordinaryAfter.fire("change");
@@ -16615,8 +17023,7 @@ test("a trusted-host choice that becomes ready during inventory refresh is not d
     await settlePicker(); fixture.select();
     const refresh = () => findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     refresh(); await settlePicker();
-    const selected = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
-    selected.checked = true; selected.fire("change");
+    accessControls(fixture.mount, "deepseek", "model").switchToTrusted("deepseek-trusted-host");
     fixture.bridge.agents = []; fixture.bridge.eligibleAgents = [];
     fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
     await settlePicker();
@@ -16626,14 +17033,16 @@ test("a trusted-host choice that becomes ready during inventory refresh is not d
     fixture.bridge.trustedHostRoutes = () => new Promise(resolve => { resolveRoutes = resolve; });
     refresh(); await settlePicker();
     assert.equal(typeof resolveRoutes, "function");
-    fixture.bridge.refreshEligibleAgents = async function () {
-      this.inventoryCalls += 1;
+    const rechecks = [];
+    fixture.bridge.retryAgent = async function (request) {
+      rechecks.push({ ...request });
       this.agents = [fixture.agent]; this.eligibleAgents = [{ kind: fixture.agent.kind, label: fixture.agent.label }];
       resolveRoutes(available());
       await settlePicker();
       fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
     };
     await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-1" }), "timed-council")();
+    assert.deepEqual(rechecks, [{ kind: "deepseek", forSend: true }]);
     assert.deepEqual(Array.from(prepared.trustedHosts, item => item.routeId), ["deepseek-trusted-host"]);
   } finally { fixture.detach(); }
 });
@@ -16662,29 +17071,30 @@ test("DeepSeek teamwork selects each full-host route and the warning lists both 
     refreshBtn.fire("click");
     await settlePicker();
     const card = number => findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === String(number));
-    const route = (number, routeId) => findNode(card(number), n => n.attributes?.["data-acp-trusted-host-choice"] === routeId);
-    for (const number of [1, 2]) {
-      const host = route(number, "deepseek-trusted-host");
-      host.checked = true; host.fire("change");
-    }
-    const team = findNode(card(1), n => n.attributes?.["data-acp-deepseek-teamwork"] !== undefined);
+    const access = modelId => accessControls(fixture.mount, "deepseek", modelId);
+    access("model").switchToTrusted("deepseek-trusted-host");
+    access("alternate").trust("deepseek-trusted-host", "read-only");
+    const team = findNode(fixture.mount, n => n.attributes?.["data-acp-focus"] === "deepseek-teamwork-" + JSON.stringify(["deepseek", "model", "high"]));
     assert.equal(team.checked, false);
     team.checked = true; team.fire("change");
-    assert.equal(route(1, "deepseek-teamwork-trusted-host").checked, true);
-    assert.equal(route(2, "deepseek-trusted-host").checked, true);
+    assert.equal(access("model").mode("deepseek-teamwork-trusted-host").checked, true);
+    assert.equal(access("alternate").mode("deepseek-trusted-host").checked, true);
     for (const number of [1, 2]) {
       findNode(card(number), node => node.attributes?.["data-acp-model-choice-toggle"] !== undefined).fire("click");
       const access = findNode(card(number), node => node.attributes?.["data-acp-choice-summary-access"] !== undefined);
       const workspace = findNode(card(number), node => node.attributes?.["data-acp-choice-summary-workspace"] !== undefined);
       assert.equal(access.textContent, "Trusted full host · desktop-account access");
-      assert.match(workspace.textContent, /^(?:Project folder|No project folder) · workspace writes off$/);
+      assert.equal(workspace.textContent, "Project folder as working directory");
     }
     await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-team" }), "timed-council")();
-    assert.equal(prepared.agentConfigs[0].deepSeekTeamwork, true);
-    assert.equal(prepared.agentConfigs[1].deepSeekTeamwork, undefined);
-    assert.deepEqual(Array.from(prepared.trustedHosts, item => [item.modelId, item.routeId]), [
-      ["model", "deepseek-teamwork-trusted-host"], ["alternate", "deepseek-trusted-host"],
-    ]);
+    assert.equal(prepared.agentConfigs.length, 2);
+    const sent = modelId => prepared.agentConfigs.find(config => config.modelId === modelId);
+    assert.equal(sent("model").deepSeekTeamwork, true);
+    assert.equal(sent("alternate").deepSeekTeamwork, undefined);
+    assert.deepEqual(Object.fromEntries(Array.from(prepared.trustedHosts, item => [item.modelId, item.routeId])), {
+      model: "deepseek-teamwork-trusted-host", alternate: "deepseek-trusted-host",
+    });
+    assert.equal(prepared.trustedHosts.length, 2);
     const readWarning = () => findNode(fixture.mount, n => n.attributes?.["data-acp-council-note-panel"] !== undefined);
     const warning = readWarning();
     assert.equal(warning.children[0].textContent, "ACP warnings");
@@ -16754,12 +17164,12 @@ test("ACP warnings start closed, separate retention paragraphs, preserve same-wa
     await settlePicker();
     findNode(fixture.mount, n => n.attributes?.["data-acp-focus"] === "load-project-council").fire("click");
     await settlePicker();
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-focus"] === "selection-scope")?.value, "task");
+    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-draft-scope"] === "task")?.attributes["aria-pressed"], "true");
     findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
     const trustedRadio = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "codex-trusted-host");
     assert.ok(trustedRadio, "trusted-host route option is rendered");
-    trustedRadio.checked = true; trustedRadio.fire("change");
+    accessControls(fixture.mount, "codex-acp", "gpt-5.4", "xhigh").trust("codex-trusted-host", "read-only");
 
     await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-task" }), "timed-council")();
     const readPanel = () => findNode(fixture.mount, n => n.attributes?.["data-acp-council-note-panel"] !== undefined);
@@ -16798,7 +17208,7 @@ test("ACP warnings start closed, separate retention paragraphs, preserve same-wa
     if (workhorseToggle) { workhorseToggle.checked = false; workhorseToggle.fire("change"); }
     const nextTrusted = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "codex-trusted-host");
     assert.ok(nextTrusted, "updated model keeps trusted-host route selectable");
-    nextTrusted.checked = true; nextTrusted.fire("change");
+    accessControls(fixture.mount, "codex-acp", "gpt-5.3").trust("codex-trusted-host", "read-only");
     commitScope = "turn";
     await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-new-warning" }), "timed-council")();
     warning = readPanel();
@@ -16839,28 +17249,42 @@ test("trusted-host picker explains when a route requires writes while leaving re
     await settlePicker(); fixture.select();
     const refresh = () => findNode(fixture.mount, node => node.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     refresh(); await settlePicker();
-    let route = findNode(fixture.mount, node => node.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
-    assert.equal(route.disabled, true);
+    // The mode stays selectable so a writable workspace can be added to it, but
+    // a read-only workspace on this route holds Send.
+    let grants = 0;
+    fixture.bridge.prepareGrant = async () => { grants += 1; return { prepared: true, intentId: "intent" }; };
+    const access = accessControls(fixture.mount, "deepseek", "model");
+    access.setMode("deepseek-trusted-host", true);
+    access.setMode("read-only", false);
+    assert.equal(access.target("read-only", "trusted-full-host").disabled, true, "the route cannot serve a read-only workspace");
+    await assert.rejects(fixture.picker.wrap(async () => assert.fail("an unserved workspace reached Send"), "timed-council")());
+    assert.equal(grants, 0);
     assert.match(fixture.mount.textContent, /requires writes enabled and a supported write target/);
     assert.match(fixture.mount.textContent, /Full host access can change files/);
     modes = ["read-only", "isolated-worktree"];
     refresh(); await settlePicker();
-    route = findNode(fixture.mount, node => node.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
-    assert.equal(route.disabled, false, "a route that actually supports read-only remains selectable");
+    access.setTarget("read-only", true, "trusted-full-host");
+    assert.equal(access.box().attributes["data-acp-execution-mode"], "trusted-full-host",
+      "a route that actually supports read-only becomes usable");
+    assert.doesNotMatch(fixture.mount.textContent, /requires writes enabled/);
+    await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-1" }), "timed-council")();
+    assert.equal(grants, 1);
   } finally { fixture.detach(); }
 });
 
 test("trusted-host picker submits a ready route with a saved sandbox report folder", async () => {
   const fixture = timedCouncilPicker("codex-acp", "model", "high", null, "/work/project");
-  const requests = [];
+  fixture.agent.capabilities = { readOnly: true, isolatedWorktree: true };
+  const requests = [], outputs = [];
   const choice = { agentKind: "codex-acp", modelId: "model", effortId: "high",
     accessMode: "trusted-full-host", routeId: "codex-acp-trusted-host" };
   fixture.bridge.trustedHostRoutes = async () => ({ launchState: "ready", launchReason: "fixture ready",
     routes: [{ routeId: choice.routeId, agentKind: "codex-acp", accessModes: [choice.accessMode],
+      targetModes: ["read-only", "isolated-worktree"],
       qualified: true, selectable: true, runtimeDigest: "a".repeat(64), launchState: "ready", launchReason: "fixture ready" }] });
   fixture.bridge.prepareGrant = async request => {
     requests.push({ phase: "prepare", trustedHosts: request.trustedHosts });
-    assert.equal(request.agentConfigs[0].outputFolder, undefined);
+    outputs.push(Array.from(request.agentConfigs, config => [config.accessMode, config.outputFolder?.path ?? null]));
     return { prepared: true, intentId: "trusted-host-intent" };
   };
   fixture.bridge.grantCommit = async request => {
@@ -16869,37 +17293,42 @@ test("trusted-host picker submits a ready route with a saved sandbox report fold
       trustedHosts: [{ ...choice, launchState: "ready", launchReason: "fixture ready" }] };
   };
   try {
-    await settlePicker(); fixture.select();
+    await settlePicker(); fixture.select({ access: "isolated-worktree" });
     findNode(fixture.mount, node => node.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
-    fixture.bridge.validateFolder = async () => ({ valid: true });
-    const workspace = findNode(fixture.mount, node => node.attributes?.["data-acp-workspace-toggle"] !== undefined);
-    assert.ok(workspace);
-    if (workspace.attributes["aria-expanded"] === "false") workspace.fire("click");
-    const reportPath = () => findNode(fixture.mount, node => node.attributes?.["data-acp-output-parent"] !== undefined);
-    const report = reportPath();
-    assert.equal(report.disabled, false);
-    report.value = "/work/reports";
-    report.fire("input");
-    const send = fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-1" }), "timed-council");
-    await assert.rejects(send, error => /OpenCode.*deepseek.*Validate or clear the changed folder path/i.test(error.message));
+    const chosen = [];
+    fixture.bridge.chooseFolder = async request => {
+      chosen.push(request.kind); return { canceled: false, valid: true, kind: request.kind, path: "/work/reports" };
+    };
+    // Each access mode has its own workspace settings and report folder.
+    const reportFolder = (mode = "sandboxed") => {
+      const settings = findNode(fixture.mount, node => node.attributes?.["data-acp-workspace-mode"] === mode);
+      return settings && findNode(settings, node => node.attributes?.["data-acp-output-folder"] !== undefined);
+    };
+    const reportButton = mode => findNode(reportFolder(mode), node => node.attributes?.["data-acp-folder-choose"] === "report");
+    assert.equal(reportButton().disabled, false);
+    reportButton().fire("click"); await settlePicker();
+    assert.deepEqual(chosen, ["report"]);
+    assert.match(reportFolder().textContent, /Folder selected/);
     assert.equal(requests.length, 0);
-    findNode(fixture.mount, node => node.attributes?.["aria-label"] === "Validate report output folder").fire("click");
-    await settlePicker();
-    assert.match(fixture.mount.textContent, /Folder validated/);
-    const route = findNode(fixture.mount, node => node.attributes?.["data-acp-trusted-host-choice"] === choice.routeId);
-    assert.ok(route);
-    assert.equal(route.disabled, false);
-    route.checked = true; route.fire("change");
+    const access = accessControls(fixture.mount, "codex-acp", "model");
+    access.trust(choice.routeId, "isolated-worktree");
     assert.match(fixture.mount.textContent, /Launch ready: fixture ready/);
     assert.match(fixture.mount.textContent, /Trusted full host 1 model/);
-    assert.equal(reportPath().disabled, true);
-    assert.equal(reportPath().value, "/work/reports");
-    assert.match(fixture.mount.textContent, /saved folder is used only with sandboxed access/);
-    await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-1" }), "timed-council")();
-    assert.deepEqual(JSON.parse(JSON.stringify(requests)), [
-      { phase: "prepare", trustedHosts: [choice] }, { phase: "commit", trustedHosts: [choice] },
-    ]);
+    assert.equal(reportButton("trusted-full-host").disabled, true);
+    assert.match(reportFolder("trusted-full-host").textContent, /This field supplies a sandbox mount/);
+    assert.equal(reportButton().disabled, false);
+    assert.equal(findNode(reportFolder(), node => node.attributes?.["data-acp-selected-folder"] === "report").textContent, "/work/reports");
+    const send = () => fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-1" }), "timed-council")();
+    await send();
+    assert.deepEqual(outputs, [[["sandboxed", "/work/reports"], ["trusted-full-host", null]]],
+      "only the sandboxed run receives the report mount");
+    const submitted = [{ phase: "prepare", trustedHosts: [choice] }, { phase: "commit", trustedHosts: [choice] }];
+    assert.deepEqual(JSON.parse(JSON.stringify(requests)), submitted);
+    access.setMode("read-only", false);
+    await send();
+    assert.deepEqual(outputs[1], [["trusted-full-host", null]], "clearing Sandboxed drops its report mount from the grant");
+    assert.deepEqual(JSON.parse(JSON.stringify(requests)), [...submitted, ...submitted]);
   } finally { fixture.detach(); }
 });
 
@@ -16940,7 +17369,7 @@ test("process access explains the sandbox and separates it from the workspace se
       "the group is named for the choice it actually offers");
     const note = findNode(box, n => n.attributes?.["data-acp-access-model-note"] !== undefined);
     assert.ok(note, "the panel separates the workspace setting from process access");
-    assert.match(note.textContent, /workspace and write settings are below/);
+    assert.match(note.textContent, /Select one or both modes\. Clearing a mode removes its workspaces for this model and effort/);
     const summary = findNode(box, n => n.attributes?.["data-acp-trusted-host-summary"] !== undefined);
     assert.ok(summary, "ordinary access states its own boundary");
     assert.equal(summary.attributes["data-acp-trusted-host-mode"], "ordinary");
@@ -16969,10 +17398,10 @@ test("selecting trusted full host warns beside the control that it can change th
     assert.equal(route.disabled, false);
     assert.match(route.title, /can change the selected project and other files the account can change/,
       "the option itself says what trusted full host can reach");
-    route.checked = true; route.fire("change");
+    accessControls(fixture.mount, "deepseek", "model").switchToTrusted("deepseek-trusted-host");
     await settlePicker();
     const box = accessBoxes(fixture.mount)[0];
-    assert.equal(box.attributes["data-acp-trusted-host-model"], JSON.stringify(["deepseek", "model", "high"]),
+    assert.deepEqual(JSON.parse(box.attributes["data-acp-trusted-host-model"]).slice(0, 3), ["deepseek", "model", "high"],
       "the warning belongs to the model that chose it");
     const warning = findNode(box, n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined);
     assert.ok(warning, "the selected trusted route warns next to its own control");
@@ -17013,22 +17442,25 @@ test("each model choice groups its workspace and write options inside the select
     assert.ok(group, "the sandboxed run owns a group for this choice");
     assert.equal(group.attributes["data-acp-sandbox-mode"], "sandboxed",
       "an ordinary choice is reported as a sandboxed run");
-    assert.match(group.children[0].textContent, /^Workspace and file edits/,
+    const section = findNode(fixture.mount, n => n.attributes?.["data-acp-mode-workspace"] === "sandboxed");
+    assert.ok(findNode(section, n => n === group), "the options sit in the sandboxed mode's own section");
+    assert.match(section.children[0].textContent, /^Workspace and file edits/,
       "the group is named for the execution mode it offers");
     // Every workspace and write option lives inside that group.
     assert.ok(findNode(group, n => n.attributes?.["data-acp-assigned-folder-key"] === key),
       "the workspace folder is grouped with the sandboxed options");
-    assert.ok(findNode(group, n => n.attributes?.["data-acp-write-choice"] !== undefined),
+    assert.ok(findNode(section, n => n.attributes?.["data-acp-write-choice"] !== undefined),
       "the write choice is grouped with the sandboxed options");
     assert.ok(findNode(group, n => n.attributes?.["data-acp-tool-network-group"] !== undefined),
       "tool networking is grouped with the sandboxed options");
-    assert.ok(findNode(group, n => n.attributes?.["data-acp-writer-target-key"] === key),
+    assert.ok(findNode(section, n => n.attributes?.["data-acp-writer-target-key"] === key),
       "the write target is grouped with the sandboxed options");
     // Workspace and write options are nested inside the selected mode as a
     // collapsed-by-default accordion.
     const box = accessBoxes(fixture.mount)[0];
     assert.equal(box.attributes["data-acp-trusted-host-model"], key);
-    const choiceBody = box.parentNode;
+    let choiceBody = box.parentNode;
+    while (choiceBody && choiceBody.attributes?.["data-acp-model-choice-body"] === undefined) choiceBody = choiceBody.parentNode;
     assert.ok(choiceBody?.attributes?.["data-acp-model-choice-body"] !== undefined);
     const workspaceAccordion = findNode(box, n => n.attributes?.["data-acp-workspace-key"] === key);
     assert.ok(workspaceAccordion, "the selected mode owns a workspace accordion");
@@ -17080,8 +17512,7 @@ test("the process access group names the execution mode and marks a trusted full
     assert.match(when.textContent, /Choose the sandbox for most tasks/);
     assert.match(when.textContent, /Use trusted full host when the agent needs/);
 
-    const route = findNode(box, n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
-    route.checked = true; route.fire("change"); await settlePicker();
+    accessControls(fixture.mount, "deepseek", "model").switchToTrusted("deepseek-trusted-host"); await settlePicker();
     const trusted = accessBoxes(fixture.mount)[0];
     assert.equal(trusted.attributes["data-acp-execution-mode"], "trusted-full-host",
       "a selected trusted route is reported as a trusted full host run");
@@ -17091,17 +17522,19 @@ test("the process access group names the execution mode and marks a trusted full
     assert.ok(findNode(trusted, n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined),
       "the trusted run still warns");
     // Workspace and writes keep a clean shared heading while clarifying trusted-host access is unconfined.
-    const key = JSON.stringify(["deepseek", "model", "high"]);
-    const group = findNode(fixture.mount, n => n.attributes?.["data-acp-sandbox-options-key"] === key);
+    const section = findNode(trusted, n => n.attributes?.["data-acp-mode-workspace"] === "trusted-full-host");
+    const group = findNode(section, n => n.attributes?.["data-acp-sandbox-options-key"] !== undefined);
     assert.equal(group.attributes["data-acp-sandbox-mode"], "trusted-full-host");
-    assert.match(group.children[0].textContent, /^Workspace and file edits/,
+    assert.match(section.children[0].textContent, /^Workspace and file edits/,
       "workspace and writes keep a clean shared heading across access modes");
-    assert.match(findNode(group, n => n.attributes?.["data-acp-sandbox-when"] !== undefined).textContent,
-      /do not confine trusted-host access/);
+    assert.match(findNode(group, n => n.attributes?.["data-acp-workspace-plan"] !== undefined).textContent,
+      /The process has your desktop account’s file, Git, and network access/);
+    assert.match(findNode(trusted, n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined).textContent,
+      /only a starting point, not a confinement boundary/);
     // The warning is framed, and the group carries the tone as well.
     const style = findNode(fixture.mount, n => n.tagName === "style");
     assert.match(style.textContent,
-      /\[data-acp-trusted-host\] small\[data-acp-trusted-host-warning\]\{[^}]*border-inline-start-width:4px/,
+      /\[data-acp-trusted-host\] small\[data-acp-trusted-host-warning\]\{[^}]*border:[\d.]+px solid color-mix\(in srgb,var\(--acp-status-warning\)/,
       "the trusted warning is framed, not only coloured");
     assert.match(style.textContent,
       /\[data-acp-trusted-host\]\[data-acp-execution-mode=trusted-full-host\]\{[^}]*var\(--acp-status-warning\)/,
@@ -17117,27 +17550,21 @@ test("grouping the options does not enable writes or current-checkout access the
   fixture.agent.capabilities = { readOnly: true, isolatedWorktree: true };
   try {
     await settlePicker(); fixture.select();
-    const key = JSON.stringify(["deepseek", "model", "high"]);
-    const group = findNode(fixture.mount, n => n.attributes?.["data-acp-sandbox-options-key"] === key);
-    assert.ok(group);
-    const write = findNode(group, n => n.attributes?.["data-acp-write-choice"] !== undefined);
-    const writeBox = findNode(write, n => n.tagName === "input");
-    assert.equal(writeBox.disabled, false, "a model with a writable route may still ask for writes");
-    writeBox.checked = true; writeBox.fire("change"); await settlePicker();
-    const target = findNode(fixture.mount, n => n.attributes?.["data-acp-writer-target-key"] === key);
-    assert.equal(findNode(target, n => n.attributes?.["data-acp-writer-target-choice"] === "current-branch").disabled, true,
+    const access = accessControls(fixture.mount, "deepseek", "model");
+    assert.equal(access.target("isolated-worktree").checked, false, "grouping selects no writable workspace");
+    access.setTarget("isolated-worktree", true); await settlePicker();
+    assert.equal(access.target("current-branch").disabled, true,
       "a current checkout stays unavailable without the capability");
-    assert.equal(findNode(target, n => n.attributes?.["data-acp-writer-target-choice"] === "isolated-worktree").checked, true);
+    assert.equal(access.target("isolated-worktree").checked, true);
     // A model without a writable route keeps its writes unavailable.
     const bare = timedCouncilPicker("deepseek", "model", "high", null, "/work/project");
     bare.agent.capabilities = { readOnly: true };
     try {
       await settlePicker(); bare.select();
-      const bareGroup = findNode(bare.mount, n => n.attributes?.["data-acp-sandbox-options-key"] === key);
-      assert.ok(bareGroup, "the group still renders for a model without a writable route");
-      const bareWrite = findNode(bareGroup, n => n.attributes?.["data-acp-write-choice"] !== undefined);
-      assert.equal(findNode(bareWrite, n => n.tagName === "input").disabled, true,
-        "a model without a writable route cannot ask for writes");
+      const bareAccess = accessControls(bare.mount, "deepseek", "model");
+      assert.equal(bareAccess.target("read-only").checked, true, "the group still renders for a model without a writable route");
+      for (const target of ["isolated-worktree", "current-branch"])
+        assert.equal(bareAccess.target(target).disabled, true, "a model without a writable route cannot ask for writes");
     } finally { bare.detach(); }
   } finally { fixture.detach(); }
 });
@@ -17157,6 +17584,7 @@ test("each model choice keeps its own process access controls and its own warnin
     const model = findNode(fixture.mount, n => n.attributes?.["aria-label"] === "OpenCode choice 2 model");
     model.value = "model-b"; model.fire("change");
     await settlePicker();
+    chooseSandboxed(fixture.mount); await settlePicker();
     const boxes = accessBoxes(fixture.mount);
     assert.equal(boxes.length, 2, "each model choice has its own process access control");
     assert.match(boxes[0].children[0].textContent, /model \/ high/);
@@ -17167,8 +17595,7 @@ test("each model choice keeps its own process access controls and its own warnin
       assert.ok(findNode(box, n => n.attributes?.["data-acp-trusted-host-summary"] !== undefined));
       assert.equal(findNode(box, n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined), null);
     }
-    const route = findNode(boxes[1], n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
-    route.checked = true; route.fire("change");
+    accessControls(fixture.mount, "deepseek", "model-b", "low").switchToTrusted("deepseek-trusted-host");
     // The panel defers a redraw while a model select holds focus. Leaving that
     // select is what the owner does when they pick a radio, so the warning
     // settles once the deferred render runs.
@@ -17183,7 +17610,7 @@ test("each model choice keeps its own process access controls and its own warnin
       "the other model keeps the ordinary summary");
     const warning = findNode(after[1], n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined);
     assert.ok(warning, "the model that chose trusted full host warns");
-    assert.equal(after[1].attributes["data-acp-trusted-host-model"], JSON.stringify(["deepseek", "model-b", "low"]),
+    assert.deepEqual(JSON.parse(after[1].attributes["data-acp-trusted-host-model"]).slice(0, 3), ["deepseek", "model-b", "low"],
       "the warning stays inside the choice that selected it");
   } finally { fixture.detach(); }
 });
@@ -17198,9 +17625,7 @@ test("an assigned folder scopes the read-only statement to that folder", async (
     await settlePicker(); fixture.select();
     findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
-    const input = findNode(fixture.mount, n => n.attributes?.["aria-label"]?.startsWith("Workspace folder for"));
-    input.value = "/work/assigned"; input.fire("change");
-    await settlePicker();
+    await pickFolder(fixture, "workspace", "/work/assigned");
     const box = accessBoxes(fixture.mount)[0];
     const summary = findNode(box, n => n.attributes?.["data-acp-trusted-host-summary"] !== undefined);
     assert.match(summary.textContent, /The assigned folder is mounted read-only/,
@@ -17210,7 +17635,9 @@ test("an assigned folder scopes the read-only statement to that folder", async (
     assert.match(summary.textContent, /may have their own access/);
     assert.match(summary.textContent, /scratch or session files may still be available/);
     const hint = findNode(fixture.mount, n => n.attributes?.["data-acp-assigned-folder-hint"] !== undefined);
-    assert.match(hint.textContent, /The sandbox mounts this folder read-only/);
+    assert.match(hint.textContent, /Choose whether the sandbox can edit this folder/);
+    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-assigned-access"] === "read-only").checked, true,
+      "a picked folder starts read-only");
     // The folder radio owns the workspace, not the workspace write checkbox.
     const readWrite = findNode(fixture.mount, n => n.attributes?.["data-acp-assigned-access"] === "read-write");
     assert.equal(readWrite.disabled, false);
@@ -17221,8 +17648,7 @@ test("an assigned folder scopes the read-only statement to that folder", async (
       /The assigned folder is mounted writable/,
       "the assigned folder radio decides that folder's mount mode");
     // A trusted selection still outruns the folder the owner chose.
-    const route = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
-    route.checked = true; route.fire("change");
+    accessControls(fixture.mount, "deepseek", "model").trust("deepseek-trusted-host", "read-only");
     await settlePicker();
     const warning = findNode(accessBoxes(fixture.mount)[0], n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined);
     assert.ok(warning, "the trusted warning appears with an assigned folder too");
@@ -17260,7 +17686,7 @@ test("the trusted warning names no project when the session has none", async () 
     await settlePicker();
     const route = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
     assert.equal(route.disabled, false);
-    route.checked = true; route.fire("change");
+    accessControls(fixture.mount, "deepseek", "model").switchToTrusted("deepseek-trusted-host");
     await settlePicker();
     assert.doesNotMatch(warning().textContent, /project/i,
       "a session without a project must not be told about an original project");
@@ -17272,9 +17698,8 @@ test("the trusted warning names no project when the session has none", async () 
     assert.doesNotMatch(route.title, /project/i,
       "the option text names no project either");
     // An explicitly assigned folder is named as one of the reachable files.
-    const input = findNode(fixture.mount, n => n.attributes?.["aria-label"]?.startsWith("Workspace folder for"));
-    input.value = "/work/assigned"; input.fire("change");
-    await settlePicker();
+    accessControls(fixture.mount, "deepseek", "model").setTarget("existing-folder", true, "trusted-full-host");
+    await pickFolder(fixture, "workspace", "/work/assigned", "trusted-full-host");
     assert.match(warning().textContent, /files the account can change, including the assigned folder/);
     assert.doesNotMatch(warning().textContent, /project/i);
   } finally { fixture.detach(); }
@@ -17314,9 +17739,7 @@ test("an assigned folder selected for writing reports the unavailable write mode
     await settlePicker(); fixture.select();
     findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
-    const input = findNode(fixture.mount, n => n.attributes?.["aria-label"]?.startsWith("Workspace folder for"));
-    input.value = "/work/assigned"; input.fire("change");
-    await settlePicker();
+    await pickFolder(fixture, "workspace", "/work/assigned");
     const readWrite = findNode(fixture.mount, n => n.attributes?.["data-acp-assigned-access"] === "read-write");
     readWrite.checked = true; readWrite.fire("change");
     await settlePicker();
@@ -17344,15 +17767,15 @@ test("a retained write draft never claims a writable mount while the write contr
     routes: [readyTrustedRoute("deepseek", "deepseek-trusted-host", ["read-only"])] });
   const summary = () => findNode(accessBoxes(fixture.mount)[0],
     n => n.attributes?.["data-acp-trusted-host-summary"] !== undefined);
-  const writeBox = () => findNode(findNode(fixture.mount, n => n.attributes?.["data-acp-write-choice"] !== undefined),
-    n => n.tagName === "input");
+  const access = accessControls(fixture.mount, "deepseek", "model");
+  const writeBox = () => access.target("isolated-worktree");
   try {
     await settlePicker(); fixture.select();
     findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
     // The owner turns the workspace write choice on for this model.
     assert.equal(writeBox().disabled, false);
-    writeBox().checked = true; writeBox().fire("change");
+    access.moveTarget("read-only", "isolated-worktree");
     await settlePicker();
     assert.match(summary().textContent, /isolated copy of the project/,
       "the writable mount is named while the write choice is on");
@@ -17361,8 +17784,9 @@ test("a retained write draft never claims a writable mount while the write contr
     fixture.picker.Entry({ jsx: (_, props) => props, taskId: "timed-council",
       projectRoot: null, submitKey: () => {} }).ref(fixture.mount);
     await settlePicker();
-    assert.equal(writeBox().checked, false, "the write control is no longer active");
     assert.equal(writeBox().disabled, true, "the write control is unavailable while the project is pending");
+    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-choice-summary-workspace"] !== undefined).textContent,
+      "Workspace pending or unavailable", "the retained draft is reported as pending");
     assert.match(summary().textContent, /No writable workspace target is in effect/,
       "the retained draft must not read as an active writable mount");
     assert.doesNotMatch(summary().textContent, /isolated copy of the project/);
@@ -17400,7 +17824,7 @@ test("an unavailable or loading trusted route never claims trusted access", asyn
         assert.equal(route.checked, false);
         assert.match(fixture.mount.textContent, /Launch held: fixture held/);
       } else {
-        assert.match(fixture.mount.textContent, /Checking registered trusted-host routes/);
+        assert.match(fixture.mount.textContent, /Refresh started\. Checking trusted-host routes/);
         if (resolveRoutes) resolveRoutes({ launchState: "ready", launchReason: "fixture", routes: [] });
         await settlePicker();
       }
@@ -17419,8 +17843,7 @@ test("a refused grant leaves trusted-host controls usable and preserves the erro
     await settlePicker(); fixture.select();
     const refresh = () => findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-"));
     refresh().fire("click"); await settlePicker();
-    const host = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "codex-acp-trusted-host");
-    host.checked = true; host.fire("change");
+    accessControls(fixture.mount, "codex-acp", "model").switchToTrusted("codex-acp-trusted-host");
     await assert.rejects(fixture.picker.wrap(async () => assert.fail("refused grant reached Send"), "timed-council")(),
       /fixture grant refusal/);
     assert.match(fixture.mount.textContent, /fixture grant refusal/);
@@ -17457,21 +17880,23 @@ test("a lost trusted-host route blocks Send until the model's access is reviewed
     await settlePicker(); fixture.select();
     const refresh = () => findNode(fixture.mount, node => node.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     refresh(); await settlePicker();
-    const route = findNode(fixture.mount, node => node.attributes?.["data-acp-trusted-host-choice"] === "codex-acp-trusted-host");
-    route.checked = true; route.fire("change");
+    const access = accessControls(fixture.mount, "codex-acp", "model");
+    access.switchToTrusted("codex-acp-trusted-host");
     available = false; refresh(); await settlePicker();
     assert.match(fixture.mount.textContent, /selected trusted-host route is unavailable/i);
-    const group = findNode(fixture.mount, node => node.attributes?.["data-acp-sandbox-options-key"] === JSON.stringify(["codex-acp", "model", "high"]));
+    const section = findNode(access.box(), node => node.attributes?.["data-acp-mode-workspace"] === "trusted-full-host");
+    const group = findNode(section, node => node.attributes?.["data-acp-sandbox-options-key"] !== undefined);
     assert.equal(group.attributes["data-acp-sandbox-mode"], "trusted-full-host-unavailable");
-    assert.match(group.children[0].textContent, /^Workspace and writes/);
-    assert.match(findNode(group, node => node.attributes?.["data-acp-sandbox-when"] !== undefined).textContent,
-      /Trusted full host is selected but unavailable/);
+    assert.match(section.children[0].textContent, /^Workspace and file edits/);
+    assert.match(findNode(group, node => node.attributes?.["data-acp-workspace-plan"] !== undefined).textContent,
+      /Trusted full host is unavailable.*Send is held until this access choice is resolved/);
     const send = fixture.picker.wrap(async () => { submitted++; return { threadId: "timed-council", turnId: "turn-1" }; }, "timed-council");
     await assert.rejects(send(), /Trusted full host is no longer available/);
     assert.equal(submitted, 0);
-    const ordinary = findNode(fixture.mount, node => node.attributes?.["data-acp-trusted-host-choice"] === "read-only");
-    assert.equal(ordinary.checked, false, "the host choice is not silently replaced");
-    ordinary.checked = true; ordinary.fire("change");
+    assert.equal(access.mode("read-only").checked, false, "the host choice is not silently replaced");
+    access.setMode("read-only", true); access.setTarget("read-only", true);
+    await assert.rejects(send(), /Trusted full host is no longer available/, "adding Sandboxed does not drop the lost host choice");
+    access.setMode("unavailable", false);
     await send();
     assert.equal(submitted, 1);
   } finally { fixture.detach(); }
@@ -17563,22 +17988,23 @@ test("trusted-host picker retries an in-flight route read after registration", a
 test("a host selection remains visible and blocks Send if its write target is unsupported", async () => {
   const fixture = timedCouncilPicker("codex-acp", "model", "high", null, "/work/project");
   fixture.agent.capabilities = { readOnly: true, isolatedWorktree: true, nativeCurrentBranch: true };
+  let targetModes = ["read-only"];
   fixture.bridge.trustedHostRoutes = async () => ({ launchState: "ready", launchReason: "fixture ready",
     routes: [{ routeId: "codex-acp-trusted-host", agentKind: "codex-acp", accessModes: ["trusted-full-host"],
-      targetModes: ["read-only"], selectable: true, runtimeDigest: "a".repeat(64), launchState: "ready", launchReason: "fixture ready" }] });
+      targetModes, selectable: true, runtimeDigest: "a".repeat(64), launchState: "ready", launchReason: "fixture ready" }] });
   try {
     await settlePicker(); fixture.select();
-    findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
-    await settlePicker();
-    let route = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "codex-acp-trusted-host");
-    assert.equal(route.disabled, false);
-    route.checked = true; route.fire("change");
-    const label = findNode(fixture.mount, n => n.attributes?.["data-acp-write-choice"] !== undefined);
-    const write = findNode(label, n => n.tagName === "input"); write.checked = true; write.fire("change");
-    route = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "codex-acp-trusted-host");
+    const refresh = () => findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
+    refresh(); await settlePicker();
+    const access = accessControls(fixture.mount, "codex-acp", "model");
+    access.switchToTrusted("codex-acp-trusted-host");
+    assert.equal(access.target("isolated-worktree", "trusted-full-host").disabled, true, "an unserved target cannot be added");
+    // The host can stop serving the target of a choice that is already made.
+    targetModes = ["current-branch"]; refresh(); await settlePicker();
+    const route = access.mode("codex-acp-trusted-host");
     assert.equal(route.checked, true);
-    assert.equal(route.disabled, true);
-    assert.match(fixture.mount.textContent, /does not support trusted host with the selected isolated-worktree target/);
+    assert.equal(access.box().attributes["data-acp-execution-mode"], "trusted-full-host-unavailable");
+    assert.match(fixture.mount.textContent, /requires writes enabled and a supported write target/);
     const send = fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "turn-1" }), "timed-council");
     await assert.rejects(send(), /Trusted full host is no longer available/);
   } finally { fixture.detach(); }
@@ -17614,8 +18040,8 @@ test("a task-scoped Send retains owner intent and exposes exact-task revocation 
     await settlePicker();
     findNode(fixture.mount, node => node.textContent === "Load project council").fire("click");
     await settlePicker();
-    const scope = findNode(fixture.mount, node => node.attributes?.["aria-label"] === "Council selection scope");
-    assert.equal(scope.value, "task");
+    assert.equal(findNode(fixture.mount, node => node.attributes?.["data-acp-draft-scope"] === "task").attributes["aria-pressed"], "true");
+    chooseSandboxed(fixture.mount);
     await fixture.picker.wrap(async () => ({ threadId: "timed-council", turnId: "task-turn" }), "timed-council")();
     assert.deepEqual(requests, [
       { phase: "prepare", scope: "task" },
@@ -17726,16 +18152,31 @@ test("Project council compacts role rosters and Unassigned while Custom council 
     assert.equal(findNode(mount, n => n.attributes?.['data-acp-unassigned-list'] !== undefined), null);
     assert.ok(member('A','Investigator').checked); assert.equal(member('B','Investigator'), null);
     assert.ok(member('B','Planner').checked); assert.equal(member('A','Planner'), null);
-    await picker.wrap(async () => ({ threadId: 'compact-council', turnId: 'before-edit' }), 'compact-council')();
-    const before = structuredClone(submitted);
     edit('investigator').fire('click');
     assert.equal(edit('investigator').attributes['aria-expanded'], 'true');
     assert.equal(member('B','Investigator').checked, false);
     assert.equal(member('A','Planner'), null, 'opening one role must not expand another');
     edit('investigator').fire('click');
-    await picker.wrap(async () => ({ threadId: 'compact-council', turnId: 'after-edit' }), 'compact-council')();
-    assert.deepEqual(submitted.agentConfigs, before.agentConfigs, 'view controls cannot alter exact tuples or permissions');
-    assert.deepEqual(submitted.councilPreferences, before.councilPreferences, 'view controls cannot alter role intent');
+    // Choosing access makes the draft a custom council, so compare two equal
+    // project drafts: one whose editor was opened and closed, and one untouched.
+    const sendDraft = async (task, view) => {
+      const other = acpTurnPickerFactory(), node = new Element('div');
+      const entry = other.Entry({ jsx: (_,p) => p, taskId: task, projectRoot: '/work/project', submitKey: () => {} });
+      entry.ref(node); await settlePicker();
+      findNode(node, n => n.attributes?.['data-acp-focus'] === 'load-project-council').fire('click'); await settlePicker();
+      if (view) for (const expanded of ['true', 'false']) {
+        const toggle = () => findNode(node, n => n.attributes?.['data-acp-edit-members'] === 'investigator');
+        toggle().fire('click'); assert.equal(toggle().attributes['aria-expanded'], expanded);
+      }
+      chooseSandboxed(node);
+      await other.wrap(async () => ({ threadId: task, turnId: 'turn-1' }), task)();
+      entry.ref(null);
+      return submitted;
+    };
+    const before = await sendDraft('compact-untouched', false), after = await sendDraft('compact-viewed', true);
+    assert.equal(before.agentConfigs.length, 2);
+    assert.deepEqual(after.agentConfigs, before.agentConfigs, 'view controls cannot alter exact tuples or permissions');
+    assert.deepEqual(after.councilPreferences, before.councilPreferences, 'view controls cannot alter role intent');
     edit('investigator').fire('click');
     member('B','Investigator').checked = true; member('B','Investigator').fire('change');
     edit('investigator').fire('click'); assert.ok(member('B','Investigator').checked, 'Done retains added members');
@@ -17826,11 +18267,7 @@ test("Unassigned selections recover turnPolicy after in-flight council load, ren
     assert.equal(badge()?.attributes['data-acp-unassigned-write-state'], 'not-selected');
     assert.equal(badge()?.textContent, 'Write available · read-only this turn');
 
-    const writeLabel = findNode(mount, n => n.tagName === 'label' && n.textContent?.includes('Allow isolated-worktree writes this turn: grok-4.20 / xhigh'));
-    const writeToggle = writeLabel && findNode(writeLabel, n => n.tagName === 'input');
-    assert.ok(writeToggle, 'Write toggle is rendered');
-    writeToggle.checked = true;
-    writeToggle.fire('change');
+    chooseSandboxed(mount, 'grok-build', 'isolated-worktree');
     assert.equal(badge()?.attributes['data-acp-unassigned-write-state'], 'selected');
     assert.equal(badge()?.textContent, 'Writes enabled · isolated checkout');
 
@@ -17899,6 +18336,7 @@ test("child-task token usage renders the reported pair and the normalized bucket
     const entry = ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     entry.ref(root); await flush();
+    openSessionCards(root); openCostDetails(root); await flush();
     const tokensFor = childId => {
       const card = findNode(root, n => n.getAttribute?.('data-acp-session-card') === childId);
       const field = findNode(card, n => n.getAttribute?.('data-acp-session-field') === 'Tokens');
@@ -18003,6 +18441,7 @@ test("child-task token usage renders the reported pair and the normalized bucket
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     const root2 = new Element('div'); root2.style = {};
     reread.ref(root2); await flush();
+    openSessionCards(root2); openCostDetails(root2); await flush();
     const card2 = findNode(root2, n => n.getAttribute?.('data-acp-session-card') === 'none');
     const field2 = findNode(card2, n => n.getAttribute?.('data-acp-session-field') === 'Tokens');
     assert.equal(field2.children[1].textContent, 'not reported');
@@ -18038,11 +18477,11 @@ test("child-task token usage renders the reported pair and the normalized bucket
     assert.equal(totalCost.children[0].textContent, 'Cost incl. estimates');
     assert.equal(totalCost.children[1].textContent, '$9.9880–$10.7410 estimated');
     assert.match(overview.textContent, /6 reported · 4 estimated · 1 not reported/);
+    groupCostByAgent(root2); await flush();
     // The estimated agent ran a single session, so its aggregate row shows
     // the estimate alongside its one session card; the estimate keeps its
     // label and its amount on both.
-    const estimatedCard = findNode(root2, n => n.getAttribute?.('data-acp-cost-session-row') === '' &&
-      findNode(n, x => x.getAttribute?.('data-acp-agent-kind') === 'opencode'));
+    const estimatedCard = findNode(root2, n => n.getAttribute?.('data-acp-cost-session-id') === 'open-estimated');
     assert.ok(estimatedCard, 'the single-session agent has a session card');
     const estimatedCost = findNode(estimatedCard, n => n.getAttribute?.('data-acp-info-field') === 'Cost incl. estimates');
     assert.equal(estimatedCost.children[1].textContent, '$0.5000 (estimated)');
@@ -18050,13 +18489,13 @@ test("child-task token usage renders the reported pair and the normalized bucket
       findNode(n, x => x.getAttribute?.('data-acp-agent-kind') === 'opencode'));
     assert.ok(estimatedAggregate, 'the single-session agent keeps an aggregate row');
     const estimatedAggregateCost = findNode(estimatedAggregate, n => n.getAttribute?.('data-acp-info-field') === 'Cost incl. estimates');
-    assert.equal(estimatedAggregateCost.children[1].textContent, '$0.5000 (estimated)');
+    assert.equal(estimatedAggregateCost.children[1].textContent, '$0.5000 estimated');
     const reportedChild = children.find(child => child.childId === 'deep-reported');
     reportedChild.usageUsd = 0.00004;
     const tinyEntry = ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     const tinyRoot = new Element('div'); tinyRoot.style = {};
-    tinyEntry.ref(tinyRoot); await flush();
+    tinyEntry.ref(tinyRoot); await flush(); openSessionCards(tinyRoot); await flush();
     const tinyCard = findNode(tinyRoot, n => n.getAttribute?.('data-acp-session-card') === 'deep-reported');
     assert.equal(findNode(tinyCard, n => n.getAttribute?.('data-acp-session-field') === 'Cost').children[1].textContent,
       '<$0.0001 (provider-reported)');
@@ -18110,10 +18549,11 @@ test("child-task token usage renders the reported pair and the normalized bucket
     ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props }).ref(root3);
     await flush();
-    groupCostByAgent(root3); await flush();
+    openCostDetails(root3); groupCostByAgent(root3); await flush();
     const valueFor = (id, name) => {
       const card = pageToCard(root3, id);
       assert.ok(card, "session card rendered for " + id);
+      if (!card.open) openSessionCard(root3, id);
       return findNode(card, n => n.getAttribute?.('data-acp-session-field') === name).children[1].textContent;
     };
     assert.equal(valueFor('claude-old', 'Tokens'), 'not reported');
@@ -18157,8 +18597,9 @@ test("child-task token usage renders the reported pair and the normalized bucket
     ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props }).ref(root4);
     await flush();
-    const cachedGroup = findNode(root4, n => n.getAttribute?.('data-acp-cost-session-row') === '' &&
-      findNode(n, x => x.getAttribute?.('data-acp-agent-kind') === 'grok-build'));
+    openSessionCard(root4, 'cached-group'); openCostDetails(root4); await flush();
+    groupCostByAgent(root4); await flush();
+    const cachedGroup = findNode(root4, n => n.getAttribute?.('data-acp-cost-session-id') === 'cached-group');
     assert.ok(cachedGroup, 'the single-session agent has a session card');
     const cachedTokens = findNode(cachedGroup, n => n.getAttribute?.('data-acp-info-field') === 'Tokens');
     assert.equal(cachedTokens.children[1].textContent,
@@ -18423,6 +18864,8 @@ test("the child-task card reports the speed split, the awaiting state and the co
     const entry = ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     entry.ref(root); await flush();
+    openSessionCards(root); openCostDetails(root); await flush();
+    groupCostByAgent(root); await flush();
     const fieldFor = (childId, name) => {
       const card = findNode(root, n => n.getAttribute?.('data-acp-session-card') === childId);
       const field = findNode(card, n => n.getAttribute?.('data-acp-session-field') === name);
@@ -18455,7 +18898,7 @@ test("the child-task card reports the speed split, the awaiting state and the co
     const agyRow = findNode(root, n => n.getAttribute?.('data-acp-cost-row') === '' &&
       findNode(n, child => child.getAttribute?.('data-acp-agent-kind') === 'agy'));
     const agyContext = findNode(agyRow, n => n.getAttribute?.('data-acp-info-field') === 'Context');
-    assert.equal(agyContext.children[1].textContent, 'last measured request estimate 120k',
+    assert.equal(agyContext.children[1].textContent, 'last measured request estimate 120k 1 of 1 sessions with context data',
       'the same estimate reaches the Antigravity cost card');
   } finally {
     delete globalThis.__codexLinuxAcpTaskUiBridge;
@@ -18519,6 +18962,8 @@ test("the child-task card reports the context value with its route's meaning", a
     const entry = ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     entry.ref(root); await flush();
+    openSessionCards(root); openCostDetails(root); await flush();
+    groupCostByAgent(root); await flush();
     const contextFor = childId => {
       const card = findNode(root, n => n.getAttribute?.('data-acp-session-card') === childId);
       const field = findNode(card, n => n.getAttribute?.('data-acp-session-field') === 'Context');
@@ -18531,8 +18976,10 @@ test("the child-task card reports the context value with its route's meaning", a
     assert.equal(contextFor('filled'), 'turn total 120k reported window 1.0M');
     assert.equal(contextFor('tight'), 'last request total 86k reported window 258k');
     assert.equal(contextFor('unreported'), 'Not reported');
-    // The agent row reports the most recent context its children reported,
-    // with the meaning its route gives it.
+    assert.equal(contextFor('agy-first'), 'last measured request estimate 65k');
+    assert.equal(contextFor('agy-second'), 'last measured request estimate 120k');
+    // An agent row over several sessions reports no context: contexts of
+    // separate conversations do not add up. Each session keeps its own.
     const costRows = [];
     const collect = parent => {
       for (const child of parent.children || []) {
@@ -18543,16 +18990,16 @@ test("the child-task card reports the context value with its route's meaning", a
     collect(root);
     assert.equal(costRows.length, 2);
     const museRow = costRows.find(row => findNode(row, child => child.getAttribute?.('data-acp-agent-kind') === 'muse'));
-    const rowContext = findNode(museRow, child =>
-      child.getAttribute?.('data-acp-info-field') === 'Context');
-    assert.ok(rowContext, 'the agent row reports the context inside a metric panel');
-    assert.equal(rowContext.children[1].textContent,
-      'last request total 86k reported window 258k 2 of 3 sessions with context data');
     const agyRow = costRows.find(row => findNode(row, child => child.getAttribute?.('data-acp-agent-kind') === 'agy'));
-    const agyContext = findNode(agyRow, child => child.getAttribute?.('data-acp-info-field') === 'Context');
-    assert.ok(agyContext, 'the agent row reports the estimated context inside a metric panel');
-    assert.equal(agyContext.children[1].textContent,
-      'last measured request estimate 120k 2 of 2 sessions with context data');
+    for (const row of [museRow, agyRow]) {
+      assert.ok(row, 'each agent keeps its aggregate row');
+      assert.equal(findNode(row, child => child.getAttribute?.('data-acp-info-field') === 'Context'), null,
+        'a multi-session aggregate never presents aggregate context');
+    }
+    const costContext = childId => findNode(findNode(root, n => n.getAttribute?.('data-acp-cost-session-id') === childId),
+      n => n.getAttribute?.('data-acp-info-field') === 'Context').children[1].textContent;
+    assert.equal(costContext('tight'), 'last request total 86k reported window 258k');
+    assert.equal(costContext('agy-second'), 'last measured request estimate 120k');
   } finally {
     delete globalThis.__codexLinuxAcpTaskUiBridge;
   }
@@ -18830,6 +19277,7 @@ test("the cost breakdown gives every session its own card with the model it ran"
     const entry = ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     entry.ref(root); await flush();
+    openSessionCards(root); openCostDetails(root); await flush();
     groupCostByAgent(root); await flush();
     const sessionCards = [];
     const collect = parent => {
@@ -18860,7 +19308,7 @@ test("the cost breakdown gives every session its own card with the model it ran"
       return field ? field.children[1].textContent : null;
     };
     // The card names the session and the model that ran it.
-    assert.equal(cardFor('oc-first').children[0].children[1].textContent, 'First OpenCode run · running');
+    assert.equal(cardFor('oc-first').children[0].children[1].textContent, 'First OpenCode run · Waiting for follow-up');
     assert.equal(fieldFor(cardFor('oc-first'), 'Requested'), 'opencode-go/deepseek-v4.1-flash / max');
     assert.equal(fieldFor(cardFor('oc-second'), 'Requested'), 'opencode-go/qwen4-max / max');
     // Each card shows its own session's numbers, not the agent's aggregate.
@@ -18962,6 +19410,7 @@ test("the cost breakdown gives an agent with one session an aggregate row plus i
     const entry = ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     entry.ref(root); await flush();
+    openSessionCards(root); openCostDetails(root); await flush();
     groupCostByAgent(root); await flush();
     const cardsOf = attribute => {
       const found = [];
@@ -18991,7 +19440,7 @@ test("the cost breakdown gives an agent with one session an aggregate row plus i
     assert.equal(aggregateCards.length, 4, "every agent group renders its cumulative aggregate row");
     const sessionFor = childId => sessionCards.find(card => card.getAttribute?.('data-acp-cost-session-id') === childId);
     const aggregateFor = kind => aggregateCards.find(card =>
-      findNode(card, n => n.getAttribute?.('data-acp-agent-kind') === kind) !== undefined);
+      findNode(card, n => n.getAttribute?.('data-acp-agent-kind') === kind) !== null);
     const fieldFor = (card, label) => {
       const fields = card.children.flatMap(child =>
         child.getAttribute?.('data-acp-cost-metric-panel') != null ? [...child.children] : [child]);
@@ -19012,13 +19461,16 @@ test("the cost breakdown gives an agent with one session an aggregate row plus i
     assert.match(fieldFor(soloAgg, 'Agents and models').value, /fixture-model/);
     assert.equal(fieldFor(soloAgg, 'Known cost').value, '$0.2500');
     assert.equal(fieldFor(soloAgg, 'Coverage').value, '1 reported · 0 not reported');
-    // The card names the agent beside the session it ran, so the reader still
-    // knows which agent the numbers belong to.
-    assert.equal(findNode(solo, n => n.getAttribute?.('data-acp-agent-kind') === 'muse')?.textContent, 'Muse');
+    // The session sits in its agent's group, so the reader still knows which
+    // agent the numbers belong to.
+    let soloGroup = solo.parentNode;
+    while (soloGroup && !(soloGroup.children || []).includes(soloAgg)) soloGroup = soloGroup.parentNode;
+    assert.ok(soloGroup, 'the session card sits in the group of its own agent');
     assert.equal(fieldFor(solo, 'Session').value, 'Solo run · Waiting for follow-up');
     assert.equal(fieldFor(solo, 'Requested').value, 'fixture-model / high');
     const modelField = solo.children.find(child => child.getAttribute?.('data-acp-info-field') === 'Requested');
-    assert.equal(modelField.children[1].style.color, 'color-mix(in srgb,#3b82f6 65%,CanvasText)');
+    assert.equal(modelField.children[1].getAttribute('data-acp-cost-model-name'), '', 'the model name takes the model color rule');
+    assert.equal(modelField.children[0].getAttribute('data-acp-cost-model-name'), null, 'the field label keeps its neutral color');
     assert.equal(modelField.children[0].style.color, undefined, 'the field label keeps its neutral color');
     // The session's own measurements survive the merge.
     assert.equal(fieldFor(solo, 'Known cost').value, '$0.2500');
@@ -19058,7 +19510,7 @@ test("the cost breakdown gives an agent with one session an aggregate row plus i
     assert.equal(fieldFor(missingAgg, 'Context').value, 'Not reported');
     // The agent with two sessions keeps its pooled totals and its coverage,
     // and each of its sessions keeps a card of its own.
-    const aggregate = aggregateCards[0];
+    const aggregate = aggregateFor('pi');
     assert.equal(fieldFor(aggregate, 'Agent').value, 'Pi');
     assert.equal(fieldFor(aggregate, 'Known cost').value, '$0.3000');
     assert.equal(fieldFor(aggregate, 'Coverage').value, '2 reported · 0 not reported');
@@ -19068,12 +19520,12 @@ test("the cost breakdown gives an agent with one session an aggregate row plus i
     assert.deepEqual(tokenCoverage.children.map(row => [
       coverageText(row, 'data-acp-coverage-label'), coverageText(row, 'data-acp-coverage-count'),
     ]), [['Input', '2/2'], ['Output', '2/2']]);
-    assert.deepEqual(sessionCards.map(card => card.getAttribute('data-acp-cost-session-id')),
-      ['pi-first', 'pi-second']);
-    assert.equal(fieldFor(sessionCards[0], 'Tokens').value, 'Uncached input 100 Output 50');
-    assert.equal(fieldFor(sessionCards[1], 'Tokens').value, 'Uncached input 300 Output 70');
-    assert.equal(fieldFor(sessionCards[0], 'Known cost').value, '$0.1000');
-    assert.equal(fieldFor(sessionCards[1], 'Known cost').value, '$0.2000');
+    const piCards = sessionCards.filter(card => card.getAttribute('data-acp-cost-session-id').startsWith('pi-'));
+    assert.deepEqual(piCards.map(card => card.getAttribute('data-acp-cost-session-id')), ['pi-first', 'pi-second']);
+    assert.equal(fieldFor(piCards[0], 'Tokens').value, 'Uncached input 100 Output 50');
+    assert.equal(fieldFor(piCards[1], 'Tokens').value, 'Uncached input 300 Output 70');
+    assert.equal(fieldFor(piCards[0], 'Known cost').value, '$0.1000');
+    assert.equal(fieldFor(piCards[1], 'Known cost').value, '$0.2000');
   } finally {
     delete globalThis.__codexLinuxAcpTaskUiBridge;
   }
@@ -19465,10 +19917,17 @@ test("Resume session button gates on stored ACP binding and sends resumeChildId"
     const button = resumeButton(card);
     assert.ok(button, "Resume session is available in the session action row for " + childId);
     assert.equal(button.disabled, true, "detail not loaded yet: " + childId);
-    assert.match(resumeReason(card).textContent, /Load this child's exact conversation/);
+    // A saved hold is stated at once; everything else waits for the exact read.
+    assert.match(resumeReason(card).textContent, childId === "ct_unsupported"
+      ? /Resume is not currently available/ : childId.startsWith("ct_restart_") ? /saved connection is unverified/
+      : childId === "ct_running" ? /Wait for this child to finish/ : /Load this child's exact conversation/);
     card.open = true; card.fire("toggle");
     assert.equal(button.disabled, true, "stale detail disables resume: " + childId);
-    assert.match(resumeReason(card).textContent, /Refreshing stored messages/);
+    assert.match(resumeReason(card).textContent, /Checking exact session details before resuming/);
+    if (childId === "ct_writer") {
+      const pathField = findNode(card, n => n.getAttribute?.("data-acp-session-field") === "Path");
+      assert.match(pathField.children[1].textContent, /verify workspace/, "the path stays unverified until the exact read");
+    }
     await flush(); await flush();
     return { card, button };
   };
@@ -19478,10 +19937,6 @@ test("Resume session button gates on stored ACP binding and sends resumeChildId"
     assert.ok(toggle, "closed toggle exists");
     toggle.fire("click"); await flush();
     for (const childId of children.map(item => item.childId)) {
-      if (childId === "ct_writer") {
-        const pathField = findNode(cardFor(childId), n => n.getAttribute?.("data-acp-session-field") === "Path");
-        assert.match(pathField.children[1].textContent, /verify workspace/);
-      }
       const { card, button } = await openCard(childId);
       const reason = resumeReason(card).textContent;
       if (childId === "ct_writer") {
@@ -19502,11 +19957,14 @@ test("Resume session button gates on stored ACP binding and sends resumeChildId"
         assert.equal(button.disabled, false, "the current-branch session can be resumed directly");
         assert.match(reason, /current checkout, where it can write/);
         assert.match(reason, /No message will be sent/);
+        // The warning is stated once, in the reason beside the session actions.
+        const actions = findNode(card, n => n.getAttribute?.("data-acp-session-actions") != null);
+        assert.ok(findNode(actions, n => n === button) && findNode(actions, n => n === resumeReason(card)),
+          "the warning sits with the resume action, outside the collapsed follow-up composer");
+        for (let node = resumeReason(card); node && node !== card; node = node.parentNode)
+          assert.notEqual(node.hidden, true, "the warning is visible");
         const guidance = findNode(card, n => n.getAttribute?.("data-acp-resume-guidance") != null);
-        assert.equal(guidance.hidden, false, "the warning is visible next to the resume actions");
-        assert.match(guidance.textContent, /current checkout, where it can write/);
-        assert.equal(card.children.indexOf(guidance), card.children.indexOf(button.parentNode) + 1);
-        assert.equal(resumeReason(card).parentNode, card, "resume status stays visible outside the collapsed follow-up composer");
+        assert.equal(guidance.hidden, true, "the warning is not repeated");
         button.fire("click"); await flush();
         assert.equal(sends.length, 1);
         assert.equal(sends[0].resumeChildId, childId);
@@ -19541,15 +19999,13 @@ test("Resume session button gates on stored ACP binding and sends resumeChildId"
         assert.match(reason, /linked replacement/);
       } else if (childId === "ct_recon") {
         assert.equal(button.disabled, true, "reconciliation-required disables resume");
-        assert.match(reason, /needs review/);
-        assert.match(reason, /cleanup proof search reached its history limit/);
-        assert.match(reason, /Ask Codex to inspect it/);
-        const guidance = findNode(card, n => n.getAttribute?.("data-acp-resume-guidance") != null);
-        assert.equal(guidance.hidden, false);
-        assert.match(guidance.textContent, /could not be confirmed/);
+        assert.match(reason, /No stored ACP session binding.*linked replacement/, "nothing can be resumed without a binding");
+        assert.match(card.textContent, /This session needs review: cleanup proof search reached its history limit/,
+          "the card names the exact review cause");
+        assert.match(card.textContent, /cannot receive a safe follow-up/);
       } else {
         assert.equal(button.disabled, true, "running does not resume");
-        assert.match(reason, /Only a closed session can be resumed/);
+        assert.match(reason, /Wait for this child to finish before resuming/);
       }
     }
     const card = cardFor("ct_failed_bound");
@@ -19682,6 +20138,8 @@ test("a running turn renders its in-progress measurement and labels it as partia
     const entry = ui.Entry({ conversationId: 'activity-task',
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     entry.ref(root); await flush();
+    openSessionCards(root); openCostDetails(root); await flush();
+    groupCostByAgent(root); await flush();
     const field = (childId, name) => {
       const card = findNode(root, n => n.getAttribute?.('data-acp-session-card') === childId);
       const found = findNode(card, n => n.getAttribute?.('data-acp-session-field') === name);
@@ -19719,8 +20177,11 @@ test("a running turn renders its in-progress measurement and labels it as partia
     assert.equal(findNode(group('mimo'), n => n.getAttribute?.('data-acp-info-field') === 'Speed (incl. reasoning) (Live)'), null);
     // The resumed session is left out of the pooled totals so that nothing is
     // counted twice, and its own card still shows the measurement it made.
-    const resumedCard = group('grok-build');
-    assert.equal(resumedCard.getAttribute('data-acp-cost-row'), '');
+    const resumedGroup = group('grok-build');
+    for (const live of ['Tokens (live)', 'Speed (incl. reasoning) (Live)'])
+      assert.equal(findNode(resumedGroup, n => n.getAttribute?.('data-acp-info-field') === live), null,
+        'a resumed measurement is not pooled');
+    const resumedCard = findNode(root, n => n.getAttribute?.('data-acp-cost-session-id') === 'excluded');
     assert.ok(findNode(resumedCard, n => n.getAttribute?.('data-acp-info-field') === 'Tokens (live)'));
     assert.ok(findNode(resumedCard, n => n.getAttribute?.('data-acp-info-field') === 'Speed (incl. reasoning) (Live)'));
     const overview = findNode(root, n => n.getAttribute?.('data-acp-overview') !== null);
@@ -20482,7 +20943,7 @@ test("follow-up composer: displays accurate immediate sending, queued, delivered
     for (let i = 0; i < 5; i++) await flush();
 
     assert.equal(sendStatus.getAttribute("data-acp-send-state"), "queued");
-    assert.equal(sendStatus.textContent, "Follow-up queued; delivery to provider unconfirmed.");
+    assert.equal(sendStatus.textContent, "Follow-up queued; not sent to the provider yet. It sends once the session is free and its authorization still holds.");
 
     draft.value = "Second message";
     draft.fire("input");
@@ -20552,7 +21013,8 @@ test("follow-up composer: enables controls and sends with steering/queueing when
     agentKind: "muse", targetMode: "read-only", progress: { status: "working", kind: "working" },
     modelId: "gpt-5", effortId: "medium",
     catalogRevision: "a".repeat(64), runtimeRevision: "b".repeat(64),
-    capabilities: { steering: true, queueing: true }
+    capabilities: { steering: true, queueing: true },
+    turnControls: { steer: true, messageId: "msg-active-turn" }
   };
   globalThis.__codexLinuxAcpTaskUiBridge = {
     agents: [{ kind: "muse", catalogRevision: "a".repeat(64), runtimeRevision: "b".repeat(64), modelOptions: [{ id: "gpt-5", effortOptions: [{ id: "medium" }] }] }],
@@ -20560,9 +21022,10 @@ test("follow-up composer: enables controls and sends with steering/queueing when
     supportsQueueing: true,
     list: async () => ({ children: [child] }),
     read: async () => ({ child: { ...child, messages: [] } }),
-    send: async (payload) => {
+    send: async () => assert.fail("steering uses the keyed follow-up route"),
+    sendGrantedFollowUp: async (payload) => {
       lastSendPayload = payload;
-      return { childId: "child-working-steer", status: "running", delivery: "queued", queued: true, steered: true };
+      return { childId: "child-working-steer", status: "running", delivery: "delivered", steered: true };
     }
   };
 
@@ -20579,7 +21042,7 @@ test("follow-up composer: enables controls and sends with steering/queueing when
     for (let i = 0; i < 5; i++) await flush();
 
     const draft = findNode(card, n => n.tagName === "textarea");
-    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Send follow-up to this child");
+    const send = findNode(card, n => n.tagName === "button" && n.getAttribute?.("data-acp-action-steer") != null);
     const sendReason = findNode(card, n => n.tagName === "p" && /Session is working/.test(n.textContent));
 
     assert.equal(draft.disabled, false, "draft textarea is enabled for steering session");
@@ -20588,6 +21051,8 @@ test("follow-up composer: enables controls and sends with steering/queueing when
 
     draft.value = "Steer this ongoing turn";
     draft.fire("input");
+    assert.equal(send.textContent, "Steer running turn");
+    assert.equal(send.hidden, false, "the steer button is offered while the turn runs");
     assert.equal(send.disabled, false, "send button is enabled");
     assert.match(sendReason.textContent, /steer this session/);
 
@@ -20595,9 +21060,10 @@ test("follow-up composer: enables controls and sends with steering/queueing when
     for (let i = 0; i < 5; i++) await flush();
 
     assert.ok(lastSendPayload, "send was dispatched");
-    assert.equal(lastSendPayload.steer, true, "payload includes steer flag");
+    assert.equal(lastSendPayload.steerTurnMessageId, "msg-active-turn", "payload names the exact running turn");
+    assert.equal(lastSendPayload.message, "Steer this ongoing turn");
+    assert.ok(typeof lastSendPayload.idempotencyKey === "string" && lastSendPayload.idempotencyKey, "steering is keyed against duplicates");
     assert.equal(lastSendPayload.queue, undefined, "payload omits contradictory queue flag");
-    assert.equal(lastSendPayload.mode, "steer", "payload includes steer mode");
     assert.equal(draft.value, "", "sent draft cleared upon local acknowledgment");
   } finally {
     root.isConnected = false; entry?.ref(null); await flush();
@@ -20653,7 +21119,7 @@ test("follow-up composer: attaches queueing flag only when steering is absent an
     for (let i = 0; i < 5; i++) await flush();
 
     const draft = findNode(card, n => n.tagName === "textarea");
-    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Send follow-up to this child");
+    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Queue follow-up");
     const sendReason = findNode(card, n => n.tagName === "p" && /Session is working/.test(n.textContent));
 
     assert.equal(draft.disabled, false);
@@ -20740,7 +21206,7 @@ test("follow-up composer: disables controls when session is already working and 
     for (let i = 0; i < 5; i++) await flush();
 
     const draft = findNode(card, n => n.tagName === "textarea");
-    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Send follow-up to this child");
+    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Queue follow-up");
     const sendReason = findNode(card, n => n.tagName === "p" && /Wait for it to finish/.test(n.textContent));
 
     assert.equal(draft.disabled, true, "draft is disabled when working and no steering");
@@ -20883,7 +21349,7 @@ test("follow-up composer: active session with queue capability and child-ID-only
     for (let i = 0; i < 5; i++) await flush();
 
     const draft = findNode(card, n => n.tagName === "textarea");
-    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Send follow-up to this child");
+    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Queue follow-up");
     const sendStatus = findNode(card, n => n.getAttribute?.("data-acp-send-status") != null);
 
     draft.value = "Queue this instruction";
@@ -21087,7 +21553,7 @@ test("follow-up composer: reply correlation rejects earlier turn reply after que
     for (let i = 0; i < 5; i++) await flush();
 
     const draft = findNode(card, n => n.tagName === "textarea");
-    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Send follow-up to this child");
+    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Queue follow-up");
     const sendStatus = findNode(card, n => n.getAttribute?.("data-acp-send-status") != null);
     const refreshBtn = findNode(card, n => n.tagName === "button" && n.textContent === "Refresh details");
 
@@ -21098,7 +21564,7 @@ test("follow-up composer: reply correlation rejects earlier turn reply after que
     for (let i = 0; i < 5; i++) await flush();
 
     assert.equal(sendStatus.getAttribute("data-acp-send-state"), "queued");
-    assert.equal(sendStatus.textContent, "Follow-up queued; delivery to provider unconfirmed.");
+    assert.equal(sendStatus.textContent, "Follow-up queued; not sent to the provider yet. It sends once the session is free and its authorization still holds.");
 
     // Turn 1 agent reply arrives while follow-up is queued (replyToMessageId is turn-1-prompt)
     childReadData = {
@@ -21268,7 +21734,7 @@ test("follow-up composer: consumes durable host records across refresh and isola
     for (let i = 0; i < 5; i++) await flush();
 
     const draft = findNode(card, n => n.tagName === "textarea");
-    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Send follow-up to this child");
+    const send = findNode(card, n => n.tagName === "button" && n.textContent === "Queue follow-up");
     const sendReason = findNode(card, n => n.getAttribute?.("data-acp-send-reason") != null);
     const sendStatus = findNode(card, n => n.getAttribute?.("data-acp-send-status") != null);
     const refreshBtn = findNode(card, n => n.tagName === "button" && n.textContent === "Refresh details");
@@ -21292,7 +21758,7 @@ test("follow-up composer: consumes durable host records across refresh and isola
     for (let i = 0; i < 5; i++) await flush();
 
     assert.equal(sendStatus.getAttribute("data-acp-send-state"), "queued");
-    assert.equal(sendStatus.textContent, "Follow-up queued; delivery to provider unconfirmed.");
+    assert.equal(sendStatus.textContent, "Follow-up queued; not sent to the provider yet. It sends once the session is free and its authorization still holds.");
 
     // Update durable record to reply
     childDetail.followUps.recent[0].status = "reply";
@@ -21397,7 +21863,7 @@ test("follow-up composer: host-wide FIFO queue scoping, untagged reply rejection
     for (let i = 0; i < 5; i++) await flush();
 
     const draftWorking = findNode(cardWorking, n => n.tagName === "textarea");
-    const sendWorking = findNode(cardWorking, n => n.tagName === "button" && n.textContent === "Send follow-up to this child");
+    const sendWorking = findNode(cardWorking, n => n.tagName === "button" && n.textContent === "Queue follow-up");
     const sendReasonWorking = findNode(cardWorking, n => n.getAttribute?.("data-acp-send-reason") != null);
 
     // muse card has queue capability from host-wide queue with appliesToChildren: true
@@ -21572,7 +22038,7 @@ test("follow-up composer: host.read returns scoped followUps queue view preservi
     assert.equal(row1.getAttribute("data-acp-followup-status"), "queued");
     assert.equal(row1.getAttribute("data-acp-followup-text"), "First recovered prompt text");
     assert.match(row1.textContent, /First recovered prompt text/);
-    assert.match(row1.textContent, /Follow-up queued; delivery to provider unconfirmed/);
+    assert.match(row1.textContent, /Follow-up queued; not sent to the provider yet/);
 
     assert.equal(row2.getAttribute("data-acp-followup-status"), "delivered");
     assert.equal(row2.getAttribute("data-acp-followup-text"), "Second recovered prompt text");
@@ -22347,7 +22813,7 @@ test("ACP panel agent filter filters sessions, updates counts and shortcuts, and
     assert.equal(allCards().length, 0, "no session cards shown when all agents deselected");
     const statusMsg = findNode(root, n => n.getAttribute?.("data-acp-activity-status") != null);
     assert.match(statusMsg.textContent, /No sessions for the selected agents/);
-    assert.match(root.textContent, /No agents selected/);
+    assert.match(root.textContent, /AgentsNone selected/);
 
     // 3. Select only Claude
     claudeInput.checked = true;
@@ -22596,7 +23062,7 @@ test("ACP agent filter auto-selects newly discovered agents when All agents was 
   const events = {};
   document.addEventListener = (name, listener) => { events[name] = listener; };
   document.removeEventListener = name => { delete events[name]; };
-  document.visibilityState = "hidden";
+  document.visibilityState = "visible";
   globalThis.document = document;
   const flush = () => new Promise(setImmediate);
 
@@ -22639,7 +23105,7 @@ test("ACP agent filter auto-selects newly discovered agents when All agents was 
 
     // Trigger refresh
     events["codex-acp-child-change"]({ detail: { taskId: "filter-subset-task" } });
-    await flush();
+    await activityRefresh();
 
     const workerFilter = findNode(root, n => n.getAttribute?.("data-acp-agent-filter") === "custom-worker");
     assert.ok(workerFilter, "custom-worker filter input exists");
@@ -22666,7 +23132,7 @@ test("ACP agent filter auto-selects newly discovered agents when All agents was 
     children.push({ childId: "child-peer", parentTaskId: "filter-subset-task", agentKind: "dynamic-peer", status: "running", messages: [] });
 
     events["codex-acp-child-change"]({ detail: { taskId: "filter-subset-task" } });
-    await flush();
+    await activityRefresh();
 
     const peerFilter = findNode(root, n => n.getAttribute?.("data-acp-agent-filter") === "dynamic-peer");
     assert.ok(peerFilter, "dynamic-peer filter input exists");
@@ -22693,7 +23159,7 @@ test("expanded ACP session conversation paginates with durable history pages, br
   const events = {};
   document.addEventListener = (name, listener) => { events[name] = listener; };
   document.removeEventListener = name => { delete events[name]; };
-  document.visibilityState = "hidden";
+  document.visibilityState = "visible";
   globalThis.document = document;
   const flush = () => new Promise(setImmediate);
 
@@ -22731,6 +23197,8 @@ test("expanded ACP session conversation paginates with durable history pages, br
 
     const bridgeReads = [];
     let failFirstHistoryRead = true;
+    // Every page names the journal head and the message total it was read at.
+    const head = { seq: 10, hash: "d".repeat(64) };
     globalThis.__codexLinuxAcpTaskUiBridge = {
       list: async () => ({
         children: [childItem]
@@ -22754,19 +23222,19 @@ test("expanded ACP session conversation paginates with durable history pages, br
         if (args.historyBeforeSeq === undefined) {
           // Page 1: messages 9..20 with nextBeforeSeq = 10
           return {
-            child: childBase,
+            child: childBase, historyTotal: all25.length,
             history: {
               entries: [{ seq: 10, body: { kind: "record", messages: all25.slice(9, 21) } }],
-              nextBeforeSeq: 10
+              nextBeforeSeq: 10, head
             }
           };
         } else if (args.historyBeforeSeq === 10) {
           // Page 2: messages 0..8 with nextBeforeSeq = null (start of journal reached)
           return {
-            child: childBase,
+            child: childBase, historyTotal: all25.length,
             history: {
               entries: [{ seq: 1, body: { kind: "record", messages: all25.slice(0, 9) } }],
-              nextBeforeSeq: null
+              nextBeforeSeq: null, head
             }
           };
         }
@@ -22812,7 +23280,7 @@ test("expanded ACP session conversation paginates with durable history pages, br
     assert.equal(pager.textContent, "Messages 20–25 of 25", "expanded to 6 messages");
     assert.ok(card.textContent.includes("Content 19"), "Content 19 shown");
     events["codex-acp-child-change"]({ detail: { taskId: "durable-task", childId: "child-durable" } });
-    await flush();
+    await activityRefresh();
     assert.equal(pager.textContent, "Messages 20–25 of 25", "refresh preserves already loaded earlier messages");
 
     // Click Load entire conversation: triggers history page fetch through bridge
@@ -22838,7 +23306,7 @@ test("expanded ACP session conversation paginates with durable history pages, br
     const msg25 = makeMsg("msg-25", "New Live Content 25", 25);
     projection.push(msg25);
     events["codex-acp-child-change"]({ detail: { taskId: "durable-task", childId: "child-durable" } });
-    await flush();
+    await activityRefresh();
 
     assert.equal(pager.textContent, "Messages 1–26 of 26", "live update preserves full view and increments total");
     assert.ok(card.textContent.includes("New Live Content 25"), "new live message appears");
@@ -23162,12 +23630,14 @@ test("cumulative session active time (total) derives from durable evidence, excl
     { kind: "record", body: { messages: childMultiMessages.slice(2, 4), activity: childMultiActivity.slice(2, 4) } },
     { kind: "turn-final", body: { promptMessageId: "p2", finalMessageId: "r2", complete: true } }
   ];
+  // Complete timing is only claimed for the journal head the card observed.
+  const historyHead = { seq: 4, hash: "d".repeat(64) };
   const childMulti = {
     childId: "ct-multi-turn", parentTaskId: "timing-task", agentKind: "muse", modelId: "muse-code", effortId: "medium",
     targetMode: "read-only", status: "running", activityState: "idle", progress: { status: "idle" },
     originTurnId: "t1", turnIds: ["t1", "t2"],
     createdAt: "2026-10-15T07:00:00Z", // session created an hour ago; idle time must be excluded
-    timingHistory: { entries: childMultiTimingEntries, nextBeforeSeq: null, metadataIncomplete: false },
+    timingHistory: { entries: childMultiTimingEntries, nextBeforeSeq: null, metadataIncomplete: false, head: historyHead },
     messages: childMultiMessages,
     activity: childMultiActivity,
     requestTiming: {
@@ -23229,7 +23699,8 @@ test("cumulative session active time (total) derives from durable evidence, excl
     list: async () => ({ children: [...children] }),
     read: async args => {
       const found = children.find(c => c.childId === args.childId);
-      return { child: { ...found, messages: found.messages || [], timingHistory: found.timingHistory || null } };
+      return { child: { ...found, messages: found.messages || [], timingHistory: found.timingHistory || null,
+        historyHead: found.timingHistory?.head ?? null } };
     }
   };
 
@@ -23276,6 +23747,7 @@ test("cumulative session active time (total) derives from durable evidence, excl
     }
 
     // Verify cost breakdown card for childMulti:
+    openCostDetails(root); await flush();
     const multiCostCard = cardsOf("data-acp-cost-session-row").find(c => c.getAttribute("data-acp-cost-session-id") === "ct-multi-turn");
     assert.ok(multiCostCard, "cost card for childMulti exists");
     const multiCostActiveField = findNode(multiCostCard, n => n.getAttribute?.("data-acp-request-timing-cell") === "Session total");
@@ -23293,7 +23765,8 @@ test("cumulative session active time (total) derives from durable evidence, excl
     assert.equal(runningActiveNode.getAttribute("data-acp-active-time-status"), "partial", "labeled as partial for in-progress running turn");
     assert.ok(runningActiveNode.textContent.includes("40.0s"), "includes settled 30s + running 10s");
     assert.ok(runningActiveNode.textContent.includes("(partial)"), "partial marker rendered");
-    assert.ok(runningActiveNode.textContent.includes("Running 10.0s"), "running period visible");
+    const currentRequest = findNode(cardRunning, n => n.getAttribute?.("data-acp-request-timing-cell") === "Current request");
+    assert.ok(currentRequest.textContent.includes("Running 10.0s"), "running period visible");
 
     // Verify failed child:
     const cardFailed = findNode(root, n => n.getAttribute?.("data-acp-session-card") === "ct-failed");
@@ -24230,6 +24703,7 @@ test("changed draft while commit waits preserves submitted network configuration
       const effort = findNode(mount, n => n.attributes?.["aria-label"] === "Claude Code reasoning effort");
       if (effort) { effort.value = "low"; effort.fire("change"); }
       await settlePicker();
+      chooseSandboxed(mount, "claude"); await settlePicker();
     }
 
     // Submit handler that mutates draft state while commit is waiting
@@ -24749,6 +25223,8 @@ test("collapsed session and per-session cost cards recalibrate readable spacing 
       // Cost breakdown: open section + aggregate card and check both combined (All sessions) and session (Group by agent) cards.
       const costDetails = root.querySelector("[data-acp-cost-details]");
       costDetails.open = true;
+      // The cards are built when the section's toggle event arrives.
+      await wait(); await wait();
       const checkAggregateAndSession = async (aggKey, sessKey, expectedKind) => {
         const agg = root.querySelector(`details[data-acp-cost-card][data-acp-cost-key="${aggKey}"]`);
         expect(Boolean(agg), "aggregate cost card present: " + aggKey);
@@ -24790,7 +25266,7 @@ test("collapsed session and per-session cost cards recalibrate readable spacing 
         near(px(cOpen.querySelector("[data-acp-cost-card-summary]"), "paddingTop"), 10, expectedKind + " expanded summary padding stays 10px");
         expect(cCollapsedH < cOpen.getBoundingClientRect().height, `${expectedKind} collapsed cost height (${cCollapsedH}) < expanded height`);
       };
-      await checkAggregateAndSession("all", "session:short-card", "combined");
+      await checkAggregateAndSession("all", "session:short-card", "session");
       root.querySelector('input[aria-label="Group by agent"]').click();
       await wait(); await wait();
       await checkAggregateAndSession("agent:muse", "session:second-muse", "session");
@@ -24813,15 +25289,15 @@ test("collapsed session and per-session cost cards recalibrate readable spacing 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("grant preparation explains the read-only Workhorse and rejects submission", async () => {
+test("grant preparation shows the host refusal and rejects submission", async () => {
   const fixture = timedCouncilPicker();
   try {
     await settlePicker();
     await fixture.select();
-    const raw = "workhorse: the selected Workhorse tuple(s) alpha / model / max (effective: isolated-worktree); beta / model / max (effective: read-only) have mixed write access with 1 read-only tuple(s) among 2 selected; all selected Workhorse tuples must be writable.";
+    const raw = "the host refused this selection: exact seat is not configured";
     fixture.bridge.prepareGrant = async () => ({ prepared: false, error: raw });
     await assert.rejects(fixture.picker.wrap(async () => assert.fail("prompt was submitted"), "timed-council")(),
-      /Read-only Workhorse choice: beta \/ model \/ max.*writable worktree/);
+      /the host refused this selection/);
     await settlePicker();
     const notice = findNode(fixture.mount, node => Object.hasOwn(node.attributes || {}, "data-acp-council-note-panel"));
     assert.ok(notice);
@@ -24839,6 +25315,7 @@ test("OpenCode Send refresh probes only the exact selected model", async () => {
   const fixture = timedCouncilPicker();
   fixture.select();
   await fixture.advance(0);
+  chooseSandboxed(fixture.mount);
   const exact = fixture.agent.modelOptions[0];
   fixture.agent.modelOptions = [];
   fixture.bridge.refreshAgentModels = async function () {
@@ -24847,11 +25324,15 @@ test("OpenCode Send refresh probes only the exact selected model", async () => {
     fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
     return { refreshed: true };
   };
+  // Readiness is rechecked for the whole agent; model discovery names only the exact choice.
+  const rechecks = [];
+  fixture.bridge.retryAgent = async request => { rechecks.push({ ...request }); return { refreshed: false }; };
   let submitted = 0;
   const exactRefreshRequests = [];
   const originalRefreshModels = fixture.bridge.refreshAgentModels;
   fixture.bridge.refreshAgentModels = async function (request) { exactRefreshRequests.push(request); return originalRefreshModels.call(this, request); };
   await fixture.picker.wrap(async () => { submitted++; return { threadId: "timed-council", turnId: "recovered" }; }, "timed-council")();
+  assert.deepEqual(rechecks, [{ kind: "opencode", forSend: true }]);
   assert.equal(fixture.bridge.discoveryCalls, 1);
   assert.equal(submitted, 1);
   assert.equal(fixture.picker.getSelection("timed-council", "opencode")?.modelId, exact.id);
@@ -24888,7 +25369,7 @@ test("Resume sessions rows, counters, and buttons reflect authoritative lifecycl
   ];
   const statuses = new Map(children.map(c => [c.childId, c.status]));
   const sends = [], cancels = [];
-  let failRefreshChildId = null;
+  let failRefreshChildId = null, failRefreshAfterSend = null;
 
   globalThis.__codexLinuxAcpTaskUiBridge = {
     list: async () => ({ children: children.map(c => ({ ...c, status: statuses.get(c.childId) })) }),
@@ -24900,6 +25381,7 @@ test("Resume sessions rows, counters, and buttons reflect authoritative lifecycl
     send: async payload => {
       sends.push({ ...payload });
       if (payload.resumeChildId) {
+        if (payload.resumeChildId === failRefreshAfterSend) failRefreshChildId = failRefreshAfterSend;
         statuses.set(payload.resumeChildId, "running");
         return { childId: payload.resumeChildId, resumed: true, status: "running" };
       }
@@ -24954,7 +25436,8 @@ test("Resume sessions rows, counters, and buttons reflect authoritative lifecycl
     assert.match(resumeAll.textContent, /Resume all \(2\)/);
 
     // 2. Resume child-resume-fail-refresh with failed refresh
-    failRefreshChildId = "child-resume-fail-refresh";
+    // The exact pre-send check passes; only the refresh after the resume fails.
+    failRefreshAfterSend = "child-resume-fail-refresh";
     const inputFail = findNode(rowFor("child-resume-fail-refresh"), node => node.tagName === "input");
     inputFail.checked = true; inputFail.fire("change"); await settle();
     resumeSelected.fire("click"); await settle();
@@ -24962,7 +25445,7 @@ test("Resume sessions rows, counters, and buttons reflect authoritative lifecycl
     assert.equal(sends.length, 2);
     assert.equal(sends[1].resumeChildId, "child-resume-fail-refresh");
     const failRow = rowFor("child-resume-fail-refresh");
-    assert.match(failRow.textContent, /Session running.*failed|previous messages retained|could not be checked/i);
+    assert.match(failRow.textContent, /Exact session check failed; the host did not confirm the session/);
     const failReasonNode = findNode(failRow, node => node.attributes?.["data-acp-resume-severity"] !== undefined);
     assert.ok(failReasonNode);
     assert.equal(failReasonNode.getAttribute("data-acp-resume-severity"), "warning");
@@ -24987,6 +25470,10 @@ test("Resume sessions rows, counters, and buttons reflect authoritative lifecycl
 
     assert.equal(cancels.length, 1);
     assert.equal(cancels[0], "child-cancel");
+    // Cancelling changed the session after its check, so the row asks for a fresh one.
+    assert.match(rowFor("child-cancel").textContent, /Changed since it was checked · use Retry check on this row before resuming\./);
+    findNode(rowFor("child-cancel"), node => node.tagName === "button" && node.textContent === "Retry check").fire("click");
+    await settle();
     const cancelRow = rowFor("child-cancel");
     assert.match(cancelRow.textContent, /Ready to request resume|the host will verify/i);
     const cancelReasonNode = findNode(cancelRow, node => node.attributes?.["data-acp-resume-severity"] !== undefined);
@@ -24994,8 +25481,10 @@ test("Resume sessions rows, counters, and buttons reflect authoritative lifecycl
     assert.equal(cancelReasonNode.getAttribute("data-acp-resume-severity"), "success");
     const cancelInput = findNode(cancelRow, node => node.tagName === "input");
     assert.equal(cancelInput.disabled, false);
-    assert.match(resumeStatus.textContent, /^1 eligible/);
+    assert.match(resumeStatus.textContent, /^1 session could not be checked after a failed exact read\./,
+      "the session whose read failed still needs its own check");
     assert.equal(resumeAll.disabled, false);
+    assert.match(resumeAll.textContent, /Resume all \(1\)/);
 
     cancelInput.checked = true; cancelInput.fire("change"); await settle();
     resumeSelected.fire("click"); await settle();
@@ -25007,7 +25496,7 @@ test("Resume sessions rows, counters, and buttons reflect authoritative lifecycl
     // 4. Recovery after failed refresh: when required checks succeed, allow session again
     statuses.set("child-resume-fail-refresh", "succeeded");
     children.find(c => c.childId === "child-resume-fail-refresh").status = "succeeded";
-    failRefreshChildId = null;
+    failRefreshChildId = null; failRefreshAfterSend = null;
     check.fire("click"); await settle();
 
     assert.match(rowFor("child-resume-fail-refresh").textContent, /Ready to request resume|the host will verify/i);
@@ -25032,126 +25521,107 @@ test("process access keeps independent details and collapsible workspace control
   fixture.bridge.trustedHostRoutes = async () => ({ launchState: "ready", launchReason: "fixture",
     routes: [readyTrustedRoute("deepseek", "deepseek-trusted-host", ["read-only"])] });
   try {
-    fixture.select();
+    fixture.select({ access: null });
     findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
     await settlePicker();
 
-    const modeCards = findNode(fixture.mount, n => n.attributes?.["data-acp-mode-cards"] !== undefined);
-    assert.ok(modeCards, "mode cards container is present");
-    assert.equal(modeCards.children[0].attributes["data-acp-mode-card"], "sandboxed");
-    assert.equal(modeCards.children[1].attributes["data-acp-mode-card"], "trusted-full-host");
+    const controls = accessControls(fixture.mount, "deepseek", "model");
+    const card = mode => findNode(controls.box(), n => n.attributes?.["data-acp-mode-card"] === mode);
+    const part = (mode, name) => findNode(card(mode), n => n.attributes?.["data-acp-mode-" + name] === mode);
+    const content = mode => findNode(card(mode), n => n.attributes?.["data-acp-mode-content"] !== undefined);
+    const warning = () => findNode(controls.box(), n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined);
+    const click = async node => { node.fire("click"); await fixture.advance(0); };
+    // What each card shows: whether its mode is selected, its settings are open and its details are open.
+    const shown = mode => {
+      const open = !content(mode).hidden, details = !part(mode, "details").hidden;
+      assert.equal(card(mode).attributes["aria-expanded"], undefined, "card container is not itself an accordion toggle");
+      assert.equal(card(mode).attributes["data-acp-mode-expanded"], String(open));
+      assert.equal(part(mode, "collapse").attributes["aria-expanded"], String(open));
+      assert.equal(part(mode, "collapse").attributes["aria-controls"], content(mode).id);
+      assert.equal(part(mode, "collapse").textContent, open ? "Collapse" : "Expand");
+      assert.equal(part(mode, "toggle").hidden, !open, "the details button shows only with the open settings");
+      assert.equal(part(mode, "toggle").attributes["aria-expanded"], String(details));
+      assert.equal(part(mode, "toggle").attributes["aria-controls"], part(mode, "details").id);
+      assert.equal(findNode(content(mode), n => n === part(mode, "details")), part(mode, "details"));
+      return { selected: card(mode).attributes["data-acp-mode-selected"] === "true", open, details };
+    };
+    const both = () => ({ sandboxed: shown("sandboxed"), trusted: shown("trusted-full-host") });
 
-    const sandboxCard = modeCards.children[0];
-    const trustedCard = modeCards.children[1];
-    const sandboxToggle = findNode(sandboxCard, n => n.attributes?.["data-acp-mode-toggle"] === "sandboxed");
-    const trustedToggle = findNode(trustedCard, n => n.attributes?.["data-acp-mode-toggle"] === "trusted-full-host");
-    const sandboxDetails = findNode(sandboxCard, n => n.attributes?.["data-acp-mode-details"] === "sandboxed");
-    const trustedDetails = findNode(trustedCard, n => n.attributes?.["data-acp-mode-details"] === "trusted-full-host");
+    const modeCards = findNode(controls.box(), n => n.attributes?.["data-acp-mode-cards"] !== undefined);
+    assert.deepEqual(modeCards.children.map(n => n.attributes["data-acp-mode-card"]), ["sandboxed", "trusted-full-host"]);
 
-    assert.equal(sandboxCard.attributes["data-acp-mode-selected"], "true");
-    assert.equal(sandboxCard.attributes["data-acp-mode-expanded"], "false");
-    assert.equal(sandboxCard.attributes["aria-expanded"], undefined, "card container is not itself an accordion toggle");
-    assert.equal(trustedCard.attributes["data-acp-mode-selected"], "false");
-    assert.equal(trustedCard.attributes["data-acp-mode-expanded"], "false");
-    assert.equal(trustedCard.attributes["aria-expanded"], undefined);
-    assert.equal(sandboxToggle.attributes["aria-expanded"], "false");
-    assert.equal(sandboxToggle.attributes["aria-controls"], sandboxDetails.id);
-    assert.equal(sandboxDetails.hidden, true);
-    assert.equal(trustedToggle.attributes["aria-expanded"], "false");
-    assert.equal(trustedToggle.attributes["aria-controls"], trustedDetails.id);
-    assert.equal(trustedDetails.hidden, true);
-    assert.equal(findNode(trustedCard, n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined), null);
-    assert.match(findNode(trustedDetails, n => n.attributes?.["data-acp-mode-description"] === "trusted-full-host")?.textContent || "",
+    // No access is preselected, so both cards start closed.
+    assert.deepEqual(both(), { sandboxed: { selected: false, open: false, details: false },
+      trusted: { selected: false, open: false, details: false } });
+    assert.equal(controls.box().attributes["data-acp-execution-mode"], "none");
+
+    // Selecting a mode opens its settings and leaves its details and the other card alone.
+    controls.setMode("read-only", true); controls.setTarget("read-only", true, "sandboxed");
+    await fixture.advance(0);
+    const sandboxedOnly = { sandboxed: { selected: true, open: true, details: false },
+      trusted: { selected: false, open: false, details: false } };
+    assert.deepEqual(both(), sandboxedOnly);
+    assert.equal(controls.box().attributes["data-acp-execution-mode"], "sandboxed");
+    const workspaceIn = mode => findNode(card(mode), n => n.attributes?.["data-acp-mode-workspace"] === mode);
+    assert.ok(workspaceIn("sandboxed"), "the Sandboxed workspaces sit in the Sandboxed card");
+    assert.equal(warning(), null);
+    assert.match(findNode(part("trusted-full-host", "details"), n => n.attributes?.["data-acp-mode-description"] === "trusted-full-host")?.textContent || "",
       /^If selected, runs outside the sandbox/);
 
-    const choiceBody = findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice-body"] !== undefined);
-    const sandboxOptions = findNode(fixture.mount, n => n.attributes?.["data-acp-sandbox-options"] !== undefined);
-    assert.ok(choiceBody && sandboxOptions);
-    const sandboxContent = findNode(sandboxCard, n => n.attributes?.["data-acp-mode-content"] !== undefined);
-  assert.equal(findNode(sandboxContent, n => n === sandboxOptions), sandboxOptions);
-  const sandboxCollapse = findNode(sandboxCard, n => n.attributes?.["data-acp-mode-collapse"] === "sandboxed");
-  assert.equal(sandboxCollapse.attributes["aria-controls"], sandboxContent.id);
-  assert.equal(sandboxCollapse.attributes["aria-expanded"], "true");
+    // Opening a card that is not selected explains it, and selects nothing.
+    await click(part("trusted-full-host", "collapse"));
+    assert.deepEqual(both(), { sandboxed: { selected: true, open: true, details: false },
+      trusted: { selected: false, open: true, details: true } }, "expanding trusted settings keeps only Sandboxed selected");
 
-    // Expanding either card's details must not alter which radio is selected.
-    trustedToggle.fire("click");
+    // Both cards' details open independently, and clicking a card's background changes nothing.
+    await click(part("sandboxed", "toggle"));
+    const allOpen = { sandboxed: { selected: true, open: true, details: true },
+      trusted: { selected: false, open: true, details: true } };
+    assert.deepEqual(both(), allOpen);
+    await click(part("trusted-full-host", "collapse"));
+    assert.equal(shown("trusted-full-host").open, false);
+    assert.equal(shown("sandboxed").open, true, "collapsing one card leaves the other open");
+    await click(part("trusted-full-host", "collapse"));
+    assert.deepEqual(both(), allOpen);
+    await click(card("trusted-full-host"));
+    assert.deepEqual(both(), allOpen);
+
+    // Hide the trusted details, select trusted as well: both modes hold, and the
+    // warning is visible although the details stay hidden.
+    await click(part("trusted-full-host", "toggle"));
+    controls.trust("deepseek-trusted-host", "read-only");
     await fixture.advance(0);
-    let currentCards = findNode(fixture.mount, n => n.attributes?.["data-acp-mode-cards"] !== undefined);
-    let currentSandbox = findNode(currentCards, n => n.attributes?.["data-acp-mode-card"] === "sandboxed");
-    let currentTrusted = findNode(currentCards, n => n.attributes?.["data-acp-mode-card"] === "trusted-full-host");
-    assert.equal(currentSandbox.attributes["data-acp-mode-selected"], "true", "expanding trusted details keeps Sandboxed selected");
-    assert.equal(currentSandbox.attributes["data-acp-mode-expanded"], "false");
-    assert.equal(currentTrusted.attributes["data-acp-mode-selected"], "false");
-    assert.equal(currentTrusted.attributes["data-acp-mode-expanded"], "true");
-    assert.equal(findNode(currentTrusted, n => n.attributes?.["data-acp-mode-toggle"] === "trusted-full-host").attributes["aria-expanded"], "true");
-    assert.equal(findNode(currentTrusted, n => n.attributes?.["data-acp-mode-details"] === "trusted-full-host").hidden, false);
+    assert.deepEqual(both(), { sandboxed: { selected: true, open: true, details: true },
+      trusted: { selected: true, open: true, details: false } }, "selecting trusted preserves collapsed secondary details");
+    assert.equal(controls.box().attributes["data-acp-execution-mode"], "both");
+    assert.ok(workspaceIn("trusted-full-host"), "the trusted workspaces sit in the trusted card");
+    assert.ok(warning(), "warning text is present when trusted full host is selected");
+    assert.equal(warning().parentNode, card("trusted-full-host"), "warning sits directly on trusted card outside collapsible settings");
+    await click(part("trusted-full-host", "collapse"));
+    assert.equal(shown("trusted-full-host").open, false);
+    assert.equal(warning().parentNode, card("trusted-full-host"), "collapsing the settings never hides the warning");
+    assert.ok(workspaceIn("trusted-full-host"), "collapsing the settings never hides the workspaces");
 
-    // Both cards can stay independently expanded at once, and clicking card background never hijacks selection.
-    findNode(currentSandbox, n => n.attributes?.["data-acp-mode-toggle"] === "sandboxed").fire("click");
+    // Clearing Sandboxed leaves trusted alone; the card background never switches back.
+    controls.setMode("read-only", false);
     await fixture.advance(0);
-    currentCards = findNode(fixture.mount, n => n.attributes?.["data-acp-mode-cards"] !== undefined);
-    currentSandbox = findNode(currentCards, n => n.attributes?.["data-acp-mode-card"] === "sandboxed");
-    currentTrusted = findNode(currentCards, n => n.attributes?.["data-acp-mode-card"] === "trusted-full-host");
-    assert.equal(findNode(currentSandbox, n => n.attributes?.["data-acp-mode-details"] === "sandboxed").hidden, false);
-    assert.equal(findNode(currentTrusted, n => n.attributes?.["data-acp-mode-details"] === "trusted-full-host").hidden, false);
-    const trustedCollapse = () => findNode(fixture.mount, n => n.attributes?.["data-acp-mode-collapse"] === "trusted-full-host");
-  trustedCollapse().fire("click");
-  await fixture.advance(0);
-  assert.equal(trustedCollapse().attributes["aria-expanded"], "false");
-  const collapsedContent = findNode(fixture.mount, n => n.id === trustedCollapse().attributes["aria-controls"]);
-  assert.equal(collapsedContent.hidden, true);
-  trustedCollapse().fire("click");
-  await fixture.advance(0);
-  currentTrusted = findNode(fixture.mount, n => n.attributes?.["data-acp-mode-card"] === "trusted-full-host");
-  assert.equal(findNode(currentTrusted, n => n.attributes?.["data-acp-mode-details"] === "trusted-full-host").hidden, false);
-  currentTrusted.fire("click");
-    await fixture.advance(0);
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-mode-card"] === "sandboxed").attributes["data-acp-mode-selected"], "true");
-
-    // Collapse trusted details, select its radio via change event, and verify warning remains visible while collapsed.
-    findNode(fixture.mount, n => n.attributes?.["data-acp-mode-toggle"] === "trusted-full-host").fire("click");
-    await settlePicker();
-    const trustedRadio = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
-    assert.ok(trustedRadio);
-    trustedRadio.checked = true;
-    trustedRadio.fire("change");
-    await fixture.advance(0);
-
-    const updatedCards = findNode(fixture.mount, n => n.attributes?.["data-acp-mode-cards"] !== undefined);
-    const updatedSandbox = findNode(updatedCards, n => n.attributes?.["data-acp-mode-card"] === "sandboxed");
-    const updatedTrusted = findNode(updatedCards, n => n.attributes?.["data-acp-mode-card"] === "trusted-full-host");
-    const updatedTrustedDetails = findNode(updatedTrusted, n => n.attributes?.["data-acp-mode-details"] === "trusted-full-host");
-    const updatedTrustedToggle = findNode(updatedTrusted, n => n.attributes?.["data-acp-mode-toggle"] === "trusted-full-host");
-    assert.equal(updatedTrusted.attributes["data-acp-mode-selected"], "true");
-    assert.equal(updatedTrusted.attributes["data-acp-mode-expanded"], "false");
-    assert.equal(updatedTrustedToggle.attributes["aria-expanded"], "false");
-    assert.equal(updatedTrustedDetails.hidden, true, "selecting radio preserves collapsed secondary details");
-    assert.equal(updatedSandbox.attributes["data-acp-mode-selected"], "false");
-
-    const updatedOptions = findNode(fixture.mount, n => n.attributes?.["data-acp-sandbox-options"] !== undefined);
-    const trustedContent = findNode(updatedTrusted, n => n.attributes?.["data-acp-mode-content"] !== undefined);
-  assert.equal(findNode(trustedContent, n => n === updatedOptions), updatedOptions);
-    assert.equal(updatedOptions.attributes["data-acp-sandbox-mode"], "trusted-full-host");
-
-    const warning = findNode(updatedTrusted, n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined);
-    assert.ok(warning, "warning text is present when trusted full host is selected");
-    assert.equal(warning.parentNode, updatedTrusted, "warning sits directly on trusted card outside collapsible details");
-    assert.equal(findNode(updatedTrustedDetails, n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined), null);
-    assert.match(findNode(updatedSandbox, n => n.attributes?.["data-acp-mode-description"] === "sandboxed")?.textContent || "",
+    assert.equal(shown("sandboxed").selected, false);
+    assert.equal(shown("trusted-full-host").selected, true);
+    assert.equal(controls.box().attributes["data-acp-execution-mode"], "trusted-full-host");
+    assert.equal(workspaceIn("sandboxed"), null);
+    assert.match(findNode(card("sandboxed"), n => n.attributes?.["data-acp-mode-description"] === "sandboxed")?.textContent || "",
       /^Not selected\. If Sandboxed is selected:/);
+    await click(card("sandboxed"));
+    assert.equal(shown("sandboxed").selected, false);
+    assert.equal(shown("trusted-full-host").selected, true);
 
-    // Clicking sandbox card background does not switch back; selecting sandbox radio via change event does.
-    updatedSandbox.fire("click");
+    // Back to Sandboxed only: the warning goes with the mode.
+    controls.setMode("read-only", true); controls.setTarget("read-only", true, "sandboxed");
+    controls.setMode("deepseek-trusted-host", false);
     await fixture.advance(0);
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-mode-card"] === "trusted-full-host").attributes["data-acp-mode-selected"], "true");
-    const sandboxRadio = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "read-only");
-    sandboxRadio.checked = true;
-    sandboxRadio.fire("change");
-    await fixture.advance(0);
-
-    const reloadedSandbox = findNode(fixture.mount, n => n.attributes?.["data-acp-mode-card"] === "sandboxed");
-    assert.equal(reloadedSandbox.attributes["data-acp-mode-selected"], "true");
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-warning"] !== undefined), null);
+    assert.equal(shown("sandboxed").selected, true);
+    assert.equal(shown("trusted-full-host").selected, false);
+    assert.equal(warning(), null);
   } finally {
     fixture.detach();
   }
@@ -25183,10 +25653,10 @@ test("trusted-host footer Collapse collapses its choice card and restores focus 
 
     const choice1 = findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "1");
     const choice2 = findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "2");
-    const actionsRow1 = findNode(choice1, n => n.attributes?.["data-acp-trusted-host-actions"] !== undefined);
+    const actionsRow1 = findNode(choiceBodyFor(fixture.mount, choice1), n => n.attributes?.["data-acp-trusted-host-actions"] !== undefined);
     assert.ok(actionsRow1, "actions footer row exists");
     assert.match(actionsRow1.children[0].textContent, /^Refresh trusted-host routes$/);
-    const footerCollapse1 = actionsRow1.children[1];
+    const footerCollapse1 = actionsRow1.children.at(-1);
     assert.equal(footerCollapse1.attributes["data-acp-trusted-host-collapse"], "");
     assert.equal(footerCollapse1.textContent, "Collapse");
     assert.match(footerCollapse1.attributes["aria-label"], /^Collapse OpenCode .+ choice 1$/);
@@ -25198,7 +25668,7 @@ test("trusted-host footer Collapse collapses its choice card and restores focus 
     const updatedChoice1 = findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "1");
     const updatedChoice2 = findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "2");
     const headerToggle1 = findNode(updatedChoice1, n => n.attributes?.["data-acp-model-choice-toggle"] !== undefined);
-    const body1 = findNode(updatedChoice1, n => n.attributes?.["data-acp-model-choice-body"] !== undefined);
+    const body1 = choiceBodyFor(fixture.mount, updatedChoice1);
     assert.equal(updatedChoice1.attributes["data-acp-expanded"], "false");
     assert.equal(body1.hidden, true);
     assert.equal(headerToggle1.attributes["aria-expanded"], "false");
@@ -25207,7 +25677,7 @@ test("trusted-host footer Collapse collapses its choice card and restores focus 
     assert.equal(fixture.document.activeElement, headerToggle1, "footer Collapse restores focus to model choice header toggle");
     assert.equal(updatedChoice2.attributes["data-acp-expanded"], "true", "collapsing choice 1 leaves choice 2 expanded");
 
-    const footerCollapse2 = findNode(updatedChoice2, n => n.attributes?.["data-acp-trusted-host-collapse"] !== undefined);
+    const footerCollapse2 = findNode(choiceBodyFor(fixture.mount, updatedChoice2), n => n.attributes?.["data-acp-trusted-host-collapse"] !== undefined);
     assert.ok(footerCollapse2);
     footerCollapse2.focus();
     footerCollapse2.fire("click");
@@ -25221,11 +25691,11 @@ test("trusted-host footer Collapse collapses its choice card and restores focus 
     // Re-expand choice 1, focus a hidden-on-collapse control inside its body, and verify collapsing skips hidden focus restoration.
     findNode(findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "1"), n => n.attributes?.["data-acp-model-choice-toggle"] !== undefined).fire("click");
     await fixture.advance(0);
-    const interiorBtn = findNode(findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "1"), n => n.attributes?.["data-acp-mode-toggle"] === "sandboxed");
+    const interiorBtn = findNode(choiceBodyFor(fixture.mount, findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "1")), n => n.attributes?.["data-acp-mode-toggle"] === "sandboxed");
     interiorBtn.focus();
     findNode(findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "1"), n => n.attributes?.["data-acp-model-choice-toggle"] !== undefined).fire("click");
     await fixture.advance(0);
-    const collapsedInteriorBtn = findNode(findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "1"), n => n.attributes?.["data-acp-mode-toggle"] === "sandboxed");
+    const collapsedInteriorBtn = findNode(choiceBodyFor(fixture.mount, findNode(fixture.mount, n => n.attributes?.["data-acp-model-choice"] === "1")), n => n.attributes?.["data-acp-mode-toggle"] === "sandboxed");
     assert.notEqual(fixture.document.activeElement, collapsedInteriorBtn, "rerender never focuses controls inside a hidden ancestor");
   } finally {
     fixture.detach();
@@ -25267,29 +25737,27 @@ test("model choice cards render model/effort headings, secondary summary, unset 
 
     const summary = findNode(card, n => n.attributes?.["data-acp-model-choice-summary"] !== undefined);
     const accessWorkspace = findNode(summary, n => n.attributes?.["data-acp-choice-access-workspace"] !== undefined);
-    const [summaryAccess, summaryWorkspace, projectPath, sourceBranch] = accessWorkspace.children;
+    const [accessHeading, summaryAccess, summaryWorkspace, projectPath, sourceBranch] = accessWorkspace.children;
+    assert.equal(accessHeading, heading, "the heading leads the access row it describes");
     assert.ok(summaryAccess.attributes["data-acp-choice-summary-access"] !== undefined);
     assert.ok(summaryWorkspace.attributes["data-acp-choice-summary-workspace"] !== undefined);
-    assert.match(projectPath.textContent, /^Project path \/work\/project$/);
+    assert.match(projectPath.textContent, /^Project path \/work\/project⧉?$/);
     assert.match(sourceBranch.textContent, /^Source branch /);
     assert.equal(summaryAccess.textContent, "Sandboxed");
     assert.equal(summaryAccess.attributes["data-acp-choice-summary-state"], "ordinary");
     assert.ok(summaryWorkspace.textContent.length > 0 && !summaryWorkspace.textContent.includes(longModel));
 
-    const writeToggle = findNode(card, n => n.attributes?.["data-acp-write-choice"] !== undefined);
-    const writeCheck = findNode(writeToggle, n => n.tagName === "input");
-    writeCheck.checked = true;
-    writeCheck.fire("change");
+    accessControls(fixture.mount, "deepseek", longModel).moveTarget("read-only", "isolated-worktree", "sandboxed");
     await fixture.advance(0);
     const writableCard = findNode(fixture.mount, n => n.attributes?.["data-acp-choice-card"] !== undefined);
     const writableSummary = findNode(writableCard, n => n.attributes?.["data-acp-model-choice-summary"] !== undefined);
     const writableAccessWorkspace = findNode(writableSummary, n => n.attributes?.["data-acp-choice-access-workspace"] !== undefined);
-    const [writableAccess, writableWorkspace] = writableAccessWorkspace.children;
+    const [, writableAccess, writableWorkspace] = writableAccessWorkspace.children;
     assert.equal(writableAccess.textContent, "Sandboxed");
     assert.equal(writableAccess.attributes["data-acp-choice-summary-state"], "ordinary");
     assert.equal(writableWorkspace.textContent, "Edit in an isolated worktree");
 
-    const effortSelect = findNode(writableCard, n => n.attributes?.["aria-label"] === fixture.agent.label + " reasoning effort");
+    const effortSelect = findNode(choiceBodyFor(fixture.mount, writableCard), n => n.attributes?.["aria-label"] === fixture.agent.label + " reasoning effort");
     effortSelect.value = "";
     effortSelect.fire("change");
     await fixture.advance(0);
@@ -25328,68 +25796,69 @@ test("process access covers empty, pending, target-unsupported, held/blocked ACL
     assert.match(trustedDetails.textContent, /No trusted-host route is currently available/);
 
     // Pending route check state (trigger rerender via disclosure toggle while promise is unresolved).
+    const controls = accessControls(fixture.mount, "deepseek", "model");
+    const refreshRoutes = () => findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-"));
+    const toggleDetails = async mode => {
+      findNode(controls.box(), n => n.attributes?.["data-acp-mode-toggle"] === mode).fire("click"); await settlePicker();
+    };
     routeResponse = "pending";
-    findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
-    findNode(fixture.mount, n => n.attributes?.["data-acp-mode-toggle"] === "sandboxed").fire("click");
-    await settlePicker();
-    assert.match(findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host"] !== undefined).textContent,
-      /Checking registered trusted-host routes/);
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).disabled, true);
+    refreshRoutes().fire("click");
+    await toggleDetails("sandboxed");
+    assert.equal(refreshRoutes().textContent, "Refreshing trusted-host routes…");
+    assert.equal(refreshRoutes().attributes["aria-disabled"], "true");
+    assert.equal(refreshRoutes().attributes["aria-busy"], "true");
+    assert.notEqual(refreshRoutes().disabled, true, "the clicked button keeps focus while it works");
+    assert.match(findNode(controls.box(), n => n.attributes?.["data-acp-trusted-host-refresh-status"] !== undefined).textContent,
+      /^Refresh started\. Checking trusted-host routes…$/);
+    assert.match(controls.box().textContent, /Trusted full host · checking readiness/);
     routeResponse = { launchState: "ready", launchReason: "ok",
       routes: [readyTrustedRoute("deepseek", "deepseek-trusted-host", ["isolated-worktree"])] };
     resolvePending(routeResponse);
     await settlePicker();
+    assert.equal(refreshRoutes().attributes["aria-busy"], undefined);
 
-    // Target-unsupported route (read-only selected, route requires writes) + detail disclosure check.
-    const unsupportedRadio = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-trusted-host");
-    assert.equal(unsupportedRadio.disabled, true);
-    assert.match(unsupportedRadio.parentNode.textContent, /target unsupported/);
-    findNode(fixture.mount, n => n.attributes?.["data-acp-mode-toggle"] === "trusted-full-host").fire("click");
+    // Target-unsupported route: the read-only workspace is refused, and the open card says why.
+    findNode(controls.box(), n => n.attributes?.["data-acp-mode-collapse"] === "trusted-full-host").fire("click");
     await settlePicker();
-    trustedDetails = findNode(fixture.mount, n => n.attributes?.["data-acp-mode-details"] === "trusted-full-host");
+    trustedDetails = findNode(controls.box(), n => n.attributes?.["data-acp-mode-details"] === "trusted-full-host");
     assert.equal(trustedDetails.hidden, false);
     assert.match(trustedDetails.textContent, /requires writes enabled and a supported write target/);
+    controls.setMode("deepseek-trusted-host", true);
+    assert.equal(controls.target("read-only", "trusted-full-host").disabled, true);
+    assert.equal(controls.target("isolated-worktree", "trusted-full-host").disabled, false);
+    controls.setMode("deepseek-trusted-host", false);
 
     // Enable both read-only & isolated-worktree + teamwork routes, opt into writes & teamwork, select trusted route.
     routeResponse = { launchState: "ready", launchReason: "fixture", routes: [
       readyTrustedRoute("deepseek", "deepseek-trusted-host", ["read-only", "isolated-worktree"]),
       readyTrustedRoute("deepseek", "deepseek-teamwork-trusted-host", ["read-only", "isolated-worktree"]),
     ] };
-    findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
+    refreshRoutes().fire("click");
     await settlePicker();
 
-    const writeToggle = findNode(fixture.mount, n => n.attributes?.["data-acp-write-choice"] !== undefined && n.children?.some(c => c.tagName === "input"));
-    const writeCheck = findNode(writeToggle, n => n.tagName === "input");
-    writeCheck.checked = true; writeCheck.fire("change");
-    const teamworkCheck = findNode(fixture.mount, n => n.attributes?.["data-acp-deepseek-teamwork-choice"] !== undefined && findNode(n, c => c.tagName === "input"));
-    const teamworkInput = findNode(teamworkCheck, n => n.tagName === "input");
-    teamworkInput.checked = true; teamworkInput.fire("change");
+    const teamworkInput = () => findNode(findNode(fixture.mount, n => n.attributes?.["data-acp-deepseek-teamwork-choice"] !== undefined &&
+      findNode(n, c => c.tagName === "input")), n => n.tagName === "input");
+    teamworkInput().checked = true; teamworkInput().fire("change");
+    await settlePicker();
+    controls.switchToTrusted("deepseek-teamwork-trusted-host", "isolated-worktree");
     await settlePicker();
 
-    const teamworkRouteRadio = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host-choice"] === "deepseek-teamwork-trusted-host");
-    assert.ok(teamworkRouteRadio && !teamworkRouteRadio.disabled);
-    teamworkRouteRadio.checked = true; teamworkRouteRadio.fire("change");
-    await settlePicker();
-
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-choice-summary-access"] !== undefined).textContent,
-      "Trusted full host · desktop-account access");
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-choice-summary-access"] !== undefined).attributes["data-acp-choice-summary-state"],
-      "trusted-full-host");
+    const summaryAccess = () => findNode(fixture.mount, n => n.attributes?.["data-acp-choice-summary-access"] !== undefined);
+    assert.equal(summaryAccess().textContent, "Trusted full host · desktop-account access");
+    assert.equal(summaryAccess().attributes["data-acp-choice-summary-state"], "trusted-full-host");
 
     // Disclosure toggles preserve write & teamwork selections.
-    findNode(fixture.mount, n => n.attributes?.["data-acp-mode-toggle"] === "sandboxed").fire("click");
-    await settlePicker();
-    assert.equal(findNode(findNode(fixture.mount, n => n.attributes?.["data-acp-write-choice"] !== undefined), n => n.tagName === "input").checked, true);
-    assert.equal(findNode(findNode(fixture.mount, n => n.attributes?.["data-acp-deepseek-teamwork-choice"] !== undefined), n => n.tagName === "input").checked, true);
+    await toggleDetails("trusted-full-host");
+    assert.equal(controls.target("isolated-worktree", "trusted-full-host").checked, true);
+    assert.equal(teamworkInput().checked, true);
 
     // ACL flips selected route unavailable while trusted details are collapsed: error surfaces directly on trustedCard outside details.
-    findNode(fixture.mount, n => n.attributes?.["data-acp-mode-toggle"] === "trusted-full-host").fire("click");
-    await settlePicker();
+    assert.equal(findNode(controls.box(), n => n.attributes?.["data-acp-mode-details"] === "trusted-full-host").hidden, true);
     routeResponse = { launchState: "held", launchReason: "ACL disabled", routes: [
       { ...readyTrustedRoute("deepseek", "deepseek-teamwork-trusted-host", ["read-only", "isolated-worktree"]),
         selectable: false, launchState: "held", launchReason: "ACL disabled" },
     ] };
-    findNode(fixture.mount, n => n.attributes?.["data-acp-focus"]?.startsWith("refresh-trusted-host-routes-")).fire("click");
+    refreshRoutes().fire("click");
     await settlePicker();
 
     const box = findNode(fixture.mount, n => n.attributes?.["data-acp-trusted-host"] !== undefined);
@@ -25399,10 +25868,8 @@ test("process access covers empty, pending, target-unsupported, held/blocked ACL
     assert.equal(trustedCard.attributes["data-acp-mode-selected"], "true");
     assert.equal(trustedCard.attributes["data-acp-mode-unavailable"], "true");
     assert.equal(trustedDetails.hidden, true);
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-choice-summary-access"] !== undefined).textContent,
-      "Trusted full host unavailable");
-    assert.equal(findNode(fixture.mount, n => n.attributes?.["data-acp-choice-summary-access"] !== undefined).attributes["data-acp-choice-summary-state"],
-      "unavailable");
+    assert.equal(summaryAccess().textContent, "Trusted full host unavailable");
+    assert.equal(summaryAccess().attributes["data-acp-choice-summary-state"], "unavailable");
     const errBadge = findNode(trustedCard, n => n.attributes?.["data-acp-execution-mode-badge"] !== undefined);
     assert.equal(errBadge.attributes["data-acp-severity"], "error");
     assert.equal(errBadge.parentNode, trustedCard);
@@ -25426,7 +25893,7 @@ test("removing a sibling choice re-indexes surviving collapsed choices cleanly",
   try {
     fixture.select();
     const block = n => findNode(fixture.mount, node => node.attributes?.["data-acp-model-choice"] === String(n));
-    const bodyOf = card => findNode(card, node => node.attributes?.["data-acp-model-choice-body"] !== undefined);
+    const bodyOf = card => choiceBodyFor(fixture.mount, card);
     const addBtn = () => findNode(fixture.mount, node => node.attributes?.["data-acp-add-choice"] !== undefined);
 
     addBtn().fire("click");
@@ -25490,7 +25957,7 @@ test("Council roles frames scope controls with Restore project defaults and atta
 
     const styleNode = findNode(fixture.mount, n => n.tagName === "style");
     assert.ok(styleNode);
-    assert.match(styleNode.textContent, /\[data-acp-council-roles\]\{[^}]*border:1px solid var\(--acp-border\)/);
+    assert.match(styleNode.textContent, /\[data-acp-council-roles\]\{[^}]*border:var\(--acp-section-outline\)/);
     assert.match(styleNode.textContent, /\[data-acp-council-scope-controls\]\{[^}]*display:flex;[^}]*flex-wrap:wrap/);
     assert.match(styleNode.textContent, /\[data-acp-unassigned-summary\]\{[^}]*display:flex;[^}]*flex-wrap:wrap/);
     assert.match(styleNode.textContent, /\[data-acp-unassigned-header\] h3\{/);
@@ -25499,7 +25966,10 @@ test("Council roles frames scope controls with Restore project defaults and atta
     const rolesGroup = findNode(fixture.mount, n => n.attributes?.["data-acp-council-roles"] !== undefined);
     assert.ok(rolesGroup);
     assert.equal(rolesGroup.tagName, "fieldset");
-    assert.equal(rolesGroup.parentNode, details);
+    // Council roles sit in the panel's Next Send section.
+    const preview = rolesGroup.parentNode;
+    assert.equal(preview.attributes["data-acp-access-group"], "next-send");
+    assert.equal(findNode(details, n => n === preview), preview);
     assert.equal(rolesGroup.children[0].tagName, "legend");
     assert.equal(rolesGroup.children[0].attributes["data-acp-ready-state"], "");
     assert.match(rolesGroup.children[0].textContent, /^Council rolesHow it works/);
@@ -25512,10 +25982,17 @@ test("Council roles frames scope controls with Restore project defaults and atta
     const scopeBar = findNode(rolesGroup, n => n.attributes?.["data-acp-selection-scope"] !== undefined);
     assert.ok(scopeBar);
     const scopeControls = findNode(scopeBar, n => n.attributes?.["data-acp-council-scope-controls"] !== undefined);
-    assert.ok(scopeControls, "scope selector and restore button share a grouped controls row");
-    const scopeSelect = findNode(scopeControls, n => n.attributes?.["data-acp-focus"] === "selection-scope");
+    assert.ok(scopeControls, "the restore button sits in a grouped controls row");
+    // The draft scope applies to the whole council, so it leads the Next Send section, outside Council roles.
+    const draftScope = findNode(preview, n => n.attributes?.["data-acp-draft-scope-bar"] !== undefined);
+    assert.ok(draftScope);
+    assert.ok(preview.children.findIndex(child => findNode(child, n => n === draftScope)) < preview.children.indexOf(rolesGroup),
+      "the draft scope precedes Council roles");
+    assert.equal(findNode(rolesGroup, n => n.attributes?.["data-acp-draft-scope"] !== undefined), null);
+    for (const scope of ["task", "turn"])
+      assert.ok(findNode(draftScope, n => n.attributes?.["data-acp-focus"] === "selection-scope-" + scope));
     const restoreBtn = findNode(scopeControls, n => n.attributes?.["data-acp-focus"] === "restore-role-members");
-    assert.ok(scopeSelect && restoreBtn, "scope selector and Restore project defaults stay together within Council roles");
+    assert.ok(restoreBtn, "Restore project defaults stays within Council roles");
     assert.equal(restoreBtn.textContent, "Restore project defaults");
 
     // Check Main on both an author and reviewer role to assert self-review notice also stays inside Council roles.
@@ -25570,7 +26047,7 @@ test("Council roles frames scope controls with Restore project defaults and atta
     fixture.detach();
   }
 
-  // Without councilPreferences (no project policy), Council roles fieldset still frames legend + ownership + Unassigned selections.
+  // Without councilPreferences (no project policy), Council roles fieldset still frames legend + Unassigned selections.
   const custom = timedCouncilPicker("deepseek", "model", "high", null, null);
   try {
     custom.select();
@@ -25581,7 +26058,8 @@ test("Council roles frames scope controls with Restore project defaults and atta
     assert.equal(customRolesGroup.tagName, "fieldset");
     assert.match(customRolesGroup.children[0].textContent, /^Council rolesHow it works/);
     assert.equal(findNode(customRolesGroup, n => n.attributes?.["data-acp-selection-scope"] !== undefined), null);
-    assert.ok(findNode(customRolesGroup, n => n.attributes?.["data-acp-role-ownership"] !== undefined));
+    assert.equal(findNode(customRolesGroup, n => n.attributes?.["data-acp-role-ownership"] !== undefined), null,
+      "Main cannot own a role without a role policy, so nothing explains ownership");
     assert.ok(findNode(customRolesGroup, n => n.attributes?.["data-acp-unassigned-list"] !== undefined));
     assert.equal(customDetails.children.some(c => c.attributes?.["data-acp-ready-state"] !== undefined), false);
   } finally {
@@ -25626,7 +26104,7 @@ test("Revoke this turn's ACP access is framed inside Current access and preserve
     revokeBtn.fire("click");
     await settlePicker();
     assert.equal(revokeCalls.length, 1);
-    assert.deepEqual(revokeCalls[0], { conversationId: "timed-council", threadId: "timed-council", turnId: "turn-revoke-1" });
+    assert.deepEqual({ ...revokeCalls[0] }, { conversationId: "timed-council", threadId: "timed-council", turnId: "turn-revoke-1" });
     assert.match(findNode(fixture.mount, n => n.attributes?.["data-acp-council-note"] !== undefined).textContent, /Revocation not confirmed: busy/);
     currentGroup = findNode(fixture.mount, n => n.attributes?.["data-acp-access-group"] === "current-access");
     assert.ok(findNode(currentGroup, n => n.attributes?.["data-acp-preset-action"] === "revoke"),
@@ -25673,24 +26151,24 @@ test("collapsed ACP summary gives the open button its own grid area and stacks a
     const css = styleNode.textContent;
     assert.ok(css.includes("grid-template-columns:minmax(0,1fr) auto"), "the summary and button occupy separate columns");
     assert.ok(css.includes("@container (max-width:560px)"), "narrow container query exists");
-    assert.ok(css.includes("details:not([open]),[data-acp-open-panel]){grid-column:1/-1}"), "both items span the grid at narrow widths");
+    assert.ok(css.includes("details:not([open]),[data-acp-open-panel],[data-acp-workbench-action]){grid-column:1/-1}"), "every item spans the grid at narrow widths");
     assert.match(css, /\[data-codex-acp-turn-picker\] \[data-acp-picker-summary-badge\]\{[^}]*display:inline-flex;[^}]*border:1px solid [^}]*border-radius:999px;background:transparent/);
     assert.match(css, /\[data-codex-acp-turn-picker\] \[data-acp-picker-summary-part=status\]\{color:light-dark\(#925000,#ffc467\)\}/);
     assert.match(css, /\[data-codex-acp-turn-picker\] summary\[data-acp-severity=success\] \[data-acp-picker-summary-part=status\]\{color:var\(--acp-status-success\)\}/);
 
     const autoApprove = findNode(pickerNode, n => n.attributes?.["data-acp-focus"] === "auto-approve-plans");
-    if (autoApprove) {
-      autoApprove.checked = true; autoApprove.fire("change");
-      const updatedSummary = findNode(pickerNode, n => n.tagName === "summary");
-      const approvalBadge = findNode(updatedSummary, n => n.attributes?.["data-acp-picker-summary-badge"] === "auto-approve");
-      assert.equal(approvalBadge?.textContent, "Auto-approve selected");
-      assert.equal(approvalBadge?.tagName, "span");
-      assert.doesNotMatch(approvalBadge?.textContent || "", /·/);
-    }
+    assert.ok(autoApprove);
+    autoApprove.checked = true; autoApprove.fire("change");
+    const approvalBadge = () => findNode(findNode(pickerNode, n => n.tagName === "summary"),
+      n => n.attributes?.["data-acp-picker-summary-badge"] === "auto-approve");
+    assert.equal(approvalBadge(), null, "the collapsed summary leaves room for the open button");
 
     findNode(pickerNode, n => n.tagName === "button" && n.attributes?.["data-acp-open-panel"] !== undefined).fire("click");
     const postOpenDetails = findNode(pickerNode, n => n.tagName === "details");
     assert.equal(postOpenDetails.open, true);
+    await fixture.advance(0);
+    assert.equal(approvalBadge()?.textContent, "Auto-approve selected");
+    assert.equal(approvalBadge()?.tagName, "span");
     assert.equal(findNode(pickerNode, n => n.attributes?.["data-acp-open-panel"] !== undefined).attributes["aria-expanded"], "true");
   } finally {
     fixture.detach();
@@ -25774,8 +26252,8 @@ test("control panel sections provide accessible How it works help outside summar
     assert.ok(offHelp, "ACP council off bar exposes How it works");
     const offTooltip = findNode(offHelp, n => n.attributes?.role === "tooltip");
     assert.equal(offTooltip?.attributes?.id, offHelp.attributes["aria-describedby"]);
-    assert.match(offTooltip.textContent, /can start agent readiness checks/i);
-    assert.match(offTooltip.textContent, /no prompt is submitted until you send/i);
+    assert.match(offTooltip.textContent, /does not send a prompt or grant access/i);
+    assert.match(offTooltip.textContent, /Access for a new prompt is granted on Send\./);
     offHelp.fire("click");
     assert.equal(offHelp.attributes["data-acp-tooltip-open"], "true", "non-popover click reveals tooltip");
     offHelp.listeners.keydown({ currentTarget: offHelp, key: "Escape" });
@@ -25791,6 +26269,7 @@ test("control panel sections provide accessible How it works help outside summar
     piSelect.checked = true;
     piSelect.fire("change");
     findNode(mount, n => n.attributes?.["data-acp-focus"] === "deepseek:settings-toggle").fire("click");
+    chooseSandboxed(mount);
     await assert.rejects(picker.wrap(async () => {}, "help-task")(), /mixed|workhorse|writes|Read-only Workhorse/i);
     await settlePicker();
 
@@ -25803,7 +26282,8 @@ test("control panel sections provide accessible How it works help outside summar
       "council-note-help", "council-technical-help", "agents-help", "agents-roster-help",
       "pi-providers-help", "deepseek:choice:0:help",
       "trusted-host-help-" + tupleKey, "deepseek-teamwork-help-" + tupleKey,
-      "sandbox-options-help-" + tupleKey, "role-help-investigator"
+      "workspace-folder-help-" + tupleKey, "project-folder-help-" + tupleKey, "report-output-help-" + tupleKey,
+      "attention-alerts-help", "role-help-investigator"
     ]) {
       const btn = findNode(mount, n => n.attributes?.["data-acp-focus"] === focusId);
       assert.ok(btn, `help button exists for ${focusId}`);
@@ -25892,7 +26372,7 @@ test("Next Send role roster and individual role cards default collapsed with fai
     const invPill = findNode(mount, n => n.attributes?.["data-acp-focus"] === "role-investigator");
     invPill.checked = false; invPill.fire("change");
     invPill.checked = true; invPill.fire("change");
-    assert.equal(invBody().hidden, true, "toggling a role pill does not force its card open");
+    assert.equal(invBody().hidden, false, "turning a role on opens its card so its models can be chosen");
     assert.equal(whBody().hidden, false, "other role disclosure states remain independent");
   } finally {
     entry.ref(null);
@@ -25982,7 +26462,7 @@ test("Current access entries and Grant changes preview keep revoke and escalatio
     detailsToggle().fire("click");
     assert.equal(details().attributes["data-acp-expanded"], "true");
     assert.equal(findNode(details(), n => n.attributes?.["data-acp-disclosure-body"] !== undefined).hidden, false);
-    assert.match(findNode(details(), n => n.attributes?.["data-acp-current-access-list"] !== undefined).textContent, /deepseek · model \/ high · read-only · trusted full host/);
+    assert.match(findNode(details(), n => n.attributes?.["data-acp-current-access-list"] !== undefined).textContent, /^deepseek\s*model \/ high\s*Read-only\s*Trusted full host$/);
     assert.equal(fixture.document.activeElement, detailsToggle());
 
     // Plain draft without access increases keeps Grant changes preview collapsed with summary count.
@@ -26100,6 +26580,9 @@ test("ACP agents roster preserves initial settings access, error recovery, and i
   try {
     entry.ref(mount);
     await settlePicker();
+    // The roster is used from the open panel; closing the panel reopens its cards.
+    const details = () => findNode(mount, n => n.tagName === "details");
+    details().open = true; details().fire("toggle");
     const group = () => findNode(mount, n => n.attributes?.["data-acp-access-group"] === "agents");
     const roster = () => findNode(group(), n => n.attributes?.["data-acp-agents-roster"] !== undefined);
     const rows = () => findNode(group(), n => n.attributes?.["data-acp-picker-rows"] !== undefined);
@@ -26124,6 +26607,9 @@ test("ACP agents roster preserves initial settings access, error recovery, and i
     assert.equal(document.activeElement, toggle());
     assert.match(roster().textContent, /1 need attention/);
     assert.match(findNode(group(), n => n.attributes?.["data-acp-agents-status"] !== undefined).textContent, /Inventory check warning/);
+
+    details().open = false; details().fire("toggle");
+    assert.equal(roster().attributes["data-acp-expanded"], "true", "closing the panel reopens the agent cards");
   } finally {
     entry.ref(null);
     keys.forEach((key, index) => { if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index]; });
@@ -26240,7 +26726,7 @@ test("successful resume followed by failed refresh preserves running state and s
     effortId: "high", catalogRevision: "a".repeat(64), runtimeRevision: "b".repeat(64),
     progress: { status: "idle" } };
   let sessionStatus = "failed";
-  let failRead = false;
+  let failRead = false, failReadAfterSend = false;
   const child = { ...base, childId: "child-resume-stale-refresh", agentKind: "codex-acp", label: "Session to resume", status: sessionStatus, originTurnId: "turn-prev" };
 
   globalThis.__codexLinuxAcpTaskUiBridge = {
@@ -26252,6 +26738,7 @@ test("successful resume followed by failed refresh preserves running state and s
     send: async payload => {
       if (payload.resumeChildId) {
         sessionStatus = "running";
+        failRead = failReadAfterSend;
         return { childId: payload.resumeChildId, resumed: true, status: "running" };
       }
       return { error: "unexpected send" };
@@ -26278,8 +26765,8 @@ test("successful resume followed by failed refresh preserves running state and s
     const row = visit(node => node.getAttribute?.("data-acp-resume-row") === "child-resume-stale-refresh");
     assert.ok(row);
 
-    // Setup failed refresh for post-resume readChild
-    failRead = true;
+    // The exact pre-send check passes; the read that follows the resume fails.
+    failReadAfterSend = true;
     const input = findNode(row, node => node.tagName === "input");
     input.checked = true; input.fire("change"); await settle();
 
@@ -26289,7 +26776,7 @@ test("successful resume followed by failed refresh preserves running state and s
     // 1. Session must NOT be labeled failed; host confirmed running, refresh failure surfaced honestly
     const postResumeRow = visit(node => node.getAttribute?.("data-acp-resume-row") === "child-resume-stale-refresh");
     assert.ok(postResumeRow);
-    assert.match(postResumeRow.textContent, /Session running.*failed|previous messages retained|could not be checked/i);
+    assert.match(postResumeRow.textContent, /Exact session check failed; the host did not confirm the session/);
     const postReasonNode = findNode(postResumeRow, node => node.attributes?.["data-acp-resume-severity"] !== undefined);
     assert.ok(postReasonNode);
     assert.equal(postReasonNode.getAttribute("data-acp-resume-severity"), "warning", "severity is warning, not error");
@@ -26302,7 +26789,7 @@ test("successful resume followed by failed refresh preserves running state and s
     // 3. When session later terminates and required checks succeed, allow eligible session again
     sessionStatus = "succeeded";
     child.status = "succeeded";
-    failRead = false;
+    failRead = false; failReadAfterSend = false;
     check.fire("click"); await settle();
 
     const recoveredRow = visit(node => node.getAttribute?.("data-acp-resume-row") === "child-resume-stale-refresh");
@@ -26706,8 +27193,8 @@ test("every cost-card measurement keeps one layout slot, and a role or agent car
       entries: [{ turn: { turnId: 'current', status: 'inProgress' } }], jsx: (_, props) => props });
     entry.ref(root); await flush();
     openCostDetails(root); await flush();
-    assert.deepEqual(costRowsUnder().map(keysOf), [multiKeys],
-      'an all-sessions card has no identity field, omits aggregate context and keeps every other measurement once');
+    assert.deepEqual(costRowsUnder().map(keysOf), [multiKeys.filter(key => key !== 'speed' && key !== 'request-time')],
+      'an all-sessions card has no identity field, omits aggregate context and pooled timing, and keeps every other measurement once');
     const byRole = findNode(root, n => n.getAttribute?.('aria-label') === 'Group by role');
     assert.ok(byRole, 'the Group by role control renders');
     byRole.checked = true; byRole.fire('change'); await flush();
@@ -26882,8 +27369,10 @@ test("cost-row areas and summary focus rings keep their stylesheet contract at e
       }
     };
     collect(root);
-    assert.ok(css.includes('[data-acp-task-id] [data-acp-cost-row]{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;align-items:stretch;padding:14px var(--acp-cost-inset,14px);margin:0;min-width:0;font-variant-numeric:tabular-nums}'),
+    assert.ok(css.includes('[data-acp-task-id] [data-acp-cost-row]{display:grid;grid-template-columns:repeat(var(--acp-cost-columns,4),minmax(0,1fr));gap:10px;align-items:stretch;padding:14px var(--acp-cost-inset,14px) 2px;margin:0;min-width:0;font-variant-numeric:tabular-nums}'),
       'four columns hold the four metric panels with identity spanning the full row');
+    assert.ok(css.includes('[data-acp-task-id] [data-acp-cost-row]:not(:has(>[data-acp-cost-metric-panel=speed])){--acp-cost-columns:3}'),
+      'a row without timing fills its width with three panels');
     assert.ok(css.includes('[data-acp-task-id] [data-acp-cost-row]>[data-acp-cost-metric=identity]{grid-column:1/-1}'),
       'identity spans the full aggregate row');
     assert.ok(css.includes('[data-acp-task-id] [data-acp-cost-metric-panel]{display:flex;flex-direction:column;min-width:0;padding:13px 12px;gap:11px;overflow-wrap:anywhere;border:1px solid color-mix(in srgb,CanvasText 14%,transparent);border-radius:8px;background:color-mix(in srgb,CanvasText 3%,Canvas)}'),
@@ -26948,7 +27437,7 @@ function storedFallbackHarness({ base, stored, storedFails = false, workflowRead
   const events = {};
   document.addEventListener = (name, fn) => { events[name] = fn; };
   document.removeEventListener = name => { delete events[name]; };
-  document.visibilityState = "hidden";
+  document.visibilityState = "visible";
   globalThis.document = document;
   globalThis.setInterval = () => 1; globalThis.clearInterval = () => {};
   const harness = { enabled: true, fresh: true, busy: false, live: base, reads: [], liveRequests: 0, storedRequests: [],
@@ -26983,8 +27472,18 @@ function storedFallbackHarness({ base, stored, storedFails = false, workflowRead
   const entry = acpTaskInlineFactory().Entry({ conversationId: "stored-task",
     entries: [{ turn: { turnId: "current", status: "inProgress" } }], jsx: (_tag, props) => props });
   const flush = async () => { await new Promise(setImmediate); await new Promise(setImmediate); };
-  const refresh = childId => events["codex-acp-child-change"]({ detail: { taskId: "stored-task", childId } });
-  const restore = () => {
+  // Child changes are coalesced before the visible panel reads its list again.
+  const refresh = async childId => {
+    events["codex-acp-child-change"]({ detail: { taskId: "stored-task", childId } });
+    await activityRefresh(); await flush();
+  };
+  // Change events wait out the retry delay after a failed list; the owner's Refresh does not.
+  const refreshNow = async () => {
+    findNode(root, n => n.getAttribute?.("aria-label") === "Refresh ACP activity").fire("click"); await flush(); await flush();
+  };
+  // Unmount first: a pending retry or coalesced refresh must not fire into the restored globals.
+  const restore = async () => {
+    root.isConnected = false; entry.ref(null); await flush();
     globalThis.document = saved[0]; globalThis.__codexLinuxAcpTaskUiBridge = saved[1];
     globalThis.setInterval = saved[2]; globalThis.clearInterval = saved[3];
   };
@@ -26993,7 +27492,7 @@ function storedFallbackHarness({ base, stored, storedFails = false, workflowRead
     harness.enabled = host.acpEnabled = enabled;
     events["codex-acp-inventory-change"]({});
   };
-  return { root, entry, flush, refresh, reveal, harness, restore, setEnabled };
+  return { root, entry, flush, refresh, refreshNow, reveal, harness, restore, setEnabled };
 }
 function cardsWith(root, text) {
   const found = [];
@@ -27008,6 +27507,12 @@ function currentTurnToggleOf(root) {
   return findNode(root, n => n.tagName === "button" && n.getAttribute?.("aria-label") === "Show only ACP sessions for the current turn");
 }
 
+// A saved-only child has no verified connection, so the default view counts it
+// without listing it. The current-turn filter lists that turn in every status.
+async function showAllCurrentTurnSessions(h) {
+  setFilterState(currentTurnToggleOf(h.root), true); await h.flush();
+}
+
 test("a failed refresh adds the third architect absent from the 128-session list as stale saved status", async () => {
   const base = storedFallbackBase();
   const h = storedFallbackHarness({ base, stored: base.concat([storedFallbackArchitect()]) });
@@ -27015,17 +27520,19 @@ test("a failed refresh adds the third architect absent from the 128-session list
     h.entry.ref(h.root); await h.flush();
     assert.match(h.root.textContent, /Showing 2 of 128 sessions/);
     h.harness.fresh = false;
-    h.refresh(); await h.flush();
+    await h.refresh();
     assert.deepEqual(h.harness.storedRequests, ["stored-task"], "one stored-only read follows one failed refresh");
+    assert.match(h.root.textContent, /Showing 2 of 129 sessions/, "the saved child is counted, not listed as open");
+    await showAllCurrentTurnSessions(h);
     assert.match(h.root.textContent, /Showing 3 of 129 sessions/);
     const saved = cardsWith(h.root, "Architect native task-thread orchestration");
     assert.equal(saved.length, 1, "the saved third architect appears once");
-    assert.match(saved[0].textContent, /saved status/);
+    assert.match(saved[0].textContent, /Saved · connection unverified/);
     assert.doesNotMatch(saved[0].textContent, /last known/);
     assert.equal(findNode(saved[0], n => n.getAttribute?.("data-acp-timing-state") != null).getAttribute("data-acp-timing-state"), "stale",
       "a saved entry is never shown as live");
     assert.match(h.root.textContent, /Sessions missing from that list show saved status only\./);
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 test("a failed stored-only read keeps the last known list and its stale banner, without saved entries", async () => {
@@ -27034,14 +27541,14 @@ test("a failed stored-only read keeps the last known list and its stale banner, 
   try {
     h.entry.ref(h.root); await h.flush();
     h.harness.fresh = false;
-    h.refresh(); await h.flush();
+    await h.refresh();
     assert.equal(h.harness.storedRequests.length, 1);
     assert.match(h.root.textContent, /Showing 2 of 128 sessions/);
-    assert.equal(cardsWith(h.root, "saved status").length, 0);
+    assert.equal(cardsWith(h.root, "Saved · connection unverified").length, 0);
     const banner = findNode(h.root, n => n.getAttribute?.("data-acp-activity-status") != null);
     assert.match(banner.textContent, /ACP activity refresh failed: live list unavailable/);
     assert.doesNotMatch(banner.textContent, /missing from that list/);
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 test("a stored-only list never duplicates a listed child and never adds a child bound to another task", async () => {
@@ -27053,12 +27560,14 @@ test("a stored-only list never duplicates a listed child and never adds a child 
   try {
     h.entry.ref(h.root); await h.flush();
     h.harness.fresh = false;
-    h.refresh(); await h.flush();
+    await h.refresh();
+    assert.match(h.root.textContent, /Showing 2 of 129 sessions/, "the saved child is counted, not listed as open");
+    await showAllCurrentTurnSessions(h);
     assert.match(h.root.textContent, /Showing 3 of 129 sessions/, "the duplicate and the other task's child are not added");
     assert.doesNotMatch(h.root.textContent, /Foreign task architect/);
     assert.equal(cardsWith(h.root, "Architect planning review of the activity panel").length, 1, "a listed child keeps its single card");
-    assert.equal(cardsWith(h.root, "saved status").length, 1, "only the child absent from the list is marked saved");
-  } finally { h.restore(); }
+    assert.equal(cardsWith(h.root, "Saved · connection unverified").length, 1, "only the child absent from the list is marked saved");
+  } finally { await h.restore(); }
 });
 
 test("saved children follow the activity filters, and the current-turn filter keeps the saved architect", async () => {
@@ -27067,15 +27576,16 @@ test("saved children follow the activity filters, and the current-turn filter ke
   try {
     h.entry.ref(h.root); await h.flush();
     h.harness.fresh = false;
-    h.refresh(); await h.flush();
-    assert.match(h.root.textContent, /Showing 3 of 129 sessions/);
-    setFilterState(currentTurnToggleOf(h.root), true); await h.flush();
+    await h.refresh();
+    assert.match(h.root.textContent, /Showing 2 of 129 sessions/, "the saved child is counted, not listed as open");
+    assert.equal(cardsWith(h.root, "Architect native task-thread orchestration").length, 0);
+    await showAllCurrentTurnSessions(h);
     assert.equal(filterState(currentTurnToggleOf(h.root)), true);
     assert.match(h.root.textContent, /Showing 3 of 129 sessions/);
     assert.equal(cardsWith(h.root, "Architect native task-thread orchestration").length, 1, "the saved architect is in the current turn");
     setFilterState(currentTurnToggleOf(h.root), false); await h.flush();
     assert.equal(filterState(currentTurnToggleOf(h.root)), false);
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 test("a fresh list after a stored-only fallback replaces the saved entries instead of adding to them", async () => {
@@ -27084,14 +27594,16 @@ test("a fresh list after a stored-only fallback replaces the saved entries inste
   try {
     h.entry.ref(h.root); await h.flush();
     h.harness.fresh = false;
-    h.refresh(); await h.flush();
+    await h.refresh();
+    assert.match(h.root.textContent, /Showing 2 of 129 sessions/, "the saved child is counted, not listed as open");
+    await showAllCurrentTurnSessions(h);
     assert.match(h.root.textContent, /Showing 3 of 129 sessions/);
     h.harness.fresh = true;
-    h.refresh(); await h.flush();
+    await h.refreshNow();
     assert.match(h.root.textContent, /Showing 2 of 128 sessions/);
     assert.equal(cardsWith(h.root, "Architect native task-thread orchestration").length, 0);
     assert.doesNotMatch(h.root.textContent, /Sessions missing from that list/);
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 test("a failed first load asks for no stored-only list, because no last known list exists to extend", async () => {
@@ -27101,7 +27613,7 @@ test("a failed first load asks for no stored-only list, because no last known li
     h.harness.fresh = false;
     h.entry.ref(h.root); await h.flush();
     assert.deepEqual(h.harness.storedRequests, []);
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 
@@ -27117,12 +27629,12 @@ test("a busy refresh starts no saved fallback, and a pending reveal completes on
     assert.equal(cardsWith(h.root, "Architect native task-thread orchestration").length, 0);
     h.harness.busy = false;
     h.harness.live = stored;
-    h.refresh(); await h.flush();
+    await h.refreshNow();
     const card = cardsWith(h.root, "Architect native task-thread orchestration")[0];
     assert.ok(card, "the next verified list shows the requested child");
     assert.equal(card.open, true, "the requested child opens");
     assert.notEqual(findNode(card, n => n.tagName === "summary").focusOptions, undefined, "the requested child receives focus");
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 test("a failed refresh completes a pending reveal when the saved fallback lists the requested child", async () => {
@@ -27138,7 +27650,7 @@ test("a failed refresh completes a pending reveal when the saved fallback lists 
     assert.equal(card.open, true, "the saved child opens");
     assert.notEqual(findNode(card, n => n.tagName === "summary").focusOptions, undefined, "the saved child receives focus");
     assert.match(h.root.textContent, /of 129/);
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 test("a stale snapshot holds cancel on a card whose live detail was already loaded", async () => {
@@ -27152,10 +27664,10 @@ test("a stale snapshot holds cancel on a card whose live detail was already load
     assert.ok(h.harness.reads.includes("ct_arch_a"), "expanding a fresh card reads its live detail");
     assert.equal(cancelButton().disabled, false, "a fresh card with live detail can cancel");
     h.harness.fresh = false;
-    h.refresh(); await h.flush();
+    await h.refresh();
     assert.equal(cancelButton().disabled, true, "a stale snapshot holds cancel even with live detail loaded");
     assert.match(card.textContent, /Refresh the session list before sending a follow-up\./);
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 test("a newly opened saved row reads no live detail while the snapshot is stale, and its cancel stays held", async () => {
@@ -27174,7 +27686,8 @@ test("a newly opened saved row reads no live detail while the snapshot is stale,
     const readinessBeforeFailure = h.harness.readinessCalls.length;
     assert.ok(readinessBeforeFailure > 0, "the spy observes readiness on fresh cards");
     h.harness.fresh = false;
-    h.refresh(); await h.flush(); await h.flush();
+    await h.refresh(); await h.flush();
+    await showAllCurrentTurnSessions(h);
     const saved = cardsWith(h.root, "Architect native task-thread orchestration")[0];
     assert.ok(saved, "the saved child is listed");
     assert.equal(h.harness.reads.length, readsBeforeFailure, "a saved candidate triggers no automatic eligibility reads");
@@ -27190,7 +27703,7 @@ test("a newly opened saved row reads no live detail while the snapshot is stale,
     for (const label of ["Send follow-up to this child", "Cancel child task", "Resume session"]) {
       assert.equal(action(label).disabled, true, label + " stays held until the live list refreshes");
     }
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 
@@ -27198,6 +27711,10 @@ test("workflow readiness settled after a busy activity list is discarded", async
   const base = storedFallbackBase();
   const h = storedFallbackHarness({ base, stored: base, workflowReadiness: true });
   let release;
+  // Keep the panel's delayed retry so the test can run it without waiting.
+  const now = Date.now, schedule = globalThis.setTimeout;
+  let retry = null;
+  globalThis.setTimeout = (fn, ms, ...rest) => ms > 1000 ? (retry = fn, 0) : schedule(fn, ms, ...rest);
   h.harness.readinessBarrier = new Promise(resolve => { release = resolve; });
   try {
     h.entry.ref(h.root); await h.flush();
@@ -27208,19 +27725,23 @@ test("workflow readiness settled after a busy activity list is discarded", async
     assert.ok(h.harness.readinessCalls.includes("send") && h.harness.readinessCalls.includes("resume"));
     const calls = h.harness.readinessCalls.length;
     h.harness.busy = true;
-    h.refresh(); await h.flush();
+    await h.refresh();
     release(); await h.flush();
     assert.equal(action("Send follow-up to this child").getAttribute("data-acp-readiness"), null);
     assert.equal(action("Resume session").getAttribute("data-acp-readiness"), null);
     assert.equal(h.harness.readinessCalls.length, calls, "no stale readiness retry");
 
     h.harness.busy = false;
-    h.refresh(); await h.flush();
+    Date.now = () => now() + 60_000;
+    const lists = h.harness.liveRequests;
+    assert.ok(retry, "a busy list is retried later");
+    retry(); await h.flush();
+    assert.equal(h.harness.liveRequests, lists + 1);
     assert.equal(h.harness.readinessCalls.length, calls, "a fresh list alone does not retry readiness");
     card.open = false; card.fire("toggle");
     card.open = true; card.fire("toggle"); await h.flush();
     assert.equal(action("Send follow-up to this child").getAttribute("data-acp-readiness"), "ready");
-  } finally { release(); h.restore(); }
+  } finally { Date.now = now; globalThis.setTimeout = schedule; release(); await h.restore(); }
 });
 
 test("a queued automatic detail read stops when the list reports STORE_BUSY", async () => {
@@ -27236,7 +27757,7 @@ test("a queued automatic detail read stops when the list reports STORE_BUSY", as
     assert.ok(h.harness.reads.includes("ct_arch_a"), "expansion starts a deferred automatic detail read");
 
     h.harness.busy = true;
-    h.refresh("ct_arch_a"); await h.flush();
+    await h.refresh("ct_arch_a");
     const lists = h.harness.liveRequests;
     assert.equal(h.harness.reads.length, reads, "the child-change refresh queues behind the first read");
     release(); await h.flush();
@@ -27246,7 +27767,7 @@ test("a queued automatic detail read stops when the list reports STORE_BUSY", as
     findNode(card, n => n.tagName === "button" && n.textContent === "Refresh details").fire("click");
     await h.flush();
     assert.equal(h.harness.reads.length, reads + 1, "an owner can still request an explicit exact read");
-  } finally { release(); h.restore(); }
+  } finally { release(); await h.restore(); }
 });
 
 test("an open Resume panel stays passive before and after a busy activity list", async () => {
@@ -27261,10 +27782,10 @@ test("an open Resume panel stays passive before and after a busy activity list",
     assert.equal(h.harness.reads.length, reads, "opening Resume does not start eligibility reads");
     assert.equal(h.harness.liveRequests, lists, "opening Resume does not refresh the list");
     h.harness.busy = true;
-    h.refresh(); await h.flush();
+    await h.refresh();
     assert.equal(h.harness.liveRequests, lists + 1, "only the activity refresh reaches the live list");
     assert.equal(h.harness.reads.length, reads, "the busy list does not start eligibility reads");
-  } finally { h.restore(); }
+  } finally { await h.restore(); }
 });
 
 test("a queued ACP-off detail refresh cannot cross into the re-enabled live route", async () => {
@@ -27288,7 +27809,7 @@ test("a queued ACP-off detail refresh cannot cross into the re-enabled live rout
 
     assert.equal(h.harness.reads.length, reads, "the old ACP-off request does not replay against ACP-on");
     assert.equal(h.harness.liveRequests, lists, "the late reply cannot bypass the busy live list");
-  } finally { release(); h.restore(); }
+  } finally { release(); await h.restore(); }
 });
 
 test("ACP availability and Panel view keep compact scoped section typography", async () => {
@@ -27300,7 +27821,7 @@ test("ACP availability and Panel view keep compact scoped section typography", a
   } finally { fixture.detach(); }
 });
 
-test("collapsed inline hides auto-approve and autopilot badges and workbench-active omits Open council shortcut", async () => {
+test("collapsed inline hides auto-approve and autopilot badges and keeps the Open council shortcut while Workbench is open", async () => {
   const fixture = timedCouncilPicker("deepseek", "model", "high", null, "/work/project");
   try {
     await settlePicker();
@@ -27313,10 +27834,11 @@ test("collapsed inline hides auto-approve and autopilot badges and workbench-act
     const css = findNode(fixture.mount, n => n.tagName === "style").textContent;
     assert.match(css, /details:not\(\[open\]\)>summary \[data-acp-picker-summary-badge="auto-approve"/, "auto-approve badge is hidden when collapsed via CSS");
     assert.match(css, /details:not\(\[open\]\)>summary \[data-acp-picker-summary-badge="autopilot"/, "autopilot badge is hidden when collapsed via CSS");
-    assert.match(css, /\[data-acp-workbench-active="true"\]>\[data-acp-open-panel\]\{display:none\}/, "Open council is hidden when workbench is active via CSS");
+    // Only the open disclosure hides the shortcut; an open Workbench copy never does.
+    assert.match(css, />details\[open\]\+\[data-acp-open-panel\]\{display:none\}/);
+    assert.doesNotMatch(css, /workbench-active/);
     const pickerNode = fixture.mount.attributes?.["data-codex-acp-turn-picker"] !== undefined ? fixture.mount : findNode(fixture.mount, n => n.attributes?.["data-codex-acp-turn-picker"] !== undefined);
     assert.ok(pickerNode, "picker container exists");
-    assert.equal(pickerNode.attributes?.["data-acp-workbench-active"], "false", "no workbench active initially marks false");
     let openPanel = findNode(pickerNode, n => n.attributes?.["data-acp-open-panel"] !== undefined);
     assert.ok(openPanel, "Open council shortcut is usable when workbench inactive");
     assert.equal(openPanel.textContent, "Open council");
@@ -27328,24 +27850,21 @@ test("collapsed inline hides auto-approve and autopilot badges and workbench-act
     workbench.setAttribute("data-codex-acp-workbench", "");
     const release = fixture.picker.mountTaskPicker("timed-council", workbench, { open: true });
     await settlePicker();
-    const afterActiveNode = fixture.mount.attributes?.["data-acp-workbench-active"] !== undefined ? fixture.mount : findNode(fixture.mount, n => n.attributes?.["data-acp-workbench-active"] !== undefined);
-    assert.ok(afterActiveNode, "active marker exists");
-    assert.equal(afterActiveNode.attributes?.["data-acp-workbench-active"], "true", "inline marks workbench active");
-    // Open in Workbench action lives inside summary when the helper is injected;
-    // the CSS keeps it visible while Open council is omitted via workbench-active.
-    const summaryActive = findNode(findNode(afterActiveNode, n => n.tagName === "details"), n => n.tagName === "summary");
-    assert.ok(summaryActive, "summary exists with active workbench");
-    const detailsActive = findNode(afterActiveNode, n => n.tagName === "details");
-    detailsActive.open = true; detailsActive.fire("toggle"); await settlePicker();
-    assert.equal(findNode(afterActiveNode, n => n.tagName === "details").open, true, "disclosure expands with active workbench");
+    const shortcut = () => findNode(fixture.mount, n => n.attributes?.["data-acp-open-panel"] !== undefined);
+    const inlineDetails = () => findNode(fixture.mount, n => n.tagName === "details");
+    assert.equal(inlineDetails().open, false);
+    assert.equal(shortcut()?.textContent, "Open council", "the shortcut stays while Workbench is open");
+    assert.notEqual(shortcut().hidden, true);
+    shortcut().fire("click"); await settlePicker();
+    assert.equal(inlineDetails().open, true, "the shortcut opens the inline panel beside the Workbench copy");
+    inlineDetails().open = false; inlineDetails().fire("toggle"); await settlePicker();
     release();
     await settlePicker();
-    const afterReleaseNode = fixture.mount.attributes?.["data-acp-workbench-active"] !== undefined ? fixture.mount : findNode(fixture.mount, n => n.attributes?.["data-acp-workbench-active"] !== undefined);
-    assert.equal(afterReleaseNode.attributes?.["data-acp-workbench-active"], "false", "Open council reappears immediately when Workbench closes");
+    assert.equal(shortcut()?.textContent, "Open council", "closing Workbench leaves the shortcut in place");
   } finally { fixture.detach(); }
 });
 
-test("repeated refresh with the council Workbench copy open keeps one launch action per row", async () => {
+test("repeated refresh with the council Workbench copy open keeps one inline launch action", async () => {
   const fixture = timedCouncilPicker();
   try {
     // The Workbench helper is injected next to the real surfaces; this stand-in
@@ -27388,14 +27907,14 @@ test("repeated refresh with the council Workbench copy open keeps one launch act
     const copy = rowFor(workbench);
     assert.ok(copy, "the Workbench copy renders");
     assert.equal(actionsIn(inline), 1, "the inline row keeps one launch action with Workbench open");
-    assert.equal(actionsIn(copy), 1, "the Workbench row starts with one launch action");
+    assert.equal(actionsIn(copy), 0, "the Workbench copy offers no action to open itself");
     // Background inventory refreshes are the repeated refresh path.
     for (let i = 0; i < 5; i++) {
       fixture.document.dispatchEvent({ type: "codex-acp-inventory-change" });
       await settlePicker();
     }
     assert.equal(actionsIn(inline), 1, "repeated refresh does not add an inline launch action");
-    assert.equal(actionsIn(copy), 1, "repeated refresh does not add a Workbench launch action");
+    assert.equal(actionsIn(copy), 0, "repeated refresh does not add a Workbench launch action");
     // A disclosure toggle event queued by the browser is delivered as a task.
     // It can arrive after the refresh above already replaced the disclosure.
     const replaced = findNode(copy, n => n.tagName === "details");
@@ -27406,7 +27925,7 @@ test("repeated refresh with the council Workbench copy open keeps one launch act
     assert.notEqual(rebuilt, replaced, "the queued toggle's disclosure was replaced by a refresh");
     replaced.fire("toggle");
     await settlePicker();
-    assert.equal(actionsIn(copy), 1, "a queued toggle from a replaced disclosure cannot add a launch action");
+    assert.equal(actionsIn(copy), 0, "a queued toggle from a replaced disclosure cannot add a launch action");
     assert.equal(actionsIn(inline), 1, "the composer row is unaffected by the replaced Workbench disclosure");
     release();
     await settlePicker();
@@ -27538,8 +28057,8 @@ test("Sessions summary strip is a neutral read-only labeled summary", async () =
     assert.match(count.textContent, /^Showing \d+ of \d+ sessions$/,
       "the count remains a distinct first item");
     const css = findNode(root, node => node.tagName === "style").textContent;
-    assert.match(css, /\[data-acp-filter-summary\] \[data-acp-filter-summary-item\]\{[^}]*border:0;[^}]*background:transparent/,
-      "summary items no longer look like toggle chips");
+    assert.match(css, /\[data-acp-filter-summary\] \[data-acp-filter-summary-item\]\{[^}]*border:1px solid color-mix\(in srgb,CanvasText 18%,transparent\);border-radius:6px;background:color-mix\(in srgb,CanvasText 4%,Canvas\)/,
+      "summary items are neutral boxes, not accent-coloured toggle chips");
     assert.match(css, /\[data-acp-filter-summary-label\]\{[^}]*font-weight:650/,
       "explicit labels, not color, distinguish each scope");
     assert.match(css, /\[data-acp-filter-summary-items\]\{[^}]*flex-wrap:wrap/,
@@ -27616,11 +28135,18 @@ function mountTurnScopeFixture(options) {
   const control = label => findNode(root, node => node.getAttribute?.("aria-label") === label);
   const scope = id => findAll(root, node => node.getAttribute?.("data-acp-scope-filter") === id)[0];
   const filter = attr => findNode(root, node => node.getAttribute?.(attr) != null);
-  const allTurns = () => findNode(root, node => node.getAttribute?.("data-acp-retained-turn-chip") === "all");
   const hint = () => findNode(root, node => node.getAttribute?.("data-acp-turn-scope-hint") != null);
   const summary = () => findNode(root, node => node.getAttribute?.("data-acp-filter-summary") != null);
   const active = button => button.getAttribute("aria-pressed") === "true";
   const toggle = async (button) => { button.fire("click"); await settle(); };
+  // The whole retained history: no scope and no status filter, with closed sessions shown.
+  const showAllTurns = async () => {
+    const pressed = () => findAll(root, node => node.tagName === "button" && node.getAttribute("aria-pressed") === "true" &&
+      (node.getAttribute("data-acp-scope-filter") != null || node.getAttribute("data-acp-failure-filter") != null))[0];
+    while (pressed()) await toggle(pressed());
+    const closed = findAll(root, node => node.tagName === "button" && /^Show closed \/ unavailable \(/.test(node.textContent))[0];
+    if (!active(closed)) await toggle(closed);
+  };
   const mount = async () => { entry.ref(root); await settle(); };
   const remount = async () => {
     entry.ref(null);
@@ -27637,7 +28163,7 @@ function mountTurnScopeFixture(options) {
       if (saved[index] === undefined) delete globalThis[key]; else globalThis[key] = saved[index];
     });
   };
-  return { root, cards, control, scope, filter, allTurns, hint, summary, active, toggle, mount, remount, release,
+  return { root, cards, control, scope, filter, showAllTurns, hint, summary, active, toggle, mount, remount, release,
     settleForTests: settle, reads, lists };
 }
 
@@ -27672,7 +28198,7 @@ test("Sessions chat-turn filters combine current, previous and earlier with host
   function f_at(minutes) { return new Date(Date.now() - minutes * 60000).toISOString(); }
   try {
     await f.mount();
-    await f.toggle(f.allTurns());
+    await f.showAllTurns();
     assert.equal(f.cards().length, 9, "the explicit all-retained view still includes the whole retained history");
     const currentButton = f.control(currentTurn), previousButton = f.control(previousTurn),
       earlierButton = f.control(earlierTurn);
@@ -27700,8 +28226,8 @@ test("Sessions chat-turn filters combine current, previous and earlier with host
     assert.match(hint, /follow-ups count in the turn they were sent/);
     assert.match(hint, /Earlier = the latest loaded chat turn with recorded ACP sessions, searched back from the latest completed turn/);
     assert.match(hint, /unseen history is never guessed/);
-    assert.match(hint, /Latest recorded ACP activity: current turn \d+m ago; previous turn \d+m ago; earlier turn \(1 chat turn back\) \d+m ago/,
-      "relative ages come from recorded session activity for each host chat turn");
+    assert.match(hint, /Latest recorded ACP activity: current turn \d+m ago; previous turn \d+m ago\./,
+      "relative ages come from recorded session activity; the earlier turn is the previous one here, so it is named once");
     // Changing Status keeps the selected chat-turn scopes and scopes the counts.
     await f.toggle(f.filter("data-acp-failure-filter"));
     assert.equal(f.active(currentButton), true, "a status change does not clear the turn scope");
@@ -27710,30 +28236,29 @@ test("Sessions chat-turn filters combine current, previous and earlier with host
       "the status count is computed within the selected turn union");
     assert.deepEqual(f.cards(), ["union-current-failed", "union-previous-failed"]);
     assert.match(f.summary().textContent, /Turns Current chat turn or Previous chat turn/);
-    // Retained-turn navigation still selects exactly one retained turn.
-    const retainedChip = findNode(f.root, node =>
-      node.getAttribute?.("data-acp-retained-turn-chip") === previous);
-    await f.toggle(retainedChip);
-    assert.equal(f.active(currentButton), false, "retained navigation replaces the chat-turn scopes");
-    assert.equal(f.active(previousButton), false);
-    assert.deepEqual(f.cards(), ["union-previous-failed"]);
-    assert.match(f.summary().textContent, /Previous turn/);
-    // All retained turns deliberately exposes the whole retained history.
-    await f.toggle(f.allTurns());
+    // Clearing one chat turn leaves exactly the other one selected.
+    await f.toggle(currentButton);
     assert.equal(f.active(currentButton), false);
-    assert.deepEqual(f.cards(), ["union-current-failed", "union-earlier-failed", "union-old-0",
-      "union-old-1", "union-old-2", "union-old-3", "union-previous-failed"],
+    assert.equal(f.active(previousButton), true);
+    assert.deepEqual(f.cards(), ["union-previous-failed"]);
+    assert.match(f.summary().textContent, /Turns Previous chat turn/);
+    // All retained turns deliberately exposes the whole retained history.
+    await f.showAllTurns();
+    assert.equal(f.active(currentButton), false);
+    assert.deepEqual(f.cards(), ["union-current-failed", "union-current-open", "union-earlier-failed", "union-old-0",
+      "union-old-1", "union-old-2", "union-old-3", "union-previous-failed", "union-previous-followup"],
     "only the explicit all-retained scope includes the whole retained history");
     await f.toggle(currentButton);
     await f.toggle(previousButton);
-    assert.deepEqual(f.cards(), ["union-current-failed", "union-previous-failed"],
+    assert.deepEqual(f.cards(), ["union-current-failed", "union-current-open",
+      "union-previous-failed", "union-previous-followup"],
       "re-selecting the chat-turn union narrows the history again");
     // Source scopes remain exclusive with chat turns; Resume stays separately scoped.
     await f.toggle(f.scope("panel"));
     assert.equal(f.active(f.scope("panel")), true);
     assert.equal(f.active(currentButton), false, "a source scope replaces the chat-turn scopes");
     assert.equal(f.active(previousButton), false);
-    await f.toggle(f.allTurns());
+    await f.showAllTurns();
     await f.toggle(currentButton);
     const resumed = findNode(f.root, node => node.getAttribute?.("aria-label") === "Resumed sessions. Combine with a turn or source to show both.");
     await f.toggle(resumed);
@@ -27769,7 +28294,7 @@ test("unavailable current and previous sessions stay bounded without loading ret
   });
   try {
     await f.mount();
-    await f.toggle(f.allTurns());
+    await f.showAllTurns();
     const historyLists = f.lists.count;
     await f.toggle(f.control("Show only ACP sessions for the current turn"));
     await f.toggle(f.control("Show only ACP sessions for the last turn"));
@@ -27783,7 +28308,7 @@ test("unavailable current and previous sessions stay bounded without loading ret
     assert.doesNotMatch(f.root.textContent, /unavailable-old-/, "older retained sessions stay off the page");
     assert.match(f.summary().textContent, /Showing 2 of 32 sessions/);
     // The all-retained view still pages the deliberately requested history.
-    await f.toggle(f.allTurns());
+    await f.showAllTurns();
     assert.match(f.root.textContent, /1–15 of 15 visible session cards|1–15 of 32|Page 1 of/,
       "the explicit all-retained view pages the full retained set");
     assert.equal(f.reads.count, 0, "paging retained history still loads no transcripts");
@@ -27859,7 +28384,7 @@ test("Last activity filters by semantic recorded times at exact boundaries acros
   const ids = () => f.cards();
   try {
     await f.mount();
-    await f.toggle(f.allTurns());
+    await f.showAllTurns();
     const options = group().children.map(label => label.textContent);
     assert.deepEqual(options, ["Any time", "Last 6 hours", "Last 12 hours", "Last 24 hours", "Older than 1 day"],
       "the five Last activity choices render in order");
@@ -27928,7 +28453,7 @@ test("Last activity filters by semantic recorded times at exact boundaries acros
     assert.equal(ids().length, 0, "a source scope intersects with the time window");
     assert.equal(checkedValue(), "24h", "changing a source scope keeps the Last activity selection");
     await f.toggle(panel);
-    await f.toggle(f.allTurns());
+    await f.showAllTurns();
 
     // Persistence across a fresh mount of the same chat, reset for a new chat.
     await choose("12h");
@@ -28023,24 +28548,22 @@ async function withAssignedRolePicker(taskId, defaults, exercise) {
       const name = "Allow Wonder" + (variant ? " · " + variant : "") + " / Max as " + label;
       return find(attribute("aria-label", name));
     },
-    async addSameModelChoice() {
-      find(attribute("aria-label", "Add Muse model choice")).fire("click");
-      await settlePicker();
-      change(find(attribute("aria-label", "Muse choice 2 model")), { value: "wonder" });
-      await settlePicker();
-      const effort = find(attribute("aria-label", "Muse choice 2 reasoning effort"));
-      if (effort) change(effort, { value: "max" });
+    // Access edits go through the additive mode and workspace checkboxes of the
+    // one Wonder / Max card; each checked pair is its own access choice.
+    access: () => accessControls(mount, "muse", "wonder", "max"),
+    async selectSandboxed(target) {
+      ui.access().setMode("read-only", true);
+      ui.access().setTarget(target, true, "sandboxed");
       await settlePicker();
     },
-    async setWriteTarget(target, card) {
-      const root = card ? find(attribute("data-acp-model-choice", String(card))) : mount;
-      const radio = find(attribute("data-acp-writer-target-choice", target), root);
-      assert.ok(radio && !radio.disabled, "the " + target + " write target is selectable");
-      // The picker hides the whole group while a project chat has a chosen folder.
-      let group = radio;
-      while (group && group.attributes?.["data-acp-writer-target"] === undefined) group = group.parentNode;
-      assert.notEqual(group?.hidden, true, "the " + target + " write target is visible");
-      change(radio, { checked: true });
+    async selectTrusted(target) {
+      ui.access().trust("muse-host", target);
+      await settlePicker();
+    },
+    // Moving a workspace clears the old one first, so the choice keeps its row.
+    async moveTarget(from, to, run = "sandboxed") {
+      ui.access().setTarget(from, false, run);
+      ui.access().setTarget(to, true, run);
       await settlePicker();
     },
     async chooseFolder(path) {
@@ -28054,13 +28577,6 @@ async function withAssignedRolePicker(taskId, defaults, exercise) {
       const button = find(attribute("aria-label", "Clear workspace folder for Muse"));
       assert.ok(button && !button.disabled, "the chosen workspace folder can be cleared");
       button.fire("click");
-      await settlePicker();
-    },
-    async setProcessAccess(routeId, card) {
-      const root = card ? find(attribute("data-acp-model-choice", String(card))) : mount;
-      const radio = find(attribute("data-acp-trusted-host-choice", routeId), root);
-      assert.ok(radio && !radio.disabled, "the " + routeId + " process access is selectable");
-      change(radio, { checked: true });
       await settlePicker();
     },
     async send(turnId) {
@@ -28103,9 +28619,10 @@ const wonderMember = (accessMode, targetMode, workspace) =>
   ({ kind: "muse", modelId: "wonder", effortId: "max", accessMode, targetMode,
     ...(workspace ? { workspace } : {}) });
 
-test("an assigned role follows its choice through process access and write target edits", async () => {
+test("an assigned role follows its write target and folder edits, and is assigned again after a process access change", async () => {
   await withAssignedRolePicker("assigned-role-access-edits", [], async ui => {
     await ui.selectAgent();
+    await ui.selectSandboxed("read-only");
     ui.enableRole("Investigator");
     const box = () => ui.memberBox("Investigator");
     if (!box().checked) { box().checked = true; box().fire("change"); }
@@ -28125,19 +28642,30 @@ test("an assigned role follows its choice through process access and write targe
     }
 
     await expectBound("initial", "sandboxed", "read-only");
-    await ui.setWriteTarget("current-branch");
+    await ui.moveTarget("read-only", "current-branch");
     await expectBound("sandboxed-current-checkout", "sandboxed", "current-branch");
-    await ui.setProcessAccess("muse-host");
+
+    // Another process access is a new decision: the role is not carried to it.
+    async function assignAgain(step) {
+      assert.ok(!box()?.checked, step + ": the role does not move to another process access by itself");
+      box().checked = true; box().fire("change");
+      await settlePicker();
+    }
+    ui.access().setMode("read-only", false);
+    await ui.selectTrusted("current-branch");
+    await assignAgain("trusted-current-checkout");
     await expectBound("trusted-current-checkout", "trusted-full-host", "current-branch");
-    await ui.setWriteTarget("read-only");
+    await ui.moveTarget("current-branch", "read-only", "trusted-full-host");
     await expectBound("trusted-read-only", "trusted-full-host", "read-only");
-    await ui.setProcessAccess("read-only");
+    ui.access().setMode("muse-host", false);
+    await ui.selectSandboxed("read-only");
+    await assignAgain("sandboxed-read-only");
     await expectBound("sandboxed-read-only", "sandboxed", "read-only");
     await ui.chooseFolder("/work/other");
     await expectBound("sandboxed-existing-folder", "sandboxed", "read-only", { path: "/work/other", access: "read-only" });
     await ui.clearFolder();
     await expectBound("folder-cleared", "sandboxed", "read-only");
-    await ui.setWriteTarget("current-branch");
+    await ui.moveTarget("read-only", "current-branch");
     await expectBound("checkout-after-folder", "sandboxed", "current-branch");
   });
 });
@@ -28149,14 +28677,13 @@ test("a second access choice at the same model and effort leaves assigned roles 
   await withAssignedRolePicker("assigned-role-second-choice", seats, async ui => {
     await ui.selectAgent();
     await ui.loadProjectCouncil();
-    await ui.setWriteTarget("current-branch");
+    await ui.selectSandboxed("current-branch");
     ui.enableRole("Investigator");
     const investigator = ui.memberBox("Investigator");
     if (!investigator.checked) { investigator.checked = true; investigator.fire("change"); }
     assert.equal(ui.memberBox("Workhorse").checked, true, "the project seat starts assigned to the only choice");
 
-    await ui.addSameModelChoice();
-    await ui.setProcessAccess("muse-host", 2);
+    await ui.selectTrusted("read-only");
 
     const original = "Sandboxed · current-branch";
     for (const label of ["Workhorse", "Investigator"]) {
@@ -28179,8 +28706,8 @@ test("a second access choice at the same model and effort leaves assigned roles 
 test("an ambiguous or stale saved role choice neither blocks Send nor is guessed into a role", async () => {
   await withAssignedRolePicker("assigned-role-ambiguous", [], async ui => {
     await ui.selectAgent();
-    await ui.addSameModelChoice();
-    await ui.setWriteTarget("current-branch", 2);
+    await ui.selectSandboxed("read-only");
+    await ui.selectSandboxed("current-branch");
     ui.enableRole("Investigator");
     const exact = ui.memberBox("Investigator", "Sandboxed · read-only");
     if (!exact.checked) { exact.checked = true; exact.fire("change"); }

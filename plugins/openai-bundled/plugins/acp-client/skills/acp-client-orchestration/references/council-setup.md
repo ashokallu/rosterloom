@@ -105,6 +105,9 @@ replace existing project instructions. Never read packaged role templates or
 compare project files with them. Their complete contents, including
 frontmatter, are editable; follow the current project files as written.
 
+A distribution source checkout or a separate Node installation is not needed
+when using the bundled runtime.
+
 For an existing six-brief project missing only Main policy, inspect the exact
 project and its non-symlink council directory first, then copy without overwrite:
 
@@ -253,10 +256,10 @@ preferences but cannot be dispatched. Unknown efforts are not selectable
 until discovery supplies them. Current-turn selection still controls actual
 use of every declared seat.
 
-The owner sets quorum, width, maximum parallel agents and Workhorse
-`auto-writes` in `config/role-policy.jsonc`. With `auto-writes` on, Desktop loads
-project choices automatically and preselects isolated-worktree edits for
-eligible Workhorse, Planner, Architect and Critic choices. With it off,
+The owner sets quorum, width, maximum parallel agents and optional
+`auto-writes` per role in `config/role-policy.jsonc`. When enabled, Desktop
+preselects supported isolated-worktree edits only for eligible choices in
+the opted-in roles. Explicit read-only choices stay read-only. With it off,
 use the picker or load a saved access choice. Each Send still requires its
 own grant.
 

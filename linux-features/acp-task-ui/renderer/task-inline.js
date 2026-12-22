@@ -4926,6 +4926,7 @@ function acpTaskInlineFactory() {
     var activity = item.lastActivity || {};
     var binding = item.binding && typeof item.binding === "object" ? item.binding : null;
     var durableOutput = item.durableOutput && typeof item.durableOutput === "object" ? item.durableOutput : null;
+    // resumeRowExplainedByDetail reads the activity state by its position here.
     return JSON.stringify([
       item.status ?? null,
       item.activityState ?? null,
@@ -4983,6 +4984,33 @@ function acpTaskInlineFactory() {
   }
   function resumeDetailRevision(item) {
     return resumeEvidenceRevision(item);
+  }
+  // A check can itself settle a session, so the list that follows shows a new
+  // status. That row still matches the check when every changed field holds the
+  // value the exact read returned. List rows omit some detail-only evidence
+  // (the binding, for one); an omitted field stays unchanged and proves nothing.
+  function resumeRowExplainedByDetail(row, previousRevision, detail) {
+    if (!row || !detail || !previousRevision || row.childId !== detail.childId ||
+        row.parentTaskId !== detail.parentTaskId || row.status !== detail.status) return false;
+    var rowSession = row.binding && row.binding.sessionId;
+    if (rowSession && rowSession !== (detail.binding && detail.binding.sessionId)) return false;
+    var before = JSON.parse(previousRevision);
+    var exact = JSON.parse(resumeEvidenceRevision(detail));
+    // Only the list derives an activity state; accept the one its status implies.
+    var settledActivity = ["succeeded", "failed", "cancelled"].includes(row.status) ? "closed" :
+      row.status === "reconciliation-required" ? "unavailable" : null;
+    return JSON.parse(resumeEvidenceRevision(row)).every(function (value, index) {
+      var current = JSON.stringify(value);
+      return current === JSON.stringify(before[index]) || current === JSON.stringify(exact[index]) ||
+        (index === 1 && exact[index] === null && settledActivity !== null && value === settledActivity);
+    });
+  }
+  // True when the host list reported new resume evidence for this row after its
+  // last live read began. List revisions are compared with each other, because a
+  // detail read can add resume history to the row it was read for.
+  function resumeRowChangedSinceRead(card) {
+    return card.loadedListResumeRevision !== undefined &&
+      card.loadedListResumeRevision !== card.listResumeRevision;
   }
   function resumeStateForCard(state, card, options) {
     options = options || {};
@@ -6854,10 +6882,11 @@ function acpTaskInlineFactory() {
     }
     var revision = detailRevision(card.data);
     var preResumeRevision = resumeEvidenceRevision(card.data);
+    var listResumeRevision = card.listResumeRevision;
     var expectedStoredOnly = !taskAcpOn(state.taskId);
     if (!options.force && !awaitingUncertainFollowUpReceipt(card) && !needsCompactRead(card) &&
         card.detail && !card.detailStale && card.loadedRevision === revision &&
-        card.detailStoredOnly === expectedStoredOnly) {
+        !resumeRowChangedSinceRead(card) && card.detailStoredOnly === expectedStoredOnly) {
       renderMessages(state, card);
       refreshChildActions(state, card);
       return Promise.resolve();
@@ -6920,6 +6949,7 @@ function acpTaskInlineFactory() {
           card.resumeReadError = null;
           card.resumeReadBusy = false;
           card.loadedResumeRevision = resumeDetailRevision(card.data);
+          card.loadedListResumeRevision = listResumeRevision;
         }
         if (resumeUnconfirmedAtStart && !result.storedOnly) {
           var stillInFlightResume = !!(result.child && (result.child.resumeInFlight === true ||
@@ -6988,8 +7018,15 @@ function acpTaskInlineFactory() {
       card.renderSignature = null;
       renderPage(state, undefined, undefined, { quiet: true });
       var again = card.readAgain;
-      if (!again && !request.exact && revision !== detailRevision(card.data))
+      if (!again && !request.exact && (revision !== detailRevision(card.data) ||
+          !state.resumeChecking && listResumeRevision !== card.listResumeRevision))
         again = { ...request, automatic: true };
+      // ACP was switched while this read was in flight, so its result was
+      // dropped. The list may have loaded meanwhile without starting another
+      // read, so ask again under the current ACP state.
+      if (request.acpEpoch !== state.acpEpoch && (!again || !permitsRead(again)))
+        again = { automatic: true, exact: false, failureEpoch: state.snapshotFailureEpoch,
+          acpEpoch: state.acpEpoch, storedOnly: !taskAcpOn(state.taskId) };
       card.readAgain = null;
       if (again && permitsRead(again) &&
           ((card.element.isConnected && card.element.open) || (again.exact && state.resumeCandidateIds.has(childId))))
@@ -7022,6 +7059,9 @@ function acpTaskInlineFactory() {
       historyRestart: false, historyGeneration: 0, timingPending: false,
       page: 0, earlierCount: 0, loadedAll: false, reading: false,
       sending: false, cancelling: false, resuming: false, closingFailedTurn: false };
+    // A filter or reveal can show a card between lists. Start from its listed row,
+    // so the next list can still show that the resume evidence changed.
+    card.listResumeRevision = resumeEvidenceRevision(item);
     card.element = node("details");
     card.element.open = state.activityCardDefaultOpen === true;
     // The body of a card is built once the reader opens it. A card that was
@@ -8584,6 +8624,8 @@ function acpTaskInlineFactory() {
           var ordinal = modelCount > 1 ? " (" + modelPosition + " of " + modelCount + ")" : "";
           var open = node("button", modelLabel);
           open.type = "button";
+          // A narrow row cuts the name short; the full one stays on hover.
+          open.title = modelLabel;
           open.setAttribute("data-acp-activity-mini-open", "");
           open.setAttribute("aria-label", "Open session in Workbench: " + modelLabel + ", " +
             (roleNames[role] || "Unspecified") + ordinal);
@@ -8593,6 +8635,7 @@ function acpTaskInlineFactory() {
           model.appendChild(open);
         } else {
           model.textContent = modelLabel;
+          model.title = modelLabel;
         }
         row.appendChild(model);
         // The effort cell always exists, so the status keeps its column
@@ -8608,6 +8651,15 @@ function acpTaskInlineFactory() {
         // there when the session reported one.
         var tps = collapsedSessionTpsNode(entry.item, false);
         if (tps) row.appendChild(tps);
+        else {
+          // No measurement: a dash holds the column and no rate is invented.
+          var noSpeed = node("span", "\u2014");
+          noSpeed.setAttribute("data-acp-activity-mini-no-speed", "");
+          noSpeed.setAttribute("role", "img");
+          noSpeed.setAttribute("aria-label", "Speed not reported");
+          noSpeed.title = "Speed not reported";
+          row.appendChild(noSpeed);
+        }
         var chip = node("span", miniStatusLabel(entry.bucket));
         chip.setAttribute("data-acp-activity-mini-status", "");
         chip.setAttribute("data-tone", entry.bucket.tone);
@@ -9826,12 +9878,12 @@ function acpTaskInlineFactory() {
           }
           previousUnchecked.delete(childId);
           var postListRev = resumeEvidenceRevision(currentCard.data);
-          var detailRev = resumeEvidenceRevision(completed.detail);
           var revConsistent = postListRev === completed.revision ||
             postListRev === completed.postDetailRevision ||
-            postListRev === detailRev;
+            resumeRowExplainedByDetail(currentCard.data, completed.revision, completed.detail);
           if (revConsistent) {
             currentCard.loadedResumeRevision = postListRev;
+            currentCard.loadedListResumeRevision = currentCard.listResumeRevision;
             currentCard.loadedRevision = detailRevision(currentCard.data);
           }
           refreshChildActions(state, currentCard);
@@ -10425,7 +10477,10 @@ function acpTaskInlineFactory() {
       }
       placements.get(parent).push(card.element);
       visibleCards.push(card);
+      // Only a new host list passes refreshOpenCards, so this is the row as listed.
+      if (refreshOpenCards) card.listResumeRevision = resumeEvidenceRevision(item);
       if (card.element.open && (wasHidden || refreshOpenCards && (forceDetails || awaitingUncertainFollowUpReceipt(card) || needsCompactRead(card) || card.resumeUnconfirmed === true || card.loadedRevision !== detailRevision(item) ||
+          !state.resumeChecking && !card.resuming && resumeRowChangedSinceRead(card) ||
           card.detailStoredOnly !== !taskAcpOn(state.taskId))))
         cardsToRead.push(card);
     }
@@ -11715,6 +11770,9 @@ function acpTaskInlineFactory() {
           // The ACP epoch changed, so the walks this card started describe a
           // generation that no longer exists.
           invalidateCardWalks(card);
+          // The saved copy stays on screen until the live list confirms the session.
+          if (enabled && card.detailStoredOnly === true && !card.reading)
+            card.readStatus.textContent = "Saved conversation · live status not verified yet";
           if (card.element.open) {
             card.detailStale = true; card.loadedRevision = null;
             if (!enabled || liveActivitySnapshot(state)) readChild(state, card, { preservePage: true, force: true, automatic: enabled });
@@ -12610,11 +12668,13 @@ function acpTaskInlineFactory() {
       // One column under 19rem, two from 19rem, three from 29rem and four
       // from 38rem of usable width.
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role]>[data-acp-sessions-by-role-body]{container:acp-sessions/inline-size;min-width:0;padding:var(--acp-gutter)}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat(var(--acp-sessions-columns),minmax(0,1fr));align-items:stretch;gap:var(--acp-item-gap);min-width:0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat(var(--acp-sessions-columns),minmax(0,22rem));align-items:stretch;gap:var(--acp-item-gap);min-width:0}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini],[data-acp-activity-mini-groups],[data-acp-activity-mini-failed]){display:contents}" +
-      "@container acp-sessions (min-width:19rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:2}}" +
-      "@container acp-sessions (min-width:29rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:3}}" +
-      "@container acp-sessions (min-width:38rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:4}}" +
+      // Cards wrap before rows do: a column is added only when every card can
+      // keep about 18rem, and no track grows past 22rem.
+      "@container acp-sessions (min-width:37rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:2}}" +
+      "@container acp-sessions (min-width:56rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:3}}" +
+      "@container acp-sessions (min-width:75rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:4}}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-empty]{grid-column:1/-1}" +
       // Each card is a native disclosure, open by default. An open card fills
       // its row; a collapsed one shrinks to its header.
@@ -12626,13 +12686,26 @@ function acpTaskInlineFactory() {
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [open]>summary[data-acp-activity-mini-head]::before{content:'▾'}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [open]>summary[data-acp-activity-mini-head]{margin-bottom:4px}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] summary[data-acp-activity-mini-head]:focus-visible{outline:2px solid Highlight;outline-offset:2px;border-radius:4px}" +
-      // Rows wrap inside a narrow card: the model takes the line it needs and
-      // the effort, live rate and status badges follow it, never past the edge.
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-items]{display:grid;grid-template-columns:minmax(0,1fr);gap:2px}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;min-width:0;padding:2px 0}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>[data-acp-activity-mini-model]{flex:1 1 7rem;min-width:0}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>:is([data-acp-activity-mini-effort],[data-acp-session-tps],[data-acp-activity-mini-status]){flex:0 0 auto;max-width:100%}" +
+      // One session, one line, at every width. A role's rows share the list's
+      // four columns, so each value lines up down the card. The model is the
+      // only column that gives way, cut with an ellipsis down to a clickable
+      // width; a list too narrow even then scrolls. The last column takes the
+      // spare width, which keeps the dotted dividers full length.
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-items]{display:grid;grid-template-columns:minmax(2rem,max-content) max-content max-content minmax(max-content,1fr);gap:2px 10px;overflow-x:auto;scrollbar-width:thin}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;column-gap:10px;min-width:0;padding:2px 0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>[data-acp-activity-mini-model]{min-width:0;white-space:nowrap}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>[data-acp-activity-mini-model]:not(:has(>button)),[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row] [data-acp-activity-mini-open]{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>:is([data-acp-activity-mini-effort],[data-acp-session-tps],[data-acp-activity-mini-status]){justify-self:start}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>[data-acp-activity-mini-no-speed]{grid-column:3;justify-self:start;font-size:.68rem;color:color-mix(in srgb,CanvasText 55%,Canvas)}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>:is([data-acp-activity-mini-effort],[data-acp-activity-mini-status]){padding-inline:5px}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-effort]:empty{display:none}" +
+      // The ring is drawn inside the name, so the scrolling row cannot clip it.
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row] [data-acp-activity-mini-open]:focus-visible{outline-offset:-2px}" +
+      // A very narrow surface tightens the row. The text never goes under 12px.
+      "@container acp-sessions (max-width:17rem){" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-items],[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]{column-gap:7px}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>:is([data-acp-activity-mini-model],[data-acp-activity-mini-effort],[data-acp-session-tps],[data-acp-activity-mini-no-speed],[data-acp-activity-mini-status]){font-size:max(12px,.6rem)}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>:is([data-acp-activity-mini-effort],[data-acp-activity-mini-status]){padding-inline:3px}}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-open-error]{margin:var(--acp-gutter) var(--acp-gutter) 0;padding:8px var(--acp-card-pad-x);border:1px solid color-mix(in srgb,#fb7185 55%,transparent);border-radius:var(--acp-card-radius);background:color-mix(in srgb,#fb7185 8%,transparent);font-size:12px;line-height:1.4}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-open-error][hidden]{display:none}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-open-notice]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:var(--acp-gutter) var(--acp-gutter) 0;padding:8px var(--acp-card-pad-x);border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:var(--acp-card-radius);font-size:12px;line-height:1.4}" +

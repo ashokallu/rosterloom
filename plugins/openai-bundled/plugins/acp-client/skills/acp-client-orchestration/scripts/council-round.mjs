@@ -5,11 +5,12 @@
 import * as adapters from "./council-adapters.mjs";
 import * as obligations from "./council-obligations.mjs";
 import * as judgment from "./council-judgment.mjs";
-import { routeContinuity, continuitySnapshotUsable } from "./council-continuity.mjs";
+import { routeContinuity, continuitySnapshotUsable, everyAssignmentWrites,
+  assignmentWrites } from "./council-continuity.mjs";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { loadCouncilDirectory, parseCouncilConfig, parseCouncilRolePolicy, CONFIG_VERSION, ROLES, ROLE_NAMES } from "./council-config.mjs";
+import { loadCouncilDirectory, parseCouncilConfig, parseCouncilRolePolicy, CONFIG_VERSION, ROLE_NAMES } from "./council-config.mjs";
 
 import { classifyEffectiveCouncil, demandWaves as computeDemandWaves, scheduleDemandWaves,
   seatConcurrencyKey } from "./council-demand.mjs";
@@ -126,7 +127,7 @@ function seatUnavailable(seat, role, grant, context) {
   }
   const failed = context.seatFailures?.find((row) => row.role === role && sameSeat(row.seat, seat));
   if (failed) return `observed session/route failure: ${failed.reason}`;
-  if (ROLES[role].access !== "write") return null;
+  if (!everyAssignmentWrites(context, role)) return null;
   return ["isolated-worktree", "current-branch"].includes(entry.targetMode)
     ? null : "write access was not selected for this agent";
 }
@@ -377,15 +378,15 @@ function assignmentGraph(input) {
   const byId=new Map(rows.map(r=>[r.id,r])),visiting=new Set(),visited=new Set();
   const depends=(a,b,seen=new Set())=>!seen.has(a.id)&&(seen.add(a.id),a.dependsOn?.some(id=>id===b.id || (byId.has(id)&&depends(byId.get(id),b,seen))));
   for(let i=0;i<rows.length;i++)for(const other of rows.slice(i+1)){
-    const row=rows[i],writer=a=>["planner","architect","workhorse"].includes(a.role)||(Array.isArray(a.effects)&&a.effects.includes("write"));
+    const row=rows[i],writer=a=>Array.isArray(a.effects)&&a.effects.includes("write");
     if(writer(row)&&writer(other)&&row.scope?.some(a=>other.scope?.some(b=>a===b||a.startsWith(b+"/")||b.startsWith(a+"/")))&&
       !depends(row,other)&&!depends(other,row)&&input.comparison!==true)errors.push("overlapping writers must be sequenced or explicitly isolated comparison alternatives");
   }
   function visit(id){if(visiting.has(id)){errors.push("assignment dependency cycle");return;}if(visited.has(id))return;
     visiting.add(id);for(const dep of byId.get(id)?.dependsOn??[]){if(!byId.has(dep)&&!external.has(dep))errors.push("unknown dependency");else if(byId.has(dep))visit(dep);}visiting.delete(id);visited.add(id);}
   for(const row of rows){visit(row.id);for(const target of row.reviews??[])if((!byId.has(target)&&!external.has(target))||target===row.id||!row.dependsOn?.includes(target))errors.push("review target must be another declared dependency");
-    if(["critic","code-reviewer"].includes(row.role)&&!row.reviews?.length)errors.push("judges need explicit coverage");
-    if(["critic","code-reviewer"].includes(row.role)&&row.effects?.includes("write")&&!rows.some(other=>other.id!==row.id&&["critic","code-reviewer"].includes(other.role)&&other.reviews?.includes(row.id)))
+    if(["critic","code-reviewer"].includes(row.role)&&!row.reviews?.length&&!row.effects?.includes("write"))errors.push("judges need explicit coverage");
+    if(row.reviews?.length&&row.effects?.includes("write")&&!rows.some(other=>other.id!==row.id&&["critic","code-reviewer"].includes(other.role)&&other.reviews?.includes(row.id)))
       errors.push("a reviewer-authored fix needs a separate independent judge");
     if(!["critic","code-reviewer"].includes(row.role)&&row.reviews?.length)errors.push("producer cannot claim independent judgement");}
   if(input.architectureRequired && !(counts.architect>0))errors.push("required architecture has no assignment");
@@ -437,7 +438,7 @@ function checkDemandRound(config,input) {
   for(const assignment of plan.assignments){
     const r=byId.get(assignment.id);if(!r){pending.push(assignment);continue;}
     const main=plan.council.state==="empty"||plan.coverage[assignment.role]?.main===true;
-    const isJudge=["critic","code-reviewer"].includes(assignment.role);
+    const isJudge=assignment.reviews?.length > 0;
     if(!text(r.childId)||!text(r.lineageId)||!text(r.promptMessageId)||r.complete!==true||!validArtifact(r.artifact))errors.push(`${assignment.id}: complete attributed artifact identity required`);
     if(!main&&!sameSeat(r.seat,assignment.seat))errors.push(`${assignment.id}: result tuple differs from selected owner`);
     if(main&&r.childId!=="parent:codex")errors.push("empty council result must identify Main");
@@ -459,7 +460,7 @@ function checkDemandRound(config,input) {
       if(!tokens.includes(r.verdict)||!text(r.coverage)||!text(r.limits))errors.push(`${assignment.id}: proper verdict and coverage required`);
       if(judgeLineages.has(r.lineageId))errors.push("independent judges cannot share a producer or judge lineage");
       judgeLineages.add(r.lineageId);
-      if(plan.assignments.some(a=>!["critic","code-reviewer"].includes(a.role)&&(byId.get(a.id)?.lineageId===r.lineageId||byId.get(a.id)?.childId===r.childId)))errors.push("producer family cannot supply an independent judge");
+      if(plan.assignments.some(a=>!a.reviews?.length&&(byId.get(a.id)?.lineageId===r.lineageId||byId.get(a.id)?.childId===r.childId)))errors.push("producer family cannot supply an independent judge");
       for(const target of assignment.reviews){const producer=byId.get(target)??external.get(target);if(producer&&((producer.childId??producer.producerChildId)===r.childId||(producer.lineageId??producer.producerLineageId)===r.lineageId))errors.push(`${assignment.id}: producer lineage cannot judge itself`);}
       if(tokens.includes(r.verdict) && r.verdict!==(assignment.role==="critic"?"accept":"approve"))
         negativeVerdicts.push({ assignment, verdict: r.verdict });
@@ -565,6 +566,11 @@ export function planDemandRound(config, input) {
   if(input.requiredChecks!==undefined && (!Array.isArray(input.requiredChecks)||input.requiredChecks.some(c=>!text(c))))return failure("requiredChecks must name binding safety/domain checks");
   const resolved = resolveCouncil(config, input.grant, input);
   if (!resolved.ok) return resolved;
+  // A seat has exactly one grant entry, so write access is one fact per seat.
+  const seatWrites = seat => input.grant.agents.some(entry => entry.kind === seat.agent &&
+    entry.modelId === seat.model && entry.effortId === seat["reasoning-effort"] &&
+    ["isolated-worktree", "current-branch"].includes(entry.targetMode));
+  const writesFor = role => graph.assignments.some(row => row.role === role && assignmentWrites(input, row));
   const effectiveConfig = { ...config, roles: Object.fromEntries(ROLE_NAMES.map(role => [role,
     { ...config.roles[role], seats: resolved.roles[role].selection.map(row => row.seat) }])) };
   const council = classifyDemandCouncil(effectiveConfig, resolved);
@@ -621,6 +627,10 @@ export function planDemandRound(config, input) {
       ["critic","code-reviewer"].includes(role)||input.comparison===true);
     coverage[role] = { ...wave, code: wave.ok ? null
       : wave.eligible === 0 ? NO_ELIGIBLE_SEAT : INSUFFICIENT_ELIGIBLE_COVERAGE };
+    if (wave.ok && writesFor(role) && !eligibleSeats(resolved, role).slice(0, block.width).some(seatWrites)) {
+      coverage[role] = { ...coverage[role], ok: false, held: true, code: INSUFFICIENT_ELIGIBLE_COVERAGE,
+        reason: "no eligible seat has write access for a write assignment" };
+    }
     if (!coverage[role].ok) {
       return { ...failure(`${role}: ${coverage[role].code}: ${coverage[role].reason}`),
         council, coverage, roleIntent, held: true };
@@ -640,38 +650,43 @@ export function planDemandRound(config, input) {
     used[a.role].add(key);owners.set(a.id,receipt.seat??null);
   }
   const assignments=[];
-  for(const row of graph.assignments){used[row.role]??=new Set();
-    const isMain=coverage[row.role]?.main===true;
-    const seat=isMain?null:owners.has(row.id)?owners.get(row.id):eligibleSeats(resolved,row.role).slice(0,resolved.roles[row.role].width).find(s=>!used[row.role].has(seatKey(s)))??((["critic","code-reviewer"].includes(row.role)||input.comparison===true)?null:eligibleSeats(resolved,row.role)[0]??null);
-    used[row.role].add(seatKey(seat));
-    const choice=isMain?null:resolved.roles[row.role]?.sessionChoices?.find(c=>sameSeat(c.seat,seat));
+  // Writes choose first so a read assignment cannot take the only writable seat.
+  const seats=new Map();
+  for(const row of [...graph.assignments].sort((x,y)=>Number(assignmentWrites(input,y))-Number(assignmentWrites(input,x)))){used[row.role]??=new Set();
+    if(coverage[row.role]?.main===true){seats.set(row.id,null);used[row.role].add(seatKey(null));continue;}
+    const writes=assignmentWrites(input,row),single=["critic","code-reviewer"].includes(row.role)||input.comparison===true;
+    let seat=owners.get(row.id);
+    if(!owners.has(row.id)){
+      const pool=eligibleSeats(resolved,row.role),window=pool.slice(0,resolved.roles[row.role].width),mixed=writesFor(row.role);
+      const suitable=!mixed?window:writes?window.filter(seatWrites):[...window.filter(s=>!seatWrites(s)),...window.filter(seatWrites)];
+      seat=suitable.find(s=>!used[row.role].has(seatKey(s)))??(single?null:(mixed?suitable[0]:pool[0])??null);
+      if(seat===null&&writes)return {...failure(`${row.role}: ${INSUFFICIENT_ELIGIBLE_COVERAGE}: no seat with write access remains for ${row.id}`),council,coverage,roleIntent,held:true};
+    }
+    seats.set(row.id,seat);used[row.role].add(seatKey(seat));
+  }
+  for(const row of graph.assignments){
+    const isMain=coverage[row.role]?.main===true,seat=seats.get(row.id);
+    let choice=isMain?null:resolved.roles[row.role]?.sessionChoices?.find(c=>sameSeat(c.seat,seat));
+    // A retained read-only session cannot take write work; start a writable one.
+    if(choice?.childId&&assignmentWrites(input,row)&&input.continuity?.sessions?.find(s=>s.childId===choice.childId)?.targetMode==="read-only")choice=null;
     assignments.push({...row,seat,childId:isMain?"parent:codex":choice?.childId??null,action:isMain?"main":choice?.action??"create",contextRefreshRequired:choice?.contextRefreshRequired??false});
   }
-  for(const row of assignments.filter(item=>["critic","code-reviewer"].includes(item.role)&&item.effects?.includes("write"))){
-    if(coverage[row.role]?.main)continue;
-    const granted=input.grant.agents.find(entry=>entry.kind===row.seat?.agent&&entry.modelId===row.seat?.model&&entry.effortId===row.seat?.["reasoning-effort"]);
-    if(!["isolated-worktree","current-branch"].includes(granted?.targetMode))
-      return failure("reviewer-authored fixes require a writable target in the current grant");
-  }
-  // Investigator scopes were previously read-only. A selected writable target
-  // makes that Investigator a potential writer for the overlap contract too.
-  // Preserve parallel reads when its selected target remains read-only.
+  // Treat a writable assignment as a potential writer whatever its role.
+  // Explicit reads can safely overlap. Legacy rows use the selected target.
+  const writer = row => {
+    if (Array.isArray(row.effects)) return row.effects.includes("write");
+    if (coverage[row.role]?.main) return true;
+    const entry = input.grant.agents.find(g => g.kind === row.seat?.agent &&
+      g.modelId === row.seat?.model && g.effortId === row.seat?.["reasoning-effort"]);
+    return ["isolated-worktree", "current-branch"].includes(entry?.targetMode);
+  };
   const byAssignment = new Map(assignments.map(row => [row.id, row]));
   const dependsOn = (row, other, seen = new Set()) => !seen.has(row.id) &&
     (seen.add(row.id), row.dependsOn.some(id => id === other.id ||
       (byAssignment.has(id) && dependsOn(byAssignment.get(id), other, seen))));
-  const writableInvestigator = row => {
-    if (row.role !== "investigator") return false;
-    if (coverage.investigator?.main) return true;
-    const granted = input.grant.agents.find(entry => entry.kind === row.seat?.agent &&
-      entry.modelId === row.seat?.model && entry.effortId === row.seat?.["reasoning-effort"]);
-    return ["isolated-worktree", "current-branch"].includes(granted?.targetMode);
-  };
-  const writer = row => ["planner", "architect", "workhorse"].includes(row.role) || writableInvestigator(row) ||
-    Array.isArray(row.effects) && row.effects.includes("write");
   for (let i = 0; i < assignments.length; i++) for (const other of assignments.slice(i + 1)) {
     const row = assignments[i];
-    if ((writableInvestigator(row) || writableInvestigator(other)) && writer(row) && writer(other) &&
+    if (writer(row) && writer(other) &&
         row.scope.some(a => other.scope.some(b => a === b || a.startsWith(b + "/") || b.startsWith(a + "/"))) &&
         !dependsOn(row, other) && !dependsOn(other, row) && input.comparison !== true)
       return failure("overlapping writers must be sequenced or explicitly isolated comparison alternatives");

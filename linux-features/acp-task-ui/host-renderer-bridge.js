@@ -2143,6 +2143,8 @@ if(!json||typeof json!=="object"||Array.isArray(json))return invalid();
 if(json.conversationId!==conversationId||typeof json.enabled!=="boolean"||typeof json.allowAll!=="boolean"||
 (json.includeUnstarted!==undefined&&typeof json.includeUnstarted!=="boolean")||
 typeof json.revision!=="string"||!/^[0-9a-f-]{36}$/.test(json.revision))return invalid();
+// The host repeats one agent, model and effort across access modes and targets.
+function rowKey(row){return JSON.stringify([row.kind,row.modelId,row.effortId,row.accessMode,row.targetMode]);}
 function parseChoices(list){
 if(!Array.isArray(list))return null;
 var out=[],seen=new Set();
@@ -2158,7 +2160,7 @@ typeof choice.toolNetworkDisabled!=="boolean"||
 typeof choice.deepSeekTeamwork!=="boolean"||
 !Number.isSafeInteger(choice.liveSessionCount)||choice.liveSessionCount<0||
 typeof choice.selected!=="boolean")return null;
-var id=JSON.stringify([choice.kind,choice.modelId,choice.effortId]);
+var id=rowKey(choice);
 if(seen.has(id))return null;
 seen.add(id);
 out.push({kind:choice.kind,modelId:choice.modelId,effortId:choice.effortId,
@@ -2174,12 +2176,12 @@ var includeUnstarted=json.includeUnstarted===true;
 var availableByKey=new Map(),expectedCount=0;
 for(var j=0;j<availableChoices.length;j++){
 var row=availableChoices[j];
-availableByKey.set(JSON.stringify([row.kind,row.modelId,row.effortId]),row);
+availableByKey.set(rowKey(row),row);
 if(includeUnstarted||row.liveSessionCount>0)expectedCount++;
 }
 if(choices.length!==expectedCount)return invalid();
 for(var k=0;k<choices.length;k++){
-var item=choices[k],match=availableByKey.get(JSON.stringify([item.kind,item.modelId,item.effortId]));
+var item=choices[k],match=availableByKey.get(rowKey(item));
 if(!match||(!includeUnstarted&&item.liveSessionCount===0)||
 item.targetMode!==match.targetMode||item.accessMode!==match.accessMode||
 item.toolNetworkDisabled!==match.toolNetworkDisabled||item.deepSeekTeamwork!==match.deepSeekTeamwork||

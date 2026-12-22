@@ -14,12 +14,13 @@ const config = { kind: "test-agent", modelId: "test-model", effortId: "low",
 const fixtureRoot = mkdtempSync(path.join(tmpdir(), "acp-grant-race-"));
 test.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
 
-function fixture({ readinessCheck, inventoryAdapterDeadlineMs, diagnostics } = {}) {
+function fixture({ readinessCheck, inventoryAdapterDeadlineMs, diagnostics, refreshTrustedHostRouteForModel } = {}) {
   let resolvedTargets = 0;
   let providerStarts = 0;
   let readinessChecks = 0;
   const rootDir = mkdtempSync(path.join(fixtureRoot, "case-"));
   const service = createAcpChildTaskHost({ rootDir, inventoryAdapterDeadlineMs, diagnostics,
+    refreshTrustedHostRouteForModel,
     storeFactory: () => Object.fromEntries([
       "appendMessage", "setBinding", "setStatus", "setProgress", "read", "list",
     ].map((name) => [name, async () => ({})]).concat([
@@ -316,7 +317,7 @@ test("a claimed pre-plan grant read returns only this turn's exact council selec
   const granted = await service.codexGrant(source);
   assert.equal(granted.ok, true);
   assert.deepEqual(granted.json.agents, [{ kind: "test-agent", modelId: "test-model",
-    effortId: "low", catalogRevision: config.catalogRevision,
+    effortId: "low", allowedReasoningEfforts: ["low"], catalogRevision: config.catalogRevision,
     runtimeRevision: config.runtimeRevision, targetMode: "read-only", accessMode: "ordinary", recommendedWaitSeconds: 600 }]);
   const missingTurn = await service.codexGrant({ ...source, sourceTurnId: "other-turn" });
   assert.equal(missingTurn.code, "council_not_recorded");
@@ -535,7 +536,7 @@ test("an in-flight Codex call exits promptly when the host drains", async () => 
 // and commit each re-read five adapters one at a time, and the native thread
 // creation in between pushed the total past the budget measured from prepare
 // entry.
-function slowFixture({ ttlMs, delayMs, kinds = ["slow-agent"] }) {
+function slowFixture({ ttlMs, delayMs, readiness, kinds = ["slow-agent"] }) {
   let ready = true;
   const service = createAcpChildTaskHost({ rootDir: "/unused-grant-clock-state", grantIntentTtlMs: ttlMs,
     storeFactory: () => Object.fromEntries([
@@ -545,7 +546,7 @@ function slowFixture({ ttlMs, delayMs, kinds = ["slow-agent"] }) {
     service.registerAgentAdapter({ kind, label: `Slow ${kind}`,
       readOnlyRole: { admittedBy: "provider-free test", roleId: "test-readonly", evidence: "mock" },
       readinessCheck: async () => {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        await (readiness ? readiness() : new Promise((resolve) => setTimeout(resolve, delayMs)));
         return { eligible: ready, status: ready ? "ready" : "not-ready",
           expectedVersion: "1", installedVersion: "1", expectedCliVersion: "1", installedCliVersion: "1",
           runtimeIdentityVerified: true, confinementVerified: true,
@@ -593,17 +594,27 @@ test("another thread's submission cannot prune a selection still being prepared"
 });
 
 test("a newer same-thread submission still supersedes slow preparation", async () => {
-  const { service, configs, kinds } = slowFixture({ ttlMs: 100, delayMs: 300 });
+  // The test decides when the slow preparation finishes. Racing two timers let a
+  // late one deliver the newer selection after, or just before, the old result.
+  let entered, release;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const held = new Promise((resolve) => { release = resolve; });
+  const { service, configs, kinds } = slowFixture({ ttlMs: 100, readiness: () => { entered(); return held; } });
   const preparing = service.prepareGrant({ conversationId: "thread-superseded", agentKinds: kinds, agentConfigs: configs });
-  await new Promise((resolve) => setTimeout(resolve, 160));
+  await started;
   const newer = await service.prepareGrant({ conversationId: "thread-superseded", agentKinds: [], agentConfigs: [] });
   assert.equal(newer.ok, true);
+  // Outlive the newer intent's 100 ms deadline while the old one is still pending.
+  // A late timer only lengthens this wait, so it cannot change the outcome.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  release();
   const prepared = await preparing;
   assert.equal(prepared.ok, false);
-  assert.match(prepared.error, /superseded/);
-  assert.equal((await service.grantCommit({ conversationId: "thread-superseded", threadId: "thread-superseded",
-    turnId: "turn-newer", intentId: newer.json.intentId, agentKinds: [], agentConfigs: [] })).ok, false,
-  "the newer returned selection still has its own renderer deadline");
+  assert.match(prepared.error, /superseded by a later submission/);
+  const late = await service.grantCommit({ conversationId: "thread-superseded", threadId: "thread-superseded",
+    turnId: "turn-newer", intentId: newer.json.intentId, agentKinds: [], agentConfigs: [] });
+  assert.equal(late.ok, false, "the newer returned selection still has its own renderer deadline");
+  assert.match(late.error, /unexpired pre-submit ACP selection/);
 });
 
 test("stalled preparation still expires at its separate host deadline", async () => {
@@ -866,4 +877,172 @@ test("grant diagnostics expose in-flight readiness without private request data"
     !Object.hasOwn(event, "intentId") && !Object.hasOwn(event, "message")));
   assert.ok(stages.some(event => event.stage === "readiness" && event.state === "settled" &&
     Number.isSafeInteger(event.durationMs)));
+});
+
+test("grant preparation skips repeat model discovery when post-discovery readiness only drifted catalog revision", async () => {
+  const events = [];
+  let fresh = false;
+  let discoveries = 0;
+  const driftedOptions = [...modelOptions, { id: "extra-model", label: "Extra",
+    effortOptions: [{ id: "low", label: "Low" }] }];
+  const { service } = fixture({ diagnostics: event => events.push(event) });
+  service.registerAgentAdapter({ kind: "drift-agent", label: "Drift agent",
+    readOnlyRole: { admittedBy: "provider-free test", roleId: "test-readonly", evidence: "mock" },
+    readinessCheck: async () => ({ eligible: fresh, status: fresh ? "ready" : "model-discovery-required",
+      reason: fresh ? null : "catalog expired", expectedVersion: "1", installedVersion: "1",
+      expectedCliVersion: "1", installedCliVersion: "1", runtimeIdentityVerified: true,
+      confinementVerified: true, runtimeRevision: config.runtimeRevision,
+      modelOptions: fresh ? driftedOptions : [], modelDiscovery: fresh
+        ? { source: "acp-session-config", observedAt: new Date().toISOString() } : null }),
+    discoverModelOptions: async () => { discoveries += 1; fresh = true; return { refreshed: true }; },
+    resolveTarget: async () => ({ target: "/workspace" }),
+    createSession: async () => { throw new Error("unexpected provider start"); },
+    sendMessage: async () => { throw new Error("unexpected provider send"); },
+    cancel: async () => ({ cancelled: false }), shutdown: async () => ({ confirmedEmpty: true }),
+  });
+  const selected = { conversationId: "drift-thread", agentKinds: ["drift-agent"],
+    agentConfigs: [{ ...config, kind: "drift-agent" }] };
+  const prepared = await service.prepareGrant(selected);
+  assert.equal(prepared.ok, true, prepared.error);
+  assert.equal(discoveries, 1);
+  assert.equal(events.some(event => event.stage === "model-discovery-selected-refresh"), false);
+  assert.notEqual(prepared.json.agentConfigs[0].catalogRevision, config.catalogRevision);
+  assert.equal(prepared.json.agentConfigs[0].runtimeRevision, config.runtimeRevision);
+});
+
+test("subsequent grant preparation with warm drifted catalog cache re-verifies readiness without running discovery", async () => {
+  const events = [];
+  let discoveries = 0;
+  let readinessCalls = 0;
+  let liveOffersExact = true;
+  const driftedOptions = [...modelOptions, { id: "extra-model", label: "Extra",
+    effortOptions: [{ id: "low", label: "Low" }] }];
+  const { service } = fixture({ diagnostics: event => events.push(event) });
+  service.registerAgentAdapter({ kind: "warm-drift-agent", label: "Warm drift agent",
+    readOnlyRole: { admittedBy: "provider-free test", roleId: "test-readonly", evidence: "mock" },
+    readinessCheck: async () => {
+      readinessCalls += 1;
+      return { eligible: true, status: "ready", reason: null,
+        expectedVersion: "1", installedVersion: "1",
+        expectedCliVersion: "1", installedCliVersion: "1",
+        runtimeIdentityVerified: true, confinementVerified: true,
+        runtimeRevision: config.runtimeRevision,
+        modelOptions: liveOffersExact ? driftedOptions : [{ id: "other-model", label: "Other",
+          effortOptions: [{ id: "low", label: "Low" }] }],
+        modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() } };
+    },
+    discoverModelOptions: async () => { discoveries += 1; return { refreshed: true }; },
+    resolveTarget: async () => ({ target: "/workspace" }),
+    createSession: async () => { throw new Error("unexpected provider start"); },
+    sendMessage: async () => { throw new Error("unexpected provider send"); },
+    cancel: async () => ({ cancelled: false }), shutdown: async () => ({ confirmedEmpty: true }),
+  });
+  const selected = { conversationId: "warm-drift-thread", agentKinds: ["warm-drift-agent"],
+    agentConfigs: [{ ...config, kind: "warm-drift-agent" }] };
+  // First Send populates grantReadinessCache with the drifted catalog.
+  const first = await service.prepareGrant(selected);
+  assert.equal(first.ok, true, first.error);
+  assert.equal(discoveries, 0);
+  // Second Send (steer) hits grantReadinessCache with stale config catalogRevision.
+  const beforeSecond = readinessCalls;
+  const second = await service.prepareGrant(selected);
+  assert.equal(second.ok, true, second.error);
+  assert.equal(discoveries, 0);
+  assert.ok(readinessCalls > beforeSecond);
+  assert.equal(events.some(event => event.stage === "model-discovery-selected-refresh"), false);
+  assert.ok(events.some(event => event.stage === "readiness-before-revision-adopt" && event.state === "settled"));
+  // Fail-closed: if the live readiness check drops the selected model, refuse without committing.
+  liveOffersExact = false;
+  const refused = await service.prepareGrant(selected);
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /does not offer the selected model and effort/);
+});
+
+test("runtime revision drift after discovery refreshes trusted-host route without repeating discovery", async () => {
+  const events = [];
+  let fresh = false;
+  let discoveries = 0;
+  let routeRefreshes = 0;
+  const newRuntime = "b".repeat(64);
+  const { service } = fixture({
+    diagnostics: event => events.push(event),
+    refreshTrustedHostRouteForModel: async () => { routeRefreshes += 1; return { ok: true }; },
+  });
+  service.registerAgentAdapter({ kind: "runtime-drift-agent", label: "Runtime drift agent",
+    readOnlyRole: { admittedBy: "provider-free test", roleId: "test-readonly", evidence: "mock" },
+    readinessCheck: async () => ({ eligible: fresh, status: fresh ? "ready" : "model-discovery-required",
+      reason: fresh ? null : "catalog expired", expectedVersion: "1", installedVersion: "1",
+      expectedCliVersion: "1", installedCliVersion: "1", runtimeIdentityVerified: true,
+      confinementVerified: true, runtimeRevision: fresh ? newRuntime : config.runtimeRevision,
+      modelOptions: fresh ? modelOptions : [], modelDiscovery: fresh
+        ? { source: "acp-session-config", observedAt: new Date().toISOString() } : null }),
+    discoverModelOptions: async () => { discoveries += 1; fresh = true; return { refreshed: true }; },
+    resolveTarget: async () => ({ target: "/workspace" }),
+    createSession: async () => { throw new Error("unexpected provider start"); },
+    sendMessage: async () => { throw new Error("unexpected provider send"); },
+    cancel: async () => ({ cancelled: false }), shutdown: async () => ({ confirmedEmpty: true }),
+  });
+  const selected = { conversationId: "runtime-drift-thread", agentKinds: ["runtime-drift-agent"],
+    agentConfigs: [{ ...config, kind: "runtime-drift-agent" }] };
+  const prepared = await service.prepareGrant(selected);
+  assert.equal(prepared.ok, true, prepared.error);
+  assert.equal(discoveries, 1);
+  assert.equal(routeRefreshes, 1);
+  assert.equal(events.some(event => event.stage === "model-discovery-selected-refresh"), false);
+  assert.equal(events.some(event => event.stage === "trusted-host-refresh" && event.state === "settled"), true);
+  assert.equal(prepared.json.agentConfigs[0].runtimeRevision, newRuntime);
+});
+
+test("a fresh grant check does not join a held ordinary readiness read", async () => {
+  let liveOffersExact = true;
+  let holdNext = false;
+  let releaseHeld = null;
+  let readinessCalls = 0;
+  let freshCalls = 0;
+  const drifted = [...modelOptions, { id: "extra-model", label: "Extra",
+    effortOptions: [{ id: "low", label: "Low" }] }];
+  const withdrawn = [{ id: "other-model", label: "Other", effortOptions: [{ id: "low", label: "Low" }] }];
+  const ready = options => ({ eligible: true, status: "ready", reason: null,
+    expectedVersion: "1", installedVersion: "1", expectedCliVersion: "1", installedCliVersion: "1",
+    runtimeIdentityVerified: true, confinementVerified: true, runtimeRevision: config.runtimeRevision,
+    modelOptions: options, modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() } });
+  const { service } = fixture();
+  service.registerAgentAdapter({ kind: "held-read-agent", label: "Held read agent",
+    readOnlyRole: { admittedBy: "provider-free test", roleId: "test-readonly", evidence: "mock" },
+    readinessCheck: context => {
+      readinessCalls += 1;
+      if (context?.fresh) freshCalls += 1;
+      if (holdNext) {
+        holdNext = false;
+        return new Promise(resolve => { releaseHeld = () => resolve(ready(drifted)); });
+      }
+      return Promise.resolve(ready(liveOffersExact ? drifted : withdrawn));
+    },
+    discoverModelOptions: async () => ({ refreshed: true }),
+    resolveTarget: async () => ({ target: "/workspace" }),
+    createSession: async () => { throw new Error("unexpected provider start"); },
+    sendMessage: async () => { throw new Error("unexpected provider send"); },
+    cancel: async () => ({ cancelled: false }), shutdown: async () => ({ confirmedEmpty: true }),
+  });
+  const selected = { conversationId: "held-read-thread", agentKinds: ["held-read-agent"],
+    agentConfigs: [{ ...config, kind: "held-read-agent" }] };
+  const warm = await service.prepareGrant(selected);
+  assert.equal(warm.ok, true, warm.error);
+
+  holdNext = true;
+  const inventory = service.eligibleAgents();
+  const deadline = Date.now() + 2_000;
+  while (!releaseHeld && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(releaseHeld, "the ordinary inventory read must be in flight");
+
+  liveOffersExact = false;
+  const beforeReads = readinessCalls;
+  const beforeFresh = freshCalls;
+  const refused = await service.prepareGrant(selected);
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /does not offer the selected model and effort/);
+  assert.equal(readinessCalls - beforeReads, 1);
+  assert.equal(freshCalls - beforeFresh, 1);
+  releaseHeld();
+  await inventory;
 });

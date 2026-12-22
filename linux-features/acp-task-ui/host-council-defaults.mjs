@@ -135,10 +135,13 @@ export function parseCouncilRolePolicy(text) {
       const max = Number.isSafeInteger(width) && width > 0 ? `${width} (the role width)` : "width";
       errors.push(`${name}: parallel-agents${current} must be an integer from 1 through ${max}`);
     }
-    if (Object.hasOwn(block, "auto-writes") && (name !== "workhorse" || typeof block["auto-writes"] !== "boolean"))
-      errors.push(`${name}: auto-writes must be a boolean on the workhorse role only`);
+    if (Object.hasOwn(block, "auto-writes") && typeof block["auto-writes"] !== "boolean")
+      errors.push(`${name}: auto-writes must be a boolean`);
     roles[name] = { quorum, width, "parallel-agents": parallel,
-      ...(name === "workhorse" ? { "auto-writes": block["auto-writes"] === true } : {}) };
+      // Every role may opt in. The key stays absent elsewhere unless set, so the
+      // policy revision that saved preferences bind to does not move.
+      ...(name === "workhorse" || block["auto-writes"] === true
+        ? { "auto-writes": block["auto-writes"] === true } : {}) };
   }
   return { ok: !errors.length, roles: errors.length ? {} : roles, errors };
 }
@@ -382,6 +385,7 @@ export function councilPreferencesPolicy(roles) {
     roles: Object.fromEntries(ROLE_NAMES.map(role => [role, {
       quorum: roles[role].quorum, width: roles[role].width,
       parallelAgents: roles[role]["parallel-agents"] ?? roles[role].width,
+      ...(roles[role]["auto-writes"] === true ? { autoWrites: true } : {}),
     }])),
   };
 }
@@ -562,8 +566,6 @@ export function validateActiveRoleSelection(preferences, roles, selectedConfigs)
     if (!Array.isArray(members) || members.some(member => !isObject(member) ||
         !['kind', 'modelId', 'effortId'].every(key => typeof member[key] === 'string' && member[key].length > 0)))
       throw new TypeError(`${role}: invalid member selection`);
-    const isWritable = (cfg) => ["isolated-worktree", "current-branch"].includes(cfg?.targetMode) ||
-      cfg?.assignedWorkspace?.access === "read-write";
     const selectedConfigsForRole = [];
     for (const member of members) {
       const choices = (configsByKey.get(JSON.stringify([member.kind, member.modelId, member.effortId])) ?? [])
@@ -576,23 +578,6 @@ export function validateActiveRoleSelection(preferences, roles, selectedConfigs)
     const selected = selectedConfigsForRole.length > 0;
     if (enabled && !selected) blockers.push({ code: 'council_role_model_required', role,
       message: `${role}: this role is enabled but no model is selected for it; select a model or turn the role off` });
-    // A Workhorse must have write access. Honor valid isolated-worktree and supported
-    // current-checkout write modes; read-only is preserved for other roles. Never
-    // grant or change permissions automatically. A mixed selection with any
-    // read-only Workhorse is itself flagged, even when quorum is met.
-    if (enabled && role === "workhorse" && selected) {
-      const writable = selectedConfigsForRole.filter(isWritable);
-      const nonWritable = selectedConfigsForRole.filter((cfg) => !isWritable(cfg));
-      const required = Math.max(1, Number.isSafeInteger(roles?.[role]?.quorum) ? roles[role].quorum : 1);
-      if (writable.length < required || nonWritable.length > 0) {
-        const tuples = selectedConfigsForRole.map(cfg => `${cfg.kind} / ${cfg.modelId} / ${cfg.effortId} (effective: ${cfg?.targetMode ?? cfg?.assignedWorkspace?.access ?? "read-only"})`).join("; ");
-        const detail = nonWritable.length > 0
-          ? `mixed write access with ${nonWritable.length} read-only tuple(s) among ${selectedConfigsForRole.length} selected; all selected Workhorse tuples must be writable`
-          : `only ${writable.length} writable of ${selectedConfigsForRole.length} selected; requires ${required}`;
-        blockers.push({ code: 'workhorse_write_access_required', role,
-          message: `workhorse: the selected Workhorse tuple(s) ${tuples} have ${detail}, but Workhorse requires an isolated-worktree or supported current-branch write target for every selected tuple. Re-select each tuple with targetMode 'isolated-worktree' or 'current-branch' (or a writable assigned folder), or disable the Workhorse role for this turn. No permissions were changed automatically.` });
-      }
-    }
   }
   return { ok: blockers.length === 0, blockers };
 }
@@ -691,19 +676,8 @@ const favouriteText = (value, max, empty = false) => typeof value === "string" &
   (empty || value.length > 0) && value.length <= max && !/[\0\r\n]/.test(value);
 const favouriteRevision = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-function portableFavouriteEfforts(value, access) {
-  if (!access || !value.allowedReasoningEfforts?.length || typeof value.effortAccess !== "string" ||
-      value.effortAccess.length > 384) return {};
-  let scope;
-  try { scope = JSON.parse(value.effortAccess); } catch { return {}; }
-  if (!Array.isArray(scope) || scope.length !== 5 || scope[1] !== access.target ||
-      scope[2] !== null || scope[3] !== null || scope[4] !== false) return {};
-  const routeId = scope[0];
-  if (access.mode === "sandboxed" ? routeId !== null
-      : typeof routeId !== "string" || !/^[-a-z0-9]{1,128}$/i.test(routeId)) return {};
-  return { allowedReasoningEfforts: value.allowedReasoningEfforts.slice(), effortAccess: JSON.stringify(scope) };
-}
-
+// A project favourite is shared with whoever opens the project, so it never
+// carries additional reasoning efforts; a malformed list is still refused.
 function projectFavouriteChoice(value, nested = false) {
   if (!value || !favouriteText(value.modelId, 256) || !favouriteText(value.effortId, 128, true) ||
       !favouriteRevision(value.catalogRevision) || !favouriteRevision(value.runtimeRevision) ||
@@ -718,7 +692,6 @@ function projectFavouriteChoice(value, nested = false) {
     ...(providerId ? { providerId } : {}), ...(fastMode === true ? { fastMode: true } : {}),
     // An explicit null is an unchecked choice; omitting it would read as sandboxed.
     ...(access ? { access } : value.access === null ? { access: null } : {}),
-    ...portableFavouriteEfforts(value, access),
     ...(alternatives?.length ? { alternatives: alternatives.map(choice => projectFavouriteChoice(choice, true)) } : {}) };
 }
 
@@ -831,5 +804,5 @@ export async function loadProjectCouncilDefaults({ projectRoot } = {}) {
     roles = { ...roles, ...local.roles };
   }
   return Object.freeze({ projectRoot: root, defaults: Object.freeze(collectDefaults(roles)),
-    roles, turnPolicy: councilPreferencesPolicy(roles), workflowVersion:3, declaration:classifyDeclaredCouncil({ok:true,roles}), autoWorkhorseWrites: roles.workhorse["auto-writes"] === true, roleCount: ROLE_NAMES.length });
+    roles, turnPolicy: councilPreferencesPolicy(roles), workflowVersion:3, declaration:classifyDeclaredCouncil({ok:true,roles}), autoWorkhorseWrites: ROLE_NAMES.some(name => roles[name]?.["auto-writes"] === true), roleCount: ROLE_NAMES.length });
 }

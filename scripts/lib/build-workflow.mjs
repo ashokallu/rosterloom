@@ -85,11 +85,42 @@ export function assertIgnoredOutputs(repo, app, packageRoot, deb) {
     catch { throw Error('BUILD_TRANSACTION_PATH_NOT_IGNORED'); }
   }
 }
+// repo.md: this branch is Rosterloom's development source and Rosterloom's
+// origin/main is a separate public history, so its baseline is the wrapper upstream.
+const DEVELOPMENT_BRANCH = 'local/codex-stable-features-20260819';
+const githubRemote = slug => new RegExp(`^(https://github\\.com/|git@github\\.com:|ssh://git@github\\.com/)${slug}(\\.git)?/?$`);
+const ROSTERLOOM_ORIGIN = githubRemote('ashokallu/rosterloom');
+const WRAPPER_UPSTREAM = githubRemote('ilysenko/codex-desktop-linux');
+// get-url applies insteadOf rewrites: it names what ls-remote will really contact.
+const remoteUrl = (repo, remote) => {
+  try { return git(repo, 'remote', 'get-url', remote); } catch { return null; }
+};
+const usesWrapperBaseline = (repo, branch) => branch === DEVELOPMENT_BRANCH &&
+  ROSTERLOOM_ORIGIN.test(remoteUrl(repo, 'origin') ?? '');
+// Only strict-final validation needs this ref, and it rejects a null tip.
+function upstreamMainRef(repo) {
+  try { return git(repo, 'rev-parse', '--verify', '--quiet', 'refs/remotes/upstream/main'); }
+  catch { return null; }
+}
 export function sourcePin(repo, featureConfig) {
   if (git(repo, 'status', '--porcelain=v1')) throw Error('BUILD_CLEAN_COMMIT_REQUIRED');
+  const branch = git(repo, 'branch', '--show-current');
   return { repo: fs.realpathSync(repo), commit: git(repo, 'rev-parse', 'HEAD'),
-    branch: git(repo, 'branch', '--show-current'), originMain: git(repo, 'rev-parse', 'origin/main'),
+    branch, originMain: git(repo, 'rev-parse', 'origin/main'),
+    ...(usesWrapperBaseline(repo, branch) && { upstreamMain: upstreamMainRef(repo) }),
     featureConfig, featureSha256: fileHash(featureConfig) };
+}
+export function assertSourceFreshness(pin, lsRemote = (repo, remote) => git(repo, 'ls-remote', remote, 'refs/heads/main')) {
+  const liveTip = remote => lsRemote(pin.repo, remote).trim().split(/\s/)[0];
+  const assertAncestor = (baseline, code) => {
+    try { git(pin.repo, 'merge-base', '--is-ancestor', baseline, pin.commit); }
+    catch { throw Error(code); }
+  };
+  if (liveTip('origin') !== pin.originMain) throw Error('BUILD_ORIGIN_REFRESH_REQUIRED');
+  if (!usesWrapperBaseline(pin.repo, pin.branch)) return assertAncestor(pin.originMain, 'BUILD_ORIGIN_MERGE_REQUIRED');
+  if (!WRAPPER_UPSTREAM.test(remoteUrl(pin.repo, 'upstream') ?? '')) throw Error('BUILD_UPSTREAM_REMOTE_MISMATCH');
+  if (!pin.upstreamMain || liveTip('upstream') !== pin.upstreamMain) throw Error('BUILD_UPSTREAM_REFRESH_REQUIRED');
+  assertAncestor(pin.upstreamMain, 'BUILD_UPSTREAM_MERGE_REQUIRED');
 }
 export function assertSourcePin(pin) {
   if (JSON.stringify(sourcePin(pin.repo, pin.featureConfig)) !== JSON.stringify(pin)) throw Error('BUILD_INPUTS_CHANGED');

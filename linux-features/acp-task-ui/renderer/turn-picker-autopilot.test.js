@@ -494,3 +494,22 @@ test("turning ACP off resets cached availableChoices and revision so stale grant
     globalThis.document = saved[0]; globalThis.__codexLinuxAcpTaskUiBridge = saved[1];
   }
 });
+
+test("Autopilot writes access and target selectors only for a tuple the grant repeats", async () => {
+  const sandboxed = fullRow("alpha", "model-live", "high", 2);
+  const trusted = { ...sandboxed, accessMode: "trusted-full-host" };
+  const lone = fullRow("beta", "model-idle", "low", 1);
+  const tuple = ({ kind, modelId, effortId }) => ({ kind, modelId, effortId });
+  const sandboxedChoice = { ...tuple(sandboxed), accessMode: "sandboxed", targetMode: "read-only" };
+  const trustedChoice = { ...tuple(trusted), accessMode: "trusted-full-host", targetMode: "read-only" };
+  await withFullAutopilot({ available: [sandboxed, trusted, lone] }, async ({ calls, mount, full, press }) => {
+    await press(full());
+    assert.deepEqual(calls.at(-1).choices, [sandboxedChoice, trustedChoice, tuple(lone)]);
+    const box = findFullNode(mount, (node) => node.getAttribute?.("data-acp-autopilot-choice") ===
+      JSON.stringify(["alpha", "model-live", "high", "trusted-full-host", "read-only"]));
+    assert.ok(box, "each access mode of a repeated tuple has its own checkbox identity");
+    box.checked = false; box.fire("change");
+    for (let i = 0; i < 4; i++) await settleFull();
+    assert.deepEqual(calls.at(-1).choices, [sandboxedChoice, tuple(lone)]);
+  });
+});

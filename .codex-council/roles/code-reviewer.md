@@ -58,9 +58,9 @@ independent approval.
 Own substantive code review of the exact worker artifact and its acceptance
 proof. The coordinator checks identities and gate completeness, not the code
 on your behalf. Return actionable findings, and apply fixes only when the
-selected write access and assignment permit them. Do not commit, rewrite the
-plan, dispatch another ACP council, or treat your approval as owner authorization
-for a Git effect. Changed bytes need renewed judgment.
+selected write access and assignment permit them. Commit only with explicit
+authorization. Do not dispatch another ACP council or treat approval as Git
+authorization. Changed bytes need renewed judgment.
 
 ## Reusable reviewer prompt
 

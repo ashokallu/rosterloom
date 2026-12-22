@@ -1,4 +1,4 @@
-// Project Council policy. Edit role limits and automatic Workhorse write selection here.
+// Project Council policy. Edit role limits and per-role automatic write selection here.
 // quorum: minimum number of selected, eligible seats needed to use a role.
 //   If fewer qualify, the role is below quorum. A quorum of 0 disables only
 //   Architect. Quorum does not let you skip results from seats already started.

@@ -34,12 +34,12 @@ function role(order, access, takes, verdicts, dispatch, fallback, mayWriteOwnWor
 import { ROLE_ENTRY_HINTS } from "./council-adapters.mjs";
 
 export const ROLES = Object.freeze({
-  investigator: role(0, "read-only", ["task"], [], "fan-out", "bounded recovery, then local fallback"),
+  investigator: role(0, "read-only", ["task"], [], "fan-out", "bounded recovery, then local fallback", true),
   planner: role(1, "read-only", ["task", "investigation"], [], "fan-out", "bounded recovery, then local fallback", true),
   critic: role(2, "read-only", ["investigation", "plan", "architecture"], ["accept", "revise", "reject"],
     "fan-out", "bounded recovery, then labeled self-review; never independent approval", true),
   architect: role(3, "read-only", ROLE_ENTRY_HINTS.architect, [], "fan-out", "recover unavailable capability; disabled seat requires policy resolution", true),
-  workhorse: role(4, "write", ROLE_ENTRY_HINTS.workhorse, [], "partition", "bounded recovery, then local fallback", true),
+  workhorse: role(4, "read-only", ROLE_ENTRY_HINTS.workhorse, [], "partition", "bounded recovery, then local fallback", true),
   "code-reviewer": role(5, "read-only", ROLE_ENTRY_HINTS["code-reviewer"], ["approve", "changes-requested", "blocking"],
     "fan-out", "local self-review fallback; independent-approval effects held", true),
 });
@@ -119,10 +119,11 @@ export function parseCouncilRolePolicy(text) {
       const max = Number.isSafeInteger(width) && width > 0 ? `${width} (the role width)` : "width";
       errors.push(`${name}: parallel-agents${current} must be an integer from 1 through ${max}`);
     }
-    if (Object.hasOwn(block, "auto-writes") && (name !== "workhorse" || typeof block["auto-writes"] !== "boolean"))
-      errors.push(`${name}: auto-writes must be a boolean on the workhorse role only`);
+    if (Object.hasOwn(block, "auto-writes") && typeof block["auto-writes"] !== "boolean")
+      errors.push(`${name}: auto-writes must be a boolean`);
     roles[name] = { quorum, width, "parallel-agents": parallel,
-      ...(name === "workhorse" ? { "auto-writes": block["auto-writes"] === true } : {}) };
+      ...(name === "workhorse" || block["auto-writes"] === true
+        ? { "auto-writes": block["auto-writes"] === true } : {}) };
   }
   return { ok: !errors.length, roles: errors.length ? {} : roles, errors };
 }
@@ -238,8 +239,8 @@ function renderRolePolicy() {
 // must qualify, up to four are considered, and up to two run together.
 // Candidates that are not started can serve as standbys.
 //
-// Set workhorse.auto-writes to true to preselect isolated-worktree edits for eligible
-// Workhorse, Planner, Architect, and Critic choices. Explicit read-only choices stay
+// Set auto-writes on any role to preselect supported isolated-worktree
+// edits for that role. Explicit read-only choices stay
 // read-only. Use the picker for current-checkout edits and Trusted full host.
 // With auto-writes off, select access in the picker or load a saved choice.
 // Each Send still requires a fresh ACP grant.

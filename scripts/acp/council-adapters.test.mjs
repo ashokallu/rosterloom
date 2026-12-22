@@ -235,11 +235,10 @@ test("the evaluator alone decides who may write in a version 2 bootstrap", () =>
     ["architect", "design", document, {}, "allow", []],
     ["critic", "assessment", [{ kind: "write_own_report", target: "reports/a.md" }], {}, "allow", []],
     ["investigator", "investigation", [{ kind: "read" }], {}, "allow", []],
-    ["workhorse", "implementation", product, {}, "allow", []],
-    ["investigator", "implementation", product, {}, "hold", ["G03.a:missing"]],
-    ["investigator", "implementation", product, { ownerAuthorization }, "allow", []],
-    ["code-reviewer", "repair", product, { ownerAuthorization }, "hold", ["G03.a:missing"]],
-    ["planner", "implementation", product, { ownerAuthorization: { ...ownerAuthorization, role: "planner" } }, "refuse", ["G03.a:prohibited"]],
+    ...["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"].flatMap(role => [
+      [role, "implementation", product, {}, "hold", ["G03.a:missing"]],
+      [role, "implementation", product, { ownerAuthorization: { ...ownerAuthorization, role } }, "allow", []],
+    ]),
   ]) {
     const rendered = bootstrap(role, output, effects, extra);
     assert.deepEqual([rendered.permission.result, rendered.permission.reasonCodes, rendered.permission.advisory], [result, reasonCodes, true]);

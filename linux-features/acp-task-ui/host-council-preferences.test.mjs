@@ -22,7 +22,7 @@ test('grant preparation blocks mismatched active roles before agent readiness', 
   const revision = 'a'.repeat(64), modelOptions = [{ id: 'model', label: 'Model',
     effortOptions: [{ id: 'high', label: 'High' }] }];
   const catalogRevision = createHash('sha256').update(JSON.stringify(modelOptions)).digest('hex');
-  const choice = { kind: 'muse', modelId: 'model', effortId: 'high', catalogRevision, runtimeRevision: revision, targetMode: 'isolated-worktree' };
+  const choice = { kind: 'muse', modelId: 'model', effortId: 'high', catalogRevision, runtimeRevision: revision, targetMode: 'read-only' };
   let readinessCalls = 0, projectAgentState = 'enabled';
   const delivered = [];
   const host = createAcpChildTaskHost({ rootDir: join(root, 'children'), storeFactory: createChildTaskStore,
@@ -69,6 +69,13 @@ test('grant preparation blocks mismatched active roles before agent readiness', 
     sourceHostId: 'local', sourceCallId: 'first-send', agentKind: 'muse', modelId: 'model', effortId: 'high',
     targetMode: 'read-only', message: 'first' });
   assert.equal(initial.ok, true, initial.error);
+  // The grant is for the exact target mode: it never widens a read-only choice to a write.
+  const widened = await host.codexSend({ conversationId: 'parent', sourceThreadId: 'parent', sourceTurnId: 'off-turn',
+    sourceHostId: 'local', sourceCallId: 'ungranted-write', agentKind: 'muse', modelId: 'model', effortId: 'high',
+    targetMode: 'isolated-worktree', message: 'write' });
+  assert.equal(widened.ok, false);
+  assert.equal(widened.code ?? widened.json?.code, 'grant_tuple_missing');
+  assert.equal(delivered.length, 1, 'an ungranted target mode never reaches the provider');
   projectAgentState = 'paused';
   const pausedFollowUp = await host.codexSend({ conversationId: 'parent', sourceThreadId: 'parent', sourceTurnId: 'off-turn',
     sourceHostId: 'local', sourceCallId: 'paused-follow-up', agentKind: 'muse', childId: initial.json.childId,
@@ -213,7 +220,8 @@ test('the explicitly checked home choice applies to the confirmed first turn and
     sourceTurnId: 'first', sourceHostId: 'local' });
   assert.equal(firstGrant.ok, true, firstGrant.error);
   assert.equal(firstGrant.json.orchestrationPolicy.autoApprovePlans, true);
-  assert.match(firstGrant.json.orchestrationPolicy.planApproval, /selected council with enabled roles is the owner's choice/);
+  assert.match(firstGrant.json.orchestrationPolicy.planApproval, /owner enabled automatic ACP plan approval for this turn/);
+  assert.match(firstGrant.json.orchestrationPolicy.planApproval, /A pending decision or explicit refusal still holds dispatch/);
   const next = await host.prepareGrant({ ...draft, conversationId: 'new-task' });
   assert.equal(next.ok, true, next.error);
   assert.equal((await host.grantCommit({ ...draft, conversationId: 'new-task', threadId: 'new-task',
@@ -448,7 +456,7 @@ test("Autopilot retires the last grant's live selection after council policy cha
 });
 
 test('turn settings reach the exact grant, survive steering, never expand writes and reject policy drift', async t => {
-  const { commit, config, file, grantStatus, host, policy, preferences, prepare, providerCalls, roles, root, seat, selection, source } = await createCouncilPreferencesGrant(t);
+  const { commit, file, grantStatus, host, policy, preferences, prepare, providerCalls, roles, root, seat, selection, source } = await createCouncilPreferencesGrant(t);
   const prepared = await prepare(); assert.equal(prepared.ok, true, prepared.error);
   assert.equal((await commit(prepared.json.intentId)).ok, true);
   const status = (await grantStatus()).json;
@@ -502,13 +510,21 @@ test('turn settings reach the exact grant, survive steering, never expand writes
   assert.equal((await commit(unassigned.json.intentId)).ok, true);
   const neutralGrant = (await host.codexGrant(source)).json;
   assert.equal(neutralGrant.councilWorkflow.roleIntent.mode, 'unassigned');
-  assert.match(neutralGrant.councilWorkflow.dispatch.nextAction, /without council_role, phase_id or source_revision/);
+  // Unassigned agents need the same plan approval; the role-free send shape stays in the policy.
+  assert.match(neutralGrant.councilWorkflow.dispatch.nextAction, /post the ACP round plan and request owner approval/);
+  assert.match(neutralGrant.orchestrationPolicy.customReadOnly, /omit council_role, phase_id and source_revision/);
   Object.assign(preferences.parallelAgents, parallel);
-  preferences.parallelAgents.workhorse = 3;
+  // The cap comes from the role policy; the obsolete width keys in config.jsonc set nothing.
+  preferences.parallelAgents.workhorse = policy.roles.workhorse.parallelAgents + 1;
   assert.equal((await prepare()).ok, false, 'cannot exceed project cap');
   preferences.parallelAgents.workhorse = 0;
+  // Drift must hold a grant that depends on roles, so make a role grant current first.
+  const roleGrant = await prepare(); assert.equal(roleGrant.ok, true, roleGrant.error);
+  assert.equal((await commit(roleGrant.json.intentId)).ok, true);
+  assert.equal((await host.codexGrant(source)).json.councilWorkflow.held, false);
   const stale = await prepare(); assert.equal(stale.ok, true, stale.error);
-  config.roles.planner.quorum = 2; await writeFile(file, JSON.stringify(config));
+  const drifted = Object.fromEntries(roles.map(role => [role, { quorum: role === 'planner' ? 2 : 1, width: 4, 'parallel-agents': 4 }]));
+  await writeFile(join(dirname(file), 'role-policy.jsonc'), JSON.stringify({ version: 1, roles: drifted }));
   assert.equal((await commit(stale.json.intentId)).ok, false, 'policy drift refuses commit');
   grant = (await host.codexGrant(source)).json;
   assert.equal(grant.councilWorkflow.held, true);
@@ -583,7 +599,7 @@ test('new planning task is captured only for the actual admitted Planner selecti
   assert.equal(providerCalls, 0);
 });
 
-test('workhorse grant validation blocks a read-only Haiku selection and honors valid writers', async t => {
+test('grant validation treats every role alike for read-only and writable choices', async t => {
   const root = await mkdtemp(join(tmpdir(), 'workhorse-haiku-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q', root]); await mkdir(join(root, '.codex-council'));
@@ -592,9 +608,10 @@ test('workhorse grant validation blocks a read-only Haiku selection and honors v
   await writeFile(join(root, '.codex-council/config.jsonc'), JSON.stringify({ version: 2,
     roles: Object.fromEntries(roles.map(role => [role, { quorum: 1, width: 1, seats: [haikuSeat] }])) }));
   const policy = (await loadProjectCouncilDefaults({ projectRoot: root })).turnPolicy;
-  const preferences = { version: 1, revision: policy.revision, rankWorkhorses: false,
-    parallelAgents: Object.fromEntries(roles.map(role => [role, role === 'workhorse' ? 1 : 0])),
-    selectedMembers: Object.fromEntries(roles.map(role => [role, role === 'workhorse' ? [{ kind: 'claude-code', modelId: 'haiku', effortId: 'high' }] : []])) };
+  const member = { kind: 'claude-code', modelId: 'haiku', effortId: 'high' };
+  const preferencesFor = role => ({ version: 1, revision: policy.revision, rankWorkhorses: false,
+    parallelAgents: Object.fromEntries(roles.map(name => [name, name === role ? 1 : 0])),
+    selectedMembers: Object.fromEntries(roles.map(name => [name, name === role ? [member] : []])) });
   const modelOptions = [{ id: 'haiku', label: 'Haiku', effortOptions: [{ id: 'high', label: 'High' }] }];
   const catalogRevision = createHash('sha256').update(JSON.stringify(modelOptions)).digest('hex');
   const runtimeRevision = 'a'.repeat(64);
@@ -618,44 +635,28 @@ test('workhorse grant validation blocks a read-only Haiku selection and honors v
     sendMessage: async () => { providerCalls++; return { turnComplete: true, sessionClosed: false, nextJobId: 'j', messages: [] }; },
     cancel: async () => ({ cancelled: true, reconciled: true }), shutdown: async () => ({ confirmedEmpty: true }) });
   host.registerCheckoutWriterProver('claude-code', async () => ({ verified: true, writerId: 'fixture-writer' }));
-  const selection = (choice) => ({ conversationId: 'parent', projectRoot: root, agentKinds: ['claude-code'],
-    agentConfigs: [choice], councilPreferences: preferences });
-  // Read-only Haiku as Workhorse fails at selection with actionable hint before readiness
-  let prepared = await host.prepareGrant(selection(readOnlyChoice));
-  assert.equal(prepared.ok, false, 'read-only Workhorse must fail at selection');
-  assert.equal(prepared.error.includes('workhorse'), true, prepared.error);
-  assert.match(prepared.error, /isolated-worktree/);
-  assert.match(prepared.error, /No permissions were changed/);
-  assert.ok(prepared.blockers?.some((b) => b.code === 'workhorse_write_access_required'), JSON.stringify(prepared));
-  // Valid isolated-worktree writer is honored at the selection boundary
-  prepared = await host.prepareGrant(selection(isolatedChoice));
-  assert.equal(prepared.ok, true, prepared.error);
-  let committed = await host.grantCommit({ ...selection(isolatedChoice), threadId: 'parent', turnId: 'turn-isolated', intentId: prepared.json.intentId });
-  assert.equal(committed.ok, true, committed.error);
-  // Dispatch via prepare/commit is the selection boundary; native workhorse
-  // dispatch is covered separately via checkRoleAssignment and evaluateOwnerRoleIntent.
-  // Valid current-branch writer is honored at the selection boundary
-  prepared = await host.prepareGrant(selection(currentChoice));
-  assert.equal(prepared.ok, true, prepared.error);
-  committed = await host.grantCommit({ ...selection(currentChoice), threadId: 'parent', turnId: 'turn-current', intentId: prepared.json.intentId });
-  assert.equal(committed.ok, true, committed.error);
-  const manual = await host.codexGrant({
-    conversationId: 'parent', sourceThreadId: 'parent', sourceTurnId: 'turn-current', sourceHostId: 'local',
-  });
-  assert.equal(manual.ok, true, manual.error);
-  assert.deepEqual(manual.json.councilWorkflow.roleIntent.enabledRoles, ['workhorse']);
-  assert.equal(manual.json.orchestrationPolicy.autoApprovePlans, false);
-  assert.match(manual.json.orchestrationPolicy.sessionSelection, /acp_list_child_tasks to check this chat's open sessions across turns/);
-  assert.match(manual.json.councilWorkflow.dispatch.nextAction, /request owner approval before starting the assignment/);
-  assert.match(manual.json.orchestrationPolicy.planApproval, /Pending approval keeps the assignment with ACP/);
-  // Read-only remains valid for other roles: investigator with same tuple validates
-  const investigatorPreferences = { ...preferences,
-    parallelAgents: Object.fromEntries(roles.map(role => [role, role === 'investigator' ? 1 : 0])),
-    selectedMembers: Object.fromEntries(roles.map(role => [role, role === 'investigator' ? [{ kind: 'claude-code', modelId: 'haiku', effortId: 'high' }] : []])) };
-  const investigateSelection = { conversationId: 'parent2', projectRoot: root, agentKinds: ['claude-code'],
-    agentConfigs: [readOnlyChoice], councilPreferences: investigatorPreferences };
-  prepared = await host.prepareGrant(investigateSelection);
-  assert.equal(prepared.ok, true, 'read-only investigator must still validate');
+  const choices = { 'read-only': readOnlyChoice, 'isolated-worktree': isolatedChoice, 'current-branch': currentChoice };
+  for (const role of roles) for (const [mode, choice] of Object.entries(choices)) {
+    const label = `${role} ${mode}`, conversationId = `parent-${role}-${mode}`, turnId = `turn-${role}-${mode}`;
+    const before = structuredClone(choice);
+    const selection = { conversationId, projectRoot: root, agentKinds: ['claude-code'],
+      agentConfigs: [choice], councilPreferences: preferencesFor(role) };
+    const prepared = await host.prepareGrant(selection);
+    assert.equal(prepared.ok, true, `${label}: ${prepared.error}`);
+    const committed = await host.grantCommit({ ...selection, threadId: conversationId, turnId,
+      intentId: prepared.json.intentId });
+    assert.equal(committed.ok, true, `${label}: ${committed.error}`);
+    const manual = await host.codexGrant({ conversationId, sourceThreadId: conversationId,
+      sourceTurnId: turnId, sourceHostId: 'local' });
+    assert.equal(manual.ok, true, `${label}: ${manual.error}`);
+    assert.deepEqual(manual.json.councilWorkflow.roleIntent.enabledRoles, [role], label);
+    assert.equal(manual.json.orchestrationPolicy.autoApprovePlans, false, label);
+    assert.match(manual.json.orchestrationPolicy.sessionSelection, /acp_list_child_tasks to check this chat's open sessions across turns/);
+    assert.match(manual.json.councilWorkflow.dispatch.nextAction, /request owner approval before starting the assignment/);
+    assert.match(manual.json.orchestrationPolicy.planApproval, /Pending approval keeps the assignment with ACP/);
+    assert.deepEqual(choice, before, `${label}: the selected access is never rewritten`);
+  }
+  assert.equal(providerCalls, 0);
 });
 
 test("unassigned agents use the host round-plan gate without a council file", async t => {

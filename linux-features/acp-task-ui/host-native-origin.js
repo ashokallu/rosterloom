@@ -666,9 +666,9 @@ function coreIngress(connection, request, dispatch, assertSelectedConnection) {
     return Promise.resolve(failure("ACP native origin is not an exact local core request", "core_origin_invalid"));
   }
   source = { threadId: p.threadId, turnId: p.turnId, callId: p.callId };
+  // Isolated sends bind intent in the host, the same way for every role.
   if (p.tool === "acp_send_child_task" &&
-      (p.arguments?.target_mode === "current-branch" && p.arguments?.council_role != null ||
-        p.arguments?.target_mode === "isolated-worktree" && p.arguments?.council_role === "code-reviewer") &&
+      p.arguments?.target_mode === "current-branch" && p.arguments?.council_role != null &&
       (typeof p.arguments?.intent_id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(p.arguments.intent_id))) {
     return Promise.resolve(failure("This writer requires intent_id: choose one stable unique ID containing letters, digits, underscores or hyphens, and retain the explicit write_scope. No provider prompt was sent.", "intent_id_required"));
   }

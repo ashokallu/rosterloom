@@ -521,13 +521,23 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
   }
 
   async function verifyRuntime({ fresh = false } = {}) {
+    // Fresh requests may share fresh work, never an ordinary cached check.
+    while (pendingProof !== null) {
+      const running = pendingProof;
+      const proof = await running.promise;
+      if (!fresh || running.fresh) return proof;
+    }
     if (!fresh && positiveProof && Date.now() < positiveUntil) return positiveProof;
-    // Concurrent callers share one in-flight verification, fresh or not.
-    if (!pendingProof) pendingProof = freshProof().finally(() => { pendingProof = null; });
-    const proof = await pendingProof;
-    if (proof.eligible) { positiveProof = proof; positiveUntil = Date.now() + AGY_PROOF_TTL_MS; }
-    else { positiveProof = null; positiveUntil = 0; }
-    return proof;
+    const job = { fresh, promise: freshProof() };
+    pendingProof = job;
+    try {
+      const proof = await job.promise;
+      if (proof.eligible) { positiveProof = proof; positiveUntil = Date.now() + AGY_PROOF_TTL_MS; }
+      else { positiveProof = null; positiveUntil = 0; }
+      return proof;
+    } finally {
+      if (pendingProof === job) pendingProof = null;
+    }
   }
 
   async function assertSystemServerCurrent(proof) {

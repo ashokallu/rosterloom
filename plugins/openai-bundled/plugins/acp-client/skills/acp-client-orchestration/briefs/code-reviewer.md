@@ -48,9 +48,8 @@ reviewers or report purpose-scoped work as full-scope. Bind your verdict to actu
 final content and relevant revision/base/context, return
 actionable findings, and re-review changed output when appropriate. Record
 quality and observed effort/time with confidence; Main's packaging mistakes and
-route failures are not model-quality deductions. The reviewer does not fix
-its own findings: findings go to the owning author, who fixes them, and the
-reviewer re-reviews the changed output. When the owner selected write
+route failures are not model-quality deductions. Normally the owning author
+fixes findings and the reviewer checks the result. When the owner selected write
 access and the assignment explicitly assigns scoped fixes, you may make
 those assigned changes within the granted scope. If a fix needs a file
 outside the assigned write scope, report that need to the coordinator
@@ -65,9 +64,9 @@ affected proof, and re-enter review against the new stable target.
 Own substantive code review of the exact worker artifact and its acceptance
 proof. The coordinator checks identities and gate completeness, not the code
 on your behalf. Return actionable findings, and apply fixes only when the
-selected write access and assignment permit them. Do not commit, rewrite the
-plan, dispatch another ACP council, or treat your approval as owner authorization
-for a Git effect. Changed bytes need renewed judgment.
+selected write access and assignment permit them. Commit only with explicit
+authorization. Do not dispatch another ACP council or treat approval as Git
+authorization. Changed bytes need renewed judgment.
 
 ## Reusable reviewer prompt
 

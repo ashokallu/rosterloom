@@ -95,7 +95,7 @@ test('a detached HEAD is reported as detached, never as an unknown or invented b
 });
 
 test('active council requires an exact selected model while off roles keep dormant choices', () => {
-  const chosen = { kind: 'codex-acp', modelId: 'model-a', effortId: 'high', targetMode: 'isolated-worktree' };
+  const chosen = { kind: 'codex-acp', modelId: 'model-a', effortId: 'high', accessMode: 'sandboxed', targetMode: 'isolated-worktree' };
   const roles = config({ workhorse: role([{ agent: chosen.kind, model: chosen.modelId,
     'reasoning-effort': chosen.effortId }]) }).roles;
   const preferences = { parallelAgents: Object.fromEntries(ROLE_NAMES.map(name => [name, 0])),
@@ -106,6 +106,13 @@ test('active council requires an exact selected model while off roles keep dorma
   assert.deepEqual(selectedCouncilRoles(roles, preferences).workhorse.seats, [], 'off roles expose no dispatch seats');
   preferences.parallelAgents.workhorse = 1;
   assert.equal(check(preferences).ok, true);
+  // A saved member carrying only half of its permission scope never matches a selected choice.
+  for (const dropped of ['accessMode', 'targetMode']) {
+    const { [dropped]: _dropped, ...partial } = chosen;
+    const result = check({ ...preferences, selectedMembers: { ...preferences.selectedMembers, workhorse: [partial] } });
+    assert.deepEqual(result.blockers.map(blocker => [blocker.code, blocker.role]),
+      [['council_role_model_required', 'workhorse']], `a member without ${dropped} is not the selected choice`);
+  }
   preferences.parallelAgents.planner = 1;
   preferences.selectedMembers.planner = [chosen];
   assert.equal(check(preferences).ok, true, 'the same exact model can be selected for multiple enabled roles');
@@ -130,69 +137,19 @@ test('active council requires an exact selected model while off roles keep dorma
   assert.throws(() => check({ ...preferences, parallelAgents: { ...preferences.parallelAgents, planner: -1 } }), /invalid/);
 });
 
-test('workhorse selection requires write access while other roles keep read-only', () => {
+test('no role selection is blocked by its read or write access', () => {
   const haiku = { kind: 'claude-code', modelId: 'haiku', effortId: 'high' };
-  const roles = config({
-    workhorse: { quorum: 1, width: 2, seats: [{ agent: haiku.kind, model: haiku.modelId, 'reasoning-effort': haiku.effortId }] },
-    investigator: { quorum: 1, width: 2, seats: [{ agent: haiku.kind, model: haiku.modelId, 'reasoning-effort': haiku.effortId }] },
-  }).roles;
-  const readOnlyConfig = { ...haiku };
-  const isolatedConfig = { ...haiku, targetMode: 'isolated-worktree' };
-  const currentConfig = { ...haiku, targetMode: 'current-branch' };
-  const assignedConfig = { ...haiku, assignedWorkspace: { path: '/tmp/ws', access: 'read-write' } };
-  const base = {
-    parallelAgents: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'workhorse' || name === 'investigator' ? 1 : 0])),
-    selectedMembers: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'workhorse' || name === 'investigator' ? [haiku] : []])),
-  };
-  // Read-only Workhorse is rejected with actionable hint
-  let result = validateActiveRoleSelection(base, roles, [readOnlyConfig]);
-  assert.equal(result.ok, false, 'read-only Haiku workhorse must not validate');
-  assert.deepEqual(result.blockers.map(item => item.code), ['workhorse_write_access_required']);
-  assert.match(result.blockers[0].message, /haiku/);
-  assert.match(result.blockers[0].message, /isolated-worktree/);
-  assert.match(result.blockers[0].message, /No permissions were changed automatically/);
-  // Valid writer selections are honored
-  assert.equal(validateActiveRoleSelection(base, roles, [isolatedConfig]).ok, true, 'isolated-worktree Haiku workhorse validates');
-  assert.equal(validateActiveRoleSelection(base, roles, [currentConfig]).ok, true, 'supported current-branch Haiku workhorse validates');
-  assert.equal(validateActiveRoleSelection(base, roles, [assignedConfig]).ok, true, 'writable assigned folder counts as write');
-  // Read-only remains valid for non-Workhorse roles: investigator with same read-only tuple validates in isolation
-  const readOnlyInvestigator = {
-    parallelAgents: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'investigator' ? 1 : 0])),
-    selectedMembers: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'investigator' ? [haiku] : []])),
-  };
-  assert.equal(validateActiveRoleSelection(readOnlyInvestigator, roles, [readOnlyConfig]).ok, true, 'read-only investigator remains valid');
-  // Disabled workhorse tolerates read-only save
-  const disabledWorkhorse = {
-    parallelAgents: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'investigator' ? 1 : 0])),
-    selectedMembers: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'investigator' ? [haiku] : []])),
-  };
-  disabledWorkhorse.selectedMembers.workhorse = [haiku];
-  assert.equal(validateActiveRoleSelection(disabledWorkhorse, roles, [readOnlyConfig]).ok, true, 'disabled workhorse keeps dormant read-only choice');
-  // Main-owned workhorse pauses ACP member and also tolerates read-only
-  const mainOwned = {
-    parallelAgents: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'workhorse' ? 1 : 0])),
-    selectedMembers: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'workhorse' ? [haiku] : []])),
-    mainRoles: ['workhorse'],
-  };
-  assert.equal(validateActiveRoleSelection(mainOwned, roles, [readOnlyConfig]).ok, true, 'Main-owned workhorse does not require ACP write grant');
-  // A mixed selection with one writable and one read-only Workhorse is itself flagged.
-  const other = { kind: 'pi', modelId: 'other', effortId: 'high' };
-  const mixedRoles = config({
-    workhorse: { quorum: 1, width: 2, seats: [{ agent: haiku.kind, model: haiku.modelId, 'reasoning-effort': haiku.effortId }, { agent: other.kind, model: other.modelId, 'reasoning-effort': other.effortId }] },
-    investigator: { quorum: 1, width: 2, seats: [] },
-  }).roles;
-  const mixedBase = {
-    parallelAgents: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'workhorse' ? 2 : 0])),
-    selectedMembers: Object.fromEntries(ROLE_NAMES.map(name => [name, name === 'workhorse' ? [haiku, other] : []])),
-  };
-  const mixedWritableFirst = { ...haiku, targetMode: 'isolated-worktree' };
-  const mixedReadSecond = { ...other };
-  const mixed = validateActiveRoleSelection(mixedBase, mixedRoles, [mixedWritableFirst, mixedReadSecond]);
-  assert.equal(mixed.ok, false, 'mixed writable+read-only workhorse must be flagged even when quorum met');
-  assert.deepEqual(mixed.blockers.map(item => item.code), ['workhorse_write_access_required']);
-  assert.match(mixed.blockers[0].message, /mixed write access/);
-  const bothWritable = validateActiveRoleSelection(mixedBase, mixedRoles, [mixedWritableFirst, { ...other, targetMode: 'isolated-worktree' }]);
-  assert.equal(bothWritable.ok, true, 'all writable workhorses validate');
+  const seats = [{ agent: haiku.kind, model: haiku.modelId, 'reasoning-effort': haiku.effortId }];
+  const roles = config(Object.fromEntries(ROLE_NAMES.map(name => [name, { quorum: 1, width: 2, seats }]))).roles;
+  const grants = [haiku, { ...haiku, targetMode: 'isolated-worktree' }, { ...haiku, targetMode: 'current-branch' },
+    { ...haiku, assignedWorkspace: { path: '/tmp/ws', access: 'read-write' } }];
+  for (const role of ROLE_NAMES) for (const grant of grants) {
+    const result = validateActiveRoleSelection({
+      parallelAgents: Object.fromEntries(ROLE_NAMES.map(name => [name, name === role ? 1 : 0])),
+      selectedMembers: Object.fromEntries(ROLE_NAMES.map(name => [name, name === role ? [haiku] : []])),
+    }, roles, [grant]);
+    assert.deepEqual(result.blockers, [], `${role} ${grant.targetMode ?? grant.assignedWorkspace?.access ?? 'read-only'}`);
+  }
 });
 
 test('turn preferences preserve quorum and membership, accept zero and reject expanded or stale limits', () => {
@@ -355,23 +312,25 @@ test("project council defaults preserve different tuples for one agent", async (
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('automatic writes are explicit, workhorse-only project defaults with matching parsers', async () => {
-  const { parseCouncilConfig: shippedParse } = await import('../../scripts/acp/council-config.mjs');
-  for (const value of [true, false, 'true', null, 1]) {
-    const source = config({ workhorse: { ...role(), 'auto-writes': value } });
-    const host = hostParse(JSON.stringify(source)), shipped = shippedParse(JSON.stringify(source));
-    assert.deepEqual(host.roles, shipped.roles);
-    assert.equal(host.ok, typeof value === 'boolean');
-    const other = config({ planner: { ...role(), 'auto-writes': value } });
-    assert.equal(hostParse(JSON.stringify(other)).ok, false);
-    assert.equal(shippedParse(JSON.stringify(other)).ok, false);
-  }
+test('automatic writes are explicit, per-role project defaults', async () => {
+  const policy = flags => JSON.stringify({ version: 1, roles: Object.fromEntries(ROLE_NAMES.map(name => [name,
+    { quorum: 1, width: 2, 'parallel-agents': 1, ...(Object.hasOwn(flags, name) ? { 'auto-writes': flags[name] } : {}) }])) });
+  for (const name of ROLE_NAMES) for (const value of [true, false, 'true', null, 1])
+    assert.equal(parseCouncilRolePolicy(policy({ [name]: value })).ok, typeof value === 'boolean', `${name} ${value}`);
+  const unset = parseCouncilRolePolicy(policy({})).roles;
+  assert.equal(unset.workhorse['auto-writes'], false);
+  assert.deepEqual(ROLE_NAMES.filter(name => Object.hasOwn(unset[name], 'auto-writes')), ['workhorse'],
+    'unset roles add no key, so saved preference revisions do not move');
   const root = fixture();
   try {
-    fs.writeFileSync(path.join(root, '.codex-council/config.jsonc'), JSON.stringify(config({ workhorse: { ...role(), 'auto-writes': true } })));
-    assert.equal((await loadProjectCouncilDefaults({ projectRoot: root })).autoWorkhorseWrites, true);
-    fs.writeFileSync(path.join(root, '.codex-council/local.jsonc'), JSON.stringify({ version: 2, roles: { workhorse: role() } }));
-    assert.equal((await loadProjectCouncilDefaults({ projectRoot: root })).autoWorkhorseWrites, false, 'whole-role overlay can withdraw automatic writes');
+    fs.writeFileSync(path.join(root, '.codex-council/config.jsonc'), JSON.stringify(config({})));
+    for (const name of [null, ...ROLE_NAMES]) {
+      fs.writeFileSync(path.join(root, '.codex-council/role-policy.jsonc'), policy(name ? { [name]: true } : {}));
+      const loaded = await loadProjectCouncilDefaults({ projectRoot: root });
+      assert.equal(loaded.autoWorkhorseWrites, name !== null, String(name));
+      assert.deepEqual(ROLE_NAMES.filter(entry => loaded.turnPolicy.roles[entry].autoWrites), name ? [name] : [],
+        'only the role that opted in selects writes');
+    }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -492,7 +451,7 @@ test('Main ownership pauses saved members and permits only exact owner-selected 
   assert.deepEqual(checked.selectedMembers.planner, [member, added], 'saved choices survive Main ownership');
   assert.deepEqual(selectedCouncilRoles(roles, checked).planner.seats, []);
   assert.equal(selectedCouncilRoles(roles, checked).workhorse.seats[1].model, added.modelId);
-  assert.throws(() => validateCouncilPreferences(prefs, roles, [member]), /member/);
+  assert.throws(() => validateCouncilPreferences(prefs, roles, [member]), /investigator, choice 2: .*is unavailable in this turn/);
   for (const mainRoles of [['unknown'], ['planner', 'planner'], null])
     assert.throws(() => validateCouncilPreferences({ ...prefs, mainRoles }, roles, [member, added]));
   assert.equal(validateCouncilPreferences({ ...prefs, rankWorkhorses: true }, roles, [member, added]).rankWorkhorses, false);
@@ -683,12 +642,32 @@ test("distinct access choices bind council roles to the exact access, target and
   const choices = [sandbox, trusted];
   const ambiguous = validateActiveRoleSelection(preferences(base), roles, choices);
   assert.equal(ambiguous.blockers.some(blocker => blocker.code === "council_role_choice_ambiguous"), true);
-  assert.equal(validateActiveRoleSelection(preferences(sandbox), roles, choices).blockers
-    .some(blocker => blocker.code === "workhorse_write_access_required"), true);
+  assert.equal(validateActiveRoleSelection(preferences(sandbox), roles, choices).ok, true,
+    "an explicit read-only choice stays selectable");
   assert.equal(validateActiveRoleSelection(preferences(trusted), roles, choices).ok, true);
   assert.equal(validateActiveRoleSelection(preferences(base), roles, [trusted]).ok, true);
   assert.equal(councilMemberSelected(preferences(trusted), "workhorse", trusted), true);
   assert.equal(councilMemberSelected(preferences(trusted), "workhorse", { ...trusted, accessMode: "sandboxed" }), false);
   assert.equal(councilMemberSelected(preferences(trusted), "workhorse", { ...trusted, targetMode: "isolated-worktree" }), false);
   assert.equal(councilMemberSelected(preferences(trusted), "workhorse", { ...trusted, projectFolder: "packages/other" }), false);
+});
+
+test("a project favourite never carries additional reasoning efforts to another project", async () => {
+  const { projectCouncilFavourite } = await import("./host-council-defaults.mjs");
+  const root = fixture();
+  try {
+    const revision = "a".repeat(64), access = { mode: "sandboxed", target: "read-only" };
+    const exact = { modelId: "model-one", effortId: "high", catalogRevision: revision,
+      runtimeRevision: revision, access };
+    // A well-formed saved access scope must not revive the extra efforts either.
+    const widened = { ...exact, allowedReasoningEfforts: ["max"],
+      effortAccess: JSON.stringify([null, "read-only", null, null, false]) };
+    const preset = choice => ({ version: 1, configs: [["muse", { ...choice, alternatives: [choice] }]] });
+    await projectCouncilFavourite({ projectRoot: root, preset: preset(widened) });
+    assert.deepEqual(await projectCouncilFavourite({ projectRoot: root }), { preset: preset(exact) });
+    await assert.rejects(projectCouncilFavourite({ projectRoot: root,
+      preset: preset({ ...exact, allowedReasoningEfforts: "max" }) }), /invalid model choice/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

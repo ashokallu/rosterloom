@@ -721,6 +721,7 @@ function isNonEmptyString(value) {
 // plain key and shape. A repeated tuple is stored per choice, so a lookup that
 // cannot say which choice it means finds nothing instead of inheriting one.
 const TRUSTED_ACCESS = "trusted-full-host";
+const AUTOPILOT_CHOICE_SHAPES = ['effortId,kind,modelId', 'accessMode,effortId,kind,modelId,targetMode'];
 const SANDBOXED_ACCESS = "sandboxed";
 function choiceTupleKey(kind, modelId, effortId) {
   return JSON.stringify([kind, modelId, effortId]);
@@ -9429,15 +9430,31 @@ export function createAcpChildTaskHost(options = {}) {
     for (const waiter of observationWaiters.values()) { waiter.notified = true; waiter.wake?.(); }
   }
 
+  // A repeated tuple is stored per access and target, so a session or a child
+  // names its choice by the access it actually runs with.
+  function autopilotChoiceKey(selection, kind, modelId, effortId, choice) {
+    const tuple = choiceTupleKey(kind, modelId, effortId);
+    return selection?.configs.has(tuple) ? tuple : choiceIdentityKey({ kind, modelId, effortId, ...choice });
+  }
+
+  // Trusted routes are recorded per tuple. A sandboxed variant never borrows one.
+  function autopilotTrustedSnapshot(selection, key) {
+    const config = selection?.configs.get(key);
+    if (!config || config.accessMode === SANDBOXED_ACCESS) return null;
+    return selection.trusted.get(choiceTupleKey(config.kind, config.modelId, config.effortId)) ?? null;
+  }
+
   function autopilotLiveCounts(threadId, selection) {
     const liveCounts = new Map();
     for (const [childId, live] of liveChildren) {
       if (live.parentTaskId !== threadId || cancellingChildren.has(childId)) continue;
-      const key = JSON.stringify([live.agentKind, live.modelId, live.effortId]);
+      const key = autopilotChoiceKey(selection, live.agentKind, live.modelId, live.effortId,
+        { targetMode: live.targetMode ?? 'read-only',
+          accessMode: live.trustedFullHost ? TRUSTED_ACCESS : SANDBOXED_ACCESS });
       const config = selection?.configs.get(key);
       if (!config || live.projectRoot !== selection.projectRoot ||
           live.targetMode !== (config.targetMode ?? 'read-only') ||
-          live.trustedFullHost !== selection.trusted.has(key) ||
+          live.trustedFullHost !== (autopilotTrustedSnapshot(selection, key) !== null) ||
           live.toolNetworkDisabled !== (config.toolNetworkDisabled === true) ||
           live.deepSeekTeamwork !== (config.deepSeekTeamwork === true) ||
           live.fastMode !== (config.fastMode === true) ||
@@ -9483,7 +9500,7 @@ export function createAcpChildTaskHost(options = {}) {
     const availableChoices = [...(selection?.configs ?? new Map())].map(([key, config]) => ({
       kind: config.kind, modelId: config.modelId, effortId: config.effortId,
       targetMode: config.targetMode ?? "read-only",
-      accessMode: selection.trusted.has(key) ? "trusted-full-host" : "ordinary",
+      accessMode: autopilotTrustedSnapshot(selection, key) !== null ? "trusted-full-host" : "ordinary",
       toolNetworkDisabled: config.toolNetworkDisabled === true,
       deepSeekTeamwork: config.deepSeekTeamwork === true,
       liveSessionCount: liveCounts.get(key) ?? 0,
@@ -9496,6 +9513,18 @@ export function createAcpChildTaskHost(options = {}) {
       availableChoices,
       allowAll: mode.enabled && (mode.allowAll || mode.includeUnstarted) && choices.length > 0 && choices.every(choice => choice.selected),
       includeUnstarted: mode.includeUnstarted, choices });
+  }
+
+  // Selectors only say which repeated choice is meant; they must name exactly one
+  // granted entry and can never describe access the grant does not hold.
+  function autopilotRequestedKey(selection, choice) {
+    const tuple = choiceTupleKey(choice.kind, choice.modelId, choice.effortId);
+    if (choice.accessMode === undefined) return selection?.configs.has(tuple) ? tuple : null;
+    const matches = [...(selection?.configs ?? [])].filter(([key, config]) =>
+      config.kind === choice.kind && config.modelId === choice.modelId && config.effortId === choice.effortId &&
+      (config.targetMode ?? 'read-only') === choice.targetMode &&
+      (autopilotTrustedSnapshot(selection, key) !== null ? TRUSTED_ACCESS : SANDBOXED_ACCESS) === choice.accessMode);
+    return matches.length === 1 ? matches[0][0] : null;
   }
 
   function setAutopilotMode(params) {
@@ -9522,11 +9551,11 @@ export function createAcpChildTaskHost(options = {}) {
     if (params.enabled && params.allowAll && includeUnstarted && !current.includeUnstarted)
       return fail('Show unstarted agents before selecting all eligible agents');
     for (const choice of params.enabled ? params.choices : []) {
-      if (!choice || Object.keys(choice).sort().join(',') !== 'effortId,kind,modelId' ||
+      if (!choice || !AUTOPILOT_CHOICE_SHAPES.includes(Object.keys(choice).sort().join(',')) ||
           [choice.kind, choice.modelId, choice.effortId].some(value => typeof value !== 'string' || !value))
         return fail('Autopilot choices must identify an exact agent, model and effort');
-      const key = JSON.stringify([choice.kind, choice.modelId, choice.effortId]);
-      if (!selection?.configs.has(key) || approved.has(key) || !includeUnstarted && !liveCounts.has(key))
+      const key = autopilotRequestedKey(selection, choice);
+      if (key === null || approved.has(key) || !includeUnstarted && !liveCounts.has(key))
         return fail('An Autopilot choice is not in the most recent granted selection');
       approved.set(key, autopilotChoiceFingerprint(selection, key));
     }
@@ -9539,6 +9568,7 @@ export function createAcpChildTaskHost(options = {}) {
       includeUnstarted, approved, acpGeneration: current.acpGeneration };
     next.eligibility = autopilotEligibility(next, selection, liveCounts);
     autopilotModes.set(threadId, next);
+    retireMobileGrant(threadId);
     for (const waiter of observationWaiters.values()) { waiter.notified = true; waiter.wake?.(); }
     return succeed({ conversationId: threadId, enabled: next.enabled, revision: next.revision, conflict: false });
   }
@@ -9550,7 +9580,7 @@ export function createAcpChildTaskHost(options = {}) {
     const trusted = new Map();
     for (const [key, selection] of grant.trustedHosts ?? []) trusted.set(key, selection.snapshot());
     const next = { configs, trusted, projectRoot: grant.projectRoot ?? null, turnId,
-      councilPolicyGuard: grant.councilPolicyGuard };
+      councilPolicyGuard: grant.councilPolicyGuard, submission: latestTaskSubmission.get(threadId) };
     autopilotSelections.set(threadId, next);
     const mode = autopilotModes.get(threadId);
     if (mode) {
@@ -9563,7 +9593,7 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   function autopilotChoiceFingerprint(selection, key) {
-    const trusted = selection.trusted.get(key);
+    const trusted = autopilotTrustedSnapshot(selection, key);
     return sha256(JSON.stringify([selection.projectRoot, selection.configs.get(key), trusted ? {
       routeId: trusted.routeId, runtimeDigest: trusted.runtimeDigest, osUid: trusted.osUid, bootId: trusted.bootId,
     } : null]));
@@ -9843,6 +9873,7 @@ export function createAcpChildTaskHost(options = {}) {
       // A picker may still show a previously offered catalog after its short
       // ACP discovery TTL expires. Refresh once, without a provider prompt,
       // then recheck the owner's exact model, effort, and revisions below.
+      let discoveredHere = false;
       if ((readiness?.status === "model-discovery-required" || readiness?.modelDiscoveryRequired === true) && adapter !== null) {
         const discoveryStartedAt = Date.now();
         try {
@@ -9861,6 +9892,7 @@ export function createAcpChildTaskHost(options = {}) {
               }, remainingBudgetMs(shared.startedAt, inventoryAdapterDeadlineMs)), agentIndex);
           if (refreshed?.timedOut) return `'${kind}' model discovery timed out before submit`;
           if (refreshed?.refreshed !== true) return `'${kind}' model discovery did not complete before submit`;
+          discoveredHere = true;
           readiness = await grantDiagnosticStage(diagnosticTrace, diagnosticPhase, "readiness-after-discovery",
             () => boundedAdapterReadiness(adapter, false, null, selectedModelIds), agentIndex);
         } catch (error) {
@@ -9887,42 +9919,74 @@ export function createAcpChildTaskHost(options = {}) {
           readiness.catalogRevision !== config.catalogRevision ||
           readiness.runtimeRevision !== config.runtimeRevision);
       if (mismatched.length > 0) {
-        const allOffered = [...configs.values()].filter((config) => config.kind === kind)
+        const allOffered = () => [...configs.values()].filter((config) => config.kind === kind)
           .every((config) => configIsOffered(readiness.modelOptions, config));
-        if (!allOffered) {
+        if (!allOffered()) {
           return `'${kind}' does not offer the selected model and effort; no grant was committed`;
         }
         // Tuple is still offered: the failure is only global revision drift.
+        // Avoid repeating model discovery when readiness was already verified
+        // fresh and eligible for this exact catalog. A cached hit re-verifies
+        // live readiness first and discovers once only if discovery is needed.
         const refreshStartedAt = Date.now();
+        let needsDiscovery = false;
         try {
-          const shared2 = sharedAdapterDiscovery(adapter);
-          const discoveryOptions2 = selectedModelIds ? { modelIds: selectedModelIds } : {};
-          const refreshed2 = await grantDiagnosticStage(diagnosticTrace, diagnosticPhase, "model-discovery-selected-refresh", () => shared2 === null
-            ? withInventoryDeadline(discoverAdapterModels(adapter, discoveryOptions2), () => ({ timedOut: true }))
-            : withInventoryDeadline(shared2.current, () => {
-                shared2.timedOut = true;
-                return { timedOut: true };
-              }, remainingBudgetMs(shared2.startedAt, inventoryAdapterDeadlineMs)), agentIndex);
-          if (refreshed2?.timedOut) return `'${kind}' model discovery timed out before submit`;
-          if (refreshed2?.refreshed !== true) return `'${kind}' model discovery did not complete before submit`;
+          if (!discoveredHere && cacheHit) {
+            readiness = await grantDiagnosticStage(diagnosticTrace, diagnosticPhase, "readiness-before-revision-adopt",
+              () => boundedAdapterReadiness(adapter, true, null, selectedModelIds), agentIndex);
+            if (shouldAbort()) return 'aborted';
+            if (readiness?.status === "model-discovery-required" || readiness?.modelDiscoveryRequired === true) {
+              needsDiscovery = true;
+            } else {
+              if (readiness?.eligible !== true) {
+                return `'${kind}' is not an eligible ACP agent: ${readiness?.reason ?? "runtime unavailable"}; no grant was committed`;
+              }
+              if (!allOffered()) {
+                return `'${kind}' does not offer the selected model and effort; no grant was committed`;
+              }
+            }
+          }
+          if (needsDiscovery) {
+            const shared2 = sharedAdapterDiscovery(adapter);
+            const discoveryOptions2 = selectedModelIds ? { modelIds: selectedModelIds } : {};
+            const refreshed2 = await grantDiagnosticStage(diagnosticTrace, diagnosticPhase, "model-discovery-selected-refresh", () => shared2 === null
+              ? withInventoryDeadline(discoverAdapterModels(adapter, discoveryOptions2), () => ({ timedOut: true }))
+              : withInventoryDeadline(shared2.current, () => {
+                  shared2.timedOut = true;
+                  return { timedOut: true };
+                }, remainingBudgetMs(shared2.startedAt, inventoryAdapterDeadlineMs)), agentIndex);
+            if (refreshed2?.timedOut) return `'${kind}' model discovery timed out before submit`;
+            if (refreshed2?.refreshed !== true) return `'${kind}' model discovery did not complete before submit`;
+            if (shouldAbort()) return 'aborted';
+          }
+          const runtimeDrifted = [...configs.values()].filter((config) => config.kind === kind)
+            .some((config) => readiness.runtimeRevision !== config.runtimeRevision);
+          const refreshedTrustedHost = (needsDiscovery || runtimeDrifted) &&
+            typeof options.refreshTrustedHostRouteForModel === 'function';
           // Same trusted-host post-step as manual Refresh models, selected
           // kind only. Best-effort; a still-unavailable route is reported
           // concretely below instead of silently dropping trusted access.
-          if (typeof options.refreshTrustedHostRouteForModel === 'function') {
+          if (refreshedTrustedHost) {
             const selectedProjectRoot = readinessProject.getStore();
             try {
               await grantDiagnosticStage(diagnosticTrace, diagnosticPhase, "trusted-host-refresh",
                 () => options.refreshTrustedHostRouteForModel(kind, selectedProjectRoot), agentIndex);
             } catch { /* fallback revision adoption below reports concrete failure */ }
+            if (shouldAbort()) return 'aborted';
           }
-          readiness = await grantDiagnosticStage(diagnosticTrace, diagnosticPhase, "readiness-after-selected-refresh",
-            () => boundedAdapterReadiness(adapter, true, null, selectedModelIds), agentIndex);
+          if (needsDiscovery || refreshedTrustedHost) {
+            readiness = await grantDiagnosticStage(diagnosticTrace, diagnosticPhase, "readiness-after-selected-refresh",
+              () => boundedAdapterReadiness(adapter, true, null, selectedModelIds), agentIndex);
+            if (shouldAbort()) return 'aborted';
+          }
           if (readiness?.eligible !== true || readiness.modelDiscoveryRequired === true) {
             return `'${kind}' is not an eligible ACP agent: ${readiness?.reason ?? "runtime unavailable"}; no grant was committed`;
           }
-          if (![...configs.values()].filter((config) => config.kind === kind)
-            .every((config) => configIsOffered(readiness.modelOptions, config))) {
+          if (!allOffered()) {
             return `'${kind}' does not offer the selected model and effort; no grant was committed`;
+          }
+          if (readiness.catalogRevision == null || readiness.runtimeRevision == null) {
+            return `'${kind}' did not return verified catalog and runtime revisions; no grant was committed`;
           }
           for (const [key, cfg] of [...configs.entries()]) {
             if (cfg.kind !== kind) continue;
@@ -9934,7 +9998,7 @@ export function createAcpChildTaskHost(options = {}) {
         } catch (error) {
           return `'${kind}' model discovery failed before submit: ${errorMessage(error)}`;
         } finally {
-          discoveryMs = Math.max(discoveryMs, Date.now() - refreshStartedAt);
+          if (needsDiscovery) discoveryMs = Math.max(discoveryMs, Date.now() - refreshStartedAt);
         }
       }
       if (shouldAbort()) return 'aborted';
@@ -9991,6 +10055,7 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("Invalid council selection scope");
     }
     const sequence = ++submissionSequence;
+    const priorSequence = threadId === null ? undefined : latestTaskSubmission.get(threadId);
     if (threadId !== null) rememberTaskSubmission(threadId, sequence);
     if (grantIntents.size >= MAX_GRANT_INTENTS) {
       return fail("too many ACP submissions are pending; no turn was started");
@@ -10020,7 +10085,7 @@ export function createAcpChildTaskHost(options = {}) {
       try { taskCouncilBaseRevision = taskCouncils.revision(threadId); }
       catch { return fail("the saved council for this task is unavailable; revoke or repair it before changing the selection"); }
     }
-    const intent = { threadId, projectRoot, sequence, diagnosticTrace, expiresAtMs: null,
+    const intent = { threadId, projectRoot, sequence, priorSequence, diagnosticTrace, expiresAtMs: null,
       preparingUntilMs: Date.now() + GRANT_PREPARATION_TTL_MS,
       agentKinds: null, agentConfigs: null, selectionGroups: null,
       trustedHostRequest: trustedHostRequest.value,
@@ -10138,6 +10203,10 @@ export function createAcpChildTaskHost(options = {}) {
     if (intentId === null || !grantIntents.has(intentId)) {
       return fail("this ACP submission intent is absent or expired");
     }
+    const intent = grantIntents.get(intentId);
+    const selection = autopilotSelections.get(intent.threadId);
+    if (selection && selection.submission === intent.priorSequence &&
+        latestTaskSubmission.get(intent.threadId) === intent.sequence) selection.submission = intent.sequence;
     forgetIntent(intentId);
     return succeed({ aborted: true, intentId });
   }
@@ -10519,8 +10588,18 @@ export function createAcpChildTaskHost(options = {}) {
     if (identity.error != null) return fail(identity.error);
     // A delayed renderer receipt may refer to an older turn. Do not report
     // that revocation as successful while a newer turn remains active.
-    if (activeTurnByThread.get(identity.threadId) !== identity.key)
+    const activeKey = activeTurnByThread.get(identity.threadId);
+    const mobile = activeKey === identity.key || activeKey == null ? null : turnGrants.get(activeKey);
+    const derived = mobile?.autopilotSource != null && mobile.autopilotSource === turnGrants.get(identity.key);
+    if (activeKey !== identity.key && !derived)
       return fail("the current ACP turn changed; refresh access before revoking it");
+    if (derived) {
+      const mobileTurnId = activeKey.slice(activeKey.indexOf("\u0000") + 1);
+      mobile.revoked = true;
+      mobile.autopilotRetired = false;
+      revokeTrustedHostSelection(identity.threadId, mobileTurnId, 'the owner revoked this turn');
+      revokeBrowserGrant(identity.threadId, mobileTurnId);
+    }
     emit("grant-revoke", { threadId: identity.threadId, turnId: identity.turnId });
     for (const live of liveChildren.values()) {
       if (live.parentTaskId === identity.threadId) delete live.promptFork;
@@ -11939,8 +12018,9 @@ export function createAcpChildTaskHost(options = {}) {
     if (!live || live.parentTaskId !== scope.identity.threadId) throw Error('ACP Autopilot session is unavailable');
     const child = (await store.read({ childId })).child;
     scope.assertCurrent();
-    const key = JSON.stringify([child?.agentKind, child?.modelId, child?.effortId]);
-    const config = scope.selection.configs.get(key), trusted = scope.selection.trusted.get(key) ?? null;
+    const key = autopilotChoiceKey(scope.selection, child?.agentKind, child?.modelId, child?.effortId,
+      childChoice(child ?? {}));
+    const config = scope.selection.configs.get(key), trusted = autopilotTrustedSnapshot(scope.selection, key);
     if (!config || !autopilotChoiceApproved(scope.mode, scope.selection, key) ||
         child.parentTaskId !== scope.identity.threadId || child.binding?.sessionId !== live.sessionId ||
         (child.projectRoot ?? null) !== scope.selection.projectRoot ||
@@ -12928,6 +13008,122 @@ export function createAcpChildTaskHost(options = {}) {
         : `This session uses ${sessionLabel}. Select the matching choice for ${tuple} in the current Council grant to continue.`;
     return { mode: "held", reason, code, delivery: "not-dispatched", sessionChoice, grantedChoices: grantedForTuple };
   }
+  // Mobile has no picker. With "Include agents that have not started yet" on,
+  // its turn may use the agents the owner approved for Autopilot from this
+  // chat's latest successful Desktop grant, and nothing else. The grant built
+  // here is an ordinary turn grant, so every later check applies unchanged.
+  function mobileGrantAuthority(threadId) {
+    const control = readAcpControlState(threadId);
+    const mode = autopilotModes.get(threadId);
+    if (draining || !control.enabled || !mode?.enabled || mode.includeUnstarted !== true ||
+        mode.acpGeneration !== control.generation) return null;
+    const selection = currentAutopilotSelection(threadId);
+    if (!selection) return null;
+    const source = turnGrants.get(`${threadId}\u0000${selection.turnId}`);
+    // A later Desktop Send that did not complete leaves this grant obsolete.
+    if (!source || source.revoked === true ||
+        latestTaskSubmission.get(threadId) !== selection.submission) return null;
+    const keys = [...selection.configs.keys()].filter(key => autopilotChoiceApproved(mode, selection, key));
+    return { control, mode, selection, source, keys };
+  }
+
+  function mobileGrantCurrent(grant, threadId) {
+    const authority = mobileGrantAuthority(threadId);
+    return authority !== null && authority.selection === grant.autopilotSelection &&
+      authority.source === grant.autopilotSource &&
+      grant.autopilotKeys.every(key => authority.keys.includes(key));
+  }
+
+  // Turning the choice off stops the mobile grant at once, including queued work.
+  function retireMobileGrant(threadId) {
+    const activeKey = activeTurnByThread.get(threadId);
+    const grant = activeKey == null ? null : turnGrants.get(activeKey);
+    if (!grant?.autopilotSource || grant.revoked === true || mobileGrantCurrent(grant, threadId)) return;
+    grant.revoked = true;
+    grant.autopilotRetired = true;
+    revokeTrustedHostSelection(threadId, activeKey.slice(activeKey.indexOf("\u0000") + 1),
+      'the owner changed the Autopilot selection');
+  }
+
+  // Synchronous on purpose: nothing can change between the checks and the install.
+  function installMobileGrant(identity) {
+    const { threadId } = identity;
+    if (turnGrants.has(identity.key) || pendingIntentByThread.has(threadId) ||
+        [...grantIntents.values()].some(intent => intent.threadId === null || intent.threadId === threadId)) return null;
+    const authority = mobileGrantAuthority(threadId);
+    if (authority === null || authority.keys.length === 0) return null;
+    const { selection, source } = authority;
+    const activeKey = activeTurnByThread.get(threadId);
+    const active = activeKey == null ? null : turnGrants.get(activeKey);
+    // Only the Desktop grant itself, or a mobile grant made from it, may be
+    // followed. An owner revocation on either one is final.
+    if (!active || active !== source && active.autopilotSource !== source ||
+        active.revoked === true && active.autopilotRetired !== true) return null;
+
+    const chosen = authority.keys.map(key => ({ key, config: selection.configs.get(key) }));
+    const perTuple = new Map();
+    for (const { config } of chosen) {
+      const tuple = choiceTupleKey(config.kind, config.modelId, config.effortId);
+      perTuple.set(tuple, (perTuple.get(tuple) ?? 0) + 1);
+    }
+    const agentConfigs = new Map(), trustedHosts = new Map();
+    const grant = {};
+    let installed = false;
+    for (const { key, config } of chosen) {
+      const tuple = choiceTupleKey(config.kind, config.modelId, config.effortId);
+      const trusted = autopilotTrustedSnapshot(selection, key);
+      if (trusted !== null) {
+        const agentConfig = { kind: config.kind, modelId: config.modelId, effortId: config.effortId };
+        let created;
+        try {
+          created = createTrustedHostSelection({
+            route: trustedHostRoutes.get(trusted.routeId, trusted.runtimeDigest), agentConfig,
+            osUid: trusted.osUid, bootId: trusted.bootId, sharedBrowser: trusted.sharedBrowser === true,
+            currentGrant: () => ({
+              active: !installed || turnGrants.get(identity.key) === grant && grant.revoked !== true &&
+                mobileGrantCurrent(grant, threadId),
+              taskId: threadId, turnId: selection.turnId, ownerEpoch: trusted.ownerEpoch,
+              agentConfigs: [agentConfig] }),
+          });
+        } catch { return null; }
+        if (!created.ok) return null;
+        trustedHosts.set(tuple, created.selection);
+      }
+      agentConfigs.set(perTuple.get(tuple) === 1 ? tuple : key, structuredClone(config));
+    }
+    const agentKinds = new Set(chosen.map(({ config }) => config.kind));
+    const approvedMember = member => [...agentConfigs.values()].some(config => config.kind === member.kind &&
+      config.modelId === member.modelId && config.effortId === member.effortId);
+    Object.assign(grant, source, {
+      agentKinds, agentConfigs, trustedHosts,
+      trustedHost: source.trustedHost == null ? undefined : [...trustedHosts.values()][0],
+      selectionGroups: (source.selectionGroups ?? []).filter(group => group.members.every(approvedMember)),
+      // Browser and host diagnostics are separate per-turn consents made at
+      // the Desktop; a turn without the picker does not inherit them.
+      browserAgents: Object.freeze([]), diagnostics: Object.freeze([]), diagnosticsGeneration: Object.freeze({}),
+      revoked: false, superseded: false, autopilotRetired: false,
+      autopilotSource: source, autopilotSelection: selection, autopilotKeys: authority.keys,
+      committedAt: new Date().toISOString(),
+    });
+    // Same rule as commit: queued follow-ups carry over only for an identical selection.
+    grant.followUpContinuity = !active.revoked && currentCouncilPolicy(active) && active.followUpContinuity != null &&
+      queuedFollowUpGrantSelection(active) === queuedFollowUpGrantSelection(grant)
+      ? active.followUpContinuity : Symbol();
+    // Supersede the previous turn exactly as a new Desktop commit does.
+    active.superseded = true;
+    const priorTurnId = activeKey.slice(activeKey.indexOf("\u0000") + 1);
+    revokeTrustedHostSelection(threadId, priorTurnId, 'a newer turn superseded this one');
+    revokeBrowserGrant(threadId, priorTurnId);
+    cancelThreadHostDiagnostics(threadId);
+    rememberGrant(identity.key, grant);
+    installed = true;
+    if (trustedHosts.size > 0) trustedHostSelections.set(identity.key, trustedHosts);
+    activeTurnByThread.set(threadId, identity.key);
+    emit("grant-mobile-autopilot", { threadId, turnId: identity.turnId, sourceTurnId: selection.turnId,
+      agents: agentConfigs.size });
+    return grant;
+  }
+
   async function grantedKindsForSource(params, { allowRevoked = false, allowEmpty = false } = {}) {
     const identity = sourceIdentity(params);
     if (identity.error != null) return identity;
@@ -12951,6 +13147,10 @@ export function createAcpChildTaskHost(options = {}) {
       await new Promise((resolve) => setTimeout(resolve, 50));
       grant = turnGrants.get(identity.key);
     }
+    // A grant recorded for this turn, including an empty one, always wins.
+    if (grant == null && !draining && callId !== null) grant = installMobileGrant(identity) ?? undefined;
+    if (grant?.autopilotSource && grant.revoked !== true && !mobileGrantCurrent(grant, identity.threadId))
+      retireMobileGrant(identity.threadId);
     if (activeTurnByThread.get(identity.threadId) !== identity.key ||
         grant == null || (grant.revoked === true && !allowRevoked) ||
         (grant.agentKinds.size === 0 && !allowEmpty)) {
@@ -13451,7 +13651,9 @@ export function createAcpChildTaskHost(options = {}) {
     if (afterDiscovery === null && slot.timedOut && recovered()) return Promise.resolve(recovered());
     // A refresh must check readiness after its own discovery, never reuse an
     // older in-flight check. Callers sharing discovery may share this check.
-    const needsFreshCheck = afterDiscovery !== null && slot.discoveryToken !== afterDiscovery;
+    // A fresh request likewise joins only a flight that was started fresh.
+    const needsFreshCheck = afterDiscovery !== null && slot.discoveryToken !== afterDiscovery ||
+      fresh && slot.current != null && slot.fresh !== true;
     if (needsFreshCheck && slot.active.size >= 2) {
       invalidateGrantReadiness(adapter.kind);
       return Promise.resolve({ eligible: false, status: "readiness-check-busy",
@@ -13465,6 +13667,7 @@ export function createAcpChildTaskHost(options = {}) {
         : freshRuntime ? { fresh: true } : undefined;
       const work = adapterReadiness(adapter, context);
       slot.current = work;
+      slot.fresh = fresh;
       slot.discoveryToken = afterDiscovery;
       slot.startedAt = now;
       slot.timedOut = false;
@@ -28595,6 +28798,10 @@ export function createAcpChildTaskHost(options = {}) {
         councilPreferences: null, grant: { legacyRoleMembers: null } } : await grantedKindsForSource(params); }
       finally { stopGrantRead(); }
       if (selected.error != null) return fail(selected.error, selected.code ? { code: selected.code } : undefined);
+      // A turn without the picker cannot move the work to another project.
+      if (selected.grant.autopilotSource && params?.projectRoot != null &&
+          params.projectRoot !== (selected.projectRoot ?? null))
+        return fail("the Autopilot grant covers only its own project", { delivery: "not-dispatched" });
       pendingPhase("routing");
       const linkedChildId = trimmed(params?.childId) ?? trimmed(params?.reopenChildId) ?? trimmed(params?.resumeChildId);
       const isReopen = trimmed(params?.childId) === null && trimmed(params?.reopenChildId) !== null;
@@ -33685,15 +33892,36 @@ export function createAcpChildTaskHost(options = {}) {
       ...(kind === 'opencode' && modelIds.length > 0 && modelIds.length <= 16 ? { modelIds } : {}) });
     const requiresTrustedHost = chosen.some(config => config.accessMode === TRUSTED_ACCESS ||
       trustedHostForConfig(selected.grant, config) != null);
+    const grantUnchanged = () => {
+      const identity = sourceIdentity(params);
+      return identity.error == null && turnGrants.get(selected.grantKey) === selected.grant &&
+        activeTurnByThread.get(identity.threadId) === selected.grantKey && !selected.grant.revoked &&
+        !pendingIntentByThread.has(identity.threadId) && readAcpControlState().enabled;
+    };
     let routeRefresh = null;
     if (result.ok && requiresTrustedHost && typeof options.refreshTrustedHostRouteForModel === 'function') {
       try { routeRefresh = await options.refreshTrustedHostRouteForModel(kind, selected.projectRoot); }
       catch { routeRefresh = { ok: false }; }
+      // The first check may join a route probe started before an in-place
+      // update, or fail when the executable changed underneath it. Recheck
+      // once before reporting an unchanged route unavailable.
+      const needsRetry = routeRefresh?.timedOut !== true && grantUnchanged() && (routeRefresh?.ok === false ||
+        chosen.some(config => {
+          const trusted = trustedHostForConfig(selected.grant, config);
+          if (!trusted || config.runtimeRevision === result.json?.runtimeRevision) return false;
+          try {
+            trusted.assertCurrent();
+            const saved = trusted.snapshot();
+            const current = trustedHostRoutes.get(saved.routeId);
+            return current?.launchReady === true && current.runtimeDigest === saved.runtimeDigest;
+          } catch { return false; }
+        }));
+      if (needsRetry) {
+        try { routeRefresh = await options.refreshTrustedHostRouteForModel(kind, selected.projectRoot); }
+        catch { routeRefresh = { ok: false }; }
+      }
     }
-    const identity = sourceIdentity(params);
-    if (identity.error != null || turnGrants.get(selected.grantKey) !== selected.grant ||
-        activeTurnByThread.get(identity.threadId) !== selected.grantKey || selected.grant.revoked ||
-        pendingIntentByThread.has(identity.threadId) || !readAcpControlState().enabled)
+    if (!grantUnchanged())
       return fail('The ACP grant changed during model refresh', { code: 'council_turn_changed' });
     if (!result.ok) return result;
     const data = result.json;

@@ -385,14 +385,19 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
     const refused = [
       ["invalid-intent", { intentId: "bad/intent", inputs: [] }, /intent/i],
       ["invalid-scope", { writeScope: { prefixes: [] }, inputs: [] }, /scope|prefix/i],
-      ["wrong-target", { targetMode: "current-branch", inputs: [] }, /owner did not allow current-branch writes/],
+      // The granted tuple is filtered by target mode, so an ungranted mode matches no choice.
+      ["wrong-target", { targetMode: "current-branch", inputs: [] }, /was not selected by the owner for this turn/, "grant_tuple_missing"],
       ["unselected-role", { councilRole: "workhorse", inputs: [] }, /without enabling the workhorse role/],
       ...(councilRole === "investigator" ? [["reviewer-not-enabled", { councilRole: "code-reviewer", inputs: [] }, /without enabling the code-reviewer role/]] : []),
     ];
-    for (const [name, changes, reason] of refused) {
+    for (const [name, changes, reason, code] of refused) {
       const result = await mcpCall({ ...params, ...changes, sourceCallId: `${councilRole}-${name}` });
       assert.equal(result.success, false, name);
       assert.match(result.contentItems[0].text, reason, name);
+      if (code !== undefined) {
+        const body = JSON.parse(result.contentItems[0].text);
+        assert.deepEqual([body.code, body.delivery], [code, "not-dispatched"], name);
+      }
       assert.equal(starts, 0, `${name} must fail before creating a session`);
     }
   }
@@ -501,8 +506,9 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
     assert.equal(calls, before);
 
     // A send whose scope is not the saved scope cannot take evidence.
+    // The general retained-scope check refuses first, before the evidence path.
     await refused(await send(`${councilRole}_evidence_scope`, [entry], { writeScope: { prefixes: ["elsewhere"] } }),
-      "retained-evidence-scope-changed");
+      "scope_changed");
     assert.equal(calls, before);
     await assert.rejects(readFile(slot(`${councilRole}_evidence_scope`)), { code: "ENOENT" });
 

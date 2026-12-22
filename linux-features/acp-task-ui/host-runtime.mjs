@@ -2084,7 +2084,7 @@ export async function createAcpChildTaskRouter(options = {}) {
         return configured;
       } finally { trustedHostRoutesRevision++; }
     };
-    configureHarnessTrustedHostRoute = async (kind, runtime, { explicitRefresh = false, deadlineMs = null, teamworkModes = [false, true], onStage, joinInFlight = false } = {}) => {
+    configureHarnessTrustedHostRoute = async (kind, runtime, { explicitRefresh = false, deadlineMs = null, teamworkModes = [false, true], onStage } = {}) => {
       if (options.trustedHostRoutes != null) return { ok: true };
       if (kind === 'deepseek') {
         onStage?.('descriptor');
@@ -2094,7 +2094,7 @@ export async function createAcpChildTaskRouter(options = {}) {
       if (kind !== 'claude-code' && typeof runtime?.trustedHostRuntimeDescriptor !== 'function') return { ok: false };
       const running = harnessRouteRefreshes.get(kind);
       if (running && (kind !== 'claude-code' || running.runtime === runtime)) {
-        if ((joinInFlight && running.runtime === runtime) || !explicitRefresh || running.explicitRefresh) return running.promise;
+        if (!explicitRefresh || running.explicitRefresh) return running.promise;
         // An explicit refresh waits for the older flight only inside the
         // caller's deadline. The older flight is superseded by the generation
         // guard once this attempt starts, so its late answer cannot register a
@@ -2146,7 +2146,7 @@ export async function createAcpChildTaskRouter(options = {}) {
       }
       const runtime = trustedHostRuntimeForKind(kind, projectRoot);
       return waitForTrustedHostCheck(kind, trigger, onStage => configureHarnessTrustedHostRoute(kind, runtime, {
-        explicitRefresh: true, onStage, joinInFlight: true,
+        explicitRefresh: true, deadlineMs: TRUSTED_HOST_ROUTE_REFRESH_DEADLINE_MS, onStage,
       }));
     };
     isTrustedHostRouteCurrent = async (kind, route, { projectRoot = options.projectRoot, deepSeekTeamwork = false } = {}) => {

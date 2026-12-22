@@ -7758,3 +7758,28 @@ test("partial-contact follow-up effort mutation and initial-start prompt revocat
   assert.doesNotMatch(initStart.error, /the agent adapter failed/i);
   assert.equal((await fInit.store.read({ childId: initStart.childId })).child.status, "reconciliation-required");
 });
+
+test('Autopilot counts and approves each variant of a repeated tuple separately', async t => {
+  const f = await fixture(t, { storeKind: 'v2' });
+  const readOnly = { ...agentConfig, targetMode: 'read-only' };
+  const worktree = { ...agentConfig, targetMode: 'isolated-worktree' };
+  const selection = { conversationId: 'parent', agentKinds: ['test-agent'], agentConfigs: [readOnly, worktree] };
+  const prepared = await f.host.prepareGrant(selection);
+  assert.equal(prepared.ok, true, prepared.error);
+  assert.equal((await f.host.grantCommit({ ...selection, threadId: 'parent', turnId: 'grant-one',
+    intentId: prepared.json.intentId })).ok, true);
+  const read = () => f.host.readAutopilotMode({ conversationId: 'parent' }).json;
+  const before = read();
+  assert.deepEqual(before.availableChoices.map(row => row.targetMode).sort(), ['isolated-worktree', 'read-only']);
+  const exact = { kind: agentConfig.kind, modelId: agentConfig.modelId, effortId: agentConfig.effortId };
+  const set = choices => f.host.setAutopilotMode({ conversationId: 'parent', enabled: true, allowAll: false,
+    includeUnstarted: true, choices, expectedRevision: read().revision });
+  // Three fields cannot say which variant is meant; a selector naming an ungranted access matches none.
+  assert.equal(set([exact]).ok, false);
+  assert.equal(set([{ ...exact, accessMode: 'trusted-full-host', targetMode: 'read-only' }]).ok, false);
+  assert.equal(set([{ ...exact, accessMode: 'sandboxed' }]).ok, false);
+  const chosen = set([{ ...exact, accessMode: 'sandboxed', targetMode: 'isolated-worktree' }]);
+  assert.equal(chosen.ok, true, chosen.error);
+  assert.deepEqual(read().availableChoices.filter(row => row.selected).map(row => row.targetMode),
+    ['isolated-worktree']);
+});

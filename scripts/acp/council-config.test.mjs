@@ -29,15 +29,12 @@ const cli = (cwd, ...args) => spawnSync(process.execPath, [cliPath, ...args], { 
 
 test("six fixed contracts distinguish producers from judges", () => {
   assert.deepEqual(ROLE_NAMES, ["investigator", "planner", "critic", "architect", "workhorse", "code-reviewer"]);
-  assert.deepEqual(ROLE_NAMES.filter((name) => ROLES[name].access === "write"), ["workhorse"]);
+  assert.ok(ROLE_NAMES.every(name => ROLES[name].access === "read-only"));
   assert.deepEqual(ROLES.critic.takes, ["investigation", "plan", "architecture"]);
   assert.deepEqual(ROLES.critic.verdicts, ["accept", "revise", "reject"]);
   assert.deepEqual(ROLES["code-reviewer"].verdicts, ["approve", "changes-requested", "blocking"]);
   assert.deepEqual(ROLES["code-reviewer"].takes, ["diff", "branch", "commit", "files", "candidate"]);
-  assert.deepEqual(ROLE_NAMES.filter((name) => ROLES[name].mayWriteOwnWorktree),
-    ["planner", "critic", "architect", "workhorse", "code-reviewer"]);
-  assert.equal(ROLES["code-reviewer"].access, "read-only", "reviewers default to read-only");
-  assert.equal(ROLES["code-reviewer"].mayWriteOwnWorktree, true);
+  assert.ok(ROLE_NAMES.every(name => ROLES[name].mayWriteOwnWorktree));
 });
 
 test("JSONC preserves strings, escapes, positions and token boundaries", () => {
@@ -154,7 +151,7 @@ test("fresh CLI init writes the canonical project config and example", (t) => {
   const policyText = fs.readFileSync(path.join(council, "config/role-policy.jsonc"), "utf8");
   const policy = parseCouncilRolePolicy(policyText);
   assert.equal(policy.ok, true);
-  assert.match(policyText, /preselect isolated-worktree edits/);
+  assert.match(policyText, /preselect supported isolated-worktree\s*\/\/ edits/);
   assert.ok(!Object.hasOwn(JSON.parse(stripJsonComments(example)).roles.workhorse, "auto-writes"));
   const config = parseCouncilConfig(example, { rolePolicy: policy.roles });
   assert.equal(config.ok, true);
@@ -675,9 +672,10 @@ test("version 1 is rejected with an explicit non-mutating migration and investig
   const result = loadCouncilDirectory(root);
   assert.equal(result.ok, false);
   assert.match(result.errors.join("\n"), /preserve existing role seats and custom brief bodies/);
-  assert.equal(fs.readFileSync(path.join(root, ".codex-council/config.jsonc"), "utf8"), source);
+  assert.equal(fs.readFileSync(path.join(root, ".codex-council/config/config.jsonc"), "utf8"), source);
   const template = parseCouncilConfig(renderTemplate());
-  assert.deepEqual(template.roles.investigator, { quorum: 1, width: 1, seats: [] });
+  const { quorum, width, seats } = template.roles.investigator;
+  assert.deepEqual({ quorum, width, seats }, { quorum: 1, width: 6, seats: [] });
 });
 
 
@@ -763,5 +761,17 @@ test("seats accept an optional portable access preference and reject anything el
   for (const access of [null, "sandboxed", { mode: "sandboxed" }, { target: "read-only" },
     { mode: "sandboxed", target: "folder" }, { mode: "sandboxed", target: "read-only", path: "/absolute" }]) {
     assert.match(withAccess(access).errors.join("; "), /workhorse\.seats\[0\]: access must contain only mode/);
+  }
+});
+
+test("automatic write selection is an independent opt-in for every role", () => {
+  for (const role of ROLE_NAMES) {
+    const roles = structuredClone(parseCouncilRolePolicy(null).roles);
+    roles[role]["auto-writes"] = true;
+    const parsed = parseCouncilRolePolicy(JSON.stringify({ version: 1, roles }));
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(ROLE_NAMES.filter(name => parsed.roles[name]["auto-writes"]), [role]);
+    roles[role]["auto-writes"] = "true";
+    assert.equal(parseCouncilRolePolicy(JSON.stringify({ version: 1, roles })).ok, false);
   }
 });

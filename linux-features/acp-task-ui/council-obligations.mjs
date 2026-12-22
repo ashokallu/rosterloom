@@ -425,7 +425,7 @@ function derive(ctx, index) {
   } else if (!exposure.unclassified) add("P03.c", "not_applicable", `trigger:${exposure.status}`);
 
   const needsReview = duties.some(duty => duty.requires === "independent_judgment" && duty.status === "due");
-  const judging = op.judge !== false && (JUDGE_ROLES.has(op.role) || isObject(op.judge)) && op.judge?.independent !== false;
+  const judging = op.judge !== false && ((!op.productChange && JUDGE_ROLES.has(op.role)) || isObject(op.judge)) && op.judge?.independent !== false;
   when("G05.a", judging || ctx.claims.length > 0, "independence_claimed");
   when("G05.b", needsReview, "coverage_required_by_another_duty");
   if (t.repair === undefined) add("V01.c", "unclassified", "repair_not_established");
@@ -620,10 +620,19 @@ function productAuthorship(ctx, target) {
   };
   switch (op.role) {
     case "main": return need({ main_product_assignment: roles.workflow === "off" || roles.declaration === "empty" || byOwner });
-    case "workhorse": return need({ assignment: assigned || byOwner, custody: held });
-    case "investigator": case "code-reviewer":
-      return need({ owner_authorization: byOwner, route_supports_writing: op.routeSupportsWriting === true, write_consent: writable, custody: held });
-    case "planner": case "architect": case "critic": return [find("prohibited", `${op.role} never changes the product`)];
+    case "workhorse": case "investigator": case "code-reviewer":
+    case "planner": case "architect": case "critic": {
+      // Desktop binds the assignment and exact writable route in its trusted
+      // grant. Offline owner assignments must also supply route and consent.
+      const granted = assigned && t.authority?.state === "live" &&
+        covering(ctx, { kind: "product_write", target }).length > 0;
+      return need({
+        assignment: granted || byOwner,
+        route_supports_writing: op.routeSupportsWriting === true || (granted && op.routeSupportsWriting === undefined),
+        write_consent: writable || (granted && op.writeConsent === undefined),
+        custody: held,
+      });
+    }
     case "neutral": return need({ write_access: writable, custody: held });
     default: return [find("unclassified", "the acting role is not established")];
   }

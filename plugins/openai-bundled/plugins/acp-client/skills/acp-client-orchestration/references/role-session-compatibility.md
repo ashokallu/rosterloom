@@ -101,15 +101,13 @@ re-review, never a required answer or a second independent ballot.
 
 Review findings, counterexamples, constraints and illustrative suggestions are
 normal review. Choosing the solution, writing substantive adopted code/design,
-or pairing through repairs is coauthorship, even without file tools. A Code
-Reviewer may make assigned fixes when the owner selected write access; record that
-authorship and do not count the reviewer's judgment of those fixes as independent
-approval. Obtain a separate qualified judgment when independent review is
-required. A Code Reviewer that authored a fix may still review unrelated work
-after its lineage, access and the new artifact are checked. For other assessing
-roles, retain the existing coauthorship conflict and retire the affected lineage
-from further council-role dispatch. Do not hide coauthorship behind a reviewer
-label.
+or pairing through repairs is coauthorship, even without file tools.
+Any role may implement assigned changes under a matching write grant.
+Record authorship and require a different lineage for independent review of
+the affected artifact. If authorship compromises an independent review,
+retire the affected lineage from further council-role dispatch for that
+review. For unrelated work, recheck lineage, access and the new artifact
+before reusing the session.
 
 Across tasks, retain the family boundary and recheck project, target, objective,
 context relevance and artifact dependencies. Use a concise handoff when retained

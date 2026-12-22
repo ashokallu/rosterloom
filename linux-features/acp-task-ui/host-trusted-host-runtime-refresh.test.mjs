@@ -245,7 +245,7 @@ test('DeepSeek grant preparation verifies again after the provider profile chang
 });
 
 test('DeepSeek composer shows pending before preparation and checks access before the original submit', async () => {
-  const composer = await readFile(new URL('./patch.js', import.meta.url), 'utf8');
+  const composer = await readFile(new URL('./renderer/turn-picker.js', import.meta.url), 'utf8');
   const sendStart = composer.indexOf('var deepSeekTrustedSend =');
   const commitStart = composer.indexOf('var commitWork =', sendStart);
   assert.ok(sendStart >= 0 && commitStart > sendStart);
@@ -260,7 +260,7 @@ test('DeepSeek composer shows pending before preparation and checks access befor
 });
 
 test('DeepSeek composer detects model, effort, and teamwork changes in the pending selection', async () => {
-  const composer = await readFile(new URL('./patch.js', import.meta.url), 'utf8');
+  const composer = await readFile(new URL('./renderer/turn-picker.js', import.meta.url), 'utf8');
   const start = composer.indexOf('  function turnAgentKinds(');
   const end = composer.indexOf('  function activeRoleSelectionProblems(', start);
   assert.ok(start >= 0 && end > start);
@@ -417,6 +417,12 @@ test('an explicit refresh during a running flight is wired through the follow-up
   // The explicit refresh passes its deadline down, so the wait for the older
   // flight is bounded instead of unbounded.
   assert.match(branch, /\{ deadlineMs \}/);
+  const refreshStart = runtimeSource.indexOf('refreshTrustedHostRouteForKind = async');
+  const refreshEnd = runtimeSource.indexOf('isTrustedHostRouteCurrent = async', refreshStart);
+  assert.ok(refreshStart > 0 && refreshEnd > refreshStart);
+  const refreshBody = runtimeSource.slice(refreshStart, refreshEnd);
+  assert.doesNotMatch(refreshBody, /joinInFlight/);
+  assert.match(refreshBody, /deadlineMs:\s*TRUSTED_HOST_ROUTE_REFRESH_DEADLINE_MS/);
 });
 
 // A runtime probe that never answers must not hold the composer Send open.
@@ -586,10 +592,11 @@ test('configureHarnessTrustedHostRoute forwards explicitRefresh as fresh, covers
   const kindsEnd = runtimeSource.indexOf(';', kindsStart);
   assert.ok(kindsStart > 0 && kindsEnd > kindsStart);
   const kindsBlock = runtimeSource.slice(kindsStart, kindsEnd);
-  for (const kind of ['codex-acp', 'agy', 'claude-code', 'cursor', 'deepseek', 'grok-build',
+  for (const kind of ['codex-acp', 'agy', 'claude-code', 'deepseek', 'grok-build',
     'mcode', 'mimo', 'muse', 'opencode', 'pi', 'qwen-code', 'vibe']) {
     assert.ok(kindsBlock.includes(`'${kind}'`), `${kind} is included in TRUSTED_HOST_KINDS`);
   }
+  assert.ok(!kindsBlock.includes("'cursor'"), 'the retired Cursor runtime is not offered as a trusted host');
 });
 
 test('single-mode DeepSeek refresh judges only the selected teamwork mode', async t => {

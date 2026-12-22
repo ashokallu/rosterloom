@@ -81,7 +81,10 @@ test("native ACP tools bind the unique claimed loader after it moves to app-init
   const send = definitions.find(tool => tool.name === 'acp_send_child_task');
   assert.equal(send.inputSchema.properties.refresh_workspace.type, 'boolean');
   assert.match(send.inputSchema.properties.refresh_workspace.description, /keeping the same session/);
-  assert.match(send.description, /if autoApprovePlans:true, proceed with the selected council within the grant/);
+  // Plan approval covers unassigned agents as well as roles, so the text names no council.
+  assert.match(send.description, /If autoApprovePlans:true, proceed within the grant/);
+  assert.match(send.description, /Unassigned tuples use the granted access and the same round-plan approval rule as roles/);
+  assert.match(send.description, /explicit owner approval via request_user_decision in approval mode/);
   assert.match(send.description, /Decline means Main handles the task directly without ACP dispatch/);
   assert.match(send.description, /Give feedback is Revise; amend the plan and ask again/);
   assert.match(send.description, /Integrate replies before handoff; answer status questions briefly and continue/);

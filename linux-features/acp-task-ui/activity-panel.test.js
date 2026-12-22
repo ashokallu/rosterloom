@@ -4964,7 +4964,8 @@ test("role and agent group headers total the statuses of the sessions they curre
   const waitingBadge = find(f.mount, (n) => n.getAttribute && n.getAttribute("data-acp-summary-kind") === "waiting");
   assert.ok(waitingBadge, "the header carries the waiting count");
   const expansionRows = findAll(f.mount, (n) => n.getAttribute("data-acp-activity-mini-row") != null);
-  const expansionWaiting = expansionRows.filter((row) => (row.children[2]?.getAttribute("data-tone") || "") === "idle").length;
+  const expansionWaiting = expansionRows.filter((row) => find(row, (n) => n.getAttribute?.("data-acp-activity-mini-status") !== null)
+    .getAttribute("data-tone") === "idle").length;
   assert.equal(waitingBadge.textContent, expansionWaiting + " waiting for follow-up",
     "the header waiting count matches the compact expansion");
 
@@ -8550,10 +8551,10 @@ test("live ACP summary shows role, model and execution state without the prompt"
   const rows = findAll(mount, (n) => n.getAttribute("data-acp-activity-mini-row") != null);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].children[0].textContent, "Example Model");
-  assert.equal(rows[0].children[2].textContent, "Running");
+  assert.equal(find(rows[0], (n) => n.getAttribute?.("data-acp-activity-mini-status") !== null).textContent, "Running");
 });
 
-test("one activity disclosure owns Council history and only sums provider receipts", async () => {
+test("one activity disclosure owns Council history and keeps pricing out of its header", async () => {
   const { mount } = fixture({
     councilView: { mountInlineBand: () => ({ release() {} }) },
     childCount: 2,
@@ -8568,8 +8569,24 @@ test("one activity disclosure owns Council history and only sums provider receip
   assert.equal(bands.length, 1);
   assert.ok(Array.from(details.children).includes(bands[0]));
   const label = details.children[0].getAttribute("aria-label");
-  assert.ok(label.includes("$0.2500 (provider-reported) · partial"));
+  // Pricing left the header; the cost breakdown owns it.
+  for (const text of [label, details.children[0].textContent])
+    assert.doesNotMatch(text, /\$|provider-reported|estimate/i);
   assert.ok(!label.includes("Running") && !label.includes("calls"));
+  const cost = find(mount, el => el.getAttribute("data-acp-cost-row") !== null);
+  assert.equal(costAggregateField(cost, "Cost incl. estimates"), "$10.2500 estimated",
+    "an estimate is never presented as provider-reported spend");
+  assert.equal(costAggregateField(cost, "Coverage"), "1 reported · 1 estimated · 0 not reported");
+});
+
+test("a provider-only cost total sums every receipt and counts no unreported session as zero spend", async () => {
+  const receipts = [0.25, 0.5, null];
+  const { mount } = fixture({ childCount: 3, childData: (index, record) => ({ ...record, status: "succeeded",
+    usageUsd: receipts[index - 1], usageSource: receipts[index - 1] === null ? null : "provider-reported" }) });
+  await flush();
+  const cost = find(mount, el => el.getAttribute("data-acp-cost-row") !== null);
+  assert.equal(costAggregateField(cost, "Known cost"), "$0.7500");
+  assert.equal(costAggregateField(cost, "Coverage"), "2 reported · 1 not reported");
 });
 
 test("the compact expansion counts every open session, not only the rows on this page", async () => {
@@ -8909,17 +8926,18 @@ test("every role box and the failed card are native disclosures in one shared gr
   assert.equal(cardSummary(failedCard(f.mount)).textContent, "Failed turn1 session");
 });
 
-test("the shared grid steps from one to four columns with its own surface and stretches each row", async () => {
+test("the shared grid steps from one to four capped columns and stretches each row", async () => {
   const f = roleBoxFixture();
   await flush();
   const css = panelStyle(f.mount);
   assert.match(css, /\[data-acp-sessions-by-role-body\]\{container:acp-sessions\/inline-size;/,
     "the body is the size container, so the Workbench and the conversation choose their own columns");
-  assert.match(css, /\[data-acp-sessions-grid\]\{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat\(var\(--acp-sessions-columns\),minmax\(0,1fr\)\);align-items:stretch;/);
+  assert.match(css, /\[data-acp-sessions-grid\]\{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat\(var\(--acp-sessions-columns\),minmax\(0,22rem\)\);align-items:stretch;/);
   const columns = (rem) => new RegExp("@container acp-sessions \\(min-width:" + rem + "rem\\)\\{[^{]*\\{--acp-sessions-columns:(\\d)\\}\\}");
-  assert.equal(css.match(columns(19))[1], "2");
-  assert.equal(css.match(columns(29))[1], "3");
-  assert.equal(css.match(columns(38))[1], "4", "the widest surfaces put all four cards of the reference state in one row");
+  assert.equal(css.match(columns(37))[1], "2", "two cards keep at least 18rem each");
+  assert.equal(css.match(columns(56))[1], "3");
+  assert.equal(css.match(columns(75))[1], "4", "the widest surfaces put all four cards of the reference state in one row");
+  assert.doesNotMatch(css, /@container acp-sessions \(min-width:(?:19|29|38)rem\)/);
   assert.match(css, /\[data-acp-sessions-grid\] :is\(\[data-acp-activity-mini\],\[data-acp-activity-mini-groups\],\[data-acp-activity-mini-failed\]\)\{display:contents\}/,
     "the render hosts take no box, so every card is a grid cell");
   assert.match(css, /\[data-acp-sessions-grid\] :is\(\[data-acp-activity-mini-group\],\[data-acp-failed-card\]\)\{display:block;[^}]*align-self:stretch;/,
@@ -8927,11 +8945,11 @@ test("the shared grid steps from one to four columns with its own surface and st
   assert.match(css, /:not\(\[open\]\)\{align-self:start;padding-block:4px\}/, "a collapsed card is compact");
   assert.match(css, /summary\[data-acp-activity-mini-head\]::-webkit-details-marker\{display:none\}/);
   assert.match(css, /\[open\]>summary\[data-acp-activity-mini-head\]::before\{content:'▾'\}/);
-  assert.match(css, /\[data-acp-activity-mini-row\]\{display:flex;flex-wrap:wrap;/,
-    "rows wrap inside a narrow card instead of overflowing it");
+  assert.match(css, /\[data-acp-activity-mini-items\]\{display:grid;grid-template-columns:minmax\(2rem,max-content\) max-content max-content minmax\(max-content,1fr\);[^}]*overflow-x:auto;/,
+    "a role list shares its columns, and scrolls rather than spilling out of its card");
   assert.match(css, /\[data-acp-failed-row\]\{display:flex;flex-wrap:wrap;/);
-  assert.doesNotMatch(css, /\[data-acp-activity-mini-items\]>\[data-acp-activity-mini-row\]\{grid-column:1\/-1;grid-template-columns:subgrid/,
-    "role rows no longer use fixed max-content columns");
+  assert.match(css, /\[data-acp-activity-mini-row\]\{display:grid;grid-column:1\/-1;grid-template-columns:subgrid;/,
+    "role rows take the list's columns");
   assert.doesNotMatch(css, /\[data-acp-failed-row\]\{display:grid;grid-column:1\/-1;grid-template-columns:subgrid/,
     "failed rows no longer use fixed max-content columns");
   assert.doesNotMatch(css, /\[data-acp-failed-card\]\)\{flex:0 1 auto;width:fit-content/,
@@ -8967,6 +8985,62 @@ test("failed rows align on one line only when the sessions body has room", async
   const row = find(failedCard(f.mount), (n) => n.getAttribute?.("data-acp-failed-row") !== null);
   assert.equal(row.children.length, 3, "role, model and status fill the three tracks");
   assert.ok(find(row, (n) => n.getAttribute?.("data-acp-activity-mini-open") !== null), "the model stays a link");
+});
+
+test("a role row keeps model, effort, speed and status on one line in both surfaces", async () => {
+  const long = "A very long model name that cannot fit in a compact role card";
+  const f = fixture({ mountWorkbench: true, childData: (index, record) => ({ ...record, modelId: long,
+    status: "running", activityState: "working", activityObservedAt: new Date().toISOString() }) });
+  await flush();
+  const css = panelStyle(f.mount);
+  assert.match(css, /\[data-acp-activity-mini-row\]\{display:grid;[^}]*column-gap:10px;/);
+  assert.match(css, /\[data-acp-activity-mini-row\]>\[data-acp-activity-mini-model\]\{min-width:0;white-space:nowrap\}/,
+    "the model column yields to the badges");
+  assert.match(css, /\[data-acp-activity-mini-status\]\)\{padding-inline:5px\}/,
+    "tighter badges keep the status beside them in a 16rem card");
+  assert.match(css, /\[data-acp-activity-mini-open\]\{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/);
+  for (const mount of [f.mount, f.workbenchMount]) {
+    const row = find(mount, (n) => n.getAttribute?.("data-acp-activity-mini-row") !== null);
+    const open = find(row, (n) => n.getAttribute?.("data-acp-activity-mini-open") !== null);
+    assert.equal(open.title, open.textContent, "the cut name is available on hover");
+    assert.ok(open.getAttribute("aria-label").includes(open.textContent), "and to assistive technology");
+  }
+});
+
+test("a very narrow sessions body tightens role rows without going under 12px or clipping focus", async () => {
+  const f = roleBoxFixture();
+  await flush();
+  const css = panelStyle(f.mount);
+  const start = css.indexOf("@container acp-sessions (max-width:17rem){");
+  assert.ok(start >= 0);
+  const narrow = css.slice(start, css.indexOf("padding-inline:3px}}", start) + "padding-inline:3px}}".length);
+  assert.match(narrow, /\[data-acp-activity-mini-model\],\[data-acp-activity-mini-effort\],\[data-acp-session-tps\],\[data-acp-activity-mini-no-speed\],\[data-acp-activity-mini-status\]\)\{font-size:max\(12px,\.6rem\)\}/);
+  assert.match(narrow, /\[data-acp-activity-mini-effort\],\[data-acp-activity-mini-status\]\)\{padding-inline:3px\}\}$/);
+  assert.match(narrow, /\[data-acp-activity-mini-row\]\{column-gap:7px\}/, "narrow rows keep the values apart");
+  assert.ok(start > css.indexOf("{padding-inline:5px}"), "the narrow rule wins over the normal badge padding");
+  assert.doesNotMatch(css, /\[data-acp-activity-mini-row\]\{[^}]*flex-wrap:wrap/, "no width lets a role row wrap");
+  assert.match(css, /\[data-acp-activity-mini-row\] \[data-acp-activity-mini-open\]:focus-visible\{outline-offset:-2px\}/,
+    "the scrolling row cannot clip the focus ring");
+});
+
+test("a session without a speed shows an accessible dash in the speed column", async () => {
+  const f = roleBoxFixture({ mountWorkbench: true });
+  await flush();
+  const css = panelStyle(f.mount);
+  assert.match(css, /\[data-acp-activity-mini-no-speed\]\{grid-column:3;justify-self:start;/);
+  assert.match(css, /:is\(\[data-acp-activity-mini-effort\],\[data-acp-session-tps\],\[data-acp-activity-mini-status\]\)\{justify-self:start\}/,
+    "each badge starts at its column's left edge");
+  for (const mount of [f.mount, f.workbenchMount]) {
+    const rows = findAll(mount, (n) => n.getAttribute?.("data-acp-activity-mini-row") !== null);
+    assert.ok(rows.length);
+    for (const row of rows) {
+      const dash = find(row, (n) => n.getAttribute?.("data-acp-activity-mini-no-speed") !== null);
+      assert.equal(dash.textContent, "\u2014");
+      assert.equal(dash.getAttribute("role"), "img");
+      assert.equal(dash.getAttribute("aria-label"), "Speed not reported");
+      assert.equal(find(row, (n) => n.getAttribute?.("data-acp-session-tps") !== null), null);
+    }
+  }
 });
 
 test("the Workbench renders the same shared grid and keeps its own card choices", async () => {
@@ -9868,4 +9942,142 @@ test("a refresh keeps keyboard focus on the failed card header and its more-fail
   for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
   await flush();
   assert.equal(currentDocument.activeElement, outside, "an unrelated focused control keeps focus");
+});
+
+// The refresh cases below use the host's own shapes: a list row leaves out the
+// session binding and history head, and an exact read leaves out activityState.
+const closedReadOnly = (record) => ({ ...record, targetMode: "read-only", status: "failed",
+  activityState: "closed", accessMode: "trusted-full-host", modelId: "minimax-code", effortId: "high" });
+const boundDetail = (detail) => ({ ...detail, targetMode: "read-only", status: "failed",
+  historyHead: { seq: 4 }, binding: { sessionId: "bound-" + detail.childId } });
+const sessionCard = (f, childId) => sessionCards(f.mount).find((n) => n.getAttribute("data-acp-session-card") === childId);
+const resumeButton = (card) => find(card, (n) => n.getAttribute("data-acp-action-resume") !== null);
+const switchAcp = (f, enabled) => {
+  f.bridge.acpEnabled = enabled;
+  currentDocument.dispatchEvent({ type: "codex-acp-inventory-change" });
+};
+// Four ticks reach the slow cadence of a panel with no working session.
+async function pollList(f) {
+  const before = f.bridge.lists;
+  for (let i = 0; i < 4; i++) f.fireTimer();
+  await flush();
+  assert.ok(f.bridge.lists > before, "the poll reads the list again");
+}
+// Counts message reads only; the timing walk asks for a history view.
+function recordReads(f) {
+  const ids = [], read = f.bridge.read;
+  f.bridge.read = async function (params) {
+    if (!params.historyView) ids.push(params.childId);
+    return read.call(this, params);
+  };
+  return ids;
+}
+
+for (const [name, listed, ready] of [
+  ["accepts a list row that only caught up with the check", {}, true],
+  ["rejects a list row bound to another session", { binding: { sessionId: "another-session" } }, false],
+  ["rejects a list row with activity newer than the check",
+    { lastActivity: { messageId: "newer-message", stage: "recorded" } }, false],
+  ["rejects a list row whose status differs from the check", { status: "cancelled" }, false],
+]) {
+  test("an eligibility check that settles a session " + name, async () => {
+    const f = fixture({ childCount: 1, detailsClosed: true, detailData: boundDetail,
+      childData: (_, record) => ({ ...closedReadOnly(record), status: "running",
+        activityState: "unknown", recoveryPending: true }) });
+    let checks = 0;
+    const read = f.bridge.read;
+    f.bridge.read = async function (params) {
+      if (params.resumePreflight === true) {
+        checks += 1;
+        delete f.children[0].recoveryPending;
+        Object.assign(f.children[0], { status: "failed", activityState: "closed" }, listed);
+      }
+      return read.call(this, params);
+    };
+    await flush();
+    const resume = find(f.mount, (n) => n.tagName === "details" && n.getAttribute("data-acp-resume-details") !== null);
+    resume.open = true; resume.fire("toggle"); await flush();
+    const row = () => find(f.mount, (n) => n.getAttribute("data-acp-resume-row") === "child-01");
+    const check = find(row(), (n) => n.getAttribute("data-acp-resume-row-check") !== null);
+    assert.ok(check, "the saved row offers an exact check");
+    check.fire("click"); await flush(80);
+    assert.equal(checks, 1, "one exact read answers the check");
+    if (ready) assert.match(row().textContent, /Ready to request resume/);
+    else {
+      assert.doesNotMatch(row().textContent, /Ready to request resume/);
+      assert.match(row().textContent, /Changed since it was checked/);
+    }
+    assert.equal(f.bridge.sends.length, 0, "checking never sends");
+  });
+}
+
+test("a list that changes only resume availability re-reads the open card once", async () => {
+  const f = fixture({ childCount: 2, detailData: boundDetail,
+    childData: (_, record) => ({ ...closedReadOnly(record), resumeUnavailable: true }) });
+  await revealClosedSession(f);
+  const open = sessionCard(f, "child-01"), closed = sessionCard(f, "child-02");
+  closed.open = false; closed.fire("toggle"); await flush();
+  assert.equal(resumeButton(open).disabled, true, "the host does not allow resume yet");
+  const reads = recordReads(f);
+  await pollList(f);
+  assert.deepEqual(reads, [], "an unchanged list reads nothing");
+  f.children.forEach((item) => { delete item.resumeUnavailable; });
+  await pollList(f);
+  assert.deepEqual(reads, ["child-01"], "only the open card is read again");
+  assert.equal(resumeButton(open).disabled, false, "the fresh read allows resume");
+  await pollList(f); await pollList(f);
+  assert.deepEqual(reads, ["child-01"], "a settled row is not read on every poll");
+});
+
+test("resume history that only the exact read reports does not re-read the card on every poll", async () => {
+  const f = fixture({ childCount: 1, childData: (_, record) => closedReadOnly(record),
+    detailData: (detail) => ({ ...boundDetail(detail), resumed: true, resumeTurnIds: [TURN] }) });
+  await revealClosedSession(f);
+  const reads = recordReads(f);
+  await pollList(f); await pollList(f); await pollList(f);
+  assert.deepEqual(reads, [], "a lasting difference between list and detail starts no read loop");
+});
+
+test("an ACP switch during a read drops the old answer and leaves a collapsed card unread", async () => {
+  const f = fixture({ childCount: 1 });
+  let releaseOld, reads = 0;
+  const read = f.bridge.read;
+  f.bridge.list = async () => ({ children: f.children.map((item) => ({ ...item })), storedOnly: !f.bridge.acpEnabled });
+  f.bridge.read = async function (params) {
+    if (params.historyView) return read.call(this, params);
+    reads += 1;
+    return new Promise((resolve) => { releaseOld = resolve; });
+  };
+  await flush();
+  const card = sessionCard(f, "child-01");
+  card.open = true; card.fire("toggle"); await flush();
+  assert.equal(reads, 1, "the open card is being read");
+  card.open = false; card.fire("toggle");
+  switchAcp(f, false); await flush();
+  switchAcp(f, true); await flush();
+  releaseOld({ child: { ...boundDetail({ ...f.children[0], messages: [
+    { messageId: "old", actor: "agent", text: "Old answer" }] }) }, storedOnly: false });
+  await flush();
+  assert.equal(reads, 1, "a collapsed card is not read again");
+  assert.doesNotMatch(card.textContent, /Old answer/, "the earlier ACP state cannot fill the card");
+});
+
+test("a saved card stops saying ACP is off once ACP is on, even when the live list fails", async () => {
+  const f = fixture({ childCount: 1, acpEnabled: false, storedOnly: true,
+    childData: (_, record) => closedReadOnly(record), detailData: boundDetail });
+  const read = f.bridge.read;
+  f.bridge.read = async function (params) {
+    return { ...await read.call(this, params), storedOnly: !f.bridge.acpEnabled };
+  };
+  await flush();
+  const card = sessionCard(f, "child-01");
+  card.open = true; card.fire("toggle"); await flush();
+  assert.match(card.textContent, /live status unavailable while ACP is off/);
+  const reads = recordReads(f);
+  f.bridge.list = async () => { throw new Error("live list unavailable"); };
+  switchAcp(f, true); await flush();
+  assert.doesNotMatch(card.textContent, /while ACP is off/);
+  assert.match(card.textContent, /live status not verified yet/, "the card does not claim a verified live state");
+  assert.deepEqual(reads, [], "no exact read starts before a live list confirms the session");
+  assert.equal(resumeButton(card).disabled, true, "a saved copy cannot authorize resume");
 });

@@ -5,6 +5,20 @@ import { fileURLToPath } from "node:url";
 import { repositoryDocumentPath } from "./council-config.mjs";
 const root = new URL("../../", import.meta.url);
 
+// Exercise the actual entry links as well as the instructions they route to.
+function routedInstructions(raw = false) {
+  const load = name => readFileSync(new URL(base + name, root), "utf8");
+  const entry = load("SKILL.md");
+  const routes = ["request-plane", "before-delegation", "default-reminders", "request-routing", "child-lifecycle"];
+  const sections = routes.map(name => {
+    const path = `references/${name}.md`;
+    assert.ok(entry.includes(`](${path})`), `Missing ACP route: ${path}`);
+    return load(path);
+  });
+  const text = [...sections, entry].join("\n");
+  return raw ? text : text.replace(/\s+/g, " ");
+}
+
 test("Desktop task list discovery precedes the checklist fallback in every instruction surface", () => {
   const mirrors = ["codex", "claude", "agents"].map(runtime =>
     `.${runtime}/skills/work-orchestration/references/live-task-list.md`);
@@ -26,8 +40,8 @@ test("Desktop task list discovery precedes the checklist fallback in every instr
 const base = "plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/";
 
 test("all three Planner routes require the current roster and a bounded allocation", () => {
-  const skill = read(base + "SKILL.md");
-  assert.match(skill, /\]\(references\/role-assigned-workflow\.md#planner-allocation\)/);
+  const routing = read(base + "references/request-routing.md");
+  assert.match(routing, /\]\(role-assigned-workflow\.md#planner-allocation\)/);
   const workflow = readFileSync(new URL(base + "references/role-assigned-workflow.md", root), "utf8");
   const allocation = workflow.split("## Planner Allocation\n")[1]?.split("\n## ")[0].replace(/\s+/g, " ");
   assert.ok(allocation);
@@ -67,7 +81,7 @@ test("project and packaged briefs keep the same Planner allocation instructions"
 });
 
 test("ACP requires a Desktop task row before Main or delegated work", () => {
-  const skill = readFileSync(new URL(base + "SKILL.md", root), "utf8");
+  const skill = routedInstructions(true);
   const requestPlane = skill.split("## First: Request Plane\n")[1].split("\n### ACP routing")[0].replace(/\s+/g, " ");
   assert.match(requestPlane, /before starting task work or delegating, read the Desktop task list and create or refresh the matching row/);
   assert.match(requestPlane, /Main-owned work as Active before the first work action, including focused fixes and investigations/);
@@ -78,7 +92,7 @@ test("ACP requires a Desktop task row before Main or delegated work", () => {
 });
 
 test("ACP requires a reminder acknowledgment before task actions", () => {
-  const skill = readFileSync(new URL(base + "SKILL.md", root), "utf8");
+  const skill = routedInstructions(true);
   const requestPlane = skill.split("## First: Request Plane\n")[1].split("\n## ")[0];
   const instructions = requestPlane.replace(/\s+/g, " ");
   const acknowledgment = readFileSync(new URL(base + "references/reminder-acknowledgment.md", root), "utf8")
@@ -102,7 +116,7 @@ test("ACP requires a reminder acknowledgment before task actions", () => {
 });
 
 test("the packaged reminder preset matches the host's startup defaults", () => {
-  const skill = readFileSync(new URL(base + "SKILL.md", root), "utf8");
+  const skill = routedInstructions(true);
   const preset = skill.split("### Load default Desktop reminders\n")[1].split("\n### ")[0];
   const readList = (section, pinned) =>
     Array.from(section.matchAll(/^ {0,2}\d+\. (.+(?:\n {3,}\S.*)*)/gm),
@@ -121,7 +135,7 @@ test("the packaged reminder preset matches the host's startup defaults", () => {
 });
 
 test("ACP delegation prefers healthy grants and permits native fallback when unavailable", () => {
-  const skill = read(base + "SKILL.md");
+  const skill = routedInstructions();
   assert.match(skill, /selected Workhorse model and effort may run multiple ACP sessions/);
   assert.match(skill, /same\s+granted tuple to more than one session/);
   const routing = skill.slice(skill.indexOf("### ACP routing before delegation"), skill.indexOf("### Load default Desktop reminders"));
@@ -158,7 +172,7 @@ test("ACP delegation prefers healthy grants and permits native fallback when una
 });
 
 test("ACP approval instructions provide the literal plan and assigned-seat preflight", () => {
-  const skill = read(base + "SKILL.md");
+  const skill = routedInstructions();
   const workflow = readFileSync(new URL(base + "references/role-assigned-workflow.md", root), "utf8");
   assert.match(skill, /role-assigned-workflow\.md#approval-plan-format/);
   const template = workflow.match(/```text\n(ACP round plan:\n[\s\S]*?)\n```/)?.[1];
@@ -223,14 +237,14 @@ test("rolling concurrency refills independent slots without crossing safety barr
 });
 
 test("interrupted rounds reconcile receipts before interpreting filtered lists", () => {
-  assert.match(read(base + "SKILL.md"), /references\/round-execution\.md#dispatch-observe-and-join/);
+  assert.match(read(base + "references/child-lifecycle.md"), /round-execution\.md#dispatch-observe-and-join/);
   const text = read(base + "references/round-execution.md");
   assert.match(text, /Reconcile from saved send receipts and the suspended-resumable ledger first/);
   assert.match(text, /missing from the list is unknown, not never dispatched/);
   assert.match(text, /Never resend that lane until delivery and any writer are reconciled/);
 });
 test("ACP starts use independent cells and reconcile a missing launch before resubmission", () => {
-  const skill = read(base + "SKILL.md");
+  const skill = routedInstructions();
   const dispatch = read(base + "references/parallel-dispatch.md");
   assert.match(skill, /standalone early-yield `functions.exec` cell with exactly one `acp_send_child_task` call/);
   assert.match(skill, /Do not batch launches with `Promise.all` or `Promise.allSettled`/);
@@ -239,7 +253,7 @@ test("ACP starts use independent cells and reconcile a missing launch before res
   assert.match(dispatch, /identical send inputs and the .*host-permitted intent.*only after the original send is proven not dispatched and no matching start is in flight/);
 });
 test("ACP wait guidance distinguishes dispatch receipts from prompt completion", () => {
-  const skill = read(base + "SKILL.md");
+  const skill = routedInstructions();
   const dispatch = read(base + "references/parallel-dispatch.md");
   assert.match(skill, /switch from the send cell to `acp_observe_child_task`/);
   assert.match(dispatch, /Send returned a running or accepted receipt[^\n]+until_ready: true/);
@@ -247,7 +261,7 @@ test("ACP wait guidance distinguishes dispatch receipts from prompt completion",
   assert.match(dispatch, /Group observation returned `STORE_BUSY`[^\n]+individual completion observations/);
 });
 test("ACP workflow holds uncertain sends and full boards without widening authority", () => {
-  const skill = read(base + "SKILL.md");
+  const skill = routedInstructions();
   const dispatch = read(base + "references/parallel-dispatch.md");
   const taskTools = read("linux-features/live-task-list/native-tools.js");
   assert.match(dispatch, /prompt-changed[^\n]+cursor-reset[^\n]+original prompt first/);

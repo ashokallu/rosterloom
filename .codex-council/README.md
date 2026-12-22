@@ -58,7 +58,7 @@ role assignments. Confirm the project folder in the native picker when saving.
 uses the Desktop favourite when it is absent. A favourite fills a draft.
 Send still checks current availability and requests access for the turn.
 
-Set `quorum`, `width`, `parallel-agents` and Workhorse `auto-writes` in
+Set `quorum`, `width`, `parallel-agents` and per-role `auto-writes` in
 `config/role-policy.jsonc`. Both Load project council and Use favourite use
 the current project's role policy. Old limit fields in the roster, local
 override, and favourite are ignored. Use `--init --refresh-docs` to add a

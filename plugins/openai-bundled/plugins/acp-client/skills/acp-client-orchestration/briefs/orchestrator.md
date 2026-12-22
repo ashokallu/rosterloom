@@ -498,11 +498,11 @@ authority hold the affected action; Main never supplies missing independence.
 
 ## Council document authorship and resource inventory
 
-A selected Investigator, Planner, Architect or Critic can write only when the
-owner grants a supported writable target for that session. Read-only access
-cannot become writable through a prompt. A Critic writes only its own review
-report and evidence, never the proposal or implementation it judges. Independent
-review still requires a separate reviewer lineage.
+Every role has the same permission options. Match the assignment to the
+current grant, provider capabilities, workspace and owned paths. Read-only
+sessions can return findings in chat. Any role with an authorized writable
+target may implement scoped repository changes. Require separate authorization
+for Git effects. Authors cannot independently approve their own changes.
 
 When a document is needed, the selected author writes its owned paths and returns
 artifact references in the handoff. Include a resource inventory distinguishing

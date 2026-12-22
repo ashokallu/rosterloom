@@ -85,6 +85,6 @@ instructions or rereading completed specialist results.
 For an ordinary routing step, target at most 12 KiB of newly loaded instruction
 text. If a mandatory owner contract exceeds that target, load the required
 sections and explain the exception; never truncate a governing constraint to
-meet a budget. The compact entry is regression-tested at 10 KiB and the ten ACP
-tool descriptions at 8 KiB combined. Tests protect bytes and retrieval, not
-future model behavior, provider spend or installed runtime acceptance.
+meet a budget. Tests cap the entry at 16 KiB and the combined ACP tool
+descriptions at 9,728 bytes. These checks cover bytes and retrieval. They
+cannot predict future model behavior, provider spend or installed behavior.

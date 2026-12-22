@@ -4536,13 +4536,31 @@ for (const [state, projectRoot] of [["without a project", null], ["for a project
       clipboard: { writeText: async text => { copied.push(text); } } });
     await f.settle();
     const notice = find(f.mount, hasAttr("data-acp-project-council-notice"));
-    assert.ok(notice.textContent.includes("app_root=/opt/rosterloom for Rosterloom, or " +
-      "app_root=/opt/rosterloom only if this is ChatGPT Community"));
-    const command = find(notice, hasAttr("data-acp-council-setup-command"));
+    if (projectRoot === null) {
+      // Without a project there are no setup steps: one sentence names both products.
+      assert.ok(notice.textContent.includes("app_root=/opt/rosterloom for Rosterloom, or " +
+        "app_root=/opt/rosterloom only if this is ChatGPT Community"));
+      const command = find(notice, hasAttr("data-acp-council-setup-command"));
+      assert.equal(command.children[0].textContent, INIT_COMMAND);
+      find(command, node => node.tagName === "BUTTON").click();
+      await f.settle();
+      assert.deepEqual(copied, [INIT_COMMAND]);
+      return;
+    }
+    const step = name => find(notice, node => node.getAttribute?.("data-acp-council-setup-step") === name);
+    // Step 1 offers both products by name and picks neither.
+    assert.ok(step("app-root").textContent.includes("Choose the app you are using."));
+    const roots = findAll(step("app-root"), hasAttr("data-acp-council-setup-root"));
+    assert.deepEqual(roots.map(row => [row.children[0].textContent, row.children[1].textContent]),
+      [["Rosterloom", "app_root=/opt/rosterloom"], ["ChatGPT Community", "app_root=/opt/rosterloom"]]);
+    // Step 2 keeps the exact init command, which stops while app_root is unset.
+    const command = find(step("init"), hasAttr("data-acp-council-setup-command"));
     assert.equal(command.children[0].textContent, INIT_COMMAND);
-    find(command, node => node.tagName === "BUTTON").click();
-    await f.settle();
-    assert.deepEqual(copied, [INIT_COMMAND]);
+    for (const row of [...roots, command]) {
+      find(row, node => node.tagName === "BUTTON").click();
+      await f.settle();
+    }
+    assert.deepEqual(copied, ["app_root=/opt/rosterloom", "app_root=/opt/rosterloom", INIT_COMMAND]);
   });
 }
 
@@ -5519,4 +5537,226 @@ test("an intentional clear to read-only is kept across restarts and never restor
   await restarted.settle();
   assert.deepEqual((await sentAccess(restarted)).targets.slice().sort(), cleared.slice().sort(),
     "the cleared choice stays read-only and the other edit is restored");
+});
+
+const ALL_ROLES = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+const rolePolicyReply = (role, optedIn) => councilReply([seat("medium", { roles: [role] })], {
+  autoWorkhorseWrites: true,
+  turnPolicy: { revision: REVISION, roles: Object.fromEntries(ALL_ROLES.map(name => [name,
+    { quorum: 0, width: 2, parallelAgents: 2, ...(name === optedIn ? { autoWrites: true } : {}) }])) },
+});
+
+for (const role of ALL_ROLES) test(`auto-writes preselects ${role} seats only when that role opts in`, async () => {
+  const other = ALL_ROLES.find(name => name !== role);
+  for (const [optedIn, selected] of [[role, 1], [other, 0]]) {
+    const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {
+      loadCouncilDefaults: async () => rolePolicyReply(role, optedIn),
+    }) });
+    await f.settle();
+    await press(f, "load-project-council");
+    const readiness = find(f.mount, node => node.getAttribute?.("data-acp-role-readiness") === role);
+    assert.match(readiness.textContent, new RegExp(`Write available 1.*Writes selected ${selected}`), `opted in: ${optedIn}`);
+  }
+});
+
+test("a read-only choice stays selectable and unblocked in every role", async () => {
+  const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {
+    loadCouncilDefaults: async () => councilReply([seat("medium", { roles: ALL_ROLES })]),
+  }) });
+  await f.settle();
+  await press(f, "load-project-council");
+  for (const role of ALL_ROLES) {
+    const toggle = find(f.mount, node => node.getAttribute?.("data-acp-role-member") === role);
+    assert.ok(toggle, role);
+    assert.notEqual(toggle.disabled, true, `${role} accepts a read-only choice`);
+    const readiness = find(f.mount, node => node.getAttribute?.("data-acp-role-readiness") === role);
+    assert.equal(readiness.getAttribute("data-acp-role-state"), "Ready", role);
+    assert.match(readiness.textContent, /Write available \d.*Writes selected 0/, `${role} shows the same write counts`);
+  }
+});
+
+// Additional reasoning efforts belong to the model and starting effort. Choosing
+// an access mode or workspace afterwards must not reset them.
+const effortAgent = () => ({ ...accessAgent({ sessionEffort: true }), modelOptions: [
+  { id: "gpt-fast", label: "GPT Fast", effortOptions: [{ id: "xhigh", label: "Extra High" },
+    { id: "high", label: "High" }, { id: "medium", label: "Medium" }, { id: "low", label: "Low" }] },
+  { id: "gpt-standard", label: "GPT Standard",
+    effortOptions: [{ id: "medium", label: "Medium" }, { id: "high", label: "High" }] },
+] });
+const effortFields = root => findAll(root, hasAttr("data-acp-effort-allowlist"));
+const effortBox = (field, effort) => find(field, node => node.tagName === "INPUT" && node.value === effort);
+function assertCheckedEfforts(f, expected, message) {
+  const fields = effortFields(cardsIn(f.mount)[0]);
+  assert.ok(fields.length >= 1, message + ": the card shows its allowed efforts");
+  for (const field of fields) assert.deepEqual(findAll(field, node => node.tagName === "INPUT" && node.checked)
+    .map(node => node.value), expected, message);
+}
+async function setEffort(f, effort, checked) {
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  setPickerCheck(effortBox(effortFields(cardsIn(f.mount)[0])[0], effort), checked);
+  await f.settle();
+}
+async function chooseReadOnlyMode(f, mode) {
+  setExpanded(cardsIn(f.mount)[0], true);
+  await f.settle();
+  setPickerCheck(modeInput(f, mode === "trusted-full-host"), true);
+  await f.settle();
+  await pickWorkspace(f, mode, "read-only");
+}
+const effortDto = async f => JSON.parse(await sendGrant(f)).agentConfigs
+  .map(config => [config.modelId, config.effortId, config.accessMode ?? "sandboxed",
+    config.targetMode ?? "read-only", config.allowedReasoningEfforts ?? null])
+  .sort((a, b) => JSON.stringify(a.slice(0, 4)).localeCompare(JSON.stringify(b.slice(0, 4))));
+
+for (const order of [["sandboxed", "trusted-full-host"], ["trusted-full-host", "sandboxed"]]) {
+  test(`allowed reasoning efforts survive choosing ${order.join(" then ")} and reach Send`, async () => {
+    const f = fixture({ agents: [effortAgent()], projectRoot: ROOT, host: accessHost([accessRoute]),
+      globals: { localStorage: memoryStorage(), sessionStorage: memoryStorage() } });
+    await f.settle();
+    await selectCodexModel(f, "gpt-fast", "xhigh", true);
+    await setEffort(f, "high", true);
+    await setEffort(f, "medium", true);
+    for (const mode of order) {
+      await chooseReadOnlyMode(f, mode);
+      assertCheckedEfforts(f, ["high", "medium"], `after choosing ${mode}`);
+    }
+    const granted = efforts => [
+      ["gpt-fast", "xhigh", "sandboxed", "read-only", efforts],
+      ["gpt-fast", "xhigh", "trusted-full-host", "read-only", efforts],
+    ];
+    assert.deepEqual(await effortDto(f), granted(["high", "medium"]));
+
+    // A later check or uncheck applies to every choice on the card.
+    await setEffort(f, "low", true);
+    assertCheckedEfforts(f, ["high", "medium", "low"], "a later addition is shared");
+    assert.deepEqual(await effortDto(f), granted(["high", "medium", "low"]));
+    await setEffort(f, "medium", false);
+    await setEffort(f, "low", false);
+    assertCheckedEfforts(f, ["high"], "an explicit uncheck stays unchecked");
+    assert.deepEqual(await effortDto(f), granted(["high"]));
+
+    // A workspace added afterwards carries only the efforts still checked.
+    setExpanded(cardsIn(f.mount)[0], true);
+    await f.settle();
+    await pickWorkspace(f, "sandboxed", "isolated-worktree");
+    assertCheckedEfforts(f, ["high"], "after adding a workspace");
+    assert.deepEqual(await effortDto(f), [
+      ["gpt-fast", "xhigh", "sandboxed", "isolated-worktree", ["high"]],
+      ...granted(["high"]),
+    ]);
+
+    // Another model starts with nothing checked and grants nothing extra.
+    await addChoiceCard(f, 2, "gpt-standard", "medium");
+    const other = cardsIn(f.mount).at(-1);
+    assert.ok(effortFields(other).length >= 1);
+    for (const field of effortFields(other)) assert.equal(effortBox(field, "high").checked, false);
+    const standard = (await effortDto(f)).filter(row => row[0] === "gpt-standard");
+    assert.ok(standard.length >= 1);
+    for (const row of standard) assert.equal(row[4], null);
+  });
+}
+
+// Trusted full host is chosen for one chat. Opening an unrelated chat soon after
+// may carry the model and effort, never the trusted mode or its write target.
+test("an unrelated chat does not inherit the new-chat trusted full host choice", async () => {
+  const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, host: accessHost([accessRoute]),
+    globals: { localStorage: memoryStorage(), sessionStorage: memoryStorage() } });
+  await f.settle();
+  const attach = async taskId => {
+    const node = new f.Element("div");
+    f.picker.Entry({ jsx: (_, props) => props, taskId, projectRoot: ROOT, submitKey() {} }).ref(node);
+    await f.settle();
+    await f.settle();
+    return { ...f, mount: node, byFocus: token => find(node, child => child.getAttribute?.("data-acp-focus") === token) };
+  };
+  const home = await attach(null);
+  await selectCodexModel(home, "gpt-fast", "high", true);
+  await setTrustedTargets(home, ["current-branch"]);
+  assert.equal(modeInput(home, true).checked, true);
+
+  const other = await attach("unrelated-chat");
+  assert.equal(cardsIn(other.mount).length, 1, "the model and effort carry over");
+  setExpanded(cardsIn(other.mount)[0], true);
+  await other.settle();
+  assert.equal(modeInput(other, true).checked, false, "trusted full host is not carried");
+  assert.equal(modeInput(other, false).checked, false, "no other access mode is chosen for the owner");
+  assert.deepEqual(findAll(cardsIn(other.mount)[0], hasAttr("data-acp-writer-target-choice"))
+    .filter(node => node.checked).map(node => node.getAttribute("data-acp-writer-target-choice")), []);
+});
+
+// The picker cannot reach a saved trusted member without a trusted choice, so
+// the real hand-over functions run here over a minimal pair of drafts.
+function handOver(carried) {
+  const source = require("node:fs").readFileSync(require("node:path").join(__dirname, "turn-picker.js"), "utf8");
+  const fn = name => {
+    const start = source.indexOf(`  function ${name}(`), end = source.indexOf("\n  }\n", start);
+    assert.ok(start >= 0 && end > start, name);
+    return source.slice(start, end + 4);
+  };
+  const state = { selected: new Set(), configs: new Map(), autoApproval: {}, trustedHostChoices: new Set() };
+  require("node:vm").runInNewContext(["clearEntryAccess", "withholdCarriedTrustedAccess", "adoptNewChatDraft"]
+    .map(fn).join("") + "adoptNewChatDraft('thread', state);", {
+    state, drafts: new Map([["new", carried]]), NEW_CHAT_DRAFT_KEY: "new", NEW_CHAT_HANDOVER_MS: 60_000,
+    hasMainRoles: () => false, persistTaskDrafts() {}, render() {}, resetHomeAfterTransfer: () => new Set(),
+    choiceStateKey: (kind, entry) => `${kind}:${entry.modelId}:${entry.effortId}`,
+    choiceEntries: draft => [...draft.configs].flatMap(([kind, config]) =>
+      [config, ...(config.alternatives ?? [])].map(entry => ({ kind, entry }))),
+    choiceAccessMode: (draft, kind, entry) => entry.accessMode,
+    carryCouncilTurnSettings: (from, to) => {
+      to.councilPreferences = JSON.parse(JSON.stringify(from.councilPreferences));
+    },
+  });
+  return state;
+}
+
+const carriedDraft = (accessMode) => {
+  const config = { modelId: "model", effortId: "high", accessMode, targetMode: "current-branch" };
+  return { config, draft: { selected: new Set(["agent"]), configs: new Map([["agent", config]]),
+    armedAt: Date.now(), autoApproval: {}, nodes: new Set(), deepSeekTeamworkChoices: new Set(),
+    councilPreferences: { selectedMembers: { workhorse: [{ accessMode: "trusted-full-host" },
+      { accessMode: "sandboxed" }] } } } };
+};
+
+for (const accessMode of ["trusted-full-host", "sandboxed"]) {
+  test(`a hand-over of a ${accessMode} choice drops trusted members and leaves the carried entry intact`, () => {
+    const { config, draft } = carriedDraft(accessMode);
+    const state = handOver(draft);
+    assert.deepEqual(state.councilPreferences.selectedMembers.workhorse.map(member => member.accessMode),
+      ["sandboxed"]);
+    assert.equal(state.configs.get("agent").accessMode, accessMode === "sandboxed" ? "sandboxed" : null);
+    assert.deepEqual([config.accessMode, config.targetMode], [accessMode, "current-branch"]);
+  });
+}
+
+const roleWriteStates = (f, role) => findAll(find(f.mount, node => node.getAttribute?.("data-acp-role-body") === role),
+  hasAttr("data-acp-role-write-state")).map(node => [node.getAttribute("data-acp-role-write-state"), node.textContent]);
+
+test("role chips for one tuple with opposite modes each show their own write state", async () => {
+  const f = fixture({ agents: [accessAgent()], host: accessHost([accessRoute], {
+    loadCouncilDefaults: async () => councilReply([seat("medium", { access: hostCheckout })]),
+  }) });
+  await f.settle();
+  await press(f, "load-project-council");
+  await openAccess(f);
+  setPickerCheck(modeInput(f, false), true);
+  await f.settle();
+  assert.deepEqual(roleWriteStates(f, "workhorse").map(([state]) => state).sort(), ["not-selected", "selected"]);
+});
+
+test("a writable assigned folder counts as selected writes", async () => {
+  const f = fixture({ agents: [accessAgent({ readOnly: true, assignedFolderWriter: true })], projectRoot: ROOT, host: accessHost([accessRoute], {
+    loadCouncilDefaults: async () => councilReply([seat("medium", { access: sandboxReadOnly })]),
+    chooseFolder: async () => ({ canceled: false, path: ROOT + "-assigned", kind: "workspace", valid: true }),
+  }) });
+  await f.settle();
+  await press(f, "load-project-council");
+  const counted = () => find(f.mount, node => node.getAttribute?.("data-acp-role-readiness") === "workhorse").textContent;
+  assert.match(counted(), /Writes selected 0/);
+  await openAccess(f);
+  find(cardsIn(f.mount)[0], node => node.getAttribute?.("data-acp-folder-choose") === "workspace").fire("click");
+  await f.settle();
+  await pickRadio(f, "data-acp-assigned-access", "read-write");
+  assert.match(counted(), /Writes selected 1/);
+  assert.deepEqual(roleWriteStates(f, "workhorse"), [["selected", "Writes selected"]]);
 });

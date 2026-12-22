@@ -304,19 +304,13 @@ export function renderBootstrap(config, role, ctx, context = {}) {
     });
   }
   const writes = Array.isArray(ctx.effects) && ctx.effects.includes("write");
-  // A reviewer may be explicitly assigned a scoped fix. This offline packet
-  // does not grant writes; dispatch still checks the current live grant.
-  const scopedReviewerWrite = role === "code-reviewer" && writes;
-  if (writes && ROLE_NAMES.includes(role) && ROLES[role].access !== "write" && !scopedReviewerWrite) {
-    errors.push(`effects include write but ${role} access is ${ROLES[role].access}`);
-  }
+  // Effects describe the assignment. Only a matching live grant permits execution.
   const hasOwned = isObject(ctx) && Object.hasOwn(ctx, "ownedPaths");
-  const canOwnPaths = role === "workhorse" || scopedReviewerWrite;
-  if (hasOwned && !canOwnPaths) errors.push("ownedPaths is allowed only for workhorse or an explicitly writable code-reviewer");
-  if (writes && canOwnPaths && (!hasOwned || !Array.isArray(ctx.ownedPaths) || ctx.ownedPaths.length < 1)) {
+  if (hasOwned && !writes) errors.push("ownedPaths requires an explicit write effect");
+  if (writes && (!hasOwned || !Array.isArray(ctx.ownedPaths) || ctx.ownedPaths.length < 1)) {
     errors.push("ownedPaths is required and nonempty when effects include write");
   }
-  if (hasOwned && canOwnPaths) {
+  if (hasOwned) {
     if (!Array.isArray(ctx.ownedPaths)) errors.push("ownedPaths must be an array");
     else {
       if (ctx.ownedPaths.length > MAX_OWNED_PATHS) errors.push(`ownedPaths exceeds ${MAX_OWNED_PATHS}`);
@@ -333,7 +327,7 @@ export function renderBootstrap(config, role, ctx, context = {}) {
     family: roleFamily(role),
     takes: [...ROLES[role].takes],
     verdicts: [...ROLES[role].verdicts],
-    access: scopedReviewerWrite ? "write" : ROLES[role].access,
+    access: writes ? "write" : "read-only",
     taskId: ctx.taskId,
     phaseId: ctx.phaseId,
     sourceRevision: ctx.sourceRevision,

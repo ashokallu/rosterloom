@@ -1307,7 +1307,7 @@
       },
       "workhorse": {
         "normalOutputs": ["implementation", "repair"],
-        "productChangeCondition": "assigned_with_authority_and_custody_for_exact_target"
+        "productChangeCondition": "all_d04_conditions_met_then_becomes_contributor"
       },
       "investigator": {
         "normalOutputs": ["investigation"],
@@ -1319,15 +1319,15 @@
       },
       "planner": {
         "normalOutputs": ["proposal"],
-        "productChangeCondition": "never_in_that_role"
+        "productChangeCondition": "all_d04_conditions_met_then_becomes_contributor"
       },
       "architect": {
         "normalOutputs": ["design"],
-        "productChangeCondition": "never_in_that_role"
+        "productChangeCondition": "all_d04_conditions_met_then_becomes_contributor"
       },
       "critic": {
         "normalOutputs": ["assessment"],
-        "productChangeCondition": "never_and_never_edits_judged_subject"
+        "productChangeCondition": "all_d04_conditions_met_then_becomes_contributor"
       },
       "neutral_acp": {
         "normalOutputs": ["permitted_by_access_and_scope"],
@@ -1335,7 +1335,7 @@
       }
     },
     "d04Conditions": [
-      "owner_authorization_names_actor_and_implementation_or_repair_output",
+      "trusted_role_assignment_or_owner_assignment_for_exact_actor_and_product_target",
       "route_supports_writing",
       "write_consent_covers_exact_target",
       "s02_custody_held"

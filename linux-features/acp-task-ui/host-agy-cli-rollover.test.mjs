@@ -326,6 +326,20 @@ test('a new AGY launch rechecks a route refresh that returned the old runtime', 
   assert.equal(f.launches(), 1);
 });
 
+test('AGY model refresh retries a route refresh that returned the old runtime before reporting unavailable', { skip: !linux }, async t => {
+  const f = await fixture(t, { routeChecksBeforeRegister: 2 });
+  f.stage(await f.install('two'));
+  const refreshed = await f.refresh();
+  assert.equal(refreshed.ok, true, refreshed.error);
+  assert.equal(refreshed.json.nextAction, 'ready');
+  assert.equal(refreshed.json.trustedHostRouteReady, true);
+  assert.equal(refreshed.json.grantMatches, true);
+  const sent = await f.send();
+  assert.equal(sent.ok, true, sent.error);
+  await f.replied(sent.json.childId, 'peer two turn 1');
+  assert.equal(f.launches(), 1);
+});
+
 test('AGY does not launch when the second route check is still stale', { skip: !linux }, async t => {
   const f = await fixture(t, { routeChecksBeforeRegister: Infinity });
   f.stage(await f.install('two'));

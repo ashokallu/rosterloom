@@ -1213,11 +1213,14 @@ test("public v3 checker allows completed waves within width while rejecting dupl
   assert.ok(planCurrentRound(c, withoutJudge).errors.some(error => error.includes("separate independent judge")));
   const withoutWrite = structuredClone(reviewerFix);
   withoutWrite.grant.agents.find(agent => agent.kind === ranked[0].agent && agent.modelId === ranked[0].model).targetMode = "read-only";
-  assert.ok(planCurrentRound(c, withoutWrite).errors.some(error => error.includes("writable target")));
+  assert.ok(planCurrentRound(c, withoutWrite).errors.some(error => error.includes("no eligible seat has write access")));
 
   const mainReview = structuredClone(round);
   delete mainReview.completion;
   mainReview.grant.councilWorkflow.turnPreferences.mainRoles = ["workhorse", "code-reviewer"];
+  // Main-owned rows without declared effects stay potential writers.
+  assert.match(planCurrentRound(c, mainReview).errors.join("; "), /overlapping writers must be sequenced/);
+  for (const row of mainReview.assignments) if (row.role === "code-reviewer") row.effects = ["read"];
   const mainPlan = planCurrentRound(c, mainReview);
   assert.equal(mainPlan.ok, false);
   assert.equal(mainPlan.selfReview, true);
@@ -1587,7 +1590,7 @@ test("documented migration executes v3 execution packet with v2 config through p
     initCouncilDirectory(directory);
     const c = config();
     // Step 2: Configuration remains at version 2
-    writeFileSync(join(directory, ".codex-council", "config.jsonc"), JSON.stringify({ version: 2, roles: c.roles }));
+    writeFileSync(join(directory, ".codex-council", "config", "config.jsonc"), JSON.stringify({ version: 2, roles: c.roles }));
     const packet = join(directory, "round.json");
     const script = fileURLToPath(new URL("./council-round.mjs", import.meta.url));
     const run = (...flags) => spawnSync(process.execPath, [script, "--check", directory, packet, ...flags], { encoding: "utf8" });
@@ -2138,4 +2141,56 @@ test("council check output has an aggregate byte limit", () => {
   assert.equal(result.outputTruncated, true);
   assert.equal(result.errorCount, 200);
   assert.equal(result.errors.length, 3);
+});
+test("every Council role can implement under an exact write grant and none under a read-only grant", () => {
+  for (const role of ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]) {
+    const council = config({ [role]: { quorum: 1, width: 1, seats: [second] } });
+    const round = {
+      version: 3, outcome: "implement", complexity: "medium", risk: "low",
+      rationale: "Scoped repair", complexityReason: "One module", riskReason: "Local fixture",
+      architectureRequired: false, threadId: "test", turnId: "turn",
+      verification: { present: true, checks: ["focused checks"] }, demand: { [role]: 1 },
+      assignments: [{ id: "change", role, purpose: "Repair", acceptance: "Tests pass",
+        effects: ["write"], scope: ["src/change.js"], dependsOn: [], reviews: [] }],
+      grant: { threadId: "test", turnId: "turn", councilWorkflow: capturedTurn(),
+        agents: [grantSeat(second, "read-only")] },
+    };
+    assert.equal(planCurrentRound(council, round).ok, false, role);
+    for (const mode of ["current-branch", "isolated-worktree"]) {
+      round.grant.agents[0].targetMode = mode;
+      const planned = planCurrentRound(council, round);
+      assert.equal(planned.ok, true, role);
+      assert.equal(planned.assignments[0].role, role);
+    }
+  }
+});
+
+test("one write assignment does not disqualify a role's read-only seats", () => {
+  const round = (modes, assignments) => ({
+    version: 3, outcome: "implement", complexity: "medium", risk: "low",
+    rationale: "Scoped repair", complexityReason: "One module", riskReason: "Local fixture",
+    architectureRequired: false, threadId: "test", turnId: "turn",
+    verification: { present: true, checks: ["focused checks"] },
+    demand: { investigator: assignments.length }, assignments,
+    grant: { threadId: "test", turnId: "turn", councilWorkflow: capturedTurn(),
+      agents: [grantSeat(writer, modes[0]), grantSeat(second, modes[1])] },
+  });
+  const row = (id, effects, file) => ({ id, role: "investigator", purpose: "Investigate", acceptance: "Findings",
+    effects: [effects], scope: [file], dependsOn: [], reviews: [] });
+  const work = [row("inspect", "read", "src/one.js"), row("change", "write", "src/two.js")];
+  const modeOf = modes => seat => modes[seat.agent === writer.agent ? 0 : 1];
+  for (const seats of [[writer, second], [second, writer]]) {
+    const council = config({ investigator: { quorum: 2, width: 2, seats } });
+    for (const modes of [["isolated-worktree", "read-only"], ["read-only", "current-branch"]]) {
+      const planned = planCurrentRound(council, round(modes, work));
+      assert.equal(planned.ok, true, planned.errors?.join("; "));
+      const byId = Object.fromEntries(planned.assignments.map(item => [item.id, item.seat]));
+      assert.notEqual(modeOf(modes)(byId.change), "read-only");
+      assert.equal(modeOf(modes)(byId.inspect), "read-only");
+    }
+    assert.equal(planCurrentRound(council, round(["read-only", "read-only"], work)).ok, false);
+  }
+  // Width stays a bound: a writable seat ranked beyond it is not drafted for the write.
+  const narrow = config({ investigator: { quorum: 1, width: 1, seats: [second, writer] } });
+  assert.equal(planCurrentRound(narrow, round(["current-branch", "read-only"], work)).ok, false);
 });

@@ -25,23 +25,48 @@ test("an unassigned writer can omit its intent while the host still verifies its
   });
   assert.equal(corrected.success, false); assert.equal(dispatched, 1);
 });
-test("an isolated writable reviewer requires a bound intent before host dispatch", async () => {
-  const { connection, request } = fixture();
-  request.params.arguments.council_role = "code-reviewer";
-  request.params.arguments.write_scope = { prefixes: ["src"] };
-  delete request.params.arguments.intent_id;
-  let dispatched = 0;
-  const body = failureBody(await coreIngress(connection, request, () => { dispatched++; }));
-  assert.equal(body.code, "intent_id_required");
-  assert.equal(body.delivery, "not-dispatched");
-  assert.equal(dispatched, 0);
-  request.params.arguments.intent_id = "reviewer-fix-1";
-  const corrected = await coreIngress(connection, request, () => {
-    dispatched++; return { ok: false, error: "Host still verifies grant and scope" };
-  });
-  assert.equal(corrected.success, false);
-  assert.equal(dispatched, 1);
+const COUNCIL_ROLES = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+
+test("every role's isolated send reaches the host without a caller intent, once per core call", async () => {
+  for (const role of COUNCIL_ROLES) {
+    const { connection, request } = fixture();
+    delete request.params.arguments.intent_id;
+    request.params.arguments.council_role = role;
+    request.params.arguments.write_scope = { prefixes: ["src"] };
+    const seen = [];
+    const dispatch = (bound, args) => {
+      seen.push(args);
+      return { ok: false, error: "Host still verifies grant and scope" };
+    };
+    const first = await coreIngress(connection, request, dispatch);
+    assert.equal(first.success, false, role);
+    assert.equal(seen.length, 1, role);
+    assert.equal(seen[0].intent_id, undefined, `${role}: the transport invents no intent`);
+    assert.deepEqual(seen[0].write_scope, { prefixes: ["src"] }, role);
+    const replay = failureBody(await coreIngress(connection, { ...request, id: "replayed-request" }, dispatch));
+    assert.equal(replay.code, "core_request_consumed", role);
+    assert.equal(seen.length, 1, `${role}: a replayed call is not dispatched again`);
+  }
 });
+
+test("every role's current-branch send still requires a valid bound intent", async () => {
+  for (const role of COUNCIL_ROLES) for (const intent of [undefined, "bad/intent"]) {
+    const { connection, request } = fixture();
+    Object.assign(request.params.arguments, { target_mode: "current-branch", council_role: role,
+      write_scope: { prefixes: ["src"] }, intent_id: intent });
+    if (intent === undefined) delete request.params.arguments.intent_id;
+    let dispatched = 0;
+    const dispatch = () => { dispatched++; return { ok: false, error: "Host still verifies grant and scope" }; };
+    const body = failureBody(await coreIngress(connection, request, dispatch));
+    assert.equal(body.code, "intent_id_required", role);
+    assert.equal(body.delivery, "not-dispatched", role);
+    assert.equal(dispatched, 0, role);
+    request.params.arguments.intent_id = "role-fix-1";
+    await coreIngress(connection, request, dispatch);
+    assert.equal(dispatched, 1, role);
+  }
+});
+
 test("child-bound omitted-mode follow-ups enter native origin without trusting the child argument", async () => {
   for (const field of ['child_id', 'reopen_child_id', 'resume_child_id']) for (const mode of [undefined, 'read-only']) {
     const { connection, request } = fixture();

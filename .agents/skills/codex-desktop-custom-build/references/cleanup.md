@@ -192,7 +192,22 @@ with its mandatory byte and inode reserves. Never count retained construction
 copies as reusable future output or subtract hypothetical cleanup from usage.
 Preserve the verified extraction until installed checks no longer require it.
 
-Use `node scripts/build-workflow.mjs handoff --plan <plan.json>` after cleanup.
+Use `node scripts/build-workflow.mjs handoff --plan <plan.json>` after finalization.
+After verifying the installer and preparing APT access, handoff automatically
+checks this run's app assembly, package staging directory and temporary files
+for removal before measuring capacity. It retains the installer, verification
+extraction, source and receipts. Inspect `cleanup.json` beside `capacity.json`
+for removed, absent, skipped or partially removed targets. Incomplete process
+visibility prevents removal. Never elevate the Node handoff or purge the shared
+cache.
+
+The handoff runs unprivileged and no privileged cleanup pass is wired up. On a
+standard Linux `/proc` it cannot read every process owned by another user, so
+targets report `incomplete-process-audit`, handoff frees nothing and counts them
+in `cleanupSkipped`. That is the intended fail-closed result: do not report
+those paths as reclaimed. Name them as retained, and ask the owner before any
+removal outside this gate.
+
 It records fresh source/plan/package-bound capacity evidence on each invocation.
 Insufficient or unknown capacity returns `BUILD_NEXT_BUILD_CAPACITY_HELD`;
 the verified package and install commands remain available, but storage closeout
@@ -200,7 +215,7 @@ is incomplete. State the exact cleanup or privilege blocker before the owner
 leaves, with removed/retained paths, remaining capacity and next-action owner.
 Do not promise unattended next-build readiness while that gate is held.
 
-The handoff check deletes nothing and grants no cleanup authority. Once the
+Other cleanup still needs separate authorization. Once the
 blocker is resolved, repeat the live check; an old green receipt cannot cover
 later disk consumption, changed inputs or a different payload footprint.
 

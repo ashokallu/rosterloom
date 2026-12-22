@@ -66,7 +66,7 @@ Each heading gives the `agents.json` kind.
 
 - Uses the installed `agy` CLI when it supports ACP over stdio. Otherwise it
   uses `agy_acp_server.par` with `localharness_external` in the same directory.
-- Tested: server `1.5.2`, CLI `1.6.1`.
+- Tested: server `1.5.2`, CLI `1.6.2`.
 - Download server `1.5.2` for [Linux x86-64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip)
   or [Linux arm64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip).
   Verify the published SHA-256 for your archive, extract both files into one
@@ -95,13 +95,13 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.354`, adapter `0.119.0`.
+- Tested: CLI `2.1.355`, adapter `0.119.1`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.354
-npm install --global @agentclientprotocol/claude-agent-acp@0.119.0
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.355
+npm install --global @agentclientprotocol/claude-agent-acp@0.119.1
 ```
 
 ### Codex CLI: `codex-acp`
@@ -162,11 +162,11 @@ npm install --global @xai-official/grok@1.0.116
 
 - Needs `mcode`. ACP support is part of the CLI. The integration also needs
   Node.js when the CLI comes from the vendor script.
-- Tested: CLI `0.9.1`.
+- Tested: CLI `0.9.2`.
 - Vendor: [MiniMax Code](https://github.com/MiniMax-AI/minimax-code).
 
 ```bash
-npm install --global @minimax-ai/code@0.9.1
+npm install --global @minimax-ai/code@0.9.2
 ```
 
 If the vendor installer manages the existing CLI, rerun the vendor installer
@@ -205,11 +205,11 @@ npm install --global @muse-code/sdk@1.5.1
 
 - Needs `opencode`. No separate adapter. Model discovery runs the installed
   `opencode models` command as your desktop user.
-- Tested: CLI `2.6.6`.
+- Tested: CLI `2.6.7`.
 - Vendor: [OpenCode](https://opencode.ai/docs/).
 
 ```bash
-npm install --global @opencode/cli@2.6.6
+npm install --global @opencode/cli@2.6.7
 ```
 
 ### Pi: `pi`
@@ -227,11 +227,11 @@ npm install --global pi-acp@0.0.36
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.30.9`.
+- Tested: CLI `0.31.0`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.30.9
+npm install --global @qwen-code/qwen-code@0.31.0
 ```
 
 ### Mistral Vibe: `vibe`

@@ -28,7 +28,7 @@ Use Main's current host-granted facts and recorded owner decisions as evidence,
 distinguishing them from saved rosters and unverified assumptions. Ask Main to
 resolve a discrepancy or supply missing evidence before presenting it as an
 owner question. Investigate directly or request a specific Investigator through
-Main, and write the complete plan in the granted target. When Critic is enabled,
+Main, and deliver the complete plan in the assigned format. When Critic is enabled,
 consider each complete review packet and revise the plan as needed. Main stops
 that proposal's Critic loop after at most three reviews; then recommend proceed
 or stop and identify remaining findings for the owner's decision.
@@ -51,10 +51,10 @@ work permits. Exclude tokens per second from scheduling.
 
 Apply the project owner's
 [document authorship contract](orchestrator.md#council-document-authorship-and-resource-inventory).
-This assignment requires a current write grant and a supported authoring
-route. Write needed documents only in owned paths and return references plus the
-created-resource inventory and cleanup ownership. A read-only grant cannot fulfil
-this authoring assignment; report that gap rather than claim file writes.
+Return the plan directly for a read-only assignment. For assigned documents
+or implementation changes, use a supported writable target and the granted
+paths. Return references, created resources and cleanup ownership. Report
+missing access before making changes.
 Apply the owner's [target preflight](orchestrator.md#acp-write-target-selection-before-session-creation)
 before session creation: bind the chosen write destination and verified inputs;
 an isolated checkout is not the current branch and cannot inherit its uncommitted
@@ -119,7 +119,8 @@ handoff includes the attributable [feedback block](references/paired-role-workfl
 Role packet inputs are separate from this editable instruction file and do not
 define a universal phase sequence. Do not fabricate prerequisite artifacts or bypass unsupported
 checker routes. Produce the plan for Main and the reviews actually required or
-selected. Do not implement code, commit, judge your own artifact or route roles.
+selected. Commit only with explicit authorization. Do not judge your own
+artifact or route roles.
 
 ## Establish the problem
 

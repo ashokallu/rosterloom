@@ -174,11 +174,11 @@ Revise affected assignments on material grant, scope, or session-state changes.
 1. **ACP Planner enabled.** Main scopes the Planner-only round and checks for
    a compatible Planner session before opening one. Always pass the current
    roster, accepted owner decisions, and relevant retained evidence to the
-   selected write-enabled Planner. Refresh the affected roster facts when
+   selected Planner. Refresh the affected roster facts when
    replanning. The Planner authors the proposal and recommends the assignments.
    The Planner can request an Investigator through Main. Main owns dispatch.
-   Hold the Planner assignment when no eligible write-enabled Planner is
-   available and report the blocker.
+   Require write access only when the assignment needs file changes. Report
+   missing access for those changes.
 2. **Main selected as Planner.** Main reads the Planner brief and authors the
    allocation using the current roster. The grant's `mainExecutionRoles`
    records the assignment; the saved ACP Planner choices are paused.

@@ -393,12 +393,18 @@ test("bootstrap packets carry source-derived role facts and reject bad effects o
   opened(write);
   assert.deepEqual(write.effects, ["read", "write"]);
   assert.deepEqual(write.ownedPaths, ["scripts/acp/council-handoff.mjs"]);
-  const readOwned = renderBootstrap(fresh(), "workhorse", ctxFor({ ownedPaths: ["scripts/acp/council-handoff.mjs"] }));
-  opened(readOwned);
-  for (const role of ROLE_NAMES.filter((role) => role !== "workhorse")) {
-    if (role === "code-reviewer") closed(renderBootstrap(fresh(), role, ctxFor({ effects: ["write"] })), /ownedPaths is required/);
-    else closed(renderBootstrap(fresh(), role, ctxFor({ effects: ["write"] })), new RegExp(`effects include write but ${role} access is read-only`));
-    closed(renderBootstrap(fresh(), role, ctxFor({ ownedPaths: ["scripts/acp/council-handoff.mjs"] })), /ownedPaths is allowed only for workhorse/);
+  for (const role of ROLE_NAMES) {
+    const result = renderBootstrap(fresh(), role, ctxFor({ effects: ["read", "write"], ownedPaths: ["src/change.js"] }));
+    opened(result);
+    assert.equal(result.access, "write");
+    assert.equal(result.mayDispatch, false);
+    assert.deepEqual(result.ownedPaths, ["src/change.js"]);
+    closed(renderBootstrap(fresh(), role, ctxFor({ effects: ["write"] })), /ownedPaths/);
+    closed(renderBootstrap(fresh(), role, ctxFor({ effects: ["read"], ownedPaths: ["src/change.js"] })), /ownedPaths/);
+    closed(renderBootstrap(fresh(), role, ctxFor({ effects: ["write"], ownedPaths: ["../outside"] })), /ownedPaths/);
+    const read = renderBootstrap(fresh(), role, ctxFor({ effects: ["read"] }));
+    opened(read);
+    assert.equal(read.access, "read-only");
   }
   for (const ownedPath of ["../outside", "/etc/passwd", ".git", "a/.git/config", "foo/../../x"]) {
     closed(renderBootstrap(fresh(), "workhorse", ctxFor({ effects: ["write"], ownedPaths: [ownedPath] })), /fails writer handoff path rules/);
@@ -426,7 +432,7 @@ test("judge packets preserve Main checks and keep producer questions untrusted",
     assert.deepEqual(result.verdicts, [...ROLES[route.judge].verdicts]);
     assert.deepEqual(result.mandatoryChecks, input.mandatoryChecks);
     assert.deepEqual(result.untrustedProducerQuestions, []);
-    assert.equal(result.briefSha256, createHash("sha256").update(fs.readFileSync(path.join(projectRoot, ".codex-council", `${route.judge}.md`))).digest("hex"));
+    assert.equal(result.briefSha256, createHash("sha256").update(fs.readFileSync(path.join(projectRoot, ".codex-council", "roles", `${route.judge}.md`))).digest("hex"));
     const other = route.judge === "critic" ? "code-reviewer" : "critic";
     closed(renderJudgePacket(fresh(), judgeInput({ judgeRole: other, phase: route.name })), new RegExp(`judgeRole ${other} does not judge phase ${route.name}`));
   }

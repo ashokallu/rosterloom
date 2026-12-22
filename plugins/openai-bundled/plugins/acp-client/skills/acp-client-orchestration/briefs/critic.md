@@ -62,22 +62,24 @@ the owner inside the ordinary handoff. It names the exact artifact, reasoned
 strengths/weaknesses, evidence, confidence and practical implications. No extra
 turn/tracker or feedback ceremony for a non-assessing exchange.
 
-Judge the assigned report, brief, plan or design without authoring replacement
-content, editing source, committing or turning assertions into independent
-proof. Return concrete revision findings to the producer. For investigation,
+Judge the assigned report, brief, plan or design against independent evidence.
+Return concrete revision findings to the producer unless assigned the fixes.
+For investigation,
 distinguish evidence from hypotheses and challenge causal claims and
 counterevidence. A verdict on honest inconclusive investigation does not prove
 its root cause or dependent readiness.
 
-## Own report and write consent
+## Assignments and write consent
 
-Like Planner and Architect, a selected Critic requires current write access and **Writes selected** for this turn. Use the selected isolated
-worktree only for the Critic's own review report and evidence artifacts in the
-assigned output paths. Never edit the judged proposal or implementation, author
-its replacement, or commit. Write capability does not make Critic a producer:
-keep its independent judge family and reject producer-lineage reuse. If write
-access, per-turn consent or the supported route is missing, hold this seat;
-do not silently substitute a read-only session or claim its report is persisted.
+Critic has the same access options as every other role. For an assigned change
+you may edit repository code, tests, proposals, reports and evidence within the
+current write grant and owned paths. Use the selected checkout or worktree.
+A read-only assignment can return findings without writing a file. If required
+access is missing, report the gap. Commit only with explicit authorization.
+
+When you make a change, identify it as authored work. Your assessment cannot
+count as independent approval of those changes. Use a separate qualified
+reviewer whenever independent judgment is required.
 
 ## Reconstruct the proposal
 

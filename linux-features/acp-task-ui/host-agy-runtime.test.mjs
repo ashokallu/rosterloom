@@ -13,7 +13,7 @@ import { AGY_CONNECT_OWNER_ACTION, AGY_ROLE_ID, agyBridgeParent, agySessionHomeP
   verifyAgyCredentialHome, prepareAgySessionHome, prepareAgySessionHomeAt,
   pruneAgyCredentialCopies } from "./host-agy-runtime.mjs";
 import { AGY_PERSONAL_OAUTH_AUTHORITIES } from "./host-agy-connect-guard.mjs";
-import { describeAgyCandidate } from "./host-agy-candidate.mjs";
+import { describeAgyCandidate, AGY_TESTED_SERVER_VERSION } from "./host-agy-candidate.mjs";
 
 test("AGY sandbox mounts one writable login profile and keeps session files separate", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agy-mount-"));
@@ -226,7 +226,7 @@ test('AGY discovers an installed server and notices a companion upgrade', async 
   const candidate = await describeAgyCandidate({ home, env });
   assert.equal(candidate.status, 'not-ready');
   assert.equal(candidate.serverPath, server);
-  assert.equal(candidate.components.server.expectedVersion, '1.5.0');
+  assert.equal(candidate.components.server.expectedVersion, AGY_TESTED_SERVER_VERSION);
   assert.equal(candidate.components.cli.installedVersion, null);
   const featureDir = path.dirname(fileURLToPath(import.meta.url));
   const runtime = createAgy111CandidateRuntime({ featureDir,

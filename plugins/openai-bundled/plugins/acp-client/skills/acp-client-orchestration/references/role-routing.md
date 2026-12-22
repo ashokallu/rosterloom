@@ -58,10 +58,10 @@ never shrink it to capacity or supply Main independence. See
 | workhorse | Invoke when bounded scope, authority and acceptance are ready; skip until required evidence, dependencies and write access exist. | Smallest complete diff, required checks and honest remaining limitations. | Exact change and proof to Code reviewer. Reuse the selected writer for fixes; a read-only producer hands off to a new writer with a supported target. |
 | code-reviewer | Invoke for post-change correctness, regression or security judgment; when selected write access and the assignment permit, the reviewer can also make scoped fixes. | Exact-artifact approve/changes-requested/blocking with evidence and impact, plus assigned fixes when authorized. | Identify authored changes; do not present the author's judgment as independent approval. Reuse a compatible reviewer for unrelated work and honor required independent review. |
 
-An Investigator can also implement an explicitly assigned, scoped change when
-the owner selects a supported writable target and the host admits the scope and
-intent. This remains producer work. A read-only session cannot be upgraded in
-place, and it cannot supply independent review of its own changes.
+Every role can take a read-only assignment or implement a scoped change.
+Use the current grant and supported target for each operation. A read-only
+session cannot be upgraded in place. Record authorship for every change
+and never count the author's judgment as independent approval.
 
 Every handoff/reuse above remains subject to the
 [compatibility gate](role-session-compatibility.md), exact destination

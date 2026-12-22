@@ -212,25 +212,16 @@ test('session health, non-idle progress, incomplete activity, and family mismatc
 });
 
 test('sessionSatisfiesRoleAccess accepts read-only defaults and explicit writable role sessions', () => {
-  // Positive controls
-  assert.equal(sessionSatisfiesRoleAccess({ targetMode: 'isolated-worktree' }, 'workhorse'), true, 'workhorse requires isolated-worktree');
-  for (const roRole of ['code-reviewer', 'planner', 'investigator', 'critic', 'architect']) {
-    assert.equal(sessionSatisfiesRoleAccess({ targetMode: 'read-only' }, roRole), true, `${roRole} accepts read-only`);
-  }
-
-  // A read-only session cannot satisfy a write-required role. Roles with
-  // mayWriteOwnWorktree accept a selected writer; investigator does not.
-  assert.equal(sessionSatisfiesRoleAccess({ targetMode: 'read-only' }, 'workhorse'), false, 'read-only session cannot satisfy writable workhorse');
-  for (const writableRole of ['planner', 'critic', 'architect']) {
-    for (const mode of ['isolated-worktree', 'current-branch']) {
-      assert.equal(sessionSatisfiesRoleAccess({ targetMode: mode }, writableRole), true,
-        `${writableRole} may use ${mode} for its own artifacts`);
+  for (const role of ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]) {
+    const write = { assignments: [{ role, effects: ["write"] }] };
+    assert.equal(sessionSatisfiesRoleAccess({ targetMode: "read-only" }, role), true);
+    assert.equal(sessionSatisfiesRoleAccess({ targetMode: "read-only" }, role, write), false);
+    for (const targetMode of ["isolated-worktree", "current-branch"]) {
+      assert.equal(sessionSatisfiesRoleAccess({ targetMode }, role, write), true);
+      assert.equal(sessionSatisfiesRoleAccess({ targetMode }, role), true);
     }
   }
-  assert.equal(sessionSatisfiesRoleAccess({ targetMode: 'isolated-worktree' }, 'investigator'), false,
-    'investigator remains read-only by default');
-  for (const mode of ['isolated-worktree', 'current-branch']) {
-    assert.equal(sessionSatisfiesRoleAccess({ targetMode: mode }, 'code-reviewer'), true, `reviewer may use ${mode} when granted`);
+  for (const mode of ["isolated-worktree", "current-branch"]) {
     assert.equal(targetModeCovered('read-only', mode), false, `read-only grant cannot authorize ${mode}`);
     assert.equal(targetModeCovered(mode, mode), true, `matching grant covers ${mode}`);
   }
@@ -287,6 +278,7 @@ test('continuity routing refuses to continue a healthy read-only incumbent as wr
       history: [{ role: 'workhorse', phaseId: 'workhorse-phase', sourceRevision: 'head:diff', messageId: 'm' }],
     },
   };
+  input.outcome = "implement";
   input.continuity.phaseIds.workhorse = 'workhorse-phase';
   input.continuity.sessions = [roWorkhorseSession];
 

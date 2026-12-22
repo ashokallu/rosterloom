@@ -28,10 +28,10 @@ tradeoffs are acceptable. Introduce only the structure the problem needs.
 
 Apply the project owner's
 [document authorship contract](orchestrator.md#council-document-authorship-and-resource-inventory).
-This assignment requires a current write grant and a supported authoring
-route. Write needed documents only in owned paths and return references plus the
-created-resource inventory and cleanup ownership. A read-only grant cannot fulfil
-this authoring assignment; report that gap rather than claim file writes.
+Return the design directly for a read-only assignment. If asked to write
+documents or implement changes, use a supported writable target, stay in
+the granted paths and report created resources and cleanup ownership.
+Report missing access before making changes.
 Apply the owner's [target preflight](orchestrator.md#acp-write-target-selection-before-session-creation)
 before session creation: bind the chosen write destination and verified inputs;
 an isolated checkout is not the current branch and cannot inherit its uncommitted
@@ -58,8 +58,8 @@ An assigned peer assessment ends with the attributable
 The unchanged `takes: [plan]` frontmatter is a validated legacy schema limitation,
 not a universal predecessor. Unsupported checker/authoring routes remain held;
 never fabricate a plan or infer write access. Missing evidence returns a bounded
-question and material scope changes return to Main. Do not implement code,
-commit, approve your own design or select/dispatch roles.
+question and material scope changes return to Main. Commit only with explicit
+authorization. Do not approve your own design or select/dispatch roles.
 
 ## Establish the decision
 
@@ -116,7 +116,7 @@ Use an ADR when requested; otherwise return a focused design artifact with:
 
 Omit inapplicable mechanics rather than inventing them to fill sections. On
 revision, explain changed decisions and update all affected contracts. Produce
-the design without modifying implementation or claiming execution authority.
+the design within the assigned scope. Implementation requires an explicit assignment.
 
 ## Browser and UI verification support
 

@@ -8,11 +8,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { sha256, fileHash, readJson, writeNew, sourcePin, assertSourcePin, git,
   captureHelpers, assertHelpers, assertUpdaterFresh, projectCapacity, compareTrees, treeDigest, requireReceipt,
-  privateDirectory, assertAbsent, assertPlanPaths, isManagedBuildRun } from './lib/build-workflow.mjs';
+  privateDirectory, assertAbsent, assertPlanPaths, isManagedBuildRun, assertSourceFreshness } from './lib/build-workflow.mjs';
 import { assertDesktopClosed, selectBuildRuntime } from './lib/desktop-process-ownership.mjs';
 import { inspectAcpBuildVersions } from './lib/acp-build-versions.mjs';
 import { inspectAcpBuildReleases } from './lib/acp-build-releases.mjs';
 import { shellQuote } from './lib/build-workflow.mjs';
+import { reclaimBuildScratch } from './lib/build-cleanup.mjs';
 
 const require = createRequire(import.meta.url);
 const repository = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
@@ -222,10 +223,7 @@ async function worker(plan, stage) {
   if (!parent.includes(path.join(skill, 'scripts/run-guarded-command.js'))) throw Error('BUILD_WORKER_REQUIRES_GUARD');
   assertPins(plan, stage === 'installed');
   if (stage === 'freshness') {
-    const latest = run('git', ['ls-remote', 'origin', 'refs/heads/main']).trim().split(/\s/)[0];
-    if (latest !== plan.pin.originMain) throw Error('BUILD_ORIGIN_REFRESH_REQUIRED');
-    const ancestry = spawnSync('git', ['merge-base', '--is-ancestor', plan.pin.originMain, plan.pin.commit], { cwd: repository });
-    if (ancestry.status !== 0) throw Error('BUILD_ORIGIN_MERGE_REQUIRED');
+    assertSourceFreshness(plan.pin);
     const fresh = path.join(plan.work, 'signed-fresh'); fs.mkdirSync(fresh, { mode: 0o700 });
     const result = await upstream.resolveOfficialPackage({ outputDir: fresh, metadataPath: path.join(fresh, 'metadata.json'),
       keyBase64Path: path.join(repository, 'assets/openai-codex-linux-repository-key.gpg.base64'), architecture: plan.upstream.architecture, metadataOnly: true });
@@ -399,7 +397,9 @@ export async function main(argv) {
     if (app.appTreeSha256 !== treeDigest(plan.app)) throw Error('BUILD_APP_CHANGED');
     assertAbsent(plan.packageRoot); assertAbsent(plan.deb);
     guarded(plan, 'package', packagePhase(plan), 'bash', ['scripts/build-deb.sh']);
-    receipt(plan, 'package', { ok: true, sha256: fileHash(plan.deb), packageTreeSha256: treeDigest(plan.packageRoot, { omitTop: ['DEBIAN'] }) });
+    receipt(plan, 'package', { ok: true, sha256: fileHash(plan.deb), packageTreeSha256: treeDigest(plan.packageRoot, { omitTop: ['DEBIAN'] }),
+      // Cleanup removes the whole staging root, control files included.
+      packageStagingSha256: treeDigest(plan.packageRoot) });
   } else if (command === 'verify-package') {
     const pkg = checkpoint(plan, 'package');
     if (pkg.sha256 !== fileHash(plan.deb)) throw Error('BUILD_PACKAGE_CHANGED');
@@ -409,13 +409,20 @@ export async function main(argv) {
     checkpoint(plan, 'preflight'); checkpoint(plan, 'finalization'); const verified = checkpoint(plan, 'verification');
     if (verified.packageSha256 !== fileHash(plan.deb)) throw Error('BUILD_PACKAGE_CHANGED');
     const install = aptHandoff(plan.deb, verified.packageSha256);
+    const evidence = fs.mkdtempSync(path.join(plan.run, 'handoff-'));
+    // Only now is this run's construction output disposable; measure capacity after.
+    const cleanup = reclaimBuildScratch(plan, { repo: repository, checkpoint: stage => checkpoint(plan, stage) });
+    const cleanupFile = path.join(evidence, 'cleanup.json');
+    writeNew(cleanupFile, { schemaVersion: 1, stage: 'handoff-cleanup', planSha256: plan.digest,
+      sourceCommit: plan.pin.commit, ...cleanup });
     const nextBuild = nextBuildCapacity(plan);
-    const capacityFile = path.join(fs.mkdtempSync(path.join(plan.run, 'handoff-')), 'capacity.json');
+    const capacityFile = path.join(evidence, 'capacity.json');
     writeNew(capacityFile, { schemaVersion: 1, stage: 'handoff-capacity', checkedAt: new Date().toISOString(),
       planSha256: plan.digest, sourceCommit: plan.pin.commit, packageSha256: verified.packageSha256, ...nextBuild });
     console.log(JSON.stringify({ state: !nextBuild.passed ? 'PACKAGE_VERIFIED_NEXT_BUILD_CAPACITY_HELD' : 'PACKAGE_VERIFIED_NOT_INSTALLED',
       package: plan.deb, sha256: verified.packageSha256, installedAcceptance: 'pending',
       nextBuildStorageReady: nextBuild.passed, nextBuildCapacityEvidence: capacityFile,
+      cleanupEvidence: cleanupFile, cleanupSkipped: cleanup.targets.filter(row => ['skipped', 'partial'].includes(row.outcome)).length,
       ...install,
       installedCheckCommand: `node scripts/build-workflow.mjs installed-check --plan ${shellQuote(file)}`,
       providerModelPrompts: 0, automaticInstall: false, automaticRestart: false }));

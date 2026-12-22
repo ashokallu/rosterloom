@@ -566,7 +566,7 @@ invalidate affected dependent evidence only; preserve unaffected accepted work.
 
 ## Workhorse Access And Partitioning
 
-A workhorse needs current owner-granted write access, a supported selected
+Any writer needs current owner-granted write access, a supported selected
 target and the applicable host-enforced boundary. Verify that the parent can
 inspect and integrate its result. If the chosen route is unavailable, report
 that and queue or reassign within the selected council; a plan or offline

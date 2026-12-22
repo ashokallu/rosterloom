@@ -275,6 +275,15 @@ no project shows no warning and offers a private workspace for writes.
 Assigned roles need enabled selections. See the
 [operating reference](operating-reference.md#council-and-ownership).
 
+All six council roles have the same permission choices. Any role, Workhorse
+included, can run read-only or with a write target you select. A role never
+requires, forces or removes write access; the selected access, the grant, the
+target and the write scope decide what a session may do. `auto-writes` in the
+role policy is an opt-in that each role sets for itself, off by default. It
+preselects isolated-worktree writes for that role's seats and grants nothing.
+Self-review independence, quorum and routing duties are separate from these
+permissions.
+
 ## Production Council Mode
 
 Council admission rules are off by default. The owner has one private switch

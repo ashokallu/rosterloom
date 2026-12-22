@@ -639,7 +639,7 @@ test("New chat resets draft-only ACP even when the Home composer is reused", asy
   }
 });
 
-test("a fresh Home draft has one setup action, a visible app-wide switch, and no per-chat switch", async () => {
+test("a fresh Home draft has one setup action, no app-wide switch, and no per-chat switch", async () => {
   const previousDocument = globalThis.document, previousBridge = globalThis.__codexLinuxAcpTaskUiBridge;
   const { document, Element } = pickerDocument();
   document.addEventListener = () => {};
@@ -664,11 +664,11 @@ test("a fresh Home draft has one setup action, a visible app-wide switch, and no
     await settlePicker();
     const setup = findPickerNode(draft, n => n.attributes?.["data-acp-startup-switch"] !== undefined);
     assert.equal(setup?.textContent, "Set up ACP for first Send");
-    // The draft keeps its distinct draftOnly setup action; the App-wide
-    // switch is separate and reflects the (off) host ceiling. The draft
-    // never gains a per-chat switch: only chats carry conversationId.
-    assert.equal(findPickerNode(draft, n => n.attributes?.["data-acp-global-switch"] !== undefined)?.getAttribute("aria-checked"), "false");
-    assert.equal(setup.getAttribute("data-acp-global-switch"), null, "setup action is not the App-wide switch");
+    // The draft keeps its distinct draftOnly setup action. The app-wide
+    // switch lives in Settings > General, and the draft never gains a
+    // per-chat switch: only chats carry conversationId.
+    assert.equal(appWideControl(draft), null, "the composer offers no app-wide switch");
+    assert.equal(setup.getAttribute("role"), null, "setup is an action, not a switch");
     setup.fire("click");
     await settlePicker();
     assert.equal(calls.length, 1);
@@ -681,16 +681,17 @@ test("a fresh Home draft has one setup action, a visible app-wide switch, and no
     await settlePicker();
     assert.match(chat.textContent, /ACP off in this chat/);
     // The draft setup above warmed the host ceiling (acpEnabled true)
-    // without enabling this chat, so the App-wide switch reads on while
-    // the per-chat action stays available.
-    assert.equal(findPickerNode(chat, n => n.attributes?.["data-acp-global-switch"] !== undefined)?.getAttribute("aria-checked"), "true",
-      "off chats show the App-wide switch alongside the per-chat action");
+    // without enabling this chat, so only the per-chat action is offered.
+    assert.equal(appWideControl(chat), null, "off chats offer no app-wide switch");
+    assert.equal(findPickerNode(chat, n => n.attributes?.["data-acp-startup-switch"] !== undefined)?.getAttribute("aria-checked"), "false");
   } finally {
     if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument;
     if (previousBridge === undefined) delete globalThis.__codexLinuxAcpTaskUiBridge;
     else globalThis.__codexLinuxAcpTaskUiBridge = previousBridge;
   }
 });
+
+const appWideControl = node => findPickerNode(node, n => n.attributes?.["data-acp-global-switch"] !== undefined);
 
 function globalScopeBridge(initial) {
   const calls = [];
@@ -731,7 +732,7 @@ function globalScopeBridge(initial) {
 }
 
 for (const root of ["/proj", null]) {
-  test(`draft (${root === null ? "projectless" : "project"}) shows a visible app-wide switch that reflects host state`, async () => {
+  test(`draft (${root === null ? "projectless" : "project"}) offers no app-wide switch and follows the host state`, async () => {
     const previousDocument = globalThis.document, previousBridge = globalThis.__codexLinuxAcpTaskUiBridge;
     const { document, Element } = pickerDocument();
     document.addEventListener = () => {};
@@ -745,28 +746,23 @@ for (const root of ["/proj", null]) {
       await settlePicker();
       const setup = findPickerNode(draft, n => n.attributes?.["data-acp-startup-switch"] !== undefined);
       assert.equal(setup?.textContent, "Set up ACP for first Send");
-      const global = findPickerNode(draft, n => n.attributes?.["data-acp-global-switch"] !== undefined);
-      assert.ok(global, "draft shows the app-wide switch while host state is off");
-      assert.equal(global.getAttribute("aria-checked"), "false");
-      global.fire("click");
-      await settlePicker();
-      assert.equal(calls.length, 1);
-      assert.deepEqual({ enabled: calls[0].enabled, conversationId: calls[0].conversationId, draftOnly: calls[0].draftOnly },
-        { enabled: true, conversationId: undefined, draftOnly: undefined }, "global enable is the unscoped form, not draftOnly");
-      assert.equal(findPickerNode(draft, n => n.attributes?.["data-acp-startup-switch"] !== undefined), null,
-        "enabled draft still withholds the per-chat switch");
+      assert.equal(appWideControl(draft), null, "the composer offers no app-wide switch while host state is off");
+      assert.equal(calls.length, 0);
+      const startup = () => findPickerNode(draft, n => n.attributes?.["data-acp-startup-switch"] !== undefined);
+      // Settings > General sends the unscoped form; the draft follows the host state.
+      const settings = async enabled => {
+        await bridge.setAcpEnabled({ enabled });
+        picker.Entry({ jsx: (_, props) => props, taskId: null, projectRoot: root, submitKey: () => {} }).ref(draft);
+        await settlePicker();
+      };
+      await settings(true);
+      assert.equal(appWideControl(draft), null, "enabled draft offers no app-wide switch");
+      assert.equal(startup(), null, "enabled draft still withholds the per-chat switch");
       assert.ok(findPickerNode(draft, n => n.attributes?.["data-acp-startup-draft"] !== undefined), "first-Send note remains");
-      const globalOn = findPickerNode(draft, n => n.attributes?.["data-acp-global-switch"] !== undefined);
-      assert.equal(globalOn.getAttribute("aria-checked"), "true", "switch reflects host state after enable");
-      globalOn.fire("click");
-      await settlePicker();
-      assert.equal(calls.length, 2);
-      assert.deepEqual({ enabled: calls[1].enabled, conversationId: calls[1].conversationId },
-        { enabled: false, conversationId: undefined }, "global disable is the unscoped form");
-      const off = findPickerNode(draft, n => n.attributes?.["data-acp-global-switch"] !== undefined);
-      assert.equal(off.getAttribute("aria-checked"), "false");
-      assert.equal(findPickerNode(draft, n => n.attributes?.["data-acp-startup-switch"] !== undefined)?.textContent, "Set up ACP for first Send",
-        "off draft returns to the setup action");
+      await settings(false);
+      assert.equal(appWideControl(draft), null);
+      assert.equal(startup()?.textContent, "Set up ACP for first Send", "off draft returns to the setup action");
+      assert.equal(calls.length, 2, "rendering sends no availability call of its own");
     } finally {
       if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument;
       if (previousBridge === undefined) delete globalThis.__codexLinuxAcpTaskUiBridge;
@@ -784,9 +780,10 @@ test("the composer keeps chat enablement, draft setup, and the app-wide default 
   globalThis.__codexLinuxAcpTaskUiBridge = bridge;
   try {
     const picker = acpTurnPickerFactory();
+    const attach = (node, taskId) => picker.Entry({ jsx: (_, props) => props, taskId, submitKey: () => {} }).ref(node);
     const mount = taskId => {
       const node = new Element("div");
-      picker.Entry({ jsx: (_, props) => props, taskId, submitKey: () => {} }).ref(node);
+      attach(node, taskId);
       return node;
     };
     const chat = mount("chat-a");
@@ -797,7 +794,8 @@ test("the composer keeps chat enablement, draft setup, and the app-wide default 
     await settlePicker();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].conversationId, "chat-a");
-    assert.equal(control(chat, "data-acp-global-switch").getAttribute("aria-checked"), "false");
+    assert.equal(bridge.acpAppWideEnabled, false, "a chat switch leaves the app-wide default off");
+    assert.equal(appWideControl(chat), null);
     assert.ok(control(other, "data-acp-startup-off"));
     assert.ok(control(draft, "data-acp-startup-off"));
 
@@ -805,12 +803,14 @@ test("the composer keeps chat enablement, draft setup, and the app-wide default 
     await settlePicker();
     assert.equal(calls[1].draftOnly, true);
     assert.equal(control(draft, "data-acp-startup-off"), null);
-    assert.equal(control(draft, "data-acp-global-switch").getAttribute("aria-checked"), "false");
+    assert.equal(bridge.acpAppWideEnabled, false, "draft setup leaves the app-wide default off");
+    assert.equal(appWideControl(draft), null);
 
-    control(chat, "data-acp-global-switch").fire("click");
+    await bridge.setAcpEnabled({ enabled: true });
+    attach(other, "chat-b");
     await settlePicker();
-    assert.equal(calls[2].enabled, true, "the explicit app-wide action still turns on the default");
-    assert.equal(calls[2].conversationId, undefined);
+    assert.equal(bridge.acpAppWideEnabled, true, "the explicit Settings action turns on the default");
+    assert.equal(calls.length, 3);
     assert.equal(control(other, "data-acp-startup-off"), null);
   } finally {
     globalThis.document = previousDocument;
@@ -818,7 +818,7 @@ test("the composer keeps chat enablement, draft setup, and the app-wide default 
   }
 });
 
-test("bound chat shows the app-wide switch in both host states; per-chat off survives a global cycle", async () => {
+test("bound chat offers no app-wide switch in either host state; per-chat off survives a global cycle", async () => {
   const previousDocument = globalThis.document, previousBridge = globalThis.__codexLinuxAcpTaskUiBridge;
   const { document, Element } = pickerDocument();
   document.addEventListener = () => {};
@@ -831,25 +831,29 @@ test("bound chat shows the app-wide switch in both host states; per-chat off sur
     picker.Entry({ jsx: (_, props) => props, taskId: "chat-a", projectRoot: "/proj", submitKey: () => {} }).ref(chat);
     await settlePicker();
     assert.match(chat.textContent, /ACP off in this chat/);
-    assert.equal(findPickerNode(chat, n => n.attributes?.["data-acp-global-switch"] !== undefined)?.getAttribute("aria-checked"), "false");
+    assert.equal(appWideControl(chat), null);
+    const settings = async enabled => {
+      await bridge.setAcpEnabled({ enabled });
+      picker.Entry({ jsx: (_, props) => props, taskId: "chat-a", projectRoot: "/proj", submitKey: () => {} }).ref(chat);
+      await settlePicker();
+    };
+    const startup = () => findPickerNode(chat, n => n.attributes?.["data-acp-startup-switch"] !== undefined);
     // Global enable restores the persisted per-chat intent without a per-chat click.
-    findPickerNode(chat, n => n.attributes?.["data-acp-global-switch"] !== undefined).fire("click");
-    await settlePicker();
+    await settings(true);
     assert.deepEqual({ enabled: calls.at(-1).enabled, conversationId: calls.at(-1).conversationId },
       { enabled: true, conversationId: undefined });
-    assert.equal(findPickerNode(chat, n => n.attributes?.["data-acp-global-switch"] !== undefined)?.getAttribute("aria-checked"), "true");
-    assert.ok(findPickerNode(chat, n => n.attributes?.["data-acp-startup-switch"] !== undefined), "chat council is back");
+    assert.doesNotMatch(chat.textContent, /ACP off in this chat/);
+    assert.equal(appWideControl(chat), null);
+    assert.ok(startup() !== null, "chat council is back");
     // Explicit per-chat off, then a global cycle, must not resurrect it.
-    findPickerNode(chat, n => n.attributes?.["data-acp-startup-switch"] !== undefined).fire("click");
+    startup().fire("click");
     await settlePicker();
     assert.match(chat.textContent, /ACP off in this chat/);
-    findPickerNode(chat, n => n.attributes?.["data-acp-global-switch"] !== undefined).fire("click");
-    await settlePicker();
+    await settings(false);
     assert.match(chat.textContent, /ACP off in this chat/);
-    findPickerNode(chat, n => n.attributes?.["data-acp-global-switch"] !== undefined).fire("click");
-    await settlePicker();
+    await settings(true);
     assert.match(chat.textContent, /ACP off in this chat/, "explicit per-chat off survives a global re-enable");
-    assert.equal(findPickerNode(chat, n => n.attributes?.["data-acp-global-switch"] !== undefined)?.getAttribute("aria-checked"), "true");
+    assert.equal(appWideControl(chat), null);
   } finally {
     if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument;
     if (previousBridge === undefined) delete globalThis.__codexLinuxAcpTaskUiBridge;

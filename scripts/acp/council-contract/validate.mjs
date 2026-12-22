@@ -83,7 +83,7 @@ const ACCEPTED_SECTION_DIGESTS = new Map([
     subObligations: "430866012b2678c7b1875537b49b5edec81f35aef99e42422cdc4baf7cdb9119",
     p03ReviewClarification: "c74348a7baa726f8712242419a40430ad67d54d2e078592f7985cf4061e11b3e",
     exceptionContracts: "3d62764c47d9dd8d195cf645662838d48ba7dccd97ee3939388c8d38e8082dd2",
-    activationPredicates: "9f54e064e5db521dd14b0407b83e3b593bf103621b6d36af28384e1b04031e5c",
+    activationPredicates: "7bfda67af0e1960d4fe13dbea1e3c6af2bb37198c0fdc1b7ee253b957b9baa16",
     classificationAndVerification: "e19fef1d507f00635fe370921a8fae5c412b6c39815e4c4c22a6d98a208842a8",
     boundaries: "981ca02125939fa2c1360533d4496dc617d8029038a5baed80eba98d26c5f581",
     modesAndVersionControls: "7d3eaceed3d77fab44c94d445f63160a3d6de20c2ac4ee0520ca5e308fe3fd9b",
@@ -626,10 +626,9 @@ function checkContract(contract, errors) {
   } else {
     const qIds = Array.isArray(ap.predicates) ? ap.predicates.map((p) => p?.id) : [];
     if (!arraysEqual(qIds, ["Q1", "Q2", "Q3", "Q4", "Q5"])) fail("activation_predicate_ids_mismatch");
-    if (ap.d04OutputMatrix?.planner?.productChangeCondition !== "never_in_that_role" ||
-        ap.d04OutputMatrix?.architect?.productChangeCondition !== "never_in_that_role" ||
-        ap.d04OutputMatrix?.critic?.productChangeCondition !== "never_and_never_edits_judged_subject") {
-      fail("d04_non_product_roles_weakened");
+    if (["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"].some(role =>
+      ap.d04OutputMatrix?.[role]?.productChangeCondition !== "all_d04_conditions_met_then_becomes_contributor")) {
+      fail("d04_role_permissions_mismatch");
     }
   }
 

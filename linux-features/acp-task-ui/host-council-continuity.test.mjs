@@ -156,11 +156,17 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
+// A durable native dispatch loads the assigned role's brief from the project.
+const writeCouncilBriefs = async root => {
+  for (const role of ['investigator', 'planner', 'architect', 'workhorse', 'critic', 'code-reviewer'])
+    await writeFile(join(root, `.codex-council/${role}.md`), `# ${role}\n`);
+};
 test('council follow-ups retain failures and reject an observed admission revocation', async t => {
   const root = await mkdtemp(join(tmpdir(), 'muse-council-recovery-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q', root]);
   await mkdir(join(root, '.codex-council'));
+  await writeCouncilBriefs(root);
   const seat = { agent: 'muse', model: 'muse-wonder-full-1.0', 'reasoning-effort': 'max' };
   await writeFile(join(root, '.codex-council/config.jsonc'), JSON.stringify({ version: 2,
     roles: Object.fromEntries(['investigator', 'planner', 'architect', 'workhorse', 'critic', 'code-reviewer']
@@ -257,6 +263,7 @@ test('council follow-ups retain failures and reject an observed admission revoca
 test('native dispatch records roles, transitions in the same session and refuses lineage laundering',async(t)=>{
  const root=await mkdtemp(join(tmpdir(),'council-native-'));t.after(()=>rm(root,{recursive:true,force:true}));
  execFileSync('git',['init','-q',root]);await mkdir(join(root,'.codex-council'));
+ await writeCouncilBriefs(root);
  const names=['investigator','planner','architect','workhorse','critic','code-reviewer'];
  const policy={version:2,roles:Object.fromEntries(names.map(r=>[r,{quorum:1,width:1,seats:[seat],...(r==='planner'?{'reuse-from':['investigator']}:{})}]))};
  await writeFile(join(root,'.codex-council/config.jsonc'),JSON.stringify(policy));
@@ -311,6 +318,7 @@ test('native dispatch records roles, transitions in the same session and refuses
 test('busy same-role council follow-up queues and delivers after the turn',async(t)=>{
  const root=await mkdtemp(join(tmpdir(),'council-busy-queue-'));t.after(()=>rm(root,{recursive:true,force:true}));
  execFileSync('git',['init','-q',root]);await mkdir(join(root,'.codex-council'));
+ await writeCouncilBriefs(root);
  const names=['investigator','planner','architect','workhorse','critic','code-reviewer'];
  const policy={version:2,roles:Object.fromEntries(names.map(r=>[r,{quorum:1,width:1,seats:[seat],...(r==='planner'?{'reuse-from':['investigator']}:{})}]))};
  await writeFile(join(root,'.codex-council/config.jsonc'),JSON.stringify(policy));
@@ -348,7 +356,10 @@ test('busy same-role council follow-up queues and delivers after the turn',async
  assert.equal(calls,1,'queued follow-up must not reach the adapter while busy');
  const viewBusy=(await host.codexRead({...source,sourceCallId:'read-busy',childId})).json;
  assert.equal(viewBusy.followUps.queueLength,1);
- assert.equal(viewBusy.followUps.items[0].text,'follow-up work');
+ // An oversized agent-facing read keeps the queue state and moves entries to an
+ // artifact, so the exact queued text is read through the owner route.
+ const ownerView=(await host.read({conversationId:'task',childId})).json;
+ assert.equal(ownerView.followUps.items[0].text,'follow-up work');
  // Cross-family follow-up while busy is refused (real busy status), never queued.
  const denied=await send({childId,councilRole:'critic',phaseId:'next',sourceRevision:'head',message:'bad work'});
  assert.equal(denied.ok,false,denied.error);
@@ -385,6 +396,7 @@ test('busy same-role council follow-up queues and delivers after the turn',async
 test('unassigned selected members cannot be promoted into council roles',async(t)=>{
   const root=await mkdtemp(join(tmpdir(),'council-unassigned-'));t.after(()=>rm(root,{recursive:true,force:true}));
   execFileSync('git',['init','-q',root]);await mkdir(join(root,'.codex-council'));
+  await writeCouncilBriefs(root);
   const roles=Object.fromEntries(COUNCIL_ROLES.map(role=>[role,{quorum:1,width:1,
     seats:[{agent:'pi',model:'model','reasoning-effort':'high'}]}]));
   await writeFile(join(root,'.codex-council/config.jsonc'),JSON.stringify({version:2,roles}));
@@ -541,37 +553,23 @@ test('legacy role membership binds only the project seats, leaving other selecti
   assert.equal(evaluateOwnerRoleIntent({ preferences: null, config: member }).ok, true);
 });
 
-test('workhorse dispatch requires write access and preserves read-only for other roles', async () => {
+test('every council role accepts the same read-only and writable grants without elevation', async () => {
   const haiku = { kind: 'claude-code', modelId: 'haiku', effortId: 'high' };
-  const writePreferences = { parallelAgents: { workhorse: 1 }, selectedMembers: { workhorse: [haiku] } };
-  // Read-only Workhorse is rejected with actionable hint and no automatic permission change
-  const readOnly = evaluateOwnerRoleIntent({ role: 'workhorse', preferences: writePreferences, config: haiku });
-  assert.equal(readOnly.ok, false);
-  assert.equal(readOnly.code, 'workhorse_write_access_required');
-  assert.match(readOnly.error, /haiku/);
-  assert.match(readOnly.error, /isolated-worktree/);
-  assert.match(readOnly.error, /No permissions were changed/);
-  // Valid isolated-worktree and current-branch writer selections are honored
-  for (const targetMode of ['isolated-worktree', 'current-branch']) {
-    const writable = { ...haiku, targetMode };
-    assert.equal(evaluateOwnerRoleIntent({ role: 'workhorse', preferences: writePreferences, config: writable }).ok, true, `workhorse ${targetMode} validates`);
-    assert.equal(checkRoleAssignment({ role: 'workhorse', phaseId: 'p', sourceRevision: 'h', roles: fullRoles({ workhorse: { seats: [{ agent: haiku.kind, model: haiku.modelId, 'reasoning-effort': haiku.effortId }] } }), config: writable, targetMode }).role, 'workhorse');
+  const seat = { agent: haiku.kind, model: haiku.modelId, 'reasoning-effort': haiku.effortId };
+  const grants = [haiku, { ...haiku, targetMode: 'read-only' }, { ...haiku, targetMode: 'isolated-worktree' },
+    { ...haiku, targetMode: 'current-branch' }, { ...haiku, assignedWorkspace: { path: '/tmp/ws', access: 'read-write' } }];
+  for (const role of COUNCIL_ROLES) for (const config of grants) {
+    const before = structuredClone(config);
+    const preferences = { parallelAgents: { [role]: 1 }, selectedMembers: { [role]: [haiku] } };
+    assert.equal(evaluateOwnerRoleIntent({ role, preferences, config }).ok, true, `${role} ${config.targetMode}`);
+    assert.doesNotThrow(() => checkRoleAssignment({ role, phaseId: 'p', sourceRevision: 'h',
+      roles: fullRoles({ [role]: { seats: [seat] } }), config, targetMode: config.targetMode ?? 'read-only' }), role);
+    assert.deepEqual(config, before, 'the grant is never rewritten');
   }
-  // Writable assigned folder also counts as write
-  const assigned = { ...haiku, assignedWorkspace: { path: '/tmp/ws', access: 'read-write' } };
-  assert.equal(evaluateOwnerRoleIntent({ role: 'workhorse', preferences: writePreferences, config: assigned }).ok, true, 'assigned read-write counts as write');
-  // Read-only remains valid for other roles
-  const investigator = { kind: 'pi', modelId: 'model', effortId: 'high' };
-  const readOnlyInvestigatorPrefs = { parallelAgents: { investigator: 1 }, selectedMembers: { investigator: [investigator] } };
-  assert.equal(evaluateOwnerRoleIntent({ role: 'investigator', preferences: readOnlyInvestigatorPrefs, config: investigator }).ok, true, 'read-only investigator stays valid');
-  // checkRoleAssignment rejects read-only workhorse with actionable message
-  assert.throws(() => checkRoleAssignment({ role: 'workhorse', phaseId: 'p', sourceRevision: 'h', roles: fullRoles({ workhorse: { seats: [{ agent: haiku.kind, model: haiku.modelId, 'reasoning-effort': haiku.effortId }] } }), config: haiku, targetMode: 'read-only' }),
-    (error) => /workhorse.*haiku.*read-only.*isolated-worktree.*No permissions were changed/.test(error.message) && error.code === 'workhorse_write_access_required');
-  // checkRoleAssignment also rejects a spoofed writable targetMode masking a read-only grant
-  assert.throws(() => checkRoleAssignment({ role: 'workhorse', phaseId: 'p', sourceRevision: 'h', roles: fullRoles({ workhorse: { seats: [{ agent: haiku.kind, model: haiku.modelId, 'reasoning-effort': haiku.effortId }] } }), config: haiku, targetMode: 'isolated-worktree' }),
-    (error) => error.code === 'workhorse_write_access_required');
-  // But checkRoleAssignment with mismatched tuple still fails for exact seat
-  assert.throws(() => checkRoleAssignment({ role: 'workhorse', phaseId: 'p', sourceRevision: 'h', roles: fullRoles({ workhorse: { seats: [{ agent: 'pi', model: 'other', 'reasoning-effort': 'high' }] } }), config: { ...haiku, targetMode: 'isolated-worktree' }, targetMode: 'isolated-worktree' }));
+  // The exact configured seat is still required for every role.
+  for (const role of COUNCIL_ROLES) assert.throws(() => checkRoleAssignment({ role, phaseId: 'p', sourceRevision: 'h',
+    roles: fullRoles({ [role]: { seats: [{ agent: 'pi', model: 'other', 'reasoning-effort': 'high' }] } }),
+    config: haiku, targetMode: 'isolated-worktree' }), /exact tuple is not configured/, role);
 });
 
 test("an explicitly selected Architect can dispatch with empty project seats and zero quorum", async () => {

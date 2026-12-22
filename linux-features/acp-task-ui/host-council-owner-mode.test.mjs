@@ -580,10 +580,30 @@ test("production routes classify trusted read-only dispatch without failing open
   children.set("wt-reopened", { childId: "wt-reopened", targetMode: "isolated-worktree", worktree: { lifecycleState: "active" }, reopenedFromChildId: "prior-child", councilAssignments: [] });
   await expectHold("follow-up to reopened isolated worktree", ro({ childId: "wt-reopened", targetMode: "isolated-worktree", intentId: "h2f" }), "EP06", "G02.a:unclassified");
   state = { ...state, roles: { known: ["investigator", "planner", "architect", "critic"], enabled: ["investigator", "planner", "architect", "critic"], main: [] } };
-  await expectHold("investigator isolated write lacks owner authorization", ro({ parentTaskId: "task-inv-w", intentId: "h2g", targetMode: "isolated-worktree", councilAssignment: { role: "investigator" } }), "EP01", "G03.a:missing");
-  const plannerWrite = await routes.admit(ro({ parentTaskId: "task-plan-w", intentId: "h2h", targetMode: "isolated-worktree", councilAssignment: { role: "planner" } }), "EP01");
-  assert.equal(plannerWrite?.council.result, "refuse");
-  assert.ok(plannerWrite?.council.codes.includes("G03.a:prohibited"));
+  // Every role's write is authorized the same way by the matching grant and assignment. These
+  // fixtures record no plan, so each still holds on that, and never on authorship (G03.a).
+  const everyRole = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+  state = { ...state, roles: { known: everyRole, enabled: everyRole, main: [] } };
+  const roleWrite = (role, taskId, intentId) => ro({ parentTaskId: taskId, intentId,
+    targetMode: "isolated-worktree", councilAssignment: { role } });
+  const writeCodes = async (role, taskId, intentId, expected) => {
+    const res = await routes.admit(roleWrite(role, taskId, intentId), "EP01");
+    assert.equal(res?.council.result, expected, `${role} isolated write codes=${res?.council.codes}`);
+    return res.council.codes;
+  };
+  for (const role of everyRole) {
+    const codes = await writeCodes(role, `task-${role}-w`, `h2g-${role}`, "hold");
+    assert.ok(codes.includes("S01.a:missing"), `${role} granted write codes=${codes}`);
+    assert.ok(!codes.some(code => code.startsWith("G03.a:")), `${role} granted write codes=${codes}`);
+  }
+  // Without a grant covering the write, the assignment alone authorizes no role: it is refused.
+  state = { ...state, covered: false };
+  for (const role of everyRole) {
+    const codes = await writeCodes(role, `task-${role}-u`, `h2h-${role}`, "refuse");
+    for (const code of ["G01.a:missing", "G03.a:missing"])
+      assert.ok(codes.includes(code), `${role} uncovered write codes=${codes}`);
+  }
+  state = { ...state, covered: true };
   state = { ...state, roles: null };
   // These move no evidence, so the host reads it as known none. They hold on the facts the
   // classifier could not establish, not on evidence it does not know.

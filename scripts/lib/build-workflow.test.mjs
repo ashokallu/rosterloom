@@ -6,7 +6,7 @@ import os from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { projectCapacity, compareTrees, treeDigest, requireReceipt, fileHash, readJson, writeNew,
   assertAbsent, privateDirectory, requiredHelpers, captureHelpers, assertHelpers, assertUpdaterFresh, sourcePin, assertSourcePin,
-  } from './build-workflow.mjs';
+  assertSourceFreshness } from './build-workflow.mjs';
 import { shellQuote, assertIgnoredOutputs } from './build-workflow.mjs';
 import { main, fullChainCapacity, nextBuildCapacity, assertPackagedBuilder, checkReference } from '../build-workflow.mjs';
 import space from '../../.codex/skills/codex-desktop-custom-build/scripts/check-build-space.js';
@@ -235,6 +235,70 @@ test('all enabled native helpers, the compositor companion, structured CLI and A
   assert.deepEqual(requiredHelpers(['project-codex-skills-only']).map(row => row.id),
     ['sigchld', 'structured-decisions']);
   assert.deepEqual(requiredHelpers(['acp-task-ui']).map(row => row.id), ['sigchld', 'acp-scope-gate']);
+});
+test('Rosterloom development source is fresh against the wrapper upstream, every other source against origin', t => {
+  const repo = path.join(fixture(t), 'repo'); fs.mkdirSync(repo);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const commit = message => { git('-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', message); return git('rev-parse', 'HEAD'); };
+  const branch = 'local/codex-stable-features-20260819', features = path.join(repo, 'features.json');
+  const rosterloom = 'https://github.com/ashokallu/rosterloom.git', wrapper = 'https://github.com/ilysenko/codex-desktop-linux.git';
+  git('init', '-b', branch); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(features, '{}'); git('add', '.');
+  const wrapperTip = commit('wrapper'), source = commit('source');
+  // Parentless commits stand for the separate public history and an unmerged upstream tip.
+  const unrelated = message => git('-c', 'commit.gpgsign=false', 'commit-tree', 'HEAD^{tree}', '-m', message);
+  const publicTip = unrelated('public'), unmerged = unrelated('unmerged');
+  git('update-ref', 'refs/remotes/origin/main', publicTip);
+  git('update-ref', 'refs/remotes/upstream/main', wrapperTip);
+  git('remote', 'add', 'origin', rosterloom); git('remote', 'add', 'upstream', wrapper);
+  const tips = { origin: publicTip, upstream: wrapperTip };
+  const check = (pin, live = {}) => assertSourceFreshness(pin, (_, remote) => {
+    const tip = { ...tips, ...live }[remote];
+    return tip ? `${tip}\trefs/heads/main\n` : '';
+  });
+  const pin = sourcePin(repo, features);
+  assert.equal(pin.commit, source); assert.equal(pin.upstreamMain, wrapperTip);
+  check(pin); assertSourcePin(pin);
+  assert.throws(() => check(pin, { origin: wrapperTip }), /BUILD_ORIGIN_REFRESH_REQUIRED/);
+  for (const upstream of [unmerged, '']) assert.throws(() => check(pin, { upstream }), /BUILD_UPSTREAM_REFRESH_REQUIRED/);
+  assert.throws(() => assertSourceFreshness(pin, () => { throw Error('OFFLINE'); }), /OFFLINE/);
+
+  // A checkout that never fetched upstream can still pin its source for a development
+  // build; only strict-final validation refuses it.
+  git('update-ref', '-d', 'refs/remotes/upstream/main');
+  const unfetched = sourcePin(repo, features);
+  assert.equal(unfetched.upstreamMain, null);
+  assertSourcePin(unfetched);
+  assert.throws(() => check(unfetched), /BUILD_UPSTREAM_REFRESH_REQUIRED/);
+  git('update-ref', 'refs/remotes/upstream/main', wrapperTip);
+  assert.throws(() => assertSourcePin(unfetched), /BUILD_INPUTS_CHANGED/);
+
+  git('update-ref', 'refs/remotes/upstream/main', unmerged);
+  assert.throws(() => assertSourcePin(pin), /BUILD_INPUTS_CHANGED/);
+  assert.throws(() => check(sourcePin(repo, features), { upstream: unmerged }), /BUILD_UPSTREAM_MERGE_REQUIRED/);
+  git('update-ref', 'refs/remotes/upstream/main', wrapperTip);
+
+  for (const url of ['https://github.com/someone/codex-desktop-linux.git', wrapper + '.example', 'https://example.invalid/ilysenko/codex-desktop-linux']) {
+    git('remote', 'set-url', 'upstream', url);
+    assert.throws(() => check(pin), /BUILD_UPSTREAM_REMOTE_MISMATCH/);
+  }
+  git('remote', 'set-url', 'upstream', 'git@github.com:ilysenko/codex-desktop-linux.git'); check(pin);
+
+  // A different origin or branch gets no exception: the unrelated origin/main must be merged.
+  git('remote', 'set-url', 'origin', 'https://github.com/someone/rosterloom.git');
+  assert.throws(() => assertSourcePin(pin), /BUILD_INPUTS_CHANGED/);
+  const foreign = sourcePin(repo, features);
+  assert.equal('upstreamMain' in foreign, false);
+  assert.throws(() => check(foreign), /BUILD_ORIGIN_MERGE_REQUIRED/);
+  git('remote', 'set-url', 'origin', rosterloom); git('switch', '-c', 'topic');
+  const topic = sourcePin(repo, features);
+  assert.equal('upstreamMain' in topic, false);
+  assert.throws(() => check(topic), /BUILD_ORIGIN_MERGE_REQUIRED/);
+  git('update-ref', 'refs/remotes/origin/main', wrapperTip);
+  check(sourcePin(repo, features), { origin: wrapperTip });
+
+  fs.writeFileSync(features, '{"dirty":true}');
+  assert.throws(() => sourcePin(repo, features), /BUILD_CLEAN_COMMIT_REQUIRED/);
 });
 test('source, feature configuration and helper hashes cannot drift between checkpoints', t => {
   const root = fixture(t), repo = path.join(root, 'repo'), prebuilt = path.join(root, 'builder');

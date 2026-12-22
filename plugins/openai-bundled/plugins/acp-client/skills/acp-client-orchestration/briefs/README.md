@@ -121,7 +121,7 @@ provider prompts, commits, builds, installation, restart or cleanup.
 
 `config.jsonc` holds shared seats and reuse choices. `local.jsonc` is an optional
 ignored override for those choices. Set quorum, width, Maximum at once
-(`parallel-agents`) and Workhorse `auto-writes` in `config/role-policy.jsonc`.
+(`parallel-agents`) and per-role `auto-writes` in `config/role-policy.jsonc`.
 Project favourites store choices and role assignments and use the destination
 project's role policy. Old limit fields in the roster, override, or favourite
 are ignored. Catalog files are local references, not admission proofs.

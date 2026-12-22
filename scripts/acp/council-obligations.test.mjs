@@ -317,15 +317,19 @@ test("write access is only a capability, and D04 governs product changes", () =>
     t.request.exemptions = [{ id: "allocated_slice_with_valid_prerequisites", evidence: "slice" }];
     t.authority.grants[0].effects = [effect];
     t.custody.claims = [{ resource: "/repo/src", holder: "worker", state: "held", generation: 1, currentGeneration: 1 }];
-    t.roles.selections.critic = "enabled_acp";
+    t.roles.selections[role] = "enabled_acp";
     change(t, input);
   });
   const owner = t => { t.authority.ownerAssignments = [{ actor: "worker", output: "repair", target: "/repo/src" }]; };
-  assert.deepEqual(product("investigator").reasonCodes, ["G03.a:missing"]);
-  assert.equal(product("investigator", owner).result, "allow");
-  assert.ok(product("investigator", t => { owner(t); t.operation.writeConsent = []; }).reasonCodes.includes("G03.a:missing"));
-  assert.equal(product("critic", owner).result, "refuse");
-  assert.equal(product("workhorse", t => { t.roles.assignments = [{ role: "workhorse", actor: "worker", target: "/repo" }]; }).result, "allow");
+  for (const role of ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]) {
+    assert.deepEqual(product(role).reasonCodes, ["G03.a:missing"]);
+    assert.equal(product(role, owner).result, "allow");
+    assert.ok(product(role, t => { owner(t); t.operation.writeConsent = []; }).reasonCodes.includes("G03.a:missing"));
+    assert.ok(product(role, t => { owner(t); t.operation.routeSupportsWriting = false; }).reasonCodes.includes("G03.a:missing"));
+    assert.ok(product(role, t => { owner(t); t.custody.claims = []; }).reasonCodes.includes("G03.a:missing"));
+    assert.equal(product(role, t => { t.roles.assignments = [{ role: role, actor: "worker", target: "/repo" }]; }).result, "allow");
+    assert.equal(product(role, t => { delete t.operation.routeSupportsWriting; delete t.operation.writeConsent; t.roles.assignments = [{ role: role, actor: "worker", target: "/repo" }]; }).result, "allow");
+  }
   assert.deepEqual(product("main").reasonCodes, ["G03.a:missing"]);
   assert.equal(product("main", t => { t.roles.workflow = "off"; }).result, "allow");
   const observed = investigation(t => { t.observedEffects = [{ kind: "product_write", target: "/repo/src/a.js" }]; });

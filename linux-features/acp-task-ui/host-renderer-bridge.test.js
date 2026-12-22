@@ -1910,3 +1910,26 @@ test("setAutopilotMode preserves disable without a revision and manual selection
     expectedRevision: revision,
   });
 });
+
+test("readAutopilotMode keeps one tuple granted under two access modes or targets", async () => {
+  const sandboxed = autopilotChoice({ selected: true });
+  const trusted = autopilotChoice({ accessMode: "trusted-full-host" });
+  const writer = autopilotChoice({ targetMode: "isolated-worktree" });
+  const other = autopilotChoice({ kind: "beta", modelId: "model-b", selected: true });
+  const rows = [sandboxed, trusted, writer, other];
+  const reply = { conversationId: "autopilot-task", enabled: true, revision: autopilotRevision(1), allowAll: false,
+    includeUnstarted: false, choices: rows, availableChoices: rows };
+  const responses = [reply,
+    // A row cannot borrow the selection state of its other-access twin.
+    { ...reply, choices: [{ ...sandboxed }, { ...trusted, selected: true }, writer, other] },
+    { ...reply, choices: [sandboxed, sandboxed, writer, other] }];
+  const { bridge } = installBridge((route) => route === ROUTES.readAutopilotMode
+    ? { ok: true, json: responses.shift() } : { ok: false, error: "unexpected route" });
+  const read = () => bridge.readAutopilotMode({ conversationId: "autopilot-task" });
+  const ok = await read();
+  assert.equal(ok.error, undefined);
+  assert.deepEqual(plain(ok.choices), rows);
+  assert.deepEqual(plain(ok.availableChoices), rows);
+  assert.match((await read()).error, /did not confirm ACP Autopilot state/);
+  assert.match((await read()).error, /did not confirm ACP Autopilot state/);
+});

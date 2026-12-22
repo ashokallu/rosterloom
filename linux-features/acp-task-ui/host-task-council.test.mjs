@@ -16,13 +16,24 @@ const { ROUTES } = require("./host-main-bridge.js");
 
 const ROLES = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
 
-function configText(workhorseQuorum = 0) {
+// Quorum and width belong to role-policy.jsonc; the policy revision follows it.
+function rolePolicyText(workhorseWidth) {
+  return JSON.stringify({
+    version: 1,
+    roles: Object.fromEntries(ROLES.map((role) => {
+      const width = role === "workhorse" ? workhorseWidth : 4;
+      return [role, { quorum: 1, width, "parallel-agents": width }];
+    })),
+  });
+}
+
+function configText(workhorseQuorum = 0, workhorseSeats = []) {
   return JSON.stringify({
     version: 2,
     roles: Object.fromEntries(ROLES.map((role) => [role, {
       quorum: role === "workhorse" ? workhorseQuorum : 0,
       width: 1,
-      seats: [],
+      seats: role === "workhorse" ? workhorseSeats : [],
     }])),
   });
 }
@@ -135,7 +146,11 @@ test("task A keeps its council across restart while task B remains disabled unti
   assert.equal(laterTurn.ok, false);
   assert.equal(laterTurn.code, "council_not_recorded");
 
+  // An obsolete quorum key left in config.jsonc changes no role, so the council stays saved.
   await writeFile(f.configFile, configText(1));
+  assert.equal((await second.readTaskCouncil({ conversationId: "task-a" })).json.state, "saved");
+
+  await writeFile(join(f.root, ".codex-council/role-policy.jsonc"), rolePolicyText(3));
   const stale = await second.readTaskCouncil({ conversationId: "task-a" });
   assert.equal(stale.json.state, "stale");
   assert.match(stale.json.reason, /configuration changed/u);
@@ -167,7 +182,7 @@ test("a task-scoped council cannot commit after its project configuration change
     councilSelectionScope: "global",
   });
   assert.equal(invalidScope.ok, false);
-  assert.match(invalidScope.error, /task or turn/u);
+  assert.match(invalidScope.error, /Invalid council selection scope/u);
   const selection = {
     conversationId: "task-race",
     projectRoot: f.root,
@@ -178,7 +193,7 @@ test("a task-scoped council cannot commit after its project configuration change
   };
   const prepared = await host.prepareGrant(selection);
   assert.equal(prepared.ok, true, prepared.error);
-  await writeFile(f.configFile, configText(1));
+  await writeFile(f.configFile, configText(0, [{ agent: "codex-acp", model: "model-a", "reasoning-effort": "high" }]));
   const committed = await host.grantCommit({
     ...selection,
     threadId: "task-race",

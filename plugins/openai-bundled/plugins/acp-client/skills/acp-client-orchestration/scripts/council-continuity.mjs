@@ -10,17 +10,31 @@ const family=role=>["investigator","planner","architect","workhorse"].includes(r
 const producers = new Set(["investigator", "planner", "architect", "workhorse"]);
 const SUPPORTED_TARGET_MODES = new Set(["read-only", "isolated-worktree", "current-branch"]);
 
-export function sessionSatisfiesRoleAccess(session, role) {
-  const access = ROLES[role]?.access ?? "read-only";
-  if (access === "write") {
-    return ["isolated-worktree", "current-branch"].includes(session?.targetMode);
-  }
-  // Read-only roles may still use a separately selected write target when the
-  // role config permits own-worktree authoring. The current grant is checked
-  // independently by continuitySnapshotUsable.
-  if (ROLES[role]?.mayWriteOwnWorktree &&
-      ["isolated-worktree", "current-branch"].includes(session?.targetMode)) return true;
-  return session?.targetMode === "read-only";
+// Legacy implementation slices are writes. Explicit assignments carry their own effects.
+const legacyRoleWrite = (input, role) =>
+  role === "workhorse" && (input.outcome === "implement" || input.slices?.length > 0);
+
+export function assignmentWrites(input, row) {
+  return row.effects === undefined ? legacyRoleWrite(input, row.role)
+    : Array.isArray(row.effects) && row.effects.includes("write");
+}
+
+export function needsWriteTarget(input, role) {
+  if (!Array.isArray(input.assignments)) return legacyRoleWrite(input, role);
+  return input.assignments.some(row => row?.role === role && assignmentWrites(input, row));
+}
+
+// Only a role whose every assignment writes may drop its read-only seats and
+// sessions up front. A mixed role keeps them for its read assignments.
+export function everyAssignmentWrites(input, role) {
+  if (!Array.isArray(input.assignments)) return legacyRoleWrite(input, role);
+  const rows = input.assignments.filter(row => row?.role === role);
+  return rows.length > 0 && rows.every(row => assignmentWrites(input, row));
+}
+
+export function sessionSatisfiesRoleAccess(session, role, input = {}) {
+  return Object.hasOwn(ROLES, role) && SUPPORTED_TARGET_MODES.has(session?.targetMode) &&
+    (!everyAssignmentWrites(input, role) || session.targetMode !== "read-only");
 }
 
 export function targetModeCovered(grantMode, sessionMode) {
@@ -53,7 +67,7 @@ function routeDemandContinuity(resolved,config,input,sessions) {
  for(const [role,block] of Object.entries(resolved.roles)){
   if (!block.usable) continue;
   const eligible=block.selection.filter(r=>!["rejected","skipped"].includes(r.status));
-  const incumbents=sessions.filter(s=>s.continuity.history.at(-1).role===role&&s.continuity.history.at(-1).phaseId===c.phaseIds[role]&&sessionSatisfiesRoleAccess(s,role)&&eligible.some(r=>key(r.seat)===key(tuple(s))));
+  const incumbents=sessions.filter(s=>s.continuity.history.at(-1).role===role&&s.continuity.history.at(-1).phaseId===c.phaseIds[role]&&sessionSatisfiesRoleAccess(s,role,input)&&eligible.some(r=>key(r.seat)===key(tuple(s))));
   if(incumbents.length>block.width||new Set(incumbents.map(s=>key(tuple(s)))).size!==incumbents.length)
     return {ok:false,errors:[`${role}: ambiguous same-phase incumbents`],dispatchBlocked:true};
   const busy=input.continuity.sessions.filter(s=>s.parentTaskId===input.threadId&&s.projectRoot===c.projectRoot&&
@@ -69,7 +83,7 @@ function routeDemandContinuity(resolved,config,input,sessions) {
     : [...pinned,...rest.filter(s=>!occupied(s).length),...rest.filter(s=>occupied(s).length)];
   block.sessionChoices=block.candidates.map(seat=>{
     const existing=incumbents.find(s=>key(tuple(s))===key(seat));
-    const compatible=sessions.filter(s=>key(tuple(s))===key(seat)&&sessionSatisfiesRoleAccess(s,role)&&config.roles[role]["reuse-from"]?.includes(s.continuity.history.at(-1).role));
+    const compatible=sessions.filter(s=>key(tuple(s))===key(seat)&&sessionSatisfiesRoleAccess(s,role,input)&&config.roles[role]["reuse-from"]?.includes(s.continuity.history.at(-1).role));
     const reused=existing??(compatible.length===1?compatible[0]:null),busyRows=occupied(seat);
     return {seat,childId:reused?.childId??null,action:busyRows.length?"queue":reused?"continue":"create",busyChildIds:busyRows.map(s=>s.childId),
       contextRefreshRequired:!!reused&&reused.continuity.history.at(-1).sourceRevision!==c.sourceRevision,sourceRevision:c.sourceRevision,
@@ -103,7 +117,7 @@ export function routeContinuity(resolved, config, input) {
     const incumbents = sessions.filter((s) => {
       const prior = s.continuity.history.at(-1);
       return prior.role === role && prior.phaseId === c.phaseIds[role] &&
-        sessionSatisfiesRoleAccess(s, role) &&
+        sessionSatisfiesRoleAccess(s, role, input) &&
         eligible.some((r) => key(r.seat) === key(tuple(s)));
     });
     // Ambiguous incumbents must not silently select one of two writers.
@@ -115,7 +129,7 @@ export function routeContinuity(resolved, config, input) {
     block.sessionChoices = block.seats.map((seat) => {
       const existing = incumbents.find((s) => key(tuple(s)) === key(seat));
       const compatible = sessions.filter((s) => key(tuple(s)) === key(seat) &&
-        sessionSatisfiesRoleAccess(s, role) && config.roles[role]["reuse-from"]?.includes(s.continuity.history.at(-1).role));
+        sessionSatisfiesRoleAccess(s, role, input) && config.roles[role]["reuse-from"]?.includes(s.continuity.history.at(-1).role));
       const reused = existing ?? (compatible.length === 1 ? compatible[0] : null);
       return { seat, childId: reused?.childId ?? null, action: reused ? "continue" : "create",
         contextRefreshRequired: !!reused && reused.continuity.history.at(-1).sourceRevision !== c.sourceRevision,

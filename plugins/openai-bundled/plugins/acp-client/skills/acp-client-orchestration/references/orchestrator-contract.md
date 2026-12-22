@@ -11,15 +11,18 @@ the standalone `ACP round plan` and request the owner's decision before starting
 Pending approval keeps the assignment with ACP. Main takes it only after an
 explicit Decline or owner direction to Main. Refresh the grant if the setting
 is unknown. Setup or saved configuration alone does not select a council.
+
+When choosing who does the work, explicit owner task direction takes precedence
+over default routing. It does not expand a grant or authorize additional effects.
 Codex CLI and runtimes without ACP continue ordinary workflows. Native tasks
 stay native.
 
 The orchestrator owns the Desktop task cards. Reconcile Active cards at pickup
 and before reporting status. Apply verified changes to the matching row before
 the next wait, including when a group wait returns one child's outcome and the
-others continue. Follow the [task-list checkpoint guidance](../SKILL.md#keep-the-desktop-task-list-current).
+others continue. Follow the [task-list checkpoint guidance](request-routing.md#keep-the-desktop-task-list-current).
 
-Before choosing a worker, apply [ACP routing before delegation](../SKILL.md#acp-routing-before-delegation).
+Before choosing a worker, apply [ACP routing before delegation](before-delegation.md#acp-routing-before-delegation).
 Use healthy ACP grants exclusively for delegation. When ACP is off or the host
 confirms no usable ACP grant is available, Main may choose native subagents within
 the task and runtime constraints. Resolve unknown grant state first and
@@ -344,8 +347,8 @@ Caller-supplied bootstrap `ctx` fields are `schema`, `taskId`, `phaseId`,
 `stopRules`, `candidateTuples`, `effects`, and optional `ownedPaths`. Derived
 `role`, `family`, `takes`, `verdicts`, `access`, `mayDispatch`, and
 `nominationOnly` are rejected in `ctx`. `effects` are `read` and `write`.
-`write` requires role access `write`. `ownedPaths` is workhorse-only, required
-and nonempty when `effects` include `write`, and each path uses the existing
+Every role can request a write under a matching grant. Only write requests
+can specify `ownedPaths`. The list must be nonempty and each path uses the existing
 writer-handoff rules (no absolute path, `..`, or `.git`) with at most 64 paths.
 `candidateTuples` entries are `{role, tuple}`. A `tuple` is `{agent, model,
 reasoning-effort}`, all nonempty, and must equal a declared seat of that `role`.

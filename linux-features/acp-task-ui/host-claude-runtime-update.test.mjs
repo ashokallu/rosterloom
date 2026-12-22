@@ -89,7 +89,7 @@ function sandboxedPeer(root, version, sessionId) {
   return pair.client;
 }
 
-async function fixture(t, { sandboxed = false, launchUpdates = false } = {}) {
+async function fixture(t, { sandboxed = false, launchUpdates = false, routeChecksBeforeRegister = 1 } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'claude-up-')));
   const node = path.join(root, 'node'), versions = path.join(root, '.local/share/claude/versions');
   const adapterPackage = path.join(root, 'lib/node_modules/adapter');
@@ -100,6 +100,12 @@ async function fixture(t, { sandboxed = false, launchUpdates = false } = {}) {
   const routes = createTrustedHostRoutes();
   const proof = { eligible: true, runtimeIdentityVerified: true, confinementVerified: true };
   const models = [{ id: MODEL, label: 'Opus', effortOptions: [{ id: 'high', label: 'High' }] }];
+  let pendingRoute = null, routeChecks = 0, initialized = false;
+  const registerDescriptor = async descriptor => {
+    const registered = await registerTrustedHostRuntimeRoute({ routes, routeId: ROUTE,
+      descriptor, replaceExisting: true });
+    assert.equal(registered.ok, true, registered.reason);
+  };
 
   // Install one observed Claude runtime the way the native installer does:
   // a new versioned CLI path, and adapter bytes replaced in place.
@@ -118,9 +124,12 @@ async function fixture(t, { sandboxed = false, launchUpdates = false } = {}) {
       env: { PATH: '/usr/bin:/bin', PEER_ROOT: root, CLAUDE_CODE_EXECUTABLE: system.cli, ...env }, updateIdentity,
       updateSystem: system, updateAnchor: launchUpdates ? claudeLaunchUpdateAnchor(updateIdentity) : null });
     assert.equal(minted.ok, true, minted.reason);
-    const registered = await registerTrustedHostRuntimeRoute({ routes, routeId: ROUTE,
-      descriptor: minted.descriptor, replaceExisting: true });
-    assert.equal(registered.ok, true, registered.reason);
+    if (!initialized || routeChecksBeforeRegister <= 1) {
+      await registerDescriptor(minted.descriptor);
+      initialized = true;
+    } else {
+      pendingRoute = minted.descriptor;
+    }
     Object.assign(proof, { runtimeRevision, updateIdentity, cliVersion, adapterVersion: system.adapterVersion });
   };
   await install('2.1.347');
@@ -147,7 +156,14 @@ async function fixture(t, { sandboxed = false, launchUpdates = false } = {}) {
     shutdownRuntime: async () => ({ confirmedEmpty: true }) });
   const service = createAcpChildTaskHost({ rootDir: path.join(root, 'state'), storeFactory: createChildTaskStore,
     trustedHostRoutes: routes, readAcpControlState: () => ({ enabled: true, generation: 1 }),
-    refreshTrustedHostRouteForModel: async () => ({ ok: true }) });
+    refreshTrustedHostRouteForModel: async () => {
+      if (pendingRoute !== null && ++routeChecks >= routeChecksBeforeRegister) {
+        const next = pendingRoute;
+        pendingRoute = null;
+        await registerDescriptor(next);
+      }
+      return { ok: true };
+    } });
   service.registerAgentAdapter(adapter);
   // One hook, so nothing is still writing when the fixture is removed.
   t.after(async () => {
@@ -247,6 +263,33 @@ test('Claude model refresh keeps the exact trusted grant usable for a compatible
   assert.equal(f.launches(), 0);
   await start(f, '2.1.348');
   assert.equal(f.launches(), 1);
+});
+
+test('Claude model refresh retries a stale unchanged route once before reporting unavailable', { skip: !linux }, async t => {
+  const f = await fixture(t, { launchUpdates: true, routeChecksBeforeRegister: 2 });
+  await f.install('2.1.348');
+  const refreshed = await f.refresh();
+  assert.equal(refreshed.ok, true, refreshed.error);
+  assert.equal(refreshed.json.nextAction, 'ready');
+  assert.equal(refreshed.json.grantMatches, true);
+  assert.equal(refreshed.json.trustedHostRouteReady, true);
+  assert.equal(f.launches(), 0);
+  await start(f, '2.1.348');
+  assert.equal(f.launches(), 1);
+});
+
+test('Claude model refresh and launch refuse when the second route check stays on the old runtime', { skip: !linux }, async t => {
+  const f = await fixture(t, { launchUpdates: true, routeChecksBeforeRegister: Infinity });
+  await f.install('2.1.348');
+  const refreshed = await f.refresh();
+  assert.equal(refreshed.ok, true, refreshed.error);
+  assert.equal(refreshed.json.nextAction, 'trusted-host-route-unavailable');
+  assert.equal(refreshed.json.grantMatches, false);
+  assert.equal(refreshed.json.trustedHostRouteReady, false);
+  const refused = await f.send();
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /route-runtime-unchanged/);
+  assert.equal(f.launches(), 0);
 });
 
 test('a Claude update without a launch anchor does not let the earlier grant launch the new runtime', { skip: !linux }, async t => {

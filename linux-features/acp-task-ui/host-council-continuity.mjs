@@ -92,19 +92,6 @@ export function evaluateOwnerRoleIntent({ role = undefined, preferences = null, 
     return { ok: false, code: "council_member_not_selected",
       error: `the owner did not select this exact model and effort for the ${role} role this turn`, intent };
   }
-  // A Workhorse must have write access. Preserve read-only use for other roles.
-  // Honor valid isolated-worktree and supported current-checkout write modes.
-  // Never grant or change permissions automatically.
-  if (role === "workhorse" && config) {
-    const writable = ["isolated-worktree", "current-branch"].includes(config.targetMode) ||
-      config.assignedWorkspace?.access === "read-write";
-    if (!writable) {
-      const effective = config.targetMode ?? config.assignedWorkspace?.access ?? "read-only";
-      return { ok: false, code: "workhorse_write_access_required",
-        error: `workhorse: the selected Workhorse tuple (${config.kind} / ${config.modelId} / ${config.effortId}) has effective access '${effective}', but Workhorse requires an isolated-worktree or supported current-branch write target. Re-select the tuple with targetMode 'isolated-worktree' or 'current-branch' (or a writable assigned folder), or disable the Workhorse role for this turn. No permissions were changed automatically.`,
-        intent };
-    }
-  }
   if (labelRole?.form === "council" && labelRole.role !== role) {
     return { ok: false, code: "council_role_intent_required",
       error: `the purpose label names ${labelRole.role} but the owner enabled ${role} for this assignment`,
@@ -227,25 +214,6 @@ export function checkRoleAssignment({ role, phaseId, sourceRevision, child, role
   if (!block || !block.seats.some((seat) =>
     seat.agent === config.kind && seat.model === config.modelId && seat["reasoning-effort"] === config.effortId)) {
     throw new Error("exact tuple is not configured for the requested council role");
-  }
-  if (role === "workhorse" && !["isolated-worktree", "current-branch"].includes(targetMode)) {
-    const tuple = config ? `${config.kind} / ${config.modelId} / ${config.effortId}` : "the selected Workhorse tuple";
-    const effective = targetMode ?? config?.targetMode ?? config?.assignedWorkspace?.access ?? "read-only";
-    const granted = config?.targetMode ?? config?.assignedWorkspace?.access ?? targetMode ?? "read-only";
-    const err = new Error(`workhorse: the selected Workhorse tuple ${tuple} has effective access '${effective}' with granted access '${granted}', but Workhorse requires an isolated-worktree or supported current-branch write target. Re-select the tuple with targetMode 'isolated-worktree' or 'current-branch' (or a writable assigned folder), or dispatch this tuple unassigned with its current read-only access. No permissions were changed automatically.`);
-    err.code = "workhorse_write_access_required";
-    throw err;
-  }
-  // Also enforce the grant's stored access: a caller-supplied writable targetMode
-  // must not mask a read-only grant. Honor valid isolated-worktree and supported
-  // current-checkout write modes; read-only is preserved for other roles.
-  if (role === "workhorse" && config && !["isolated-worktree", "current-branch"].includes(config.targetMode) &&
-      config.assignedWorkspace?.access !== "read-write") {
-    const tuple = `${config.kind} / ${config.modelId} / ${config.effortId}`;
-    const effective = config.targetMode ?? config.assignedWorkspace?.access ?? "read-only";
-    const err = new Error(`workhorse: the selected Workhorse tuple ${tuple} is granted read-only access '${effective}', but Workhorse requires write access. Re-select the tuple with targetMode 'isolated-worktree' or a supported 'current-branch' write target, or disable the Workhorse role for this turn. No permissions were changed automatically.`);
-    err.code = "workhorse_write_access_required";
-    throw err;
   }
   if (child) {
     validateContinuity(child.continuity);
