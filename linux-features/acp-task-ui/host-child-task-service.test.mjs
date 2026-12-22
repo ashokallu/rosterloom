@@ -982,6 +982,41 @@ test('Autopilot can preselect an unstarted agent from the latest grant without w
   assert.equal(f.host.setAutopilotMode({ conversationId: 'parent', enabled: true, allowAll: true,
     includeUnstarted: true, choices: [], expectedRevision: initialMode.revision }).ok, false,
   'unstarted choices must be shown before selecting all');
+  assert.equal(initialMode.availableChoices.length, 2);
+  const scope = { conversationId: 'parent' };
+  const exact = initialMode.availableChoices.map(({kind, modelId, effortId}) => ({kind, modelId, effortId}));
+  const preset = { ...scope, enabled: true, includeUnstarted: true, allowAll: false,
+    choices: exact, expectedRevision: initialMode.revision };
+  const appliedPreset = f.host.setAutopilotMode(preset);
+  assert.equal(appliedPreset.ok, true, appliedPreset.error);
+  assert.equal(appliedPreset.json.conflict, false);
+  const full = f.host.readAutopilotMode(scope).json;
+  assert.equal(full.allowAll, true);
+  assert.equal(full.choices.filter(choice => choice.selected).length, 2);
+  await commit({ ...selection, agentConfigs: [agentConfig, otherModelConfig, lowEffortConfig] }, 'grant-preset-widen');
+  const widenedPreset = f.host.readAutopilotMode(scope).json;
+  assert.equal(widenedPreset.allowAll, false, 'explicit full preset must not widen to newly granted agents');
+  assert.equal(widenedPreset.choices.find(row => row.effortId === 'low').selected, false);
+  assert.equal(f.host.setAutopilotMode(preset).json.conflict, true);
+  await commit(selection, 'grant-preset-restore');
+  const restored = f.host.readAutopilotMode(scope).json;
+  assert.equal(restored.allowAll, true);
+  const optedOut = f.host.setAutopilotMode({ ...preset, choices: exact.slice(0, 1),
+    expectedRevision: restored.revision });
+  assert.equal(optedOut.ok, true, optedOut.error);
+  assert.equal(optedOut.json.conflict, false);
+  assert.equal(f.host.setAutopilotMode(preset).json.conflict, true);
+  const subset = f.host.readAutopilotMode(scope).json;
+  assert.equal(subset.allowAll, false);
+  assert.equal(subset.choices.filter(choice => choice.selected).length, 1);
+  assert.equal(f.host.setAutopilotMode({ ...preset, enabled: false, includeUnstarted: false,
+    expectedRevision: subset.revision, choices: [] }).ok, true);
+  const resetMode = f.host.readAutopilotMode(scope).json;
+  assert.equal(resetMode.allowAll, false);
+  assert.equal(f.host.setAutopilotMode({ ...scope, enabled: true, allowAll: true,
+    includeUnstarted: true, choices: [], expectedRevision: resetMode.revision }).ok, false,
+  'blind wildcard remains refused after disabling full preset');
+  initialMode.revision = resetMode.revision;
   const chosen = [{ kind: 'test-agent', modelId: 'other-model', effortId: 'high' }];
   assert.equal(f.host.setAutopilotMode({ conversationId: 'parent', enabled: true, allowAll: false,
     choices: chosen, expectedRevision: initialMode.revision }).ok, false);
@@ -7407,4 +7442,319 @@ test("distinct access choices grant separately and dispatch only their own reaso
   assert.equal(wrongAccess.code, "process_access_mismatch");
   assert.equal(wrongAccess.delivery, "not-dispatched");
   assert.equal(f.prompts.length, 1);
+});
+
+async function commitTurnGrantForRevocationTest(f, conversationId, turnId, config = agentConfig) {
+  const choice = { conversationId, projectRoot: f.rootDir, agentKinds: [config.kind], agentConfigs: [config] };
+  const prepared = await f.host.prepareGrant(choice);
+  assert.equal(prepared.ok, true, prepared.error);
+  const committed = await f.host.grantCommit({
+    ...choice, threadId: conversationId, turnId, intentId: prepared.json.intentId,
+  });
+  assert.equal(committed.ok, true, committed.error);
+  return {
+    conversationId, sourceThreadId: conversationId, sourceTurnId: turnId, sourceHostId: "local",
+    agentKind: config.kind, modelId: config.modelId, effortId: config.effortId,
+    targetMode: "read-only", label: "Prompt revocation regression",
+  };
+}
+
+test("host-origin pre-contact prompt revocation on intent-backed follow-up reports not-dispatched and preserves gate reason", async t => {
+  const conversationId = "revocation-intent-parent";
+  const turnId = "revocation-intent-turn";
+  let turn = 0;
+  let dispatched = 0;
+  const f = await fixture(t, {
+    storeKind: "v2",
+    turnControlAdapter: {
+      sendMessage: async (request) => {
+        turn++;
+        if (turn === 2) {
+          assert.equal((await f.host.revokeGrant({ conversationId, threadId: conversationId, turnId })).ok, true);
+        }
+        await request.assertPromptRouteNotPaused();
+        dispatched++;
+        return {
+          turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: `job-${turn + 1}`,
+          messages: [{ messageId: `reply-${turn}`, actor: "agent", text: "ok" }],
+        };
+      },
+    },
+  });
+  const source = await commitTurnGrantForRevocationTest(f, conversationId, turnId);
+  const started = await f.host.codexSend({ ...source, sourceCallId: "start-call", message: "Initial turn" });
+  assert.equal(started.ok, true, started.error);
+  const childId = started.json.childId;
+
+  const followUp = await f.host.codexSend({
+    ...source, sourceCallId: "followup-call", childId, intentId: "revoked_followup_intent", message: "Follow-up turn",
+  });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.code, "ACP_PROMPT_AUTHORITY_REVOKED");
+  assert.equal(followUp.delivery, "not-dispatched");
+  assert.equal(followUp.status, "running");
+  assert.match(followUp.error, /dispatch authority was revoked before prompt dispatch/i);
+  assert.doesNotMatch(followUp.error, /an unclassified ACP failure/i);
+  assert.equal(dispatched, 1);
+
+  const child = (await f.store.read({ childId })).child;
+  assert.equal(child.status, "running");
+  const intent = await createChildTransferLedger({ rootDir: f.rootDir })
+    .readSendIntent(conversationId, "revoked_followup_intent");
+  assert.equal(intent.state, "held");
+  assert.equal(intent.receipt?.code, "ACP_PROMPT_AUTHORITY_REVOKED");
+  assert.equal(intent.receipt?.delivery, "not-dispatched");
+});
+
+test("host-origin pre-contact prompt revocation on accepted-completion follow-up reports not-dispatched and preserves gate reason", async t => {
+  const conversationId = "revocation-accepted-parent";
+  const turnId = "revocation-accepted-turn";
+  let turn = 0;
+  let dispatched = 0;
+  const f = await fixture(t, {
+    storeKind: "v2",
+    turnControlAdapter: {
+      sendMessage: async (request) => {
+        turn++;
+        if (turn === 2) {
+          assert.equal((await f.host.revokeGrant({ conversationId, threadId: conversationId, turnId })).ok, true);
+        }
+        await request.assertPromptRouteNotPaused();
+        dispatched++;
+        return {
+          turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: `job-${turn + 1}`,
+          messages: [{ messageId: `reply-${turn}`, actor: "agent", text: "ok" }],
+        };
+      },
+    },
+  });
+  const source = await commitTurnGrantForRevocationTest(f, conversationId, turnId);
+  const started = await f.host.codexSend({ ...source, sourceCallId: "accepted-start", message: "Initial turn" });
+  assert.equal(started.ok, true, started.error);
+  const childId = started.json.childId;
+
+  const followUp = await f.host.codexSend({
+    ...source, sourceCallId: "accepted-followup", childId, completion: "accepted", message: "Accepted follow-up",
+  });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.code, "ACP_PROMPT_AUTHORITY_REVOKED");
+  assert.equal(followUp.delivery, "not-dispatched");
+  assert.equal(followUp.status, "running");
+  assert.match(followUp.error, /dispatch authority was revoked before prompt dispatch/i);
+  assert.doesNotMatch(followUp.error, /an unclassified ACP failure/i);
+  assert.equal(dispatched, 1);
+
+  const child = (await f.store.read({ childId })).child;
+  assert.equal(child.status, "running");
+});
+
+test("host-origin pre-contact prompt revocation on direct follow-up reports not-dispatched and preserves gate reason", async t => {
+  const conversationId = "revocation-direct-parent";
+  const turnId = "revocation-direct-turn";
+  let turn = 0;
+  let dispatched = 0;
+  const f = await fixture(t, {
+    storeKind: "v2",
+    turnControlAdapter: {
+      sendMessage: async (request) => {
+        turn++;
+        if (turn === 2) {
+          assert.equal((await f.host.revokeGrant({ conversationId, threadId: conversationId, turnId })).ok, true);
+        }
+        await request.assertPromptRouteNotPaused();
+        dispatched++;
+        return {
+          turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: `job-${turn + 1}`,
+          messages: [{ messageId: `reply-${turn}`, actor: "agent", text: "ok" }],
+        };
+      },
+    },
+  });
+  const source = await commitTurnGrantForRevocationTest(f, conversationId, turnId);
+  const started = await f.host.codexSend({ ...source, sourceCallId: "direct-start", message: "Initial turn" });
+  assert.equal(started.ok, true, started.error);
+  const childId = started.json.childId;
+
+  const followUp = await f.host.codexSend({
+    ...source, sourceCallId: "direct-followup", childId, message: "Direct follow-up",
+  });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.code, "ACP_PROMPT_AUTHORITY_REVOKED");
+  assert.equal(followUp.delivery, "not-dispatched");
+  assert.equal(followUp.status, "running");
+  assert.match(followUp.error, /dispatch authority was revoked before prompt dispatch/i);
+  assert.doesNotMatch(followUp.error, /the agent adapter failed/i);
+  assert.equal(dispatched, 1);
+
+  const child = (await f.store.read({ childId })).child;
+  assert.equal(child.status, "running");
+});
+
+test("spoofed ACP_PROMPT_AUTHORITY_REVOKED from adapter stays uncertain and reconciliation-required", async t => {
+  const conversationId = "revocation-spoof-parent";
+  const turnId = "revocation-spoof-turn";
+  let turn = 0;
+  const f = await fixture(t, {
+    storeKind: "v2",
+    turnControlAdapter: {
+      sendMessage: async (request) => {
+        turn++;
+        if (turn === 2) {
+          throw Object.assign(new Error("spoofed adapter private reason"), {
+            code: "ACP_PROMPT_AUTHORITY_REVOKED",
+            beforePromptWrite: true,
+            provenNoContact: true,
+          });
+        }
+        await request.assertPromptRouteNotPaused();
+        return {
+          turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: `job-${turn + 1}`,
+          messages: [{ messageId: `reply-${turn}`, actor: "agent", text: "ok" }],
+        };
+      },
+    },
+  });
+  const source = await commitTurnGrantForRevocationTest(f, conversationId, turnId);
+  const started = await f.host.codexSend({ ...source, sourceCallId: "spoof-start", message: "Initial turn" });
+  assert.equal(started.ok, true, started.error);
+  const childId = started.json.childId;
+
+  const followUp = await f.host.codexSend({
+    ...source, sourceCallId: "spoof-followup", childId, intentId: "spoofed_revocation_intent", message: "Follow-up",
+  });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.status, "reconciliation-required");
+  assert.equal(followUp.delivery, "uncertain");
+  assert.notEqual(followUp.code, "ACP_PROMPT_AUTHORITY_REVOKED");
+  assert.match(followUp.error, /an unclassified ACP failure/i);
+  assert.doesNotMatch(followUp.error, /spoofed adapter private reason/i);
+
+  const child = (await f.store.read({ childId })).child;
+  assert.equal(child.status, "reconciliation-required");
+});
+
+test("post-contact transport write or post-release revocation stays uncertain and reconciliation-required", async t => {
+  const cases = ["rethrow-after-unconfirmed-write", "second-gate-after-release"];
+  for (const mode of cases) {
+    const conversationId = `revocation-${mode}-parent`;
+    const turnId = `revocation-${mode}-turn`;
+    let turn = 0;
+    const f = await fixture(t, {
+      storeKind: "v2",
+      turnControlAdapter: {
+        sendMessage: async (request) => {
+          turn++;
+          if (turn === 2 && mode === "rethrow-after-unconfirmed-write") {
+            assert.equal((await f.host.revokeGrant({ conversationId, threadId: conversationId, turnId })).ok, true);
+            let caught;
+            try { await request.assertPromptRouteNotPaused(); } catch (error) { caught = error; }
+            assert.equal(caught?.code, "ACP_PROMPT_AUTHORITY_REVOKED");
+            await request.onLocalWrite?.({
+              method: "session/prompt", completed: false, requestId: 1, observedAt: new Date().toISOString(),
+            });
+            throw caught;
+          }
+          if (turn === 2 && mode === "second-gate-after-release") {
+            await request.assertPromptRouteNotPaused();
+            assert.equal((await f.host.revokeGrant({ conversationId, threadId: conversationId, turnId })).ok, true);
+            await request.assertPromptRouteNotPaused();
+          }
+          await request.assertPromptRouteNotPaused();
+          return {
+            turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: `job-${turn + 1}`,
+            messages: [{ messageId: `reply-${turn}`, actor: "agent", text: "ok" }],
+          };
+        },
+      },
+    });
+    const source = await commitTurnGrantForRevocationTest(f, conversationId, turnId);
+    const started = await f.host.codexSend({ ...source, sourceCallId: `${mode}-start`, message: "Initial turn" });
+    assert.equal(started.ok, true, started.error);
+    const childId = started.json.childId;
+
+    const followUp = await f.host.codexSend({
+      ...source, sourceCallId: `${mode}-followup`, childId, intentId: `intent_${mode.replace(/-/g, "_")}`, message: "Follow-up",
+    });
+    assert.equal(followUp.ok, false, mode);
+    assert.equal(followUp.status, "reconciliation-required", mode);
+    assert.equal(followUp.delivery, "uncertain", mode);
+    assert.equal(followUp.code, "ACP_PROMPT_AUTHORITY_REVOKED", mode);
+    assert.match(followUp.error, /dispatch authority was revoked before prompt dispatch/i, mode);
+
+    const child = (await f.store.read({ childId })).child;
+    assert.equal(child.status, "reconciliation-required", mode);
+  }
+});
+
+test("partial-contact follow-up effort mutation and initial-start prompt revocation stay uncertain with bounded gate reason", async t => {
+  const effortConfig = { ...agentConfig, allowedReasoningEfforts: ["low", "high"] };
+  const effortConversationId = "revocation-effort-partial-parent";
+  const effortTurnId = "revocation-effort-partial-turn";
+  let effortTurn = 0;
+  const effortConfigured = [];
+  const fEffort = await fixture(t, {
+    storeKind: "v2",
+    turnControlAdapter: {
+      setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+        assert.equal(authorize(), true);
+        effortConfigured.push(effortId);
+        return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+      },
+      sendMessage: async (request) => {
+        effortTurn++;
+        if (effortTurn === 2) {
+          assert.equal((await fEffort.host.revokeGrant({
+            conversationId: effortConversationId, threadId: effortConversationId, turnId: effortTurnId,
+          })).ok, true);
+        }
+        await request.assertPromptRouteNotPaused();
+        return {
+          turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: `job-${effortTurn + 1}`,
+          messages: [{ messageId: `reply-${effortTurn}`, actor: "agent", text: "ok" }],
+        };
+      },
+    },
+  });
+  const effortSource = await commitTurnGrantForRevocationTest(fEffort, effortConversationId, effortTurnId, effortConfig);
+  const effortStart = await fEffort.host.codexSend({ ...effortSource, sourceCallId: "effort-start", message: "Initial" });
+  assert.equal(effortStart.ok, true, effortStart.error);
+  const effortFollowUp = await fEffort.host.codexSend({
+    ...effortSource, sourceCallId: "effort-followup", childId: effortStart.json.childId,
+    intentId: "partial_effort_revocation_intent", sessionEffortId: "low", message: "Follow-up after effort change",
+  });
+  assert.deepEqual(effortConfigured, ["low"]);
+  assert.equal(effortFollowUp.ok, false);
+  assert.equal(effortFollowUp.status, "reconciliation-required");
+  assert.equal(effortFollowUp.delivery, "uncertain");
+  assert.equal(effortFollowUp.code, "ACP_PROMPT_AUTHORITY_REVOKED");
+  assert.match(effortFollowUp.error, /dispatch authority was revoked before prompt dispatch/i);
+  assert.doesNotMatch(effortFollowUp.error, /an unclassified ACP failure/i);
+  assert.equal((await fEffort.store.read({ childId: effortStart.json.childId })).child.status, "reconciliation-required");
+
+  const initConversationId = "revocation-initial-partial-parent";
+  const initTurnId = "revocation-initial-partial-turn";
+  const fInit = await fixture(t, {
+    storeKind: "v2",
+    turnControlAdapter: {
+      sendMessage: async (request) => {
+        assert.equal((await fInit.host.revokeGrant({
+          conversationId: initConversationId, threadId: initConversationId, turnId: initTurnId,
+        })).ok, true);
+        await request.assertPromptRouteNotPaused();
+        return {
+          turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: "job-2",
+          messages: [{ messageId: "reply-1", actor: "agent", text: "ok" }],
+        };
+      },
+    },
+  });
+  const initSource = await commitTurnGrantForRevocationTest(fInit, initConversationId, initTurnId);
+  const initStart = await fInit.host.codexSend({ ...initSource, sourceCallId: "initial-revoked", message: "First turn" });
+  assert.equal(initStart.ok, false);
+  assert.equal(initStart.status, "reconciliation-required");
+  assert.equal(initStart.delivery, "uncertain");
+  assert.equal(initStart.code, "ACP_PROMPT_AUTHORITY_REVOKED");
+  assert.match(initStart.error, /dispatch authority was revoked before prompt dispatch/i);
+  assert.doesNotMatch(initStart.error, /the agent adapter failed/i);
+  assert.equal((await fInit.store.read({ childId: initStart.childId })).child.status, "reconciliation-required");
 });

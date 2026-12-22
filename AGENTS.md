@@ -79,6 +79,15 @@ the request includes instruction maintenance.
 State the exact target and outcome of verification. Report pending checks
 and get authorization for any separately controlled effect.
 
+- For multi-step orchestration or an owner-requested task list, maintain a
+  live task list. In Desktop, discover both tools by exact name, including
+  deferred tools. Read with `desktop_task_list_read` and record each state
+  change with `desktop_task_list_update`. Verify availability before declaring
+  either tool missing. If no native task list can be updated, explain the
+  limitation and maintain a user-visible checklist in the current task record.
+  Never present stale or unobserved work as complete. See
+  [the live task-list contract](.codex/skills/work-orchestration/references/live-task-list.md).
+
 ## Security and privacy
 
 Keep authentication material, local paths and private logs out of tracked

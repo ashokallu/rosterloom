@@ -640,11 +640,34 @@ function acpTurnPickerFactory() {
     }
     notice.appendChild(el("strong", "Set up project roles"));
     notice.appendChild(el("span", "Create .codex-council from this project's terminal, then choose Refresh council. Unassigned selections are available now."));
-    notice.appendChild(el("span", APP_ROOT_NOTE));
+    // Step 1 names both products and never picks one from the folders on disk: the person says which
+    // app they are using. The init command below uses ${app_root:?}, so it stops while app_root is unset.
+    var rootStep = el("div");
+    rootStep.setAttribute("role", "group");
+    rootStep.setAttribute("aria-label", "Step 1: Set app_root");
+    rootStep.setAttribute("data-acp-council-setup-step", "app-root");
+    rootStep.appendChild(el("strong", "1. Set app_root"));
+    rootStep.appendChild(el("span", "Choose the app you are using. Copy and run its assignment once in each new terminal."));
+    APP_ROOT_ASSIGNMENTS.forEach(function (entry) {
+      var rootRow = el("div");
+      rootRow.setAttribute("data-acp-council-setup-command", "");
+      rootRow.setAttribute("data-acp-council-setup-root", entry[2]);
+      rootRow.append(el("span", entry[0]), el("code", entry[1]),
+        createHelpCopyButton(entry[1], "Copy app_root", "council-setup-copy-root-" + entry[2],
+          "Copy app_root command for " + entry[0]));
+      rootStep.appendChild(rootRow);
+    });
+    notice.appendChild(rootStep);
+    var initStep = el("div");
+    initStep.setAttribute("role", "group");
+    initStep.setAttribute("aria-label", "Step 2: Create the project council");
+    initStep.setAttribute("data-acp-council-setup-step", "init");
+    initStep.appendChild(el("strong", "2. Create the project council"));
     var command = el("div");
     command.setAttribute("data-acp-council-setup-command", "");
     var copy = el("button", "Copy command");
     copy.type = "button";
+    copy.setAttribute("aria-label", "Copy project council setup command");
     var status = el("output");
     status.setAttribute("aria-live", "polite");
     copy.addEventListener("click", function () {
@@ -654,8 +677,9 @@ function acpTurnPickerFactory() {
     });
     command.appendChild(el("code", COUNCIL_INIT_COMMAND));
     command.appendChild(copy);
-    notice.appendChild(command);
-    notice.appendChild(status);
+    initStep.appendChild(command);
+    initStep.appendChild(status);
+    notice.appendChild(initStep);
     return notice;
   }
   function hideCouncilTooltip() {
@@ -3778,7 +3802,7 @@ function acpTurnPickerFactory() {
     if (!state) {
       state = { selected: new Set(), configs: new Map(), councilResetEpoch: 0,
         trustedHostChoices: new Map(), toolNetworkDisabled: new Map(), deepSeekTeamworkChoices: new Set(), trustedHostEpoch: 0, assignedFolders: new Map(), outputFolders: new Map(),
-        nodes: new Set(), composerNodes: new Set(), openByNode: new WeakMap(), workspaceDetails: new Map(), note: "", noteTone: "neutral", grant: null, grantedAccessSignature: null, autoApproval: { enabled: false, epoch: 0, pending: false, loadPromise: null }, autopilot: { enabled: false, allowAll: false, includeUnstarted: false, choices: [], revision: null, pending: false, loaded: false, error: null }, refreshing: false, loadingCouncil: false, projectRoot: null, projectCouncilSignature: null, loadingModels: new Set(), autoModelRefreshAttempted: new Set(), openCodeProviderChecks: new Map(), loadingAuth: new Set(), loadingAuthSettings: new Set(), expandedAgents: new Set(), roleRosterOpen: false, autopilotChoicesOpen: false, currentAccessDetailsOpen: false, agentRosterOpen: true, activeLedgerSection: null, inFlight: 0, pendingDetach: 0, armedAt: 0, lastObservedPriorGrant: null };
+        nodes: new Set(), composerNodes: new Set(), openByNode: new WeakMap(), workspaceDetails: new Map(), note: "", noteTone: "neutral", grant: null, grantedAccessSignature: null, autoApproval: { enabled: false, epoch: 0, pending: false, loadPromise: null }, autopilot: { enabled: false, allowAll: false, includeUnstarted: false, choices: [], availableChoices: null, availableRevision: null, allowAllLapsed: false, changeInFlight: false, refreshAfter: false, revision: null, pending: false, loaded: false, error: null }, refreshing: false, loadingCouncil: false, projectRoot: null, projectCouncilSignature: null, loadingModels: new Set(), autoModelRefreshAttempted: new Set(), openCodeProviderChecks: new Map(), loadingAuth: new Set(), loadingAuthSettings: new Set(), expandedAgents: new Set(), roleRosterOpen: false, autopilotChoicesOpen: false, currentAccessDetailsOpen: false, agentRosterOpen: true, activeLedgerSection: null, inFlight: 0, pendingDetach: 0, armedAt: 0, lastObservedPriorGrant: null };
       if (typeof key === "string" && !state.lastObservedPriorGrant) {
         try {
           var priorStorage = draftStorage();
@@ -3943,6 +3967,12 @@ function acpTurnPickerFactory() {
         control.enabled = value.enabled; control.allowAll = value.allowAll; control.includeUnstarted = value.includeUnstarted === true;
         control.allowAllLapsed = value.enabled === true && value.allowAll === false && (lapsed || control.allowAllLapsed === true);
         control.revision = value.revision; control.choices = value.choices;
+        control.availableChoices = Array.isArray(value.availableChoices)
+          ? value.availableChoices
+          : value.includeUnstarted === true ? value.choices.slice() : null;
+        // The revision this very list was read at. A list whose revision is not the current one
+        // (a change result moved the revision before its refresh landed) is never submitted.
+        control.availableRevision = value.revision;
         if (!preserveError) control.error = null;
       }).catch(function (error) { if ((control.epoch || 0) === epoch) control.error = error.message || "Autopilot status is unavailable"; })
       .finally(function () {
@@ -3952,10 +3982,16 @@ function acpTurnPickerFactory() {
         render(key); signal();
       });
   }
+  // The listed agents are only reviewable against the revision they were read at. After a change
+  // result moves the revision, or a failed refresh, they are older than that revision and nothing
+  // may enable or change a selection from them until a read succeeds. Turning off never needs them.
+  function autopilotListCurrent(control) {
+    return validPlanApprovalRevision(control.revision) && control.availableRevision === control.revision;
+  }
   function setTaskAutopilot(key, state, enabled, allowAll, choices, includeUnstarted) {
     var control = state.autopilot, host = bridge();
     if (control.pending && enabled) { render(key); return; }
-    if (!host || typeof host.setAutopilotMode !== "function" || enabled && !validPlanApprovalRevision(control.revision)) {
+    if (!host || typeof host.setAutopilotMode !== "function" || enabled && !autopilotListCurrent(control)) {
       // A refused press re-renders the confirmed state, so no native checkbox keeps an unconfirmed check.
       control.error = !host || typeof host.setAutopilotMode !== "function"
         ? "Autopilot changes are unavailable from this host."
@@ -3992,6 +4028,7 @@ function acpTurnPickerFactory() {
     var count = control.choices.length, listed = count === 1 ? "1 listed agent" : count + " listed agents";
     var unstarted = control.includeUnstarted ? ", including agents that have not started" : "";
     if (control.pending) return "Waiting for the host to confirm the Autopilot change.";
+    if (!autopilotListCurrent(control)) return "The listed agents are out of date. Refresh Autopilot status before changing them.";
     if (!count) return control.includeUnstarted ? "The latest grant lists no agents to approve."
       : "No live agent is listed. Selecting this lists the latest grant's agents for review first.";
     if (control.allowAllLapsed && !checked) return "Eligible agents changed, so Select all was cleared. Select all again to cover the listed agents.";
@@ -4006,8 +4043,69 @@ function acpTurnPickerFactory() {
       "Lets the orchestrator coordinate selected live sessions using their existing workspace and process access. Turning Autopilot on or toggling choices starts no unstarted agents and widens no permissions.",
       "autopilot-help"));
     box.appendChild(legend);
+    var available = control.availableChoices || [];
+    var full = control.enabled && control.includeUnstarted && control.allowAll && available.length > 0;
+    var preset = el("div"); preset.setAttribute("data-acp-autopilot-preset", "");
+    var enableAll = el("button", full ? "Turn off full autopilot" : "Enable full autopilot");
+    enableAll.type = "button";
+    enableAll.setAttribute("data-acp-focus", "autopilot-full");
+    enableAll.setAttribute("data-acp-autopilot-full", "");
+    // Turning Autopilot off always wins: it submits no list and needs no fresh revision, so a shown
+    // error, a change in flight or an oversized grant never disables it. Enabling submits the exact
+    // visible list, so it needs a settled state, a valid revision and a list read at that revision;
+    // a shown error alone no longer blocks it once a refresh has produced that list.
+    var listed = control.availableChoices;
+    function enableUnavailable() {
+      return control.pending || !validPlanApprovalRevision(control.revision) ||
+        control.availableRevision !== control.revision || !available.length || available.length > 64;
+    }
+    enableAll.disabled = full ? false : enableUnavailable();
+    var revision = control.revision;
+    enableAll.addEventListener("click", function () {
+      if (enableAll.disabled) return;
+      if (!full && (enableUnavailable() || revision !== control.revision || listed !== control.availableChoices ||
+          !acpIsEnabled(key))) return;
+      var exact = full ? [] : available.map(function (item) {
+        return { kind: item.kind, modelId: item.modelId, effortId: item.effortId };
+      });
+      if (!full) state.autopilotChoicesOpen = true;
+      setTaskAutopilot(key, state, !full, false, exact, !full);
+    });
+    var trustedCount = available.filter(function (item) { return item.accessMode === "trusted-full-host"; }).length;
+    var preview = el("div");
+    var count = available.length + (available.length === 1 ? " agent" : " agents");
+    var noteText = !control.availableChoices
+      ? (!control.loaded || control.pending ? "Waiting for the latest grant."
+        : !autopilotListCurrent(control) ? "Autopilot status is out of date. Refresh to load the latest grant."
+        : control.enabled && !control.includeUnstarted
+          ? "Include unstarted agents below to load the full grant, or select live agents individually."
+          : "Full grant list unavailable from this host. Enable Autopilot below to review or select agents.")
+      : !autopilotListCurrent(control)
+        ? (control.pending ? "Updating Autopilot selection…" : "Autopilot status is out of date. Refresh to load the latest grant.")
+      : !available.length ? "Send with agents selected in Desktop first."
+      : available.length > 64 ? "Select up to 64 agents individually."
+      : full ? "All " + count + " selected. Uncheck any agent below."
+      : "Select all " + count + " from the latest grant, including unstarted agents.";
+    var note = el("span", noteText);
+    preview.appendChild(note);
+    if (trustedCount) {
+      var warning = el("strong", " · " + trustedCount + " trusted full host");
+      warning.setAttribute("data-acp-severity", "warning");
+      preview.appendChild(warning);
+    }
+    if (!full && available.length) {
+      var roster = el("details");
+      roster.appendChild(el("summary", "Review agents and access"));
+      available.forEach(function (item) {
+        roster.appendChild(el("div", [item.kind, item.modelId, item.effortId, item.targetMode,
+          item.accessMode, item.toolNetworkDisabled ? "network disabled" : ""].filter(Boolean).join(" · ")));
+      });
+      preview.appendChild(roster);
+    }
+    preset.append(enableAll, preview); box.appendChild(preset);
     var label = el("label"), toggle = el("input"); toggle.type = "checkbox";
-    toggle.checked = control.enabled === true; toggle.disabled = control.pending || !validPlanApprovalRevision(control.revision);
+    toggle.checked = control.enabled === true; toggle.disabled = control.pending || !validPlanApprovalRevision(control.revision) ||
+      !control.enabled && !autopilotListCurrent(control);
     toggle.setAttribute("data-acp-autopilot-toggle", ""); toggle.setAttribute("aria-label", "Enable ACP Autopilot");
     toggle.addEventListener("change", function () {
       setTaskAutopilot(key, state, toggle.checked, control.allowAll,
@@ -4021,7 +4119,7 @@ function acpTurnPickerFactory() {
       var scopeOptions = el("div");
       scopeOptions.setAttribute("data-acp-autopilot-options", "");
       var includeLabel = el("label"), include = el("input"); include.type = "checkbox";
-      include.checked = control.includeUnstarted; include.disabled = control.pending;
+      include.checked = control.includeUnstarted; include.disabled = control.pending || !autopilotListCurrent(control);
       include.setAttribute("data-acp-autopilot-include-unstarted", "");
       include.addEventListener("change", function () {
         var chosen = control.choices.filter(function (item) {
@@ -4036,7 +4134,7 @@ function acpTurnPickerFactory() {
       // Only the host-confirmed state is drawn; a pending change never shows a checked box.
       all.checked = control.allowAll;
       // With no live agent listed and unstarted agents hidden, the first press only lists the grant's agents for review.
-      all.disabled = control.pending || (!control.choices.length && control.includeUnstarted); all.setAttribute("data-acp-autopilot-all", "");
+      all.disabled = control.pending || !autopilotListCurrent(control) || (!control.choices.length && control.includeUnstarted); all.setAttribute("data-acp-autopilot-all", "");
       all.addEventListener("change", function () {
         var reveal = !control.choices.length && !control.includeUnstarted;
         setTaskAutopilot(key, state, true, reveal ? false : all.checked, [], reveal ? true : undefined);
@@ -4084,7 +4182,7 @@ function acpTurnPickerFactory() {
       rosterBadges.length = 0;
       control.choices.forEach(function (choice) {
         var option = el("label"), checkbox = el("input"); checkbox.type = "checkbox";
-        checkbox.checked = choice.selected; checkbox.disabled = control.pending || control.allowAll;
+        checkbox.checked = choice.selected; checkbox.disabled = control.pending || !autopilotListCurrent(control);
         checkbox.setAttribute("data-acp-autopilot-choice", JSON.stringify([choice.kind, choice.modelId, choice.effortId]));
         checkbox.addEventListener("change", function () {
           var chosen = control.choices.filter(function (item) { return item === choice ? checkbox.checked : item.selected; })
@@ -7736,6 +7834,8 @@ function acpTurnPickerFactory() {
           var control = state.autopilot;
           control.epoch = (control.epoch || 0) + 1; control.enabled = false;
           control.allowAll = false; control.includeUnstarted = false; control.choices = [];
+          control.availableChoices = null; control.availableRevision = null;
+          control.allowAllLapsed = false; control.changeInFlight = false; control.refreshAfter = false;
           control.revision = null; control.pending = false; control.loaded = false; control.error = null;
           state.initialDiscoveryPending = false;
           state.councilLoadInvalidated = true;
@@ -10313,6 +10413,10 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-autopilot-launch]{display:flex;flex-direction:column;align-items:flex-start;gap:7px;margin-top:14px;padding-top:12px;border-top:1px solid var(--acp-overview-subborder)}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] label{display:flex;align-items:flex-start;gap:7px;margin:5px 0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] small{display:block;margin:7px 0 0;color:var(--acp-muted)}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preset]{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:4px 0 10px;line-height:1.5}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preset]>div{min-width:0;flex:1 1 260px;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preset] summary{cursor:pointer;color:var(--acp-muted)}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preset] button{padding:8px 12px;border-radius:7px;font-weight:600}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] [data-acp-autopilot-master]{padding:9px 10px;margin:2px 0 8px;border:1px solid var(--acp-border);border-radius:7px;background:var(--acp-bg);font-weight:600}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot-options]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:6px}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot-options]>label{margin:0;padding:7px 9px;background:var(--acp-surface);border:1px solid var(--acp-border);border-radius:7px;min-width:0}" +
@@ -10656,6 +10760,10 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-council-missing-warning]{border-color:var(--acp-border);background:var(--acp-surface)}" +
       "[data-codex-acp-turn-picker] [data-acp-project-council-notice]>strong{color:var(--acp-status-warning);font-size:.85rem}" +
       "[data-codex-acp-turn-picker] [data-acp-project-council-notice]>span{color:CanvasText;font-size:.8rem;line-height:1.45}" +
+      "[data-codex-acp-turn-picker] [data-acp-council-setup-step]{display:grid;gap:4px;min-width:0;margin-block-start:6px}" +
+      "[data-codex-acp-turn-picker] [data-acp-council-setup-step]>strong{font-size:.8rem;color:CanvasText}" +
+      "[data-codex-acp-turn-picker] [data-acp-council-setup-step]>span{color:CanvasText;font-size:.8rem;line-height:1.45}" +
+      "[data-codex-acp-turn-picker] [data-acp-council-setup-root]>span:first-child{flex:0 0 100%;font-size:.8rem;font-weight:600}" +
       "[data-codex-acp-turn-picker] details[data-acp-council-notices]{display:block;margin:10px 0;padding:10px 12px;border-radius:8px;border-color:color-mix(in srgb,var(--acp-status-warning) 65%,var(--acp-border));background:color-mix(in srgb,var(--acp-status-warning) 10%,var(--acp-surface))}" +
       "[data-codex-acp-turn-picker] details[data-acp-council-notices]:has([data-acp-severity=error]){border-color:color-mix(in srgb,var(--acp-status-error) 65%,var(--acp-border));background:color-mix(in srgb,var(--acp-status-error) 10%,var(--acp-surface))}" +
       "[data-codex-acp-turn-picker] details[data-acp-council-notices]>summary{position:static;margin:0;padding:0;background:transparent;white-space:normal}" +

@@ -103,7 +103,7 @@ function acpCouncilActivityViewFactory() {
         out.glyph = "▶";
         out.sentence = critiqueSentence(accounting);
       } else {
-        out.sentence = quietSentence(view);
+        quietSummary(out, view);
       }
     } else if (view.progress && view.progress.uncertain > 0) {
       out.chip = "Uncertain";
@@ -115,7 +115,7 @@ function acpCouncilActivityViewFactory() {
       out.chip = "Council details";
       out.sentence = "Stored assignments for this conversation.";
     } else {
-      out.sentence = quietSentence(view);
+      quietSummary(out, view);
     }
 
     if (accounting.activeRoundState && accounting.activeRoundState !== "none" &&
@@ -213,6 +213,28 @@ function acpCouncilActivityViewFactory() {
     var key = raw.toLowerCase();
     if (Object.prototype.hasOwnProperty.call(ROLE_LABELS, key)) return ROLE_LABELS[key];
     return raw.charAt(0).toUpperCase() + raw.slice(1);
+  }
+
+  // The role-name colours of the Council roles control panel: one
+  // [light, dark] pair per role, chosen there for text contrast on each
+  // theme. The history reuses the same pairs so a role reads the same colour
+  // in both places. A role outside the six, and an unassigned row, carry no
+  // attribute and keep the surrounding text colour.
+  var ROLE_NAME_COLORS = {
+    investigator: ["#00727d", "#55d9ed"], planner: ["#274eb5", "#87a9ff"],
+    architect: ["#743ac2", "#c18aff"], workhorse: ["#176c3a", "#50e38a"],
+    critic: ["#806300", "#f4d454"], "code-reviewer": ["#b4233c", "#ff6b7a"]
+  };
+  function roleNameKey(value) {
+    var key = safeText(value, "").trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(ROLE_NAME_COLORS, key) ? key : null;
+  }
+  function roleNameColorStyle() {
+    return Object.keys(ROLE_NAME_COLORS).map(function (key) {
+      return "[data-council-history-role][data-acp-role-name=\"" + key + "\"]," +
+        "[data-council-history-group-label][data-acp-role-name=\"" + key + "\"]" +
+        "{color:light-dark(" + ROLE_NAME_COLORS[key].join(",") + ")}";
+    }).join("");
   }
 
   function modelTokenLabel(token) {
@@ -338,7 +360,10 @@ function acpCouncilActivityViewFactory() {
     // visible focus ring and an arrow that names the direction.
     "[data-council-history-sort]{display:inline-flex;align-items:center;gap:.35em;min-width:0;max-width:100%;" +
     "margin:0;padding:2px 0;border:0;border-radius:3px;background:none;color:inherit;font:inherit;" +
-    "letter-spacing:inherit;text-transform:inherit;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden}" +
+    // The label and its arrow are one group centred over the column's values. The grid places the
+    // button; in the narrow flex layout these two are inert.
+    "letter-spacing:inherit;text-transform:inherit;text-align:center;justify-content:center;justify-self:center;" +
+    "cursor:pointer;white-space:nowrap;overflow:hidden}" +
     "[data-council-history-sort]:hover,[data-council-history-sort][data-sort]:not([data-sort=none]){color:CanvasText}" +
     "[data-council-history-sort][data-sort]:not([data-sort=none]){font-weight:700}" +
     "[data-council-history-sort]:focus-visible{outline:2px solid Highlight;outline-offset:2px}" +
@@ -355,9 +380,12 @@ function acpCouncilActivityViewFactory() {
     "[data-council-history-sort][data-sort=none] [data-council-history-sort-arrow]::after{transform:rotate(180deg)}" +
     "[data-council-history-row]+[data-council-history-row]{border-top:1px solid color-mix(in srgb,CanvasText 8%,transparent)}" +
     "[data-council-history-role]{min-width:0;overflow-wrap:anywhere}" +
+    roleNameColorStyle() +
     // A value may carry the cache share or the live tag; they wrap under the
     // count instead of spilling into the next column.
-    "[data-council-history-metric]{min-width:0;font-variant-numeric:tabular-nums;" +
+    // Centred as one unit, so a count and its cache share (or live tag) stay together under the
+    // header and wrap together when the column is narrow.
+    "[data-council-history-metric]{min-width:0;font-variant-numeric:tabular-nums;text-align:center;" +
     "font-size:.88em;color:color-mix(in srgb,CanvasText 82%,Canvas)}" +
     "[data-council-history-share]{white-space:nowrap;color:color-mix(in srgb,#fbbf24 65%,CanvasText)}" +
     "[data-council-history-metric][data-accent=input]{color:light-dark(#6d28d9,#c4b5fd)}" +
@@ -396,10 +424,10 @@ function acpCouncilActivityViewFactory() {
     // Group by, Status, Role and Model are each a labelled section: the name in
     // its own column, the choices wrapping beside it. Grouping and filtering
     // stay separate choices: the grouping groups the rows that pass.
-    "[data-council-history-group-by],[data-council-history-filter]{display:grid;" +
+    "[data-council-history-group-by],[data-council-history-filter],[data-council-history-sort-row]{display:grid;" +
     "grid-template-columns:5.5rem minmax(0,1fr);align-items:start;gap:4px 12px;padding:8px 14px;font-size:.85em;" +
     "border-top:1px solid color-mix(in srgb,CanvasText 10%,transparent)}" +
-    "[data-council-history-group-by-label],[data-council-history-filter]>strong{font-weight:600;line-height:28px;" +
+    "[data-council-history-group-by-label],[data-council-history-filter]>strong,[data-council-history-sort-row]>strong{font-weight:600;line-height:28px;" +
     "color:color-mix(in srgb,CanvasText 88%,Canvas)}" +
     "[data-council-history-options]{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}" +
     "[data-council-history-options] label{display:inline-flex;align-items:center;gap:6px;box-sizing:border-box;" +
@@ -420,6 +448,13 @@ function acpCouncilActivityViewFactory() {
     "padding:4px 14px;border-radius:999px;color:CanvasText;cursor:pointer;" +
     "border:1px solid color-mix(in srgb,CanvasText 22%,transparent);background:color-mix(in srgb,CanvasText 6%,transparent)}" +
     "[data-council-history-actions]>button:disabled{opacity:.55;cursor:not-allowed}" +
+    // The Sort row: a native select and the reset, drawn like the other history controls.
+    "[data-council-history-sort-row] select,[data-council-history-sort-row] button{font:inherit;line-height:1.3;min-height:30px;" +
+    "box-sizing:border-box;max-width:100%;padding:4px 12px;border-radius:8px;color:CanvasText;cursor:pointer;" +
+    "border:1px solid color-mix(in srgb,CanvasText 22%,transparent);background:color-mix(in srgb,CanvasText 6%,transparent)}" +
+    "[data-council-history-sort-row] button{border-radius:999px;padding-inline:14px}" +
+    "[data-council-history-sort-row] button:disabled{opacity:.55;cursor:not-allowed}" +
+    "[data-council-history-sort-row] :is(select,button):focus-visible{outline:2px solid light-dark(#1d4ed8,#93c5fd);outline-offset:1px}" +
     "[data-council-history-empty]{margin:0;padding:12px 14px;font-size:.88em;display:flex;align-items:center;gap:10px;flex-wrap:wrap;" +
     "color:color-mix(in srgb,CanvasText 72%,Canvas)}" +
     // A stored status is drawn with a dashed edge, so it never reads as the
@@ -471,8 +506,8 @@ function acpCouncilActivityViewFactory() {
     "[data-council-history-metric]::before{content:attr(data-label) ' ';" +
     "color:color-mix(in srgb,CanvasText 55%,Canvas)}}" +
     "@container council-history (max-width:30rem){" +
-    "[data-council-history-group-by],[data-council-history-filter],[data-council-history-actions]{grid-template-columns:minmax(0,1fr)}" +
-    "[data-council-history-group-by-label],[data-council-history-filter]>strong{line-height:1.4}" +
+    "[data-council-history-group-by],[data-council-history-filter],[data-council-history-sort-row],[data-council-history-actions]{grid-template-columns:minmax(0,1fr)}" +
+    "[data-council-history-group-by-label],[data-council-history-filter]>strong,[data-council-history-sort-row]>strong{line-height:1.4}" +
     "[data-council-history-actions]>button{grid-column:1}}";
 
   /**
@@ -499,7 +534,7 @@ function acpCouncilActivityViewFactory() {
   // changes which rows pass the filters or which group a row belongs to, and
   // a row with no reported value stays below every row that has one, whichever
   // direction is chosen. Clicking cycles ascending, descending, then back to
-  // the stored order, which is also the default.
+  // Active first, which is also the default.
   var HISTORY_SORT_COLUMNS = [
     { key: "input", label: "Input" },
     { key: "output", label: "Output" },
@@ -514,6 +549,31 @@ function acpCouncilActivityViewFactory() {
     var key = value.slice(0, at), dir = value.slice(at + 1);
     var known = HISTORY_SORT_COLUMNS.some(function (column) { return column.key === key; });
     return known && (dir === "asc" || dir === "desc") ? { key: key, dir: dir } : null;
+  }
+
+  // The Sort control mirrors the Session filters: Active first (the default),
+  // Recent activity and Last message. They order by the relative recency ranks
+  // the host projected (1 is the most recent). The view holds no times: a row
+  // without a rank stays below every row that has one, and equal ranks keep the
+  // stored order. A column sort replaces the choice until it is cleared, and
+  // clearing it, like Reset, returns to Active first.
+  var HISTORY_ORDERS = [["active", "Active first"], ["activity", "Recent activity"], ["message", "Last message"]];
+
+  /** "activity" or "message" for a stored order choice; null is Active first. */
+  function validHistoryOrder(value) {
+    return value === "order:activity" ? "activity" : value === "order:message" ? "message" : null;
+  }
+
+  function historyRank(record, field) {
+    var value = record && record[field];
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null;
+  }
+
+  /** A live session the host proved running or cancelling, as the Running filter reads it. */
+  function isActiveHistoryRow(entry) {
+    if (!entry || entry.live !== true) return false;
+    var shown = historyStatusKey(entry);
+    return shown === "running" || shown === "cancelling";
   }
 
   /** The raw number a record reported for a sort column, or null when it reported none. */
@@ -532,7 +592,7 @@ function acpCouncilActivityViewFactory() {
 
   function sortHistoryRows(rows, sort) {
     var parsed = validHistorySort(sort);
-    if (!parsed) return rows;
+    if (!parsed) return sortHistoryByOrder(rows, validHistoryOrder(sort) || "active");
     var sign = parsed.dir === "asc" ? 1 : -1;
     return rows.map(function (row, index) {
       return { row: row, index: index, value: historySortValue(row, parsed.key) };
@@ -543,6 +603,22 @@ function acpCouncilActivityViewFactory() {
         return a.value === null ? 1 : -1;
       }
       return a.value === b.value ? a.index - b.index : (a.value < b.value ? -sign : sign);
+    }).map(function (entry) { return entry.row; });
+  }
+
+  function sortHistoryByOrder(rows, order) {
+    var field = order === "message" ? "messageRank" : "activityRank";
+    return rows.map(function (row, index) {
+      return { row: row, index: index, rank: historyRank(row, field),
+        active: order === "active" && isActiveHistoryRow(row) };
+    }).sort(function (a, b) {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      // A missing rank is last in every order; equal ranks keep the stored order.
+      if (a.rank === null || b.rank === null) {
+        if (a.rank === b.rank) return a.index - b.index;
+        return a.rank === null ? 1 : -1;
+      }
+      return a.rank === b.rank ? a.index - b.index : a.rank - b.rank;
     }).map(function (entry) { return entry.row; });
   }
 
@@ -582,6 +658,53 @@ function acpCouncilActivityViewFactory() {
       if (pressed && typeof pressed.focus === "function") pressed.focus();
     });
     return button;
+  }
+
+  /**
+   * The Sort row: the same three choices and the same reset as the Session
+   * filters. One state serves it and the column buttons, so while a column
+   * sort is active the list shows it as a fourth, current choice instead of
+   * claiming one of the three.
+   */
+  function historySortRow(doc, state) {
+    var column = validHistorySort(state.historySort);
+    var order = validHistoryOrder(state.historySort) || "active";
+    var row = node(doc, "div", { "data-council-history-sort-row": "", role: "group",
+      "aria-label": "Sort assignment history" });
+    row.appendChild(node(doc, "strong", null, "Sort"));
+    var controls = node(doc, "div", { "data-council-history-options": "" });
+    row.appendChild(controls);
+    var select = node(doc, "select", { "data-council-history-sort-select": "",
+      "aria-label": "Sort assignment history by" });
+    HISTORY_ORDERS.forEach(function (entry) {
+      select.appendChild(node(doc, "option", { value: entry[0] }, entry[1]));
+    });
+    if (column) {
+      var label = HISTORY_SORT_COLUMNS.filter(function (entry) { return entry.key === column.key; })[0];
+      select.appendChild(node(doc, "option", { value: "column", "data-council-history-sort-column": "" },
+        (label ? label.label : column.key) + (column.dir === "asc" ? " (ascending)" : " (descending)")));
+    }
+    select.value = column ? "column" : order;
+    select.addEventListener("change", function () {
+      // The column choice is only the current state; picking it again changes nothing.
+      if (select.value === "column") return;
+      var after = select.value === "active" ? null : "order:" + select.value;
+      state.historySort = after;
+      saveHistoryPrefs(state, { sort: after });
+      render(state);
+    });
+    controls.appendChild(select);
+    var reset = node(doc, "button", { "data-council-history-sort-reset": "" }, "Reset sort");
+    reset.type = "button";
+    reset.setAttribute("aria-label", "Reset assignment history sort to Active first");
+    reset.disabled = !state.historySort;
+    reset.addEventListener("click", function () {
+      state.historySort = null;
+      saveHistoryPrefs(state, { sort: null });
+      render(state);
+    });
+    controls.appendChild(reset);
+    return row;
   }
 
   function assignmentHistory(doc, records, state) {
@@ -705,6 +828,7 @@ function acpCouncilActivityViewFactory() {
       });
       filterArea.appendChild(row);
     });
+    filterArea.appendChild(historySortRow(doc, state));
     var clear = node(doc, "button", null, "Clear filters");
     clear.type = "button";
     clear.setAttribute("data-acp-focus", "clear-history-filters");
@@ -762,8 +886,8 @@ function acpCouncilActivityViewFactory() {
         var card = node(doc, "details", { "data-council-history-group-card": group.key });
         var summary = node(doc, "summary", { "data-council-history-group-summary": "" });
         var label = node(doc, "span", { "data-council-history-group-label": "" }, group.label);
-        if (state.historyGroupBy === "role" && group.rows.length)
-          label.style.color = "color-mix(in srgb," + roleAccent(group.rows[0].role) + " 60%,CanvasText)";
+        var groupRoleName = state.historyGroupBy === "role" && group.rows.length ? roleNameKey(group.rows[0].role) : null;
+        if (groupRoleName) label.setAttribute("data-acp-role-name", groupRoleName);
         summary.appendChild(label);
         summary.appendChild(node(doc, "span", { "data-council-history-group-count": "" },
           "(" + group.rows.length + ")"));
@@ -798,7 +922,9 @@ function acpCouncilActivityViewFactory() {
         // The role carries its own accent, so a column of roles reads at a
         // glance and colour is never the only signal.
         row.style.setProperty("--acp-council-role-accent", roleAccent(entry && entry.role));
-        row.appendChild(node(doc, "span", { "data-council-history-role": "" }, role));
+        row.appendChild(node(doc, "span", {
+          "data-council-history-role": "", "data-acp-role-name": roleNameKey(entry && entry.role)
+        }, role));
         var modelCell = node(doc, "span", {
           "data-council-history-model": "", "data-missing": model.missing ? "" : null
         });
@@ -1089,8 +1215,9 @@ function acpCouncilActivityViewFactory() {
       role: prefsList(source.role),
       model: prefsList(source.model),
       collapsed: prefsList(source.collapsed),
-      // "input:asc" and the like; anything else is the stored order.
-      sort: validHistorySort(source.sort) ? source.sort : null
+      // "input:asc" and the like, or "order:activity" and "order:message";
+      // anything else is Active first.
+      sort: validHistorySort(source.sort) || validHistoryOrder(source.sort) ? source.sort : null
     };
   }
 
@@ -1377,15 +1504,54 @@ function acpCouncilActivityViewFactory() {
       " · " + accounting.assessmentsArrived + "/" + accounting.assessmentsRequired + " arrived";
   }
 
+  // A dimension the host reported, including a reported zero. A missing
+  // dimension, or one marked unavailable or unsupported, is unknown, and an
+  // unknown is never read as zero, none or "nothing needed".
+  function dimensionKnown(dimension) {
+    return Boolean(dimension) && typeof dimension === "object" &&
+      dimension.presence !== "unavailable" && dimension.presence !== "unsupported";
+  }
+  function availabilityKnown(view) {
+    return dimensionKnown(view.availability) && Number.isSafeInteger(view.availability.enabledCount);
+  }
+  function dutiesKnown(view) {
+    return dimensionKnown(view.duties) && Array.isArray(view.duties.obligations);
+  }
+
+  // "Direct" says the council has nothing to do for this request. That is
+  // only a claim the host's availability and duty facts can support, so
+  // without them the chip stays uncertain, and a reported required duty with
+  // no assignment yet is a pending duty, never "Direct".
+  function quietSummary(out, view) {
+    out.sentence = quietSentence(view);
+    if (!availabilityKnown(view) || !dutiesKnown(view)) {
+      out.chip = "Uncertain";
+      out.glyph = "?";
+    } else if (view.duties.obligations.length > 0) {
+      out.chip = "Duty pending";
+      out.glyph = "◷";
+    }
+  }
+
   function quietSentence(view) {
-    var availability = view.availability || {};
+    var haveAvailability = availabilityKnown(view);
+    var haveDuties = dutiesKnown(view);
+    var enabled = haveAvailability ? view.availability.enabledCount : 0;
+    var duties = haveDuties ? view.duties.obligations : [];
+    var dutyText = duties.length > 0
+      ? duties.length + " required " + plural(duties.length, "duty", "duties") + " active."
+      : null;
+    // Only a fully reported pair of facts can say none is needed. A missing
+    // half is named as such and the provenance is not claimed.
+    if (!haveAvailability && !haveDuties) return "Role availability and required duties are not reported.";
+    if (!haveDuties) return enabled + " " + plural(enabled, "role", "roles") + " enabled · required duties not reported.";
+    if (!haveAvailability) return "Role availability not reported · " + (dutyText || "no required duties recorded.");
     var provenance = "Baseline only";
-    var duties = (view.duties && Array.isArray(view.duties.obligations)) ? view.duties.obligations : [];
     for (var i = 0; i < duties.length; i++) {
       if (duties[i] && duties[i].policyProvenance === "overlay_applied") provenance = "Overlay applied";
     }
-    return provenance + " · " + availability.enabledCount + " " +
-      plural(availability.enabledCount, "role", "roles") + " enabled, none needed for this request.";
+    return provenance + " · " + enabled + " " + plural(enabled, "role", "roles") + " enabled, " +
+      (dutyText || "none needed for this request.");
   }
 
   function node(doc, tag, attrs, text) {
@@ -1471,17 +1637,24 @@ function acpCouncilActivityViewFactory() {
     var frag = doc.createDocumentFragment();
     if (key === "availability") {
       var availability = view.availability || {};
+      if (!dimensionKnown(view.availability)) {
+        frag.appendChild(node(doc, "p", null, "Availability: not reported (not a genuine zero-role result)"));
+        return frag;
+      }
       var roles = Array.isArray(availability.roles) ? availability.roles : [];
       frag.appendChild(node(doc, "p", null, roles.length > 0
         ? "Availability: " + joinRoles(roles) + " enabled"
-        : "Availability: " + (availability.enabledCount || 0) + " enabled"));
+        : Number.isSafeInteger(availability.enabledCount)
+          ? "Availability: " + availability.enabledCount + " enabled"
+          : "Availability: not reported (not a genuine zero-role result)"));
       frag.appendChild(node(doc, "p", null, "Eligibility: " + safeText(availability.eligibilityState, "observational")));
       return frag;
     }
     if (key === "duties") {
       var duties = (view.duties && Array.isArray(view.duties.obligations)) ? view.duties.obligations : [];
-      if (view.duties && (view.duties.presence === "unavailable" || view.duties.presence === "unsupported")) {
-        frag.appendChild(node(doc, "p", null, "Required duties: " + safeText(view.duties.presence, "unavailable") +
+      if (!dimensionKnown(view.duties)) {
+        frag.appendChild(node(doc, "p", null, "Required duties: " +
+          safeText(view.duties && view.duties.presence, "unavailable") +
           " (not a genuine zero-duty result)"));
         return frag;
       }
@@ -1495,6 +1668,12 @@ function acpCouncilActivityViewFactory() {
     }
     if (key === "assignments") {
       var roles = currentRoles(view);
+      if (!dimensionKnown(view.assignments)) {
+        frag.appendChild(node(doc, "p", null, "Current assignments: " +
+          safeText(view.assignments && view.assignments.presence, "unavailable") +
+          " (not a genuine zero-assignment result)"));
+        return frag;
+      }
       frag.appendChild(node(doc, "p", null, "Current assignments: " + (roles.length > 0 ? roles.length + " recorded" : "none")));
       roles.forEach(function (entry) {
         frag.appendChild(node(doc, "p", null,
@@ -1638,6 +1817,8 @@ function acpCouncilActivityViewFactory() {
     var focused = doc.activeElement;
     if (!focused || typeof focused.getAttribute !== "function" ||
         typeof container.contains !== "function" || !container.contains(focused)) return null;
+    if (focused.getAttribute("data-council-history-sort-select") !== null) return { control: "data-council-history-sort-select" };
+    if (focused.getAttribute("data-council-history-sort-reset") !== null) return { control: "data-council-history-sort-reset" };
     var sortKey = focused.getAttribute("data-council-history-sort");
     if (sortKey) return { sort: sortKey, scope: focused.getAttribute("data-council-history-sort-scope") || "" };
     var openKey = historyOpenKeys.get(focused);
@@ -1646,7 +1827,11 @@ function acpCouncilActivityViewFactory() {
   function restoreHistoryFocus(container, target) {
     if (!target) return;
     var found = null;
-    if (target.sort) {
+    if (target.control) {
+      found = container.querySelectorAll("[" + target.control + "]")[0];
+      // A disabled Reset cannot hold focus, so the list takes it instead.
+      if (found && found.disabled) found = container.querySelectorAll("[data-council-history-sort-select]")[0];
+    } else if (target.sort) {
       found = Array.prototype.filter.call(container.querySelectorAll("[data-council-history-sort]"), function (entry) {
         return entry.getAttribute("data-council-history-sort") === target.sort &&
           (entry.getAttribute("data-council-history-sort-scope") || "") === target.scope;

@@ -181,6 +181,28 @@ function withHostFacts(observed, snapshot) {
     ...(known !== undefined ? { evidence: known } : {}), ...(repair !== undefined ? { repair } : {}) };
 }
 
+/**
+ * The one judge start whose facts the host can establish: a fresh read-only code-reviewer
+ * launch on a host-pinned branch. The pin is the host's own (`readOnlyBranch` is built from the
+ * resolved branch commit, never from caller text) and the host re-read it for this admission
+ * (`hostSourcePin`: branch tip, checkout HEAD and tree all still the pinned commit). The
+ * assignment's `sourceRevision` must be that same commit. A critic, a live-file read with no
+ * pin, a follow-up, and any stale, dirty, mismatched or unread pin are not this case and stay
+ * with the unestablished-facts holds.
+ */
+function isVerifiedPinnedReview(view, request, snapshot) {
+  if (view.role !== "code-reviewer" || view.route !== "EP01" || view.purpose !== "launch") return false;
+  if (view.targetMode !== "read-only" || request.targetMode !== "read-only") return false;
+  if (view.childId != null || request.resumeChildId != null || request.reopenChildId != null) return false;
+  // The read-only facts below state no candidate, proposal or premises. A request that carries
+  // any of its own leaves that unknown, never none.
+  if (["candidate", "reliance", "proposal", "premises", "planning"].some(key => request[key] !== undefined)) return false;
+  const pin = request.readOnlyBranch, assigned = request.councilAssignment, read = snapshot.hostSourcePin;
+  if (request.declaresReadOnlyBranch !== true || !isObject(pin) || !isObject(assigned) || !isObject(read)) return false;
+  return assigned.role === "code-reviewer" && typeof pin.commit === "string" && pin.commit.length > 0
+    && assigned.sourceRevision === pin.commit && read.clean === true && read.commit === pin.commit;
+}
+
 function classifyTrustedDispatchFacts(view, request, snapshot, context) {
   const result = classifyConfinedDispatchFacts(view, request, snapshot, context);
   return result === context.observed ? withHostFacts(context.observed, snapshot) : result;
@@ -192,7 +214,8 @@ function classifyTrustedDispatchFacts(view, request, snapshot, context) {
  * Never fabricates custody, generation, consent, low risk, repair history, evidence
  * sensitivity, judge independence, or plan completion; never suppresses combined
  * effects or rival/dirty claims. Trusted-full-host, staged inputs, EP10 repairs,
- * EP11 transfers/reopens, EP16 qualification, judge roles, and unverified or stale
+ * EP11 transfers/reopens, EP16 qualification, judge roles (except a verified pinned
+ * code-reviewer launch, see isVerifiedPinnedReview), and unverified or stale
  * requests stay fail-closed.
  */
 function classifyConfinedDispatchFacts(view, request, snapshot, {
@@ -202,7 +225,7 @@ function classifyConfinedDispatchFacts(view, request, snapshot, {
   if (snapshot.request !== request) return observed;
   if (!CONFINED_DISPATCH_ROUTES.has(view.route)) return observed;
   if (!CONFINED_DISPATCH_PURPOSES.has(view.purpose)) return observed;
-  if (JUDGE_ROLES.has(view.role)) return observed;
+  if (JUDGE_ROLES.has(view.role) && !isVerifiedPinnedReview(view, request, snapshot)) return observed;
   if (request.workspaceRepairContact === true || request.isolatedQualification === true) return observed;
   if (request.transfer != null || request.reopenChildId != null) return observed;
   if (request.recoveryCheckpoint != null || request.reusedWorktreeHandoff != null || request.priorContinuity != null) return observed;
@@ -1091,6 +1114,16 @@ export function createProductionCouncilRoutes(council, { now = Date.now, flushDe
             }
           } catch { /* an unreadable ledger leaves the repair unknown */ }
         }
+        // The host's re-reading of a pinned code-reviewer's source. Only a clean, pinned answer is
+        // kept; a refusal, a throw or anything else leaves the pin unread, so the hold stands.
+        let hostSourcePin;
+        if (isObject(request) && view?.role === "code-reviewer" && view?.route === "EP01"
+            && typeof connectedHost?.sourcePin === "function") {
+          try {
+            const found = await connectedHost.sourcePin(request, view);
+            if (isObject(found) && found.clean === true && typeof found.commit === "string") hostSourcePin = found;
+          } catch { /* an unreadable pin stays unknown */ }
+        }
         if (isObject(request) && !admittedAuthority.has(request) && typeof connectedHost?.state === "function") {
           // The first admission is the baseline, whether or not it carried a revision. An
           // authority that was revisionless or unreadable then stays without one, so the act
@@ -1101,7 +1134,7 @@ export function createProductionCouncilRoutes(council, { now = Date.now, flushDe
           } catch { revision = null; }
           admittedAuthority.set(request, revision);
         }
-        return { ...snapshot, child, childChecked, request, checkoutCustody, checkoutCustodyChecked, hostEvidence, hostRepair };
+        return { ...snapshot, child, childChecked, request, checkoutCustody, checkoutCustodyChecked, hostEvidence, hostRepair, hostSourcePin };
       },
       facts(view, snapshot) {
         const request = activeRequest.getStore();

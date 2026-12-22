@@ -15,6 +15,7 @@ import {
   ACTIVE_ROUND_STATES,
   AUTHZ_INVALIDATION_MESSAGE_TYPE,
   createStoredCouncilActivityView,
+  buildStoredCouncilFacts,
   acceptSnapshot,
   shouldRenderInlineBand,
 } from "./host-council-view.mjs";
@@ -439,4 +440,104 @@ test("snapshot revision advances per read while the generation stays put", async
   const second = await p.readStoredView({ conversationId: "task-one", viewerContext: VIEWER });
   assert.equal(second.json.binding.snapshotRevision, first.json.binding.snapshotRevision + 1);
   assert.equal(second.json.binding.authzGeneration, first.json.binding.authzGeneration);
+});
+
+// --- Assignment history recency ranks ---------------------------------------
+//
+// The renderer sorts the history by Recent activity and Last message from
+// relative ranks alone. These cases pin what may cross: a position, never a
+// time, an identifier or text.
+
+const RANK_NOW = Date.parse("2026-12-21T12:00:00Z");
+const rankChild = (childId, extra = {}) => ({
+  childId, status: "succeeded", modelId: "fixture/model",
+  council: { version: 1, assignments: [{ role: "workhorse", turnId: "turn-1", current: true }] },
+  ...extra,
+});
+const rankView = async (children, evidencePolicy = null) => {
+  const reader = createStoredCouncilActivityView({
+    readStoredFacts: async () => buildStoredCouncilFacts({ children, now: RANK_NOW, conversationId: "rank-task" }),
+    evidencePolicy,
+    workspaceTrust: { readTrust: async () => ({ trustState: "trusted", authorizedTrustEpochs: ["epoch-1"] }) },
+    now: () => RANK_NOW,
+  });
+  const result = await reader.readStoredView({ conversationId: "rank-task", viewerContext: VIEWER });
+  assert.equal(result.ok, true);
+  return result.json;
+};
+
+test("history rows carry only dense relative recency ranks, newest first, ties shared", async () => {
+  const final = await rankView([
+    rankChild("ct_rank_old", { createdAt: "2026-12-20T08:00:00Z",
+      messageTiming: { lastMessageAt: "2026-12-20T08:30:00Z", lastMessageActor: "agent", lastPromptAt: null, lastReplyAt: "2026-12-20T08:30:00Z" } }),
+    rankChild("ct_rank_new", { createdAt: "2026-12-21T09:00:00Z",
+      lastActivity: { at: "2026-12-21T11:00:00Z" },
+      messageTiming: { lastMessageAt: "2026-12-21T10:00:00Z", lastMessageActor: "agent", lastPromptAt: null, lastReplyAt: "2026-12-21T10:00:00Z" } }),
+    rankChild("ct_rank_tie", { createdAt: "2026-12-20T08:00:00Z",
+      messageTiming: { lastMessageAt: "2026-12-20T08:30:00Z", lastMessageActor: "agent", lastPromptAt: null, lastReplyAt: "2026-12-20T08:30:00Z" } }),
+    rankChild("ct_rank_none"),
+  ]);
+  const rows = final.assignments.roles;
+  // Activity: the newest journal event wins, equal times tie, a row with no time has no rank.
+  assert.deepEqual(rows.map((row) => row.activityRank ?? null), [2, 1, 2, null]);
+  // Last message uses only the stored message time, so the journal event does not count.
+  assert.deepEqual(rows.map((row) => row.messageRank ?? null), [2, 1, 2, null]);
+  assert.equal("activityRank" in rows[3] || "messageRank" in rows[3], false, "an absent time is never ranked");
+  const text = JSON.stringify(final);
+  assert.equal(/2026-12|ct_rank/.test(text), false, "no timestamp or identifier reaches the view");
+});
+
+test("the message rank ignores the journal activity and the creation time", async () => {
+  const final = await rankView([
+    rankChild("ct_msg_a", { createdAt: "2026-12-21T09:00:00Z", lastActivity: { at: "2026-12-21T11:30:00Z" } }),
+    rankChild("ct_msg_b", { createdAt: "2026-12-19T09:00:00Z",
+      messageTiming: { lastMessageAt: "2026-12-19T10:00:00Z", lastMessageActor: "user", lastPromptAt: "2026-12-19T10:00:00Z", lastReplyAt: null } }),
+  ]);
+  const rows = final.assignments.roles;
+  assert.deepEqual(rows.map((row) => row.activityRank ?? null), [1, 2]);
+  assert.deepEqual(rows.map((row) => row.messageRank ?? null), [null, 1],
+    "a session without a stored message time has no message rank");
+});
+
+test("a malformed, future, observed-only or oversized time never earns a rank", async () => {
+  const final = await rankView([
+    rankChild("ct_bad_text", { createdAt: "not a time", lastActivity: { at: "tomorrow-ish" } }),
+    rankChild("ct_bad_future", { createdAt: "2027-06-01T00:00:00Z",
+      messageTiming: { lastMessageAt: "2027-06-01T00:00:00Z", lastMessageActor: "agent", lastPromptAt: null, lastReplyAt: null } }),
+    // Poll observations and progress snapshots say when we looked, not when the session did anything.
+    rankChild("ct_bad_observed", { activityObservedAt: "2026-12-21T11:59:00Z", progress: { status: "idle", observedAt: "2026-12-21T11:59:00Z" } }),
+    rankChild("ct_bad_object", { createdAt: { at: "2026-12-21T11:00:00Z" }, lastActivity: "2026-12-21T11:00:00Z" }),
+    rankChild("ct_bad_long", { createdAt: "2026-12-21T11:00:00Z" + " ".repeat(80) }),
+    rankChild("ct_good", { createdAt: "2026-12-21T11:00:00Z" }),
+  ]);
+  assert.deepEqual(final.assignments.roles.map((row) => row.activityRank ?? null), [null, null, null, null, null, 1]);
+  assert.equal(final.assignments.roles.some((row) => "messageRank" in row), false);
+});
+
+test("a rank can only be a small positive whole number and the evidence policy can withhold it", async () => {
+  const forged = async (value) => {
+    const reader = createStoredCouncilActivityView({
+      readStoredFacts: async () => ({ assignments: { presence: "none", roles: [
+        { role: "Workhorse", ownerType: "external", recorded: true, model: "fixture/model", status: "succeeded",
+          activityRank: value, messageRank: value }] } }),
+      workspaceTrust: { readTrust: async () => ({ trustState: "trusted", authorizedTrustEpochs: ["epoch-1"] }) },
+      now: () => RANK_NOW,
+    });
+    return (await reader.readStoredView({ conversationId: "rank-task", viewerContext: VIEWER })).json.assignments.roles[0];
+  };
+  for (const bad of [0, -1, 1.5, "1", 2_000_000, Number.NaN, Number.POSITIVE_INFINITY, null, { rank: 1 }]) {
+    const row = await forged(bad);
+    assert.equal("activityRank" in row || "messageRank" in row, false, String(bad));
+  }
+  const kept = await forged(3);
+  assert.equal(kept.activityRank, 3);
+  assert.equal(kept.messageRank, 3);
+  for (const refused of ["assignments.activityRank", "assignments.messageRank"]) {
+    const final = await rankView([rankChild("ct_policy", { createdAt: "2026-12-21T11:00:00Z",
+      messageTiming: { lastMessageAt: "2026-12-21T11:00:00Z", lastMessageActor: "agent", lastPromptAt: null, lastReplyAt: null } })], {
+      filter: (_viewer, field, value) => field === refused ? "redacted" : value,
+    });
+    const field = refused.split(".")[1];
+    assert.equal(field in final.assignments.roles[0], false, refused);
+  }
 });

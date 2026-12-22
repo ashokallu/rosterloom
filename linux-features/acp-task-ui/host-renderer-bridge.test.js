@@ -1633,3 +1633,280 @@ test("every app-wide setting reaches its own host route without a chat scope", a
     assert.equal(entry.params.conversationId, undefined, "no app-wide setting carries a chat scope");
   }
 });
+
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const autopilotRevision = (n) => String(n).padStart(36, "0");
+const autopilotChoice = (overrides = {}) => ({
+  kind: "alpha",
+  modelId: "model-a",
+  effortId: "high",
+  targetMode: "read-only",
+  accessMode: "ordinary",
+  toolNetworkDisabled: false,
+  deepSeekTeamwork: false,
+  liveSessionCount: 1,
+  selected: false,
+  ...overrides,
+});
+
+test("readAutopilotMode forwards validated availableChoices matching the host schema and strips extra fields", async () => {
+  const live = autopilotChoice({ kind: "alpha", modelId: "model-live", liveSessionCount: 2, selected: true, unexpected: "strip-me" });
+  const unstarted = autopilotChoice({ kind: "deepseek", modelId: "model-idle", effortId: "low", targetMode: "isolated-worktree",
+    accessMode: "trusted-full-host", toolNetworkDisabled: true, deepSeekTeamwork: true, liveSessionCount: 0, selected: false });
+  const responses = [
+    { conversationId: "autopilot-task", enabled: true, revision: autopilotRevision(1), allowAll: false,
+      includeUnstarted: true, choices: [], availableChoices: [] },
+    { conversationId: "autopilot-task", enabled: true, revision: autopilotRevision(2), allowAll: true,
+      includeUnstarted: false, choices: [live], availableChoices: [live, unstarted] },
+    { conversationId: "autopilot-task", enabled: true, revision: autopilotRevision(3), allowAll: false,
+      includeUnstarted: true, choices: [live, unstarted], availableChoices: [live, unstarted] },
+  ];
+  let index = 0;
+  const { bridge } = installBridge((route) => {
+    if (route === ROUTES.readAutopilotMode) return { ok: true, json: responses[index++] };
+    return { ok: false, error: "unexpected route" };
+  });
+
+  const empty = await bridge.readAutopilotMode({ conversationId: "autopilot-task" });
+  assert.deepEqual(plain(empty.choices), []);
+  assert.deepEqual(plain(empty.availableChoices), []);
+  assert.equal(empty.includeUnstarted, true);
+
+  const liveOnly = await bridge.readAutopilotMode({ conversationId: "autopilot-task" });
+  assert.equal(liveOnly.choices.length, 1);
+  assert.equal(liveOnly.availableChoices.length, 2);
+  assert.equal(Object.hasOwn(liveOnly.choices[0], "unexpected"), false);
+  assert.equal(Object.hasOwn(liveOnly.availableChoices[0], "unexpected"), false);
+  assert.equal(liveOnly.availableChoices[1].deepSeekTeamwork, true);
+  assert.equal(liveOnly.availableChoices[1].liveSessionCount, 0);
+  assert.equal(liveOnly.availableChoices[1].accessMode, "trusted-full-host");
+  assert.equal(liveOnly.availableChoices[1].toolNetworkDisabled, true);
+
+  const included = await bridge.readAutopilotMode({ conversationId: "autopilot-task" });
+  assert.equal(included.choices.length, 2);
+  assert.equal(included.availableChoices.length, 2);
+  included.choices[0].selected = false;
+  assert.equal(included.availableChoices[0].selected, true, "choices and availableChoices do not alias the same objects");
+
+  const maxList = Array.from({ length: 64 }, (_, i) => autopilotChoice({ kind: "agent", modelId: "m-" + i, liveSessionCount: 0 }));
+  const { bridge: maxBridge } = installBridge((route) => {
+    if (route === ROUTES.readAutopilotMode) {
+      return { ok: true, json: { conversationId: "autopilot-task", enabled: false, revision: autopilotRevision(4),
+        allowAll: false, includeUnstarted: true, choices: maxList, availableChoices: maxList } };
+    }
+    return { ok: false, error: "unexpected route" };
+  });
+  const bounded = await maxBridge.readAutopilotMode({ conversationId: "autopilot-task" });
+  assert.equal(bounded.availableChoices.length, 64);
+  assert.equal(bounded.choices.length, 64);
+});
+
+test("readAutopilotMode fails closed on missing, malformed, duplicate, or inconsistent choice lists", async () => {
+  const live = autopilotChoice({ kind: "alpha", modelId: "model-live", liveSessionCount: 1 });
+  const unstarted = autopilotChoice({ kind: "beta", modelId: "model-idle", liveSessionCount: 0 });
+  const oversized = Array.from({ length: 65 }, (_, i) => autopilotChoice({ kind: "many", modelId: "m-" + i, liveSessionCount: 0 }));
+  const base = (overrides = {}) => ({
+    conversationId: "autopilot-task",
+    enabled: false,
+    revision: autopilotRevision(1),
+    allowAll: false,
+    includeUnstarted: false,
+    choices: [live],
+    availableChoices: [live],
+    ...overrides,
+  });
+  const badPayloads = [
+    null,
+    [],
+    base({ availableChoices: undefined }),
+    base({ availableChoices: null }),
+    base({ availableChoices: {} }),
+    base({ choices: undefined }),
+    base({ choices: null }),
+    base({ choices: [autopilotChoice({ kind: "" })], availableChoices: [autopilotChoice({ kind: "" })] }),
+    base({ choices: [autopilotChoice({ modelId: 123 })], availableChoices: [autopilotChoice({ modelId: 123 })] }),
+    base({ choices: [autopilotChoice({ effortId: "" })], availableChoices: [autopilotChoice({ effortId: "" })] }),
+    base({ choices: [autopilotChoice({ targetMode: "host" })], availableChoices: [autopilotChoice({ targetMode: "host" })] }),
+    base({ choices: [autopilotChoice({ accessMode: "admin" })], availableChoices: [autopilotChoice({ accessMode: "admin" })] }),
+    base({ choices: [autopilotChoice({ toolNetworkDisabled: "no" })], availableChoices: [autopilotChoice({ toolNetworkDisabled: "no" })] }),
+    base({ choices: [autopilotChoice({ deepSeekTeamwork: undefined })], availableChoices: [autopilotChoice({ deepSeekTeamwork: undefined })] }),
+    base({ choices: [autopilotChoice({ liveSessionCount: -1 })], availableChoices: [autopilotChoice({ liveSessionCount: -1 })] }),
+    base({ choices: [autopilotChoice({ liveSessionCount: 1.5 })], availableChoices: [autopilotChoice({ liveSessionCount: 1.5 })] }),
+    base({ choices: [autopilotChoice({ liveSessionCount: undefined })], availableChoices: [autopilotChoice({ liveSessionCount: undefined })] }),
+    base({ choices: [autopilotChoice({ selected: "yes" })], availableChoices: [autopilotChoice({ selected: "yes" })] }),
+    base({ choices: [null], availableChoices: [null] }),
+    base({ choices: [live], availableChoices: [live, live] }),
+    base({ choices: [live], availableChoices: [live, ...oversized.slice(0, 64), autopilotChoice({ kind: "bad", modelId: "" })] }),
+    base({ choices: [unstarted], availableChoices: [live] }),
+    base({ choices: [{ ...live, selected: true }], availableChoices: [live] }),
+    base({ includeUnstarted: false, choices: [live, unstarted], availableChoices: [live, unstarted] }),
+    base({ includeUnstarted: false, choices: [], availableChoices: [live] }),
+    base({ includeUnstarted: true, choices: [live], availableChoices: [live, unstarted] }),
+  ];
+
+  let index = 0;
+  const { bridge } = installBridge((route) => {
+    if (route === ROUTES.readAutopilotMode) return { ok: true, json: badPayloads[index++] };
+    return { ok: false, error: "unexpected route" };
+  });
+
+  for (let i = 0; i < badPayloads.length; i++) {
+    const result = await bridge.readAutopilotMode({ conversationId: "autopilot-task" });
+    assert.deepEqual(plain(result), { error: "the host did not confirm ACP Autopilot state" }, "payload index " + i + " failed closed");
+  }
+});
+
+test("readAutopilotMode preserves valid revision, manual choices and un-truncated oversized availableChoices", async () => {
+  const live = autopilotChoice({ kind: "alpha", modelId: "model-live", liveSessionCount: 1 });
+  const extras = Array.from({ length: 64 }, (_, i) => autopilotChoice({ kind: "many", modelId: "m-" + i, liveSessionCount: 0 }));
+  const oversized = [live, ...extras];
+  const revision = autopilotRevision(9);
+  const { bridge, calls } = installBridge((route, params) => {
+    if (route === ROUTES.readAutopilotMode) {
+      return { ok: true, json: { conversationId: "autopilot-task", enabled: true, revision,
+        allowAll: false, includeUnstarted: false, choices: [live], availableChoices: oversized } };
+    }
+    if (route === ROUTES.setAutopilotMode) {
+      return { ok: true, json: { conversationId: params.conversationId, enabled: params.enabled,
+        revision: autopilotRevision(10), conflict: false } };
+    }
+    return { ok: false, error: "unexpected route" };
+  });
+
+  const result = await bridge.readAutopilotMode({ conversationId: "autopilot-task" });
+  assert.equal(result.error, undefined);
+  assert.equal(result.revision, revision);
+  assert.equal(result.choices.length, 1);
+  assert.equal(result.availableChoices.length, 65, "oversized availableChoices is never truncated");
+  assert.equal(result.availableChoices[64].modelId, "m-63");
+
+  const manual = [{ kind: live.kind, modelId: live.modelId, effortId: live.effortId }];
+  const updated = await bridge.setAutopilotMode({
+    conversationId: "autopilot-task", enabled: true, allowAll: false, includeUnstarted: false,
+    choices: manual, expectedRevision: result.revision,
+  });
+  assert.deepEqual(plain(updated), { conversationId: "autopilot-task", enabled: true,
+    revision: autopilotRevision(10), conflict: false });
+
+  const disabled = await bridge.setAutopilotMode({
+    conversationId: "autopilot-task", enabled: false, allowAll: false, includeUnstarted: false,
+    choices: [], expectedRevision: updated.revision,
+  });
+  assert.deepEqual(plain(disabled), { conversationId: "autopilot-task", enabled: false,
+    revision: autopilotRevision(10), conflict: false });
+
+  const setCalls = calls.filter((entry) => entry.route === ROUTES.setAutopilotMode);
+  assert.equal(setCalls.length, 2);
+  assert.deepEqual(plain(setCalls[0].params.choices), manual);
+  assert.deepEqual(plain(setCalls[1].params.choices), []);
+});
+
+test("readAutopilotMode allows 65+ valid choices with includeUnstarted while setAutopilotMode keeps its 64 write cap", async () => {
+  const oversized = Array.from({ length: 65 }, (_, i) => autopilotChoice({ kind: "many", modelId: "m-" + i, liveSessionCount: 0 }));
+  const revision = autopilotRevision(11);
+  const { bridge, calls } = installBridge((route, params) => {
+    if (route === ROUTES.readAutopilotMode) {
+      return { ok: true, json: { conversationId: "autopilot-task", enabled: true, revision,
+        allowAll: false, includeUnstarted: true, choices: oversized, availableChoices: oversized } };
+    }
+    if (route === ROUTES.setAutopilotMode) {
+      return { ok: true, json: { conversationId: params.conversationId, enabled: params.enabled,
+        revision: autopilotRevision(12), conflict: false } };
+    }
+    return { ok: false, error: "unexpected route" };
+  });
+
+  const result = await bridge.readAutopilotMode({ conversationId: "autopilot-task" });
+  assert.equal(result.error, undefined);
+  assert.equal(result.revision, revision);
+  assert.equal(result.includeUnstarted, true);
+  assert.equal(result.choices.length, 65, "read does not truncate choices");
+  assert.equal(result.availableChoices.length, 65, "read does not truncate availableChoices");
+  assert.equal(result.choices[64].modelId, "m-64");
+
+  const tuples = oversized.map(({ kind, modelId, effortId }) => ({ kind, modelId, effortId }));
+  const refused = await bridge.setAutopilotMode({
+    conversationId: "autopilot-task", enabled: true, allowAll: false, includeUnstarted: true,
+    choices: tuples, expectedRevision: result.revision,
+  });
+  assert.deepEqual(plain(refused), { error: "an exact task, selection and current Autopilot revision are required" });
+
+  const disabled = await bridge.setAutopilotMode({
+    conversationId: "autopilot-task", enabled: false, allowAll: false, includeUnstarted: false,
+    choices: [], expectedRevision: result.revision,
+  });
+  assert.deepEqual(plain(disabled), { conversationId: "autopilot-task", enabled: false,
+    revision: autopilotRevision(12), conflict: false });
+
+  const setCalls = calls.filter((entry) => entry.route === ROUTES.setAutopilotMode);
+  assert.equal(setCalls.length, 1, "oversized write never reaches the host");
+  assert.equal(setCalls[0].params.enabled, false);
+  assert.deepEqual(plain(setCalls[0].params.choices), []);
+});
+
+test("setAutopilotMode preserves disable without a revision and manual selection with an explicit revision", async () => {
+  const revision = autopilotRevision(7);
+  const { bridge, calls } = installBridge((route, params) => {
+    if (route === ROUTES.readAutopilotMode) {
+      return { ok: true, json: { conversationId: "autopilot-task", enabled: true, revision,
+        allowAll: false, includeUnstarted: true, choices: [] } };
+    }
+    if (route === ROUTES.setAutopilotMode) {
+      return { ok: true, json: { conversationId: params.conversationId, enabled: params.enabled,
+        revision: autopilotRevision(8), conflict: false } };
+    }
+    return { ok: false, error: "unexpected route" };
+  });
+
+  const failedRead = await bridge.readAutopilotMode({ conversationId: "autopilot-task" });
+  assert.deepEqual(plain(failedRead), { error: "the host did not confirm ACP Autopilot state" });
+
+  const disabled = await bridge.setAutopilotMode({
+    conversationId: "autopilot-task",
+    enabled: false,
+    allowAll: false,
+    includeUnstarted: false,
+    choices: [],
+    expectedRevision: null,
+  });
+  assert.deepEqual(plain(disabled), {
+    conversationId: "autopilot-task",
+    enabled: false,
+    revision: autopilotRevision(8),
+    conflict: false,
+  });
+
+  const selected = [{ kind: "alpha", modelId: "model-live", effortId: "high" }];
+  const enabled = await bridge.setAutopilotMode({
+    conversationId: "autopilot-task",
+    enabled: true,
+    allowAll: false,
+    includeUnstarted: true,
+    choices: selected,
+    expectedRevision: revision,
+  });
+  assert.deepEqual(plain(enabled), {
+    conversationId: "autopilot-task",
+    enabled: true,
+    revision: autopilotRevision(8),
+    conflict: false,
+  });
+  const setCalls = calls.filter((entry) => entry.route === ROUTES.setAutopilotMode);
+  assert.equal(setCalls.length, 2);
+  assert.deepEqual(plain(setCalls[0].params), {
+    conversationId: "autopilot-task",
+    enabled: false,
+    allowAll: false,
+    includeUnstarted: false,
+    choices: [],
+    expectedRevision: null,
+  });
+  assert.deepEqual(plain(setCalls[1].params), {
+    conversationId: "autopilot-task",
+    enabled: true,
+    allowAll: false,
+    includeUnstarted: true,
+    choices: selected,
+    expectedRevision: revision,
+  });
+});

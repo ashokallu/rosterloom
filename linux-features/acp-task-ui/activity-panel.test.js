@@ -2248,6 +2248,23 @@ test("a single-session agent shows its cost once in the cost breakdown", async (
   assert.match(costValues[0].textContent, /\$0\.2500/);
 });
 
+test("the activity header never shows pricing, visibly or in its accessible name, while the breakdown keeps it", async () => {
+  const f = fixture({ childCount: 2, childData: (index, record) => index === 1
+    ? { ...record, status: "running", usageUsd: 0.25, usageSource: "provider-reported" }
+    : { ...record, status: "running" } });
+  await flush();
+  const summary = findAll(f.mount, (node) => node.tagName === "summary" && node.textContent.startsWith("ACP activity"))[0];
+  assert.ok(summary, "the activity header renders");
+  assert.equal(findAll(summary, (node) => node.getAttribute?.("data-acp-summary-kind") === "usage").length, 0,
+    "no pricing badge is rendered in the header");
+  assert.doesNotMatch(summary.textContent, /\$|partial/, "the header text carries no price or coverage note");
+  assert.doesNotMatch(summary.getAttribute("aria-label") || "", /\$|partial/,
+    "the header's accessible name carries no price or coverage note");
+  const costBreakdown = find(f.mount, (node) => node.getAttribute && node.getAttribute("data-acp-cost-cards") !== null);
+  assert.ok(costBreakdown, "the detailed cost accounting still renders");
+  assert.match(costBreakdown.textContent, /\$0\.2500/);
+});
+
 const costAggregateField = (card, label) => {
   const fields = card.children.flatMap((child) =>
     child.getAttribute?.("data-acp-cost-metric-panel") != null ? [...child.children] : [child]);
@@ -8708,6 +8725,328 @@ test("retained failed turns list in their own card, apart from the live role row
   assert.equal(all("data-acp-failed-more")[0].open, true, "a poll keeps the list open");
 });
 
+// --- "Sessions by role" accordion ------------------------------------------
+
+const sessionsByRoleOf = (mount) => find(mount, (n) => n.getAttribute?.("data-acp-sessions-by-role") !== null);
+const failedTurnChild = (index, record) => ({ ...record, modelId: "Example Model",
+  status: "running", phase: "failed", phaseScope: "prompt", phaseTerminalCause: "prompt-failure",
+  lastActivity: { stage: "failed-unconfirmed" }, progress: { status: "idle" },
+  activityState: "idle", activityObservedAt: new Date().toISOString() });
+const showFailedTurns = async (f) => {
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "open").fire("click");
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+};
+
+test("Sessions by role is one open native details holding the role groups and the failed turns", async () => {
+  const f = fixture({ childCount: 2, childData: (index, record) => index === 1
+    ? { ...record, modelId: "Live Model", status: "running", activityState: "working",
+      activityObservedAt: new Date().toISOString() }
+    : failedTurnChild(index, record) });
+  await flush();
+  await showFailedTurns(f);
+  const accordion = sessionsByRoleOf(f.mount);
+  assert.ok(accordion, "the accordion renders");
+  assert.equal(accordion.tagName, "details", "a native disclosure, not a scripted one");
+  assert.equal(accordion.open, true, "open by default");
+  assert.equal(accordion.hidden, false);
+  assert.equal(accordion.children[0].tagName, "summary");
+  assert.equal(accordion.children[0].textContent, "Sessions by role");
+  const inside = (name) => findAll(accordion, (n) => n.getAttribute?.(name) !== null).length;
+  assert.equal(inside("data-acp-activity-mini-groups"), 1, "the compact role groups are inside");
+  assert.equal(inside("data-acp-failed-card"), 1, "the failed turns are inside");
+  assert.equal(accordion.parentNode, find(f.mount, (n) => n.getAttribute?.("data-acp-activity-details") !== null),
+    "the accordion is a direct section of the activity disclosure");
+});
+
+test("Sessions by role leaves the header, alerts, Council band and Activity details outside as siblings", async () => {
+  const f = fixture({ childCount: 2, childData: (index, record) => index === 1
+    ? { ...record, modelId: "Live Model", status: "running", activityState: "working",
+      activityObservedAt: new Date().toISOString() }
+    : failedTurnChild(index, record) });
+  await flush();
+  await showFailedTurns(f);
+  const accordion = sessionsByRoleOf(f.mount);
+  const details = accordion.parentNode;
+  ["data-acp-open-error", "data-acp-open-notice", "data-acp-activity-more", "data-acp-council-activity-band"]
+    .forEach((name) => {
+      assert.equal(findAll(accordion, (n) => n.getAttribute?.(name) !== null).length, 0, name + " is not inside");
+    });
+  assert.equal(findAll(accordion, (n) => n.getAttribute?.("data-acp-summary-kind") !== null).length, 0,
+    "the header badges stay in the activity header");
+  const siblings = details.children;
+  const position = (name) => siblings.findIndex((n) => n.getAttribute?.(name) !== null);
+  assert.ok(position("data-acp-open-error") > siblings.indexOf(accordion), "the alert follows the accordion");
+  assert.ok(position("data-acp-activity-more") > position("data-acp-open-error"), "Activity details stays a later sibling");
+  assert.equal(siblings[0].tagName, "summary", "the activity header is still first");
+  assert.equal(siblings.indexOf(accordion), 1, "the accordion sits directly under the header");
+});
+
+test("Sessions by role keeps its open choice and its element across rerenders", async () => {
+  const f = fixture({ childCount: 2, childData: (index, record) => index === 1
+    ? { ...record, modelId: "Live Model", status: "running", activityState: "working",
+      activityObservedAt: new Date().toISOString() }
+    : failedTurnChild(index, record) });
+  await flush();
+  await showFailedTurns(f);
+  const accordion = sessionsByRoleOf(f.mount);
+  accordion.open = false;
+  accordion.fire("toggle");
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  assert.equal(sessionsByRoleOf(f.mount), accordion, "a poll refills the hosts, not the accordion");
+  assert.equal(accordion.open, false, "a collapsed accordion stays collapsed after a render");
+  accordion.open = true;
+  accordion.fire("toggle");
+  f.children[0].modelId = "Renamed Live Model";
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  assert.equal(sessionsByRoleOf(f.mount).open, true, "an opened accordion stays open after a render");
+  assert.match(accordion.textContent, /Renamed Live Model/, "the content still follows the live data");
+});
+
+test("Sessions by role is hidden when there is no role group and no failed turn", async () => {
+  const empty = fixture({ childCount: 0 });
+  await flush();
+  assert.equal(sessionsByRoleOf(empty.mount).hidden, true, "nothing to show hides the whole accordion");
+  const failedOnly = fixture({ childCount: 1, childData: failedTurnChild });
+  await flush();
+  assert.equal(sessionsByRoleOf(failedOnly.mount).hidden, true,
+    "a failed turn outside the current scope does not show the accordion");
+  await showFailedTurns(failedOnly);
+  const accordion = sessionsByRoleOf(failedOnly.mount);
+  assert.equal(accordion.hidden, false, "a failed turn alone is enough to show it");
+  assert.equal(findAll(accordion, (n) => n.getAttribute?.("data-acp-activity-mini-groups") !== null).length, 0);
+  assert.equal(findAll(accordion, (n) => n.getAttribute?.("data-acp-failed-card") !== null).length, 1);
+  const live = fixture({ childCount: 1, childData: (_i, record) => ({ ...record, modelId: "Live Model",
+    status: "running", activityState: "working", activityObservedAt: new Date().toISOString() }) });
+  await flush();
+  const liveAccordion = sessionsByRoleOf(live.mount);
+  assert.equal(liveAccordion.hidden, false, "a role group alone is enough to show it");
+  assert.equal(findAll(liveAccordion, (n) => n.getAttribute?.("data-acp-failed-card") !== null).length, 0);
+});
+
+test("Sessions by role keeps every session button, its label and its keyboard focus path", async () => {
+  const f = fixture({ childCount: 2, childData: (index, record) => index === 1
+    ? { ...record, modelId: "Live Model", status: "running", activityState: "working",
+      activityObservedAt: new Date().toISOString() }
+    : failedTurnChild(index, record) });
+  await flush();
+  await showFailedTurns(f);
+  const accordion = sessionsByRoleOf(f.mount);
+  const buttons = findAll(accordion, (n) => n.getAttribute?.("data-acp-activity-mini-open") !== null);
+  assert.equal(buttons.length, 2, "the live row and the failed row each keep a session button");
+  buttons.forEach((button) => {
+    assert.equal(button.tagName, "button");
+    assert.equal(button.type, "button");
+    assert.match(button.getAttribute("aria-label"), /^Open session in Workbench: /);
+  });
+  buttons[0].focus();
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  const focused = currentDocument.activeElement;
+  assert.ok(focused && accordion.contains(focused), "focus stays inside the accordion after a refresh");
+  assert.equal(focused.getAttribute("data-acp-activity-mini-open"), "");
+  assert.equal(focused.getAttribute("aria-label"), buttons[0].getAttribute("aria-label"),
+    "a refresh puts focus back on the same session's button");
+});
+
+test("Sessions by role is framed like Activity details and the header still carries no pricing", async () => {
+  const f = fixture({ childCount: 1, childData: (_i, record) => ({ ...record, modelId: "Live Model",
+    status: "running", activityState: "working", activityObservedAt: new Date().toISOString(),
+    usageUsd: 0.25, usageSource: "provider-reported" }) });
+  await flush();
+  const css = panelStyle(f.mount);
+  assert.match(css, /\[data-acp-sessions-by-role\]\{margin:[^}]*border:var\(--acp-card-border\);border-radius:var\(--acp-card-radius\);background:var\(--acp-card-surface\)/,
+    "the same border, radius and surface as the Activity details card");
+  assert.match(css, /\[data-acp-sessions-by-role\]>summary\{[^}]*padding:var\(--acp-card-pad-y\) var\(--acp-card-pad-x\);[^}]*font-size:14px;font-weight:700/,
+    "the same summary padding and type as Activity details");
+  assert.match(css, /\[data-acp-sessions-by-role\]\[open\]>summary\{border-bottom:var\(--acp-card-border\)\}/);
+  assert.match(css, /\[data-acp-sessions-by-role\]>summary::before\{content:'▸'/);
+  assert.match(css, /\[data-acp-sessions-by-role\]\[open\]>summary::before\{content:'▾'\}/);
+  const header = findAll(f.mount, (n) => n.tagName === "summary" && n.textContent.startsWith("ACP activity"))[0];
+  assert.doesNotMatch(header.textContent, /\$/, "the pricing removal is intact");
+  assert.equal(findAll(header, (n) => n.getAttribute?.("data-acp-summary-kind") === "usage").length, 0);
+});
+
+// --- Role boxes and failed turns share one responsive grid of disclosures ---
+
+const councilOf = (role) => ({ version: 1, assignments: [{ role, current: true }] });
+// The owner's reference state: Workhorse (3), Code reviewer (1), Investigator (2)
+// and one failed turn.
+const roleBoxFixture = (extra = {}) => fixture({ childCount: 7, ...extra, childData: (index, record) => {
+  const live = { ...record, modelId: "Model " + index, status: "running", activityState: "working",
+    activityObservedAt: new Date().toISOString() };
+  if (index <= 3) return { ...live, council: councilOf("workhorse") };
+  if (index === 4) return { ...live, council: councilOf("code-reviewer") };
+  if (index <= 6) return { ...live, council: councilOf("investigator") };
+  return { ...failedTurnChild(index, record), council: councilOf("workhorse") };
+} });
+const roleCard = (mount, role) => find(mount, (n) => n.getAttribute?.("data-acp-activity-mini-group") !== null
+  && n.getAttribute("data-role") === role);
+const failedCard = (mount) => find(mount, (n) => n.getAttribute?.("data-acp-failed-card") !== null);
+const cardSummary = (card) => card.children[0];
+
+test("every role box and the failed card are native disclosures in one shared grid, open by default", async () => {
+  const f = roleBoxFixture();
+  await flush();
+  await showFailedTurns(f);
+  const grid = find(f.mount, (n) => n.getAttribute?.("data-acp-sessions-grid") !== null);
+  assert.ok(grid, "one grid holds the cards");
+  assert.equal(grid.parentNode.getAttribute("data-acp-sessions-by-role-body"), "",
+    "the grid sits in the body that is the size container");
+  const cards = findAll(grid, (n) => n.getAttribute?.("data-acp-activity-mini-group") !== null
+    || n.getAttribute?.("data-acp-failed-card") !== null);
+  assert.equal(cards.length, 4, "three role boxes and the failed card are all in the same grid");
+  assert.deepEqual(findAll(grid, (n) => n.getAttribute?.("data-acp-activity-mini-group") !== null)
+    .map((card) => card.getAttribute("data-role")).sort(), ["code-reviewer", "investigator", "workhorse"]);
+  cards.forEach((card) => {
+    assert.equal(card.tagName, "details", "a native disclosure");
+    assert.equal(card.open, true, "open by default");
+    assert.equal(cardSummary(card).tagName, "summary", "the header is the control");
+    assert.equal(cardSummary(card).getAttribute("data-acp-activity-mini-head"), "");
+  });
+  assert.equal(cardSummary(roleCard(f.mount, "workhorse")).textContent, "Workhorse3 sessions");
+  assert.equal(cardSummary(roleCard(f.mount, "code-reviewer")).textContent, "Code reviewer1 session");
+  assert.equal(cardSummary(roleCard(f.mount, "investigator")).textContent, "Investigator2 sessions");
+  assert.equal(cardSummary(failedCard(f.mount)).textContent, "Failed turn1 session");
+});
+
+test("the shared grid steps from one to four columns with its own surface and stretches each row", async () => {
+  const f = roleBoxFixture();
+  await flush();
+  const css = panelStyle(f.mount);
+  assert.match(css, /\[data-acp-sessions-by-role-body\]\{container:acp-sessions\/inline-size;/,
+    "the body is the size container, so the Workbench and the conversation choose their own columns");
+  assert.match(css, /\[data-acp-sessions-grid\]\{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat\(var\(--acp-sessions-columns\),minmax\(0,1fr\)\);align-items:stretch;/);
+  const columns = (rem) => new RegExp("@container acp-sessions \\(min-width:" + rem + "rem\\)\\{[^{]*\\{--acp-sessions-columns:(\\d)\\}\\}");
+  assert.equal(css.match(columns(19))[1], "2");
+  assert.equal(css.match(columns(29))[1], "3");
+  assert.equal(css.match(columns(38))[1], "4", "the widest surfaces put all four cards of the reference state in one row");
+  assert.match(css, /\[data-acp-sessions-grid\] :is\(\[data-acp-activity-mini\],\[data-acp-activity-mini-groups\],\[data-acp-activity-mini-failed\]\)\{display:contents\}/,
+    "the render hosts take no box, so every card is a grid cell");
+  assert.match(css, /\[data-acp-sessions-grid\] :is\(\[data-acp-activity-mini-group\],\[data-acp-failed-card\]\)\{display:block;[^}]*align-self:stretch;/,
+    "an open card takes the height of the tallest card in its row");
+  assert.match(css, /:not\(\[open\]\)\{align-self:start;padding-block:4px\}/, "a collapsed card is compact");
+  assert.match(css, /summary\[data-acp-activity-mini-head\]::-webkit-details-marker\{display:none\}/);
+  assert.match(css, /\[open\]>summary\[data-acp-activity-mini-head\]::before\{content:'▾'\}/);
+  assert.match(css, /\[data-acp-activity-mini-row\]\{display:flex;flex-wrap:wrap;/,
+    "rows wrap inside a narrow card instead of overflowing it");
+  assert.match(css, /\[data-acp-failed-row\]\{display:flex;flex-wrap:wrap;/);
+  assert.doesNotMatch(css, /\[data-acp-activity-mini-items\]>\[data-acp-activity-mini-row\]\{grid-column:1\/-1;grid-template-columns:subgrid/,
+    "role rows no longer use fixed max-content columns");
+  assert.doesNotMatch(css, /\[data-acp-failed-row\]\{display:grid;grid-column:1\/-1;grid-template-columns:subgrid/,
+    "failed rows no longer use fixed max-content columns");
+  assert.doesNotMatch(css, /\[data-acp-failed-card\]\)\{flex:0 1 auto;width:fit-content/,
+    "a card no longer sizes to its own content");
+});
+
+test("the failed card spans the grid at its natural width instead of taking one track", async () => {
+  const f = roleBoxFixture();
+  await flush();
+  const css = panelStyle(f.mount);
+  const rule = "[data-acp-sessions-grid] [data-acp-failed-card]{grid-column:1/-1;justify-self:start;width:fit-content;max-width:100%}";
+  assert.ok(css.includes(rule), "the count and rows are not squeezed into a single grid column");
+  const shared = ":is([data-acp-activity-mini-group],[data-acp-failed-card]){display:block;";
+  assert.ok(css.indexOf(rule) > css.indexOf(shared), "the later rule wins over the shared card width");
+  assert.doesNotMatch(css, /\[data-acp-activity-mini-group\]\{grid-column:1\/-1/,
+    "live role cards keep their grid tracks");
+});
+
+test("failed rows align on one line only when the sessions body has room", async () => {
+  const f = roleBoxFixture();
+  await flush();
+  await showFailedTurns(f);
+  const css = panelStyle(f.mount);
+  const start = css.indexOf("@container acp-sessions (min-width:24rem){");
+  assert.ok(start >= 0);
+  const wide = css.slice(start, css.indexOf("white-space:normal}}", start));
+  assert.match(wide, /\[data-acp-failed-row\]\{display:grid;grid-template-columns:8em minmax\(0,1fr\) 6em;/,
+    "the fixed role and status tracks line up visible and overflow rows");
+  assert.match(wide, /\[data-acp-failed-row\]>\*\{grid-column:auto;white-space:nowrap\}/,
+    "the status chip's live-row column placement is reset");
+  assert.match(css.slice(0, start), /\[data-acp-failed-row\]\{display:flex;flex-wrap:wrap;/,
+    "narrow surfaces keep wrapping rows");
+  const row = find(failedCard(f.mount), (n) => n.getAttribute?.("data-acp-failed-row") !== null);
+  assert.equal(row.children.length, 3, "role, model and status fill the three tracks");
+  assert.ok(find(row, (n) => n.getAttribute?.("data-acp-activity-mini-open") !== null), "the model stays a link");
+});
+
+test("the Workbench renders the same shared grid and keeps its own card choices", async () => {
+  const f = roleBoxFixture({ mountWorkbench: true });
+  await flush();
+  await showFailedTurns(f);
+  const inline = roleCard(f.mount, "workhorse");
+  const bench = roleCard(f.workbenchMount, "workhorse");
+  assert.ok(inline && bench, "both surfaces draw the role boxes from the one renderer");
+  assert.ok(find(f.workbenchMount, (n) => n.getAttribute?.("data-acp-sessions-grid") !== null));
+  assert.equal(sessionsByRoleOf(f.workbenchMount).hidden, false);
+  inline.open = false;
+  inline.fire("toggle");
+  for (let i = 0; i < 3; i++) { f.fireTimer(); await flush(); }
+  assert.equal(roleCard(f.mount, "workhorse").open, false);
+  assert.equal(roleCard(f.workbenchMount, "workhorse").open, true, "each placement keeps its own choices");
+});
+
+test("a card keeps its collapsed choice by role through refresh and group reorder", async () => {
+  const f = roleBoxFixture();
+  await flush();
+  await showFailedTurns(f);
+  roleCard(f.mount, "code-reviewer").open = false;
+  roleCard(f.mount, "code-reviewer").fire("toggle");
+  failedCard(f.mount).open = false;
+  failedCard(f.mount).fire("toggle");
+  const openStates = () => Object.fromEntries(["workhorse", "code-reviewer", "investigator"]
+    .map((role) => [role, roleCard(f.mount, role).open]));
+  assert.deepEqual(openStates(), { workhorse: true, "code-reviewer": false, investigator: true });
+  // A new poll rebuilds every card; the order of the sessions changes too.
+  f.children.reverse();
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  assert.deepEqual(openStates(), { workhorse: true, "code-reviewer": false, investigator: true },
+    "the choice follows the role, not the position");
+  assert.equal(failedCard(f.mount).open, false, "the failed card keeps its own choice");
+  // Reopening is remembered the same way.
+  roleCard(f.mount, "code-reviewer").open = true;
+  roleCard(f.mount, "code-reviewer").fire("toggle");
+  for (let i = 0; i < 2; i++) { f.fireTimer(); await flush(); }
+  assert.equal(roleCard(f.mount, "code-reviewer").open, true);
+});
+
+test("a collapsed card choice is dropped at the conversation boundary", async () => {
+  const f = roleBoxFixture();
+  await flush();
+  roleCard(f.mount, "workhorse").open = false;
+  roleCard(f.mount, "workhorse").fire("toggle");
+  const entries = [{ turn: { turnId: TURN, status: "completed" } }];
+  f.factory.mount(f.mount, TASK, entries);
+  await flush();
+  assert.equal(roleCard(f.mount, "workhorse").open, false, "the same conversation keeps the choice on a remount");
+  f.factory.mount(f.mount, "another-conversation", entries);
+  await flush();
+  f.factory.mount(f.mount, TASK, entries);
+  await flush();
+  assert.equal(roleCard(f.mount, "workhorse").open, true, "a different conversation starts open again");
+});
+
+test("card headers stay keyboard reachable and every session button stays inside its card", async () => {
+  const f = roleBoxFixture();
+  await flush();
+  await showFailedTurns(f);
+  const card = roleCard(f.mount, "workhorse");
+  assert.equal(cardSummary(card).tagName, "summary", "Enter and Space toggle a native summary");
+  assert.equal(cardSummary(card).getAttribute("tabindex"), null, "no tab index trap: the summary is natively focusable");
+  const buttons = findAll(card, (n) => n.getAttribute?.("data-acp-activity-mini-open") !== null);
+  assert.equal(buttons.length, 3);
+  buttons.forEach((button) => assert.match(button.getAttribute("aria-label"), /^Open session in Workbench: .*, Workhorse/));
+  const failedButtons = findAll(failedCard(f.mount), (n) => n.getAttribute?.("data-acp-activity-mini-open") !== null);
+  assert.equal(failedButtons.length, 1);
+  assert.match(failedButtons[0].getAttribute("aria-label"), /^Open session in Workbench: Example Model, Workhorse/);
+  // Collapsing a card never removes its rows; the browser hides them.
+  card.open = false;
+  card.fire("toggle");
+  assert.equal(findAll(card, (n) => n.getAttribute?.("data-acp-activity-mini-open") !== null).length, 3);
+  // Status and speed labels are plain text in the row, not clipped by the card.
+  const row = find(roleCard(f.mount, "investigator"), (n) => n.getAttribute?.("data-acp-activity-mini-row") !== null);
+  assert.ok(find(row, (n) => n.getAttribute?.("data-acp-activity-mini-status") !== null).textContent.length > 0);
+});
+
 // The Assignment history hands the panel an opaque session key. The panel
 // opens that exact card or nothing.
 async function sessionKeyFixture(options = {}) {
@@ -9443,6 +9782,86 @@ test("a refresh keeps keyboard focus on the same failed turn model button and ne
   assert.equal(find(f.mount, (n) => n.getAttribute("data-acp-failed-more") !== null).open, true);
 
   // Focus elsewhere is left alone.
+  const outside = new Element("button");
+  f.body.appendChild(outside);
+  outside.focus();
+  for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
+  await flush();
+  assert.equal(currentDocument.activeElement, outside, "an unrelated focused control keeps focus");
+});
+
+const cardHeads = (mount, cardAttribute) => findAll(mount, (n) => n.getAttribute("data-acp-activity-mini-head") !== null &&
+  n.parentNode && n.parentNode.getAttribute(cardAttribute) !== null);
+const cardKey = (head) => head.parentNode.getAttribute("data-acp-mini-card");
+
+test("a refresh keeps keyboard focus on a focused role card header, by card key, and never steals it", async () => {
+  const bench = workbenchStub();
+  const f = miniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  const before = cardHeads(f.mount, "data-acp-activity-mini-group");
+  assert.ok(before.length >= 1, "the fixture draws at least one role card");
+  const focusedHead = before[before.length - 1], key = cardKey(focusedHead);
+  assert.match(key, /^role:/);
+  // The reader collapses it and keeps keyboard focus on its header.
+  focusedHead.parentNode.open = false;
+  focusedHead.focus();
+  assert.equal(currentDocument.activeElement, focusedHead);
+  for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
+  await flush();
+  f.emitChildChange();
+  await flush();
+  const after = cardHeads(f.mount, "data-acp-activity-mini-group");
+  const same = after.find((head) => cardKey(head) === key);
+  assert.ok(same, "the card is drawn again under the same key");
+  assert.notEqual(same, focusedHead, "the refresh replaced the header");
+  assert.equal(currentDocument.activeElement, same, "focus follows the same card's new header");
+  assert.equal(same.parentNode.open, false, "the reader's collapsed choice is kept");
+  // Focus on another card header moves with that card, not with the position.
+  const other = after.find((head) => cardKey(head) !== key);
+  if (other) {
+    const otherKey = cardKey(other);
+    other.focus();
+    f.emitChildChange();
+    await flush();
+    assert.equal(cardKey(currentDocument.activeElement), otherKey);
+  }
+  // Focus elsewhere is left alone.
+  const outside = new Element("button");
+  f.body.appendChild(outside);
+  outside.focus();
+  f.emitChildChange();
+  await flush();
+  assert.equal(currentDocument.activeElement, outside, "an unrelated focused control keeps focus");
+});
+
+test("a refresh keeps keyboard focus on the failed card header and its more-failed header", async () => {
+  const bench = workbenchStub();
+  const f = failedMiniFixture({ mountWorkbench: true, workbenchHelper: bench });
+  await flush();
+  find(f.mount, (n) => n.getAttribute("data-acp-session-filter") === "failed-turns").fire("click");
+  await flush();
+  const [head] = cardHeads(f.mount, "data-acp-failed-card");
+  assert.ok(head, "the failed card header is a focusable summary");
+  assert.equal(cardKey(head), "failed");
+  head.focus();
+  for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
+  await flush();
+  const [headAfter] = cardHeads(f.mount, "data-acp-failed-card");
+  assert.notEqual(headAfter, head, "the refresh replaced the header");
+  assert.equal(currentDocument.activeElement, headAfter, "focus follows the failed card's new header");
+  // The overflow disclosure's own summary is a second keyboard stop inside the same card.
+  const more = find(f.mount, (n) => n.getAttribute("data-acp-failed-more") !== null);
+  more.open = true;
+  const moreHead = find(more, (n) => n.tagName === "summary");
+  moreHead.focus();
+  for (let tick = 0; tick < 4; tick += 1) f.fireTimer();
+  await flush();
+  const moreAfter = find(f.mount, (n) => n.getAttribute("data-acp-failed-more") !== null);
+  const moreHeadAfter = find(moreAfter, (n) => n.tagName === "summary");
+  assert.notEqual(moreHeadAfter, moreHead, "the overflow header was replaced");
+  assert.equal(currentDocument.activeElement, moreHeadAfter, "focus follows the overflow header");
+  assert.equal(moreAfter.open, true, "the overflow stays open");
+  // A card header that is not focused is never given focus.
   const outside = new Element("button");
   f.body.appendChild(outside);
   outside.focus();

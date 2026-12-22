@@ -261,7 +261,8 @@ function helperFixture(t, enabled) {
   for (const file of ['Cargo.toml', 'Cargo.lock']) fs.writeFileSync(path.join(repo, file), 'workspace');
   for (const spec of requiredHelpers(enabled)) {
     for (const input of spec.inputs) {
-      if (path.extname(input)) {
+      // The pinned Rust toolchain file has no extension but is a file input, not a directory input.
+      if (path.extname(input) || path.basename(input) === 'rust-toolchain-version') {
         fs.mkdirSync(path.dirname(path.join(repo, input)), { recursive: true });
         fs.writeFileSync(path.join(repo, input), spec.id);
       } else {
@@ -309,9 +310,10 @@ test('structured CLI reuse binds every compiled input without borrowing staging 
   const inputs = requiredHelpers(enabled).find(spec => spec.id === 'structured-decisions').inputs;
   assert.deepEqual(inputs, [
     'linux-features/structured-user-decisions/build-source.sh',
+    'linux-features/structured-user-decisions/rust-toolchain-version',
     'linux-features/structured-user-decisions/patch-digest.sh',
-    'linux-features/structured-user-decisions/codex-0.179.0-alpha.5.1.patch',
-    'linux-features/project-codex-skills-only/codex-0.179.0-alpha.5.1.patch',
+    'linux-features/structured-user-decisions/codex-0.179.0.patch',
+    'linux-features/project-codex-skills-only/codex-0.179.0.patch',
   ]);
   for (const input of inputs) {
     const f = helperFixture(t, enabled);

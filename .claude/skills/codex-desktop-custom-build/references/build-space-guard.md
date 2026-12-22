@@ -134,7 +134,7 @@ until its ownership, size, retention, and cleanup boundary are explicit.
 | `installed-admission-acceptance` | `tmpdir`, `eval_workspace` | 1.5 GiB for installed checks and frozen-roster activation using existing qualified closures; one installed audit observed 1,085,444,096 bytes of system-wide available-space consumption, whose exact attribution is unknown |
 | `rust-validation` | `tmpdir`, `top_target`, every enabled `nested_target` | 30 GiB top target + 1 GiB per nested target + 1 GiB temporary; at least 2 GiB additional growth per filesystem for warm targets |
 | `native-release-helpers` | same as Rust validation | same high-water envelope |
-| `source-release-build` | `tmpdir`, `source_release_output` | 16 GiB owner-approved policy envelope |
+| `source-release-build` | `tmpdir`, `source_release_output` | 26 GiB including warm Cargo artifacts |
 | `official-agy-acp-acquisition` | `tmpdir`, `archive`, `server_output`, `helper_output` | 6 GiB for the exact Google-hosted AGY ACP archive, extraction, and two verified user-local executables |
 | `isolated-inspection`, `full-inspection` | `tmpdir`, `report_dir`, `cache_dir`, `upstream_package`, `reference_app`, `asar` | maximum of 4 GiB or `2 × app + 2 × ASAR + upstream package` |
 | `generated-candidate`, `clean-app` | `tmpdir`, distinct `output_app`, `transaction_parent`, `report_dir`, `cache_dir`, `upstream_package`, `reference_app`, `asar` | `3 × app + 2 × ASAR + upstream package` |
@@ -222,8 +222,8 @@ SHA-256, reject unexpected archive members, and verify the extracted
 executables before promoting them to their user-local versioned path. No provider
 session or authentication call is part of acquisition.
 
-The 16 GiB source-release envelope is an owner-approved safety policy, not an
-empirically measured peak. Record the observed allocated-byte high water and
+The composed CLI build reached 22.65 GiB of allocated output with a warm
+Cargo target. Budget 26 GiB plus the separate reserve. Record the observed allocated-byte high water and
 raise the policy through source and fixtures before another run if evidence
 exceeds it.
 

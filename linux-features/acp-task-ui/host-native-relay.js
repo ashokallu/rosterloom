@@ -58,7 +58,9 @@ function createAcpNativeUtilityRelay(approvalObserver) {
     // Inspect the pending request before the response consumes it. Approval
     // facts contain only metadata, never the plan text or native answers.
     const saved = approvalObserver.connections?.get(connection);
-    const threadId = source === "response" ? saved?.requests.get(event?.id)?.threadId : event?.params?.threadId;
+    const threadId = source === "response" ? saved?.requests.get(event?.id)?.threadId :
+      event?.method === "serverRequest/resolved" ? saved?.requests.get(event?.params?.requestId)?.threadId :
+      event?.params?.threadId;
     approvalObserver(connection, event, source === "response");
     const state = sessionFor(connection);
     if (!state) return;
@@ -70,8 +72,30 @@ function createAcpNativeUtilityRelay(approvalObserver) {
       }
     } else if (typeof threadId === "string" && threadId.length <= 256) {
       const turn = planState.turns.get(threadId);
+      const projectPending = entry => entry ? {
+        callId: typeof entry.callId === "string" && entry.callId.length > 0 && entry.callId.length <= 256
+          ? entry.callId : null,
+        planItemId: typeof entry.planItemId === "string" && entry.planItemId.length <= 256
+          ? entry.planItemId : null,
+        digest: typeof entry.digest === "string" && entry.digest.length <= 128
+          ? entry.digest : null,
+        approvalRequest: entry.approvalRequest === true,
+        approvalLike: entry.approvalLike === true,
+        // The verifier distinguishes a request a later input retired, and one whose response has
+        // arrived, from the still-current request. Dropping either would judge a superseded approval
+        // as a current one against the revised plan.
+        retired: entry.retired === true,
+        responded: entry.responded === true,
+        choiceLabels: Array.isArray(entry.choiceLabels) && entry.choiceLabels.length <= 32 &&
+          entry.choiceLabels.every(label => typeof label === "string" && label.length <= 256)
+          ? [...entry.choiceLabels] : null,
+      } : null;
+      const pending = projectPending(turn?.pending);
+      const resolvedPending = Array.isArray(turn?.resolvedPending) && turn.resolvedPending.length <= 16
+        ? turn.resolvedPending.map(projectPending).filter(Boolean) : [];
       const plan = turn ? { id: turn.id, plan: turn.plan, approval: turn.approval,
-        pending: !!turn.pending, inputConflict: turn.inputConflict, explicitRefusal: turn.explicitRefusal } : null;
+        pending, resolvedWithoutAnswer: !!pending && turn.resolvedWithoutAnswer === true,
+        resolvedPending, inputConflict: turn.inputConflict, explicitRefusal: turn.explicitRefusal } : null;
       const fingerprint = JSON.stringify(plan);
       if (plan ? state.plans.get(threadId) !== fingerprint : state.plans.has(threadId)) {
         if (plan) state.plans.set(threadId, fingerprint);

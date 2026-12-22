@@ -8360,6 +8360,41 @@ function acpTaskInlineFactory() {
     if (bucket.key === "idle") return "Idle";
     return bucket.label || "Open";
   }
+  // Each role box and the failed-turns card is its own native disclosure. The
+  // choice is kept per card key ("role:<id>" or "failed"), not per position, so
+  // a change of group order or a rebuilt card never moves or loses it. The map
+  // lives on the mount state, which is replaced when the conversation or the
+  // surface changes, so a different conversation always starts open.
+  function captureMiniCards(state, prefix) {
+    if (!state.miniCardEls) return;
+    state.miniCardEls.forEach(function (element, key) {
+      if (key.indexOf(prefix) !== 0) return;
+      // The element still holds what the reader last chose, even when its
+      // toggle event has not been delivered yet.
+      state.miniCardOpen.set(key, element.open === true);
+      state.miniCardEls.delete(key);
+    });
+  }
+  function bindMiniCard(state, element, key) {
+    element.setAttribute("data-acp-mini-card", key);
+    element.open = state.miniCardOpen.has(key) ? state.miniCardOpen.get(key) : true;
+    state.miniCardEls.set(key, element);
+    element.addEventListener("toggle", function () {
+      if (active(state)) state.miniCardOpen.set(key, element.open === true);
+    });
+  }
+  // The "Sessions by role" accordion holds the compact role groups and the
+  // failed turns. The element is created once and only its two hosts are
+  // refilled, so the reader's open or closed choice survives every render.
+  // With neither a role group nor a failed turn there is nothing to name, and
+  // the whole accordion is hidden.
+  function syncSessionsByRole(state) {
+    var wrapper = state.sessionsByRole;
+    if (!wrapper) return;
+    var hasGroups = Boolean(state.miniExpansion && state.miniExpansion.querySelector("[data-acp-activity-mini-groups]"));
+    var hasFailed = Boolean(state.miniFailed && state.miniFailed.querySelector("[data-acp-failed-card]"));
+    wrapper.hidden = !(hasGroups || hasFailed);
+  }
   // One compact row per failed turn: role, model and whether the session is
   // retained or closed. No session identifier reaches the DOM.
   function updateMiniFailedTurns(state, items) {
@@ -8370,16 +8405,27 @@ function acpTaskInlineFactory() {
     // A refresh replaces every button. The one that held keyboard focus, if it is
     // inside this card, is found again by its session, held in memory only.
     var focusedChild = focusedMiniChild(host);
+    var focusedHead = focusedMiniHead(host);
     var focusAfter = null;
+    captureMiniCards(state, "failed");
     host.replaceChildren();
-    if (!items.length) return;
-    var box = node("div");
+    if (!items.length) {
+      syncSessionsByRole(state);
+      return;
+    }
+    // A native disclosure: the summary is the card header and the control.
+    var box = node("details");
     box.setAttribute("data-acp-failed-card", "");
-    var head = node("div");
+    bindMiniCard(state, box, "failed");
+    var head = node("summary");
     head.setAttribute("data-acp-activity-mini-head", "");
+    if (focusedHead && !focusedHead.more && focusedHead.key === "failed") focusAfter = head;
     var title = node("strong", items.length === 1 ? "Failed turn" : "Failed turns");
     title.setAttribute("data-acp-activity-mini-role", "");
     head.appendChild(title);
+    var failedCount = node("span", items.length + (items.length === 1 ? " session" : " sessions"));
+    failedCount.setAttribute("data-acp-activity-mini-count", "");
+    head.appendChild(failedCount);
     box.appendChild(head);
     // Count duplicate role + model pairs across the whole card (visible and
     // overflow rows together) so every row keeps a distinct accessible label.
@@ -8441,7 +8487,9 @@ function acpTaskInlineFactory() {
       var more = node("details");
       more.setAttribute("data-acp-failed-more", "");
       more.open = moreOpen;
-      more.appendChild(node("summary", (items.length - limit) + " more failed"));
+      var moreHead = node("summary", (items.length - limit) + " more failed");
+      if (focusedHead && focusedHead.more && focusedHead.key === "failed") focusAfter = moreHead;
+      more.appendChild(moreHead);
       var rest = list(items.slice(limit), moreOpen);
       rest.setAttribute("tabindex", "0");
       rest.setAttribute("aria-label", "More failed turns");
@@ -8449,6 +8497,7 @@ function acpTaskInlineFactory() {
       box.appendChild(more);
     }
     host.appendChild(box);
+    syncSessionsByRole(state);
     if (focusAfter && typeof focusAfter.focus === "function") {
       try { focusAfter.focus({ preventScroll: true }); } catch (focusError) { focusAfter.focus(); }
     }
@@ -8477,26 +8526,31 @@ function acpTaskInlineFactory() {
     // A refresh replaces every button. The one that held keyboard focus, if it is
     // inside this band, is found again by its session, held in memory only.
     var focusedChild = focusedMiniChild(host);
+    var focusedHead = focusedMiniHead(host);
     var focusAfter = null;
+    captureMiniCards(state, "role:");
     host.replaceChildren();
     if (!groups.size) {
       var empty = node("p", "No open ACP sessions.");
       empty.setAttribute("data-acp-activity-mini-empty", "");
       empty.setAttribute("role", "status");
       host.appendChild(empty);
+      syncSessionsByRole(state);
       return;
     }
     var wrap = node("div");
     wrap.setAttribute("data-acp-activity-mini-groups", "");
     groups.forEach(function (entries, role) {
-      var box = node("div");
+      var box = node("details");
       box.setAttribute("data-acp-activity-mini-group", "");
       box.setAttribute("data-role", role);
+      bindMiniCard(state, box, "role:" + role);
       // The accent travels as an attribute, so the surface never depends on
       // inline style support.
       box.setAttribute("data-acp-mini-accent", role);
-      var head = node("div");
+      var head = node("summary");
       head.setAttribute("data-acp-activity-mini-head", "");
+      if (focusedHead && !focusedHead.more && focusedHead.key === "role:" + role) focusAfter = head;
       var roleName = node("strong", roleNames[role] || "Unspecified");
       roleName.setAttribute("data-acp-activity-mini-role", "");
       head.appendChild(roleName);
@@ -8564,6 +8618,7 @@ function acpTaskInlineFactory() {
       wrap.appendChild(box);
     });
     host.appendChild(wrap);
+    syncSessionsByRole(state);
     if (focusAfter && typeof focusAfter.focus === "function") {
       try { focusAfter.focus({ preventScroll: true }); } catch (focusError) { focusAfter.focus(); }
     }
@@ -11042,11 +11097,7 @@ function acpTaskInlineFactory() {
       else if (!acpOff && !state.snapshotFailed && verifiedOpenSession(item, state)) open++;
       else if (closedOrUnavailableSession(item, state)) closed++;
     });
-    // Use the same overlap exclusions as the ledger. Never turn a session
-    // count into a call count, or add estimates to provider-reported spend.
     updateMiniFailedTurns(state, Array.from(failedTurns.values()));
-    var receipts = reported.filter(function (item) { return item.usageSource === "provider-reported"; });
-    var receiptTotal = receipts.reduce(function (sum, item) { return sum + item.usageUsd; }, 0);
     // The counts come from the same open rows the expansion shows, so the
     // header and the expansion can never disagree.
     var activeRows = Number.isSafeInteger(state.miniActiveCount) ? state.miniActiveCount : 0;
@@ -11061,9 +11112,9 @@ function acpTaskInlineFactory() {
       failedTurnCount > 0 && ["problem", failedTurnCount + (failedTurnCount === 1 ? " failed turn" : " failed turns")],
 
       cancelledCount > 0 && ["problem", cancelledCount + " cancelled"],
-      closed > 0 && ["problem", closed + " closed"],
-      !state.snapshotFailed && receipts.length > 0 && isFinite(receiptTotal) &&
-        ["usage", cost(receiptTotal, "provider-reported") + (receipts.length < valid.length ? " · partial" : "")]
+      closed > 0 && ["problem", closed + " closed"]
+      // Pricing is not part of this header, visually or in its accessible
+      // name. The cost breakdown below keeps the detailed accounting.
     ].filter(Boolean);
     var summarySignature = JSON.stringify(summaryBadges);
     if (state.summarySignature !== summarySignature) {
@@ -11401,6 +11452,23 @@ function acpTaskInlineFactory() {
     if (!focused || typeof host.contains !== "function" || !host.contains(focused)) return null;
     return miniOpenChildren.get(focused) || null;
   }
+  // A card header is a native summary, so it takes keyboard focus too. The focused one is
+  // remembered by its card key ("role:<id>" or "failed"), and the failed card's own
+  // "more failed" summary by the same key with more set. Nothing but the key is kept.
+  function focusedMiniHead(host) {
+    var focused = document.activeElement;
+    if (!focused || typeof host.contains !== "function" || !host.contains(focused)) return null;
+    if (String(focused.tagName).toLowerCase() !== "summary") return null;
+    var owner = focused.parentNode;
+    if (!owner || typeof owner.getAttribute !== "function") return null;
+    var key = owner.getAttribute("data-acp-mini-card");
+    if (typeof key === "string" && key) return focused.hasAttribute("data-acp-activity-mini-head") ? { key: key, more: false } : null;
+    if (owner.hasAttribute("data-acp-failed-more") && owner.parentNode && typeof owner.parentNode.getAttribute === "function") {
+      key = owner.parentNode.getAttribute("data-acp-mini-card");
+      if (typeof key === "string" && key) return { key: key, more: true };
+    }
+    return null;
+  }
   function claimWorkbenchReveal(state) {
     pruneWorkbenchReveals();
     var pending = workbenchReveals.get(state.taskId);
@@ -11609,6 +11677,7 @@ function acpTaskInlineFactory() {
       cards: new Map(), children: [], page: 0, timer: null,
       grantAgents: null, grantState: "unknown", grantPending: false, grantAt: 0,
       activityGroups: new Map(), activityGroupOpen: new Map(), resumeGroups: new Map(),
+      miniCardOpen: new Map(), miniCardEls: new Map(),
       resumeSelection: new Set(), resumeCandidateIds: new Set(), resumeScope: null,
       resumeAutoView: null,
       resumeScopeKey: null, resumeSelectedTurnId: null, resumeOlderTurnPage: 0,
@@ -12492,6 +12561,16 @@ function acpTaskInlineFactory() {
       // radius and inset. Its summary is the header, the sections follow on
       // hairlines, and the update time sits below the box, outside it.
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-more]{margin:var(--acp-gutter) var(--acp-gutter) 8px;padding:0;border:var(--acp-card-border);border-radius:var(--acp-card-radius);background:var(--acp-card-surface);min-width:0}" +
+      // The sessions accordion is framed like Activity details. Its own bottom
+      // margin is zero so it never opens a gap above the next band.
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role]{margin:var(--acp-gutter) var(--acp-gutter) 0;padding:0;border:var(--acp-card-border);border-radius:var(--acp-card-radius);background:var(--acp-card-surface);min-width:0}" +
+      // The header matches Activity details: the same type, padding and
+      // disclosure triangle, a divider only while the accordion is open.
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role]>summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;box-sizing:border-box;margin:0;padding:var(--acp-card-pad-y) var(--acp-card-pad-x);list-style:none;border:0;border-radius:0;background:transparent;font-size:14px;font-weight:700;line-height:1.4;color:CanvasText;cursor:pointer}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role][open]>summary{border-bottom:var(--acp-card-border)}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role]>summary::-webkit-details-marker{display:none}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role]>summary::before{content:'▸';display:inline-block;flex:none;width:auto;height:auto;margin:0;border:0;border-radius:0;background:none;box-shadow:none;transform:none;opacity:1;font-size:13px;font-weight:400;color:CanvasText}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role][open]>summary::before{content:'▾'}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-body]{gap:0;padding:0}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-body]>:is([data-acp-overview-section],[data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-activity-footer],[data-acp-diagnostics]){margin:0;padding-inline:var(--acp-card-pad-x);border:0;border-radius:0;background:transparent;min-width:0}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-body]>[data-acp-overview-section]{padding-block:var(--acp-card-pad-y)}" +
@@ -12524,28 +12603,61 @@ function acpTaskInlineFactory() {
       // wraps the words and not the marker.
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-resume-details]>summary{display:block}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-resume-details][data-acp-resume-details]>summary::before{margin-inline-end:8px}" +
-      // Live role cards take the width of their content and wrap side by side.
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-mini-groups]{display:flex;flex-wrap:wrap;align-items:flex-start;gap:var(--acp-item-gap);min-width:0}" +
-      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-mini-group],[data-acp-failed-card]){flex:0 1 auto;width:fit-content;max-width:100%;min-width:0;box-sizing:border-box}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-mini-items]{grid-template-columns:minmax(0,max-content) max-content max-content max-content;column-gap:8px;justify-content:start}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-mini-items]>[data-acp-activity-mini-row]{grid-column:1/-1;grid-template-columns:subgrid;column-gap:8px}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-mini-row]>:is([data-acp-activity-mini-effort],[data-acp-session-tps],[data-acp-activity-mini-status]){justify-self:start}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-mini-failed]{display:flex;min-width:0;padding:var(--acp-gutter) var(--acp-gutter) 0}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-mini-failed]:empty{display:none}" +
+      // Every role box and the failed-turns card are cells of one grid, so they
+      // share a column width and each row shares its tallest height. The grid
+      // follows the width of its own surface through a size container, not the
+      // window: the Workbench and the conversation each pick their columns.
+      // One column under 19rem, two from 19rem, three from 29rem and four
+      // from 38rem of usable width.
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role]>[data-acp-sessions-by-role-body]{container:acp-sessions/inline-size;min-width:0;padding:var(--acp-gutter)}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat(var(--acp-sessions-columns),minmax(0,1fr));align-items:stretch;gap:var(--acp-item-gap);min-width:0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini],[data-acp-activity-mini-groups],[data-acp-activity-mini-failed]){display:contents}" +
+      "@container acp-sessions (min-width:19rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:2}}" +
+      "@container acp-sessions (min-width:29rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:3}}" +
+      "@container acp-sessions (min-width:38rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:4}}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-empty]{grid-column:1/-1}" +
+      // Each card is a native disclosure, open by default. An open card fills
+      // its row; a collapsed one shrinks to its header.
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini-group],[data-acp-failed-card]){display:block;box-sizing:border-box;width:auto;min-width:0;max-width:none;align-self:stretch;padding:8px var(--acp-card-pad-x);border-radius:var(--acp-card-radius)}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini-group],[data-acp-failed-card]):not([open]){align-self:start;padding-block:4px}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] summary[data-acp-activity-mini-head]{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;min-width:0;list-style:none;cursor:pointer}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] summary[data-acp-activity-mini-head]::-webkit-details-marker{display:none}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] summary[data-acp-activity-mini-head]::before{content:'▸';flex:none;font-size:.7rem;color:CanvasText}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [open]>summary[data-acp-activity-mini-head]::before{content:'▾'}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [open]>summary[data-acp-activity-mini-head]{margin-bottom:4px}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] summary[data-acp-activity-mini-head]:focus-visible{outline:2px solid Highlight;outline-offset:2px;border-radius:4px}" +
+      // Rows wrap inside a narrow card: the model takes the line it needs and
+      // the effort, live rate and status badges follow it, never past the edge.
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-items]{display:grid;grid-template-columns:minmax(0,1fr);gap:2px}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;min-width:0;padding:2px 0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>[data-acp-activity-mini-model]{flex:1 1 7rem;min-width:0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-row]>:is([data-acp-activity-mini-effort],[data-acp-session-tps],[data-acp-activity-mini-status]){flex:0 0 auto;max-width:100%}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-effort]:empty{display:none}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-open-error]{margin:var(--acp-gutter) var(--acp-gutter) 0;padding:8px var(--acp-card-pad-x);border:1px solid color-mix(in srgb,#fb7185 55%,transparent);border-radius:var(--acp-card-radius);background:color-mix(in srgb,#fb7185 8%,transparent);font-size:12px;line-height:1.4}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-open-error][hidden]{display:none}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-open-notice]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:var(--acp-gutter) var(--acp-gutter) 0;padding:8px var(--acp-card-pad-x);border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:var(--acp-card-radius);font-size:12px;line-height:1.4}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-open-notice][hidden]{display:none}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-open-notice-show]{font:inherit;color:inherit;background:none;border:1px solid currentColor;border-radius:4px;padding:2px 8px;cursor:pointer}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-card]{display:grid;gap:4px;padding:8px var(--acp-card-pad-x);border:1px solid color-mix(in srgb,#fb7185 55%,transparent);border-radius:var(--acp-card-radius);background:color-mix(in srgb,#fb7185 8%,transparent)}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-card]{border:1px solid color-mix(in srgb,#fb7185 55%,transparent);border-radius:var(--acp-card-radius);background:color-mix(in srgb,#fb7185 8%,transparent)}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-card] [data-acp-activity-mini-role]{color:color-mix(in srgb,#fb7185 70%,CanvasText)}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-items]{display:grid;grid-template-columns:max-content minmax(0,max-content) max-content;column-gap:8px;justify-content:start;margin:0;padding:0;list-style:none}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-row]{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;min-width:0;padding:1px 0;font-size:.74rem}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-items]{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;margin:0;padding:0;list-style:none}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-row]{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;min-width:0;padding:1px 0;font-size:.74rem}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-row]+[data-acp-failed-row]{border-top:1px dotted color-mix(in srgb,CanvasText 18%,transparent)}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-row] [data-acp-activity-mini-model]{grid-column:2}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-row]>[data-acp-activity-mini-status]{grid-column:3;justify-self:start;color:color-mix(in srgb,#fb7185 70%,CanvasText);border-color:color-mix(in srgb,#fb7185 45%,transparent)}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-row]>:first-child{flex:0 0 auto}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-row]>[data-acp-activity-mini-model]{flex:1 1 6rem;min-width:0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-row]>[data-acp-activity-mini-status]{flex:0 0 auto;color:color-mix(in srgb,#fb7185 70%,CanvasText);border-color:color-mix(in srgb,#fb7185 45%,transparent)}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-more]>summary{cursor:pointer;font-size:.74rem;padding:3px 0}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-failed-more]>[data-acp-failed-items]{max-height:12rem;overflow:auto;padding-inline-end:4px}" +
+      // The failed card spans the grid and takes its natural width. In one
+      // track of the grid its count, role, model and status each broke apart.
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-failed-card]{grid-column:1/-1;justify-self:start;width:fit-content;max-width:100%}" +
+      // With room, each session is one line. Every row has the same fixed role
+      // and status tracks, so the visible and overflow lists line up. Narrower
+      // surfaces keep the wrapping rows above.
+      "@container acp-sessions (min-width:24rem){" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-failed-row]{display:grid;grid-template-columns:8em minmax(0,1fr) 6em;column-gap:12px}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-failed-row]>*{grid-column:auto;white-space:nowrap}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-failed-row]>[data-acp-activity-mini-model]{white-space:normal}}" +
       // The mounted view is the card: its inner disclosure draws no second frame.
       "[data-acp-task-id] [data-acp-activity-details] [data-council-activity-view]>[data-council-details]{border:0;border-radius:0}" +
       "[data-acp-task-id] [hidden]{display:none!important}");
@@ -12565,6 +12677,27 @@ function acpTaskInlineFactory() {
     state.miniExpansion.setAttribute("data-acp-activity-mini", "");
     state.miniFailed = node("div");
     state.miniFailed.setAttribute("data-acp-activity-mini-failed", "");
+    // One named, bordered accordion for the compact role groups and the failed
+    // turns, drawn like its neighbour "Activity details". It starts open and
+    // starts hidden until a render pass finds something to show.
+    state.sessionsByRole = node("details");
+    state.sessionsByRole.setAttribute("data-acp-sessions-by-role", "");
+    state.sessionsByRole.open = true;
+    state.sessionsByRole.hidden = true;
+    var sessionsByRoleSummary = node("summary", "Sessions by role");
+    sessionsByRoleSummary.setAttribute("data-acp-sessions-by-role-summary", "");
+    // One grid holds every role box and the failed-turns card, so they share a
+    // column width and a row height. The two hosts only group what each render
+    // pass fills; they take no box of their own. The body is the size
+    // container the column count follows, so the Workbench and the
+    // conversation each choose their own columns from their own width.
+    state.sessionsGrid = node("div");
+    state.sessionsGrid.setAttribute("data-acp-sessions-grid", "");
+    state.sessionsGrid.append(state.miniExpansion, state.miniFailed);
+    var sessionsByRoleBody = node("div");
+    sessionsByRoleBody.setAttribute("data-acp-sessions-by-role-body", "");
+    sessionsByRoleBody.appendChild(state.sessionsGrid);
+    state.sessionsByRole.append(sessionsByRoleSummary, sessionsByRoleBody);
     // A failed Workbench open is reported here, outside the collapsed
     // "Activity details" disclosure, so the reader always sees it.
     state.openError = node("p");
@@ -13395,7 +13528,7 @@ function acpTaskInlineFactory() {
     moreDetails.appendChild(moreSummary);
     moreDetails.appendChild(state.body);
     state.moreDetails = moreDetails;
-    state.details.append(state.summary, state.miniExpansion, state.miniFailed, state.openError, state.openNotice, moreDetails, state.snapshotTime);
+    state.details.append(state.summary, state.sessionsByRole, state.openError, state.openNotice, moreDetails, state.snapshotTime);
     root.append(scopedStyle, node("style", miniRoleAccentCss()), state.details);
     // Phase 5B Council activity band: a narrow delegation to the read-only
     // view surface. It shares the activity disclosure, renders nothing on a

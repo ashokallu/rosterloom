@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
 import { createAcpChildTaskHost } from "./host-child-task-service.mjs";
+import { createPlanApprovalStore } from "./host-plan-approval-store.mjs";
 import { createGrantDiagnosticsSink } from "./host-runtime.mjs";
 
 const require = createRequire(import.meta.url);
 const { rendererBridgeSource } = require('./host-renderer-bridge.js');
 const { ROUTES } = require('./host-main-bridge.js');
+const { observePlanApproval, checkPlanApproval, explainPlanApproval } = require('./host-native-origin.js');
 
 // The grant record exists because a first-turn refusal used to be invisible:
 // the renderer's accordion note lived on a draft nobody was looking at and the
@@ -24,9 +26,9 @@ const config = { kind: "test-agent", modelId: "test-model", effortId: "low",
   catalogRevision: createHash("sha256").update(JSON.stringify(modelOptions)).digest("hex"),
   runtimeRevision: "a".repeat(64) };
 
-function fixture(diagnostics, child = null, hostDiagnosticsSources = undefined) {
+function fixture(diagnostics, child = null, hostDiagnosticsSources = undefined, extraOptions = {}) {
   const children = Array.isArray(child) ? child : child ? [child] : [];
-  const service = createAcpChildTaskHost({ rootDir: "/unused-grant-diagnostics-state", diagnostics, hostDiagnosticsSources,
+  const service = createAcpChildTaskHost({ rootDir: "/unused-grant-diagnostics-state", diagnostics, hostDiagnosticsSources, ...extraOptions,
     storeFactory: () => ({ ...Object.fromEntries([
       "appendMessage", "setBinding", "setStatus", "setProgress", "read", "list",
     ].map((name) => [name, async () => ({})]).concat([["create", async () => ({})]])),
@@ -636,4 +638,211 @@ test("the file sink appends one JSON line per event, keeps it private, and rotat
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("grant status reports input-answer-unverified hold and clears it once verified", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "acp-grant-status-hold-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const threadId = "thread-input-hold", turnId = "turn-input-hold", callId = "call-layout-hold";
+  const connection = { hostId: "local", connection: {}, isLocalAppServerConnection: () => true };
+  observePlanApproval(connection, { method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
+  t.after(() => observePlanApproval(connection, { method: "turn/completed", params: { threadId, turn: { id: turnId } } }));
+
+  const stateDir = path.join(home, "state");
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  const service = fixture(() => {}, null, undefined, {
+    planApprovalStore: createPlanApprovalStore({ rootDir: stateDir }),
+    checkPlanApproval: (params, context) => checkPlanApproval(params, home, context),
+    explainPlanApproval: (params) => explainPlanApproval(params, home),
+  });
+  const rev = service.readPlanAutoApproval({ conversationId: threadId }).json.revision;
+  assert.equal(service.setPlanAutoApproval({
+    conversationId: threadId, enabled: true, expectedRevision: rev, operationId: "b".repeat(32),
+  }).ok, true);
+  const selection = { conversationId: threadId, agentKinds: ["test-agent"], agentConfigs: [config], autoApprovePlans: true };
+  const prepared = await service.prepareGrant(selection);
+  assert.equal(prepared.ok, true);
+  assert.equal((await service.grantCommit({ ...selection, threadId, turnId, intentId: prepared.json.intentId })).ok, true);
+
+  const hold = async () => (await service.list({ conversationId: threadId, grantOnly: true })).json.autoApproval;
+  assert.deepEqual(await hold(), { selectedForTurn: true, hold: null });
+
+  observePlanApproval(connection, {
+    id: 17,
+    method: "item/tool/requestUserInput",
+    params: {
+      threadId,
+      turnId,
+      itemId: callId,
+      questions: [{
+        id: "decision",
+        header: "Approval",
+        question: "Approve layout?",
+        isOther: false,
+        isSecret: false,
+        options: ["Approve", "Decline", "Give feedback"].map((label) => ({ label })),
+      }],
+    },
+  });
+  assert.deepEqual(await hold(), { selectedForTurn: true, hold: "input-pending" });
+
+  observePlanApproval(connection, { method: "serverRequest/resolved", params: { requestId: 17 } });
+  assert.deepEqual(await hold(), { selectedForTurn: true, hold: "input-answer-unverified" });
+
+  const profile = "c".repeat(64);
+  const root = path.join(home, "structured-user-decisions");
+  const profileDir = path.join(root, profile);
+  await mkdir(profileDir, { recursive: true, mode: 0o700 });
+  await chmod(root, 0o700);
+  await chmod(profileDir, 0o700);
+  const writeRecord = async (disposition, answers) => {
+    const file = path.join(profileDir, "journal.json");
+    await writeFile(file, JSON.stringify({
+      schema_version: 2,
+      records: [{
+        key: "fixture",
+        binding: {
+          schema_version: 1,
+          namespace: "codex_app",
+          tool: "request_user_decision",
+          mode: "approval",
+          profile_id: profile,
+          auth_mode: "fixture",
+          auth_revision: 1,
+          host_id: "fixture-host",
+          thread_id: threadId,
+          turn_id: turnId,
+          call_id: callId,
+          decision_id: "layout-approval",
+          version: "1",
+          artifact_digest: "sha256:" + createHash("sha256").update("Layout").digest("hex"),
+          request_digest: "sha256:" + "d".repeat(64),
+        },
+        state: { status: "resolved", disposition, answers, resolved_at_ms: Date.now() },
+      }],
+    }), { mode: 0o600 });
+    await chmod(file, 0o600);
+  };
+
+  await writeRecord("approved", ["Approve"]);
+  assert.deepEqual(await hold(), { selectedForTurn: true, hold: null });
+
+  await writeRecord("declined", ["Decline"]);
+  assert.deepEqual(await hold(), { selectedForTurn: true, hold: "explicit-refusal" });
+
+  observePlanApproval(connection, { id: 17, result: { answers: { decision: { answers: ["Approve"] } } } }, true);
+  assert.equal(observePlanApproval.checks.get(threadId)?.turn?.resolvedWithoutAnswer, false);
+  assert.deepEqual(await hold(), { selectedForTurn: true, hold: null });
+});
+
+test("manual plan approval resolved without local response reports approval-response-pending without holding active auto-approval", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "acp-manual-response-pending-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const threadId = "thread-manual-pending", turnId = "turn-manual-pending", callId = "call-plan-pending";
+  const planText = [
+    "ACP round plan:",
+    "",
+    "- Objective: Verify manual approval-response-pending boundary.",
+    "- Council this turn: test-agent / test-model / high; Investigator.",
+    "- Who gets what, and why: One Investigator checks the manual diagnostic.",
+    "- Access: Read-only, the affected module.",
+    "- Bounds: Maximum 1 prompt, 1 concurrent call. Stop after verification; cost is unknown.",
+  ].join("\n");
+  const planDigest = "sha256:" + createHash("sha256").update(planText).digest("hex");
+  const connection = { hostId: "local", connection: {}, isLocalAppServerConnection: () => true };
+  observePlanApproval(connection, { method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
+  t.after(() => observePlanApproval(connection, { method: "turn/completed", params: { threadId, turn: { id: turnId } } }));
+  observePlanApproval(connection, { method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "plan-1", text: planText } } });
+  observePlanApproval(connection, {
+    id: 23,
+    method: "item/tool/requestUserInput",
+    params: {
+      threadId,
+      turnId,
+      itemId: callId,
+      questions: [{
+        id: "decision",
+        header: "Approval",
+        question: "Approve plan?",
+        isOther: false,
+        isSecret: false,
+        options: ["Approve", "Decline", "Give feedback"].map((label) => ({ label })),
+      }],
+    },
+  });
+  observePlanApproval(connection, { method: "serverRequest/resolved", params: { requestId: 23 } });
+
+  const profile = "c".repeat(64);
+  const root = path.join(home, "structured-user-decisions");
+  const profileDir = path.join(root, profile);
+  await mkdir(profileDir, { recursive: true, mode: 0o700 });
+  await chmod(root, 0o700);
+  await chmod(profileDir, 0o700);
+  const file = path.join(profileDir, "journal.json");
+  await writeFile(file, JSON.stringify({
+    schema_version: 2,
+    records: [{
+      key: "fixture",
+      binding: {
+        schema_version: 1,
+        namespace: "codex_app",
+        tool: "request_user_decision",
+        mode: "approval",
+        profile_id: profile,
+        auth_mode: "fixture",
+        auth_revision: 1,
+        host_id: "fixture-host",
+        thread_id: threadId,
+        turn_id: turnId,
+        call_id: callId,
+        decision_id: "plan-approval",
+        version: "1",
+        artifact_digest: planDigest,
+        request_digest: "sha256:" + "d".repeat(64),
+      },
+      state: { status: "resolved", disposition: "approved", answers: ["Approve"], resolved_at_ms: Date.now() },
+    }],
+  }), { mode: 0o600 });
+  await chmod(file, 0o600);
+
+  const stateDir = path.join(home, "state");
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  const service = fixture(() => {}, null, undefined, {
+    planApprovalStore: createPlanApprovalStore({ rootDir: stateDir }),
+    checkPlanApproval: (params, context) => checkPlanApproval(params, home, context),
+    explainPlanApproval: (params) => explainPlanApproval(params, home),
+  });
+  const selection = { conversationId: threadId, agentKinds: ["test-agent"], agentConfigs: [config] };
+  const prepared = await service.prepareGrant(selection);
+  assert.equal(prepared.ok, true);
+  assert.equal((await service.grantCommit({ ...selection, threadId, turnId, intentId: prepared.json.intentId })).ok, true);
+
+  const manualRefusal = await service.codexSend({
+    sourceThreadId: threadId,
+    sourceTurnId: turnId,
+    sourceHostId: "local",
+    sourceCallId: "manual-send-1",
+    conversationId: threadId,
+    agentKind: config.kind,
+    modelId: config.modelId,
+    effortId: config.effortId,
+    targetMode: "read-only",
+    message: "Manual dispatch check",
+  });
+  assert.equal(manualRefusal.ok, false);
+  assert.equal(manualRefusal.code, "council_plan_approval_required");
+  assert.equal(manualRefusal.planStatus, "approval-response-pending");
+  assert.match(manualRefusal.nextAction, /Do not repeat an answered decision/);
+
+  // Auto-approval status is not falsely held when autoApprove is active for the turn.
+  const rev = service.readPlanAutoApproval({ conversationId: threadId }).json.revision;
+  assert.equal(service.setPlanAutoApproval({
+    conversationId: threadId, enabled: true, expectedRevision: rev, operationId: "e".repeat(32),
+  }).ok, true);
+  const autoSelection = { ...selection, autoApprovePlans: true };
+  const autoPrepared = await service.prepareGrant(autoSelection);
+  assert.equal(autoPrepared.ok, true);
+  assert.equal((await service.grantCommit({ ...autoSelection, threadId, turnId, intentId: autoPrepared.json.intentId })).ok, true);
+  const status = (await service.list({ conversationId: threadId, grantOnly: true })).json.autoApproval;
+  assert.deepEqual(status, { selectedForTurn: true, hold: null });
 });

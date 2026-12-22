@@ -4,6 +4,25 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { repositoryDocumentPath } from "./council-config.mjs";
 const root = new URL("../../", import.meta.url);
+
+test("Desktop task list discovery precedes the checklist fallback in every instruction surface", () => {
+  const mirrors = ["codex", "claude", "agents"].map(runtime =>
+    `.${runtime}/skills/work-orchestration/references/live-task-list.md`);
+  const source = file => readFileSync(new URL(file, root), "utf8");
+  const tools = source("linux-features/live-task-list/native-tools.js");
+  for (const file of ["AGENTS.md", ...mirrors]) {
+    const text = source(file).replace(/\s+/g, " ");
+    const fallback = text.indexOf("user-visible checklist");
+    for (const name of ["desktop_task_list_read", "desktop_task_list_update"]) {
+      assert.ok(tools.includes(name), `Desktop no longer exposes ${name}`);
+      const index = text.indexOf(name);
+      assert.ok(index >= 0 && index < fallback, `${file} must check ${name} before fallback`);
+    }
+    assert.doesNotMatch(text, /\bTODO (?:list|tool)\b/i);
+    assert.match(text, /discover both tools by exact name/i);
+  }
+  for (const file of mirrors.slice(1)) assert.equal(source(file), source(mirrors[0]));
+});
 const base = "plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/";
 
 test("all three Planner routes require the current roster and a bounded allocation", () => {

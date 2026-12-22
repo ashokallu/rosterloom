@@ -58,24 +58,58 @@ function observePlanApproval(connection, event, response = false) {
     if (!pending) return;
     state.requests.delete(event.id);
     const turn = state.turns.get(pending.threadId);
-    if (turn !== pending.turn || turn.pending !== pending) return;
-    turn.pending = null;
-    if (pending.requestId !== undefined && pending.inputFingerprint !== null) {
-      if (turn.completedInputs.size >= 64 && !turn.completedInputs.has(pending.requestId)) { state.valid = false; return; }
-      turn.completedInputs.set(pending.requestId, { fingerprint: pending.inputFingerprint, digest: pending.digest, planItemId: pending.planItemId });
-    }
-    if (!pending.approvalRequest) {
-      // A positively answered approval before any ACP plan belongs to
-      // another artifact and is not a refusal. Declines, feedback, malformed
-      // answers and unbound decisions after a plan remain fail-closed.
+    if (turn !== pending.turn) return;
+    if (turn.pending === pending) {
+      turn.pending = null;
+      turn.resolvedWithoutAnswer = false;
+      if (pending.requestId !== undefined && pending.inputFingerprint !== null) {
+        if (turn.completedInputs.size >= 64 && !turn.completedInputs.has(pending.requestId)) { state.valid = false; return; }
+        turn.completedInputs.set(pending.requestId, { fingerprint: pending.inputFingerprint, digest: pending.digest, planItemId: pending.planItemId });
+      }
+      if (!pending.approvalRequest) {
+        // A positively answered approval before any ACP plan belongs to
+        // another artifact and is not a refusal. Declines, feedback, malformed
+        // answers and unbound decisions after a plan remain fail-closed.
+        const answers = event?.result?.answers;
+        const approvedBeforePlan = !pending.planItemId && !pending.digest && answers &&
+          Object.keys(answers).length === 1 &&
+          JSON.stringify(answers.decision?.answers) === '["Approve"]';
+        // Picking one of a blocking choice's own options, such as which ACP
+        // session to reuse, answers that question and refuses nothing. Feedback,
+        // free text, an offered negative choice such as "Decline" or "Cancel" and
+        // any other answer stay fail-closed.
+        const picked = answers && Object.keys(answers).length === 1 &&
+          Array.isArray(answers.decision?.answers) && answers.decision.answers.length === 1
+          ? answers.decision.answers[0] : null;
+        const answeredChoice = Array.isArray(pending.choiceLabels) && typeof picked === "string" &&
+          pending.choiceLabels.includes(picked);
+        if (pending.approvalLike && !approvedBeforePlan && !answeredChoice) turn.explicitRefusal = true;
+        return;
+      }
+      if (!turn.plan || turn.plan.itemId !== pending.planItemId || turn.plan.digest !== pending.digest) {
+        // A decision for an earlier message cannot approve a new plan item,
+        // even if the text and its digest happen to be identical.
+        turn.explicitRefusal = true;
+        return;
+      }
       const answers = event?.result?.answers;
+      if (answers && Object.keys(answers).length === 1 &&
+          JSON.stringify(answers.decision?.answers) === '["Approve"]') {
+        turn.approval = { callId: pending.callId, digest: pending.digest, verified: false };
+      } else {
+        turn.explicitRefusal = true;
+      }
+      return;
+    }
+    const retiredIndex = pending.retired === true && Array.isArray(turn.resolvedPending)
+      ? turn.resolvedPending.indexOf(pending) : -1;
+    if (retiredIndex < 0) return;
+    const answers = event?.result?.answers;
+    if (!pending.approvalRequest) {
+      turn.resolvedPending.splice(retiredIndex, 1);
       const approvedBeforePlan = !pending.planItemId && !pending.digest && answers &&
         Object.keys(answers).length === 1 &&
         JSON.stringify(answers.decision?.answers) === '["Approve"]';
-      // Picking one of a blocking choice's own options, such as which ACP
-      // session to reuse, answers that question and refuses nothing. Feedback,
-      // free text, an offered negative choice such as "Decline" or "Cancel" and
-      // any other answer stay fail-closed.
       const picked = answers && Object.keys(answers).length === 1 &&
         Array.isArray(answers.decision?.answers) && answers.decision.answers.length === 1
         ? answers.decision.answers[0] : null;
@@ -84,18 +118,18 @@ function observePlanApproval(connection, event, response = false) {
       if (pending.approvalLike && !approvedBeforePlan && !answeredChoice) turn.explicitRefusal = true;
       return;
     }
-    if (!turn.plan || turn.plan.itemId !== pending.planItemId || turn.plan.digest !== pending.digest) {
-      // A decision for an earlier message cannot approve a new plan item,
-      // even if the text and its digest happen to be identical.
+    const approved = answers && Object.keys(answers).length === 1 &&
+      JSON.stringify(answers.decision?.answers) === '["Approve"]';
+    if (!approved) {
+      turn.resolvedPending.splice(retiredIndex, 1);
       turn.explicitRefusal = true;
-      return;
-    }
-    const answers = event?.result?.answers;
-    if (answers && Object.keys(answers).length === 1 &&
-        JSON.stringify(answers.decision?.answers) === '["Approve"]') {
-      turn.approval = { callId: pending.callId, digest: pending.digest, verified: false };
     } else {
-      turn.explicitRefusal = true;
+      // A positive response has arrived. The retired request stays for journal verification, which
+      // judges it against its own recorded decision: when a later plan superseded it, the verifier
+      // treats it as superseded, neither refusing nor authorizing the revised plan, while a declined
+      // or unverified record still holds. The late response is no longer waiting and never becomes
+      // this turn's approval.
+      pending.responded = true;
     }
     return;
   }
@@ -104,12 +138,23 @@ function observePlanApproval(connection, event, response = false) {
     state.turns.clear(); state.requests.clear(); states.delete(connection);
     return;
   }
+  // A remote answer may be observed as a resolution before the local client
+  // response. The notification carries no answer and grants no authority.
+  if (event.method === "serverRequest/resolved") {
+    const pending = state.requests.get(params?.requestId);
+    if (pending && pending.requestId != null && pending.turn.pending === pending &&
+        state.turns.get(pending.threadId) === pending.turn &&
+        (params.threadId == null || params.threadId === pending.threadId) &&
+        (params.turnId == null || params.turnId === pending.turn.id))
+      pending.turn.resolvedWithoutAnswer = true;
+    return;
+  }
   if (!id(params?.threadId)) return;
   if (event.method === "turn/started") {
     if (!id(params.turn?.id) || params.turn.status !== "inProgress" || !state.valid) return;
     if (state.turns.get(params.threadId)?.id === params.turn.id) return;
     if (state.turns.size >= 512) { state.valid = false; return; }
-    const turn = { id: params.turn.id, plan: null, approval: null, pending: null, message: null, explicitRefusal: false, inputConflict: false, completedInputs: new Map() };
+    const turn = { id: params.turn.id, plan: null, approval: null, pending: null, resolvedWithoutAnswer: false, resolvedPending: [], message: null, explicitRefusal: false, inputConflict: false, completedInputs: new Map() };
     state.turns.set(params.threadId, turn);
     const checks = observePlanApproval.checks ??= new Map();
     // One live check per chat, bounded without evicting an active proof.
@@ -210,7 +255,30 @@ function observePlanApproval(connection, event, response = false) {
   // Every new input request retires the previous approval. Feedback and
   // unrelated questions cannot be reinterpreted as approval of an older plan.
   turn.approval = null;
-  if (turn.pending) { turn.inputConflict = true; return; }
+  if (turn.pending) {
+    // A remotely resolved input still requires trusted-journal verification,
+    // but retiring it into turn.resolvedPending lets a subsequent distinct
+    // question proceed without setting inputConflict while keeping replay and
+    // refusal/unverified checks intact.
+    if (turn.resolvedWithoutAnswer === true && turn.pending.requestId != null &&
+        turn.pending.inputFingerprint !== null && turn.pending.requestId !== event.id &&
+        Array.isArray(turn.resolvedPending) && turn.resolvedPending.length < 16) {
+      if (turn.completedInputs.size >= 64 && !turn.completedInputs.has(turn.pending.requestId)) {
+        state.valid = false; return;
+      }
+      turn.completedInputs.set(turn.pending.requestId, {
+        fingerprint: turn.pending.inputFingerprint,
+        digest: turn.pending.digest,
+        planItemId: turn.pending.planItemId,
+      });
+      turn.pending.retired = true;
+      turn.resolvedPending.push(turn.pending);
+      turn.pending = null;
+      turn.resolvedWithoutAnswer = false;
+    } else {
+      turn.inputConflict = true; return;
+    }
+  }
   const questions = params.questions;
   // The app-server carries the calling tool's id as itemId, and the Desktop
   // names that same value callId in the transcript. A request that does not
@@ -237,37 +305,30 @@ function observePlanApproval(connection, event, response = false) {
   const pending = { threadId: params.threadId, turn, callId, requestId: event.id, inputFingerprint,
     digest: turn.plan?.digest, planItemId: turn.plan?.itemId, approvalRequest, choiceLabels,
     approvalLike: Array.isArray(questions) && questions.some(item => item?.id === "decision" || item?.header === "Approval") };
+  turn.resolvedWithoutAnswer = false;
   turn.pending = pending; state.requests.set(event.id, pending);
 }
 
-function checkPlanApproval(params, codexHome, { autoApprove = false } = {}) {
-  const proof = observePlanApproval.checks?.get(params?.sourceThreadId ?? params?.threadId);
-  if (!proof) return false;
-  const { connection, state, turn } = proof;
-  if (!state.valid || connection.disposed || !state.transport || connection.connection !== state.transport ||
-      turn.id !== (params?.sourceTurnId ?? params?.turnId) || turn.pending || turn.inputConflict) return false;
-  // Only the host's captured, current-turn owner selection may supply this.
-  // Automatic approval can authorize the owner's requested ACP work directly;
-  // a pending question or an explicit refusal still holds dispatch.
-  if (autoApprove === true && !turn.approval && !turn.explicitRefusal) return true;
-  if (!turn.plan || !turn.approval || turn.plan.digest !== turn.approval.digest) return false;
-  if (turn.approval.verified) return !turn.explicitRefusal;
+function readVerifiedDecisionRecord(threadId, turnId, callId, codexHome) {
+  const validId = value => typeof value === "string" && value.length > 0 && value.length <= 256;
+  if (!validId(threadId) || !validId(turnId) || !validId(callId)) return { ok: false };
   // Same-user private core state is a trust assumption, as for the existing
   // admission store. Never accept a model-supplied path, receipt or approved flag.
   const fs = require("node:fs"), path = require("node:path");
   const home = codexHome ?? process.env.CODEX_HOME ?? path.join(require("node:os").homedir(), ".codex");
+  if (typeof home !== "string" || !home) return { ok: false };
   const root = path.join(home, "structured-user-decisions");
   const privateEntry = (entry, directory) => {
     const stat = fs.lstatSync(entry);
     if (stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0 ||
-        (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1 || stat.size > 1048576)) throw Error("unsafe decision state");
+        (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1 || stat.size > 1048576))
+      throw Error("unsafe decision state");
   };
   try {
     privateEntry(root, true);
     const profiles = fs.readdirSync(root).filter(name => /^[a-f0-9]{64}$/.test(name));
-    if (profiles.length > 32) return false;
-    let matches = 0;
-    let matchesPlan = false;
+    if (profiles.length > 32) return { ok: false };
+    let matches = 0, matched = null;
     for (const profile of profiles) {
       const dir = path.join(root, profile), file = path.join(dir, "journal.json");
       privateEntry(dir, true); privateEntry(file, false);
@@ -276,35 +337,127 @@ function checkPlanApproval(params, codexHome, { autoApprove = false } = {}) {
       try {
         const stat = fs.fstatSync(fd);
         if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0 ||
-            stat.nlink !== 1 || stat.size > 1048576) return false;
+            stat.nlink !== 1 || stat.size > 1048576) return { ok: false };
         journal = JSON.parse(fs.readFileSync(fd, "utf8"));
       } finally { fs.closeSync(fd); }
-      if (journal.schema_version !== 2 || !Array.isArray(journal.records) || journal.records.length > 320) return false;
+      if (journal?.schema_version !== 2 || !Array.isArray(journal.records) || journal.records.length > 320)
+        return { ok: false };
       for (const record of journal.records) {
         const binding = record?.binding, resolution = record?.state;
-        if (binding?.thread_id !== (params.sourceThreadId ?? params.threadId) ||
-            binding?.turn_id !== turn.id || binding?.call_id !== turn.approval.callId) continue;
+        if (binding?.thread_id !== threadId || binding?.turn_id !== turnId || binding?.call_id !== callId) continue;
         if (binding.schema_version !== 1 || binding.namespace !== "codex_app" ||
-            binding.tool !== "request_user_decision" || binding.mode !== "approval" ||
+            binding.tool !== "request_user_decision" ||
+            (binding.mode !== "approval" && binding.mode !== "blocking_input") ||
             binding.profile_id !== profile || typeof binding.artifact_digest !== "string" ||
             !/^sha256:[a-f0-9]{64}$/.test(binding.artifact_digest) ||
             !binding.host_id || !binding.auth_mode || !Number.isSafeInteger(binding.auth_revision) ||
             !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(binding.decision_id) || !binding.version ||
             !/^sha256:[a-f0-9]{64}$/.test(binding.request_digest) ||
-            resolution?.status !== "resolved" || resolution.disposition !== "approved" ||
-            JSON.stringify(resolution.answers) !== '["Approve"]') return false;
+            resolution?.status !== "resolved" || !Array.isArray(resolution.answers)) return { ok: false };
         matches++;
-        matchesPlan = binding.artifact_digest === turn.plan.digest;
+        matched = { binding, resolution };
       }
     }
-    if (matches !== 1) return false;
-    // A verified approval for a separate artifact cannot authorize this ACP
-    // plan, but it must not mask an independently current automatic grant.
-    if (!matchesPlan) return autoApprove === true && !turn.explicitRefusal;
-    turn.approval.verified = true;
-    turn.explicitRefusal = false;
-    return true;
-  } catch { return false; }
+    return matches === 1 ? { ok: true, binding: matched.binding, resolution: matched.resolution } : { ok: false };
+  } catch { return { ok: false }; }
+}
+
+// An entry held in `resolvedPending` is retired by construction. The caller states that explicitly so
+// the verdict never depends on a flag a projection of the turn could omit.
+function verifyResolvedPendingEntry(pending, turn, threadId, codexHome, { retired = false } = {}) {
+  if (!pending || typeof pending !== "object" || typeof pending.callId !== "string" ||
+      pending.callId.length === 0 || pending.callId.length > 256)
+    return "input-answer-unverified";
+  const entry = readVerifiedDecisionRecord(threadId, turn.id, pending.callId, codexHome);
+  if (!entry.ok) return "input-answer-unverified";
+  const { binding, resolution } = entry;
+  if (pending.approvalRequest === true) {
+    if (binding.mode !== "approval") return "input-answer-unverified";
+    const approved = resolution.disposition === "approved" && JSON.stringify(resolution.answers) === '["Approve"]';
+    if (!approved) {
+      if (resolution.disposition === "declined" || resolution.disposition === "feedback") return "explicit-refusal";
+      return "input-answer-unverified";
+    }
+    // The still-current request keeps refusing after its plan is revised. A request that a later input
+    // already retired is superseded: its verified approval of the earlier plan neither refuses nor
+    // authorizes the revised plan, and a declined or unverified decision is refused above.
+    if (!turn.plan || turn.plan.itemId !== pending.planItemId || turn.plan.digest !== pending.digest)
+      return retired || pending.retired === true ? "verified-auto-only" : "explicit-refusal";
+    if (binding.artifact_digest !== turn.plan.digest) return "verified-auto-only";
+    return pending.responded === true ? "verified-auto-only" : "verified-plan-auto-only";
+  }
+  if (binding.mode === "approval") {
+    if (pending.approvalLike !== true) return "input-answer-unverified";
+    if (resolution.disposition === "declined" || resolution.disposition === "feedback") return "explicit-refusal";
+    if (resolution.disposition !== "approved" || JSON.stringify(resolution.answers) !== '["Approve"]')
+      return "input-answer-unverified";
+    return !pending.planItemId && !pending.digest ? "verified-auto-only" : "explicit-refusal";
+  }
+  if (binding.mode === "blocking_input") {
+    if (resolution.disposition === "feedback" || resolution.disposition === "declined") return "explicit-refusal";
+    if (resolution.disposition === "answered") {
+      const picked = resolution.answers.length === 1 ? resolution.answers[0] : null;
+      const answeredChoice = Array.isArray(pending.choiceLabels) && typeof picked === "string" &&
+        pending.choiceLabels.includes(picked);
+      if (answeredChoice) return "verified-auto-only";
+      if (pending.approvalLike === true) return "explicit-refusal";
+    }
+    return "input-answer-unverified";
+  }
+  return "input-answer-unverified";
+}
+
+function verifyResolvedPendingInput(turn, threadId, codexHome) {
+  let planPending = false;
+  if (Array.isArray(turn.resolvedPending)) {
+    for (const retired of turn.resolvedPending) {
+      const status = verifyResolvedPendingEntry(retired, turn, threadId, codexHome, { retired: true });
+      if (status === "verified-plan-auto-only") { planPending = true; continue; }
+      if (status !== "verified-auto-only") return status;
+    }
+  }
+  if (!turn.pending) {
+    if (!Array.isArray(turn.resolvedPending) || turn.resolvedPending.length === 0) return null;
+    return planPending ? "verified-plan-auto-only" : "retired-verified";
+  }
+  if (turn.resolvedWithoutAnswer !== true) return "input-pending";
+  const status = verifyResolvedPendingEntry(turn.pending, turn, threadId, codexHome);
+  if (status === "verified-plan-auto-only") return "verified-plan-auto-only";
+  if (status !== "verified-auto-only") return status;
+  return planPending ? "verified-plan-auto-only" : "verified-auto-only";
+}
+
+function checkPlanApproval(params, codexHome, { autoApprove = false } = {}) {
+  const threadId = params?.sourceThreadId ?? params?.threadId;
+  const proof = observePlanApproval.checks?.get(threadId);
+  if (!proof) return false;
+  const { connection, state, turn } = proof;
+  if (!state.valid || connection.disposed || !state.transport || connection.connection !== state.transport ||
+      turn.id !== (params?.sourceTurnId ?? params?.turnId) || turn.inputConflict) return false;
+  const pendingStatus = (turn.pending || (Array.isArray(turn.resolvedPending) && turn.resolvedPending.length > 0))
+    ? verifyResolvedPendingInput(turn, threadId, codexHome) : null;
+  if (pendingStatus !== null && pendingStatus !== "retired-verified") {
+    if (pendingStatus !== "verified-auto-only" && pendingStatus !== "verified-plan-auto-only") return false;
+    if (autoApprove === true && !turn.approval && !turn.explicitRefusal) return true;
+    // A retired, verified request never authorizes anything itself. A separate current approval is
+    // still judged by its own journal record below, so the retired entry cannot mask or replace it.
+    if (!turn.approval) return false;
+  }
+  // Only the host's captured, current-turn owner selection may supply this.
+  // Automatic approval can authorize the owner's requested ACP work directly;
+  // a pending question or an explicit refusal still holds dispatch.
+  if (autoApprove === true && !turn.approval && !turn.explicitRefusal) return true;
+  if (!turn.plan || !turn.approval || turn.plan.digest !== turn.approval.digest) return false;
+  if (turn.approval.verified) return !turn.explicitRefusal;
+  const entry = readVerifiedDecisionRecord(threadId, turn.id, turn.approval.callId, codexHome);
+  if (!entry.ok || entry.binding.mode !== "approval" || entry.resolution.disposition !== "approved" ||
+      JSON.stringify(entry.resolution.answers) !== '["Approve"]') return false;
+  // A verified approval for a separate artifact cannot authorize this ACP
+  // plan, but it must not mask an independently current automatic grant.
+  if (entry.binding.artifact_digest !== turn.plan.digest) return autoApprove === true && !turn.explicitRefusal;
+  turn.approval.verified = true;
+  turn.explicitRefusal = false;
+  return true;
 }
 
 
@@ -336,14 +489,23 @@ function checkPlanFolderApproval(params, folder, codexHome) {
 
 // Expose only fixed status codes, never plan text, decision data or identifiers.
 // This is diagnostic only and cannot make a refused check succeed.
-function explainPlanApproval(params) {
-  const proof = observePlanApproval.checks?.get(params?.sourceThreadId ?? params?.threadId);
+function explainPlanApproval(params, codexHome) {
+  const threadId = params?.sourceThreadId ?? params?.threadId;
+  const proof = observePlanApproval.checks?.get(threadId);
   if (!proof) return "observer-not-active";
   const { connection, state, turn } = proof;
   if (!state.valid || connection.disposed || !state.transport || connection.connection !== state.transport ||
       turn.id !== (params?.sourceTurnId ?? params?.turnId)) return "observer-stale";
   if (turn.inputConflict) return "input-conflict";
-  if (turn.pending) return "input-pending";
+  const pendingStatus = (turn.pending || (Array.isArray(turn.resolvedPending) && turn.resolvedPending.length > 0))
+    ? verifyResolvedPendingInput(turn, threadId, codexHome) : null;
+  if (pendingStatus === "verified-plan-auto-only" && !turn.approval) {
+    return turn.explicitRefusal ? "explicit-refusal" : "approval-response-pending";
+  }
+  if (pendingStatus !== null && pendingStatus !== "verified-auto-only" && pendingStatus !== "retired-verified" &&
+      pendingStatus !== "verified-plan-auto-only") {
+    return pendingStatus;
+  }
   if (turn.explicitRefusal) return "explicit-refusal";
   if (!turn.plan) return "plan-not-observed";
   if (!turn.approval) return "approval-not-observed";
@@ -840,7 +1002,7 @@ function mcpIngress(getConnection, request, signal, dispatch, ingress) {
 }
 
 function authoritySource() {
-  return `\nconst codexLinuxAcpCreateReplayIndex=${codexLinuxAcpCreateReplayIndex.toString()};\n${codexLinuxAcpReplayIndex.toString()}\n${codexLinuxAcpReplaySet.toString()}\n${codexLinuxAcpReplayMap.toString()}\n${coreIngress.toString()}\n${observeMcpSource.toString()}\n${allowCoreResponse.toString()}\n${sendCoreResponse.toString()}\n${observePlanApproval.toString()}\n${checkPlanApproval.toString()}\n${checkPlanFolderApproval.toString()}\n${explainPlanApproval.toString()}\nglobalThis.__codexLinuxAcpCheckPlanApprovalV1=checkPlanApproval;\nglobalThis.__codexLinuxAcpCheckPlanFolderApprovalV1=checkPlanFolderApproval;\nglobalThis.__codexLinuxAcpExplainPlanApprovalV1=explainPlanApproval;\nexports.codexLinuxAcpCoreIngressV1=coreIngress;\nglobalThis.__codexLinuxAcpCoreIngressV1=coreIngress;\n`;
+  return `\nconst codexLinuxAcpCreateReplayIndex=${codexLinuxAcpCreateReplayIndex.toString()};\n${codexLinuxAcpReplayIndex.toString()}\n${codexLinuxAcpReplaySet.toString()}\n${codexLinuxAcpReplayMap.toString()}\n${coreIngress.toString()}\n${observeMcpSource.toString()}\n${allowCoreResponse.toString()}\n${sendCoreResponse.toString()}\n${observePlanApproval.toString()}\n${readVerifiedDecisionRecord.toString()}\n${verifyResolvedPendingEntry.toString()}\n${verifyResolvedPendingInput.toString()}\n${checkPlanApproval.toString()}\n${checkPlanFolderApproval.toString()}\n${explainPlanApproval.toString()}\nglobalThis.__codexLinuxAcpCheckPlanApprovalV1=checkPlanApproval;\nglobalThis.__codexLinuxAcpCheckPlanFolderApprovalV1=checkPlanFolderApproval;\nglobalThis.__codexLinuxAcpExplainPlanApprovalV1=explainPlanApproval;\nexports.codexLinuxAcpCoreIngressV1=coreIngress;\nglobalThis.__codexLinuxAcpCoreIngressV1=coreIngress;\n`;
 }
 
 function patchUtilityRelay(source) {

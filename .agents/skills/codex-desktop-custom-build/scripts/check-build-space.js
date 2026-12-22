@@ -12,7 +12,7 @@ const MIN_POST_PHASE_RESERVE_INODES = 100_000;
 const POST_PHASE_RESERVE_INODE_DIVISOR = 100;
 // Combined computer-use, updater and recording validation exceeded 25 GiB.
 const TOP_CARGO_HIGH_WATER_BYTES = 30 * GIB;
-const SOURCE_RELEASE_HIGH_WATER_BYTES = 16 * GIB;
+const SOURCE_RELEASE_HIGH_WATER_BYTES = 26 * GIB;
 const OFFICIAL_AGY_ACP_ACQUISITION_HIGH_WATER_BYTES = 6 * GIB;
 const NESTED_CARGO_HIGH_WATER_BYTES = 1 * GIB;
 // A warm target can already exceed the absolute estimate while still growing.

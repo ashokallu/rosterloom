@@ -109,12 +109,13 @@ test("device evaluation protects independent filesystems and exact threshold", (
   assert.equal(filesystems.find(({ device }) => device === "2").ok, false);
 });
 
-test("source release has exact roles and a fixed 16 GiB high-water", () => {
+test("source release has exact roles and a fixed 26 GiB high-water", () => {
   assert.doesNotThrow(() => assertRequiredRoles("source-release-build", [
     { name: "tmpdir", path: "/tmp" },
     { name: "source_release_output", path: "/tmp/source-release" },
   ]));
   assert.equal(phaseHighWaterBytes("source-release-build", []), SOURCE_RELEASE_HIGH_WATER_BYTES);
+  assert.equal(SOURCE_RELEASE_HIGH_WATER_BYTES, 26 * 1024 ** 3);
   assert.throws(
     () => assertRequiredRoles("source-release-build", [{ name: "tmpdir", path: "/tmp" }]),
     /Missing required role source_release_output/u,

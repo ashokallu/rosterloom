@@ -93,17 +93,17 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
     assert.equal(digest(inputs[name].path), inputs[name].sha256, `${name} identity changed`);
   }
   const provenance = JSON.parse(fs.readFileSync(inputs.provenance, "utf8"));
-  assert.equal(provenance.tag, "rust-v0.179.0-alpha.5.1");
-  assert.equal(provenance.commit, "57b32ed83238b3c8fdad56b4049dc4e7534ce341");
+  assert.equal(provenance.tag, "rust-v0.179.0");
+  assert.equal(provenance.commit, "def35dcf1e9d26e96d542cbe87d9db15d088cb6b");
   assert.equal(provenance.sha256, inputs.candidate.sha256);
   assert.equal(provenance.patchSha256, createHash("sha256")
-    .update(fs.readFileSync(path.join(__dirname, "codex-0.179.0-alpha.5.1.patch")))
-    .update(fs.readFileSync(path.join(__dirname, "../project-codex-skills-only/codex-0.179.0-alpha.5.1.patch")))
+    .update(fs.readFileSync(path.join(__dirname, "codex-0.179.0.patch")))
+    .update(fs.readFileSync(path.join(__dirname, "../project-codex-skills-only/codex-0.179.0.patch")))
     .digest("hex"));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-cli-compat-"));
   try {
     const startupResults = [];
-    for (const [name, version] of [["candidate", "0.179.0-alpha.5.1"], ["upstream", "0.179.0-alpha.5.1"]]) {
+    for (const [name, version] of [["candidate", "0.179.0"], ["upstream", "0.179.0"]]) {
       assert.equal(run(root, inputs[name].path, ["--version"]), `codex-cli ${version}`);
       const startupHelp = run(root, inputs[name].path, ["app-server", "--print-startup-config",
         "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: desktopVersion }), "--help"]);

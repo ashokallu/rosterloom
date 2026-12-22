@@ -389,6 +389,122 @@ test("the host keeps its own safeguards while Council enforces", async t => {
   assert.ok(segments.length > 0);
 });
 
+// A fresh read-only code-reviewer launch is admitted only on the host's own proof that it reviews
+// a pinned, clean source: the host-resolved branch commit is the assignment's source revision and
+// the host re-read the branch tip, HEAD and tree for this admission. Nothing the caller says counts.
+const PIN = "a".repeat(40);
+const OTHER = "b".repeat(40);
+
+async function pinnedReviewWorld(t) {
+  quiet(t);
+  const rootDir = await rootWith(t, '{"version":1,"mode":"enforce"}');
+  const { routes } = councilFor(rootDir);
+  const world = { reads: [], answer: () => ({ clean: true, commit: PIN, branch: "review" }) };
+  world.state = {
+    control: { enabled: true, paused: false },
+    authority: { state: "live", source: { rev: 1 } },
+    covered: true,
+    roles: { known: ["code-reviewer", "critic"], enabled: ["code-reviewer", "critic"], main: [] },
+    uncertainDelivery: false,
+  };
+  world.children = new Map();
+  routes.connect({
+    state: () => world.state,
+    authority: () => world.state.authority,
+    history: async () => [],
+    child: async id => world.children.get(id) ?? null,
+    retryQueue: () => {},
+    evidence: hostEvidence,
+    sourcePin: async (req, view) => { world.reads.push(view.role); return world.answer(req, view); },
+  });
+  let n = 0;
+  world.review = (extra = {}) => ({
+    actor: "codex", parentTaskId: `task-review-${n += 1}`, childId: null, resumeChildId: null,
+    intentId: `intent-review-${n}`, message: "Review", agentKind: "muse", projectRoot: "/folder",
+    agentConfig: { modelId: "test-model", effortId: "high" }, targetMode: "read-only",
+    councilAssignment: { role: "code-reviewer", phaseId: "phase-1", sourceRevision: PIN },
+    readOnlyBranch: { name: "review", commit: PIN, checkoutIdentity: "checkout-1" },
+    declaresReadOnlyBranch: true, ...extra,
+  });
+  world.routes = routes;
+  return world;
+}
+
+test("a read-only code-reviewer launch on a host-verified clean pinned source is admitted under enforce", async t => {
+  const world = await pinnedReviewWorld(t);
+  assert.equal(await world.routes.admit(world.review(), "EP01"), null);
+  assert.ok(world.reads.length > 0 && world.reads.every(role => role === "code-reviewer"), "the host read the pin");
+});
+
+test("an unpinned, stale, dirty or mismatched code-reviewer source keeps the unestablished-facts holds", async t => {
+  const world = await pinnedReviewWorld(t);
+  const held = async (label, req) => {
+    const res = await world.routes.admit(req, "EP01");
+    assert.ok(res, `${label} must hold`);
+    assert.equal(res.council.result, "hold", `${label} result`);
+    for (const code of ["G06.a:missing", "G06.b:missing", "S01.c:unclassified", "V01.c:unclassified"]) {
+      assert.ok(res.council.codes.includes(code), `${label} keeps ${code}`);
+    }
+  };
+  // Live files with no host pin: the assignment's revision is only the caller's claim.
+  await held("no pin", world.review({ readOnlyBranch: undefined, declaresReadOnlyBranch: false }));
+  await held("pin the host did not declare", world.review({ declaresReadOnlyBranch: false }));
+  // The host's re-read refuses, throws, finds the tree dirty, or finds the tip moved.
+  world.answer = () => null;
+  await held("source not verified", world.review());
+  world.answer = () => { throw new Error("git failed"); };
+  await held("source unreadable", world.review());
+  world.answer = () => ({ clean: false, commit: PIN });
+  await held("dirty source", world.review());
+  world.answer = () => ({ clean: true, commit: OTHER });
+  await held("stale source", world.review());
+  world.answer = () => ({ commit: PIN });
+  await held("clean not established", world.review());
+  // The caller's revision and the host's pin must be one commit.
+  world.answer = () => ({ clean: true, commit: PIN });
+  await held("assignment revision differs from the pin",
+    world.review({ councilAssignment: { role: "code-reviewer", phaseId: "phase-1", sourceRevision: OTHER } }));
+  await held("no assignment revision",
+    world.review({ councilAssignment: { role: "code-reviewer", phaseId: "phase-1" } }));
+});
+
+test("the pinned review admission does not widen judges, follow-ups, evidence, custody or access", async t => {
+  const world = await pinnedReviewWorld(t);
+  const holds = async (label, req, route = "EP01") => {
+    const res = await world.routes.admit(req, route);
+    assert.ok(res, `${label} must hold`);
+    assert.equal(res.council.result, "hold", `${label} result`);
+  };
+  // A critic never takes this path, even on a verified pin; the host is not even asked.
+  const before = world.reads.length;
+  await holds("critic on a verified pin", world.review({ councilAssignment: { role: "critic", phaseId: "phase-1", sourceRevision: PIN } }));
+  assert.equal(world.reads.length, before, "a critic start is not a pinned review");
+  // Only a fresh launch is a pinned start.
+  world.children.set("ro-child", { childId: "ro-child", targetMode: "read-only", worktree: null, councilAssignments: [] });
+  await holds("follow-up", world.review({ childId: "ro-child" }), "EP06");
+  await holds("resume", world.review({ resumeChildId: "ro-child" }));
+  await holds("reopen", world.review({ reopenChildId: "ro-child" }));
+  // Moved evidence, staged inputs, writes and trusted-host access stay held.
+  await holds("staged inputs", world.review({ inputs: [{ path: "doc.md" }] }));
+  await holds("retained evidence", world.review({ retainedEvidence: true }));
+  await holds("declared evidence", world.review({ declared: { evidence: [{ id: "e1" }] } }));
+  await holds("write scope", world.review({ writeScope: { prefixes: ["src/"] } }));
+  await holds("isolated write", world.review({ targetMode: "isolated-worktree" }));
+  await holds("trusted full host", world.review({ trustedHostSelection: { routeId: "r1" } }));
+  await holds("trusted access mode", world.review({ agentConfig: { modelId: "test-model", effortId: "high", accessMode: "trusted-full-host" } }));
+  await holds("repair contact", world.review({ workspaceRepairContact: true }), "EP10");
+  // A transfer to another role contradicts the assignment's role claim, so it is refused, not held.
+  const conflicting = await world.routes.admit(world.review({ transfer: { role: "investigator" } }), "EP11");
+  assert.ok(conflicting, "a transfer to another role must be refused");
+  assert.equal(conflicting.council.result, "refuse", "conflicting transfer result");
+  assert.ok(conflicting.council.codes.includes("G03.b:prohibited"), `conflicting transfer codes=${conflicting.council.codes}`);
+  // A transfer in the same role is no pinned launch: its evidence is unknown, so it stays held.
+  const sameRole = await world.routes.admit(world.review({ transfer: { role: "code-reviewer" } }), "EP11");
+  assert.ok(sameRole, "a same-role transfer must hold");
+  assert.equal(sameRole.council.result, "hold", "same-role transfer result");
+  assert.ok(sameRole.council.codes.includes("G02.a:unclassified"), `same-role transfer codes=${sameRole.council.codes}`);
+});
+
 test("production routes classify trusted read-only dispatch without failing open on holds or refusals", async t => {
   quiet(t);
   const rootDir = await rootWith(t, '{"version":1,"mode":"enforce"}');

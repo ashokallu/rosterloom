@@ -1,7 +1,7 @@
 # Structured User Decisions
 
 This opt-in feature replaces the bundled Codex CLI with a locally built,
-source-pinned `0.179.0-alpha.5.1` binary that adds `request_user_decision`. The tool uses
+source-pinned `0.179.0` binary that adds `request_user_decision`. The tool uses
 the app's native blocking user-input surface for either one non-secret answer,
 an explicit `Approve`/`Decline` response, or provenance-safe steering feedback.
 `attention-alerts` is enabled as a dependency so a decision that remains open
@@ -14,10 +14,10 @@ install or update. Build the pinned binary explicitly first:
 linux-features/structured-user-decisions/build-source.sh
 ```
 
-The build script checks out official tag `rust-v0.179.0-alpha.5.1` at exact commit
-`57b32ed83238b3c8fdad56b4049dc4e7534ce341`, checks the tracked patch before
+The build script checks out official tag `rust-v0.179.0` at exact commit
+`def35dcf1e9d26e96d542cbe87d9db15d088cb6b`, checks the tracked patch before
 applying it, builds `codex` in release mode, and verifies
-`codex-cli 0.179.0-alpha.5.1`. To use an existing source mirror without changing it:
+`codex-cli 0.179.0`. To use an existing source mirror without changing it:
 
 ```bash
 CODEX_STRUCTURED_USER_DECISIONS_SOURCE_DIR=/path/to/openai-codex \
@@ -58,9 +58,9 @@ updater verifies the package-bound pair and supplies the receipt's SHA-256 to
 the same staging contract; it never rebuilds the CLI or derives a replacement
 expected digest from mutable candidate bytes.
 
-Signed stable `26.1215.41732` bundles `codex-cli 0.179.0-alpha.5.1`. The
+Signed stable `26.1215.61830` bundles `codex-cli 0.179.0`. The
 opt-in composed feature candidate is source-pinned to the same
-`codex-cli 0.179.0-alpha.5.1` tag. Staging still checks those two identities
+`codex-cli 0.179.0` tag. Staging still checks those two identities
 independently by exact digest and backup state, not by version string.
 The installer checks the signed bundled version before full extraction for
 either composed policy. The staging hook shares that check and records the

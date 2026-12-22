@@ -2138,15 +2138,55 @@ if(conversationId===null)return Promise.resolve(bridgeError("an exact task is re
 return call("readAutopilotMode",{conversationId:conversationId}).then(function(result){
 if(!result.ok)return bridgeError(result.error);
 var json=result.json;
-var validChoices=Array.isArray(json.choices)&&json.choices.length<=64&&json.choices.every(function(choice){return choice&&
-typeof choice.kind==="string"&&typeof choice.modelId==="string"&&typeof choice.effortId==="string"&&
-["read-only","isolated-worktree","current-branch"].includes(choice.targetMode)&&
-["ordinary","trusted-full-host"].includes(choice.accessMode)&&typeof choice.toolNetworkDisabled==="boolean"&&typeof choice.selected==="boolean";});
-return json.conversationId===conversationId&&typeof json.enabled==="boolean"&&typeof json.allowAll==="boolean"&&
- (json.includeUnstarted===undefined||typeof json.includeUnstarted==="boolean")&&
-typeof json.revision==="string"&&/^[0-9a-f-]{36}$/.test(json.revision)&&validChoices
-?{conversationId:conversationId,enabled:json.enabled,revision:json.revision,allowAll:json.allowAll,
-includeUnstarted:json.includeUnstarted===true,choices:json.choices}:bridgeError("the host did not confirm ACP Autopilot state");
+function invalid(){return bridgeError("the host did not confirm ACP Autopilot state");}
+if(!json||typeof json!=="object"||Array.isArray(json))return invalid();
+if(json.conversationId!==conversationId||typeof json.enabled!=="boolean"||typeof json.allowAll!=="boolean"||
+(json.includeUnstarted!==undefined&&typeof json.includeUnstarted!=="boolean")||
+typeof json.revision!=="string"||!/^[0-9a-f-]{36}$/.test(json.revision))return invalid();
+function parseChoices(list){
+if(!Array.isArray(list))return null;
+var out=[],seen=new Set();
+for(var i=0;i<list.length;i++){
+var choice=list[i];
+if(!choice||typeof choice!=="object"||Array.isArray(choice)||
+typeof choice.kind!=="string"||!choice.kind||
+typeof choice.modelId!=="string"||!choice.modelId||
+typeof choice.effortId!=="string"||!choice.effortId||
+!["read-only","isolated-worktree","current-branch"].includes(choice.targetMode)||
+!["ordinary","trusted-full-host"].includes(choice.accessMode)||
+typeof choice.toolNetworkDisabled!=="boolean"||
+typeof choice.deepSeekTeamwork!=="boolean"||
+!Number.isSafeInteger(choice.liveSessionCount)||choice.liveSessionCount<0||
+typeof choice.selected!=="boolean")return null;
+var id=JSON.stringify([choice.kind,choice.modelId,choice.effortId]);
+if(seen.has(id))return null;
+seen.add(id);
+out.push({kind:choice.kind,modelId:choice.modelId,effortId:choice.effortId,
+targetMode:choice.targetMode,accessMode:choice.accessMode,
+toolNetworkDisabled:choice.toolNetworkDisabled,deepSeekTeamwork:choice.deepSeekTeamwork,
+liveSessionCount:choice.liveSessionCount,selected:choice.selected});
+}
+return out;
+}
+var choices=parseChoices(json.choices),availableChoices=parseChoices(json.availableChoices);
+if(choices===null||availableChoices===null)return invalid();
+var includeUnstarted=json.includeUnstarted===true;
+var availableByKey=new Map(),expectedCount=0;
+for(var j=0;j<availableChoices.length;j++){
+var row=availableChoices[j];
+availableByKey.set(JSON.stringify([row.kind,row.modelId,row.effortId]),row);
+if(includeUnstarted||row.liveSessionCount>0)expectedCount++;
+}
+if(choices.length!==expectedCount)return invalid();
+for(var k=0;k<choices.length;k++){
+var item=choices[k],match=availableByKey.get(JSON.stringify([item.kind,item.modelId,item.effortId]));
+if(!match||(!includeUnstarted&&item.liveSessionCount===0)||
+item.targetMode!==match.targetMode||item.accessMode!==match.accessMode||
+item.toolNetworkDisabled!==match.toolNetworkDisabled||item.deepSeekTeamwork!==match.deepSeekTeamwork||
+item.liveSessionCount!==match.liveSessionCount||item.selected!==match.selected)return invalid();
+}
+return{conversationId:conversationId,enabled:json.enabled,revision:json.revision,allowAll:json.allowAll,
+includeUnstarted:includeUnstarted,choices:choices,availableChoices:availableChoices};
 });
 },
 setAutopilotMode:function(payload){

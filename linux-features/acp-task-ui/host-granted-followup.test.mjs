@@ -1368,6 +1368,143 @@ test("restart recovery preserves a queued tail behind a held custody head across
   await host3.shutdown();
 });
 
+test("restart recovery lets the owner retire a held custody head, releasing its tail without replaying it", async (t) => {
+  const fsPromises = await import("node:fs/promises");
+  const fs = await import("node:fs");
+  const nodePath = await import("node:path");
+  const { createReuseFixture } = await import("./host-isolated-worktree-reuse.fixture.mjs");
+  const { createChildTaskStore } = await import("./child-task-store-v2.mjs");
+  const { createAcpChildTaskHost } = await import("./host-child-task-service.mjs");
+  const fx = await createReuseFixture(t);
+  const modelOptions = [{ id: fx.museSeat.model, label: "test", effortOptions: [{ id: "high", label: "High" }] }];
+  const registerAdapter = (host) => host.registerAgentAdapter({
+    kind: "muse", label: "Fixture muse",
+    readOnlyRole: { admittedBy: "test", roleId: "test-readonly", evidence: "mock" },
+    worktreeRole: { admittedBy: "test", roleId: "test-worktree", evidence: "mock" },
+    directBranchRole: { admittedBy: "test", roleId: "test-direct", evidence: "mock" },
+    nativeCurrentBranchRole: { admittedBy: "test", roleId: "test-native", evidence: "mock" },
+    readinessCheck: async () => ({ eligible: true, status: "ready", expectedVersion: "1", installedVersion: "1",
+      expectedCliVersion: "1", installedCliVersion: "1", runtimeIdentityVerified: true, confinementVerified: true,
+      runtimeRevision: "a".repeat(64), modelOptions,
+      modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() } }),
+    discoverModelOptions: async () => ({ refreshed: false }),
+    resolveTarget: async () => ({ target: fx.source }),
+    createSession: async ({ childId: startedChildId }) => ({ sessionId: `session-${startedChildId}`,
+      connectionId: `conn-${startedChildId}`, jobId: `job-${startedChildId}`, provider: "fixture", model: fx.museSeat.model }),
+    resumeSession: async ({ childId: resumedChildId, sessionId }) => ({ sessionId: sessionId ?? `session-${resumedChildId}`,
+      connectionId: `conn-${resumedChildId}`, jobId: `job-${resumedChildId}`, provider: "fixture", model: fx.museSeat.model }),
+    loadSession: async ({ childId: loadedChildId, sessionId }) => ({ sessionId: sessionId ?? `session-${loadedChildId}`,
+      connectionId: `conn-${loadedChildId}`, jobId: `job-${loadedChildId}`, provider: "fixture", model: fx.museSeat.model }),
+    sendMessage: async () => ({ turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: "job-2",
+      messages: [{ actor: "agent", messageId: "reply", text: "answer" }] }),
+    cancel: async ({ jobId }) => ({ cancelled: true, reconciled: true, jobId, descendants: [] }),
+    shutdown: async () => ({ confirmedEmpty: true }),
+  });
+  const crashRestart = async () => {
+    // Crash: drop the instance without a clean drain, then let the next host
+    // reclaim ownership as it would after an app restart.
+    fs.rmSync(nodePath.join(fx.rootDir, "follow-up-queue-owner.json"), { force: true });
+    const store = createChildTaskStore({ rootDir: fx.rootDir });
+    const host = createAcpChildTaskHost({ rootDir: fx.rootDir, storeFactory: () => store });
+    registerAdapter(host);
+    return host;
+  };
+
+  fx.sessionHooks.museSend = async () => ({ turnComplete: true, sessionClosed: false, cleanupComplete: true,
+    nextJobId: "idle-job", messages: [{ actor: "agent", messageId: "idle-message", text: "ready" }] });
+  const first = await fx.invokeNativeSend({ agentKind: "muse", modelId: fx.museSeat.model, message: "Create isolated writer for restart ordering" });
+  assert.equal(first.ok, true, first.body.error);
+  const childId = first.body.childId;
+  const childWorktree = (await fx.host.read({ conversationId: "parent", childId })).json.child.worktree;
+
+  let gateResolve;
+  const gate = new Promise((resolve) => { gateResolve = resolve; });
+  let gateEntered = false;
+  fx.sessionHooks.museSend = async () => {
+    gateEntered = true;
+    await gate;
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: "job-gated",
+      messages: [{ actor: "agent", messageId: "gated-msg", text: "gated" }] };
+  };
+  const firstQueued = fx.invokeNativeSend({ childId, agentKind: "muse", modelId: fx.museSeat.model, message: "Held head before restart" });
+  await new Promise((resolve) => { const check = () => gateEntered ? resolve() : setTimeout(check, 10); check(); });
+  const heldMessage = await fx.invokeNativeSend({ childId, agentKind: "muse", modelId: fx.museSeat.model, message: "Second queued becomes held" });
+  assert.equal(heldMessage.ok, true, heldMessage.body.error);
+  const tailMessage = await fx.invokeNativeSend({ childId, agentKind: "muse", modelId: fx.museSeat.model, message: "Tail queued behind held head" });
+  assert.equal(tailMessage.ok, true, tailMessage.body.error);
+  await fx.recordFixtureRelease(childId);
+  gateResolve();
+  const firstResult = await firstQueued;
+  assert.equal(firstResult.ok, true, firstResult.body.error);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  let view = (await fx.host.read({ conversationId: "parent", childId })).json.followUps;
+  assert.equal(view.state, "held", "head is held before the restart");
+  assert.equal(view.queueLength, 2, "held head plus one queued tail before the restart");
+  const heldMessageId = heldMessage.body.messageId;
+  const tailMessageId = tailMessage.body.messageId;
+  const heldFilePath = nodePath.join(fx.rootDir, "follow-up-queues", childId, `${heldMessageId}.json`);
+  const tailFilePath = nodePath.join(fx.rootDir, "follow-up-queues", childId, `${tailMessageId}.json`);
+  assert.equal(JSON.parse(await fsPromises.readFile(heldFilePath, "utf8")).state, "held",
+    "the head is durably held before the restart");
+  assert.equal(JSON.parse(await fsPromises.readFile(tailFilePath, "utf8")).state, "queued",
+    "the tail is durably queued before the restart");
+  // The fixture's native rows are Codex-authorized; after a restart only an
+  // owner row can still be dispatched, so exercise the ordered-tail path with
+  // the same durable record as an owner follow-up.
+  {
+    const { createHash } = await import("node:crypto");
+    // Owner rows survive a restart as held, so a retired-intent head can be a lasting barrier.
+    for (const rowPath of [heldFilePath, tailFilePath]) {
+      const body = JSON.parse(await fsPromises.readFile(rowPath, "utf8"));
+      delete body.integrity;
+      body.actor = "user";
+      body.integrity = createHash("sha256").update(JSON.stringify(body)).digest("hex");
+      await fsPromises.writeFile(rowPath, JSON.stringify(body));
+    }
+  }
+
+  let sendsAfterRestart = 0;
+  fx.sessionHooks.museSend = async () => {
+    sendsAfterRestart += 1;
+    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: "job-after-restart",
+      messages: [{ actor: "agent", messageId: `after-restart-${sendsAfterRestart}`, text: "after restart" }] };
+  };
+  const host2 = await crashRestart();
+  const restored = (await host2.read({ conversationId: "parent", childId })).json.followUps;
+  assert.equal(restored.state, "held", "the owner custody head is recovered as held after the restart");
+  assert.ok(restored.items?.some((row) => row.messageId === heldMessageId && row.state === "held"),
+    "the recovered held head is listed with its message id, so it can be retired");
+  assert.equal(sendsAfterRestart, 0, "recovery never replays the held head");
+
+  const retired = await host2.deleteQueuedFollowUp({ conversationId: "parent", childId, messageId: heldMessageId });
+  assert.equal(retired.ok, true, retired.error);
+  const readRow = async (rowPath) => {
+    try { return JSON.parse(await fsPromises.readFile(rowPath, "utf8")); } catch { return null; }
+  };
+  const deadline = Date.now() + 5000;
+  let tailRow = await readRow(tailFilePath);
+  while (Date.now() < deadline && tailRow?.state === "queued") {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    tailRow = await readRow(tailFilePath);
+  }
+  assert.notEqual(tailRow?.state, "queued", "the waiting tail is released from behind the retired head");
+  const headRow = await readRow(heldFilePath);
+  assert.ok(headRow === null || headRow.state === "failed", "the retired head is durably failed, not held");
+  assert.ok(sendsAfterRestart <= 1, "only the tail may be attempted; the retired head is never replayed");
+  const afterRetire = (await host2.read({ conversationId: "parent", childId })).json.followUps;
+  assert.equal(afterRetire.items?.some((row) => row.messageId === heldMessageId && row.state === "held") ?? false, false);
+
+  // A further restart does not resurrect the retired head as a held barrier.
+  const sendsBeforeSecondRestart = sendsAfterRestart;
+  const host3 = await crashRestart();
+  await host3.read({ conversationId: "parent", childId });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const headAfterSecond = await readRow(heldFilePath);
+  assert.ok(headAfterSecond === null || headAfterSecond.state === "failed", "the retired head stays retired across a restart");
+  assert.equal(sendsAfterRestart, sendsBeforeSecondRestart, "a second restart never replays the retired head");
+  await host3.shutdown();
+});
+
 // Restart -> production Resume -> actual queue drain. The exact supported queue
 // records (schema, integrity, ordering, custody) are seeded on disk, then the
 // real service recovery and production prompt-free Resume entry points run.

@@ -95,13 +95,13 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.353`, adapter `0.118.1`.
+- Tested: CLI `2.1.354`, adapter `0.119.0`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.353
-npm install --global @agentclientprotocol/claude-agent-acp@0.118.1
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.354
+npm install --global @agentclientprotocol/claude-agent-acp@0.119.0
 ```
 
 ### Codex CLI: `codex-acp`
@@ -162,11 +162,11 @@ npm install --global @xai-official/grok@1.0.116
 
 - Needs `mcode`. ACP support is part of the CLI. The integration also needs
   Node.js when the CLI comes from the vendor script.
-- Tested: CLI `0.8.9`.
+- Tested: CLI `0.9.1`.
 - Vendor: [MiniMax Code](https://github.com/MiniMax-AI/minimax-code).
 
 ```bash
-npm install --global @minimax-ai/code@0.8.9
+npm install --global @minimax-ai/code@0.9.1
 ```
 
 If the vendor installer manages the existing CLI, rerun the vendor installer
@@ -215,12 +215,12 @@ npm install --global @opencode/cli@2.6.6
 ### Pi: `pi`
 
 - Needs both `pi` and the `pi-acp` adapter.
-- Tested: CLI `1.10.0`, adapter `0.0.36`.
+- Tested: CLI `1.11.0`, adapter `0.0.36`.
 - Vendors: [Pi](https://github.com/earendil-works/pi),
   [adapter](https://github.com/svkozak/pi-acp).
 
 ```bash
-npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.10.0
+npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.11.0
 npm install --global pi-acp@0.0.36
 ```
 

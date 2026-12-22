@@ -254,6 +254,17 @@ export function councilSessionKey(conversationId, childId) {
   return createHash("sha256").update(JSON.stringify([conversationId, childId]), "utf8").digest("hex");
 }
 
+function recencyRankFields(filter, entry) {
+  const out = {};
+  for (const field of ["activityRank", "messageRank"]) {
+    const value = entry?.[field];
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_RANK) continue;
+    const filtered = filter("assignments." + field, value);
+    if (filtered === value) out[field] = value;
+  }
+  return out;
+}
+
 function assignmentsDimension(facts, filter) {
   const source = isPlainObject(facts.assignments) ? facts.assignments : null;
   if (source === null) {
@@ -278,6 +289,8 @@ function assignmentsDimension(facts, filter) {
         ? { displayState: filteredLabel(filter, "assignments.displayState", entry.displayState, null) }
         : {}),
       telemetry: telemetryDimension(filter, entry?.telemetry),
+      // Only a relative position crosses: never a time, an identifier or text.
+      ...recencyRankFields(filter, entry),
     } : {}),
     role: filteredLabel(filter, "assignments.role", entry?.role, null),
     ownerType: oneOf(entry?.ownerType, ASSIGNMENT_OWNER_TYPES, "unassigned"),
@@ -844,6 +857,48 @@ function childDisplayState(child, status, { storedOnly, now }) {
   return fresh && activity === "idle" ? "idle" : null;
 }
 
+// The relative order of the stored sessions by recency, and nothing else.
+//
+// The renderer sorts the Assignment history by "Recent activity" and "Last
+// message" without ever holding a time. Both orders come from fields the child
+// task store writes and validates itself: the journal event time of the last
+// activity, the last stored message time and the session creation time. A
+// poll observation, a progress snapshot and any text the agent wrote are not
+// inputs. A value that is not a parseable time, or that lies in the future, is
+// absent rather than guessed, and an absent value never gets a rank.
+const RANK_FUTURE_SKEW_MS = 5 * 60_000;
+const MAX_RANK = 1_000_000;
+
+function storedTimeMs(value, now) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 64) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  return ms <= now + RANK_FUTURE_SKEW_MS ? ms : null;
+}
+
+// Most recent stored session event: the same inputs as the Sessions "Recent
+// activity" sort in the host list route (journal activity, last message, creation).
+function storedActivityMs(child, now) {
+  const times = [
+    storedTimeMs(isPlainObject(child.lastActivity) ? child.lastActivity.at : null, now),
+    storedTimeMs(isPlainObject(child.messageTiming) ? child.messageTiming.lastMessageAt : null, now),
+    storedTimeMs(child.createdAt, now),
+  ].filter((value) => value !== null);
+  return times.length === 0 ? null : Math.max(...times);
+}
+
+function storedMessageMs(child, now) {
+  return storedTimeMs(isPlainObject(child.messageTiming) ? child.messageTiming.lastMessageAt : null, now);
+}
+
+// Dense ranks, 1 for the most recent. Equal times share a rank, so a tie is a
+// tie for the reader too. A null time has no rank.
+function recencyRanks(times) {
+  const distinct = [...new Set(times.filter((value) => value !== null))].sort((a, b) => b - a);
+  const rankOf = new Map(distinct.map((value, index) => [value, index + 1]));
+  return times.map((value) => (value === null ? null : rankOf.get(value)));
+}
+
 export function buildStoredCouncilFacts({
   children = null,
   councilWorkflow = null,
@@ -889,7 +944,9 @@ export function buildStoredCouncilFacts({
   // A repeated identifier names no exact session, so none of its rows is linked.
   const childIdCounts = new Map();
   for (const child of childList) childIdCounts.set(child.childId, (childIdCounts.get(child.childId) ?? 0) + 1);
-  for (const child of childList) {
+  const activityRanks = recencyRanks(childList.map((child) => storedActivityMs(child, now)));
+  const messageRanks = recencyRanks(childList.map((child) => storedMessageMs(child, now)));
+  for (const [childIndex, child] of childList.entries()) {
     const sessionKey = childIdCounts.get(child.childId) === 1 ? councilSessionKey(conversationId, child.childId) : null;
     const rows = Array.isArray(child.council?.assignments) ? child.council.assignments : [];
     const role = (rows.find(row => row?.current === true) ?? rows.at(-1))?.role;
@@ -908,6 +965,8 @@ export function buildStoredCouncilFacts({
       live: childHasLiveActivityProof(child, status),
       ...(displayState === null ? {} : { displayState }),
       ...(sessionKey === null ? {} : { sessionKey }),
+      ...(activityRanks[childIndex] === null ? {} : { activityRank: activityRanks[childIndex] }),
+      ...(messageRanks[childIndex] === null ? {} : { messageRank: messageRanks[childIndex] }),
       telemetry: projectChildTelemetry(child),
     }));
   }

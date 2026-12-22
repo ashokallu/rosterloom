@@ -514,12 +514,18 @@ test("owner-selected automatic approval dispatches directly and preserves later 
   });
   execFileSync("git", ["init", "-q", root]); fs.mkdirSync(path.join(root, ".codex-council"));
   const roles = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+  // This test is about owner-selected plan approval, not judge independence. A judge role
+  // (critic, code-reviewer) is admitted only for a verified, host-pinned read-only review and
+  // otherwise stays fail-closed, so the automatic-approval dispatch uses a read-only investigator.
+  const dispatchRole = "investigator";
   const seat = { agent: "muse", model: "test-model", "reasoning-effort": "high" };
   const configFile = path.join(root, ".codex-council/config.jsonc");
   const configText = JSON.stringify({ version: 2,
     roles: Object.fromEntries(roles.map(role => [role, { quorum: 0, width: 1,
-      seats: role === "code-reviewer" ? [seat] : [] }])) });
+      seats: role === dispatchRole ? [seat] : [] }])) });
   fs.writeFileSync(configFile, configText);
+  // A dispatch under a council role stages that role's brief, so the project must carry it.
+  fs.writeFileSync(path.join(root, ".codex-council", dispatchRole + ".md"), "# Investigator\n\nInvestigate read-only and report findings.\n");
   const council = await loadProjectCouncilDefaults({ projectRoot: root });
   const modelOptions = [{ id: seat.model, label: "Test", effortOptions: [{ id: "high", label: "High" }] }];
   const config = { kind: "muse", modelId: seat.model, effortId: "high", runtimeRevision: "c".repeat(64),
@@ -547,7 +553,7 @@ test("owner-selected automatic approval dispatches directly and preserves later 
     cancel: async () => ({ cancelled: true, reconciled: true, descendants: [] }),
     shutdown: async () => ({ confirmedEmpty: true }) });
   const preferences = { version: 1, revision: council.turnPolicy.revision, rankWorkhorses: false,
-    autoApprovePlans: true, parallelAgents: Object.fromEntries(roles.map(role => [role, role === "code-reviewer" ? 1 : 0])) };
+    autoApprovePlans: true, parallelAgents: Object.fromEntries(roles.map(role => [role, role === dispatchRole ? 1 : 0])) };
   const selection = { conversationId: f.source.sourceThreadId, projectRoot: root, agentKinds: ["muse"],
     agentConfigs: [config], councilPreferences: preferences };
   assert.equal(host.setPlanAutoApproval({ conversationId: f.source.sourceThreadId, enabled: true, expectedRevision: host.readPlanAutoApproval({ conversationId: f.source.sourceThreadId }).json.revision, operationId: 'a'.repeat(32) }).ok, true);
@@ -558,8 +564,8 @@ test("owner-selected automatic approval dispatches directly and preserves later 
   assert.deepEqual(await approvalStatus(), { selectedForTurn: true, hold: null });
   f.ask(); f.answer("Approve"); // Prior approval for another artifact, before any ACP plan.
   const send = callId => host.codexSend({ ...f.source, sourceCallId: callId, conversationId: f.source.sourceThreadId,
-    agentKind: "muse", modelId: seat.model, effortId: "high", targetMode: "read-only", councilRole: "code-reviewer",
-    phaseId: "review", sourceRevision: "fixture", label: "[code-reviewer] fixture", message: "Review fixture" });
+    agentKind: "muse", modelId: seat.model, effortId: "high", targetMode: "read-only", councilRole: dispatchRole,
+    phaseId: "investigate", sourceRevision: "fixture", label: "[" + dispatchRole + "] fixture", message: "Investigate fixture" });
   const result = await send("before-plan"); assert.equal(result.ok, true, result.error);
   assert.equal(prompts, 1);
   f.publish();
@@ -585,7 +591,10 @@ test("owner-selected automatic approval dispatches directly and preserves later 
   assert.equal(planRevisedDuringTarget, true, 'the target callback revised the plan');
   assert.equal(f.check(f.source, { autoApprove: false }), false, 'the revised plan has no matching approval');
   assert.equal(prompts, 1, 'a plan revised during target preparation cannot reach the provider');
-  preferences.parallelAgents["code-reviewer"] = 0;
+  preferences.parallelAgents[dispatchRole] = 0;
+  // Unassigned work needs a current plan approval before it can reach target preparation, so the
+  // steered grant selects automatic approval again; the revocation below must then be what stops it.
+  preferences.autoApprovePlans = true;
   const steered = await host.prepareGrant(selection); assert.equal(steered.ok, true, steered.error);
   assert.equal((await host.grantCommit({ ...selection, threadId: f.source.sourceThreadId,
     turnId: f.source.sourceTurnId, intentId: steered.json.intentId })).ok, true);
@@ -594,7 +603,7 @@ test("owner-selected automatic approval dispatches directly and preserves later 
     conversationId: f.source.sourceThreadId, agentKind: "muse", modelId: seat.model, effortId: "high",
     targetMode: "read-only", label: "Unassigned fixture", message: "Review fixture" });
   assert.equal(refused.ok, false);
-  assert.equal(fs.existsSync(configFile), false, "the asynchronous target callback actually revoked the policy");
+  assert.equal(fs.existsSync(configFile), false, "the asynchronous target callback actually revoked the policy (refused: " + refused.code + ")");
   assert.equal(sessions, 1, "a revoked selected council cannot open an unassigned session");
   assert.equal(prompts, 1, "council policy is rechecked after asynchronous target preparation");
   fs.writeFileSync(configFile, configText); revokeDuringTarget = "git";
@@ -607,7 +616,7 @@ test("owner-selected automatic approval dispatches directly and preserves later 
   assert.equal(prompts, 1);
 });
 
-test("unassigned work dispatches without a plan but respects pending decisions and refusals", async t => {
+test("unassigned work requires plan approval and respects pending decisions and refusals", async t => {
   const { createAcpChildTaskHost } = await import("./host-child-task-service.mjs");
   const { createChildTaskStore } = await import("./child-task-store-v2.mjs");
   const f = fixture(t);
@@ -637,28 +646,36 @@ test("unassigned work dispatches without a plan but respects pending decisions a
   assert.equal(committed.ok, true, committed.error);
   const send = callId => host.codexSend({ ...f.source, sourceCallId: callId, conversationId: f.source.sourceThreadId,
     agentKind: config.kind, modelId: config.modelId, effortId: config.effortId, message: "Inspect the fixture", label: "Fixture", targetMode: "read-only" });
-  const accepted = await send("direct"); assert.equal(accepted.ok, true, accepted.error);
-  assert.equal(sessions, 1); assert.equal(prompts, 1);
+  const accepted = await send("direct"); assert.equal(accepted.ok, false, accepted.error);
+  assert.equal(accepted.code, "council_plan_approval_required");
+  assert.equal(accepted.delivery, "not-dispatched");
+  assert.equal(sessions, 0); assert.equal(prompts, 0);
   f.ask();
   const pending = await send("pending-decision"); assert.equal(pending.ok, false);
   f.answer("Decline");
   const refused = await send("explicit-refusal"); assert.equal(refused.ok, false);
-  assert.equal(sessions, 1); assert.equal(prompts, 1, "no further provider contact during a pending or refused decision");
+  assert.equal(sessions, 0); assert.equal(prompts, 0, "no further provider contact during a pending or refused decision");
 });
 
-for (const withProject of [true, false]) test(`direct unassigned dispatch works ${withProject ? 'without project council files' : 'without a project'}`, async t => {
+for (const withProject of [true, false]) test(`unassigned dispatch needs the current plan approval ${withProject ? 'without project council files' : 'without a project'}`, async t => {
   const { createAcpChildTaskHost } = await import("./host-child-task-service.mjs");
   const { createChildTaskStore } = await import("./child-task-store-v2.mjs");
   const { readProjectAgentConfig } = await import("./host-agent-config.mjs");
   const f = fixture(t), root = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-unassigned-'));
   const project = withProject ? path.join(root, 'project') : null;
   if (project) fs.mkdirSync(project);
-  const host = createAcpChildTaskHost({ rootDir: path.join(root, 'state'), storeFactory: createChildTaskStore,
-    checkPlanApproval: f.check, readProjectAgentConfig });
-  t.after(async () => { await host.shutdown(); fs.rmSync(root, { recursive: true, force: true }); });
   const modelOptions = [{ id: 'model', label: 'Model', effortOptions: [{ id: 'high', label: 'High' }] }];
   const config = { kind: 'muse', modelId: 'model', effortId: 'high', runtimeRevision: 'c'.repeat(64),
     catalogRevision: createHash('sha256').update(JSON.stringify(modelOptions)).digest('hex') };
+  const candidate = { kind: 'muse', label: 'Muse', status: 'not-ready', reason: 'Checking runtime readiness.', expectedVersion: '1.0.0', installedVersion: '1.0.0',
+    cliInstalledVersion: '1.0.0', expectedCliVersion: '1.0.0',
+    components: { adapter: { expectedVersion: '1.0.0', installedVersion: '1.0.0' }, cli: { expectedVersion: '1.0.0', installedVersion: '1.0.0' } },
+    modelOptions, modelDiscovery: { source: 'acp-session-config', observedAt: new Date().toISOString() },
+    catalogRevision: config.catalogRevision, runtimeRevision: config.runtimeRevision,
+    capabilities: { readOnly: true, isolatedWorktree: false, currentBranch: false }, eligible: false };
+  const host = createAcpChildTaskHost({ rootDir: path.join(root, 'state'), storeFactory: createChildTaskStore,
+    checkPlanApproval: f.check, readProjectAgentConfig, agentCandidates: [candidate] });
+  t.after(async () => { await host.shutdown(); fs.rmSync(root, { recursive: true, force: true }); });
   const role = { admittedBy: 'fixture', roleId: 'read', evidence: 'fake adapter' };
   let prompts = 0;
   host.registerAgentAdapter({ kind: 'muse', label: 'Muse', admission: role, readOnlyRole: role,
@@ -671,14 +688,34 @@ for (const withProject of [true, false]) test(`direct unassigned dispatch works 
     cancel: async () => ({ cancelled: true, reconciled: true, descendants: [] }),
     shutdown: async () => ({ confirmedEmpty: true }) });
   const selection = { conversationId: f.source.sourceThreadId, projectRoot: project, agentKinds: ['muse'], agentConfigs: [config] };
-  const prepared = await host.prepareGrant(selection); assert.equal(prepared.ok, true, prepared.error);
-  assert.equal((await host.grantCommit({ ...selection, threadId: f.source.sourceThreadId, turnId: f.source.sourceTurnId,
-    intentId: prepared.json.intentId })).ok, true);
+  const commit = async () => {
+    const prepared = await host.prepareGrant(selection); assert.equal(prepared.ok, true, prepared.error);
+    return host.grantCommit({ ...selection, threadId: f.source.sourceThreadId, turnId: f.source.sourceTurnId,
+      intentId: prepared.json.intentId });
+  };
+  if (!withProject) {
+    // A chat without a project grants nothing until each selected agent was checked for eligibility.
+    const unchecked = await commit();
+    assert.equal(unchecked.ok, false);
+    assert.match(unchecked.error, /Check eligibility for each selected ACP agent/);
+    const checked = await host.checkProjectlessAgent({ kind: 'muse' });
+    assert.equal(checked.ok, true, checked.error);
+    assert.equal(checked.json.evaluated.eligible, true, JSON.stringify([checked.json.evaluated.status, checked.json.evaluated.reason]));
+  }
+  const committed = await commit();
+  assert.equal(committed.ok, true, committed.error);
   const grant = await host.codexGrant({ ...f.source, conversationId: f.source.sourceThreadId });
   assert.equal(grant.json.councilWorkflow.held, false);
-  assert.equal(grant.json.orchestrationPolicy.unassignedDirect, true);
-  const result = await host.codexSend({ ...f.source, conversationId: f.source.sourceThreadId, agentKind: 'muse',
+  assert.equal(grant.json.orchestrationPolicy.unassignedDirect, false, 'an unassigned dispatch is no longer a plan-free route');
+  const send = () => host.codexSend({ ...f.source, conversationId: f.source.sourceThreadId, agentKind: 'muse',
     modelId: 'model', effortId: 'high', message: 'Solve the problem', label: 'General problem' });
+  // Without the owner's current approval of the exact plan, nothing is dispatched.
+  const refused = await send();
+  assert.equal(refused.ok, false);
+  assert.match(String(refused.error ?? refused.reason ?? ''), /plan approval|approval of/i, JSON.stringify(Object.keys(refused)));
+  assert.equal(prompts, 0);
+  f.publish(); f.ask({}, 8); f.answer('Approve', 8); f.journal();
+  const result = await send();
   assert.equal(result.ok, true, result.error);
   assert.equal(prompts, 1);
   if (!withProject) {

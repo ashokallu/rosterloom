@@ -7,11 +7,12 @@ const vm = require("node:vm");
 const { createAcpNativeMainRelay, createAcpNativeUtilityRelay } = require("./host-native-relay.js");
 const { createTaskListIngress } = require("../live-task-list/ingress.js");
 const { createTaskListCoordinator } = require("../live-task-list/coordinator.js");
-const { mkdirSync, mkdtempSync, rmSync } = require("node:fs");
+const { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { createHash } = require("node:crypto");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { observePlanApproval, checkPlanApproval, explainPlanApproval, coreIngress, mcpIngress,
-  observeMcpSource } = require("./host-native-origin.js");
+  observeMcpSource, applyCoreIngressSource } = require("./host-native-origin.js");
 
 class RelayPort extends EventEmitter {
   start() {}
@@ -306,4 +307,394 @@ test("the private native relay preserves exact approval and tool origin across t
     globalThis.__codexLinuxAcpCoreDispatchV1 = oldDispatcher;
     signal.abort();
   }
+});
+
+test("the private native relay forwards pending metadata for trusted-journal verification", async (t) => {
+  const home = mkdtempSync(path.join(tmpdir(), "acp-relay-input-resolution-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const source = { threadId: "relay-thread", turnId: "relay-turn", callId: "call_layout_relay" };
+  const signal = new AbortController();
+  t.after(() => signal.abort());
+  const main = createAcpNativeMainRelay(observePlanApproval, observeMcpSource, coreIngress, RelayChannel);
+  const utilityObserver = vm.runInNewContext("(" + observePlanApproval.toString() + ")", { require, Buffer });
+  const utility = createAcpNativeUtilityRelay(utilityObserver);
+  const ownerPort = new EventEmitter();
+  const utilityOwnerPort = new EventEmitter();
+  const [port] = main.createPort("local", signal.signal, ownerPort);
+  const raw = { hostId: "local", isLocalAppServerConnection: () => true, connection: {},
+    captureRequestLifetime: () => () => {}, registerInternalNotificationHandler: () => () => {} };
+  const facade = {
+    hostId: "local",
+    getConnectionState: () => "connected",
+    registerInternalConnectionStateHandler: () => () => {},
+    captureRequestLifetime: () => () => {},
+  };
+  main.bind(facade);
+  utility.bind(port, () => raw, utilityOwnerPort);
+  const flush = () => new Promise(setImmediate);
+
+  utility.observe(raw, { method: "turn/started", params: { threadId: source.threadId,
+    turn: { id: source.turnId, status: "inProgress" } } }, "notification");
+  utility.observe(raw, {
+    id: 21,
+    method: "item/tool/requestUserInput",
+    params: {
+      threadId: source.threadId,
+      turnId: source.turnId,
+      itemId: source.callId,
+      questions: [{
+        id: "decision",
+        header: "Approval",
+        question: "Approve layout?",
+        isOther: false,
+        isSecret: false,
+        options: ["Approve", "Decline", "Give feedback"].map(label => ({ label })),
+      }],
+    },
+  }, "request");
+  await flush();
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "input-pending");
+
+  utility.observe(raw, { method: "serverRequest/resolved", params: { requestId: 21 } }, "notification");
+  await flush();
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "input-answer-unverified");
+
+  const profile = "e".repeat(64);
+  const root = path.join(home, "structured-user-decisions");
+  const dir = path.join(root, profile);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  chmodSync(dir, 0o700);
+  const writeRecord = ({ callId = source.callId, disposition = "approved", answers = ["Approve"] } = {}) => {
+    const file = path.join(dir, "journal.json");
+    writeFileSync(file, JSON.stringify({
+      schema_version: 2,
+      records: [{
+        key: "fixture",
+        binding: {
+          schema_version: 1,
+          namespace: "codex_app",
+          tool: "request_user_decision",
+          mode: "approval",
+          profile_id: profile,
+          auth_mode: "fixture",
+          auth_revision: 1,
+          host_id: "fixture-host",
+          thread_id: source.threadId,
+          turn_id: source.turnId,
+          call_id: callId,
+          decision_id: "layout-approval",
+          version: "1",
+          artifact_digest: "sha256:" + createHash("sha256").update("Relay layout").digest("hex"),
+          request_digest: "sha256:" + "f".repeat(64),
+        },
+        state: { status: "resolved", disposition, answers, resolved_at_ms: Date.now() },
+      }],
+    }), { mode: 0o600 });
+    chmodSync(file, 0o600);
+  };
+
+  writeRecord({ callId: "wrong-call" });
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "input-answer-unverified");
+
+  writeRecord();
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), true);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), false);
+  assert.equal(explainPlanApproval(source, home), "plan-not-observed");
+
+  writeRecord({ disposition: "declined", answers: ["Decline"] });
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "explicit-refusal");
+
+  // Patched authoritySource includes both journal helpers so VM bundles never throw ReferenceError.
+  const bundle = 'class Connection{request(e){this.requestUserInputAutoResolution.observeServerRequest(e);for(let{methods:t,handler:n}of this.internalServerRequestHandlers){n(e)}}' +
+    'notify(e){this.requestUserInputAutoResolution.observeServerNotification(e)}' +
+    'async handleClientResponse(e,t,n){this.userVerification.remove(e.id)}}';
+  const patched = applyCoreIngressSource(bundle);
+  const ctx = { exports: {}, require, Buffer, process };
+  vm.runInNewContext(patched + ";exports.Connection=Connection;", ctx);
+  assert.equal(ctx.__codexLinuxAcpExplainPlanApprovalV1({ threadId: "missing", turnId: "missing" }), "observer-not-active");
+  const vmConn = new ctx.exports.Connection();
+  Object.assign(vmConn, {
+    hostId: "local",
+    connection: {},
+    isLocalAppServerConnection: () => true,
+    internalServerRequestHandlers: [],
+    requestUserInputAutoResolution: { observeServerRequest: () => {}, observeServerNotification: () => {} },
+    userVerification: { remove: () => {} },
+  });
+  vmConn.notify({ method: "turn/started", params: { threadId: source.threadId, turn: { id: source.turnId, status: "inProgress" } } });
+  vmConn.request({
+    id: 22,
+    method: "item/tool/requestUserInput",
+    params: {
+      threadId: source.threadId,
+      turnId: source.turnId,
+      itemId: source.callId,
+      questions: [{ id: "decision", header: "Approval", isOther: false, isSecret: false,
+        options: ["Approve", "Decline", "Give feedback"].map(label => ({ label })) }],
+    },
+  });
+  vmConn.notify({ method: "serverRequest/resolved", params: { requestId: 22 } });
+  writeRecord();
+  assert.equal(ctx.__codexLinuxAcpCheckPlanApprovalV1(source, home, { autoApprove: true }), true);
+  assert.equal(ctx.__codexLinuxAcpExplainPlanApprovalV1(source, home), "plan-not-observed");
+});
+
+test("the private native relay supports sequential remotely resolved inputs without inputConflict while preserving refusal and unverified guards", async (t) => {
+  const home = mkdtempSync(path.join(tmpdir(), "acp-relay-seq-input-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const source = { threadId: "relay-seq-thread", turnId: "relay-seq-turn" };
+  const call1 = "call_relay_seq_1", call2 = "call_relay_seq_2";
+  const signal = new AbortController();
+  t.after(() => signal.abort());
+  const main = createAcpNativeMainRelay(observePlanApproval, observeMcpSource, coreIngress, RelayChannel);
+  const utilityObserver = vm.runInNewContext("(" + observePlanApproval.toString() + ")", { require, Buffer });
+  const utility = createAcpNativeUtilityRelay(utilityObserver);
+  const ownerPort = new EventEmitter();
+  const utilityOwnerPort = new EventEmitter();
+  const [port] = main.createPort("local", signal.signal, ownerPort);
+  const raw = { hostId: "local", isLocalAppServerConnection: () => true, connection: {},
+    captureRequestLifetime: () => () => {}, registerInternalNotificationHandler: () => () => {} };
+  const facade = {
+    hostId: "local",
+    getConnectionState: () => "connected",
+    registerInternalConnectionStateHandler: () => () => {},
+    captureRequestLifetime: () => () => {},
+  };
+  main.bind(facade);
+  utility.bind(port, () => raw, utilityOwnerPort);
+  const flush = () => new Promise(setImmediate);
+
+  const profile = "e".repeat(64);
+  const root = path.join(home, "structured-user-decisions");
+  const dir = path.join(root, profile);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  chmodSync(dir, 0o700);
+  const makeRecord = ({ callId, mode, disposition, answers }) => ({
+    key: callId,
+    binding: {
+      schema_version: 1,
+      namespace: "codex_app",
+      tool: "request_user_decision",
+      mode,
+      profile_id: profile,
+      auth_mode: "fixture",
+      auth_revision: 1,
+      host_id: "fixture-host",
+      thread_id: source.threadId,
+      turn_id: source.turnId,
+      call_id: callId,
+      decision_id: "seq-decision",
+      version: "1",
+      artifact_digest: "sha256:" + createHash("sha256").update(callId).digest("hex"),
+      request_digest: "sha256:" + "f".repeat(64),
+    },
+    state: { status: "resolved", disposition, answers, resolved_at_ms: Date.now() },
+  });
+  const writeRecords = (records) => {
+    const file = path.join(dir, "journal.json");
+    writeFileSync(file, JSON.stringify({ schema_version: 2, records }), { mode: 0o600 });
+    chmodSync(file, 0o600);
+  };
+
+  utility.observe(raw, { method: "turn/started", params: { threadId: source.threadId,
+    turn: { id: source.turnId, status: "inProgress" } } }, "notification");
+  utility.observe(raw, {
+    id: 31,
+    method: "item/tool/requestUserInput",
+    params: {
+      ...source,
+      itemId: call1,
+      questions: [{ id: "decision", header: "Input", question: "Which session?", isOther: false, isSecret: false,
+        options: ["Reuse session", "Cancel", "Give feedback"].map(label => ({ label })) }],
+    },
+  }, "request");
+  utility.observe(raw, { method: "serverRequest/resolved", params: { requestId: 31 } }, "notification");
+  await flush();
+
+  const rec1 = makeRecord({ callId: call1, mode: "blocking_input", disposition: "answered", answers: ["Reuse session"] });
+  writeRecords([rec1]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), true);
+
+  utility.observe(raw, {
+    id: 32,
+    method: "item/tool/requestUserInput",
+    params: {
+      ...source,
+      itemId: call2,
+      questions: [{ id: "decision", header: "Approval", question: "Approve layout?", isOther: false, isSecret: false,
+        options: ["Approve", "Decline", "Give feedback"].map(label => ({ label })) }],
+    },
+  }, "request");
+  await flush();
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "input-pending");
+
+  utility.observe(raw, { method: "serverRequest/resolved", params: { requestId: 32 } }, "notification");
+  await flush();
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "input-answer-unverified");
+
+  const rec2 = makeRecord({ callId: call2, mode: "approval", disposition: "approved", answers: ["Approve"] });
+  writeRecords([rec1, rec2]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), true);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), false);
+
+  // Answering question 2 locally still requires earlier retired question 1 to remain verified and non-refused.
+  utility.observe(raw, { id: 32, result: { answers: { decision: { answers: ["Approve"] } } } }, "response");
+  await flush();
+  writeRecords([rec2]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "input-answer-unverified");
+
+  writeRecords([makeRecord({ callId: call1, mode: "blocking_input", disposition: "feedback", answers: ["Feedback received"] }), rec2]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "explicit-refusal");
+
+  writeRecords([rec1, rec2]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), true);
+
+  // A late local refusal on retired question 1 propagates through the relay and holds the turn.
+  utility.observe(raw, { id: 31, result: { answers: { decision: { answers: ["Give feedback"] } } } }, "response");
+  await flush();
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+  assert.equal(explainPlanApproval(source, home), "explicit-refusal");
+});
+
+test("the private native relay preserves retired and responded approval state across a revised plan", async (t) => {
+  const home = mkdtempSync(path.join(tmpdir(), "acp-relay-retired-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  let source = { threadId: "relay-retired-thread", turnId: "relay-retired-turn" };
+  const signal = new AbortController();
+  t.after(() => signal.abort());
+  const main = createAcpNativeMainRelay(observePlanApproval, observeMcpSource, coreIngress, RelayChannel);
+  const utilityObserver = vm.runInNewContext("(" + observePlanApproval.toString() + ")", { require, Buffer });
+  const utility = createAcpNativeUtilityRelay(utilityObserver);
+  const ownerPort = new EventEmitter();
+  const utilityOwnerPort = new EventEmitter();
+  const [port] = main.createPort("local", signal.signal, ownerPort);
+  const raw = { hostId: "local", isLocalAppServerConnection: () => true, connection: {},
+    captureRequestLifetime: () => () => {}, registerInternalNotificationHandler: () => () => {} };
+  const facade = {
+    hostId: "local",
+    getConnectionState: () => "connected",
+    registerInternalConnectionStateHandler: () => () => {},
+    captureRequestLifetime: () => () => {},
+  };
+  main.bind(facade);
+  utility.bind(port, () => raw, utilityOwnerPort);
+  const flush = () => new Promise(setImmediate);
+
+  const profile = "d".repeat(64);
+  const root = path.join(home, "structured-user-decisions");
+  const dir = path.join(root, profile);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(root, 0o700);
+  chmodSync(dir, 0o700);
+  const digestOf = text => "sha256:" + createHash("sha256").update(text).digest("hex");
+  const plan1 = [
+    "ACP round plan:", "",
+    "- Objective: Verify a retired approval through the relay.",
+    "- Council this turn: test-agent / test-model / high; Investigator.",
+    "- Who gets what, and why: One Investigator verifies the retired approval.",
+    "- Access: Read-only, the affected module.",
+    "- Bounds: Maximum 1 prompt, 1 concurrent call. Stop after verification; cost is unknown.",
+  ].join("\n");
+  const plan2 = plan1 + "\n- Revision: updated.";
+  const makeRecord = (callId, artifactText) => ({
+    key: callId,
+    binding: {
+      schema_version: 1,
+      namespace: "codex_app",
+      tool: "request_user_decision",
+      mode: "approval",
+      profile_id: profile,
+      auth_mode: "fixture",
+      auth_revision: 1,
+      host_id: "fixture-host",
+      thread_id: source.threadId,
+      turn_id: source.turnId,
+      call_id: callId,
+      decision_id: "retired-decision",
+      version: "1",
+      artifact_digest: digestOf(artifactText),
+      request_digest: "sha256:" + "f".repeat(64),
+    },
+    state: { status: "resolved", disposition: "approved", answers: ["Approve"], resolved_at_ms: Date.now() },
+  });
+  const writeRecords = (records) => {
+    const file = path.join(dir, "journal.json");
+    writeFileSync(file, JSON.stringify({ schema_version: 2, records }), { mode: 0o600 });
+    chmodSync(file, 0o600);
+  };
+  const post = (id, text) => utility.observe(raw, { method: "item/completed",
+    params: { ...source, item: { type: "agentMessage", id, text } } }, "notification");
+  const ask = (id, callId, header, labels) => utility.observe(raw, {
+    id,
+    method: "item/tool/requestUserInput",
+    params: { ...source, itemId: callId, questions: [{ id: "decision", header, question: "Choose?",
+      isOther: false, isSecret: false, options: labels.map(label => ({ label })) }] },
+  }, "request");
+  const answer = (id, label) => utility.observe(raw,
+    { id, result: { answers: { decision: { answers: [label] } } } }, "response");
+
+  utility.observe(raw, { method: "turn/started", params: { threadId: source.threadId,
+    turn: { id: source.turnId, status: "inProgress" } } }, "notification");
+  post("plan-1", plan1);
+  ask(41, "call_retired_1", "Approval", ["Approve", "Decline", "Give feedback"]);
+  // A remote approval resolves the request without a local response; a later input retires it.
+  utility.observe(raw, { method: "serverRequest/resolved", params: { requestId: 41 } }, "notification");
+  ask(42, "call_retired_2", "Input", ["Reuse session", "Cancel", "Give feedback"]);
+  answer(42, "Reuse session");
+  post("plan-2", plan2);
+  await flush();
+
+  writeRecords([makeRecord("call_retired_1", plan1)]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), true,
+    "the relayed retired approval is superseded, not a refusal of the revised plan");
+  assert.notEqual(explainPlanApproval(source, home), "explicit-refusal");
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), false,
+    "and it never authorizes the revised plan");
+
+  ask(43, "call_retired_3", "Approval", ["Approve", "Decline", "Give feedback"]);
+  answer(43, "Approve");
+  await flush();
+  writeRecords([makeRecord("call_retired_1", plan1), makeRecord("call_retired_3", plan2)]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), true, "the replacement approval verifies");
+
+  // The delayed positive response of the retired predecessor must not revoke the replacement.
+  answer(41, "Approve");
+  await flush();
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), true);
+  assert.notEqual(explainPlanApproval(source, home), "explicit-refusal");
+
+  // An unverifiable record for the superseded request keeps the hold.
+  writeRecords([makeRecord("call_retired_3", plan2)]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), false);
+
+  // A second turn, plan unchanged: the retired request awaits its response until the late local
+  // approval arrives, and the relayed `responded` state is what clears that wait.
+  source = { threadId: "relay-retired-thread", turnId: "relay-retired-turn-b" };
+  utility.observe(raw, { method: "turn/started", params: { threadId: source.threadId,
+    turn: { id: source.turnId, status: "inProgress" } } }, "notification");
+  post("plan-b1", plan1);
+  ask(51, "call_retired_b1", "Approval", ["Approve", "Decline", "Give feedback"]);
+  utility.observe(raw, { method: "serverRequest/resolved", params: { requestId: 51 } }, "notification");
+  ask(52, "call_retired_b2", "Input", ["Reuse session", "Cancel", "Give feedback"]);
+  answer(52, "Reuse session");
+  await flush();
+  writeRecords([makeRecord("call_retired_b1", plan1)]);
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), false, "no manual approval was observed");
+  assert.equal(explainPlanApproval(source, home), "approval-response-pending");
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), true);
+  answer(51, "Approve");
+  await flush();
+  assert.notEqual(explainPlanApproval(source, home), "approval-response-pending",
+    "the relayed responded state clears the wait");
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), true);
 });

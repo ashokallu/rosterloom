@@ -2197,3 +2197,308 @@ test("grouped, a sort header and a model link each keep focus when a measurement
   assert.equal(focused[0].textContent, label, "the same session's link has focus");
   assert.equal(openButtons(f).indexOf(focused[0]) !== 0, true, "the link moved with its session");
 });
+
+// --- Unreported facts are never read as zero ---------------------------------
+
+test("an unreported availability or duty fact never reads as Direct, none needed or Baseline only", () => {
+  const factory = acpCouncilActivityViewFactory();
+  const unreported = { presence: "unavailable", enabledCount: 0, roles: [], acpEnabled: null, eligibilityState: "observational" };
+  const cases = [
+    viewWith({ availability: unreported, duties: { presence: "unavailable", obligations: [] } }),
+    viewWith({ availability: unreported }),
+    viewWith({ duties: { presence: "unsupported", obligations: [] } }),
+    viewWith({ availability: undefined, duties: undefined })
+  ];
+  for (const view of cases) {
+    const summary = factory.summaryFor(view);
+    assert.equal(summary.chip, "Uncertain");
+    assert.doesNotMatch(summary.sentence, /none needed|Baseline only/);
+    assert.match(summary.sentence, /not reported/);
+  }
+  const known = factory.summaryFor(viewWith({
+    availability: { presence: "none", enabledCount: 0, roles: [], acpEnabled: true, eligibilityState: "observational" }
+  }));
+  assert.equal(known.chip, "Direct", "a reported zero stays a genuine zero");
+  assert.equal(known.sentence, "Baseline only · 0 roles enabled, none needed for this request.");
+});
+
+test("a known duty is reported instead of none needed", () => {
+  const summary = acpCouncilActivityViewFactory().summaryFor(viewWith({
+    availability: { presence: "none", enabledCount: 3, roles: [], acpEnabled: true, eligibilityState: "observational" },
+    duties: { presence: "none", obligations: [{ ruleId: "r1", origin: "baseline", status: "open", policyProvenance: "overlay_applied" }] }
+  }));
+  assert.equal(summary.sentence, "Overlay applied · 3 roles enabled, 1 required duty active.");
+  assert.equal(summary.chip, "Duty pending", "a known required duty is never labelled Direct");
+  assert.notEqual(summary.chip, "Direct");
+});
+
+test("the Direct chip and the active-duty sentence never appear together", () => {
+  const factory = acpCouncilActivityViewFactory();
+  const availability = { presence: "none", enabledCount: 3, roles: [], acpEnabled: true, eligibilityState: "observational" };
+  const duty = { ruleId: "r1", origin: "baseline", status: "open", policyProvenance: "baseline_only" };
+  const withDuty = factory.summaryFor(viewWith({ availability, duties: { presence: "none", obligations: [duty] } }));
+  assert.equal(withDuty.chip, "Duty pending");
+  assert.match(withDuty.sentence, /1 required duty active/);
+  const noDuty = factory.summaryFor(viewWith({ availability, duties: { presence: "none", obligations: [] } }));
+  assert.equal(noDuty.chip, "Direct", "a reported zero duties keeps Direct");
+  assert.match(noDuty.sentence, /none needed/);
+  // An assignment still takes precedence over a pending duty.
+  const assigned = factory.summaryFor(viewWith({ availability,
+    duties: { presence: "none", obligations: [duty] },
+    assignments: { presence: "none", roles: [{ role: "Workhorse", ownerType: "main_explicit", selfReviewFlag: false, reason: "explicitly assigned" }] } }));
+  assert.equal(assigned.chip, "Assigned");
+});
+
+test("the opened panel marks unreported availability, duties and assignments instead of zero or none", async () => {
+  const doc = makeDoc();
+  const container = doc.createElement("div");
+  const factory = acpCouncilActivityViewFactory();
+  const view = viewWith({
+    availability: { presence: "unavailable", enabledCount: 0, roles: [], acpEnabled: null, eligibilityState: "observational" },
+    duties: { presence: "unavailable", obligations: [] },
+    assignments: { presence: "unavailable", roles: [] }
+  });
+  const handle = factory.mountPanelAvailability(container, { conversationId: "task-one", host: {
+    readCouncilActivityView: async () => view, onCouncilActivityAuthzInvalidation: () => () => {}
+  }, doc });
+  await new Promise((resolve) => setImmediate(resolve));
+  const text = container.walk().map((node) => node.textContent).join("\n");
+  assert.match(text, /Availability: not reported/);
+  assert.match(text, /Required duties: unavailable \(not a genuine zero-duty result\)/);
+  assert.match(text, /Current assignments: unavailable \(not a genuine zero-assignment result\)/);
+  assert.doesNotMatch(text, /0 enabled|Required duties: none|Current assignments: none|Eligibility:/);
+  handle.release();
+});
+
+// --- History role names follow the Council roles control panel ---------------
+
+test("history role names use the control panel's light and dark pairs and leave other roles uncoloured", async () => {
+  const turnPicker = read("renderer/turn-picker.js");
+  const accents = [...turnPicker.match(/var ROLE_ACCENTS = \[([^;]*?)\];/)[1].matchAll(/\["(#[0-9a-f]{6})", "(#[0-9a-f]{6})"\]/g)]
+    .map((match) => [match[1], match[2]]);
+  const panelRoles = [...turnPicker.match(/var COUNCIL_ROLES = \[([^;]*?)\];/)[1].matchAll(/\["([a-z-]+)", "/g)]
+    .map((match) => match[1]);
+  assert.equal(panelRoles.length, 6);
+  assert.equal(accents.length, panelRoles.length);
+  const rows = panelRoles.map((role) => ({ ...historyRecord({}), role }))
+    .concat([{ ...historyRecord({}), role: "mystery" }, { ...historyRecord({}), role: undefined }]);
+  const history = await mountHistory(rows);
+  const names = history().querySelectorAll("[data-council-history-role]");
+  assert.equal(names.length, 8);
+  const coloured = names.filter((node) => node.getAttribute("data-acp-role-name") !== null);
+  assert.deepEqual(coloured.map((node) => node.getAttribute("data-acp-role-name")).sort(), [...panelRoles].sort());
+  coloured.forEach((node) => assert.equal(node.textContent.toLowerCase().replace(" ", "-"),
+    node.getAttribute("data-acp-role-name"), "the attribute names the role the cell shows"));
+  assert.deepEqual(names.filter((node) => node.getAttribute("data-acp-role-name") === null)
+    .map((node) => node.textContent).sort(), ["Mystery", "Unassigned"],
+  "an unknown or unassigned role keeps the surrounding colour");
+  const style = history().walk().find((node) => node.tag === "style").textContent;
+  panelRoles.forEach((role, index) => {
+    assert.ok(style.includes("[data-council-history-role][data-acp-role-name=\"" + role + "\"]"), role);
+    assert.ok(style.includes("{color:light-dark(" + accents[index].join(",") + ")}"),
+      role + " uses the control panel's pair");
+  });
+});
+
+test("grouping history by role colours the group name with the same role pair", async () => {
+  const history = await mountHistory([
+    { ...historyRecord({}), role: "critic" }, { ...historyRecord({}), role: "mystery" }]);
+  pressHistoryOption(history(), "data-council-history-group-option", "role");
+  const labels = history().querySelectorAll("[data-council-history-group-label]");
+  assert.deepEqual(labels.map((node) => [node.textContent, node.getAttribute("data-acp-role-name")])
+    .sort((x, y) => x[0].localeCompare(y[0])), [["Critic", "critic"], ["Mystery", null]]);
+});
+
+// --- The Sort row of the Assignment history ----------------------------------
+//
+// Active first (the default), Recent activity and Last message, as the Session
+// filters offer them. The host projects only relative recency ranks, 1 for the
+// newest; the view never holds a time.
+
+const rankedRow = (model, extra = {}) => ({ ...historyRecord({}), model, ...extra });
+const orderRows = () => [
+  rankedRow("m-a", { activityRank: 1, messageRank: 3 }),
+  openRecord("m-b", { activityRank: 4, messageRank: 1 }),
+  rankedRow("m-c"),
+  rankedRow("m-d", { activityRank: 2, messageRank: 2 }),
+  rankedRow("m-e", { activityRank: 2, messageRank: 2 }),
+];
+const sortSelect = (f) => f.history().querySelectorAll("[data-council-history-sort-select]")[0];
+const sortReset = (f) => f.history().querySelectorAll("[data-council-history-sort-reset]")[0];
+async function chooseOrder(f, value) {
+  const select = sortSelect(f);
+  select.value = value;
+  for (const listener of select.listeners.get("change") ?? []) listener();
+  await f.settle();
+}
+async function pressReset(f) {
+  for (const listener of sortReset(f).listeners.get("click") ?? []) listener();
+  await f.settle();
+}
+
+test("the Sort row offers the Session filters' three choices, Active first by default, before the list", async () => {
+  const f = await mountPolled(orderRows(), { conversationId: "task-one" });
+  await openHistory(f);
+  const row = f.history().querySelectorAll("[data-council-history-sort-row]")[0];
+  assert.ok(row, "the history offers a Sort row");
+  assert.equal(row.getAttribute("role"), "group");
+  assert.equal(row.children[0].textContent, "Sort");
+  const select = sortSelect(f);
+  assert.equal(select.tag, "select", "a native select, like the Session filters");
+  assert.equal(select.getAttribute("aria-label"), "Sort assignment history by");
+  assert.deepEqual(select.children.map((option) => [option.getAttribute("value"), option.textContent]),
+    [["active", "Active first"], ["activity", "Recent activity"], ["message", "Last message"]]);
+  assert.equal(select.value, "active");
+  assert.equal(sortReset(f).tag, "button");
+  assert.equal(sortReset(f).disabled, true, "the default has nothing to reset");
+  assert.match(sortReset(f).getAttribute("aria-label"), /Reset assignment history sort to Active first/);
+  const order = f.history().walk();
+  assert.ok(order.indexOf(row) < order.indexOf(f.history().querySelectorAll("[data-council-history-list]")[0]),
+    "the Sort row sits above the table");
+  assert.ok(f.history().querySelectorAll("[data-council-history-filter]").every((entry) => entry !== row),
+    "the existing filter rows are unchanged");
+});
+
+test("Active first, Recent activity and Last message order by rank, live first, missing last, ties stable", async () => {
+  const f = await mountPolled(orderRows(), { conversationId: "task-one" });
+  await openHistory(f);
+  assert.deepEqual(sortModels(f), ["m-b", "m-a", "m-d", "m-e", "m-c"],
+    "the live session first, then the newest, equal ranks in stored order, no rank last");
+  await chooseOrder(f, "activity");
+  assert.deepEqual(sortModels(f), ["m-a", "m-d", "m-e", "m-b", "m-c"], "a live session gets no priority here");
+  assert.equal(sortSelect(f).value, "activity");
+  assert.equal(sortReset(f).disabled, false);
+  await chooseOrder(f, "message");
+  assert.deepEqual(sortModels(f), ["m-b", "m-d", "m-e", "m-a", "m-c"]);
+  assert.equal(sortSelect(f).value, "message");
+  await chooseOrder(f, "active");
+  assert.deepEqual(sortModels(f), ["m-b", "m-a", "m-d", "m-e", "m-c"]);
+  assert.equal(sortReset(f).disabled, true);
+});
+
+test("a rank that is not a positive whole number counts as missing and is never trusted", async () => {
+  const f = await mountPolled([
+    rankedRow("m-a", { activityRank: "1" }), rankedRow("m-b", { activityRank: 0 }),
+    rankedRow("m-c", { activityRank: 5 }), rankedRow("m-d", { activityRank: 1.5 }),
+    rankedRow("m-e", { activityRank: -3 }), rankedRow("m-f", { activityRank: Number.NaN }),
+    rankedRow("m-g", { activityRank: Number.POSITIVE_INFINITY }), rankedRow("m-h", { activityRank: { n: 1 } }),
+  ], { conversationId: "task-one" });
+  await openHistory(f);
+  await chooseOrder(f, "activity");
+  assert.deepEqual(sortModels(f), ["m-c", "m-a", "m-b", "m-d", "m-e", "m-f", "m-g", "m-h"],
+    "only the valid rank leads; every other row keeps its stored place below it");
+});
+
+test("the order applies inside every group and the groups keep their own order", async () => {
+  const f = await mountPolled([
+    rankedRow("m-a", { role: "planner", activityRank: 3 }), rankedRow("m-b", { role: "planner", activityRank: 1 }),
+    rankedRow("m-c", { role: "critic", activityRank: 2 }), rankedRow("m-d", { role: "critic" }),
+    rankedRow("m-e", { role: "planner" }),
+  ], { conversationId: "task-one" });
+  await openHistory(f);
+  chooseGroup(f, "role");
+  await f.settle();
+  await chooseOrder(f, "activity");
+  const cards = groupCards(f.history);
+  assert.deepEqual(cards.map((card) => card.getAttribute("data-council-history-group-card")), ["planner", "critic"]);
+  assert.deepEqual(cards.map((card) => sortModels(f, card)), [["m-b", "m-a", "m-e"], ["m-c", "m-d"]]);
+  assert.equal(sortSelect(f).value, "activity", "the one Sort row serves every group");
+  assert.equal(f.history().querySelectorAll("[data-council-history-sort-select]").length, 1);
+});
+
+test("the Sort row and the column buttons share one state and Reset returns to Active first", async () => {
+  const f = await mountPolled(orderRows(), { conversationId: "task-one" });
+  await openHistory(f);
+  await chooseOrder(f, "message");
+  await clickSort(f, "input");
+  assert.equal(sortState(f, "input").getAttribute("data-sort"), "asc");
+  assert.equal(sortSelect(f).value, "column", "the select names the column sort that is in force");
+  const current = sortSelect(f).children.find((option) => option.getAttribute("value") === "column");
+  assert.equal(current.textContent, "Input (ascending)");
+  assert.equal(sortSelect(f).children.length, 4);
+  assert.equal(sortReset(f).disabled, false);
+  // Picking an order replaces the column sort; no column stays marked.
+  await chooseOrder(f, "activity");
+  assert.equal(sortState(f, "input").getAttribute("data-sort"), "none");
+  assert.equal(sortSelect(f).value, "activity");
+  assert.equal(sortSelect(f).children.length, 3);
+  // Reset clears a column sort back to Active first.
+  await clickSort(f, "output");
+  await pressReset(f);
+  assert.equal(sortState(f, "output").getAttribute("data-sort"), "none");
+  assert.equal(sortSelect(f).value, "active");
+  assert.equal(sortReset(f).disabled, true);
+  assert.deepEqual(sortModels(f), ["m-b", "m-a", "m-d", "m-e", "m-c"]);
+  // Cycling a column through ascending and descending ends at Active first too.
+  await clickSort(f, "input"); await clickSort(f, "input"); await clickSort(f, "input");
+  assert.equal(sortSelect(f).value, "active");
+  assert.equal(sortReset(f).disabled, true);
+});
+
+test("the chosen order is remembered per conversation like the column sort, and nothing else is stored", async (t) => {
+  const storage = memoryStorage(t);
+  const first = await mountPolled(orderRows(), { conversationId: "task-one" });
+  await openHistory(first);
+  await chooseOrder(first, "message");
+  first.handle.release();
+  const [[id, saved]] = storage.entries();
+  assert.equal(id, "task-one");
+  assert.equal(saved.sort, "order:message");
+  assert.deepEqual(Object.keys(saved).sort(),
+    ["collapsed", "grant", "groupBy", "model", "open", "role", "sort", "status"], "selections only, never a rank or a time");
+  const again = await mountPolled(orderRows(), { conversationId: "task-one" });
+  assert.equal(sortSelect(again).value, "message");
+  assert.deepEqual(sortModels(again), ["m-b", "m-d", "m-e", "m-a", "m-c"]);
+  const other = await mountPolled(orderRows(), { conversationId: "task-two" });
+  assert.equal(sortSelect(other).value, "active", "another conversation starts at Active first");
+  await pressReset(again);
+  assert.equal(storage.entries().find(([key]) => key === "task-one")[1].sort, null);
+});
+
+test("an unknown remembered sort falls back to Active first", async (t) => {
+  const storage = memoryStorage(t);
+  for (const bad of ["order:bogus", "order:", "input", "input:sideways", 7, { sort: 1 }]) {
+    storage.data.set(HISTORY_PREFS_KEY, JSON.stringify([["task-one", { sort: bad }]]));
+    const f = await mountPolled(orderRows(), { conversationId: "task-one" });
+    assert.equal(sortSelect(f).value, "active", String(bad));
+    f.handle.release();
+  }
+});
+
+test("a column sort is remembered beside the order choice and shown as the current choice", async (t) => {
+  memoryStorage(t);
+  const first = await mountPolled(orderRows().map((row) => ({ ...row, telemetry: sortTelemetry(1, 1, 1, 1, 1) })),
+    { conversationId: "task-one" });
+  await openHistory(first);
+  await clickSort(first, "requests");
+  first.handle.release();
+  const again = await mountPolled(orderRows(), { conversationId: "task-one" });
+  assert.equal(sortSelect(again).value, "column");
+  assert.equal(sortState(again, "requests").getAttribute("data-sort"), "asc");
+});
+
+test("choosing an order or Reset gives keyboard focus back to the same control", async (t) => {
+  const proto = Object.getPrototypeOf(makeDoc().createElement("div"));
+  const focused = [];
+  proto.focus = function () { focused.push(this); };
+  proto.contains = function (other) { return other === this || this.walk().includes(other); };
+  t.after(() => { delete proto.focus; delete proto.contains; });
+  const f = await mountPolled(orderRows(), { conversationId: "task-one" });
+  await openHistory(f);
+  f.doc.activeElement = sortSelect(f);
+  await chooseOrder(f, "activity");
+  assert.equal(focused.at(-1), sortSelect(f), "the select is the new one and holds focus");
+  f.doc.activeElement = sortReset(f);
+  await pressReset(f);
+  assert.equal(focused.at(-1), sortSelect(f), "a disabled Reset cannot keep focus, so the select takes it");
+});
+
+test("the Sort row keeps the approved layout hooks and the narrow single column", () => {
+  const css = acpCouncilActivityViewFactory.toString();
+  assert.match(css, /\[data-council-history-group-by\],\[data-council-history-filter\],\[data-council-history-sort-row\]\{display:grid;/,
+    "the row shares the label-and-controls grid of the other filters");
+  assert.match(css, /\[data-council-history-sort-row\]>strong\{font-weight:600;line-height:28px;/);
+  assert.match(css, /\[data-council-history-sort-row\] select,\[data-council-history-sort-row\] button\{/);
+  assert.match(css, /\[data-council-history-sort-row\] :is\(select,button\):focus-visible\{outline:2px solid/);
+  assert.match(css, /@container council-history \(max-width:30rem\)\{[^}]*\[data-council-history-sort-row\]/);
+});
