@@ -9,6 +9,10 @@ Prior maintainer testing used Ubuntu 24.04 amd64. The source-only preview
 requires its own build and launch checks. Arm64 and other inherited packaging
 recipes remain unverified for this preview. Gentoo and Nix/NixOS are unsupported.
 
+In Codex Desktop, when ACP grant tools are available, load the packaged
+`acp-client:acp-client-orchestration` skill and complete its current-turn
+routing check before choosing a delegation surface.
+
 For Desktop task identity, terminal placement, handoffs and shared UI, follow
 the packaged [Desktop task coordination skill](plugins/openai-bundled/plugins/computer-use/skills/desktop-task-coordination/SKILL.md).
 For headed tests, follow its [profile and clipboard isolation guidance](plugins/openai-bundled/plugins/computer-use/skills/desktop-task-coordination/references/headed-ui.md).

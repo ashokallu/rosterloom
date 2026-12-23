@@ -3,6 +3,15 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+test("Desktop routing names the packaged ACP skill when grant tools are available", () => {
+  const instructions = readFileSync(new URL("../../AGENTS.md", import.meta.url), "utf8");
+  const routing = instructions.split(/\r?\n\s*\r?\n/)
+    .map(paragraph => paragraph.replace(/\s+/g, " "))
+    .find(paragraph => paragraph.includes("current-turn routing check before choosing a delegation surface"));
+  assert.ok(routing, "AGENTS.md must route Desktop delegation through the current turn's grant");
+  assert.match(routing, /when ACP grant tools are available, load the packaged `acp-client:acp-client-orchestration` skill/);
+});
+
 test("Critic reassignment preserves write boundaries and independent judgment", () => {
   const root = new URL("../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/", import.meta.url);
   const readGuide = path => readFileSync(new URL(path, root), "utf8").replace(/\s+/g, " ");
