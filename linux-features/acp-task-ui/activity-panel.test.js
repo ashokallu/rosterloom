@@ -3088,6 +3088,46 @@ test("an activity-panel current-checkout follow-up keeps the explicit confirmati
   assert.equal(f.bridge.followUps[0].acknowledgedDirectBranch, true);
 });
 
+test("an activity-panel current-checkout session saved at medium is confirmed by high with optional medium", async (t) => {
+  const f = currentCheckoutFixture({
+    childData: (_index, record) => ({ ...record, effortId: "medium", targetMode: "current-branch",
+      target: "/repo/saved-checkout" }),
+    detailData: (detail) => ({ ...detail, effortId: "medium", targetMode: "current-branch",
+      target: "/repo/saved-checkout" }),
+    getGrantStatus: () => grantStatus("active", [{
+      ...currentCheckoutGrant, effortId: "high", allowedReasoningEfforts: ["high", "medium"],
+      projectRoot: "/repo/saved-checkout",
+    }]),
+  });
+  const card = await openActivityCard(f);
+  await draftActivityFollowUp(card, "continue medium in current checkout");
+  assert.equal(cardSend(card).disabled, false,
+    "a current-checkout grant whose optional reasoning efforts include the saved effort confirms it");
+});
+
+test("an activity-panel current-checkout session saved at medium is not confirmed without optional medium or matching target/checkout", async (t) => {
+  for (const grant of [
+    { ...currentCheckoutGrant, effortId: "high", allowedReasoningEfforts: ["high"],
+      projectRoot: "/repo/saved-checkout" },
+    { ...currentCheckoutGrant, effortId: "high", allowedReasoningEfforts: ["high", "medium"],
+      targetMode: "isolated-worktree", projectRoot: "/repo/saved-checkout" },
+    { ...currentCheckoutGrant, effortId: "high", allowedReasoningEfforts: ["high", "medium"],
+      projectRoot: "/repo/other-checkout" },
+  ]) {
+    const f = currentCheckoutFixture({
+      childData: (_index, record) => ({ ...record, effortId: "medium", targetMode: "current-branch",
+        target: "/repo/saved-checkout" }),
+      detailData: (detail) => ({ ...detail, effortId: "medium", targetMode: "current-branch",
+        target: "/repo/saved-checkout" }),
+      getGrantStatus: () => grantStatus("active", [grant]),
+    });
+    const card = await openActivityCard(f);
+    await draftActivityFollowUp(card, "continue medium in current checkout");
+    assert.equal(cardSend(card).disabled, true,
+      "missing optional effort, different targetMode, or different checkout must keep confirmation required");
+  }
+});
+
 test("a stale grant confirmation is refused by the host and the card asks for the explicit confirmation", async (t) => {
   let grant = grantStatus("active", [currentCheckoutGrant]);
   const f = currentCheckoutFixture({

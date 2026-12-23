@@ -519,20 +519,38 @@ function applyCurrentSplitArchitecture(chunk) {
       `CODEX_LINUX_CUA_HOST_SOCKET:process\\.env\\.CODEX_LINUX_CUA_HOST_SOCKET,NODE_REPL_JS_BANNER:[^}]+\\}:\\{\\}\\),)?`, "gu"),
   "current split builder environment");
   const sharedCall = uniqueMatch(chunk, new RegExp(
-    `${escapeRegExp(builder.groups.builder)}\\(\\{\\.\\.\\.(?<options>${ID}),sharedPlugin:!0` +
-      `(?<root>,${ROOT_KEY}:(?:\\("linux"===process\\.platform&&\\k<options>\\?\\.surfaces\\?\\.includes\\("computer"\\)\\?codexLinuxPinNativeRuntime\\((?<pinnedRoot>${ID})\\):\\k<pinnedRoot>\\)|(?<pluginRoot>${ID})))?\\}\\)`, "gu"),
+    `${escapeRegExp(builder.groups.builder)}\\(\\{\\.\\.\\.(?<options>${ID}),sharedPlugin:!0\\}\\)`, "gu"),
   "current split shared plugin builder");
   const sharedOwner = enclosingFunction(chunk, sharedCall.index);
   if (sharedOwner == null) throw drift("current split shared plugin synchronizer owner");
   const sharedOwnerSource = chunk.slice(sharedOwner.start, sharedOwner.end);
   const sharedOwnerHeader = sharedOwnerSource.match(new RegExp(
     `^async function ${ID}\\((?<pluginRoot>${ID}),(?<options>${ID})\\)\\{`, "u"));
-  if (sharedOwnerHeader == null || sharedOwnerHeader.groups.options !== sharedCall.groups.options) {
-    throw drift("current split shared plugin synchronizer parameters");
-  }
+  if (sharedOwnerHeader == null) throw drift("current split shared plugin synchronizer parameters");
   uniqueMatch(sharedOwnerSource, new RegExp(
     `${ID}(?:\\(\\))?\\.join\\(${escapeRegExp(sharedOwnerHeader.groups.pluginRoot)},"\\.mcp\\.json"\\)`, "gu"),
   "current split shared plugin root ownership");
+  if (sharedOwnerHeader.groups.options !== sharedCall.groups.options) {
+    throw drift("current split shared plugin synchronizer parameters");
+  }
+  // Work prepares the executor plugin by copying it into a `.staging-<uuid>`
+  // directory and synchronizing that temporary root. The synchronizer must
+  // therefore never derive a trusted runtime root from its own argument; the
+  // pinned root travels on the launch options instead.
+  // Direct sync and Work both spread the launch options. Keep the selected
+  // plugin root on those options *before* the structuredClone, so the pinned
+  // path also participates in the executor cache key.
+  const launch = uniqueMatch(chunk, new RegExp(
+    `\\{codexHome:(?<home>${ID}),marketplaceName:(?<market>${ID}),runtimePaths:${ID},` +
+      `browserBackends:(?<backends>${ID}),cuaReplSurfaces:(?<surfaces>${ID})\\}=(?<selection>${ID}),` +
+      `(?<thread>${ID})=await ${ID}\\.${ID}\\(\\{appServerConnection:${ID},appVersion:${ID},selection:\\k<selection>,` +
+      `hostServicesPipePath:null,includePrivateProcessEnv:!1\\}\\)[^;]{0,200};if\\("local"===${ID}\\.hostConfig\\.kind\\)\\{let (?<repl>${ID})=\\k<thread>\\?\\.\\["mcp_servers\\.node_repl"\\],` +
+      `(?<config>${ID})=\\{browserBackends:\\k<backends>,deferTools:(?<features>${ID})\\.deferCuaTools,` +
+      `confirmationPolicyConfig:${ID},omitCuaConfirmationPolicyBySku:\\k<features>\\.omitCuaConfirmationPolicyBySku,` +
+      `surfaces:\\k<surfaces>,(?<node>nodeRepl:${ID}\\?void 0:\\k<repl>)(?<root>,${ROOT_KEY}:\\k<selection>\\.${ROOT_KEY})?\\};` +
+      `${ID}=\\(${ID}=await ${ID}\\.${ID}\\(\\{\\.\\.\\.\\k<config>,codexHome:\\k<home>,marketplaceName:\\k<market>,` +
+      `marketplaces:${ID}\\}\\)\\)\\?structuredClone\\(\\k<config>\\):null`, "gu"),
+  "current split Work launch options");
   const daemonCall = uniqueMatch(chunk, new RegExp(
     `${ID}\\.${ID}\\(\\{browserBackends:(?<selection>${ID})\\.browserBackends,` +
       `deferTools:\\k<selection>\\.desktopFeatureAvailability\\.deferCuaTools,confirmationPolicyConfig:${ID}\\.confirmationPolicyConfig,` +
@@ -547,13 +565,15 @@ function applyCurrentSplitArchitecture(chunk) {
     `marketplaces:${selectionOwner.groups.marketplaces},pluginName:${lookup.groups.constants}.${lookup.groups.pluginConst}}),${root}=` +
     `codexLinuxCuaPlugin?.plugin.installed?("linux"===process.platform&&${selector.groups.native}?codexLinuxPinNativeRuntime(${cacheRoot}):${cacheRoot}):null;`;
   const helperSource = pinNativeRuntimeGeneration.toString().replace("pinNativeRuntimeGeneration", "codexLinuxPinNativeRuntime");
+  const rootGuardSource = `if("linux"===process.platform&&${builder.groups.builderSurfaces}.includes("computer")){${rootGuard(ROOT_KEY)}}`;
+  const guarded = builderSource.startsWith(rootGuardSource, builder[0].length);
   const patched = selector.groups.linux != null || builder.groups.root != null || service.groups.patched != null ||
-    environment.groups.patched != null || sharedCall.groups.root != null || daemonCall.groups.root != null ||
-    chunk.includes(marker) || chunk.includes("codexLinuxPinNativeRuntime");
+    environment.groups.patched != null || launch.groups.root != null || daemonCall.groups.root != null ||
+    guarded || chunk.includes(marker) || chunk.includes("codexLinuxPinNativeRuntime");
   if (patched) {
     if (selector.groups.linux != null && selector.groups.modeLinux != null && selectionReturn.groups.selectionRoot != null && builder.groups.root != null &&
-        service.groups.patched != null && environment.groups.patched != null && sharedCall.groups.root != null &&
-        sharedCall.groups.pinnedRoot === sharedOwnerHeader.groups.pluginRoot && daemonCall.groups.root != null &&
+        service.groups.patched != null && environment.groups.patched != null && launch.groups.root != null &&
+        daemonCall.groups.root != null && guarded &&
         chunk.split(marker).length === 2 && selectionModule.includes(selectionInjection) &&
         chunk.includes("\n;" + helperSource + "\n") &&
         chunk.split("function codexLinuxPinNativeRuntime(").length === 2) {
@@ -572,16 +592,14 @@ function applyCurrentSplitArchitecture(chunk) {
   if (selectionReturnIndex < 0 || selectionReturnIndexInModule - selectionReturnIndex > 200) {
     throw drift("current split selection return owner");
   }
-  const builderHeader = builder[0].replace(`${builder.groups.shared}=!1}){`, `${builder.groups.shared}=!1,${ROOT_KEY}}){`);
+  const builderHeader = builder[0].replace(`${builder.groups.shared}=!1}){`, `${builder.groups.shared}=!1,${ROOT_KEY}}){`) + rootGuardSource;
   const serviceReplacement = `${builder.groups.builderSurfaces}.includes("computer")&&(${service.groups.services}.sky=` +
     `"linux"===process.platform?${pluginFile(ROOT_KEY, "native-service.mjs")}:"@oai/sky/service")`;
   const environmentReplacement = `CUA_REPL_ENABLED_SURFACES:${builder.groups.builderSurfaces}.join(","),` +
     `...("linux"===process.platform&&${builder.groups.builderSurfaces}.includes("computer")?{` +
     `CODEX_LINUX_CUA_HOST_SOCKET:process.env.CODEX_LINUX_CUA_HOST_SOCKET,NODE_REPL_JS_BANNER:${bannerExpression(ROOT_KEY)}}:{}),`;
-  const sharedReplacement = sharedCall[0].replace(
-    /\}\)$/,
-    `,${ROOT_KEY}:("linux"===process.platform&&${sharedCall.groups.options}?.surfaces?.includes("computer")?codexLinuxPinNativeRuntime(${sharedOwnerHeader.groups.pluginRoot}):${sharedOwnerHeader.groups.pluginRoot})})`,
-  );
+  const launchReplacement = launch[0].replace(launch.groups.node,
+    () => `${launch.groups.node},${ROOT_KEY}:${launch.groups.selection}.${ROOT_KEY}`);
   const daemonReplacement = daemonCall[0].replace(/\}\)$/, `,${ROOT_KEY}:${daemonCall.groups.selection}.${ROOT_KEY}})`);
   const edits = [
     { index: selector.index, length: selector[0].length, replacement: selectorReplacement },
@@ -590,7 +608,7 @@ function applyCurrentSplitArchitecture(chunk) {
     { index: builder.index, length: builder[0].length, replacement: builderHeader },
     { index: builder.index + service.index, length: service[0].length, replacement: serviceReplacement },
     { index: builder.index + environment.index, length: environment[0].length, replacement: environmentReplacement },
-    { index: sharedCall.index, length: sharedCall[0].length, replacement: sharedReplacement },
+    { index: launch.index, length: launch[0].length, replacement: launchReplacement },
     { index: daemonCall.index, length: daemonCall[0].length, replacement: daemonReplacement },
   ];
   let result = chunk;

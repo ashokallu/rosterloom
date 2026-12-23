@@ -126,7 +126,16 @@ function discoverRspackChunks(root, feature) {
   const executionOwner = rspackModules(executionSource)
     .filter(module => module.body.includes("executeDynamicToolCallRequest:()=>"));
   const executionId = executionName.split(".", 1)[0];
-  const loaders = [...initialSource.matchAll(/Promise\.all\(\[(?<imports>(?<runtime>[A-Za-z_$][\w$]*)\.e\(\d+\)(?:,\k<runtime>\.e\(\d+\)){1,7})\]\)\.then\(\(\)=>\k<runtime>\("(?<module>[A-Za-z0-9_$]+)"\)\)/gu)]
+  const loaderPatterns = [
+    /(?<runtime>[A-Za-z_$][\w$]*)\.e\((?<chunk>\d+)\)\.then\(\(\)=>\k<runtime>\("(?<module>[A-Za-z0-9_$]+)"\)\)/gu,
+    /Promise\.all\(\[(?<imports>(?<runtime>[A-Za-z_$][\w$]*)\.e\(\d+\)(?:,\k<runtime>\.e\(\d+\)){1,7})\]\)\.then\(\(\)=>\k<runtime>\("(?<module>[A-Za-z0-9_$]+)"\)\)/gu,
+  ];
+  const loaders = loaderPatterns.flatMap(pattern => [...initialSource.matchAll(pattern)].map(match => ({
+    index: match.index,
+    moduleId: match.groups.module,
+    chunkIds: match.groups.imports == null ? [match.groups.chunk]
+      : [...match.groups.imports.matchAll(/\.e\((\d+)\)/g)].map(chunk => chunk[1]),
+  })))
     // The completion readback patch adds its own lazy execution loader through
     // `export const __rspack_esm_runtime=`. Discovery must keep resolving the
     // upstream loader, so an already-patched app still reads as patched
@@ -134,8 +143,6 @@ function discoverRspackChunks(root, feature) {
     .filter((match) => !initialSource
       .slice(Math.max(0, match.index - 200), match.index)
       .includes("codexLinuxNativeLoadExecution"))
-    .map(({ groups }) => ({ moduleId: groups.module,
-      chunkIds: [...groups.imports.matchAll(/\.e\((\d+)\)/g)].map(match => match[1]) }))
     .filter(loader => executionOwner.length === 1 && loader.moduleId === executionOwner[0].id &&
       loader.chunkIds.includes(executionId) && new Set(loader.chunkIds).size === loader.chunkIds.length);
   if (loaders.length !== 1) {
@@ -335,10 +342,35 @@ function rspackPersistenceOwners(source, feature) {
   const legacyStore = count(storeSource, "n.d(t,{A2:()=>b,") === 1;
   const reader = /(?<![\w$])(?<key>[\w$]+):function\(e,t\)\{return"u"<typeof window\?t:\(([\w$]+)\(\),([\w$]+)\.has\(e\)\?\3\.get\(e\):t\)\}/g;
   const writer = /(?<![\w$])(?<key>[\w$]+):function\(e,t\)\{[\w$]+\(\),[\w$]+\(e\),[\w$]+\.delete\(e\),[\w$]+\(e,t,!0\)\}/g;
-  const readers = rspackExports(storeSource, store)(reader);
-  const writers = rspackExports(storeSource, store)(writer);
+  const storeExports = rspackExports(storeSource, store);
+  const readers = storeExports(reader);
+  const writers = storeExports(writer);
   const inlineStoreVerified = count(storeSource, "n.d(t,{},") === 1 &&
     readers.length === 1 && writers.length === 1;
+  // Signed 26.1218 keeps the reader and writer as named module functions and
+  // exposes them through getter exports alongside the inline persistence API.
+  const namedReaders = [...storeSource.matchAll(
+    /function (?<name>[\w$]+)\(e,t\)\{return"u"<typeof window\?t:\((?<init>[\w$]+)\(\),(?<map>[\w$]+)\.has\(e\)\?\k<map>\.get\(e\):t\)\}/gu)]
+    .filter((match) => braceDepthAt(source, store.bodyStart - 1, store.bodyStart + match.index) === 1);
+  const namedWriters = [...storeSource.matchAll(
+    /function (?<name>[\w$]+)\(e,t\)\{(?<init>[\w$]+)\(\),(?<clear>[\w$]+)\(e\),(?<map>[\w$]+)\.delete\(e\),(?<set>[\w$]+)\(e,t,!0\)\}/gu)]
+    .filter((match) => braceDepthAt(source, store.bodyStart - 1, store.bodyStart + match.index) === 1);
+  let namedStoreVerified = false;
+  let namedReadKey = null;
+  let namedWriteKey = null;
+  if (namedReaders.length === 1 && namedWriters.length === 1 &&
+      namedReaders[0].groups.init === namedWriters[0].groups.init) {
+    const readerExport = storeExports(new RegExp(
+      "(?<![\\w$])(?<key>[\\w$]+):\\(\\)=>" + escapeRegExp(namedReaders[0].groups.name) + "(?![\\w$])", "gu"));
+    const writerExport = storeExports(new RegExp(
+      "(?<![\\w$])(?<key>[\\w$]+):\\(\\)=>" + escapeRegExp(namedWriters[0].groups.name) + "(?![\\w$])", "gu"));
+    if (readerExport.length === 1 && writerExport.length === 1 &&
+        readerExport[0].groups.key !== writerExport[0].groups.key) {
+      namedStoreVerified = true;
+      namedReadKey = readerExport[0].groups.key;
+      namedWriteKey = writerExport[0].groups.key;
+    }
+  }
   const listeners = [...bindingSource.matchAll(
     /function (?<name>[\w$]+)\(e\)\{return (?<set>[\w$]+)\.add\(e\),\(\)=>\{\k<set>\.delete\(e\)\}\}/gu)];
   const producerStart = `function ${bindingMatch.groups.producer}(e,t,n,${bindingMatch.groups.host}){`;
@@ -361,7 +393,7 @@ function rspackPersistenceOwners(source, feature) {
       ? exportedBinding(new RegExp(
         `(?<![\\w$])(?<key>[\\w$]+):\\(\\)=>${escapeRegExp(published[0].name)}(?![\\w$])`, "gu"))
       : [];
-  if ((!legacyStore && !inlineStoreVerified) || listenerExport.length !== 1 ||
+  if ((!legacyStore && !inlineStoreVerified && !namedStoreVerified) || listenerExport.length !== 1 ||
       (!legacyStore && (count(bindingSource, producerStart) !== 1 ||
         producerEnd < producerIndex || published.length !== 1 || !hostVerified))) {
     throw nativeChunkError(feature, "Rspack persistence or binding exports changed");
@@ -369,8 +401,8 @@ function rspackPersistenceOwners(source, feature) {
   return {
     storeId: store.id,
     bindingId: binding.id,
-    readKey: legacyStore ? "TB" : readers[0].groups.key,
-    writeKey: legacyStore ? "jx" : writers[0].groups.key,
+    readKey: legacyStore ? "TB" : inlineStoreVerified ? readers[0].groups.key : namedReadKey,
+    writeKey: legacyStore ? "jx" : inlineStoreVerified ? writers[0].groups.key : namedWriteKey,
     listenerKey: listenerExport[0].groups.key,
   };
 }
@@ -562,7 +594,9 @@ const RSPACK_WAIT_ANCHOR =
 const RSPACK_INLINE_TOOL_LIST_SIGNATURE =
   /function(?: [\w$]+)?\(\{availableHandoffHosts:[\w$]+,availableModels:[\w$]+=\[\],crossHostHandoffEnabled:[\w$]+=!1,cloudEnvironmentsEnabled:[\w$]+=!1,forkThreadEnabled:[\w$]+=!0,pinThreadEnabled:[\w$]+=!0\}\)\{/u;
 const RSPACK_CREATION_EXPRESSION =
-  String.raw`"worktree-queued"===(?<source>[\w$]+)\.kind\?(?<receipts>[\w$]+)\.(?<queued>[\w$]+)\(\k<source>\.clientThreadId,(?<host>[\w$]+)\):null!=(?<args>[\w$]+)\.speed&&"created"===\k<source>\.result\.status&&\("not-started"===\k<source>\.result\.firstTurn\.status\|\|"rejected"===\k<source>\.result\.firstTurn\.status\)\?\k<receipts>\.(?<failed>[\w$]+)\(\k<source>\.result,\k<host>\):\k<receipts>\.(?<created>[\w$]+)\(\k<source>\.result,\k<host>,\k<source>\.projectlessOutputDirectory\)`;
+  String.raw`"worktree-queued"===(?<source>[\w$]+)\.kind\?(?<receipts>[\w$]+(?:\.[\w$]+)*)\.(?<queued>[\w$]+)\(\k<source>\.clientThreadId,(?<host>[\w$]+)\):\(` +
+  String.raw`"created"===\k<source>\.result\.status&&(?<notify>[\w$]+)\?\.\(\k<source>\.result\.conversationId\),` +
+  String.raw`\k<receipts>\.(?<created>[\w$]+)\(\{result:\k<source>\.result,hostId:\k<host>,speed:(?<args>[\w$]+)\.speed,projectlessOutputDirectory:\k<source>\.projectlessOutputDirectory\}\)\)`;
 const RSPACK_INLINE_CREATION = new RegExp(`return${RSPACK_CREATION_EXPRESSION}`, "gu");
 const RSPACK_INLINE_PATCHED_CREATION = new RegExp(
   String.raw`return await codexLinuxRecordNativeCreatedThreadResponse\(\{scope:e,sourceHostId:[\w$]+,sourceThreadId:[\w$]+,response:` +
@@ -576,11 +610,11 @@ const RSPACK_INLINE_RECEIPT_SOURCE =
   'if(result==null||typeof result!=="object")return response;' +
   'let recorded=await codexLinuxRecordNativeCreatedThread({scope,sourceHostId,sourceThreadId,result});' +
   'return recorded===result?response:{...response,contentItems:[{...item,text:JSON.stringify(recorded)},...response.contentItems.slice(1)]}}\n';
-function inlineCreationForms({ source, receipts, queued, host, args, failed, created }, caller) {
+function inlineCreationForms({ source, receipts, queued, host, notify, args, created }, caller) {
   const expression = `"worktree-queued"===${source}.kind?${receipts}.${queued}(${source}.clientThreadId,${host}):` +
-    `null!=${args}.speed&&"created"===${source}.result.status&&("not-started"===${source}.result.firstTurn.status||` +
-    `"rejected"===${source}.result.firstTurn.status)?${receipts}.${failed}(${source}.result,${host}):` +
-    `${receipts}.${created}(${source}.result,${host},${source}.projectlessOutputDirectory)`;
+    `("created"===${source}.result.status&&${notify}?.(${source}.result.conversationId),` +
+    `${receipts}.${created}({result:${source}.result,hostId:${host},speed:${args}.speed,` +
+    `projectlessOutputDirectory:${source}.projectlessOutputDirectory}))`;
   return {
     create: `return${expression}`,
     patchedCreate: `return await codexLinuxRecordNativeCreatedThreadResponse({scope:e,sourceHostId:${caller.host},` +
@@ -647,7 +681,7 @@ function requireRspackBinding(source, requireName, expression, feature) {
 // export name, so both are derived from the signed creation thread-source read.
 function rspackThreadIdHelper(source, requireName, feature) {
   const read = uniqueMatch(source,
-    /threadSource:null!=(?<thread>[\w$]+)&&e\.get\([\w$]+\.[\w$]+,\{hostId:[\w$]+,threadId:(?<alias>[\w$]+)\.(?<key>[\w$]+)\(\k<thread>\)\}\)\?/gu,
+    /threadSource:\((?<client>[\w$]+)=[\w$]+,(?<host>[\w$]+)=[\w$]+,null!=\((?<thread>[\w$]+)=[\w$]+\)&&\k<client>\.get\([\w$]+\.[\w$]+,\{hostId:\k<host>,threadId:(?<alias>[\w$]+)\.(?<key>[\w$]+)\(\k<thread>\)\}\)\?/gu,
     "thread-id helper use", feature);
   return requireRspackBinding(source, requireName, `${read.groups.alias}.${read.groups.key}`, feature);
 }
@@ -717,12 +751,12 @@ function inlineParentContracts(chunks, patched = false) {
   // Signed 26.1209 hands the dispatcher the tool params directly: the first
   // argument binds `params` instead of a `serverRequest` envelope, and the
   // thread id is destructured straight off that params binding.
-  const dispatcher = uniqueMatch(execution, /async function (?<fn>[\w$]+)\(\{scope:e,params:(?<args>[\w$]+),hostId:(?<host>[\w$]+),queryClient:[\w$]+,signal:(?<signal>[\w$]+),transport:[\w$]+,callerSource:[^}]+\},\{onToolResult:[^}]+\}\)\{let (?<result>[\w$]+),\{threadId:(?<thread>[\w$]+)\}=\k<args>/gu, "native dispatcher signature", feature);
+  const dispatcher = uniqueMatch(execution, /async function (?<fn>[\w$]+)\((?<request>[\w$]+),\{onToolResult:[^}]+\}\)\{let (?<result>[\w$]+),\{scope:(?<scope>[\w$]+),params:(?<args>[\w$]+),hostId:(?<host>[\w$]+),queryClient:[\w$]+,signal:(?<signal>[\w$]+),transport:[\w$]+,callerSource:[^}]+\}=\k<request>,\{threadId:(?<thread>[\w$]+)\}=\k<args>/gu, "native dispatcher signature", feature);
   const exported = uniqueMatch(execution, /executeDynamicToolCallRequest:\(\)=>(?<fn>[\w$]+)/gu, "native dispatcher export", feature);
   if (exported.groups.fn !== dispatcher.groups.fn) throw nativeChunkError(feature, "native dispatcher export and signature disagree");
-  const dispatch = uniqueMatch(execution, /case (?<ns>[\w$]+)\.(?<tool>[\w$]+):(?<result>[\w$]+)=await async function\(\{scope:e,argumentsValue:t\}\)\{/gu, "native dispatcher case", feature);
+  const dispatch = uniqueMatch(execution, /case (?<ns>[\w$]+)\.(?<tool>[\w$]+):case \k<ns>\.(?<other>[\w$]+):\{let (?<parent>[\w$]+),(?<root>[\w$]+);[^]{0,2000}?;let (?<context>[\w$]+)=\{scope:(?<scope>[\w$]+),verifyWorkMutation:[\w$]+,parentTurnId:\k<parent>,rootTurnId:\k<root>,argumentsValue:(?<args>[\w$]+)\.arguments,sourceHostId:(?<host>[\w$]+),sourceThreadId:(?<thread>[\w$]+)\};(?<result>[\w$]+)=/gu, "native dispatcher case", feature);
   if (dispatch.groups.result !== dispatcher.groups.result) throw nativeChunkError(feature, "native dispatcher result binding changed");
-  const createContext = uniqueMatch(execution, /(?:async )?function\(\{scope:e,argumentsValue:t,parentTurnId:r,rootTurnId:[\w$]+,getAvailableModels:[\w$]+,signal:[\w$]+,sourceHostId:(?<host>[\w$]+)(?:=[\w$.]+)?,sourceThreadId:(?<thread>[\w$]+)\}\)\{/gu, "native creation context", feature);
+  const createContext = uniqueMatch(execution, /(?:async )?function\(\{scope:e,argumentsValue:t,parentTurnId:r,rootTurnId:[\w$]+,getAvailableModels:[\w$]+,signal:[\w$]+,sourceHostId:(?<host>[\w$]+)(?:=[\w$.]+)?,sourceThreadId:(?<thread>[\w$]+)(?:,[^}]+)?\}\)\{/gu, "native creation context", feature);
   const creation = uniqueMatch(execution, patched ? RSPACK_INLINE_PATCHED_CREATION : RSPACK_INLINE_CREATION,
     "native creation result", feature);
   const { create, patchedCreate } = inlineCreationForms(creation.groups, createContext.groups);
@@ -732,8 +766,8 @@ function inlineParentContracts(chunks, patched = false) {
     "native wait call", feature);
   const { wait, patchedWait } = inlineWaitForms(waitResult.groups, waitContext.groups);
   const caseAnchor = dispatch[0];
-  const { result, args, signal, host, thread } = dispatcher.groups;
-  const patchedCase = `case "get_created_threads":${result}=await codexLinuxGetNativeCreatedThreads({scope:e,argumentsValue:${args}.arguments,signal:${signal},sourceHostId:${host},sourceThreadId:${thread}});break;${caseAnchor}`;
+  const { result, scope, args, signal, host, thread } = dispatcher.groups;
+  const patchedCase = `case "get_created_threads":${result}=await codexLinuxGetNativeCreatedThreads({scope:${scope},argumentsValue:${args}.arguments,signal:${signal},sourceHostId:${host},sourceThreadId:${thread}});break;${caseAnchor}`;
   const createEnd = findMatchingBrace(execution, createContext.index + createContext[0].length - 1);
   const createBody = execution.slice(createContext.index, createEnd + 1);
   const waitEnd = findMatchingBrace(execution, waitContext.index + waitContext[0].length - 1);

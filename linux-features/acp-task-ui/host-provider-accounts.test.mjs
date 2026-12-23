@@ -379,6 +379,8 @@ test('Grok usage represents shell-route unavailability and login accurately with
     const result = await checkProviderUsage('grok-build', {
       resolve,
       execute: async () => { throw Object.assign(new Error('probe failed'), { stderr }); },
+      // The shell route falls back to the ACP agent; here it cannot start.
+      launch: () => grokAgent(null),
     });
     assert.equal(result.ok, false);
     assert.match(result.error, message);
@@ -396,6 +398,196 @@ test('Grok usage represents shell-route unavailability and login accurately with
   assert.match(unrecognized.error, /no recognizable plan limits/);
 });
 
+// A synthetic ACP agent. `answer` maps one request to a reply body; null
+// models a launch failure.
+function grokAgent(answer, seen = {}) {
+  const child = new EventEmitter();
+  child.stdin = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stdout.setEncoding = () => {};
+  child.kill = (signal) => { seen.killed = signal; };
+  child.stdin.write = (line) => {
+    if (!answer) return;
+    const request = JSON.parse(line);
+    (seen.methods ??= []).push(request.method);
+    const body = answer(request);
+    if (body) queueMicrotask(() => {
+      const frames = JSON.stringify({ jsonrpc: '2.0', method: '_x.ai/notice', params: {} }) + '\n' +
+        JSON.stringify({ jsonrpc: '2.0', id: request.id, ...body }) + '\n';
+      child.stdout.emit('data', frames.slice(0, 20));
+      child.stdout.emit('data', frames.slice(20));
+    });
+  };
+  if (!answer) queueMicrotask(() => child.emit('error', new Error('ENOENT')));
+  return child;
+}
+
+const shellRoute = async () => {
+  throw Object.assign(new Error('probe failed'), {
+    stderr: "Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead.",
+  });
+};
+const checkShellRoute = (answer, seen) => checkProviderUsage('grok-build', {
+  resolve: async () => '/mock/bin/grok',
+  execute: shellRoute,
+  launch: (file, args, options) => {
+    Object.assign(seen, { file, args, options });
+    return grokAgent(answer, seen);
+  },
+});
+
+test('Grok usage reads the daemon-route JSON where plan is a name', async () => {
+  const result = await checkProviderUsage('grok-build', {
+    resolve: async () => '/mock/bin/grok',
+    execute: async (file, args, options) => {
+      assert.equal(options.env.GROK_DISABLE_AUTOUPDATER, '1');
+      return { stdout: JSON.stringify({ status: 'ok', plan: 'Premium', period: 'weekly', usedPercent: 42.5,
+        resetsAt: '2026-08-10T00:00:00Z', payAsYouGo: { mode: 'unlimited', usedCents: 0 }, partialFailure: null }) };
+    },
+    launch: () => assert.fail('the usage command answered; no agent is needed'),
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.json.limits,
+    [{ label: 'Weekly', usedPercent: 42.5, resetsAt: '2026-08-10T00:00:00.000Z' }]);
+  assert.deepEqual(parseGrokUsage({ status: 'error', usedPercent: 10 }), []);
+  assert.deepEqual(parseGrokUsage({ status: 'ok', plan: 'Premium' }), []);
+});
+
+test('Grok shell route reads billing from the CLI agent without a session or prompt', async () => {
+  const seen = {};
+  const result = await checkShellRoute((request) => ({ result: request.id === 1 ? {} : {
+    config: { creditUsagePercent: 13,
+      currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: '2026-09-22T21:25:12.584887+00:00' } },
+    subscription_tier: 'X Premium',
+  } }), seen);
+  assert.deepEqual(seen.args, ['agent', '--no-leader', 'stdio']);
+  assert.equal(seen.options.env.GROK_DISABLE_AUTOUPDATER, '1');
+  assert.deepEqual(seen.methods, ['initialize', '_x.ai/billing']);
+  assert.equal(seen.killed, 'SIGKILL');
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.json.limits,
+    [{ label: 'Weekly', usedPercent: 13, resetsAt: '2026-09-22T21:25:12.584Z' }]);
+  assert.deepEqual(result.json.account, { plan: 'X Premium' });
+});
+
+test('Grok billing handles cent budgets and never invents a missing percentage', async () => {
+  const legacy = await checkShellRoute((request) => ({ result: request.id === 1 ? {} : { result: {
+    config: { monthlyLimit: { val: 2000 }, used: { val: 500 }, billingPeriodEnd: '2026-05-01T00:00:00Z' },
+  } } }), {});
+  assert.deepEqual(legacy.json.limits,
+    [{ label: 'Monthly', usedPercent: 25, resetsAt: '2026-05-01T00:00:00.000Z' }]);
+  const unknown = await checkShellRoute((request) => ({ result: request.id === 1 ? {} : {
+    config: { currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY' } },
+  } }), {});
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.error, /no usage percentage/);
+});
+
+test('Grok billing refusals are classified without echoing vendor text', async () => {
+  for (const [error, message] of [
+    [{ code: -32000, message: 'Authentication required to fetch billing data', data: 'private-detail' }, /grok login/],
+    [{ code: -32601, message: 'Method not found private-detail' }, /Run \/usage inside Grok Build/],
+  ]) {
+    const seen = {};
+    const result = await checkShellRoute((request) => request.id === 1 ? { result: {} } : { error }, seen);
+    assert.equal(result.ok, false);
+    assert.match(result.error, message);
+    assert.doesNotMatch(result.error, /private-detail/);
+    assert.equal(seen.killed, 'SIGKILL');
+  }
+});
+
+test('Grok usage falls through to limits when a status payload has no percentage', () => {
+  assert.deepEqual(parseGrokUsage({ status: 'ok', plan: 'Premium', limits: [
+    { label: 'Monthly', usedPercent: 40, resetsAt: '2026-12-07T03:00:00Z' },
+  ] }), [{ label: 'Monthly', usedPercent: 40, resetsAt: '2026-12-07T03:00:00.000Z' }]);
+  assert.deepEqual(parseGrokUsage({ status: 'ok', allowance: { weekly: { remainingPercent: 50 } } }),
+    [{ label: 'weekly', usedPercent: 50, resetsAt: null }]);
+  // A non-ok status still drops everything the vendor reported.
+  assert.deepEqual(parseGrokUsage({ status: 'error', limits: [{ label: 'Monthly', usedPercent: 40 }] }), []);
+  assert.deepEqual(parseGrokUsage({ status: 'ok', plan: 'Premium' }), []);
+});
+
+test('Grok billing settles and kills the agent when stdin cannot be written', async () => {
+  const seen = {};
+  const result = await checkProviderUsage('grok-build', {
+    resolve: async () => '/mock/bin/grok',
+    execute: shellRoute,
+    launch: () => {
+      const child = new EventEmitter();
+      child.stdin = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stdout.setEncoding = () => {};
+      child.kill = (signal) => { seen.killed = signal; };
+      child.stdin.write = () => { throw new Error('EPIPE'); };
+      return child;
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Run \/usage inside Grok Build/);
+  assert.equal(seen.killed, 'SIGKILL');
+});
+
+test('Grok billing asks for billing once when the agent repeats its initialize reply', async () => {
+  const methods = [];
+  let killed;
+  const result = await checkProviderUsage('grok-build', {
+    resolve: async () => '/mock/bin/grok',
+    execute: shellRoute,
+    launch: () => {
+      const child = new EventEmitter();
+      child.stdin = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stdout.setEncoding = () => {};
+      child.kill = (signal) => { killed = signal; };
+      child.stdin.write = (line) => {
+        const request = JSON.parse(line);
+        methods.push(request.method);
+        queueMicrotask(() => {
+          if (request.id === 1) {
+            const reply = JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\n';
+            child.stdout.emit('data', reply);
+            child.stdout.emit('data', reply);
+          } else {
+            child.stdout.emit('data', JSON.stringify({ jsonrpc: '2.0', id: 2,
+              result: { config: { creditUsagePercent: 13 } } }) + '\n');
+          }
+        });
+      };
+      return child;
+    },
+  });
+  assert.deepEqual(methods, ['initialize', '_x.ai/billing']);
+  assert.equal(killed, 'SIGKILL');
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.json.limits, [{ label: 'Plan limit', usedPercent: 13, resetsAt: null }]);
+});
+
+test('Grok shell-route refusal is read from stdout and needs a resolved CLI', async () => {
+  const seen = {};
+  const viaStdout = await checkProviderUsage('grok-build', {
+    resolve: async () => '/mock/bin/grok',
+    execute: async () => { throw Object.assign(new Error('probe failed'), {
+      stdout: "Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead." }); },
+    launch: (file, args, options) => {
+      Object.assign(seen, { file, args, options });
+      return grokAgent((request) => ({ result: request.id === 1 ? {} : { config: { creditUsagePercent: 7 } } }), seen);
+    },
+  });
+  assert.equal(viaStdout.ok, true);
+  assert.deepEqual(viaStdout.json.limits, [{ label: 'Plan limit', usedPercent: 7, resetsAt: null }]);
+
+  let launched = false;
+  const unresolved = await checkProviderUsage('grok-build', {
+    resolve: async () => { throw Object.assign(new Error('probe failed'), {
+      stderr: "Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead." }); },
+    execute: async () => assert.fail('resolve failed first'),
+    launch: () => { launched = true; return grokAgent(null); },
+  });
+  assert.equal(launched, false);
+  assert.equal(unresolved.ok, false);
+  assert.match(unresolved.error, /Could not read usage limits/);
+});
 test('Muse usage leaves missing allowance unknown without a second command', async () => {
   let calls = 0;
   const result = await checkProviderUsage('muse', {

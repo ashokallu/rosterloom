@@ -1392,7 +1392,8 @@ export function createChildTransferLedger({ rootDir } = {}) {
       return next;
     });
   }
-  async function assertCheckoutWritable({ parentTaskId, creatorChildId, worktreePath, childId, expectedEpoch = null }) {
+  async function assertCheckoutWritable({ parentTaskId, creatorChildId, worktreePath, childId, expectedEpoch = null,
+    resumeAttemptId = null }) {
     const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
     return locked(async () => {
       const lock = await readCheckoutLockRaw(key);
@@ -1426,6 +1427,12 @@ export function createChildTransferLedger({ rootDir } = {}) {
           delivery: 'not-dispatched',
         });
         throw error;
+      }
+      // An attempt-bound check admits only that attempt's live reservation, so a
+      // released, replaced or already activated reservation stays fenced.
+      if (resumeAttemptId !== null && (lock.state !== 'reserved' ||
+          lock.sameChildResume?.attemptId !== resumeAttemptId)) {
+        throw journalError('STALE', 'Isolated checkout resume reservation is stale; this writer is fenced');
       }
       // During startup only the exact reserved successor can touch the clone.
       // The prior owner stays fenced until the reservation is activated or safely released.
@@ -1839,7 +1846,7 @@ export function createChildTransferLedger({ rootDir } = {}) {
   }
   async function releaseCheckoutHandoffReservation({ parentTaskId, creatorChildId, worktreePath,
     sourceChildId, destinationChildId = null, writerSessionAttempted = false, resumeAttemptId = null,
-    expectedPrecontact = null }) {
+    expectedPrecontact = null, freshSuccessor = false }) {
     const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
     return locked(async () => {
       const lock = await readCheckoutLockRaw(key);
@@ -1898,15 +1905,74 @@ export function createChildTransferLedger({ rootDir } = {}) {
         return next;
       }
       if (writerSessionAttempted) {
-        const { handoffContactPossible: _contact, ...previous } = lock;
+        const nextEpoch = lock.reservedEpoch ?? lock.ownerEpoch;
+        const nextActiveChildId = destinationChildId ?? lock.reservedForChildId ?? lock.activeChildId;
+        const generationChanged = nextEpoch !== lock.ownerEpoch || nextActiveChildId !== lock.activeChildId;
+        if (!generationChanged) {
+          const { handoffContactPossible: _contact, ...previous } = lock;
+          const next = {
+            ...previous,
+            ownerEpoch: nextEpoch,
+            activeChildId: nextActiveChildId,
+            previousChildId: sourceChildId ?? lock.previousChildId,
+            state: 'reconciliation-required',
+            reservedForChildId: null,
+            reservedEpoch: null,
+            updatedAt: now,
+          };
+          await writeCheckoutLock(next);
+          return next;
+        }
+        const {
+          handoffContactPossible: _contact,
+          writerBinding: _consumedWriterBinding,
+          writerScopeGeneration: _consumedWriterScope,
+          ...reservedPrevious
+        } = lock;
+        const isReserved = lock.state === 'reserved';
+        let previous = reservedPrevious;
+        let prior = {};
+        if (!isReserved) {
+          const {
+            priorWriterBinding: _oldPriorBinding,
+            priorTrustedHostRelease: _oldPriorTrustedRelease,
+            priorWriterScopeGeneration: _oldPriorScope,
+            priorReleasedIntentId: _oldPriorReleasedIntentId,
+            ...unreservedPrevious
+          } = reservedPrevious;
+          previous = unreservedPrevious;
+          // Rotate prior* strictly from the ending generation when the lock was
+          // not already reserved; reserveCheckoutHandoff already moved the
+          // release proof into prior* for reserved locks.
+          prior = {
+            priorReleaseChildId: lock.activeChildId,
+            priorReleaseEpoch: lock.ownerEpoch,
+            priorReleaseEvidenceDigest: lock.releaseEvidenceDigest ?? null,
+            priorReleaseWriterBindingDigest: lock.releaseWriterBindingDigest ?? null,
+            priorReleasedIntentId: lock.releasedIntentId ?? null,
+            priorRetainedStateDigest: lock.releasedStateDigest ?? null,
+            ...(lock.writerBinding ? { priorWriterBinding: lock.writerBinding } : {}),
+            ...(lock.trustedHostRelease != null ? { priorTrustedHostRelease: lock.trustedHostRelease } : {}),
+            ...(lock.writerScopeGeneration ? { priorWriterScopeGeneration: lock.writerScopeGeneration } : {}),
+          };
+        }
         const next = {
           ...previous,
-          ownerEpoch: lock.reservedEpoch ?? lock.ownerEpoch,
-          activeChildId: destinationChildId ?? lock.reservedForChildId ?? lock.activeChildId,
+          ...prior,
+          ownerEpoch: nextEpoch,
+          activeChildId: nextActiveChildId,
           previousChildId: sourceChildId ?? lock.previousChildId,
           state: 'reconciliation-required',
           reservedForChildId: null,
           reservedEpoch: null,
+          releaseEvidenceDigest: null,
+          releaseWriterBindingDigest: null,
+          releasedIntentId: null,
+          trustedHostRelease: null,
+          releasedStateDigest: null,
+          reconciledByChildId: null,
+          reconciledAt: null,
+          reconciledReason: null,
           updatedAt: now,
         };
         await writeCheckoutLock(next);
@@ -1936,6 +2002,17 @@ export function createChildTransferLedger({ rootDir } = {}) {
           reservedEpoch: null,
           transferId: null,
           intentId: null,
+          // Durable proof that this exact successor was retired before any
+          // contact, so it never stands as the source's replacement. A resumed
+          // session has already run and is never recorded. Entries are not
+          // evicted while their child records remain; the lock size bound
+          // refuses the release instead.
+          ...(freshSuccessor === true && lock.handoffContactPossible === false &&
+            !lock.sameChildResume && lock.reservedForChildId != null &&
+            !(lock.abandonedPrecontactChildIds ?? []).includes(lock.reservedForChildId)
+            ? { abandonedPrecontactChildIds:
+              [...(lock.abandonedPrecontactChildIds ?? []), lock.reservedForChildId] }
+            : {}),
           updatedAt: now,
         };
         await writeCheckoutLock(next);
@@ -1978,6 +2055,30 @@ export function createChildTransferLedger({ rootDir } = {}) {
         return next;
       }
       return lock;
+    });
+  }
+  // A fresh replacement successor can be retired before it ever reserved the
+  // checkout handoff, so no reservation exists to carry the abandonment. Record
+  // it on the source's own lock instead; otherwise the source stays blocked by a
+  // successor that never ran. This grants no authority: it only appends to the
+  // advisory list the host already reads, and only while the lock holds no
+  // reservation at all.
+  async function recordAbandonedPrecontactSuccessor({ parentTaskId, creatorChildId, worktreePath,
+    sourceChildId, destinationChildId }) {
+    if (!valid(sourceChildId) || !valid(destinationChildId) || sourceChildId === destinationChildId)
+      throw journalError('INVALID_INPUT', 'Abandoned pre-contact successor identity is invalid');
+    const key = checkoutOwnershipKey({ parentTaskId, creatorChildId, worktreePath });
+    return locked(async () => {
+      const lock = await readCheckoutLockRaw(key);
+      if (!lock) return null;
+      if (lock.state === 'reserved' || lock.reservedForChildId != null ||
+          lock.activeChildId !== sourceChildId) return null;
+      if ((lock.abandonedPrecontactChildIds ?? []).includes(destinationChildId)) return lock;
+      const next = { ...lock,
+        abandonedPrecontactChildIds: [...(lock.abandonedPrecontactChildIds ?? []), destinationChildId],
+        updatedAt: new Date().toISOString() };
+      await writeCheckoutLock(next);
+      return next;
     });
   }
   async function reconcileCheckoutLock({ parentTaskId, creatorChildId, worktreePath, childId,
@@ -2092,6 +2193,7 @@ export function createChildTransferLedger({ rootDir } = {}) {
     bindCheckoutScopeGeneration, rebindCheckoutScope,
     reserveCheckoutHandoff, reserveSameChildResume, markCheckoutHandoffContactPossible,
     activateCheckoutHandoff, releaseCheckoutHandoffReservation,
+    recordAbandonedPrecontactSuccessor,
     reconcileCheckoutLock,
     ...attachSendIntent(null, { root, locked, bootId }) });
 }

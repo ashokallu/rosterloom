@@ -342,14 +342,16 @@ function activityExecutionPatches(source, patched) {
   const one = (pattern, label) => chunkSupport.uniqueMatch(source, pattern, label, feature);
   const exported = one(/r\.d\(t,\{executeDynamicToolCallRequest:\(\)=>(?<name>[\w$]+)(?:,codexLinuxEnsureThreadPoller:\(\)=>codexLinuxEnsureThreadPoller)?\}\);/gu,
     "native dispatcher export").groups.name;
-  if (count(source, `async function ${exported}({scope:e,params:`) !== 1) {
+  const dispatcherSignatures = [...source.matchAll(
+    /async function (?<name>[\w$]+)\([\w$]+,\{onToolResult:[^}]+\}\)\{let [\w$]+,\{scope:[\w$]+,params:[\w$]+,hostId:[\w$]+,queryClient:[\w$]+,signal:[\w$]+,transport:[\w$]+,callerSource:[^}]+\}=[\w$]+,\{threadId:[\w$]+\}=[\w$]+/gu)];
+  if (dispatcherSignatures.length !== 1 || dispatcherSignatures[0].groups.name !== exported) {
     throw chunkSupport.nativeChunkError(feature, "native dispatcher export and signature disagree");
   }
   const map = one(/function codexLinuxNativeWaitThreads\(\{scope:e,\.\.\.t\}\)\{return\(function\(e\)\{let t=(?<name>[\w$]+)\.get\(e\.node\);/gu,
     "native poller map").groups.name;
   const activity = one(/getCachedThreadActivity\((?<host>[\w$]+),(?<thread>[\w$]+)\)\{let (?<key>[\w$]+)=JSON\.stringify\(\[\k<host>,\k<thread>\]\),(?<state>[\w$]+)=this\.threadPollStates\.get\(\k<key>\);if\(null==\k<state>\)return null;let (?<manager>[\w$]+)=\k<state>\.manager\.deref\(\);return null!=\k<manager>&&this\.hosts\.getManagers\(\)\.includes\(\k<manager>\)\?\k<state>\.projection:\(this\.threadPollStates\.delete\(\k<key>\),null\)\}/gu,
     "native cached activity accessor")[0];
-  const formatter = one(/activityComplete\?[\w$]+:(?<project>[\w$]+\.[\w$]+)\(d\.id,t\.items,\{formatAssistantText:(?<format>[\w$]+)\}\);[\w$]+=\{\.\.\.[\w$]+,latestTurn:d,latestAssistantMessage:/gu,
+  const formatter = one(/![\w$]+&&[\w$]+&&(?<prior>[\w$]+)\.activityComplete\?\k<prior>:(?<project>[\w$]+\.[\w$]+)\((?<turn>[\w$]+)\.id,(?<items>[\w$]+)\.items,\{formatAssistantText:(?<format>[\w$]+)\}\);[\w$]+=\{\.\.\.\k<prior>,latestTurn:\k<turn>,latestAssistantMessage:/gu,
     "native activity projection").groups;
   const notification = one(patched
     ? /if\("turn\/completed"===(?<method>[\w$]+)\.method\)\{let (?<projTurn>[\w$]+)=(?<state>[\w$]+)\?\.projection\.latestTurn,\{turn:(?<turn>[\w$]+)\}=\k<method>\.params;if\(null!=\k<projTurn>&&(?<guard>[\w$]+)\(\k<projTurn>,\k<turn>\)\)return;(?<store>[\w$]+)=\k<turn>;if\(\k<turn>\.status==="completed"&&(?<project>[\w$]+\.[\w$]+)\(\k<turn>\.id,\k<turn>\.items,\{formatAssistantText:(?<format>[\w$]+)\}\)\.latestAssistantMessage==null\)\{(?<refresh>[\w$]+)\(\);return\}(?<notify>[\w$]+)\(\{reason:"turnCompleted",turnId:\k<turn>\.id\}\);return\}/gu
@@ -461,7 +463,7 @@ function buildRspackCompletionPatch(chunks) {
 
   const ids = chunks.rspack?.loadChunkIds;
   const executionModuleId = chunks.rspack?.executionModuleId;
-  if (!Array.isArray(ids) || ids.length < 2 || ids.length > 8 ||
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > 8 ||
       new Set(ids).size !== ids.length || !ids.every((id) => /^\d+$/u.test(id)) ||
       !/^[A-Za-z0-9_$]+$/u.test(executionModuleId ?? "")) {
     throw chunkSupport.nativeChunkError(SPLIT_FEATURE, "Rspack lazy execution identity is unavailable");

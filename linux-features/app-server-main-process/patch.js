@@ -108,6 +108,15 @@ function patchExtractedApp(dir) {
   return { matched: true, changed: true };
 }
 
-const descriptors = [{ id: "main-process-app-server-bridge", phase: "extracted-app:pre-webview", ciPolicy: "optional", apply: patchExtractedApp,
-  status: (result) => !result?.matched ? "skipped-optional" : result.changed ? "applied" : "already-applied" }];
+const descriptors = [{
+  id: "main-process-app-server-bridge",
+  phase: "extracted-app:pre-webview",
+  // Distinct from chatgpt-dil-markdown-fallback (20_000) and placed after the
+  // portfolio's pre-webview descriptors (last at 20_950) so joining the
+  // portfolio keeps the feature's existing effective ordering.
+  order: 20_960,
+  ciPolicy: "optional",
+  apply: patchExtractedApp,
+  status: (result) => !result?.matched ? "skipped-optional" : result.changed ? "applied" : "already-applied",
+}];
 module.exports = { patchExtractedApp, patchMain, patchHost, descriptors };

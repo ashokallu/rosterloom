@@ -31,6 +31,7 @@ class Element {
   get textContent() { return this._text + this.children.map((n) => n.textContent).join(""); }
   setAttribute(name, value) { this.attributes[name] = value; }
   getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
   appendChild(child) { child.remove?.(); child.parentNode = this; this.children.push(child); return child; }
   append(...children) { children.forEach(child => this.appendChild(child)); }
   insertBefore(child, before) {

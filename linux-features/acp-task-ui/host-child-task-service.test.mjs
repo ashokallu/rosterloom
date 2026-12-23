@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import test from "node:test";
 import { createChildTaskStore } from "./child-task-store.mjs";
 import { createChildTaskStore as createChildTaskStoreV2 } from "./child-task-store-v2.mjs";
 import { createAcpChildTaskHost } from "./host-child-task-service.mjs";
+import { loadProjectCouncilDefaults } from "./host-council-defaults.mjs";
 import { createChildTransferLedger, transferLaneKey } from "./host-child-transfer-ledger.mjs";
 import { sessionHomeIdentity } from "./host-session-home.mjs";
 import { catalogSelectionRefused } from "./host-catalog-lease.mjs";
@@ -7782,4 +7783,626 @@ test('Autopilot counts and approves each variant of a repeated tuple separately'
   assert.equal(chosen.ok, true, chosen.error);
   assert.deepEqual(read().availableChoices.filter(row => row.selected).map(row => row.targetMode),
     ['isolated-worktree']);
+});
+
+test("saved optional effort continues and explicitly switches to granted primary effort without widening", async t => {
+  const changes = [];
+  const f = await fixture(t, {
+    storeKind: "v2",
+    turnControlAdapter: {
+      nativeCurrentBranchRole: { admittedBy: "fixture", roleId: "fixture", evidence: "provider-free test" },
+      setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+        assert.equal(authorize(), true);
+        changes.push({ sessionId, effortId });
+        return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+      },
+    },
+  });
+  f.host.registerCheckoutWriterProver(agentConfig.kind, async ({ checkout }) => ({
+    verified: true, writerId: "test-writer", checkoutPath: checkout.checkoutRoot, headCommit: checkout.head,
+  }));
+  const childId = await f.seedPrior({ effortId: lowEffortConfig.effortId, targetMode: "read-only" });
+  const prior = (await f.store.read({ childId })).child;
+  const conversationId = prior.parentTaskId;
+  const grantConfigs = [
+    { ...agentConfig, targetMode: "read-only", allowedReasoningEfforts: [lowEffortConfig.effortId] },
+    { ...agentConfig, targetMode: "current-branch", allowedReasoningEfforts: [lowEffortConfig.effortId] },
+    { ...agentConfig, targetMode: "isolated-worktree", allowedReasoningEfforts: [lowEffortConfig.effortId] },
+  ];
+  await grantSessionEfforts(f, conversationId, grantConfigs, "opt-effort-turn");
+
+  const preflight = await f.host.codexRead({ sessionPreflight: true, conversationId, childId,
+    sourceThreadId: conversationId, sourceTurnId: "opt-effort-turn", sourceHostId: "local",
+    sourceCallId: "opt-preflight" });
+  assert.equal(preflight.ok, true, preflight.error);
+  assert.notEqual(preflight.json.sessionContinuation?.code, "grant_tuple_missing");
+  assert.deepEqual(preflight.json.child.allowedReasoningEfforts, ["low", "high"]);
+
+  const readiness = await f.host.inspectWorkflowReadiness({ conversationId, childId,
+    resumeChildId: childId, workflow: "resume" });
+  assert.equal(readiness.ok, true, readiness.error);
+
+  const resumed = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "opt-effort-turn", sourceHostId: "local", sourceCallId: "opt-resume-saved",
+    resumeChildId: childId, message: "" });
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.childId, childId);
+  assert.equal(resumed.json.resumed, true);
+  assert.equal(changes.length, 0, "omitting sessionEffortId must not escalate saved low effort to high");
+  assert.equal((await f.store.read({ childId })).child.effortId, "low");
+  assert.equal((await f.store.read({ childId })).child.binding.sessionId, prior.binding.sessionId);
+
+  const followed = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "opt-effort-turn", sourceHostId: "local", sourceCallId: "opt-followup-saved",
+    childId, message: "Continue at saved effort." });
+  assert.equal(followed.ok, true, followed.error);
+  assert.equal(changes.length, 0);
+
+  const panelFollowUp = await f.host.sendGrantedFollowUp({ conversationId, childId,
+    message: "Panel follow-up at saved effort.", idempotencyKey: "opt-panel-followup" });
+  assert.equal(panelFollowUp.ok, true, panelFollowUp.error);
+
+  // Prompt-free explicit High change on a saved Low session.
+  const childIdHigh = await f.seedPrior({ effortId: lowEffortConfig.effortId, targetMode: "read-only" });
+  const priorHigh = (await f.store.read({ childId: childIdHigh })).child;
+  const raised = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "opt-effort-turn", sourceHostId: "local", sourceCallId: "opt-resume-explicit-high",
+    resumeChildId: childIdHigh, modelId: lowEffortConfig.modelId, effortId: lowEffortConfig.effortId,
+    sessionEffortId: agentConfig.effortId, message: "" });
+  assert.equal(raised.ok, true, raised.error);
+  assert.equal(raised.json.promptFree, true);
+  assert.equal(raised.json.observedEffortId, "high");
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].sessionId, priorHigh.binding.sessionId);
+  assert.equal(changes[0].effortId, "high");
+  assert.equal((await f.store.read({ childId: childIdHigh })).child.effortId, "low");
+
+  const inherited = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "opt-effort-turn", sourceHostId: "local", sourceCallId: "opt-followup-inherited-high",
+    childId: childIdHigh, message: "Follow up after explicit high switch." });
+  assert.equal(inherited.ok, true, inherited.error);
+  assert.equal(inherited.json.observedEffortId, "high");
+});
+
+test("saved optional effort preserves exact target and trusted-host access and rejects unauthorized changes", async t => {
+  const trustedHostRoutes = createTrustedHostRoutes();
+  const routeId = "test-agent-trusted-host";
+  const runtimeDigest = "e".repeat(64);
+  trustedHostRoutes.register(agentConfig.kind, {
+    routeId, runtimeDigest, runtimeDescriptor: { runtimeDigest }, accessModes: ["trusted-full-host"], launchReady: true,
+  });
+  const changes = [];
+  const f = await fixture(t, {
+    storeKind: "v2",
+    hostOptions: { trustedHostRoutes, isTrustedHostRouteCurrent: async (_kind, route) => route.runtimeDigest === runtimeDigest },
+    turnControlAdapter: {
+      trustedHost: true,
+      setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+        assert.equal(authorize(), true);
+        changes.push({ sessionId, effortId });
+        return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+      },
+    },
+  });
+  const conversationId = "parent";
+  // Start a trusted-full-host saved Low child via the initial exact grant.
+  const initialChoice = {
+    conversationId, projectRoot: f.rootDir, agentKinds: [agentConfig.kind],
+    agentConfigs: [{ ...lowEffortConfig, targetMode: "read-only", accessMode: "trusted-full-host" }],
+    trustedHosts: [{ agentKind: lowEffortConfig.kind, modelId: lowEffortConfig.modelId,
+      effortId: lowEffortConfig.effortId, accessMode: "trusted-full-host", routeId }],
+  };
+  const initPrep = await f.host.prepareGrant(initialChoice);
+  assert.equal(initPrep.ok, true, initPrep.error);
+  const initCommit = await f.host.grantCommit({ ...initialChoice, threadId: conversationId,
+    turnId: "init-low-trusted", intentId: initPrep.json.intentId });
+  assert.equal(initCommit.ok, true, initCommit.error);
+  const started = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "init-low-trusted", sourceHostId: "local", sourceCallId: "start-low-trusted",
+    agentKind: lowEffortConfig.kind, modelId: lowEffortConfig.modelId, effortId: lowEffortConfig.effortId,
+    targetMode: "read-only", accessMode: "trusted-full-host", message: "Initial trusted low session." });
+  assert.equal(started.ok, true, started.error);
+  const startedPrior = (await f.store.read({ childId: started.json.childId })).child;
+  assert.equal(startedPrior.accessMode, "trusted-full-host");
+  assert.equal(startedPrior.effortId, "low");
+  assert.equal(startedPrior.status, "running");
+
+  // Use a stopped trusted-full-host saved Low session for resume checks;
+  // cancelling a trusted-full-host live session without a scope receipt fails closed.
+  const trustedPriorCreated = await f.store.create({
+    parentTaskId: conversationId, agentKind: lowEffortConfig.kind, targetMode: "read-only",
+    accessMode: "trusted-full-host", trustedHostRouteId: routeId,
+    target: startedPrior.target, projectRoot: f.rootDir,
+    trustedWorkspaceIdentity: trustedWorkspaceIdentity(f.rootDir),
+    modelId: lowEffortConfig.modelId, effortId: lowEffortConfig.effortId,
+    catalogRevision, runtimeRevision, actor: "user", text: "Stopped trusted low session.",
+  });
+  const trustedChildId = trustedPriorCreated.childId;
+  await f.store.setBinding({
+    childId: trustedChildId, sessionId: "trusted-low-session", connectionId: "trusted-low-conn",
+    provider: lowEffortConfig.kind, model: lowEffortConfig.modelId,
+  });
+  await f.store.setStatus({ childId: trustedChildId, status: "failed" });
+
+  // Exact Low on a DIFFERENT target/access must not hide the covering High+[Low] entry.
+  const mixedChoice = {
+    conversationId, projectRoot: f.rootDir, agentKinds: [agentConfig.kind],
+    agentConfigs: [
+      { ...lowEffortConfig, targetMode: "isolated-worktree", accessMode: "sandboxed" },
+      { ...lowEffortConfig, targetMode: "read-only", accessMode: "sandboxed" },
+      { ...agentConfig, targetMode: "read-only", accessMode: "trusted-full-host",
+        allowedReasoningEfforts: [lowEffortConfig.effortId] },
+    ],
+    trustedHosts: [{ agentKind: agentConfig.kind, modelId: agentConfig.modelId,
+      effortId: agentConfig.effortId, accessMode: "trusted-full-host", routeId }],
+  };
+  const mixedPrep = await f.host.prepareGrant(mixedChoice);
+  assert.equal(mixedPrep.ok, true, mixedPrep.error);
+  const mixedCommit = await f.host.grantCommit({ ...mixedChoice, threadId: conversationId,
+    turnId: "mixed-high-low-trusted", intentId: mixedPrep.json.intentId });
+  assert.equal(mixedCommit.ok, true, mixedCommit.error);
+
+  const preflight = await f.host.codexRead({ sessionPreflight: true, conversationId, childId: trustedChildId,
+    sourceThreadId: conversationId, sourceTurnId: "mixed-high-low-trusted", sourceHostId: "local",
+    sourceCallId: "mixed-preflight" });
+  assert.equal(preflight.ok, true, preflight.error);
+  assert.notEqual(preflight.json.sessionContinuation?.code, "grant_tuple_missing");
+  assert.deepEqual(preflight.json.child.allowedReasoningEfforts, ["low", "high"]);
+
+  const unauthorizedEffort = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "mixed-high-low-trusted", sourceHostId: "local", sourceCallId: "mixed-max",
+    resumeChildId: trustedChildId, sessionEffortId: "max", message: "" });
+  assert.equal(unauthorizedEffort.ok, false);
+  assert.equal(unauthorizedEffort.code, "session_effort_not_granted");
+  assert.equal(unauthorizedEffort.delivery, "not-dispatched");
+  assert.equal(changes.length, 0);
+
+  const wrongBaseEffort = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "mixed-high-low-trusted", sourceHostId: "local", sourceCallId: "mixed-wrong-base",
+    resumeChildId: trustedChildId, modelId: agentConfig.modelId, effortId: agentConfig.effortId, message: "" });
+  assert.equal(wrongBaseEffort.ok, false);
+  assert.match(wrongBaseEffort.error, /do not match the exact child binding/);
+
+  const brandNewLow = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "mixed-high-low-trusted", sourceHostId: "local", sourceCallId: "mixed-new-low",
+    agentKind: lowEffortConfig.kind, modelId: lowEffortConfig.modelId, effortId: lowEffortConfig.effortId,
+    targetMode: "read-only", accessMode: "trusted-full-host", message: "Should fail." });
+  assert.equal(brandNewLow.ok, false);
+  assert.equal(brandNewLow.code, "grant_tuple_missing");
+
+  // Negative: wrong access mode (only sandboxed High+[Low] granted).
+  const sandboxOnly = {
+    conversationId, projectRoot: f.rootDir, agentKinds: [agentConfig.kind],
+    agentConfigs: [{ ...agentConfig, targetMode: "read-only", accessMode: "sandboxed",
+      allowedReasoningEfforts: [lowEffortConfig.effortId] }],
+  };
+  const sbPrep = await f.host.prepareGrant(sandboxOnly);
+  assert.equal(sbPrep.ok, true, sbPrep.error);
+  const sbCommit = await f.host.grantCommit({ ...sandboxOnly, threadId: conversationId,
+    turnId: "sandbox-only-turn", intentId: sbPrep.json.intentId });
+  assert.equal(sbCommit.ok, true, sbCommit.error);
+  const wrongAccessRead = await f.host.codexRead({ sessionPreflight: true, conversationId, childId: trustedChildId,
+    sourceThreadId: conversationId, sourceTurnId: "sandbox-only-turn", sourceHostId: "local",
+    sourceCallId: "wrong-access-preflight" });
+  assert.equal(wrongAccessRead.ok, true, wrongAccessRead.error);
+  // Without a drained scope receipt, sessionPreflight keeps its session-level hold.
+  assert.equal(wrongAccessRead.json.sessionContinuation?.mode, "held");
+  const wrongAccess = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "sandbox-only-turn", sourceHostId: "local", sourceCallId: "wrong-access-resume",
+    resumeChildId: trustedChildId, message: "" });
+  assert.equal(wrongAccess.ok, false);
+  assert.equal(wrongAccess.code, "grant_tuple_missing");
+
+  // Negative: reverse wrong access mode (saved sandboxed Low, grant only trusted-full-host High+[Low]).
+  const sandboxLowChildId = await f.seedPrior({ effortId: lowEffortConfig.effortId, targetMode: "read-only",
+    target: startedPrior.target, projectRoot: f.rootDir });
+  const trustedOnly = {
+    conversationId, projectRoot: f.rootDir, agentKinds: [agentConfig.kind],
+    agentConfigs: [{ ...agentConfig, targetMode: "read-only", accessMode: "trusted-full-host",
+      allowedReasoningEfforts: [lowEffortConfig.effortId] }],
+    trustedHosts: [{ agentKind: agentConfig.kind, modelId: agentConfig.modelId,
+      effortId: agentConfig.effortId, accessMode: "trusted-full-host", routeId }],
+  };
+  const toPrep = await f.host.prepareGrant(trustedOnly);
+  assert.equal(toPrep.ok, true, toPrep.error);
+  const toCommit = await f.host.grantCommit({ ...trustedOnly, threadId: conversationId,
+    turnId: "trusted-only-turn", intentId: toPrep.json.intentId });
+  assert.equal(toCommit.ok, true, toCommit.error);
+  const reverseWrongAccessRead = await f.host.codexRead({ sessionPreflight: true, conversationId,
+    childId: sandboxLowChildId, sourceThreadId: conversationId, sourceTurnId: "trusted-only-turn",
+    sourceHostId: "local", sourceCallId: "reverse-wrong-access-preflight" });
+  assert.equal(reverseWrongAccessRead.ok, true, reverseWrongAccessRead.error);
+  assert.equal(reverseWrongAccessRead.json.sessionContinuation?.code, "grant_tuple_missing");
+  const reverseWrongAccess = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "trusted-only-turn", sourceHostId: "local", sourceCallId: "reverse-wrong-access-resume",
+    resumeChildId: sandboxLowChildId, message: "" });
+  assert.equal(reverseWrongAccess.ok, false);
+  assert.equal(reverseWrongAccess.code, "grant_tuple_missing");
+
+  // Negative: unchecked optional Low (High only).
+  const highOnly = {
+    conversationId, projectRoot: f.rootDir, agentKinds: [agentConfig.kind],
+    agentConfigs: [{ ...agentConfig, targetMode: "read-only", accessMode: "trusted-full-host" }],
+    trustedHosts: [{ agentKind: agentConfig.kind, modelId: agentConfig.modelId,
+      effortId: agentConfig.effortId, accessMode: "trusted-full-host", routeId }],
+  };
+  const hoPrep = await f.host.prepareGrant(highOnly);
+  assert.equal(hoPrep.ok, true, hoPrep.error);
+  const hoCommit = await f.host.grantCommit({ ...highOnly, threadId: conversationId,
+    turnId: "high-only-turn", intentId: hoPrep.json.intentId });
+  assert.equal(hoCommit.ok, true, hoCommit.error);
+  const unchecked = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "high-only-turn", sourceHostId: "local", sourceCallId: "unchecked-low-resume",
+    resumeChildId: trustedChildId, message: "" });
+  assert.equal(unchecked.ok, false);
+  assert.equal(unchecked.code, "grant_tuple_missing");
+
+  // Positive: switch back to covering trusted High+[Low] grant and resume explicitly at High.
+  const resumePrep = await f.host.prepareGrant(mixedChoice);
+  assert.equal(resumePrep.ok, true, resumePrep.error);
+  const resumeCommit = await f.host.grantCommit({ ...mixedChoice, threadId: conversationId,
+    turnId: "mixed-high-low-trusted-resume", intentId: resumePrep.json.intentId });
+  assert.equal(resumeCommit.ok, true, resumeCommit.error);
+  const resumed = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "mixed-high-low-trusted-resume", sourceHostId: "local", sourceCallId: "mixed-resume-high",
+    resumeChildId: trustedChildId, sessionEffortId: "high", message: "" });
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.observedEffortId, "high");
+  assert.equal((await f.store.read({ childId: trustedChildId })).child.trustedHostRouteId, routeId);
+  assert.equal((await f.store.read({ childId: trustedChildId })).child.effortId, "low");
+
+  // Negative: wrong target mode (saved current-branch Low, grant only isolated-worktree High+[Low]).
+  const cbChildId = await f.seedPrior({ effortId: lowEffortConfig.effortId, targetMode: "current-branch",
+    target: f.rootDir, projectRoot: f.rootDir });
+  await grantSessionEfforts(f, conversationId,
+    [{ ...agentConfig, targetMode: "isolated-worktree", allowedReasoningEfforts: [lowEffortConfig.effortId] }],
+    "wrong-target-turn");
+  const wrongTargetRead = await f.host.codexRead({ sessionPreflight: true, conversationId, childId: cbChildId,
+    sourceThreadId: conversationId, sourceTurnId: "wrong-target-turn", sourceHostId: "local",
+    sourceCallId: "wrong-target-preflight" });
+  assert.equal(wrongTargetRead.ok, true, wrongTargetRead.error);
+  assert.equal(wrongTargetRead.json.sessionContinuation?.code, "grant_tuple_missing");
+
+  // Negative: ambiguous covering optional efforts (High+[Low] and Max+[Low]).
+  const ambigChildId = await f.seedPrior({ effortId: lowEffortConfig.effortId, targetMode: "read-only" });
+  await grantSessionEfforts(f, conversationId, [
+    { ...agentConfig, effortId: "high", targetMode: "read-only", allowedReasoningEfforts: [lowEffortConfig.effortId] },
+    { ...agentConfig, effortId: "max", targetMode: "read-only", allowedReasoningEfforts: [lowEffortConfig.effortId] },
+  ], "ambig-opt-turn");
+  const ambiguous = await f.host.codexSend({ conversationId, sourceThreadId: conversationId,
+    sourceTurnId: "ambig-opt-turn", sourceHostId: "local", sourceCallId: "ambig-opt-resume",
+    resumeChildId: ambigChildId, message: "" });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.code, "grant_tuple_ambiguous");
+});
+
+test("saved Claude Opus Medium Architect and Critic resume on High + allowed Medium across current and isolated modes and refuse mismatched role or workspace", async t => {
+  const roleNames = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-council-opt-effort-"));
+  const source = path.join(rootDir, "source");
+  await fs.mkdir(path.join(source, ".codex-council"), { recursive: true });
+  const git = (args) => execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
+  git(["init", "-q", "-b", "main"]);
+  const opusModels = [{ id: "claude-opus", label: "Claude Opus",
+    effortOptions: [{ id: "high", label: "High" }, { id: "medium", label: "Medium" }] }];
+  const opusCatalogRev = createHash("sha256").update(JSON.stringify(opusModels)).digest("hex");
+  const opusRuntimeRev = "c".repeat(64);
+  const seats = [
+    { agent: "claude-code", model: "claude-opus", "reasoning-effort": "high" },
+    { agent: "claude-code", model: "claude-opus", "reasoning-effort": "medium" },
+  ];
+  await fs.writeFile(path.join(source, ".gitignore"), "tmp/\n");
+  await fs.writeFile(path.join(source, ".codex-council", "config.jsonc"),
+    JSON.stringify({ version: 2, roles: Object.fromEntries(roleNames.map(r => [r, { quorum: 1, width: 1, seats }])) }));
+  for (const role of roleNames) {
+    await fs.writeFile(path.join(source, ".codex-council", `${role}.md`),
+      `---\nrole: ${role}\n---\nBounded fixture brief for ${role}.\n`);
+  }
+  git(["add", "."]);
+  git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"]);
+  const head = git(["rev-parse", "HEAD"]);
+
+  const conversationId = "council-opt-parent";
+  const stateDir = path.join(rootDir, "state");
+  const realBootId = "b".repeat(32);
+  const host = createAcpChildTaskHost({
+    rootDir: stateDir, storeFactory: createChildTaskStoreV2,
+    writerReleaseProc: { list: async () => [], bootId: async () => realBootId },
+  });
+  const store = createChildTaskStoreV2({ rootDir: stateDir });
+  let activeCriticGen = null;
+  const fakeWriterScope = (scopeId = `scope-opus-${sessionSeq}`) => ({
+    scopeId, leaderPid: 4244, leaderStartTicks: 902,
+    sessionId: 4245, processGroupId: 4246, bootId: realBootId,
+    namespaceDevice: "4", namespaceInode: "5", namespaceInitPid: 4243,
+    namespaceInitStartTicks: 901, confinement: "pid-namespace",
+  });
+  const effortChanges = [];
+  const resumeCalls = [];
+  const roleProof = { admittedBy: "fixture", roleId: "fixture", evidence: "provider-free test" };
+  let sessionSeq = 0;
+  let jobSeq = 0;
+  let wtSeq = 0;
+  host.registerAgentAdapter({
+    kind: "claude-code", label: "Claude Code",
+    admission: roleProof, readOnlyRole: roleProof, worktreeRole: roleProof,
+    directBranchRole: roleProof, nativeCurrentBranchRole: roleProof,
+    readinessCheck: async () => ({
+      eligible: true, status: "ready", runtimeRevision: opusRuntimeRev,
+      runtimeIdentityVerified: true, confinementVerified: true, modelOptions: opusModels,
+      modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() },
+    }),
+    discoverModelOptions: async () => ({ refreshed: false }),
+    resolveTarget: async ({ targetMode }) => {
+      if (targetMode !== "isolated-worktree") return { target: source };
+      const wtId = `wt-${++wtSeq}`;
+      const wt = path.join(rootDir, "worktrees", wtId);
+      const branch = `acp/child/${wtId}`;
+      await fs.mkdir(path.dirname(wt), { recursive: true });
+      execFileSync("git", ["-C", source, "worktree", "add", "-q", "-b", branch, wt, head]);
+      return { target: wt, branch, worktree: { sourcePath: source, sourceBranch: "main",
+        baseHead: head, branch, path: wt, lifecycleState: "active", cleanupEligible: false,
+        proofKind: "owner-panel-selection" } };
+    },
+    createSession: async () => ({
+      sessionId: `opus-session-${++sessionSeq}`, connectionId: `opus-conn-${sessionSeq}`,
+      jobId: `opus-job-${++jobSeq}`, provider: "claude-code", model: "claude-opus",
+      controllerGeneration: "gen-1", writerScope: fakeWriterScope(),
+    }),
+    resumeSession: async ({ sessionId }) => {
+      resumeCalls.push(sessionId);
+      // Satisfy the reused-mount authority observation for the provider-free mock.
+      const authority = process[Symbol.for("codex-desktop.acp.reused-mount-authority.v1")]?.getStore();
+      if (authority) { authority.assertCurrent(); authority.observed = true; }
+      let matchGen = null;
+      if (activeCriticGen && sessionId === activeCriticGen.sessionId) {
+        const ownership = await activeCriticGen.readOwnership();
+        const genBase = { ...activeCriticGen.genBase,
+          ownerEpoch: ownership?.reservedEpoch ?? ownership?.ownerEpoch ?? activeCriticGen.genBase.ownerEpoch };
+        const genDigest = activeCriticGen.digest(genBase);
+        matchGen = { ...genBase, scopeId: `scope_${genDigest.slice(0, 32)}`, scopeDigest: genDigest };
+      }
+      return {
+        sessionId, connectionId: `opus-resumed-conn-${resumeCalls.length}`,
+        jobId: `opus-job-${++jobSeq}`, provider: "claude-code", model: "claude-opus",
+        controllerGeneration: "gen-1",
+        writerScope: fakeWriterScope(matchGen?.scopeId),
+        ...(matchGen ? { writerScopeGeneration: matchGen } : {}),
+      };
+    },
+    setSessionEffort: async ({ sessionId, jobId, effortId, authorize }) => {
+      assert.equal(authorize(), true);
+      effortChanges.push({ sessionId, effortId });
+      return { outcome: "confirmed", sessionId, jobId, observedEffortId: effortId };
+    },
+    sendMessage: async () => ({
+      turnComplete: true, sessionClosed: false, cleanupComplete: true,
+      nextJobId: `opus-job-${++jobSeq}`,
+      messages: [{ messageId: `opus-reply-${jobSeq}`, actor: "agent", text: "ok" }],
+    }),
+    cancel: async ({ jobId }) => ({ cancelled: true, reconciled: true, jobId, descendants: [] }),
+    shutdown: async () => ({ confirmedEmpty: true }),
+  });
+  host.registerCheckoutWriterProver("claude-code", async ({ checkout }) => ({
+    verified: true, writerId: "fixture-writer", checkoutPath: checkout.checkoutRoot, headCommit: checkout.head,
+  }));
+  t.after(async () => {
+    try { await host.shutdown(); } catch {}
+    await fs.rm(rootDir, { recursive: true, force: true });
+  });
+
+  const turnPolicy = (await loadProjectCouncilDefaults({ projectRoot: source })).turnPolicy;
+  const originBase = { checkout: { checkoutRoot: source, head },
+    assertCurrent() {}, assertCheckout: async () => {}, assertSource: async () => {} };
+  let callSeq = 0;
+  const makeConfig = (effortId, targetMode, extra = {}) => ({
+    kind: "claude-code", modelId: "claude-opus", effortId,
+    catalogRevision: opusCatalogRev, runtimeRevision: opusRuntimeRev,
+    accessMode: "sandboxed", targetMode, ...extra,
+  });
+  async function commitCouncilGrant({ turnId, configs, selectedMembers, parallelAgents }) {
+    const preferences = {
+      version: 1, revision: turnPolicy.revision, rankWorkhorses: false,
+      parallelAgents: Object.fromEntries(roleNames.map(r => [r, parallelAgents[r] ?? 0])),
+      selectedMembers: Object.fromEntries(roleNames.map(r => [r, selectedMembers[r] ?? []])),
+    };
+    const selection = { conversationId, projectRoot: source, agentKinds: ["claude-code"],
+      agentConfigs: configs, councilPreferences: preferences };
+    const prepared = await host.prepareGrant(selection);
+    assert.equal(prepared.ok, true, prepared.error);
+    const committed = await host.grantCommit({ ...selection, threadId: conversationId,
+      turnId, intentId: prepared.json.intentId });
+    assert.equal(committed.ok, true, committed.error);
+  }
+  async function nativeCall(params) {
+    const sourceCallId = `council-opt-call-${++callSeq}`;
+    const full = { conversationId, sourceThreadId: conversationId, sourceHostId: "local", sourceCallId, ...params };
+    return host.nativeSend(full, { ...originBase, threadId: conversationId, turnId: params.sourceTurnId, callId: sourceCallId }, []);
+  }
+  async function seedSavedMedium(role, targetMode, turnId) {
+    const cfg = makeConfig("medium", targetMode);
+    await commitCouncilGrant({
+      turnId, configs: [cfg],
+      parallelAgents: { [role]: 1 },
+      selectedMembers: { [role]: [{ kind: "claude-code", modelId: "claude-opus", effortId: "medium",
+        accessMode: "sandboxed", targetMode }] },
+    });
+    const started = await nativeCall({ sourceTurnId: turnId, agentKind: "claude-code",
+      councilRole: role, phaseId: "design", sourceRevision: head, targetMode,
+      message: `Start ${role} ${targetMode} medium.` });
+    assert.equal(started.ok, true, `${role}/${targetMode}: ${started.error}`);
+    const childId = started.json.childId;
+    const cancelled = await host.cancel({ conversationId, childId });
+    assert.equal(cancelled.ok, true, cancelled.error);
+    return { childId, prior: (await store.read({ childId })).child };
+  }
+
+  const archCurrent = await seedSavedMedium("architect", "current-branch", "seed-arch-current");
+  const criticIsolated = await seedSavedMedium("critic", "isolated-worktree", "seed-critic-isolated");
+  const { writerScopeGenerationDigest } = await import("./host-writer-scope.mjs");
+  const ledger = createChildTransferLedger({ rootDir: stateDir });
+  const criticWt = criticIsolated.prior.worktree;
+  const genBase = {
+    schema: 1, childId: criticIsolated.childId,
+    creatorChildId: criticWt.creatorChildId ?? criticIsolated.childId,
+    parentTaskId: conversationId, ownerEpoch: criticWt.ownerEpoch ?? 1,
+    targetMode: "isolated-worktree", targetPath: criticWt.path,
+    targetRootIdentity: criticWt.rootIdentity, targetGitIdentity: criticWt.gitIdentity,
+    targetObjectsIdentity: criticWt.objectsIdentity,
+    gateId: "wg_fixture", grantGenerationId: "grant_fixture", controllerGeneration: "gen-1",
+    helperSha256: "3".repeat(64), helperPid: 4242, helperStartTicks: 900, helperNamespacePid: 3,
+    namespaceDevice: "4", namespaceInode: "5", namespaceInitPid: 4243, namespaceInitStartTicks: 901,
+    leaderPid: 4244, leaderStartTicks: 902, leaderSessionId: 4245, leaderProcessGroupId: 4246,
+    bootId: realBootId, observedAt: "2026-11-05T00:00:00.000Z",
+  };
+  const genDigest = writerScopeGenerationDigest(genBase);
+  const criticGen = { ...genBase, scopeId: `scope_${genDigest.slice(0, 32)}`, scopeDigest: genDigest };
+  const ownershipArgs = {
+    parentTaskId: conversationId,
+    creatorChildId: criticWt.creatorChildId ?? criticIsolated.childId,
+    worktreePath: criticWt.path,
+  };
+  activeCriticGen = {
+    sessionId: criticIsolated.prior.binding.sessionId,
+    genBase, digest: writerScopeGenerationDigest,
+    readOwnership: () => ledger.readCheckoutOwnership(ownershipArgs),
+  };
+  await ledger.bindCheckoutScopeGeneration({
+    ...ownershipArgs, childId: criticIsolated.childId, generation: criticGen,
+  });
+  const archReadOnly = await seedSavedMedium("architect", "read-only", "seed-arch-readonly");
+  const criticCurrent = await seedSavedMedium("critic", "current-branch", "seed-critic-current");
+
+  const highBoth = [
+    makeConfig("high", "current-branch", { allowedReasoningEfforts: ["medium"] }),
+    makeConfig("high", "isolated-worktree", { allowedReasoningEfforts: ["medium"] }),
+  ];
+  const scopedMembers = {
+    architect: [{ kind: "claude-code", modelId: "claude-opus", effortId: "high",
+      accessMode: "sandboxed", targetMode: "current-branch" }],
+    critic: [{ kind: "claude-code", modelId: "claude-opus", effortId: "high",
+      accessMode: "sandboxed", targetMode: "isolated-worktree" }],
+  };
+  await commitCouncilGrant({
+    turnId: "high-both-scoped", configs: highBoth,
+    parallelAgents: { architect: 1, critic: 1 }, selectedMembers: scopedMembers,
+  });
+
+  // Positive: matching preflight and resume with no override (preserves saved Medium).
+  for (const [role, entry] of [["architect", archCurrent], ["critic", criticIsolated]]) {
+    const preflight = await host.codexRead({ sessionPreflight: true, conversationId,
+      childId: entry.childId, sourceThreadId: conversationId, sourceTurnId: "high-both-scoped",
+      sourceHostId: "local", sourceCallId: `preflight-${role}` });
+    assert.equal(preflight.ok, true, preflight.error);
+    assert.notEqual(preflight.json.sessionContinuation?.code, "grant_tuple_missing");
+    assert.equal(preflight.json.child.councilRole, role);
+    assert.deepEqual(preflight.json.child.allowedReasoningEfforts, ["medium", "high"]);
+
+    const changesBefore = effortChanges.length;
+    const resumed = await nativeCall({ sourceTurnId: "high-both-scoped",
+      resumeChildId: entry.childId, councilRole: role, message: "" });
+    assert.equal(resumed.ok, true, `${role} no-override: ${resumed.error}`);
+    assert.notEqual(resumed.code, "grant_tuple_missing");
+    assert.equal(resumed.json.resumed, true);
+    assert.equal(effortChanges.length, changesBefore, `${role} omitted override must not change effort`);
+    assert.equal((await store.read({ childId: entry.childId })).child.effortId, "medium");
+    assert.equal((await host.cancel({ conversationId, childId: entry.childId })).ok, true);
+  }
+
+  // Positive: explicit switch to granted primary High without altering saved binding effort.
+  for (const [role, entry] of [["architect", archCurrent], ["critic", criticIsolated]]) {
+    const changesBefore = effortChanges.length;
+    const raised = await nativeCall({ sourceTurnId: "high-both-scoped",
+      resumeChildId: entry.childId, councilRole: role, sessionEffortId: "high", message: "" });
+    assert.equal(raised.ok, true, `${role} explicit-high: ${raised.error}`);
+    assert.notEqual(raised.code, "grant_tuple_missing");
+    assert.equal(raised.json.promptFree, true);
+    assert.equal(raised.json.observedEffortId, "high");
+    assert.equal(effortChanges.length, changesBefore + 1);
+    assert.deepEqual(effortChanges.at(-1), { sessionId: entry.prior.binding.sessionId, effortId: "high" });
+    assert.equal((await store.read({ childId: entry.childId })).child.effortId, "medium");
+    assert.equal((await host.cancel({ conversationId, childId: entry.childId })).ok, true);
+  }
+
+  // Negative: mismatched roles and explicit mismatched target mode must refuse without dispatch.
+  const resumesBeforeNeg = resumeCalls.length;
+  const changesBeforeNeg = effortChanges.length;
+  const wrongRoleArch = await nativeCall({ sourceTurnId: "high-both-scoped",
+    resumeChildId: archCurrent.childId, councilRole: "critic", message: "" });
+  assert.equal(wrongRoleArch.ok, false);
+  assert.equal(wrongRoleArch.delivery, "not-dispatched");
+  const wrongRoleCritic = await nativeCall({ sourceTurnId: "high-both-scoped",
+    resumeChildId: criticIsolated.childId, councilRole: "architect", message: "" });
+  assert.equal(wrongRoleCritic.ok, false);
+  assert.equal(wrongRoleCritic.delivery, "not-dispatched");
+  const wrongTargetMode = await nativeCall({ sourceTurnId: "high-both-scoped",
+    resumeChildId: archCurrent.childId, councilRole: "architect", targetMode: "isolated-worktree", message: "" });
+  assert.equal(wrongTargetMode.ok, false);
+  assert.equal(wrongTargetMode.code, "mode-mismatch");
+  assert.equal(wrongTargetMode.delivery, "not-dispatched");
+
+  // Negative: read-only Architect has no read-only entry in the current+isolated grant.
+  const roPreflight = await host.codexRead({ sessionPreflight: true, conversationId,
+    childId: archReadOnly.childId, sourceThreadId: conversationId, sourceTurnId: "high-both-scoped",
+    sourceHostId: "local", sourceCallId: "preflight-arch-readonly" });
+  assert.equal(roPreflight.ok, true, roPreflight.error);
+  assert.equal(roPreflight.json.sessionContinuation?.code, "grant_tuple_missing");
+  const roResume = await nativeCall({ sourceTurnId: "high-both-scoped",
+    resumeChildId: archReadOnly.childId, councilRole: "architect", message: "" });
+  assert.equal(roResume.ok, false);
+  assert.equal(roResume.code, "grant_tuple_missing");
+  assert.equal(roResume.delivery, "not-dispatched");
+
+  // Negative: Critic saved on current-branch refused when grant covers only isolated-worktree.
+  await commitCouncilGrant({
+    turnId: "isolated-only-critic",
+    configs: [makeConfig("high", "isolated-worktree", { allowedReasoningEfforts: ["medium"] })],
+    parallelAgents: { critic: 1 },
+    selectedMembers: { critic: [{ kind: "claude-code", modelId: "claude-opus", effortId: "high",
+      accessMode: "sandboxed", targetMode: "isolated-worktree" }] },
+  });
+  const mismatchWsRead = await host.codexRead({ sessionPreflight: true, conversationId,
+    childId: criticCurrent.childId, sourceThreadId: conversationId, sourceTurnId: "isolated-only-critic",
+    sourceHostId: "local", sourceCallId: "preflight-critic-current-mismatch" });
+  assert.equal(mismatchWsRead.ok, true, mismatchWsRead.error);
+  assert.equal(mismatchWsRead.json.sessionContinuation?.code, "grant_tuple_missing");
+  const mismatchWsResume = await nativeCall({ sourceTurnId: "isolated-only-critic",
+    resumeChildId: criticCurrent.childId, councilRole: "critic", message: "" });
+  assert.equal(mismatchWsResume.ok, false);
+  assert.equal(mismatchWsResume.code, "grant_tuple_missing");
+  assert.equal(mismatchWsResume.delivery, "not-dispatched");
+
+  // Negative: Critic only selected for current-branch must not match isolated-worktree even when both modes are granted.
+  await commitCouncilGrant({
+    turnId: "critic-current-scope-only", configs: highBoth,
+    parallelAgents: { critic: 1 },
+    selectedMembers: { critic: [{ kind: "claude-code", modelId: "claude-opus", effortId: "high",
+      accessMode: "sandboxed", targetMode: "current-branch" }] },
+  });
+  const archDisabled = await nativeCall({ sourceTurnId: "critic-current-scope-only",
+    resumeChildId: archCurrent.childId, councilRole: "architect", message: "" });
+  assert.equal(archDisabled.ok, false);
+  assert.equal(archDisabled.delivery, "not-dispatched");
+  const criticWrongWsScope = await nativeCall({ sourceTurnId: "critic-current-scope-only",
+    resumeChildId: criticIsolated.childId, councilRole: "critic", message: "" });
+  assert.equal(criticWrongWsScope.ok, false);
+  assert.equal(criticWrongWsScope.delivery, "not-dispatched");
+  assert.equal(resumeCalls.length, resumesBeforeNeg, "refused resumes must never contact the adapter");
+  assert.equal(effortChanges.length, changesBeforeNeg, "refused resumes must never change session effort");
+
+  // Negative: unscoped High member selections are refused when both workspace modes are granted.
+  const unscopedSelection = {
+    conversationId, projectRoot: source, agentKinds: ["claude-code"], agentConfigs: highBoth,
+    councilPreferences: {
+      version: 1, revision: turnPolicy.revision, rankWorkhorses: false,
+      parallelAgents: Object.fromEntries(roleNames.map(r => [r, ["architect", "critic"].includes(r) ? 1 : 0])),
+      selectedMembers: Object.fromEntries(roleNames.map(r => [r,
+        ["architect", "critic"].includes(r)
+          ? [{ kind: "claude-code", modelId: "claude-opus", effortId: "high" }] : []])),
+    },
+  };
+  const unscopedPrep = await host.prepareGrant(unscopedSelection);
+  assert.equal(unscopedPrep.ok, false);
+  assert.equal(unscopedPrep.code, "council_role_selection_invalid");
+  assert.match(unscopedPrep.error, /multiple access choices/i);
 });

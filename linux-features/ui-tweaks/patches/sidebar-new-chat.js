@@ -25,7 +25,7 @@ const MEMBER = `${ID}\\.${ID}`;
 const CLICK_HANDLER = new RegExp(
   `\\((${ID})=\\(\\)=>(${ID})\\.(${ID})\\((${ID}),\\{sidebarMode:(${ID})\\}\\),` +
   `(${ID}\\[\\d+\\]=\\4,${ID}\\[\\d+\\]=\\5,${ID}\\[\\d+\\]=\\1\\):\\1=${ID}\\[\\d+\\];)` +
-  `(let (${ID})=${MEMBER}\\(\\1\\);${MEMBER}\\("newTask",\\8\\),)`,
+  `(let (${ID})=${MEMBER}\\(\\1\\);if\\(${MEMBER}\\("newTask",\\8\\),)`,
   "g",
 );
 // The shared start helper owns both the ChatGPT chat-mode shortcut, which only
@@ -33,30 +33,35 @@ const CLICK_HANDLER = new RegExp(
 const HELPER_HEAD =
   `(\\{(${ID}):function\\((${ID}),\\{projectId:${ID},sidebarMode:(${ID})=[^{}]{0,80},target:(${ID})\\}\\)\\{` +
   `[^{}]{0,60}\\{chatGptProjectId:${ID},sidebarProjectChat:!0\\};if\\()`;
-const HELPER_CHAT =
-  `(&&"chatgpt"===\\4&&"chat"===${ID}\\.get\\(${MEMBER}\\)&&!${MEMBER}\\(\\3\\)\\)` +
-  `return void ${MEMBER}\\(\\3,${ID}\\);let ${ID}=\\{\\.\\.\\.${ID},selectChat:)`;
-const HELPER_TAIL = `(\\};${MEMBER}\\(\\3,\\{sidebarMode:\\4,target:\\5,)`;
-const TARGET_HELPER = new RegExp(`${HELPER_HEAD}null==\\5${HELPER_CHAT}null==\\5${HELPER_TAIL}`, "g");
-const APPLIED_HELPER = new RegExp(
-  `${HELPER_HEAD}\\(null==\\5\\|\\|\\5\\.${SELECT_FLAG}\\)${HELPER_CHAT}` +
-  `null==\\5\\|\\|!0===\\5\\?\\.${SELECT_FLAG}${HELPER_TAIL}`,
-  "g",
-);
 // Official 26.1215+ runs the home.route fast-path in a block and delegates the
 // conversation-creation path to an inline IIFE receiving (store, mode, target, opts).
 const HELPER_CHAT_IIFE =
   `(&&"chatgpt"===\\4&&"chat"===${ID}\\.get\\(${MEMBER}\\)&&!${MEMBER}\\(\\3\\)\\)` +
-  `\\{[^{}]{0,260}\\}!function\\(${ID},${ID},(${ID}),(${ID})\\)\\{let ${ID}=\\{\\.\\.\\.\\8,selectChat:)`;
-const HELPER_TAIL_IIFE =
-  `(\\};if\\(${MEMBER}\\(${ID},"new_thread"\\),"codex"===${ID}&&null==\\7\\)[\\s\\S]{0,420}\\}\\(\\3,\\4,\\5,${ID}\\)\\})`;
+  `\\{[^{}]{0,260}\\}!function\\(${ID},${ID},(${ID}),(${ID})\\)\\{(?:"[^"]*";)?let ${ID}=\\{\.\\.\\.\\8,selectChat:)`;
+const helperTailIife = (slack) =>
+  `(\\};if\\(${MEMBER}\\(${ID},"new_thread"\\),"codex"===${ID}&&null==\\7\\)[\\s\\S]{0,${slack}}\\}\\(\\3,\\4,\\5,${ID}\\)\\})`;
+const HELPER_TAIL_IIFE = helperTailIife(420);
+// The patched helper adds two flag conditions before the same IIFE call, so
+// recognizing it needs more slack than the upstream form.
+const APPLIED_HELPER_TAIL_IIFE = helperTailIife(520);
 const TARGET_HELPER_IIFE = new RegExp(
   `${HELPER_HEAD}null==\\5${HELPER_CHAT_IIFE}null==\\7${HELPER_TAIL_IIFE}`,
   "g",
 );
 const APPLIED_HELPER_IIFE = new RegExp(
   `${HELPER_HEAD}\\(null==\\5\\|\\|\\5\\.${SELECT_FLAG}\\)${HELPER_CHAT_IIFE}` +
-  `null==\\7\\|\\|!0===\\7\\?\\.${SELECT_FLAG}${HELPER_TAIL_IIFE}`,
+  `null==\\7\\|\\|!0===\\7\\?\\.${SELECT_FLAG}${APPLIED_HELPER_TAIL_IIFE}`,
+  "g",
+);
+// A supplied target stops upstream's draft reset. The projectless target this
+// patch adds must not, so a sidebar New chat click away from home still resets
+// drafts unless recording. Both forms must be unique to this helper's target.
+const FRESH_DRAFT = new RegExp(
+  `null!=(${ID})\\|\\|([^{};]{0,200}?)\\|\\|\\((${ID})\\.freshDraft="unless-recording"\\);`,
+  "g",
+);
+const APPLIED_FRESH_DRAFT = new RegExp(
+  `\\(null!=(${ID})&&!0!==\\1\\?\\.${SELECT_FLAG}\\)\\|\\|([^{};]{0,200}?)\\|\\|\\((${ID})\\.freshDraft="unless-recording"\\);`,
   "g",
 );
 const BUTTON_HEAD =
@@ -97,10 +102,8 @@ function provesButtonUsesHelper(source, helper, click, button) {
 }
 
 function isApplied(source) {
-  const appliedHelpers =
-    [...source.matchAll(APPLIED_HELPER)].length +
-    [...source.matchAll(APPLIED_HELPER_IIFE)].length;
-  return appliedHelpers === 1 &&
+  return [...source.matchAll(APPLIED_HELPER_IIFE)].length === 1 &&
+    [...source.matchAll(APPLIED_FRESH_DRAFT)].length === 1 &&
     [APPLIED_BUTTON, APPLIED_DROP]
       .every(pattern => [...source.matchAll(pattern)].length === 1) &&
     source.split(`"${MARKER}"===${SOURCE_PARAMETER}?${BUTTON_TARGET}:void 0`).length === 2;
@@ -112,10 +115,9 @@ function applySidebarNewChatPatch(source) {
     return source;
   }
 
-  const [clicks, legacyHelpers, iifeHelpers, buttons, drops] =
-    [CLICK_HANDLER, TARGET_HELPER, TARGET_HELPER_IIFE, BUTTON, DROP_ROUTE]
+  const [clicks, helpers, buttons, drops] =
+    [CLICK_HANDLER, TARGET_HELPER_IIFE, BUTTON, DROP_ROUTE]
       .map(pattern => [...source.matchAll(pattern)]);
-  const helpers = [...legacyHelpers, ...iifeHelpers];
   if ([clicks, helpers, buttons, drops].some(matches => matches.length !== 1) ||
       source.includes(MARKER) || source.includes(SELECT_FLAG) ||
       !provesButtonUsesHelper(source, helpers[0], clicks[0], buttons[0])) {
@@ -131,21 +133,23 @@ function applySidebarNewChatPatch(source) {
       `(${handler}=${SOURCE_PARAMETER}=>${object}.${method}(${scope},{sidebarMode:${mode},target:` +
       `"${MARKER}"===${SOURCE_PARAMETER}?${BUTTON_TARGET}:void 0}),${stores}${registration}`,
   );
-  if (legacyHelpers.length === 1) {
-    patched = patched.replace(
-      TARGET_HELPER,
-      (_match, head, _name, _scope, _mode, target, chat, tail) =>
-        `${head}(null==${target}||${target}.${SELECT_FLAG})${chat}` +
-        `null==${target}||!0===${target}?.${SELECT_FLAG}${tail}`,
-    );
-  } else {
-    patched = patched.replace(
-      TARGET_HELPER_IIFE,
-      (_match, head, _name, _scope, _mode, target, chat, innerTarget, _innerOpts, tail) =>
-        `${head}(null==${target}||${target}.${SELECT_FLAG})${chat}` +
-        `null==${innerTarget}||!0===${innerTarget}?.${SELECT_FLAG}${tail}`,
-    );
+  let innerTarget = null;
+  patched = patched.replace(
+    TARGET_HELPER_IIFE,
+    (_match, head, _name, _scope, _mode, target, chat, target7, _innerOpts, tail) => {
+      innerTarget = target7;
+      return `${head}(null==${target}||${target}.${SELECT_FLAG})${chat}` +
+        `null==${target7}||!0===${target7}?.${SELECT_FLAG}${tail}`;
+    },
+  );
+  const freshDraft = [...patched.matchAll(FRESH_DRAFT)];
+  if (freshDraft.length !== 1 || freshDraft[0][1] !== innerTarget) {
+    console.warn("WARN: Could not uniquely locate the sidebar draft reset - skipping ui-tweaks patch");
+    recordStrategy(PATCH_ID, "none");
+    return source;
   }
+  patched = patched.replace(FRESH_DRAFT, (_match, target7, pathname, draft) =>
+    `(null!=${target7}&&!0!==${target7}?.${SELECT_FLAG})||${pathname}||(${draft}.freshDraft="unless-recording");`);
   return patched
     .replace(BUTTON, (_match, head, callback, tail) => `${head}()=>${callback}("${MARKER}")${tail}`)
     .replace(DROP_ROUTE, (_match, head, _result, tail) => `${head}${PROJECTLESS}${tail}`);

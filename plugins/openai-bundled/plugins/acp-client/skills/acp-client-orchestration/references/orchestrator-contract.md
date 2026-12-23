@@ -2,7 +2,7 @@
 
 ## Activate before substantive work
 
-ACP council is specific to the Codex Desktop app. A current owner-selected
+ACP council is optional and specific to the Codex Desktop app. A current owner-selected
 council expresses the owner's choice to use the enabled roles that fit the
 task. Read `orchestrationPolicy.autoApprovePlans` from the current grant first.
 With automatic approval on, dispatch within the grant without an approval plan

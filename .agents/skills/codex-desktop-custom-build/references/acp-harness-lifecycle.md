@@ -33,6 +33,25 @@ the matching source pins and install guide. Proceed under that authorization
 and honor any owner exclusions. On clean CI hosts with no owner-installed
 runtimes, record an empty inventory.
 
+Run `node scripts/build-workflow.mjs check-acp-refresh` with the effective
+Desktop PATH and the same user and state directory as the running host.
+Run it again immediately before each update. This read-only snapshot is
+not a lock. Keep new starts on affected routes paused during replacement.
+
+- `ACP_REFRESH_NOT_REQUIRED` permits continuing without changing runtimes.
+  Open sessions on current providers can stay open.
+- `ACP_REFRESH_SAFE_TO_UPDATE` permits updating the listed components.
+  Verify and synchronize the changed pins before the next check.
+- A nonzero exit blocks updates. For `BUILD_ACP_RUNTIME_IN_USE`, wait for
+  the affected work to return and the sessions to close. Check across chats,
+  including idle sessions, pending follow-ups and recovery. Never close
+  another chat's sessions automatically. Resolve incomplete inventory,
+  version mismatches or release lookup failures before retrying.
+
+Preflight repeats the check and records `acp-refresh-gate.json`. A safe
+update decision does not satisfy the existing requirement for current
+installed versions and matching committed pins.
+
 1. Resolve the executable and installation channel for every installed route
    from Desktop's runtime inventory. Record the installed and current
    compatible official versions, owner exclusions, and absent components.

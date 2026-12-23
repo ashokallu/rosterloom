@@ -14,26 +14,40 @@ const patch = require("./patch.js").descriptors.find(({ id }) => id === "sidebar
 // drop preview.
 const helper = 'help:(function(e,t,n){n.d(t,{},{j:function(e,{projectId:t,sidebarMode:n="work"===e.get(s.l)?"chatgpt":"codex",target:o}){' +
   'let c=null==t?void 0:{chatGptProjectId:t,sidebarProjectChat:!0};' +
-  'if(null==o&&"chatgpt"===n&&"chat"===e.get(a.u)&&!r.d(e))return void r.i(e,c);' +
-  'let d={...c,selectChat:null==o};l.u(e,{sidebarMode:n,target:o,startNewConversation:t=>r.startNewConversation(e,{...t,...d}),' +
-  'startNewConversationInProject:t=>i.E(e,t,d)})}})})';
+  'if(null==o&&"chatgpt"===n&&"chat"===e.get(a.u)&&!r.d(e)){let t=window.__reactRouterRouteModules?.["home.route"]&&e.get(h.C,e.get(u.H));return h.$(e,()=>r.i(e,c),null!=t&&!e.get(d.o,t))}' +
+  '!function(e,t,n,a){"use owl ic1:1234";let i={...a,selectChat:null==n};' +
+  'if(l.l(e,"new_thread"),"codex"===t&&null==n)return i.onNavigate=()=>c.L(e,a?.sidebarProjectChat?null:void 0),l.startNewConversation(e,i);' +
+  'null!=n||x.n(e.get("route")?.pathname)||(i.freshDraft="unless-recording");' +
+  'let s=n??u.Z(e.get,{canStartProjectlessChat:e.get(p.T),currentThreadKey:e.get(f.o),localProjectActionsEnabled:e.get(p.L)});' +
+  'if("group"===s.kind)return d.E(e,s.group,i);"projectless"===s.kind&&(i.activeProject=s.assignment),l.startNewConversation(e,i)' +
+  '}(e,n,o,c)}})})';
 const sidebar = 'side:(function(e,t,n){var eQ=n("help");' +
   'let tn=l.i(R.u,(e,{get:t,scope:n})=>{let r="chat"!==e||e2.d(n)?e8.Z(n.get,{canStartProjectlessChat:t(e9.T),' +
   'currentThreadKey:t(te.o),localProjectActionsEnabled:t(e9.L)}):null;switch(r?.kind){default:return r}});' +
   'function tO(e){let t,y=[],{sidebarMode:x,scope:_}=e,h=!1,O="New chat",p=void 0;' +
-  'y[0]!==_||y[1]!==x?(t=()=>eQ.j(_,{sidebarMode:x}),y[0]=_,y[1]=x,y[2]=t):t=y[2];let T=tc.K(t);v.K("newTask",T),p=null;' +
+  'y[0]!==_||y[1]!==x?(t=()=>eQ.j(_,{sidebarMode:x}),y[0]=_,y[1]=x,y[2]=t):t=y[2];let T=tc.K(t);if(v.K("newTask",T),!1)return null;p=null;' +
   'return {id:"sidebarElectron.workNewChatNavLink",button:{animatedIcon:"sidebar-new-chat",excludeFromNavigation:!0,' +
   'icon:I.yW,isActive:h,label:O,onClick:T,interactiveTrailing:p}}}n.d(t,{},{O:tO,D:tn})})';
 const bundle = (...modules) => `var __webpack_modules__={${modules.join(",")}};`;
 const source = bundle(helper, sidebar);
 
 // Load both modules and return the calls each New chat route produces.
-function run(code, { sidebarMode, chatMode, localHost = true }) {
+function run(code, { sidebarMode, chatMode, localHost = true, pathname = "/threads" }) {
   const calls = [];
   const commands = {};
-  const scope = { get: token => (token === "chatMode" ? chatMode : token) };
+  const scope = { get: token => (token === "chatMode" ? chatMode : token === "T" ? localHost
+    : token === "route" ? { pathname } : token) };
   const context = {
+    window: {},
     s: { l: "mode" }, a: { u: "chatMode" }, e2: { d: () => false }, te: { o: null }, e9: { T: localHost }, I: {}, R: {},
+    // Signed EF57 exports n: (pathname) => "/" === pathname, so the reset runs
+    // away from home.
+    x: { n: (value) => value === "/" },
+    h: { C: "C", H: "H", $: (_scope, callback) => callback() },
+    d: { o: "o", E: () => calls.push(["group"]) },
+    u: { H: "H", Z: () => ({ kind: "selected" }) },
+    p: { T: "T", L: "L" }, f: { o: "o" }, m: { o: "o" },
+    c: { L: () => {} },
     // Upstream offers a projectless chat only while the focused host is local.
     e8: { Z: (_get, { canStartProjectlessChat }) => canStartProjectlessChat
       ? { kind: "projectless", assignment: "current" } : { kind: "selected" } },
@@ -44,11 +58,10 @@ function run(code, { sidebarMode, chatMode, localHost = true }) {
       i: () => calls.push(["chat-mode"]),
       startNewConversation: (_scope, options) => calls.push(["conversation", options]),
     },
-    i: { E: () => calls.push(["group"]) },
     l: {
       i: (_scope, family) => family,
-      u: (_scope, { target, startNewConversation }) => startNewConversation(
-        target?.kind === "projectless" ? { activeProject: target.assignment } : { currentProject: true }),
+      l: () => {},
+      startNewConversation: (_scope, options) => calls.push(["conversation", options]),
     },
   };
   const modules = vm.runInNewContext(`${code};__webpack_modules__`, context);
@@ -75,16 +88,25 @@ function run(code, { sidebarMode, chatMode, localHost = true }) {
   };
 }
 
-test("top-level sidebar New chat and drop use the projectless route", () => {
+test("top-level sidebar New chat and drop use the projectless route", (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
   const patched = patch.apply(source);
   assert.notEqual(patched, source);
+  // Re-applying must recognize the patched bundle instead of falling through
+  // to the skip path.
   assert.equal(patch.apply(patched), patched);
+  assert.deepEqual(warnings, []);
 
-  const projectless = ["conversation", { activeProject: null, selectChat: true }];
+  const projectless = ["conversation", { activeProject: null, selectChat: true, freshDraft: "unless-recording" }];
   for (const sidebarMode of ["codex", "chatgpt"]) {
     const before = run(source, { sidebarMode, chatMode: "work" });
     const after = run(patched, { sidebarMode, chatMode: "work" });
-    assert.deepEqual(before.button, [["conversation", { currentProject: true, selectChat: true }]]);
+    // Upstream reaches its draft reset only without a target: codex mode
+    // returns early first, chatgpt mode resets away from home.
+    assert.deepEqual(before.button, [["conversation", sidebarMode === "codex"
+      ? { selectChat: true }
+      : { selectChat: true, freshDraft: "unless-recording" }]]);
     assert.deepEqual(after.button, [projectless]);
     assert.deepEqual(after.command, before.command);
     assert.deepEqual(after.drop, [["conversation", { activeProject: null, selectChat: false }]]);
@@ -97,6 +119,23 @@ test("top-level sidebar New chat and drop use the projectless route", () => {
   const chat = run(patched, { sidebarMode: "chatgpt", chatMode: "chat" });
   assert.deepEqual(chat.button, [["chat-mode"]]);
   assert.deepEqual(chat.command, [["chat-mode"]]);
+
+  // The projectless target this patch supplies must not suppress upstream's
+  // draft reset: away from home it resets, on home it does not.
+  const home = run(patched, { sidebarMode: "codex", chatMode: "work", pathname: "/" });
+  assert.deepEqual(home.button, [["conversation", { activeProject: null, selectChat: true }]]);
+  const away = run(patched, { sidebarMode: "codex", chatMode: "work", pathname: "/threads" });
+  assert.deepEqual(away.button, [projectless]);
+  // A target without the select flag, such as the drop preview, still suppresses it.
+  const dropped = run(patched, { sidebarMode: "codex", chatMode: "work", pathname: "/threads" });
+  assert.deepEqual(dropped.drop, [["conversation", { activeProject: null, selectChat: false }]]);
+  // Without the guard rewrite the supplied target would suppress that reset.
+  const unguarded = patched.replace("(null!=n&&!0!==n?.codexLinuxSelectChat)", "null!=n");
+  assert.notEqual(unguarded, patched);
+  assert.deepEqual(
+    run(unguarded, { sidebarMode: "codex", chatMode: "work", pathname: "/threads" }).button,
+    [["conversation", { activeProject: null, selectChat: true }]],
+  );
 });
 
 test("sidebar New chat patch skips ambiguous or missing routes", (t) => {
@@ -114,8 +153,12 @@ test("sidebar New chat patch rejects a button that cannot be tied to the patched
   for (const drifted of [
     source.replace('n("help")', 'n("other")'),
     source.replace("onClick:T,", "onClick:U,"),
-    source.replace('v.K("newTask",T),p=null;', 'v.K("newTask",T),T=other,p=null;'),
+    source.replace('if(v.K("newTask",T),!1)return null;p=null;', 'if(v.K("newTask",T),!1)return null;T=other;p=null;'),
     source.replace("eQ.j(_,{sidebarMode:x})", "eQ.k(_,{sidebarMode:x})"),
+    source.replace('if(v.K("newTask",T),!1)', 'v.K("newTask",T),'),
+    source.replace('"use owl ic1:1234";', 'doThing();'),
+    source.replace('let i={...a,selectChat:null==n};', 'let i={...a,selectOther:null==n};'),
+    source.replace('"codex"===t&&null==n)', '"codex"===t&&null!=n)'),
   ]) {
     assert.notEqual(drifted, source);
     assert.equal(patch.apply(drifted), drifted);
@@ -150,7 +193,9 @@ test("sidebar New chat patch resolves the helper import from the click handler's
 
 test("current signed sidebar asset is patched once", {
   skip: !process.env.CODEX_SIGNED_EXTRACTED_APP,
-}, () => {
+}, (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (...args) => warnings.push(args.join(" ")));
   const assets = path.join(process.env.CODEX_SIGNED_EXTRACTED_APP, "webview", "assets", "async");
   const owners = fs.readdirSync(assets).filter(name => name.endsWith(".js"))
     .map(name => fs.readFileSync(path.join(assets, name), "utf8"))
@@ -158,6 +203,8 @@ test("current signed sidebar asset is patched once", {
   assert.equal(owners.length, 1);
   const patched = patch.apply(owners[0]);
   assert.equal(patched !== owners[0], true);
+  // The signed bundle must be recognized as already patched, not skipped.
   assert.equal(patch.apply(patched) === patched, true);
+  assert.deepEqual(warnings, []);
   assert.equal(javascriptSourceParses(patched), true);
 });

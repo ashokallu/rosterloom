@@ -52,25 +52,63 @@ test("the signed baseline consumes quit approval and preserves shell readiness o
     return owners[0].source;
   };
 
-  const quitOwner = uniqueOwner(["canQuitWithoutPrompt(){return this.allowQuitWithoutPrompt}",
-    "hasPendingLocalGitReviewComments:", '.app.on("before-quit",'], "upstream quit owner");
-  const handlers = [...quitOwner.matchAll(/\b[A-Za-z_$][\w$]*\.app\.on\("before-quit",(?<event>[A-Za-z_$][\w$]*)=>\{/gu)]
-    .map(match => {
-      const open = match.index + match[0].length - 1;
-      const end = findMatchingBrace(quitOwner, open);
-      return end < 0 ? "" : quitOwner.slice(open, end + 1);
-    }).filter(body => body.includes(".canQuitWithoutPrompt()") && body.includes(".markQuitApproved()"));
-  assert.equal(handlers.length, 1, "Expected one before-quit handler that consumes approval");
-  const approval = /if\(!(?<quitting>[A-Za-z_$][\w$]*)&&!(?<state>[A-Za-z_$][\w$]*)\.canQuitWithoutPrompt\(\)&&/u.exec(handlers[0]);
-  assert.ok(approval, "The quit handler must skip its prompt for an approved quit");
-  assert.ok(handlers[0].includes(`${approval.groups.state}.markQuitApproved()}${approval.groups.quitting}=!0,`),
-    "The same approval state must lead to the quitting transition");
+  const quitOwner = uniqueOwner([
+    "canQuitWithoutPrompt(){return this.allowQuitWithoutPrompt}",
+    "markQuitApproved(){this.allowQuitWithoutPrompt=!0}",
+    "hasPendingLocalGitReviewComments:",
+    '.app.on("before-quit",',
+  ], "native approved-quit lifecycle owner");
+  const identifier = "[A-Za-z_$][\\w$]*";
+  const lifecycleHeader = new RegExp(
+    `function\\(\\{[^{}]*quitState:(?<quitState>${identifier}),` +
+      `windows:(?<windows>${identifier}),[^{}]*` +
+      `hasPendingLocalGitReviewComments:(?<pending>${identifier}),[^{}]*\\}\\)\\{`,
+    "gu",
+  );
+  const lifecycleMatches = [...quitOwner.matchAll(lifecycleHeader)];
+  assert.equal(lifecycleMatches.length, 1, "Expected one native quit lifecycle owner");
+  const { quitState, windows, pending } = lifecycleMatches[0].groups;
+  const lifecycleOpen = lifecycleMatches[0].index + lifecycleMatches[0][0].length - 1;
+  const lifecycleClose = findMatchingBrace(quitOwner, lifecycleOpen);
+  assert.ok(lifecycleClose > lifecycleOpen, "Expected a complete native quit lifecycle owner");
+  const lifecycleBody = quitOwner.slice(lifecycleOpen, lifecycleClose + 1);
+  const beforeQuitPattern = new RegExp(
+    `${identifier}\\.app\\.on\\("before-quit",(?<event>${identifier})=>\\{`,
+    "gu",
+  );
+  const beforeQuitMatches = [...lifecycleBody.matchAll(beforeQuitPattern)];
+  assert.equal(beforeQuitMatches.length, 1, "Expected one native before-quit handler");
+  const handlerOpen = beforeQuitMatches[0].index + beforeQuitMatches[0][0].length - 1;
+  const handlerClose = findMatchingBrace(lifecycleBody, handlerOpen);
+  assert.ok(handlerClose > handlerOpen, "Expected a complete native before-quit handler");
+  const handlerBody = lifecycleBody.slice(handlerOpen, handlerClose + 1);
+  const approvalGate = `!${quitState}.canQuitWithoutPrompt()`;
+  const pendingCheck = `${pending}()`;
+  const localApproval = `${quitState}.markQuitApproved()`;
+  const quittingTransition = `${windows}.markAppQuitting()`;
+  assert.equal(handlerBody.split(approvalGate).length - 1, 1);
+  const pendingMatches = [...handlerBody.matchAll(new RegExp(`(?<![\\w$.])${pending}\\(\\)`, "g"))];
+  assert.equal(pendingMatches.length, 1);
+  const pendingResult = new RegExp(`(?<result>${identifier})=${pending}\\(\\)`, "u").exec(handlerBody)?.groups.result;
+  assert.ok(pendingResult, "Expected the pending-review result to be retained for quit approval");
+  assert.equal(handlerBody.split(localApproval).length - 1, 2);
+  assert.match(
+    handlerBody,
+    new RegExp(`=>\\{${pendingResult}&&${quitState}\\.markQuitApproved\\(\\),${identifier}\\.app\\.quit\\(\\)\\}`, "u"),
+  );
+  assert.ok(
+    handlerBody.includes(`:(${localApproval},!0)`),
+    "Expected immediate approval after the native confirmation completes",
+  );
+  assert.equal(handlerBody.split(quittingTransition).length - 1, 1);
+  assert.ok(handlerBody.indexOf(approvalGate) < pendingMatches[0].index);
+  assert.ok(pendingMatches[0].index < handlerBody.indexOf(localApproval));
+  assert.ok(handlerBody.lastIndexOf(localApproval) < handlerBody.indexOf(quittingTransition));
 
   const shellOwner = uniqueOwner([
     "main app.whenReady resolved",
     "shell environment hydrated",
   ], "upstream shell-startup owner");
-  const identifier = "[A-Za-z_$][\\w$]*";
   const readyPattern = new RegExp(
     `await ${identifier}\\.app\\.whenReady\\(\\),${identifier}\\(` +
       `"main app\\.whenReady resolved"`,

@@ -5,9 +5,10 @@ const test = require("node:test");
 const path = require("node:path");
 const vm = require("node:vm");
 const fs = require("node:fs");
-const { applyWaylandGlobalShortcutsPatch } = require("./patch.js");
+const { applyWaylandGlobalShortcutsPatch, descriptors } = require("./patch.js");
 const { mainBundleFixture, applyFeatures } = require("../../scripts/patches/lib/global-shortcuts-portal.test-helpers.js");
-const { loadEnabledLinuxFeatures } = require("../../scripts/lib/linux-features.js");
+const { loadEnabledLinuxFeatures, loadLinuxFeaturePatchDescriptors } = require("../../scripts/lib/linux-features.js");
+const { normalizePatchDescriptors, patchOrderCollisions } = require("../../scripts/patches/engine.js");
 
 const APPSHOTS_IDS = ["appshots", "appshotsDot", "appshotsOtherChat"];
 const SHORTCUT_IDS = [...APPSHOTS_IDS, "hotkeyWindow", "meetings", "openAvatarOverlay", "realtimeVoice"].sort();
@@ -38,6 +39,16 @@ for (const dictation of [false, true]) {
     });
   }
 }
+
+test("descriptor order does not collide with global-dictation", () => {
+  const loaded = normalizePatchDescriptors(loadLinuxFeaturePatchDescriptors({
+    enabledFeatureIds: ["global-dictation", "wayland-global-shortcuts"],
+    featuresConfigPath: path.join(__dirname, "../../linux-features/features.example.json"),
+  }));
+  assert.deepEqual(patchOrderCollisions(loaded).map(({ phase, order }) => phase + ":" + order), []);
+  assert.ok(Number.isInteger(descriptors[0].order),
+    "wayland-global-shortcuts descriptor must author an explicit order");
+});
 
 test("Quick Chat shortcut routing preserves the upstream callback guard", () => {
   const source = mainBundleFixture();

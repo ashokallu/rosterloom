@@ -690,7 +690,11 @@ function injectAppwideAcpSettingsBridge(source, request) {
 const generalSettingsDescriptor = {
   id: "acp-task-appwide-general-settings",
   phase: "extracted-app:post-webview",
-  order: 20_990,
+  // The community-features General settings list owns order 20990 in the same
+  // phase and rewrites the same settings chunk, so the engine would otherwise
+  // leave the sequence to a file-name comparison. This descriptor runs after
+  // that list, on the asset it has already written.
+  order: 20_991,
   ciPolicy: "optional",
   skipDescription: "ACP App-wide ACP General settings section",
   apply(extractedDir) {

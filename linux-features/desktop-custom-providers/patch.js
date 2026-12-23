@@ -124,7 +124,7 @@ function rspackRoutingState(source) {
   }
   const modules = rspackModules(source);
   const sendPattern = /async sendRequest\((?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)(?:,(?<context>[\w$]+))?\)\{if\(null==this\.transport\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);let (?<resolved>[\w$]+)=\k<options>\?\?[\w$]+;return"config\/read"===\k<method>(?<contextGuard>&&null==\k<context>)?\?this\.sendConfigReadRequest\(\k<params>,\k<resolved>\):this\.enqueueRequest\(/g;
-  const extensionPattern = /async sendAppServerExtensionRequest\(\.\.\.\[(?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+)\]\)\{if\(null==this\.transport\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);if\("turn\/addUserMessage"!==\k<method>\)\{let\{request:(?<request>[\w$]+),\.\.\.(?<rest>[\w$]+)\}=\k<params>;return this\.enqueueRequest\(\k<method>,\{\.\.\.\k<request>,\.\.\.\k<rest>\},\k<options>\?\?(?<fallback>[\w$]+)\)\}/g;
+  const extensionPattern = /async sendAppServerExtensionRequest\(\.\.\.\[(?<method>[\w$]+),(?<params>[\w$]+),(?<options>[\w$]+),(?<context>[\w$]+)\]\)\{if\(null==this\.transport\)throw Error\("AppServerRequestClient is missing a message dispatcher"\);if\("turn\/addUserMessage"!==\k<method>\)\{let\{request:(?<request>[\w$]+),\.\.\.(?<rest>[\w$]+)\}=\k<params>;return this\.enqueueRequest\(\k<method>,\{\.\.\.\k<request>,\.\.\.\k<rest>\},\k<options>\?\?(?<fallback>[\w$]+)(?<tail>(?:,[^,(){}]+)*)\)/g;
   const modelPattern = /writeModel:\((?<model>[\w$]+),(?<effort>[\w$]+),(?<profile>[\w$]+)\)=>(?<client>[\w$]+)\.sendRequest\("config\/batchWrite",[\w$]+\.[\w$]+\(\k<model>,\k<effort>,\k<profile>\)\)/g;
   const tierPattern = /(?<client>[\w$]+)\.sendRequest\("config\/batchWrite",\{edits:\[\{keyPath:null==(?<profile>[\w$]+)\?"service_tier":`profiles\.\$\{\k<profile>\}\.service_tier`,value:(?<tier>[\w$]+)\?\?"default",mergeStrategy:"upsert"\}\],filePath:null,expectedVersion:null,reloadUserConfig:!0\}\)/g;
   const homePattern = /async function (?<home>[\w$]+)\((?<host>[\w$]+)\)\{if\([\w$]+\.appServices\?\.executionPaths!=null\)return [\w$]+\.[\w$]+\([\w$]+\.appServices\.executionPaths\.readCodexHome\(\k<host>\)\);throw Error\("Execution paths are unavailable"\)\}/g;
@@ -158,8 +158,8 @@ function applyRspackRoutingPatch(source, state) {
   // it. A creation method the seam skipped would keep upstream's own task
   // configuration and would record no choice for the task.
   const flattened = `{...${eg.request},...${eg.rest}}`;
-  const extensionBody = extension[0].replace(`return this.enqueueRequest(${eg.method},${flattened},${eg.options}??${eg.fallback})`,
-    `let codexLinuxExtensionRequest=${flattened};if(window.${ROUTING_MARKER}.routes(${eg.method}))codexLinuxExtensionRequest=await window.${ROUTING_MARKER}.route(${eg.method},codexLinuxExtensionRequest,this.hostId,this);return this.enqueueRequest(${eg.method},codexLinuxExtensionRequest,${eg.options}??${eg.fallback})`);
+  const extensionBody = extension[0].replace(`return this.enqueueRequest(${eg.method},${flattened},${eg.options}??${eg.fallback}${eg.tail})`,
+    `let codexLinuxExtensionRequest=${flattened};if(window.${ROUTING_MARKER}.routes(${eg.method}))codexLinuxExtensionRequest=await window.${ROUTING_MARKER}.route(${eg.method},codexLinuxExtensionRequest,this.hostId,this);return this.enqueueRequest(${eg.method},codexLinuxExtensionRequest,${eg.options}??${eg.fallback}${eg.tail})`);
   add(extensionModule, extension[0], extensionBody);
   for (const { module, match } of [state.prewarms[0], state.cloudPrewarms[0]])
     add(module, match[0], skipLocalPrewarm(match));

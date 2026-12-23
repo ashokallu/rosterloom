@@ -66,7 +66,7 @@ Each heading gives the `agents.json` kind.
 
 - Uses the installed `agy` CLI when it supports ACP over stdio. Otherwise it
   uses `agy_acp_server.par` with `localharness_external` in the same directory.
-- Tested: server `1.5.2`, CLI `1.6.2`.
+- Tested: server `1.5.2`, CLI `1.6.3`.
 - Download server `1.5.2` for [Linux x86-64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip)
   or [Linux arm64](https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip).
   Verify the published SHA-256 for your archive, extract both files into one
@@ -95,24 +95,24 @@ full host. For the standalone ACP server on Trusted full host, add
 ### Claude Code: `claude-code`
 
 - Needs both `claude` and the `claude-agent-acp` adapter.
-- Tested: CLI `2.1.355`, adapter `0.119.1`.
+- Tested: CLI `2.1.357`, adapter `0.119.2`.
 - Vendors: [Claude Code](https://code.claude.com/docs/en/setup),
   [adapter](https://github.com/agentclientprotocol/claude-agent-acp).
 
 ```bash
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.355
-npm install --global @agentclientprotocol/claude-agent-acp@0.119.1
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.357
+npm install --global @agentclientprotocol/claude-agent-acp@0.119.2
 ```
 
 ### Codex CLI: `codex-acp`
 
 - Needs both `codex` and the `codex-acp` adapter.
-- Tested: CLI `0.179.0`, adapter `2.16.1`.
+- Tested: CLI `0.180.0`, adapter `2.17.0`.
 - Vendors: [Codex CLI](https://developers.openai.com/codex/cli),
   [adapter](https://github.com/agentclientprotocol/codex-acp).
 
 ```bash
-npm install --global @openai/codex@0.179.0 @agentclientprotocol/codex-acp@2.16.1
+npm install --global @openai/codex@0.180.0 @agentclientprotocol/codex-acp@2.17.0
 ```
 
 ### DeepSeek Harness: `deepseek`
@@ -192,13 +192,13 @@ the [MiMo Code 0.1.18 release](https://github.com/XiaomiMiMo/MiMo-Code/releases/
 - Needs `muse` and the globally installed Node.js SDK, which the app's ACP
   bridge uses. Use an SDK version compatible with the CLI. `council-agents`
   detects only the `muse` command, so check the SDK yourself.
-- Tested: CLI `1.5.1`, SDK `1.5.1`.
+- Tested: CLI `1.5.4`, SDK `1.5.4`.
 - Vendors: [Muse Code CLI](https://dev.meta.ai/docs/muse-code),
   [SDK](https://github.com/meta-models/muse-code-sdk).
 
 ```bash
 curl -fsSL https://dev.meta.ai/install.sh | bash
-npm install --global @muse-code/sdk@1.5.1
+npm install --global @muse-code/sdk@1.5.4
 ```
 
 ### OpenCode: `opencode`
@@ -237,11 +237,11 @@ npm install --global @qwen-code/qwen-code@0.31.0
 ### Mistral Vibe: `vibe`
 
 - Needs `vibe-acp`. The Vibe package supplies both `vibe` and `vibe-acp`.
-- Tested: CLI `3.2.7`.
+- Tested: CLI `3.2.9`.
 - Vendor: [Mistral Vibe](https://github.com/mistralai/mistral-vibe).
 
 ```bash
-uv tool install 'mistral-vibe==3.2.7'
+uv tool install 'mistral-vibe==3.2.9'
 ```
 
 ## Retry eligibility

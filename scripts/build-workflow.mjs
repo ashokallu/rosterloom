@@ -11,7 +11,7 @@ import { sha256, fileHash, readJson, writeNew, sourcePin, assertSourcePin, git,
   privateDirectory, assertAbsent, assertPlanPaths, isManagedBuildRun, assertSourceFreshness } from './lib/build-workflow.mjs';
 import { assertDesktopClosed, selectBuildRuntime } from './lib/desktop-process-ownership.mjs';
 import { inspectAcpBuildVersions } from './lib/acp-build-versions.mjs';
-import { inspectAcpBuildReleases } from './lib/acp-build-releases.mjs';
+import { checkAcpRefresh } from './lib/acp-refresh-gate.mjs';
 import { shellQuote } from './lib/build-workflow.mjs';
 import { reclaimBuildScratch } from './lib/build-cleanup.mjs';
 
@@ -209,11 +209,19 @@ function guarded(plan, stage, phase, command, args, closed = false) {
   return report;
 }
 
-async function verifyAcpVersions(plan, featureDir, reportName) {
+async function verifyAcpVersions(plan, featureDir, reportName, { checkReleases = false } = {}) {
   if (!plan.enabled.includes('acp-task-ui')) return null;
   const report = await inspectAcpBuildVersions(featureDir);
   const reportFile = path.join(plan.run, reportName);
   writeNew(reportFile, report);
+  if (checkReleases) {
+    const { inventory, summary, state } = await checkAcpRefresh(featureDir, report);
+    writeNew(path.join(plan.run, 'acp-release-versions.json'), inventory);
+    writeNew(path.join(plan.run, 'acp-refresh-gate.json'), { state, summary });
+    if (state === 'BUILD_ACP_RUNTIME_IN_USE' || state === 'BUILD_ACP_CONSUMERS_UNVERIFIED')
+      throw Error(state);
+    if (report.passed && state !== 'ACP_REFRESH_NOT_REQUIRED') throw Error('BUILD_ACP_REFRESH_REQUIRED');
+  }
   if (!report.passed) throw Error('BUILD_ACP_VERSION_MISMATCH: ' + reportFile);
   return report;
 }
@@ -279,7 +287,16 @@ async function installedCheck(plan) {
 
 export async function main(argv) {
   const command = argv.shift(), options = {};
+  if (command === 'check-acp-refresh') {
+    if (argv.length) throw Error('BUILD_ARGUMENT_UNKNOWN');
+    const featureDir = path.join(repository, 'linux-features/acp-task-ui');
+    const { state, summary } = await checkAcpRefresh(featureDir, await inspectAcpBuildVersions(featureDir));
+    console.log(JSON.stringify({ state, summary }));
+    if (state.startsWith('BUILD_')) throw Error(state);
+    return;
+  }
   if (command === '--help' && !argv.length) {
+    console.log('Before updating any ACP runtime: node scripts/build-workflow.mjs check-acp-refresh (read only)');
     console.log('Usage: node scripts/build-workflow.mjs init --run DIR --upstream-deb DEB --signed-dir DIR --reference-app DIR --reference-deb DEB --prebuilt-root DIR --asar-bin FILE --updater FILE [--mode strict-final|rapid-alpha] [--running-app DIR] [--features FILE] [--package-version VERSION]\nThen: preflight | build-app | package | verify-package | finalize | handoff | installed-check --plan FILE\nSee .codex/skills/codex-desktop-custom-build/references/scripted-build-checkpoints.md');
     console.log('For OpenCode and DeepSeek preflight, set CODEX_BUILD_DESKTOP_PATH to the effective Desktop PATH for both source and package checks. ' +
       'Without it, OpenCode uses a labeled fallback PATH and DeepSeek uses the current PATH.');
@@ -369,13 +386,7 @@ export async function main(argv) {
       path.join(repository, 'linux-features/structured-user-decisions/native-launch-check.cjs'), composedCli.file,
     ]);
     const acpSource = path.join(repository, 'linux-features/acp-task-ui');
-    const acpVersions = await verifyAcpVersions(plan, acpSource, 'acp-source-versions.json');
-    if (acpVersions) {
-      const releases = await inspectAcpBuildReleases(acpSource, acpVersions);
-      const releaseReport = path.join(plan.run, 'acp-release-versions.json');
-      writeNew(releaseReport, releases);
-      if (!releases.passed) throw Error('BUILD_ACP_REFRESH_REQUIRED: ' + releaseReport);
-    }
+    await verifyAcpVersions(plan, acpSource, 'acp-source-versions.json', { checkReleases: true });
     guarded(plan, 'inspection', 'full-inspection', 'bash', ['install.sh', '--inspect', '--report-dir', path.join(plan.work, 'inspection'), plan.upstreamDeb]);
     const report = readJson(path.join(plan.work, 'inspection/patch-report.json'));
     if (!Array.isArray(report.patches) || report.patches.some(row => ['failed', 'error'].includes(row.status))) throw Error('BUILD_FEATURE_INSPECTION_FAILED');

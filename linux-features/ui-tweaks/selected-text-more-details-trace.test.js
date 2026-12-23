@@ -84,7 +84,12 @@ test("trace registry cleanup cannot remove a newer request and captured stream c
 });
 
 function nativeFixture() {
-  return 'async function Sender(scope,input){let overrides=input.gizmoEditor??scope.get(settings,input.conversationId),cache={cacheStatus:`missing`,clientPrepareState:`none`,inFlightPrepared:null},first=input.first,recovered=input.recovered;if(first)overrides.onModelMessage(first.message);if(recovered)overrides.onModelMessage(recovered);let body={...input.extra},result=await scope.get(service).startCompletionStream({assertRequestCurrent:()=>{},onPrepareRequestStart:()=>{},onRequestStart:()=>{},onResponse:response=>{},onTiming:timing=>{},onStreamData:overrides.onStreamData,onComplete:()=>{},onTransportClose:()=>{},onError:failed,onRecoverableError:failed,inFlightPrepared:cache.inFlightPrepared,request:input});return result}';
+  return 'async function Sender(scope,input){let overrides=input.gizmoEditor??scope.get(settings,input.conversationId),cache={cacheStatus:`missing`,clientPrepareState:`none`,inFlightPrepared:null},first=input.first,recovered=input.recovered;if(first)overrides.onModelMessage(first.message);if(recovered)overrides.onModelMessage(recovered);let body={...input.extra},result=await scope.get(service).startCompletionStream({assertRequestCurrent:()=>{},...overrides.streamHandlers,onPrepareRequestStart:()=>{},onRequestStart:()=>{},onResponse:response=>{},onTiming:timing=>{},onStreamData:overrides.onStreamData,onComplete:()=>{},onTransportClose:()=>{},onError:failed,onRecoverableError:failed,inFlightPrepared:cache.inFlightPrepared,request:input});return result}';
+}
+
+// The signed sender spreads streamHandlers and never declares onStreamData.
+function nativeSpreadFixture() {
+  return nativeFixture().replace(",onStreamData:overrides.onStreamData", "");
 }
 
 test("native tracing is complete and idempotent and rejects partial callback drift", () => {
@@ -118,4 +123,44 @@ test("patched sender associates callbacks only with the selected trace and prese
   captured.onRequestStart();
   captured.onTiming({ type: "integrity_prepare", durationMs: 1 });
   assert.equal(f.logs.length, before);
+});
+
+test("spread-only stream handlers get a synthesized traced onStreamData", async () => {
+  const result = patchNativeSenderTrace({ name: "Sender", source: nativeSpreadFixture() });
+  assert.equal(result.applied, false);
+  assert.match(result.source, /onStreamData:codexLinuxQuickChatTraceCallback\(codexLinuxQuickChatNativeTrace,"stream-data",overrides\.streamHandlers\.onStreamData\)/);
+  assert.equal(patchNativeSenderTrace({ name: "Sender", source: result.source }).applied, true);
+
+  const f = traceFixture();
+  let captured;
+  const calls = [];
+  const native = { streamHandlers: { onStreamData(value) { calls.push(value); return "native"; } },
+    onModelMessage() {} };
+  const scope = { get(atom) { return atom === "settings" ? native
+    : { async startCompletionStream(options) { captured = options; return "dispatched"; } }; } };
+  Object.assign(f.context, { settings: "settings", service: "service", failed() {} });
+  vm.runInContext(result.source, f.context);
+  const release = f.context.codexLinuxQuickChatAttachTrace(scope, "selected", f.trace);
+  assert.equal(await f.context.Sender(scope, { conversationId: "selected" }), "dispatched");
+  assert.equal(captured.onStreamData({ eventBytes: 2, eventCount: 1 }), "native");
+  assert.deepEqual(calls, [{ eventBytes: 2, eventCount: 1 }]);
+  assert.deepEqual(f.logs.map((log) => log.phase), ["native-sender-entered", "native-stream-create", "stream-data-first"]);
+  release();
+  const before = f.logs.length;
+  assert.equal(await f.context.Sender(scope, { conversationId: "ordinary" }), "dispatched");
+  captured.onStreamData({ eventBytes: 3, eventCount: 1 });
+  assert.equal(f.logs.length, before);
+});
+
+test("re-applying with a comment-delimiting wrap recognizes the patched spread-only sender", () => {
+  const wrap = (text) => `/*wrap+*/${text}/*wrap-*/`;
+  const first = patchNativeSenderTrace({ name: "Sender", source: nativeSpreadFixture() }, wrap);
+  assert.equal(first.applied, false);
+  assert.equal(first.source.includes("/*wrap+*/onStreamData:"), true);
+  const second = patchNativeSenderTrace({ name: "Sender", source: first.source }, wrap);
+  assert.equal(second.applied, true);
+  assert.equal(second.source, first.source);
+  assert.throws(() => patchNativeSenderTrace({ name: "Sender",
+    source: first.source.replace('"stream-data"', '"wrong-stage"') }, wrap),
+  /Incomplete native onStreamData/);
 });

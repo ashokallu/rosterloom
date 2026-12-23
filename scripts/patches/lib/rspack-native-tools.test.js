@@ -6,6 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { listWebviewScriptAssets } = require("./assets.js");
 const { rspackModules } = require("./rspack-modules.js");
 const { patchRspackNativeTools } = require("./rspack-native-tools.js");
 
@@ -214,7 +215,14 @@ for (const [label, rewrite] of [
   ["a second dispatcher load in a sibling function", parts => siblingAfter(parts.source,
     `async function sibling(){return ${parts.load}}`)],
   ["the obsolete bound require", withLoad(({ chunkId, id }) => `Promise.all([n.e(${chunkId})]).then(n.bind(n,${id}))`)],
-  ["an ungrouped chunk load", withLoad(({ chunkId, id }) => `n.e(${chunkId}).then(()=>n(${id}))`)],
+  ["an ungrouped load through a foreign chunk loader", withLoad(({ chunkId, id }) => `other.e(${chunkId}).then(()=>n(${id}))`)],
+  ["an ungrouped load through a foreign module require", withLoad(({ chunkId, id }) => `n.e(${chunkId}).then(()=>other(${id}))`)],
+  ["an ungrouped load of another module", withLoad(({ chunkId, id }) => `n.e(${chunkId}).then(()=>n("other"))`)],
+  ["an ungrouped bound require", withLoad(({ chunkId, id }) => `n.e(${chunkId}).then(n.bind(n,${id}))`)],
+  ["an ungrouped load that resolves another value", withLoad(({ chunkId }) => `n.e(${chunkId}).then(()=>({}))`)],
+  ["an ungrouped load that only a later sibling function makes", parts => siblingAfter(
+    replaceOnce(parts.source, parts.load, "Promise.resolve({})"),
+    `async function sibling(){return n.e(${parts.chunkId}).then(()=>n(${parts.id}))}`)],
   ["another module", withLoad(({ chunkId }) => `Promise.all([n.e(${chunkId})]).then(()=>n("other"))`)],
   ["no owned chunk load", withLoad(({ id }) => `Promise.resolve().then(()=>n(${id}))`)],
   ["a foreign chunk loader", withLoad(({ chunkId, id }) => `Promise.all([other.e(${chunkId})]).then(()=>n(${id}))`)],
@@ -279,3 +287,138 @@ for (const [label, rewrite] of [
     assert.deepEqual(snapshotAssets(assets), before);
   });
 }
+
+test("dispatcher claim accepts a single owned chunk load on its successful continuation", t => {
+  const { root, assets } = fixture(t), api = contribution("Beta", "fixture_alpha");
+  rewriteClaim(assets, withLoad(({ chunkId, id }) => `n.e(${chunkId}).then(()=>n(${id}))`));
+  assert.deepEqual(patchRspackNativeTools(root, api), { matched: 2, changed: 2 });
+  assert.deepEqual(patchRspackNativeTools(root, api), { matched: 2, changed: 0 });
+});
+
+// --- current upstream shape --------------------------------------------------
+
+// Official 26.1218 builds the terminal definition in a local binding, spreads
+// that definition's `definition` member into the advertised tool list,
+// destructures the request fields from the dispatcher's first parameter, and
+// loads the dispatcher chunk as a single owned chunk request.
+const currentInitial = chunk(1,
+  'T(e,t,n){var r=n("ASxG"),i=n("qvbl");let a="read_thread_terminal",o=i.u({name:a,description:"Read the current app terminal output",inputSchema:{type:"object",properties:{},additionalProperties:!1}});n.d(t,{},{m:a,n:o})},' +
+  'I(e,t,n){var x=n("T");let g=new Set([x.m]);function getTools(){return{tools:[0,x.n.definition,...[]],eagerToolNames:g}}n.d(t,{getTools:()=>getTools,eager:()=>g})},' +
+  'Claim(e,t,n){async function run(e){if(y?.aborted||null!=p.appServices.dynamicToolCalls&&' +
+  '!await p.appServices.dynamicToolCalls.tryClaimExecution({callId:p.callId,hostId:h,threadId:th,turnId:p.turnId})||y?.aborted)return null;' +
+  'let k=async()=>{return!1};return await async function({isCancelled:r},i){return await i()}' +
+  '({isCancelled:k},async(t,r)=>{let a;try{({executeDynamicToolCallRequest:a}=await ' +
+  'n.e(5).then(()=>n("D")))}catch(e){return!1}' +
+  'return await k()?null:a(e,{onToolResult:t,installedBundleVersion:r})})}},' +
+  'Req(e,t,n){n.d(t,{post:()=>s});var i=n("fetch");async function s(...e){let[t,n]=e,{params:r,select:i,signal:a,source:l,responsePriority:u}=n??{};return o(t,r,i,a,l,u)}' +
+  'async function o(e,t,n,a,s,o){let l=(await i._n.getInstance().post(`vscode://codex/${e}`,JSON.stringify(t),a,o)).body;return n?n(l):l}}');
+const currentExecution = chunk(5,
+  'D(e,t,n){n.d(t,{executeDynamicToolCallRequest:()=>dispatch});var v=n("T"),req=n("Req"),i=n("normalize");let allowed=new Set([v.m]);' +
+  'async function dispatch(e,{onToolResult:o}){let result,{scope:s,params:p,hostId:h,queryClient:j,signal:signal,transport:z,callerSource:c="codex"}=e,' +
+  '{threadId:thread}=p,tool=p.tool;if(!allowed.has(tool))return "unavailable";' +
+  'switch(tool){case v.m:{let x=i.f(thread);result=await Promise.resolve("terminal");break}default:result="unknown"}return result}}');
+
+function currentFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-native-registry-current-"));
+  t.after(() => {
+    assert.equal(path.dirname(root), os.tmpdir());
+    fs.rmSync(root, { recursive: true, force: false });
+  });
+  const assets = path.join(root, "webview", "assets", "async"); fs.mkdirSync(assets, { recursive: true });
+  fs.writeFileSync(path.join(assets, "1.js"), currentInitial);
+  fs.writeFileSync(path.join(assets, "5.js"), currentExecution);
+  return { root, assets };
+}
+
+test("current upstream shape registers native tools and stays idempotent", t => {
+  const { root, assets } = currentFixture(t), api = contribution("Current", "fixture_current");
+  assert.deepEqual(patchRspackNativeTools(root, api), { matched: 2, changed: 2 });
+  assert.deepEqual(patchRspackNativeTools(root, api), { matched: 2, changed: 0 });
+  const initialSource = fs.readFileSync(path.join(assets, "1.js"), "utf8");
+  const executionSource = fs.readFileSync(path.join(assets, "5.js"), "utf8");
+  assert.ok(initialSource.includes(",x.n.definition,...codexLinuxFixtureCurrentToolDefinitions(),..."));
+  assert.ok(initialSource.includes("g=new Set([x.m,...codexLinuxFixtureCurrentToolDefinitions().map(x=>x.name)])"));
+  assert.ok(executionSource.includes("allowed=new Set([v.m,...codexLinuxFixtureCurrentToolNames()])"));
+  assert.ok(executionSource.includes("case `fixture_current`:"));
+});
+
+for (const [label, file, from, to, reason] of [
+  ["a definition that is no longer exported", "1.js", "n.d(t,{},{m:a,n:o})", "n.d(t,{},{m:a})", "native terminal exports unavailable"],
+  ["a definition exported under two keys", "1.js", "n.d(t,{},{m:a,n:o})", "n.d(t,{},{m:a,n:o,n2:o})", "native terminal exports unavailable"],
+  ["a tool list that no longer spreads the definition member", "1.js", "x.n.definition,...", "x.n.definitionDrift,...", "native terminal imports not unique"],
+  ["a dispatcher that no longer destructures its request fields", "5.js", "{scope:s,params:p,", "{scopeDrift:s,params:p,", "native dispatcher anchors unavailable"],
+  ["a dispatcher load that no longer requires the owned module", "1.js", 'n.e(5).then(()=>n("D"))', 'n.e(5).then(()=>n("other"))', "native dispatcher claim unavailable"],
+]) {
+  test(`current upstream shape refuses ${label} without changing assets`, t => {
+    const { root, assets } = currentFixture(t);
+    const target = path.join(assets, file), original = fs.readFileSync(target, "utf8");
+    const mutated = original.replace(from, () => to);
+    assert.notEqual(mutated, original, "the drift fixture must change the asset");
+    fs.writeFileSync(target, mutated);
+    const before = snapshotAssets(assets);
+    assert.deepEqual(patchRspackNativeTools(root, contribution("Current", "fixture_current")),
+      { matched: 0, changed: 0, reason });
+    assert.deepEqual(snapshotAssets(assets), before);
+  });
+}
+
+// --- current signed bundle ---------------------------------------------------
+
+const signed = process.env.CODEX_SIGNED_EXTRACTED_APP;
+
+function signedFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-native-registry-signed-"));
+  t.after(() => {
+    assert.equal(path.dirname(root), os.tmpdir());
+    fs.rmSync(root, { recursive: true, force: false });
+  });
+  const assets = path.join(root, "webview", "assets");
+  fs.mkdirSync(assets, { recursive: true });
+  const names = [];
+  for (const name of listWebviewScriptAssets(signed)) {
+    const source = fs.readFileSync(path.join(signed, "webview", "assets", name), "utf8");
+    if (!source.includes("Read the current app terminal output") && !source.includes("executeDynamicToolCallRequest:")) continue;
+    const destination = path.join(assets, name);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, source);
+    names.push(name);
+  }
+  assert.ok(names.length > 0, "signed terminal and dispatcher assets are required");
+  return { root, assets, names };
+}
+
+test("current signed bundle registers native tools and stays idempotent", { skip: !signed }, t => {
+  const { root, assets, names } = signedFixture(t), api = contribution("Signed", "fixture_signed");
+  assert.deepEqual(patchRspackNativeTools(root, api), { matched: 2, changed: 2 });
+  assert.deepEqual(patchRspackNativeTools(root, api), { matched: 2, changed: 0 });
+  const patched = names.map(name => fs.readFileSync(path.join(assets, name), "utf8")).join("\n");
+  assert.equal(patched.split("codexLinuxFixtureSignedMarker").length - 1, 2);
+  assert.ok(patched.includes("codexLinuxFixtureSignedToolDefinitions()"));
+  assert.ok(patched.includes("codexLinuxFixtureSignedToolNames()"));
+  assert.ok(patched.includes("case `fixture_signed`:"));
+});
+
+test("current signed bundle refuses drifted terminal, list and dispatcher anchors", { skip: !signed }, t => {
+  const { root, assets, names } = signedFixture(t), api = contribution("Signed", "fixture_signed");
+  const originals = new Map(names.map(name => [name, fs.readFileSync(path.join(assets, name), "utf8")]));
+  const executionModule = [...originals.values()].flatMap(source => rspackModules(source))
+    .find(module => /executeDynamicToolCallRequest:\(\)=>/.test(module.body));
+  assert.ok(executionModule, "signed dispatcher module is required");
+  const drifts = [
+    ["a renamed terminal description", source => source.replaceAll('description:"Read the current app terminal output',
+      'description:"Read the drifted app terminal output'), null],
+    ["a tool list that no longer spreads a definition member", source => source.replaceAll(".definition,", ".definitionDrift,"),
+      "native terminal imports not unique"],
+    ["a dispatcher load that no longer requires the owned module",
+      source => source.replaceAll(JSON.stringify(executionModule.id), '"drifted_module"'), "native dispatcher claim unavailable"],
+  ];
+  for (const [label, mutate, reason] of drifts) {
+    for (const [name, source] of originals) fs.writeFileSync(path.join(assets, name), mutate(source));
+    const before = names.map(name => fs.readFileSync(path.join(assets, name), "utf8"));
+    const result = patchRspackNativeTools(root, api);
+    if (reason === null) assert.ok(result === null || (result.changed === 0 && result.reason), label);
+    else assert.deepEqual(result, { matched: 0, changed: 0, reason }, label);
+    assert.deepEqual(names.map(name => fs.readFileSync(path.join(assets, name), "utf8")), before,
+      label + " must not change any asset");
+  }
+});

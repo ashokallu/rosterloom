@@ -452,9 +452,13 @@ function requireUsageLive(value) {
   };
 }
 
+export function isStorableBranch(value) {
+  return typeof value === "string" && BRANCH_RE.test(value) && !value.includes("..") && !value.endsWith(".");
+}
+
 function requireBranch(value) {
   if (value === undefined) return;
-  if (typeof value !== "string" || !BRANCH_RE.test(value) || value.includes("..") || value.endsWith(".")) {
+  if (!isStorableBranch(value)) {
     fail("INVALID_INPUT", "branch must be a bounded plain Git branch name when present");
   }
 }
@@ -1900,21 +1904,39 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
     });
   }
 
-  async function restorePrelaunchResume({ childId, attemptId, expectedBinding, verifyResumeHome,
-    verifyDrainedRefusal, verifyQuiescentResume, allowAttemptFailure = false,
-    confinedResumeDrainVerified = false, resumeAttemptRetirement = undefined, verifiedStartupFence = false }) {
+  async function restorePrelaunchResume(args) {
+    return releaseResumeClaim(args, false);
+  }
+
+  // Retire an owner-cancelled, prompt-free claim whose adapter the dispatching
+  // host never invoked. The child settles as cancelled, not as its previous
+  // status, and an ordinary later claim can reopen it. The proof exists only in
+  // the live dispatching process: after a restart the claim stays held.
+  async function cancelUninvokedResume(args) {
+    return releaseResumeClaim(args, true);
+  }
+
+  async function releaseResumeClaim({ childId, attemptId, expectedBinding, verifyResumeHome,
+    verifyDrainedRefusal, verifyQuiescentResume, verifyAdapterNeverInvoked, allowAttemptFailure = false,
+    confinedResumeDrainVerified = false, resumeAttemptRetirement = undefined, verifiedStartupFence = false },
+    cancelled) {
     return serialize(async () => {
       requireId(childId, "childId"); requireId(attemptId, "attemptId");
       const record = await load(childId), resume = record.resumeState;
-      if (!isResumeClaimAwaitingRetirement(record, { allowAttemptFailure: allowAttemptFailure === true,
-        verifiedStartupFence: verifiedStartupFence === true && resumeAttemptRetirement?.attemptId === attemptId }) ||
-          resume.attemptId !== attemptId || typeof resume.promptFree !== "boolean" ||
+      const claimed = cancelled
+        ? resume?.phase === "starting" && ["starting", "cancelling"].includes(record.status)
+        : isResumeClaimAwaitingRetirement(record, { allowAttemptFailure: allowAttemptFailure === true,
+          verifiedStartupFence: verifiedStartupFence === true && resumeAttemptRetirement?.attemptId === attemptId });
+      if (!claimed || resume.attemptId !== attemptId || typeof resume.promptFree !== "boolean" ||
           JSON.stringify(record.binding) !== JSON.stringify(expectedBinding))
         fail("CONFLICT", "resume no longer has an unlaunched claim");
-      const refused = record.status === "starting" && resume.contactPossible === true && resume.promptFree === true &&
+      if (cancelled && (resume.promptFree !== true || typeof verifyAdapterNeverInvoked !== "function" ||
+          await verifyAdapterNeverInvoked() !== true))
+        fail("CONFLICT", "resume adapter invocation has not been ruled out");
+      const refused = !cancelled && record.status === "starting" && resume.contactPossible === true && resume.promptFree === true &&
         record.targetMode === "read-only" &&
         await verifyDrainedRefusal?.() === true;
-      const quiescent = (resume.contactPossible === true ||
+      const quiescent = !cancelled && (resume.contactPossible === true ||
         (allowAttemptFailure === true && record.status === "reconciliation-required")) &&
         resume.promptFree === true &&
         ((record.accessMode === "trusted-full-host" &&
@@ -1922,7 +1944,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
          (record.accessMode !== "trusted-full-host" && confinedResumeDrainVerified === true &&
           ["read-only", "isolated-worktree"].includes(record.targetMode))) &&
         await verifyQuiescentResume?.() === true;
-      if (!quiescent && !(record.status === "starting" && (resume.contactPossible === false || refused)))
+      if (!cancelled && !quiescent && !(record.status === "starting" && (resume.contactPossible === false || refused)))
         fail("CONFLICT", "resume contact has not been reconciled");
       if (verifyResumeHome !== undefined && await verifyResumeHome() !== true)
         fail("RESUME_PRIOR_CHANGED", "the retained session home changed");
@@ -1968,8 +1990,9 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
           record.projectRoot = resume.priorProjectRoot;
         }
       }
-      record.status = resume.previousStatus;
-      record.progress = { kind: "status", title: quiescent ? "The interrupted resume transport was retired"
+      record.status = cancelled ? "cancelled" : resume.previousStatus;
+      record.progress = { kind: "status", title: cancelled ? "Resume was cancelled before the agent started"
+        : quiescent ? "The interrupted resume transport was retired"
         : refused ? "The agent refused to reopen the saved session"
         : resume.promptFree
         ? "Resume was interrupted before the session started; it can be retried"
@@ -1982,6 +2005,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
         ...((refused || quiescent) && unbindTrustedHostRoute ? { restoreDrainedRefusal: attemptId } : {}),
         ...(restoreRebaseline ? { restoreRebaseline: attemptId } : {}),
         ...(quiescent ? { retireQuiescentResume: attemptId } : {}),
+        ...(cancelled ? { cancelUninvokedResume: attemptId } : {}),
         ...(quiescent && resumeAttemptRetirement ? { resumeAttemptRetirement } : {}),
       };
       await save(record, Object.keys(saveOptions).length === 0 ? undefined : saveOptions);
@@ -2618,7 +2642,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
     });
   }
 
-  return Object.freeze({ create, claimResume, markResumeContact, restorePrelaunchResume, settleInterruptedResumeForReplacement, markResumeOpen, settleStoppedWorkspaceResume, appendMessage, recordActivity, setBinding, setStatus, setProgress,
+  return Object.freeze({ create, claimResume, markResumeContact, restorePrelaunchResume, cancelUninvokedResume, settleInterruptedResumeForReplacement, markResumeOpen, settleStoppedWorkspaceResume, appendMessage, recordActivity, setBinding, setStatus, setProgress,
     setUsageLive, setOutputFolder, setWorktree, setWorktreeState, reconstructMissingWorktree,
     read, list, supportsAtomicResumeRebaseline: true });
 }

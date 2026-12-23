@@ -88,7 +88,7 @@ module.exports = [
   webviewAssetPatch({
     id: "eager-automation-update",
     phase: "webview-asset",
-    order: 20_110,
+    order: 20_111,
     ciPolicy: "optional",
     assetNeedles: AUTOMATION_UPDATE_EAGER_TOOL_ASSET_NEEDLES,
     assetMatch: matchesAutomationUpdateEagerToolContract,

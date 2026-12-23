@@ -368,3 +368,44 @@ test("superseded grants with changed effort or target invalidate prior unstarted
   assert.equal(f.creates.length, 0);
   assert.equal(f.prompts.length, 0);
 });
+
+const sourceOf = (f, turnId = "mobile-turn-2", conversationId = "parent") => ({
+  conversationId, sourceThreadId: conversationId, sourceTurnId: turnId, sourceHostId: "local",
+  sourceCallId: `inspect-${turnId}-${conversationId}`,
+});
+
+test("mobile turn can inspect failed turns and sessions after its grant and send", async t => {
+  const f = await fixture(t);
+  await f.commitGrant("desktop-turn-1", [baseConfig]);
+  f.approveUnstarted([baseConfig]);
+  assert.equal((await f.mobileGrant()).ok, true);
+  const sent = await f.mobileSend();
+  assert.equal(sent.ok, true, sent.error);
+  for (const [name, call] of [
+    ["failed turns", () => f.host.codexCheckFailedTurns(sourceOf(f))],
+    ["failed-turns list", () => f.host.codexList({ ...sourceOf(f), statuses: ["failed-turns", "recovering"] })],
+    ["list", () => f.host.codexList(sourceOf(f))],
+  ]) {
+    const result = await call();
+    assert.equal(result.ok, true, `${name}: ${result.code} ${result.error}`);
+  }
+});
+
+test("mobile inspection and grant projection stay inside the approved chat and selection", async t => {
+  const f = await fixture(t);
+  await f.commitGrant("desktop-turn-1", [baseConfig, otherModelConfig]);
+  f.approveUnstarted([baseConfig]);
+  const grant = await f.mobileGrant();
+  assert.equal(grant.ok, true, grant.error);
+  assert.deepEqual(grant.json.agents.map(agent => [agent.kind, agent.modelId, agent.effortId]),
+    [["test-agent", "test-model", "high"]]);
+  for (const [name, params] of [
+    ["another chat", sourceOf(f, "mobile-turn-2", "other-chat")],
+    ["remote host", { ...sourceOf(f), sourceHostId: "remote-1" }],
+    ["stale turn", sourceOf(f, "desktop-turn-1")],
+  ]) {
+    assert.equal((await f.host.codexCheckFailedTurns(params)).ok, false, `${name}: failed turns`);
+    assert.equal((await f.host.codexList(params)).ok, false, `${name}: list`);
+  }
+  assert.equal(f.creates.length, 0);
+});

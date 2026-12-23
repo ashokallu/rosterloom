@@ -191,7 +191,13 @@ export function codexExternalSandboxSource(source) {
   // profile instead of a sandbox policy. Replace both selectors together.
   const current = "...agentMode?.sandboxPolicy && { sandboxPolicy: agentMode.sandboxPolicy },\n" +
     "      ...agentMode?.permissionProfileId && { permissions: agentMode.permissionProfileId }";
-  const matches = [legacy, current].filter(anchor => source.includes(anchor));
+  // 2.17.0 publishes the same two selectors from the agent mode's own
+  // permission-settings getter, so the receiver is `this` instead of a
+  // parameter. The published shape is otherwise identical, and the workspace
+  // roots the turn sends stay untouched.
+  const own = "...this.sandboxPolicy && { sandboxPolicy: this.sandboxPolicy },\n" +
+    "      ...this.permissionProfileId && { permissions: this.permissionProfileId }";
+  const matches = [legacy, current, own].filter(anchor => source.includes(anchor));
   if (matches.length !== 1 || source.split(matches[0]).length !== 2)
     throw new Error("Codex external sandbox compatibility anchor differs");
   return source.replace(matches[0], 'sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" }');

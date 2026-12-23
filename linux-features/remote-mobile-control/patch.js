@@ -1982,7 +1982,7 @@ module.exports = [
     id: "linux-remote-mobile-active-status",
     phase: "webview-asset",
     assetNeedles: ['"Read-only snapshot"', "latestTurnStatus:"],
-    order: 20_160,
+    order: 20_161,
     ciPolicy: "optional",
     // It owns the app main bundle and no other, so it may share its order
     // with a descriptor that owns a different bundle.

@@ -30,6 +30,12 @@ action and retain it while current.
 
 ## Direct ACP Calls
 
+Native child tasks and child threads stay on the native task plane.
+An ACP session cannot create a visible native child task. Internal subagents
+require an explicit request outside a substantial review. During a substantial
+review, use a small team only when the active runtime permits it and the
+independent evidence justifies the token cost.
+
 For an explicitly requested ACP task, discover the available `acp_*` tools and
 read `acp_get_turn_grant`. Use the tool descriptions and returned grant to send,
 observe, read, resume or cancel the selected sessions. Do not search Desktop's
@@ -38,8 +44,9 @@ owner asks to investigate the integration or a concrete failure requires it.
 For a selected tuple outside all active roles, use the same ACP round-plan
 approval rule as for role work. Use the selected access with a neutral
 assignment label and omit the role fields and role brief.
-For an entirely unassigned task, use the direct tool instructions; skip the
-role-routing and project-council sections below unless the user asks for them.
+No-project and unassigned work use the granted routes and the same plan
+approval policy without project council files. For an entirely unassigned
+task, skip role routing unless the user asks for it.
 A zero-seat council does not block Main's ordinary work.
 For a session lifecycle or timing task, use the current grant and tool results;
 a checkout revision or source inventory is not needed unless the owner asks
@@ -246,6 +253,11 @@ use the [receipt schema](references/council-loop.md#phase-classification-receipt
 Honor an explicit request to omit receipts. Receipts grant no authority.
 
 ## Dispatch, Observe, And Join
+
+Follow the [dispatch and join procedure](references/round-execution.md#dispatch-observe-and-join).
+For a continuing assignment, check [Workhorse reuse and handoffs](references/workhorse-reuse-and-handoffs.md).
+For a confirmed unusable session, verify [cleanup authority](references/outage-recovery.md#owner-authorized-failed-session-cleanup)
+before cancellation.
 
 Retry the same intent only after confirmed non-dispatch and only if
 the host permits reuse. For `newIntentIdRequired: true`, apply the

@@ -835,6 +835,20 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         // an output reconciliation, not a restart.
         state.outputReconciliation = hold;
       }
+      if (body.scopeCustodyRelease !== undefined) {
+        const release = body.scopeCustodyRelease;
+        if (!release || Object.keys(release).sort().join(',') !== 'schema,scopeOperation' || release.schema !== 1 ||
+            !validScopeOperation(release.scopeOperation) || body.recoveryFence !== undefined ||
+            !CUSTODY_HOLD_STATUSES.includes(body.meta?.status))
+          throw journalError('STORE_CORRUPT', 'Invalid scope custody release');
+        // A compatible checkpoint may not carry the hold at all. A release
+        // only ever clears the hold for its own operation.
+        if (sameScopeOperation(state.recoveryFence?.scopeOperation, release.scopeOperation))
+          state.recoveryFence = undefined;
+      }
+      if (body.scopeCustodyHold !== undefined &&
+          (!validScopeCustodyHold(body.scopeCustodyHold) || body.recoveryFence?.scopeOperation === undefined))
+        throw journalError('STORE_CORRUPT', 'Invalid scope custody hold');
       if (body.recoveryFence !== undefined) {
         const fence = body.recoveryFence;
         if (!fence || typeof fence !== 'object' || Array.isArray(fence) ||
@@ -1366,20 +1380,29 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         record.resumeState?.attemptId === options.bindTrustedHostRoute &&
         record.resumeState?.phase === 'starting' && record.resumeState?.contactPossible === false &&
         record.status === 'starting';
+      // A never-invoked cancellation undoes its claim but settles as cancelled,
+      // whether or not the contact marker was already written.
+      const cancelRetirement = typeof options?.cancelUninvokedResume === 'string' &&
+        previous.record.resumeState?.attemptId === options.cancelUninvokedResume &&
+        previous.record.resumeState?.phase === 'starting' &&
+        record.resumeState === undefined && record.status === 'cancelled';
       const allowTrustedHostRouteRestore = options?.unbindTrustedHostRoute &&
         previous.record.resumeState?.attemptId === options.unbindTrustedHostRoute &&
         record.resumeState === undefined &&
-        (record.status === previous.record.resumeState?.previousStatus ||
-          (options?.settleResumeForReplacement === options.unbindTrustedHostRoute && record.status === 'failed')) &&
-        allowsResumeRouteBinding(previous.record, record, options.restoreDrainedRefusal);
+        (cancelRetirement
+          ? previous.record.resumeState.boundTrustedHostRouteId === previous.record.trustedHostRouteId &&
+            record.trustedHostRouteId === undefined
+          : (record.status === previous.record.resumeState?.previousStatus ||
+              (options?.settleResumeForReplacement === options.unbindTrustedHostRoute && record.status === 'failed')) &&
+            allowsResumeRouteBinding(previous.record, record, options.restoreDrainedRefusal));
       const allowRebaselineRestore = options?.restoreRebaseline &&
         previous.record.resumeState?.attemptId === options.restoreRebaseline &&
         previous.record.resumeState?.phase === 'starting' &&
-        (previous.record.resumeState?.contactPossible === false ||
+        (previous.record.resumeState?.contactPossible === false || cancelRetirement ||
           options?.retireQuiescentResume === options.restoreRebaseline) &&
         Object.hasOwn(previous.record.resumeState, 'priorCurrentCheckout') &&
         record.resumeState === undefined &&
-        (record.status === previous.record.resumeState?.previousStatus ||
+        (record.status === previous.record.resumeState?.previousStatus || cancelRetirement ||
           (options?.settleResumeForReplacement === options.restoreRebaseline && record.status === 'failed'));
       for (const key of ['parentTaskId','agentKind','targetMode','projectRoot','currentCheckout','modelId','effortId','allowedReasoningEfforts','originTurnId','toolNetworkDisabled','deepSeekTeamwork','fastMode','trustedHostRouteId']) {
         if (JSON.stringify(previous.record[key]) === JSON.stringify(record[key])) continue;
@@ -1636,7 +1659,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       }
       for (const frame of [...page.entries].reverse()) {
         if (frame.body.kind === 'record' &&
-            (frame.body.hostScopeRecovery || frame.body.drainedFailureSettlement || frame.body.resumeAttemptRetirement))
+            (frame.body.hostScopeRecovery || frame.body.drainedFailureSettlement || frame.body.resumeAttemptRetirement ||
+              frame.body.scopeCustodyRelease))
           scopeFenceCleared = true;
         const hold = frame.body.kind === 'record' ? frame.body.outputReconciliation : null;
         if (hold) {
@@ -2603,6 +2627,17 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     }
     return structuredClone(result);
   }
+  // Host proof says the adapter was never invoked; the journal must agree that
+  // nothing but claim bookkeeping followed this exact attempt's claim.
+  async function cancelUninvokedResume(args) {
+    const state = await loadState(args.childId);
+    if (!args.expectedHistoryHead || state.seq !== args.expectedHistoryHead.seq || state.hash !== args.expectedHistoryHead.hash)
+      throw journalError('CONFLICT', 'the cancelled resume journal changed');
+    const fenceCheck = await verifyResumeAttemptFenceLocked(state, args.attemptId);
+    if (!fenceCheck.ok || fenceCheck.hasFence)
+      throw journalError('RESUME_RECONCILIATION_REQUIRED', 'the cancelled resume has unresolved evidence');
+    return legacy.cancelUninvokedResume(args);
+  }
   const api = { create: locked(create), claimNativeBranch: locked(claimNativeBranch),
     claimResume: locked(claimResume),
     reconstructMissingWorktree: locked(async args => {
@@ -2612,6 +2647,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       return legacy.reconstructMissingWorktree(args);
     }),
     restorePrelaunchResume: locked(restorePrelaunchResume),
+    cancelUninvokedResume: locked(cancelUninvokedResume),
     readDrainedResumeRefusal: locked(readDrainedResumeRefusal),
     recordDrainedResumeRefusal: locked(recordDrainedResumeRefusal),
     appendMessage: locked(appendMessage), read: readApi, readSnapshot: readSnapshotApi,
@@ -2622,6 +2658,13 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   const sameScopeOperation = (record, reference) => reference != null &&
     ['intentId', 'operationId', 'promptMessageId', 'requestDigest'].every(field =>
       typeof reference[field] === 'string' && reference[field] === record?.[field]);
+  const CUSTODY_HOLD_STATUSES = ['running', 'succeeded', 'failed'];
+  function validScopeCustodyHold(hold) {
+    return hold != null && typeof hold === 'object' &&
+      Object.keys(hold).sort().join(',') === 'ownerEpoch,previousStatus,schema,scopeDigest' && hold.schema === 1 &&
+      Number.isSafeInteger(hold.ownerEpoch) && hold.ownerEpoch >= 1 &&
+      /^[a-f0-9]{64}$/u.test(hold.scopeDigest ?? '') && CUSTODY_HOLD_STATUSES.includes(hold.previousStatus);
+  }
   function validScopeOperation(reference) {
     return reference != null && typeof reference === 'object' && !Array.isArray(reference) &&
       Object.keys(reference).length === 4 && sameScopeOperation(reference, reference) &&
@@ -2693,7 +2736,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   // A verified journal can prove a historical publication for the exact
   // operation. Isolated writes also require their own target-binding frame.
   api.readScopePublicationEvidence = async ({ childId, parentTaskId, scopeOperation, scopeDigest,
-    mode = 'isolated-worktree', delivery, inputsDigest = null, legacyBinding }) => {
+    mode = 'isolated-worktree', delivery, inputsDigest = null, legacyBinding, allowCustodyHold = false }) => {
     const state = await scopeProofSnapshot(childId);
     if (state.record.parentTaskId !== parentTaskId || state.record.targetMode !== mode ||
         !validScopeOperation(scopeOperation) || !['isolated-worktree', 'current-branch'].includes(mode) ||
@@ -2703,6 +2746,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     let operationEvidence, targetBindingEvidence, earliestOperationSeq;
     let latestTargetBindingSeq = 0, targetBindingCustody = null;
     let exactFence = false, unboundFenceSeq = 0, invalidBinding = false;
+    let custodyReleases = 0, custodyHold = null;
     let sawInvocation = false, inLegacyInterval = false, legacyFrame, legacyBindingCount = 0;
     for await (const { seq, hash, body } of scopeProofFrames(childId, state)) {
       if (body.kind === 'dispatch-operation') {
@@ -2727,7 +2771,15 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
           operationEvidence ??= { seq, hash };
         }
         earliestOperationSeq = seq;
+      } else if (body.kind === 'record' && body.scopeCustodyRelease) {
+        if (sameScopeOperation(body.scopeCustodyRelease.scopeOperation, scopeOperation)) custodyReleases++;
       } else if (body.kind === 'record' && body.recoveryFence) {
+        // Frames arrive newest first, so a release is seen before its hold.
+        if (mode === 'isolated-worktree' && body.scopeCustodyHold &&
+            sameScopeOperation(body.recoveryFence.scopeOperation, scopeOperation)) {
+          if (custodyReleases > 0) { custodyReleases--; continue; }
+          if (allowCustodyHold && !custodyHold) { custodyHold = body.scopeCustodyHold; continue; }
+        }
         if (related(body.recoveryFence.scopeOperation)) exactFence = true;
         if (!body.recoveryFence.scopeOperation) unboundFenceSeq = Math.max(unboundFenceSeq, seq);
       } else if (mode === 'isolated-worktree' && body.kind === 'target-binding') {
@@ -2780,9 +2832,14 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     if (!await scopeProofHeadMatches({ childId, head: state.head })) return null;
     if (held) return { held: true };
     if (mode === 'current-branch') return { operationEvidence, head: state.head };
+    // A repairable hold names one writer epoch and scope; any other is a hold.
+    if (custodyHold && (custodyHold.scopeDigest !== scopeDigest ||
+        custodyHold.ownerEpoch !== targetBindingCustody?.ownerEpoch)) return { held: true };
     return !invalidBinding && targetBindingEvidence
       ? { operationEvidence, targetBindingEvidence, head: state.head,
-          checkoutCustody: { ...targetBindingCustody, latestBindingSeq: latestTargetBindingSeq } }
+          checkoutCustody: { ...targetBindingCustody, latestBindingSeq: latestTargetBindingSeq },
+          ...(custodyHold ? { custodyHold: { ownerEpoch: custodyHold.ownerEpoch,
+            scopeDigest: custodyHold.scopeDigest } } : {}) }
       : null;
   };
 
@@ -3182,11 +3239,40 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   });
   // An in-process fence can race a completed orphan's status write. Preserve
   // the fence and its origin in one legacy-compatible journal record.
-  api.fenceInProcessReconciliation = locked(async ({ childId, reason = 'IN_PROCESS_RECONCILIATION', scopeOperation }) => {
-    const state = await loadState(childId), log = journal(childId);
+  async function appendRecordFrame(childId, state, payload) {
+    const candidate = structuredClone(state);
+    apply(candidate, { seq: state.seq + 1, body: payload });
+    sealProjection(payload, candidate);
+    const ack = await journal(childId).append(payload);
+    candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
+    candidate.checkpointIncludesOutputReconciliation = false;
+    await publishProjection(candidate); remember(childId, candidate);
+    return ack;
+  }
+  // custodyRebind marks a hold that exists only because checkout custody did
+  // not follow a delivered scope replacement, so it can later be lifted.
+  api.fenceInProcessReconciliation = locked(async ({ childId, reason = 'IN_PROCESS_RECONCILIATION', scopeOperation,
+    custodyRebind }) => {
+    const state = await loadState(childId);
     if (!['IN_PROCESS_RECONCILIATION', 'TRUSTED_HOST_SCOPE_CLEANUP'].includes(reason) ||
         (scopeOperation !== undefined && !validScopeOperation(scopeOperation)))
       throw journalError('INVALID_INPUT', 'Invalid reconciliation fence');
+    let scopeCustodyHold;
+    if (custodyRebind !== undefined) {
+      scopeCustodyHold = { schema: 1, ownerEpoch: custodyRebind?.ownerEpoch,
+        scopeDigest: custodyRebind?.scopeDigest, previousStatus: state.record.status };
+      if (reason !== 'IN_PROCESS_RECONCILIATION' || scopeOperation === undefined ||
+          !validScopeCustodyHold({ ...scopeCustodyHold, previousStatus: 'running' }))
+        throw journalError('INVALID_INPUT', 'Invalid scope custody hold');
+      const existing = await reconciliationView(childId, state);
+      // Never cover another hold with a repairable one. Without the marker or
+      // operation the fence below stays a broad hold that nothing lifts here.
+      if (existing.recoveryFence || existing.outputReconciliation || state.record.targetMode !== 'isolated-worktree' ||
+          !CUSTODY_HOLD_STATUSES.includes(state.record.status)) {
+        scopeCustodyHold = undefined;
+        scopeOperation = undefined;
+      }
+    }
     // A cleanup-only fence must never replace a broader existing hold.
     if (reason === 'TRUSTED_HOST_SCOPE_CLEANUP') {
       const existing = await reconciliationView(childId, state);
@@ -3194,17 +3280,41 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
           (existing.recoveryFence && existing.recoveryFence.reason !== reason))
         reason = 'IN_PROCESS_RECONCILIATION';
     }
-    const payload = { kind: 'record', meta: { ...metadata(state.record), status: 'reconciliation-required' },
+    return appendRecordFrame(childId, state, { kind: 'record',
+      meta: { ...metadata(state.record), status: 'reconciliation-required' },
       messages: [], activity: [], recoveryFence: { schema: 1, reason,
-        ...(scopeOperation ? { scopeOperation } : {}) } };
-    const candidate = structuredClone(state);
-    apply(candidate, { seq: state.seq + 1, body: payload });
-    sealProjection(payload, candidate);
-    const ack = await log.append(payload);
-    candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
-    candidate.checkpointIncludesOutputReconciliation = false;
-    await publishProjection(candidate); remember(childId, candidate);
-    return ack;
+        ...(scopeOperation ? { scopeOperation } : {}) },
+      ...(scopeCustodyHold ? { scopeCustodyHold } : {}) });
+  });
+  // Lift exactly one custody-rebind hold after the host has rebound the same
+  // writer epoch to the delivered scope. It changes no scope or binding.
+  api.releaseScopeCustodyRebindHold = locked(async ({ childId, parentTaskId, expectedHistoryHead, scopeOperation,
+    ownerEpoch, scopeDigest, verifyCustodyRebound }) => {
+    const state = await loadState(childId);
+    if (state.record.parentTaskId !== parentTaskId || !sameProofHead(state, expectedHistoryHead))
+      throw journalError('CONFLICT', 'the scope custody hold journal changed');
+    const view = await reconciliationView(childId, state);
+    const fence = view.recoveryFence;
+    let held = null;
+    let beforeSeq = state.seq + 1;
+    for (let pageNumber = 0; !held && beforeSeq !== null && pageNumber < MAX_OUTPUT_LOOKBACK_PAGES; pageNumber++) {
+      const page = await journal(childId).readPage({ beforeSeq });
+      held = [...page.entries].reverse().find(frame => frame.body.kind === 'record' && frame.body.recoveryFence)?.body ?? null;
+      beforeSeq = page.nextBeforeSeq;
+    }
+    const hold = held?.scopeCustodyHold;
+    if (view.outputReconciliation || !validScopeOperation(scopeOperation) || !hold ||
+        state.record.status !== 'reconciliation-required' || fence?.reason !== 'IN_PROCESS_RECONCILIATION' ||
+        !sameScopeOperation(fence.scopeOperation, scopeOperation) ||
+        !sameScopeOperation(held.recoveryFence.scopeOperation, scopeOperation) ||
+        hold.ownerEpoch !== ownerEpoch || hold.scopeDigest !== scopeDigest)
+      throw journalError('RESUME_RECONCILIATION_REQUIRED', 'no matching scope custody hold can be lifted');
+    if (typeof verifyCustodyRebound !== 'function' || await verifyCustodyRebound() !== true)
+      throw journalError('CONFLICT', 'checkout custody has not been rebound');
+    await appendRecordFrame(childId, state, { kind: 'record',
+      meta: { ...metadata(state.record), status: hold.previousStatus },
+      messages: [], activity: [], scopeCustodyRelease: { schema: 1, scopeOperation } });
+    return { childId, status: hold.previousStatus };
   });
   // An authenticated scope receipt proves only process cleanup for the exact
   // saved connection. Keep uncertain delivery and partial output in history;

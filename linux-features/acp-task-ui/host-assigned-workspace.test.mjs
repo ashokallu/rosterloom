@@ -174,6 +174,25 @@ async function grantAndCommit(env, options) {
   return committed;
 }
 
+// A failed turn leaves its delivery held. A prompted resume is refused; the
+// prompt-free resume proves the saved scope before any new prompt is accepted.
+async function assertPromptedResumeRefused(env, { taskId, turnId, childId, prefixes }) {
+  const sessions = env.calls.sessions.length;
+  const prompts = env.calls.prompts.length;
+  const refused = await env.native({ taskId, turnId, callId: `${turnId}-prompted`, message: "resume with a prompt",
+    targetMode: "current-branch", writeScope: { prefixes }, intentId: `${turnId}_prompted`,
+    extra: { resume_child_id: childId } });
+  assert.equal(refused.success, false, "a held turn does not authorize a prompted resume");
+  assert.match(refused.contentItems[0].text, /WRITE_SCOPE_UNVERIFIED/);
+  assert.equal(env.calls.sessions.length, sessions, "the refusal opens no session");
+  assert.equal(env.calls.prompts.length, prompts, "the refusal sends no prompt");
+}
+
+function promptFreeResume(env, { taskId, turnId, childId }) {
+  return env.native({ taskId, turnId, callId: `${turnId}-resume`, message: "", targetMode: "current-branch",
+    extra: { resume_child_id: childId } });
+}
+
 function assertFolderDispatch(reply) {
   const fields = [reply, reply?.result, reply?.error];
   for (const part of reply?.contentItems ?? reply?.result?.content ?? reply?.content ?? []) {
@@ -253,7 +272,21 @@ test("a native folder proposal requires specific owner approval before launch", 
 });
 
 test("a trusted project folder sets the working directory without a sandbox mount", async (t) => {
+  const { env, folder, taskId } = await startTrustedFolder(t);
+  const branch = execFileSync("git", ["-C", folder, "branch", "--show-current"], { encoding: "utf8" }).trim();
+  assert.ok(branch);
+  execFileSync("git", ["-C", folder, "switch", "--quiet", "--detach"]);
+  assert.equal((await onlyChild(env, taskId)).branch, branch);
+});
+
+test("a detached trusted project folder starts without inventing a branch", async (t) => {
+  const { env, taskId } = await startTrustedFolder(t, { detached: true });
+  assert.equal((await onlyChild(env, taskId)).branch ?? null, null);
+});
+
+async function startTrustedFolder(t, { detached = false } = {}) {
   const env = await setup(t, { trustedHost: true });
+  if (detached) execFileSync("git", ["-C", env.source, "switch", "--quiet", "--detach"]);
   const relativePath = "backend";
   const folder = path.join(env.source, relativePath);
   await mkdir(folder);
@@ -267,12 +300,25 @@ test("a trusted project folder sets the working directory without a sandbox moun
   assert.equal(env.calls.sessions[0]?.projectRoot, folder);
   assert.equal(env.calls.sessions[0]?.trustedHost, true);
   assert.equal(env.calls.readOnlyMount, undefined);
-});
+  return { env, folder, taskId };
+}
 
 async function onlyChild(env, conversationId) {
   const listed = await env.host.list({ conversationId, sessionState: "all" });
   return listed.json.children[0];
 }
+
+test("an assigned plain folder never reports an unrelated enclosing checkout's branch", async (t) => {
+  const env = await setup(t);
+  // The fixture root encloses the plain folder but is not the granted project.
+  execFileSync("git", ["init", "-q", "-b", "enclosing", env.root]);
+  const taskId = "01a00000-0000-7000-8000-000000000163";
+  await grantAndCommit(env, { taskId, turnId: "turn-enclosed", workspace: { path: env.plain, access: "read-only" } });
+  const sent = await env.native({ taskId, turnId: "turn-enclosed", callId: "call-enclosed", message: "inspect",
+    targetMode: "read-only", completion: "dispatch", intentId: "assigned_enclosed" });
+  assert.equal(sent?.success, true);
+  assert.equal((await onlyChild(env, taskId)).branch ?? null, null);
+});
 
 test("a read-write grant binds the owner's folder; the native writer runs on that exact folder and keeps its dirty work", async (t) => {
   const env = await setup(t);
@@ -302,6 +348,7 @@ test("a read-write grant binds the owner's folder; the native writer runs on tha
   assert.equal(stored.targetMode, "current-branch");
   assert.equal(stored.projectRoot, env.folder);
   assert.equal(stored.target, env.folder);
+  assert.equal(stored.branch, proof.branchRef.slice("refs/heads/".length));
   assert.equal(stored.assignedWorkspace.path, env.folder);
   assert.equal(stored.assignedWorkspace.access, "read-write");
   assert.equal(stored.currentCheckout.checkoutPath, env.folder, "a Git writer keeps the checkout proof it was granted");
@@ -356,6 +403,21 @@ test("a read-only grant on the same folder is allowed alongside a writer and mou
   assert.equal(env.calls.sessions[0].targetMode, "read-only");
   assert.deepEqual(env.calls.readOnlyMount, ["--ro-bind", env.folder, "/workspace"]);
   assert.equal(env.calls.prompts[0].verifier, null, "a read-only session has no writer verifier");
+});
+
+test("a read-only folder grant still refuses a source checkout outside the granted project", async (t) => {
+  const env = await setup(t);
+  const projectRoot = path.join(env.source, "nested-project");
+  await mkdir(projectRoot);
+  const taskId = "01a00000-0000-7000-8000-000000000175";
+  await grantAndCommit(env, { taskId, turnId: "turn-foreign", projectRoot,
+    workspace: { path: env.folder, access: "read-only" } });
+  const sent = await env.native({ taskId, turnId: "turn-foreign", callId: "call-foreign", message: "inspect the folder",
+    projectRoot, targetMode: "read-only", completion: "dispatch", intentId: "intent_foreign_root" });
+  assert.equal(sent.success, false);
+  assert.match(sent.contentItems[0].text, /native source checkout root does not match the granted project/);
+  assert.equal(env.calls.sessions.length, 0, "no session is opened");
+  assert.equal(env.calls.prompts.length, 0, "no prompt is sent");
 });
 
 test("a replaced assigned folder is refused in the real read-only launch path", async t => {
@@ -510,16 +572,30 @@ test("a granted writer resumes on its own folder, and its resumed prompt is boun
   const child = await onlyChild(env, taskId);
   assert.equal(child.status, "failed", "only a failed child can be resumed");
   await grantAndCommit(env, { taskId, turnId: "turn-resume-2", workspace: { path: env.folder, access: "read-write" }, targetMode: "current-branch" });
+  await assertPromptedResumeRefused(env, { taskId, turnId: "turn-resume-2", childId: child.childId, prefixes: ["."] });
+  const attached = await promptFreeResume(env, { taskId, turnId: "turn-resume-2", childId: child.childId });
+  assert.equal(attached.success, true, JSON.stringify(attached));
+  assert.equal(env.calls.prompts.length, 1, "a prompt-free resume sends nothing");
+  env.calls.closeAfterPrompt = true;
   const resumed = await env.native({ taskId, turnId: "turn-resume-2", callId: "call-resume-2", message: "resume the work",
     targetMode: "current-branch", writeScope: { prefixes: ["."] }, intentId: "intent_resume_two",
-    extra: { resume_child_id: child.childId } });
+    extra: { child_id: child.childId } });
   assert.equal(resumed.success, true, JSON.stringify(resumed));
+  assert.equal(env.calls.prompts.length, 2);
   const last = env.calls.prompts.at(-1);
   assert.equal(last.target, env.folder);
   assert.equal(last.liveError, null);
   const proof = last.liveProof;
   assert.equal(proof.checkoutPath, env.folder);
   assert.equal((await env.record(child.childId)).assignedWorkspace.path, env.folder);
+  // The completed follow-up saved its own proof, so this resume takes one step.
+  await grantAndCommit(env, { taskId, turnId: "turn-resume-3", workspace: { path: env.folder, access: "read-write" }, targetMode: "current-branch" });
+  const again = await env.native({ taskId, turnId: "turn-resume-3", callId: "call-resume-3", message: "continue",
+    targetMode: "current-branch", writeScope: { prefixes: ["."] }, intentId: "intent_resume_three",
+    extra: { resume_child_id: child.childId } });
+  assert.equal(again.success, true, JSON.stringify(again));
+  assert.equal(env.calls.prompts.length, 3);
+  assert.equal(env.calls.prompts.at(-1).target, env.folder);
 });
 
 
@@ -598,28 +674,28 @@ test("a scoped current-branch folder resumes only on its unchanged plain leaf", 
     targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "leaf_first" });
   const child = await onlyChild(env, taskId);
   assert.equal(child.status, "failed");
+  // A replaced leaf is refused rather than rebaselined.
+  await rename(leaf, `${leaf}-original`);
+  await mkdir(leaf);
+  await grantAndCommit(env, { taskId, turnId: "turn-leaf-replaced", projectFolder: relativePath, targetMode: "current-branch" });
+  const sessionsBeforeReplaced = env.calls.sessions.length;
+  const replaced = await promptFreeResume(env, { taskId, turnId: "turn-leaf-replaced", childId: child.childId });
+  assert.equal(replaced?.success, false, "a replaced leaf never resumes");
+  assert.equal(env.calls.sessions.length, sessionsBeforeReplaced, "a replaced leaf refusal opens no session");
+  assert.equal(env.calls.prompts.length, 1, "a replaced leaf refusal makes no provider call");
+  assert.ok(replaced.contentItems?.[0]?.text?.length > 0, "the refusal states a reason");
+  // The original leaf resumes, so the refusal above was caused by the replacement.
+  await rm(leaf, { recursive: true });
+  await rename(`${leaf}-original`, leaf);
   await grantAndCommit(env, { taskId, turnId: "turn-leaf-2", projectFolder: relativePath, targetMode: "current-branch" });
+  await assertPromptedResumeRefused(env, { taskId, turnId: "turn-leaf-2", childId: child.childId, prefixes: ["work.txt"] });
+  const attached = await promptFreeResume(env, { taskId, turnId: "turn-leaf-2", childId: child.childId });
+  assert.equal(attached?.success, true, JSON.stringify(attached));
   const resumed = await env.native({ taskId, turnId: "turn-leaf-2", callId: "call-leaf-2", message: "resume",
     targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "leaf_second",
-    extra: { resume_child_id: child.childId } });
+    extra: { child_id: child.childId } });
   assert.equal(resumed?.success, true, JSON.stringify(resumed));
   assert.equal(env.calls.prompts.at(-1).target, leaf);
-  // A replaced leaf is refused rather than rebaselined.
-  env.calls.failNextPrompt = true;
-  await env.native({ taskId, turnId: "turn-leaf-2", callId: "call-leaf-3", message: "fail again",
-    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "leaf_third",
-    extra: { child_id: child.childId } });
-  await rm(leaf, { recursive: true });
-  await mkdir(leaf);
-  await grantAndCommit(env, { taskId, turnId: "turn-leaf-3", projectFolder: relativePath, targetMode: "current-branch" });
-  const promptsBeforeReplaced = env.calls.prompts.length;
-  const replaced = await env.native({ taskId, turnId: "turn-leaf-3", callId: "call-leaf-4", message: "resume replaced",
-    targetMode: "current-branch", writeScope: { prefixes: ["work.txt"] }, intentId: "leaf_fourth",
-    extra: { resume_child_id: child.childId } });
-  assert.equal(replaced?.success, false, "a replaced leaf never resumes");
-  assert.equal(env.calls.prompts.length, promptsBeforeReplaced, "a replaced leaf refusal makes no provider call");
-  assert.equal(typeof replaced?.contentItems?.[0]?.text, "string");
-  assert.ok(replaced.contentItems[0].text.length > 0, "the refusal states a reason");
 });
 
 test("a follow-up to a saved current-checkout folder writer keeps its saved folder under a sibling grant, and an owner send needs its own confirmation", async (t) => {

@@ -2,7 +2,7 @@
 
 const { recordStrategy } = require("../../scripts/patches/strategy-telemetry.js");
 const { rspackModules } = require("../../scripts/patches/lib/rspack-modules.js");
-const { findMatchingBrace, escapeRegExp } = require("../../scripts/patches/lib/minified-js.js");
+const { findMatchingBrace, codeTokens, escapeRegExp } = require("../../scripts/patches/lib/minified-js.js");
 
 const THREAD_TOOLS_GATE = "2395575782";
 // Official 26.924 exposes the thread tools as a direct app-tool group and no
@@ -10,6 +10,13 @@ const THREAD_TOOLS_GATE = "2395575782";
 // group semantically (unique tool-name constants, unique definitions, and one
 // direct group containing all of them) before accepting it as already enabled.
 const IDENT = "[A-Za-z_$][\\w$]*";
+// The native app-tool group: an IIFE over one destructured options object that
+// returns its member array directly, spread as the consequent of a conditional.
+const THREAD_TOOL_GROUP_PATTERN =
+  `(?<=\\.\\.\\.${IDENT}\\?)function\\(\\{(?=[\\s\\S]{0,6000}?availableHandoffHosts:)[\\s\\S]{0,6000}?` +
+  `forkThreadEnabled:[^,}]*,pinThreadEnabled:[^}]*\\}\\)\\{return\\[([\\s\\S]{0,5000}?)\\]\\}` +
+  `\\(\\{availableHandoffHosts:[^}]*\\}\\):\\[\\]`;
+const THREAD_TOOLS = ["create_thread", "read_thread", "send_message_to_thread", "list_projects"];
 
 function uniqueCapture(source, pattern) {
   const matches = [...source.matchAll(pattern)];
@@ -136,7 +143,7 @@ function importedToolName(definitionSource, exportRequire, modules, tool) {
   return alias ? `${alias}.${owners[0].key}` : null;
 }
 
-function hasRspackNativeThreadTools(definition, group, modules = []) {
+function hasRspackNativeThreadToolImports(definition, group, modules = []) {
   const id = definition?.id;
   const source = definition?.body;
   const body = group?.body;
@@ -174,14 +181,218 @@ function hasRspackNativeThreadTools(definition, group, modules = []) {
   // call must be the consequent of a `cond ? group : []` spread. That array must
   // be a local binding passed as `tools` to the registrar (see
   // isRegisteredGroupArray), so a discarded array cannot prove registration.
-  const groups = [...body.matchAll(new RegExp(
-    `(?<=\\.\\.\\.${IDENT}\\?)function\\(\\{(?=[\\s\\S]{0,6000}?availableHandoffHosts:)[\\s\\S]{0,6000}?forkThreadEnabled:[^,}]*,pinThreadEnabled:[^}]*\\}\\)\\{return\\[([\\s\\S]{0,5000}?)\\]\\}\\(\\{availableHandoffHosts:[^}]*\\}\\):\\[\\]`, "g",
-  ))];
+  const groups = [...body.matchAll(new RegExp(THREAD_TOOL_GROUP_PATTERN, "g"))];
   if (groups.length !== 1) return false;
   if (!isRegisteredGroupArray(body, groups[0].index)) return false;
   const members = groups[0][1];
-  return ["create_thread", "read_thread", "send_message_to_thread", "list_projects"].every(tool =>
+  return THREAD_TOOLS.every(tool =>
     new RegExp(`(?<![\\w$])${escapeIdent(alias)}\\.${escapeIdent(refs[tool])}(?![\\w$])`).test(members));
+}
+
+// Official 26.1218 keeps the tool-name constants in one module and builds every
+// app tool in its own module, so the group spreads `alias.export.definition`
+// instead of the name module's own exports. Prove the same contract there by
+// resolving each member back to the name its definition publishes.
+//
+// Every step is unique or unresolved: an unresolved member proves nothing, so a
+// shape this proof cannot read leaves the contract unproved rather than assumed.
+const OPENING = new Set(["{", "(", "["]);
+const CLOSING = new Set(["}", ")", "]"]);
+
+// The top-level `key: value` entries of one object literal, as raw token runs.
+function objectEntries(source, open) {
+  const tokens = codeTokens(source, open);
+  if (!tokens) return null;
+  const entries = [];
+  let depth = 0;
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    if (token.kind === "punct" && OPENING.has(token.text)) depth += 1;
+    else if (token.kind === "punct" && CLOSING.has(token.text)) depth -= 1;
+    if (depth === 1 && token.kind === "word" && !token.property && tokens[index + 1]?.text === ":") {
+      const value = [];
+      let cursor = index + 2;
+      let inner = 0;
+      while (cursor < tokens.length) {
+        const next = tokens[cursor];
+        if (next.kind === "punct" && OPENING.has(next.text)) inner += 1;
+        else if (next.kind === "punct" && CLOSING.has(next.text)) {
+          if (inner === 0) break;
+          inner -= 1;
+        } else if (inner === 0 && next.kind === "punct" && next.text === ",") break;
+        value.push(next);
+        cursor += 1;
+      }
+      entries.push({ key: token.text, value });
+      index = cursor;
+      continue;
+    }
+    index += 1;
+  }
+  return entries;
+}
+
+// One entry's value read as a name: a literal, an `alias.key` member or a local.
+function nameExpression(value) {
+  const run = value.length >= 4 && value[0].text === "(" && value[1].text === ")" &&
+    value[2].text === "=" && value[3].text === ">" ? value.slice(4) : value;
+  if (run.length === 1) {
+    if (run[0].kind === "value" && run[0].text.startsWith('"')) {
+      try {
+        return { kind: "literal", value: JSON.parse(run[0].text) };
+      } catch {
+        return null;
+      }
+    }
+    return run[0].kind === "word" && !run[0].property ? { kind: "local", name: run[0].text } : null;
+  }
+  if (run.length === 3 && run[0].kind === "word" && !run[0].property && run[1].text === "." &&
+      run[2].kind === "word" && run[2].property) {
+    return { kind: "member", alias: run[0].text, key: run[2].text };
+  }
+  return null;
+}
+
+// The `require.d(exports, definition, values)` call's object arguments.
+function exportObjects(module) {
+  const [, exportParam, requireParam] = module.params ?? [];
+  if (!exportParam || !requireParam) return null;
+  const calls = [...module.body.matchAll(
+    new RegExp(`(?<![\\w$.])${escapeRegExp(requireParam)}\\.d\\(${escapeRegExp(exportParam)},`, "g"),
+  )];
+  if (calls.length !== 1) return null;
+  const { body } = module;
+  let at = calls[0].index + calls[0][0].length;
+  const objects = [];
+  for (;;) {
+    while (at < body.length && /\s/.test(body[at])) at += 1;
+    if (body[at] !== "{") break;
+    const open = at;
+    const close = findMatchingBrace(body, open);
+    if (close < 0) return null;
+    const entries = objectEntries(body, open);
+    if (!entries) return null;
+    objects.push(entries);
+    at = close + 1;
+    while (at < body.length && /\s/.test(body[at])) at += 1;
+    if (body[at] !== ",") break;
+    at += 1;
+  }
+  while (at < body.length && /\s/.test(body[at])) at += 1;
+  return body[at] === ")" && objects.length >= 1 && objects.length <= 2 ? objects : null;
+}
+
+function exportEntry(module, key) {
+  const objects = exportObjects(module);
+  if (!objects) return null;
+  const hits = objects.flatMap(entries => entries.filter(entry => entry.key === key));
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function moduleImport(module, alias) {
+  const requireParam = module.params?.[2];
+  if (!requireParam) return null;
+  const matches = [...module.body.matchAll(
+    new RegExp(`(?<![\\w$.])${escapeRegExp(alias)}=${escapeRegExp(requireParam)}\\("([^"]+)"\\)`, "g"),
+  )];
+  return matches.length === 1 ? matches[0][1] : null;
+}
+
+function moduleIndex(modules) {
+  if (!Array.isArray(modules)) return null;
+  const index = new Map();
+  for (const module of modules) {
+    if (typeof module?.id !== "string" || typeof module?.body !== "string") continue;
+    const existing = index.get(module.id);
+    if (existing && existing.body !== module.body) return null;
+    index.set(module.id, module);
+  }
+  return index;
+}
+
+// Resolve a name expression to the string it publishes, through at most a few
+// module hops. An ambiguous or unreadable hop resolves to null.
+function resolveName(module, expression, index, depth, seen) {
+  if (expression == null || depth > 4) return null;
+  if (expression.kind === "literal") return expression.value;
+  if (expression.kind === "local") {
+    const declared = new RegExp(`(?<![\\w$.])${escapeRegExp(expression.name)}=`, "g");
+    const literals = [...module.body.matchAll(
+      new RegExp(`(?<![\\w$.])${escapeRegExp(expression.name)}="([^"]*)"`, "g"),
+    )];
+    return literals.length === 1 && [...module.body.matchAll(declared)].length === 1 ? literals[0][1] : null;
+  }
+  const id = moduleImport(module, expression.alias);
+  const owner = id == null ? null : index.get(id);
+  if (!owner || seen.has(`${id}.${expression.key}`)) return null;
+  seen.add(`${id}.${expression.key}`);
+  const entry = exportEntry(owner, expression.key);
+  return entry ? resolveName(owner, nameExpression(entry.value), index, depth + 1, seen) : null;
+}
+
+// The tool name the definition of `module`'s export `key` publishes. A wrapper
+// that carries its own `definition` factory must publish the wrapper name
+// through that factory's parameter, so a definition naming something else is
+// refused instead of being read from the wrapper alone.
+function publishedToolName(module, key, index) {
+  const entry = exportEntry(module, key);
+  if (!entry) return null;
+  const expression = nameExpression(entry.value);
+  if (expression?.kind !== "local") return null;
+  const declarations = [...module.body.matchAll(
+    new RegExp(`(?<![\\w$.])${escapeRegExp(expression.name)}=`, "g"),
+  )];
+  if (declarations.length !== 1) return null;
+  const { body } = module;
+  let at = declarations[0].index + declarations[0][0].length;
+  while (at < body.length && /\s/.test(body[at])) at += 1;
+  let call = at;
+  while (call < body.length && /[\w$.]/.test(body[call])) call += 1;
+  if (body[call] !== "(") return null;
+  let open = call + 1;
+  while (open < body.length && /\s/.test(body[open])) open += 1;
+  if (body[open] !== "{") return null;
+  const entries = objectEntries(body, open);
+  if (!entries) return null;
+  const names = entries.filter(candidate => candidate.key === "name");
+  const definitions = entries.filter(candidate => candidate.key === "definition");
+  if (names.length !== 1 || definitions.length > 1) return null;
+  const name = resolveName(module, nameExpression(names[0].value), index, 0, new Set());
+  if (name == null || definitions.length === 0) return name;
+  const value = definitions[0].value;
+  if (value.length < 5 || value[0].kind !== "word" || value[1].text !== "=" || value[2].text !== ">") return null;
+  const parameter = value[0].text;
+  const publishing = value
+    .filter(token => token.kind === "punct" && token.text === "{")
+    .filter(token => objectEntries(body, token.start)?.some(candidate => candidate.key === "name" &&
+      candidate.value.length === 1 && candidate.value[0].kind === "word" && candidate.value[0].text === parameter) ?? false);
+  return publishing.length === 1 ? name : null;
+}
+
+function hasRspackNativeToolDefinitions(definition, group, modules = []) {
+  const source = group?.body;
+  if (typeof definition?.id !== "string" || typeof definition?.body !== "string" ||
+      typeof source !== "string") return false;
+  const index = moduleIndex(modules);
+  if (!index || index.size === 0) return false;
+  const groups = [...source.matchAll(new RegExp(THREAD_TOOL_GROUP_PATTERN, "g"))];
+  if (groups.length !== 1) return false;
+  if (!isRegisteredGroupArray(source, groups[0].index)) return false;
+  const names = new Set();
+  for (const match of groups[0][1].matchAll(new RegExp(`(?<![\\w$.])(${IDENT})\\.(${IDENT})\\.definition`, "g"))) {
+    const id = moduleImport(group, match[1]);
+    const owner = id == null ? null : index.get(id);
+    if (!owner) continue;
+    const name = publishedToolName(owner, match[2], index);
+    if (name != null) names.add(name);
+  }
+  return THREAD_TOOLS.every(tool => names.has(tool));
+}
+
+function hasRspackNativeThreadTools(definition, group, modules = []) {
+  return hasRspackNativeThreadToolImports(definition, group, modules) ||
+    hasRspackNativeToolDefinitions(definition, group, modules);
 }
 
 function inspectThreadToolsAssets(extractedDir) {

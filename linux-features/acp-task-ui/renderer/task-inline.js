@@ -4843,6 +4843,10 @@ function acpTaskInlineFactory() {
   // current-checkout target. Unknown, missing, revoked or stale reads keep the
   // explicit confirmation; the host still refuses a stale one-click send with
   // direct_branch_ack_required.
+  function grantCoversEffort(agent, effortId) {
+    return !!agent && (agent.effortId === effortId ||
+      (Array.isArray(agent.allowedReasoningEfforts) && agent.allowedReasoningEfforts.includes(effortId)));
+  }
   function grantConfirmsCurrentCheckout(state, card) {
     if (!state || state.grantState !== "active" || !Array.isArray(state.grantAgents)) return false;
     var item = card && card.data;
@@ -4854,7 +4858,7 @@ function acpTaskInlineFactory() {
       card.detail && typeof card.detail.target === "string" ? card.detail.target : null;
     return state.grantAgents.some(function (agent) {
       return agent.kind === item.agentKind && agent.modelId === modelId &&
-        agent.effortId === effortId && agent.targetMode === "current-branch" &&
+        grantCoversEffort(agent, effortId) && agent.targetMode === "current-branch" &&
         // The grant must name the same checkout as the saved child; an omitted
         // path keeps the older tuple-only evidence.
         (typeof agent.projectRoot !== "string" || typeof checkoutPath !== "string" ||
@@ -5406,12 +5410,17 @@ function acpTaskInlineFactory() {
         : ((state.grant && Array.isArray(state.grant.agents))
           ? state.grant
           : (state.grantedAccess && Array.isArray(state.grantedAccess.agents) ? state.grantedAccess : (state.grant || state.grantedAccess)));
-      var cardGrant = activeGrant && Array.isArray(activeGrant.agents)
-        ? activeGrant.agents.find(function (a) {
-          return a.kind === card.data.agentKind && a.modelId === cardModelId && a.effortId === cardEffortId;
-        }) : null;
+      var matchingGrants = activeGrant && Array.isArray(activeGrant.agents)
+        ? activeGrant.agents.filter(function (a) {
+          return a.kind === card.data.agentKind && a.modelId === cardModelId &&
+            grantCoversEffort(a, cardEffortId) && (!cardTargetMode || a.targetMode === cardTargetMode);
+        }) : [];
+      var cardGrant = matchingGrants.find(function (a) { return a.effortId === cardEffortId; }) ||
+        matchingGrants[0] || null;
       var grantSig = cardGrant
-        ? [activeGrant.state || "active", cardGrant.targetMode, cardGrant.accessMode, cardGrant.workspace && cardGrant.workspace.path].join(":")
+        ? [activeGrant.state || "active", cardGrant.effortId || "",
+            Array.isArray(cardGrant.allowedReasoningEfforts) ? cardGrant.allowedReasoningEfforts.join(",") : "",
+            cardGrant.targetMode, cardGrant.accessMode, cardGrant.workspace && cardGrant.workspace.path].join(":")
         : (activeGrant ? (activeGrant.state || "no-agent") : "no-grant");
 
       var cardReadinessKey = [

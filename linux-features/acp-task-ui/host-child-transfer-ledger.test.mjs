@@ -1324,6 +1324,122 @@ test('pre-session rollback restores the released-state digest, not the bind-time
   });
 });
 
+test('a successor retired before it reserved the handoff is recorded as abandoned', async () => {
+  await withCheckoutLedger(async (ledger, rootDir) => {
+    await writeSyntheticReleasedLock(rootDir, HASH_BIND, HASH_RELEASE);
+    const ownership = { parentTaskId: CHECKOUT_PARENT, creatorChildId: CHECKOUT_CREATOR,
+      worktreePath: CHECKOUT_PATH };
+    const before = await ledger.readCheckoutOwnership(ownership);
+    assert.equal(before.state, 'released');
+    assert.equal(before.activeChildId, CHECKOUT_SOURCE);
+    assert.equal(before.abandonedPrecontactChildIds, undefined);
+
+    const recorded = await ledger.recordAbandonedPrecontactSuccessor({ ...ownership,
+      sourceChildId: CHECKOUT_SOURCE, destinationChildId: CHECKOUT_DESTINATION });
+    assert.deepEqual(recorded.abandonedPrecontactChildIds, [CHECKOUT_DESTINATION]);
+    assert.deepEqual((await ledger.readCheckoutOwnership(ownership)).abandonedPrecontactChildIds,
+      [CHECKOUT_DESTINATION]);
+
+    // A repeated rollback must not grow the list.
+    await ledger.recordAbandonedPrecontactSuccessor({ ...ownership,
+      sourceChildId: CHECKOUT_SOURCE, destinationChildId: CHECKOUT_DESTINATION });
+    assert.deepEqual((await ledger.readCheckoutOwnership(ownership)).abandonedPrecontactChildIds,
+      [CHECKOUT_DESTINATION]);
+  });
+});
+
+test('an abandoned successor is never recorded over a live reservation or another source', async () => {
+  await withCheckoutLedger(async (ledger, rootDir) => {
+    await writeSyntheticReleasedLock(rootDir, HASH_BIND, HASH_RELEASE);
+    const ownership = { parentTaskId: CHECKOUT_PARENT, creatorChildId: CHECKOUT_CREATOR,
+      worktreePath: CHECKOUT_PATH };
+    assert.equal(await ledger.recordAbandonedPrecontactSuccessor({ ...ownership,
+      sourceChildId: 'ct_other', destinationChildId: CHECKOUT_DESTINATION }), null);
+    await assert.rejects(() => ledger.recordAbandonedPrecontactSuccessor({ ...ownership,
+      sourceChildId: CHECKOUT_DESTINATION, destinationChildId: CHECKOUT_DESTINATION }),
+    /identity is invalid/u);
+    assert.equal((await ledger.readCheckoutOwnership(ownership)).abandonedPrecontactChildIds, undefined);
+
+    await ledger.reserveCheckoutHandoff(handoffRequest());
+    assert.equal(await ledger.recordAbandonedPrecontactSuccessor({ ...ownership,
+      sourceChildId: CHECKOUT_SOURCE, destinationChildId: CHECKOUT_DESTINATION }), null);
+    assert.equal((await ledger.readCheckoutOwnership(ownership)).abandonedPrecontactChildIds, undefined);
+  });
+});
+
+test('a reserved successor retired before contact rolls back and is recorded as abandoned', async () => {
+  await withCheckoutLedger(async (ledger, rootDir) => {
+    await writeSyntheticReleasedLock(rootDir, HASH_BIND, HASH_RELEASE);
+    const request = handoffRequest();
+    const reserved = await ledger.reserveCheckoutHandoff(request);
+    assert.equal(reserved.state, 'reserved');
+    assert.equal(reserved.handoffContactPossible, false, 'the reservation precedes any successor contact');
+    assert.equal(reserved.reservedForChildId, CHECKOUT_DESTINATION);
+
+    const restored = await ledger.releaseCheckoutHandoffReservation({
+      ...request, writerSessionAttempted: false, freshSuccessor: true });
+    assert.equal(restored.state, 'released');
+    assert.equal(restored.handoffContactPossible, undefined, 'the pre-contact marker is cleared');
+    assert.deepEqual(restored.abandonedPrecontactChildIds, [CHECKOUT_DESTINATION]);
+    assert.deepEqual((await readCheckout(ledger)).abandonedPrecontactChildIds, [CHECKOUT_DESTINATION]);
+  });
+});
+
+test('a reserved rollback records nothing once successor contact became possible', async () => {
+  await withCheckoutLedger(async (ledger, rootDir) => {
+    await writeSyntheticReleasedLock(rootDir, HASH_BIND, HASH_RELEASE);
+    const request = handoffRequest({ transferId: null, intentId: null });
+    const reserved = await ledger.reserveCheckoutHandoff(request);
+    const contacted = await ledger.markCheckoutHandoffContactPossible({
+      ...request, expectedEpoch: reserved.reservedEpoch });
+    assert.equal(contacted.handoffContactPossible, true);
+
+    const restored = await ledger.releaseCheckoutHandoffReservation({
+      ...request, writerSessionAttempted: false, freshSuccessor: true });
+    assert.equal(restored.state, 'released');
+    assert.equal(restored.abandonedPrecontactChildIds, undefined,
+      'a successor that could already contact the writer is never an abandoned pre-contact successor');
+    assert.equal((await readCheckout(ledger)).abandonedPrecontactChildIds, undefined);
+  });
+});
+
+test('a reserved rollback records nothing for a successor that is not fresh', async () => {
+  await withCheckoutLedger(async (ledger, rootDir) => {
+    await writeSyntheticReleasedLock(rootDir, HASH_BIND, HASH_RELEASE);
+    const request = handoffRequest();
+    await ledger.reserveCheckoutHandoff(request);
+
+    const restored = await ledger.releaseCheckoutHandoffReservation({
+      ...request, writerSessionAttempted: false });
+    assert.equal(restored.state, 'released');
+    assert.equal(restored.abandonedPrecontactChildIds, undefined,
+      'only a fresh replacement successor is recorded as abandoned before contact');
+    assert.equal((await readCheckout(ledger)).abandonedPrecontactChildIds, undefined);
+  });
+});
+
+test('a reserved rollback fences instead of recording when a writer session was attempted', async () => {
+  await withCheckoutLedger(async (ledger, rootDir) => {
+    await writeSyntheticReleasedLock(rootDir, HASH_BIND, HASH_RELEASE);
+    const request = handoffRequest();
+    await ledger.reserveCheckoutHandoff(request);
+
+    const fenced = await ledger.releaseCheckoutHandoffReservation({
+      ...request, writerSessionAttempted: true, freshSuccessor: true });
+    assert.equal(fenced.state, 'reconciliation-required');
+    assert.equal(fenced.abandonedPrecontactChildIds, undefined,
+      'an attempted writer session is reconciled, never retired as pre-contact');
+    assert.equal((await readCheckout(ledger)).abandonedPrecontactChildIds, undefined);
+  });
+});
+test('an absent checkout lock records nothing', async () => {
+  await withCheckoutLedger(async (ledger) => {
+    assert.equal(await ledger.recordAbandonedPrecontactSuccessor({ parentTaskId: CHECKOUT_PARENT,
+      creatorChildId: CHECKOUT_CREATOR, worktreePath: CHECKOUT_PATH,
+      sourceChildId: CHECKOUT_SOURCE, destinationChildId: CHECKOUT_DESTINATION }), null);
+  });
+});
+
 test('post-activation rollback restores the released-state digest, not the bind-time digest', async () => {
   await withCheckoutLedger(async (ledger, rootDir) => {
     await writeSyntheticReleasedLock(rootDir, HASH_BIND, HASH_RELEASE);

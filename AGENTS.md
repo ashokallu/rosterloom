@@ -35,6 +35,9 @@ Before a Rosterloom close, restart or install handover, follow the
 
 Before a maintainer build, complete the mandatory
 [ACP runtime refresh](.codex/skills/codex-desktop-custom-build/references/acp-harness-lifecycle.md#mandatory-pre-build-refresh).
+Run `node scripts/build-workflow.mjs check-acp-refresh` before changing
+installed runtimes. Stop on a blocked check. Include other chats and idle
+follow-up sessions when checking for use of an affected adapter or CLI.
 Update installed ACP adapters and CLIs through their supported channels,
 verify the executables Desktop resolves, and align the source version pins
 and install guide. A maintainer build request authorizes this refresh and

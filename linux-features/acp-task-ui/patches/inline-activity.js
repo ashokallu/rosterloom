@@ -30,15 +30,22 @@ function virtualizedTurnListSlots(source) {
     "),entries:(?<entries>" + id + "),[^}]{1,1200}\\}\\):\\(0,\\k<jsx>\\.jsx\\)\\(" + member +
     ",\\{collapseEmptyRows:" + id + ",entries:\\k<entries>,[^}]{1,1200}RowComponent:" + id +
     "\\}\\)\\},\\k<conversation>\\)\\]\\}\\)(?=,)", "g");
+  // Official 26.1218 selects an alternative row renderer ahead of the history
+  // wrapper, and passes a grouping prop before the conversation identity on
+  // both turn-list branches. Admit those two positions while keeping the two
+  // branches and the sibling slot they share as the identifying anchor.
+  const prop = "(?:" + id + ":[^,{}]{1,80},)*";
+  const outerBranch = "(?:" + id + "\\?\\(0,\\k<jsx>\\.jsx\\)\\(" + member +
+    ",\\{[^{}]{0,800}\\}(?:," + id + ")?\\):)?";
   const nativeTimeline = new RegExp(
     "\\(0,(?<jsx>" + id + ")\\.jsx\\)\\(" + member +
-    ",\\{status:" + id + ",waiting:[^,]{1,200},children:" +
+    ",\\{status:" + id + ",waiting:[^,]{1,200},children:" + outerBranch +
     "\\(0,\\k<jsx>\\.jsx\\)\\(" + member + ",\\{ref:" + id + ",entries:" + id +
     ",listRef:" + id + ",scrollController:" + id + ",usesNativeHistoryTimeline:" + id +
     ",children:" + id + "\\?\\(0,\\k<jsx>\\.jsx\\)\\(" + member +
-    ",\\{conversationId:(?<conversation>" + id + "),entries:(?<entries>" + id +
+    ",\\{" + prop + "conversationId:(?<conversation>" + id + "),entries:(?<entries>" + id +
     "),(?:retainedTurnKeys:" + id + ",)?initialScrollOffset:" + id + ",[^{}]{1,1200}\\}\\):\\(0,\\k<jsx>\\.jsx\\)\\(" + member +
-    ',\\{mode:"virtualized",rows:\\k<entries>,[^{}]{1,1200}\\}\\)\\},\\k<conversation>\\)\\}\\)(?=\\]\\}\\))',
+    ',\\{' + prop + 'mode:"virtualized",rows:\\k<entries>,[^{}]{1,1200}\\}\\)\\},\\k<conversation>\\)\\}\\)(?=\\]\\}\\))',
     "g");
   return [...source.matchAll(pattern), ...source.matchAll(nativeTimeline)];
 }

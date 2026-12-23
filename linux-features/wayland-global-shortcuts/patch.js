@@ -79,7 +79,9 @@ module.exports = {
   descriptors: [{
     id: "wayland-global-shortcuts-actions",
     phase: "main-bundle",
-    order: 146,
+    // After global-dictation's main-bundle descriptors (145 and 146) and
+    // before the next authored slot at 150, preserving the effective order.
+    order: 147,
     apply: applyWaylandGlobalShortcutsPatch,
   }],
 };

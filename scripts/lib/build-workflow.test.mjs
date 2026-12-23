@@ -376,8 +376,8 @@ test('structured CLI reuse binds every compiled input without borrowing staging 
     'linux-features/structured-user-decisions/build-source.sh',
     'linux-features/structured-user-decisions/rust-toolchain-version',
     'linux-features/structured-user-decisions/patch-digest.sh',
-    'linux-features/structured-user-decisions/codex-0.179.0.patch',
-    'linux-features/project-codex-skills-only/codex-0.179.0.patch',
+    'linux-features/structured-user-decisions/codex-0.180.0-alpha.5.1.patch',
+    'linux-features/project-codex-skills-only/codex-0.180.0-alpha.5.1.patch',
   ]);
   for (const input of inputs) {
     const f = helperFixture(t, enabled);

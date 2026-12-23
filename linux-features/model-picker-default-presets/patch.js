@@ -739,7 +739,7 @@ function modelSettingsOptimisticTarget(section) {
   const id = "[A-Za-z_$][\\w$]*";
   const call = `(?:\\(0,${id}\\.${id}\\)|${id}\\.${id})`;
   const selections = [...source.matchAll(new RegExp(
-    `(?<selection>${id})=\\{model:(?<model>${id}),reasoningEffort:(?<effort>${id}),persistAsDefault:(?<persist>${id})` +
+    `(?<selection>${id})=\\{pickerTurnId:[^,{}]{1,120},model:(?<model>${id}),reasoningEffort:(?<effort>${id}),persistAsDefault:(?<persist>${id})` +
       `(?<patched>,codexLinuxKeepOptimisticSelection:[^{}]{1,300}?/\\*${escapeRegExp(EXISTING_CHAT_OPTIMISTIC_MARKER)}\\*/)?` +
       `,onThreadModelApplied:`,
     "gu",
@@ -1125,7 +1125,10 @@ const descriptors = [
   {
     id: "model-picker-default-presets-queued-optimistic-selection",
     phase: "webview-asset",
-    order: 20_801,
+    // The existing-chat descriptor above writes the same composer chunk, so a
+    // shared order would let the engine pick the sequence from a file name.
+    // A fractional order keeps the queued writer right after its neighbour.
+    order: 20_801.5,
     ciPolicy: "optional",
     assetNeedles: ["speedChange?.resolve(", ",result:", ",target:", ",write:", "finally{", '"immediate"==='],
     enabled: (context = {}) => normalizePresets(context).length > 0,

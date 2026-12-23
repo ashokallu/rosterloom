@@ -15,9 +15,9 @@ const example = require("./desktop-model-providers.example.json");
 
 const source = 'export const __rspack_esm_id=1;export const __webpack_modules__={' +
   'A(e,t,n){var L={};class Client{constructor(host){this.hostId=host;this.transport={}}getHostId(){return this.hostId}' +
-  'async sendRequest(e,t,n,r){if(null==this.transport)throw Error("AppServerRequestClient is missing a message dispatcher");let i=n??L;return"config/read"===e&&null==r?this.sendConfigReadRequest(t,i):this.enqueueRequest(e,t,i)}' +
-  'async sendAppServerExtensionRequest(...[e,t,n]){if(null==this.transport)throw Error("AppServerRequestClient is missing a message dispatcher");if("turn/addUserMessage"!==e){let{request:r,...i}=t;return this.enqueueRequest(e,{...r,...i},n??L)}return this.enqueueRequest(e,t,n)}' +
-  'async sendConfigReadRequest(){return {config:{},origins:{}}}enqueueRequest(e,t){return {method:e,params:t}}}n.d(t,{Client:()=>Client})},' +
+  'async sendRequest(e,t,n,r){if(null==this.transport)throw Error("AppServerRequestClient is missing a message dispatcher");let i=n??L;return"config/read"===e&&null==r?this.sendConfigReadRequest(t,i):this.enqueueRequest(e,t,{...i,timeoutMs:3e4},void 0,null,r)}' +
+  'async sendAppServerExtensionRequest(...[e,t,n,r]){if(null==this.transport)throw Error("AppServerRequestClient is missing a message dispatcher");if("turn/addUserMessage"!==e){let{request:i,...a}=t;return this.enqueueRequest(e,{...i,...a},n??L,void 0,null,r)}return this.enqueueRequest(e,t,{...n,priority:"critical",source:"turn"},void 0,null,r)}' +
+  'async sendConfigReadRequest(){return {config:{},origins:{}}}enqueueRequest(e,t,...rest){return {method:e,params:t,rest}}}n.d(t,{Client:()=>Client})},' +
   'B(e,t,n){var iH=n("prefs");class Prewarm{constructor(host){this.params={hostId:host,prewarmedThreadManager:{getPrewarmedThreadPromise:()=>Promise.resolve({response:"upstream"}),prewarmCloudThread:()=>Promise.resolve("upstream")}}}getRequestedThreadHistoryMode(){return "default"}' +
   'async prewarmConversation(e,t,r){let s=async()=>({...e,personality:await r()}),i="local"===this.params.hostId&&"project"===e.workspaceKind?s:await s(),a=this.getRequestedThreadHistoryMode("default"),o=this.params.prewarmedThreadManager,l=o.getPrewarmedThreadPromise(e.cwd,a);if(null!=l)return(await l)?.response??null;return null}' +
   'prewarmCloudConversation(e,t,r){let s=this.getRequestedThreadHistoryMode("default");return this.params.prewarmedThreadManager.prewarmCloudThread(e.cwd,s,r,t)}}' +
@@ -32,6 +32,10 @@ test("rspack routing preserves local and remote request and preference behavior"
   assert.equal(descriptor.pattern.test("24191.7b05d5cf83.js"), true);
   assert.equal(descriptor.assetMatch(source), true);
   assert.equal(applyRoutingPatch(source.replace("readCodexHome(e)", "readOther(e)")), source.replace("readCodexHome(e)", "readOther(e)"));
+  const signatureDrift = source.replace("...[e,t,n,r]", "...[e,t,n]");
+  assert.equal(applyRoutingPatch(signatureDrift), signatureDrift);
+  const tailDrift = source.replace("this.enqueueRequest(e,{...i,...a},n??L,void 0,null,r)", "this.enqueueRequest(e,{...i,...a},n??L,void 0,null,r())");
+  assert.equal(applyRoutingPatch(tailDrift), tailDrift);
   const context = { window: {}, URL, TextDecoder, Uint8Array, atob, localStorage: { getItem: () => null, setItem() {} } };
   vm.runInNewContext(patched.replaceAll("export const", "const") + ';globalThis.modules=__webpack_modules__;', context);
   const calls = [], runtime = context.window.codexLinuxDesktopProviderRuntimeV1;
@@ -49,10 +53,14 @@ test("rspack routing preserves local and remote request and preference behavior"
   const client = new Client("local");
   assert.equal((await client.sendRequest("config/read", {}, {})).mergedFor, "local");
   assert.equal((await client.sendRequest("other", {}, {})).params.routed, true);
-  const start = await client.sendAppServerExtensionRequest("thread/start", { request: { model: "custom" }, daybreakProgramPropagationEnrolled: true });
+  const start = await client.sendAppServerExtensionRequest("thread/start", { request: { model: "custom" }, daybreakProgramPropagationEnrolled: true }, { priority: "interactive" }, "context");
   assert.equal(start.params.routed, true);
   assert.equal(start.params.model, "custom");
   assert.equal(start.params.daybreakProgramPropagationEnrolled, true);
+  assert.equal(start.rest[0].priority, "interactive");
+  assert.equal(start.rest[1], undefined);
+  assert.equal(start.rest[2], null);
+  assert.equal(start.rest[3], "context");
   assert.equal((await client.sendAppServerExtensionRequest("other", { value: 1 })).params.routed, undefined);
   let wrappedCalls = 0;
   const originalEnqueue = client.enqueueRequest.bind(client);
@@ -112,8 +120,13 @@ test("rspack routing preserves the flattened extension request contract", async 
     { model: "custom", extra: 1, routed: true });
   assert.deepEqual(JSON.parse(JSON.stringify((await client.sendAppServerExtensionRequest("thread/list", { request: { limit: 5 }, extra: 2 })).params)),
     { limit: 5, extra: 2 });
-  assert.deepEqual(JSON.parse(JSON.stringify((await client.sendAppServerExtensionRequest("turn/addUserMessage", { text: "hello" })).params)),
-    { text: "hello" });
+  const admitted = await client.sendAppServerExtensionRequest("turn/addUserMessage", { text: "hello" }, { priority: "interactive" }, "context");
+  assert.deepEqual(JSON.parse(JSON.stringify(admitted.params)), { text: "hello" });
+  assert.equal(admitted.rest[0].priority, "critical");
+  assert.equal(admitted.rest[0].source, "turn");
+  assert.equal(admitted.rest[1], undefined);
+  assert.equal(admitted.rest[2], null);
+  assert.equal(admitted.rest[3], "context");
 });
 
 test("rspack reasoning uses visible provider content for both projection and visibility", () => {

@@ -7,7 +7,10 @@ const hook = "globalThis.__codexLinuxAcpTurnPicker?.beginNewChatDraft?.(),";
 const assetNeedles = ["onFreshChatDraftCreated:", "startNewConversation:"];
 // Both global and project-scoped New chat use this native navigation helper.
 // Its guard also covers the case where the router declines the navigation.
-const navigation = /\.prepareNavigation\([\w$]+\.[\w$]+\("\/"\),[\w$]+\);\([\w$]+\|\|null!=[\w$]+\)&&\(\([\w$]+\?\.\(\),(?=[\w$]+\?\.codexAppMode!=null\)\?)/g;
+// 26.1218 prepares the route with the literal path instead of a route-builder
+// call, and applies the Codex app mode after an unrelated preferWorkMode
+// statement, so both positions admit the current and the previous form.
+const navigation = /\.prepareNavigation\((?:[\w$]+\.[\w$]+\("\/"\)|"\/"),[\w$]+\);\([\w$]+\|\|null!=[\w$]+\)&&\(\([\w$]+\?\.\(\),(?=[^;]{0,200}?[\w$]+\?\.codexAppMode!=null\)\?)/g;
 
 function navigationMatches(source) {
   return [...source.matchAll(navigation)].filter(({ index }) =>
@@ -16,7 +19,10 @@ function navigationMatches(source) {
 }
 
 function apply(source) {
-  if (source.includes(hook)) return source;
+  if (source.includes(hook)) {
+    recordStrategy(id, "already-applied");
+    return source;
+  }
   const matches = navigationMatches(source);
   if (matches.length !== 1) {
     console.warn("WARN: Could not uniquely locate the new conversation navigation - skipping ACP draft reset");

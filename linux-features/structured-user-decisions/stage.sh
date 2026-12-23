@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-expected_upstream_version="codex-cli 0.179.0"
+expected_upstream_version="codex-cli 0.180.0-alpha.5.1"
 
 check_upstream_cli_version() {
     local cli="$1"
@@ -38,7 +38,7 @@ target_binary="$INSTALL_DIR/resources/codex"
 state_dir="$INSTALL_DIR/.codex-linux/features/structured-user-decisions"
 backup_binary="$state_dir/codex.upstream"
 upstream_provenance="$state_dir/upstream-provenance.json"
-expected_candidate_version="codex-cli 0.179.0"
+expected_candidate_version="codex-cli 0.180.0-alpha.5.1"
 temporary="$INSTALL_DIR/resources/.codex.structured-user-decisions.tmp.$$"
 temporary_provenance="$state_dir/.source-provenance.json.tmp.$$"
 temporary_upstream_provenance="$state_dir/.upstream-provenance.json.tmp.$$"
@@ -149,8 +149,8 @@ const [file, sha256, patchSha256] = process.argv.slice(2);
 const provenance = JSON.parse(fs.readFileSync(file, "utf8"));
 const expected = {
   schemaVersion: 1,
-  tag: "rust-v0.179.0",
-  commit: "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+  tag: "rust-v0.180.0-alpha.5.1",
+  commit: "60f833706f78dd3b923817d27484e6c6b1d79684",
   patchSha256,
   sha256,
 };
@@ -184,7 +184,7 @@ mv -f "$temporary" "$target_binary"
     exit 1
 }
 
-printf '%s\n' '{"schemaVersion":1,"tag":"rust-v0.179.0","commit":"def35dcf1e9d26e96d542cbe87d9db15d088cb6b","patchSha256":"'"$patch_sha256"'","sha256":"'"$expected_sha256"'"}' >"$temporary_provenance"
+printf '%s\n' '{"schemaVersion":1,"tag":"rust-v0.180.0-alpha.5.1","commit":"60f833706f78dd3b923817d27484e6c6b1d79684","patchSha256":"'"$patch_sha256"'","sha256":"'"$expected_sha256"'"}' >"$temporary_provenance"
 chmod 0600 "$temporary_provenance"
 mv -f "$temporary_provenance" "$state_dir/source-provenance.json"
 trap - EXIT

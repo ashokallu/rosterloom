@@ -901,6 +901,20 @@ function rspackImport(module, ownerId) {
   return matches.length === 1 ? matches[0][1] : null;
 }
 
+// The advertised tool list spreads either the exported tool itself or, since
+// 26.1218, that tool's `definition` member. Exactly one of those anchors may
+// exist in a module that imports the terminal, so the list builder stays unique
+// and an unrelated reader of the same export cannot qualify.
+function rspackToolListAnchor(module, alias, schemaExport) {
+  const anchors = [`,${alias}.${schemaExport},...`, `,${alias}.${schemaExport}.definition,...`];
+  const counts = anchors.map(anchor => countOccurrences(module.body, anchor));
+  const present = anchors.filter((_anchor, index) => counts[index] > 0);
+  // Exactly one form may exist, and it may exist exactly once: a repeated
+  // anchor would be patched at its first occurrence only.
+  if (present.length !== 1) return null;
+  return counts[anchors.indexOf(present[0])] === 1 ? present[0] : null;
+}
+
 function rspackExport(body, local) {
   const matches = uniqueMatches(body,
     new RegExp(`(?:\\{|,)(${RSPACK_IDENT}):\\(\\)=>${escapeRegExp(local)}(?=[,}])`, "g"));
@@ -1096,12 +1110,12 @@ function applyMultiTerminalRspackAssets(extractedDir) {
   const execAlias = rspackImport(execution, terminal.id);
   const initialCandidates = modules.flatMap(module => {
     const alias = rspackImport(module, terminal.id);
-    return alias && module.body.includes(`,${alias}.${terminalExports.schemaExport},...`) ? [{ module, alias }] : [];
+    const listAnchor = alias && rspackToolListAnchor(module, alias, terminalExports.schemaExport);
+    return listAnchor ? [{ module, listAnchor }] : [];
   });
   if (!execAlias || initialCandidates.length !== 1) return fail("Rspack terminal imports unavailable");
-  const { module: initial, alias: initialAlias } = initialCandidates[0];
+  const { module: initial, listAnchor } = initialCandidates[0];
   const terminalRef = `${execAlias}.${terminalExports.nameExport}`;
-  const initialRef = `${initialAlias}.${terminalExports.schemaExport}`;
   const casePattern = new RegExp(
     `case (?<toolNameVar>${RSPACK_IDENT}\\.${RSPACK_IDENT}):\\{(?:var ${RSPACK_IDENT}(?:,${RSPACK_IDENT})*;)?` +
     `let (?<conversationVar>${RSPACK_IDENT})=(?<normalizeFn>${RSPACK_IDENT}\\.${RSPACK_IDENT})` +
@@ -1228,7 +1242,7 @@ function applyMultiTerminalRspackAssets(extractedDir) {
   if (countOccurrences(manager.body, "16e3") !== capacityCount || countOccurrences(manager.body, "32e3") !== 1 ||
       !/function [\w$]+\([\w$]+\)\{if\([\w$]+\.length<=16e3\)return [\w$]+;let [\w$]+=[\w$]+\.slice\(-16e3\);return [\w$]+\.length<=32e3\?/.test(manager.body))
     return fail("Rspack terminal snapshot capacity changed");
-  let initialBody = initial.body.replace(`,${initialRef},...`, `,${initialRef},...codexLinuxTerminalToolDefinitions(),...`);
+  let initialBody = initial.body.replace(listAnchor, () => `${listAnchor}codexLinuxTerminalToolDefinitions(),...`);
   initialBody = initialBody.replace(eager[0][0], `${eager[0][1]}=new Set([${eager[0][2]},...codexLinuxTerminalToolDefinitions().map(x=>x.name)])`);
   initialBody = initialBody.slice(0, -1) + ";" + appToolDefinitionsRuntimeSource() + "}";
   let executionBody = execution.body.replace(allow[0][0], `${allow[0][1]}=new Set([${allow[0][2]},...codexLinuxTerminalToolNames()])`);
@@ -1384,5 +1398,6 @@ module.exports = {
   descriptors,
   preserveWorkbenchTerminalAttachment,
   rspackReverseWriteProved,
+  rspackToolListAnchor,
   runtimeSource,
 };

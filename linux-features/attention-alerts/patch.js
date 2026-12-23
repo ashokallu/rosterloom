@@ -28,7 +28,8 @@ const AUTO_RESOLUTION_MARKER = "codexLinuxAttentionUserInputAutoResolveMs";
 const IDENTIFIER = "[A-Za-z_$][\\w$]*";
 const NOTIFICATION_SHOW_PREFIX =
   `showNotification\\((${IDENTIFIER}),(${IDENTIFIER}),(${IDENTIFIER}),(${IDENTIFIER})(?:,${IDENTIFIER}){0,2}\\)` +
-  `\\{(?:let (?:(?!;)[\\s\\S]){0,300};)?`;
+  `\\{(?:(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*');)?` +
+  `(?:let (?:(?!;)[\\s\\S]){0,300};)?`;
 
 const CURRENT_NOTIFICATION_SHOW_PATTERN = new RegExp(
   NOTIFICATION_SHOW_PREFIX + `if\\(!this\\.isSupported\\(\\)\\)`,

@@ -56,9 +56,15 @@ function patchComposerModule(module, selectors) {
   if (source.includes(requireAlias)) return null;
   // Upstream 26.1120 added a `ref` prop to the shared composer root, so the
   // root element's props are no longer exactly `className` followed by the
-  // composer markers. Admit the optional ref prop and keep the marker props
-  // themselves as the identifying anchor.
-  const roots = [...source.matchAll(/\(0,([A-Za-z_$][\w$]*)\.jsxs\)\("div",\{className:([A-Za-z_$][\w$]*),(?:ref:[A-Za-z_$][\w$]*,)?"data-codex-composer-root":"","data-composer-placement":([A-Za-z_$][\w$]*(?:\.kind)?),children:\[([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\]\}\)/g)];
+  // composer markers. 26.1218 adds a `data-model-picker-pending` attribute
+  // between the root marker and the placement. Admit the optional ref prop and
+  // any further `data-*` attributes around the markers, and keep the marker
+  // props themselves as the identifying anchor.
+  const dataProps = '(?:"[a-z0-9-]+":[^,{}]{1,60},)*';
+  const roots = [...source.matchAll(new RegExp(
+    '\\(0,([A-Za-z_$][\\w$]*)\\.jsxs\\)\\("div",\\{className:([A-Za-z_$][\\w$]*),(?:ref:[A-Za-z_$][\\w$]*,)?' +
+    dataProps + '"data-codex-composer-root":"",' + dataProps +
+    '"data-composer-placement":([A-Za-z_$][\\w$]*(?:\\.kind)?),children:\\[([A-Za-z_$][\\w$]*),([A-Za-z_$][\\w$]*),([A-Za-z_$][\\w$]*)\\]\\}\\)', "g"))];
   if (!requireName || roots.length !== 1) return null;
   const root = roots[0], start = source.lastIndexOf("function ", root.index);
   if (start < 0 || root.index - start > 25000) return null;

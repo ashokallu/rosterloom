@@ -43,7 +43,17 @@ test("a route with no expiry to report has no deadline row at all", async () => 
   assert.equal(await readRouteCredentialExpiry("agy", { home: "/nonexistent", now: NOW }), null);
   assert.equal(await readRouteCredentialExpiry("not-a-route", { home: "/nonexistent", now: NOW }), null);
   assert.deepEqual(Object.keys(CREDENTIAL_EXPIRY_ROUTES).sort(),
-    ["claude-code", "codex-acp", "cursor", "grok-build", "mcode", "opencode", "pi"]);
+    ["claude-code", "codex-acp", "grok-build", "mcode", "opencode", "pi"]);
+});
+
+test("a retired route reports no deadline while its old credential file remains", async (t) => {
+  // The Cursor adapter was retired with its route table entry. A leftover
+  // credential file must not resurrect a deadline row or its token.
+  const home = await credentialHome(t, { ".config/cursor/auth.json": { accessToken: "must-not-be-read",
+    expiresAt: NOW + 30 * 60_000 } });
+  assert.equal(await readRouteCredentialExpiry("cursor", { home, now: NOW }), null);
+  assert.equal("cursor" in CREDENTIAL_EXPIRY_ROUTES, false);
+  assert.equal(Object.values(CREDENTIAL_EXPIRY_ROUTES).some((route) => route.file.includes("cursor")), false);
 });
 
 test('MiniMax deadline comes from auth-state metadata without loading credential secrets', async (t) => {
@@ -160,10 +170,12 @@ test("an absent, unreadable or expiry-free credential reports a reason, never a 
   assert.equal((await readRouteCredentialExpiry("codex-acp", { home: malformed, now: NOW })).reason,
     "expiry unavailable");
 
-  const silent = await credentialHome(t, { ".config/cursor/auth.json": { accessToken: "must-not-be-read" } });
-  const quiet = await readRouteCredentialExpiry("cursor", { home: silent, now: NOW });
+  const silent = await credentialHome(t, { ".codex/auth.json": { accessToken: "must-not-be-read" } });
+  const quiet = await readRouteCredentialExpiry("codex-acp", { home: silent, now: NOW });
   assert.equal(quiet.expiresAt, null);
+  assert.equal(quiet.entries.length, 0);
   assert.equal(quiet.reason, "no expiry recorded");
+  assert.equal(JSON.stringify(quiet).includes("must-not-be-read"), false);
 
   const directory = await credentialHome(t, { ".grok/auth.json/inner": "not a file" });
   assert.equal((await readRouteCredentialExpiry("grok-build", { home: directory, now: NOW })).reason,

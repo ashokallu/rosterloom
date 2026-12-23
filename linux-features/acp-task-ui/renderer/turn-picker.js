@@ -2028,6 +2028,35 @@ function acpTurnPickerFactory() {
     });
     return problems;
   }
+  function roleSelectionErrorMessage(problems) {
+    return "ACP role selection cannot be sent: " + problems.map(function (item) { return item.message; }).join(" ");
+  }
+  function reconcileRoleSelectionNote(state) {
+    var owned = state.roleSelectionNote;
+    if (!owned) return;
+    if (state.noteTone !== "error" || state.note !== owned) {
+      state.roleSelectionNote = null;
+      return;
+    }
+    // Defer while an uninvalidated council load or startup hold is settling.
+    // Selection handlers call render() before signal() sets councilLoadInvalidated.
+    var loadInvalidated = state.councilLoadInvalidated ||
+      ((state.loadingCouncil || state.councilStartupPending) &&
+        state.councilLoadDraft !== undefined && state.councilLoadDraft !== councilDraftSignature(state));
+    if ((state.councilStartupPending || state.loadingCouncil) && !loadInvalidated) return;
+    var problems = activeRoleSelectionProblems(state);
+    if (!problems.length) {
+      state.note = "";
+      state.noteTone = "neutral";
+      state.roleSelectionNote = null;
+      return;
+    }
+    var next = roleSelectionErrorMessage(problems);
+    if (next !== owned) {
+      state.note = next;
+      state.roleSelectionNote = next;
+    }
+  }
   function mainOwnsRole(state, role) {
     return !!(state.councilPreferences && (state.councilPreferences.mainRoles || []).includes(role));
   }
@@ -2797,6 +2826,7 @@ function acpTurnPickerFactory() {
     if (state.roleGrouping) state.roleGrouping.clear();
     state.note = note;
     state.noteTone = "neutral";
+    state.roleSelectionNote = null;
     render(key);
     signal();
   }
@@ -7756,7 +7786,7 @@ function acpTurnPickerFactory() {
     "projectRoleSeats", "roleParallelCounts", "projectCouncilSignature", "projectWriteDefaults",
     "projectWriteRoot", "projectWriteOverrides", "nativeWrites", "writerTargets", "writePreferences", "toolNetworkDisabled", "deepSeekTeamworkChoices",
     "trustedHostChoices", "pendingCustomRoleSettings", "councilSelectionScope", "taskCouncilPreferences",
-    "presetSettingsError", "presetRevalidation", "note", "noteTone", "armedAt"];
+    "presetSettingsError", "presetRevalidation", "roleSelectionNote", "note", "noteTone", "armedAt"];
   function holdStartupSelection(state, previous) {
     if (state.startupRestore) return;
     var hasDraft = state.selected.size > 0 || hasMainRoles(state) || !!state.turnPolicy;
@@ -7774,7 +7804,7 @@ function acpTurnPickerFactory() {
       state.deepSeekTeamworkChoices = new Set();
       state.trustedHostChoices = new Map(); state.trustedHostEpoch += 1;
       state.pendingCustomRoleSettings = false; state.councilSelectionScope = "task"; state.taskCouncilPreferences = null;
-      state.presetSettingsError = null; state.presetRevalidation = null; state.armedAt = 0;
+      state.presetSettingsError = null; state.presetRevalidation = null; state.roleSelectionNote = null; state.armedAt = 0;
     }
     state.startupRestore = { saved: saved, previous: hasDraft ? null : previous,
       projectRoot: state.projectRoot, blockHomeAdoption: state.blockHomeAdoption };
@@ -9983,6 +10013,7 @@ function acpTurnPickerFactory() {
     restoreWritePreferences(state, catalog(state).rows);
     restoreProjectWrites(state, catalog(state).rows);
     resolveTrustedHostRoutes(state);
+    reconcileRoleSelectionNote(state);
     for (var node of onlyNode ? [onlyNode] : state.nodes) {
     if (!node || !node.isConnected) { state.nodes.delete(node); if (state.openByNode) state.openByNode.delete(node); continue; }
     activeRenderPickerToken = pickerScopeToken(node);
@@ -11134,8 +11165,12 @@ function acpTurnPickerFactory() {
     var disablingCurrentApproval = state.autoApproval.disabling != null && state.autoApproval.disabling === state.autoApproval.epoch;
     var initialApprovalReadUnavailable = state.autoApproval.readUnconfirmed && state.autoApproval.revision == null && !state.autoApproval.touched;
     if (state.autoApproval.revocationUnconfirmed && !disablingCurrentApproval && !initialApprovalReadUnavailable) addConcern(uncertainRevocation, "error");
+    var isLiveRoleSelectionNote = !state.councilStartupPending && !state.loadingCouncil &&
+      !!state.roleSelectionNote && state.note === state.roleSelectionNote;
     if (state.noteTone === "error" && !(state.autoApproval.revocationUnconfirmed &&
-        (state.note || "").startsWith("Could not confirm automatic approval is off"))) addConcern(state.note || "Council action failed", "error");
+        (state.note || "").startsWith("Could not confirm automatic approval is off")) &&
+        !isLiveRoleSelectionNote)
+      addConcern(state.note || "Council action failed", "error");
     if (state.councilLoadWarnings && state.councilLoadWarnings.length)
       addConcern("Project load skipped " + state.councilLoadWarnings.length + " choice(s)", "warning");
     if (!concerns.length && state.selected.size && !councilReady && !checkingInventory && !state.loadingCouncil)
@@ -14958,6 +14993,8 @@ function acpTurnPickerFactory() {
         render(key);
         if (state.pendingFirstSendTarget) {
           state.pendingFirstSendTarget.note = state.note; state.pendingFirstSendTarget.noteTone = state.noteTone;
+          state.pendingFirstSendTarget.roleSelectionNote =
+            state.roleSelectionNote && state.note === state.roleSelectionNote ? state.roleSelectionNote : null;
           render(state.pendingFirstSendTask);
         }
       }
@@ -15032,8 +15069,11 @@ function acpTurnPickerFactory() {
       var chosen = turnAgentKinds(state, agentStatesForSend);
       var roleProblems = activeRoleSelectionProblems(state);
       if (roleProblems.length) {
-        state.note = "ACP role selection cannot be sent: " + roleProblems.map(function (item) { return item.message; }).join(" ");
-        state.noteTone = "error"; render(key); signal();
+        state.note = roleSelectionErrorMessage(roleProblems);
+        state.noteTone = "error";
+        state.noteDiagnostic = null;
+        state.roleSelectionNote = state.note;
+        render(key); signal();
         throw new Error(state.note);
       }
       var approvalNeededForSend = chosen.length > 0 || hasMainRoles(state);
@@ -16281,7 +16321,7 @@ function acpTurnPickerFactory() {
       !state.autoApproval.revocationUnconfirmed;
     carryCouncilTurnSettings(carried, state, carryNewApproval, confirmedSend);
     if (!confirmedSend) withholdCarriedTrustedAccess(state, withheldTrusted);
-    state.note = carried.note;
+    state.note = carried.roleSelectionNote && carried.note === carried.roleSelectionNote ? "" : carried.note;
     if (!carried.inFlight && carried.autoApproval.enabled && !state.autoApproval.enabled) {
       state.autoApproval.recheckNotice = true;
     }

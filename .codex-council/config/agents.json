@@ -5,7 +5,7 @@
     "claude-code": "enabled",
     "codex-acp": "enabled",
     "deepseek": "enabled",
-    "grok-build": "disabled",
+    "grok-build": "enabled",
     "mcode": "enabled",
     "mimo": "disabled",
     "muse": "disabled",

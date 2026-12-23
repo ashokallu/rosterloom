@@ -24,7 +24,7 @@ import { lstat, mkdir, mkdtemp, open, readdir, realpath, readFile, readlink, ren
 import path from "node:path";
 import { createCatalogLease, isCatalogSelectionRefused, isBeforeTransportRefusal, isDrainedResumeRefusal,
   isConfinedAttemptDrained, isCodexSessionInUse, codexResumeScope, claudeLimitedUntil } from './host-catalog-lease.mjs';
-import { contextWindow, hasDurableResume } from "./child-task-store.mjs";
+import { contextWindow, hasDurableResume, isStorableBranch } from "./child-task-store.mjs";
 import { createHostDiagnostics, DIAGNOSTIC_OPERATIONS } from './host-diagnostics.mjs';
 import { createLocalHostDiagnosticsBroker } from './host-diagnostics-broker.mjs';
 import { bindTrustedHostCheckoutReservation, createTrustedHostRoutes, createTrustedHostSelection,
@@ -245,8 +245,10 @@ async function assertNativeCheckoutForSend(request, { boundChild = null } = {}) 
   if (!isSandboxedReadOnlyModes({ actualTargetMode, actualAccessMode,
     candidateTargetMode: request.agentConfig?.targetMode ?? actualTargetMode })) return;
   if (origin.checkout === null || origin.checkout?.checkoutRoot == null) return;
-  if (typeof request.projectRoot === "string" && request.projectRoot.length > 0
-      && origin.checkout.checkoutRoot !== request.projectRoot) {
+  // Admission may have replaced projectRoot with a granted folder, which is
+  // verified on its own route. The source checkout belongs to the grant's project.
+  const grantRoot = request.grantProjectRoot ?? request.projectRoot;
+  if (typeof grantRoot === "string" && grantRoot.length > 0 && origin.checkout.checkoutRoot !== grantRoot) {
     throw Object.assign(new Error("native source checkout root does not match the granted project"),
       { code: "read_only_branch_root_mismatch" });
   }
@@ -318,15 +320,45 @@ export function assertHostCurrentCheckoutVerifier({ verifyCurrentCheckout, child
 // when every other granted field (model, effort, target, workspace, access and
 // policy flags) still matches exactly. The runtime and catalog revisions are
 // the compatibility observations a resume may replace, never policy fields.
-function sameConfigValuesExceptRuntimeRevision(left, right) {
+function sameConfigValuesExcept(left, right, {
+  allowOptionalEffort = false, allowRuntimeRevision = false, allowCatalogRevision = false,
+} = {}) {
   if (left === null || right === null || typeof left !== "object" || typeof right !== "object" ||
       Array.isArray(left) || Array.isArray(right)) return false;
   const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
   for (const key of keys) {
-    if (key === "runtimeRevision" || key === "catalogRevision") continue;
+    if (allowRuntimeRevision && key === "runtimeRevision") continue;
+    if (allowCatalogRevision && key === "catalogRevision") continue;
+    if (key === "effortId" && allowOptionalEffort &&
+        effortCoveredByConfig(left, right.effortId, { allowOptionalEffort: true })) continue;
     if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) return false;
   }
   return true;
+}
+
+function sameConfigValuesExceptRuntimeRevision(left, right, { allowOptionalEffort = false } = {}) {
+  return sameConfigValuesExcept(left, right,
+    { allowOptionalEffort, allowRuntimeRevision: true, allowCatalogRevision: true });
+}
+
+function effortCoveredByConfig(config, effortId, { allowOptionalEffort = false } = {}) {
+  if (!config || typeof effortId !== "string" || effortId.length === 0) return false;
+  if (config.effortId === effortId) return true;
+  if (!allowOptionalEffort) return false;
+  return validAllowedReasoningEfforts(config.allowedReasoningEfforts) &&
+    effectiveReasoningEfforts(config).includes(effortId);
+}
+
+function isOptionalEffortContinuation(request) {
+  return request != null && request.reopenChildId == null &&
+    (request.childId != null || request.resumeChildId != null);
+}
+
+function grantConfigMatchesRequestConfig(selected, requestConfig, { allowOptionalEffort = false } = {}) {
+  if (!selected || !requestConfig) return false;
+  if (selected.effortId === requestConfig.effortId)
+    return JSON.stringify(selected) === JSON.stringify(requestConfig);
+  return allowOptionalEffort && sameConfigValuesExcept(selected, requestConfig, { allowOptionalEffort: true });
 }
 
 const ACTORS = Object.freeze(["user", "codex", "agent"]);
@@ -730,16 +762,32 @@ function choiceIdentityKey(config) {
   return JSON.stringify([config.kind, config.modelId, config.effortId,
     config.accessMode ?? SANDBOXED_ACCESS, config.targetMode ?? "read-only"]);
 }
-function grantedChoices(configs, kind, modelId, effortId) {
-  return [...(configs?.values?.() ?? [])].filter((config) =>
-    config.kind === kind && config.modelId === modelId && config.effortId === effortId);
+function grantedChoices(configs, kind, modelId, effortId, { allowOptionalEffort = false } = {}) {
+  const all = [...(configs?.values?.() ?? [])].filter((config) =>
+    config.kind === kind && config.modelId === modelId);
+  const exact = all.filter((config) => config.effortId === effortId);
+  if (exact.length > 0 || !allowOptionalEffort) return exact;
+  return all.filter((config) => effortCoveredByConfig(config, effortId, { allowOptionalEffort: true }));
+}
+// Filter target and access before preferring exact effort matches so a
+// different-target or different-access exact entry never hides a covering
+// optional-effort choice for this exact saved child.
+function grantedChoicesMatching(configs, kind, modelId, effortId,
+    { targetMode = null, accessMode = null, allowOptionalEffort = false } = {}) {
+  const matches = [...(configs?.values?.() ?? [])].filter((config) =>
+    config.kind === kind && config.modelId === modelId &&
+    effortCoveredByConfig(config, effortId, { allowOptionalEffort }) &&
+    (targetMode === null || (config.targetMode ?? "read-only") === targetMode) &&
+    (accessMode === null || config.accessMode === undefined || config.accessMode === accessMode));
+  const exact = matches.filter((config) => config.effortId === effortId);
+  return exact.length > 0 ? exact : matches;
 }
 // Selectors only narrow a repeated tuple. The caller still checks a lone
 // choice's target and access exactly as it did before.
-function grantedChoice(configs, kind, modelId, effortId, { targetMode = null, accessMode = null } = {}) {
-  const matches = grantedChoices(configs, kind, modelId, effortId).filter((config) =>
-    (targetMode === null || (config.targetMode ?? "read-only") === targetMode) &&
-    (accessMode === null || config.accessMode === undefined || config.accessMode === accessMode));
+function grantedChoice(configs, kind, modelId, effortId,
+    { targetMode = null, accessMode = null, allowOptionalEffort = false } = {}) {
+  const matches = grantedChoicesMatching(configs, kind, modelId, effortId,
+    { targetMode, accessMode, allowOptionalEffort });
   return matches.length === 1 ? matches[0] : undefined;
 }
 // An existing child continues only on the access and target it was bound to.
@@ -759,18 +807,23 @@ function configAccessMode(grant, config) {
     ? TRUSTED_ACCESS : SANDBOXED_ACCESS;
 }
 // Use the same model, effort, and target filter for orchestrator Send and preflight.
-function exactTupleMatches(configs, { agentKind, modelId, effortId, targetMode }) {
+function exactTupleMatches(configs, { agentKind, modelId, effortId, targetMode, allowOptionalEffort = false }) {
   return [...configs.values()].filter((config) =>
     config.kind === agentKind &&
-    (modelId === null || (config.modelId === modelId && config.effortId === effortId)) &&
+    (modelId === null || (config.modelId === modelId &&
+      effortCoveredByConfig(config, effortId, { allowOptionalEffort }))) &&
     (targetMode === null || (config.targetMode ?? "read-only") === targetMode));
 }
-function exactAccessChoices(grant, tupleMatches, { accessMode, linkedChild }) {
-  return accessMode !== null
+function exactAccessChoices(grant, tupleMatches,
+    { accessMode, linkedChild, effortId = linkedChild?.effortId ?? null, allowOptionalEffort = false }) {
+  const filtered = accessMode !== null
     ? tupleMatches.filter((config) => configAccessMode(grant, config) === accessMode)
-    : (tupleMatches.length > 1 && linkedChild !== null
+    : ((tupleMatches.length > 1 || allowOptionalEffort) && linkedChild !== null
       ? tupleMatches.filter((config) => configAccessMode(grant, config) === childChoice(linkedChild).accessMode)
       : tupleMatches);
+  if (!allowOptionalEffort || effortId === null) return filtered;
+  const exact = filtered.filter((config) => config.effortId === effortId);
+  return exact.length > 0 ? exact : filtered;
 }
 
 function validTaskCouncilConfig(value) {
@@ -1411,6 +1464,9 @@ export function resumeCheckoutBindingMatches(recorded, observed) {
     recorded.gitEntrySha256 === null && observed.gitEntrySha256 === null;
 }
 
+// Reserved for intents the host generates itself; admission refuses it from callers.
+const OWNER_RECOVERY_INTENT_PREFIX = "owner_recovery_";
+
 export function resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope }) {
   if (!operation || !intent || !readVersionedRecord('dispatch-operation', operation).executable ||
       operation.parentTaskId !== parentTaskId || operation.childId !== childId ||
@@ -1533,7 +1589,7 @@ function scopeOperationReference(operation) {
 }
 
 export async function recoverDispatchScopePublication({ rootDir, store, transferLedger, parentTaskId, intent,
-  withLocalDispatchHold = intent => intent }) {
+  withLocalDispatchHold = intent => intent, onCustodyHoldReleased }) {
   const observed = withLocalDispatchHold(intent);
   if (!observed?.scopePublicationPending || observed.fenceHold) return observed;
   const scopeOperation = scopeOperationReference(observed);
@@ -1556,7 +1612,7 @@ export async function recoverDispatchScopePublication({ rootDir, store, transfer
     // intent and journal again while holding the fence's own root lock.
     const proof = await store.readScopePublicationEvidence?.({ childId: observed.childId, parentTaskId,
       scopeOperation, mode, delivery: observed.delivery, inputsDigest: observed.inputsDigest,
-      scopeDigest, legacyBinding });
+      scopeDigest, legacyBinding, allowCustodyHold: true });
     if (proof?.held) return { ...observed, fenceHold: true, receipt: null };
     if (!proof) return withLocalDispatchHold(observed);
     return await withJournalLock(rootDir, async () => {
@@ -1564,7 +1620,7 @@ export async function recoverDispatchScopePublication({ rootDir, store, transfer
       if (!scopeOperationMatches(current, scopeOperation) || current.childId !== observed.childId)
         return observed;
       if (!current.scopePublicationPending || current.fenceHold) return current;
-      const { head, checkoutCustody, ...evidence } = proof;
+      const { head, checkoutCustody, custodyHold, ...evidence } = proof;
       if (current.delivery !== observed.delivery || current.inputsDigest !== observed.inputsDigest ||
           JSON.stringify(current.targetReceipt) !== JSON.stringify(observed.targetReceipt) ||
           JSON.stringify(current.baseline) !== JSON.stringify(observed.baseline) ||
@@ -1592,7 +1648,23 @@ export async function recoverDispatchScopePublication({ rootDir, store, transfer
           scopeOperation,
           targetBindingSeq: proof.targetBindingEvidence.seq,
         });
+        // Lift only this operation's own custody hold, and only once the
+        // ledger shows the same writer generation holding the new scope.
+        if (custodyHold) {
+          await store.releaseScopeCustodyRebindHold({ childId: current.childId, parentTaskId,
+            expectedHistoryHead: head, scopeOperation,
+            ownerEpoch: custodyHold.ownerEpoch, scopeDigest: custodyHold.scopeDigest,
+            verifyCustodyRebound: async () => {
+              const lock = await transferLedger.readCheckoutOwnership({ parentTaskId,
+                creatorChildId: checkoutCustody.creatorChildId, worktreePath: checkoutCustody.worktreePath });
+              return lock?.activeChildId === current.childId && lock.ownerEpoch === custodyHold.ownerEpoch &&
+                lock.scopeDigest === custodyHold.scopeDigest;
+            } });
+          await onCustodyHoldReleased?.(current.childId);
+        }
       }
+      // A custody hold exists only for an isolated checkout.
+      else if (custodyHold) return withLocalDispatchHold(current);
       const { intentId, ...reference } = scopeOperation;
       return withLocalDispatchHold(await transferLedger.updateSendIntent(parentTaskId, intentId, {
         scopePublication: { ...reference, ...evidence },
@@ -2990,7 +3062,8 @@ export function createAcpChildTaskHost(options = {}) {
   }
   const observationWrites = new Set(["create", "appendMessage", "setBinding", "setStatus",
     "setProgress", "recordActivity", "appendEvidence", "setWorktreeState", "fenceInProcessReconciliation",
-    "settleTrustedHostScope", "settleVerifiedDrainedFailure", "recordSessionCleanup"]);
+    "settleTrustedHostScope", "settleVerifiedDrainedFailure", "recordSessionCleanup", "cancelUninvokedResume",
+    "releaseScopeCustodyRebindHold"]);
   function notifyObservation(childId) {
     if (typeof childId !== "string") return;
     const waiter = observationWaiters.get(childId);
@@ -5038,7 +5111,8 @@ export function createAcpChildTaskHost(options = {}) {
     if (!grant || grant.revoked === true || !currentCouncilPolicy(grant)) return false;
     if (pendingIntentByThread.has(threadId)) return false;
     if (!grant.agentKinds.has(child.agentKind)) return false;
-    const selected = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child));
+    const selected = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+      { ...childChoice(child), allowOptionalEffort: true });
     if (!selected) return false;
     if ((grant.projectRoot ?? null) !== (child.projectRoot ?? null) &&
         child.targetMode !== "read-only") return false;
@@ -5070,7 +5144,8 @@ export function createAcpChildTaskHost(options = {}) {
         const activeKey2 = activeTurnByThread.get(params.conversationId);
         const currentGrant = activeKey2 == null ? null : turnGrants.get(activeKey2);
         const config = grantedChoice(currentGrant?.agentConfigs, item.request.agentKind,
-          item.request.agentConfig?.modelId, item.request.agentConfig?.effortId, requestChoice(item.request)) ?? null;
+          item.request.agentConfig?.modelId, item.request.agentConfig?.effortId,
+          { ...requestChoice(item.request), allowOptionalEffort: isOptionalEffortContinuation(item.request) }) ?? null;
         if (config === null) {
           return fail("the current selection no longer authors this queued follow-up; it was not changed",
             { childId: child.childId, code: "follow_up_authority_revoked" });
@@ -5130,7 +5205,8 @@ export function createAcpChildTaskHost(options = {}) {
     const grant = activeKey == null ? null : turnGrants.get(activeKey);
     if (grant == null || grant.revoked === true || grant.superseded === true) return null;
     const config = grantedChoice(grant.agentConfigs, tuple.agentKind, tuple.modelId, tuple.effortId,
-      { targetMode: tuple.targetMode ?? null, accessMode: trusted ? TRUSTED_ACCESS : SANDBOXED_ACCESS }) ?? null;
+      { targetMode: tuple.targetMode ?? null, accessMode: trusted ? TRUSTED_ACCESS : SANDBOXED_ACCESS,
+        allowOptionalEffort: true }) ?? null;
     const childTrusted = child.accessMode === "trusted-full-host";
     if (config === null) {
       if (trusted || childTrusted) {
@@ -6125,10 +6201,12 @@ export function createAcpChildTaskHost(options = {}) {
       (request.writeScope == null ? authorization.writeScope : JSON.stringify(request.writeScope)) ===
         JSON.stringify(live.authorizedWriteScope ?? null);
     if (!stillCurrent()) return false;
+    const allowOptionalEffort = isOptionalEffortContinuation(request);
     const selected = fork?.kind === "prompt-fork" ? fork.config :
       grantedChoice(currentGrant.agentConfigs, request.agentKind, request.agentConfig?.modelId,
-        request.agentConfig?.effortId, requestChoice(request));
-    if (!selected || JSON.stringify(selected) !== JSON.stringify(request.agentConfig)) return false;
+        request.agentConfig?.effortId, { ...requestChoice(request), allowOptionalEffort });
+    if (!selected || !grantConfigMatchesRequestConfig(selected, request.agentConfig,
+        { allowOptionalEffort: fork?.kind !== "prompt-fork" && allowOptionalEffort })) return false;
     let child;
     try { child = (await store.read({ childId: item.childId })).child; } catch { return false; }
     if (!stillCurrent() || !child || child.parentTaskId !== request.parentTaskId ||
@@ -7291,7 +7369,8 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     const activeGrantConfig = turnGrant
-      ? grantedChoice(turnGrant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child))
+      ? grantedChoice(turnGrant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+          { ...childChoice(child), allowOptionalEffort: true })
       : null;
     if (activeGrantConfig?.accessMode !== undefined) agentConfig.accessMode = activeGrantConfig.accessMode;
     const grantImplicit = child.targetMode === 'current-branch' &&
@@ -7308,7 +7387,8 @@ export function createAcpChildTaskHost(options = {}) {
       compactEvidencePercent: triggerPercent, compactSource: 'auto-compact',
       directBranchConfirmed: grantImplicit === true,
       derivedGrantKey: turnGrantKey ?? "",
-      derivedGrantDigest: derivedTupleDigest(turnGrant, child.agentKind, child.modelId, child.effortId),
+      derivedGrantDigest: derivedTupleDigest(turnGrant, child.agentKind, child.modelId, child.effortId,
+        { allowOptionalEffort: true }),
     });
     if (receipt2?.ok === true) return { scheduled: true, receipt: receipt2, occupancy, decision };
     return { scheduled: false, reason: 'enqueue-failed', receipt: receipt2, occupancy, decision };
@@ -7369,7 +7449,8 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     const activeGrantConfig = turnGrant
-      ? grantedChoice(turnGrant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child))
+      ? grantedChoice(turnGrant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+          { ...childChoice(child), allowOptionalEffort: true })
       : null;
     if (activeGrantConfig?.accessMode !== undefined) agentConfig.accessMode = activeGrantConfig.accessMode;
     const grantImplicit = child.targetMode === 'current-branch' &&
@@ -7382,7 +7463,8 @@ export function createAcpChildTaskHost(options = {}) {
       compactEvidencePercent: occupancy.percent, compactSource: 'resume-compact',
       directBranchConfirmed: grantImplicit === true,
       derivedGrantKey: turnGrantKey ?? "",
-      derivedGrantDigest: derivedTupleDigest(turnGrant, child.agentKind, child.modelId, child.effortId),
+      derivedGrantDigest: derivedTupleDigest(turnGrant, child.agentKind, child.modelId, child.effortId,
+        { allowOptionalEffort: true }),
     });
     if (receipt2?.ok === true) return { scheduled: true, receipt: receipt2, occupancy, decision };
     return { scheduled: false, reason: 'enqueue-failed', receipt: receipt2, occupancy, decision };
@@ -10918,7 +11000,8 @@ export function createAcpChildTaskHost(options = {}) {
     const readinessChoice = grant && agentKind && modelId && effortId
       ? grantedChoice(grant.agentConfigs, agentKind, modelId, effortId, { targetMode,
         accessMode: accessMode === TRUSTED_ACCESS ? TRUSTED_ACCESS
-          : (accessMode === 'ordinary' || accessMode === SANDBOXED_ACCESS) ? SANDBOXED_ACCESS : null })
+          : (accessMode === 'ordinary' || accessMode === SANDBOXED_ACCESS) ? SANDBOXED_ACCESS : null,
+        allowOptionalEffort: activeTarget !== null })
       : undefined;
     const exactTrustedSelection = grant && agentKind && modelId && effortId
       ? trustedHostForConfig(grant, readinessChoice ?? { kind: agentKind, modelId, effortId }) : null;
@@ -11540,9 +11623,10 @@ export function createAcpChildTaskHost(options = {}) {
         (request.actor === 'codex' && activeKey !== `${request.parentTaskId}\u0000${request.originTurnId}`) ||
         (grant.projectRoot ?? null) !== (grantProjectRoot ?? null) ||
         !grant.agentKinds.has(request.agentKind)) return null;
+    const allowOptionalEffort = isOptionalEffortContinuation(request);
     const config = grantedChoice(grant.agentConfigs, request.agentKind, request.agentConfig?.modelId,
-      request.agentConfig?.effortId, requestChoice(request));
-    if (!config || JSON.stringify(config) !== JSON.stringify(request.agentConfig)) return null;
+      request.agentConfig?.effortId, { ...requestChoice(request), allowOptionalEffort });
+    if (!config || !grantConfigMatchesRequestConfig(config, request.agentConfig, { allowOptionalEffort })) return null;
     const selection = trustedHostForConfig(grant, config);
     if (!selection) return null;
     try {
@@ -11598,7 +11682,8 @@ export function createAcpChildTaskHost(options = {}) {
       return ownerResume.selection;
     }
     const config = grantedChoice(grant?.agentConfigs, request.agentKind, request.agentConfig?.modelId,
-      request.agentConfig?.effortId, { ...requestChoice(request), accessMode: TRUSTED_ACCESS });
+      request.agentConfig?.effortId, { ...requestChoice(request), accessMode: TRUSTED_ACCESS,
+        allowOptionalEffort: isOptionalEffortContinuation(request) });
     // The launch request is captured for the life of the transport. After a
     // prompt-free owner resume it carries the panel's omitted grant root
     // (null), so a later follow-up under the current turn grant must be
@@ -11702,9 +11787,13 @@ export function createAcpChildTaskHost(options = {}) {
         code: 'trusted_host_target_unavailable', delivery: 'not-dispatched',
       });
     }
+    const activeKeyForEffort = request.originTurnId != null
+      ? `${request.parentTaskId}\u0000${request.originTurnId}`
+      : activeTurnByThread.get(request.parentTaskId);
+    const grantForEffort = activeKeyForEffort == null ? null : turnGrants.get(activeKeyForEffort);
     if (request.targetMode !== (request.agentConfig?.targetMode ?? 'read-only') || adapter.kind !== selected.agentKind ||
-        request.agentConfig?.modelId !== selected.modelId ||
-        request.agentConfig?.effortId !== selected.effortId) {
+        !trustedHostSelectionMatchesRequest(selected, request,
+          { grant: grantForEffort, selection: request.trustedHostSelection })) {
       return fail("the trusted-host selection does not match this exact ACP target and tuple", {
         code: 'trusted_host_selection_mismatch', delivery: 'not-dispatched',
       });
@@ -11712,11 +11801,33 @@ export function createAcpChildTaskHost(options = {}) {
     return null;
   }
 
+  function trustedHostSelectionMatchesRequest(selected, request, {
+    grant = null, baseConfig = null, selection = request?.trustedHostSelection ?? null,
+  } = {}) {
+    if (!selected || selected.agentKind !== request.agentKind ||
+        selected.modelId !== request.agentConfig?.modelId) return false;
+    if (selected.effortId === request.agentConfig?.effortId) return true;
+    if (!isOptionalEffortContinuation(request) || !grant || grant.revoked === true ||
+        grant.superseded === true || selection == null) return false;
+    const covering = baseConfig ?? grantedChoice(grant.agentConfigs, request.agentKind,
+      request.agentConfig?.modelId, request.agentConfig?.effortId,
+      { ...requestChoice(request), allowOptionalEffort: true });
+    return covering != null && covering.effortId === selected.effortId &&
+      effortCoveredByConfig(covering, request.agentConfig?.effortId, { allowOptionalEffort: true }) &&
+      trustedHostForConfig(grant, covering) === selection;
+  }
+
   async function trustedHostSelectionForOwner(threadId, request, { runtimeChanged = false,
       readinessRuntimeRevision = null } = {}) {
     const activeKey = activeTurnByThread.get(threadId);
     const grant = activeKey === undefined ? null : turnGrants.get(activeKey);
-    let selection = trustedHostForConfig(grant, { ...request.agentConfig, kind: request.agentKind });
+    const allowOptionalEffort = isOptionalEffortContinuation(request);
+    let resolvedGrantConfig = grant && grant.revoked !== true && grant.superseded !== true && allowOptionalEffort
+      ? grantedChoice(grant.agentConfigs, request.agentKind, request.agentConfig?.modelId,
+          request.agentConfig?.effortId, { ...requestChoice(request), allowOptionalEffort: true }) ?? null
+      : null;
+    let selection = trustedHostForConfig(grant,
+      resolvedGrantConfig ?? { ...request.agentConfig, kind: request.agentKind });
     const isPromptFreeResume = request.resumeChildId !== null && request.message === '';
     let resumeGrantProjectRoot;
     // An in-process pending submission owns the next turn. The retained
@@ -11734,8 +11845,10 @@ export function createAcpChildTaskHost(options = {}) {
       if (prior?.accessMode !== 'trusted-full-host') return { selection: null };
       const grantRoot = grant?.projectRoot ?? null;
       const grantConfig = grantedChoice(grant?.agentConfigs, request.agentKind,
-        request.agentConfig?.modelId, request.agentConfig?.effortId, childChoice(prior));
-      if (grantConfig?.accessMode !== undefined) selection = trustedHostForConfig(grant, grantConfig);
+        request.agentConfig?.modelId, request.agentConfig?.effortId,
+        { ...childChoice(prior), allowOptionalEffort: true });
+      selection = grantConfig ? trustedHostForConfig(grant, grantConfig) : null;
+      resolvedGrantConfig = selection !== null ? grantConfig : null;
       if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
           !grantProjectMatchesSavedSession(prior, grantRoot, grantConfig) ||
           ((request.grantProjectRoot ?? null) !== null && request.grantProjectRoot !== grantRoot)) {
@@ -11880,9 +11993,8 @@ export function createAcpChildTaskHost(options = {}) {
       { allowReady: true, operation: 'owner ACP dispatch', selection });
     if (hold !== null) return { selection: null, error: hold };
     const selected = selection.snapshot();
-    if (selected.agentKind !== request.agentKind ||
-        selected.modelId !== request.agentConfig?.modelId ||
-        selected.effortId !== request.agentConfig?.effortId) {
+    if (!trustedHostSelectionMatchesRequest(selected, request,
+        { grant, baseConfig: resolvedGrantConfig, selection })) {
       return { selection: null, error: fail(
         "the trusted-host grant does not match this owner ACP selection",
         { code: 'trusted_host_selection_mismatch', delivery: 'not-dispatched' }) };
@@ -12802,9 +12914,12 @@ export function createAcpChildTaskHost(options = {}) {
     const configKey = JSON.stringify([request.agentKind, request.agentConfig.modelId, request.agentConfig.effortId]);
     const grantHolds = () => {
       const grant = turnGrants.get(grantKey);
+      const allowOptionalEffort = isOptionalEffortContinuation(request);
       const selected = grantedChoice(grant?.agentConfigs, request.agentKind,
-        request.agentConfig.modelId, request.agentConfig.effortId, requestChoice(request));
-      return selected !== undefined && JSON.stringify(selected) === JSON.stringify(request.agentConfig) &&
+        request.agentConfig.modelId, request.agentConfig.effortId,
+        { ...requestChoice(request), allowOptionalEffort });
+      return selected !== undefined &&
+        grantConfigMatchesRequestConfig(selected, request.agentConfig, { allowOptionalEffort }) &&
         trustedHostForConfig(grant, selected) === request.trustedHostSelection && codexDispatchAllowed(request)
         ? selected : null;
     };
@@ -12847,7 +12962,7 @@ export function createAcpChildTaskHost(options = {}) {
       request.resumeChildId === null && !request.autopilotCapability;
   }
 
-  function grantedConfigMatchesAdoptedRuntime(request, selected, key) {
+  function grantedConfigMatchesAdoptedRuntime(request, selected, key, { allowOptionalEffort = false } = {}) {
     const rollover = request.runtimeRollover;
     if (rollover !== undefined) {
       // Queued delivery rebinds to the grant's own selection, the successor's parent.
@@ -12880,7 +12995,8 @@ export function createAcpChildTaskHost(options = {}) {
     return sameConfigValuesExceptRuntimeRevision(selected,
       { ...request.agentConfig,
         runtimeRevision: hasRuntimeAdoption ? committed : request.agentConfig.runtimeRevision,
-        catalogRevision: hasCatalogAdoption ? committedCatalog : request.agentConfig.catalogRevision });
+        catalogRevision: hasCatalogAdoption ? committedCatalog : request.agentConfig.catalogRevision },
+      { allowOptionalEffort });
   }
 
   function codexDispatchAllowedInner(request) {
@@ -12903,11 +13019,13 @@ export function createAcpChildTaskHost(options = {}) {
     const key = `${request.parentTaskId}\u0000${request.originTurnId}`;
     const grant = turnGrants.get(key);
     if (!currentCouncilPolicy(grant)) return false;
+    const allowOptionalEffort = isOptionalEffortContinuation(request);
     const selected = grantedChoice(grant?.agentConfigs, request.agentKind, request.agentConfig?.modelId,
-      request.agentConfig?.effortId, requestChoice(request));
+      request.agentConfig?.effortId, { ...requestChoice(request), allowOptionalEffort });
     const selectionMatchesGrant = selected !== undefined &&
-      (JSON.stringify(selected) === JSON.stringify(request.agentConfig) ||
-        grantedConfigMatchesAdoptedRuntime(request.resumeCompactSource ?? request, selected, key));
+      (grantConfigMatchesRequestConfig(selected, request.agentConfig, { allowOptionalEffort }) ||
+        grantedConfigMatchesAdoptedRuntime(request.resumeCompactSource ?? request, selected, key,
+          { allowOptionalEffort: isOptionalEffortContinuation(request.resumeCompactSource ?? request) }));
     return activeTurnByThread.get(request.parentTaskId) === key &&
       !pendingIntentByThread.has(request.parentTaskId) &&
       grant?.revoked !== true && (grant?.projectRoot ?? null) === (request.grantProjectRoot !== undefined ? request.grantProjectRoot : request.projectRoot) &&
@@ -12949,7 +13067,7 @@ export function createAcpChildTaskHost(options = {}) {
     const grant = turnGrants.get(identity.key);
     if (!grant || grant.revoked === true || grant.superseded === true) return false;
     const config = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
-      childChoice(child)) ?? null;
+      { ...childChoice(child), allowOptionalEffort: true }) ?? null;
     // A writer saved for the whole project is wider than a folder-only grant, so
     // that grant cannot continue it. A saved folder child keeps its own saved
     // scope, which can only be narrower, and a read-only child never writes.
@@ -12970,14 +13088,17 @@ export function createAcpChildTaskHost(options = {}) {
       return { mode: "held", reason: selected.error, code: selected.code ?? null, delivery: "not-dispatched" };
     }
     const tupleMatches = exactTupleMatches(selected.agentConfigs, { agentKind: child.agentKind,
-      modelId: child.modelId, effortId: child.effortId, targetMode: child.targetMode ?? null });
+      modelId: child.modelId, effortId: child.effortId, targetMode: child.targetMode ?? null,
+      allowOptionalEffort: true });
     const candidates = selected.agentKinds.has(child.agentKind)
-      ? exactAccessChoices(selected.grant, tupleMatches, { accessMode: null, linkedChild: child }) : [];
+      ? exactAccessChoices(selected.grant, tupleMatches,
+          { accessMode: null, linkedChild: child, effortId: child.effortId, allowOptionalEffort: true }) : [];
     if (candidates.length === 1) return null;
     const code = candidates.length === 0 ? "grant_tuple_missing" : "grant_tuple_ambiguous";
     const sessionChoice = childChoice(child);
     const tupleConfigs = selected.agentKinds.has(child.agentKind)
-      ? grantedChoices(selected.agentConfigs, child.agentKind, child.modelId, child.effortId)
+      ? grantedChoices(selected.agentConfigs, child.agentKind, child.modelId, child.effortId,
+          { allowOptionalEffort: true })
       : [];
     const grantedForTuple = tupleConfigs.map((config) => ({ accessMode: configAccessMode(selected.grant, config),
       targetMode: config.targetMode ?? "read-only" }));
@@ -15947,8 +16068,7 @@ export function createAcpChildTaskHost(options = {}) {
       : ((await store.list({ parentTaskId }).catch(() => null))?.children ?? []);
     const hasResumedSuccessor = resolvedSiblings.some(s =>
       s && s.childId !== childId && s.resumedFromChildId === childId && s.resumeSuccessorConsumesSource !== false);
-    const hasReplacementSuccessor = resolvedSiblings.some(s =>
-      s && s.childId !== childId && s.reopenedFromChildId === childId);
+    const hasReplacementSuccessor = (await replacementSuccessors(child, resolvedSiblings)).length > 0;
     let entries = Array.isArray(queueEntries) ? queueEntries : null;
     let queueInspectionFailed = false;
     if (entries === null) {
@@ -16024,7 +16144,8 @@ export function createAcpChildTaskHost(options = {}) {
           }
         }
       } else if (grantActive && trustedHostForConfig(grant,
-          grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child)) ?? cfg) !== null) {
+          grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+            { ...childChoice(child), allowOptionalEffort: true }) ?? cfg) !== null) {
         authorityMatches = false;
         authorityReason = "The current grant selects trusted-host access instead of this sandboxed session.";
       }
@@ -16037,7 +16158,8 @@ export function createAcpChildTaskHost(options = {}) {
     if (boundStartupHold) {
       const grant = turnGrants.get(activeTurnByThread.get(parentTaskId));
       if (grant) {
-        const config = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child));
+        const config = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+          { ...childChoice(child), allowOptionalEffort: true });
         if (config?.targetMode !== child.targetMode ||
             !grantProjectMatchesSavedSession(child, grant.projectRoot ?? null, config))
           ownerResumeBlocked = true;
@@ -16152,15 +16274,16 @@ export function createAcpChildTaskHost(options = {}) {
       if (grant == null) return false;
       if (!grantActive) return true;
       const grantConfig = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
-        childChoice(child));
+        { ...childChoice(child), allowOptionalEffort: true });
       if (!grantConfig || (grantConfig.targetMode ?? "read-only") !== child.targetMode ||
           !grantProjectMatchesSavedSession(child, grant.projectRoot ?? null, grantConfig)) return true;
-      const sel = trustedHostForConfig(grant, { ...cfg, ...childChoice(child) });
+      const sel = trustedHostForConfig(grant, grantConfig);
       if (sel === null) return true;
       return child.trustedHostRouteId !== undefined && sel.snapshot?.().routeId !== child.trustedHostRouteId;
     }
     return Boolean(grantActive && trustedHostForConfig(grant,
-      grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child)) ?? cfg) !== null);
+      grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+        { ...childChoice(child), allowOptionalEffort: true }) ?? cfg) !== null);
   }
 
   function grantProjectMatchesSavedSession(child, grantRoot, grantConfig) {
@@ -16290,7 +16413,7 @@ export function createAcpChildTaskHost(options = {}) {
     } finally { orphanSettlements.delete(childId); }
   }
 
-  async function markReconciliationRequired(childId, why, progressCode = null, { scopeCleanupOnly = false, scopeOperation, progressTitle } = {}) {
+  async function markReconciliationRequired(childId, why, progressCode = null, { scopeCleanupOnly = false, scopeOperation, progressTitle, custodyRebind } = {}) {
     // Set synchronously before the store write is queued: either the pending
     // send sees the fence or this write is serialized after its status write.
     reconciliationRequired.add(childId);
@@ -16302,7 +16425,8 @@ export function createAcpChildTaskHost(options = {}) {
           typeof store.fenceInProcessReconciliation === "function")
         await store.fenceInProcessReconciliation({ childId,
           ...(scopeCleanupOnly ? { reason: "TRUSTED_HOST_SCOPE_CLEANUP" } : {}),
-          ...(scopeOperation ? { scopeOperation } : {}) });
+          ...(scopeOperation ? { scopeOperation } : {}),
+          ...(custodyRebind ? { custodyRebind } : {}) });
       else await store.setStatus({ childId, status: STATUS_RECONCILIATION_REQUIRED, progress: {
         kind: "status", title: progressTitle ?? RECONCILIATION_PROGRESS[progressCode] ?? RECONCILIATION_PROGRESS.UNCLASSIFIED_RECONCILIATION,
         status: "failed",
@@ -16543,7 +16667,7 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function prepareRetainedWorkspace(request, child, { allowRefresh = true, resumeAttemptId = null,
-    reproveRetainedState = false } = {}) {
+    reproveRetainedState = false, returningFromChild = false } = {}) {
     if (child.targetMode !== "isolated-worktree") return null;
     if (request.workspaceRepairCheck) return await request.workspaceRepairCheck();
     const worktree = child.worktree;
@@ -16553,13 +16677,32 @@ export function createAcpChildTaskHost(options = {}) {
     let freshness, custody;
     try {
       if (worktree && typeof transferLedger?.assertCheckoutWritable === "function") {
-        await transferLedger.assertCheckoutWritable({
+        const key = {
           parentTaskId: child.parentTaskId,
           creatorChildId: worktree.creatorChildId ?? child.childId,
           worktreePath: worktree.path,
           childId: child.childId,
-          expectedEpoch: worktree.ownerEpoch ?? null,
-        });
+        };
+        let expectedEpoch = worktree.ownerEpoch ?? null;
+        let reservedAttemptId = null;
+        // A same-child resume reserves the next generation before this final
+        // check. Only the attempt holding that exact reservation may use it.
+        if (resumeAttemptId !== null) {
+          const reservation = await transferLedger.readCheckoutOwnership?.(key);
+          if (reservation?.state === "reserved" && reservation.reservedForChildId === child.childId &&
+              reservation.sameChildResume?.attemptId === resumeAttemptId &&
+              reservation.ownerEpoch === (worktree.ownerEpoch ?? 1)) {
+            expectedEpoch = reservation.reservedEpoch;
+            reservedAttemptId = resumeAttemptId;
+          }
+        }
+        try {
+          await transferLedger.assertCheckoutWritable({ ...key, expectedEpoch, resumeAttemptId: reservedAttemptId });
+        } catch (error) {
+          // Handing the checkout back to an earlier session starts from its
+          // released owner, which is only inspected here and never writes.
+          if (!returningFromChild || error?.code !== "checkout_writer_released") throw error;
+        }
       }
       custody = await retainedWorkspaceLock(child);
       if (custody.lock.workspaceRefreshId != null)
@@ -17473,6 +17616,28 @@ export function createAcpChildTaskHost(options = {}) {
     return { ok: true, cleanupVerified: true };
   }
 
+  // Only the ledger's own pre-contact retirement can show that a linked
+  // successor never ran and so does not stand as the predecessor's replacement.
+  async function abandonedSuccessorIds(priorChild) {
+    const worktree = priorChild?.worktree;
+    if (!worktree?.path || typeof transferLedger?.readCheckoutOwnership !== 'function') return [];
+    try {
+      const lock = await transferLedger.readCheckoutOwnership({ parentTaskId: priorChild.parentTaskId,
+        creatorChildId: worktree.creatorChildId ?? priorChild.childId, worktreePath: worktree.path });
+      return lock?.abandonedPrecontactChildIds ?? [];
+    } catch { return []; }
+  }
+
+  // Linked successors that could actually have run. One retired before any
+  // provider contact never stands as the source's replacement.
+  async function replacementSuccessors(source, siblings) {
+    const linked = siblings.filter(candidate => candidate && candidate.childId !== source.childId &&
+      candidate.reopenedFromChildId === source.childId);
+    if (linked.length === 0) return linked;
+    const abandoned = await abandonedSuccessorIds(source);
+    return linked.filter(candidate => !abandoned.includes(candidate.childId));
+  }
+
   async function recoverPrecontactHandoff(priorChild) {
     const worktree = priorChild?.worktree, sourceChildId = priorChild?.childId;
     if (!worktree?.path || !sourceChildId || typeof transferLedger?.readCheckoutOwnership !== 'function' ||
@@ -17526,9 +17691,11 @@ export function createAcpChildTaskHost(options = {}) {
       if (hasLocalChildActivity(destinationChildId) || JSON.stringify(fresh.historyHead) !== JSON.stringify(current.historyHead) ||
           !(await ensureQueueOwnership()).owner) return false;
       await transferLedger.releaseCheckoutHandoffReservation({ ...ownershipKey, sourceChildId, destinationChildId,
-        writerSessionAttempted: false, expectedPrecontact: { ownerEpoch: lock.ownerEpoch,
+        writerSessionAttempted: false, freshSuccessor: !resume, expectedPrecontact: { ownerEpoch: lock.ownerEpoch,
           reservedEpoch: lock.reservedEpoch, intentId: lock.intentId, transferId: lock.transferId,
           retainedStateDigest: lock.retainedStateDigest } });
+      // A same-child resume claim is restored by its own prompt-evidence path.
+      // A released successor never ran; its one terminal write carries why.
       if (resume) {
         await store.restorePrelaunchResume({ childId: destinationChildId, attemptId: resume.attemptId,
           expectedBinding: current.binding, expectedHistoryHead: current.historyHead, verifyResumeHome });
@@ -17806,8 +17973,10 @@ export function createAcpChildTaskHost(options = {}) {
                 isNonEmptyString(orphanEvidence?.reason)) {
               child = { ...child, reconciliationReason: orphanEvidence.reason };
             }
+            // A row still live was held by something temporary, such as a
+            // prior writer that has not exited, so a later read probes again.
             if (orphanEvidence?.complete !== true && orphanEvidence?.reason === undefined &&
-                queueOwnerState?.owner === true && child.historyHead) {
+                !LIVE_STATUSES.includes(child.status) && queueOwnerState?.owner === true && child.historyHead) {
               orphanProbed.set(childId, `${child.historyHead.seq}:${child.historyHead.hash}`);
             }
           }
@@ -18034,7 +18203,8 @@ export function createAcpChildTaskHost(options = {}) {
     const activeKey = activeTurnByThread.get(request.parentTaskId);
     const grant = activeKey == null ? null : turnGrants.get(activeKey);
     const config = grantedChoice(grant?.agentConfigs, request.agentKind,
-      request.agentConfig?.modelId, request.agentConfig?.effortId, requestChoice(request)) ?? null;
+      request.agentConfig?.modelId, request.agentConfig?.effortId,
+      { ...requestChoice(request), allowOptionalEffort: isOptionalEffortContinuation(request) }) ?? null;
     const grantBinding = config?.projectFolder ?? null;
     const grantRoot = grant?.projectRoot ?? request.grantProjectRoot ?? request.projectRoot ?? null;
     // Existing sessions keep their exact working directory and mount scope.
@@ -18546,14 +18716,15 @@ export function createAcpChildTaskHost(options = {}) {
       const key = activeTurnByThread.get(parentTaskId);
       const grant = key == null ? null : turnGrants.get(key);
       if (grant != null && grant.revoked !== true && grant.superseded !== true) {
+        const linkedId = trimmed(params?.childId) ?? trimmed(params?.resumeChildId);
         const granted = grantedChoice(grant.agentConfigs, agentKind, config.modelId, config.effortId,
-        { targetMode: config.targetMode ?? null, accessMode: config.accessMode ?? null });
+          { targetMode: config.targetMode ?? null, accessMode: config.accessMode ?? null,
+            allowOptionalEffort: linkedId !== null });
         if (granted?.targetMode === "current-branch") {
-          const linkedId = trimmed(params?.childId) ?? trimmed(params?.reopenChildId) ??
-            trimmed(params?.resumeChildId);
-          if (linkedId !== null) {
+          const replacementOrLinkedId = linkedId ?? trimmed(params?.reopenChildId);
+          if (replacementOrLinkedId !== null) {
             let child = null;
-            try { child = (await store.read({ childId: linkedId }))?.child ?? null; } catch { child = null; }
+            try { child = (await store.read({ childId: replacementOrLinkedId }))?.child ?? null; } catch { child = null; }
             confirmed = child !== null && child.parentTaskId === parentTaskId &&
               grantConfirmsChildCheckout(grant, granted, child);
           } else {
@@ -18693,6 +18864,9 @@ export function createAcpChildTaskHost(options = {}) {
     if (params?.completion === "dispatch" &&
         (typeof params.intentId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(params.intentId))) {
       return { error: "dispatch completion requires a caller-minted intentId" };
+    }
+    if (typeof params?.intentId === "string" && params.intentId.trim().startsWith(OWNER_RECOVERY_INTENT_PREFIX)) {
+      return { error: "that intentId prefix is reserved for the host" };
     }
     if (params?.completion === "accepted" && childId === null) {
       return { error: "accepted completion requires an existing child" };
@@ -19890,9 +20064,25 @@ export function createAcpChildTaskHost(options = {}) {
       : intent;
   }
 
+  // The store restores the held status but not the progress line the hold
+  // wrote. Only a completed turn on an open session reads as idle again.
+  async function restoreIdleAfterCustodyHold(childId) {
+    try {
+      const child = (await store.read({ childId })).child;
+      if (child.status !== STATUS_RUNNING || child.lastActivity?.stage !== "complete") return;
+      await store.setProgress({ childId, progress: { kind: "status",
+        title: "Scope custody recovered; ready for a message", status: "idle",
+        observedAt: new Date().toISOString() } });
+    } catch { /* The session stays visibly held; nothing is dispatched. */ }
+  }
+
   async function recoverScopePublication(parentTaskId, intent) {
     const wasPending = intent?.scopePublicationPending === true;
-    const recovered = await recoverDispatchScopePublication({ rootDir, store, transferLedger, parentTaskId, intent, withLocalDispatchHold });
+    const recovered = await recoverDispatchScopePublication({ rootDir, store, transferLedger, parentTaskId, intent, withLocalDispatchHold,
+      onCustodyHoldReleased: async id => {
+        reconciliationRequired.delete(id);
+        await restoreIdleAfterCustodyHold(id);
+      } });
     if (wasPending && recovered && !recovered.scopePublicationPending && !recovered.fenceHold &&
         recovered.targetReceipt?.writeScope != null) {
       const live = liveChildren.get(recovered.childId);
@@ -19993,6 +20183,17 @@ export function createAcpChildTaskHost(options = {}) {
     }
     return intent;
   }
+  // Only a hold caused by custody alone names its operation, writer generation
+  // and scope, so that exact replay can lift it. Any other case stays broad.
+  async function holdForCustodyRebind(request, childId, settledIntent) {
+    const rebindable = settledIntent.scopePublicationPending === true && settledIntent.fenceHold !== true &&
+      request.scopedFollowUp?.worktree && request.writeScope != null;
+    await markReconciliationRequired(childId, "follow-up scope custody rebind is unconfirmed", null,
+      rebindable ? { scopeOperation: scopeOperationReference(settledIntent),
+        custodyRebind: { ownerEpoch: request.scopedFollowUp.worktree.ownerEpoch ?? 1,
+          scopeDigest: sha256(JSON.stringify(request.writeScope)) } } : {});
+  }
+
   async function finishInvokedPrompt(request,childId,messageId,operation,extras,invocationDurable) {
     let receipt;
     let adapterFailure = null;
@@ -20081,7 +20282,7 @@ export function createAcpChildTaskHost(options = {}) {
           if (publicationHold) {
             if (request.scopedFollowUp?.scopeChanged || request.scopeReplacement) {
               if (request.scopedFollowUp?.live) request.scopedFollowUp.live.authorizedWriteScope = null;
-              await markReconciliationRequired(childId, "follow-up scope custody rebind is unconfirmed");
+              await holdForCustodyRebind(request, childId, settledIntent);
             }
             return { ...publicationHold, childId, intentId: request.intentId };
           }
@@ -20100,7 +20301,7 @@ export function createAcpChildTaskHost(options = {}) {
       if (publicationHold) {
         if (request.scopedFollowUp?.scopeChanged || request.scopeReplacement) {
           if (request.scopedFollowUp?.live) request.scopedFollowUp.live.authorizedWriteScope = null;
-          await markReconciliationRequired(childId, "follow-up scope custody rebind is unconfirmed");
+          await holdForCustodyRebind(request, childId, settledIntent);
         }
         return { ...publicationHold, childId, intentId: request.intentId };
       }
@@ -20909,8 +21110,14 @@ export function createAcpChildTaskHost(options = {}) {
     if (operation) {
       if (!binding) return null;
       const scope = await readScope(binding);
-      const scopeDigest = scope && sha256(JSON.stringify(scope));
-      if (!scopeDigest || binding.scopeDigest !== scopeDigest) return null;
+      // A whole-copy (null) scope is proof only for a host-recorded owner send
+      // on a checkout whose own custody is equally unscoped.
+      const wholeCopy = scope === null && binding.scopeDigest === null &&
+        checkoutLock?.scopeDigest == null &&
+        operation.intentId?.startsWith(OWNER_RECOVERY_INTENT_PREFIX) === true;
+      // Legacy creation proofs digest a whole-copy scope the same way.
+      const scopeDigest = (wholeCopy || scope) && sha256(JSON.stringify(scope));
+      if (!wholeCopy && (!scopeDigest || binding.scopeDigest !== scopeDigest)) return null;
       if (binding.scopeOperation && !scopeOperationMatches(operation, binding.scopeOperation)) {
         const chain = await store.readScopeRefusalChain?.({ childId, scopeOperation: binding.scopeOperation });
         if (chain && chain.refusals.at(-1)?.evidenceId === operation.evidenceId &&
@@ -20929,8 +21136,17 @@ export function createAcpChildTaskHost(options = {}) {
         }
       }
       const scopeOperation = scopeOperationReference(operation);
-      const intent = await recoverScopePublication(parentTaskId,
-        await transferLedger.readSendIntent(parentTaskId, operation.intentId));
+      const storedIntent = await transferLedger.readSendIntent(parentTaskId, operation.intentId);
+      const intent = await recoverScopePublication(parentTaskId, storedIntent);
+      // Recovery can rebind the checkout scope on disk. The lock read before it
+      // is then stale, and comparing against it would refuse the very scope
+      // this call has just published.
+      if (storedIntent?.scopePublicationPending === true &&
+          typeof transferLedger?.readCheckoutOwnership === 'function') {
+        const refreshed = await transferLedger.readCheckoutOwnership({ parentTaskId, creatorChildId,
+          worktreePath: priorWorktree.path }).catch(() => null);
+        if (refreshed) checkoutLock = refreshed;
+      }
       const settledProven = resumeScopeDispatchProven(operation, intent, { parentTaskId, childId, scope });
       let heldProven = false;
       if (!settledProven && operation.state === 'held' && binding.scopeOperation != null &&
@@ -20945,7 +21161,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
       if ((!settledProven && !heldProven) || !await proofStillCurrent()) return null;
       if (checkoutLock && checkoutLock.activeChildId === childId && checkoutLock.ownerEpoch === ownerEpoch &&
-          (checkoutLock.scopeDigest ?? null) !== scopeDigest) {
+          !wholeCopy && (checkoutLock.scopeDigest ?? null) !== scopeDigest) {
         if (!allowScopeRebind || typeof transferLedger?.rebindCheckoutScope !== 'function') return null;
         try {
           await transferLedger.rebindCheckoutScope({
@@ -21068,13 +21284,24 @@ export function createAcpChildTaskHost(options = {}) {
     return (await recoverIsolatedScopeForChild(child))?.scope ?? null;
   }
 
+  // Records an admitted owner-panel successor's whole-copy scope, so a later
+  // resume can prove what that writer held. It never changes the scope itself.
+  function recordOwnerSuccessorScope(request) {
+    if (request.writeScope == null && request.reopenChildId != null && request.actor === "user" &&
+        !request.resumeWithoutPrompt && request.intentId == null) {
+      request.intentId = `${OWNER_RECOVERY_INTENT_PREFIX}${randomUUID()}`;
+      request.useIntent = true;
+      request.recordsOwnerWholeCopy = true;
+    }
+  }
+
   function inheritWriterScope(request, scope) {
     request.writeScope = scope;
     // Current-checkout enforcement and prompted writer accounting require a
     // durable intent. Generate one only inside an already admitted owner send.
     if (scope != null && !request.resumeWithoutPrompt && request.actor === "user" &&
         request.intentId == null) {
-      request.intentId = `owner_recovery_${randomUUID()}`;
+      request.intentId = `${OWNER_RECOVERY_INTENT_PREFIX}${randomUUID()}`;
       request.useIntent = true;
     }
   }
@@ -21087,7 +21314,8 @@ export function createAcpChildTaskHost(options = {}) {
         live.parentTaskId !== child.parentTaskId || live.sessionId !== child.binding?.sessionId ||
         live.connectionId !== (child.binding?.connectionId ?? null) ||
         live.targetMode !== child.targetMode || start.target !== child.target ||
-        live.agentKind !== config.kind || live.modelId !== config.modelId || live.effortId !== config.effortId ||
+        live.agentKind !== config.kind || live.modelId !== config.modelId ||
+        !effortCoveredByConfig(config, live.effortId, { allowOptionalEffort: true }) ||
         !isNonEmptyString(start.runtimeRevision) || start.runtimeRevision !== child.runtimeRevision ||
         start.runtimeRevision !== config.runtimeRevision ||
         (live.trustedFullHost === true) !== (trusted != null) ||
@@ -21108,7 +21336,9 @@ export function createAcpChildTaskHost(options = {}) {
 
   async function recoverPendingCheckoutScope(priorChild) {
     if (priorChild?.targetMode !== "isolated-worktree" || typeof transferLedger?.readSendIntent !== "function") return;
-    const op = priorChild.releaseContracts?.["dispatch-operation"] ??
+    // A held child carries only a verdict summary, so read the stored record.
+    const summary = priorChild.releaseContracts?.["dispatch-operation"];
+    const op = summary?.state !== undefined ? summary :
       await store.readContract?.({ childId: priorChild.childId, kind: "dispatch-operation" }).catch(() => null);
     if (op?.state !== "settled" || typeof op.intentId !== "string") return;
     try {
@@ -21158,7 +21388,7 @@ export function createAcpChildTaskHost(options = {}) {
     const choice = child ?? request.agentConfig;
     const agentKind = child?.agentKind ?? request.agentKind;
     const base = grantedChoice(grant.agentConfigs, agentKind, choice?.modelId, choice?.effortId,
-      child ? childChoice(child) : requestChoice(request));
+      { ...(child ? childChoice(child) : requestChoice(request)), allowOptionalEffort: child !== null });
     if (!base || (child && (!grantProjectMatchesSavedSession(child, grant.projectRoot ?? null, base) ||
           JSON.stringify(projectFolderScopeIdentity(base.projectFolder)) !==
             JSON.stringify(projectFolderScopeIdentity(child.projectFolder)))) ||
@@ -21168,8 +21398,10 @@ export function createAcpChildTaskHost(options = {}) {
         // effort that grant newly allows. A new start still has to carry the effort in its own request.
         (!child && !effectiveReasoningEfforts(choice).includes(effortId)) ||
         !effectiveReasoningEfforts(base).includes(effortId)) return false;
-    const role = (child?.councilAssignments?.findLast(row => row.current === true) ??
-      child?.councilAssignments?.at(-1))?.role ?? request.councilAssignment?.role;
+    const assignments = Array.isArray(child?.councilAssignments) ? child.councilAssignments : null;
+    const role = (assignments
+      ? (assignments.findLast(row => row.current === true) ?? assignments.at(-1))
+      : child?.continuity?.history?.at(-1))?.role ?? request.councilAssignment?.role;
     if (request.councilAssignment?.role != null && request.councilAssignment.role !== role) return false;
     if (!evaluateOwnerRoleIntent({ role, preferences: grant.councilPreferences,
       legacyRoleMembers: grant.legacyRoleMembers, config: base }).ok) return false;
@@ -21202,7 +21434,8 @@ export function createAcpChildTaskHost(options = {}) {
     const grant = turnGrants.get(identity.key);
     if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant)) return starting;
     const offered = new Set();
-    for (const config of grantedChoices(grant.agentConfigs, child.agentKind, child.modelId, child.effortId))
+    for (const config of grantedChoicesMatching(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+        { ...childChoice(child), allowOptionalEffort: true }))
       for (const id of effectiveReasoningEfforts(config)) offered.add(id);
     return [child.effortId, ...[...offered].filter(id => id !== child.effortId &&
       sessionEffortGrantCovers({}, child, grant, id))];
@@ -21317,11 +21550,22 @@ export function createAcpChildTaskHost(options = {}) {
   async function continueChild(adapter, request) {
     request.liveFollowUp = true;
     if (draining) return refuseWhileDraining();
-    if (liveChildren.get(request.childId)?.unprovenRecoveredWriter)
-      return fail("The resumed writer's scope could not be proven for a follow-up.",
-        { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched" });
     if (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) {
       return fail("the Codex turn grant or tool call was revoked before ACP dispatch", { delivery: "not-dispatched" });
+    }
+    const held = liveChildren.get(request.childId);
+    if (held?.unprovenRecoveredWriter) {
+      // The scope was proven and given its intent before admission; lift the
+      // hold only if the same proof still holds for this exact turn.
+      const recovered = request.scopedFollowUp ? null : await heldWriterScope(request, held);
+      if (liveChildren.get(request.childId) !== held || recovered == null || !request.useIntent ||
+          request.writeScope == null ||
+          JSON.stringify(request.writeScope) !== JSON.stringify(recovered)) {
+        return fail("The resumed writer's scope could not be proven for a follow-up.",
+          { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched" });
+      }
+      held.authorizedWriteScope = structuredClone(recovered);
+      held.unprovenRecoveredWriter = false;
     }
     if (request.targetMode === "isolated-worktree" && !request.workspaceRepairCheck) {
       const retained = (await store.read({ childId: request.childId }).catch(() => null))?.child;
@@ -21552,6 +21796,11 @@ export function createAcpChildTaskHost(options = {}) {
       request.stagedBaseline.writeScope = request.writeScope;
       request.targetReceipt = { mode: child.targetMode, writeScope: request.writeScope, currentCheckout: request.directBranchProof };
       await transferLedger.updateSendIntent(request.parentTaskId, request.intentId, { baseline: request.stagedBaseline, targetReceipt: request.targetReceipt });
+    } else if (request.useIntent && child.targetMode === "current-branch" && request.directBranchProof) {
+      // Assigned and scoped folders take no Git baseline, but a later resume
+      // still has to prove the scope and checkout this follow-up was sent with.
+      request.targetReceipt = { mode: child.targetMode, writeScope: request.writeScope, currentCheckout: request.directBranchProof };
+      await transferLedger.updateSendIntent(request.parentTaskId, request.intentId, { targetReceipt: request.targetReceipt });
     }
     if (request.originCallKey !== null) {
       bindPendingCodexChild(request.originCallKey, child.childId);
@@ -22331,7 +22580,7 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("the run target could not be resolved: " + errorMessage(error));
     }
     let resolvedTarget = trimmed(typeof target === "string" ? target : target?.target);
-    const resolvedBranch = trimmed(typeof target === "string" ? null : target?.branch);
+    let resolvedBranch = trimmed(typeof target === "string" ? null : target?.branch);
     if (resolvedTarget === null) {
       return fail("the agent adapter did not resolve an exact run target");
     }
@@ -22387,6 +22636,29 @@ export function createAcpChildTaskHost(options = {}) {
       target = request.projectFolderTargetPath;
       resolvedTarget = trimmed(typeof target === "string" ? target : target?.target);
       if (resolvedTarget === null) return fail("the agent adapter did not resolve an exact run target");
+    }
+    // Capture display metadata once, without inferring authority or a branch for an isolated copy.
+    if (resolvedBranch === null && request.readOnlyBranch == null &&
+        (request.targetMode === "read-only" || request.targetMode === "current-branch")) {
+      const folder = request.projectFolderTargetPath ?? request.projectRoot;
+      if (folder) {
+        try {
+          const proof = request.directBranchProof;
+          let ref = proof?.checkoutPath === folder ? proof.branchRef : undefined;
+          if (ref === undefined) {
+            // Git also discovers checkouts above the folder, which may be unrelated.
+            const top = await realpath((await isolatedGit(folder, ["rev-parse", "--show-toplevel"])).stdout.trim());
+            const owned = await Promise.all([folder, request.projectRoot, request.projectFolder?.projectRoot]
+              .filter(Boolean)
+              .map(candidate => realpath(candidate)));
+            if (owned.includes(top)) ref = (await isolatedGit(folder, ["symbolic-ref", "--quiet", "HEAD"])).stdout.trim();
+          }
+          const branch = ref?.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null;
+          if (isStorableBranch(branch)) resolvedBranch = branch;
+        } catch {
+          // Detached HEAD, non-Git folders and unavailable Git are valid session targets.
+        }
+      }
     }
     const childLabel = request.resumePrior?.label ?? request.label ?? (request.resumeWithoutPrompt ? "Resumed session" : request.message.split(/\r?\n/, 1)[0].trim().slice(0, 160));
     const accessMode = request.trustedHostSelection === null ? undefined : "trusted-full-host";
@@ -22669,6 +22941,34 @@ export function createAcpChildTaskHost(options = {}) {
     const sameRetainedResume = reusedHandoff !== null && request.resumeChildId === reusedHandoff.sourceChildId;
     let handoffReserved = false;
     let handoffActivated = false;
+    // A fresh replacement successor retired before it reserved the checkout
+    // handoff leaves no reservation to carry the abandonment, so the source
+    // child would stay blocked by a successor that never ran.
+    async function recordUnreservedSuccessorAbandoned() {
+      if (handoffReserved || writerSessionAttempted) return;
+      if (request.resumeChildId === childId) return;
+      const sourceChildId = request.reopenChildId ?? request.transfer?.sourceChildId ?? null;
+      if (sourceChildId === null || sourceChildId === childId) return;
+      if (typeof transferLedger?.recordAbandonedPrecontactSuccessor !== "function") return;
+      let ownership = reusedHandoff === null ? null : {
+        parentTaskId: request.parentTaskId,
+        creatorChildId: reusedHandoff.creatorChildId,
+        worktreePath: reusedHandoff.worktree.path,
+      };
+      if (ownership === null) {
+        try {
+          const source = (await store.read({ childId: sourceChildId })).child;
+          if (!source?.worktree?.path) return;
+          ownership = { parentTaskId: source.parentTaskId,
+            creatorChildId: source.worktree.creatorChildId ?? source.childId,
+            worktreePath: source.worktree.path };
+        } catch { return; }
+      }
+      try {
+        await transferLedger.recordAbandonedPrecontactSuccessor({ ...ownership,
+          sourceChildId, destinationChildId: childId });
+      } catch {}
+    }
     async function startupStillAuthorized() {
       if (draining || startup.cancelRequested || reconciliationRequired.has(childId)) return false;
       if (!await nativeWriteAllowed(request)) return false;
@@ -22804,6 +23104,7 @@ export function createAcpChildTaskHost(options = {}) {
             request.freshReopenSource || request.refreshWorkspace === true) {
           try { assertScopedAutomaticPathRefused({ scopeKind: "scoped-isolated", projectFolder: request.projectFolder }); }
           catch (error) {
+            await recordUnreservedSuccessorAbandoned();
             try { await store.setStatus({ childId, status: STATUS_FAILED }); } catch {}
             startingChildren.delete(childId);
             return fail(errorMessage(error), { code: error?.code ?? "PROJECT_FOLDER_ISOLATED_SCOPE_UNSUPPORTED", delivery: "not-dispatched" });
@@ -22812,6 +23113,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
       const proof = request.freshReopenSource ?? request.isolatedWorktreeSource;
       if (proof?.verified !== true) {
+        await recordUnreservedSuccessorAbandoned();
         const restored = await refusePrecontactResume(
           "the isolated worktree source proof was not preserved through child creation");
         if (restored) return restored;
@@ -23209,6 +23511,7 @@ export function createAcpChildTaskHost(options = {}) {
                 destinationChildId: childId,
                 writerSessionAttempted: false,
                 resumeAttemptId: request.resumeAttemptId ?? null,
+                freshSuccessor: reusedHandoff.sameChildRecovery !== true,
               });
               handoffReserved = false;
             } catch (releaseError) {
@@ -23217,6 +23520,7 @@ export function createAcpChildTaskHost(options = {}) {
               return fail(why, { childId, status: STATUS_RECONCILIATION_REQUIRED });
             }
           }
+          await recordUnreservedSuccessorAbandoned();
           if (handoffActivated) {
             try {
               await store.setWorktreeState({
@@ -23284,6 +23588,11 @@ export function createAcpChildTaskHost(options = {}) {
         return fail("the current checkout baseline could not be captured: " + errorMessage(error),
           { childId, status: STATUS_FAILED, code: "baseline-unavailable", delivery: "not-dispatched" });
       }
+    } else if (request.useIntent && request.targetMode === "current-branch" && request.directBranchProof) {
+      // Record the proven scope without Git discovery, so a failed turn on an
+      // assigned or scoped folder can still be resumed on that exact folder.
+      request.targetReceipt = { mode: request.targetMode, writeScope: request.writeScope, currentCheckout: request.directBranchProof };
+      await transferLedger.updateSendIntent(request.parentTaskId, request.intentId, { targetReceipt: request.targetReceipt });
     }
     let outputBinding = null;
     try {
@@ -23417,6 +23726,7 @@ export function createAcpChildTaskHost(options = {}) {
       startingChildren.delete(childId);
       return fail(reason, { childId, status: restored.status, delivery: "not-dispatched", ...receipt });
     }
+    let sessionCreationInvoked = false;
     async function retireUnstartedChild(reason) {
       // Prevent a concurrent cancel from writing CANCELLING after the terminal
       // status has already been queued. No adapter session has been attempted.
@@ -23442,6 +23752,21 @@ export function createAcpChildTaskHost(options = {}) {
         }
         if (reconciliationRequired.has(childId)) return fail("startup retirement raced a reconciliation request", {
           childId, status: STATUS_RECONCILIATION_REQUIRED, delivery: "not-dispatched" });
+        // A prompt-free resume cancelled before any adapter ran gives its claim
+        // back while staying cancelled. The proof lives only in this run.
+        const neverInvoked = () => !sessionCreationInvoked && request.dispatchState.attempted !== true &&
+          !reconciliationRequired.has(childId);
+        if (request.resumeChildId === childId && request.resumeWithoutPrompt &&
+            request.resumeAttemptId != null && neverInvoked() && typeof store.cancelUninvokedResume === "function") {
+          try {
+            const current = (await store.read({ childId })).child;
+            await store.cancelUninvokedResume({ childId, attemptId: request.resumeAttemptId,
+              expectedBinding: current.binding, expectedHistoryHead: current.historyHead,
+              verifyAdapterNeverInvoked: neverInvoked });
+            request.resumeClaimRestored = true;
+            return fail(reason, { childId, status: STATUS_CANCELLED, delivery: "not-dispatched" });
+          } catch { /* The child is still cancelled below and the claim stays held. */ }
+        }
         await store.setStatus({ childId, status: STATUS_CANCELLED });
         if (reconciliationRequired.has(childId)) return fail("startup retirement raced a reconciliation request", {
           childId, status: STATUS_RECONCILIATION_REQUIRED, delivery: "not-dispatched" });
@@ -23492,7 +23817,6 @@ export function createAcpChildTaskHost(options = {}) {
     recordStartupPhase(rootDir, childId, "session-authorize");
 
     let session;
-    let sessionCreationInvoked = false;
     let trustedHostInvocations = 0;
     const hadUnconfirmedTrustedHostChild = unconfirmedTrustedHostChildren.has(childId);
     try {
@@ -23869,7 +24193,8 @@ export function createAcpChildTaskHost(options = {}) {
                 if (before.sourceHead !== plan.sourceHead || before.checkoutHead !== plan.checkoutHead)
                   throw Object.assign(new Error("The checkout changed before repair-only reopen."), { code: "workspace_refresh_source_changed" });
               } else {
-                const stale = await prepareRetainedWorkspace(request, retained, { allowRefresh: false });
+                const stale = await prepareRetainedWorkspace(request, retained, { allowRefresh: false,
+                  resumeAttemptId: request.resumeAttemptId });
                 if (stale) throw Object.assign(new Error(stale.error), { code: stale.code });
               }
             }
@@ -24963,6 +25288,7 @@ export function createAcpChildTaskHost(options = {}) {
                     destinationChildId: childId,
                     writerSessionAttempted: false,
                     resumeAttemptId: request.resumeAttemptId ?? null,
+                    freshSuccessor: reusedHandoff.sameChildRecovery !== true,
                   });
                 } catch (releaseError) {
                   await markReconciliationRequired(childId,
@@ -24970,6 +25296,7 @@ export function createAcpChildTaskHost(options = {}) {
                 }
               }
             }
+            await recordUnreservedSuccessorAbandoned();
             try {
               await reuseRecordedIsolatedWorktree({
                 rootDir: reusedHandoff.cloneRoot,
@@ -25020,6 +25347,17 @@ export function createAcpChildTaskHost(options = {}) {
     }
   }
 
+  // Only the durable isolated-worktree custody proof can give a held writer
+  // its scope, and only for the live session that the saved record describes.
+  async function heldWriterScope(request, held) {
+    try {
+      const { child: saved } = await loadBoundChild(request.childId, request.parentTaskId);
+      if (saved?.targetMode !== "isolated-worktree" || held.targetMode !== saved.targetMode ||
+          held.parentTaskId !== saved.parentTaskId || held.sessionId !== saved.binding?.sessionId) return null;
+      return (await recoverIsolatedScopeForChild(saved))?.scope ?? null;
+    } catch { return null; }
+  }
+
   async function sendInternal(params, actor, { attemptId = null, followUpAdmission = null, resumeCompact = null,
     linkedReplacementSourceHeld = false, ownerFollowUpWriteScope = null, scopeReplacement = null } = {}) {
     if (draining) return refuseWhileDraining();
@@ -25033,6 +25371,15 @@ export function createAcpChildTaskHost(options = {}) {
     const request = validated.request;
     if (scopeReplacement) request.scopeReplacement = scopeReplacement;
     if (ownerFollowUpWriteScope != null) inheritWriterScope(request, ownerFollowUpWriteScope);
+    const heldWriter = request.childId != null && !request.resumeWithoutPrompt
+      ? liveChildren.get(request.childId) : null;
+    if (heldWriter?.unprovenRecoveredWriter) {
+      // Inherit here so the turn gets a send intent and baseline like any other
+      // scoped write. An unproven or different scope is refused at dispatch.
+      const proven = await heldWriterScope(request, heldWriter);
+      if (proven != null && (request.writeScope == null ||
+          JSON.stringify(request.writeScope) === JSON.stringify(proven))) inheritWriterScope(request, proven);
+    }
     if (resumeCompact !== null) {
       const source = resumeCompact.request;
       if (compactGapFences.get(request.childId) !== resumeCompact || source.resumeChildId !== request.childId)
@@ -25384,6 +25731,17 @@ export function createAcpChildTaskHost(options = {}) {
             ? { code: "prior_writer_unreconciled", delivery: "not-dispatched" } : {}),
         });
       }
+      // A scope-custody hold is released on disk by recovery. Run it before the
+      // status gate and the replacement scope proof, and reload: the record read
+      // above is the held one, so both checks would otherwise refuse a child
+      // whose hold has just been resolved.
+      await recoverPendingCheckoutScope(prior.child);
+      {
+        const reloaded = await loadBoundChild(request.reopenChildId, request.parentTaskId, {
+          evidenceOnly: request.actor === "codex" && request.targetMode === "isolated-worktree",
+        });
+        if (reloaded.error == null) prior.child = reloaded.child;
+      }
       if (request.actor === 'codex' && prior.child.status === STATUS_RECONCILIATION_REQUIRED &&
           prior.child.accessMode === 'trusted-full-host' && prior.child.targetMode === 'isolated-worktree') {
         prior.child = await settleScopedHostForResume(prior.child.childId, request.parentTaskId, prior.child) ?? prior.child;
@@ -25481,6 +25839,7 @@ export function createAcpChildTaskHost(options = {}) {
         if (proof?.scope != null) inheritWriterScope(request, proof.scope);
         if (proof?.head) request.reopenScopeProofHead = { childId: prior.child.childId, head: proof.head };
       }
+      if (prior.child.targetMode === "isolated-worktree") recordOwnerSuccessorScope(request);
       request.label ??= trimmed(prior.child.label);
       request.priorContinuity = prior.child.continuity;
       if (typeof store.readHistory === "function") request.recoveryCheckpoint = buildRecoveryCheckpoint(prior.child);
@@ -25544,8 +25903,7 @@ export function createAcpChildTaskHost(options = {}) {
         }
       }
       const siblings = (await store.list({ parentTaskId: request.parentTaskId }))?.children ?? [];
-      const existing = siblings.find(candidate => candidate.childId !== request.reopenChildId &&
-        candidate.reopenedFromChildId === request.reopenChildId);
+      const [existing] = await replacementSuccessors(prior.child, siblings);
       if (existing) {
         return fail("a linked replacement already exists; open it instead",
           { code: "replacement_exists", action: "open-replacement",
@@ -25576,6 +25934,16 @@ export function createAcpChildTaskHost(options = {}) {
         });
       }
       await recoverRetainedWorkspace(prior.child);
+      // A custody-only hold blocks every check below, so finish that exact
+      // operation's publication first. Any other hold stays in place.
+      if (prior.child.targetMode === "isolated-worktree" && prior.child.status === STATUS_RECONCILIATION_REQUIRED) {
+        await recoverPendingCheckoutScope(prior.child);
+        // Reload through the bound loader so an open record orphaned by a host
+        // restart is settled here. A raw read keeps it open, and the status gate
+        // below then refuses a session whose transport is already gone.
+        const reloaded = await loadBoundChild(prior.child.childId, request.parentTaskId, { evidenceOnly: true });
+        if (reloaded.error == null) prior.child = reloaded.child;
+      }
       if (!request.resumeWithoutPrompt && isBoundExceededCleanupFailure(prior.child.lastFailure?.diagnostic) &&
           ["uncertain", "unknown"].includes(classifyDeliveryProof(prior.child, failurePromptFor(prior.child)))) {
         return fail("the prior bound-exceeded turn's delivery is uncertain; reconcile it before sending a prompt",
@@ -26160,9 +26528,9 @@ export function createAcpChildTaskHost(options = {}) {
           }
           if (boundStartupHold) {
             const siblings = (await store.list({ parentTaskId: request.parentTaskId })).children;
-            if (checkoutOwner.childId !== request.resumeChildId || siblings.some(sibling =>
-              sibling.reopenedFromChildId === request.resumeChildId ||
-              (sibling.resumedFromChildId === request.resumeChildId && sibling.resumeSuccessorConsumesSource !== false)))
+            if (checkoutOwner.childId !== request.resumeChildId ||
+                (await replacementSuccessors(checkoutOwner, siblings)).length > 0 || siblings.some(sibling =>
+              sibling.resumedFromChildId === request.resumeChildId && sibling.resumeSuccessorConsumesSource !== false))
               return fail("The startup checkout or session has a successor.",
                 { code: "resume_reconciliation_required", delivery: "not-dispatched" });
             const settled = await settleScopedHostForResume(request.resumeChildId, request.parentTaskId, boundStartupHold,
@@ -26178,7 +26546,8 @@ export function createAcpChildTaskHost(options = {}) {
           const sameChildResume = checkoutOwner.childId === request.resumeChildId;
           if (sameChildResume) await recoverRetainedWorkspace(checkoutOwner);
           if (!sameChildResume) {
-            const staleResume = await prepareRetainedWorkspace(request, checkoutOwner, { allowRefresh: false });
+            const staleResume = await prepareRetainedWorkspace(request, checkoutOwner,
+              { allowRefresh: false, returningFromChild: true });
             if (staleResume) return staleResume;
           }
           const reconciled = await reconcileAndInspectPriorIsolatedWorktree(checkoutOwner, request, {
@@ -26400,8 +26769,10 @@ export function createAcpChildTaskHost(options = {}) {
           // every later boundary.
           const grantKey = `${request.parentTaskId}\u0000${request.originTurnId}`;
           const grant = turnGrants.get(grantKey);
+          const allowOptionalEffort = isOptionalEffortContinuation(request);
           const selected = grantedChoice(grant?.agentConfigs, request.agentKind,
-            request.agentConfig.modelId, request.agentConfig.effortId, requestChoice(request));
+            request.agentConfig.modelId, request.agentConfig.effortId,
+            { ...requestChoice(request), allowOptionalEffort });
           if (grant == null || selected === undefined ||
               typeof request.agentConfig.runtimeRevision !== "string" ||
               typeof request.agentConfig.catalogRevision !== "string" ||
@@ -26409,7 +26780,7 @@ export function createAcpChildTaskHost(options = {}) {
               !/^[a-f0-9]{64}$/.test(request.agentConfig.catalogRevision) ||
               (!needsRuntimeAdoption && selected.runtimeRevision !== request.agentConfig.runtimeRevision) ||
               (!needsCatalogAdoption && selected.catalogRevision !== request.agentConfig.catalogRevision) ||
-              !sameConfigValuesExceptRuntimeRevision(selected, request.agentConfig))
+              !sameConfigValuesExceptRuntimeRevision(selected, request.agentConfig, { allowOptionalEffort }))
             return fail("the ACP runtime/catalog changed after this turn grant was committed and the grant no longer matches the saved session exactly; no provider call was made", {
               code: "runtime_catalog_changed", delivery: "not-dispatched",
             });
@@ -26527,7 +26898,7 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("The predecessor's scope evidence changed before dispatch.",
         { code: "WRITE_SCOPE_UNVERIFIED", delivery: "not-dispatched" });
     if (request.useIntent && !request.resumeWithoutPrompt && request.targetMode !== "read-only" &&
-        request.writeScope == null)
+        request.writeScope == null && request.recordsOwnerWholeCopy !== true)
       return scopedWriterAdmissionFailure(request);
     request.readiness = readiness;
     // A live session keeps the runtime it was launched with.
@@ -26800,12 +27171,14 @@ export function createAcpChildTaskHost(options = {}) {
   // passes. A direct-send token is bound transitively: commit-to-send and
   // send-to-invocation windows both re-enter this recheck before provider
   // contact.
-  function derivedTupleDigest(grant, agentKind, modelId, effortId) {
+  function derivedTupleDigest(grant, agentKind, modelId, effortId, { allowOptionalEffort = false } = {}) {
     const key = JSON.stringify([agentKind, modelId, effortId]);
     const only = grant?.agentConfigs?.get(key) ?? null;
     // A repeated tuple is digested across all matching choices, so changing
     // any choice or its route still changes the digest.
-    const repeated = only === null ? grantedChoices(grant?.agentConfigs, agentKind, modelId, effortId) : [];
+    const repeated = only === null
+      ? grantedChoices(grant?.agentConfigs, agentKind, modelId, effortId, { allowOptionalEffort })
+      : [];
     const entryDigest = (entry) => {
       const selection = entry ? trustedHostForConfig(grant, entry) : null;
       return {
@@ -26861,7 +27234,8 @@ export function createAcpChildTaskHost(options = {}) {
     const modelId = config?.modelId ?? null;
     const effortId = config?.effortId ?? null;
     if (agentKind === null || modelId === null || effortId === null) return false;
-    return derivedTupleDigest(grant, agentKind, modelId, effortId) === expected;
+    return derivedTupleDigest(grant, agentKind, modelId, effortId,
+      { allowOptionalEffort: isOptionalEffortContinuation(request) }) === expected;
   }
   function derivedGrantRefusal() {
     return fail("no current ACP grant covers this task; the prepared message was not sent",
@@ -27336,7 +27710,8 @@ export function createAcpChildTaskHost(options = {}) {
     const grant = grantKey == null ? null : turnGrants.get(grantKey);
     const grantActive = grant != null && grant.revoked !== true && grant.superseded !== true;
     const grantConfig = grantActive
-      ? grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId, childChoice(child)) ?? null
+      ? grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
+          { ...childChoice(child), allowOptionalEffort: true }) ?? null
       : null;
     if (grantConfig?.accessMode !== undefined) agentConfig.accessMode = grantConfig.accessMode;
     let trustedHost = grantActive ? trustedHostForConfig(grant, grantConfig ?? agentConfig) : null;
@@ -27409,7 +27784,7 @@ export function createAcpChildTaskHost(options = {}) {
       ...(sessionEffortId === null ? {} : { sessionEffortId }),
     };
     agentConfig.derivedGrantDigest = derivedTupleDigest(grantActive ? grant : null,
-      child.agentKind, child.modelId, child.effortId);
+      child.agentKind, child.modelId, child.effortId, { allowOptionalEffort: true });
     // Queue compact is distinct from Compact now: it always enqueues for
     // the next available turn (even when idle) and coalesces with an
     // existing /compact for the same evidence instead of dispatching now.
@@ -27700,8 +28075,15 @@ export function createAcpChildTaskHost(options = {}) {
     let siblings = [];
     try { siblings = (await store.list({ parentTaskId }))?.children ?? []; }
     catch { return stop("replacement_ledger_unavailable", "The linked replacement ledger is unavailable; no replacement was started."); }
-    const existing = siblings.find(candidate => candidate.childId !== childId &&
-      candidate.reopenedFromChildId === childId);
+    let [existing] = await replacementSuccessors(source, siblings);
+    // A successor interrupted before contact still holds its reservation. Only
+    // an authorized replacement request may recover it; if the proof does not
+    // hold, the successor stands and the request is refused.
+    if (existing && allowRepair) {
+      const authorization = replacementAuthorization();
+      if (authorization.available === false) return authorization;
+      if (await recoverPrecontactHandoff(source)) [existing] = await replacementSuccessors(source, siblings);
+    }
     if (existing) {
       return stop("replacement_exists", "A linked replacement already exists; open it instead.",
         { action: "open-replacement", successorChildId: existing.childId,
@@ -28388,9 +28770,8 @@ export function createAcpChildTaskHost(options = {}) {
         { code: "status_not_closeable", status: child.status, delivery: "not-dispatched" });
     }
     const siblings = (await store.list({ parentTaskId }).catch(() => null))?.children ?? [];
-    if (siblings.some(s => s && s.childId !== childId &&
-        ((s.resumedFromChildId === childId && s.resumeSuccessorConsumesSource !== false) ||
-          s.reopenedFromChildId === childId))) {
+    if ((await replacementSuccessors(child, siblings)).length > 0 || siblings.some(s => s && s.childId !== childId &&
+        s.resumedFromChildId === childId && s.resumeSuccessorConsumesSource !== false)) {
       return fail("a successor already exists for this session",
         { code: "successor_exists", delivery: "not-dispatched" });
     }
@@ -28685,6 +29066,9 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function codexSend(params, nativeOrigin = null, autopilot = null) {
+    // Read before any params copy below: the marker is host-private and keyed
+    // on the original object, never on a client-supplied field.
+    const hostTransfer = transferRequests.get(params);
     const call = codexCallIdentity(params);
     if (call.error != null) return fail(call.error);
     const replaceScope = Object.hasOwn(params, "replaceWriteScope");
@@ -28916,12 +29300,13 @@ export function createAcpChildTaskHost(options = {}) {
       const wantedEffort = isReopen && linkedChild?.targetMode === "isolated-worktree" && effortId !== null
         ? effortId : (linkedChild?.effortId ?? effortId);
       const effectiveTargetFilter = targetMode ?? (selectionGroupId !== null ? "read-only" : null);
+      const allowOptionalEffort = linkedChild !== null && !isReopen;
       const tupleMatchesList = groupSelection === null
         ? exactTupleMatches(selected.agentConfigs, { agentKind, modelId: wantedModel, effortId: wantedEffort,
-          targetMode: effectiveTargetFilter })
+          targetMode: effectiveTargetFilter, allowOptionalEffort })
         : [groupSelection.config];
       const candidates = exactAccessChoices(selected.grant, tupleMatchesList,
-        { accessMode: requestedAccessMode, linkedChild });
+        { accessMode: requestedAccessMode, linkedChild, effortId: wantedEffort, allowOptionalEffort });
       if (candidates.length !== 1) {
         return fail(candidates.length === 0 ? "this exact model and effort was not selected by the owner for this turn"
           : (wantedModel === null
@@ -29019,6 +29404,19 @@ export function createAcpChildTaskHost(options = {}) {
             if (isResume && retainedFailureFacts(linkedChild) !== null)
               return fail("Resume this retained failure without a prompt before sending a message.",
                 { code: "resume_not_prompt_free", delivery: "not-dispatched" });
+            // A stopped successor's proven pre-contact reservation would hide
+            // the predecessor's scope. Active or contacted ones stay held.
+            if (isReopen) await recoverPrecontactHandoff(linkedChild);
+            // A custody hold is released on disk by recovery; reload before the
+            // replacement proof reads the checkout lock, or the proof compares
+            // against a scope this call has just published.
+            if (isReopen && linkedChild.targetMode === "isolated-worktree" &&
+                linkedChild.status === STATUS_RECONCILIATION_REQUIRED) {
+              await recoverPendingCheckoutScope(linkedChild);
+              const reloaded = await loadBoundChild(linkedChild.childId, linkedChild.parentTaskId,
+                { evidenceOnly: true });
+              if (reloaded.error == null) linkedChild = reloaded.child;
+            }
             try {
               retainedScope = await retainedWriterScope(linkedChild, {
                 trustedFullHost: trustedHostSelection != null, replacement: isReopen,
@@ -29215,7 +29613,7 @@ export function createAcpChildTaskHost(options = {}) {
           const tupleMatches = linkedChild !== null &&
             candidates[0]?.kind === linkedChild.agentKind &&
             candidates[0]?.modelId === linkedChild.modelId &&
-            candidates[0]?.effortId === linkedChild.effortId &&
+            effortCoveredByConfig(candidates[0], linkedChild.effortId, { allowOptionalEffort: !isReopen }) &&
             configAccessMode(selected.grant, candidates[0]) === childChoice(linkedChild).accessMode;
           const busyFollowUp = linkedChild !== null && params.reopenChildId == null &&
             params.resumeChildId == null && params.childId != null &&
@@ -29285,6 +29683,10 @@ export function createAcpChildTaskHost(options = {}) {
         catch (error) { return fail('private workspace could not be prepared: ' + errorMessage(error),
           { code: 'projectless_workspace_unavailable', delivery: 'not-dispatched' }); }
       }
+      const requestAgentConfig = linkedChild !== null && !isReopen &&
+        candidates[0].effortId !== linkedChild.effortId
+        ? { ...candidates[0], effortId: linkedChild.effortId }
+        : candidates[0];
       const requestParams = {
         conversationId: params.conversationId,
         agentKind,
@@ -29301,7 +29703,7 @@ export function createAcpChildTaskHost(options = {}) {
         writeScope:params.writeScope,
         replayOnly,
         councilAssignment,
-        priorContinuity: (params.reopenChildId || params.resumeChildId) ? linkedChild?.continuity : transferRequests.get(params)?.sourceContinuity,
+        priorContinuity: (params.reopenChildId || params.resumeChildId) ? linkedChild?.continuity : hostTransfer?.sourceContinuity,
         targetMode,
         sourceCheckout: targetMode === "read-only" ? undefined : sourceCheckout,
         acknowledgedDirectBranch: targetMode === "current-branch",
@@ -29310,14 +29712,13 @@ export function createAcpChildTaskHost(options = {}) {
         originTurnId: params.sourceTurnId,
         originCallKey: call.callKey,
         originCallId: call.callId,
-        agentConfig: candidates[0],
+        agentConfig: requestAgentConfig,
         selectionGroupId: groupSelection?.group.id ?? null,
         projectRoot: selected.projectRoot,
       };
       if (readOnlyBranchPin !== null) readOnlyBranchRequests.set(requestParams, readOnlyBranchPin);
-      const transfer = transferRequests.get(params);
-      if (transfer) {
-        transferRequests.set(requestParams, transfer);
+      if (hostTransfer) {
+        transferRequests.set(requestParams, hostTransfer);
       }
       if (trustedHostSelection !== null) {
         codexTrustedHostRequests.set(requestParams, trustedHostSelection);
@@ -29325,8 +29726,8 @@ export function createAcpChildTaskHost(options = {}) {
       if (nativeOrigin) nativeRequests.set(requestParams, nativeOrigin);
       if (autopilot) autopilotRequests.set(requestParams, autopilot);
       pending.agentKind = safeRequestedTuple(agentKind);
-      pending.modelId = safeRequestedTuple(candidates[0]?.modelId);
-      pending.effortId = safeRequestedTuple(candidates[0]?.effortId);
+      pending.modelId = safeRequestedTuple(requestAgentConfig?.modelId);
+      pending.effortId = safeRequestedTuple(requestAgentConfig?.effortId);
       pendingPhase("host-admission");
       const result = await sendInternal(requestParams, "codex", { attemptId: pending.attemptId, followUpAdmission, scopeReplacement,
         linkedReplacementSourceHeld: replacementAdmission != null });
@@ -31754,7 +32155,9 @@ export function createAcpChildTaskHost(options = {}) {
     const child = result.json.child;
     const sessionContinuation = child.recoveryDecision ? summarizeSessionContinuation(child) : null;
     if (params?.sessionPreflight === true) {
-      const assignment = child.councilAssignments?.findLast(row => row.current === true) ?? child.councilAssignments?.at(-1);
+      const assignment = Array.isArray(child.councilAssignments)
+        ? (child.councilAssignments.findLast(row => row.current === true) ?? child.councilAssignments.at(-1))
+        : child.continuity?.history?.at(-1);
       // A session-ready continuation is still held when dispatch would refuse it.
       const dispatchHold = sessionContinuation === null || sessionContinuation.mode === "held"
         ? null : await orchestratorContinuationHold(params, bound.child);
@@ -32162,8 +32565,9 @@ export function createAcpChildTaskHost(options = {}) {
             if (!LIVE_STATUSES.includes(child.status) && child.status !== STATUS_RECONCILIATION_REQUIRED) orphaned = false;
           }
           // Only skip re-probing when the proof was actually evaluated; a
-          // failed read or status write must be retried on a later list.
-          if (fullChild.historyHead) orphanProbed.set(childId, `${fullChild.historyHead.seq}:${fullChild.historyHead.hash}`);
+          // failed read or status write must be retried on a later list, as
+          // must a row still live behind a prior writer that has not exited.
+          if (!LIVE_STATUSES.includes(child.status) && fullChild.historyHead) orphanProbed.set(childId, `${fullChild.historyHead.seq}:${fullChild.historyHead.hash}`);
         }
         if (externalOwner) orphaned = child.status === STATUS_RECONCILIATION_REQUIRED;
         orphanReconciliationMs += Date.now() - orphanStartedAt;
@@ -34194,8 +34598,24 @@ export function createAcpChildTaskHost(options = {}) {
             } });
             reconciliationRequired.delete(childId);
           } else {
-            const reason = "Desktop stopped the exact ACP session; reconcile recorded write effects before replacement";
-            if (await markReconciliationRequired(childId, reason) !== reason) continue;
+            const custodyOp = child.targetMode === "isolated-worktree" &&
+              child.status === STATUS_RECONCILIATION_REQUIRED &&
+              !child.outputReconciliation &&
+              child.durableOutput?.invalidated !== true &&
+              child.recoveryFence?.reason === "IN_PROCESS_RECONCILIATION" &&
+              child.recoveryFence.scopeOperation !== undefined
+              ? await store.readContract?.({ childId, kind: "dispatch-operation" }).catch(() => null)
+              : null;
+            if (custodyOp?.state === "settled" &&
+                scopeOperationMatches(custodyOp, child.recoveryFence.scopeOperation)) {
+              // Preserve the exact custody-rebind hold and its scope operation
+              // so post-restart recovery can finish rebinding checkout custody.
+              // The desktop-shutdown cleanup-proof written above lets reload
+              // settle the stopped open session once that hold lifts.
+            } else {
+              const reason = "Desktop stopped the exact ACP session; reconcile recorded write effects before replacement";
+              if (await markReconciliationRequired(childId, reason) !== reason) continue;
+            }
           }
           releaseLiveChild(childId);
           startingChildren.delete(childId);
@@ -34440,7 +34860,7 @@ export function createAcpChildTaskHost(options = {}) {
     const selected = await grantedKindsForSource(params, { allowRevoked: false });
     if (selected.error != null) return fail(selected.error);
     if (grantedChoice(selected.agentConfigs, bound.child.agentKind, bound.child.modelId, bound.child.effortId,
-      childChoice(bound.child)) === undefined) {
+      { ...childChoice(bound.child), allowOptionalEffort: true }) === undefined) {
       return succeed({ ok: false, status: 'denied', reason: 'agent-not-selected', operation });
     }
     if (diagnosticsRevoked(selected.diagnosticsGeneration, identity.key)) {

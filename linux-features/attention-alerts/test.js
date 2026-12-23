@@ -289,8 +289,9 @@ test("notification sound patch preserves the fifth upstream notification argumen
 
 test("notification sound patch recognizes the current Rspack notification handler", () => {
   const source = officialNotificationFixture()
-    .replace('showNotification(e,t,n,r){', 'showNotification(e,t,n,r,i,s){let a,o,l=!1,c=!1,d=e=>{l||c||(c=!0,s?.(e))};')
+    .replace('showNotification(e,t,n,r){', 'showNotification(e,t,n,r,i,s){"use owl ic1:123456";let a,o,l=!1,c=!1,d=e=>{l||c||(c=!0,s?.(e))};')
     .replace('a!=null&&', 'null!=a&&')
+    .replace('this.removeNotification(a.id)', 'this.removeNotification(e.id)')
     .replaceAll('`click`', '"click"').replaceAll('`action`', '"action"').replaceAll('`reply`', '"reply"');
   assert.equal(notificationSoundContract(source), "current");
   const patched = applyAttentionNotificationSoundPatch(source);
@@ -441,6 +442,12 @@ test("notification patch rejects drifted duplicate and mixed contracts", () => {
     current + patched,
     current.replace("!this.isSupported()", "!this.supported()"),
     current.replace('case"log-message":', 'case"other-message":'),
+    current.replace('showNotification(e,t,n,r){', 'showNotification(e,t,n,r){"use owl ic1:123456";')
+      .replace('if(!this.isSupported())', 'if(!this.isSupported())')
+      .replace('a!=null&&', 'null!=a&&').replace('this.removeNotification(a.id)', 'this.removeNotification(e.id)')
+      .replace('"use owl ic1:123456";', 'otherStatement();'),
+    current.replace('a!=null&&(this.removeNotification(a.id)', 'null!=a&&(this.removeNotification(e.id)')
+      .replace('this.removeNotification(e.id),a.notification.close', 'this.removeNotification(e.other),a.notification.close'),
   ]) {
     const result = captureWarnings(() => applyAttentionNotificationSoundPatch(source));
     assert.equal(result.value, source);

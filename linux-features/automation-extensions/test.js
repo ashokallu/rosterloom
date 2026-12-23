@@ -193,17 +193,15 @@ function automationMainFixture() {
   return (
     "var __store=new Map(),__reads=0,__broken={value:!1};" +
     "var __modules={" +
-    // The shared tool-result library: text failures, text successes, parse failures.
-    '31105(e,t,r){Object.assign(t,{C:function(e){return{contentItems:"string"==typeof e?[{type:"inputText",text:e}]:e,success:!0}},R:function(e){return{contentItems:[{type:"inputText",text:e}],success:!1}},k:function(e,t){return{contentItems:[{type:"inputText",text:e}],success:!1}}})},' +
-    // The automation tool module: schema, keyed refusals and success builder.
-    "76027(e,t,r){var s=r(31105);" +
-    'let O={unsupportedHost:"Automations are only supported for local threads.",syncComplete:"Sync complete",syncPending:"Sync pending"},F={host_error:"failed"},D={safeParse:e=>({success:!0,data:e})};' +
-    'function B(e,t){return s.C([{type:"inputText",text:e},{type:"inputText",text:JSON.stringify(t)}])}' +
-    "r.d(t,{},{F:F,K:function(e){return s.R(O[e])},l:function(e,t){return s.R(`Failed to ${e} automation.`)}," +
-    'w:function(e){if(null==e)return s.C("Rendered automation card in the app.");if("delete"===e.mode){let{item:t,status:r,success:i}=e.deletion;return i?B("not_found"===r?"Automation already does not exist in the app.":"Deleted automation in the app.",{automationId:e.id,mode:e.mode,deleteStatus:"not_found"===r?"not_found":"deleted",snapshot:null==t?null:{kind:t.kind,name:t.name,rrule:t.rrule}}):s.R(F[r])}let t="Updated automation in the app.";return"create"===e.mode&&(t=e.item.isRetainedLegacy?"Created a device-only automation.":"Created automation in the app. Cost is $$5 and $&."),B(t,{automationId:e.item.id,mode:e.mode,status:e.item.status})},y:D})}' +
+    // The shared tool-result library: items, failures and parse failures.
+    '24919(e,t,r){let o={items:(e,t=!0)=>({contentItems:"string"==typeof e?[{type:"inputText",text:e}]:e,success:t}),failure:e=>o.items(e,!1),text:e=>o.items(e),invalidArguments:(e,t)=>o.items("Invalid arguments.",!1)};r.d(t,{},{u:function(e){let{name:t,parameters:r}=e,i=e.responses(o,t);return{name:t,parameters:r,definition:{},responses:i}}})},' +
+    // The automation tool module: schema, keyed refusals and rendered response builders.
+    "76027(e,t,r){var l=r(24919);" +
+    'let L="automation_update",j={unsupportedHost:"Automations are only supported for local threads.",syncComplete:"Sync complete",syncPending:"Sync pending"},F={host_error:"failed"},o={e:"syncPending",I:"syncComplete",p:"worktreeReview"},D={safeParse:e=>({success:!0,data:e})},$=Error,N=l.u({name:L,parameters:D,definition:()=>0,responses:(e,t)=>{function r(t,r){return e.items([{type:"inputText",text:t},{type:"inputText",text:JSON.stringify(r)}])}return{invalidArguments:r=>e.invalidArguments(t,r),failed:t=>e.failure(j[t]),mutationFailed:(t,r)=>r instanceof $||r instanceof Error&&(r.message===o.e||r.message===o.I||r.message===o.p)?e.failure(r.message):e.failure(`Failed to ${t} automation.`),persistentMode:()=>e.failure("Persistent mode is unavailable."),rendered:()=>e.text("Rendered automation card in the app."),deleted(t,n){let{item:i,status:s,success:a}=n;return a?r("not_found"===s?"Automation already does not exist in the app.":"Deleted automation in the app.",{automationId:t,mode:"delete",deleteStatus:"not_found"===s?"not_found":"deleted",snapshot:null==i?null:{kind:i.kind,name:i.name,rrule:i.rrule}}):e.failure(F[s])},saved(e,t){let n="Updated automation in the app.";return"create"===e&&(n=t.isRetainedLegacy?"Created a device-only automation. This ID cannot be attached to a Page or Dashboard. Do not call attach_automation_to_page. Find it in Scheduled on this device.":"Created automation in the app. For a Page or Dashboard refresh, pass automationId as automation_id to attach_automation_to_page and verify with list_page_automations. If attachment fails, keep the task and point the user to Scheduled."),r(n,{automationId:t.id,mode:e,status:t.status})}}}});' +
+    "r.d(t,{},{T:N});}" +
     "};" +
     "var r=id=>{let t={};return __modules[id]({},t,r),t};r.d=(t,e,o)=>Object.assign(t,o);" +
-    "var d0=r(31105),err=r(76027);" +
+    "var erw=r(76027);" +
     "var i3={_:{automations:{getAutomation:async e=>{__reads++;if(__broken.value)throw Error('private path');return __store.get(e)??null},deleteAutomation:async()=>'deleted'}}};" +
     "class Handler extends Object{" +
     'async create(){return{item:{id:"created",status:"ACTIVE"}}}' +
@@ -211,14 +209,13 @@ function automationMainFixture() {
     "async #n(e,t){t?.assertCurrent();let{item:r,status:n}=this.habitatAutomationsService?" +
     "await this.habitatAutomationsService.delete(e):{item:await i3._.automations.getAutomation(e),status:await i3._.automations.deleteAutomation(e)}," +
     'i="deleted"===n||"not_found"===n;return{item:r,success:i,status:n}}' +
-    "executeUpdateTool(e){return this.#re(e,this)}" +
-    '#re(e,t){return"local"!==e.hostId?Promise.resolve({response:err.K("unsupportedHost")}):' +
-    'this.habitatAutomationsService?.isLocalMigrationActive()?Promise.resolve({response:err.K(null!=this.habitatAutomationsService.getMigrationOwner()?"syncComplete":"syncPending")}):' +
-    "async function(e,{threadId:t,argumentsValue:r}){let i=err.y.safeParse(r);if(!i.success)return{response:d0.k(err.F,i.error)};let n=i.data;" +
-    'if("create"===n.mode){let{item:t}=await e.create(n);return{response:err.w({mode:n.mode,item:t})}}' +
-    'if("delete"===n.mode){let t=n.id??"";try{let r=await e.delete({id:t});' +
-    'return{response:err.w({mode:"delete",id:t,deletion:r})}}catch(e){return{response:err.l(n.mode,e)}}}' +
-    "return{response:err.w()}}(t,e)}}" +
+    "executeUpdateTool(e){return this.#nq(e,this)}" +
+    '#nq(e,t){return"local"!==e.hostId?Promise.resolve({response:erw.T.responses.failed("unsupportedHost")}):' +
+    'this.habitatAutomationsService?.isLocalMigrationActive()?Promise.resolve({response:erw.T.responses.failed(null!=this.habitatAutomationsService.getMigrationOwner()?"syncComplete":"syncPending")}):' +
+    "async function(e,{threadId:t,argumentsValue:r}){let{parameters:n,responses:i}=erw.T,s=n.safeParse(r);if(!s.success)return{response:i.invalidArguments(s.error)};let a=s.data;" +
+    'if("create"===a.mode){let{item:t}=await e.create(a);return{response:i.saved(a.mode,t)}}' +
+    'if("delete"===a.mode){let t=a.id??"";try{let r=await e.delete({id:t});return{response:i.deleted(t,r)}}catch(e){return{response:i.mutationFailed(a.mode,e)}}}' +
+    "return{response:i.rendered()}}(t,e)}}" +
     "module.exports={service:new Handler(),store:__store,broken:__broken,readCount:()=>__reads};"
   );
 }
@@ -291,7 +288,7 @@ test("automation read view returns secret-safe state through the upstream respon
   assert.equal(patched.split(AUTOMATION_READ_VIEW_MARKER).length - 1, 1);
   assert.equal(matchesAutomationReadViewContract(patched), true);
   assert.equal(applyAutomationReadViewPatch(patched), patched);
-  assert.ok(patched.includes("Cost is $$5 and $&."), "upstream create prose changed");
+  assert.ok(patched.includes("attach_automation_to_page"), "upstream create prose changed");
 
   const call = (loaded, argumentsValue, hostId = "local") =>
     loaded.service.executeUpdateTool({ hostId, threadId: null, argumentsValue });
@@ -349,28 +346,37 @@ test("automation read view stays inside the upstream host and migration guards",
 test("automation read view handler fails closed for changed guards, scope, and partial patches", () => {
   const fixture = automationMainFixture();
   const patched = applyAutomationReadViewPatch(fixture);
-  const drifted = [
+  const fixtureDrifts = [
     fixture.replace("isLocalMigrationActive", "migrationGuardChanged"),
     fixture.replace('return"local"!==e.hostId?', "return e.hostId!==zz.n?"),
     fixture.replace("async #n(e,t){t?.assertCurrent();", "async #n(e,t){"),
-    fixture.replace("let n=i.data;", "let i3={},n=i.data;"),
+    fixture.replace("let a=s.data;", "let i3={},a=s.data;"),
     fixture.replace("executeUpdateTool(e){", "}class OtherHandler{executeUpdateTool(e){"),
-    fixture.replace('if("delete"===n.mode)', 'if("delete"===other.mode)'),
-    fixture.replace('err.K("unsupportedHost")', 'err.l("unsupportedHost")'),
-    fixture.replace("err=r(76027);", "err=r(1);"),
-    // The handler and the tool module must answer through one result library.
-    fixture.replace("var d0=r(31105)", "var d0=r(31106)"),
-    fixture.replace(",y:D})", ",zz:D})"),
-    fixture.replace("return s.R(O[e])", "return s.C(O[e])"),
+    fixture.replace('if("delete"===a.mode)', 'if("delete"===other.mode)'),
+    fixture.replace('erw.T.responses.failed("unsupportedHost")', 'erw.T.responses.failure("unsupportedHost")'),
+    fixture.replace("erw=r(76027);", "erw=r(1);"),
+    fixture.replace("r.d(t,{},{T:N});", "r.d(t,{},{T:Z});"),
+    fixture.replace("N=l.u({name:L,parameters:D,definition:()=>0,", "N=l.u({name:L,parameters:D,other:()=>0,"),
+    fixture.replace('function r(t,r){return e.items([{type:"inputText",text:t},{type:"inputText",text:JSON.stringify(r)}])}', "function r(t,r){return e.items([])}"),
     fixture.replace('"Rendered automation card in the app."', '"Rendered the automation card."'),
-    fixture.replace("status:e.item.status})", "status:e.item.state})"),
+    fixture.replace("failed:t=>e.failure(j[t])", "failed:t=>e.failure(O[t])"),
+    fixture.replace("mutationFailed:(t,r)=>r instanceof $||", "mutationFailed:(t,r)=>r instanceof $&&"),
+    fixture.replace('unsupportedHost:"Automations are only supported for local threads.",', 'unsupportedHost:"Automations unsupported.",'),
+    fixture.replace("return{response:i.rendered()}", "return{response:i.saved()}"),
+    fixture.replace("let{parameters:n,responses:i}=erw.T", "let{parameters:n,responses:z}=erw.T"),
     fixture + fixture,
     `${fixture}/*${AUTOMATION_READ_VIEW_MARKER}*/`,
+  ];
+  const patchedDrifts = [
     patched.replace("Read automation state from the app.", "Changed response."),
     patched.replace("kind:codexLinuxAutomationItem.kind", "kind:null"),
+    patched.replace('mutationFailed("view")', 'mutationFailed("delete")'),
+    patched.replace("codexLinuxAutomationReadViewResponse:value=>", "codexLinuxAutomationReadViewResponse:other=>"),
+    patched.replace("return/*" + AUTOMATION_READ_VIEW_MARKER + "*/{response:i.rendered()}", "return{response:i.rendered()}"),
   ];
+  const drifted = [...fixtureDrifts, ...patchedDrifts];
   for (const [index, source] of drifted.entries()) {
-    assert.notEqual(source, index >= 15 ? patched : fixture, `drift ${index} did not change the fixture`);
+    assert.notEqual(source, index < fixtureDrifts.length ? fixture : patched, `drift ${index} did not change the fixture`);
     assert.equal(matchesAutomationReadViewContract(source), false, `drift ${index} matched`);
     assert.equal(applyAutomationReadViewPatch(source), source, `drift ${index} was patched`);
   }
@@ -633,20 +639,21 @@ test("duplicate or changed dynamic tool catalogs are left unchanged", () => {
   }
 });
 
-function scheduleModule({ id = "qKlE", parser = "W", summary = "Q", combine = "es", number = "ee" } = {}) {
+const UTC_FAST_PATH = "let Z={G:Array.from({length:7})},p=e.interval,q=e.weekdays,c=e.utcStart,m=e.utcStart;if(1===p&&q.length===Z.G.length&&null!=c){let s=Math.round(((m??c)-c)/864e5);return u.mm(t.formatTime(c+864e5*s),q,t)}";
+
+function scheduleModule({ id = "qKlE", parser = "W", summary = "Q", combine = "es", number = "ee", utcFastPath = "" } = {}) {
   return `${id}(e,t,n){var o=n("rr"),u=n("ut");` +
     `function ${number}(e){return Array.isArray(e)?"number"==typeof e[0]?e[0]:null:"number"==typeof e?e:null}` +
     `function ${combine}(e,t){return String(e).padStart(2,"0")+":"+String(t).padStart(2,"0")}` +
-    `function ${parser}(e){if(!e)return null;try{var t,n,r;let i,a,l=(0,o.YI)(e),c=l.rrules()[0];if(!c)return null;let p=c.options,f=days(p),m=${number}(p.byminute);` +
-    "return{freq:p.freq,isSingleRecurrence:1===l.rrules().length,hasMultipleTimeValues:Array.isArray(p.byhour)&&p.byhour.length>1||Array.isArray(p.byminute)&&p.byminute.length>1,interval:Math.max(1,Math.round(p.interval??1)),minute:m,origOptions:c.origOptions,rruleText:e," +
-    `time:(t=p.byhour,n=p.byminute,r=p,i=${number}(t),a=${number}(n),null!=i&&null!=a?${combine}(i,a):r.dtstart?${combine}(r.dtstart.getHours(),r.dtstart.getMinutes()):h),weekdays:f}}catch{return null}}` +
-    `function ${summary}(e,t){if(!e||e.hasMultipleTimeValues)return null;let n=L(e.weekdays),r=7===n.length;if(e.freq!==o.p3.DAILY&&e.freq!==o.p3.WEEKLY)return null;let i=(0,u.mm)(e.time,t);return i?function({intl:e,timeLabel:n}){return e.formatMessage({id:"settings.automations.scheduleSummary.daily",defaultMessage:"Daily at {time}"},{time:n})}({intl:t,isEveryDay:r,timeLabel:i,weekdays:n}):null}` +
+    `function ${parser}(e){if(!e)return null;try{let l=(0,o.YI)(e),n=l.rrules(),c=n[0];if(!c)return null;let{freq:i,dtstart:a,byhour:p,byminute:b,byweekday:s,interval:v}=c.options,d=p?.[0],m=b?.[0]??null,g=null!=d&&null!=m,f=days(s,e);` +
+    `return{freq:i,isSingleRecurrence:1===n.length,hasMultipleTimeValues:count.F(p)>1||count.F(b)>1,interval:Math.max(1,Math.round(v??1)),minute:m,origOptions:c.origOptions,rruleText:e,utcStart:g?new Date(a):null,time:g?${combine}(d,m):${combine}(a.getHours(),a.getMinutes()),weekdays:f}}catch{return null}}` +
+    `function ${summary}(e,t,n){if(!e||e.hasMultipleTimeValues)return null;let h=L(e.weekdays),r=7===h.length;if(e.freq!==o.p3.DAILY&&e.freq!==o.p3.WEEKLY)return null;${utcFastPath}let i=(0,u.mm)(e.time,t);return i?function({intl:e,timeLabel:n}){return e.formatMessage({id:"settings.automations.scheduleSummary.daily",defaultMessage:"Daily at {time}"},{time:n})}({intl:t,isEveryDay:r,timeLabel:i,weekdays:h}):null}` +
     `function render(e,t){return ${summary}(${parser}(N(e)),t)??null}n.d(t,{render:()=>render})` +
     "}";
 }
 
-function renderSchedule(source, options) {
-  const modules = loadChunkModules(source, { days: () => [], L: (value) => value, N: (value) => value, h: "00:00" });
+function renderSchedule(source, options, { days = () => [], formatTime = (value) => String(value) } = {}) {
+  const modules = loadChunkModules(source, { count: { F: (value) => value?.length ?? 0 }, days, L: (value) => value, N: (value) => value });
   const exports = {};
   const rrule = { p3: { DAILY: 3, WEEKLY: 2 }, YI: () => ({ rrules: () => [{ options, origOptions: options }] }) };
   const labels = { mm: (time) => `[${time}]` };
@@ -657,6 +664,7 @@ function renderSchedule(source, options) {
   const intl = {
     formatMessage: (_message, { time }) => `Daily at ${time}`,
     formatList: (items) => items.join(" and "),
+    formatTime,
   };
   return exports.render("RRULE:FREQ=DAILY", intl);
 }
@@ -669,28 +677,59 @@ test("current schedule owner gains multi-time parsing and summary labels inside 
   const patched = applyAutomationScheduleMultiTimePatch(source);
   assert.notEqual(patched, source);
   assert.ok(patched.includes(unrelated));
-  assert.match(patched, /hasMultipleTimeValues:codexLinuxRruleTimes\(p\.byhour,p\.byminute,p,es\)\.length>1,/u);
-  assert.match(patched, /timeValues:codexLinuxRruleTimes\(p\.byhour,p\.byminute,p,es\),weekdays:f\}/u);
-  assert.match(patched, /function Q\(e,t\)\{if\(!e\)return null;/u);
+  assert.match(patched, /hasMultipleTimeValues:codexLinuxRruleTimes\(p,b,\{dtstart:a\},es\)\.length>1,/u);
+  assert.match(patched, /timeValues:codexLinuxRruleTimes\(p,b,\{dtstart:a\},es\),weekdays:f\}/u);
+  assert.match(patched, /function Q\(e,t,n\)\{if\(!e\)return null;/u);
   assert.match(patched, /let i=codexLinuxAutomationTimeLabel\(e,t,\(e,t\)=>\(0,u\.mm\)\(e,t\)\);return i\?/u);
   assert.equal(matchesAutomationScheduleContract(patched), true);
   assert.equal(applyAutomationScheduleMultiTimePatch(patched), patched);
 
-  const multi = { freq: 3, byhour: [17, 9], byminute: [0] };
+  const multi = { freq: 3, dtstart: new Date(2020, 0, 1, 9, 0), byhour: [17, 9], byminute: [0] };
   assert.equal(renderSchedule(source, multi), null);
   assert.equal(renderSchedule(patched, multi), "Daily at [09:00] and [17:00]");
-  assert.equal(renderSchedule(patched, { freq: 3, byhour: [8], byminute: [30] }), "Daily at [08:30]");
+  assert.equal(renderSchedule(patched, { freq: 3, dtstart: new Date(2020, 0, 1, 8, 30), byhour: [8], byminute: [30] }), "Daily at [08:30]");
 });
+test("a daily multi-time rule with a UTC start keeps every scheduled time", () => {
+  const source = chunk(scheduleModule({ utcFastPath: UTC_FAST_PATH }));
+  assert.equal(matchesAutomationScheduleContract(source), true);
+  const patched = applyAutomationScheduleMultiTimePatch(source);
+  assert.ok(patched.includes("null!=c&&!e.hasMultipleTimeValues){let s=Math.round"));
+  assert.equal(matchesAutomationScheduleContract(patched), true);
+  assert.equal(applyAutomationScheduleMultiTimePatch(patched), patched);
+
+  const start = new Date(Date.UTC(2020, 0, 1, 9, 0));
+  const multi = { freq: 3, dtstart: start, byhour: [9, 17], byminute: [0] };
+  const seven = () => Array.from({ length: 7 }, (_, index) => index);
+  const render = (value) => renderSchedule(value, multi, { days: seven, formatTime: (at) => `T${at}` });
+  // Without the guard the UTC fast path returns before the multi-time label.
+  const unguarded = patched.replace("&&!e.hasMultipleTimeValues){let s=Math.round", "){let s=Math.round");
+  const fastPath = render(unguarded);
+  assert.ok(fastPath.startsWith("[T"), fastPath);
+  assert.notEqual(fastPath, "Daily at [09:00] and [17:00]");
+  assert.equal(render(patched), "Daily at [09:00] and [17:00]");
+});
+
+// Pinned behaviour: a rule that supplies only one dimension keeps the
+// DTSTART component for the other, so BYHOUR=9 on an 08:30 start reads 09:30.
+test("a single partial dimension keeps the start's other component", () => {
+  const patched = applyAutomationScheduleMultiTimePatch(chunk(scheduleModule()));
+  const start = new Date(2020, 0, 1, 8, 30);
+  assert.equal(renderSchedule(patched, { freq: 3, dtstart: start, byhour: [9] }), "Daily at [09:30]");
+  assert.equal(renderSchedule(patched, { freq: 3, dtstart: start, byminute: [45] }), "Daily at [08:45]");
+});
+
 
 test("schedule matcher rejects duplicate, partial, and incoherent owners", () => {
   const owner = scheduleModule();
   const cases = [
     chunk(owner, scheduleModule({ id: "aaaa", parser: "P", summary: "S" })),
-    chunk(owner.replace("time:(t=p.byhour", "time:(t=p.byhours")),
+    chunk(owner.replace("time:g?es(d,m)", "time:g?changed(d,m)")),
     chunk(owner.replace("function render(e,t){return Q(W(N(e)),t)??null}", "")),
+    chunk(owner.replace("function Q(e,t,n){", "function Q(e,t){")),
+    chunk(owner.replace("function Q(e,t,n){", "function Q(e,t,n=!0){")),
     chunk(owner.replace("if(!e||e.hasMultipleTimeValues)return null;", "if(!e)return null;")),
     chunk(owner.replace("let i=(0,u.mm)(e.time,t);", "let i=(0,u.mm)(e.dtstart,t);")),
-    chunk(owner.replace("function render(", "function Q(e,t){if(!e||e.hasMultipleTimeValues)return null;return t}function render(")),
+    chunk(owner.replace("function render(", "function Q(e,t,n){if(!e||e.hasMultipleTimeValues)return null;return t}function render(")),
   ];
   for (const source of cases) {
     assert.equal(matchesAutomationScheduleContract(source), false);

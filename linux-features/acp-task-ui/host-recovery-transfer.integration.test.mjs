@@ -335,9 +335,12 @@ async function fixture(t, { automaticResumeClock, withoutReleaseRoute = false, d
         assertCheckout: async () => assert.equal(git('rev-parse', 'HEAD'), head), release() {} }) }));
     return { ok: response.success, body: JSON.parse(response.contentItems[0].text) };
   }
+  // A real prompt-free resume carries no write scope, so the writer default below
+  // does not apply to it. A test that supplies one is probing the refusal.
   const send = overrides => nativeCall('acp_send_child_task', { agentKind: 'deepseek', modelId: SOURCE.model,
     effortId: 'high', message: 'Write', targetMode: 'isolated-worktree', councilRole: 'workhorse',
-    phaseId: 'source', sourceRevision: head, writeScope: { prefixes: ['src'] }, ...overrides },
+    phaseId: 'source', sourceRevision: head,
+    writeScope: overrides.resumeChildId != null && overrides.message === '' ? null : { prefixes: ['src'] }, ...overrides },
   (params, origin) => host.nativeSend(params, origin));
   const resume = resumeChildId => nativeCall('acp_send_child_task', { resumeChildId, message: '' },
     (params, origin) => host.nativeSend(params, origin));
@@ -538,8 +541,7 @@ test('a failed writer resumes on the same record and retained checkout without a
   const before = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId, complete: true })).json.child;
   assert.equal(before.status, 'failed');
   const checkout = before.worktree.path;
-  const reopened = await fx.send({ resumeChildId: before.childId, message: '',
-    intentId: 'resume-existing-writer' });
+  const reopened = await fx.send({ resumeChildId: before.childId, message: '' });
   assert.equal(reopened.ok, true, reopened.body.error);
   assert.equal(reopened.body.childId, before.childId);
   assert.equal(reopened.body.resumed, true);
@@ -561,10 +563,11 @@ test('a failed writer resumes on the same record and retained checkout without a
   assert.equal(fx.starts.length, 2, 'the follow-up does not start another agent');
 });
 
-test('a one-click resume recovers a session scope that a later turn re-scoped', { timeout: 60_000 }, async t => {
+for (const retiredWork of [false, true]) test(`a one-click resume after an explicit rescope ${
+    retiredWork ? 'refuses leftover work in the retired scope' : 'recovers the replaced scope'}`, { timeout: 60_000 }, async t => {
   const fx = await fixture(t);
   fx.sendHooks.deepseek = async ({ target }) => {
-    await writeFile(path.join(target, 'src/retained.txt'), 'keep this work\n');
+    if (retiredWork) await writeFile(path.join(target, 'src/retained.txt'), 'keep this work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
       messages: [{ actor: 'agent', messageId: `reply-${randomUUID()}`, text: 'partial work' }],
       terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
@@ -572,33 +575,46 @@ test('a one-click resume recovers a session scope that a later turn re-scoped', 
   const failed = await fx.send({ message: 'Write then stop', writeScope: { prefixes: ['src'] } });
   assert.equal(failed.ok, false);
   const childId = failed.body.childId;
-  const reopened = await fx.send({ resumeChildId: childId, message: '', writeScope: null,
-    intentId: 'resume-rescope-first' });
+  const reopened = await fx.send({ resumeChildId: childId, message: '', writeScope: null, intentId: null });
   assert.equal(reopened.ok, true, reopened.body.error);
   assert.equal(reopened.body.resumed, true);
-  // A later turn continues the same session under a wider scope. The host
+  // A later turn explicitly replaces the scope with a disjoint one. The host
   // records that scope as the scope the session currently holds.
-  fx.sendHooks.deepseek = afterCompletedPromptWrite(fx.sendHooks.deepseek);
-  const followup = await fx.send({ childId, message: 'Continue with the whole-target scope',
-    writeScope: { prefixes: ['.'] }, intentId: 'resume-rescope-follow' });
-  assert.equal(followup.ok, false, 'the follow-up turn fails and leaves the session resumable');
+  fx.sendHooks.deepseek = async request => {
+    await writeFile(path.join(request.target, 'README.md'), 'replacement work\n');
+    return { turnComplete: true, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
+      messages: [{ actor: 'agent', messageId: `reply-${randomUUID()}`, text: 'replaced' }] };
+  };
+  const startsBeforeWiden = fx.starts.length;
+  const unannounced = await fx.send({ childId, message: 'Widen without saying so',
+    writeScope: { prefixes: ['.'] }, intentId: 'resume-rescope-unannounced' });
+  assert.equal(unannounced.ok, false);
+  assert.equal(unannounced.body.code, 'scope_changed', 'a follow-up cannot widen implicitly');
+  assert.equal(fx.starts.length, startsBeforeWiden);
+  const followup = await fx.send({ childId, message: 'Continue on a disjoint scope',
+    writeScope: { prefixes: ['README.md'] }, replaceWriteScope: { prefixes: ['src'] }, intentId: 'resume-rescope-follow' });
+  assert.equal(followup.ok, true, followup.body.error);
   const store = createChildTaskStore({ rootDir: fx.rootDir });
   const child = (await store.read({ childId })).child;
-  assert.equal(child.status, 'failed');
   const contract = await store.readContract({ childId, kind: 'target-binding' });
   const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
   const lock = await ledger.readCheckoutOwnership({ parentTaskId: child.parentTaskId,
     creatorChildId: child.worktree.creatorChildId ?? childId, worktreePath: child.worktree.path });
-  // The checkout lock still holds the scope bound when the checkout was
-  // claimed. The session's own contract holds the scope of its latest turn.
-  assert.notEqual(lock.scopeDigest, contract.scopeDigest,
-    'the lock snapshot and the session contract record different scopes');
-  // The one-click resume recovers the scope the session actually holds
-  // instead of refusing the session over the stale lock snapshot.
-  const resumed = await fx.send({ resumeChildId: childId, message: '', writeScope: null,
-    intentId: 'resume-rescope-second' });
+  assert.equal(lock.scopeDigest, contract.scopeDigest, 'the explicit replacement moves the checkout lock too');
+  // The one-click resume recovers the replaced scope, not the retired one.
+  const startsBeforeResume = fx.starts.length;
+  const resumed = await fx.send({ resumeChildId: childId, message: '', writeScope: null, intentId: null });
+  if (retiredWork) {
+    // Uncommitted work under the retired scope is outside current authority.
+    assert.equal(resumed.ok, false);
+    assert.match(resumed.body.error, /outside-scope/);
+    assert.equal(fx.starts.length, startsBeforeResume);
+    return;
+  }
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.resumed, true);
+  assert.equal((await store.readContract({ childId, kind: 'target-binding' })).scopeDigest, contract.scopeDigest,
+    'the resume neither widens nor narrows the recorded scope');
   const after = (await fx.host.read({ conversationId: 'parent', childId, complete: true })).json.child;
   assert.equal(after.status, 'running');
 });
@@ -649,8 +665,7 @@ test('a pre-existing refused binding without provider contact is refused for res
   fx.sendHooks.deepseek = null;
   await fx.restartWithoutReleaseRoute();
   const startsBefore = fx.starts.length;
-  const refused = await fx.send({ resumeChildId: childId, message: '', writeScope: null,
-    intentId: 'refused-binding-resume' });
+  const refused = await fx.send({ resumeChildId: childId, message: '', writeScope: null });
   assert.equal(refused.ok, false);
   assert.equal(refused.body.code, 'resume_scope_unavailable');
   assert.match(String(refused.body.error ?? refused.body.code), /effective/);
@@ -681,8 +696,7 @@ test('a crash after publication but before invocation leaves the scope unproven'
   fx.sendHooks.deepseek = null;
   await fx.restartWithoutReleaseRoute();
   const startsBefore = fx.starts.length;
-  const refused = await fx.send({ resumeChildId: childId, message: '', writeScope: null,
-    intentId: 'crash-window-resume' });
+  const refused = await fx.send({ resumeChildId: childId, message: '', writeScope: null });
   assert.equal(refused.ok, false);
   assert.equal(refused.body.code, 'resume_scope_unavailable');
   assert.match(String(refused.body.error ?? refused.body.code), /effective/);
@@ -694,7 +708,7 @@ test('a refused revert to the creation scope does not widen resume', { timeout: 
   const wide = { prefixes: ['.'], ignoredPrefixes: [] };
   const narrow = { prefixes: ['src'], ignoredPrefixes: [] };
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [],
+    sessionRetained: false, messages: partialReply(),
     terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const failed = await fx.send({ message: 'Write wide', writeScope: { prefixes: ['.'] } });
   assert.equal(failed.ok, false);
@@ -702,8 +716,7 @@ test('a refused revert to the creation scope does not widen resume', { timeout: 
   const store = createChildTaskStore({ rootDir: fx.rootDir });
   const operationBeforeResume = await store.readContract({ childId, kind: 'dispatch-operation' });
   assert.ok(operationBeforeResume?.childId === childId, "the dispatch proof is bound to its journal's child");
-  const reopened = await fx.send({ resumeChildId: childId, message: '', writeScope: null,
-    intentId: 'widen-reopen' });
+  const reopened = await fx.send({ resumeChildId: childId, message: '', writeScope: null });
   assert.equal(reopened.ok, true, reopened.body.error);
   // Contacted narrowing: the effective scope is now src, lock still holds wide.
   assert.equal((await store.readContract({ childId, kind: 'dispatch-operation' })).intentId,
@@ -721,7 +734,7 @@ test('a refused revert to the creation scope does not widen resume', { timeout: 
   const lock = await ledger.readCheckoutOwnership({ parentTaskId: 'parent',
     creatorChildId: original.worktree.creatorChildId, worktreePath: original.worktree.path });
   const wideDigest = createHash('sha256').update(JSON.stringify(wide)).digest('hex');
-  assert.equal(lock.scopeDigest, wideDigest, 'the lock holds the creation wide scope');
+  assert.equal(lock.scopeDigest, narrowDigest, 'the answered narrowing rebinds the checkout lock');
   // Pre-fix journal shape: a refused widen back to the lock was published
   // before admissions. It must not be installed as effective scope.
   const wideArtifact = await store.putArtifact({ childId,
@@ -749,8 +762,7 @@ test('a refused revert to the creation scope does not widen resume', { timeout: 
   fx.sendHooks.deepseek = null;
   await fx.restartWithoutReleaseRoute();
   const startsBefore = fx.starts.length;
-  const refused = await fx.send({ resumeChildId: childId, message: '', writeScope: null,
-    intentId: 'widen-resume' });
+  const refused = await fx.send({ resumeChildId: childId, message: '', writeScope: null });
   assert.equal(refused.ok, false);
   assert.equal(refused.body.code, 'resume_scope_unavailable');
   assert.match(String(refused.body.error ?? refused.body.code), /effective/);
@@ -780,8 +792,7 @@ test('a refused revert to the creation scope does not widen resume', { timeout: 
   await assert.rejects(interrupted.appendEvidence({ ...staleOperation, state: 'held' }), /fixture interrupted/);
   assert.equal((await ledger.readSendIntent(parentTaskId, stale.intentId)).state, 'held');
   assert.equal((await store.readContract({ childId, kind: 'dispatch-operation' })).state, 'prompt-invoked');
-  const crashRefused = await fx.send({ resumeChildId: childId, message: '', writeScope: null,
-    intentId: 'resume-retry-after-publication-fault' });
+  const crashRefused = await fx.send({ resumeChildId: childId, message: '', writeScope: null });
   assert.equal(crashRefused.ok, false);
   assert.equal(crashRefused.body.code, 'resume_scope_unavailable');
   assert.equal(fx.starts.length, startsBefore);
@@ -814,8 +825,7 @@ test('a held contact-possible intent without post-invocation delivery is refused
   fx.sendHooks.deepseek = null;
   await fx.restartWithoutReleaseRoute();
   const startsBefore = fx.starts.length;
-  const refused = await fx.send({ resumeChildId: childId, message: '', writeScope: null,
-    intentId: 'held-contact-resume' });
+  const refused = await fx.send({ resumeChildId: childId, message: '', writeScope: null });
   assert.equal(refused.ok, false);
   assert.equal(refused.body.code, 'resume_scope_unavailable');
   assert.equal(fx.starts.length, startsBefore, 'a held contact starts no adapter');
@@ -858,13 +868,19 @@ test('a one-click writer resume refuses a write scope that differs from the save
   const childId = created.body.childId;
   const before = (await fx.host.read({ conversationId: 'parent', childId, complete: true })).json.child;
   const startsBefore = fx.starts.length;
-  // The saved session is bound to src/, so a wider or different scope is not a
-  // one-click resume; the host refuses before any adapter start.
-  const refused = await fx.send({ resumeChildId: childId, message: '',
-    targetMode: 'isolated-worktree', writeScope: { prefixes: ['src', 'README.md'] } });
-  assert.equal(refused.ok, false);
-  assert.equal(refused.body.code, 'scope_changed');
-  assert.equal(fx.starts.length, startsBefore, 'a refused resume starts no adapter');
+  // A prompt-free resume takes its authority from the saved session alone. Any
+  // supplied scope or intent is refused, so a resume can never rescope it.
+  for (const [name, overrides] of [
+    ['wider', { writeScope: { prefixes: ['src', 'README.md'] }, intentId: null }],
+    ['identical', { writeScope: { prefixes: ['src'] }, intentId: null }],
+    ['narrower', { writeScope: { prefixes: ['src/app.js'] }, intentId: null }],
+    ['intent only', { writeScope: null, intentId: 'resume-with-intent' }],
+  ]) {
+    const refused = await fx.send({ resumeChildId: childId, message: '', targetMode: 'isolated-worktree', ...overrides });
+    assert.equal(refused.ok, false, name);
+    assert.equal(refused.body.code, 'resume_workspace_reconstruction_authority', name);
+    assert.equal(fx.starts.length, startsBefore, 'a refused resume starts no adapter');
+  }
   const after = (await fx.host.read({ conversationId: 'parent', childId, complete: true })).json.child;
   assert.equal(after.status, before.status);
   assert.equal(after.binding.sessionId, before.binding.sessionId);
@@ -873,7 +889,7 @@ test('a one-click writer resume refuses a write scope that differs from the save
 test('prompt-free resume refuses when either owner lacks its own durable scope binding', { timeout: 60_000 }, async t => {
   const fx = await fixture(t);
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [],
+    sessionRetained: false, messages: partialReply(),
     terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const first = await fx.send({ message: 'Initial work', intentId: 'x-owner-start',
     writeScope: { prefixes: ['src'] } });
@@ -904,7 +920,7 @@ test('prompt-free resume refuses when either owner lacks its own durable scope b
 test('an explicit cross-owner scope cannot bypass a historical/current conflict', { timeout: 60_000 }, async t => {
   const fx = await fixture(t);
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [],
+    sessionRetained: false, messages: partialReply(),
     terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const first = await fx.send({ message: 'Initial work', intentId: 'x-owner-start',
     writeScope: { prefixes: ['src'] } });
@@ -933,11 +949,16 @@ test('an explicit cross-owner scope cannot bypass a historical/current conflict'
     scopeDigest: wideDigest, baselineArtifact: wideArtifact });
   fx.sendHooks.deepseek = null;
   const startsBefore = fx.starts.length;
-  // A native caller supplies the successor's scope for the saved session. The
-  // scope matches the current owner, but the historical session bound src/;
-  // the conflict must still refuse before any adapter start.
-  const refused = await fx.send({ resumeChildId: original.childId, message: '',
+  // A native caller cannot supply the successor's scope for the saved session.
+  const supplied = await fx.send({ resumeChildId: original.childId, message: '',
     targetMode: 'isolated-worktree', writeScope: wideScope });
+  assert.equal(supplied.ok, false);
+  assert.equal(supplied.body.code, 'resume_workspace_reconstruction_authority');
+  assert.equal(fx.starts.length, startsBefore, 'a supplied scope starts no adapter');
+  // Without one, the historical src/ scope still conflicts with the current
+  // owner's binding and must refuse before any adapter start.
+  const refused = await fx.send({ resumeChildId: original.childId, message: '',
+    targetMode: 'isolated-worktree' });
   assert.equal(refused.ok, false);
   assert.equal(refused.body.code, 'resume_scope_unavailable');
   assert.equal(fx.starts.length, startsBefore, 'a conflicting explicit scope starts no adapter');
@@ -969,6 +990,10 @@ test('a one-click trusted-host resume reuses the saved access mode and session',
 
 const ROLE_DEFAULT_SCOPE = normalizeWriteScope({ prefixes: ['.'] });
 const ROLE_DEFAULT_SCOPE_DIGEST = sha256(JSON.stringify(ROLE_DEFAULT_SCOPE));
+
+// Scope proof for a resume or handoff needs an observed reply: a writer lost
+// before answering stays unproven.
+const partialReply = () => [{ actor: 'agent', messageId: `reply-${randomUUID()}`, text: 'partial work before loss' }];
 
 async function failedRoleDefaultTrustedWriter(fx, message) {
   const prompts = [];
@@ -1068,7 +1093,7 @@ test('an admitted role-default trusted writer recovers its held original scope a
   assert.equal(nextBinding.scopeOperation.intentId, nextOperation.intentId);
 });
 
-test('a manually reattached role-default writer recovers its held scope from exact prior-epoch custody', { timeout: 120_000 }, async t => {
+for (const sender of ['codex', 'owner-panel']) test(`a manually reattached role-default writer recovers its held scope from exact prior-epoch custody (${sender} follow-up)`, { timeout: 120_000 }, async t => {
   const fx = await fixture(t, { trustedHost: true });
   if (!fx) return;
   const initialMessage = 'Edit the scoped files before the remote failure';
@@ -1097,9 +1122,18 @@ test('a manually reattached role-default writer recovers its held scope from exa
       nextJobId: `next-${randomUUID()}`,
       messages: [{ actor: 'agent', messageId: `reply-${randomUUID()}`, text: 'continued scoped work' }] };
   };
-  const continued = await fx.send({ childId, message: followMessage, writeScope: null,
-    intentId: 'manual-reopened-scope-follow-up' });
-  assert.equal(continued.ok, true, continued.body?.error ?? continued.body?.code ?? 'no-code');
+  if (sender === 'codex') {
+    const continued = await fx.send({ childId, message: followMessage, writeScope: null,
+      intentId: 'manual-reopened-scope-follow-up' });
+    assert.equal(continued.ok, true, continued.body?.error ?? continued.body?.code ?? 'no-code');
+  } else {
+    const request = { conversationId: fx.selection.conversationId, agentKind: 'deepseek',
+      targetMode: 'isolated-worktree', agentConfig: fx.agentConfig, childId, message: followMessage };
+    const token = await fx.host.commitOwnerDirectSend(request);
+    assert.equal(token.ok, true, token.error);
+    const continued = await fx.host.send({ ...request, ownerDirectToken: token.json.ownerDirectToken });
+    assert.equal(continued.ok, true, continued.error);
+  }
   assert.equal(prompts.length, 2);
   assert.ok(prompts[1].includes(followMessage));
   const nextOperation = await store.readContract({ childId, kind: 'dispatch-operation' });
@@ -1107,6 +1141,10 @@ test('a manually reattached role-default writer recovers its held scope from exa
   assert.notEqual(nextOperation.intentId, operation.intentId);
   const nextIntent = await ledger.readSendIntent(fx.selection.conversationId, nextOperation.intentId);
   assert.deepEqual(normalizeWriteScope(nextIntent.targetReceipt.writeScope), ROLE_DEFAULT_SCOPE);
+  assert.deepEqual(normalizeWriteScope(nextIntent.baseline.writeScope), ROLE_DEFAULT_SCOPE);
+  assert.equal(nextOperation.intentId.startsWith('owner_recovery_'), sender === 'owner-panel');
+  assert.notEqual((await store.readContract({ childId, kind: 'target-binding' })).evidenceId, binding.evidenceId,
+    'the lifted turn settles its own target binding');
   assert.deepEqual(normalizeWriteScope(intent.baseline.writeScope), ROLE_DEFAULT_SCOPE);
 });
 
@@ -1261,7 +1299,7 @@ test('Autopilot refuses a prompt-free resume and still continues a live writable
   // resume field before any adapter start, so a saved binding is not a grant.
   const refused = await fx.autopilotResumeAttempt(childId);
   assert.equal(refused.ok, false);
-  assert.match(refused.body.error ?? '', /Autopilot can only follow up an existing live session/);
+  assert.match(refused.body.error ?? '', /can only follow up an existing live session/);
   assert.equal(fx.starts.filter(start => start.kind === 'deepseek').length, startsBefore,
     'Autopilot starts no resumed session');
   const afterRefusal = (await fx.host.read({ conversationId: 'parent', childId, complete: true })).json.child;
@@ -1290,7 +1328,7 @@ for (const outsideEdit of [false, true]) {
       requestId: prompts, observedAt: new Date().toISOString() });
     if (outsideEdit) await writeFile(path.join(target, 'README.md'), 'workhorse changed outside scope\n');
       return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-        messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+        messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
     };
     const original = await fx.send({ message: 'Initial work', intentId: 'refresh-baseline-start',
       writeScope: { prefixes: ['src/app.js'] } });
@@ -1300,10 +1338,10 @@ for (const outsideEdit of [false, true]) {
     const follow = await fx.send({ childId: before.childId, message: 'Continue', intentId: 'refresh-baseline-follow',
       refreshWorkspace: true, writeScope: { prefixes: ['src/app.js'] } });
     assert.equal(follow.ok, false);
-    const reopened = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'refresh-baseline-resume',
-      writeScope: { prefixes: ['src/app.js'] } });
+    const reopened = await fx.send({ resumeChildId: before.childId, message: '' });
     if (outsideEdit) {
       assert.equal(reopened.ok, false, 'a later out-of-scope edit stays held');
+      assert.notEqual(reopened.body.code, 'resume_workspace_reconstruction_authority');
       assert.equal(fx.starts.filter(start => start.resumed).length, 0);
     } else {
       assert.equal(reopened.ok, true, reopened.body.error);
@@ -1327,8 +1365,10 @@ test('a refreshed workspace survives successor handoff and return after host res
     if (prompts === 1) return { turnComplete: true, sessionClosed: false, cleanupComplete: true,
       nextJobId: 'fixture-idle', messages: [{ actor: 'agent', messageId: 'fixture-first', text: 'ready' }] };
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
+  // The second turn's prompt is written before the transport is lost.
+  fx.sendHooks.deepseek = afterCompletedPromptWrite(fx.sendHooks.deepseek);
   const first = await fx.send({ message: 'Initial work', intentId: 'refresh-transfer-start',
     writeScope: { prefixes: ['src/app.js'] } });
   const original = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
@@ -1336,6 +1376,7 @@ test('a refreshed workspace survives successor handoff and return after host res
   const failed = await fx.send({ childId: original.childId, message: 'Continue', intentId: 'refresh-transfer-follow',
     refreshWorkspace: true, writeScope: { prefixes: ['src/app.js'] } });
   assert.equal(failed.ok, false);
+  assert.equal(prompts, 2, 'the refresh follow-up reached the provider');
   fx.sendHooks.pi = async ({ target }) => {
     await writeFile(path.join(target, 'src/app.js'), 'export const step = 2;\n');
     return null;
@@ -1348,8 +1389,7 @@ test('a refreshed workspace survives successor handoff and return after host res
   assert.equal(lock.state, 'released');
   assert.equal(lock.inventoryBaseHead, fx.head, 'the refresh baseline survives the ownership transfer');
   await fx.restartWithoutReleaseRoute();
-  const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'refresh-transfer-return',
-    writeScope: { prefixes: ['src/app.js'] } });
+  const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   const after = (await fx.host.read({ conversationId: 'parent', childId: original.childId })).json.child;
   assert.equal(after.binding.sessionId, original.binding.sessionId);
@@ -1365,7 +1405,7 @@ test('a writer release refuses an unobserved replacement job identity', { timeou
   fx.sendHooks.deepseek = async () => {
     fx.blockReleaseObservation();
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true,
-      sessionRetained: false, messages: [],
+      sessionRetained: false, messages: partialReply(),
       terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Stop', intentId: 'unobserved-writer-start' });
@@ -1393,7 +1433,7 @@ test('a stopped same-child writer resumes an active retained checkout without a 
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'preserve this work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Write then stop', intentId: 'same-child-active-writer' });
   assert.equal(failed.ok, false);
@@ -1402,21 +1442,32 @@ test('a stopped same-child writer resumes an active retained checkout without a 
   const lock = await ledger.readCheckoutOwnership({ parentTaskId: before.parentTaskId,
     creatorChildId: before.worktree.creatorChildId ?? before.childId, worktreePath: before.worktree.path });
   assert.equal(lock.state, 'active');
-  const resumed = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'resume-active-same-child' });
+  const resumed = await fx.send({ resumeChildId: before.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, before.childId);
   assert.equal(fx.starts.at(-1).target, before.worktree.path);
   assert.equal(await readFile(path.join(before.worktree.path, 'src/retained.txt'), 'utf8'), 'preserve this work\n');
 });
 
+test('a stopped same-child writer that never replied does not resume on unproven scope', { timeout: 60_000 }, async t => {
+  const fx = await fixture(t, { withoutReleaseRoute: true });
+  fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
+    sessionRetained: false, messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
+  const failed = await fx.send({ message: 'Stop', intentId: 'same-child-silent-writer' });
+  const resumed = await fx.send({ resumeChildId: failed.body.childId, message: '' });
+  assert.equal(resumed.ok, false);
+  assert.match(resumed.body.error, /effective write scope could not be proven/);
+  assert.equal(fx.starts.filter(start => start.resumed).length, 0);
+});
+
 test('a stopped same-child writer resumes when a configured transfer-release observer is unavailable', { timeout: 60_000 }, async t => {
   const fx = await fixture(t);
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
+    sessionRetained: false, messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const failed = await fx.send({ message: 'Stop', intentId: 'same-child-unavailable-release' });
   const before = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
   fx.blockReleaseObservation();
-  const resumed = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'resume-without-release-observer' });
+  const resumed = await fx.send({ resumeChildId: before.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, before.childId);
   assert.equal(fx.starts.at(-1).target, before.worktree.path);
@@ -1425,7 +1476,7 @@ test('a stopped same-child writer resumes when a configured transfer-release obs
 test('same-child resume refuses an active retained checkout while its prior scope is live', { timeout: 60_000 }, async t => {
   const fx = await fixture(t, { withoutReleaseRoute: true });
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
+    sessionRetained: false, messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const failed = await fx.send({ message: 'Stop', intentId: 'same-child-live-scope' });
   const before = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
   const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
@@ -1433,7 +1484,7 @@ test('same-child resume refuses an active retained checkout while its prior scop
     creatorChildId: before.worktree.creatorChildId ?? before.childId, worktreePath: before.worktree.path });
   assert.ok(lock.writerBinding?.hostScope);
   fx.setWriterScopeLive(lock.writerBinding.hostScope);
-  const resumed = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'resume-live-scope' });
+  const resumed = await fx.send({ resumeChildId: before.childId, message: '' });
   assert.equal(resumed.ok, false);
   assert.match(resumed.body.error, /still live|unreconciled|held/i);
   assert.equal(fx.starts.filter(start => start.resumed).length, 0, 'no provider resume is attempted');
@@ -1442,7 +1493,7 @@ test('same-child resume refuses an active retained checkout while its prior scop
 test('same-child resume refuses a retained checkout with an unresolved writer job', { timeout: 60_000 }, async t => {
   const fx = await fixture(t, { withoutReleaseRoute: true });
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
+    sessionRetained: false, messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const failed = await fx.send({ message: 'Stop', intentId: 'same-child-pending-job' });
   const before = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
   const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
@@ -1452,7 +1503,7 @@ test('same-child resume refuses a retained checkout with an unresolved writer jo
     parentTaskId: before.parentTaskId, generation: lock.writerScopeGeneration });
   await jobs.intent({ jobKind: 'shell', jobId: 'pending-job', callerSessionId: 'session',
     callerCallId: 'call', commandDigest: 'a'.repeat(64), timeoutMs: 1000 });
-  const resumed = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'resume-pending-job' });
+  const resumed = await fx.send({ resumeChildId: before.childId, message: '' });
   assert.equal(resumed.ok, false);
   assert.match(resumed.body.error, /writer jobs|unreconciled|held/i);
   assert.equal(fx.starts.filter(start => start.resumed).length, 0);
@@ -1463,7 +1514,7 @@ test('cancelling a same-child resume before launch restores the active owner for
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'keep on cancel\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Stop', intentId: 'same-child-cancel-source' });
   const before = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
@@ -1471,25 +1522,24 @@ test('cancelling a same-child resume before launch restores the active owner for
   const targetBinding = () => store.readContract({ childId: before.childId, kind: "target-binding" });
   const priorBinding = await targetBinding();
   assert.ok(priorBinding?.evidenceId, "the active checkout has a durable scope binding");
+  const dispatchWitness = () => store.readContract({ childId: before.childId, kind: "dispatch-operation" });
+  const priorDispatch = await dispatchWitness();
+  assert.ok(priorDispatch?.evidenceId, "the failed turn has a durable dispatch record");
   let signal, release;
   const contact = new Promise(resolve => { signal = resolve; });
   const held = new Promise(resolve => { release = resolve; });
   t.after(() => release());
   fx.setAfterResumeContact(async () => { signal(); await held; });
-  const pending = fx.send({ resumeChildId: before.childId, message: '', intentId: 'same-child-cancel-attempt' });
+  const pending = fx.send({ resumeChildId: before.childId, message: '' });
   await waitForResumeContact(contact, pending);
   await fx.host.cancel({ conversationId: 'parent', childId: before.childId });
   release();
   const cancelled = await pending;
   assert.equal(cancelled.ok, false); assert.equal(cancelled.body.delivery, 'not-dispatched');
   const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
-  // A prompt-free resume that provably never invoked the adapter settles its
-  // intent as a no-contact failure instead of holding one that carried no
-  // message. The same intent is not the retry: the retry below uses a new one.
-  const settled = await ledger.readSendIntent('parent', 'same-child-cancel-attempt');
-  assert.equal(settled.state, 'settled');
-  assert.equal(settled.contactPossible, false);
-  assert.equal(settled.receipt?.delivery, 'not-dispatched');
+  // A prompt-free resume carries no message and no intent, so cancelling it
+  // before the adapter must leave the last dispatch record exactly as it was.
+  assert.equal((await dispatchWitness()).evidenceId, priorDispatch.evidenceId);
   const lock = await ledger.readCheckoutOwnership({ parentTaskId: before.parentTaskId,
     creatorChildId: before.worktree.creatorChildId ?? before.childId, worktreePath: before.worktree.path });
   assert.equal(lock.state, 'active'); assert.equal(lock.ownerEpoch, before.worktree.ownerEpoch);
@@ -1498,7 +1548,7 @@ test('cancelling a same-child resume before launch restores the active owner for
   const afterCancellation = await targetBinding();
   assert.ok(afterCancellation?.evidenceId === priorBinding.evidenceId,
     "cancellation must preserve the active epoch's scope binding");
-  const retried = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'same-child-after-cancel' });
+  const retried = await fx.send({ resumeChildId: before.childId, message: '' });
   assert.equal(retried.ok, true, retried.body.error);
   assert.equal(await readFile(path.join(before.worktree.path, 'src/retained.txt'), 'utf8'), 'keep on cancel\n');
   const reopenedBinding = await targetBinding();
@@ -1515,7 +1565,7 @@ test(`a ${label} pre-contact restart reclaims its exact same-child reservation a
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'keep on restart\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Stop', intentId: 'same-child-restart-source' });
   const before = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
@@ -1535,7 +1585,7 @@ test(`a ${label} pre-contact restart reclaims its exact same-child reservation a
     writerBindingDigest: writerBindingFingerprint(active.writerBinding), resumeAttemptId: claim.attemptId,
     intentId: 'crashed-precontact-attempt', verifyStopped: async () => ({ ok: true }) });
   if (direct) {
-    const retried = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'same-child-direct-retry' });
+    const retried = await fx.send({ resumeChildId: before.childId, message: '' });
     assert.equal(retried.ok, true, retried.body.error);
     if (prompt) {
       const restored = (await store.read({ childId: before.childId })).child;
@@ -1547,9 +1597,15 @@ test(`a ${label} pre-contact restart reclaims its exact same-child reservation a
   }
   fx.setWriterScopeLive(active.writerBinding.hostScope);
   const held = await fx.host.read({ conversationId: 'parent', childId: before.childId });
-  assert.equal(held.json.child.status, 'reconciliation-required');
+  // A live writer is temporary: the read keeps the exact pre-contact claim
+  // instead of fencing it, and nothing may resume while it is held.
+  assert.equal(held.json.child.status, 'starting');
   assert.equal((await store.read({ childId: before.childId })).child.status, 'starting');
   assert.equal((await ledger.readCheckoutOwnership(ownership)).state, 'reserved');
+  assert.equal(fx.starts.filter(start => start.resumed).length, 0);
+  assert.equal((await ledger.readCheckoutOwnership(ownership)).state, 'reserved');
+  assert.equal((await fx.send({ resumeChildId: before.childId, message: '' })).ok, false);
+  assert.equal(fx.starts.filter(start => start.resumed).length, 0);
   fx.setWriterScopeLive(null);
   const recovered = await fx.host.read({ conversationId: 'parent', childId: before.childId });
   assert.equal(recovered.json.child.status, 'failed');
@@ -1561,7 +1617,7 @@ test(`a ${label} pre-contact restart reclaims its exact same-child reservation a
   const lock = await ledger.readCheckoutOwnership(ownership);
   assert.equal(lock.state, 'active'); assert.equal(lock.sameChildResume, undefined);
   assert.equal(lock.ownerEpoch, before.worktree.ownerEpoch);
-  const retried = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'same-child-after-restart' });
+  const retried = await fx.send({ resumeChildId: before.childId, message: '' });
   assert.equal(retried.ok, true, retried.body.error);
   assert.equal(await readFile(path.join(before.worktree.path, 'src/retained.txt'), 'utf8'), 'keep on restart\n');
 });
@@ -1569,11 +1625,11 @@ test(`a ${label} pre-contact restart reclaims its exact same-child reservation a
 test('an uncertain same-child launch fences the retained checkout', { timeout: 60_000 }, async t => {
   const fx = await fixture(t, { withoutReleaseRoute: true });
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
+    sessionRetained: false, messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const failed = await fx.send({ message: 'Stop', intentId: 'same-child-uncertain-source' });
   const before = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
   fx.setResumeHook(async () => { throw Error('synthetic launch outcome unknown'); });
-  const attempted = await fx.send({ resumeChildId: before.childId, message: '', intentId: 'same-child-uncertain-launch' });
+  const attempted = await fx.send({ resumeChildId: before.childId, message: '' });
   assert.equal(attempted.ok, false);
   const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
   const lock = await ledger.readCheckoutOwnership({ parentTaskId: before.parentTaskId,
@@ -1582,12 +1638,44 @@ test('an uncertain same-child launch fences the retained checkout', { timeout: 6
   assert.equal(lock.sameChildResume, undefined);
 });
 
+test('a resume attempt is writable only while its own exact reservation is held', { timeout: 60_000 }, async t => {
+  const fx = await fixture(t, { withoutReleaseRoute: true });
+  fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
+    sessionRetained: false, messages: partialReply(),
+    terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
+  const failed = await fx.send({ message: 'Stop', intentId: 'attempt-race-source' });
+  const before = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
+  const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+  const ownership = { parentTaskId: before.parentTaskId,
+    creatorChildId: before.worktree.creatorChildId ?? before.childId, worktreePath: before.worktree.path };
+  const active = await ledger.readCheckoutOwnership(ownership);
+  const retainedStateDigest = await captureRetainedWorktreeStateDigest(before.worktree.path, before.worktree, inventoryCheckout);
+  const resumeAttemptId = 'attempt-race-current';
+  await ledger.reserveSameChildResume({ ...ownership, childId: before.childId, sourcePath: before.worktree.sourcePath,
+    sourceBranch: before.worktree.sourceBranch, baseHead: before.worktree.baseHead, branch: before.worktree.branch,
+    expectedEpoch: before.worktree.ownerEpoch, retainedStateDigest, scopeDigest: active.scopeDigest,
+    writerBindingDigest: writerBindingFingerprint(active.writerBinding), resumeAttemptId,
+    intentId: 'attempt-race-reservation', verifyStopped: async () => ({ ok: true }) });
+  const reserved = await ledger.readCheckoutOwnership(ownership);
+  const writable = attempt => ledger.assertCheckoutWritable({ ...ownership, childId: before.childId,
+    expectedEpoch: reserved.reservedEpoch, resumeAttemptId: attempt });
+  await writable(resumeAttemptId);
+  await assert.rejects(writable('attempt-race-replayed'), { code: 'STALE' });
+  // A replay that arrives after the reservation is gone is fenced too.
+  await ledger.releaseCheckoutHandoffReservation({ ...ownership, sourceChildId: before.childId,
+    destinationChildId: before.childId, writerSessionAttempted: false, resumeAttemptId });
+  // The restored owner epoch is writable without an attempt, never with a spent one.
+  const restored = { ...ownership, childId: before.childId, expectedEpoch: before.worktree.ownerEpoch };
+  await ledger.assertCheckoutWritable(restored);
+  await assert.rejects(ledger.assertCheckoutWritable({ ...restored, resumeAttemptId }), { code: 'STALE' });
+});
+
 test('an original session can resume after a successor releases the same checkout', { timeout: 60_000 }, async t => {
   const fx = await fixture(t);
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'original work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Write then stop', intentId: 'original-before-handoff' });
   assert.equal(failed.ok, false);
@@ -1601,7 +1689,7 @@ test('an original session can resume after a successor releases the same checkou
   const successor = await fx.send({ agentKind: 'pi', modelId: PI.model, reopenChildId: original.childId,
     intentId: 'successor-before-return', message: 'Continue the work' });
   assert.equal(successor.ok, true, successor.body.error);
-  const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'return-to-original' });
+  const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, original.childId);
   assert.equal(resumed.body.resumed, true);
@@ -1621,7 +1709,7 @@ test(`an original session returns to a released successor checkout after host re
     prompts++;
     await writeFile(path.join(target, 'src/retained.txt'), 'original work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Write then stop', intentId: 'restart-return-original' });
   assert.equal(failed.ok, false);
@@ -1639,7 +1727,7 @@ test(`an original session returns to a released successor checkout after host re
     parentTaskId: 'parent', creatorChildId: original.worktree.creatorChildId, worktreePath: checkout });
   assert.equal(lock.state, 'released', 'a completed successor records its release before restart');
   await fx.restartWithoutReleaseRoute();
-  const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'restart-return-resume' });
+  const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, original.childId);
   assert.equal(resumed.body.resumed, true);
@@ -1684,7 +1772,7 @@ test('trusted-host writers hand the same checkout from A to B and back after res
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'original work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const first = await fx.send({ message: 'Work then stop', intentId: 'trusted-transfer-original' });
   assert.equal(first.ok, false);
@@ -1710,7 +1798,7 @@ test('trusted-host writers hand the same checkout from A to B and back after res
   assert.equal(secondRelease.state, 'released');
   assert.equal(secondRelease.trustedHostRelease?.scope, 'systemd-user-scope');
   await fx.restartWithoutReleaseRoute();
-  const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'trusted-transfer-return' });
+  const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, original.childId);
   assert.equal(await readFile(path.join(original.worktree.path, 'src/retained.txt'), 'utf8'), 'original work\n');
@@ -1725,7 +1813,7 @@ test('trusted-host handoff can record a drained writer release after host restar
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'work before restart\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const first = await fx.send({ intentId: 'trusted-delayed-release-source' });
   const original = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
@@ -1752,12 +1840,12 @@ test('a released trusted-host writer can resume its own session after restart', 
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'resume me\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const first = await fx.send({ intentId: 'trusted-self-resume-source' });
   const original = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
   await fx.restartWithoutReleaseRoute();
-  const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'trusted-self-resume' });
+  const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, original.childId);
   assert.equal(await readFile(path.join(original.worktree.path, 'src/retained.txt'), 'utf8'), 'resume me\n');
@@ -1770,7 +1858,7 @@ test('owner-panel resume restores a trusted isolated writer after restart withou
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'resume the same worktree\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const first = await fx.send({ intentId: 'owner-restart-source' });
   const original = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
@@ -1794,7 +1882,7 @@ test('owner-panel resume holds when its saved trusted route is unavailable', { t
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'resume the same worktree\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const first = await fx.send({ intentId: 'owner-restart-source' });
   const original = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
@@ -1811,12 +1899,12 @@ test('owner-panel resume holds when its saved trusted route is unavailable', { t
   assert.equal(fx.starts.length, priorStarts);
 });
 
-for (const mismatch of ['scope', 'path', 'creator']) test(`owner-panel resume rejects a baseline with a mismatched ${mismatch}`, { timeout: 120_000 }, async t => {
+for (const mismatch of ['scope', 'path', 'creator']) test(`owner-panel resume of a baseline with a mismatched ${mismatch} grants no write authority`, { timeout: 120_000 }, async t => {
   const clock = { now: () => Date.now(), random: () => 0, schedule: () => ({}), cancel() {} };
   const fx = await fixture(t, { trustedHost: true, automaticResumeClock: clock });
   if (!fx) return;
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [],
+    sessionRetained: false, messages: partialReply(),
     terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const first = await fx.send({ intentId: 'owner-scope-source' });
   const original = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
@@ -1834,11 +1922,22 @@ for (const mismatch of ['scope', 'path', 'creator']) test(`owner-panel resume re
     agentConfig: fx.agentConfig, resumeChildId: original.childId, message: '' };
   const token = await fx.host.commitOwnerDirectSend(request);
   assert.equal(token.ok, true, token.error);
-  const startsBefore = fx.starts.length;
+  let prompts = 0;
+  fx.sendHooks.deepseek = async () => { prompts++; throw new Error('an unproven scope must not be prompted'); };
   const result = await fx.host.send({ ...request, ownerDirectToken: token.json.ownerDirectToken });
-  assert.equal(result.ok, false);
-  assert.equal(result.code, 'resume_scope_unavailable');
-  assert.equal(fx.starts.length, startsBefore, 'a changed baseline must not reach the provider');
+  // The owner may reopen the exact retained checkout to inspect it.
+  assert.equal(result.ok, true, result.error);
+  assert.equal(prompts, 0, 'the reopen sends no prompt');
+  // The unproven baseline gives a later follow-up nothing to write with.
+  await fx.selectTrustedAgents(['deepseek', 'pi']);
+  const startsBefore = fx.starts.length;
+  const followUp = await fx.send({ childId: original.childId, message: 'Continue',
+    writeScope: { prefixes: ['src'] }, intentId: 'mismatched-baseline-follow-up' });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.body.code, 'WRITE_SCOPE_UNVERIFIED');
+  assert.equal(followUp.body.delivery, 'not-dispatched');
+  assert.equal(prompts, 0, 'a changed baseline must not reach the provider');
+  assert.equal(fx.starts.length, startsBefore);
 });
 
 test('a trusted-host writer with a stopped scope can transfer after a cleanup hold', { timeout: 120_000 }, async t => {
@@ -1849,7 +1948,7 @@ test('a trusted-host writer with a stopped scope can transfer after a cleanup ho
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'cleanup hold work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const first = await fx.send({ intentId: 'trusted-cleanup-source' });
   assert.equal(first.ok, false);
@@ -1895,7 +1994,7 @@ test('return to the original session recovers the successor cleanup hold', { tim
   await store.fenceInProcessReconciliation({ childId: next.body.childId, reason: 'TRUSTED_HOST_SCOPE_CLEANUP' });
   fx.unblockTrustedRelease();
   await fx.restartWithoutReleaseRoute();
-  const resumed = await fx.send({ resumeChildId: first.body.childId, message: '', intentId: 'trusted-return-cleanup-resume' });
+  const resumed = await fx.send({ resumeChildId: first.body.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, first.body.childId);
 });
@@ -1907,7 +2006,7 @@ test('the council transfer tool dispatches a trusted-host successor after restar
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'council work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const first = await fx.send({ intentId: 'trusted-council-source' });
   const original = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
@@ -1934,7 +2033,7 @@ test('the council transfer tool dispatches a trusted-host successor after restar
     transferId: prepared.json.transferId, intentId: 'trusted-council-dispatch', disposition: 'accepted' });
   assert.equal(settled.ok, true, settled.error);
   await fx.restartWithoutReleaseRoute();
-  const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'trusted-council-return' });
+  const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, original.childId);
 });
@@ -1963,7 +2062,7 @@ for (const condition of ['missing scope proof', 'changed checkout', 'unresolved 
     fx.sendHooks.deepseek = async ({ target }) => {
       await writeFile(path.join(target, 'src/retained.txt'), 'preserved\n');
       return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-        messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+        messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
     };
     const key = condition.replaceAll(' ', '-');
     const first = await fx.send({ intentId: `trusted-held-${key}` });
@@ -2010,7 +2109,7 @@ test('a failed writer with confirmed cleanup can hand off after host restart', {
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'failed writer work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Work then fail', intentId: 'failed-original-before-restart' });
   assert.equal(failed.ok, false);
@@ -2036,7 +2135,7 @@ test('council transfer dispatch uses a recorded writer release after host restar
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'work for the successor\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Work then fail', intentId: 'council-restart-source' });
   assert.equal(failed.ok, false);
@@ -2063,7 +2162,7 @@ for (const scenario of ['edited after release', 'unresolved output', 'unproven s
     fx.sendHooks.deepseek = async ({ target }) => {
       await writeFile(path.join(target, 'src/retained.txt'), 'original work\n');
       return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-        messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+        messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
     };
     const failed = await fx.send({ message: 'Write then stop', intentId: 'held-return-original' });
     const original = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
@@ -2072,7 +2171,7 @@ for (const scenario of ['edited after release', 'unresolved output', 'unproven s
       await writeFile(path.join(target, 'src/successor.txt'), 'successor work\n');
       if (scenario !== 'unproven successor cleanup') return null;
       return { turnComplete: false, sessionClosed: true, cleanupComplete: false, sessionRetained: false,
-        messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+        messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
     };
     const successor = await fx.send({ agentKind: 'pi', modelId: PI.model, reopenChildId: original.childId,
       intentId: 'held-return-successor', message: 'Continue' });
@@ -2084,7 +2183,7 @@ for (const scenario of ['edited after release', 'unresolved output', 'unproven s
       await createChildTaskStore({ rootDir: fx.rootDir }).holdUnexpectedOutput({ childId: successor.body.childId });
     await fx.restartWithoutReleaseRoute();
     const resumesBefore = fx.starts.filter(start => start.kind === 'deepseek' && start.resumed).length;
-    const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'held-return-resume' });
+    const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
     assert.equal(resumed.ok, false, 'unverified work must not be handed to the old session');
     assert.equal(fx.starts.filter(start => start.kind === 'deepseek' && start.resumed).length, resumesBefore,
       'the provider is not contacted when the checkout is held');
@@ -2099,7 +2198,7 @@ test('an owner-panel successor records release before returning to the original 
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'original work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const originalRequest = { conversationId: 'parent', agentKind: 'deepseek', agentConfig: fx.agentConfig,
     targetMode: 'isolated-worktree', sourceCheckout: fx.source, message: 'Write then stop' };
@@ -2114,7 +2213,7 @@ test('an owner-panel successor records release before returning to the original 
   };
   const request = { conversationId: 'parent', agentKind: 'deepseek', agentConfig: fx.agentConfig,
     targetMode: 'isolated-worktree', sourceCheckout: fx.source, reopenChildId: original.childId,
-    writeScope: { prefixes: ['src'] }, message: 'Continue' };
+    message: 'Continue' };
   const grant = await fx.host.commitOwnerDirectSend(request);
   assert.equal(grant.ok, true, grant.error);
   const successor = await fx.host.send({ ...request, ownerDirectToken: grant.json.ownerDirectToken });
@@ -2145,7 +2244,7 @@ for (const [label, prompt, dispatchEvidence] of [
     sourcePrompts++;
     await writeFile(path.join(target, 'src/retained.txt'), 'original work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Write then stop', intentId: 'return-recovery-source' });
   const original = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
@@ -2171,7 +2270,8 @@ for (const [label, prompt, dispatchEvidence] of [
     sourceBranch: previousOwner.worktree.sourceBranch, baseHead: previousOwner.worktree.baseHead,
     branch: previousOwner.worktree.branch, sourceChildId: previousOwner.childId,
     destinationChildId: original.childId, expectedEpoch: released.ownerEpoch,
-    retainedStateDigest: released.releasedStateDigest, intentId: 'return-interrupted' });
+    retainedStateDigest: released.releasedStateDigest, scopeDigest: released.scopeDigest,
+    intentId: 'return-interrupted' });
   if (dispatchEvidence === 'released') {
     const reserved = await ledger.readCheckoutOwnership(ownership);
     await ledger.releaseCheckoutHandoffReservation({ ...ownership, sourceChildId: previousOwner.childId,
@@ -2187,20 +2287,27 @@ for (const [label, prompt, dispatchEvidence] of [
   const promptsBeforeRecovery = sourcePrompts;
   const recovered = await fx.host.read({ conversationId: 'parent', childId: original.childId });
   if (dispatchEvidence && dispatchEvidence !== 'released') {
-    assert.equal(recovered.json.child.status, 'reconciliation-required');
+    // Without stale-owner proof the row is not rewritten: the claim and the
+    // reservation stay held and a resume is refused.
+    assert.equal(recovered.json.child.status, 'starting');
+    assert.equal((await ledger.readCheckoutOwnership(ownership)).state, 'reserved');
+    assert.equal((await fx.send({ resumeChildId: original.childId, message: '' })).ok, false);
     assert.equal((await ledger.readCheckoutOwnership(ownership)).state, 'reserved');
     assert.equal(sourcePrompts, promptsBeforeRecovery, 'uncertain contact does not replay the prompt');
     return;
   }
   assert.equal(recovered.json.child.status, before.status);
-  assert.equal((await ledger.readCheckoutOwnership(ownership)).state, 'released');
+  const recoveredLock = await ledger.readCheckoutOwnership(ownership);
+  assert.equal(recoveredLock.state, 'released');
+  assert.equal(recoveredLock.abandonedPrecontactChildIds, undefined,
+    'a resumed session is never recorded as a successor that did not run');
   if (prompt) {
     const restored = (await store.read({ childId: original.childId })).child;
     assert.equal(restored.messages.find(message => message.messageId === claim.messageId)?.text, prompt);
     assert.equal(restored.activity.filter(entry => entry.messageId === claim.messageId).at(-1).prelaunchInterrupted, true);
   }
   assert.equal(sourcePrompts, promptsBeforeRecovery, 'recovery does not replay the recorded prompt');
-  const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'return-after-interruption' });
+  const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, original.childId);
   assert.equal(sourcePrompts, promptsBeforeRecovery, 'prompt-free reopen does not replay the recorded prompt');
@@ -2210,7 +2317,7 @@ for (const [label, prompt, dispatchEvidence] of [
 test('an original session cannot resume while its successor still owns the checkout', { timeout: 60_000 }, async t => {
   const fx = await fixture(t);
   fx.sendHooks.deepseek = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
-    sessionRetained: false, messages: [],
+    sessionRetained: false, messages: partialReply(),
     terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } });
   const failed = await fx.send({ message: 'Stop', intentId: 'original-before-live-successor' });
   assert.equal(failed.ok, false);
@@ -2221,7 +2328,7 @@ test('an original session cannot resume while its successor still owns the check
     intentId: 'live-successor', message: 'Continue the work' });
   assert.equal(successor.ok, true, successor.body.error);
   const startsBefore = fx.starts.length;
-  const refused = await fx.send({ resumeChildId: originalId, message: '', intentId: 'return-while-live' });
+  const refused = await fx.send({ resumeChildId: originalId, message: '' });
   assert.equal(refused.ok, false);
   assert.equal(refused.body.delivery, 'not-dispatched');
   assert.equal(fx.starts.length, startsBefore, 'no second writer was started');
@@ -2240,7 +2347,7 @@ test('a completed original session can be reopened after a successor finishes', 
   const successor = await fx.send({ agentKind: 'pi', modelId: PI.model, reopenChildId: original.childId,
     intentId: 'successor-after-completion', message: 'Continue the work' });
   assert.equal(successor.ok, true, successor.body.error);
-  const resumed = await fx.send({ resumeChildId: original.childId, message: '', intentId: 'return-to-completed' });
+  const resumed = await fx.send({ resumeChildId: original.childId, message: '' });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.childId, original.childId);
   const after = (await fx.host.read({ conversationId: 'parent', childId: original.childId })).json.child;
@@ -2262,12 +2369,15 @@ test('cancelling a writer resume before adapter invocation releases the no-start
   const childId = failed.body.childId;
   const before = (await fx.host.read({ conversationId: 'parent', childId })).json.child;
   const checkout = before.worktree.path;
+  const dispatchWitness = () => createChildTaskStore({ rootDir: fx.rootDir })
+    .readContract({ childId, kind: 'dispatch-operation' });
+  const priorDispatch = await dispatchWitness();
   let observed, release;
   const contact = new Promise(resolve => { observed = resolve; });
   const held = new Promise(resolve => { release = resolve; });
   t.after(() => release());
   fx.setAfterResumeContact(async () => { observed(); await held; });
-  const pending = fx.send({ resumeChildId: childId, message: '', intentId: 'cancel-before-adapter' });
+  const pending = fx.send({ resumeChildId: childId, message: '' });
   await waitForResumeContact(contact, pending);
   const cancelled = await fx.host.cancel({ conversationId: 'parent', childId });
   assert.equal(cancelled.status, 'cancelling');
@@ -2275,11 +2385,8 @@ test('cancelling a writer resume before adapter invocation releases the no-start
   const result = await pending;
   assert.equal(result.ok, false);
   assert.equal(result.body.delivery, 'not-dispatched');
-  const settled = await createChildTransferLedger({ rootDir: fx.rootDir })
-    .readSendIntent('parent', 'cancel-before-adapter');
-  assert.equal(settled.state, 'settled');
-  assert.equal(settled.contactPossible, false);
-  assert.equal(settled.receipt?.delivery, 'not-dispatched');
+  assert.equal((await dispatchWitness())?.evidenceId, priorDispatch?.evidenceId,
+    'a cancelled prompt-free resume records no dispatch');
   const after = (await fx.host.read({ conversationId: 'parent', childId })).json.child;
   assert.equal(after.status, 'cancelled');
   assert.equal(after.worktree.lifecycleState, 'active');
@@ -2340,7 +2447,7 @@ test('released reconciliation-required writer transfers its actual retained chec
     await writeFile(path.join(target, 'src/app.js'), 'export const step = 1;\n');
     await writeFile(path.join(target, 'src/retained.txt'), 'retained-by-failed-writer\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: false, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Write then lose transport' });
   assert.equal(sourceWriterEntered, true,
@@ -2383,12 +2490,12 @@ test('released reconciliation-required writer transfers its actual retained chec
   assert.equal(successorSawEdits, true);
 });
 
-test('an explicitly selected successor reopens a safely released fenced checkout', { timeout: 60_000 }, async t => {
+test('an explicitly selected successor takes over a fenced checkout only by explicit transfer', { timeout: 60_000 }, async t => {
   const fx = await fixture(t);
   fx.sendHooks.deepseek = async ({ target }) => {
     await writeFile(path.join(target, 'src/retained.txt'), 'keep this work\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: false, sessionRetained: false,
-      messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+      messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
   };
   const failed = await fx.send({ message: 'Write then lose transport' });
   assert.equal(failed.body.status, 'reconciliation-required');
@@ -2400,23 +2507,51 @@ test('an explicitly selected successor reopens a safely released fenced checkout
     sawEdits = true;
     return null;
   };
-  const next = await fx.send({ agentKind: 'pi', modelId: PI.model, reopenChildId: prior.childId,
+  // Uncertain delivery leaves the old scope unproven, so a plain reopen has
+  // no authority over the checkout and must not touch it or start a successor.
+  const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+  const ownership = { parentTaskId: 'parent', creatorChildId: prior.worktree.creatorChildId,
+    worktreePath: prior.worktree.path };
+  const lockBefore = await ledger.readCheckoutOwnership(ownership);
+  const startsBefore = fx.starts.length;
+  const refused = await fx.send({ agentKind: 'pi', modelId: PI.model, reopenChildId: prior.childId,
     intentId: 'explicit-successor', message: 'Continue the retained work' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.body.delivery, 'not-dispatched');
+  assert.match(refused.body.error, /scope could not be proven/);
+  assert.equal(fx.starts.length, startsBefore, 'no successor session is started');
+  assert.equal(sawEdits, false, 'no successor prompt is sent');
+  const lockAfter = await ledger.readCheckoutOwnership(ownership);
+  assert.deepEqual([lockAfter.state, lockAfter.activeChildId === lockBefore.activeChildId, lockAfter.ownerEpoch,
+    lockAfter.scopeDigest], [lockBefore.state, true, lockBefore.ownerEpoch, lockBefore.scopeDigest]);
+
+  // The supported route names the scope explicitly in a transfer, which
+  // releases and settles the fenced writer before the successor is dispatched.
+  const current = (await fx.host.read({ conversationId: 'parent', childId: prior.childId, complete: true })).json.child;
+  const prepared = await fx.host.codexPrepareTransfer(transferParams(current, 'explicit-successor-transfer'));
+  assert.equal(prepared.ok, true, prepared.error);
+  assert.equal(prepared.json.destination.agentKind, 'pi');
+  assert.equal(prepared.json.handoff.worktreePath, prior.worktree.path);
+  const next = await fx.dispatch(prepared.json.transferId, 'explicit-successor-dispatch');
   assert.equal(next.ok, true, next.body.error);
   assert.equal(next.body.worktreeReused, true);
   assert.equal(next.body.worktreePath, prior.worktree.path);
   assert.equal(sawEdits, true);
+  assert.equal(await readFile(path.join(prior.worktree.path, 'src/retained.txt'), 'utf8'), 'keep this work\n');
 });
 
-for (const scenario of ['precontact', 'contact-possible', 'partial-transfer-settlement']) {
+for (const scenario of ['precontact', 'contact-possible', 'partial-transfer-settlement',
+  'linked-replacement', 'recovery-first']) {
   test(`an interrupted council successor ${scenario === 'contact-possible' ? 'with possible contact stays held' :
-    scenario === 'precontact' ? 'before contact is recovered' : 'finishes a partially recorded recovery'}`,
+    scenario === 'precontact' ? 'before contact is recovered' :
+    scenario === 'linked-replacement' ? 'is not reported as an owner linked replacement' :
+    scenario === 'recovery-first' ? 'is not reported as a recovery-first replacement' : 'finishes a partially recorded recovery'}`,
     { timeout: 60_000 }, async t => {
       const fx = await fixture(t);
       fx.sendHooks.deepseek = async ({ target }) => {
         await writeFile(path.join(target, 'src/retained.txt'), 'keep on handoff restart\n');
         return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
-          messages: [], terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
+          messages: partialReply(), terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'TRANSPORT_LOST' } };
       };
       const failed = await fx.send({ message: 'Write then stop', intentId: 'precontact-source' });
       const prior = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
@@ -2434,7 +2569,8 @@ for (const scenario of ['precontact', 'contact-possible', 'partial-transfer-sett
       const reservation = { ...ownership, sourcePath: prior.worktree.sourcePath,
         sourceBranch: prior.worktree.sourceBranch, baseHead: prior.worktree.baseHead, branch: prior.worktree.branch,
         sourceChildId: prior.childId, destinationChildId: interrupted.childId, expectedEpoch: released.ownerEpoch,
-        retainedStateDigest: released.releasedStateDigest, intentId: 'interrupted-handoff', transferId: prepared.json.transferId };
+        retainedStateDigest: released.releasedStateDigest, scopeDigest: released.scopeDigest,
+        intentId: 'interrupted-handoff', transferId: prepared.json.transferId };
       const reserved = await ledger.reserveCheckoutHandoff(reservation);
       if (scenario === 'contact-possible') await ledger.markCheckoutHandoffContactPossible({ ...reservation,
         expectedEpoch: released.ownerEpoch + 1 });
@@ -2448,6 +2584,28 @@ for (const scenario of ['precontact', 'contact-possible', 'partial-transfer-sett
           reservedEpoch: reserved.ownerEpoch, intentId: reservation.intentId, retainedStateDigest: reservation.retainedStateDigest };
         await writeFile(file, JSON.stringify({ ...body,
           integrity: createHash('sha256').update(JSON.stringify(body)).digest('hex') }));
+      }
+      if (scenario === 'linked-replacement' || scenario === 'recovery-first') {
+        // The host stopped mid-handoff; the restarted host holds no in-memory
+        // automatic resume, which would otherwise keep replacement waiting.
+        await fx.restartWithoutReleaseRoute();
+        fx.sendHooks.deepseek = async () => null;
+        const replaced = scenario === 'linked-replacement'
+          ? await fx.host.startLinkedReplacement({ conversationId: 'parent', childId: prior.childId,
+            idempotencyKey: 'after-abandoned-successor' })
+          : await fx.send({ reopenChildId: prior.childId, recoveryFirst: true, message: 'ignored placeholder',
+            intentId: 'recovery-first-after-abandoned' });
+        const receipt = scenario === 'linked-replacement' ? replaced.json : replaced.body;
+        // The dead successor is recovered and no longer answers for the source,
+        // so the source's own guard decides: its transport loss is transient.
+        assert.equal(replaced.ok, false);
+        assert.equal(receipt?.code ?? replaced.code, 'replacement_transient_failure');
+        assert.equal((await store.read({ childId: interrupted.childId })).child.status, 'failed');
+        const recovered = await ledger.readCheckoutOwnership(ownership);
+        assert.equal(recovered.state, 'released');
+        assert.deepEqual(recovered.abandonedPrecontactChildIds, [interrupted.childId]);
+        assert.equal(fx.starts.filter(start => start.kind === 'pi').length, 0);
+        return;
       }
       const next = await fx.send({ agentKind: 'pi', modelId: PI.model, reopenChildId: prior.childId,
         intentId: 'retry-after-interruption', message: 'Continue retained work' });
@@ -3243,12 +3401,17 @@ test('a branded pre-write refusal retains the live scope and uncertain follow-up
           failure: { code: 'PROMPT_PRE_WRITE_REFUSED', message: error.message } }, messages: [] };
     }
   };
-  const refused = await fx.send({ childId, message: 'refuse wider scope', writeScope: { prefixes: ['.'] },
+  const widened = await fx.send({ childId, message: 'widen implicitly', writeScope: { prefixes: ['.'] },
+    intentId: 'live-scope-widen' });
+  assert.equal(widened.ok, false);
+  assert.equal(widened.body.code, 'scope_changed');
+  assert.equal(widened.body.delivery, 'not-dispatched');
+  const refused = await fx.send({ childId, message: 'refused before the write', writeScope: scope,
     intentId: 'live-scope-refuse' });
   assert.equal(refused.ok, false);
   assert.equal(refused.body.delivery, 'not-dispatched');
   assert.equal((await store.readContract({ childId, kind: 'target-binding' })).evidenceId, prior.evidenceId);
-  const refusedAgain = await fx.send({ childId, message: 'second refusal', writeScope: { prefixes: ['.'] },
+  const refusedAgain = await fx.send({ childId, message: 'second refusal', writeScope: scope,
     intentId: 'live-scope-refuse-second' });
   assert.equal(refusedAgain.body.delivery, 'not-dispatched');
   const chain = await store.readScopeRefusalChain({ childId, scopeOperation: prior.scopeOperation });
@@ -3278,7 +3441,7 @@ test('a branded pre-write refusal retains the live scope and uncertain follow-up
   const proven = await store.readContract({ childId, kind: 'target-binding' });
 
   fx.sendHooks.deepseek = async () => { throw Error('fixture transport outcome unknown'); };
-  const uncertain = await fx.send({ childId, message: 'uncertain wider scope', writeScope: { prefixes: ['.'] },
+  const uncertain = await fx.send({ childId, message: 'uncertain follow-up', writeScope: scope,
     intentId: 'live-scope-uncertain' });
   assert.equal(uncertain.ok, false);
   assert.equal(uncertain.body.delivery, 'uncertain');
@@ -3298,10 +3461,13 @@ test('delivered A to B to A publishes a new operation-bound scope on an unchange
   const childId = created.body.childId;
   const store = createChildTaskStore({ rootDir: fx.rootDir });
   const bindings = [];
-  for (const [i, prefix] of ['src', '.', 'src'].entries()) {
+  let current = 'src';
+  for (const [i, prefix] of ['src', 'README.md', 'src'].entries()) {
     close = i === 2;
     const result = await fx.send({ childId, message: 'scope cycle', writeScope: { prefixes: [prefix] },
+      ...(prefix === current ? {} : { replaceWriteScope: { prefixes: [current] } }),
       intentId: `scope-cycle-${i}` });
+    current = prefix;
     assert.equal(result.ok, true, result.body.error);
     const binding = await store.readContract({ childId, kind: 'target-binding' });
     const operation = await store.readContract({ childId, kind: 'dispatch-operation' });
@@ -3358,7 +3524,9 @@ test('exact scope replay waits for its own durable publication and respects the 
   await store.fenceInProcessReconciliation({ childId,
     scopeOperation: { ...scopeOperation, intentId: 'later-intent', operationId: 'later-operation',
       promptMessageId: 'later-prompt' } });
-  assert.deepEqual(await store.readScopePublicationEvidence(wanted), proof);
+  // Only the journal head moves; an unrelated fence leaves the evidence exact.
+  const afterUnrelatedFence = await store.readScopePublicationEvidence(wanted);
+  assert.deepEqual({ ...afterUnrelatedFence, head: null }, { ...proof, head: null });
   const recovered = await recoverDispatchScopePublication({ rootDir: fx.rootDir, store, transferLedger: ledger,
     parentTaskId, intent: pending });
   assert.deepEqual(replayContactedSendIntent(recovered, fieldDigests), receipt);
@@ -3540,7 +3708,7 @@ test("isolated Resume and receipt replay verify a settled base-format scope bind
 
   const proven = await baseOperation("delivered");
   await fx.restartWithoutReleaseRoute();
-  const resumed = await fx.send({ resumeChildId: childId, message: "", writeScope: null, intentId: "base-resume" });
+  const resumed = await fx.send({ resumeChildId: childId, message: "", writeScope: null });
   assert.ok(resumed.ok && resumed.body.resumed === true);
   const recovered = await ledger.readSendIntent(parentTaskId, proven.intent.intentId);
   assert.ok(!recovered.scopePublicationPending);
@@ -3626,7 +3794,7 @@ test('failed checkout custody update withholds scope publication and recovers fo
       messages: [{ actor: 'agent', messageId: `custody-reply-${seq}`, text: 'done-b' }],
     };
   };
-  const failedCustodyB = await fx.send({ childId, message: 'Rebind to B', writeScope: scopeB, intentId: 'custody-fail-b' });
+  const failedCustodyB = await fx.send({ childId, message: 'Rebind to B', writeScope: scopeB, replaceWriteScope: scopeA, intentId: 'custody-fail-b' });
   assert.equal(failedCustodyB.ok, false);
   assert.equal(failedCustodyB.body.code, 'intent-held');
   assert.equal(failedCustodyB.body.delivery, 'uncertain');
@@ -3646,7 +3814,7 @@ test('failed checkout custody update withholds scope publication and recovers fo
   // Restoring writability lets exact replay recover custody to B and publish scopePublication.
   await chmod(locksDir, 0o700);
   const startsBeforeReplay = fx.starts.length;
-  const replayedB = await fx.send({ childId, message: 'Rebind to B', writeScope: scopeB, intentId: 'custody-fail-b' });
+  const replayedB = await fx.send({ childId, message: 'Rebind to B', writeScope: scopeB, replaceWriteScope: scopeA, intentId: 'custody-fail-b' });
   assert.equal(replayedB.ok, true, replayedB.body.error);
   assert.equal(fx.starts.length, startsBeforeReplay);
   const recoveredIntentB = await ledger.readSendIntent(parentTaskId, 'custody-fail-b');
@@ -3664,7 +3832,7 @@ test('failed checkout custody update withholds scope publication and recovers fo
       messages: [{ actor: 'agent', messageId: `custody-reply-${seq}`, text: 'done-c' }],
     };
   };
-  const failedCustodyC = await fx.send({ childId, message: 'Rebind to C and close', writeScope: scopeC, intentId: 'custody-fail-c' });
+  const failedCustodyC = await fx.send({ childId, message: 'Rebind to C and close', writeScope: scopeC, replaceWriteScope: scopeB, intentId: 'custody-fail-c' });
   assert.equal(failedCustodyC.ok, false);
   assert.equal(failedCustodyC.body.code, 'intent-held');
   assert.equal((await ledger.readCheckoutOwnership(ownership)).scopeDigest, digestB);
@@ -3687,7 +3855,7 @@ test('failed checkout custody update withholds scope publication and recovers fo
   assert.equal((await ledger.readCheckoutOwnership(ownership)).scopeDigest, digestB);
 
   fx.sendHooks.deepseek = null;
-  const resumed = await fx.send({ resumeChildId: childId, message: '', writeScope: null, intentId: 'custody-resume-c' });
+  const resumed = await fx.send({ resumeChildId: childId, message: '', writeScope: null });
   assert.equal(resumed.ok, true, resumed.body.error);
   assert.equal(resumed.body.resumed, true);
   const recoveredIntentC = await ledger.readSendIntent(parentTaskId, 'custody-fail-c');
@@ -3713,4 +3881,151 @@ test('failed checkout custody update withholds scope publication and recovers fo
     },
   }), /current writer generation/u);
   assert.equal((await ledger.readCheckoutOwnership(ownership)).scopeDigest, digestC);
+});
+
+// H3: the prior writer closes while its settled scope custody update is still
+// withheld. Reopening it must recover that custody before the prior-writer
+// gate runs, so a recoverable hold can never answer prior_writer_unreconciled.
+test('a custody-hold reopen recovers the withheld scope before it gates the prior writer', { timeout: 120_000 }, async t => {
+  const fx = await fixture(t);
+  const locksDir = path.join(fx.rootDir, 'checkout-locks');
+  t.after(async () => { await chmod(locksDir, 0o700).catch(() => {}); });
+
+  const scopeA = normalizeWriteScope({ prefixes: ['src'] });
+  const scopeB = normalizeWriteScope({ prefixes: ['docs'] });
+  const digestA = createHash('sha256').update(JSON.stringify(scopeA)).digest('hex');
+  const digestB = createHash('sha256').update(JSON.stringify(scopeB)).digest('hex');
+
+  let seq = 0;
+  fx.sendHooks.deepseek = async () => ({
+    turnComplete: true, sessionClosed: false, cleanupComplete: true,
+    nextJobId: `reopen-custody-job-${++seq}`,
+    messages: [{ actor: 'agent', messageId: `reopen-custody-reply-${seq}`, text: 'done' }],
+  });
+  const created = await fx.send({ message: 'Start writer with scope A', writeScope: scopeA,
+    intentId: 'reopen-custody-a' });
+  assert.equal(created.ok, true, created.body.error);
+  const childId = created.body.childId;
+  const parentTaskId = fx.selection.conversationId;
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+  const initialChild = (await store.read({ childId })).child;
+  const ownership = {
+    parentTaskId,
+    creatorChildId: initialChild.worktree.creatorChildId ?? childId,
+    worktreePath: initialChild.worktree.path,
+  };
+  assert.equal((await ledger.readCheckoutOwnership(ownership)).scopeDigest, digestA);
+
+  // The re-scoped follow-up reaches the provider, its custody update fails, and
+  // the writer closes with the settled scope still withheld.
+  fx.sendHooks.deepseek = async () => {
+    await chmod(locksDir, 0o500);
+    return {
+      turnComplete: true, sessionClosed: true, cleanupComplete: true,
+      nextJobId: `reopen-custody-job-${++seq}`,
+      messages: [{ actor: 'agent', messageId: `reopen-custody-reply-${seq}`, text: 'done-b' }],
+    };
+  };
+  const failedCustody = await fx.send({ childId, message: 'Rebind to B and close', writeScope: scopeB,
+    replaceWriteScope: scopeA, intentId: 'reopen-custody-b' });
+  assert.equal(failedCustody.ok, false);
+  assert.equal(failedCustody.body.code, 'intent-held');
+  assert.equal((await ledger.readCheckoutOwnership(ownership)).scopeDigest, digestA);
+
+  // Lock storage recovers and the prior writer's checkout is released while that
+  // custody update is still pending.
+  await chmod(locksDir, 0o700);
+  const closedChild = (await store.read({ childId })).child;
+  const lockBeforeRelease = await ledger.readCheckoutOwnership(ownership);
+  const retainedStateDigest = await captureRetainedWorktreeStateDigest(
+    closedChild.worktree.path, closedChild.worktree, inventoryCheckout);
+  await ledger.reconcileCheckoutLock({
+    ...ownership,
+    childId,
+    retainedStateDigest,
+    reason: 'Released while settled scope custody update was pending',
+    expectedEpoch: 1,
+    releaseEvidenceDigest: createHash('sha256').update(`release-${childId}`).digest('hex'),
+    writerBindingDigest: writerBindingFingerprint(lockBeforeRelease.writerBinding),
+  });
+  assert.equal((await ledger.readCheckoutOwnership(ownership)).state, 'released');
+
+  fx.sendHooks.pi = async ({ target }) => {
+    await writeFile(path.join(target, 'src/app.js'), 'export const step = 2;\n');
+    return null;
+  };
+  const reopened = await fx.send({ agentKind: 'pi', modelId: PI.model, reopenChildId: childId,
+    intentId: 'reopen-custody-successor', message: 'Continue the work', writeScope: scopeB });
+  assert.notEqual(reopened.body.code, 'prior_writer_unreconciled',
+    [reopened.body.error, reopened.body.code].filter(Boolean).join(' · '));
+  assert.equal(reopened.ok, true,
+    [reopened.body.error, reopened.body.code].filter(Boolean).join(' · '));
+
+  // Recovery ran before the gate, so the withheld scope is published.
+  const recoveredIntent = await ledger.readSendIntent(parentTaskId, 'reopen-custody-b');
+  assert.equal(recoveredIntent.scopePublicationPending, false);
+  assert.equal((await ledger.readCheckoutOwnership(ownership)).scopeDigest, digestB);
+});
+
+// M1: the session stays open, so the custody hold records a running previous
+// status. After a host restart the prompt-free resume must settle that orphan
+// through the bound-child reload instead of answering
+// resume_prior_status_not_resumable.
+test('a custody-hold child whose previous status was running resumes after a host restart', { timeout: 120_000 }, async t => {
+  const fx = await fixture(t);
+  const locksDir = path.join(fx.rootDir, 'checkout-locks');
+  t.after(async () => { await chmod(locksDir, 0o700).catch(() => {}); });
+
+  const scopeA = normalizeWriteScope({ prefixes: ['src'] });
+  const scopeB = normalizeWriteScope({ prefixes: ['docs'] });
+
+  let seq = 0;
+  fx.sendHooks.deepseek = async () => ({
+    turnComplete: true, sessionClosed: false, cleanupComplete: true,
+    nextJobId: `restart-custody-job-${++seq}`,
+    messages: [{ actor: 'agent', messageId: `restart-custody-reply-${seq}`, text: 'done' }],
+  });
+  const created = await fx.send({ message: 'Start writer with scope A', writeScope: scopeA,
+    intentId: 'restart-custody-a' });
+  assert.equal(created.ok, true, created.body.error);
+  const childId = created.body.childId;
+  const store = createChildTaskStore({ rootDir: fx.rootDir });
+  const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+  const initialChild = (await store.read({ childId })).child;
+  const ownership = {
+    parentTaskId: fx.selection.conversationId,
+    creatorChildId: initialChild.worktree.creatorChildId ?? childId,
+    worktreePath: initialChild.worktree.path,
+  };
+
+  // The session stays open while its re-scoped follow-up's custody update fails.
+  fx.sendHooks.deepseek = async () => {
+    await chmod(locksDir, 0o500);
+    return {
+      turnComplete: true, sessionClosed: false, cleanupComplete: true,
+      nextJobId: `restart-custody-job-${++seq}`,
+      messages: [{ actor: 'agent', messageId: `restart-custody-reply-${seq}`, text: 'done-b' }],
+    };
+  };
+  const failedCustody = await fx.send({ childId, message: 'Rebind to B', writeScope: scopeB,
+    replaceWriteScope: scopeA, intentId: 'restart-custody-b' });
+  assert.equal(failedCustody.ok, false);
+  assert.equal(failedCustody.body.code, 'intent-held');
+
+  await chmod(locksDir, 0o700);
+  await fx.restartWithoutReleaseRoute();
+
+  fx.sendHooks.deepseek = async () => ({
+    turnComplete: true, sessionClosed: false, cleanupComplete: true,
+    nextJobId: `restart-custody-job-${++seq}`,
+    messages: [{ actor: 'agent', messageId: `restart-custody-reply-${seq}`, text: 'resumed' }],
+  });
+  const resumed = await fx.send({ resumeChildId: childId, message: '', writeScope: null });
+  assert.notEqual(resumed.body.code, 'resume_prior_status_not_resumable',
+    [resumed.body.error, resumed.body.code].filter(Boolean).join(' · '));
+  assert.equal(resumed.ok, true,
+    [resumed.body.error, resumed.body.code].filter(Boolean).join(' · '));
+  assert.equal(resumed.body.resumed, true);
+  assert.equal((await ledger.readCheckoutOwnership(ownership)).activeChildId, childId);
 });

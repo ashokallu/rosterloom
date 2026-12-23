@@ -170,6 +170,82 @@ test("Codex ACP 2.16.1 preserves approval and workspace roots under external con
   assert.throws(() => codexExternalSandboxSource(source + source), /anchor differs/);
 });
 
+test("Codex ACP 2.17.0 publishes external confinement from its own permission settings", () => {
+  const prefix = "      ...sessionPermissionSettings(agentMode, cwd, resolvedCwd),\n" +
+    "  get permissionSettings() {\n    return {\n      approvalPolicy: this.approvalPolicy,\n" +
+    "      approvalsReviewer: this.approvalsReviewer,\n      ";
+  const policy = "...this.sandboxPolicy && { sandboxPolicy: this.sandboxPolicy },";
+  const permission = "...this.permissionProfileId && { permissions: this.permissionProfileId }";
+  const suffix = "\n    };\n  }";
+  const source = prefix + policy + "\n      " + permission + suffix;
+  const prepared = codexExternalSandboxSource(source);
+  assert.equal(prepared,
+    prefix + 'sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" }' + suffix);
+  // Only the sandbox selectors change: the vendor approval modes and the
+  // workspace roots the turn sends are untouched.
+  assert.ok(prepared.includes("approvalPolicy: this.approvalPolicy"));
+  assert.ok(prepared.includes("approvalsReviewer: this.approvalsReviewer"));
+  assert.ok(prepared.includes("...sessionPermissionSettings(agentMode, cwd, resolvedCwd)"));
+
+  assert.throws(() => codexExternalSandboxSource(prefix + policy + suffix), /anchor differs/);
+  assert.throws(() => codexExternalSandboxSource(prefix + permission + suffix), /anchor differs/);
+  assert.throws(() => codexExternalSandboxSource(source + source), /anchor differs/);
+  assert.throws(() => codexExternalSandboxSource(prefix + policy + "\n      " + permission +
+    "\n      " + policy + "\n      " + permission + suffix), /anchor differs/);
+  // A different receiver is a different contract, not a tolerated variant.
+  assert.throws(() => codexExternalSandboxSource(prefix +
+    policy.replaceAll("this.", "mode.") + "\n      " + permission.replaceAll("this.", "mode.") + suffix),
+  /anchor differs/);
+  // Two accepted shapes at once cannot prove which one governs the turn.
+  const parameter = "...agentMode?.sandboxPolicy && { sandboxPolicy: agentMode.sandboxPolicy },\n" +
+    "      ...agentMode?.permissionProfileId && { permissions: agentMode.permissionProfileId }";
+  assert.throws(() => codexExternalSandboxSource(source + "\n" + parameter), /anchor differs/);
+});
+
+test("the installed Codex ACP adapter transforms once and stays parseable", {
+  skip: !SYSTEM_CODEX,
+}, async (t) => {
+  const source = await readFile(SYSTEM_CODEX.adapter, "utf8");
+  const prepared = codexExternalSandboxSource(source);
+  assert.notEqual(prepared, source, `Expected ${SYSTEM_CODEX.adapterVersion} to carry a supported anchor`);
+  const policy = 'sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" }';
+  assert.equal(prepared.split(policy).length - 1, 1, "Expected exactly one replaced turn policy");
+  assert.ok(!prepared.includes("&& { sandboxPolicy: this.sandboxPolicy }"));
+  assert.ok(!prepared.includes("&& { permissions: this.permissionProfileId }"));
+  // Network stays restricted, approval modes and workspace bounds are preserved.
+  assert.ok(!prepared.includes('networkAccess: "enabled"'));
+  assert.ok(prepared.includes("runtimeWorkspaceRoots"));
+  assert.ok(prepared.includes("writableRoots"));
+
+  const checkout = codexCurrentCheckoutSource(source);
+  assert.ok(checkout.includes("input: { nativeFileChanges: item.changes },"));
+  assert.ok(checkout.includes("input: { nativeFileChanges: item?.changes },"));
+
+  const dir = await mkdtemp(path.join(tmpdir(), "codex-adapter-syntax-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const [label, text] of [["sandbox", prepared], ["checkout", checkout]]) {
+    const file = path.join(dir, `${label}.mjs`);
+    await writeFile(file, text);
+    const checked = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
+    assert.equal(checked.status, 0, `${label} adapter no longer parses: ${checked.stderr}`);
+  }
+
+  // Drift negatives against the real bundle, whichever supported shape it carries.
+  const anchors = [
+    "sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories)",
+    "...agentMode?.sandboxPolicy && { sandboxPolicy: agentMode.sandboxPolicy },\n" +
+      "      ...agentMode?.permissionProfileId && { permissions: agentMode.permissionProfileId }",
+    "...this.sandboxPolicy && { sandboxPolicy: this.sandboxPolicy },\n" +
+      "      ...this.permissionProfileId && { permissions: this.permissionProfileId }",
+  ];
+  const present = anchors.filter(anchor => source.includes(anchor));
+  assert.equal(present.length, 1, "Expected exactly one supported anchor in the installed bundle");
+  assert.throws(() => codexExternalSandboxSource(source + present[0]), /anchor differs/);
+  assert.throws(() => codexExternalSandboxSource(source.replace(present[0], "")), /anchor differs/);
+  const other = anchors.find(anchor => anchor !== present[0]);
+  assert.throws(() => codexExternalSandboxSource(source + other), /anchor differs/);
+});
+
 test("Codex current-checkout compatibility preserves file locations and rejects ambiguous evidence anchors", () => {
   const sandbox = "sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories),";
   const started = "      status: toToolStatus(item.status),\n";

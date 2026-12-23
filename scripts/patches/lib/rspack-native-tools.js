@@ -65,8 +65,12 @@ function claimContinuationLoadsDispatcher({ module, match }, executionId) {
   const callback = step(`\\(\\{[^{};]{0,600}isCancelled:${escape(cancel[1])}\\},async\\((${ID}),(${ID})\\)=>\\{`);
   if (!callback) return false;
   const chunk = `${escape(loader)}\\.e\\(\\d+\\)`;
+  // The dispatcher chunk is loaded either as one grouped chunk request or as a
+  // single owned chunk request. Both must resolve through this module's own
+  // loader and require the owned execution module; a foreign loader, a foreign
+  // require or another module stays refused.
   const load = step(`let (${ID});try\\{\\(\\{executeDynamicToolCallRequest:\\1\\}=await ` +
-    `Promise\\.all\\(\\[${chunk}(?:,${chunk})*\\]\\)\\.then\\(\\(\\)=>` +
+    `(?:Promise\\.all\\(\\[${chunk}(?:,${chunk})*\\]\\)|${chunk})\\.then\\(\\(\\)=>` +
     `${escape(loader)}\\(${escape(JSON.stringify(executionId))}\\)\\)\\)\\}catch\\(${ID}\\)\\{`);
   if (!load || [callback[1], callback[2], load[1]].includes(loader) || !block()) return false;
   return Boolean(step(`return await ${escape(cancel[1])}\\(\\)\\?null:${escape(load[1])}\\(${ID},\\{`) &&
@@ -104,16 +108,23 @@ function patchRspackNativeTools(extractedDir, api) {
   const { schemaExport, nameExport } = terminalExports;
   const importFor = module => module.params[2] ? all(module.body,
     new RegExp(`(?<![\\w$])(${ID})=${escape(module.params[2])}\\(${JSON.stringify(terminal.id)}\\)`, "g")) : [];
-  const initialCandidates = modules.flatMap(module => importFor(module).filter(match =>
-    module.body.includes(`,${match[1]}.${schemaExport},...`)).map(match => ({ module, alias: match[1] })));
+  // The advertised tool list spreads either the exported definition itself or
+  // that definition's `definition` member. Exactly one of those anchors may
+  // exist in a module that imports the terminal, so the list builder stays
+  // unique and an unrelated reader of the same export cannot qualify.
+  const listAnchors = alias => [`,${alias}.${schemaExport},...`, `,${alias}.${schemaExport}.definition,...`];
+  const initialCandidates = modules.flatMap(module => importFor(module).flatMap(match => {
+    const anchors = listAnchors(match[1]).filter(anchor => module.body.includes(anchor));
+    return anchors.length === 1 ? [{ module, listAnchor: anchors[0] }] : [];
+  }));
   const execImports = importFor(execution);
   if (initialCandidates.length !== 1 || execImports.length !== 1)
     return { matched: 0, changed: 0, reason: "native terminal imports not unique" };
-  const { module: initial, alias: initialAlias } = initialCandidates[0], execAlias = execImports[0][1];
+  const { module: initial, listAnchor } = initialCandidates[0], execAlias = execImports[0][1];
   const already = [initial, execution].map(module => module.body.includes(api.PATCH_MARKER));
   if (already.some(Boolean) && !already.every(Boolean))
     return { matched: 0, changed: 0, reason: "partial native agent tools patch" };
-  const initialRef = `${initialAlias}.${schemaExport}`, terminalRef = `${execAlias}.${nameExport}`;
+  const terminalRef = `${execAlias}.${nameExport}`;
   // The eager names are the Set that the tool-list builder receives as
   // eagerToolNames. The terminal tool is no longer one of its members, so the
   // consumer names the set instead of a member proving it.
@@ -124,11 +135,18 @@ function patchRspackNativeTools(extractedDir, api) {
     .filter(match => match[2].split(",").includes(terminalRef));
   // The dispatcher receives the server request params directly and reads the
   // tool off them, so the dispatch switch is identified by the terminal tool
-  // case it contains instead of by the variable it switches on.
-  const dispatcher = all(execution.body, new RegExp(
-    `async function (?<name>${ID})\\(\\{scope:(?<scope>${ID}),params:(?<params>${ID}),hostId:(?<host>${ID}),` +
-    `queryClient:${ID},signal:(?<signal>${ID}),transport:${ID}(?:,callerSource:${ID}=["\`][^"\`]+["\`])?\\}` +
-    `(?:,\\{[^{}()]{0,600}\\})?\\)\\{let (?:${ID},)*\\{threadId:(?<thread>${ID})\\}=\\k<params>[,;]`, "g"));
+  // case it contains instead of by the variable it switches on. The request
+  // fields reach it either through its own parameter object, or through a
+  // first parameter it destructures once at the head of its body. Both heads
+  // must expose the same fields, and exactly one dispatcher may match.
+  const requestFields = `scope:(?<scope>${ID}),params:(?<params>${ID}),hostId:(?<host>${ID}),` +
+    `queryClient:${ID},signal:(?<signal>${ID}),transport:${ID}(?:,callerSource:${ID}=["\`][^"\`]+["\`])?`;
+  const dispatcher = [
+    new RegExp(`async function (?<name>${ID})\\(\\{${requestFields}\\}` +
+      `(?:,\\{[^{}()]{0,600}\\})?\\)\\{let (?:${ID},)*\\{threadId:(?<thread>${ID})\\}=\\k<params>[,;]`, "g"),
+    new RegExp(`async function (?<name>${ID})\\((?<request>${ID}),\\{[^{}()]{0,600}\\}\\)` +
+      `\\{let (?:${ID},)*\\{${requestFields}\\}=\\k<request>,\\{threadId:(?<thread>${ID})\\}=\\k<params>[,;]`, "g"),
+  ].flatMap(pattern => all(execution.body, pattern));
   const cases = all(execution.body, new RegExp(`case ${escape(terminalRef)}:\\{(?:var ${ID}(?:,${ID})*;)?let ${ID}=${ID}\\.${ID}\\((${ID})\\);(${ID})=await`, "g"));
   if (eager.length !== 1 || allow.length !== 1 || dispatcher.length !== 1 || cases.length !== 1 ||
       cases[0][1] !== dispatcher[0].groups.thread ||
@@ -178,7 +196,6 @@ function patchRspackNativeTools(extractedDir, api) {
       labels.some(label => !advertised.includes(label) || !/^[a-z][a-z0-9_]*$/.test(label) ||
         count(definitions, `{name:"${label}",description:`) !== 1))
     return { matched: 0, changed: 0, reason: "native tool definitions and cases disagree" };
-  const listAnchor = `,${initialRef},...`;
   const contributions = () => {
     const at = initial.body.indexOf(listAnchor);
     if (at < 0 || count(initial.body, listAnchor) !== 1) return null;

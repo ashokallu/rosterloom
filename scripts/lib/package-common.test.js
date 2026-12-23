@@ -764,7 +764,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
   fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   fs.mkdirSync(path.dirname(provenance), { recursive: true });
   const sha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(binary)).digest("hex");
-  const receipt = {schemaVersion:1, tag:"rust-v0.179.0", commit:"def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+  const receipt = {schemaVersion:1, tag:"rust-v0.180.0-alpha.5.1", commit:"60f833706f78dd3b923817d27484e6c6b1d79684",
     patchSha256:childProcess.execFileSync("bash", [path.join(repoRoot,"linux-features/structured-user-decisions/patch-digest.sh")],{encoding:"utf8"}).trim(), sha256};
   fs.writeFileSync(provenance, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
 
@@ -773,7 +773,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
     app,
   );
   for (const id of ["structured-user-decisions", "project-codex-skills-only"]) {
-    assert.equal(fs.existsSync(path.join(builder, "linux-features", id, "codex-0.179.0.patch")), true);
+    assert.equal(fs.existsSync(path.join(builder, "linux-features", id, "codex-0.180.0-alpha.5.1.patch")), true);
   }
   const digest = childProcess.execFileSync("bash", [path.join(builder, "linux-features/structured-user-decisions/patch-digest.sh")], {encoding:"utf8"});
   assert.equal(digest, childProcess.execFileSync("bash", [path.join(repoRoot, "linux-features/structured-user-decisions/patch-digest.sh")], {encoding:"utf8"}));
@@ -803,7 +803,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
   );
 
   for (const id of ["structured-user-decisions", "project-codex-skills-only"]) {
-    const patch = path.join(builder,"linux-features",id,"codex-0.179.0.patch");
+    const patch = path.join(builder,"linux-features",id,"codex-0.180.0-alpha.5.1.patch");
     const original = fs.readFileSync(patch);
     fs.appendFileSync(patch,"\nchanged after CLI staging\n");
     assert.throws(() => runPackageCommon(

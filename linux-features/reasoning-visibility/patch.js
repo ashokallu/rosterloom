@@ -32,7 +32,7 @@ function applyCurrentGrouping(source) {
 // Markers alone are never evidence of a successfully patched contract.
 // rspack can copy one module into several async chunks, so every chunk that
 // carries all needles is patched and each one must hold the complete contract.
-function recipe(id, pattern, replacement, assetNeedles, validate = () => true) {
+function recipe(id, order, pattern, replacement, assetNeedles, validate = () => true) {
   const regex = new RegExp(pattern, "g");
   const matches = (source) => [...source.matchAll(regex)].filter((match) => validate(match.groups));
   const apply = (source) => {
@@ -48,7 +48,7 @@ function recipe(id, pattern, replacement, assetNeedles, validate = () => true) {
   return {
     id,
     phase: "webview-asset",
-    order: 20_745,
+    order,
     ciPolicy: "optional",
     assetNeedles,
     missingDescription: `reasoning visibility ${id} contract`,
@@ -63,6 +63,7 @@ function recipe(id, pattern, replacement, assetNeedles, validate = () => true) {
 // promoted ahead of the hidden-type check while the setting is on.
 const standalone = recipe(
   "standalone",
+  20_744,
   String.raw`(?<prefix>function\((?<item>${ident}),\{dynamicToolCallRenderer:${ident},includeGeneratedImages:${ident}=!1,mcpServerStatuses:${ident}\}=\{\}\)\{)(?:if\(${enabledPattern}&&"reasoning"===\k<item>\.type\)return (?<patchedWrap>${ident})\(\k<item>,"standalone"\);${escape(marker("standalone"))})?(?<suffix>if\(\(0,${ident}\.${ident}\)\(\k<item>\)\)return null;if\(\(0,${ident}\.${ident}\)\(\k<item>\)\)return (?<wrap>${ident})\(\k<item>,"standalone"\);switch\(\k<item>\.type\)\{)`,
   ({ prefix, item, wrap, suffix }) => `${prefix}if(${enabled}&&"reasoning"===${item}.type)return ${wrap}(${item},"standalone");${marker("standalone")}${suffix}`,
   ["dynamicToolCallRenderer:", 'return null;if((0,', '"standalone");switch('],
@@ -80,6 +81,7 @@ standalone.assetNeedles = ['kind:"exploration"', '"reasoning"===', 'kind:"item"'
 // message predicate with its complete marked form; accept either form.
 const persistent = recipe(
   "persistent",
+  20_743,
   String.raw`(?<prefix>"standalone"===(?<unit>${ident})\.kind&&\()(?:${enabledPattern}&&"reasoning"===\k<unit>\.item\.item\.type\|\|${escape(marker("persistent-current"))})?(?<suffix>${call}\(\k<unit>\.item\.item,${ident}\)\|\|\((?<item>${ident})=\k<unit>\.item\.item,${ident}=${ident}<${ident},(?:"assistant-message"===\k<item>\.type\?|/\*codexLinuxPersistentAuthoredMessagesV1\*/\["assistant-message","user-message"\]\.includes\(\k<item>\.type\)\)\)\?))`,
   ({ prefix, unit, suffix }) => `${prefix}${enabled}&&"reasoning"===${unit}.item.item.type||${marker("persistent-current")}${suffix}`,
   ["collapsibleUnits:", "persistentUnits:"],
@@ -91,6 +93,7 @@ persistent.assetNeedles = ['kind:"exploration"', '"reasoning"===', 'kind:"item"'
 const upstreamSummary = String.raw`!0===${ident}\.getDefaultFeatureOverride\("concurrent_reasoning_summaries"\)\|\|${ident}\?"detailed":null`;
 const summaries = recipe(
   "request-summaries",
+  20_745,
   String.raw`reasoningSummaryOverride:(?:(?<upstream>${upstreamSummary})|${enabledPattern}\?"detailed":\((?<fallback>${upstreamSummary})\)${escape(marker("request-summaries"))})(?<suffix>,getRequestModel:(?<model>${ident})=>\k<model>,getRequestCollaborationMode\()`,
   ({ upstream, fallback, suffix }) => `reasoningSummaryOverride:${enabled}?"detailed":(${upstream ?? fallback})${marker("request-summaries")}${suffix}`,
   ["concurrent_reasoning_summaries", "getRequestCollaborationMode("],

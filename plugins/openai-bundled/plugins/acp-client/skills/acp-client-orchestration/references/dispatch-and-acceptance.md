@@ -13,6 +13,10 @@ Before preparing the exact prompt, Main applies the
 the concrete constraints that affect its assignment. Keep the reminder list
 and acknowledgment in Main's chat.
 
+Keep Main's model and session routing in the task record. Mention another
+assignment only when its file boundary, dependency, or handoff affects the
+recipient's work.
+
 ## Run Independent Work Concurrently
 
 Before starting a council child, bind `council_role`, `phase_id` and
@@ -52,7 +56,7 @@ next ordinary prompt. Desktop sends slash commands verbatim.
 
 ## Image evidence handoff
 
-Bind each relevant owner-supplied image to the assignment that needs it.
+Include each relevant owner-supplied image with the first assignment that needs it.
 Use the selected route's image input when supported. Otherwise, place an
 unchanged copy in a private, readable evidence location allowed by the
 session's access and give the session the exact file path and purpose.

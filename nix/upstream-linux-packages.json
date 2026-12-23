@@ -1,13 +1,13 @@
 {
-  "version": "26.1215.61830",
+  "version": "26.1218.51550",
   "amd64": {
-    "repositoryPath": "pool/main/c/chatgpt/chatgpt_26.1215.61830_amd64.deb",
-    "sha256": "0edff850da88f41c8d493f2dd75d4db0c87f967cb7a2a2c52f1b575ff1ecfafc",
-    "sri": "sha256-Dt/4UNqI9ByNST8t111NsMh/lny3oqLFLxtXX/Hs+vw="
+    "repositoryPath": "pool/main/c/chatgpt/chatgpt_26.1218.51550_amd64.deb",
+    "sha256": "cb236399f84e7c71f5507bf3c5f1bebed5e1d23e69c941ffd336899a00444201",
+    "sri": "sha256-yyNjmfhOfHH1UHvzxfG+vtXh0j5pyUH/0zaJmgBEQgE="
   },
   "arm64": {
-    "repositoryPath": "pool/main/c/chatgpt/chatgpt_26.1215.61830_arm64.deb",
-    "sha256": "3c188d1671d4f4624c256d310526eca1a595fcf5362082f455a4079794e9d13e",
-    "sri": "sha256-PBiNFnHU9GJMJW0xBSbsoaWV/PU2IIL0VaQHl5Tp0T4="
+    "repositoryPath": "pool/main/c/chatgpt/chatgpt_26.1218.51550_arm64.deb",
+    "sha256": "b5eeb77a556ae83bc573e1a1c756df1e4a126e8d1e34ab9777688a5e2eebec26",
+    "sri": "sha256-te63elVq6DvFc+Ghx1bfHkoSbo0eNKuXd2iKXi7r7CY="
   }
 }

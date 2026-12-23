@@ -880,7 +880,9 @@ test('a missing lock or released writer cannot keep writing the checkout', async
     assert.equal((await ledger.assertCheckoutWritable(request)).state, 'active');
     await assert.rejects(() => ledger.assertCheckoutWritable({ ...request, worktreePath: '/tmp/missing-checkout' }), /missing/u);
     await releasePriorWriter(ledger);
-    await assert.rejects(() => ledger.assertCheckoutWritable(request), /released ownership/u);
+    await assert.rejects(() => ledger.assertCheckoutWritable(request),
+      { code: 'checkout_writer_released', currentState: 'released', releasedOwnerEpoch: 1,
+        delivery: 'not-dispatched' });
   });
 });
 
@@ -1477,5 +1479,28 @@ test('a release recorded for another child does not authorise the handoff', asyn
       sourcePath: '/tmp/source', sourceBranch: 'main', baseHead: 'c'.repeat(40),
       branch: 'acp/child-100', sourceChildId: 'child-999', destinationChildId: 'child-200', expectedEpoch: 1,
     }), /another successor child|different writer child/u);
+  });
+});
+
+test('retired fresh successors are all retained and a resumed destination is never recorded', async () => {
+  await withLedger(async ledger => {
+    await releasePriorWriter(ledger);
+    const base = { parentTaskId: 'task-1', creatorChildId: 'child-100', worktreePath: '/tmp/retained-checkout',
+      sourcePath: '/tmp/source', sourceBranch: 'main', baseHead: 'c'.repeat(40), branch: 'acp/child-100',
+      sourceChildId: 'child-100', expectedEpoch: 1, retainedStateDigest: HASH_A, transferId: null };
+    const retire = async (index, freshSuccessor) => {
+      const request = { ...base, destinationChildId: `child-${200 + index}`, intentId: `intent-${index}` };
+      await ledger.reserveCheckoutHandoff(request);
+      return ledger.releaseCheckoutHandoffReservation({ ...request, freshSuccessor,
+        expectedPrecontact: { ownerEpoch: 1, reservedEpoch: 2, retainedStateDigest: HASH_A,
+          transferId: null, intentId: request.intentId } });
+    };
+    const resumed = await retire(0, false);
+    assert.equal(resumed.abandonedPrecontactChildIds, undefined);
+    for (let index = 1; index <= 34; index += 1) await retire(index, true);
+    const lock = await ledger.readCheckoutOwnership(base);
+    assert.equal(lock.abandonedPrecontactChildIds.length, 34);
+    assert.equal(lock.abandonedPrecontactChildIds[0], 'child-201');
+    assert.equal(lock.abandonedPrecontactChildIds.includes('child-200'), false);
   });
 });

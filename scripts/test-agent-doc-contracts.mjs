@@ -250,18 +250,24 @@ test("ACP harness upgrades retain the rapid-alpha upstream pin unless its scope 
 
 test("council document authorship requires selected write access and resource custody", () => {
   const authority = read(".codex-council/orchestrator.md").replace(/\s+/g, " ");
-  for (const contract of ["A selected Investigator, Planner, Architect or Critic can write only when the owner grants",
-    "Read-only access cannot become writable through a prompt",
+  for (const contract of ["Every role has the same permission options", "current grant, provider capabilities, workspace and owned paths",
+    "Read-only sessions can return findings in chat", "Any role with an authorized writable target may implement scoped repository changes",
+    "Require separate authorization for Git effects", "Authors cannot independently approve their own changes",
     "created files and directories", "workspace-to-host path mapping", "cleanup owner",
     "neither deletion authority nor proof"]) assert.ok(authority.includes(contract), contract);
   for (const role of ["planner", "architect"]) {
     const prompt = read(`plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/briefs/${role}.md`).replace(/\s+/g, " ");
-    assert.match(prompt, /current write grant/);
-    assert.match(prompt, /created-resource inventory and cleanup ownership/);
+    assert.match(prompt, /document authorship contract.*#council-document-authorship-and-resource-inventory/);
+    assert.match(prompt, /read-only assignment/);
+    assert.match(prompt, /use a supported writable target.*granted paths/);
+    assert.match(prompt, /created resources and cleanup ownership/i);
+    assert.match(prompt, /Report missing access before making changes/);
   }
   const critic = read('plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/briefs/critic.md').replace(/\s+/g, ' ');
-  assert.match(critic, /selected Critic requires current write access/);
-  assert.match(critic, /Never edit the judged proposal or implementation/);
+  assert.match(critic, /Critic has the same access options as every other role/);
+  assert.match(critic, /current write grant and owned paths/);
+  assert.match(critic, /cannot count as independent approval of those changes/);
+  assert.match(critic, /Commit only with explicit authorization/);
   for (const root of [".codex", ".claude", ".agents"]) {
     const handoff = read(`${root}/skills/work-orchestration/references/handoffs.md`);
     assert.equal(handoff, read(".codex/skills/work-orchestration/references/handoffs.md"));
@@ -382,6 +388,18 @@ test("app UI authoring routes to a mirrored executable preview and layout approv
   assert.match(read("scripts/ui-preview.mjs"), /Source changed during UI preview/);
 });
 
+test("the ACP guide links each detailed session and Council topic to its heading", () => {
+  const guide = read("linux-features/acp-task-ui/README.md");
+  const reference = read("linux-features/acp-task-ui/session-and-council-reference.md");
+  assert.ok(reference.includes("](README.md)"));
+  for (const heading of ["Working with sessions", "Production Council Mode", "Production Council Capture",
+    "Production Council Rollout (optional offline tooling)", "Automatic compaction eligibility"]) {
+    const anchor = heading.toLowerCase().replace(/[()]/g, "").replaceAll(" ", "-");
+    assert.ok(guide.includes(`](session-and-council-reference.md#${anchor})`), heading);
+    assert.ok(reference.split("\n").includes(`## ${heading}`), heading);
+  }
+});
+
 test("ACP feature README is bounded current guidance with working operating links", () => {
   const relative = "linux-features/acp-task-ui/README.md";
   const text = read(relative);
@@ -480,22 +498,34 @@ test("ACP stays optional in Desktop, CLI stays ordinary, and populated unavailab
     assert.doesNotMatch(text, /activates orchestration automatically|only for an? (?:\*\*)?empty council|nonempty council (?:cannot fall back|blocks execution)/i, path);
   }
   const repositoryPolicy = read("AGENTS.md").replace(/\s+/g, " ");
-  assert.doesNotMatch(repositoryPolicy, /ACP orchestration skill|ACP round plan/);
+  assert.match(repositoryPolicy, /when ACP grant tools are available, load the packaged .*acp-client:acp-client-orchestration/i);
+  assert.match(repositoryPolicy, /packaged skill's exact `ACP round plan:` template/);
   assert.doesNotMatch(repositoryPolicy, /Ordinary repository work does not require ACP or an ACP tool/);
   const skill = read(`${base}/SKILL.md`).replace(/\s+/g, " ");
-  assert.match(skill, /On each new user prompt, read `acp_get_turn_grant` and `acp_get_grant_changes` when available before assigning implementation ownership, inspecting source, reproducing a bug, rendering a preview, or editing/);
-  assert.match(skill, /Refresh after selection changes, an app restart, or a refusal that calls for it/);
-  assert.match(skill, /When the current grant selects a council and the owner has not assigned the task to Main, follow the .*role-assigned workflow.*including enabled role priority and `mainExecutionRoles`/);
-  assert.match(skill, /Once implementation belongs to an applicable selected Workhorse, Main scopes the assignment, dispatches it, verifies startup, monitors through completion, routes independent review, and integrates/);
-  assert.match(skill, /Pending approval does not assign the Workhorse's work to Main/);
-  assert.match(skill, /Keep Main's model and session routing in the task record/);
-  assert.match(skill, /Mention another assignment only when its file boundary, dependency, or handoff affects the recipient's work/);
-  assert.match(skill, /Forward the owner's relevant original attachments, including screenshots, with the first assignment/);
-  assert.match(skill, /Verify the recipient could open it before claiming visual verification/);
-  assert.match(skill, /`Decline` means Main handles the work directly without dispatching ACP/);
+  const routed = (name) => {
+    const file = `references/${name}.md`;
+    assert.ok(skill.includes(file), file);
+    return read(`${base}/${file}`).replace(/\s+/g, " ");
+  };
+  const before = routed("before-delegation");
+  assert.match(before, /On each new user prompt, read `acp_get_turn_grant` and `acp_get_grant_changes` when available before assigning work, inspecting source, reproducing a bug, rendering a preview or editing/);
+  assert.match(before, /Refresh on selection changes, restart or a refusal that calls for it/);
+  assert.match(skill, /role-assigned workflow.*role routing, plan approval and selected project instructions/);
+  const routing = routed("request-routing");
+  assert.match(routing, /product implementation requires an eligible Workhorse/);
+  assert.match(routing, /host-confirmed startup and assignment delivery/);
+  assert.match(routing, /Main monitors, verifies and integrates the Workhorse handoff and routes any required review/);
+  assert.match(routing, /Pending approval does not assign the Workhorse's work to Main/);
+  const dispatch = routed("dispatch-and-acceptance");
+  assert.match(dispatch, /Keep Main's model and session routing in the task record/);
+  assert.match(dispatch, /Mention another assignment only when its file boundary, dependency, or handoff affects the recipient's work/);
+  assert.match(skill, /send the actual images to each ACP session that needs them/);
+  assert.match(dispatch, /Include each relevant owner-supplied image with the first assignment/);
+  assert.match(dispatch, /Confirm the assignment was delivered and the session opened the relevant images/);
+  assert.match(skill, /`Decline` explicitly assigns the scoped work to Main without dispatching ACP/);
   assert.match(skill, /`Give feedback` is \*\*Revise\*\*, where the owner supplies the requested changes/);
   const contract = read(`${base}/references/orchestrator-contract.md`).replace(/\s+/g, " ");
-  assert.match(contract, /When the current grant explicitly assigns a role to Main in `mainExecutionRoles`, Main must assume that role and mandatorily read its `\.codex-council\/(?:roles\/)?<role>\.md` brief/);
+  assert.match(contract, /When the current grant explicitly assigns a role to Main in `mainExecutionRoles`, Main must assume that role and mandatorily read the matching brief in `\.codex-council\/roles\/`, or at the top level in a flat council/);
   assert.match(contract, /without needing to fit into a council role persona or read role briefs \(optional\), and uses the enabled ACP role agents/);
   assert.match(contract, /populated unavailable|populated council/);
   assert.match(contract, /Parent review is never an independent vote/);
@@ -554,9 +584,14 @@ test("agent document contracts reject representative wrong-green fixtures", () =
 
 test("headed test fixtures isolate clipboard and profile data", () => {
   const rules = read("AGENTS.md").replace(/\s+/g, " ");
-  assert.match(rules, /For headed tests, use an isolated app profile and a test-owned clipboard sentinel/);
-  assert.match(rules, /Never expose the user's live clipboard to the agent or tool output/);
-  assert.match(rules, /preserve it without overwriting a newer clipboard value or user takeover/);
+  const policy = "plugins/openai-bundled/plugins/computer-use/skills/desktop-task-coordination/references/headed-ui.md";
+  assert.ok(read("AGENTS.md").includes(policy + "#test-isolation-and-clipboard-privacy"));
+  const privacy = read(policy).replace(/\s+/g, " ");
+  assert.match(privacy, /## Test Isolation And Clipboard Privacy/);
+  for (const rule of ["disposable isolated session/profile", "test-owned sentinel",
+    "never probe, dump, quote, or inspect the user's live desktop clipboard",
+    "leave a concurrent user clipboard change intact", "Preserve takeover state",
+    "stop that test instead of falling back to shared desktop state"]) assert.ok(privacy.includes(rule), rule);
 });
 
 test("ACP status output filters session metadata", () => {

@@ -1042,7 +1042,7 @@ function withNotificationTap(source, site, event, globalName) {
 // details, and the completed turn (which omits tool output).
 const ITEM_TIMING_MARKER = "/*codex-linux-stats-bar-item-timing*/";
 const LIFECYCLE_ANCHOR = /subscribeToLifecycle\(\{type:"notification",key:\{hostId:[\w$]+\},methods:\[[^\]]*"item\/started","item\/completed"\],[^{}]{0,80}listener:\(([\w$]+)(?:,[\w$]+)*\)=>\{/g;
-const COMPLETED_TURN_ANCHOR = /subscribeToCompletedTurn\(\{type:"event",key:\{hostId:[\w$]+\},event:"turn-completed",includeCompletedTurn:!0,listener:\(\{event:[\w$]+,completedTurn:([\w$]+)\}\)=>\{/g;
+const COMPLETED_TURN_ANCHOR = /subscribeToCompletedTurn\(\{type:"event",key:\{hostId:[\w$]+\},event:"turn-completed",includeCompletedTurn:!0,listener:[\w$]+=>\{let\{event:[\w$]+,completedTurn:([\w$]+)\}=[\w$]+;/g;
 const TRANSCRIPT_TURN_ANCHOR = /[\w$]+\.set\([\w$]+\.key\.entityKey,([\w$]+)\),(?=[\w$]+\?\.finalAnswerSample!==\1\.finalAnswerSample)/g;
 
 function applyItemTimingPatch(source) {

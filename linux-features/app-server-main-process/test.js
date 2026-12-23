@@ -10,7 +10,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { attach } = require("./bridge-main");
 const utility = require("./bridge-utility");
-const { patchExtractedApp, patchMain, patchHost } = require("./patch");
+const { patchExtractedApp, patchMain, patchHost, descriptors } = require("./patch");
+const { loadLinuxFeaturePatchDescriptors } = require("../../scripts/lib/linux-features.js");
+const { normalizePatchDescriptors, patchOrderCollisions } = require("../../scripts/patches/engine.js");
 
 class PortAdapter extends EventEmitter {
   constructor(port) {
@@ -154,6 +156,16 @@ test("rejects the shared app-server socket feature combination", () => {
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /app-server-main-process.*conflicts with.*shared-app-server-socket/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("descriptor declares an explicit order that does not collide with chatgpt-dil-markdown-fallback", () => {
+  const loaded = normalizePatchDescriptors(loadLinuxFeaturePatchDescriptors({
+    enabledFeatureIds: ["app-server-main-process", "chatgpt-dil-markdown-fallback"],
+    featuresConfigPath: path.join(__dirname, "../../linux-features/features.example.json"),
+  }));
+  assert.deepEqual(patchOrderCollisions(loaded), []);
+  assert.ok(Number.isInteger(descriptors[0].order),
+    "app-server-main-process descriptor must author an explicit order");
 });
 
 test("patches both launch sites in the signed upstream bundle", {

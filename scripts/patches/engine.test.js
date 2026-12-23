@@ -513,6 +513,7 @@ test("every pair of features can be enabled together without an order collision"
   assert.ok(checkedPairs > 0, "at least one feature pair must be a supported combination");
   assert.deepEqual(unsupportedPairs.sort(), [
     "account-switcher' and 'shared-app-server-socket",
+    "app-server-main-process' and 'shared-app-server-socket",
     "community-profile-isolation' and 'desktop-custom-providers",
     "community-profile-isolation' and 'shared-app-server-socket",
     "desktop-custom-providers' and 'shared-app-server-socket",

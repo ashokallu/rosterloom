@@ -262,7 +262,7 @@ function apply(e,t){let{manager:n,notificationContext:r}=e;switch(t.method){
   case"turn/completed":{let{turn:i}=t.params;break;}
 }}`;
 // The renderer's existing lifecycle, completed-turn and transcript consumers.
-const SIGNED_STREAMS = `function connect(rI,t,live){rI.subscribeToLifecycle({type:"notification",key:{hostId:t},methods:["turn/started","turn/completed","turn/moderationMetadata","item/started","item/completed"],includeHistoryAttached:null!=live,listener:(a,o,d,p)=>{if(!live)return;}}),rI.subscribeToCompletedTurn({type:"event",key:{hostId:t},event:"turn-completed",includeCompletedTurn:!0,listener:({event:a,completedTurn:o})=>{if(live){}}})}
+const SIGNED_STREAMS = `function connect(rI,t,live){rI.subscribeToLifecycle({type:"notification",key:{hostId:t},methods:["turn/started","turn/completed","turn/moderationMetadata","item/started","item/completed"],includeHistoryAttached:null!=live,listener:(a,o,d,p)=>{if(!live)return;}}),rI.subscribeToCompletedTurn({type:"event",key:{hostId:t},event:"turn-completed",includeCompletedTurn:!0,listener:a=>{let{event:l,completedTurn:u}=a;if(live){}}})}
 function transcript(X,c,e,t){X.set(c.key.entityKey,e),t?.finalAnswerSample!==e.finalAnswerSample&&X.delete("sample")}`;
 const TAP_PATCHES = [applyUsageTapPatch, applyItemStartTapPatch, applyItemTapPatch,
   applyTurnStartTapPatch, applyTurnTapPatch, applyItemTimingPatch];
@@ -392,7 +392,8 @@ test("item timing is patched on all existing streams or none, without a new subs
   assert.equal(applyItemTimingPatch(patched), patched);
   // Streams alone, without the runtime the notification taps carry, would call nothing.
   for (const source of ["unrelated bundle", SIGNED_STREAMS, `${SIGNED_STREAMS}${tapped}`,
-    tapped.replace("finalAnswerSample!==", "other!==")]) {
+    tapped.replace("finalAnswerSample!==", "other!=="),
+    tapped.replace("let{event:l,completedTurn:u}=a;", "let{event:l,other:u}=a;")]) {
     const { value, warnings } = captureWarns(() => applyItemTimingPatch(source));
     assert.equal(value, source);
     assert.equal(warnings.length, 1);
@@ -403,7 +404,7 @@ test("injected stream taps never stop the upstream listeners", () => {
   // A tap that fails, or an event it cannot read, must leave each listener's own body running.
   const streams = (kind) => `${kind}({type:${kind === "subscribeToLifecycle"
     ? '"notification",key:{hostId:t},methods:["item/started","item/completed"],listener:(a,o)=>{ran.push("lifecycle")}'
-    : '"event",key:{hostId:t},event:"turn-completed",includeCompletedTurn:!0,listener:({event:a,completedTurn:o})=>{ran.push("completed")}'}});`;
+    : '"event",key:{hostId:t},event:"turn-completed",includeCompletedTurn:!0,listener:a=>{let{event:l,completedTurn:u}=a;ran.push("completed")}'}});`;
   const source = `const t="local";${streams("subscribeToLifecycle")}${streams("subscribeToCompletedTurn")}` +
     "function transcript(X,c,e,t){X.set(c.key.entityKey,e),t?.finalAnswerSample!==e.finalAnswerSample&&X.delete(1)}//codexLinuxStatsBarV1";
   const patched = applyItemTimingPatch(source);

@@ -4533,7 +4533,7 @@ test(
     const plan = remoteControlOutboundSettingsPlan(names, read);
     assert.ok(plan != null);
     assert.equal(plan.patched, false);
-    assert.equal(plan.edits.length, 2);
+    assert.ok(plan.edits.length > 0);
     assert.deepEqual(plan.edits.map(({ name }) => name).sort(),
       names.filter((name) => read(name).includes('.push("access-other-devices")')).sort());
     for (const { name, next } of plan.edits) {

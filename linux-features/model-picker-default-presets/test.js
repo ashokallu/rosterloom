@@ -167,7 +167,7 @@ function existingChatStateFixture(stateName = "q8a") {
     'target=n??["conversation","thread"],',
     'error=Error("No conversation available for next-turn model update"),',
     'write=async e=>{if(e.model==="reject")throw error;return e.model!=="fail"},',
-    'de;slot[0]!==store?(de=async function(t,n,r){let persisted=r?.persistAsDefault,x={model:t,reasoningEffort:n,persistAsDefault:persisted,onThreadModelApplied:r?.onThreadModelApplied,serviceTier:null==r?.serviceTier?function(e){return e?.serviceTier}(r):r.serviceTier},result=I.enqueueSelection(store,target,x,()=>write(x),null!=r?.threadSettings?"immediate":"debounced").catch(()=>!1);await result;return x},slot[0]=store,slot[1]=de):de=slot[1];',
+    'de;slot[0]!==store?(de=async function(t,n,r){let persisted=r?.persistAsDefault,x={pickerTurnId:null,model:t,reasoningEffort:n,persistAsDefault:persisted,onThreadModelApplied:r?.onThreadModelApplied,serviceTier:null==r?.serviceTier?function(e){return e?.serviceTier}(r):r.serviceTier},result=I.enqueueSelection(store,target,x,()=>write(x),null!=r?.threadSettings?"immediate":"debounced").catch(()=>!1);await result;return x},slot[0]=store,slot[1]=de):de=slot[1];',
     'return{modelSettings:null,async setModelAndReasoningEffortForNextTurn(e,t){let r={model:e,reasoningEffort:t};await I.enqueueSelection(store,target,r,()=>write(r),"immediate")},',
     "setModelAndReasoningEffort:de,error}}",
     "function Next(){}",
@@ -1074,6 +1074,30 @@ test("invalid user settings stop an enabled feature build", () => {
   }
 });
 
+test("configured presets keep every webview-asset descriptor on its own order", () => {
+  const { descriptors } = require("./patch.js");
+  const {
+    descriptorAppliesTo,
+    descriptorEnabled,
+    patchOrderCollisions,
+  } = require("../../scripts/patches/engine.js");
+  const [scenario] = require("./feature.json").officialBundleAuditScenarios;
+  const configured = context(scenario.settings.presets);
+  const active = descriptors.filter((descriptor) =>
+    descriptor.phase === "webview-asset" &&
+    descriptorAppliesTo(descriptor, configured) &&
+    descriptorEnabled(descriptor, configured));
+  assert.ok(active.length > 0, "no webview-asset descriptor runs for configured presets");
+  // The engine aborts the build when two descriptors share a phase and order
+  // and can write one asset. These descriptors all patch the composer chunks,
+  // so a shared order is a collision whichever asset each one selects.
+  assert.deepEqual(
+    patchOrderCollisions(active, { overlaps: () => true }).map(({ first, second, order }) =>
+      `${first.id} and ${second.id} share order ${order}`),
+    [],
+  );
+});
+
 const signedApp = process.env.CODEX_SIGNED_EXTRACTED_APP;
 test("official rspack webview chunks satisfy every descriptor contract", {
   skip: signedApp == null,
@@ -1084,6 +1108,18 @@ test("official rspack webview chunks satisfy every descriptor contract", {
   const assetsDir = path.join(signedApp, "webview", "assets");
   const configured = context(scenario.settings.presets);
   const passthrough = { feature: { manifest: { presets: [] }, settings: {} } };
+  const engine = require("../../scripts/patches/engine.js");
+  const active = descriptors.filter((descriptor) =>
+    descriptor.phase === "webview-asset" &&
+    engine.descriptorAppliesTo(descriptor, configured) &&
+    engine.descriptorEnabled(descriptor, configured));
+  assert.deepEqual(
+    engine.patchOrderCollisions(active, {
+      overlaps: engine.webviewOverlapsFor(active, signedApp),
+    }).map(({ first, second, order }) =>
+      `${first.id} and ${second.id} share order ${order} on a signed asset`),
+    [],
+  );
   const mutatingDescriptorIds = new Set([
     "model-picker-default-presets-catalog",
     "model-picker-default-presets-local-composer-resolver",

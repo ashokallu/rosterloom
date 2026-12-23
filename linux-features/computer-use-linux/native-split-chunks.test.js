@@ -326,7 +326,7 @@ test("failed poller imports stop retrying and retain at most sixteen ordered res
   assert.equal(loads.length, 3);
 });
 
-function rspackApp({ extraLoader = false, duplicateLoader = false, renameActivityArgs = false } = {}) {
+function rspackApp({ extraLoader = false, duplicateLoader = false, singleLoaderChunk = null, renameActivityArgs = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-native-rspack-"));
   test.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const assets = path.join(root, "webview", "assets", "async");
@@ -344,7 +344,7 @@ function rspackApp({ extraLoader = false, duplicateLoader = false, renameActivit
     'whfw(e,t,n){var r=n("SRbQ"),i=n("iRMi"),a=n("IV7t"),s=n("Dgwo"),o=n("dSuPU"),l=n("syw5");async function u(e,t,n,u){if(0===u.prompt.trim().length)throw Error("Cannot send an empty follow-up message.");let d=a.Ax(e),c=!1,p=null;try{let a={stack:[],error:void 0,hasError:!1};try{d.trackMessageEvent(t,i.CodexRemoteSshMessageResult.CODEX_REMOTE_SSH_MESSAGE_RESULT_ATTEMPTED,"steer",{threadId:n}),c=!0;let h=s.V(e,t),f=r.mS(a,await h.getFollowUpContext(n,!0),!1);return p=await h.sendFollowUpMessage(n,{...u,useUserMessageAdmission:o.S(e,t),writingBlockContextPrepared:null!=f,additionalContext:l.I(n,f?.writingBlocks,u.additionalContext)}),d.trackMessageEvent(t,i.CodexRemoteSshMessageResult.CODEX_REMOTE_SSH_MESSAGE_RESULT_SUCCEEDED,"steer",{threadId:n,turnId:p}),p}catch(e){a.error=e,a.hasError=!0}finally{r.hk(a)}}catch(e){throw c&&d.trackMessageEvent(t,i.CodexRemoteSshMessageResult.CODEX_REMOTE_SSH_MESSAGE_RESULT_FAILED,"steer",{threadId:n,turnId:p}),e}}n.d(t,{m:()=>u})}',
     `LELW(e,t,n){var r=n("DBCl"),i=n("t162"),a=n("Dgwo"),s=n("xrGx"),o=n("SPnB"),l=n("F4h0"),u=n("XtQP"),d=n("QmkR"),c=n("ay73"),p=n("UXmr"),h=n("WFY2"),f=n("TLjZ"),m=n("q7pe"),v=n("q7pe");async function g({scope:e,archived:t,hostId:n,knownHostId:k,threadId:i,source:a="codex"}){${chatgptArchive}${archiveMutation}}}`,
     'DbKI(e,t,n){function tools({availableHandoffHosts:t,availableModels:n=[],crossHostHandoffEnabled:r=!1,cloudEnvironmentsEnabled:i=!1,forkThreadEnabled:s=!0,pinThreadEnabled:a=!0}){return[j.K7,j.lO,j.By,j.Th,j.Sj(j.Ll,n),j.VV,...a?[j.O7]:[],j.KN,j.CJ,j.gJ,j.yv]}}',
-    `ysE7(e,t,n){function load(){${extraLoader ? 'Promise.all([n.e(10),n.e(20)]).then(()=>n("other"));' : ''}${duplicateLoader ? 'Promise.all([n.e(133770),n.e(497066)]).then(()=>n("rUmy"));' : ''}return Promise.all([n.e(133770),n.e(497066)]).then(()=>n("rUmy"))}}`,
+    `ysE7(e,t,n){function load(){${extraLoader ? 'Promise.all([n.e(10),n.e(20)]).then(()=>n("other"));' : ''}${duplicateLoader ? 'Promise.all([n.e(133770),n.e(497066)]).then(()=>n("rUmy"));' : ''}${singleLoaderChunk == null ? 'return Promise.all([n.e(133770),n.e(497066)]).then(()=>n("rUmy"))' : `return n.e(${singleLoaderChunk}).then(()=>n("rUmy"))`}}}`,
   ];
   const initial = `export const __rspack_esm_id=24191;export const __rspack_esm_ids=[24191];export const __webpack_modules__={${initialModules.join(",")}};
 //# sourceMappingURL=24191.mock.js.map`;
@@ -352,9 +352,9 @@ function rspackApp({ extraLoader = false, duplicateLoader = false, renameActivit
     'rUmy(e,t,r){r.d(t,{executeDynamicToolCallRequest:()=>nn});' +
     'var a=r("SRbQ"),n=r("iRMi"),i=r("DBCl"),o=r("iwl5"),s=r("OGL3"),l=r("aNWx"),d=r("UzaB"),u=r("Xuve"),c=r("n2eO"),U=r("mgr"),tA=r("hosts"),tb=r("hostKey"),ew=r("conn"),tl=r("local"),tC=r("filter"),nt=r("tools"),T=r("toolIds"),B=r("schema"),V=r("errors"),ab=r("ok"),aa=r("cursor"),ac=r("args"),rx=r("create"),an=r("src"),rT=r("threadSource"),ni=r("root"),fu=r("models"),r3=r("rpc"),rJ=r("managers");' +
     "let r4=new WeakMap;" +
-    'async function nn({scope:e,params:t,hostId:p,queryClient:eo,signal:ef,transport:tO,callerSource:tC="codex"},{onToolResult:tE,installedBundleVersion:tN,conversation:tx,conversationId:tP,turn:tj}){let tM,{threadId:tU}=t,tG=nt.get(t.tool)??t.tool,tV=tG??t.tool;switch(tV){' +
+    'async function nn(__request,{onToolResult:tE,installedBundleVersion:tN,conversation:tx,conversationId:tP,turn:tj}){let tM,{scope:e,params:t,hostId:p,queryClient:eo,signal:ef,transport:tO,callerSource:tC="codex"}=__request,{threadId:tU}=t,tG=nt.get(t.tool)??t.tool,tV=tG??t.tool;switch(tV){' +
     'case T.pS:tM=await async function({scope:e,argumentsValue:t}){let r=B.rej({cursor:B.YjP().min(1).optional()}).safeParse(t);if(!r.success)return V.Z("invalid "+T.pS);try{return ab(await aa.W6(e,r.data.cursor))}catch(e){return V.Z(e instanceof Error?e.message:String(e))}}({scope:e,argumentsValue:t.arguments});break;' +
-    'case T.$P:tM=await (function({scope:e,argumentsValue:t,parentTurnId:r,rootTurnId:a,getAvailableModels:n,signal:o,sourceHostId:s,sourceThreadId:l}){return nk(T.$P,nv,t,"brief",async t=>{let d=ac.safeParse(t);if(!d.success)throw Error("invalid "+T.$P);let c=await rx.Nw({scope:e,turnTrigger:"app_tool_create_thread",parentTurnId:r,rootTurnId:a,model:t.model,prompt:t.prompt,sourceHostId:s,sourceThreadId:l,target:t,thinking:t.thinking,threadSource:null!=l&&e.get(an.K,{hostId:s,threadId:i.JXB(l)})?rT.BB:"agent_created_thread",title:t.title});return"worktree-queued"===c.kind?rB.k(c.clientThreadId,u):null!=t.speed&&"created"===c.result.status&&("not-started"===c.result.firstTurn.status||"rejected"===c.result.firstTurn.status)?rB.m(c.result,u):rB.I(c.result,u,c.projectlessOutputDirectory)})})({scope:e,parentTurnId:"codex"===tC?t.turnId:void 0,rootTurnId:"codex"===tC?await ni(e,p,t,tj,ef):void 0,argumentsValue:t.arguments,getAvailableModels:t=>(async()=>t)});break;' +
+    'case T.$P:case T.$W:{let g,h;g=void 0;h=void 0;let r={scope:e,verifyWorkMutation:tz,parentTurnId:g,rootTurnId:h,argumentsValue:t.arguments,sourceHostId:p,sourceThreadId:tU};tM=await function({scope:e,argumentsValue:t,parentTurnId:r,rootTurnId:a,getAvailableModels:n,signal:o,sourceHostId:s,sourceThreadId:l}){return nk(T.$P,nv,t,"brief",async t=>{let d=ac.safeParse(t);if(!d.success)throw Error("invalid "+T.$P);let c=await rx.Nw({scope:e,turnTrigger:"app_tool_create_thread",parentTurnId:r,rootTurnId:a,model:t.model,prompt:t.prompt,sourceHostId:s,sourceThreadId:l,target:t,thinking:t.thinking,threadSource:(_p=e,_f=s,null!=(_h=l)&&_p.get(an.K,{hostId:_f,threadId:i.JXB(_h)})?rT.BB:"agent_created_thread"),title:t.title});return"worktree-queued"===c.kind?rB.k(c.clientThreadId,u):("created"===c.result.status&&n?.(c.result.conversationId),rB.I({result:c.result,hostId:u,speed:t.speed,projectlessOutputDirectory:c.projectlessOutputDirectory}))})}({...r,getAvailableModels:t=>(async()=>t)});break}' +
     'case T.Dv:tM=await async function({scope:e,hostId:t,cursor:r,limit:a}){return tq({scope:e,hostId:t,cursor:r,limit:a,archived:!0})}({scope:e,hostId:t.hostId??r??tl.fI,cursor:t.cursor,limit:t.limit??10});break;}return tM}' +
     'var tq=async function({scope:e,hostId:t,cursor:r,limit:a,archived:n}){if(!tH(e).includes(t)||null==e.get(tb.M4,t).client)throw Error(`No connected Codex thread host found for hostId: ${t}`);let i=await tU(e,t,{archived:n,cursor:r??null,limit:a}),o=tW.d(e);return{threads:i.threads.map(r=>tG(e,t$(t,r),o,n)),nextCursor:i.nextCursor}};' +
     'async function tU(e,t,{archived:r,cursor:a,limit:n}){let i=[],o=a;for(;i.length<n;){let a=await U.V(e,t).sendRequest("thread/list",{archived:r,cursor:o,limit:n-i.length,modelProviders:null,sortKey:"updated_at",useStateDbOnly:!0},{priority:"background",source:"thread_list"});if(i.push(...a.data.filter(tC.l)),null==(o=a.nextCursor))break}return{threads:i,nextCursor:o}}' +
@@ -392,6 +392,12 @@ test("Rspack loader discovery ignores unrelated imports and refuses duplicate ex
   const chunks = nativeChunkSupport.readNativeChunks(app.root, "test");
   assert.deepEqual(chunks.rspack.loadChunkIds, ["133770", "497066"]);
   assert.equal(chunks.rspack.executionModuleId, "rUmy");
+  const single = rspackApp({ singleLoaderChunk: "497066" });
+  const singleChunks = nativeChunkSupport.readNativeChunks(single.root, "test");
+  assert.deepEqual(singleChunks.rspack.loadChunkIds, ["497066"]);
+  assert.equal(singleChunks.rspack.executionModuleId, "rUmy");
+  const wrongChunk = rspackApp({ singleLoaderChunk: "293131" });
+  assert.throws(() => nativeChunkSupport.readNativeChunks(wrongChunk.root, "test"), /does not identify/);
   const ambiguous = rspackApp({ duplicateLoader: true });
   assert.throws(() => nativeChunkSupport.readNativeChunks(ambiguous.root, "test"), /does not identify/);
 });
@@ -415,6 +421,24 @@ test("Rspack persistence owners accept inline exports only with the same store s
     source.replace('D.delete(e)', 'other.delete(e)'),
     source.replace('of(foo,D)', 'of(foo,other)'),
     source.replace('conversationId:t,hostId:r})}}}', 'conversationId:t,hostId:other})}}}'),
+  ]) assert.throws(() => nativeChunkSupport.rspackPersistenceOwners(changed, "test"), /drift/);
+});
+
+test("Rspack persistence owners accept named exported reader and writer only with shared initialization", () => {
+  const source = 'export const __webpack_modules__={' +
+    'Store(e,t,n){let a="codex:persisted-atom:";function init(){}function read(e,t){return"u"<typeof window?t:(init(),map.has(e)?map.get(e):t)}function write(e,t){init(),clear(e),map.delete(e),set(e,t,!0)}n.d(t,{},{T:()=>read,j:()=>write})},' +
+    'Binding(e,t,n){n.d(t,{Bb:()=>et,nu:()=>x});function et(e,{clientThreadId:t,conversationId:n,hostId:r}){eu(e,n,t,r)}function x(e){return D.add(e),()=>{D.delete(e)}}function eu(e,t,n,r){for(let i of(foo,D))i(e,{clientThreadId:n,conversationId:t,hostId:r})}}' +
+    '}';
+  assert.deepEqual(nativeChunkSupport.rspackPersistenceOwners(source, "test"), {
+    storeId: "Store", bindingId: "Binding", readKey: "T", writeKey: "j", listenerKey: "nu",
+  });
+  for (const changed of [
+    source.replace("function write(e,t){init()", "function write(e,t){other()"),
+    source.replace("map.has(e)?map.get(e):t", "map.has(e)?other.get(e):t"),
+    source.replace("map.delete(e)", "map.remove(e)"),
+    source.replace("set(e,t,!0)", "set(e,t,!1)"),
+    source.replace("T:()=>read", "T:()=>other"),
+    source.replace("T:()=>read,j:()=>write", "T:()=>read,j:()=>read"),
   ]) assert.throws(() => nativeChunkSupport.rspackPersistenceOwners(changed, "test"), /drift/);
 });
 

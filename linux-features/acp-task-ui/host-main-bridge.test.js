@@ -1496,3 +1496,39 @@ test("Quit holds requests until a verified recovery and requires a separate Forc
   assert.equal(boxes[3].cancelId, 0);
   assert.equal(boxes[3].defaultId, 0);
 });
+
+test("usage and session checks on a mobile turn follow the host's exact grant projection", async t => {
+  const feature = await fs.mkdtemp(path.join(os.tmpdir(), "acp-mobile-usage-host-"));
+  t.after(() => fs.rm(feature, { recursive: true, force: true }));
+  // Only the thread's "mobile" turn holds a grant, and it names one provider.
+  await fs.writeFile(path.join(feature, "host-runtime.mjs"), `export async function createAcpChildTaskRouter(){
+    return {route:async(action,params)=>{
+      if(action!=="codexGrant")return {ok:true,json:{action}};
+      if(params.sourceTurnId==="broken")throw new Error("unavailable");
+      if(params.sourceThreadId!=="thread"||!["mobile","off"].includes(params.sourceTurnId))return {ok:false,error:"no grant"};
+      return {ok:true,json:{acpEnabled:params.sourceTurnId!=="off",agents:[{kind:"claude-code"}]}};
+    },shutdown:async()=>({confirmedEmpty:true})}}`);
+  const sandbox = { exports: {}, process: { env: { CODEX_LINUX_ACP_TASK_UI_FEATURE_DIR: feature } }, Buffer,
+    require(name) { if (name === "electron") return { app: { on() {}, quit() {} } }; if (name === "node:module") return {}; return require(name); } };
+  sandbox.require.cache = {};
+  new vm.Script(applyAcpHostMainBridgePatch(source),
+    { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInNewContext(sandbox);
+  const route = sandbox.__codexLinuxAcpHostRouteV1;
+  await route("setAcpStartupEnabled", { enabled: true });
+  await route("eligibleAgents", {});
+  const mobile = { conversationId: "thread", sourceThreadId: "thread", sourceTurnId: "mobile",
+    sourceHostId: "local", sourceCallId: "call", kind: "claude-code" };
+  assert.equal((await route("codexProviderUsage", mobile)).json.action, "codexProviderUsage");
+  for (const [name, overrides] of [
+    ["unselected provider", { kind: "grok-build" }],
+    ["missing provider", { kind: undefined }],
+    ["stale turn", { sourceTurnId: "older" }],
+    ["disabled grant", { sourceTurnId: "off" }],
+    ["host failure", { sourceTurnId: "broken" }],
+    ["another chat", { conversationId: "other", sourceThreadId: "other" }],
+    ["mismatched thread", { sourceThreadId: "other" }],
+    ["remote host", { sourceHostId: "remote-1" }],
+  ]) assert.equal((await route("codexProviderUsage", { ...mobile, ...overrides })).ok, false, name);
+  for (const action of ["codexCheckFailedTurns", "codexList"])
+    assert.equal((await route(action, mobile)).json.action, action);
+});

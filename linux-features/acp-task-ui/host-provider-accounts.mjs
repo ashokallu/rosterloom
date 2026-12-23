@@ -180,9 +180,18 @@ async function checkMuseUsage(resolve, execute) {
 }
 
 export function parseGrokUsage(value) {
-  // Only surface numbers the vendor CLI itself returned. The daemon-route
-  // `--json` shape is not published, so accept the window spellings the CLI
-  // family already uses and drop anything unrecognised instead of guessing.
+  // Only surface numbers the vendor CLI itself returned. The daemon route
+  // prints one period: {status, plan, period, usedPercent, resetsAt}. Here
+  // `plan` is the plan's name, not a container for limits.
+  if (typeof value?.status === 'string') {
+    if (value.status !== 'ok') return [];
+    if (safePercent(value.usedPercent)) {
+      const label = value.period === 'weekly' ? 'Weekly' : value.period === 'monthly' ? 'Monthly' : 'Plan limit';
+      return [{ label, usedPercent: Math.round(value.usedPercent * 10) / 10, resetsAt: resetDate(value.resetsAt) }];
+    }
+    // A status-only payload can still carry limits, windows, or an allowance.
+  }
+  // Older window spellings. Anything unrecognised is dropped, never guessed.
   const source = value && typeof value === 'object' && !Array.isArray(value) ?
     (value.limits ?? value.windows ?? value.plan?.limits ?? value.plan?.windows ??
       value.usage_limit?.limits ?? value.usage_limit?.windows ?? null) : value;
@@ -221,10 +230,102 @@ export function parseGrokUsage(value) {
   return limits;
 }
 
-async function checkGrokUsage(resolve, execute) {
+// The `x.ai/billing` reply that Grok's own /usage view reads. A missing
+// percentage stays unknown rather than becoming zero.
+function parseGrokBilling(reply) {
+  const config = reply?.config;
+  let usedPercent = config?.creditUsagePercent;
+  const budget = config?.monthlyLimit?.val;
+  // proto3 JSON omits a zero cent value, so an empty `used` object is $0.
+  const spent = config?.used ? config.used.val ?? 0 : null;
+  const legacy = !safePercent(usedPercent) && Number.isFinite(budget) && budget > 0 &&
+    Number.isFinite(spent) && spent >= 0;
+  if (legacy) usedPercent = Math.min(100, 100 * spent / budget);
+  if (!safePercent(usedPercent)) return [];
+  const type = String(config.currentPeriod?.type ?? '');
+  const label = /WEEKLY$/.test(type) ? 'Weekly' : /MONTHLY$/.test(type) || legacy ? 'Monthly' : 'Plan limit';
+  return [{ label, usedPercent: Math.round(usedPercent * 10) / 10,
+    resetsAt: resetDate(config.currentPeriod?.end ?? config.billingPeriodEnd) }];
+}
+
+// Asks the installed CLI for billing over its ACP stdio agent: initialize and
+// one extension request. It opens no session and sends no prompt, and the CLI
+// keeps custody of the sign-in.
+function readGrokBilling(cli, { launch, env, timeoutMs = 20_000 }) {
+  return new Promise((resolve, reject) => {
+    const child = launch(cli, ['agent', '--no-leader', 'stdio'],
+      { cwd: os.homedir(), env, stdio: ['pipe', 'pipe', 'ignore'] });
+    let buffered = '', received = 0, settled = false, timer = null, billingRequested = false;
+    const finish = (error, reply) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      if (error) reject(error); else resolve(reply);
+    };
+    // A synchronous write failure must still settle, or the timer and the
+    // child stay alive.
+    const send = (id, method, params) => {
+      try {
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      } catch {
+        finish(Error('grok-billing-closed'));
+      }
+    };
+    child.on('error', () => finish(Error('grok-billing-launch')));
+    child.on('close', () => finish(Error('grok-billing-closed')));
+    child.stdin.on('error', () => finish(Error('grok-billing-closed')));
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      received += chunk.length;
+      if (received > 8 * outputLimit) return finish(Error('grok-billing-output'));
+      const lines = (buffered + chunk).split('\n');
+      buffered = lines.pop();
+      for (const line of lines) {
+        if (settled) return;
+        let frame;
+        try { frame = JSON.parse(line); } catch { continue; }
+        // Notices and agent-side requests carry a method; replies do not.
+        if (!frame || frame.method !== undefined || (frame.id !== 1 && frame.id !== 2)) continue;
+        if (frame.error) return finish(Object.assign(Error('grok-billing-refused'), { rpc: frame.error }));
+        if (frame.id === 1) {
+          // A repeated initialize reply must not request billing twice.
+          if (billingRequested) continue;
+          billingRequested = true;
+          send(2, '_x.ai/billing', {});
+        }
+        else finish(null, frame.result?.config === undefined && frame.result?.result ? frame.result.result : frame.result);
+      }
+    });
+    timer = setTimeout(() => finish(Error('grok-billing-timeout')), timeoutMs);
+    send(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+  });
+}
+
+const GROK_USAGE_UNAVAILABLE = 'Grok Build plan limits are not available from the desktop CLI here. Run /usage inside Grok Build to see plan usage.';
+const GROK_SIGN_IN = 'Sign in to Grok Build with grok login, then check again.';
+
+async function checkGrokBillingUsage(cli, options) {
   try {
-    const cli = await resolve('grok');
-    const { stdout } = await execute(cli, ['usage', '--json'], { ...commandOptions, cwd: os.homedir() });
+    const reply = await readGrokBilling(cli, options);
+    const limits = parseGrokBilling(reply);
+    if (!limits.length) return { ok: false, error: 'Grok Build reported no usage percentage. Run /usage inside Grok Build to see plan usage.' };
+    const plan = safeLabel(reply.subscription_tier ?? reply.subscriptionTier);
+    return { ok: true, json: { limits, ...(plan ? { account: { plan } } : {}),
+      checkedAt: new Date().toISOString(), accountScope: 'desktop-cli' } };
+  } catch (error) {
+    // Vendor error text can name the account, so it is classified and dropped.
+    const detail = error?.rpc ? JSON.stringify(error.rpc) : '';
+    return { ok: false, error: /authentication required|requires auth|grok login/i.test(detail) ? GROK_SIGN_IN : GROK_USAGE_UNAVAILABLE };
+  }
+}
+
+async function checkGrokUsage(resolve, execute, launch) {
+  let cli;
+  const env = { ...process.env, GROK_DISABLE_AUTOUPDATER: '1' };
+  try {
+    cli = await resolve('grok');
+    const { stdout } = await execute(cli, ['usage', '--json'], { ...commandOptions, cwd: os.homedir(), env });
     if (/usage limits are managed by your team/i.test(stdout))
       return { ok: false, error: 'Usage limits are managed by your team.' };
     const limits = parseGrokUsage(JSON.parse(stdout));
@@ -235,10 +336,13 @@ async function checkGrokUsage(resolve, execute) {
     const stdout = typeof error?.stdout === 'string' ? error.stdout : '';
     if (/usage limits are managed by your team/i.test(stderr) || /usage limits are managed by your team/i.test(stdout))
       return { ok: false, error: 'Usage limits are managed by your team.' };
-    if (/can't show your plan's usage here yet|run \/usage inside grok/i.test(stderr))
-      return { ok: false, error: 'Grok Build plan limits are not available from the desktop CLI here. Run /usage inside Grok Build to see plan usage.' };
+    // The CLI's shell route refuses this command without reading the account,
+    // and only a resolved CLI can answer the agent route.
+    const shellRefusal = /can't show your plan's usage here yet|run \/usage inside grok/i;
+    if (cli && (shellRefusal.test(stderr) || shellRefusal.test(stdout)))
+      return checkGrokBillingUsage(cli, { launch, env });
     if (/not signed in|not logged in|sign in|not authenticated|authentication required/i.test(stderr))
-      return { ok: false, error: 'Sign in to Grok Build with grok login, then check again.' };
+      return { ok: false, error: GROK_SIGN_IN };
     if (/background service can't report usage yet|background service.*usage/i.test(stderr))
       return { ok: false, error: 'Update Grok Build so its background service can report usage, then check again.' };
     if (/(?:unknown|unrecognized) (?:command|subcommand).{0,40}\busage\b|unexpected argument.{0,40}\busage\b/i.test(stderr))
@@ -390,10 +494,11 @@ async function checkMcodeUsage(request, readCredential) {
 }
 
 export async function checkProviderUsage(kind, { resolve = resolveSystemExecutable, execute = run, request = fetch,
+  launch = spawn,
   readMcodeDesktopCredential = () => readMcodeCredential(mcodeInstallPaths()) } = {}) {
   if (kind === 'claude-code') return checkClaudeUsage(resolve, execute);
   if (kind === 'muse') return checkMuseUsage(resolve, execute);
-  if (kind === 'grok-build') return checkGrokUsage(resolve, execute);
+  if (kind === 'grok-build') return checkGrokUsage(resolve, execute, launch);
   if (kind === 'mcode') return checkMcodeUsage(request, readMcodeDesktopCredential);
   if (kind !== 'agy') return { ok: false, error: 'Usage limits are unavailable for this agent.' };
   try {

@@ -948,8 +948,12 @@ function applyAcpNativeToolContextSource(source) {
   // passes `turnId: item.type === "system-error" ? retryTurnId : void 0`, so
   // the row sees undefined for every tool call and must not require it. It
   // is still passed so a defined value can contradict a cached record.
+  // Official 26.1218 binds one store atom between the memo cache and the props
+  // object, so the props object is no longer the statement directly after the
+  // cache call. Admit that bounded run while keeping the props object itself,
+  // and the identities it carries, as the anchor.
   const turnHeaders = matches(source,
-    /function (?<name>[A-Za-z_$][\w$]*)\((?<props>[A-Za-z_$][\w$]*)\)\{(?:var [\w$,]+;)?let (?:[\w$]+,)*(?<memo>[A-Za-z_$][\w$]*)=\(0,[A-Za-z_$][\w$]*\.c\)\((?<slots>\d{1,4})\),\{item:(?<item>[A-Za-z_$][\w$]*),[^{}]{0,3500}?conversationId:(?<thread>[A-Za-z_$][\w$]*),[^{}]{0,3500}?hostId:(?<host>[A-Za-z_$][\w$]*),[^{}]{0,3500}?turnId:(?<turn>[A-Za-z_$][\w$]*),/g);
+    /function (?<name>[A-Za-z_$][\w$]*)\((?<props>[A-Za-z_$][\w$]*)\)\{(?:var [\w$,]+;)?let (?:[\w$]+,)*(?<memo>[A-Za-z_$][\w$]*)=\(0,[A-Za-z_$][\w$]*\.c\)\((?<slots>\d{1,4})\),[^{}]{0,300}?\{item:(?<item>[A-Za-z_$][\w$]*),[^{}]{0,3500}?conversationId:(?<thread>[A-Za-z_$][\w$]*),[^{}]{0,3500}?hostId:(?<host>[A-Za-z_$][\w$]*),[^{}]{0,3500}?turnId:(?<turn>[A-Za-z_$][\w$]*),/g);
   const rowHeaders = matches(source,
     /function (?<name>[A-Za-z_$][\w$]*)\((?<props>[A-Za-z_$][\w$]*)\)\{let (?:[\w$]+,)*(?<memo>[A-Za-z_$][\w$]*)=\(0,[A-Za-z_$][\w$]*\.c\)\((?<slots>\d{1,4})\),\{conversationId:(?<thread>[A-Za-z_$][\w$]*),(?:enableTimelineTargets:[A-Za-z_$][\w$]*,)?agentActivityIcon:(?<icon>[A-Za-z_$][\w$]*),isLeadingSummaryPart:[A-Za-z_$][\w$]*,item:(?<item>[A-Za-z_$][\w$]*),variant:[A-Za-z_$][\w$]*\}=\k<props>,/g);
   const turnCases = matches(source,

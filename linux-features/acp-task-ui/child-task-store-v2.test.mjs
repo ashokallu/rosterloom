@@ -2832,3 +2832,164 @@ test('carried cleanup receipt survives cold scope-gate replay with strict eviden
   await cold.appendEvidence({ ...gate, stage: 'retired' });
   assert.equal((await cold.readScopeGate({ childId, gateId: gate.gateId })).retired, true);
 });
+
+async function cancelledResumeClaim(t, factory, { text = "", contacted = true } = {}) {
+  const fx = await trustedRouteClaimFixture(t, factory);
+  const claim = await fx.store.claimResume({ childId: fx.childId, parentTaskId: "parent",
+    expectedBinding: fx.expectedBinding, sessionHomeChildId: fx.childId, actor: "user", text,
+    trustedHostRouteId: "route-a" });
+  if (contacted) await fx.store.markResumeContact({ childId: fx.childId, attemptId: claim.attemptId });
+  await fx.store.setStatus({ childId: fx.childId, status: "cancelling" });
+  const read = async () => (await factory({ rootDir: fx.rootDir }).read({ childId: fx.childId })).child;
+  const request = async (patch = {}) => ({ childId: fx.childId, attemptId: claim.attemptId,
+    expectedBinding: fx.expectedBinding, expectedHistoryHead: (await read()).historyHead,
+    verifyAdapterNeverInvoked: () => true, ...patch });
+  const reclaim = () => fx.store.claimResume({ childId: fx.childId, parentTaskId: "parent",
+    expectedBinding: fx.expectedBinding, sessionHomeChildId: fx.childId, actor: "user", text: "",
+    trustedHostRouteId: "route-a" });
+  return { ...fx, claim, read, request, reclaim };
+}
+
+test("a never-invoked cancelled resume stays cancelled and can be claimed again", async t => {
+  for (const [name, factory] of [["v1", legacyStore], ["v2", createChildTaskStore]]) {
+    for (const contacted of [true, false]) {
+      await t.test(`${name} ${contacted ? "after" : "before"} the contact marker`, async t => {
+        const fx = await cancelledResumeClaim(t, factory, { contacted });
+        assert.deepEqual(await fx.store.cancelUninvokedResume(await fx.request()),
+          { childId: fx.childId, status: "cancelled" });
+        const saved = await fx.read();
+        assert.equal(saved.status, "cancelled");
+        assert.equal(saved.resumeState, undefined);
+        assert.equal(saved.trustedHostRouteId, undefined, "the route bound by the claim is undone");
+        assert.deepEqual(saved.binding, fx.expectedBinding);
+        assert.equal((await fx.reclaim()).child.status, "starting");
+      });
+    }
+  }
+});
+
+test("a cancelled resume claim stays held without proof that the adapter was never invoked", async t => {
+  for (const [name, factory] of [["v1", legacyStore], ["v2", createChildTaskStore]]) {
+    await t.test(name, async t => {
+      const fx = await cancelledResumeClaim(t, factory);
+      for (const verifyAdapterNeverInvoked of [undefined, () => false])
+        await assert.rejects(fx.store.cancelUninvokedResume(await fx.request({ verifyAdapterNeverInvoked })),
+          { code: "CONFLICT" });
+      await assert.rejects(fx.store.cancelUninvokedResume(await fx.request({ attemptId: "resume-other" })));
+      await assert.rejects(fx.store.restorePrelaunchResume(await fx.request()));
+      await fx.store.setStatus({ childId: fx.childId, status: "cancelled" });
+      // A settled cancellation is not reopened by a later claim of no invocation.
+      await assert.rejects(fx.store.cancelUninvokedResume(await fx.request()), { code: "CONFLICT" });
+      assert.equal((await fx.read()).resumeState.attemptId, fx.claim.attemptId);
+      await assert.rejects(fx.reclaim(), { code: "RESUME_PRIOR_CHANGED" });
+    });
+  }
+});
+
+test("a prompted resume is never retired as uninvoked", async t => {
+  for (const [name, factory] of [["v1", legacyStore], ["v2", createChildTaskStore]]) {
+    await t.test(name, async t => {
+      const fx = await cancelledResumeClaim(t, factory, { text: "continue" });
+      await assert.rejects(fx.store.cancelUninvokedResume(await fx.request()));
+      assert.equal((await fx.read()).resumeState.attemptId, fx.claim.attemptId);
+    });
+  }
+});
+
+test("journal evidence overrides a claim that the adapter was never invoked", async t => {
+  await t.test("stale history head", async t => {
+    const fx = await cancelledResumeClaim(t, createChildTaskStore);
+    const request = await fx.request();
+    await fx.store.setStatus({ childId: fx.childId, status: "cancelling" });
+    await fx.store.appendMessage({ childId: fx.childId, messageId: "late-reply", actor: "agent", text: "late reply" });
+    await assert.rejects(fx.store.cancelUninvokedResume(request), { code: "CONFLICT" });
+  });
+  await t.test("output after the claim", async t => {
+    const fx = await cancelledResumeClaim(t, createChildTaskStore);
+    await fx.store.appendMessage({ childId: fx.childId, messageId: "late-reply", actor: "agent", text: "late reply" });
+    await assert.rejects(fx.store.cancelUninvokedResume(await fx.request()),
+      { code: "RESUME_RECONCILIATION_REQUIRED" });
+  });
+  await t.test("recovery fence", async t => {
+    const fx = await cancelledResumeClaim(t, createChildTaskStore);
+    await fx.store.fenceInProcessReconciliation({ childId: fx.childId });
+    await assert.rejects(fx.store.cancelUninvokedResume(await fx.request()),
+      { code: "RESUME_RECONCILIATION_REQUIRED" });
+    assert.equal((await fx.read()).status, "reconciliation-required");
+  });
+});
+
+async function custodyHoldFixture(t, { status = "running" } = {}) {
+  const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
+  const { childId } = await store.create({ ...input, targetMode: "isolated-worktree", target: rootDir });
+  await store.setBinding({ childId, sessionId: "session", connectionId: "connection", provider: "provider", model: "model" });
+  const scopeDigest = "d".repeat(64);
+  const scopeOperation = { intentId: "rebind-intent", operationId: "rebind-operation",
+    promptMessageId: "rebind-prompt", requestDigest: "a".repeat(64) };
+  const base = { childId, kind: "dispatch-operation", schema: 1, parentTaskId: input.parentTaskId, ...scopeOperation };
+  await store.appendEvidence({ ...base, promptMessageId: null, state: "preparing", delivery: "not-dispatched" });
+  await store.appendEvidence({ ...base, state: "prompt-invoked", delivery: "invoked-unconfirmed" });
+  await store.appendEvidence({ ...base, state: "settled", delivery: "response-observed" });
+  const baselineArtifact = await store.putArtifact({ childId, content: "{}" });
+  await store.appendEvidence({ childId, kind: "target-binding", schema: 1, creatorPath: rootDir,
+    creatorChildId: childId, branch: "main", baseHead: "b".repeat(40), ownerEpoch: 1,
+    scopeDigest, baselineArtifact, scopeOperation });
+  await store.setStatus({ childId, status });
+  const args = { childId, parentTaskId: input.parentTaskId, scopeOperation, scopeDigest, delivery: "response-observed" };
+  const reopen = () => createChildTaskStore({ rootDir });
+  const read = async () => (await reopen().read({ childId })).child;
+  const fence = () => store.fenceInProcessReconciliation({ childId, scopeOperation,
+    custodyRebind: { ownerEpoch: 1, scopeDigest } });
+  const release = async (patch = {}) => reopen().releaseScopeCustodyRebindHold({ childId,
+    parentTaskId: input.parentTaskId, expectedHistoryHead: (await read()).historyHead, scopeOperation,
+    ownerEpoch: 1, scopeDigest, verifyCustodyRebound: () => true, ...patch });
+  return { rootDir, store, childId, scopeOperation, scopeDigest, args, read, reopen, fence, release };
+}
+
+test("a custody rebind hold stays a hold until the exact writer epoch and operation release it", async t => {
+  for (const status of ["running", "succeeded"]) {
+    await t.test(status, async t => {
+      const fx = await custodyHoldFixture(t, { status });
+      await fx.fence();
+      assert.deepEqual(await fx.store.readScopePublicationEvidence(fx.args), { held: true });
+      const proof = await fx.store.readScopePublicationEvidence({ ...fx.args, allowCustodyHold: true });
+      assert.deepEqual(proof.custodyHold, { ownerEpoch: 1, scopeDigest: fx.scopeDigest });
+      assert.equal((await fx.read()).status, "reconciliation-required");
+      for (const patch of [{ verifyCustodyRebound: () => false }, { verifyCustodyRebound: undefined },
+        { ownerEpoch: 2 }, { scopeDigest: "e".repeat(64) }, { parentTaskId: "other-parent" },
+        { scopeOperation: { ...fx.scopeOperation, promptMessageId: "other-prompt" } }])
+        await assert.rejects(fx.release(patch));
+      assert.equal((await fx.read()).status, "reconciliation-required");
+      assert.deepEqual(await fx.release(), { childId: fx.childId, status });
+      const restored = await fx.read();
+      assert.equal(restored.status, status);
+      assert.equal(restored.recoveryFence, undefined);
+      const released = await fx.reopen().readScopePublicationEvidence(fx.args);
+      assert.ok(released?.operationEvidence && released.custodyHold === undefined);
+      await assert.rejects(fx.release());
+    });
+  }
+});
+
+test("a custody rebind release never lifts another hold", async t => {
+  await t.test("earlier broad hold", async t => {
+    const fx = await custodyHoldFixture(t);
+    await fx.store.fenceInProcessReconciliation({ childId: fx.childId });
+    await fx.fence();
+    assert.deepEqual(await fx.store.readScopePublicationEvidence({ ...fx.args, allowCustodyHold: true }), { held: true });
+    await assert.rejects(fx.release(), { code: "RESUME_RECONCILIATION_REQUIRED" });
+  });
+  await t.test("later broad hold", async t => {
+    const fx = await custodyHoldFixture(t);
+    await fx.fence();
+    await fx.store.fenceInProcessReconciliation({ childId: fx.childId });
+    assert.deepEqual(await fx.store.readScopePublicationEvidence({ ...fx.args, allowCustodyHold: true }), { held: true });
+    await assert.rejects(fx.release(), { code: "RESUME_RECONCILIATION_REQUIRED" });
+  });
+  await t.test("plain hold naming the operation", async t => {
+    const fx = await custodyHoldFixture(t);
+    await fx.store.fenceInProcessReconciliation({ childId: fx.childId, scopeOperation: fx.scopeOperation });
+    assert.deepEqual(await fx.store.readScopePublicationEvidence({ ...fx.args, allowCustodyHold: true }), { held: true });
+    await assert.rejects(fx.release(), { code: "RESUME_RECONCILIATION_REQUIRED" });
+  });
+});

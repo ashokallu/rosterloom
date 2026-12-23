@@ -1089,7 +1089,11 @@ function applyMcpIngressSource(source, bootstrapName) {
   const pattern = /async callDynamicAppTool\(([$\w]+),([$\w]+)\)\{return \2\.throwIfAborted\(\),/g;
   const matches = [...source.matchAll(pattern)];
   const rspackPattern = /async callDynamicAppTool\(([$\w]+),([$\w]+)\)\{var [$\w]+(?:,[$\w]+)*;return\(\2\.throwIfAborted\(\),/g;
-  const splitRspackPattern = /async callDynamicAppTool\(([$\w]+),([$\w]+)\)\{var [$\w]+(?:,[$\w]+)*;if\(\2\.throwIfAborted\(\),\("codex_app"===\1\.params\.namespace\|\|null==\1\.params\.namespace\)&&null!=[$\w]+\(\1\.params\)\)\{let [$\w]+=this\.hostAppServerManagers\.getCurrent\(\1\.hostId\)\?\.resource\?\.control;/g;
+  // Official 26.1218 decides the codex_app namespace through an inline function
+  // expression instead of a named predicate, so the operand of `null!=` is no
+  // longer a bare identifier call. Keep the namespace prelude and the manager
+  // control lookup that follows it as the identifying anchors.
+  const splitRspackPattern = /async callDynamicAppTool\(([$\w]+),([$\w]+)\)\{var [$\w]+(?:,[$\w]+)*;if\(\2\.throwIfAborted\(\),\("codex_app"===\1\.params\.namespace\|\|null==\1\.params\.namespace\)&&null!=[\s\S]{0,4000}?\(\1\.params\)\)\{let [$\w]+=this\.hostAppServerManagers\.getCurrent\(\1\.hostId\)\?\.resource\?\.control;/g;
   const rspackMatches = source.includes("exports.modules={")
     ? [...source.matchAll(rspackPattern), ...source.matchAll(splitRspackPattern)] : [];
   const legacy = imports.length === 1 && matches.length === 1 && rspackMatches.length === 0;

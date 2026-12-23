@@ -77,6 +77,15 @@ test('build paths allow durable owner state and legacy cache but refuse unrelate
       deb: path.join(repo, `dist/rosterloom_${packageVersion}_amd64.deb`) };
   }
   for (const root of roots) assert.doesNotThrow(() => assertPlanPaths(planAt(root), repo));
+  // The plan must name the package this branch actually builds, so a rename
+  // cannot pass by leaving the previous name asserted only here.
+  const named = planAt(roots[0]);
+  assert.doesNotThrow(() => assertPlanPaths(named, repo));
+  assert.equal(named.deb, path.join(repo, `dist/rosterloom_${named.packageVersion}_${named.upstream.architecture}.deb`));
+  for (const deb of [path.join(repo, `dist/codex-desktop_${named.packageVersion}_amd64.deb`),
+    path.join(repo, `dist/rosterloom_${named.packageVersion}_arm64.deb`),
+    path.join(repo, 'dist/rosterloom_2099.1.2_amd64.deb')])
+    assert.throws(() => assertPlanPaths({ ...named, deb }, repo), /BUILD_PLAN_PATH_INVALID/);
   const unrelated = planAt(path.join(process.env.HOME, '.local/state'));
   assert.throws(() => assertPlanPaths(unrelated, repo), /BUILD_PLAN_PATH_INVALID/);
   const plan = planAt(roots[0]), alias = path.join(plan.run, 'alias');

@@ -950,8 +950,17 @@ if(action==="codexProviderUsage"){
 var usageTurn=params?.sourceTurnId;
 if(gateThread===null||params?.sourceThreadId!==gateThread||params?.sourceHostId!=="local"||
 typeof usageTurn!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(usageTurn)||
-!acpChatEffective(gateThread)||pending===null||!selectedTurns.has(JSON.stringify([gateThread,usageTurn])))
+!acpChatEffective(gateThread)||pending===null)
 return{ok:false,error:"The current turn has no ACP grant for this provider."};
+// A mobile Autopilot turn has no Desktop grant commit to record here. Only the
+// host's own projection for this exact turn can authorize its provider check.
+if(!selectedTurns.has(JSON.stringify([gateThread,usageTurn]))){
+var usageKind=params.kind??params.agentKind,usageGrant=null;
+try{usageGrant=await (await pending).route("codexGrant",params);}catch(_){}
+if(usageGrant?.ok!==true||usageGrant.json?.acpEnabled===false||!acpChatEffective(gateThread)||
+!usageGrant.json?.agents?.some(agent=>agent.kind===usageKind))
+return{ok:false,error:"The current turn has no ACP grant for this provider."};
+}
 }
 if(!acpChatEffective(gateThread)){
 if(action==="list"&&params?.grantOnly!==true){

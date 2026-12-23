@@ -73,11 +73,13 @@ test("current signed app actions and Settings navigation patch their owners", {
   const { patchBreaksJavaScriptSyntax } = require("../../scripts/patches/lib/javascript-syntax.js");
   const root = process.env.CODEX_SIGNED_EXTRACTED_APP;
   const { settingsContextRendererContract } = require("./settings-context-binding.js");
+  const { matchesLinuxComputerUseDesktopContextContract } = require("../../scripts/patches/impl/computer-use.js");
   for (const [id, needles, expected, accepts] of [
-    ["desktop-context-marker", ["App actions are unavailable in this host", "runInPrimaryWindow("], 2, () => true],
+    ["desktop-context-marker", ["appServices.appActions", "runInPrimaryWindow("], 2,
+      matchesLinuxComputerUseDesktopContextContract],
     ["settings-context-renderer", ["navigation.hostFlushSync", '"navigate-to-route"'], 1,
       source => settingsContextRendererContract(source) === "current"],
-    ["native-settings-visibility", ['"built by openai"', '"chatgpt official"'], 13, () => true],
+    ["native-settings-visibility", ['"built by openai"', '"chatgpt official"'], 1, () => true],
   ]) {
     const patch = descriptors.find(descriptor => descriptor.id === id).apply;
     const owners = findWebviewAssetsContaining(root, needles).map(name => {
@@ -124,16 +126,16 @@ test("current signed archived task adapter preserves active history and converge
   const listed = [{ id: "one", recencyAt: 3 }, { id: "two", recencyAt: 1 }];
   const listSource = execution.slice(listStart, listEnd + 1);
   const guard = /if\(!([\w$]+)\(e\)\.includes\(t\)\|\|null==e\.get\(([\w$]+)\.([\w$]+),t\)\.client\)/u.exec(listSource);
-  const query = /let i=await ([\w$]+)\(e,t,\{[^}]+\}\),o=([\w$]+)\.([\w$]+)\(e\);return\{threads:i\.threads\.map\(r=>([\w$]+)\(e,([\w$]+)\(t,r\),o,/u.exec(listSource);
+  const query = /let i=await ([\w$]+)\(e,t,\{[^}]+\}\),s=i\.threads\.map\(e=>([\w$]+)\(t,e\)\),l=await ([\w$]+)\(e,s\);return\{threads:s\.map\(t=>([\w$]+)\(e,t,l,([\w$]+)\)\),nextCursor:i\.nextCursor\}/u.exec(listSource);
   const manager = /let codexLinuxArchiveManager=([\w$]+)\.([\w$]+)\(e,t\)/u.exec(listSource);
   assert.ok(guard && query && manager);
   const listContext = vm.createContext({
     [guard[1]]: () => ["local"], [guard[2]]: { [guard[3]]: "host" },
     [query[1]]: async () => ({ threads: [{ id: "active" }], nextCursor: null }),
-    [query[2]]: { [query[3]]: () => "projection" },
+    [query[3]]: async () => "projection",
     [manager[1]]: { [manager[2]]: () => ({ listArchivedThreads: async () => listed }) },
     codexLinuxNativeArchiveOverlayValidated: async () => [{ id: "three", recencyAt: 2 }],
-    [query[5]]: (hostId, thread) => ({ ...thread, hostId }),
+    [query[2]]: (hostId, thread) => ({ ...thread, hostId }),
     [query[4]]: (_scope, thread, projection) => { assert.equal(projection, "projection"); return thread; },
   });
   vm.runInContext(`globalThis.list=(${listSource})`, listContext);
@@ -152,6 +154,8 @@ test("current signed archived task adapter preserves active history and converge
   const [, knownHost, resolveNs, resolveFn, preferred, thread, normalizeNs, normalizeFn, managerNs, managerFn, archivedName] = head;
   const pins = /useAppServerPins:([\w$]+)\.([\w$]+)\(\)/u.exec(initial.slice(head.index));
   assert.ok(pins);
+  const archiveHelper = /await ([\w$]+)\.([\w$]+)\(e,\{conversationId:codexLinuxArchiveThreadId,hostId:codexLinuxArchiveHostId,source:"dynamic_tool"\}\)\.archive\(\)/u.exec(initial);
+  assert.ok(archiveHelper);
   const mutationStart = head.index;
   const loopOpen = initial.indexOf("for(;;){", mutationStart) + "for(;;)".length;
   const mutationEnd = findMatchingBrace(initial, loopOpen);
@@ -169,6 +173,11 @@ test("current signed archived task adapter preserves active history and converge
     [normalizeNs]: { [normalizeFn]: value => value },
     [managerNs]: { [managerFn]: () => mutationManager },
     [pins[1]]: { [pins[2]]: () => "pins" },
+    [archiveHelper[1]]: {
+      [archiveHelper[2]]: (_scope, { conversationId }) => ({
+        archive: async () => { archived = true; actions.push(["archive", conversationId]); },
+      }),
+    },
     codexLinuxNativeArchiveOverlayDelete: (host, id) => actions.push(["delete", host, id]),
     codexLinuxNativeArchiveOverlayCapture: async () => null, setTimeout,
   });
@@ -258,18 +267,26 @@ test("current signed parent-child owner records queued and completed creation re
   assert.equal(remoteRelationship.hostId, "remote");
 
   // Run the signed creation answer through the recorder in the patched runtime.
-  const creation = /return await codexLinuxRecordNativeCreatedThreadResponse\(\{scope:e,sourceHostId:([\w$]+),sourceThreadId:([\w$]+),response:"worktree-queued"===([\w$]+)\.kind\?([\w$]+)\.([\w$]+)\(\3\.clientThreadId,([\w$]+)\).+?\3\.projectlessOutputDirectory\)\}\)/u.exec(execution);
+  const creation = /return await codexLinuxRecordNativeCreatedThreadResponse\(\{scope:e,sourceHostId:([\w$]+),sourceThreadId:([\w$]+),response:"worktree-queued"===([\w$]+)\.kind\?([\w$]+(?:\.[\w$]+)*)\.([\w$]+)\(\3\.clientThreadId,([\w$]+)\):\("created"===\3\.result\.status&&([\w$]+)\?\.\(\3\.result\.conversationId\),[\w$]+(?:\.[\w$]+)*\.([\w$]+)\(\{result:\3\.result,hostId:\6,speed:([\w$]+)\.speed,projectlessOutputDirectory:\3\.projectlessOutputDirectory\}\)\)\}\)/u.exec(execution);
   assert.ok(creation);
-  const [statement, sourceHost, sourceThread, source, receipts, queuedKey, host] = creation;
-  const createdKey = /:[\w$]+\.([\w$]+)\([\w$]+\.result,[\w$]+,[\w$]+\.projectlessOutputDirectory\)\}\)$/u.exec(statement)[1];
-  const failedKey = /\?[\w$]+\.([\w$]+)\([\w$]+\.result,[\w$]+\):[\w$]+\./u.exec(statement)[1];
-  const speedArgs = /:null!=([\w$]+)\.speed/u.exec(statement)[1];
+  const [statement, sourceHost, sourceThread, source, receipts, queuedKey, host, notify, createdKey, speedArgs] = creation;
   const envelope = (success, value) => ({ success, contentItems: [{ type: "inputText", text: JSON.stringify(value) }] });
-  context[receipts] = {
+  const receiptParts = receipts.split(".");
+  const receiptParent = receiptParts.slice(0, -1).reduce((target, part) => (target[part] ??= {}), context);
+  receiptParent[receiptParts.at(-1)] = {
     [queuedKey]: (clientThreadId, hostId) => envelope(true, { status: "queued", clientThreadId, hostId }),
-    [createdKey]: (result, hostId) => envelope(true, { threadId: result.conversationId, hostId }),
-    [failedKey]: (result, hostId) => envelope(false, { ...result, hostId }),
+    [createdKey]: ({ result, hostId, speed, projectlessOutputDirectory }) => {
+      if (speed != null && result.status === "created" &&
+          (result.firstTurn.status === "not-started" || result.firstTurn.status === "rejected")) {
+        return envelope(false, { ...result, hostId });
+      }
+      if (result.status !== "created" || result.firstTurn.status !== "accepted") {
+        return envelope(true, { ...result, hostId });
+      }
+      return envelope(true, { threadId: result.conversationId, hostId, projectlessOutputDirectory });
+    },
   };
+  context[notify] = () => {};
   vm.runInContext(`globalThis.convert=async function(e,${sourceHost},${sourceThread},${host},${speedArgs},${source}){${statement}}`, context);
   const convert = async (value, args = {}) => {
     const response = await context.convert({}, "local", "creation-parent", "local", args, value);
@@ -426,6 +443,25 @@ test("current signed native task patches reject changed and duplicated bindings"
   const wrongMap = change("execution", `let ${waitMap}=new WeakMap`, `let ${waitMap}=new Map`);
   assert.throws(() => parent.buildSplitParentChildPatch(wrongMap), /drift/);
   assert.throws(() => completion.buildSplitCompletionPatch(wrongMap), /drift/);
+  // These drift cases resolve their anchors semantically, so the next
+  // minification rename cannot turn them into false failures.
+  const dualCase = /case ([\w$]+\.[\w$]+):case ([\w$]+\.[\w$]+):\{let [\w$]+,[\w$]+;/u.exec(chunks.execution.source);
+  assert.ok(dualCase);
+  assert.throws(() => parent.buildSplitParentChildPatch(change("execution", dualCase[0],
+    dualCase[0].replace(`case ${dualCase[2]}:`, ""))), /drift/);
+  const creation = /[\w$]+\.[\w$]+\.responses\.creation\(\{result:[\w$]+\.result,hostId:[\w$]+,speed:([\w$]+)\.speed,projectlessOutputDirectory:[\w$]+\.projectlessOutputDirectory\}\)/u
+    .exec(chunks.execution.source);
+  assert.ok(creation);
+  assert.throws(() => parent.buildSplitParentChildPatch(change("execution", creation[0],
+    creation[0].replace(`speed:${creation[1]}.speed`, "speed:void 0"))), /drift/);
+  const threadId = /threadId:([\w$]+)\.([\w$]+)\(([\w$]+)\)/u.exec(chunks.execution.source);
+  assert.ok(threadId);
+  assert.throws(() => parent.buildSplitParentChildPatch(change("execution", threadId[0],
+    `threadId:${threadId[2]}(${threadId[3]})`)), /drift/);
+  const activity = /([\w$]+)=![\w$]+&&([\w$]+)&&([\w$]+)\.activityComplete\?\3:/u.exec(chunks.execution.source);
+  assert.ok(activity);
+  assert.throws(() => completion.buildSplitCompletionPatch(change("execution", activity[0],
+    activity[0].replace(`${activity[2]}&&`, ""))), /drift/);
 
   const listing = /async function\(\{scope:e,hostId:t,cursor:r,limit:[\w$]+,archived:[\w$]+\}\)\{/u.exec(chunks.execution.source);
   assert.ok(listing);
@@ -484,8 +520,9 @@ test("every current signed webview descriptor patches its rspack owners idempote
     "desktop-context-marker": 2,
     "settings-context-renderer": 1,
     "host-platform": 1,
-    // The Plugins presentation module is duplicated into several lazy chunks.
-    "native-settings-visibility": 13,
+    // The Plugins presentation module may be duplicated into lazy chunks, and
+    // the number of copies changes between releases: require at least one.
+    "native-settings-visibility": null,
     "parent-pull-orchestration": 1,
   };
   const webviewDescriptors = descriptors.filter(({ phase }) => phase === "webview-asset");
@@ -509,7 +546,9 @@ test("every current signed webview descriptor patches its rspack owners idempote
   }
   for (const descriptor of webviewDescriptors) {
     const owners = ownersById.get(descriptor.id);
-    assert.equal(owners.length, expectedOwners[descriptor.id], descriptor.id);
+    const expected = expectedOwners[descriptor.id];
+    if (expected == null) assert.ok(owners.length > 0, descriptor.id);
+    else assert.equal(owners.length, expected, descriptor.id);
     for (const { assetName, source } of owners) {
       const patched = quietly(() => descriptor.apply(source));
       if (descriptor.id === "settings-entry-routing") {

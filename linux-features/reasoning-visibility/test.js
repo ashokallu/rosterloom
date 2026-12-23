@@ -55,6 +55,12 @@ test("feature stays disabled until explicitly selected", () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("feature descriptors declare distinct patch orders", () => {
+  const orders = descriptors.map((descriptor) => descriptor.order);
+  assert.equal(new Set(orders).size, orders.length,
+    "each reasoning-visibility descriptor must own a distinct patch order");
+});
+
 test("reasoning becomes standalone while tools, images and hidden events retain their behavior", () => {
   const original = vm.runInNewContext(standaloneSource + ';classify');
   const classify = vm.runInNewContext(patched(0) + ';classify', preference());
