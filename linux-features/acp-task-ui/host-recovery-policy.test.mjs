@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildRecoveryCheckpoint, verifyRecoveryCheckpoint,
   chooseRecovery, recoveryContext, isResumable, RESUMABLE_REASONS,
-  latestSubmittedPrompt, assessLinkedReplacementPrompt,
+  latestSubmittedPrompt, assessLinkedReplacementPrompt, classifyDeliveryProof,
   classifyFailedTurnRecovery, summarizeSessionContinuation,
   claudeUsageLimitNotice, claudeUsageLimitNoticeFromError, acpRemoteErrorLabel,
   isCleanlyClosedTransportFailure, isSettledRetainedProviderFailure, supportsSameSessionReconnect } from './host-recovery-policy.mjs';
@@ -520,4 +520,68 @@ test('the feature mirror and the canonical wire policy construct identical notic
   }
   for (const non of [null, undefined, 42, {}, []])
     assert.equal(claudeUsageLimitNotice(non), canonicalClaudeUsageLimitNotice(non));
+});
+
+test('classifyDeliveryProof trusts before-prompt-write detail only before local write and never with replay=unsafe', () => {
+  const prompt = { messageId: 'msg-2', actor: 'user', text: 'follow-up' };
+  const baseChild = {
+    messages: [{ messageId: 'msg-1', actor: 'user', text: 'start' }, { messageId: 'reply-1', actor: 'agent', text: 'ok' }, prompt],
+    activity: [
+      { messageId: 'msg-2', stage: 'recorded' },
+      { messageId: 'msg-2', stage: 'adapter-invoked' },
+      { messageId: 'msg-2', stage: 'failed-unconfirmed' },
+    ],
+    lastActivity: { messageId: 'msg-2', stage: 'failed-unconfirmed' },
+    lastFailure: {
+      promptMessageId: 'msg-2',
+      diagnostic: {
+        outcome: 'FAILED',
+        completeness: 'INCOMPLETE',
+        reason: 'CLAUDE_COST_THRESHOLD_EXCEEDED',
+        sessionClosed: true,
+        cleanupComplete: true,
+        detail: '; refusal=claude-cost-limit; cause=before-prompt-write',
+      },
+    },
+  };
+  assert.equal(classifyDeliveryProof(baseChild, prompt), 'not-dispatched');
+
+  // Local write observed overrides any before-prompt-write detail.
+  for (const writeStage of ['local-write-complete', 'local-write-unconfirmed']) {
+    const postWrite = {
+      ...baseChild,
+      activity: [
+        { messageId: 'msg-2', stage: 'recorded' },
+        { messageId: 'msg-2', stage: 'adapter-invoked' },
+        { messageId: 'msg-2', stage: writeStage },
+        { messageId: 'msg-2', stage: 'failed-unconfirmed' },
+      ],
+    };
+    assert.equal(classifyDeliveryProof(postWrite, prompt), 'uncertain', writeStage);
+  }
+
+  // replay=unsafe or missing before-prompt-write cause stays uncertain.
+  const unsafeReplay = {
+    ...baseChild,
+    lastFailure: {
+      ...baseChild.lastFailure,
+      diagnostic: {
+        ...baseChild.lastFailure.diagnostic,
+        detail: '; phase=session/prompt; deadline=none; updates=0; replay=unsafe; refusal=claude-cost-limit; cause=before-prompt-write',
+      },
+    },
+  };
+  assert.equal(classifyDeliveryProof(unsafeReplay, prompt), 'uncertain');
+
+  const withoutPreWriteCause = {
+    ...baseChild,
+    lastFailure: {
+      ...baseChild.lastFailure,
+      diagnostic: {
+        ...baseChild.lastFailure.diagnostic,
+        detail: '; refusal=claude-cost-limit',
+      },
+    },
+  };
+  assert.equal(classifyDeliveryProof(withoutPreWriteCause, prompt), 'uncertain');
 });

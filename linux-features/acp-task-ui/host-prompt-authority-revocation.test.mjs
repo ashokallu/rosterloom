@@ -9,7 +9,9 @@ import { syncBuiltinESMExports } from "node:module";
 import { withJournalLock } from "./child-task-journal.mjs";
 import { createChildTaskStore as createChildTaskStoreV2 } from "./child-task-store-v2.mjs";
 import { createChildTransferLedger } from "./host-child-transfer-ledger.mjs";
+import { beforePromptWriteRefusal } from "./host-catalog-lease.mjs";
 import { createAcpChildTaskHost, sendIntentRearmable } from "./host-child-task-service.mjs";
+import { classifyDeliveryProof } from "./host-recovery-policy.mjs";
 
 const modelOptions = [
   {
@@ -877,9 +879,12 @@ for (const variant of ["gate", "intent-gate", "admission-race"]) test(`queued ac
     assert.equal(sendIntentRearmable(intentAfter), false);
     const turnsBeforeReplay = turn;
     const replay = await f.host.nativeSend(queuedParams, makeOrigin("queued-accepted-custody-call"));
-    const replayText = JSON.stringify({ ok: replay.ok, json: replay.json ?? null, error: replay.error ?? null });
-    assert.doesNotMatch(replayText, /intent-contact-uncertain/);
-    assert.match(replayText, /checkout_writer_released|not-dispatched/);
+    assert.equal(replay.ok, false);
+    assert.notEqual(replay.code, "intent-contact-uncertain");
+    assert.equal(replay.code, "checkout_writer_released");
+    assert.equal(replay.delivery, "not-dispatched");
+    assert.equal(replay.newIntentIdRequired, true);
+    assert.doesNotMatch(JSON.stringify(replay), /intent-contact-uncertain/);
     assert.equal(turn, turnsBeforeReplay, "an identical resend never reaches the adapter");
   }
 });
@@ -1080,4 +1085,392 @@ test("a held queued follow-up re-arms under the same send intent only while that
     null, undefined, "reserved", {},
   ];
   for (const intent of advanced) assert.equal(sendIntentRearmable(intent), false);
+});
+
+test("branded adapter pre-write follow-up refusal is specifically classified with non-blank detail and not-dispatched", async (t) => {
+  const conversationId = "adapter-prewrite-clean-closure";
+  const turnId = "turn-prewrite-clean";
+  let turn = 0;
+  const f = await createHarness(t, {
+    sendMessage: async (request) => {
+      turn += 1;
+      if (turn === 2) {
+        throw beforePromptWriteRefusal(Object.assign(
+          new Error("Claude ACP crossed the USD 100 post-request stop threshold"),
+          {
+            code: "CLAUDE_COST_THRESHOLD_EXCEEDED",
+            beforePromptWrite: true,
+            failure: { refusal: "claude-cost-limit" },
+            sessionClosed: true,
+            cleanupComplete: true,
+          },
+        ));
+      }
+      await request.assertPromptRouteNotPaused();
+      return {
+        turnComplete: true,
+        sessionClosed: false,
+        cleanupComplete: true,
+        nextJobId: `job-${turn + 1}`,
+        messages: [{ messageId: `reply-${turn}`, actor: "agent", text: "ok" }],
+      };
+    },
+  });
+
+  const source = await commitTurnGrant(f, conversationId, turnId);
+  const started = await f.host.codexSend({ ...source, sourceCallId: "prewrite-start", message: "Initial turn" });
+  assert.equal(started.ok, true, started.error);
+  const childId = started.json.childId;
+
+  const followUp = await f.host.codexSend({
+    ...source,
+    sourceCallId: "prewrite-followup",
+    childId,
+    message: "Follow-up over threshold",
+  });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.code, "CLAUDE_COST_THRESHOLD_EXCEEDED");
+  assert.equal(followUp.delivery, "not-dispatched");
+  assert.equal(followUp.status, "failed");
+
+  const child = (await f.store.read({ childId })).child;
+  assert.equal(child.status, "failed");
+  assert.equal(child.lastFailure?.diagnostic?.reason, "CLAUDE_COST_THRESHOLD_EXCEEDED");
+  assert.equal(child.lastFailure?.diagnostic?.detail, "; refusal=claude-cost-limit; cause=before-prompt-write");
+  assert.equal(classifyDeliveryProof(child, child.messages.at(-1)), "not-dispatched");
+});
+
+test("branded adapter pre-write refusal with unproven cleanup stays reconciliation-required while recording pre-write proof", async (t) => {
+  const conversationId = "adapter-prewrite-unproven-cleanup";
+  const turnId = "turn-prewrite-unproven";
+  let turn = 0;
+  const f = await createHarness(t, {
+    sendMessage: async (request) => {
+      turn += 1;
+      if (turn === 2) {
+        throw beforePromptWriteRefusal(Object.assign(
+          new Error("CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED"),
+          {
+            code: "CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED",
+            beforePromptWrite: true,
+            failure: { refusal: "current-checkout-changed" },
+            sessionClosed: false,
+            cleanupComplete: false,
+          },
+        ));
+      }
+      await request.assertPromptRouteNotPaused();
+      return {
+        turnComplete: true,
+        sessionClosed: false,
+        cleanupComplete: true,
+        nextJobId: `job-${turn + 1}`,
+        messages: [{ messageId: `reply-${turn}`, actor: "agent", text: "ok" }],
+      };
+    },
+  });
+
+  const source = await commitTurnGrant(f, conversationId, turnId);
+  const started = await f.host.codexSend({ ...source, sourceCallId: "unproven-start", message: "Initial turn" });
+  assert.equal(started.ok, true, started.error);
+  const childId = started.json.childId;
+
+  const followUp = await f.host.codexSend({
+    ...source,
+    sourceCallId: "unproven-followup",
+    childId,
+    message: "Follow-up with changed checkout",
+  });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.code, "CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED");
+  assert.equal(followUp.delivery, "not-dispatched");
+  assert.equal(followUp.status, "reconciliation-required");
+
+  const child = (await f.store.read({ childId })).child;
+  assert.equal(child.status, "reconciliation-required");
+  assert.equal(child.lastFailure?.diagnostic?.reason, "CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED");
+  assert.equal(child.lastFailure?.diagnostic?.detail, "; refusal=current-checkout-changed; cause=before-prompt-write");
+  assert.equal(classifyDeliveryProof(child, child.messages.at(-1)), "not-dispatched");
+});
+
+test("post-write or post-gate error carrying pre-write brand or transportCause stays uncertain and reconciliation-required", async (t) => {
+  for (const mode of ["after-gate-no-local-write", "after-local-write"]) {
+    const conversationId = `post-write-protection-${mode}`;
+    const turnId = `turn-${mode}`;
+    let turn = 0;
+    const f = await createHarness(t, {
+      sendMessage: async (request) => {
+        turn += 1;
+        if (turn === 2) {
+          await request.assertPromptRouteNotPaused();
+          if (mode === "after-local-write") {
+            await request.onLocalWrite?.({
+              method: "session/prompt",
+              completed: true,
+              requestId: 1,
+              observedAt: new Date().toISOString(),
+            });
+          }
+          throw beforePromptWriteRefusal(Object.assign(
+            new Error("late failure pretending to be pre-write"),
+            {
+              code: "CLAUDE_COST_THRESHOLD_EXCEEDED",
+              beforePromptWrite: true,
+              provenNoContact: true,
+              failure: { refusal: "claude-cost-limit", transportCause: "before-prompt-write" },
+              sessionClosed: true,
+              cleanupComplete: true,
+            },
+          ));
+        }
+        await request.assertPromptRouteNotPaused();
+        return {
+          turnComplete: true,
+          sessionClosed: false,
+          cleanupComplete: true,
+          nextJobId: `job-${turn + 1}`,
+          messages: [{ messageId: `reply-${turn}`, actor: "agent", text: "ok" }],
+        };
+      },
+    });
+
+    const source = await commitTurnGrant(f, conversationId, turnId);
+    const started = await f.host.codexSend({ ...source, sourceCallId: `${mode}-start`, message: "Initial turn" });
+    assert.equal(started.ok, true, started.error);
+    const childId = started.json.childId;
+
+    const followUp = await f.host.codexSend({
+      ...source,
+      sourceCallId: `${mode}-followup`,
+      childId,
+      message: "Follow-up after gate release",
+    });
+    assert.equal(followUp.ok, false, mode);
+    assert.equal(followUp.status, "reconciliation-required", mode);
+    assert.equal(followUp.delivery, "uncertain", mode);
+
+    const child = (await f.store.read({ childId })).child;
+    assert.equal(child.status, "reconciliation-required", mode);
+    assert.equal(child.lastFailure?.diagnostic?.detail?.includes("before-prompt-write"), false, mode);
+    assert.equal(classifyDeliveryProof(child, child.messages.at(-1)), "uncertain", mode);
+  }
+});
+
+test("queued acceptedCompletion follow-up released right after invoked-unconfirmed admission row enters custody hold without deleting durable row", { timeout: 6_000 }, async (t) => {
+  const conversationId = "custody-queued-accepted-invoked-unconfirmed-race";
+  const turnId = "custody-queued-accepted-invoked-unconfirmed-turn";
+  const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-custody-hold-invoked-repo-"));
+  t.after(async () => {
+    await fs.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+  });
+  execFileSync("git", ["init", "-q", repoDir]);
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"]);
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+  execFileSync("git", ["-C", repoDir, "commit", "-q", "--allow-empty", "-m", "init"]);
+
+  const firstEntered = deferred();
+  const releaseFirst = deferred();
+  t.after(() => releaseFirst.resolve());
+  let turn = 0;
+  let childIdRef = null;
+  let rootDirRef = null;
+
+  const releaseCustody = async () => {
+    const child = (await f.store.read({ childId: childIdRef })).child;
+    const ledger = createChildTransferLedger({ rootDir: rootDirRef });
+    await ledger.reconcileCheckoutLock({
+      parentTaskId: conversationId,
+      creatorChildId: child.worktree.creatorChildId ?? childIdRef,
+      worktreePath: child.worktree.path,
+      childId: childIdRef,
+      reason: "released after acceptedAdmission publish",
+    });
+  };
+  const f = await createHarness(t, {
+    resolveTarget: async () => ({ target: repoDir }),
+    sendMessage: async (request) => {
+      turn++;
+      if (turn === 1) {
+        await request.assertPromptRouteNotPaused();
+        firstEntered.resolve();
+        await releaseFirst.promise;
+        return {
+          turnComplete: true,
+          sessionClosed: false,
+          cleanupComplete: true,
+          nextJobId: "job-2",
+          messages: [{ messageId: "reply-1", actor: "agent", text: "first done" }],
+        };
+      }
+      await request.assertPromptRouteNotPaused();
+      return {
+        turnComplete: true,
+        sessionClosed: false,
+        cleanupComplete: true,
+        nextJobId: "job-3",
+        messages: [{ messageId: "reply-2", actor: "agent", text: "unexpected" }],
+      };
+    },
+  });
+  rootDirRef = f.rootDir;
+
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const choice = {
+    conversationId,
+    projectRoot: repoDir,
+    agentKinds: [agentConfig.kind],
+    agentConfigs: [{ ...agentConfig, targetMode: "isolated-worktree" }],
+  };
+  const prepared = await f.host.prepareGrant(choice);
+  assert.equal(prepared.ok, true, prepared.error);
+  assert.equal((await f.host.grantCommit({
+    ...choice,
+    threadId: conversationId,
+    turnId,
+    intentId: prepared.json.intentId,
+  })).ok, true);
+
+  const makeOrigin = (callId) => {
+    const checkout = { checkoutRoot: repoDir, head: headSha };
+    return {
+      threadId: conversationId,
+      turnId,
+      callId,
+      hostId: "local",
+      assertCurrent: () => {},
+      assertCheckout: async () => {},
+      retainFollowUpTurn: async () => ({
+        threadId: conversationId,
+        turnId,
+        callId,
+        hostId: "local",
+        assertCurrent: () => {},
+        assertCheckout: async () => {},
+        release: () => {},
+        checkout,
+      }),
+      checkout,
+    };
+  };
+  const firstTurn = f.host.nativeSend({
+    conversationId,
+    sourceThreadId: conversationId,
+    sourceTurnId: turnId,
+    sourceHostId: "local",
+    sourceCallId: "invoked-race-start",
+    agentKind: agentConfig.kind,
+    modelId: agentConfig.modelId,
+    effortId: agentConfig.effortId,
+    targetMode: "isolated-worktree",
+    message: "Initial worktree turn",
+  }, makeOrigin("invoked-race-start"));
+  await firstEntered.promise;
+  childIdRef = (await f.store.list({ parentTaskId: conversationId })).children[0]?.childId;
+  assert.ok(childIdRef);
+
+  const queued = await f.host.nativeSend({
+    conversationId,
+    sourceThreadId: conversationId,
+    sourceTurnId: turnId,
+    sourceHostId: "local",
+    sourceCallId: "invoked-race-queued",
+    childId: childIdRef,
+    agentKind: agentConfig.kind,
+    modelId: agentConfig.modelId,
+    effortId: agentConfig.effortId,
+    targetMode: "isolated-worktree",
+    completion: "accepted",
+    message: "Queued accepted follow-up",
+  }, makeOrigin("invoked-race-queued"));
+  assert.equal(queued.ok, true, queued.error);
+  assert.equal(queued.json.delivery, "queued");
+  const queuedMessageId = queued.json.messageId;
+
+  const removedPaths = [];
+  const realRm = fs.rm;
+  fs.rm = async (target, ...rest) => { removedPaths.push(String(target)); return realRm.call(fs, target, ...rest); };
+  let racedAtAcceptedAdmission = false;
+  const realRename = fs.rename;
+  fs.rename = async (from, to, ...rest) => {
+    const result = await realRename.call(fs, from, to, ...rest);
+    if (!racedAtAcceptedAdmission && String(to).includes(queuedMessageId)) {
+      const body = await fs.readFile(to, "utf8").catch(() => "");
+      if (body.includes('"state":"dispatching"') && body.includes('"delivery":"invoked-unconfirmed"')) {
+        racedAtAcceptedAdmission = true;
+        await releaseCustody();
+      }
+    }
+    return result;
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.rm = realRm; fs.rename = realRename; syncBuiltinESMExports(); });
+
+  releaseFirst.resolve();
+  assert.equal((await firstTurn).ok, true);
+
+  const heldRecord = await waitFor(async () => {
+    const records = await listQueueRecords(f.rootDir, childIdRef);
+    const match = records.find((record) => record.messageId === queuedMessageId);
+    return match && match.state === "held" ? match : null;
+  }, { label: "invoked-unconfirmed admission race custody hold", timeoutMs: 4000 });
+  assert.equal(racedAtAcceptedAdmission, true);
+  assert.equal(heldRecord.delivery, "not-dispatched");
+  assert.ok(heldRecord.custodyHold);
+  assert.deepEqual(removedPaths.filter((entry) => entry.includes(queuedMessageId)), []);
+  assert.equal(turn, 1, "custody release before final freshness check never reaches the adapter");
+
+  const child = (await f.store.read({ childId: childIdRef })).child;
+  assert.notEqual(child.status, "reconciliation-required");
+  assert.equal((child.activity ?? []).filter((e) => e.messageId === queuedMessageId && e.stage === "failed-unconfirmed").length, 0);
+  assert.equal((child.evidence ?? []).filter((e) => e.kind === "turn-failure" && e.promptMessageId === queuedMessageId).length, 0);
+});
+
+test("bindCheckoutWriter reports checkout_writer_released only for the released owner child and preserves CONFLICT for other children", async (t) => {
+  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-bind-released-"));
+  t.after(async () => {
+    await fs.rm(rootDir, { recursive: true, force: true }).catch(() => {});
+  });
+  const ledger = createChildTransferLedger({ rootDir });
+  const key = {
+    parentTaskId: "bind-released-parent",
+    creatorChildId: "ct_owner",
+    worktreePath: "/tmp/bind-released-worktree",
+  };
+  await ledger.bindInitialCheckout({
+    parentTaskId: key.parentTaskId,
+    childId: "ct_owner",
+    worktreePath: key.worktreePath,
+    sourcePath: "/tmp/bind-released-source",
+    sourceBranch: "main",
+    baseHead: "a".repeat(40),
+    branch: "acp/bind-released",
+  });
+  await ledger.reconcileCheckoutLock({ ...key, childId: "ct_owner", reason: "owner released" });
+
+  await assert.rejects(
+    ledger.bindCheckoutWriter({
+      ...key,
+      childId: "ct_owner",
+      sessionId: "session-owner",
+      jobId: "job-owner",
+      connectionId: "conn-owner",
+      controllerGeneration: "gen-1",
+    }),
+    (err) => err?.code === "checkout_writer_released" &&
+      err.delivery === "not-dispatched" &&
+      err.activeChildId === "ct_owner" &&
+      err.releasedOwnerEpoch === 1,
+  );
+
+  await assert.rejects(
+    ledger.bindCheckoutWriter({
+      ...key,
+      childId: "ct_other",
+      sessionId: "session-other",
+      jobId: "job-other",
+      connectionId: "conn-other",
+      controllerGeneration: "gen-1",
+    }),
+    (err) => err?.code === "CONFLICT",
+  );
 });

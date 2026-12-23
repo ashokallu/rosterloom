@@ -8406,3 +8406,134 @@ test("saved Claude Opus Medium Architect and Critic resume on High + allowed Med
   assert.equal(unscopedPrep.code, "council_role_selection_invalid");
   assert.match(unscopedPrep.error, /multiple access choices/i);
 });
+
+test("clean shutdown settles a confined read-only retained failure without an IN_PROCESS_RECONCILIATION fence", async (t) => {
+  const f = await fixture(t, { storeKind: "v2" });
+  const opened = await f.attemptResume({ message: "Inspect architecture" });
+  assert.equal(opened.ok, true, opened.error);
+  const childId = opened.json.childId;
+  let saved = (await f.store.read({ childId })).child;
+  for (let i = 0; i < 40 && !saved.messages.length; i++) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+    saved = (await f.store.read({ childId })).child;
+  }
+  const promptMessageId = "m-retained-shutdown";
+  await f.store.appendMessage({ childId, messageId: promptMessageId, actor: "user", text: "Retained turn" });
+  await f.store.recordActivity({ childId, messageId: promptMessageId, stage: "adapter-invoked" });
+  await f.store.appendEvidence({ childId, kind: "turn-failure", promptMessageId,
+    jobId: "job-shutdown-retained", diagnostic: { outcome: "FAILED", completeness: "COMPLETE",
+      reason: "EMPTY_RESULT", sessionClosed: false, cleanupComplete: true, sessionRetained: true, detail: "" } });
+  await f.store.setStatus({ childId, status: "running", messageId: promptMessageId,
+    activityStage: "failed-unconfirmed" });
+  const shut = await f.host.shutdown();
+  assert.equal(shut.confirmedEmpty, true);
+  const afterShutdown = (await f.store.read({ childId })).child;
+  assert.equal(afterShutdown.status, "failed");
+  assert.equal(afterShutdown.recoveryFence, undefined);
+  assert.equal(afterShutdown.progress?.title, "Desktop stopped the previous session after a retained failure");
+  const history = await f.store.readHistory({ childId, limit: 128 });
+  assert.ok(history.entries.some(frame => frame.body.kind === "cleanup-proof" &&
+    frame.body.reason === "desktop-shutdown" && frame.body.transportEmpty === true));
+  const host2 = createAcpChildTaskHost({ rootDir: f.rootDir, storeFactory: createChildTaskStoreV2 });
+  f.registerOn(host2);
+  t.after(async () => { await host2.shutdown(); });
+  const resumed = await promptFreeResumeOn(host2, f, childId);
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.childId, childId);
+  assert.equal(f.resumeCalls.length, 1);
+});
+
+test("already-fenced confined read-only retained failure recovers when desktop-shutdown cleanup-proof directly precedes the fence", async (t) => {
+  const f = await fixture(t, { storeKind: "v2" });
+  const childId = await f.seedPrior({ status: "running" });
+  const saved = (await f.store.read({ childId })).child;
+  const promptMessageId = saved.messages[0].messageId;
+  await f.store.recordActivity({ childId, messageId: promptMessageId, stage: "adapter-invoked" });
+  await f.store.appendEvidence({ childId, kind: "turn-failure", promptMessageId,
+    jobId: "job-old-shutdown", diagnostic: { outcome: "FAILED", completeness: "COMPLETE", reason: "EMPTY_RESULT",
+      sessionClosed: false, cleanupComplete: true, sessionRetained: true, detail: "" } });
+  await f.store.setStatus({ childId, status: "running", messageId: promptMessageId,
+    activityStage: "failed-unconfirmed" });
+  await seedRetainedFailureCleanup(f, childId, saved);
+  await f.store.fenceInProcessReconciliation({ childId });
+  await f.store.setProgress({ childId, progress: { kind: "status",
+    title: RECONCILIATION_PROGRESS.UNCLASSIFIED_RECONCILIATION, status: "failed",
+    observedAt: new Date().toISOString() } });
+  const checked = await f.host.read({ conversationId: "parent", childId, resumePreflight: true });
+  assert.equal(checked.ok, true, checked.error);
+  assert.equal(checked.json.child.retainedFailedResumeEligible, true);
+  assert.equal((await f.store.read({ childId })).child.status, "reconciliation-required",
+    "preflight stays read-only");
+  const resumed = await f.attemptResume({ resumeChildId: childId, message: "" });
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.childId, childId);
+  assert.equal(f.prompts.length, 0, "prompt-free resume never replays the failed prompt");
+  const history = await f.store.readHistory({ childId, limit: 128 });
+  assert.ok(history.entries.some(frame => frame.body.kind === "record" &&
+    frame.body.shutdownRetainedSettlement?.promptMessageId === promptMessageId));
+});
+
+test("already-fenced confined read-only retained failure stays fail-closed when evidence is incomplete or out of order", async (t) => {
+  // Case 1: IN_PROCESS_RECONCILIATION fence written BEFORE desktop-shutdown cleanup-proof.
+  const f1 = await fixture(t, { storeKind: "v2" });
+  const { childId: c1, saved: s1 } = await seedRetainedFailure(f1);
+  await f1.store.fenceInProcessReconciliation({ childId: c1 });
+  await seedRetainedFailureCleanup(f1, c1, s1);
+  const check1 = await f1.host.read({ conversationId: "parent", childId: c1, resumePreflight: true });
+  assert.equal(check1.ok, true, check1.error);
+  assert.notEqual(check1.json.child.retainedFailedResumeEligible, true);
+  const refused1 = await f1.attemptResume({ resumeChildId: c1, message: "" });
+  assert.equal(refused1.ok, false);
+  assert.equal(refused1.code, "resume_reconciliation_required");
+  assert.equal(f1.resumeCalls.length, 0);
+
+  // Case 2: desktop-shutdown cleanup-proof has a mismatched connectionId.
+  const f2 = await fixture(t, { storeKind: "v2" });
+  const { childId: c2, saved: s2 } = await seedRetainedFailure(f2);
+  await f2.store.appendEvidence({ childId: c2, kind: "cleanup-proof", reason: "desktop-shutdown",
+    binding: { ...s2.binding, connectionId: "conn-wrong" }, transportEmpty: true,
+    observedAt: new Date().toISOString() });
+  await f2.store.fenceInProcessReconciliation({ childId: c2 });
+  const refused2 = await f2.attemptResume({ resumeChildId: c2, message: "" });
+  assert.equal(refused2.ok, false);
+  assert.equal(refused2.code, "resume_reconciliation_required");
+  assert.equal(f2.resumeCalls.length, 0);
+
+  // Case 3: trailing user prompt between turn-failure and desktop-shutdown cleanup-proof.
+  const f3 = await fixture(t, { storeKind: "v2" });
+  const { childId: c3, saved: s3 } = await seedRetainedFailure(f3);
+  await f3.store.appendMessage({ childId: c3, messageId: "m-trailing-unconfirmed",
+    actor: "user", text: "Trailing unconfirmed prompt" });
+  await seedRetainedFailureCleanup(f3, c3, s3);
+  await f3.store.fenceInProcessReconciliation({ childId: c3 });
+  const refused3 = await f3.attemptResume({ resumeChildId: c3, message: "" });
+  assert.equal(refused3.ok, false);
+  assert.equal(refused3.code, "resume_reconciliation_required");
+  assert.equal(f3.resumeCalls.length, 0);
+
+  // Case 4: isolated-worktree target stays fenced even when cleanup-proof precedes the fence.
+  const f4 = await fixture(t, { storeKind: "v2" });
+  const c4 = await f4.seedPrior({ status: "running", targetMode: "isolated-worktree" });
+  const s4 = (await f4.store.read({ childId: c4 })).child;
+  await f4.store.appendEvidence({ childId: c4, kind: "turn-failure", promptMessageId: s4.messages[0].messageId,
+    jobId: "job-writer-retained", diagnostic: { outcome: "FAILED", completeness: "COMPLETE",
+      reason: "EMPTY_RESULT", sessionClosed: false, cleanupComplete: true, sessionRetained: true, detail: "" } });
+  await seedRetainedFailureCleanup(f4, c4, s4);
+  await f4.store.fenceInProcessReconciliation({ childId: c4 });
+  const refused4 = await f4.attemptResume({ resumeChildId: c4, message: "" });
+  assert.equal(refused4.ok, false);
+  assert.equal(refused4.code, "resume_reconciliation_required");
+  assert.equal(f4.resumeCalls.length, 0);
+
+  // Case 5: APP_RESTARTED retained failure without cleanup-proof or adapter restart proof stays held.
+  const f5 = await fixture(t, { storeKind: "v2" });
+  const { childId: c5 } = await seedRetainedFailure(f5);
+  await f5.store.setStatus({ childId: c5, status: "reconciliation-required", progress: {
+    kind: "status", title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: "failed", observedAt: new Date().toISOString(),
+  } });
+  const refused5 = await f5.attemptResume({ resumeChildId: c5, message: "" });
+  assert.equal(refused5.ok, false);
+  assert.equal(refused5.code, "resume_reconciliation_required");
+  assert.equal(f5.resumeCalls.length, 0);
+});

@@ -11,7 +11,7 @@
 // back to the confined launcher, and a confined launch never becomes a host one.
 
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
-import { claudeLimitedUntil, isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
+import { beforePromptWriteRefusal, claudeLimitedUntil, isBeforePromptWriteRefusal, isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -155,6 +155,14 @@ function trustedHostStarted(launched) {
 function requireFunction(value, label) {
   if (typeof value !== "function") throw new TypeError(`${label} is required`);
   return value;
+}
+
+function preWritePromptError(message, code, refusal, options) {
+  return beforePromptWriteRefusal(Object.assign(new Error(message, options), {
+    code,
+    beforePromptWrite: true,
+    failure: { refusal },
+  }));
 }
 
 function exactVersionProof(proof) {
@@ -535,15 +543,35 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
       } catch { throw Error('trusted-host workspace target changed'); }
     }
     const assertTargetCurrent = () => {
-      if (shuttingDown) throw Error("Claude adapter is shutting down");
+      if (shuttingDown) {
+        throw Object.assign(new Error("Claude adapter is shutting down"), {
+          code: "CLAUDE_ADAPTER_SHUTTING_DOWN",
+          failure: { refusal: "claude-adapter-shutting-down" },
+        });
+      }
       if (hostAccess && targetMode === "isolated-worktree" &&
           (writerScopeAuthority?.schema !== 1 || typeof writerScopeAuthority.isCurrent !== "function" ||
-            writerScopeAuthority.isCurrent() !== true)) throw Error("ACP_WRITER_TARGET_AUTHORIZATION_CHANGED");
+            writerScopeAuthority.isCurrent() !== true)) {
+        throw Object.assign(new Error("ACP_WRITER_TARGET_AUTHORIZATION_CHANGED"), {
+          code: "ACP_WRITER_TARGET_AUTHORIZATION_CHANGED",
+          failure: { refusal: "writer-target-changed" },
+        });
+      }
       if (hostAccess) {
         let info;
         try { info = statSync(hostCwd); if (realpathSync(hostCwd) !== hostCwd) throw Error("moved"); }
-        catch { throw new Error("trusted-host workspace target changed"); }
-        if (!info.isDirectory() || `${info.dev}:${info.ino}` !== hostTargetIdentity) throw Error("trusted-host workspace target changed");
+        catch {
+          throw Object.assign(new Error("trusted-host workspace target changed"), {
+            code: "TRUSTED_HOST_TARGET_CHANGED",
+            failure: { refusal: "trusted-host-target-changed" },
+          });
+        }
+        if (!info.isDirectory() || `${info.dev}:${info.ino}` !== hostTargetIdentity) {
+          throw Object.assign(new Error("trusted-host workspace target changed"), {
+            code: "TRUSTED_HOST_TARGET_CHANGED",
+            failure: { refusal: "trusted-host-target-changed" },
+          });
+        }
       }
     };
     if (hostAccess) {
@@ -860,26 +888,89 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
   async function runMessage({ childId, sessionId, jobId, text, onLocalWrite, verifyCurrentCheckout, assertPromptRouteNotPaused, captureUsageArtifact, verifyRuntimeUpdate = null }) {
     const session = sessions.get(childId);
     if (!session || session.sessionId !== sessionId || session.jobId !== jobId || session.active !== null) {
-      throw new Error("Claude ACP session is not the exact live child job");
+      throw preWritePromptError(
+        "Claude ACP session is not the exact live child job",
+        !session ? "SESSION_UNKNOWN" : "CLAUDE_SESSION_NOT_LIVE",
+        !session ? "claude-session-unknown" : "claude-session-not-live",
+      );
     }
+    const observesLocalWrite = typeof session.transport.onLocalWrite === "function";
+    let promptDispatched = false;
+    let routePauseError = null;
     try {
     // Served proofs are fresh or at most 30s old; reuse the window instead of
     // re-verifying before every prompt. Revision gates below still compare
     // against this session's exact selection.
-    const runtime = await verifyRuntime();
+    let runtime;
+    try {
+      runtime = await verifyRuntime();
+    } catch (error) {
+      throw preWritePromptError(
+        error instanceof Error ? error.message : "Claude ACP runtime verification failed before prompt",
+        "CLAUDE_RUNTIME_PROOF_FAILED",
+        "claude-runtime-proof-failed",
+        { cause: error },
+      );
+    }
     if (session.cancelIntent) return await releaseBeforePrompt(session, childId, jobId);
-    if (!exactVersionProof(runtime)) throw new Error(failureReason(runtime));
-    if (!await liveRuntimeCurrent(session.launchedRuntime, runtime, verifyRuntimeUpdate))
-      throw new Error("Claude Code runtime changed before prompt");
-    if (session.completedTurns > 0 && (session.usageUsd === null || session.usageUsd > 100)) {
-      throw new Error("Claude ACP reported no USD cost or crossed the USD 100 post-request stop threshold");
+    if (!exactVersionProof(runtime)) {
+      throw preWritePromptError(failureReason(runtime), "CLAUDE_RUNTIME_UNPROVEN", "claude-runtime-unproven");
+    }
+    let runtimeCurrent;
+    try {
+      runtimeCurrent = await liveRuntimeCurrent(session.launchedRuntime, runtime, verifyRuntimeUpdate);
+    } catch (error) {
+      throw preWritePromptError(
+        error instanceof Error ? error.message : "Claude Code runtime verification failed before prompt",
+        "CLAUDE_RUNTIME_PROOF_FAILED",
+        "claude-runtime-proof-failed",
+        { cause: error },
+      );
+    }
+    if (!runtimeCurrent) {
+      throw preWritePromptError(
+        "Claude Code runtime changed before prompt",
+        "CLAUDE_RUNTIME_CHANGED",
+        "claude-runtime-changed",
+      );
+    }
+    // Optional provider USD cost may be absent (for example after a resumed turn
+    // that completed without a usage_update cost payload). Preserve the real
+    // >100 USD post-request stop threshold without blocking missing optional cost.
+    if (session.completedTurns > 0 && typeof session.usageUsd === "number" &&
+        Number.isFinite(session.usageUsd) && session.usageUsd > 100) {
+      throw preWritePromptError(
+        "Claude ACP crossed the USD 100 post-request stop threshold",
+        "CLAUDE_COST_THRESHOLD_EXCEEDED",
+        "claude-cost-limit",
+      );
     }
     const config = session.core.observe(jobId);
     const prePromptFailure = selectionFailure(session, config, childId);
-    if (prePromptFailure) throw Object.assign(new Error("Claude ACP model, effort, admitted mode, or session agent changed before the prompt"), { code: prePromptFailure });
+    if (prePromptFailure) {
+      throw preWritePromptError(
+        "Claude ACP model, effort, admitted mode, or session agent changed before the prompt",
+        prePromptFailure,
+        "claude-selection-changed",
+      );
+    }
     if (session.currentCheckoutProof) {
       const { assertCurrentCheckoutPrompt } = await import('./host-project-context.mjs');
-      await assertCurrentCheckoutPrompt(session.currentCheckoutProof, verifyCurrentCheckout);
+      try {
+        await assertCurrentCheckoutPrompt(session.currentCheckoutProof, verifyCurrentCheckout);
+      } catch (error) {
+        if (error instanceof Error && error.code === 'CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED') {
+          error.beforePromptWrite = true;
+          if (!error.failure) error.failure = { refusal: 'current-checkout-changed' };
+          throw beforePromptWriteRefusal(error);
+        }
+        throw preWritePromptError(
+          error instanceof Error ? error.message : 'CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED',
+          'CURRENT_CHECKOUT_PROOF_FAILED',
+          'current-checkout-proof-failed',
+          { cause: error },
+        );
+      }
     }
     session.assertTargetCurrent?.();
     const updateCursor = session.updates.length;
@@ -887,7 +978,6 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     // cancellation during runtime verification must never start a prompt.
     if (session.cancelIntent) return await releaseBeforePrompt(session, childId, jobId);
     const writeObservations = [];
-    const observesLocalWrite = typeof session.transport.onLocalWrite === "function";
     let writeWindowOpen = observesLocalWrite;
     let resolveWrite;
     const writeSettled = new Promise((resolve) => { resolveWrite = resolve; });
@@ -906,7 +996,15 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
       // callback therefore stays attached to this message, not a follow-up.
       session.transport.onLocalWrite(observeWrite);
     }
-    if (typeof assertPromptRouteNotPaused === 'function') await assertPromptRouteNotPaused();
+    if (typeof assertPromptRouteNotPaused === 'function') {
+      try {
+        await assertPromptRouteNotPaused();
+      } catch (error) {
+        routePauseError = error;
+        throw error;
+      }
+    }
+    promptDispatched = true;
     session.active = session.core.prompt(jobId, text, { expectedEffort: session.promptEffort });
     let terminal;
     let promptError;
@@ -1066,30 +1164,65 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
       ...usageEvidence,
     };
     } catch (error) {
+      if (!promptDispatched) {
+        if (observesLocalWrite) {
+          try { session.transport.onLocalWrite(null); } catch {}
+        }
+        // Only failures observed strictly before calling core.prompt() may
+        // carry the unforgeable pre-write brand. Never alter a host-origin
+        // route/authority revocation object thrown by assertPromptRouteNotPaused.
+        if (error !== routePauseError && error instanceof Error && !isBeforePromptWriteRefusal(error)) {
+          try {
+            if (typeof error.code !== "string" || !/^[A-Z][A-Z0-9_]{1,63}$/.test(error.code)) {
+              error.code = "CLAUDE_PRE_PROMPT_CHECK_FAILED";
+            }
+            if (!error.failure || typeof error.failure !== "object") {
+              error.failure = { refusal: "claude-pre-prompt-failed" };
+            }
+            error.beforePromptWrite = true;
+          } catch {}
+          beforePromptWriteRefusal(error);
+        }
+      }
       // A turn that failed after the provider consumed tokens still has a
       // split. It is captured before the release removes the child's home
       // and attached to the error, so the host can persist the cost of a
       // turn that already cost tokens.
-      try {
-        const usageHome = session.usageHome;
-        if (typeof usageHome === "string" && usageHome.length > 0 &&
-            typeof captureUsageArtifact === "function" && error && typeof error === "object") {
-          const captured = await captureUsageArtifact({ agentKind: "claude", root: usageHome, sessionId: session.sessionId });
-          if (captured) {
-            error.usageArtifact = { agentKind: "claude", root: usageHome, sessionId: session.sessionId };
-            error.usageCaptured = captured;
+      if (promptDispatched) {
+        try {
+          const usageHome = session.usageHome;
+          if (typeof usageHome === "string" && usageHome.length > 0 &&
+              typeof captureUsageArtifact === "function" && error && typeof error === "object") {
+            const captured = await captureUsageArtifact({ agentKind: "claude", root: usageHome, sessionId: session.sessionId });
+            if (captured) {
+              error.usageArtifact = { agentKind: "claude", root: usageHome, sessionId: session.sessionId };
+              error.usageCaptured = captured;
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
       // An overflow, protocol error, or continuation failure must not strand
       // the admitted adapter process. Failure remains unreconciled if reap
       // cannot prove the exact process group empty.
+      let released = false;
+      let stopped = false;
       if (session.assignmentHolder) session.assignmentHolder.retired = true;
       try { await session.assignment?.close(); } catch {}
-      try { await session.core.release(jobId); } catch {}
+      try { released = (await session.core.release(jobId))?.released === true; } catch {}
       try { session.core.shutdown(); } catch {}
       try {
-        if ((await session.transport.reap()).status === "CONFIRMED_EMPTY") sessions.delete(childId);
+        stopped = (await session.transport.reap()).status === "CONFIRMED_EMPTY";
+        if (stopped) sessions.delete(childId);
+      } catch {}
+      try {
+        if (error !== null && typeof error === "object") {
+          error.sessionClosed = stopped;
+          error.cleanupComplete = released && stopped;
+          if (session.accessMode === "trusted-full-host") {
+            error.hostCleanup = { scope: "owned-process-group", ownedProcessGroupEmpty: stopped,
+              completeHostScope: false, descendantsOutsideScope: "not-observed" };
+          }
+        }
       } catch {}
       throw error;
     }
@@ -1098,7 +1231,14 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
   async function sendMessage(params) {
     const session = sessions.get(params.childId);
     if (shuttingDown || !session || session.turnSettled !== null || session.cancelIntent) {
-      throw new Error("Claude ACP child already has a live turn or no session");
+      const [code, refusal] = shuttingDown
+        ? ["CLAUDE_ADAPTER_SHUTTING_DOWN", "claude-adapter-shutting-down"]
+        : !session
+          ? ["SESSION_UNKNOWN", "claude-session-unknown"]
+          : session.cancelIntent
+            ? ["CLAUDE_SESSION_CANCELLING", "claude-session-cancelling"]
+            : ["CLAUDE_TURN_ALREADY_ACTIVE", "claude-turn-already-active"];
+      throw preWritePromptError("Claude ACP child already has a live turn or no session", code, refusal);
     }
     const operation = runMessage(params);
     const settled = operation.then(

@@ -209,7 +209,10 @@ export async function verifyCurrentCheckoutForLaunch(options) {
 export async function assertCurrentCheckoutPrompt(expected, verifyCurrentCheckout) {
   if (!expected || typeof verifyCurrentCheckout !== 'function' ||
       JSON.stringify(await verifyCurrentCheckout()) !== JSON.stringify(expected))
-    throw Error('CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED');
+    throw Object.assign(new Error('CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED'), {
+      code: 'CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED',
+      failure: { refusal: 'current-checkout-changed' },
+    });
 }
 
 // Bubblewrap may keep its supervisor outside the payload mount namespace.

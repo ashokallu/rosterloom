@@ -11,7 +11,7 @@ import { isTrustedHostScopeReceipt, trustedHostBindingDigest, trustedHostUnbound
 import { codexResumeScope, isDrainedResumeRefusal } from './host-catalog-lease.mjs';
 import { RECONCILIATION_PROGRESS, isResumeClaimAwaitingRetirement } from './host-reconciliation-progress.mjs';
 import { nativeSessionHomeInUse, recordedSessionHome } from './host-native-sessions.mjs';
-import { classifyDeliveryProof, isBoundStartupRecoveryHold, isBoundExceededCleanupFailure, isDrainedFailureSettlementReason, isLegacyTrustedHostPreWriteRefusal, isManualPromptFreeRecoveryFailure, isPreWritePromptRefusalFailure, isProvenUnboundPrePromptFailure } from './host-recovery-policy.mjs';
+import { classifyDeliveryProof, isBoundStartupRecoveryHold, isBoundExceededCleanupFailure, isDrainedFailureSettlementReason, isLegacyTrustedHostPreWriteRefusal, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isPreWritePromptRefusalFailure, isProvenUnboundPrePromptFailure } from './host-recovery-policy.mjs';
 import { createLockHoldRecorder } from './journal-lock-holds.mjs';
 import { createChildTaskStore as createLegacyStore, validateRecord, childSummary, hasDurableResume, messageTiming, requireId, snapshot, markPartialActivityHistory } from './child-task-store.mjs';
 import { createChildJournal, withJournalLock, journalQueueDepth, withJournalSharedLock, journalLockHeldInContext, journalSharedLockHeldInContext, publishFile, safeDirectory, syncDirectory,
@@ -816,6 +816,17 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
             !['promptMessageId,reason,schema', 'preDispatchVerified,promptMessageId,reason,schema'].includes(keys) ||
             !isDrainedFailureSettlementReason(settled.reason, { preDispatchVerified }))
           throw journalError('STORE_CORRUPT', 'Invalid drained failure settlement');
+        requireId(settled.promptMessageId, 'prompt message');
+        state.recoveryFence = undefined;
+      }
+      if (body.shutdownRetainedSettlement !== undefined) {
+        const settled = body.shutdownRetainedSettlement;
+        const keys = settled && typeof settled === 'object' && !Array.isArray(settled)
+          ? Object.keys(settled).sort().join(',') : '';
+        if (!settled || settled.schema !== 1 || keys !== 'cleanupProofSeq,promptMessageId,schema' ||
+            body.meta?.status !== 'failed' || body.recoveryFence !== undefined ||
+            !Number.isSafeInteger(settled.cleanupProofSeq) || settled.cleanupProofSeq <= 0)
+          throw journalError('STORE_CORRUPT', 'Invalid shutdown retained failure settlement');
         requireId(settled.promptMessageId, 'prompt message');
         state.recoveryFence = undefined;
       }
@@ -1660,7 +1671,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       for (const frame of [...page.entries].reverse()) {
         if (frame.body.kind === 'record' &&
             (frame.body.hostScopeRecovery || frame.body.drainedFailureSettlement || frame.body.resumeAttemptRetirement ||
-              frame.body.scopeCustodyRelease))
+              frame.body.scopeCustodyRelease || frame.body.shutdownRetainedSettlement))
           scopeFenceCleared = true;
         const hold = frame.body.kind === 'record' ? frame.body.outputReconciliation : null;
         if (hold) {
@@ -3368,8 +3379,30 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       validScopeOperation(currentCheckoutRecovery.operation) &&
       currentCheckoutRecovery.operation.promptMessageId === manualRecoveryPromptId &&
       /^[a-f0-9]{64}$/u.test(currentCheckoutRecovery.inventoryDigest ?? '');
+    const openPromptFreeCancelled = Boolean(
+      !unboundSettlement &&
+      record.targetMode === 'current-branch' &&
+      record.worktree == null &&
+      record.resumeOpened === true &&
+      record.resumeState?.phase === 'open' &&
+      record.resumeState.promptFree === true &&
+      record.resumeState.previousStatus === 'cancelled' &&
+      record.resumeState.connectionId === record.binding?.connectionId &&
+      typeof record.resumeState.lastPromptMessageId === 'string' &&
+      record.resumeState.lastPromptMessageId === activePromptId &&
+      !reconciliation.outputReconciliation &&
+      (!reconciliation.recoveryFence || reconciliation.recoveryFence.reason === 'TRUSTED_HOST_SCOPE_CLEANUP') &&
+      (record.status !== 'reconciliation-required' || reconciliation.recoveryFence ||
+        record.progress?.title === RECONCILIATION_PROGRESS.APP_RESTARTED) &&
+      !isOutputInvalidatedFailure({
+        ...record,
+        ...reconciliation,
+        lastFailure: state.failure,
+        ...(output ? { durableOutput: output } : {}),
+      }),
+    );
     if (record.targetMode === 'current-branch' && record.checkoutWriteEffectsReconciled !== true &&
-        settlementDelivery !== 'not-dispatched' && !checkoutReconciled)
+        settlementDelivery !== 'not-dispatched' && !checkoutReconciled && !openPromptFreeCancelled)
       throw journalError('CHECKOUT_WRITE_EFFECTS_UNRECONCILED',
         'Current-branch checkout write effects are not reconciled');
     const settledUnboundPrePrompt = Boolean(
@@ -3507,6 +3540,108 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         observedAt: new Date().toISOString() } }, messages: [], activity: [],
       drainedFailureSettlement: { schema: 1, promptMessageId: manualRecoveryPromptId,
         reason: settlementReason, ...(preDispatchVerified ? { preDispatchVerified: true } : {}) } };
+    const candidate = structuredClone(state);
+    apply(candidate, { seq: state.seq + 1, body: payload });
+    sealProjection(payload, candidate);
+    const ack = await journal(childId).append(payload);
+    candidate.seq = ack.seq; candidate.hash = ack.hash; candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
+    await publishProjection(candidate); remember(childId, candidate);
+    return ack;
+  });
+  // Verify that an IN_PROCESS_RECONCILIATION fence on a confined read-only
+  // retained session was written directly after a binding-matched
+  // desktop-shutdown cleanup proof with no intervening failure, output hold,
+  // scope operation, or trailing prompt.
+  async function findShutdownCleanedRetainedFence(childId, state) {
+    const record = state.record;
+    const diagnostic = state.failure?.diagnostic;
+    const promptMessageId = state.failure?.promptMessageId;
+    if (record.accessMode === 'trusted-full-host' || record.targetMode !== 'read-only' ||
+        record.status !== 'reconciliation-required' || record.resumeState?.phase === 'starting' ||
+        typeof record.binding?.sessionId !== 'string' || !record.binding.sessionId ||
+        typeof record.binding?.connectionId !== 'string' || !record.binding.connectionId ||
+        diagnostic?.sessionRetained !== true || diagnostic.sessionClosed === true ||
+        diagnostic.outputInvalidated === true || diagnostic.reason === 'OUTPUT_LATE' ||
+        typeof promptMessageId !== 'string' || !promptMessageId) return null;
+    const reconciliation = await reconciliationView(childId, state);
+    if (reconciliation.outputReconciliation ||
+        reconciliation.recoveryFence?.reason !== 'IN_PROCESS_RECONCILIATION' ||
+        reconciliation.recoveryFence.scopeOperation !== undefined) return null;
+    const output = await outputView(childId, state);
+    if (output?.invalidated === true || output?.invalidationUnverified === true) return null;
+    if (promptMessageId !== latestActivePromptMessageId(state, new Set())) return null;
+    let beforeSeq;
+    let phase = 'after-fence';
+    let cleanupProofSeq = null;
+    const expectedHead = { seq: state.seq, hash: state.hash };
+    for (let pageIndex = 0; pageIndex < 64; pageIndex++) {
+      const page = await journal(childId).readPage({ beforeSeq, limit: 128, expectedHead });
+      for (const frame of [...page.entries].reverse()) {
+        const body = frame.body;
+        if (phase === 'after-fence') {
+          if (body.kind !== 'record' || body.meta?.status !== 'reconciliation-required' ||
+              body.outputReconciliation !== undefined || body.scopeCustodyHold !== undefined ||
+              (body.messages ?? []).length > 0 || (body.activity ?? []).length > 0) return null;
+          if (body.recoveryFence === undefined) {
+            if (body.meta?.progress?.title !== RECONCILIATION_PROGRESS.UNCLASSIFIED_RECONCILIATION) return null;
+            continue;
+          }
+          if (body.recoveryFence.reason !== 'IN_PROCESS_RECONCILIATION' ||
+              body.recoveryFence.scopeOperation !== undefined) return null;
+          phase = 'expect-cleanup';
+          continue;
+        }
+        if (phase === 'expect-cleanup') {
+          if (body.kind !== 'cleanup-proof' || body.reason !== 'desktop-shutdown' || body.transportEmpty !== true ||
+              body.binding?.sessionId !== record.binding.sessionId ||
+              body.binding?.connectionId !== record.binding.connectionId) return null;
+          cleanupProofSeq = frame.seq;
+          phase = 'before-cleanup';
+          continue;
+        }
+        if (body.kind === 'output-pending' || body.outputReconciliation ||
+            body.recoveryFence || body.scopeCustodyHold) return null;
+        if (body.kind === 'turn-failure') {
+          return body.promptMessageId === promptMessageId && body.outputInvalidated !== true
+            ? { promptMessageId, cleanupProofSeq } : null;
+        }
+        if (body.kind === 'record') {
+          if ((body.messages ?? []).some(message => message?.actor !== 'agent')) return null;
+          if ((body.activity ?? []).some(entry =>
+              entry?.messageId !== promptMessageId ||
+              !['failed-after-response', 'failed-unconfirmed'].includes(entry?.stage))) return null;
+          continue;
+        }
+        return null;
+      }
+      if (page.nextBeforeSeq === null) return null;
+      beforeSeq = page.nextBeforeSeq;
+    }
+    return null;
+  }
+  api.inspectShutdownCleanedRetainedFailure = locked(async ({ childId, expectedHistoryHead }) => {
+    requireId(childId, 'childId');
+    const state = await loadState(childId);
+    if (!expectedHistoryHead || state.seq !== expectedHistoryHead.seq || state.hash !== expectedHistoryHead.hash)
+      return { ok: false };
+    const found = await findShutdownCleanedRetainedFence(childId, state);
+    return found ? { ok: true, ...found } : { ok: false };
+  });
+  api.settleShutdownCleanedRetainedFailure = locked(async ({ childId, parentTaskId, expectedHistoryHead, promptMessageId }) => {
+    requireId(childId, 'childId');
+    requireId(promptMessageId, 'prompt message');
+    const state = await loadState(childId), record = state.record;
+    if (!expectedHistoryHead || state.seq !== expectedHistoryHead.seq || state.hash !== expectedHistoryHead.hash ||
+        record.parentTaskId !== parentTaskId)
+      throw journalError('CONFLICT', 'Held session state changed before shutdown retained settlement');
+    const found = await findShutdownCleanedRetainedFence(childId, state);
+    if (!found || found.promptMessageId !== promptMessageId)
+      throw journalError('RESUME_RECONCILIATION_REQUIRED', 'Shutdown cleanup fence could not be verified');
+    const payload = { kind: 'record', meta: { ...metadata(record), status: 'failed',
+      progress: { kind: 'status', status: 'failed',
+        title: 'Desktop stopped the previous session after a retained failure',
+        observedAt: new Date().toISOString() } }, messages: [], activity: [],
+      shutdownRetainedSettlement: { schema: 1, promptMessageId, cleanupProofSeq: found.cleanupProofSeq } };
     const candidate = structuredClone(state);
     apply(candidate, { seq: state.seq + 1, body: payload });
     sealProjection(payload, candidate);

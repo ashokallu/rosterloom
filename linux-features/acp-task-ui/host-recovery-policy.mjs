@@ -422,18 +422,28 @@ export function isDrainedFailureSettlementReason(reason, { preDispatchVerified =
   return preDispatchVerified === true || KNOWN_DRAINED_FAILURE_REASONS.includes(reason);
 }
 
+export function isProvenPreWriteRefusalDetail(diagnostic) {
+  return typeof diagnostic?.detail === 'string' &&
+    !diagnostic.detail.includes('replay=unsafe') &&
+    /(?:^|; )cause=before-prompt-write(?:$|; )/.test(diagnostic.detail);
+}
+
 export function isPreWritePromptRefusalFailure(diagnostic) {
   return Boolean(
     diagnostic &&
     ['FAILED', 'BLOCKED'].includes(diagnostic.outcome) &&
     diagnostic.outputInvalidated !== true &&
-    (diagnostic.reason === 'PROMPT_PRE_WRITE_REFUSED' || isLegacyTrustedHostPreWriteRefusal(diagnostic)),
+    (diagnostic.reason === 'PROMPT_PRE_WRITE_REFUSED' ||
+      isLegacyTrustedHostPreWriteRefusal(diagnostic) ||
+      isProvenPreWriteRefusalDetail(diagnostic)),
   );
 }
 
 export function isPreDispatchRefusalDiagnostic(diagnostic, { invoked = false, localWriteOrResponseSeen = false } = {}) {
   if (!diagnostic || diagnostic.outputInvalidated === true || localWriteOrResponseSeen) return false;
-  if (diagnostic.reason === 'PROMPT_PRE_WRITE_REFUSED' || isLegacyTrustedHostPreWriteRefusal(diagnostic)) {
+  if (diagnostic.reason === 'PROMPT_PRE_WRITE_REFUSED' ||
+      isLegacyTrustedHostPreWriteRefusal(diagnostic) ||
+      (isProvenPreWriteRefusalDetail(diagnostic) && ['FAILED', 'BLOCKED'].includes(diagnostic.outcome))) {
     return true;
   }
   return !invoked && (diagnostic.delivery === 'not-dispatched' || PRE_DISPATCH_REFUSAL_REASONS.includes(diagnostic.reason));
@@ -503,6 +513,23 @@ export function isBoundStartupRecoveryCandidate(child) {
     child.progress?.title === RECONCILIATION_PROGRESS.UNCLASSIFIED_RECONCILIATION &&
     !child.resumeState && !child.retiredResumeAttemptId && !child.resumedFromChildId && !child.reopenedFromChildId &&
     child.totalMessages === 1;
+}
+
+export function isOpenPromptFreeResume(child) {
+  const resume = child?.resumeState;
+  const lastPrompt = latestSubmittedPrompt(child);
+  return Boolean(
+    child?.resumeOpened === true &&
+    resume?.phase === 'open' &&
+    resume.promptFree === true &&
+    ['succeeded', 'failed', 'cancelled'].includes(resume.previousStatus) &&
+    isNonEmptySessionId(child.binding?.sessionId) &&
+    isNonEmptySessionId(child.binding?.connectionId) &&
+    resume.connectionId === child.binding.connectionId &&
+    isNonEmptySessionId(resume.lastPromptMessageId) &&
+    resume.lastPromptMessageId === lastPrompt?.messageId &&
+    !isOutputInvalidatedFailure(child),
+  );
 }
 
 export function isBoundStartupRecoveryHold(child) {
@@ -740,8 +767,13 @@ export function classifyFailedTurnRecovery({
     !trustedScopeState.hasBindingDigest &&
     (!trustedScopeState.resumeAttemptId || trustedScopeState.resumeAttemptId === resumeAttemptId),
   );
+  const openPromptFreeDrained = isOpenPromptFreeResume(child) &&
+    (!child.recoveryFence || child.recoveryFence.reason === 'TRUSTED_HOST_SCOPE_CLEANUP') &&
+    (child.status !== 'reconciliation-required' || child.recoveryFence ||
+      isAppRestartReconciliationTitle(child.progress?.title));
   const retainedBoundScopeDrained = Boolean(
-    sameBootBoundDrainProven && isTrustedHost && bindingOk && delivery === 'observed' &&
+    sameBootBoundDrainProven && isTrustedHost && bindingOk &&
+    (delivery === 'observed' || openPromptFreeDrained) &&
     trustedScopeState?.exists === true && trustedScopeState.unreadable !== true &&
     trustedScopeState.state === 'bound' &&
     trustedScopeState.sameBoot === true && trustedScopeState.bindingMatches === true,

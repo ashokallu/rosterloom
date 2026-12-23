@@ -1875,6 +1875,9 @@ async function setupIsolatedWriterSessionFixture(t, {
   steering = false,
   wireProgram,
   targetMode = 'isolated-worktree',
+  directBranch = false,
+  extraEfforts = [],
+  effortCalls = null,
   storeFactory = createChildTaskStore,
   wrapScopes = scopes => scopes,
 } = {}) {
@@ -1921,9 +1924,11 @@ async function setupIsolatedWriterSessionFixture(t, {
     routeId: `${agentKind}-trusted-route`, runtimeDigest: runtime.runtime.runtimeDigest,
     runtimeDescriptor: runtime.runtime, accessModes: ['trusted-full-host'], launchReady: true,
   });
-  const models = [{ id: modelId, label: modelId, effortOptions: [{ id: effortId, label: effortId }] }];
+  const allEfforts = [effortId, ...extraEfforts.filter(id => id !== effortId)];
+  const models = [{ id: modelId, label: modelId, effortOptions: allEfforts.map(id => ({ id, label: id })) }];
   const agentConfig = {
     kind: agentKind, modelId, effortId,
+    ...(extraEfforts.length ? { allowedReasoningEfforts: extraEfforts } : {}),
     catalogRevision: createHash('sha256').update(JSON.stringify(models)).digest('hex'),
     runtimeRevision: 'b'.repeat(64), targetMode,
   };
@@ -1977,6 +1982,11 @@ async function setupIsolatedWriterSessionFixture(t, {
     kind: agentKind, label: agentKind, admission: role, readOnlyRole: role, worktreeRole: role,
     trustedHost: true, trustedHostTargetModes: ['read-only', targetMode],
     ...(targetMode === 'current-branch' ? { nativeCurrentBranchRole: role } : {}),
+    ...(directBranch && targetMode === 'current-branch' ? { directBranchRole: role } : {}),
+    ...(effortCalls ? { setSessionEffort: async ({ childId, sessionId, jobId, effortId: nextEffort }) => {
+      effortCalls.push({ childId, effortId: nextEffort });
+      return { outcome: 'confirmed', sessionId, jobId, observedEffortId: nextEffort };
+    } } : {}),
     resumeReconstructedWorkspace: true,
     ...(steering ? {
       steering: true,
@@ -4408,3 +4418,221 @@ for (const worktreeInvalid of [false, true]) {
     }
   });
 }
+
+test('open prompt-free cancelled trusted-host current-branch Claude session settles on verified drained scope and preserves access across medium->high effort', async t => {
+  const effortCalls = [];
+  const f = await setupIsolatedWriterSessionFixture(t, {
+    agentKind: 'claude-code', modelId: 'opus', effortId: 'medium', targetMode: 'current-branch',
+    directBranch: true, extraEfforts: ['high'], effortCalls,
+  });
+  await f.commitTurn('open-cb-first');
+  const first = await f.callChatAcp('open-cb-first', 'open-cb-first-call', {
+    agent_kind: 'claude-code', model_id: 'opus', effort_id: 'medium', target_mode: 'current-branch',
+    council_role: 'workhorse', phase_id: 'implement', source_revision: f.initialHead,
+    write_scope: { prefixes: ['src'] }, intent_id: 'open-cb-intent-1', message: 'Turn 1',
+  });
+  assert.equal(first.raw.success, true, first.json.error);
+  const childId = first.json.childId;
+  // Close the prior turn through the real host cancel route (leaving previousStatus: 'cancelled').
+  const cancelled = await f.getHost().cancel({ conversationId: f.taskId, childId });
+  assert.equal(cancelled.ok, true, cancelled.error);
+  await f.commitTurn('open-cb-reopen');
+  const reopened = await f.callChatAcp('open-cb-reopen', 'open-cb-reopen-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(reopened.raw.success, true, reopened.json.error);
+  const openRecord = (await f.store.read({ childId })).child;
+  assert.equal(openRecord.targetMode, 'current-branch');
+  assert.equal(openRecord.worktree ?? null, null);
+  assert.equal(openRecord.accessMode, 'trusted-full-host');
+  assert.equal(openRecord.resumeState?.phase, 'open');
+  assert.equal(openRecord.resumeState?.promptFree, true);
+  assert.equal(openRecord.resumeState?.previousStatus, 'cancelled');
+  assert.equal(openRecord.resumeOpened, true);
+  assert.equal(openRecord.effortId, 'medium');
+  const before = f.stats();
+
+  // Simulate a Desktop build change leaving the same-boot scope bound with dead old owner and empty cgroup.
+  await f.recreateHost({ abandonBoundScopeForChild: childId });
+  await f.store.setStatus({ childId, status: 'reconciliation-required', progress: {
+    kind: 'status', title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: 'failed', observedAt: new Date().toISOString(),
+  } });
+  // Ensure delivery proof on the prior cancelled prompt is non-observed and non-not-dispatched (uncertain).
+  const promptId = openRecord.messages.findLast(m => m.actor !== 'agent').messageId;
+  await f.store.appendEvidence({ childId, kind: 'turn-failure', promptMessageId: promptId,
+    jobId: 'job-cancelled-open', diagnostic: { outcome: 'FAILED', completeness: 'PARTIAL',
+      reason: 'TRANSPORT_LOST', sessionClosed: true, cleanupComplete: true, sessionRetained: false, detail: '' } });
+
+  const scopePath = path.join(f.rootDir, 'trusted-host-scopes',
+    createHash('sha256').update(childId).digest('hex'), 'scope.json');
+  const originalScope = await readFile(scopePath, 'utf8');
+  const scopeRecord = JSON.parse(originalScope);
+  assert.equal(scopeRecord.state, 'bound');
+
+  // Negative 1: mismatched bindingDigest stays fail-closed.
+  await writeFile(scopePath, JSON.stringify({ ...scopeRecord, bindingDigest: 'b'.repeat(64) }));
+  const badPreflight = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
+  assert.equal(badPreflight.ok, true, badPreflight.error);
+  assert.equal(badPreflight.json.child.recoveryDecision.actions.resume.allowed, false);
+  await f.commitTurn('open-cb-mismatch');
+  const badResume = await f.callChatAcp('open-cb-mismatch', 'open-cb-mismatch-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(badResume.raw.success, false);
+  assert.equal(badResume.json.code, 'resume_reconciliation_required');
+  assert.deepEqual(f.stats(), before);
+
+  // Restore exact drained stale bound scope: preflight now allows prompt-free resume without mutating scope.json.
+  await writeFile(scopePath, originalScope);
+  const okPreflight = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
+  assert.equal(okPreflight.ok, true, okPreflight.error);
+  assert.equal(okPreflight.json.child.recoveryDecision.actions.resume.allowed, true);
+  assert.equal(await readFile(scopePath, 'utf8'), originalScope);
+  assert.equal((await f.store.read({ childId })).child.status, 'reconciliation-required');
+
+  // Negative 2: prompt-carrying resume is refused without dispatching a prompt.
+  await f.commitTurn('open-cb-prompt-refused');
+  const promptRefused = await f.callChatAcp('open-cb-prompt-refused', 'open-cb-prompt-refused-call', {
+    resume_child_id: childId, message: 'Do not replay',
+  });
+  assert.equal(promptRefused.raw.success, false);
+  assert.deepEqual(f.stats(), before);
+
+  // Positive: prompt-free resume with saved medium and requested high (sessionEffortId: 'high',
+  // no message) through the actual commitOwnerDirectSend service route preserves trusted-full-host
+  // access, applies High effort, sends zero prompts, and does not claim checkout writes reconciled.
+  const direct = await f.getHost().commitOwnerDirectSend({
+    conversationId: f.taskId,
+    projectRoot: f.root,
+    agentKind: 'claude-code',
+    targetMode: 'current-branch',
+    resumeChildId: childId,
+    resumeWithoutPrompt: true,
+    sessionEffortId: 'high',
+    message: '',
+    agentConfig: { ...f.agentConfig, effortId: 'medium' },
+    acknowledgedDirectBranch: true,
+  });
+  assert.equal(direct.ok, true, `${direct.code}: ${direct.error}`);
+  const dispatched = await f.getHost().send({
+    conversationId: f.taskId,
+    projectRoot: f.root,
+    agentKind: 'claude-code',
+    targetMode: 'current-branch',
+    resumeChildId: childId,
+    resumeWithoutPrompt: true,
+    sessionEffortId: 'high',
+    message: '',
+    agentConfig: { ...f.agentConfig, effortId: 'medium' },
+    ownerDirectToken: direct.json.ownerDirectToken,
+    acknowledgedDirectBranch: true,
+  });
+  assert.equal(dispatched.ok, true, `${dispatched.code}: ${dispatched.error}`);
+  assert.equal(dispatched.json.childId, childId);
+  assert.deepEqual(effortCalls, [{ childId, effortId: 'high' }]);
+  const settled = (await f.store.read({ childId })).child;
+  assert.equal(settled.accessMode, 'trusted-full-host');
+  assert.equal(settled.targetMode, 'current-branch');
+  assert.equal(settled.checkoutWriteEffectsReconciled, undefined,
+    'settling an idle open prompt-free reopen must not falsely claim checkout writes were reconciled');
+  assert.equal(f.stats().prompts, before.prompts);
+  assert.equal(f.stats().resumes, before.resumes + 1);
+});
+
+test('open prompt-free cancelled trusted-host current-branch session stays fail-closed on IN_PROCESS_RECONCILIATION / HOST_DESCENDANTS_UNCONFIRMED or trailing prompt', async t => {
+  const effortCalls = [];
+  const f = await setupIsolatedWriterSessionFixture(t, {
+    agentKind: 'claude-code', modelId: 'opus', effortId: 'medium', targetMode: 'current-branch',
+    directBranch: true, extraEfforts: ['high'], effortCalls,
+  });
+  await f.commitTurn('open-hold-first');
+  const first = await f.callChatAcp('open-hold-first', 'open-hold-first-call', {
+    agent_kind: 'claude-code', model_id: 'opus', effort_id: 'medium', target_mode: 'current-branch',
+    council_role: 'workhorse', phase_id: 'implement', source_revision: f.initialHead,
+    write_scope: { prefixes: ['src'] }, intent_id: 'open-hold-intent-1', message: 'Turn 1',
+  });
+  assert.equal(first.raw.success, true, first.json.error);
+  const childId = first.json.childId;
+  const cancelled = await f.getHost().cancel({ conversationId: f.taskId, childId });
+  assert.equal(cancelled.ok, true, cancelled.error);
+  await f.commitTurn('open-hold-reopen');
+  const reopened = await f.callChatAcp('open-hold-reopen', 'open-hold-reopen-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(reopened.raw.success, true, reopened.json.error);
+  const before = f.stats();
+  await f.recreateHost({ abandonBoundScopeForChild: childId });
+
+  // Trailing prompt after markResumeOpen disqualifies open-prompt-free recovery.
+  await f.store.appendMessage({ childId, messageId: 'm-after-open', actor: 'user', text: 'New prompt after open' });
+  await f.store.setStatus({ childId, status: 'reconciliation-required', progress: {
+    kind: 'status', title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: 'failed', observedAt: new Date().toISOString(),
+  } });
+  const trailingCheck = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
+  assert.equal(trailingCheck.ok, true, trailingCheck.error);
+  assert.equal(trailingCheck.json.child.recoveryDecision.actions.resume.allowed, false);
+  await f.commitTurn('open-hold-trailing-resume');
+  const trailingRefused = await f.callChatAcp('open-hold-trailing-resume', 'open-hold-trailing-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(trailingRefused.raw.success, false);
+  assert.equal(trailingRefused.json.code, 'resume_reconciliation_required');
+  assert.deepEqual(f.stats(), before);
+
+  // HOST_DESCENDANTS_UNCONFIRMED / IN_PROCESS_RECONCILIATION fence stays fail-closed.
+  await f.store.fenceInProcessReconciliation({ childId });
+  await f.store.setProgress({ childId, progress: { kind: 'status',
+    title: RECONCILIATION_PROGRESS.HOST_DESCENDANTS_UNCONFIRMED,
+    status: 'failed', observedAt: new Date().toISOString(),
+  } });
+  await f.commitTurn('open-hold-fence-resume');
+  const fencedRefused = await f.callChatAcp('open-hold-fence-resume', 'open-hold-fence-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(fencedRefused.raw.success, false);
+  assert.equal(fencedRefused.json.code, 'resume_reconciliation_required');
+  assert.deepEqual(f.stats(), before);
+});
+
+test('open prompt-free cancelled trusted-host current-branch session stays fail-closed on uncertain queued follow-up', async t => {
+  const f = await setupIsolatedWriterSessionFixture(t, {
+    agentKind: 'claude-code', modelId: 'opus', effortId: 'medium', targetMode: 'current-branch',
+  });
+  await f.commitTurn('open-q-first');
+  const first = await f.callChatAcp('open-q-first', 'open-q-first-call', {
+    agent_kind: 'claude-code', model_id: 'opus', effort_id: 'medium', target_mode: 'current-branch',
+    council_role: 'workhorse', phase_id: 'implement', source_revision: f.initialHead,
+    write_scope: { prefixes: ['src'] }, intent_id: 'open-q-intent-1', message: 'Turn 1',
+  });
+  assert.equal(first.raw.success, true, first.json.error);
+  const childId = first.json.childId;
+  const cancelled = await f.getHost().cancel({ conversationId: f.taskId, childId });
+  assert.equal(cancelled.ok, true, cancelled.error);
+  await f.commitTurn('open-q-reopen');
+  const reopened = await f.callChatAcp('open-q-reopen', 'open-q-reopen-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(reopened.raw.success, true, reopened.json.error);
+  const before = f.stats();
+  await f.recreateHost({ abandonBoundScopeForChild: childId });
+  await f.store.setStatus({ childId, status: 'reconciliation-required', progress: {
+    kind: 'status', title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: 'failed', observedAt: new Date().toISOString(),
+  } });
+  const qDir = path.join(f.rootDir, 'follow-up-queues', childId);
+  await mkdir(qDir, { recursive: true });
+  const qBody = { schema: 1, bootId: 'prev-host', childId, parentTaskId: f.taskId,
+    messageId: 'follow-uncertain-open', actor: 'user', text: 'uncertain queued prompt',
+    queuedAt: new Date().toISOString(), state: 'interrupted-uncertain', delivery: 'uncertain' };
+  const qIntegrity = createHash('sha256').update(JSON.stringify(qBody)).digest('hex');
+  await writeFile(path.join(qDir, 'follow-uncertain-open.json'), JSON.stringify({ ...qBody, integrity: qIntegrity }));
+  await f.commitTurn('open-q-blocked');
+  const qBlocked = await f.callChatAcp('open-q-blocked', 'open-q-blocked-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(qBlocked.raw.success, false);
+  assert.equal(qBlocked.json.code, 'resume_reconciliation_required');
+  assert.deepEqual(f.stats(), before);
+});

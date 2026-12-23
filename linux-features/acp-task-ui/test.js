@@ -9849,7 +9849,12 @@ test("ACP descriptions preserve object, grant, write and cancellation boundaries
   // covered by it; the agent send path deliberately accepts no caller key.
   assert.match(send, /Owner-panel one-click sends reuse a receipt cache: reuse the same key for the same retained action \(process-local, 10 minutes, max 256; not deduplicating agent retries\)/);
   assert.doesNotMatch(source, /params\.idempotencyKey=key/);
-  assert.match(send, /Critic writes only its own report and keeps independent judge lineage/);
+  assert.doesNotMatch(send, /Critic writes only its own report/i);
+  assert.match(send, /Critic has the same edit options as peers within the current grant and assigned paths/);
+  assert.match(send, /report-only assignment is not a permanent role limit/);
+  assert.match(send, /runtime permissions, independent review and judge lineage rules, and explicit task-specific restrictions still apply/);
+  assert.match(send, /For a changed task, check idle writer eligibility and use replace_write_scope \(exact old scope\) with disjoint write_scope and fresh intent_id where supported before requesting Main/);
+  assert.match(send, /never bypass access or self-approve/);
   assert.match(send, /nested\/renderer routes refuse/);
   assert.match(send, /Read-only sessions cannot become writers/);
   assert.match(send, /Commits need separate authority/);

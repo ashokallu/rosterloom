@@ -2,6 +2,22 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+test("Critic reassignment preserves write boundaries and independent judgment", () => {
+  const root = new URL("../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/", import.meta.url);
+  const readGuide = path => readFileSync(new URL(path, root), "utf8").replace(/\s+/g, " ");
+  const role = readGuide("references/role-routing.md");
+  const dispatch = readGuide("references/dispatch-and-acceptance.md");
+  const brief = readGuide("briefs/critic.md");
+  assert.match(brief, /may edit repository code.*current write grant and owned paths/);
+  assert.match(role, /Critic can edit assigned files.*writer reassignment/);
+  assert.match(role, /cannot independently judge its own edits/);
+  assert.match(dispatch, /Critic originally assigned just a report.*live writer is idle.*fits the grant/);
+  assert.match(dispatch, /exact old scope as `replace_write_scope` and the disjoint new scope as `write_scope`/);
+  for (const guide of [role, dispatch, brief]) {
+    assert.doesNotMatch(guide, /critic (?:writes only|may only write|can only write) (?:its own |a )?report/i);
+  }
+});
 import { repositoryDocumentPath } from "./council-config.mjs";
 const root = new URL("../../", import.meta.url);
 

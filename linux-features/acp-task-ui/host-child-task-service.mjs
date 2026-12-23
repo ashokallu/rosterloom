@@ -22,7 +22,7 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync,
   renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, readFile, readlink, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { createCatalogLease, isCatalogSelectionRefused, isBeforeTransportRefusal, isDrainedResumeRefusal,
+import { createCatalogLease, isCatalogSelectionRefused, isBeforeTransportRefusal, isBeforePromptWriteRefusal, isDrainedResumeRefusal,
   isConfinedAttemptDrained, isCodexSessionInUse, codexResumeScope, claudeLimitedUntil } from './host-catalog-lease.mjs';
 import { contextWindow, hasDurableResume, isStorableBranch } from "./child-task-store.mjs";
 import { createHostDiagnostics, DIAGNOSTIC_OPERATIONS } from './host-diagnostics.mjs';
@@ -70,7 +70,7 @@ import { createOutputSink } from "./host-output-sink.mjs";
 import { acpRemoteErrorLabel, claudeUsageLimitNoticeFromError, isCleanlyClosedTransportFailure, isSettledClosedEmptyReply, isSettledRetainedProviderFailure, isSettledTransportLoss, supportsSameSessionReconnect } from "./host-recovery-policy.mjs";
 import { inspectAgentOutputParent, openAgentOutputFolder, withAgentOutputFolder } from "./host-output-folder.mjs";
 import { sessionHomeIdentity, withResumeHomeGuard } from "./host-session-home.mjs";
-import { assessLinkedReplacementPrompt, buildRecoveryCheckpoint, claudeUsageLimitNotice, recoveryContext, classifyDeliveryProof, classifyFailedTurnRecovery, isBoundExceededCleanupFailure, isBoundStartupRecoveryCandidate, isBoundStartupRecoveryHold, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isProvenUnboundPrePromptFailure, isReopenablePromptFailure, isResumable, latestSubmittedPrompt, storedClaudeUsageLimitNotice, summarizeSessionContinuation } from "./host-recovery-policy.mjs";
+import { assessLinkedReplacementPrompt, buildRecoveryCheckpoint, claudeUsageLimitNotice, recoveryContext, classifyDeliveryProof, classifyFailedTurnRecovery, isBoundExceededCleanupFailure, isBoundStartupRecoveryCandidate, isBoundStartupRecoveryHold, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isProvenUnboundPrePromptFailure, isReopenablePromptFailure, isResumable, latestSubmittedPrompt, isOpenPromptFreeResume, storedClaudeUsageLimitNotice, summarizeSessionContinuation } from "./host-recovery-policy.mjs";
 import { canRetryResumeRefusal, createAutoResumeSupervisor, shouldProbeResumeProvider } from "./host-auto-resume.mjs";
 import { compareHostGrants } from "./host-grant-changes.mjs";
 import { inspectHostWorkflowReadiness } from "./host-workflow-readiness.mjs";
@@ -2554,7 +2554,7 @@ export function createAcpChildTaskHost(options = {}) {
     gateState.released = true;
   }
 
-  function isPromptGateStillPreContact(gateState, request, childId) {
+  function isPromptGateStillPreContact(gateState, request, childId, { allowClosedLiveChild = false } = {}) {
     return gateState != null &&
       gateState.request === request &&
       gateState.childId === childId &&
@@ -2568,7 +2568,7 @@ export function createAcpChildTaskHost(options = {}) {
       request.acceptedOutcome?.owner !== "ack" &&
       !cancellingChildren.has(childId) &&
       !reconciliationRequired.has(childId) &&
-      liveChildren.has(childId);
+      (allowClosedLiveChild || liveChildren.has(childId));
   }
 
   function lookupHostPromptRevocation(error, request, childId, messageId, { adapterFailure = false } = {}) {
@@ -2602,6 +2602,43 @@ export function createAcpChildTaskHost(options = {}) {
         (responseState.binding !== null || responseState.pendingResponse !== null ||
           responseState.responseReason !== null)) return false;
     return isPromptGateStillPreContact(gateState, request, childId);
+  }
+
+  function lookupAdapterPreWriteRefusal(error, request, childId, { adapterFailure = false, hostRevocation = null } = {}) {
+    if (!adapterFailure || hostRevocation !== null || !error || typeof error !== "object") return null;
+    if (!isBeforePromptWriteRefusal(error)) return null;
+    const gateState = request?.promptDispatchGate;
+    if (!isPromptGateStillPreContact(gateState, request, childId)) return null;
+    const rawCode = adapterFailureCode(error, { allowHostRevocation: true });
+    if (HOST_ONLY_REVOCATION_CODES.has(rawCode) || error?.code === "checkout_writer_released") return null;
+    const code = rawCode === "UNKNOWN" || rawCode === "ADAPTER_REJECTED" ? "PROMPT_PRE_WRITE_REFUSED" : rawCode;
+    return {
+      gateState,
+      code,
+      reason: boundedHostPromptRevocationReason(error?.message, `prompt refused before write (${code})`),
+    };
+  }
+
+  async function hasCleanPersistedPreWriteClosure(childId, messageId) {
+    let persistedChild = null;
+    try { persistedChild = (await store.read({ childId }))?.child ?? null; } catch { persistedChild = null; }
+    const diag = persistedChild?.lastFailure?.promptMessageId === messageId
+      ? persistedChild.lastFailure.diagnostic : null;
+    return diag?.sessionClosed === true && diag?.cleanupComplete === true && diag?.sessionRetained !== true;
+  }
+
+  async function closePreWriteFailedChild(childId, adapterPreWrite) {
+    try {
+      await store.setStatus({ childId, status: STATUS_FAILED, progress: {
+        kind: "status",
+        title: `Prompt refused before write (${adapterPreWrite.code})`.slice(0, 120),
+        status: "failed",
+        observedAt: new Date().toISOString(),
+      } });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function assertPromptRouteNotPaused(adapter, request, childId = null) {
@@ -5510,7 +5547,10 @@ export function createAcpChildTaskHost(options = {}) {
       // leaves the item queued, so the drain can never dispatch a message
       // whose deletion is still unconfirmed, and a retry can re-delete it.
       let confirmed;
-      try { confirmed = await failQueuedFollowUp(found.item, "deleted before dispatch", "not-dispatched"); }
+      try {
+        confirmed = await failQueuedFollowUp(found.item, "deleted before dispatch", "not-dispatched",
+          { retainDraft: found.item.state === "held" });
+      }
       catch (error) {
         return fail("the queued follow-up was not deleted; durable retirement is unconfirmed",
           { childId, messageId, code: error?.code ?? "FOLLOW_UP_RETIREMENT_PENDING", delivery: "uncertain" });
@@ -8121,9 +8161,9 @@ export function createAcpChildTaskHost(options = {}) {
   const adapterStartupProfiles = new Map();
   let pendingCodexOrdinal = 0;
   function bindPendingCodexChild(callKey, childId) {
-    activeCodexCalls.set(callKey, childId);
     const pending = pendingCodexCalls.get(callKey);
     if (!pending) return;
+    activeCodexCalls.set(callKey, childId);
     pending.childRef = sha256(childId);
     pending.enterPhase('after-child');
     recordRouteTiming(rootDir, 'send', 'attempt-child-bound', Date.now() - pending.startedAt,
@@ -14849,9 +14889,28 @@ export function createAcpChildTaskHost(options = {}) {
     // A live or unknown local operation, a broader recovery or output fence
     // and an unknown delivery all keep the hold: the failed turn is never
     // replayed and never silently dropped.
+    const shutdownCleanedRetained = !sameScopeFollowUpFence &&
+      durable.accessMode !== "trusted-full-host" &&
+      durable.targetMode === "read-only" &&
+      durable.status === STATUS_RECONCILIATION_REQUIRED &&
+      durable.recoveryFence?.reason === "IN_PROCESS_RECONCILIATION" &&
+      durable.recoveryFence.scopeOperation === undefined &&
+      durable.resumeState?.phase !== "starting" &&
+      !durable.outputReconciliation &&
+      durable.durableOutput?.invalidated !== true &&
+      durable.durableOutput?.invalidationUnverified !== true &&
+      durable.lastFailure?.diagnostic?.outputInvalidated !== true &&
+      durable.lastFailure?.diagnostic?.reason !== "OUTPUT_LATE" &&
+      durable.historyHead != null &&
+      typeof store.inspectShutdownCleanedRetainedFailure === "function" &&
+      typeof store.settleShutdownCleanedRetainedFailure === "function" &&
+      await store.inspectShutdownCleanedRetainedFailure({
+        childId, expectedHistoryHead: durable.historyHead,
+      }).then(result => result?.ok === true && result.promptMessageId === durable.lastFailure?.promptMessageId)
+        .catch(() => false);
     if (hasLocalChildActivity(childId) || cancellingChildren.has(childId) ||
         reconciliationRequired.has(childId) ||
-        (!sameScopeFollowUpFence && (hasBroaderScopeHold(durable) ||
+        (!sameScopeFollowUpFence && !shutdownCleanedRetained && (hasBroaderScopeHold(durable) ||
           (durable.recoveryFence && durable.recoveryFence.reason !== "TRUSTED_HOST_SCOPE_CLEANUP"))) ||
         (sameScopeFollowUpFence && (durable.outputReconciliation ||
           durable.durableOutput?.invalidated === true ||
@@ -14895,7 +14954,7 @@ export function createAcpChildTaskHost(options = {}) {
     // hold and its own recovery path, except an app-restarted sandboxed
     // session whose exact cleanup the adapter proves read-only.
     const appRestarted = isAppRestartedSavedSession(durable);
-    if (durable.status !== STATUS_RUNNING && !appRestarted)
+    if (durable.status !== STATUS_RUNNING && !appRestarted && !shutdownCleanedRetained)
       return { eligible: false, reason: "reconciliation-required" };
     let cleanup = await retainedFailureCleanupProven(childId, durable);
     if (cleanup.proven !== true && appRestarted &&
@@ -14907,7 +14966,8 @@ export function createAcpChildTaskHost(options = {}) {
       childId, parentTaskId: durable.parentTaskId, rootDir }) !== null)
       return { eligible: false, reason: "resume-unavailable" };
     return { eligible: true, scope: "ordinary",
-      ...(appRestarted ? { confinedRestartCleanupProven: true } : {}) };
+      ...(appRestarted ? { confinedRestartCleanupProven: true } : {}),
+      ...(shutdownCleanedRetained ? { shutdownCleanedRetained: true } : {}) };
   }
 
   // Readiness/eligibility reasons are host-internal; translate each into a
@@ -15665,7 +15725,8 @@ export function createAcpChildTaskHost(options = {}) {
       child.resumeState?.phase !== "starting" &&
       (retainedSameScope === true ||
         ((!hasBroaderScopeHold(child) || manualRecoveryPromptId(child) !== null) &&
-          classifyDeliveryProof(child, latestSubmittedPrompt(child)) === "observed"));
+          (classifyDeliveryProof(child, latestSubmittedPrompt(child)) === "observed" ||
+            isOpenPromptFreeResume(child))));
   }
 
   function trustedResumeOwnedGroupEmpty(childId, proof) {
@@ -15844,6 +15905,12 @@ export function createAcpChildTaskHost(options = {}) {
             const classified = await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, current, recovered.entries, recoveryPromptId);
             if (classified.blocked) return null;
             provenNotDispatchedPromptIds = classified.provenNotDispatchedPromptIds;
+          } else if (isOpenPromptFreeResume(current)) {
+            const recovered = await recoverFollowUps(childId);
+            if (recovered.error !== null || recovered.entries.some(entry =>
+                entry.delivery === "uncertain" || entry.delivery === "invoked-unconfirmed" ||
+                entry.delivery === "local-write-unconfirmed" || entry.state === "interrupted-uncertain"))
+              return null;
           }
           const startupAuthorityCurrent = () => !startupRecoveryBusy(childId) &&
             !pendingIntentByThread.has(parentTaskId) && codexDispatchAllowed(boundStartupRequest) &&
@@ -16179,7 +16246,10 @@ export function createAcpChildTaskHost(options = {}) {
     const checkoutWriteEffectsUnreconciled = child.status === STATUS_RECONCILIATION_REQUIRED &&
       child.targetMode === "current-branch" &&
       child.checkoutWriteEffectsReconciled !== true &&
-      classifyDeliveryProof(child) !== "not-dispatched";
+      classifyDeliveryProof(child) !== "not-dispatched" &&
+      !(child.accessMode === "trusted-full-host" && isOpenPromptFreeResume(child) &&
+        child.resumeState?.previousStatus === "cancelled" && child.worktree == null &&
+        !hasBroaderScopeHold(child));
     const adapter = adapters.get(child.agentKind);
     const rKey = adapter ? readinessKey(adapter.kind, child.projectRoot) : child.agentKind;
     const cachedReady = liveReadinessObservations.get(rKey) ?? grantReadinessCache.get(rKey)?.readiness ?? live?.readiness ?? null;
@@ -19256,9 +19326,9 @@ export function createAcpChildTaskHost(options = {}) {
       const spoofedHostRevocation = !hostOriginRevocation &&
         (HOST_ONLY_REVOCATION_CODES.has(rawCode) || adapterError?.code === 'checkout_writer_released');
       const provenPreDispatch = unboundCreateFailure || (!observed && !spoofedHostRevocation &&
-        ((latest === "recorded" && adapterError?.delivery === "not-dispatched") ||
-          ((latest === "recorded" || latest === "adapter-invoked") &&
-            (provenPreContact === true || adapterError?.beforePromptWrite === true || adapterError?.provenNoContact === true))));
+        ((latest === "recorded" && (adapterError?.delivery === "not-dispatched" ||
+          adapterError?.beforePromptWrite === true || adapterError?.provenNoContact === true)) ||
+          ((latest === "recorded" || latest === "adapter-invoked") && provenPreContact === true)));
       if (adapterError && typeof store.appendEvidence === "function") {
         // Persist codes, never free-form provider errors or private payloads.
         const code = spoofedHostRevocation ? "ADAPTER_REJECTED" : rawCode;
@@ -19273,14 +19343,24 @@ export function createAcpChildTaskHost(options = {}) {
         // generic remote error stays codes-only and yields no notice.
         const limitNotice = ['REMOTE_ERROR', 'ADAPTER_REJECTED'].includes(mappedReason) &&
           child.agentKind === 'claude-code' ? claudeUsageLimitNoticeFromError(adapterError) : null;
+        const sanitizedFailure = adapterError.failure && typeof adapterError.failure === "object"
+          ? {
+              ...adapterError.failure,
+              ...(!provenPreDispatch && adapterError.failure.transportCause === "before-prompt-write"
+                ? { transportCause: undefined } : {}),
+            }
+          : null;
+        const failureForDetail = limitNotice
+          ? { ...(sanitizedFailure ?? {}), refusal: "claude-usage-limit" }
+          : (provenPreDispatch && !sanitizedFailure?.method
+            ? { ...(sanitizedFailure ?? {}), transportCause: sanitizedFailure?.transportCause ?? "before-prompt-write" }
+            : sanitizedFailure);
         const acknowledgement = await store.appendEvidence({ childId, kind: "turn-failure", promptMessageId: messageId,
           jobId: liveChildren.get(childId)?.jobId ?? null,
           diagnostic: { outcome: "FAILED", completeness: "INCOMPLETE",
             reason: mappedReason,
             sessionClosed, cleanupComplete,
-            detail: formatAcpFailureDetail(limitNotice
-              ? { ...(adapterError.failure ?? {}), refusal: "claude-usage-limit" }
-              : adapterError.failure),
+            detail: formatAcpFailureDetail(failureForDetail),
             ...(adapterError.failureSignals
               ? { agentSignals: sanitizeAgentSignals(adapterError.failureSignals) } : {}) } });
         if (!durableEvidenceReceipt(acknowledgement)) recorded = false;
@@ -20314,6 +20394,11 @@ export function createAcpChildTaskHost(options = {}) {
       const preContactStageOk = hostRevocation?.preContactEligible === true && invocationDurable
         ? await verifyPreContactPromptStage(childId, messageId, hostRevocation.gateState, request)
         : false;
+      const adapterPreWrite = lookupAdapterPreWriteRefusal(error, request, childId,
+        { adapterFailure: adapterFailure === error, hostRevocation });
+      const preWriteStageOk = adapterPreWrite !== null && invocationDurable
+        ? await verifyPreContactPromptStage(childId, messageId, adapterPreWrite.gateState, request)
+        : false;
       const authenticCustodyHold = preContactStageOk &&
         hostRevocation?.code === 'checkout_writer_released' &&
         hostRevocation.custodyFields != null;
@@ -20321,7 +20406,7 @@ export function createAcpChildTaskHost(options = {}) {
       let recorded = queuedCustodyHold
         ? true
         : await recordFailedActivity(childId, messageId, error,
-          { provenPreContact: preContactStageOk, hostOriginRevocation: hostRevocation !== null });
+          { provenPreContact: preContactStageOk || preWriteStageOk, hostOriginRevocation: hostRevocation !== null });
       let progressFlushed = true;
       try {await flushProgress(childId);} catch { progressFlushed = false; }
       if (preContactStageOk && recorded && progressFlushed &&
@@ -20361,6 +20446,40 @@ export function createAcpChildTaskHost(options = {}) {
           // Fall through to fail-closed reconciliation when intent state cannot be verified or held.
         }
       }
+      if (preWriteStageOk && recorded && progressFlushed &&
+          isPromptGateStillPreContact(adapterPreWrite.gateState, request, childId, { allowClosedLiveChild: true })) {
+        try {
+          if (await hasCleanPersistedPreWriteClosure(childId, messageId)) {
+            const prior = await transferLedger.readSendIntent(request.parentTaskId, request.intentId);
+            if (prior?.state === "prompt-invoked" && prior.childId === childId &&
+                prior.promptMessageId === messageId && prior.delivery === "invoked-unconfirmed" &&
+                prior.dispatcherCurrent === true && !prior.fenceHold &&
+                isPromptGateStillPreContact(adapterPreWrite.gateState, request, childId, { allowClosedLiveChild: true }) &&
+                (!request.claimAcceptedOutcome || request.claimAcceptedOutcome("settlement")) &&
+                await closePreWriteFailedChild(childId, adapterPreWrite)) {
+              const noDispatchReceipt = fail(adapterPreWrite.reason, {
+                childId,
+                status: STATUS_FAILED,
+                delivery: "not-dispatched",
+                code: adapterPreWrite.code,
+                intentId: request.intentId,
+                routeHealth: request.routeHealth ?? null,
+              });
+              const held = await persistIntentPhase(request, childId, { held: true, receipt: noDispatchReceipt });
+              if (held?.held && !held?.fenceHold &&
+                  isPromptGateStillPreContact(adapterPreWrite.gateState, request, childId, { allowClosedLiveChild: true })) {
+                pendingDispatchReconciliations.delete(scopeOperation?.operationId);
+                releaseLiveChild(childId);
+                if (request.dispatchState) request.dispatchState.provenNoContact = true;
+                if (request.acceptedOutcome) request.acceptedOutcome.receipt = noDispatchReceipt;
+                return noDispatchReceipt;
+              }
+            }
+          }
+        } catch {
+          // Fall through to fail-closed reconciliation when intent or closure state cannot be verified.
+        }
+      }
       if (queuedCustodyHold) {
         recorded = await recordFailedActivity(childId, messageId, error,
           { provenPreContact: false, hostOriginRevocation: true });
@@ -20378,17 +20497,24 @@ export function createAcpChildTaskHost(options = {}) {
       // protocol code names the failure; free-form provider text is dropped
       // and no provider cause is inferred from the code alone. A code-less
       // failure gets the fixed bounded description, never the raw error text.
-      const remoteLabel = hostRevocation || limitNotice ? null
+      const preWriteUnreconciled = preWriteStageOk &&
+        isPromptGateStillPreContact(adapterPreWrite.gateState, request, childId, { allowClosedLiveChild: true });
+      const remoteLabel = hostRevocation || preWriteUnreconciled || limitNotice ? null
         : acpRemoteErrorLabel(error?.failure?.remoteCode ?? error?.remoteCode);
       const reconciliationReason = hostRevocation
         ? "prompt settlement needs reconciliation: " + hostRevocation.reason
-        : (limitNotice ?? ("prompt settlement needs reconciliation: " + (remoteLabel ?? "an unclassified ACP failure")));
-      const why=await markReconciliationRequired(childId, reconciliationReason, null,
+        : (preWriteUnreconciled
+          ? `prompt refused before write (${adapterPreWrite.code}); session cleanup needs reconciliation`
+          : (limitNotice ?? ("prompt settlement needs reconciliation: " + (remoteLabel ?? "an unclassified ACP failure"))));
+      const why=await markReconciliationRequired(childId, reconciliationReason,
+        preWriteUnreconciled ? adapterPreWrite.code : null,
         { scopeCleanupOnly: request.scopeRecoveryEligible, scopeOperation,
           ...(limitNotice ? { progressTitle: limitNotice } : {}) });
       request.pendingHostCleanupError = error;
-      receipt=fail(why,{childId,status:STATUS_RECONCILIATION_REQUIRED,delivery:"uncertain",intentId:request.intentId,
-        ...(hostRevocation ? { code: hostRevocation.code } : {}),
+      receipt=fail(why,{childId,status:STATUS_RECONCILIATION_REQUIRED,
+        delivery: preWriteUnreconciled ? "not-dispatched" : "uncertain",
+        intentId:request.intentId,
+        ...(hostRevocation ? { code: hostRevocation.code } : preWriteUnreconciled ? { code: adapterPreWrite.code } : {}),
         ...(hostRevocation?.council !== undefined ? { council: hostRevocation.council } : {})});
       try {
         const prior=await transferLedger.readSendIntent(request.parentTaskId,request.intentId);
@@ -20424,6 +20550,11 @@ export function createAcpChildTaskHost(options = {}) {
       const preContactStageOk = hostRevocation?.preContactEligible === true && invocationDurable
         ? await verifyPreContactPromptStage(childId, messageId, hostRevocation.gateState, request)
         : false;
+      const adapterPreWrite = lookupAdapterPreWriteRefusal(error, request, childId,
+        { adapterFailure: adapterFailure === error, hostRevocation });
+      const preWriteStageOk = adapterPreWrite !== null && invocationDurable
+        ? await verifyPreContactPromptStage(childId, messageId, adapterPreWrite.gateState, request)
+        : false;
       const authenticCustodyHold = preContactStageOk &&
         hostRevocation?.code === 'checkout_writer_released' &&
         hostRevocation.custodyFields != null;
@@ -20431,7 +20562,7 @@ export function createAcpChildTaskHost(options = {}) {
       let recorded = queuedCustodyHold
         ? true
         : await recordFailedActivity(childId, messageId, error,
-          { provenPreContact: preContactStageOk, hostOriginRevocation: hostRevocation !== null });
+          { provenPreContact: preContactStageOk || preWriteStageOk, hostOriginRevocation: hostRevocation !== null });
       let progressFlushed = true;
       try { await flushProgress(childId); } catch { progressFlushed = false; }
       if (preContactStageOk && recorded && progressFlushed &&
@@ -20451,6 +20582,23 @@ export function createAcpChildTaskHost(options = {}) {
         if (request.acceptedOutcome) request.acceptedOutcome.receipt = noDispatchReceipt;
         return noDispatchReceipt;
       }
+      if (preWriteStageOk && recorded && progressFlushed &&
+          isPromptGateStillPreContact(adapterPreWrite.gateState, request, childId, { allowClosedLiveChild: true }) &&
+          await hasCleanPersistedPreWriteClosure(childId, messageId) &&
+          (!request.claimAcceptedOutcome || request.claimAcceptedOutcome("settlement")) &&
+          await closePreWriteFailedChild(childId, adapterPreWrite)) {
+        releaseLiveChild(childId);
+        if (request.dispatchState) request.dispatchState.provenNoContact = true;
+        const noDispatchReceipt = fail(adapterPreWrite.reason, {
+          childId,
+          status: STATUS_FAILED,
+          delivery: "not-dispatched",
+          code: adapterPreWrite.code,
+          ...extras,
+        });
+        if (request.acceptedOutcome) request.acceptedOutcome.receipt = noDispatchReceipt;
+        return noDispatchReceipt;
+      }
       if (queuedCustodyHold) {
         recorded = await recordFailedActivity(childId, messageId, error,
           { provenPreContact: false, hostOriginRevocation: true });
@@ -20460,18 +20608,23 @@ export function createAcpChildTaskHost(options = {}) {
         !cancellingChildren.has(childId);
       const limitNotice = !hostRevocation && request?.agentKind === "claude-code"
         ? claudeUsageLimitNoticeFromError(error) : null;
-      const remoteLabel = hostRevocation || limitNotice ? null
+      const preWriteUnreconciled = preWriteStageOk &&
+        isPromptGateStillPreContact(adapterPreWrite.gateState, request, childId, { allowClosedLiveChild: true });
+      const remoteLabel = hostRevocation || preWriteUnreconciled || limitNotice ? null
         : acpRemoteErrorLabel(error?.failure?.remoteCode ?? error?.remoteCode);
       const reconciliationReason = hostRevocation
         ? "prompt settlement needs reconciliation: " + hostRevocation.reason
-        : (limitNotice ?? ("prompt settlement needs reconciliation: " + (remoteLabel ?? "an unclassified ACP failure")));
-      const why = await markReconciliationRequired(childId, reconciliationReason, null,
+        : (preWriteUnreconciled
+          ? `prompt refused before write (${adapterPreWrite.code}); session cleanup needs reconciliation`
+          : (limitNotice ?? ("prompt settlement needs reconciliation: " + (remoteLabel ?? "an unclassified ACP failure"))));
+      const why = await markReconciliationRequired(childId, reconciliationReason,
+        preWriteUnreconciled ? adapterPreWrite.code : null,
         { scopeCleanupOnly: request.scopeRecoveryEligible,
           ...(limitNotice ? { progressTitle: limitNotice } : {}) });
       request.pendingHostCleanupError = error;
       return fail(why, { childId, status: STATUS_RECONCILIATION_REQUIRED,
-        delivery: "uncertain",
-        ...(hostRevocation ? { code: hostRevocation.code } : {}),
+        delivery: preWriteUnreconciled ? "not-dispatched" : "uncertain",
+        ...(hostRevocation ? { code: hostRevocation.code } : preWriteUnreconciled ? { code: adapterPreWrite.code } : {}),
         ...(hostRevocation?.council !== undefined ? { council: hostRevocation.council } : {}),
         ...extras });
     }
@@ -20640,13 +20793,16 @@ export function createAcpChildTaskHost(options = {}) {
     }
     if (waited.kind === "settled" && waited.result?.ok === false) {
       claimAcceptedOutcome("settlement", waited.result);
+      const provenPreContact = waited.result.delivery === "not-dispatched" &&
+        acceptedOutcome.owner === "settlement" &&
+        request.followUpTransportObserved !== true &&
+        request.promptDispatchGate?.transportAttempted !== true &&
+        request.promptDispatchGate?.partialContact !== true;
       await settleAcceptedAdmission(request, childId, messageId,
         { delivery: waited.result.delivery, reason: waited.result.error,
-          provenPreContact: waited.result.delivery === "not-dispatched" &&
-            acceptedOutcome.owner === "settlement" &&
-            request.followUpTransportObserved !== true &&
-            request.promptDispatchGate?.transportAttempted !== true &&
-            request.promptDispatchGate?.partialContact !== true });
+          provenPreContact,
+          retainForCustodyHold: provenPreContact && request.fromFollowUpQueue === true &&
+            authenticCustodyReceipts.has(waited.result) });
       return preserveAuthenticCustodyReceipt({ ...waited.result, childId, messageId }, waited.result);
     }
     if (waited.kind !== "settled" && !claimAcceptedOutcome("ack")) {
@@ -20663,14 +20819,17 @@ export function createAcpChildTaskHost(options = {}) {
         });
       }
       if (settledReceipt?.ok === false) {
+        const provenPreContact = settledReceipt.delivery === "not-dispatched" &&
+          acceptedOutcome.owner === "settlement" &&
+          request.followUpTransportObserved !== true &&
+          request.promptDispatchGate?.transportAttempted !== true &&
+          request.promptDispatchGate?.partialContact !== true;
         await settleAcceptedAdmission(request, childId, messageId, {
           delivery: settledReceipt.delivery,
           reason: settledReceipt.error,
-          provenPreContact: settledReceipt.delivery === "not-dispatched" &&
-            acceptedOutcome.owner === "settlement" &&
-            request.followUpTransportObserved !== true &&
-            request.promptDispatchGate?.transportAttempted !== true &&
-            request.promptDispatchGate?.partialContact !== true,
+          provenPreContact,
+          retainForCustodyHold: provenPreContact && request.fromFollowUpQueue === true &&
+            authenticCustodyReceipts.has(settledReceipt),
         });
         return preserveAuthenticCustodyReceipt({ ...settledReceipt, childId, messageId }, settledReceipt);
       }
@@ -22009,6 +22168,10 @@ export function createAcpChildTaskHost(options = {}) {
       }
       const refusePrecontact = async (failure) => {
         try { await flushOutput(child.childId); } catch {}
+        if (request.dispatchState && request.dispatchState.attempted !== true &&
+            (contactMarkedHere || !request.useIntent)) {
+          request.dispatchState.provenNoContact = true;
+        }
         // A queued row whose checkout custody was released before contact becomes a custody hold that
         // the queue writes in place of this row. It records no failed activity, and its durable
         // admission row must survive until that replacement, exactly like the acknowledgement path.
@@ -22222,6 +22385,11 @@ export function createAcpChildTaskHost(options = {}) {
       const preContactStageOk = hostRevocation?.preContactEligible === true
         ? await verifyPreContactPromptStage(child.childId, messageId, hostRevocation.gateState, request)
         : false;
+      const adapterPreWrite = lookupAdapterPreWriteRefusal(error, request, child.childId,
+        { adapterFailure, hostRevocation });
+      const preWriteStageOk = adapterPreWrite !== null
+        ? await verifyPreContactPromptStage(child.childId, messageId, adapterPreWrite.gateState, request)
+        : false;
       // Custody holds that race after the pre-dispatch check must only enter
       // a re-armable not-dispatched hold when the custody error is host-origin,
       // carries authentic custody evidence, and contact is provably absent.
@@ -22233,7 +22401,7 @@ export function createAcpChildTaskHost(options = {}) {
       const recorded = authenticCustodyHold && request.fromFollowUpQueue === true
         ? true
         : await recordFailedActivity(child.childId, messageId, error,
-          { provenPreContact: preContactStageOk, hostOriginRevocation: hostRevocation !== null });
+          { provenPreContact: preContactStageOk || preWriteStageOk, hostOriginRevocation: hostRevocation !== null });
       let progressFlushed = true;
       try { await flushProgress(child.childId); } catch { progressFlushed = false; }
       if (preContactStageOk && recorded && progressFlushed &&
@@ -22260,9 +22428,31 @@ export function createAcpChildTaskHost(options = {}) {
           ...(hostRevocation.council !== undefined ? { council: hostRevocation.council } : {}),
         });
       }
+      if (preWriteStageOk && recorded && progressFlushed &&
+          isPromptGateStillPreContact(adapterPreWrite.gateState, request, child.childId, { allowClosedLiveChild: true }) &&
+          await hasCleanPersistedPreWriteClosure(child.childId, messageId) &&
+          await closePreWriteFailedChild(child.childId, adapterPreWrite)) {
+        if (request.acceptedAdmission) {
+          await settleAcceptedAdmission(request, child.childId, messageId,
+            { delivery: "not-dispatched", reason: adapterPreWrite.reason, provenPreContact: true });
+        }
+        if (request.dispatchState) request.dispatchState.provenNoContact = true;
+        releaseLiveChild(child.childId);
+        return fail(adapterPreWrite.reason, {
+          childId: child.childId,
+          messageId,
+          status: STATUS_FAILED,
+          delivery: "not-dispatched",
+          code: adapterPreWrite.code,
+        });
+      }
+      const preWriteUnreconciled = preWriteStageOk &&
+        isPromptGateStillPreContact(adapterPreWrite.gateState, request, child.childId, { allowClosedLiveChild: true });
       if (request.acceptedAdmission) {
         await settleAcceptedAdmission(request, child.childId, messageId,
-          { delivery: "uncertain", reason: hostRevocation ? hostRevocation.reason : errorMessage(error) });
+          { delivery: preWriteUnreconciled ? "not-dispatched" : "uncertain",
+            reason: hostRevocation ? hostRevocation.reason : (preWriteUnreconciled ? adapterPreWrite.reason : errorMessage(error)),
+            provenPreContact: preWriteUnreconciled });
       }
       request.scopeRecoveryEligible = recorded && progressFlushed && adapterFailure && request.trustedHostSelection != null &&
         SCOPE_RECOVERABLE_FAILURES.has(adapterFailureCode(error)) && !cancellingChildren.has(child.childId);
@@ -22270,8 +22460,10 @@ export function createAcpChildTaskHost(options = {}) {
         child.childId,
         hostRevocation
           ? "prompt dispatch needs reconciliation: " + hostRevocation.reason
-          : "the agent adapter failed: " + errorMessage(error),
-        hostRevocation ? null : "ADAPTER_REJECTED",
+          : (preWriteUnreconciled
+            ? `prompt refused before write (${adapterPreWrite.code}); session cleanup needs reconciliation`
+            : "the agent adapter failed: " + errorMessage(error)),
+        hostRevocation ? null : (preWriteUnreconciled ? adapterPreWrite.code : "ADAPTER_REJECTED"),
         { scopeCleanupOnly: request.scopeRecoveryEligible },
       );
       request.pendingHostCleanupError = error;
@@ -22283,6 +22475,11 @@ export function createAcpChildTaskHost(options = {}) {
           delivery: "uncertain",
           code: hostRevocation.code,
           ...(hostRevocation.council !== undefined ? { council: hostRevocation.council } : {}),
+        } : preWriteUnreconciled ? {
+          childId: child.childId,
+          messageId,
+          delivery: "not-dispatched",
+          code: adapterPreWrite.code,
         } : {}),
       });
     }
@@ -25188,8 +25385,18 @@ export function createAcpChildTaskHost(options = {}) {
       if (operation !== undefined) try { await operation; } catch (failure) { adapterFailure = failure === error; }
       else if (request.promptDispatchGate?.thrownError === error) adapterFailure = true;
       const hostRevocation = lookupHostPromptRevocation(error, request, childId, created.messageId, { adapterFailure });
+      const startGate = request.promptDispatchGate;
+      const startRawCode = adapterFailureCode(error, { allowHostRevocation: true });
+      const startSpoofedRevocation = !hostRevocation &&
+        (HOST_ONLY_REVOCATION_CODES.has(startRawCode) || error?.code === "checkout_writer_released");
+      const startPreWriteOk = adapterFailure && hostRevocation === null && !startSpoofedRevocation &&
+        isBeforePromptWriteRefusal(error) && startGate != null && startGate.request === request &&
+        startGate.childId === childId && startGate.released !== true && startGate.transportAttempted !== true &&
+        startGate.partialContact !== true && !cancellingChildren.has(childId) && !reconciliationRequired.has(childId);
+      const startCode = startSpoofedRevocation || startRawCode === "UNKNOWN"
+        ? (startPreWriteOk ? "PROMPT_PRE_WRITE_REFUSED" : "ADAPTER_REJECTED") : startRawCode;
       const recorded = await recordFailedActivity(childId, created.messageId, error,
-        { hostOriginRevocation: hostRevocation !== null });
+        { provenPreContact: startPreWriteOk, hostOriginRevocation: hostRevocation !== null });
       let progressFlushed = true;
       try { await flushProgress(childId); } catch { progressFlushed = false; }
       request.scopeRecoveryEligible = recorded && progressFlushed && adapterFailure && request.trustedHostSelection != null &&
@@ -25199,7 +25406,7 @@ export function createAcpChildTaskHost(options = {}) {
         hostRevocation
           ? "prompt dispatch needs reconciliation: " + hostRevocation.reason
           : "the agent adapter failed: " + errorMessage(error),
-        hostRevocation ? null : "ADAPTER_REJECTED",
+        hostRevocation ? null : startCode,
         { scopeCleanupOnly: request.scopeRecoveryEligible },
       );
       request.pendingHostCleanupError = error;
@@ -26067,6 +26274,22 @@ export function createAcpChildTaskHost(options = {}) {
             return fail("this session's prior process cleanup is not confirmed, so it cannot yet be resumed",
               { code: "resume_reconciliation_required", delivery: "not-dispatched", status: prior.child.status });
           prior.child = (await store.read({ childId: request.resumeChildId })).child;
+        } else if (retained.shutdownCleanedRetained === true) {
+          try {
+            if (!(await ensureQueueOwnership()).owner || hasLocalChildActivity(request.resumeChildId))
+              throw Error("queue ownership unavailable");
+            await store.settleShutdownCleanedRetainedFailure({
+              childId: request.resumeChildId,
+              parentTaskId: request.parentTaskId,
+              expectedHistoryHead: prior.child.historyHead,
+              promptMessageId: prior.child.lastFailure.promptMessageId,
+            });
+            reconciliationRequired.delete(request.resumeChildId);
+            prior.child = (await store.read({ childId: request.resumeChildId })).child;
+          } catch {
+            return fail("this session's prior process cleanup is not confirmed, so it cannot yet be resumed",
+              { code: "resume_reconciliation_required", delivery: "not-dispatched", status: prior.child.status });
+          }
         } else {
           // An ordinary session has no trusted-host scope to retire: the store
           // claim itself proves the retained failure and keeps the exact binding.
@@ -27054,7 +27277,10 @@ export function createAcpChildTaskHost(options = {}) {
         // "not-dispatched" without a current-dispatcher no-contact proof.
         if (transferLedger && typeof transferLedger.readSendIntent === "function" &&
             !(request.fromFollowUpQueue &&
-              workspaceFollowUpHeld(sendResult) &&
+              (workspaceFollowUpHeld(sendResult) ||
+                (sendResult?.code === 'checkout_writer_released' &&
+                  sendResult?.delivery === 'not-dispatched' &&
+                  authenticCustodyReceipts.has(sendResult))) &&
               !dispatchState.attempted && request.sendIntent.contactPossible !== true))
           await settleFailedSendIntent({ transferLedger, parentTaskId: request.parentTaskId,
             intentId: request.intentId, sendResult, attempted: dispatchState.attempted,
@@ -34583,8 +34809,9 @@ export function createAcpChildTaskHost(options = {}) {
             unconfirmedTrustedHostChildren.set(childId, child.agentKind);
             continue;
           }
+          let cleanupAck = null;
           if (typeof store.appendEvidence === "function") {
-            await store.appendEvidence({ childId, kind: "cleanup-proof", reason: "desktop-shutdown",
+            cleanupAck = await store.appendEvidence({ childId, kind: "cleanup-proof", reason: "desktop-shutdown",
               binding: child.binding ?? null, transportEmpty: true, observedAt: new Date().toISOString() });
           }
           if (child.targetMode === "read-only" && typeof store.appendEvidence === "function" &&
@@ -34594,6 +34821,15 @@ export function createAcpChildTaskHost(options = {}) {
             await store.setStatus({ childId, status: STATUS_FAILED, progress: {
               kind: "status", title: hasCleanPromptFreeResume(child) ? "App stopped this idle resumed session" :
                 "App stopped this session after its last completed turn",
+              status: "failed", observedAt: new Date().toISOString(),
+            } });
+            reconciliationRequired.delete(childId);
+          } else if (child.targetMode === "read-only" && child.status === STATUS_RUNNING &&
+              retainedFailureFacts(child) !== null && !hasUnresolvedRecoveryEvidence(child) &&
+              !reconciliationRequired.has(childId) && !cancellingChildren.has(childId) &&
+              durableEvidenceReceipt(cleanupAck)) {
+            await store.setStatus({ childId, status: STATUS_FAILED, progress: {
+              kind: "status", title: "Desktop stopped the previous session after a retained failure",
               status: "failed", observedAt: new Date().toISOString(),
             } });
             reconciliationRequired.delete(childId);

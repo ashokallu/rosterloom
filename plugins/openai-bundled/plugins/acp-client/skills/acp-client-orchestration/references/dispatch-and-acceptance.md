@@ -225,8 +225,10 @@ scope-bound inventory and exact review/check evidence for the accepted version.
 To request that inventory, include both `child_id` and the exact send's
 `intent_id`; a prompt-message ID alone does not bind its baseline.
 
-Ordinary follow-ups keep the writer's existing scope. When the owner assigns
-a different folder, first verify that the live writer is idle, the last
+Ordinary follow-ups keep the writer's existing scope. This includes a Critic
+originally assigned just a report. When the owner requests direct edits,
+compare the target files with the actual assignment. Keep the existing scope
+if it covers the work. For a change of scope, first verify that the live writer is idle, the last
 delivery and writes have settled, and the new assignment fits the grant.
 If `acp_send_child_task` exposes `replace_write_scope`, use the same
 `child_id`, a fresh `intent_id`, a message and `completion: settled`.
@@ -235,6 +237,9 @@ scope as `write_scope`, including any exclusions. Never combine the two
 sets of paths. Keep refresh, resume and queued work separate. If refused,
 reconcile the current scope and any outstanding work before trying again.
 Verify the new scope and delivery before counting the reassignment.
+If the route is unavailable, identify the specific blocker before asking
+for another writer. Never treat a role label as proof of refusal or an
+owner request as permission to bypass the grant.
 
 For a follow-up result, read with `child_id`, `complete:true`, and the accepted
 receipt's `messageId` as `prompt_message_id`. With `child_id` and `complete:true`,

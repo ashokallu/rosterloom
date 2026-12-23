@@ -714,3 +714,36 @@ test("uncertain current-branch scope replacement keeps destination paths reserve
   assert.equal(peerAttempt.code, "scope_conflict");
   assert.equal(f.prompts.length, 3);
 });
+
+for (const targetMode of ["current-branch", "isolated-worktree"]) {
+  test("idle Critic writer can replace a report-only scope for a changed task on " + targetMode + " without bypassing read-only revocation", async (t) => {
+    const f = await fixture(t);
+    const selection = { role: "critic", targetMode, turnId: "turn-critic-reassign" };
+    await f.grant(selection);
+    const reportScope = { prefixes: ["reports"] };
+    const codeScope = { prefixes: ["src"] };
+    const started = await f.start({ ...selection, writeScope: reportScope, intentId: "critic-report" });
+    assert.equal(started.result.ok, true, started.result.code);
+    const { childId } = started.result.json;
+    const reportDir = path.join(f.sessions[0].target, "reports");
+    mkdirSync(reportDir);
+    writeFileSync(path.join(reportDir, "review.md"), "keep report");
+
+    const moved = await reassign(f, selection, childId, reportScope, codeScope, "critic-changed-task");
+    assert.equal(moved.ok, true, moved.code);
+    assert.equal(moved.json.childId, childId);
+    assert.equal(f.sessions.length, 1);
+    assert.equal(f.prompts.length, 2);
+    assert.match(f.prompts.at(-1), /previous write scope is retired/);
+    assert.ok(f.prompts.at(-1).includes(JSON.stringify({ ...codeScope, ignoredPrefixes: [] })));
+    assert.equal(readFileSync(path.join(reportDir, "review.md"), "utf8"), "keep report");
+
+    const revoked = { role: "critic", targetMode: "read-only", turnId: "turn-critic-revoked" };
+    await f.grant(revoked);
+    const denied = await reassign(f, revoked, childId, codeScope, { prefixes: ["docs"] }, "critic-revoked-move");
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, "scope_changed");
+    assert.equal(denied.delivery, "not-dispatched");
+    assert.equal(f.prompts.length, 2);
+  });
+}

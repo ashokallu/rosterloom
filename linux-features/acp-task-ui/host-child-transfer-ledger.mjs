@@ -1143,6 +1143,32 @@ export function createChildTransferLedger({ rootDir } = {}) {
     return locked(async () => {
       const lock = await readCheckoutLockRaw(key);
       if (!lock) throw journalError('CONFLICT', 'Checkout ownership record is missing; the writer cannot be bound');
+      if (lock.state === 'released' && lock.activeChildId === childId) {
+        const releasedOwnerEpoch = lock.ownerEpoch;
+        const currentOwnerEpoch = lock.ownerEpoch;
+        const releasedAt = lock.reconciledAt ?? null;
+        const releasedStateDigest = lock.releasedStateDigest ?? lock.retainedStateDigest ?? null;
+        const when = releasedAt ? ` at ${releasedAt}` : '';
+        const message = `the checkout was released by this session's previous writer generation ${releasedOwnerEpoch}${when}; custody is not currently held (generation ${currentOwnerEpoch}) — Resume restores it`;
+        const error = journalError('checkout_writer_released', message);
+        Object.assign(error, {
+          releasedOwnerEpoch,
+          releasedAt,
+          releasedStateDigest,
+          reconciledByChildId: lock.reconciledByChildId ?? null,
+          currentOwnerEpoch,
+          currentState: lock.state,
+          scopeDigest: lock.scopeDigest ?? null,
+          retainedStateDigest: lock.retainedStateDigest ?? lock.releasedStateDigest ?? null,
+          worktreePath: lock.worktreePath,
+          parentTaskId: lock.parentTaskId,
+          creatorChildId: lock.creatorChildId,
+          activeChildId: lock.activeChildId,
+          checkoutKey: key,
+          delivery: 'not-dispatched',
+        });
+        throw error;
+      }
       if (lock.state !== 'active' || lock.activeChildId !== childId) {
         throw journalError('CONFLICT', 'Checkout writer binding belongs to a different or inactive generation');
       }
@@ -1198,6 +1224,32 @@ export function createChildTransferLedger({ rootDir } = {}) {
     return locked(async () => {
       const lock = await readCheckoutLockRaw(key);
       if (!lock) throw journalError('CONFLICT', 'Checkout ownership record is missing; the writer scope cannot be bound');
+      if (lock.state === 'released' && lock.activeChildId === childId) {
+        const releasedOwnerEpoch = lock.ownerEpoch;
+        const currentOwnerEpoch = lock.ownerEpoch;
+        const releasedAt = lock.reconciledAt ?? null;
+        const releasedStateDigest = lock.releasedStateDigest ?? lock.retainedStateDigest ?? null;
+        const when = releasedAt ? ` at ${releasedAt}` : '';
+        const message = `the checkout was released by this session's previous writer generation ${releasedOwnerEpoch}${when}; custody is not currently held (generation ${currentOwnerEpoch}) — Resume restores it`;
+        const error = journalError('checkout_writer_released', message);
+        Object.assign(error, {
+          releasedOwnerEpoch,
+          releasedAt,
+          releasedStateDigest,
+          reconciledByChildId: lock.reconciledByChildId ?? null,
+          currentOwnerEpoch,
+          currentState: lock.state,
+          scopeDigest: lock.scopeDigest ?? null,
+          retainedStateDigest: lock.retainedStateDigest ?? lock.releasedStateDigest ?? null,
+          worktreePath: lock.worktreePath,
+          parentTaskId: lock.parentTaskId,
+          creatorChildId: lock.creatorChildId,
+          activeChildId: lock.activeChildId,
+          checkoutKey: key,
+          delivery: 'not-dispatched',
+        });
+        throw error;
+      }
       if (lock.state !== 'active' || lock.activeChildId !== childId)
         throw journalError('CONFLICT', 'Checkout writer scope belongs to a different or inactive generation');
       if (generation.childId !== childId || generation.creatorChildId !== creatorChildId ||

@@ -67,6 +67,24 @@ test("native ACP send exposes explicit previous-scope replacement", () => {
   assert.equal(send.inputSchema.properties.replace_write_scope.required.join(","), "prefixes");
   assert.equal(send.inputSchema.properties.replace_write_scope.additionalProperties, false);
   assert.match(send.description, /replace_write_scope .*exact old scope/);
+  const replaceDesc = send.inputSchema.properties.replace_write_scope.description;
+  assert.match(replaceDesc, /changed task on an idle live eligible writer/i);
+  assert.match(replaceDesc, /disjoint scope in write_scope with a fresh intent_id where supported before requesting Main/i);
+  assert.match(replaceDesc, /Not for queued sends, scoped workspaces, resume or reopen/i);
+  assert.match(replaceDesc, /never bypass access or self-approve/i);
+});
+
+test("native ACP send describes peer Critic edit scope and safe reassignment without stale report-only limits", () => {
+  const { definitions } = splitToolDefinitions();
+  const send = definitions.find(tool => tool.name === "acp_send_child_task");
+  assert.doesNotMatch(send.description, /Critic writes only its own report/i);
+  assert.doesNotMatch(send.description, /Critic is report-only/i);
+  assert.match(send.description, /Critic has the same edit options as peers within the current grant and assigned paths/);
+  assert.match(send.description, /report-only assignment is not a permanent role limit/);
+  assert.match(send.description, /runtime permissions, independent review and judge lineage rules, and explicit task-specific restrictions still apply/);
+  assert.match(send.description, /For a changed task, check idle writer eligibility and use replace_write_scope \(exact old scope\) with disjoint write_scope and fresh intent_id where supported before requesting Main/);
+  assert.match(send.description, /never bypass access or self-approve/);
+  assert.match(send.description, /Read-only sessions cannot become writers/);
 });
 
 test("native ACP tools bind the unique claimed loader after it moves to app-initial", () => {

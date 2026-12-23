@@ -42,6 +42,12 @@ planning turns established requirements/design into executable work. A Critic
 challenges consequential assumptions before execution; a Code reviewer inspects
 the resulting change. Neither is a substitute for the other.
 
+A Critic can edit assigned files under the same grant and scope rules as
+other roles. A report-only assignment limits that task. If the owner asks
+the same Critic to implement findings, check
+[writer reassignment](dispatch-and-acceptance.md) before proposing Main as
+a substitute. The Critic cannot independently judge its own edits.
+
 This table is a capability guide, not a council schedule. Project/task instructions
 may expressly choose a comparison and its sequence, budgets and coverage; selecting
 a role alone activates none of that machinery. Preserve explicit safety/domain

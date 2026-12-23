@@ -16,6 +16,7 @@ export function claudeLimitedUntil({ modelDiscovery, availableModelCatalog, mode
 
 const refusals = new WeakSet();
 const beforeTransportRefusals = new WeakSet();
+const beforePromptWriteRefusals = new WeakSet();
 const drainedResumeRefusals = new WeakSet();
 const confinedAttemptDrained = new WeakSet();
 const codexResumeScopes = new WeakMap();
@@ -76,6 +77,16 @@ export function beforeTransportRefusal(error) {
   return error;
 }
 export const isBeforeTransportRefusal = error => beforeTransportRefusals.has(error);
+
+// An adapter may brand only a failure observed strictly before writing a
+// session/prompt frame. A serialized error, provider response, or post-write
+// error cannot manufacture this proof.
+export function beforePromptWriteRefusal(error) {
+  if (!(error instanceof Error)) throw new TypeError('a local error is required');
+  beforePromptWriteRefusals.add(error);
+  return error;
+}
+export const isBeforePromptWriteRefusal = error => beforePromptWriteRefusals.has(error);
 
 // The adapter calls this after closing the failed resume transport and
 // confirming its runtime cleanup. A timeout or a later setup failure is

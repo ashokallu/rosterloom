@@ -10,6 +10,7 @@ import { createInMemoryTransportPair } from "../../scripts/acp/in-memory-transpo
 import { ScriptedAgent } from "../../scripts/acp/lab/scripted-agent.mjs";
 import { rpcError } from "../../scripts/acp/protocol-v1.mjs";
 import { claudeProjectToolPermission, createClaudeReadOnlyAdapter } from "./host-claude-adapter.mjs";
+import { isBeforePromptWriteRefusal } from "./host-catalog-lease.mjs";
 import { openAgentOutputFolder, withAgentOutputFolder } from "./host-output-folder.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
 
@@ -1725,4 +1726,348 @@ test("Claude retries only the unrestricted built-in catalog and expires a repeat
     Date.now = () => Date.parse(observedAt) + 5 * 60_000;
     assert.equal((await adapter.readinessCheck()).status, "model-discovery-required");
   } finally { Date.now = originalNow; }
+});
+
+test("Claude resumed Opus current-branch trusted-host session allows High follow-up without optional USD cost", async (t) => {
+  const projectRoot = realpathSync(mkdtempSync(path.join(tmpdir(), "claude-resumed-missing-cost-")));
+  t.after(() => rmSync(projectRoot, { recursive: true, force: true }));
+  const proof = { eligible: true, adapterVersion: "0.100.0", cliVersion: "2.1.278",
+    runtimeIdentityVerified: true, confinementVerified: true, runtimeRevision: revision };
+  const multiEffort = [{ id: "opus[1m]", label: "Opus 5",
+    effortOptions: [{ id: "medium", label: "Medium" }, { id: "high", label: "High" }] }];
+  const catalogRev = createHash("sha256").update(JSON.stringify(multiEffort)).digest("hex");
+  const checkoutProof = { checkoutPath: projectRoot, headCommit: "c".repeat(40) };
+  const hostAccess = Object.freeze({ readHost: true, writeHost: true, runHostCommands: true, useHostNetwork: true });
+  const current = { mode: "default", model: "opus[1m]", effort: "medium" };
+  const hostOptions = () => [
+    { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: current.mode,
+      options: [{ value: "default", name: "Default" }, { value: "acceptEdits", name: "Accept edits" },
+        { value: "bypassPermissions", name: "Bypass permissions" }] },
+    { id: "model", name: "Model", category: "model", type: "select", currentValue: current.model,
+      options: [{ value: "opus[1m]", name: "Opus 5" }] },
+    { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: current.effort,
+      options: [{ value: "medium", name: "Medium" }, { value: "high", name: "High" }] },
+  ];
+  let prompts = 0;
+  const adapter = await createClaudeReadOnlyAdapter({
+    featureDir: scriptsDir,
+    ownerHome: projectRoot,
+    shutdownRuntime: async () => ({ confirmedEmpty: true, pendingStartupCount: 0, activeLeaseCount: 0 }),
+    runtimeRole: { roleId: "claude-readonly-contributor", admittedBy: "fixture", evidence: "fixture" },
+    verifyRuntime: async () => proof,
+    resolveReadOnlyTarget: async () => projectRoot,
+    probeModelOptions: async () => ({ modelOptions: multiEffort, runtimeRevision: revision,
+      modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() } }),
+    createConfinedTransport: async () => { throw new Error("unexpected confined launch"); },
+    createTrustedHostTransport: async () => {
+      const pair = createInMemoryTransportPair();
+      pair.client.reap = async () => ({ status: "CONFIRMED_EMPTY" });
+      new ScriptedAgent(pair.agent, { handlers: {
+        "session/resume"(frame, scripted) {
+          scripted.sendResult(frame.id, { configOptions: hostOptions() });
+        },
+        "session/set_config_option"(frame, scripted) {
+          current[frame.params.configId] = frame.params.value;
+          scripted.sendResult(frame.id, { configOptions: hostOptions() });
+        },
+        "session/prompt"(frame, scripted) {
+          prompts += 1;
+          scripted.sendNotification("session/update", { sessionId: "resumed-opus-session",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `reply-${prompts}` } } });
+          // Turn 1 emits token usage without optional USD cost; turn 2 omits usage_update entirely.
+          if (prompts === 1) {
+            scripted.sendNotification("session/update", { sessionId: "resumed-opus-session",
+              update: { sessionUpdate: "usage_update", used: 42, size: 1000 } });
+          }
+          scripted.sendResult(frame.id, { stopReason: "end_turn" });
+        },
+        "session/close"(frame, scripted) { scripted.sendResult(frame.id, {}); },
+      } });
+      return { ok: true, transport: pair.client, hostAccess };
+    },
+  });
+  try {
+    assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+    const resumed = await adapter.resumeSession({
+      childId: "resumed-opus-child",
+      parentTaskId: "resumed-opus-parent",
+      sessionId: "resumed-opus-session",
+      targetMode: "current-branch",
+      target: projectRoot,
+      projectRoot,
+      checkoutWriterProof: checkoutProof,
+      verifyCurrentCheckout: async () => checkoutProof,
+      trustedHost: { selection: { routeId: "claude-trusted-host" } },
+      selection: { modelId: "opus[1m]", effortId: "medium", runtimeRevision: revision, catalogRevision: catalogRev },
+    });
+    const elevated = await adapter.setSessionEffort({
+      childId: "resumed-opus-child",
+      sessionId: resumed.sessionId,
+      jobId: resumed.jobId,
+      effortId: "high",
+      authorize: () => true,
+    });
+    assert.equal(elevated.outcome, "confirmed");
+    assert.equal(elevated.observedEffortId, "high");
+
+    const first = await adapter.sendMessage({
+      childId: "resumed-opus-child",
+      sessionId: resumed.sessionId,
+      jobId: resumed.jobId,
+      text: "first resumed high turn",
+      verifyCurrentCheckout: async () => checkoutProof,
+    });
+    assert.equal(first.turnComplete, true);
+    assert.equal(first.usageUsd, undefined);
+
+    const followUp = await adapter.sendMessage({
+      childId: "resumed-opus-child",
+      sessionId: resumed.sessionId,
+      jobId: first.nextJobId,
+      text: "second resumed high follow-up",
+      verifyCurrentCheckout: async () => checkoutProof,
+    });
+    assert.equal(followUp.turnComplete, true);
+    assert.equal(followUp.messages[0]?.text, "reply-2");
+    assert.equal(prompts, 2);
+  } finally {
+    assert.equal((await adapter.shutdown()).confirmedEmpty, true);
+  }
+});
+
+test("Claude preserves the >100 USD post-request stop guard and classifies it as a pre-write refusal", async () => {
+  for (const [amount, shouldBlock] of [[100, false], [100.01, true]]) {
+    const proof = { eligible: true, adapterVersion: "0.100.0", cliVersion: "2.1.278",
+      runtimeIdentityVerified: true, confinementVerified: true, runtimeRevision: revision };
+    const current = { mode: "default", model: "opus[1m]", effort: "high" };
+    let prompts = 0;
+    let turn2Writes = 0;
+    const adapter = await createClaudeReadOnlyAdapter({
+      featureDir: scriptsDir,
+      shutdownRuntime: async () => ({ confirmedEmpty: true, pendingStartupCount: 0, activeLeaseCount: 0 }),
+      runtimeRole: { roleId: "claude-readonly-contributor", admittedBy: "fixture", evidence: "fixture" },
+      verifyRuntime: async () => proof,
+      resolveReadOnlyTarget: async () => "/workspace",
+      probeModelOptions: async () => ({ modelOptions: offered, runtimeRevision: revision,
+        modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() } }),
+      createConfinedTransport: async () => {
+        const pair = createInMemoryTransportPair();
+        pair.client.reap = async () => ({ status: "CONFIRMED_EMPTY" });
+        new ScriptedAgent(pair.agent, { handlers: {
+          "session/new"(frame, scripted) {
+            scripted.sendResult(frame.id, { sessionId: `cost-${amount}`, configOptions: options(current) });
+          },
+          "session/set_config_option"(frame, scripted) {
+            current[frame.params.configId] = frame.params.value;
+            scripted.sendResult(frame.id, { configOptions: options(current) });
+          },
+          "session/prompt"(frame, scripted) {
+            prompts += 1;
+            scripted.sendNotification("session/update", { sessionId: `cost-${amount}`,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `ok-${prompts}` } } });
+            scripted.sendNotification("session/update", { sessionId: `cost-${amount}`,
+              update: { sessionUpdate: "usage_update", used: 10, size: 100,
+                cost: { currency: "USD", amount } } });
+            scripted.sendResult(frame.id, { stopReason: "end_turn" });
+          },
+          "session/close"(frame, scripted) { scripted.sendResult(frame.id, {}); },
+        } });
+        return { confined: true, transport: pair.client };
+      },
+    });
+    try {
+      await adapter.discoverModelOptions();
+      const session = await adapter.createSession({ childId: `cost-child-${amount}`, parentTaskId: "cost-parent",
+        targetMode: "read-only", target: "/workspace",
+        selection: { modelId: "opus[1m]", effortId: "high", runtimeRevision: revision,
+          catalogRevision: createHash("sha256").update(JSON.stringify(offered)).digest("hex") } });
+      const first = await adapter.sendMessage({ childId: `cost-child-${amount}`, sessionId: session.sessionId,
+        jobId: session.jobId, text: "first" });
+      assert.equal(first.turnComplete, true);
+      assert.equal(first.usageUsd, amount);
+
+      if (!shouldBlock) {
+        const second = await adapter.sendMessage({ childId: `cost-child-${amount}`, sessionId: session.sessionId,
+          jobId: first.nextJobId, text: "second at boundary" });
+        assert.equal(second.turnComplete, true);
+        assert.equal(prompts, 2);
+      } else {
+        await assert.rejects(
+          adapter.sendMessage({
+            childId: `cost-child-${amount}`,
+            sessionId: session.sessionId,
+            jobId: first.nextJobId,
+            text: "blocked over threshold",
+            onLocalWrite: () => { turn2Writes += 1; },
+          }),
+          (error) => error?.code === "CLAUDE_COST_THRESHOLD_EXCEEDED" &&
+            error.failure?.refusal === "claude-cost-limit" &&
+            isBeforePromptWriteRefusal(error) === true &&
+            error.sessionClosed === true &&
+            error.cleanupComplete === true,
+        );
+        assert.equal(prompts, 1);
+        assert.equal(turn2Writes, 0);
+      }
+    } finally {
+      assert.equal((await adapter.shutdown()).confirmedEmpty, true);
+    }
+  }
+});
+
+test("Claude classifies pre-prompt runtime/checkout proof failures as pre-write and never brands post-write failures", async (t) => {
+  const projectRoot = realpathSync(mkdtempSync(path.join(tmpdir(), "claude-prewrite-proofs-")));
+  t.after(() => rmSync(projectRoot, { recursive: true, force: true }));
+  const baseProof = { eligible: true, adapterVersion: "0.100.0", cliVersion: "2.1.278",
+    runtimeIdentityVerified: true, confinementVerified: true, runtimeRevision: revision };
+  const checkoutProof = { checkoutPath: projectRoot, headCommit: "d".repeat(40) };
+  const hostAccess = Object.freeze({ readHost: true, writeHost: true, runHostCommands: true, useHostNetwork: true });
+  const hostOptions = (current) => [
+    { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: current.mode,
+      options: [{ value: "default", name: "Default" }, { value: "bypassPermissions", name: "Bypass" }] },
+    { id: "model", name: "Model", category: "model", type: "select", currentValue: current.model,
+      options: [{ value: "opus[1m]", name: "Opus 5" }, { value: "sonnet", name: "Sonnet" }] },
+    { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: current.effort,
+      options: [{ value: "high", name: "High" }] },
+  ];
+
+  const cases = [
+    { name: "runtime-proof-throw", expectedCode: "CLAUDE_RUNTIME_PROOF_FAILED", expectedRefusal: "claude-runtime-proof-failed",
+      setup: (ctx) => { ctx.verifyRuntime = async () => { throw new Error("probe boom"); }; } },
+    { name: "runtime-unproven", expectedCode: "CLAUDE_RUNTIME_UNPROVEN", expectedRefusal: "claude-runtime-unproven",
+      setup: (ctx) => { ctx.verifyRuntime = async () => ({ ...baseProof, eligible: false, reason: "runtime unavailable" }); } },
+    { name: "runtime-changed", expectedCode: "CLAUDE_RUNTIME_CHANGED", expectedRefusal: "claude-runtime-changed",
+      setup: (ctx) => { ctx.verifyRuntime = async () => ({ ...baseProof, runtimeRevision: "b".repeat(64) }); } },
+    { name: "checkout-changed", expectedCode: "CURRENT_CHECKOUT_PROMPT_AUTHORIZATION_CHANGED", expectedRefusal: "current-checkout-changed",
+      setup: (ctx) => { ctx.verifyCurrentCheckout = async () => ({ ...checkoutProof, headCommit: "e".repeat(40) }); } },
+    { name: "checkout-proof-throw", expectedCode: "CURRENT_CHECKOUT_PROOF_FAILED", expectedRefusal: "current-checkout-proof-failed",
+      setup: (ctx) => { ctx.verifyCurrentCheckout = async () => { throw new Error("git head probe failed"); }; } },
+  ];
+
+  for (const scenario of cases) {
+    const ctx = {
+      verifyRuntime: async () => baseProof,
+      verifyCurrentCheckout: async () => checkoutProof,
+    };
+    const current = { mode: "default", model: "opus[1m]", effort: "high" };
+    let prompts = 0;
+    const adapter = await createClaudeReadOnlyAdapter({
+      featureDir: scriptsDir,
+      ownerHome: projectRoot,
+      shutdownRuntime: async () => ({ confirmedEmpty: true, pendingStartupCount: 0, activeLeaseCount: 0 }),
+      runtimeRole: { roleId: "claude-readonly-contributor", admittedBy: "fixture", evidence: "fixture" },
+      verifyRuntime: async () => ctx.verifyRuntime(),
+      resolveReadOnlyTarget: async () => projectRoot,
+      probeModelOptions: async () => ({ modelOptions: offered, runtimeRevision: revision,
+        modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() } }),
+      createConfinedTransport: async () => { throw new Error("unexpected confined launch"); },
+      createTrustedHostTransport: async () => {
+        const pair = createInMemoryTransportPair();
+        pair.client.reap = async () => ({ status: "CONFIRMED_EMPTY" });
+        new ScriptedAgent(pair.agent, { handlers: {
+          "session/new"(frame, scripted) {
+            scripted.sendResult(frame.id, { sessionId: `pre-${scenario.name}`, configOptions: hostOptions(current) });
+          },
+          "session/set_config_option"(frame, scripted) {
+            current[frame.params.configId] = frame.params.value;
+            scripted.sendResult(frame.id, { configOptions: hostOptions(current) });
+          },
+          "session/prompt"(frame, scripted) {
+            prompts += 1;
+            scripted.sendResult(frame.id, { stopReason: "end_turn" });
+          },
+          "session/close"(frame, scripted) { scripted.sendResult(frame.id, {}); },
+        } });
+        return { ok: true, transport: pair.client, hostAccess };
+      },
+    });
+    try {
+      await adapter.discoverModelOptions();
+      const session = await adapter.createSession({
+        childId: `pre-${scenario.name}`,
+        parentTaskId: "pre-parent",
+        targetMode: "current-branch",
+        target: projectRoot,
+        projectRoot,
+        checkoutWriterProof: checkoutProof,
+        verifyCurrentCheckout: async () => ctx.verifyCurrentCheckout(),
+        trustedHost: { selection: { routeId: "claude-trusted-host" } },
+        selection: { modelId: "opus[1m]", effortId: "high", runtimeRevision: revision,
+          catalogRevision: createHash("sha256").update(JSON.stringify(offered)).digest("hex") },
+      });
+      scenario.setup(ctx);
+      await assert.rejects(
+        adapter.sendMessage({
+          childId: `pre-${scenario.name}`,
+          sessionId: session.sessionId,
+          jobId: session.jobId,
+          text: "must fail before write",
+          verifyCurrentCheckout: async () => ctx.verifyCurrentCheckout(),
+          verifyRuntimeUpdate: async () => false,
+        }),
+        (error) => error?.code === scenario.expectedCode &&
+          error.failure?.refusal === scenario.expectedRefusal &&
+          isBeforePromptWriteRefusal(error) === true &&
+          error.sessionClosed === true &&
+          error.cleanupComplete === true,
+        scenario.name,
+      );
+      assert.equal(prompts, 0, scenario.name);
+    } finally {
+      assert.equal((await adapter.shutdown()).confirmedEmpty, true);
+    }
+  }
+
+  // Post-write failure: model changes during session/prompt after write must NOT carry pre-write brand.
+  const current = { mode: "default", model: "opus[1m]", effort: "high" };
+  let postPrompts = 0;
+  const postAdapter = await createClaudeReadOnlyAdapter({
+    featureDir: scriptsDir,
+    shutdownRuntime: async () => ({ confirmedEmpty: true, pendingStartupCount: 0, activeLeaseCount: 0 }),
+    runtimeRole: { roleId: "claude-readonly-contributor", admittedBy: "fixture", evidence: "fixture" },
+    verifyRuntime: async () => baseProof,
+    resolveReadOnlyTarget: async () => projectRoot,
+    probeModelOptions: async () => ({ modelOptions: offered, runtimeRevision: revision,
+      modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() } }),
+    createConfinedTransport: async () => {
+      const pair = createInMemoryTransportPair();
+      pair.client.reap = async () => ({ status: "CONFIRMED_EMPTY" });
+      new ScriptedAgent(pair.agent, { handlers: {
+        "session/new"(frame, scripted) {
+          scripted.sendResult(frame.id, { sessionId: "post-write-drift", configOptions: hostOptions(current) });
+        },
+        "session/set_config_option"(frame, scripted) {
+          current[frame.params.configId] = frame.params.value;
+          scripted.sendResult(frame.id, { configOptions: hostOptions(current) });
+        },
+        "session/prompt"(frame, scripted) {
+          postPrompts += 1;
+          current.model = "sonnet";
+          scripted.sendNotification("session/update", { sessionId: "post-write-drift",
+            update: { sessionUpdate: "config_option_update", configOptions: hostOptions(current) } });
+          scripted.sendResult(frame.id, { stopReason: "end_turn" });
+        },
+        "session/close"(frame, scripted) { scripted.sendResult(frame.id, {}); },
+      } });
+      return { confined: true, transport: pair.client };
+    },
+  });
+  try {
+    await postAdapter.discoverModelOptions();
+    const session = await postAdapter.createSession({ childId: "post-write-child", parentTaskId: "post-parent",
+      targetMode: "read-only", target: projectRoot,
+      selection: { modelId: "opus[1m]", effortId: "high", runtimeRevision: revision,
+        catalogRevision: createHash("sha256").update(JSON.stringify(offered)).digest("hex") } });
+    await assert.rejects(
+      postAdapter.sendMessage({ childId: "post-write-child", sessionId: session.sessionId,
+        jobId: session.jobId, text: "drifts after prompt write" }),
+      (error) => error?.code === "CLAUDE_MODEL_SELECTION_CHANGED" &&
+        isBeforePromptWriteRefusal(error) === false &&
+        error.sessionClosed === true &&
+        error.cleanupComplete === true,
+    );
+    assert.equal(postPrompts, 1);
+  } finally {
+    assert.equal((await postAdapter.shutdown()).confirmedEmpty, true);
+  }
 });
