@@ -2804,6 +2804,7 @@ function acpTurnPickerFactory() {
     if (typeof state.cancelCouncilLoad === "function") state.cancelCouncilLoad();
     state.selected.clear();
     state.configs.clear();
+    dropAutopilotDraft(state.autopilot);
     // Reset still invalidates a prepared Send, even though diagnostics are no
     // longer a mutable council choice.
     state.councilResetEpoch += 1;
@@ -3835,7 +3836,7 @@ function acpTurnPickerFactory() {
     if (!state) {
       state = { selected: new Set(), configs: new Map(), councilResetEpoch: 0,
         trustedHostChoices: new Map(), toolNetworkDisabled: new Map(), deepSeekTeamworkChoices: new Set(), trustedHostEpoch: 0, assignedFolders: new Map(), outputFolders: new Map(),
-        nodes: new Set(), composerNodes: new Set(), openByNode: new WeakMap(), workspaceDetails: new Map(), note: "", noteTone: "neutral", grant: null, grantedAccessSignature: null, autoApproval: { enabled: false, epoch: 0, pending: false, loadPromise: null }, autopilot: { enabled: false, allowAll: false, includeUnstarted: false, choices: [], availableChoices: null, availableRevision: null, allowAllLapsed: false, changeInFlight: false, refreshAfter: false, revision: null, pending: false, loaded: false, error: null, feedback: null, feedbackTone: null, pendingAction: null }, refreshing: false, loadingCouncil: false, projectRoot: null, projectCouncilSignature: null, loadingModels: new Set(), autoModelRefreshAttempted: new Set(), openCodeProviderChecks: new Map(), loadingAuth: new Set(), loadingAuthSettings: new Set(), expandedAgents: new Set(), roleRosterOpen: false, autopilotChoicesOpen: false, currentAccessDetailsOpen: false, agentRosterOpen: true, activeLedgerSection: null, inFlight: 0, pendingDetach: 0, armedAt: 0, lastObservedPriorGrant: null };
+        nodes: new Set(), composerNodes: new Set(), openByNode: new WeakMap(), workspaceDetails: new Map(), note: "", noteTone: "neutral", grant: null, grantedAccessSignature: null, autoApproval: { enabled: false, epoch: 0, pending: false, loadPromise: null }, autopilot: { enabled: false, allowAll: false, includeUnstarted: false, choices: [], availableChoices: null, availableRevision: null, allowAllLapsed: false, changeInFlight: false, refreshAfter: false, revision: null, pending: false, loaded: false, error: null, feedback: null, feedbackTone: null, pendingAction: null, draftArm: null, draftActivation: null, draftNotice: false }, refreshing: false, loadingCouncil: false, projectRoot: null, projectCouncilSignature: null, loadingModels: new Set(), autoModelRefreshAttempted: new Set(), openCodeProviderChecks: new Map(), loadingAuth: new Set(), loadingAuthSettings: new Set(), expandedAgents: new Set(), roleRosterOpen: false, autopilotChoicesOpen: false, currentAccessDetailsOpen: false, agentRosterOpen: true, activeLedgerSection: null, inFlight: 0, pendingDetach: 0, armedAt: 0, lastObservedPriorGrant: null };
       if (typeof key === "string" && !state.lastObservedPriorGrant) {
         try {
           var priorStorage = draftStorage();
@@ -4020,9 +4021,12 @@ function acpTurnPickerFactory() {
         // The revision this very list was read at. A list whose revision is not the current one
         // (a change result moved the revision before its refresh landed) is never submitted.
         control.availableRevision = value.revision;
+        // Already fully on: a leftover pending request must not reach a later Send unseen.
+        if (control.enabled && control.includeUnstarted && control.allowAll && (control.availableChoices || []).length)
+          control.draftArm = null;
         if (!preserveError) control.error = null;
         var finishedAction = control.pendingAction; control.pendingAction = null;
-        if (finishedAction) shouldAnnounce = true;
+        if (finishedAction) { shouldAnnounce = true; control.draftNotice = false; }
         if (control.error) {
           shouldAnnounce = true;
           if (finishedAction === "refresh-stale") {
@@ -4053,6 +4057,9 @@ function acpTurnPickerFactory() {
               ? "Cannot enable full autopilot yet: include unstarted agents below to load the full grant, or select live agents individually."
               : "Full grant list is unavailable from this host. Enable Autopilot below to review or select agents.";
             control.feedbackTone = "warning";
+          } else if (!refreshedList.length && autopilotDraftChoices(state).count) {
+            control.feedback = "No grant exists for this chat yet. Click Enable full autopilot again to turn it on after your next successful Send.";
+            control.feedbackTone = "info";
           } else if (!refreshedList.length) {
             control.feedback = finishedAction === "check-grant"
               ? "No eligible grant found for this chat yet. Send with agents selected in Desktop first."
@@ -4072,7 +4079,7 @@ function acpTurnPickerFactory() {
               : "Autopilot status refreshed. Review the agents below and click Enable full autopilot again.";
             control.feedbackTone = "info";
           }
-        } else {
+        } else if (!control.draftNotice) {
           control.feedback = null; control.feedbackTone = null;
         }
       }).catch(function (error) {
@@ -4096,6 +4103,7 @@ function acpTurnPickerFactory() {
         if ((control.epoch || 0) !== epoch) return;
         control.pending = false; control.loaded = true; control.changeInFlight = false;
         if (control.refreshAfter) { control.refreshAfter = false; loadTaskAutopilot(key, state); }
+        else if (control.draftActivation) { shouldAnnounce = false; finishAutopilotDraft(key, state); return; }
         render(key);
         if (shouldAnnounce) announceAutopilotMessage(key, state, control.feedback || control.error);
         signal();
@@ -4127,11 +4135,176 @@ function acpTurnPickerFactory() {
   }
   function showAutopilotFeedback(key, state, message, tone) {
     var control = state.autopilot;
-    control.feedback = message || null;
+    control.feedback = message || null; control.draftNotice = false;
     control.feedbackTone = message ? (tone || "info") : null;
     render(key);
     announceAutopilotMessage(key, state, control.feedback);
     signal();
+  }
+  // The agents Send would submit right now. Read at each use, so a pending request follows draft edits.
+  function autopilotDraftChoices(state) {
+    var keys = turnChoiceKeys(state, catalog(state).agentStates), trusted = 0;
+    state.selected.forEach(function (kind) {
+      var config = state.configs.get(kind);
+      if (config) [config].concat(config.alternatives || []).forEach(function (choice) {
+        if (keys.has(choiceStateKey(kind, choice)) && choiceAccessMode(state, kind, choice) === "trusted-full-host") trusted += 1;
+      });
+    });
+    return { count: keys.size, trusted: trusted };
+  }
+  function autopilotGrantKeys(rows) {
+    return rows.map(function (row) {
+      return JSON.stringify([row.kind, row.modelId, row.effortId, row.targetMode || "read-only",
+        row.accessMode === "trusted-full-host", row.toolNetworkDisabled === true, row.deepSeekTeamwork === true]);
+    }).sort();
+  }
+  // Why a request ended stays visible across routine status reads until the owner acts.
+  function endAutopilotDraft(control, message) {
+    control.draftArm = null; control.draftActivation = null;
+    control.feedback = message; control.feedbackTone = "warning"; control.draftNotice = true;
+  }
+  function dropAutopilotDraft(control) {
+    if (!control.draftArm && !control.draftActivation) return;
+    control.draftArm = null; control.draftActivation = null;
+    control.feedback = null; control.feedbackTone = null;
+  }
+  function autopilotDraftNote(armed, draft) {
+    var agents = draft.count + (draft.count === 1 ? " agent" : " agents");
+    if (!armed) return "Ready to turn on for " + agents + " in the current draft after your next successful Send.";
+    return draft.count
+      ? "Pending for " + agents + " in the current draft. Turns on after Send succeeds; nothing is enabled yet."
+      : "Pending, but the current draft has no ready agents. Select agents before Send.";
+  }
+  function requestAutopilotDraft(key, state, draft) {
+    var control = state.autopilot;
+    if (state.submitting) {
+      showAutopilotFeedback(key, state, "A Send is in progress. Wait for it to finish before enabling full autopilot.", "info");
+      return;
+    }
+    if (draft.count > 64) {
+      showAutopilotFeedback(key, state, "Cannot enable full autopilot for " + draft.count + " agents at once. Select up to 64 agents before Send.", "warning");
+      return;
+    }
+    // A fresh identity per request: a Send can activate only the request it was submitted with.
+    control.draftArm = {};
+    control.feedback = null; control.feedbackTone = null; control.draftNotice = false;
+    render(key);
+    // The status line carries the details, so the live region only confirms the change.
+    announceAutopilotMessage(key, state, "Full autopilot is pending for " + draft.count +
+      (draft.count === 1 ? " agent." : " agents."));
+    signal();
+  }
+  function changeAutopilotDraft(key, state, shown) {
+    var control = state.autopilot;
+    if (shown !== control.draftArm) {
+      showAutopilotFeedback(key, state,
+        "The pending full autopilot request changed since this button was shown. Review the current state before trying again.", "warning");
+      return;
+    }
+    control.draftArm = null;
+    showAutopilotFeedback(key, state, "Pending full autopilot canceled. Nothing was enabled.", "info");
+  }
+  function describeAutopilotDraftButton(button, armed, draft) {
+    button.setAttribute("data-acp-autopilot-action", armed ? "cancel-draft" : "arm-draft");
+    button.title = armed ? "Cancel the pending request. Nothing has been enabled."
+      : "Turn on full autopilot for " + draft.count + (draft.count === 1 ? " agent" : " agents") +
+        " in the current draft after the next successful Send";
+  }
+  // A chat without a task has no grant, revision or live session. Offer only the
+  // request that its first Send can carry into the confirmed new chat.
+  function autopilotNewChatPanel(state, key, host) {
+    var armed = state.autopilot.draftArm;
+    if (!acpIsEnabled(key) || typeof host.setAutopilotMode !== "function") return null;
+    var draft = autopilotDraftChoices(state);
+    if (!armed && !draft.count) return null;
+    var box = el("fieldset"); box.setAttribute("data-acp-autopilot", "");
+    box.setAttribute("data-acp-autopilot-new-chat", "");
+    var legend = el("legend", "ACP Autopilot");
+    legend.appendChild(createHelpButton("ACP Autopilot",
+      "Lets the orchestrator coordinate the agents approved by your first Send, using the workspace and access you chose for them. It starts no agents and widens no permissions.",
+      "autopilot-help"));
+    var preset = el("div"); preset.setAttribute("data-acp-autopilot-preset", "");
+    var button = el("button", armed ? "Cancel pending full autopilot" : "Enable full autopilot"); button.type = "button";
+    button.setAttribute("data-acp-focus", "autopilot-full"); button.setAttribute("data-acp-autopilot-full", "");
+    describeAutopilotDraftButton(button, armed, draft);
+    button.addEventListener("click", function () {
+      if (armed || state.autopilot.draftArm) { changeAutopilotDraft(key, state, armed); return; }
+      var current = autopilotDraftChoices(state);
+      if (!acpIsEnabled(key) || !current.count) { render(key); return; }
+      requestAutopilotDraft(key, state, current);
+    });
+    var preview = el("div"), note = el("span", autopilotDraftNote(armed, draft)), serial = ++autopilotNoteSerial;
+    note.id = pickerDisclosureId("codex-acp-autopilot-note", serial);
+    preview.appendChild(note);
+    if (draft.trusted) {
+      var warning = el("strong", " · " + draft.trusted + " trusted full host");
+      warning.setAttribute("data-acp-severity", "warning"); preview.appendChild(warning);
+    }
+    var control = state.autopilot, feedback = autopilotFeedbackRegionFor(state);
+    feedback.id = pickerDisclosureId("codex-acp-autopilot-feedback", serial);
+    feedback.textContent = control.feedback || "";
+    if (control.feedback && control.feedbackTone && control.feedbackTone !== "info") feedback.setAttribute("data-acp-severity", control.feedbackTone);
+    else feedback.removeAttribute("data-acp-severity");
+    button.setAttribute("aria-describedby", control.feedback ? note.id + " " + feedback.id : note.id);
+    preview.appendChild(feedback);
+    preset.append(button, preview); box.append(legend, preset);
+    return box;
+  }
+  // The new chat takes over a request only when Desktop confirmed that this Send created it.
+  function transferAutopilotDraft(state, target, request, confirmed) {
+    if (!request || state === target || state.autopilot.draftArm !== request) return;
+    state.autopilot.draftArm = null;
+    if (target.autopilot.draftArm) return;
+    if (confirmed) { target.autopilot.draftArm = request; return; }
+    endAutopilotDraft(target.autopilot, "Full autopilot was not enabled: Desktop could not confirm that this chat was created by that Send.");
+  }
+  // After a first Send returns, its request may outlive it only in a new chat that
+  // also received the submitted draft. It never waits for some other chat's Send.
+  function settleNewChatAutopilotDraft(state, target, request) {
+    if (!request) return;
+    [state, state.adoptedBy === target ? null : target].forEach(function (owner) {
+      if (!owner || owner.autopilot.draftArm !== request) return;
+      endAutopilotDraft(owner.autopilot, "Full autopilot was not enabled: that Send did not confirm an ACP grant.");
+    });
+  }
+  // A pending request holds no access. Only the choices of a committed Send may
+  // activate it, and only after a status read that started after that commit.
+  function activateAutopilotDraft(key, state, committedRows) {
+    var control = state.autopilot;
+    control.draftArm = null;
+    control.draftActivation = autopilotGrantKeys(committedRows);
+    control.epoch = (control.epoch || 0) + 1;
+    control.pending = false; control.changeInFlight = false; control.refreshAfter = false;
+    control.pendingAction = "activate-draft";
+    control.feedback = "Send succeeded. Checking the approved agents before enabling full autopilot…";
+    control.feedbackTone = "info";
+    loadTaskAutopilot(key, state);
+    if (!control.pending) { finishAutopilotDraft(key, state); return; }
+    render(key);
+    announceAutopilotMessage(key, state, control.feedback);
+    signal();
+  }
+  function finishAutopilotDraft(key, state) {
+    var control = state.autopilot, expected = control.draftActivation, host = bridge();
+    var available = control.availableChoices || [];
+    control.draftActivation = null; control.pendingAction = null;
+    if (!acpIsEnabled(key) || control.error || !autopilotListCurrent(control) || !host || typeof host.setAutopilotMode !== "function") {
+      showAutopilotFeedback(key, state,
+        "Full autopilot was not enabled: its status could not be confirmed after Send. Refresh Autopilot status, then review the grant.", "warning");
+      control.draftNotice = true;
+      return;
+    }
+    if (!available.length || available.length > 64 ||
+        JSON.stringify(autopilotGrantKeys(available)) !== JSON.stringify(expected)) {
+      showAutopilotFeedback(key, state,
+        "Full autopilot was not enabled: the current grant does not match the agents approved by that Send. Review the agents below.", "warning");
+      control.draftNotice = true;
+      return;
+    }
+    state.autopilotChoicesOpen = true;
+    setTaskAutopilot(key, state, true, false,
+      available.map(function (item) { return autopilotSelectors(available, item); }), true, "enable-full",
+      "Enabling full autopilot for " + available.length + (available.length === 1 ? " agent…" : " agents…"));
   }
   function autopilotFullUnavailable(key, control, available, host) {
     var canRead = Boolean(host && typeof host.readAutopilotMode === "function");
@@ -4258,6 +4431,8 @@ function acpTurnPickerFactory() {
       signal();
       return;
     }
+    // An explicit change replaces any request still waiting for Send.
+    control.draftArm = null; control.draftActivation = null; control.draftNotice = false;
     var epoch = control.epoch = (control.epoch || 0) + 1, expectedRevision = control.revision;
     // Only the host read below confirms a change; until then the controls show the confirmed state.
     control.changeInFlight = true; control.allowAllLapsed = false;
@@ -4306,7 +4481,9 @@ function acpTurnPickerFactory() {
   }
   function autopilotPanel(state, key) {
     var host = bridge(), control = state.autopilot;
-    if (typeof key !== "string" || !host || typeof host.readAutopilotMode !== "function") return null;
+    if (!host || typeof host.readAutopilotMode !== "function") return null;
+    if (key === NEW_CHAT_DRAFT_KEY) return autopilotNewChatPanel(state, key, host);
+    if (typeof key !== "string") return null;
     var box = el("fieldset"); box.setAttribute("data-acp-autopilot", "");
     var legend = el("legend", "ACP Autopilot");
     legend.appendChild(createHelpButton("ACP Autopilot",
@@ -4316,7 +4493,8 @@ function acpTurnPickerFactory() {
     var available = control.availableChoices || [];
     var full = control.enabled && control.includeUnstarted && control.allowAll && available.length > 0;
     var preset = el("div"); preset.setAttribute("data-acp-autopilot-preset", "");
-    var enableAll = el("button", full ? "Turn off full autopilot" : "Enable full autopilot");
+    var armed = full ? null : control.draftArm;
+    var enableAll = el("button", full ? "Turn off full autopilot" : armed ? "Cancel pending full autopilot" : "Enable full autopilot");
     enableAll.type = "button";
     enableAll.setAttribute("data-acp-focus", "autopilot-full");
     enableAll.setAttribute("data-acp-autopilot-full", "");
@@ -4329,9 +4507,12 @@ function acpTurnPickerFactory() {
     // not inherit the shared `not-allowed` disabled cursor.
     var listed = control.availableChoices;
     var count = available.length + (available.length === 1 ? " agent" : " agents");
-    var unavailable = full ? null : autopilotFullUnavailable(key, control, available, host);
+    var unavailable = full || armed ? null : autopilotFullUnavailable(key, control, available, host);
+    var draft = armed || unavailable && unavailable.kind === "no-grant" ? autopilotDraftChoices(state) : { count: 0, trusted: 0 };
     enableAll.disabled = false;
-    if (unavailable) {
+    if (armed || draft.count) {
+      describeAutopilotDraftButton(enableAll, armed, draft);
+    } else if (unavailable) {
       enableAll.setAttribute("data-acp-autopilot-action", unavailable.action);
       enableAll.setAttribute("data-acp-autopilot-unavailable", unavailable.kind);
       enableAll.title = unavailable.title;
@@ -4347,7 +4528,7 @@ function acpTurnPickerFactory() {
         ? "Turn off full autopilot and clear Autopilot selections"
         : "Enable full autopilot for all " + count + " from the latest grant";
     }
-    if (control.pending && (!full || control.pendingAction === "disable-full")) {
+    if (control.pending && !armed && (!full || control.pendingAction === "disable-full")) {
       enableAll.setAttribute("aria-busy", "true");
     } else {
       enableAll.removeAttribute("aria-busy");
@@ -4359,6 +4540,10 @@ function acpTurnPickerFactory() {
         setTaskAutopilot(key, state, false, false, [], false, "disable-full", "Turning off full autopilot…");
         return;
       }
+      if (armed || control.draftArm) {
+        changeAutopilotDraft(key, state, armed);
+        return;
+      }
       var currentAvailable = control.availableChoices || [];
       var staleSnapshot = revision !== control.revision || listed !== control.availableChoices;
       if (staleSnapshot && !control.pending && acpIsEnabled(key)) {
@@ -4368,6 +4553,11 @@ function acpTurnPickerFactory() {
         return;
       }
       var blocked = autopilotFullUnavailable(key, control, currentAvailable, currentHost);
+      var currentDraft = blocked && blocked.kind === "no-grant" ? autopilotDraftChoices(state) : null;
+      if (currentDraft && currentDraft.count) {
+        requestAutopilotDraft(key, state, currentDraft);
+        return;
+      }
       if (blocked) {
         var canReadNow = Boolean(currentHost && typeof currentHost.readAutopilotMode === "function");
         if (blocked.kind === "stale" && canReadNow) {
@@ -4400,9 +4590,12 @@ function acpTurnPickerFactory() {
       setTaskAutopilot(key, state, true, false, exact, true, "enable-full",
         "Enabling full autopilot for " + enablingCount + "…");
     });
-    var trustedCount = available.filter(function (item) { return item.accessMode === "trusted-full-host"; }).length;
+    var trustedCount = armed || draft.count ? draft.trusted
+      : available.filter(function (item) { return item.accessMode === "trusted-full-host"; }).length;
     var preview = el("div");
-    var noteText = !control.availableChoices
+    var noteText = control.draftActivation ? ""
+      : armed || draft.count ? autopilotDraftNote(armed, draft)
+      : !control.availableChoices
       ? (!control.loaded || control.pending ? "Waiting for the latest grant."
         : !autopilotListCurrent(control) ? "Autopilot status is out of date. Refresh to load the latest grant."
         : control.enabled && !control.includeUnstarted
@@ -4415,6 +4608,8 @@ function acpTurnPickerFactory() {
       : available.length > 64 ? "Select up to 64 agents individually."
       : full ? "All " + count + " selected. Uncheck any agent below."
       : "Select all " + count + " from the latest grant, including unstarted agents.";
+    // Feedback that already contains the status line replaces it.
+    if (control.feedback && control.feedback.toLowerCase().indexOf(noteText.toLowerCase()) >= 0) noteText = "";
     var note = el("span", noteText);
     var noteSerial = ++autopilotNoteSerial;
     note.id = pickerDisclosureId("codex-acp-autopilot-note", noteSerial);
@@ -4434,7 +4629,7 @@ function acpTurnPickerFactory() {
     }
     enableAll.setAttribute("aria-describedby", control.feedback ? note.id + " " + feedbackEl.id : note.id);
     preview.appendChild(feedbackEl);
-    if (!full && available.length) {
+    if (!full && !armed && available.length) {
       var roster = el("details");
       roster.appendChild(el("summary", "Review agents and access"));
       available.forEach(function (item) {
@@ -4604,7 +4799,7 @@ function acpTurnPickerFactory() {
     for (var entry of Array.from(taskDrafts.entries()).reverse()) {
       var state = entry[1];
       if (state.nodes.size || state.composerNodes.size || state.inFlight || state.pendingDetach || state.preSubmitFlight || state.preSendApprovalRead || state.rebind?.pending ||
-          state.autoApproval.pending || state.autoApproval.loadPromise || state.autoApproval.enablePromise || state.autopilot.pending ||
+          state.autoApproval.pending || state.autoApproval.loadPromise || state.autoApproval.enablePromise || state.autopilot.pending || state.autopilot.draftArm ||
           state.autoApproval.revocationUnconfirmed && state.autoApproval.touched ||
           state.pendingFirstSend && state.pendingFirstSend.inFlight > 0 || (state.grant && !state.grant.revoked)) continue;
       if (++inactiveKept > MAX_INACTIVE_TASK_DRAFTS) taskDrafts.delete(entry[0]);
@@ -8188,6 +8383,7 @@ function acpTurnPickerFactory() {
           control.allowAllLapsed = false; control.changeInFlight = false; control.refreshAfter = false;
           control.revision = null; control.pending = false; control.loaded = false; control.error = null;
           control.feedback = null; control.feedbackTone = null; control.pendingAction = null;
+          control.draftArm = null; control.draftActivation = null; control.draftNotice = false;
           state.initialDiscoveryPending = false;
           state.councilLoadInvalidated = true;
           if (state.preSubmitFlight && typeof state.preSubmitFlight.cancel === "function") state.preSubmitFlight.cancel();
@@ -11267,6 +11463,7 @@ function acpTurnPickerFactory() {
           if (acpAppWideIsEnabled()) return;
           state.draftAcpEnabled = false;
           state.armedAt = 0;
+          dropAutopilotDraft(state.autopilot);
           state.preSubmitFlight?.cancel?.();
           render(key);
         });
@@ -15464,6 +15661,7 @@ function acpTurnPickerFactory() {
       var submittedProjectRoot = state.projectRoot;
       var submissionGeneration = (state.submissionGeneration || 0) + 1;
       state.submissionGeneration = submissionGeneration;
+      var submittedAutopilotArm = state.autopilot.draftArm;
       state.submitting = true;
       state.preparingCouncil = hasCouncilSelection;
       state.inFlight += 1;
@@ -15995,7 +16193,7 @@ function acpTurnPickerFactory() {
         }
         throw error;
       }
-      var rendererSubmitMs = Math.max(0, Date.now() - submitStartedAt);
+      var rendererSubmitMs = Math.max(0, Date.now() - submitStartedAt), promptReturned = true;
       // The first new-chat Send remains ordered until its grant settles.
       // Other commits also use the host's per-thread intent ordering.
       if (submissionGeneration !== state.submissionGeneration) return result;
@@ -16031,6 +16229,7 @@ function acpTurnPickerFactory() {
         state.pendingFirstSendTarget = targetState;
         state.pendingFirstSendTask = state.autoApproval.threadId;
         var targetCouncilResetEpoch = targetState.councilResetEpoch;
+        transferAutopilotDraft(state, targetState, submittedAutopilotArm, confirmedNewTask);
         if (confirmedNewTask && !hasCouncilSelection && state.draftAcpEnabled === true &&
             !acpIsEnabled(result.threadId) && typeof list.host?.setAcpEnabled === "function") {
           try {
@@ -16323,6 +16522,12 @@ function acpTurnPickerFactory() {
         if (grantState !== state) restoreTaskCouncilSelection(grantState);
         persistTaskDrafts();
         refreshGrantStatus(result.threadId, true);
+        // Canceled or replaced requests no longer match, so this Send activates nothing for them.
+        if (submittedAutopilotArm && agentConfigs.length && grantState.autopilot.draftArm === submittedAutopilotArm)
+          activateAutopilotDraft(result.threadId, grantState, committedTuples.map(function (tuple) {
+            return Object.assign({}, tuple, { toolNetworkDisabled: tuple.toolNetwork === "disabled",
+              deepSeekTeamwork: tuple.teamwork === "enabled" });
+          }));
         var retention = [];
         if (submittedCouncilSelectionScope === "task") {
           retention = grant.taskCouncil && grant.taskCouncil.saved === true
@@ -16419,6 +16624,8 @@ function acpTurnPickerFactory() {
           catch (_) { /* Host intent also expires. */ }
         }
         state.inFlight -= 1;
+        if (typeof key !== "string" && promptReturned)
+          settleNewChatAutopilotDraft(state, state.pendingFirstSendTarget, submittedAutopilotArm);
         if (state.pendingFirstSendTarget && state.pendingFirstSendTarget.pendingFirstSend === state) {
           state.pendingFirstSendTarget.pendingFirstSend = null;
           render(state.pendingFirstSendTask); signal();
@@ -16437,6 +16644,7 @@ function acpTurnPickerFactory() {
   // A chat that moves to another checkout drops everything bound to the old one.
   function resetForProjectChange(key, taskId, state, projectRoot, removedHomeProject, confirmedProjectless) {
     state.autopilotLastSend = null;
+    dropAutopilotDraft(state.autopilot);
     if (!taskId && state.workbenchDraftId) {
       clearDraftWorkbenchId(state);
     }
@@ -16655,6 +16863,11 @@ function acpTurnPickerFactory() {
       carried.pendingCustomRoleSettings = false;
       carried.councilSelectionScope = "task"; carried.taskCouncilPreferences = null;
       carried.note = ""; carried.armedAt = 0;
+      // Opening a chat is not a Send, so the draft moves without its pending request.
+      if (carried.autopilot?.draftArm) {
+        carried.autopilot.draftArm = null;
+        carried.autopilot.feedback = null; carried.autopilot.feedbackTone = null;
+      }
     }
     persistTaskDrafts();
     if (homeNodesToRender.size) render(NEW_CHAT_DRAFT_KEY);

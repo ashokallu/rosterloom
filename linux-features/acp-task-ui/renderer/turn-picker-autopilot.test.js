@@ -991,3 +991,355 @@ test("Ledger and Classic CSS keep disabled buttons distinct while pending Autopi
   assert.match(source, /\[data-codex-acp-turn-picker\] button:not\(:disabled\):not\(\[aria-disabled=true\]\):hover\{/);
   assert.match(source, /\[data-codex-acp-turn-picker\] :is\(button:disabled,button\[aria-disabled=true\]\)\{opacity:\.5;cursor:not-allowed\}/);
 });
+
+// Real draft and Send path: the picker prepares, submits and commits; the fake
+// host stores a grant only on commit, as the real one does.
+const { webcrypto } = require("node:crypto");
+const draftSource = fs.readFileSync(path.join(__dirname, "turn-picker-fast-mode.test.js"), "utf8");
+const draftSlice = (from, to) => {
+  const first = draftSource.indexOf(from), last = draftSource.indexOf(to, first);
+  assert.ok(first >= 0 && last > first, "shared picker fixture is available");
+  return draftSource.slice(first, last);
+};
+const draftKit = new Function("assert", "REVISION",
+  draftSlice("function findAll(", "function pickerFixture(") +
+  "return { createDom, fakeStorage, makeAgent };")(assert, "a".repeat(64));
+
+function draftAutopilotFixture() {
+  const { document, Element } = draftKit.createDom();
+  const listeners = [], calls = [], prepared = [], tasks = new Map();
+  const flags = { enabled: true, commit: true, failReads: false, changeGrant: null };
+  let serial = 1;
+  document.addEventListener = (name, handler) => { listeners.push([name, handler]); };
+  document.dispatchEvent = (event) => {
+    for (const [name, handler] of listeners.slice()) if (name === event.type) handler(event);
+  };
+  const task = (id) => {
+    if (!tasks.has(id)) tasks.set(id, { enabled: false, includeUnstarted: false, revision: fullRevision(serial++), available: [] });
+    return tasks.get(id);
+  };
+  const agents = [draftKit.makeAgent()];
+  const bridge = {
+    get acpEnabled() { return flags.enabled; }, acpStartupPending: false, acpEnabledForChat: () => flags.enabled,
+    agentInventoryReady: true, agentInventoryObservedAtMs: Date.now(), agents,
+    eligibleAgents: agents.map((agent) => ({ kind: agent.kind, label: agent.label })),
+    async refreshEligibleAgents() {},
+    async trustedHostRoutes() {
+      return { launchState: "ready", launchReason: "ready", checkingAgents: [], routes: [{ routeId: "codex-trusted",
+        agentKind: "codex-acp", accessModes: ["trusted-full-host"], targetModes: ["read-only"], selectable: true,
+        runtimeDigest: "a".repeat(64), launchState: "ready", launchReason: "ready" }] };
+    },
+    async readModelWaitPreferences() { return { models: [] }; },
+    async readAutoCompactPreferences() { return { version: 2, decisions: [] }; },
+    async readPlanAutoApproval() { return { enabled: false, version: 1, generation: 1 }; },
+    async prepareGrant(params) {
+      prepared.push(structuredClone(params));
+      return { prepared: true, intentId: `intent-${prepared.length}` };
+    },
+    async grantCommit({ threadId, turnId, agentConfigs }) {
+      if (flags.duringCommit) await flags.duringCommit(threadId);
+      if (!flags.commit) return { error: "refused" };
+      const mode = task(threadId);
+      mode.available = agentConfigs.map((config) => ({ ...fullRow(config.kind, config.modelId, config.effortId, 0),
+        targetMode: config.targetMode || "read-only",
+        accessMode: config.accessMode === "trusted-full-host" ? "trusted-full-host" : "ordinary" }));
+      if (flags.changeGrant) flags.changeGrant(mode.available);
+      mode.revision = fullRevision(serial++);
+      return { committed: true, threadId, turnId };
+    },
+    async abortGrant() {},
+    async readAutopilotMode({ conversationId }) {
+      if (flags.failReads) throw new Error("status unavailable");
+      const mode = task(conversationId), available = structuredClone(mode.available);
+      const choices = available.filter(() => mode.includeUnstarted);
+      return { conversationId, enabled: mode.enabled, revision: mode.revision, includeUnstarted: mode.includeUnstarted,
+        availableChoices: available, choices,
+        allowAll: mode.enabled && choices.length > 0 && choices.every((item) => item.selected) };
+    },
+    async setAutopilotMode(args) {
+      calls.push(structuredClone(args));
+      const mode = task(args.conversationId);
+      if (args.enabled && args.expectedRevision !== mode.revision)
+        return { enabled: mode.enabled, revision: mode.revision, conflict: true };
+      const keys = new Set(args.choices.map(choiceKey));
+      mode.enabled = args.enabled; mode.includeUnstarted = args.includeUnstarted;
+      for (const item of mode.available) item.selected = args.enabled && keys.has(choiceKey(item));
+      mode.revision = fullRevision(serial++);
+      return { enabled: mode.enabled, revision: mode.revision };
+    },
+  };
+  const context = { document, __codexLinuxAcpTaskUiBridge: bridge, localStorage: draftKit.fakeStorage(),
+    setTimeout, clearTimeout, queueMicrotask: (fn) => queueMicrotask(fn), crypto: webcrypto,
+    Event: class { constructor(type) { this.type = type; } },
+    CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } } };
+  context.globalThis = context;
+  const picker = vm.runInNewContext("(" + acpTurnPickerFactory.toString() + ")()", context);
+  const settle = async () => { for (let i = 0; i < 4; i++) await settleFull(); };
+  // taskId null is the new-chat composer, which has no thread yet.
+  const open = async (taskId) => {
+    const mount = new Element("div");
+    const show = async (projectRoot) => {
+      picker.Entry({ jsx: (_, props) => props, taskId, projectRoot, submitKey() {} }).ref(mount);
+      await settle();
+    };
+    await show("/proj");
+    const attr = (name) => findFullNode(mount, (node) => node.getAttribute?.(name) != null);
+    const focus = (token) => findFullNode(mount, (node) => node.getAttribute?.("data-acp-focus") === token);
+    const pick = async (token, value) => { const node = focus(token); node.value = value; node.fire("change"); await settle(); };
+    const access = async (index, trusted) => {
+      const card = () => {
+        const cards = []; const walk = (node) => { for (const child of node.children || []) {
+          if (child.getAttribute?.("data-acp-choice-card") != null) cards.push(child); walk(child); } };
+        walk(mount); return cards[index];
+      };
+      const check = async (find) => {
+        const input = find(); assert.ok(input && !input.disabled, "the access control is available");
+        if (!input.checked) { input.checked = true; input.fire("change"); await settle(); }
+      };
+      await check(() => findFullNode(card(), (node) =>
+        node.getAttribute?.("data-acp-trusted-host-choice") === (trusted ? "codex-trusted" : "read-only")));
+      await check(() => findFullNode(findFullNode(card(), (node) =>
+        node.getAttribute?.("data-acp-mode-workspace") === (trusted ? "trusted-full-host" : "sandboxed")),
+        (node) => node.getAttribute?.("data-acp-writer-target-choice") === "read-only"));
+    };
+    const chat = { mount, settle, show, full: () => attr("data-acp-autopilot-full"),
+      action: () => attr("data-acp-autopilot-full")?.getAttribute("data-acp-autopilot-action") ?? null,
+      has: (name) => attr(name) != null,
+      feedback: () => attr("data-acp-autopilot-feedback").textContent,
+      press: async () => { attr("data-acp-autopilot-full").fire("click"); await settle(); },
+      async select(trusted = false) {
+        const box = findFullNode(mount, (node) => node.tagName === "INPUT" && node.value === "codex-acp");
+        box.checked = true; box.fire("change"); await settle();
+        await pick("codex-acp:model", "gpt-standard"); await pick("codex-acp:effort", "medium");
+        await access(0, trusted);
+      },
+      async addChoice(model = "gpt-fast", trusted = false) {
+        focus("codex-acp:add-choice").click(); await settle();
+        await pick("codex-acp:choice:0:model", model); await pick("codex-acp:choice:0:effort", "high");
+        await access(1, trusted);
+      },
+      async send(turnId, submit) {
+        await picker.wrap(submit || (async () => ({ threadId: taskId, turnId })), taskId)();
+        await settle();
+      } };
+    return chat;
+  };
+  return { open, calls, prepared, flags, document, picker };
+}
+const createdBy = (threadId, turnId = "turn-1") => async () => ({ threadId, turnId,
+  creation: { status: "created", conversationId: threadId, firstTurn: { status: "accepted", turnId } } });
+
+test("Enable full autopilot before the first Send follows draft edits and activates exactly the approved agents", async () => {
+  const f = draftAutopilotFixture(), chat = await f.open("draft-autopilot");
+  await chat.select();
+  assert.equal(chat.action(), "arm-draft");
+  await chat.press();
+  assert.equal(chat.action(), "cancel-draft");
+  assert.equal(chat.feedback(), "", "the status line is not repeated as feedback");
+  assert.equal(chat.mount.textContent.split("nothing is enabled yet").length, 2);
+  assert.match(chat.mount.textContent, /Pending for 1 agent in the current draft/);
+  await chat.addChoice();
+  assert.match(chat.mount.textContent, /Pending for 2 agents in the current draft/);
+  assert.equal(f.calls.length, 0, "nothing is enabled before Send");
+  await chat.send("turn-1");
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].enabled, true);
+  assert.equal(f.calls[0].allowAll, false);
+  assert.equal(f.calls[0].includeUnstarted, true);
+  assert.deepEqual(f.calls[0].choices.map(choiceKey).sort(), f.prepared[0].agentConfigs.map(choiceKey).sort());
+  assert.equal(f.calls[0].choices.length, 2);
+  assert.match(chat.feedback(), /Full autopilot enabled for 2 agents\./);
+  assert.equal(chat.action(), "disable");
+  await chat.send("turn-2");
+  assert.equal(f.calls.length, 1, "one request activates once");
+});
+
+test("canceling pending full autopilot, before or during Send, enables nothing", async () => {
+  for (const during of [false, true]) {
+    const f = draftAutopilotFixture(), chat = await f.open("cancel-autopilot");
+    await chat.select(); await chat.press();
+    if (!during) {
+      await chat.press();
+      assert.match(chat.feedback(), /canceled\. Nothing was enabled/);
+      assert.equal(chat.action(), "arm-draft");
+    }
+    await chat.send("turn-1", async () => {
+      if (during) await chat.press();
+      return { threadId: "cancel-autopilot", turnId: "turn-1" };
+    });
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test("a failed or refused Send keeps full autopilot pending until a Send succeeds", async () => {
+  const f = draftAutopilotFixture(), chat = await f.open("retry-autopilot");
+  await chat.select(); await chat.press();
+  await assert.rejects(chat.send("turn-1", async () => { throw new Error("submit failed"); }), /submit failed/);
+  await chat.settle();
+  assert.equal(chat.action(), "cancel-draft");
+  f.flags.commit = false;
+  await chat.send("turn-2");
+  assert.equal(chat.action(), "cancel-draft");
+  assert.equal(f.calls.length, 0);
+  f.flags.commit = true;
+  await chat.send("turn-3");
+  assert.equal(f.calls.length, 1);
+});
+
+test("a grant that differs from the approved agents, or cannot be read, is never enabled", async () => {
+  const changes = [
+    (rows) => { rows.push(fullRow("codex-acp", "gpt-fast", "high", 0)); },
+    (rows) => { rows[0].accessMode = "trusted-full-host"; },
+    (rows) => { rows[0].targetMode = "current-branch"; },
+    (rows) => { rows.length = 0; },
+    null,
+  ];
+  for (const change of changes) {
+    const f = draftAutopilotFixture(), chat = await f.open("mismatch-autopilot");
+    await chat.select(); await chat.press();
+    f.flags.changeGrant = change; f.flags.failReads = change === null;
+    await chat.send("turn-1");
+    assert.equal(f.calls.length, 0);
+    assert.match(chat.feedback(), /Full autopilot was not enabled/);
+    assert.notEqual(chat.action(), "cancel-draft");
+  }
+});
+
+test("turning ACP off discards pending full autopilot", async () => {
+  const f = draftAutopilotFixture(), chat = await f.open("off-autopilot");
+  await chat.select(); await chat.press();
+  for (const enabled of [false, true]) {
+    f.flags.enabled = enabled;
+    f.document.dispatchEvent({ type: "codex-acp-inventory-change", detail: { conversationId: "off-autopilot" } });
+    await chat.settle();
+  }
+  assert.notEqual(chat.action(), "cancel-draft");
+  await chat.send("turn-1");
+  assert.equal(f.calls.length, 0);
+});
+
+test("pending full autopilot stays in the chat where it was requested", async () => {
+  const f = draftAutopilotFixture(), first = await f.open("chat-one"), second = await f.open("chat-two");
+  await first.select(); await second.select(); await first.press();
+  assert.equal(second.action(), "arm-draft");
+  await second.send("turn-1");
+  assert.equal(f.calls.length, 0);
+  assert.equal(first.action(), "cancel-draft");
+  await first.send("turn-1");
+  assert.deepEqual(f.calls.map((call) => call.conversationId), ["chat-one"]);
+});
+
+test("trusted full host is matched per model and effort before full autopilot turns on", async () => {
+  for (const swap of [false, true]) {
+    const f = draftAutopilotFixture(), chat = await f.open("trusted-autopilot");
+    await chat.select(true); await chat.addChoice("gpt-standard", false); await chat.press();
+    assert.match(chat.mount.textContent, /Pending for 2 agents.*1 trusted full host/);
+    // Same model, same two modes, but exchanged between the two efforts.
+    if (swap) f.flags.changeGrant = (rows) => {
+      const mode = rows[0].accessMode; rows[0].accessMode = rows[1].accessMode; rows[1].accessMode = mode;
+    };
+    await chat.send("turn-1");
+    const sent = Object.fromEntries(f.prepared[0].agentConfigs.map((item) => [item.effortId, item.accessMode === "trusted-full-host"]));
+    assert.deepEqual(sent, { medium: true, high: false });
+    assert.equal(f.calls.length, swap ? 0 : 1);
+    if (swap) assert.match(chat.feedback(), /does not match the agents approved/);
+    else assert.deepEqual(f.calls[0].choices.map((item) => item.effortId).sort(), ["high", "medium"]);
+  }
+});
+
+test("a new chat offers only the draft request and activates it in the chat its Send created", async () => {
+  for (const trusted of [false, true]) {
+    const f = draftAutopilotFixture(), home = await f.open(null);
+    assert.equal(home.has("data-acp-autopilot"), false, "nothing to request without agents");
+    await home.select(trusted);
+    assert.equal(home.action(), "arm-draft");
+    for (const name of ["data-acp-autopilot-toggle", "data-acp-autopilot-roster", "data-acp-autopilot-launch"])
+      assert.equal(home.has(name), false);
+    await home.press();
+    assert.equal(home.action(), "cancel-draft");
+    assert.equal(home.mount.textContent.split("nothing is enabled yet").length, 2);
+    await home.send("turn-1", createdBy("created-chat"));
+    assert.deepEqual(f.calls.map((call) => [call.conversationId, call.enabled, call.choices.length]), [["created-chat", true, 1]]);
+    assert.notEqual(home.action(), "cancel-draft", "the next new chat inherits nothing");
+    const created = await f.open("created-chat");
+    assert.equal(created.action(), "disable");
+  }
+});
+
+test("new-chat full autopilot is canceled before or during its Send", async () => {
+  for (const during of [false, true]) {
+    const f = draftAutopilotFixture(), home = await f.open(null);
+    await home.select(); await home.press();
+    if (!during) await home.press();
+    await home.send("turn-1", async () => { if (during) await home.press(); return createdBy("canceled-chat")(); });
+    assert.equal(f.calls.length, 0);
+    assert.notEqual((await f.open("canceled-chat")).action(), "cancel-draft");
+  }
+});
+
+test("new-chat full autopilot follows its own Send, not another chat, draft or project", async () => {
+  const opened = draftAutopilotFixture(), first = await opened.open(null);
+  await first.select(); await first.press();
+  const other = await opened.open("existing-chat");
+  assert.notEqual(other.action(), "cancel-draft", "opening a chat is not a Send");
+  if (other.action() === "arm-draft") await other.send("turn-1");
+  assert.equal(opened.calls.length, 0);
+
+  const moved = draftAutopilotFixture(), project = await moved.open(null);
+  await project.select(); await project.press();
+  await project.show("/other");
+  assert.notEqual(project.action(), "cancel-draft", "another project drops the request");
+
+  const raced = draftAutopilotFixture(), home = await raced.open(null);
+  await home.select(); await home.press();
+  await home.send("turn-1", async () => { raced.picker.beginNewChatDraft(); return createdBy("raced-chat")(); });
+  assert.deepEqual(raced.calls.map((call) => call.conversationId), ["raced-chat"]);
+  assert.notEqual(home.action(), "cancel-draft", "a new draft starts without the request");
+});
+
+test("a failed first Send keeps the new-chat request, but an unconfirmed or refused one never leaks it", async () => {
+  const failed = draftAutopilotFixture(), home = await failed.open(null);
+  await home.select(); await home.press();
+  await assert.rejects(home.send("turn-1", async () => { throw new Error("submit failed"); }), /submit failed/);
+  await home.settle();
+  assert.equal(home.action(), "cancel-draft");
+  await home.send("turn-2", createdBy("retried-chat", "turn-2"));
+  assert.deepEqual(failed.calls.map((call) => call.conversationId), ["retried-chat"]);
+
+  const unconfirmed = draftAutopilotFixture(), second = await unconfirmed.open(null);
+  await second.select(); await second.press();
+  await second.send("turn-1", async () => ({ threadId: "unconfirmed-chat", turnId: "turn-1" }));
+  assert.equal(unconfirmed.calls.length, 0);
+  assert.notEqual(second.action(), "cancel-draft");
+  const target = await unconfirmed.open("unconfirmed-chat");
+  assert.match(target.feedback(), /could not confirm that this chat was created/);
+
+  const refused = draftAutopilotFixture(), third = await refused.open(null);
+  await third.select(); await third.press();
+  refused.flags.commit = false;
+  await third.send("turn-1", createdBy("refused-chat"));
+  assert.equal(refused.calls.length, 0);
+  assert.notEqual(third.action(), "cancel-draft");
+  // The created chat received the submitted draft, so its own retry may still use the request.
+  const retry = await refused.open("refused-chat");
+  assert.equal(retry.action(), "cancel-draft");
+  refused.flags.commit = true;
+  await retry.send("turn-2");
+  assert.deepEqual(refused.calls.map((call) => call.conversationId), ["refused-chat"]);
+});
+
+test("canceling in the created chat while its grant commits enables nothing", async () => {
+  const f = draftAutopilotFixture(), home = await f.open(null);
+  await home.select(); await home.press();
+  let created = null;
+  f.flags.duringCommit = async (threadId) => {
+    created = await f.open(threadId);
+    assert.equal(created.action(), "cancel-draft", "the created chat holds the request");
+    await created.press();
+  };
+  await home.send("turn-1", createdBy("commit-chat"));
+  assert.ok(created, "the grant commit ran");
+  assert.equal(f.calls.length, 0);
+  assert.notEqual(created.action(), "cancel-draft");
+  assert.notEqual(home.action(), "cancel-draft");
+});
