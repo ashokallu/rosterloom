@@ -14,6 +14,7 @@ use crate::command_runner;
 use crate::terminal::enrich_terminal_windows;
 use crate::windowing::registry::BackendProbe;
 use crate::windowing::types::{WindowBounds, WindowInfo};
+use crate::x11_display::{with_x11_display, X11_QUERY_TIMEOUT};
 use anyhow::{bail, Result};
 use std::env;
 use std::os::unix::fs::PermissionsExt;
@@ -145,8 +146,43 @@ async fn list_windows_with_focus_query(require_focus_query: bool) -> Result<Vec<
     let active_id =
         resolve_active_window_query(active_window_query_async().await, require_focus_query)?;
     let mut windows = parse_wmctrl_windows(&String::from_utf8_lossy(&output.stdout), active_id);
+    correct_client_origins(&mut windows).await;
     enrich_terminal_windows(&mut windows);
     Ok(windows)
+}
+
+/// The active window alone, without listing the windows.
+pub(crate) async fn active_window_id() -> Result<Option<u64>> {
+    resolve_active_window_query(active_window_query_async().await, true)
+}
+
+/// Replace wmctrl's double-counted x/y with the absolute client origin. When the
+/// X server cannot be asked, or a window vanished, the origin becomes unknown:
+/// a wrong origin would shift crops and relative clicks, while an unknown one
+/// makes them refuse.
+async fn correct_client_origins(windows: &mut [WindowInfo]) {
+    let ids = windows.iter().map(x11_window_id).collect::<Vec<_>>();
+    let origins = with_x11_display(X11_QUERY_TIMEOUT, move |display| {
+        display.client_origins(&ids)
+    })
+    .await
+    .unwrap_or_else(|_| vec![None; windows.len()]);
+    apply_client_origins(windows, &origins);
+}
+
+fn x11_window_id(window: &WindowInfo) -> u32 {
+    // X resource ids are 29-bit; anything larger is not a window and the
+    // server answers with an error, which becomes an unknown origin.
+    u32::try_from(window.window_id).unwrap_or(0)
+}
+
+pub(crate) fn apply_client_origins(windows: &mut [WindowInfo], origins: &[Option<(i32, i32)>]) {
+    for (window, origin) in windows.iter_mut().zip(origins) {
+        if let Some(bounds) = window.bounds.as_mut() {
+            bounds.x = origin.map(|(x, _)| x);
+            bounds.y = origin.map(|(_, y)| y);
+        }
+    }
 }
 
 pub async fn activate_window(window_id: u64) -> Result<()> {

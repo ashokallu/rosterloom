@@ -93,8 +93,12 @@ test("integrated: real stored facts + 5A trust/evidence show authorized dimensio
   assert.equal(before.json.availability.acpEnabled, false);
   assert.equal(before.json.availability.eligibilityState, "observational");
   assert.equal(before.json.assignments.roles.some(r => r.role === "architect" && r.ownerType === "main_explicit" && r.selfReviewFlag === true), true);
-  assert.ok(before.json.assignments.roles.some(r => r.recorded && r.ownerType === "external" && r.role === "Unassigned"));
-  assert.equal(before.json.progress.active, 1);
+  const storedRunning = before.json.assignments.roles.find(r =>
+    r.recorded && r.ownerType === "external" && r.role === "Unassigned" && r.status === "running");
+  assert.ok(storedRunning);
+  assert.equal(storedRunning.displayState, "saved");
+  assert.equal(storedRunning.live, false);
+  assert.equal(before.json.progress.active, 0);
   assert.equal(before.json.progress.uncertain, 1);
   assert.equal(before.json.operationalUsage.presence, "unavailable");
   assert.equal(before.json.holds.list.length, 1);

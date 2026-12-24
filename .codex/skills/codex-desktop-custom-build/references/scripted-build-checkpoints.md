@@ -11,6 +11,9 @@ visible integrated Workbench terminal for the current task. Confirm its identity
 and run `node scripts/build-workflow.mjs check-build-terminal` there. Continue
 only after `BUILD_TERMINAL_READY`. Run the runner and all checkpoints in that
 same terminal. An external shell or agent PTY cannot substitute.
+For sudo runner commands, the checkout owner must be able to read the
+Workbench ancestor process records in `/proc`. If those records are hidden,
+the terminal check stops before cleanup or assembly.
 
 If blocked, stop before cleanup or assembly. Verify the matching installed
 [audit helper](cleanup.md) and its helper-only noninteractive sudo rule. If

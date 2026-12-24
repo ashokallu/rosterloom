@@ -1,7 +1,7 @@
 # Structured User Decisions
 
 This opt-in feature replaces the bundled Codex CLI with a locally built,
-source-pinned `0.180.0-alpha.5.1` binary that adds `request_user_decision`. The tool uses
+source-pinned `0.181.0-alpha.15` binary that adds `request_user_decision`. The tool uses
 the app's native blocking user-input surface for either one non-secret answer,
 an explicit `Approve`/`Decline` response, or provenance-safe steering feedback.
 `attention-alerts` is enabled as a dependency so a decision that remains open
@@ -14,10 +14,10 @@ install or update. Build the pinned binary explicitly first:
 linux-features/structured-user-decisions/build-source.sh
 ```
 
-The build script checks out official tag `rust-v0.180.0-alpha.5.1` at exact commit
-`60f833706f78dd3b923817d27484e6c6b1d79684`, checks the tracked patch before
-applying it, builds `codex` in release mode, and verifies
-`codex-cli 0.180.0-alpha.5.1`. To use an existing source mirror without changing it:
+The build script checks out official tag `rust-v0.181.0-alpha.15` at exact commit
+`62279012702d49d41e4328aea02c0404ed4af7a8`, checks and applies both tracked
+patches, builds `codex` in release mode, and verifies
+`codex-cli 0.181.0-alpha.15`. Use an existing upstream Git checkout as a source mirror:
 
 ```bash
 CODEX_STRUCTURED_USER_DECISIONS_SOURCE_DIR=/path/to/openai-codex \
@@ -59,9 +59,9 @@ the same staging contract; it never rebuilds the CLI or derives a replacement
 expected digest from mutable candidate bytes.
 
 Signed stable `26.1218.51550` bundles `codex-cli 0.180.0-alpha.5.1`. The
-opt-in composed feature candidate is source-pinned to the same
-`codex-cli 0.180.0-alpha.5.1` tag. Staging still checks those two identities
-independently by exact digest and backup state, not by version string.
+opt-in composed candidate is `codex-cli 0.181.0-alpha.15`. Staging
+checks the bundled and replacement versions separately and verifies the
+candidate digest and rollback receipt.
 The installer checks the signed bundled version before full extraction for
 either composed policy. The staging hook shares that check and records the
 upstream backup's version and digest.

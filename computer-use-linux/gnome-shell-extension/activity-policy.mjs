@@ -5,7 +5,7 @@ export const EXPECTED_PORTAL_POINTER_AUTHORITY =
 export const EXPECTED_SEQUENCE_TIMEOUT_MS = 250;
 export const INPUT_MONITOR_SCOPE = 'pointer_and_focus_only';
 export const EXTENSION_CONTRACT_VERSION =
-    'computer-use-gnome-alpha118-resume-shortcut-v1';
+    'computer-use-gnome-alpha118-resume-shortcut-v2';
 
 export const PURPOSE_LABELS = Object.freeze({
     fresh_task_bootstrap: 'create and submit a fresh Codex task',

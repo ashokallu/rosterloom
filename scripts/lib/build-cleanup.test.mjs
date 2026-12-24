@@ -1,10 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { checkProcessUse, installedAudit } from './build-cleanup.mjs';
 import { processUse, auditRequest } from './build-process-audit.mjs';
+
+test('invisible processes and denied socket reads require the installed audit', t => {
+  const read = fs.readFileSync;
+  const list = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (dir, ...args) => dir === '/proc' ? [] : list(dir, ...args));
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === '/proc/self/mountinfo') {
+      return '1 0 0:1 / /proc rw - proc proc rw,hidepid=invisible\n';
+    }
+    if (typeof file === 'string' && file.endsWith('/net/unix')) {
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    }
+    return read(file, ...args);
+  });
+  assert.equal(processUse('/fixture-build'), 'incomplete-process-audit');
+  const proc = fs.mkdtempSync(path.join(os.tmpdir(), 'build-audit-sockets-'));
+  t.after(() => fs.rmSync(proc, { recursive: true, force: true }));
+  assert.equal(processUse('/fixture-build', proc), 'incomplete-process-audit');
+  let audited = false;
+  const status = checkProcessUse('/fixture-build', '/proc', () => {
+    audited = true;
+    return 'clear';
+  });
+  assert.equal(status, 'clear');
+  assert.equal(audited, true);
+});
 import { reclaimBuildScratch } from './build-cleanup.mjs';
 import { treeDigest } from './build-workflow.mjs';
 

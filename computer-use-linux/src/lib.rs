@@ -33,6 +33,7 @@ mod test_sockets;
 mod text_transaction;
 pub(crate) mod tree_encoding;
 pub(crate) mod tree_spill;
+mod typing_target;
 pub mod ui_lease;
 pub mod windowing;
 pub mod windows;

@@ -11,11 +11,29 @@ const denied = error => error.code === 'EACCES' || error.code === 'EPERM';
 export function processUse(target, procRoot = '/proc') {
   let incomplete = false;
   let busy = false;
+  const pids = fs.readdirSync(procRoot).filter(name => /^\d+$/.test(name));
+  if (procRoot === '/proc') {
+    // hidepid can omit processes rather than returning a permission error.
+    // Real proc always exposes init in a complete view.
+    incomplete = !pids.includes('1');
+    if (process.getuid() !== 0) {
+      try {
+        const mount = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').find(line => {
+          const [left, right] = line.split(' - ');
+          return left.split(' ')[4] === '/proc' && right?.startsWith('proc ');
+        });
+        incomplete ||= !mount || /(?:[ ,])hidepid=(?!0(?:[ ,]|$)|off(?:[ ,]|$))/.test(mount);
+      } catch (error) {
+        if (!denied(error) && !gone(error)) throw error;
+        incomplete = true;
+      }
+    }
+  }
   function record(value) {
     const file = value.replace(/ \(deleted\)$/, '');
     if (file === target || file.startsWith(target + path.sep)) busy = true;
   }
-  for (const pid of fs.readdirSync(procRoot).filter(name => /^\d+$/.test(name))) {
+  for (const pid of pids) {
     const base = path.join(procRoot, pid);
     let blocked = false;
     const attempt = read => {
@@ -44,7 +62,7 @@ export function processUse(target, procRoot = '/proc') {
   }
   let sockets = '';
   try { sockets = fs.readFileSync(path.join(procRoot, 'net/unix'), 'utf8'); }
-  catch (error) { if (!gone(error)) throw error; }
+  catch (error) { if (denied(error)) incomplete = true; else if (!gone(error)) throw error; }
   for (const line of sockets.split('\n')) {
     const start = line.indexOf('/');
     if (start !== -1) record(line.slice(start));

@@ -335,6 +335,11 @@ test('AGY launch after a new turn binds an already refreshed route to saved cata
     const sent = await f.send();
     assert.equal(sent.ok, true, sent.error);
     await f.replied(sent.json.childId, 'peer two turn 1');
+    if (attempt === 0) {
+      const followUp = await f.send({ childId: sent.json.childId });
+      assert.equal(followUp.ok, true, followUp.code);
+      assert.equal(f.launches(), 1);
+    }
   }
   assert.equal(f.launches(), 2);
 });
@@ -368,6 +373,20 @@ test('AGY does not launch when the second route check is still stale', { skip: !
   assert.equal(sent.ok, false);
   assert.match(sent.error, /route-runtime-unchanged/);
   assert.equal(f.launches(), 0);
+});
+
+test('a catalog-only route retries a joined stale probe without an update anchor', { skip: !linux }, async t => {
+  const f = await fixture(t, { updateAnchor: null, routeChecksBeforeRegister: 2 });
+  const heldDigest = f.routes.get(ROUTE).runtimeDigest;
+  const revised = hash('catalog-only revision after a joined probe');
+  f.stage(await f.install('one', { descriptorRevision: revised }));
+  f.proof.runtimeRevision = revised;
+
+  const sent = await f.send();
+  assert.equal(sent.ok, true, sent.code);
+  assert.equal(f.routes.get(ROUTE).runtimeDigest, heldDigest);
+  assert.equal(f.routes.runtime(ROUTE, heldDigest).runtimeRevision, revised);
+  assert.equal(f.launches(), 1);
 });
 
 test('a trusted route without an update anchor requires a fresh grant after runtime drift', { skip: !linux }, async t => {

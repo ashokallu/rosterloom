@@ -17,11 +17,12 @@ use std::{
 };
 
 pub const UUID: &str = identity::GNOME_EXTENSION_UUID;
-pub const EXTENSION_CONTRACT_VERSION: &str = "computer-use-gnome-alpha118-resume-shortcut-v1";
+pub const EXTENSION_CONTRACT_VERSION: &str = "computer-use-gnome-alpha118-resume-shortcut-v2";
 /// Earlier authenticated policies remain usable for the lease purposes and
 /// native decisions they support while the new generation is staged.
 pub const COMPATIBLE_EXTENSION_CONTRACT_VERSIONS: &[&str] = &[
     EXTENSION_CONTRACT_VERSION,
+    "computer-use-gnome-alpha118-resume-shortcut-v1",
     "computer-use-gnome-alpha106-recovery-v1",
     "computer-use-gnome-alpha105-bulk-text-v1",
     "computer-use-gnome-alpha104-pause-v2",
@@ -1099,6 +1100,9 @@ mod tests {
 
     #[test]
     fn previous_pause_contract_is_compatible_only_without_bulk_lease_support() {
+        assert!(extension_contract_compatible("computer-use-gnome-alpha118-resume-shortcut-v1"));
+        assert!(!extension_contract_current("computer-use-gnome-alpha118-resume-shortcut-v1"));
+        assert!(extension_contract_current(EXTENSION_CONTRACT_VERSION));
         assert!(extension_contract_compatible(EXTENSION_CONTRACT_VERSION));
         assert!(extension_contract_compatible("computer-use-gnome-alpha106-recovery-v1"));
         assert!(!extension_contract_current("computer-use-gnome-alpha106-recovery-v1"));
@@ -1138,11 +1142,17 @@ mod tests {
     }
 
     #[test]
-    fn rendered_extension_canonicalizes_screenshot_paths() {
+    fn rendered_extension_validates_private_screenshot_paths() {
         let rendered = render_extension_asset(EXTENSION_JS);
 
         assert!(rendered.contains("GLib.canonicalize_filename(path, null)"));
-        assert!(rendered.contains("GLib.path_get_dirname(canonicalPath) !== tmpDir"));
+        assert!(rendered.contains("const parent = GLib.path_get_dirname(canonicalPath)"));
+        assert!(rendered.contains("parent !== tmpDir"));
+        assert!(rendered.contains("GLib.canonicalize_filename(GLib.get_user_runtime_dir(), null)"));
+        assert!(rendered.contains("Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS"));
+        assert!(rendered.contains("Gio.FileType.DIRECTORY"));
+        assert!(rendered.contains("base !== runtimeDir && base !== tmpDir"));
+        assert!(rendered.contains("file.create(Gio.FileCreateFlags.PRIVATE"));
         assert!(rendered.contains("basename.startsWith('computer-use-linux-gnome-extension-')"));
     }
 }

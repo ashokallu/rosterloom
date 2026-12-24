@@ -189,6 +189,7 @@ def verify_staged_asars(app, staged_app, digest):
 def recover(runner, spec_file, request_file, approved, check_only=False):
     if not approved or os.geteuid() != 0:
         raise PermissionError('Package recovery cleanup requires sudo and --cleanup-approved')
+    runner.require_build_terminal()
     spec, request = runner.private_json(spec_file), runner.private_json(request_file)
     root, run = runner.ROOT, Path(spec['runDirectory'])
     control = runner.owner_command(spec, ['git','rev-parse','HEAD'], stdout=subprocess.PIPE,text=True).stdout.strip()

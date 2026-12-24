@@ -12401,7 +12401,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (state === "live" && request.automaticResumeGuard && !request.automaticResumeGuard()) state = "revoked";
     const childId = request.childId ?? request.resumeChildId ?? null;
     return {
-      control: { enabled: readAcpControlState(parentTaskId).enabled,
+      control: { ...readAcpControlState(parentTaskId),
         paused: routePauseStatus(request.agentKind, agentConfig?.modelId, agentConfig?.effortId).state !== "unpaused" },
       authority: { state, source: capability ?? grant ?? (owner ? "owner-direct" : null) },
       covered: grant === null ? owner || capability !== null : grantedChoice(grant.agentConfigs, request.agentKind,
@@ -12423,7 +12423,31 @@ export function createAcpChildTaskHost(options = {}) {
     const key = originTurnId === null ? activeKey : `${parentTaskId}\u0000${originTurnId}`;
     const grant = key === null ? null : turnGrants.get(key) ?? null;
     const current = grant !== null && grant.revoked !== true && grant.superseded !== true && key === activeKey && currentCouncilPolicy(grant);
-    return { state: grant === null ? "lost" : current ? "live" : "revoked", source: grant, roles: councilRoles(grant) };
+    return { state: grant === null ? "lost" : current ? "live" : "revoked", source: grant,
+      roles: councilRoles(grant), control: readAcpControlState(parentTaskId) };
+  }
+
+  // Host-private Activity input. The producer binds its evaluation to the
+  // authority that made it. Also check the grant across the read so that a
+  // delayed response cannot report duties for a turn that has since ended.
+  async function readCouncilReporting(conversationId) {
+    if (typeof conversationId !== "string" || !TURN_ID_PATTERN.test(conversationId) ||
+        typeof councilRoutes?.readCouncilReporting !== "function") return null;
+    const turn = activeTurnIdFor(conversationId);
+    const authority = councilAuthority(conversationId);
+    try {
+      const report = await councilRoutes.readCouncilReporting(conversationId);
+      if (report === null || typeof report !== "object") return null;
+      const current = councilAuthority(conversationId);
+      const dutyCurrent = authority.state === "live" && current.state === "live" &&
+        authority.control.enabled && current.control.enabled &&
+        authority.control.generation === current.control.generation &&
+        authority.source === current.source && turn === activeTurnIdFor(conversationId);
+      return {
+        dutyEvaluation: dutyCurrent ? report.dutyEvaluation ?? null : null,
+        operationalUsage: report.operationalUsage ?? null,
+      };
+    } catch { return null; }
   }
 
   function checkoutIdentityKey(identity) {
@@ -12996,14 +13020,22 @@ export function createAcpChildTaskHost(options = {}) {
       }
       selected = grantHolds();
       if (selected === null) return refuse("current-grant-mismatch");
-      // Only fresh launches can reconcile catalog drift against the grant's
-      // own verified route. Never rebind a live child to a new process.
-      if (refreshRoute && await verifySelectedRoute(parent.snapshot(), request.projectRoot, readiness.runtimeRevision)) {
+      // A reconciled launch can leave the grant's catalog revision behind
+      // the live child. Keep its exact selection when the digest still
+      // matches, without refreshing or replacing the live route.
+      const held = parent.snapshot();
+      if ((refreshRoute || selectedRuntimeIsCurrent(trustedHostRoutes, held, readiness.runtimeRevision, true)) &&
+          await verifySelectedRoute(held, request.projectRoot, readiness.runtimeRevision)) {
         if (grantHolds() === null) return refuse("current-grant-mismatch");
         successor = { ok: true, selection: parent };
         break;
       }
-      if (!canFollowUpdate) return null;
+      if (!canFollowUpdate) {
+        const observed = trustedHostRoutes.get(routeId);
+        if (attempt === 0 && typeof refresh === "function" && refreshed?.timedOut !== true &&
+            observed?.launchReady === true && observed.runtimeDigest === runtimeDigest) continue;
+        return null;
+      }
       successor = succeedTrustedHostSelection({ selection: parent, routes: trustedHostRoutes,
         fromRevision: selected.runtimeRevision, toRevision: readiness.runtimeRevision });
       // The first check may join a route probe started before the runtime
@@ -32607,7 +32639,8 @@ export function createAcpChildTaskHost(options = {}) {
     if (params?.grantOnly === true) {
       const key = activeTurnByThread.get(parentTaskId);
       const grant = key == null ? null : turnGrants.get(key);
-      const active = grant != null && !grant.revoked && !grant.superseded && grant.agentKinds.size > 0;
+      const active = grant != null && !grant.revoked && !grant.superseded &&
+        grant.agentKinds.size > 0 && currentCouncilPolicy(grant);
       const turnId = key == null ? null : key.slice(parentTaskId.length + 1);
       const approvalReason = active ? planApprovalReason({ sourceThreadId: parentTaskId, sourceTurnId: turnId }) : null;
       const approvalHolds = new Set(["explicit-refusal", "input-conflict", "input-pending", "input-answer-unverified",
@@ -34592,9 +34625,10 @@ export function createAcpChildTaskHost(options = {}) {
           const saved = trusted.snapshot();
           const current = trustedHostRoutes.get(saved.routeId);
           trusted.assertCurrent();
-          if (runtimeChanged && !checks.has(saved.routeId))
-            checks.set(saved.routeId, verifySelectedRoute(saved, selected.projectRoot, data.runtimeRevision));
-          const verified = runtimeChanged && await checks.get(saved.routeId);
+          const checkKey = JSON.stringify([saved.routeId, saved.runtimeDigest, saved.deepSeekTeamwork === true]);
+          if (runtimeChanged && !checks.has(checkKey))
+            checks.set(checkKey, verifySelectedRoute(saved, selected.projectRoot, data.runtimeRevision));
+          const verified = runtimeChanged && await checks.get(checkKey);
           trusted.assertCurrent();
           routeMatches = routeRefresh?.ok !== false && current?.launchReady === true && (runtimeChanged
             ? (verified && selectedRuntimeIsCurrent(trustedHostRoutes, saved, data.runtimeRevision, true)) ||
@@ -35324,6 +35358,7 @@ export function createAcpChildTaskHost(options = {}) {
     trustedHostRoutes: () => trustedHostRouteOptions(),
     trustedHostTurnActivity,
     list,
+    readCouncilReporting,
     // The panel's own read route. It is not the codex tool envelope, so its
     // timing page may hold more rows and the panel walks the journal in
     // fewer round trips.

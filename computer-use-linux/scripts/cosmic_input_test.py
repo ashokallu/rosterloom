@@ -95,6 +95,7 @@ def run_private(directory):
     log = []
     introspect = False
     overview = False
+    lose_focus_after = None  # Notify calls until another window takes the focus.
     connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     connection.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
                          'org.freedesktop.DBus', 'RequestName',
@@ -105,6 +106,8 @@ def run_private(directory):
         args = parameters.unpack()
         if name.startswith('Notify'):
             log.append((name, state.read_text(), args[2:]))
+            if len(log) == lose_focus_after:
+                state.write_text('2')
             invocation.return_value(None)
             return
         options = args[-1]
@@ -187,10 +190,10 @@ def run_private(directory):
         path.write_text('#!/bin/sh\nexit 1\n')
         path.chmod(0o700)
     try:
-        scenarios = [('type_text', {'text': "ґєії'", 'window_id': 1}, False),
-                     ('type_text', {'text': 'implicit'}, False),
-                     ('type_text', {'text': 'app selector', 'app_id': 'fixture.editor'}, False),
-                     ('type_text', {'text': 'must not leak', 'window_id': 1}, True),
+        scenarios = [('type_text', {'text': "ґєії'", 'window_id': 1}, "field-binding"),
+                     ('type_text', {'text': 'implicit'}, "field-binding"),
+                     ('type_text', {'text': 'app selector', 'app_id': 'fixture.editor'}, "field-binding"),
+                     ('type_text', {'text': 'must not leak', 'window_id': 1}, "field-binding"),
                      # COSMIC taps a portal keysym (press and release at once), so a
                      # chord goes out as physical keycodes, held and released in reverse.
                      ('press_key', {'key': 'Ctrl+A', 'window_id': 1,
@@ -200,7 +203,7 @@ def run_private(directory):
                      ('press_key', {'key': 'Enter'}, False),
                      ('press_key', {'key': 'Enter', 'window_id': 1}, True),
                      ('press_key', {'key': 'Enter', 'window_id': 1}, 'cancel'),
-                     ('type_text', {'text': 'cancelled', 'window_id': 1}, 'cancel'),
+                     ('type_text', {'text': 'cancelled', 'window_id': 1}, "field-binding"),
                      ('click', {'x': 3820, 'y': 710, 'window_id': 1}, False),
                      ('click', {'x': 3820, 'y': 710, 'app_id': 'fixture.editor'}, False),
                      ('scroll', {'x': 3820, 'y': 710, 'direction': 'down', 'window_id': 1}, False),
@@ -216,17 +219,18 @@ def run_private(directory):
                                           'WARNING: end coordinate 5000,700 is outside the captured desktop (4240x1440).']}, 'unsent'),
                      ('drag', {'start_x': 100, 'start_y': 100, 'end_x': 3000, 'end_y': 100,
                                '_notes': ['WARNING: end coordinate 3000,100 is on no monitor of the captured desktop (4240x1440).']}, 'unsent'),
-                     ('type_text', {'text': 'implicit app focus', '_introspect': True, '_keep_focus': True}, False),
-                     ('type_text', {'text': 'app focus', 'app_id': 'fixture.editor', '_introspect': True, '_keep_focus': True}, False),
+                     ('type_text', {'text': 'implicit app focus', '_introspect': True, '_keep_focus': True}, "field-binding"),
+                     ('type_text', {'text': 'app focus', 'app_id': 'fixture.editor', '_introspect': True, '_keep_focus': True}, "field-binding"),
                      ('press_key', {'key': 'Enter', '_introspect': True, '_keep_focus': True}, False),
                      ('click', {'x': 3820, 'y': 710, 'app_id': 'fixture.editor', '_introspect': True, '_keep_focus': True}, False),
                      ('scroll', {'x': 3820, 'y': 710, 'direction': 'down', 'app_id': 'fixture.editor', '_introspect': True, '_keep_focus': True}, False),
-                     ('type_text', {'text': 'changed focus', '_introspect': True}, 'changed'),
+                     ('type_text', {'text': 'changed focus', '_introspect': True}, "field-binding"),
                      ('press_key', {'key': 'Enter', '_introspect': True}, 'changed')]
         for name, arguments, denied in scenarios:
             introspect = arguments.pop('_introspect', False)
             notes = arguments.pop('_notes', [])
             keys = arguments.pop('_keys', None)
+            lose_focus_after = arguments.pop('_lose_focus_after', None)
             overview = False
             os.environ['CUL_TEST_KEEP_FOCUS'] = '1' if arguments.pop('_keep_focus', False) else '0'
             env['CUL_TEST_INTROSPECT'] = '1' if introspect else '0'
@@ -247,6 +251,8 @@ def run_private(directory):
                     if denied:
                         assert result.get('isError') and not output['ok'], output
                         assert not log, log
+                        if denied == "field-binding":
+                            assert "element_identifier" in output["message"], output
                         if denied == 'cancel':
                             assert 'RemoteDesktop Start (response code 1): was cancelled' in output['message'], output
                         if notes:

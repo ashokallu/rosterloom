@@ -207,8 +207,9 @@ system copy of the scanner. A visible live reference always holds the target.
 The helper never deletes files or receives a caller-selected process root.
 Only an explicit clear result permits the owner to continue normal checks.
 
-On restricted hosts an administrator can review and install the standalone
-scanner once, and refresh it when the tracked file changes. It requires
+The maintainer build terminal gate requires the administrator-installed
+scanner. Cleanup on its own can use a complete unprivileged scan. Refresh
+the installed scanner when the tracked file changes. It requires
 `/usr/bin/node`. Installation and sudo policy changes require separate
 authorization. Never run a writable checkout script through sudo.
 

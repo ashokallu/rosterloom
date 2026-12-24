@@ -603,6 +603,7 @@ export function createSeededAttemptStore({ tasks = PRODUCTION_BOUNDS.tasks, atte
 
   return Object.freeze({
     read: query => (open(query?.recordId)?.store ?? none).read(query),
+    readCallUsage: recordId => attemptCallUsage(parts.get(recordId)?.store.snapshot(), recordId),
     // No rotation here: the revisions that were just read must still be the ones reserved against.
     reserve(query) {
       const part = parts.get(query?.recordId) ?? open(query?.recordId);
@@ -659,6 +660,63 @@ export function createSeededAttemptStore({ tasks = PRODUCTION_BOUNDS.tasks, atte
     },
     size: () => ({ tasks: parts.size, attempts: owners.size }),
   });
+}
+
+const CALL_CHARGES_BY_STATE = new Map([
+  ["reserved", ["reserved"]],
+  ["contacted", ["actual"]],
+  ["uncertain", ["actual", "uncertain"]],
+  ["settled", ["actual", "returned"]],
+]);
+
+function attemptCallUsage(snapshot, recordId) {
+  const record = snapshot?.records[0];
+  if (!record || record.id !== recordId || !Array.isArray(record.attempts) || !record.attempts.length) return null;
+  const counts = { actual: 0, reserved: 0, uncertain: 0 };
+  const ledgers = new Map(snapshot.ledgers.map(ledger => [ledger.id, ledger]));
+  const seen = new Set();
+  for (const attempt of record.attempts) {
+    const charge = attempt?.cost?.call;
+    if (typeof attempt?.id !== "string" || !attempt.id.trim() || seen.has(attempt.id) ||
+        !CALL_CHARGES_BY_STATE.get(attempt.state)?.includes(charge) || !Array.isArray(attempt.ledgers)) return null;
+    seen.add(attempt.id);
+    const attached = [...new Set(attempt.ledgers)].map(id => ledgers.get(id));
+    if (attached.some(ledger => !ledger || (ledger.unit !== "calls" && ledger.unit !== "spend") ||
+      Object.keys(counts).some(key => !Number.isSafeInteger(ledger[key]) || ledger[key] < 0))) return null;
+    if (charge === "returned") continue;
+    const bounds = attached.filter(ledger => ledger.unit === "calls");
+    if (bounds.some(ledger => ledger[charge] === 0)) return null;
+    // An attempt's charge counts once, whether it has zero or several bounds.
+    // The snapshot is a copy, so checking bound totals does not change accounting.
+    for (const ledger of bounds) ledger[charge]--;
+    counts[charge]++;
+  }
+  return Object.freeze({
+    presence: "none", callsActual: counts.actual, callsReserved: counts.reserved, callsUncertain: counts.uncertain,
+  });
+}
+
+function reportableDutyEvaluation(answer, { boundary, candidate, contractId }) {
+  if (answer?.failed === true || answer?.result === "not_evaluable" ||
+      answer?.advisory !== false || answer.simulated !== false || answer.boundary !== boundary ||
+      typeof candidate !== "string" || !candidate.trim() || answer.candidate !== candidate ||
+      typeof contractId !== "string" || !contractId || answer.contractId !== contractId ||
+      !Array.isArray(answer.duties)) return null;
+  const duties = [];
+  for (const duty of answer.duties) {
+    if (duty?.status === "unclassified") {
+      duties.push(Object.freeze({ status: "unclassified" }));
+    } else if (duty?.status === "due") {
+      if (typeof duty.subObligation !== "string" || !/^[A-Z]\d{2}\.[a-z]$/u.test(duty.subObligation)) return null;
+      duties.push(Object.freeze({
+        subObligation: duty.subObligation,
+        status: "due",
+        origin: typeof duty.origin === "string" && duty.origin.startsWith("overlay:") ? "overlay:applied" : "baseline",
+        resolution: typeof duty.resolution === "string" && /^[a-z_]{1,32}$/u.test(duty.resolution) ? duty.resolution : "due",
+      }));
+    }
+  }
+  return Object.freeze({ boundary, contractId, advisory: false, simulated: false, duties: Object.freeze(duties) });
 }
 
 // The host supplies task history, verified workspace baselines and adapter
@@ -1014,6 +1072,27 @@ export function createProductionCouncilRoutes(council, { now = Date.now, flushDe
   // The repair the host proved for an EP10 contact, read at its admission.
   const requestRepair = new WeakMap();
   let connectedHost = null;
+  const dutyReports = new Map();
+  const reportingRevisionOf = authority => {
+    const revision = authority.revision ?? authority.source?.revision ?? null;
+    if (revision === null || (Number.isSafeInteger(revision) && revision >= 0) ||
+        (typeof revision === "string" && revision.trim())) return revision;
+    return undefined;
+  };
+  function currentDutyReport(conversationId) {
+    const saved = dutyReports.get(conversationId);
+    if (!saved) return null;
+    try {
+      const current = connectedHost?.authority?.(conversationId);
+      if (modeOf() !== "off" && current?.state === "live" && current.source === saved.source &&
+          reportingRevisionOf(current) === saved.revision && current.control?.enabled === true &&
+          current.control.generation === saved.controlGeneration) {
+        return saved.evaluation;
+      }
+    } catch { /* unknown authority */ }
+    dutyReports.delete(conversationId);
+    return null;
+  }
   // The evaluator's snapshot (contract, policy, overlays, modes), built as the ordinary
   // admission builds it: the activation's snapshot merged with the resolved effective policy.
   // The resolved policy alone carries no contract or modes, so it can never decide a protected
@@ -1293,6 +1372,15 @@ export function createProductionCouncilRoutes(council, { now = Date.now, flushDe
     /** Read by the host where building a call's arguments could itself throw. */
     get observeOnly() { return modeOf() !== "enforce"; },
     get mode() { return modeOf(); },
+    // The host service has already authorized this conversation. Reading it
+    // never opens a task in the attempt store or re-evaluates a protected act.
+    readCouncilReporting(conversationId) {
+      const knownTask = connectedHost !== null && typeof conversationId === "string" && conversationId.trim() !== "";
+      return Object.freeze({
+        dutyEvaluation: knownTask ? currentDutyReport(conversationId) : null,
+        operationalUsage: knownTask ? accounting.store.readCallUsage(conversationId) : null,
+      });
+    },
     usageObserved: (request, report) => quietly(() => {
       if (modeOf() === "off") return;
       accounting.accountCost(request, report);
@@ -1305,6 +1393,7 @@ export function createProductionCouncilRoutes(council, { now = Date.now, flushDe
     },
 
     connect(reader) {
+      if (reader !== connectedHost) dutyReports.clear();
       connectedHost = isObject(reader) ? reader : null;
       const ran = observe(() => inner.connect(reader));
       const durable = accounting.connect(reader);
@@ -1596,6 +1685,23 @@ export function createProductionCouncilRoutes(council, { now = Date.now, flushDe
       const proceed = mode !== "enforce" || result === "allow";
       const codes = Object.freeze([...new Set([...(answer.reasonCodes ?? []), ...(answer.applied?.codes ?? [])])]);
       quietly(() => {
+        const task = view.parentTaskId;
+        const saved = dutyReports.get(task);
+        if (saved && saved.source === hostState?.authority?.source) dutyReports.delete(task);
+        if (typeof task === "string" && task.trim() && hostState?.covered === true &&
+            hostState.authority?.state === "live" && hostState.control?.enabled === true &&
+            Number.isSafeInteger(hostState.control.generation) && hostState.control.paused !== true) {
+          const revision = reportingRevisionOf(hostState.authority);
+          const evaluation = isMediated && mediated === true && liveRevision !== null &&
+            revisionFields.evaluatedRevision === liveRevision && revision !== undefined
+            ? reportableDutyEvaluation(answer, { boundary, candidate: candidateId, contractId: policy.contract.contractId })
+            : null;
+          if (evaluation) {
+            if (dutyReports.size >= PRODUCTION_BOUNDS.tasks) dutyReports.delete(dutyReports.keys().next().value);
+            dutyReports.set(task, { source: hostState.authority.source, revision,
+              controlGeneration: hostState.control.generation, evaluation });
+          }
+        }
         Promise.resolve(council.onObservation?.({
           route: "protected",
           boundary,

@@ -228,7 +228,9 @@ async function verifyAcpVersions(plan, featureDir, reportName, { checkReleases =
 
 async function worker(plan, stage) {
   const parent = fs.readFileSync(`/proc/${process.ppid}/cmdline`, 'utf8').split('\0');
-  if (!parent.includes(path.join(skill, 'scripts/run-guarded-command.js'))) throw Error('BUILD_WORKER_REQUIRES_GUARD');
+  if (!parent.includes(path.join(skill, 'scripts/run-guarded-command.js')) ||
+      !parent.includes('--internal-launcher')) throw Error('BUILD_WORKER_REQUIRES_GUARD');
+  if (stage !== 'installed') requireGuardedBuildLineage(process.ppid);
   assertPins(plan, stage === 'installed');
   if (stage === 'freshness') {
     assertSourceFreshness(plan.pin);
@@ -285,7 +287,7 @@ async function installedCheck(plan) {
   if (version !== plan.packageVersion) throw Error('BUILD_INSTALLED_VERSION_MISMATCH');
 }
 
-import { requireBuildTerminal } from './lib/build-terminal.mjs';
+import { requireBuildTerminal, requireGuardedBuildLineage } from './lib/build-terminal.mjs';
 
 export async function main(argv) {
   const command = argv.shift(), options = {};
@@ -380,7 +382,7 @@ export async function main(argv) {
   const file = absolute(options['--plan']), plan = readJson(file);
   if (plan.schemaVersion !== 1 || plan.pin?.repo !== repository || file !== path.join(plan.run, 'plan.json')) throw Error('BUILD_PLAN_INVALID');
   plan.digest = fileHash(file);
-  // Guarded workers run detached after the parent gate and verify their guard below.
+  // Detached workers verify the attached guard's lineage at entry.
   if (command !== 'installed-check' && command !== '_worker') requireBuildTerminal();
   if (command === '_worker') { await worker(plan, options['--stage']); return; }
   assertPins(plan, command === 'installed-check');

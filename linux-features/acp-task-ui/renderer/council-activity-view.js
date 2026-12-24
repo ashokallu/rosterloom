@@ -109,34 +109,75 @@ function acpCouncilActivityViewFactory() {
       out.chip = "Uncertain";
       out.glyph = "⏳";
       out.sentence = "Delivery is uncertain for part of this task; completion stays withheld.";
-    } else if (recordedRoles(view).length) {
-      // The stored view is Council details, not History: the label named a
-      // storage mode the owner read as the whole council.
-      out.chip = "Council details";
-      out.sentence = "Stored assignments for this conversation.";
     } else {
       quietSummary(out, view);
+      var sessions = recordedSessionSummary(view);
+      if (sessions) {
+        if (out.chip !== "Uncertain") {
+          if (sessions.active > 0) {
+            out.chip = "Active";
+            out.glyph = "▶";
+          } else if (sessions.idle > 0) {
+            out.chip = "Idle";
+            out.glyph = "◷";
+          } else if (out.chip !== "Duty pending") {
+            out.chip = "Council details";
+          }
+        }
+        out.sentence = sessions.sentence + " " + out.sentence;
+      }
     }
 
     if (accounting.activeRoundState && accounting.activeRoundState !== "none" &&
       accounting.presence !== "unavailable" && accounting.roundExhausted !== true) {
       out.counters.push(roundCounter(accounting));
     }
-    if (Number.isSafeInteger(usage.callsActual) && usage.callsActual > 0) {
+    if (dimensionKnown(usage) && reportedCount(usage.callsActual) && usage.callsActual > 0) {
       out.counters.push("Usage: " + usage.callsActual + " " + plural(usage.callsActual, "call", "calls"));
+    }
+    if (out.chip === "Assigned" && out.counters.length < 2) {
+      var context = [];
+      var enabled = enabledRolesText(view.availability);
+      var assignedSessions = recordedSessionSummary(view);
+      if (enabled) context.push(enabled);
+      if (assignedSessions) context.push(assignedSessions.sentence);
+      if (context.length > 0) out.counters.push(context.join(" · "));
     }
     out.counters = out.counters.slice(0, 2);
     return out;
   }
 
   function rolesFor(view) {
-    return view.assignments && Array.isArray(view.assignments.roles) ? view.assignments.roles : [];
+    return dimensionKnown(view.assignments) && Array.isArray(view.assignments.roles) ? view.assignments.roles : [];
   }
   function currentRoles(view) {
     return rolesFor(view).filter(function (entry) { return entry && !entry.recorded; });
   }
   function recordedRoles(view) {
     return rolesFor(view).filter(function (entry) { return entry && entry.recorded; });
+  }
+
+  function recordedSessionSummary(view) {
+    var records = recordedRoles(view);
+    if (!records.length) return null;
+    var counts = { active: 0, idle: 0, historical: 0, "status unconfirmed": 0 };
+    records.forEach(function (entry) {
+      if (entry.displayState === "saved" || entry.displayState === "failed" ||
+          (entry.reason !== "cancelling" && isSettledReason(entry.reason)) ||
+          (entry.status !== "cancelling" && entry.status !== "reconciliation-required" && isSettledReason(entry.status))) {
+        counts.historical++;
+      } else if (isActiveHistoryRow(entry)) {
+        counts.active++;
+      } else if (entry.displayState === "idle" || entry.displayState === "waiting-follow-up" ||
+          (!entry.displayState && entry.live === true && entry.status === "idle")) {
+        counts.idle++;
+      } else {
+        counts["status unconfirmed"]++;
+      }
+    });
+    var parts = Object.keys(counts).filter(function (key) { return counts[key] > 0; })
+      .map(function (key) { return counts[key] + " " + key; });
+    return { active: counts.active, idle: counts.idle, sentence: "Council sessions: " + parts.join(" · ") + "." };
   }
   // Bound both disclosures independently of the virtualized chat height.
   // History can render alone, without the activity band's stylesheet.
@@ -380,7 +421,6 @@ function acpCouncilActivityViewFactory() {
     "[data-council-history-sort][data-sort=none] [data-council-history-sort-arrow]::after{transform:rotate(180deg)}" +
     "[data-council-history-row]+[data-council-history-row]{border-top:1px solid color-mix(in srgb,CanvasText 8%,transparent)}" +
     "[data-council-history-role]{min-width:0;overflow-wrap:anywhere}" +
-    roleNameColorStyle() +
     // A value may carry the cache share or the live tag; they wrap under the
     // count instead of spilling into the next column.
     // Centred as one unit, so a count and its cache share (or live tag) stay together under the
@@ -404,7 +444,7 @@ function acpCouncilActivityViewFactory() {
     "padding:10px 14px 0;scrollbar-gutter:auto!important}" +
     // The scroll area ends inside the outline, so a clipped group card never
     // runs into the outer border.
-    "[data-council-history][open]:has(>[data-council-history-grouped]){padding-bottom:12px}" +
+    "[data-council-history][open]:has([data-council-history-grouped]){padding-bottom:12px}" +
     "[data-council-history-group-item]{flex:none;min-width:0}" +
     "[data-council-history-group-card]{margin:0;overflow:hidden;" +
     "border:1px solid color-mix(in srgb,CanvasText 15%,transparent);border-radius:10px}" +
@@ -1007,7 +1047,11 @@ function acpCouncilActivityViewFactory() {
       });
     });
     state.historyRowOrder = rowOrder;
-    history.appendChild(list);
+    // Keep the role palette with the result rows, separate from the accordion.
+    var results = node(doc, "div");
+    results.appendChild(node(doc, "style", null, roleNameColorStyle()));
+    results.appendChild(list);
+    history.appendChild(results);
     history.appendChild(node(doc, "style", null, HISTORY_STYLE));
     restoreDisclosure(state, history, list, "history");
     return history;
@@ -1504,15 +1548,26 @@ function acpCouncilActivityViewFactory() {
       " · " + accounting.assessmentsArrived + "/" + accounting.assessmentsRequired + " arrived";
   }
 
-  // A dimension the host reported, including a reported zero. A missing
-  // dimension, or one marked unavailable or unsupported, is unknown, and an
-  // unknown is never read as zero, none or "nothing needed".
+  // The host can supply placeholder values for an unavailable dimension.
   function dimensionKnown(dimension) {
     return Boolean(dimension) && typeof dimension === "object" &&
-      dimension.presence !== "unavailable" && dimension.presence !== "unsupported";
+      dimension.presence !== "unavailable" && dimension.presence !== "unsupported" &&
+      dimension.presence !== "not_applicable";
   }
-  function availabilityKnown(view) {
-    return dimensionKnown(view.availability) && Number.isSafeInteger(view.availability.enabledCount);
+  function unreportedDimensionLabel(dimension) {
+    if (dimension && dimension.presence === "unsupported") return "unsupported";
+    if (dimension && dimension.presence === "not_applicable") return "not applicable";
+    return "unavailable";
+  }
+  function reportedCount(value) {
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+  function enabledRolesText(availability) {
+    if (!dimensionKnown(availability)) return null;
+    var count = availability.enabledCount;
+    if (reportedCount(count)) return count + " " + plural(count, "role", "roles") + " enabled";
+    var roles = availability.roles;
+    return Array.isArray(roles) && roles.length > 0 ? joinRoles(roles) + " enabled" : null;
   }
   function dutiesKnown(view) {
     return dimensionKnown(view.duties) && Array.isArray(view.duties.obligations);
@@ -1524,7 +1579,7 @@ function acpCouncilActivityViewFactory() {
   // no assignment yet is a pending duty, never "Direct".
   function quietSummary(out, view) {
     out.sentence = quietSentence(view);
-    if (!availabilityKnown(view) || !dutiesKnown(view)) {
+    if (!enabledRolesText(view.availability) || !dutiesKnown(view)) {
       out.chip = "Uncertain";
       out.glyph = "?";
     } else if (view.duties.obligations.length > 0) {
@@ -1534,23 +1589,22 @@ function acpCouncilActivityViewFactory() {
   }
 
   function quietSentence(view) {
-    var haveAvailability = availabilityKnown(view);
+    var enabled = enabledRolesText(view.availability);
     var haveDuties = dutiesKnown(view);
-    var enabled = haveAvailability ? view.availability.enabledCount : 0;
     var duties = haveDuties ? view.duties.obligations : [];
     var dutyText = duties.length > 0
       ? duties.length + " required " + plural(duties.length, "duty", "duties") + " active."
       : null;
     // Only a fully reported pair of facts can say none is needed. A missing
     // half is named as such and the provenance is not claimed.
-    if (!haveAvailability && !haveDuties) return "Role availability and required duties are not reported.";
-    if (!haveDuties) return enabled + " " + plural(enabled, "role", "roles") + " enabled · required duties not reported.";
-    if (!haveAvailability) return "Role availability not reported · " + (dutyText || "no required duties recorded.");
+    if (!enabled && !haveDuties) return "Role availability and required duties are not reported.";
+    if (!haveDuties) return enabled + " · required duties not reported.";
+    if (!enabled) return "Role availability not reported · " + (dutyText || "no required duties recorded.");
     var provenance = "Baseline only";
     for (var i = 0; i < duties.length; i++) {
       if (duties[i] && duties[i].policyProvenance === "overlay_applied") provenance = "Overlay applied";
     }
-    return provenance + " · " + enabled + " " + plural(enabled, "role", "roles") + " enabled, " +
+    return provenance + " · " + enabled + ", " +
       (dutyText || "none needed for this request.");
   }
 
@@ -1644,7 +1698,7 @@ function acpCouncilActivityViewFactory() {
       var roles = Array.isArray(availability.roles) ? availability.roles : [];
       frag.appendChild(node(doc, "p", null, roles.length > 0
         ? "Availability: " + joinRoles(roles) + " enabled"
-        : Number.isSafeInteger(availability.enabledCount)
+        : reportedCount(availability.enabledCount)
           ? "Availability: " + availability.enabledCount + " enabled"
           : "Availability: not reported (not a genuine zero-role result)"));
       frag.appendChild(node(doc, "p", null, "Eligibility: " + safeText(availability.eligibilityState, "observational")));
@@ -1652,9 +1706,9 @@ function acpCouncilActivityViewFactory() {
     }
     if (key === "duties") {
       var duties = (view.duties && Array.isArray(view.duties.obligations)) ? view.duties.obligations : [];
-      if (!dimensionKnown(view.duties)) {
+      if (!dutiesKnown(view)) {
         frag.appendChild(node(doc, "p", null, "Required duties: " +
-          safeText(view.duties && view.duties.presence, "unavailable") +
+          unreportedDimensionLabel(view.duties) +
           " (not a genuine zero-duty result)"));
         return frag;
       }
@@ -1668,9 +1722,9 @@ function acpCouncilActivityViewFactory() {
     }
     if (key === "assignments") {
       var roles = currentRoles(view);
-      if (!dimensionKnown(view.assignments)) {
+      if (!dimensionKnown(view.assignments) || !Array.isArray(view.assignments.roles)) {
         frag.appendChild(node(doc, "p", null, "Current assignments: " +
-          safeText(view.assignments && view.assignments.presence, "unavailable") +
+          unreportedDimensionLabel(view.assignments) +
           " (not a genuine zero-assignment result)"));
         return frag;
       }
@@ -1681,19 +1735,18 @@ function acpCouncilActivityViewFactory() {
           (entry.selfReviewFlag === true ? " · self-review: not independent coverage" : "") +
           (entry.reason ? " · " + safeText(entry.reason, "") : "")));
       });
+      var sessions = recordedSessionSummary(view);
+      if (sessions) frag.appendChild(node(doc, "p", null, sessions.sentence));
       return frag;
     }
     if (key === "progress") {
-      var progress = view.progress || {};
-      if (progress.presence === "unavailable") {
-        frag.appendChild(node(doc, "p", null, "Execution progress: unavailable"));
-        return frag;
-      }
+      var progress = dimensionKnown(view.progress) ? view.progress : {};
+      var stages = [["queuedDemand", "Queued"], ["reserved", "reserved"], ["contacting", "contacting"],
+        ["active", "active"], ["reconciling", "reconciling"], ["settled", "settled"], ["uncertain", "uncertain"]];
+      var reported = stages.filter(function (stage) { return reportedCount(progress[stage[0]]); })
+        .map(function (stage) { return stage[1] + " " + progress[stage[0]]; });
       frag.appendChild(node(doc, "p", null,
-        "Queued " + (progress.queuedDemand || 0) + " · reserved " + (progress.reserved || 0) +
-        " · contacting " + (progress.contacting || 0) + " · active " + (progress.active || 0) +
-        " · reconciling " + (progress.reconciling || 0) + " · settled " + (progress.settled || 0) +
-        " · uncertain " + (progress.uncertain || 0)));
+        reported.length > 0 ? reported.join(" · ") : "Execution progress: unavailable"));
       return frag;
     }
     if (key === "coverage") {
@@ -1734,16 +1787,25 @@ function acpCouncilActivityViewFactory() {
     }
     if (key === "operationalUsage") {
       var usage = view.operationalUsage || {};
-      if (usage.presence === "unavailable") {
-        frag.appendChild(node(doc, "p", null, "Call count unavailable"));
-        return frag;
+      var haveUsage = dimensionKnown(view.operationalUsage);
+      var haveActualCalls = haveUsage && reportedCount(usage.callsActual);
+      var calls = [];
+      if (haveUsage) {
+        if (haveActualCalls) {
+          calls.push(usage.callsActual + " " + plural(usage.callsActual, "call", "calls") + " actual");
+        }
+        if (reportedCount(usage.callsReserved)) calls.push(usage.callsReserved + " reserved");
+        if (reportedCount(usage.callsUncertain)) calls.push(usage.callsUncertain + " uncertain");
+        if (calls.length > 0) frag.appendChild(node(doc, "p", null, "Usage: " + calls.join(", ")));
+        if (usage.spendActual != null || usage.spendBounded != null) {
+          frag.appendChild(node(doc, "p", null,
+            "Spend: " + (usage.spendActual != null ? usage.spendActual : "—") + " actual, " +
+            (usage.spendBounded != null ? usage.spendBounded : "—") + " bounded"));
+        }
       }
-      frag.appendChild(node(doc, "p", null,
-        "Usage: " + (usage.callsActual || 0) + " " + plural(usage.callsActual || 0, "call", "calls") +
-        " actual, " + (usage.callsReserved || 0) + " reserved, " + (usage.callsUncertain || 0) + " uncertain"));
-      frag.appendChild(node(doc, "p", null,
-        "Spend: " + (usage.spendActual != null ? usage.spendActual : "—") + " actual, " +
-        (usage.spendBounded != null ? usage.spendBounded : "—") + " bounded"));
+      if (!haveActualCalls) {
+        frag.appendChild(node(doc, "p", null, "Call count unavailable"));
+      }
       return frag;
     }
     if (key === "holds") {
@@ -1785,7 +1847,7 @@ function acpCouncilActivityViewFactory() {
 
   function sectionHasContent(key, view) {
     if (key === "availability" || key === "duties" || key === "assignments" || key === "operationalUsage") return true;
-    if (key === "progress") return view.progress && view.progress.presence !== "unavailable";
+    if (key === "progress") return dimensionKnown(view.progress);
     if (key === "coverage") return view.coverage && Array.isArray(view.coverage.subjects) && view.coverage.subjects.length > 0;
     if (key === "diversity") return view.diversity && view.diversity.presence !== "unavailable";
     if (key === "critiqueAccounting") return view.critiqueAccounting && view.critiqueAccounting.presence !== "unavailable";

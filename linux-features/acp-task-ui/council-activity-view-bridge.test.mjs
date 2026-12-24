@@ -721,7 +721,7 @@ test("stored assignments stay collapsed in the Workbench surface and never inlin
       quiet: { inlineQuiet: false }, progress: { settled: 55 },
     });
     const summary = factory.summaryFor(view);
-    assert.equal(summary.chip, "Council details");
+    assert.equal(summary.chip, "Uncertain");
     assert.equal(summary.counters.length, 0);
 
     // The inline seam never carries the Assignment history.

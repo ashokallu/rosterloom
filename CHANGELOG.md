@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Sync Computer Use 0.7.75. Community rechecks window focus before protected
+  key, coordinate click, and scroll delivery. Community's `type_text` requires
+  the window, element, and snapshot identity of the focused AT-SPI field.
+  Reading a page with HTML table headers avoids the AT-SPI role-name query that
+  can crash WebKitGTK.
+
+- Sync Computer Use 0.7.74. `get_app_state` reports `typing`: the focused text
+  field, a browser's address bar, the page's own fields, and the `target` that
+  text belongs in when the request names none. The recommendation stays absent
+  when browser chrome cannot be distinguished from the intended field.
+
+- Sync Computer Use 0.7.73. On GNOME Wayland, element-targeted clicks and scrolls
+  use verified window and monitor geometry. Xwayland element actions also
+  require live bounds for pointer input. GNOME screenshots try the Shell
+  extension first and use a private directory for each capture.
+
 - Nix: the NixOS and Home Manager modules expose a read-only
   `programs.codexDesktopLinux.bundledCliPackage`, the Codex CLI bundled in the
   Desktop build the module selects. With custom `linuxFeatures`, Home Manager's

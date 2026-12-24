@@ -564,7 +564,7 @@ class WindowControlDBus extends GObject.Object {
         let stream = null;
         try {
             const file = Gio.File.new_for_path(path);
-            stream = file.replace(null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+            stream = file.create(Gio.FileCreateFlags.PRIVATE, null);
             const screenshot = new Shell.Screenshot();
             screenshot.screenshot(false, stream, (_object, result) => {
                 let ok = false;
@@ -1479,6 +1479,8 @@ class WindowControlDBus extends GObject.Object {
 
         const app = Shell.WindowTracker.get_default().get_window_app(window);
         const rect = window.get_frame_rect();
+        // The whole surface, with the shadow a client draws around its frame.
+        const buffer = window.get_buffer_rect();
         const workspace = window.get_workspace?.();
 
         return {
@@ -1493,7 +1495,14 @@ class WindowControlDBus extends GObject.Object {
                 width: rect.width,
                 height: rect.height,
             } : null,
+            buffer_bounds: buffer ? {
+                x: buffer.x,
+                y: buffer.y,
+                width: buffer.width,
+                height: buffer.height,
+            } : null,
             workspace: workspace?.index?.() ?? null,
+            on_active_workspace: window.located_on_workspace?.(global.workspace_manager.get_active_workspace()) ?? true,
             focused: global.display.focus_window === window && !Main.overview.visible,
             hidden: window.minimized ?? false,
             client_type: clientTypeName(window.get_client_type?.()),
@@ -1507,7 +1516,19 @@ class WindowControlDBus extends GObject.Object {
 
         const canonicalPath = GLib.canonicalize_filename(path, null);
         const tmpDir = GLib.canonicalize_filename(GLib.get_tmp_dir(), null);
-        if (GLib.path_get_dirname(canonicalPath) !== tmpDir)
+        const parent = GLib.path_get_dirname(canonicalPath);
+        if (GLib.path_get_basename(canonicalPath) === 'screen.png' &&
+            /^cul-extension-shot-[0-9]+-[0-9a-f]{16}$/.test(GLib.path_get_basename(parent))) {
+            const base = GLib.path_get_dirname(parent);
+            const runtimeDir = GLib.canonicalize_filename(GLib.get_user_runtime_dir(), null);
+            if (base !== runtimeDir && base !== tmpDir)
+                return false;
+
+            const directory = Gio.File.new_for_path(parent);
+            return directory.query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) ===
+                Gio.FileType.DIRECTORY;
+        }
+        if (parent !== tmpDir)
             return false;
 
         const basename = GLib.path_get_basename(canonicalPath);

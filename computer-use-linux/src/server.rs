@@ -1,7 +1,8 @@
 use crate::appshot_capture::{run_appshot_capture_transaction, AppshotCaptureOperations};
 use crate::atspi_tree::{
     accessibility_chrome_context, list_accessible_apps,
-    object_ref_application_pid, object_ref_owner_pid,
+    object_ref_application_pid, object_ref_owner_pid, object_ref_scrolled_view_extents,
+    object_ref_window_extents,
     perform_action as invoke_accessibility_action, perform_named_action,
     read_accessible_text_state, accessible_text_write_available, accessible_object_supports_text,
     accessible_object_is_focused, accessible_window_relative_bounds, set_accessible_text_selection,
@@ -56,6 +57,7 @@ use crate::windowing::backends::kwin::{
 };
 use crate::windowing::backends::x11;
 use crate::windowing::registry;
+use crate::windowing::target::check_focus_kept;
 use crate::windows::{
     focus_window_target, focused_window, focused_window_with_backend, list_windows,
     resolve_window_target, verify_window_target_focused, window_permission_hint, WindowFocusResult,
@@ -2844,7 +2846,13 @@ impl ComputerUseLinux {
         let mut window_scope = None;
         let mut interactive_note = None;
         let detail = NodeDetail::from_verbose(verbose);
-        let (mut accessibility_tree, accessibility_tree_raw_count, accessibility_error, tree_read) =
+        let (
+            mut accessibility_tree,
+            accessibility_tree_raw_count,
+            accessibility_error,
+            tree_read,
+            typing,
+        ) =
             if diagnostics.readiness.can_build_accessibility_tree {
                 let target_pid = accessibility_snapshot_target_pid(
                     app_filter.as_deref(),
@@ -2882,31 +2890,27 @@ impl ComputerUseLinux {
                         accessibility_tree_truncated = snapshot.truncated;
                         window_scope = snapshot.window_scope;
                         let raw_count = snapshot.nodes.len();
-                        let (nodes, note) = compact_accessibility_tree_with_note(
+                        let AppStateTree {
+                            nodes,
+                            shell_only_note: shell_note,
+                            interactive_note: filter_note,
+                            typing,
+                        } = prepare_app_state_tree(
                             snapshot.nodes,
                             tree_scoped,
                             accessibility_tree_truncated,
+                            params.interactive_only.unwrap_or(false),
                         );
-                        shell_only_note = note;
-                        let nodes = if params.interactive_only.unwrap_or(false) {
-                            let compacted = nodes.len();
-                            let nodes = interactive_accessibility_tree(nodes);
-                            interactive_note = Some(format!(
-                                "interactive_only kept {} of {compacted} compacted nodes; element_index values match the full tree.",
-                                nodes.len()
-                            ));
-                            nodes
-                        } else {
-                            nodes
-                        };
+                        shell_only_note = shell_note;
+                        interactive_note = filter_note;
                         let read = if raw_count == 0 {
                             TreeRead::Failed
                         } else {
                             TreeRead::Nodes
                         };
-                        (nodes, raw_count, None, read)
+                        (nodes, raw_count, None, read, typing)
                     }
-                    Err(error) => (Vec::new(), 0, Some(format!("{error:#}")), TreeRead::Failed),
+                    Err(error) => (Vec::new(), 0, Some(format!("{error:#}")), TreeRead::Failed, None),
                 }
             } else {
                 (
@@ -2917,6 +2921,7 @@ impl ComputerUseLinux {
                             .to_string(),
                     ),
                     TreeRead::AccessibilityOff,
+                    None,
                 )
             };
         let desktop_context = inspect_desktop_context(
@@ -3074,6 +3079,7 @@ impl ComputerUseLinux {
             }),
             screenshot_error,
             snapshot_id,
+            typing,
             accessibility_tree: TreeNodes::new(Vec::new(), detail),
             accessibility_tree_raw_count,
             accessibility_tree_spill: None,
@@ -3951,16 +3957,22 @@ impl ComputerUseLinux {
                         "the focused window is not a KWin Wayland target",
                         received,
                     );
-                } else if self.is_wayland_session()
-                    && focus.as_ref().is_some_and(|value|
-                        value.requested_window.backend == GNOME_SHELL_EXTENSION_BACKEND)
-                {
-                    match self.prepare_gnome_element_click(
-                        &node, center, focus.as_ref().expect("coordinate target checked"),
-                        coordinate_map.capture_rect,
-                    ).await {
+                } else if self.should_map_gnome_element(focus.as_ref()) {
+                    match self
+                        .prepare_gnome_element_pointer(
+                            &node,
+                            center,
+                            focus.as_ref().expect("coordinate target checked"),
+                            coordinate_map.capture_rect,
+                        )
+                        .await
+                    {
                         Ok(point) => point,
-                        Err(message) => return Json(failed_action("click", message, received)),
+                        Err(message) => {
+                            return Json(gnome_element_not_mapped(
+                                "click", node.index, &message, received,
+                            ));
+                        }
                     }
                 } else {
                     center
@@ -4085,6 +4097,11 @@ impl ComputerUseLinux {
         let armed_for_operation = armed.clone();
         let (guards, result) =
             run_cancellation_safe_guarded((ui_lease_guard, input_guard), async move {
+                let focus = focus.expect("coordinate target checked");
+                if let Err(message) = recheck_focus(Some(&focus)).await {
+                    server.cancel_pointer_sequence(&armed_for_operation).await;
+                    return Err(message);
+                }
                 notify_absolute_motion(x.into(), y.into())
                     .await
                     .map_err(|error| format!("Protected GNOME motion request failed: {error:#}"))?;
@@ -4102,6 +4119,12 @@ impl ComputerUseLinux {
                     .virtual_input_delivery
                     .map(|delivery| delivery.sequence)
                     .unwrap_or_default();
+                if let Err(error) = check_focus_kept(&focus).await {
+                    server.cancel_pointer_sequence(&armed_for_operation).await;
+                    return Err(format!(
+                        "The pointer moved, but the click was withheld after the target lost focus: {error:#}"
+                    ));
+                }
                 notify_pointer_button(clutter_button, true)
                     .await
                     .map_err(|error| format!("Protected GNOME button-press request failed: {error:#}"))?;
@@ -4591,6 +4614,9 @@ impl ComputerUseLinux {
 
     async fn dispatch_scroll_detailed(&self, mut params: ScrollParams, scope: &mut PostActionScope) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
+        if params.x.is_some() != params.y.is_some() {
+            return Json(failed_action("scroll", "Pass both x and y for an explicit scroll point.".into(), received));
+        }
         if scroll_resolves_cached_element(&params) {
             if let Err(message) = self.require_snapshot_id("scroll", params.snapshot_id.as_deref()) {
                 return Json(failed_action("scroll", message, received));
@@ -4703,7 +4729,7 @@ impl ComputerUseLinux {
                 });
             }
         }
-        let target_point =
+        let mut target_point =
             match self.resolve_optional_target_point(params.x, params.y, params.element_index) {
                 Ok(Some(point)) => point,
                 Ok(None) => {
@@ -4727,6 +4753,17 @@ impl ComputerUseLinux {
                     });
                 }
             };
+        if let Some(index) = params.element_index.filter(|_| {
+            scroll_resolves_cached_element(&params) && self.should_map_gnome_element(Some(&focus))
+        }) {
+            let Some(node) = self.cached_node_for(Some(index), &ElementSelector::default(), ElementResolvePurpose::Click) else {
+                return Json(gnome_element_not_mapped("scroll", index, "the observed element is unavailable", received));
+            };
+            match self.prepare_gnome_element_pointer(&node, target_point, &focus, coordinate_map.capture_rect).await {
+                Ok(point) => target_point = point,
+                Err(message) => return Json(gnome_element_not_mapped("scroll", index, &message, received)),
+            }
+        }
         if !point_inside_capture_rect(target_point, coordinate_map.capture_rect) {
             return Json(ActionOutput {
                 ok: false,
@@ -4844,6 +4881,7 @@ impl ComputerUseLinux {
         let (guards, result) =
             run_cancellation_safe_guarded((ui_lease_guard, input_guard), async move {
                 let operation = async {
+                    recheck_focus(Some(&focus)).await?;
                     notify_absolute_motion(target_point.0.into(), target_point.1.into())
                         .await
                         .map_err(|error| {
@@ -4865,6 +4903,9 @@ impl ComputerUseLinux {
                     .await
                     .map_err(|error| {
                         format!("Protected portal-scroll authorization failed: {error:#}")
+                    })?;
+                    check_focus_kept(&focus).await.map_err(|error| {
+                        format!("The pointer moved, but scrolling was withheld after the target lost focus: {error:#}")
                     })?;
                     if let Err(error) =
                         portal_scroll(&portal_session, Some(target_point), direction, units).await
@@ -5456,6 +5497,9 @@ impl ComputerUseLinux {
             .collect::<Vec<_>>();
         let input_guard =
             InputOperationGuard::new(Arc::clone(&self.input_operation_lock).lock_owned().await);
+        if let Err(message) = recheck_focus(Some(&focus)).await {
+            return Json(failed_action("press_key", message, received));
+        }
         let sent = tokio::time::timeout(
             Duration::from_millis(250),
             press_keycode_chord(&session, &modifiers, i32::from(chord_key), input_guard),
@@ -7921,6 +7965,7 @@ fn editor_selection_ready(
             }
         };
         let focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: window,
             focused_window: None,
             exact_window_focused: false,
@@ -9999,6 +10044,10 @@ struct GetAppStateOutput {
     /// replaced is refused. Absent when the tree read failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_id: Option<String>,
+    /// Which field typed text belongs in: on a web page its own field, not the
+    /// address bar a new page leaves focused. Absent when no field takes text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    typing: Option<crate::typing_target::TypingFields>,
     /// Compacted tree, or its leading nodes when the whole tree is in
     /// `accessibility_tree_spill`. Nodes use the compact encoding (empty and
     /// default fields left out, actions by name) unless verbose=true.
@@ -14343,6 +14392,7 @@ impl ComputerUseLinux {
         element_bounds: Option<&crate::atspi_tree::Bounds>,
         button: Option<&str>,
         count: u32,
+        focus: Option<&WindowFocusResult>,
         received: Option<serde_json::Value>,
         input_guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Option<ActionOutput> {
@@ -14369,6 +14419,7 @@ impl ComputerUseLinux {
                 button,
                 count: count.clamp(1, 3) as u8,
             },
+            focus,
             received,
             input_guard,
         )
@@ -14399,6 +14450,7 @@ impl ComputerUseLinux {
         &self,
         action: &str,
         request: crate::pixelflux::PixelfluxAction,
+        focus: Option<&WindowFocusResult>,
         received: Option<serde_json::Value>,
         input_guard: G,
     ) -> Option<ActionOutput> {
@@ -14408,6 +14460,9 @@ impl ComputerUseLinux {
                 return None;
             }
             return Some(pixelflux_action_output(action, Err(error), received));
+        }
+        if let Err(message) = recheck_focus(focus).await {
+            return Some(action_result(action, Err(message), received));
         }
         let (_retained, dispatched) = run_cancellation_safe_input(input_guard, async move {
             Ok::<_, String>(crate::pixelflux::send(&config, &request).await.map(|_| ()))
@@ -15269,6 +15324,111 @@ impl ComputerUseLinux {
         )
     }
 
+    /// Whether an element's extents have to be mapped from its window to the
+    /// desktop through the GNOME Shell extension.
+    fn should_map_gnome_element(&self, focus: Option<&WindowFocusResult>) -> bool {
+        let cached_backend = self
+            .last_snapshot
+            .lock()
+            .ok()
+            .and_then(|snapshot| snapshot.window_backend.clone());
+        gnome_element_mapping_required(
+            self.is_wayland_session(),
+            self.is_gnome_wayland_session(),
+            cached_backend.as_deref(),
+            focus.map(|focus| focus.requested_window.backend.as_str()),
+        )
+    }
+
+    /// Where an element is on a GNOME Wayland desktop. Wayland applications
+    /// only know positions inside their own window, so the window's place
+    /// comes from GNOME Shell. Xwayland returns no mapped point so the
+    /// caller checks the element's live bounds separately.
+    async fn map_gnome_element(
+        &self,
+        node: &AccessibilityNode,
+        focus: Option<&WindowFocusResult>,
+    ) -> std::result::Result<Option<(i32, i32)>, String> {
+        use crate::windowing::backends::gnome;
+
+        let (frame_node, snapshot_window) = {
+            let cached = self
+                .last_snapshot
+                .lock()
+                .map_err(|_| "cached accessibility snapshot is unavailable".to_string())?;
+            (
+                depth_one_ancestor(&cached.nodes, node)?.clone(),
+                cached.window_id,
+            )
+        };
+        let windows = match gnome::extension_window_geometry().await {
+            Ok(Some(windows)) => windows,
+            Ok(None) => return Err("the GNOME Shell extension is not running".to_string()),
+            Err(error) => return Err(format!("could not read the GNOME Shell windows: {error:#}")),
+        };
+        let mut element_frame = gnome::ElementFrame {
+            size: (0, 0),
+            title: frame_node.name.clone(),
+            pid: object_ref_application_pid(&node.object_ref)
+                .await
+                .map_err(|error| format!("could not read the element's application: {error:#}"))?,
+            snapshot_window,
+        };
+        if gnome::is_x11_application(&windows, &element_frame) {
+            return Ok(None);
+        }
+        let live_title = crate::atspi_tree::current_frame_title(&frame_node.object_ref)
+            .await
+            .map_err(|err| format!("cannot verify window title: {err:#}"))?;
+        if live_title != element_frame.title {
+            return Err("the window title changed; refresh get_app_state".into());
+        }
+        let frame = object_ref_window_extents(&frame_node.object_ref)
+            .await
+            .map_err(|error| format!("could not read the window's AT-SPI extents: {error:#}"))?;
+        element_frame.size = (frame.width, frame.height);
+        let placement =
+            gnome::place_frame(&windows, &element_frame).map_err(|error| format!("{error:#}"))?;
+        let gnome::FramePlacement::At { window_id, origin } = placement else {
+            return Ok(None);
+        };
+        if let Some(focused) = focus.map(|focus| focus.requested_window.window_id) {
+            if focused != window_id {
+                return Err(format!(
+                    "the element is in window_id {window_id}, not in the targeted window_id {focused}"
+                ));
+            }
+        }
+        let element = object_ref_window_extents(&node.object_ref)
+            .await
+            .map_err(|error| format!("could not read the element's AT-SPI extents: {error:#}"))?;
+        // Toolkits that do not show an element scrolled out of view say so.
+        let states = crate::atspi_tree::object_ref_states(&node.object_ref)
+            .await
+            .map_err(|error| format!("could not read the element's states: {error:#}"))?;
+        require_showing(&states)?;
+        let clips = object_ref_scrolled_view_extents(&node.object_ref)
+            .await
+            .map_err(|error| {
+                format!("could not read the extents of the element's scrolled views: {error:#}")
+            })?;
+        let clips = clips.ok_or_else(|| {
+            "the element is in a GTK 3 popover, which does not report where its content is in the window".to_string()
+        })?;
+        let point = point_in_frame_clipped(&frame, &element, &clips)?;
+        let (_, _, width, height) = self
+            .capture_space_rect()
+            .await
+            .ok_or("cannot determine capture dimensions")?;
+        let monitors = gnome::extension_monitor_layout()
+            .await
+            .map_err(|err| format!("cannot read monitor layout: {err:#}"))?
+            .into_iter()
+            .map(|m| (m.x, m.y, m.width, m.height))
+            .collect::<Vec<_>>();
+        map_visible_point(origin, point, &monitors, (width as u32, height as u32)).map(Some)
+    }
+
     async fn prepare_kwin_element_click(
         &self,
         node: &AccessibilityNode,
@@ -15360,7 +15520,21 @@ impl ComputerUseLinux {
         })
     }
 
-    async fn prepare_gnome_element_click(
+    async fn prepare_gnome_element_pointer(
+        &self,
+        node: &AccessibilityNode,
+        center: (i32, i32),
+        focus: &WindowFocusResult,
+        capture_rect: (i32, i32, u32, u32),
+    ) -> std::result::Result<(i32, i32), String> {
+        let mapped = self.map_gnome_element(node, Some(focus)).await;
+        resolve_gnome_element_click_point(mapped, || {
+            self.verify_xwayland_element_point(node, center, focus, capture_rect)
+        })
+        .await
+    }
+
+    async fn verify_xwayland_element_point(
         &self,
         node: &AccessibilityNode,
         center: (i32, i32),
@@ -15444,9 +15618,9 @@ impl ComputerUseLinux {
         // (GTK3 X11 HiDPI, GTK4 zero-origin bounds). Ordinary activation does
         // not need a guessed scale when the target exposes its native action.
         if is_plain_left_click(params.button.as_deref(), params.click_count) {
-            if let Some(action) =
-                primary_action(&node.actions).filter(|action| click_equivalent_action(action))
-            {
+            if let Some(action) = primary_action(&node.actions).filter(|action| {
+                click_equivalent_action(&node, action, self.should_map_gnome_element(None))
+            }) {
                 return Ok(ClickTarget::PrimaryAction {
                     object_ref: node.object_ref.clone(),
                     action_name: Some(action.name.clone()),
@@ -16045,6 +16219,162 @@ impl PreparedKwinElementClick {
     fn portal_point(self) -> (i32, i32) {
         self.point.logical
     }
+}
+
+fn map_visible_point(
+    origin: (i32, i32),
+    point: (i32, i32),
+    monitors: &[(i32, i32, i32, i32)],
+    size: (u32, u32),
+) -> std::result::Result<(i32, i32), String> {
+    let logical = (
+        origin.0.saturating_add(point.0),
+        origin.1.saturating_add(point.1),
+    );
+    let rectangles = monitor_rects_in_capture(monitors, size).ok_or("invalid monitor geometry")?;
+    if !monitors.iter().any(|&(x, y, w, h)| {
+        logical.0 >= x
+            && logical.0 < x.saturating_add(w)
+            && logical.1 >= y
+            && logical.1 < y.saturating_add(h)
+    }) {
+        return Err("element is outside the visible monitors".into());
+    }
+    let bounds = crate::windowing::WindowBounds {
+        x: Some(logical.0),
+        y: Some(logical.1),
+        width: 1,
+        height: 1,
+    };
+    let (x, y, _, _) = logical_window_crop_rect(&bounds, monitors, size.0, size.1)
+        .map_err(|err| err.to_string())?;
+    if x < 0
+        || y < 0
+        || x as u32 >= size.0
+        || y as u32 >= size.1
+        || !point_on_capture_monitor(&rectangles, x, y)
+    {
+        return Err("element is outside the captured monitors".into());
+    }
+    Ok((x, y))
+}
+
+fn gnome_element_mapping_required(
+    is_wayland: bool,
+    is_gnome_wayland: bool,
+    cached_backend: Option<&str>,
+    explicit_backend: Option<&str>,
+) -> bool {
+    // Without the extension nothing reports where windows are.
+    is_wayland
+        && explicit_backend
+            .or(cached_backend)
+            .map_or(is_gnome_wayland, |backend| {
+                matches!(
+                    backend,
+                    GNOME_SHELL_EXTENSION_BACKEND | GNOME_SHELL_INTROSPECT_BACKEND
+                )
+            })
+}
+
+async fn resolve_gnome_element_click_point<F, Fut>(
+    mapped: std::result::Result<Option<(i32, i32)>, String>,
+    verify_xwayland: F,
+) -> std::result::Result<(i32, i32), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = std::result::Result<(i32, i32), String>>,
+{
+    match mapped? {
+        Some(point) => Ok(point),
+        // The native mapper supplies no point for Xwayland. Verify the
+        // cached element against its live bounds before using any point.
+        None => verify_xwayland().await,
+    }
+}
+
+fn gnome_element_not_mapped(
+    action: &str,
+    element_index: u32,
+    detail: &str,
+    received: Option<serde_json::Value>,
+) -> ActionOutput {
+    ActionOutput {
+        ok: false,
+        implemented: true,
+        action: action.to_string(),
+        message: format!(
+            "{action} was not sent: could not place element_index {element_index} on the GNOME desktop: {detail}. No pointer event was emitted. Call get_app_state with the window_id and retry with the refreshed element_index, or pass screenshot x/y coordinates."
+        ),
+        received,
+    }
+}
+
+/// The top-level window node an element is in.
+fn depth_one_ancestor<'a>(
+    nodes: &'a [AccessibilityNode],
+    node: &'a AccessibilityNode,
+) -> std::result::Result<&'a AccessibilityNode, String> {
+    let mut current = node;
+    // A parent comes before its children, so the index has to go down.
+    while current.depth > 1 {
+        current = current
+            .parent_index
+            .filter(|index| *index < current.index)
+            .and_then(|index| nodes.iter().find(|candidate| candidate.index == index))
+            .ok_or_else(|| "cached element has no top-level window ancestor".to_string())?;
+    }
+    if current.depth == 1 {
+        Ok(current)
+    } else {
+        Err("cached element is not inside a top-level window".to_string())
+    }
+}
+
+fn require_showing(states: &[String]) -> std::result::Result<(), String> {
+    if states.iter().any(|state| state == "showing") {
+        Ok(())
+    } else {
+        Err("the application does not show the element; scroll it into view first".to_string())
+    }
+}
+
+/// The centre of the part of an element that is inside its window, measured
+/// from the window's corner.
+#[cfg(test)]
+fn point_in_frame(
+    frame: &crate::atspi_tree::Bounds,
+    element: &crate::atspi_tree::Bounds,
+) -> std::result::Result<(i32, i32), String> {
+    point_in_frame_clipped(frame, element, &[])
+}
+
+/// The centre of the part of an element that is inside its window and the
+/// views that scroll it, measured from the window's corner. All extents are
+/// in AT-SPI window coordinates.
+fn point_in_frame_clipped(
+    frame: &crate::atspi_tree::Bounds,
+    element: &crate::atspi_tree::Bounds,
+    clips: &[crate::atspi_tree::Bounds],
+) -> std::result::Result<(i32, i32), String> {
+    let span = |position: i32, size: i32| (position, position.saturating_add(size));
+    let mut x = span(element.x, element.width);
+    let mut y = span(element.y, element.height);
+    for clip in clips.iter().chain(std::iter::once(frame)) {
+        let (cx, cy) = (span(clip.x, clip.width), span(clip.y, clip.height));
+        x = (x.0.max(cx.0), x.1.min(cx.1));
+        y = (y.0.max(cy.0), y.1.min(cy.1));
+    }
+    if x.0 >= x.1 || y.0 >= y.1 {
+        return Err(
+            "the element is outside its window or its scrolled view; scroll it into view first"
+                .to_string(),
+        );
+    }
+    Ok((
+        x.0 + (x.1 - x.0) / 2 - frame.x,
+        y.0 + (y.1 - y.0) / 2 - frame.y,
+    ))
 }
 
 fn kwin_element_adapter_required(
@@ -16849,11 +17179,25 @@ fn is_plain_left_click(button: Option<&str>, click_count: Option<u32>) -> bool {
     matches!(button.to_ascii_lowercase().as_str(), "left" | "primary") && click_count == 1
 }
 
-fn click_equivalent_action(action: &AccessibilityAction) -> bool {
-    matches!(
-        action.name.to_ascii_lowercase().as_str(),
-        "click" | "press" | "toggle"
-    )
+fn click_equivalent_action(
+    node: &AccessibilityNode,
+    action: &AccessibilityAction,
+    gnome: bool,
+) -> bool {
+    match action.name.to_ascii_lowercase().as_str() {
+        "click" | "press" => true,
+        // On the items of a list, tree or table, Qt flips the selection and
+        // GTK 3 activates the row, also on checkable items: the application
+        // sees no click, and a check box is not checked.
+        "toggle" => {
+            !gnome
+                || !matches!(
+                    node.role.as_str(),
+                    "list item" | "tree item" | "table cell" | "cell"
+                )
+        }
+        _ => false,
+    }
 }
 
 fn requested_or_primary_action(action: Option<&str>) -> &str {
@@ -16991,6 +17335,61 @@ fn fit_tree(
     }
 }
 
+struct AppStateTree {
+    nodes: Vec<AccessibilityNode>,
+    shell_only_note: Option<&'static str>,
+    interactive_note: Option<String>,
+    typing: Option<crate::typing_target::TypingFields>,
+}
+
+fn prepare_app_state_tree(
+    nodes: Vec<AccessibilityNode>,
+    scoped: bool,
+    truncated: bool,
+    interactive_only: bool,
+) -> AppStateTree {
+    // Compaction can remove containers, and an interactive view can hide
+    // page ancestry needed to distinguish page editors from browser chrome.
+    let typing = crate::typing_target::typing_fields(&nodes, truncated);
+    let shell_only_note = shell_only_accessibility_tree_note(&nodes, scoped, truncated);
+    let (mut nodes, old_to_new) = compact_accessibility_tree_with_index_map(nodes);
+    let interactive_note = if interactive_only {
+        let compacted = nodes.len();
+        nodes = interactive_accessibility_tree(nodes);
+        Some(format!(
+            "interactive_only kept {} of {compacted} compacted nodes; element_index values match the full tree.",
+            nodes.len()
+        ))
+    } else {
+        None
+    };
+    let typing = typing.and_then(|mut fields| {
+        let visible: std::collections::HashSet<_> = nodes.iter().map(|node| node.index).collect();
+        let remap = |old: u32| {
+            old_to_new
+                .get(old as usize)
+                .copied()
+                .flatten()
+                .filter(|new| visible.contains(new))
+        };
+        fields.target = fields.target.and_then(remap);
+        fields.focused = fields.focused.and_then(remap);
+        fields.address_bar = fields.address_bar.and_then(remap);
+        fields.page_fields = fields.page_fields.into_iter().filter_map(remap).collect();
+        (fields.target.is_some()
+            || fields.focused.is_some()
+            || fields.address_bar.is_some()
+            || !fields.page_fields.is_empty())
+        .then_some(fields)
+    });
+    AppStateTree {
+        nodes,
+        shell_only_note,
+        interactive_note,
+        typing,
+    }
+}
+
 fn compact_accessibility_tree_with_note(
     nodes: Vec<AccessibilityNode>,
     scoped: bool,
@@ -17002,8 +17401,14 @@ fn compact_accessibility_tree_with_note(
 }
 
 fn compact_accessibility_tree(nodes: Vec<AccessibilityNode>) -> Vec<AccessibilityNode> {
+    compact_accessibility_tree_with_index_map(nodes).0
+}
+
+fn compact_accessibility_tree_with_index_map(
+    nodes: Vec<AccessibilityNode>,
+) -> (Vec<AccessibilityNode>, Vec<Option<u32>>) {
     if nodes.is_empty() {
-        return nodes;
+        return (nodes, Vec::new());
     }
 
     let keep = nodes
@@ -17043,7 +17448,7 @@ fn compact_accessibility_tree(nodes: Vec<AccessibilityNode>) -> Vec<Accessibilit
         node.child_count = child_counts[index];
     }
 
-    compacted
+    (compacted, old_to_new)
 }
 
 fn nearest_kept_parent(
@@ -17240,6 +17645,11 @@ fn should_keep_accessibility_node(node: &AccessibilityNode) -> bool {
     // interactive_only runs on this tree, so keep what it keeps: controls
     // whatever their actions, and a live region whose text sits in its children.
     if is_control_role(&node.role) || (is_live_region_role(&node.role) && node.child_count > 0) {
+        return true;
+    }
+
+    // Marks where a page begins, also when it has no title: typing_target needs it.
+    if crate::typing_target::is_page(node) {
         return true;
     }
 
@@ -19036,6 +19446,90 @@ fn focus_satisfies_target(focus: &WindowFocusResult, target: &WindowTarget) -> b
     }
 }
 
+/// Ask again whether the target still has the focus, as the last step before
+/// input is sent: settling, consent dialogs and device setup come after the
+/// first check. Input without a window target has nothing to check.
+async fn recheck_focus(focus: Option<&WindowFocusResult>) -> std::result::Result<(), String> {
+    let Some(focus) = focus else {
+        return Ok(());
+    };
+    check_focus_kept(focus).await.map_err(|error| {
+        format!(
+            "Nothing was sent: the target window's focus did not hold until the input ({error:#})"
+        )
+    })
+}
+
+/// Characters typed between two focus checks. Long text takes seconds, so the
+/// target can lose the focus in the middle. At 12 ms a character this checks
+/// about every 0.4 s, and short text is sent after a single check.
+const FOCUS_CHECK_CHARS: usize = 32;
+
+/// `recheck_focus` for text of which `sent` characters are already typed.
+async fn recheck_focus_while_typing(
+    focus: Option<&WindowFocusResult>,
+    sent: usize,
+    total: usize,
+) -> std::result::Result<(), String> {
+    match focus {
+        Some(focus) if sent > 0 => check_focus_kept(focus).await.map_err(|error| {
+            format!("Typing stopped after {sent} of {total} characters and the rest was not sent: the target window's focus did not hold ({error:#})")
+        }),
+        focus => recheck_focus(focus).await,
+    }
+}
+
+/// Type `text` with one command per chunk, and stop between chunks when the
+/// target lost the focus. Text without a window target goes out in one piece.
+/// `type_chunk` returns None when its command could not start, and so does
+/// this function when that was the first one.
+async fn type_in_chunks<Check, Checked, SendChunk, Sent>(
+    text: &str,
+    chunked: bool,
+    mut check_focus: Check,
+    mut type_chunk: SendChunk,
+) -> std::result::Result<Option<Output>, String>
+where
+    Check: FnMut(usize, usize) -> Checked,
+    Checked: Future<Output = std::result::Result<(), String>>,
+    SendChunk: FnMut(String) -> Sent,
+    Sent: Future<Output = std::result::Result<Option<Output>, String>>,
+{
+    let chars: Vec<char> = text.chars().collect();
+    let size = if chunked {
+        FOCUS_CHECK_CHARS
+    } else {
+        chars.len()
+    };
+    let mut sent = 0;
+    loop {
+        check_focus(sent, chars.len()).await?;
+        let end = chars.len().min(sent + size);
+        let typed = type_chunk(chars[sent..end].iter().collect()).await;
+        let output = match typed {
+            Ok(Some(output)) => output,
+            typed if sent == 0 => return typed,
+            Ok(None) => {
+                return Err(format!(
+                    "Typing stopped after {sent} of {} characters: the input command could not start again.",
+                    chars.len()
+                ))
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Typing failed after at least {sent} of {} characters; part of the next {} may have been typed too: {error}",
+                    chars.len(),
+                    end - sent
+                ))
+            }
+        };
+        sent = end;
+        if sent == chars.len() {
+            return Ok(Some(output));
+        }
+    }
+}
+
 async fn window_list_output() -> ListWindowsOutput {
     match list_windows().await {
         Ok(windows) => {
@@ -19412,36 +19906,6 @@ where
     .map_err(|error| format!("absolute pointer task failed: {error}"))?
 }
 
-async fn run_cancellation_safe_guarded<G, T, F>(
-    guard: G,
-    operation: F,
-) -> (Option<G>, std::result::Result<T, String>)
-where
-    G: Send + 'static,
-    T: Send + 'static,
-    F: Future<Output = T> + Send + 'static,
-{
-    // Dropping a JoinHandle detaches its task, retaining the guard until the
-    // stateful input operation has completed even if the caller is cancelled.
-    match tokio::spawn(async move { (guard, operation.await) }).await {
-        Ok((guard, result)) => (Some(guard), Ok(result)),
-        Err(error) => (None, Err(format!("stateful input task failed: {error}"))),
-    }
-}
-
-async fn run_cancellation_safe_input<G, T, F>(
-    input_guard: G,
-    operation: F,
-) -> (Option<G>, std::result::Result<T, String>)
-where
-    G: Send + 'static,
-    T: Send + 'static,
-    F: Future<Output = std::result::Result<T, String>> + Send + 'static,
-{
-    let (input_guard, result) = run_cancellation_safe_guarded(input_guard, operation).await;
-    (input_guard, result.and_then(|result| result))
-}
-
 async fn run_ydotool(args: &[String]) -> std::result::Result<Output, String> {
     let support = ydotool::ensure_supported_async().await?;
     let socket = ydotool::socket_path_for_command()?;
@@ -19463,8 +19927,22 @@ async fn run_ydotool(args: &[String]) -> std::result::Result<Output, String> {
     }
 }
 
-async fn run_ydotool_type_text(text: &str) -> std::result::Result<Output, String> {
+async fn run_ydotool_type_text(
+    text: &str,
+    focus: Option<&WindowFocusResult>,
+) -> std::result::Result<Output, String> {
     validate_ydotool_text(text)?;
+    type_in_chunks(
+        text,
+        focus.is_some(),
+        |sent, total| recheck_focus_while_typing(focus, sent, total),
+        |chunk| async move { run_ydotool_type_chunk(chunk).await.map(Some) },
+    )
+    .await?
+    .ok_or_else(|| "ydotool did not start; no text was sent.".to_string())
+}
+
+async fn run_ydotool_type_chunk(text: String) -> std::result::Result<Output, String> {
     let support = ydotool::ensure_supported_async().await?;
     let socket = ydotool::socket_path_for_command()?;
     let mut command = TokioCommand::new(&support.executable);
@@ -19473,8 +19951,8 @@ async fn run_ydotool_type_text(text: &str) -> std::result::Result<Output, String
     let output = crate::command_runner::output_with_stdin(
         command,
         "run ydotool type",
-        ydotool_type_timeout(text),
-        text.as_bytes().to_vec(),
+        ydotool_type_timeout(&text),
+        text.into_bytes(),
     )
     .await
     .map_err(|error| format!("{error:#}"))?;
@@ -19549,10 +20027,10 @@ impl KdeClipboardPasteError {
         }
     }
 
-    /// The clipboard write failed, but it may have taken effect (a timed out
-    /// call can still land). No paste was sent, yet the outcome is unknown,
-    /// so the text is not retyped through another backend.
-    fn ambiguous_clipboard_set(message: String) -> Self {
+    /// No paste was sent, and the text must not be retyped through another
+    /// backend: the target lost the focus, or a clipboard write failed that
+    /// may still have taken effect (a timed out call can land later).
+    fn not_retyped(message: String) -> Self {
         Self {
             message,
             can_fallback_to_ydotool: false,
@@ -19583,13 +20061,14 @@ where
             "KDE clipboard replacement failed ambiguously; restoring the previous contents also failed, and text was not replayed through another backend: {set_error}; restore failed: {restore_error}"
         ),
     };
-    Err(KdeClipboardPasteError::ambiguous_clipboard_set(message))
+    Err(KdeClipboardPasteError::not_retyped(message))
 }
 
 async fn run_kde_clipboard_paste_text(
     session: &PortalKeyboardSession,
     text: &str,
     paste_shortcut: KdeClipboardPasteShortcut,
+    focus: Option<&WindowFocusResult>,
     operation_guard: InputOperationGuard,
 ) -> std::result::Result<String, KdeClipboardPasteError> {
     let previous = kde_clipboard_contents()
@@ -19599,6 +20078,16 @@ async fn run_kde_clipboard_paste_text(
         kde_set_clipboard_contents(&value).await
     })
     .await?;
+
+    if let Err(message) = recheck_focus(focus).await {
+        let message = match kde_set_clipboard_contents(&previous).await {
+            Ok(()) => message,
+            Err(error) => {
+                format!("{message}; previous KDE clipboard contents could not be restored: {error}")
+            }
+        };
+        return Err(KdeClipboardPasteError::not_retyped(message));
+    }
 
     let (modifiers, keycode) = kde_clipboard_paste_chord(paste_shortcut);
     let paste_result = press_keycode_chord(session, modifiers, keycode, operation_guard)
@@ -19887,8 +20376,9 @@ where
 
 async fn run_xdotool_type_with_input_check<F, Fut>(
     program: &Path,
-    args: &[String],
-    command_timeout: Duration,
+    text: &str,
+    delay_ms: u64,
+    focus: Option<&WindowFocusResult>,
     fallback: F,
 ) -> std::result::Result<(KeyboardCommandResult, Option<String>), String>
 where
@@ -19899,8 +20389,31 @@ where
         .await
         .map_err(|error| format!("{error}"))
         .and_then(|result| result.map_err(|error| format!("{error:#}")));
-    let result =
-        run_xdotool_or_fallback_with_timeout(program, args, command_timeout, fallback).await?;
+    // Fold CRLF before the text is split, so no chunk ends inside one.
+    let output = type_in_chunks(
+        &fold_crlf(text),
+        focus.is_some(),
+        |sent, total| recheck_focus_while_typing(focus, sent, total),
+        |chunk| async move {
+            let args = xdotool_type_args_for_normalized_text(&chunk, delay_ms);
+            match run_xdotool_with_timeout(program, &args, xdotool_type_timeout(&chunk, delay_ms)).await
+            {
+                XdotoolAttempt::Unavailable => Ok(None),
+                XdotoolAttempt::Finished(result) => result.map(Some),
+            }
+        },
+    )
+    .await?;
+    let result = match output {
+        Some(output) => KeyboardCommandResult {
+            output,
+            backend: KeyboardCommandBackend::Xdotool,
+        },
+        None => KeyboardCommandResult {
+            output: fallback().await?,
+            backend: KeyboardCommandBackend::Ydotool,
+        },
+    };
     if result.backend == KeyboardCommandBackend::Xdotool {
         let guard = match guard {
             Ok(guard) => guard,
@@ -20183,10 +20696,18 @@ fn xdotool_type_delay_ms_value(primary: Option<&str>, standalone: Option<&str>) 
         .unwrap_or(XDOTOOL_TYPE_DELAY_MS)
 }
 
+fn fold_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+#[cfg(test)]
 fn xdotool_type_args_with_delay(text: &str, delay_ms: u64) -> Vec<String> {
+    xdotool_type_args_for_normalized_text(&fold_crlf(text), delay_ms)
+}
+
+fn xdotool_type_args_for_normalized_text(text: &str, delay_ms: u64) -> Vec<String> {
     // XTEST maps LF to Linefeed, which editors ignore. CR maps to Return.
-    // Fold CRLF first so a Windows line ending still inserts one newline.
-    let text = text.replace("\r\n", "\n").replace('\n', "\r");
+    let text = text.replace('\n', "\r");
     vec![
         "type".to_string(),
         "--clearmodifiers".to_string(),
@@ -23057,6 +23578,7 @@ case "$*" in *"-- 5001 1301"*) echo "xdotool: test failure" >&2; exit 1 ;; esac
             screenshot: screenshot.map(ScreenshotSummary::from),
             screenshot_error: None,
             snapshot_id: None,
+            typing: None,
             accessibility_tree: TreeNodes::default(),
             accessibility_tree_spill: None,
             accessibility_tree_raw_count: 0,
@@ -23758,7 +24280,7 @@ esac
         ] {
             // This exits before CLI probing, socket discovery or input, even
             // though a supported prefix appears before the invalid character.
-            let error = run_ydotool_type_text(text).await.unwrap_err();
+            let error = run_ydotool_type_text(text, None).await.unwrap_err();
             assert!(error.contains("no text was sent"), "{error}");
         }
     }
@@ -24449,6 +24971,68 @@ esac
     }
 
     #[test]
+    fn app_state_typing_keeps_compacted_indices_with_interactive_filtering() {
+        let node = |index, parent_index, depth, role: &str, y, states: &[&str]| AccessibilityNode {
+            index,
+            parent_index,
+            depth,
+            object_ref: format!("fixture-node-{index}"),
+            role: role.to_string(),
+            name: (role == "application").then(|| "Firefox".to_string()),
+            description: None,
+            child_count: 0,
+            bounds: Some(Bounds { x: 0, y, width: 100, height: 20 }),
+            states: states.iter().map(|state| (*state).to_string()).collect(),
+            actions: Vec::new(),
+            value: None,
+            text: None,
+            supports_editable_text: states.contains(&"editable"),
+        };
+        let nodes = vec![
+            node(0, None, 0, "application", 0, &[]),
+            node(1, Some(0), 1, "frame", 0, &["active"]),
+            node(2, Some(1), 2, "filler", 0, &[]),
+            node(3, Some(1), 2, "entry", 20, &["editable", "enabled", "showing", "focused"]),
+            node(4, Some(1), 2, "document web", 100, &["showing"]),
+            node(5, Some(4), 3, "entry", 120, &["editable", "enabled", "showing"]),
+        ];
+        for interactive_only in [false, true] {
+            let prepared = prepare_app_state_tree(nodes.clone(), true, false, interactive_only);
+            let typing = prepared.typing.unwrap();
+            assert_eq!((typing.target, typing.focused, typing.address_bar), (Some(4), Some(2), Some(2)));
+            assert_eq!(typing.page_fields, [4]);
+            assert!(prepared.nodes.iter().any(|node| node.index == 4 && node.object_ref == nodes[5].object_ref));
+            assert_eq!(prepared.interactive_note.is_some(), interactive_only);
+        }
+
+        let truncated = prepare_app_state_tree(nodes, true, true, true).typing.unwrap();
+        assert_eq!(truncated.target, None);
+        assert_eq!(truncated.focused, Some(2));
+        assert!(prepare_app_state_tree(Vec::new(), false, false, true).typing.is_none());
+    }
+
+    #[test]
+    fn compaction_keeps_a_page_without_a_title() {
+        let page = AccessibilityNode {
+            index: 7,
+            parent_index: None,
+            depth: 9,
+            object_ref: ":1.1/7".to_string(),
+            role: "document web".to_string(),
+            name: None,
+            description: None,
+            child_count: 1,
+            bounds: None,
+            states: Vec::new(),
+            actions: Vec::new(),
+            value: None,
+            text: None,
+            supports_editable_text: false,
+        };
+        assert_eq!(compact_accessibility_tree(vec![page]).len(), 1);
+    }
+
+    #[test]
     fn compaction_drops_chromium_containers_with_only_generic_actions() {
         // Chromium lists doDefault and showContextMenu on every element.
         let mut panel = tree_node(2, Some(1), 2, "panel");
@@ -24879,6 +25463,7 @@ esac
             focused_window: Some(window),
             exact_window_focused: true,
             app_focused: true,
+            only_window_of_app: false,
             backend: KWIN_BACKEND.to_string(),
             note: "test".to_string(),
         };
@@ -25171,6 +25756,53 @@ esac
     }
 
     #[test]
+    fn item_view_toggle_selects_and_does_not_replace_the_pointer() {
+        for (role, states, pointer) in [
+            ("list item", vec![], true),
+            ("tree item", vec![], true),
+            ("table cell", vec![], true),
+            ("cell", vec![], true),
+            // Qt and GTK 3 check boxes in a list do not toggle either.
+            ("table cell", vec!["checkable".to_string()], true),
+            ("check box", vec![], false),
+            ("toggle button", vec![], false),
+        ] {
+            let mut node = node_with_actions(
+                7,
+                Some(Bounds {
+                    x: 10,
+                    y: 20,
+                    width: 20,
+                    height: 20,
+                }),
+                vec![AccessibilityAction {
+                    index: 0,
+                    name: "Toggle".into(),
+                    description: String::new(),
+                    keybinding: String::new(),
+                }],
+            );
+            node.role = role.to_string();
+            node.states = states;
+            assert_eq!(
+                !click_equivalent_action(&node, &node.actions[0], true),
+                pointer,
+                "{role}"
+            );
+            assert!(click_equivalent_action(&node, &node.actions[0], false));
+        }
+    }
+
+    #[test]
+    fn gnome_refuses_offscreen_and_monitor_gaps() {
+        let monitors = [(0, 0, 500, 700), (700, 0, 500, 700)];
+        let check = |x| map_visible_point((x, 0), (70, 20), &monitors, (2400, 1400));
+        assert!(check(-400).is_err());
+        assert!(check(500).is_err());
+        assert_eq!(check(700).unwrap(), (1540, 40));
+    }
+
+    #[test]
     fn element_click_does_not_replace_pointer_with_non_activation_action() {
         let backend = ComputerUseLinux::default();
         backend.cache_nodes(&[node_with_actions(
@@ -25284,6 +25916,7 @@ esac
             focused_window: Some(focused),
             exact_window_focused: false,
             app_focused: true,
+            only_window_of_app: false,
             backend: KWIN_BACKEND.to_string(),
             note: String::new(),
         };
@@ -25291,6 +25924,102 @@ esac
             .cached_kwin_element_target(&nodes[2], (32, 16), false, Some(&app_only_focus))
             .unwrap_err();
         assert!(error.contains("not app-only focus"), "{error}");
+    }
+
+    #[test]
+    fn gnome_elements_are_mapped_in_the_window_they_belong_to() {
+        let backend = ComputerUseLinux::default();
+        let nodes = kwin_cached_element_nodes();
+        assert_eq!(depth_one_ancestor(&nodes, &nodes[2]).unwrap().index, 1);
+        assert_eq!(depth_one_ancestor(&nodes, &nodes[1]).unwrap().index, 1);
+        assert!(depth_one_ancestor(&nodes, &nodes[0]).is_err());
+        let mut orphan = nodes[2].clone();
+        orphan.parent_index = None;
+        assert!(depth_one_ancestor(&nodes, &orphan).is_err());
+        orphan.parent_index = Some(orphan.index);
+        assert!(depth_one_ancestor(&nodes, &orphan).is_err());
+        assert!(backend.cached_node_for(Some(2), &ElementSelector::default(), ElementResolvePurpose::Click).is_none());
+        backend.cache_snapshot_with_window(&nodes, Some(4242), Some(&kwin_window(42)));
+        assert_eq!(backend.cached_node_for(Some(2), &ElementSelector::default(), ElementResolvePurpose::Click).unwrap().index, 2);
+    }
+
+    #[test]
+    fn gnome_elements_are_mapped_when_the_extension_lists_the_windows() {
+        let extension = Some(GNOME_SHELL_EXTENSION_BACKEND);
+        let introspect = Some(GNOME_SHELL_INTROSPECT_BACKEND);
+        let kwin = Some(KWIN_BACKEND);
+        assert!(gnome_element_mapping_required(true, true, extension, None));
+        assert!(gnome_element_mapping_required(true, true, None, extension));
+        // A tree read without a window target names no backend.
+        assert!(gnome_element_mapping_required(true, true, None, None));
+        assert!(!gnome_element_mapping_required(true, false, None, None));
+        assert!(!gnome_element_mapping_required(
+            false, false, extension, None
+        ));
+        assert!(!gnome_element_mapping_required(true, true, extension, kwin));
+        assert!(!gnome_element_mapping_required(true, false, kwin, None));
+        assert!(gnome_element_mapping_required(true, true, introspect, None));
+    }
+
+    #[test]
+    fn gnome_elements_the_application_does_not_show_are_refused() {
+        let states = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(require_showing(&states(&["visible", "showing"])).is_ok());
+        let error = require_showing(&states(&["visible", "focusable"])).unwrap_err();
+        assert!(error.contains("scroll it into view"), "{error}");
+    }
+
+    #[test]
+    fn gnome_element_point_has_to_be_inside_the_window() {
+        let rect = |x, y, width, height| Bounds {
+            x,
+            y,
+            width,
+            height,
+        };
+        let frame = rect(0, 0, 500, 700);
+        assert_eq!(
+            point_in_frame(&frame, &rect(0, 317, 500, 120)),
+            Ok((250, 377))
+        );
+        assert_eq!(
+            point_in_frame(&rect(10, 10, 500, 700), &rect(20, 30, 20, 20)),
+            Ok((20, 30))
+        );
+        // Larger than the window, or partly out of it: the visible part.
+        assert_eq!(
+            point_in_frame(&frame, &rect(0, 600, 500, 2000)),
+            Ok((250, 650))
+        );
+        assert_eq!(
+            point_in_frame(&frame, &rect(-100, 0, 120, 40)),
+            Ok((10, 20))
+        );
+        // A scrolled view hides what is out of it, inside the window too.
+        assert!(
+            point_in_frame_clipped(&frame, &rect(10, 400, 50, 30), &[rect(0, 100, 500, 0)])
+                .is_err()
+        );
+        let view = [rect(0, 100, 500, 200)];
+        assert_eq!(
+            point_in_frame_clipped(&frame, &rect(0, 250, 500, 100), &view),
+            Ok((250, 275))
+        );
+        let error = point_in_frame_clipped(&frame, &rect(0, 400, 500, 40), &view).unwrap_err();
+        assert!(error.contains("scroll it into view"), "{error}");
+        for outside in [
+            rect(0, 900, 500, 40),
+            rect(-80, 0, 40, 40),
+            rect(500, 0, 2, 2),
+        ] {
+            let error = point_in_frame(&frame, &outside).unwrap_err();
+            assert!(error.contains("outside its window"), "{error}");
+        }
     }
 
     #[test]
@@ -26314,6 +27043,34 @@ esac
         assert!(validate_value_identifier_in_window(&ambiguous, &window("Application B"), &identifier).is_err());
     }
 
+    #[tokio::test]
+    async fn gnome_xwayland_fallback_verifies_live_bounds_before_dispatch() {
+        let frame = KwinElementFrame { x: 10, y: 20, width: 300, height: 200 };
+        let capture = (10, 20, 300, 200);
+        let cached = Bounds { x: 60, y: 70, width: 20, height: 20 };
+        let relative = Bounds { x: 50, y: 50, width: 20, height: 20 };
+        let verify = |live: Bounds| {
+            gnome_element_click_point(frame, &cached, &live, capture)
+                .ok_or_else(|| "live element bounds changed".to_string())
+        };
+
+        let unchanged = resolve_gnome_element_click_point(Ok(None), || async {
+            verify(relative.clone())
+        }).await;
+        assert_eq!(unchanged.unwrap(), (70, 80));
+
+        let moved = Bounds { x: 90, ..relative };
+        let refused = resolve_gnome_element_click_point(Ok(None), || async {
+            verify(moved)
+        }).await;
+        assert!(refused.is_err());
+
+        let native = resolve_gnome_element_click_point(Ok(Some((90, 100))), || async {
+            panic!("a verified native point has no Xwayland fallback");
+        }).await;
+        assert_eq!(native.unwrap(), (90, 100));
+    }
+
     #[test]
     fn gnome_element_click_requires_consistent_screen_and_window_bounds() {
         let frame = KwinElementFrame { x: 165, y: 131, width: 1268, height: 828 };
@@ -26919,6 +27676,7 @@ esac
         };
         let exact = window(9, "/tmp/fixture.py - Sublime Text", false);
         let focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: exact.clone(),
             focused_window: Some(exact.clone()),
             exact_window_focused: true,
@@ -26936,6 +27694,7 @@ esac
         .is_ok(), "another Sublime window may stay open when the target frame is exact");
         let hidden = window(9, "/tmp/fixture.py - Sublime Text", true);
         let hidden_focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: hidden.clone(),
             focused_window: Some(hidden.clone()),
             exact_window_focused: true,
@@ -26946,6 +27705,7 @@ esac
         assert!(validate_sublime_window_target(&hidden_focus, &[hidden], std::path::Path::new("/tmp/fixture.py"), false).is_err());
         let dirty = window(9, "/tmp/fixture.py* - Sublime Text", false);
         let dirty_focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: dirty.clone(),
             focused_window: Some(dirty.clone()),
             exact_window_focused: true,
@@ -26959,6 +27719,7 @@ esac
 
         let sibling = window(11, "/tmp/fixture.py.bak - Sublime Text", false);
         let sibling_focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: sibling.clone(),
             focused_window: Some(sibling.clone()),
             exact_window_focused: true,
@@ -26971,6 +27732,7 @@ esac
 
         let switched = window(12, "/tmp/other.py - Sublime Text", false);
         let switched_focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: switched.clone(),
             focused_window: Some(switched.clone()),
             exact_window_focused: true,
@@ -27560,6 +28322,48 @@ esac
         );
         assert_eq!(args[3], XDOTOOL_TYPE_DELAY_MS.to_string());
         assert_eq!(args[5], text);
+    }
+
+    #[tokio::test]
+    async fn xdotool_chunks_fold_crlf_before_splitting_and_stop_on_focus_loss() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for leading in [FOCUS_CHECK_CHARS - 2, FOCUS_CHECK_CHARS - 1, FOCUS_CHECK_CHARS] {
+            let prefix = "é".repeat(leading);
+            let suffix = "界".repeat(FOCUS_CHECK_CHARS + 1);
+            let input = format!("{prefix}\r\n{suffix}");
+            let expected = format!("{prefix}\r{suffix}");
+            for halt in [false, true] {
+                let mut chunks = Vec::new();
+                let result = type_in_chunks(
+                    &fold_crlf(&input),
+                    true,
+                    |sent, _| std::future::ready(if halt && sent != 0 {
+                        Err(format!("focus lost after {sent} characters"))
+                    } else {
+                        Ok(())
+                    }),
+                    |chunk| {
+                        let args = xdotool_type_args_for_normalized_text(&chunk, 0);
+                        chunks.push(args[5].clone());
+                        std::future::ready(Ok(Some(Output {
+                            status: std::process::ExitStatus::from_raw(0),
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        })))
+                    },
+                ).await;
+                if halt {
+                    assert_eq!(chunks.len(), 1);
+                    assert_eq!(chunks[0], expected.chars().take(FOCUS_CHECK_CHARS).collect::<String>());
+                    assert_eq!(result.unwrap_err(), format!("focus lost after {FOCUS_CHECK_CHARS} characters"));
+                } else {
+                    assert!(result.unwrap().is_some());
+                    assert_eq!(chunks.concat(), expected);
+                }
+            }
+        }
+        assert_eq!(xdotool_type_args_for_normalized_text(&fold_crlf("\r\r\n"), 0)[5], "\r\r");
     }
 
     #[test]
@@ -28741,6 +29545,10 @@ mod app_state_pid_scope_tests {
         #[zbus(property)]
         fn name(&self) -> &str {
             &self.name
+        }
+
+        fn get_role(&self) -> atspi::Role {
+            atspi::Role::Unknown
         }
 
         fn get_role_name(&self) -> &str {
@@ -32019,6 +32827,7 @@ mod community_post_action_tests {
             "backend": "fixture"
         })).unwrap();
         let focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: window.clone(), focused_window: Some(window),
             exact_window_focused: true, app_focused: true,
             backend: "fixture".to_string(), note: String::new(),
@@ -32089,6 +32898,7 @@ mod community_post_action_tests {
             "focused": true, "hidden": false, "client_type": null, "backend": "fixture"
         })).unwrap();
         let focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: window.clone(), focused_window: Some(window),
             exact_window_focused: true, app_focused: true,
             backend: "fixture".to_string(), note: String::new(),
@@ -32169,6 +32979,7 @@ mod community_post_action_tests {
             "focused": true, "hidden": false, "client_type": null, "backend": "fixture"
         })).unwrap();
         let focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: window.clone(), focused_window: Some(window.clone()),
             exact_window_focused: true, app_focused: true,
             backend: "fixture".to_string(), note: String::new(),
@@ -32240,6 +33051,7 @@ mod community_post_action_tests {
             "focused": true, "hidden": false, "client_type": null, "backend": "fixture"
         })).unwrap();
         let focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: window.clone(), focused_window: Some(window.clone()),
             exact_window_focused: true, app_focused: true,
             backend: "fixture".to_string(), note: String::new(),
@@ -32865,6 +33677,7 @@ mod post_action_capture_tests {
         let requested = kwin_window(42);
         let focused = kwin_window(43);
         let app_only_focus = WindowFocusResult {
+            only_window_of_app: false,
             requested_window: requested,
             focused_window: Some(focused),
             exact_window_focused: false,
@@ -33447,6 +34260,7 @@ echo "0x00000007 0 0 0 0 $size fixture.Fixture host Fixture"
                         focused_window: Some(window),
                         exact_window_focused: true,
                         app_focused: true,
+                        only_window_of_app: false,
                         backend: "test".to_string(),
                         note: String::new(),
                     }),
@@ -34955,7 +35769,7 @@ mod pixelflux_routing_tests {
                     .await,
             );
             assert!(super::ComputerUseLinux::default()
-                .try_pixelflux_click(10, 20, false, None, Some(button), count, None, guard)
+                .try_pixelflux_click(10, 20, false, None, Some(button), count, None, None, guard)
                 .await
                 .is_none());
         }

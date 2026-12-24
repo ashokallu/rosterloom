@@ -101,9 +101,15 @@ def require_build_terminal():
     owner = pwd.getpwuid(ROOT.stat().st_uid)
     if not owner.pw_uid:
         raise PermissionError("The build checkout must belong to a non-root owner")
-    owner_command({"owner": {"name": owner.pw_name, "uid": owner.pw_uid}},
-                  ["/usr/bin/node", "--input-type=module", "-e",
-                   "import {requireBuildTerminal} from './scripts/lib/build-terminal.mjs';requireBuildTerminal()"])
+    try:
+        owner_command({"owner": {"name": owner.pw_name, "uid": owner.pw_uid}},
+                      ["/usr/bin/node", "--input-type=module", "-e",
+                       "import {requireBuildTerminal} from './scripts/lib/build-terminal.mjs';requireBuildTerminal()"],
+                      stderr=subprocess.PIPE, text=True)
+    except subprocess.CalledProcessError as error:
+        verdict = re.search(r"^Error: (BUILD_INTEGRATED_TERMINAL_REQUIRED|BUILD_AUDIT_REQUIRED:[a-z-]+)$",
+                            error.stderr or "", re.MULTILINE)
+        raise RuntimeError(verdict.group(1) if verdict else "BUILD_CHECK_FAILED") from None
 
 
 def install_command(spec):
@@ -332,7 +338,7 @@ def recover_init(spec_file, output, next_run=None):
     spec = dict(old, stateDirectory=str(state), runDirectory=str(run), sourceCommit=source_commit(),
                 initOptions=retained_reference_options(old),
                 recoveredPrebuild={"spec": str(spec_file), "sha256": digest(spec_file), "stateSha256": digest(prior_state)})
-    spec["code"] = {file: digest(ROOT / file) for file in old["code"]}
+    spec["code"] = {file: digest(ROOT / file) for file in old["code"].keys() | AUTH_CONTROL_FILES}
     state.mkdir(mode=0o700)
     for name in ["precleanup-result.json", "previous-package-retention.json", "rejected-recovery.json",
                  "npm-cache-verification-guard.json", "npm-cache-deferred.json"]:

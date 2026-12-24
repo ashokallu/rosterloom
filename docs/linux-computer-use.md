@@ -48,7 +48,31 @@ Community disables autonomous `type_text` and global Enter/Return. Exact
 composer submission requires semantic AT-SPI readback; if the target does not
 expose the required interface, the operation refuses without mutation.
 
-The embedded backend tracks Computer Use 0.7.66 with local changes. On Umbriel, screenshots capture every output through `dms screenshot all` when DMS is installed, and the uinput pointer covers the whole output layout when a capture is one output of several. A `screenshot` with `monitor` (a 0-based index in reading order) captures one monitor at its own resolution and reports its origin as `monitor_x`/`monitor_y`. WebKitGTK AT-SPI socket children are resolved through their well-known bus names, and bounded indexed action reads avoid stalled `GetActions` calls. Native action matching uses stable machine-readable `GetName` values, including for Qt controls. Failed desktop actions and intentional refusals map to MCP `isError: true`; a successful action remains successful when only its post-action observation fails.
+The embedded backend tracks Computer Use 0.7.66. On Umbriel, screenshots capture every output through `dms screenshot all` when DMS is installed, and the uinput pointer covers the whole output layout when a capture is one output of several. A `screenshot` with `monitor` (a 0-based index in reading order) captures one monitor at its own resolution and reports its origin as `monitor_x`/`monitor_y`. WebKitGTK AT-SPI socket children are resolved through their well-known bus names, and bounded indexed action reads avoid stalled `GetActions` calls. Native action matching uses stable machine-readable `GetName` values, including for Qt controls. Failed desktop actions and intentional refusals map to MCP `isError: true`; a successful action remains successful when only its post-action observation fails.
+
+PointerRoot focus cannot be monitored because pointer motion can redirect
+keyboard input without a focus event. It follows the same single-dispatch path
+with an explicit monitoring warning. A no-fixed-focus session can still dispatch
+without that PointerRoot warning.
+
+The embedded backend incorporates Computer Use 0.7.75. Community pointer
+actions use fresh window bounds, an exact target, and the input lease
+described above. Relative clicks and scrolls are measured from the target
+window's screenshot and checked against its current bounds. `get_app_state`
+can report a `typing` summary for the observed accessibility tree, including
+the focused field or a single identifiable page field.
+
+On Wayland compositors with wlr-screencopy, `grim` is tried before the DBus
+screenshot routes when installed. On Umbriel, `dms screenshot all` captures
+every output when DMS is installed. A `screenshot` with a zero-based `monitor`
+index captures that monitor at its own resolution and reports its origin as
+`monitor_x` and `monitor_y`.
+
+WebKitGTK AT-SPI socket children are resolved through well-known bus names.
+Bounded indexed action reads avoid stalled `GetActions` calls, and native
+action matching uses machine-readable `GetName` values. Failed actions and
+intentional refusals map to MCP `isError: true`. A successful action stays
+successful if only its post-action observation fails.
 
 Explicit `x/y` clicks use screenshot capture pixels by default. On KWin Wayland, `coordinate_space: "atspi"` accepts a global AT-SPI screen point together with `element_index` or a semantic selector. Unsupported backends and ambiguous window ownership return an error before pointer input. An already-running desktop portal does not need an activation service file.
 

@@ -141,14 +141,15 @@ function projectionFailure(error) {
 function availabilityDimension(facts, filter) {
   const source = isPlainObject(facts.availability) ? facts.availability : null;
   if (source === null) {
-    return freeze({ presence: "unavailable", enabledCount: 0, roles: freeze([]), acpEnabled: null, eligibilityState: "observational" });
+    return freeze({ presence: "unavailable", enabledCount: null, roles: freeze([]), acpEnabled: null, eligibilityState: "observational" });
   }
   const roles = Array.isArray(source.roles)
     ? source.roles.map((role) => filteredLabel(filter, "availability.roles", role, null)).filter((role) => role !== null && role !== REDACTED)
     : [];
+  const presence = presenceOf(source.presence, "none");
   return freeze({
-    presence: presenceOf(source.presence, "none"),
-    enabledCount: safeCount(source.enabledCount, roles.length),
+    presence,
+    enabledCount: presence === "none" ? safeCount(source.enabledCount, null) : null,
     roles: freeze(roles),
     acpEnabled: typeof source.acpEnabled === "boolean" ? source.acpEnabled : null,
     eligibilityState: oneOf(source.eligibilityState, AVAILABILITY_ELIGIBILITY_STATES, "observational"),
@@ -375,9 +376,9 @@ function operationalUsageDimension(facts, filter) {
   }
   return freeze({
     presence: presenceOf(source.presence, "none"),
-    callsActual: safeCount(source.callsActual, 0),
-    callsReserved: safeCount(source.callsReserved, 0),
-    callsUncertain: safeCount(source.callsUncertain, 0),
+    callsActual: safeCount(source.callsActual, null),
+    callsReserved: safeCount(source.callsReserved, null),
+    callsUncertain: safeCount(source.callsUncertain, null),
     spendActual: typeof source.spendActual === "number" && Number.isFinite(source.spendActual) ? source.spendActual : null,
     spendBounded: typeof source.spendBounded === "number" && Number.isFinite(source.spendBounded) ? source.spendBounded : null,
     spendUncertain: typeof source.spendUncertain === "number" && Number.isFinite(source.spendUncertain) ? source.spendUncertain : null,
@@ -622,11 +623,11 @@ export function createStoredCouncilActivityView(options = {}) {
 // ===========================================================================
 
 const STORED_ROLES = new Set(["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]);
-const SAFE_CHILD_ACTIVE = new Set(["running", "active", "starting", "streaming", "working"]);
 const LIVE_ACTIVITY_STATES = new Set(["starting", "working", "cancelling", "idle"]);
 const OPEN_CHILD_STATUSES = new Set(["starting", "running", "cancelling", "active", "working", "waiting", "queued", "pending", "idle"]);
 const SAFE_CHILD_QUEUED = new Set(["queued", "pending", "waiting"]);
 const SAFE_CHILD_CONTACTING = new Set(["contacting", "connecting", "dispatching"]);
+const SAFE_CHILD_ACTIVE = new Set(["running", "active", "starting", "streaming", "working"]);
 const SAFE_CHILD_RECONCILING = new Set(["reconciling", "cleanup_pending", "recovering"]);
 const SAFE_CHILD_SETTLED = new Set(["completed", "settled", "stopped", "cancelled", "closed", "done"]);
 const SAFE_CHILD_UNCERTAIN = new Set(["uncertain", "unknown", "failed_uncertain", "orphaned"]);
@@ -815,7 +816,6 @@ function projectChildTelemetry(child) {
 }
 function childHasLiveActivityProof(child, status) {
   if (!OPEN_CHILD_STATUSES.has(status)) return false;
-  if (!isPlainObject(child)) return false;
   const activityState = typeof child.activityState === "string" ? child.activityState.trim().toLowerCase() : "";
   if (!LIVE_ACTIVITY_STATES.has(activityState)) return false;
   const observedAt = child.activityObservedAt;
@@ -825,6 +825,10 @@ function childHasLiveActivityProof(child, status) {
 
 const ACTIVITY_FRESH_MS = 45_000;
 const BUSY_ACTIVITY_STATES = new Set(["starting", "working", "cancelling"]);
+
+function isFreshActivity(observed, now) {
+  return Number.isFinite(observed) && now >= observed && now - observed <= ACTIVITY_FRESH_MS;
+}
 
 function childRetainedFailedTurn(child) {
   if (child.turnStatus === "failed" || child.needsAttention === true) return true;
@@ -847,7 +851,7 @@ function childDisplayState(child, status, { storedOnly, now }) {
   if (!open) return null;
   const activity = typeof child.activityState === "string" ? child.activityState : "";
   const observed = typeof child.activityObservedAt === "string" ? Date.parse(child.activityObservedAt) : NaN;
-  const fresh = Number.isFinite(observed) && now >= observed && now - observed <= ACTIVITY_FRESH_MS;
+  const fresh = isFreshActivity(observed, now);
   const busy = BUSY_ACTIVITY_STATES.has(activity);
   if (fresh && busy) return activity === "cancelling" && status !== "cancelling" ? "cancelling" : null;
   const idle = !busy && (activity === "idle" || child.progress?.status === "idle");
@@ -899,9 +903,31 @@ function recencyRanks(times) {
   return times.map((value) => (value === null ? null : rankOf.get(value)));
 }
 
+function storedDutyFacts(evaluation) {
+  if (evaluation?.advisory !== false || evaluation.simulated !== false ||
+      typeof evaluation.contractId !== "string" || !/^B\d{2}$/.test(evaluation.boundary) ||
+      !Array.isArray(evaluation.duties)) return null;
+  const obligations = [];
+  for (const duty of evaluation.duties) {
+    if (duty?.status !== "due" || !/^[A-Z]\d{2}\.[a-z]$/.test(duty.subObligation)) continue;
+    const overlay = typeof duty.origin === "string" && duty.origin.startsWith("overlay:");
+    obligations.push(freeze({
+      ruleId: duty.subObligation,
+      scope: evaluation.boundary,
+      origin: overlay ? "overlay" : "baseline",
+      policyProvenance: overlay ? "overlay_applied" : "baseline_only",
+      status: typeof duty.resolution === "string" && /^[a-z_]{1,32}$/.test(duty.resolution)
+        ? duty.resolution : "due",
+    }));
+  }
+  if (obligations.length === 0 && evaluation.duties.some(duty => duty?.status === "unclassified")) return null;
+  return freeze({ presence: "none", obligations: freeze(obligations) });
+}
+
 export function buildStoredCouncilFacts({
   children = null,
   councilWorkflow = null,
+  councilReporting = null,
   acpEnabled = null,
   storedOnly = false,
   now = Date.now(),
@@ -912,35 +938,31 @@ export function buildStoredCouncilFacts({
   const wf = isPlainObject(councilWorkflow) ? councilWorkflow : null;
 
   // Availability (observational only — never "checked" without a stored check).
-  const wfRoles = wf && Array.isArray(wf.enabledRoles)
-    ? wf.enabledRoles.filter((item) => typeof item === "string" && item.trim().length > 0)
-    : [];
-  const wfSeatCount = wf && isPlainObject(wf.seats) ? Object.keys(wf.seats).length : 0;
-  const availability = (wf !== null || typeof acpEnabled === "boolean")
-    ? freeze({
-        presence: wfRoles.length > 0 || wfSeatCount > 0 ? "none" : "unavailable",
-        enabledCount: wfRoles.length > 0 ? wfRoles.length : wfSeatCount,
-        roles: freeze(wfRoles),
-        acpEnabled: typeof acpEnabled === "boolean" ? acpEnabled : null,
-        eligibilityState: "observational",
-      })
-    : null;
+  const enabledRoles = Array.isArray(wf?.enabledRoles) ? wf.enabledRoles.map(role => safeLabel(role, null)) : null;
+  const wfRoles = enabledRoles !== null && !enabledRoles.includes(null) ? [...new Set(enabledRoles)] : null;
+  const availability = freeze({
+    presence: wfRoles === null ? "unavailable" : "none",
+    enabledCount: wfRoles?.length ?? null,
+    roles: freeze(wfRoles ?? []),
+    acpEnabled: typeof acpEnabled === "boolean" ? acpEnabled : null,
+    eligibilityState: "observational",
+  });
 
-  // Assignments (explicit Main-owned roles from S + stored child roles).
-  const assignmentsList = [];
+  const mainAssignments = [];
+  const recordedAssignments = [];
+  const currentAssignments = [];
   if (wf && Array.isArray(wf.mainExecutionRoles)) {
     for (const role of wf.mainExecutionRoles) {
-      if (typeof role !== "string" || role.trim().length === 0) continue;
-      assignmentsList.push(freeze({
-        role: role.trim(),
+      if (!STORED_ROLES.has(role)) continue;
+      mainAssignments.push(freeze({
+        role,
         ownerType: "main_explicit",
         selfReviewFlag: wf.selfReview === true,
         reason: wf.selfReview === true ? "Main executes with self-review flag" : "Main-owned role",
       }));
     }
   }
-  // A stored record is never proof of live execution. Only the activity
-  // snapshot knows which sessions are fresh. Never project prompt labels.
+  // A stored record is never proof of live execution. Never project prompt labels.
   // A repeated identifier names no exact session, so none of its rows is linked.
   const childIdCounts = new Map();
   for (const child of childList) childIdCounts.set(child.childId, (childIdCounts.get(child.childId) ?? 0) + 1);
@@ -949,10 +971,26 @@ export function buildStoredCouncilFacts({
   for (const [childIndex, child] of childList.entries()) {
     const sessionKey = childIdCounts.get(child.childId) === 1 ? councilSessionKey(conversationId, child.childId) : null;
     const rows = Array.isArray(child.council?.assignments) ? child.council.assignments : [];
-    const role = (rows.find(row => row?.current === true) ?? rows.at(-1))?.role;
+    const currentRows = rows.filter(row => row?.current === true);
+    const current = currentRows.length === 1 ? currentRows[0] : null;
+    const role = (current ?? rows.at(-1))?.role;
     const status = typeof child.status === "string" ? child.status.trim().toLowerCase() : "";
     const displayState = childDisplayState(child, status, { storedOnly, now });
-    assignmentsList.push(freeze({
+    const live = !storedOnly && childHasLiveActivityProof(child, status);
+    // The host list only overlays starting/working on the exact in-flight
+    // assignment. A retained current marker can outlive that operation.
+    if (sessionKey !== null && live && displayState === null && isFreshActivity(Date.parse(child.activityObservedAt), now) &&
+        STORED_ROLES.has(current?.role) &&
+        (child.activityState === "starting" || child.activityState === "working") &&
+        current.state === child.activityState) {
+      currentAssignments.push(freeze({
+        role: current.role,
+        ownerType: "external",
+        selfReviewFlag: false,
+        reason: "Host observed active Council assignment",
+      }));
+    }
+    recordedAssignments.push(freeze({
       role: STORED_ROLES.has(role) ? role : "Unassigned",
       ownerType: "external",
       selfReviewFlag: false,
@@ -962,7 +1000,7 @@ export function buildStoredCouncilFacts({
       // not flattened into "recorded".
       status: status === "" ? null : status.slice(0, 32),
       reason: SAFE_CHILD_SETTLED.has(status) || status === "failed" ? status : "recorded",
-      live: childHasLiveActivityProof(child, status),
+      live,
       ...(displayState === null ? {} : { displayState }),
       ...(sessionKey === null ? {} : { sessionKey }),
       ...(activityRanks[childIndex] === null ? {} : { activityRank: activityRanks[childIndex] }),
@@ -970,11 +1008,12 @@ export function buildStoredCouncilFacts({
       telemetry: projectChildTelemetry(child),
     }));
   }
-  const assignments = (wf !== null || hasChildren)
-    ? freeze({ presence: "none", roles: freeze(assignmentsList) })
+  const assignments = (hasChildren || Array.isArray(wf?.mainExecutionRoles))
+    ? freeze({ presence: "none", roles: freeze([...mainAssignments, ...recordedAssignments, ...currentAssignments]) })
     : null;
 
-  // Progress counts derived strictly from real stored child statuses.
+  // Progress includes observed session activity. Current Council assignments
+  // require the separate role and operation binding above.
   const counts = {
     queuedDemand: 0,
     reserved: 0,
@@ -1006,7 +1045,6 @@ export function buildStoredCouncilFacts({
     else if (status === "reserved") { counts.reserved += 1; }
     else if (SAFE_CHILD_CONTACTING.has(status)) { counts.contacting += 1; }
     else if (SAFE_CHILD_ACTIVE.has(status)) {
-      // A waiting, stale, saved or failed session is not counted as active.
       const shown = childDisplayState(child, status, { storedOnly, now });
       if (shown === null || shown === "cancelling") counts.active += 1;
     }
@@ -1037,9 +1075,17 @@ export function buildStoredCouncilFacts({
   }
 
   const progress = hasChildren ? freeze({ presence: "none", ...counts }) : null;
-  // Session counts cannot measure calls. The activity ledger owns
-  // provider-reported costs, estimates and overlapping session usage.
-  const operationalUsage = null;
+  const duties = storedDutyFacts(councilReporting?.dutyEvaluation);
+  // Only the Council accounting source supplies calls and actual spend.
+  const accounting = councilReporting?.operationalUsage;
+  const operationalUsage = isPlainObject(accounting) ? freeze({
+    presence: presenceOf(accounting.presence, "none"),
+    callsActual: safeCount(accounting.callsActual, null),
+    callsReserved: safeCount(accounting.callsReserved, null),
+    callsUncertain: safeCount(accounting.callsUncertain, null),
+    spendActual: accounting.spendSource === "provider-reported" &&
+      Number.isFinite(accounting.spendActual) && accounting.spendActual >= 0 ? accounting.spendActual : null,
+  }) : null;
   const custody = (hasChildren && custodyState !== null)
     ? freeze({
         presence: "none",
@@ -1055,13 +1101,13 @@ export function buildStoredCouncilFacts({
 
   return freeze({
     sourceCapabilities: freeze({
-      dutyDerivation: "unavailable",
+      dutyDerivation: presenceOf(duties?.presence),
       diversityCatalog: "unavailable",
       roundAccounting: "unavailable",
       completionAuthority: "unavailable",
     }),
-    ...(availability !== null ? { availability } : {}),
-    duties: null,
+    availability,
+    duties,
     assignments,
     progress,
     coverage: null,
@@ -1082,6 +1128,7 @@ export function buildStoredCouncilFacts({
 export function createStoredCouncilFactsAdapter({
   readActivity = null,
   readCouncilWorkflow = null,
+  readCouncilReporting = null,
   getAcpEnabled = null,
 } = {}) {
   return async function readStoredFacts({ conversationId, taskId, viewer } = {}) {
@@ -1107,6 +1154,12 @@ export function createStoredCouncilFactsAdapter({
         councilWorkflow = null;
       }
     }
+    let councilReporting = null;
+    if (typeof readCouncilReporting === "function") {
+      try {
+        councilReporting = await readCouncilReporting({ conversationId, taskId });
+      } catch { /* Unavailable when the reporting source cannot be read. */ }
+    }
     let acpEnabled = null;
     if (typeof getAcpEnabled === "function") {
       try {
@@ -1116,7 +1169,7 @@ export function createStoredCouncilFactsAdapter({
         acpEnabled = null;
       }
     }
-    return buildStoredCouncilFacts({ children, councilWorkflow, acpEnabled, storedOnly, conversationId });
+    return buildStoredCouncilFacts({ children, councilWorkflow, councilReporting, acpEnabled, storedOnly, conversationId });
   };
 }
 

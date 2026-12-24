@@ -203,11 +203,12 @@ test('only a verified later host retires old open records and historical orderin
 
 // A one-frame journal whose pointer reproduces the digest the producer seals.
 async function syntheticChild(rootDir, id, { status = 'running', agentKind = 'codex-acp',
-  hold = false, headSeq = null } = {}) {
+  hold = false, headSeq = null, recordFields = {} } = {}) {
   const record = { childId: id, parentTaskId: 'parent', agentKind, status, messages: [], activity: [] };
   const pointer = { schema: 2, childId: id, parentTaskId: 'parent', seq: 1, hash: null,
     record, totalMessages: 0, totalActivity: 0, createdAt: new Date().toISOString(),
     ...(hold ? { outputReconciliation: { schema: 1 } } : {}) };
+  Object.assign(record, recordFields);
   const payload = { v: 1, childId: id, seq: 1, prev: null,
     body: { kind: 'checkpoint', meta: record,
       projectionDigest: sha256(JSON.stringify(projectionValue(pointer, { includeOutputReconciliation: hold }))) } };
@@ -276,4 +277,197 @@ test('a queue row the host would refuse to read back fails closed', async t => {
   }
   await fs.writeFile(file, JSON.stringify(sealed(body)));
   assert.deepEqual(await inspect(), { verified: true, counts: { pi: 1 } });
+});
+
+async function failedClaudeFixture(t) {
+  const { rootDir } = await fixture(t);
+  const owner = await fs.stat(rootDir);
+  const ownerStat = await fs.readFile('/proc/self/stat', 'utf8');
+  await fs.writeFile(path.join(rootDir, 'follow-up-queue-owner.json'), JSON.stringify({
+    schema: 1, pid: process.pid, startedAt: new Date(Date.now() - 10_000).toISOString(),
+    rootIdentity: `${owner.dev}:${owner.ino}`,
+    systemBootId: (await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim(),
+    processStart: ownerStat.slice(ownerStat.lastIndexOf(')') + 2).trim().split(/\s+/)[19],
+  }));
+  for (const [id, stage] of [['unconfirmed', 'failed-unconfirmed'], ['after-completion', 'complete']]) {
+    await syntheticChild(rootDir, id, {
+      status: 'reconciliation-required', agentKind: 'claude-code',
+      recordFields: { accessMode: 'trusted-full-host',
+        lastActivity: { stage }, progress: { kind: 'status', status: 'failed' } },
+    });
+  }
+  await syntheticChild(rootDir, 'other-chat', { agentKind: 'grok-build' });
+  return { rootDir, inspect: proc => inspectRuntimeConsumers({
+    env: { CODEX_LINUX_ACP_CHILD_TASK_ROOT: rootDir }, proc,
+  }) };
+}
+
+function claudeProcessFixture({ argv = ['/usr/bin/node', 'unrelated.js'], comm = 'node', nextComm = comm,
+  state = 'S', hidepid = false, unverifiedMount = false, unreadable = false, reused = false,
+  appeared = false, disappeared = false } = {}) {
+  const pids = ['1', String(process.pid), String(process.pid + 1)];
+  const candidate = pids[2];
+  let listed = false, candidateRead = false;
+  return {
+    statfs: async () => {
+      listed = candidateRead = false;
+      return { type: unverifiedMount ? 0 : 0x9fa0 };
+    },
+    readlink: async () => String(process.pid),
+    readdir: async () => {
+      const result = listed && appeared ? [...pids, String(process.pid + 2)] : pids;
+      listed = true;
+      return result;
+    },
+    readFile: async file => {
+      if (file === '/proc/self/mountinfo') {
+        return `17 12 0:5 / /proc rw - proc proc rw${hidepid ? ',hidepid=2' : ''}\n`;
+      }
+      const [, , pid, name] = file.split('/');
+      assert.ok(pids.includes(pid));
+      if (pid === candidate && disappeared) throw Object.assign(Error('process exited'), { code: 'ENOENT' });
+      if (name === 'status') {
+        const uid = pid === '1' ? process.getuid() + 1 : process.getuid();
+        return `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`;
+      }
+      if (name === 'stat') {
+        const command = pid === candidate && candidateRead ? nextComm : comm;
+        const start = pid === candidate && candidateRead && reused ? 2 : 1;
+        if (pid === candidate) candidateRead = true;
+        const fields = [pid === candidate ? state : 'S', ...Array(18).fill('0'), start];
+        return `${pid} (${pid === candidate ? command : 'node'}) ${fields.join(' ')}\n`;
+      }
+      assert.equal(name, 'cmdline');
+      if (pid === candidate && unreadable) throw Error('unreadable process');
+      const args = pid === candidate ? argv : ['node'];
+      return args.length ? `${args.join('\0')}\0` : '';
+    },
+  };
+}
+
+function successiveProcessScans(...scenarios) {
+  let attempts = 0, proc;
+  return {
+    get attempts() { return attempts; },
+    statfs: directory => {
+      proc = claudeProcessFixture(scenarios[Math.min(attempts++, scenarios.length - 1)]);
+      return proc.statfs(directory);
+    },
+    readlink: file => proc.readlink(file),
+    readdir: directory => proc.readdir(directory),
+    readFile: file => proc.readFile(file),
+  };
+}
+
+test('Claude failed recovery is historical only after transport absence is proven', { skip: process.platform !== 'linux' }, async t => {
+  const { inspect } = await failedClaudeFixture(t);
+  assert.deepEqual(await inspect(claudeProcessFixture()), { verified: true, counts: { 'grok-build': 1 } });
+  for (const process of [
+    { argv: ['/usr/bin/node', '/opt/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js'] },
+    { argv: ['/home/operator/.local/share/claude/versions/1.2.3'] },
+    { argv: ['node', '/opt/node_modules/@anthropic-ai/claude-code/cli.js'] },
+    { argv: ['renamed'], comm: 'claude' },
+    { unreadable: true }, { reused: true }, { appeared: true }, { argv: [] },
+    { hidepid: true }, { unverifiedMount: true },
+  ]) {
+    assert.deepEqual(await inspect(claudeProcessFixture(process)),
+      { verified: true, counts: { 'claude-code': 2, 'grok-build': 1 } });
+  }
+  assert.deepEqual(await inspect(claudeProcessFixture({ state: 'Z', argv: [] })),
+    { verified: true, counts: { 'grok-build': 1 } });
+});
+
+test('Claude failed recovery exemption preserves open states and queued work', { skip: process.platform !== 'linux' }, async t => {
+  const { rootDir, inspect } = await failedClaudeFixture(t);
+  const failed = { progress: { kind: 'status', status: 'failed' } };
+  for (const [id, status, recordFields] of [
+    ['active', 'running', failed],
+    ['idle', 'running', { progress: { kind: 'status', status: 'idle' } }],
+    ['starting', 'starting', failed],
+    ['cancelling', 'cancelling', failed],
+    ['another-recovery', 'reconciliation-required', { progress: { kind: 'status', status: 'recovering' } }],
+    ['resuming', 'reconciliation-required', { ...failed, resumeState: { phase: 'starting' } }],
+    ['confined', 'reconciliation-required', { ...failed, accessMode: 'confined' }],
+    ['unknown-progress', 'reconciliation-required', { progress: { kind: 'message', status: 'failed' } }],
+  ]) {
+    await syntheticChild(rootDir, id, { status, agentKind: 'claude-code',
+      recordFields: { accessMode: 'trusted-full-host', ...recordFields } });
+  }
+  await queue(rootDir, 'unconfirmed', 'queued');
+  assert.deepEqual(await inspect(claudeProcessFixture()),
+    { verified: true, counts: { 'claude-code': 9, 'grok-build': 1 } });
+});
+
+test('Claude failed recovery still requires a verified host generation', { skip: process.platform !== 'linux' }, async t => {
+  const { rootDir, inspect } = await failedClaudeFixture(t);
+  const marker = path.join(rootDir, 'follow-up-queue-owner.json');
+  const owner = JSON.parse(await fs.readFile(marker, 'utf8'));
+  await fs.writeFile(marker, JSON.stringify({ ...owner, processStart: 'unverified' }));
+  assert.deepEqual(await inspect(claudeProcessFixture()),
+    { verified: true, counts: { 'claude-code': 2, 'grok-build': 1 } });
+});
+
+test('Claude failed recovery retries from scratch when a new session appears', { skip: process.platform !== 'linux' }, async t => {
+  const { rootDir, inspect } = await failedClaudeFixture(t);
+  const proc = successiveProcessScans({});
+  const readdir = proc.readdir;
+  let wroteSession = false;
+  proc.readdir = async directory => {
+    if (!wroteSession) {
+      await syntheticChild(rootDir, 'new-session', { agentKind: 'claude-code' });
+      wroteSession = true;
+    }
+    return readdir(directory);
+  };
+  assert.deepEqual(await inspect(proc), { verified: true, counts: { 'claude-code': 1, 'grok-build': 1 } });
+  assert.equal(proc.attempts, 2);
+});
+
+test('Claude failed recovery retries only transient PID churn', { skip: process.platform !== 'linux' }, async t => {
+  const { inspect } = await failedClaudeFixture(t);
+  for (const churn of [{ appeared: true }, { reused: true }, { disappeared: true }]) {
+    const proc = successiveProcessScans(churn, {});
+    assert.deepEqual(await inspect(proc), { verified: true, counts: { 'grok-build': 1 } });
+    assert.equal(proc.attempts, 2);
+  }
+  const churn = successiveProcessScans({ disappeared: true });
+  assert.deepEqual(await inspect(churn), { verified: true, counts: { 'claude-code': 2, 'grok-build': 1 } });
+  assert.equal(churn.attempts, 3);
+  const unreadable = successiveProcessScans({ unreadable: true }, {});
+  assert.deepEqual(await inspect(unreadable), { verified: true, counts: { 'claude-code': 2, 'grok-build': 1 } });
+  assert.equal(unreadable.attempts, 1);
+});
+
+test('Claude failed recovery retains live transport evidence despite subsequent churn', { skip: process.platform !== 'linux' }, async t => {
+  const { rootDir, inspect } = await failedClaudeFixture(t);
+  const liveClaude = { comm: 'claude', unreadable: true };
+  const newlyLive = successiveProcessScans({ appeared: true }, liveClaude, {});
+  assert.deepEqual(await inspect(newlyLive), { verified: true, counts: { 'claude-code': 2, 'grok-build': 1 } });
+  assert.equal(newlyLive.attempts, 2);
+
+  const renamed = successiveProcessScans({ nextComm: 'claude' }, {});
+  assert.deepEqual(await inspect(renamed), { verified: true, counts: { 'claude-code': 2, 'grok-build': 1 } });
+  assert.equal(renamed.attempts, 1);
+
+  const storeRace = successiveProcessScans(liveClaude, {});
+  const readdir = storeRace.readdir;
+  storeRace.readdir = async directory => {
+    await syntheticChild(rootDir, 'racing-session', { agentKind: 'claude-code' });
+    return readdir(directory);
+  };
+  assert.deepEqual(await inspect(storeRace), { verified: false, counts: {} });
+  assert.equal(storeRace.attempts, 1);
+});
+
+test('Claude failed recovery fails closed after repeated store races', { skip: process.platform !== 'linux' }, async t => {
+  const { rootDir, inspect } = await failedClaudeFixture(t);
+  const proc = successiveProcessScans({});
+  const statfs = proc.statfs;
+  proc.statfs = async directory => {
+    const info = await statfs(directory);
+    await syntheticChild(rootDir, `another-session-${proc.attempts}`, { agentKind: 'claude-code' });
+    return info;
+  };
+  assert.deepEqual(await inspect(proc), { verified: false, counts: {} });
+  assert.equal(proc.attempts, 3);
 });

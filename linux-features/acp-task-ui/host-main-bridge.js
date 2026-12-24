@@ -669,18 +669,38 @@ return storedActivityPending;
 // a provider, or recovery work.
 async function readActiveCouncilActivity(params){
 var router=activeHostRouter;
-if(!router||router.available===false)return null;
+if(!router||router.available===false||typeof router.host?.list!=="function")return null;
 var conversationId=params&&typeof params==="object"?params.conversationId:null;
 if(typeof conversationId!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(conversationId))return null;
 try{
-var result;
-if(router.host&&typeof router.host.list==="function")result=await router.host.list({conversationId:conversationId},{deferRecovery:true,reconcileFirstLoad:false});
-else if(typeof router.route==="function")result=await router.route("list",{conversationId:conversationId});
-else return null;
+var result=await router.host.list({conversationId:conversationId},{deferRecovery:true,reconcileFirstLoad:false});
+if(router!==activeHostRouter)return null;
 if(!result||result.ok!==true||!result.json||!Array.isArray(result.json.children))return null;
-var children=result.json.children.filter(function(child){return child&&typeof child==="object"&&(child.parentTaskId===undefined||child.parentTaskId===conversationId);});
-return {ok:true,json:{children:children}};
+var children=result.json.children.filter(function(child){return child&&typeof child==="object"&&child.parentTaskId===conversationId;});
+return {ok:true,json:{children:children,storedOnly:result.json.storedOnly===true}};
 }catch(_){return null;}
+}
+// Only the exact active host grant can report selected roles. The grant-only
+// list performs no reconciliation, and its historical grant is never used.
+async function readActiveCouncilWorkflow(params){
+var router=activeHostRouter;
+if(!router||router.available===false||typeof router.host?.list!=="function")return null;
+var conversationId=params.conversationId;
+if(params.taskId!==conversationId||!acpChatEffective(conversationId))return null;
+var generation=acpChatGen(conversationId);
+var result=await router.host.list({conversationId:conversationId,grantOnly:true},{deferRecovery:true,reconcileFirstLoad:false});
+var grant=result?.json;
+if(router!==activeHostRouter||!acpChatEffective(conversationId)||acpChatGen(conversationId)!==generation||
+result?.ok!==true||grant?.threadId!==conversationId||grant.state!=="active")return null;
+var roles=grant.roles;
+if(!Array.isArray(roles?.activeRoles)||!Array.isArray(roles.mainRoles))return null;
+var mainRoles=[...new Set(roles.mainRoles)];
+return {
+enabledRoles:roles.activeRoles,
+mainExecutionRoles:mainRoles,
+selfReview:mainRoles.some(function(role){return role==="critic"||role==="code-reviewer";})&&
+mainRoles.some(function(role){return role!=="critic"&&role!=="code-reviewer";})
+};
 }
 // Phase 5B stored-state Council activity projector wired to Phase 5A
 // host-evidence-policy.mjs (G02), host-workspace-trust.mjs (trust epochs +
@@ -709,6 +729,13 @@ var workspaceTrust=typeof module.createWorkspaceTrustAdapter==="function"
 var readStoredFacts=typeof module.createStoredCouncilFactsAdapter==="function"
 ?module.createStoredCouncilFactsAdapter({
 readActivity:async function(params){var active=await readActiveCouncilActivity(params);if(active!==null)return active;var reader=await loadStoredActivity();return reader.list({conversationId:params.conversationId});},
+readCouncilWorkflow:readActiveCouncilWorkflow,
+readCouncilReporting:async function(params){
+var router=activeHostRouter;
+if(!router||router.available===false||params.taskId!==params.conversationId||typeof router.host?.readCouncilReporting!=="function")return null;
+var report=await router.host.readCouncilReporting(params.conversationId);
+return router===activeHostRouter?report:null;
+},
 getAcpEnabled:function(){return typeof acpStartupEnabled==="boolean"?acpStartupEnabled:null;}
 })
 :null;

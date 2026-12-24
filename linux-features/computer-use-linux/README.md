@@ -807,12 +807,11 @@ desktops, dependencies, permissions, and troubleshooting.
 ## Supported operations
 
 The embedded backend incorporates changes from standalone computer-use-linux
-v0.7.72 while retaining the Community input controls described above. GNOME scaled pointer
-sessions use portal EIS regions when available and retain the legacy route when
-negotiation fails. Selkies containers can configure `PIXELFLUX_CU` and
-`PIXELFLUX_CU_TOKEN` for screenshot capture; the standalone Pixelflux input
-fallback is not enabled. Input with an uncertain outcome is reported without
-automatic replay.
+v0.7.75 and applies the Community input controls described above. GNOME scaled
+pointer sessions use portal EIS regions when available and retain the legacy
+route when negotiation fails. Selkies containers can configure `PIXELFLUX_CU`
+and `PIXELFLUX_CU_TOKEN` for screenshot capture. Pixelflux is capture-only in
+Community. Input with an uncertain outcome is reported without automatic replay.
 On Umbriel, all-output screenshots use the largest output scale. Window bounds
 and pointer coordinates account for the captured output position and scale.
 KWin window IDs fit in 53 bits, so JavaScript clients carry them exactly.
@@ -823,8 +822,11 @@ which app or window owns the intended edit. The `set_value`, `click`, and
 `set_value` reports the value's length rather than its contents. Requested
 observations and other result messages may still contain application content. MCP
 `get_app_state` returns compact nodes by default, accepts `interactive_only`,
-and scopes multi-window Chromium apps to the targeted window. Wlroots
-compositors without a dedicated backend list windows through
+and scopes multi-window Chromium apps to the targeted window. Its `typing`
+block reports observed focus separately from the recommended typing field.
+The recommendation stays absent when browser chrome cannot be distinguished
+from the intended field. Wlroots compositors without a dedicated backend list
+windows through
 `zwlr_foreign_toplevel_manager_v1`. The i3 backend also lists and focuses native
 Wayland and Xwayland windows on Sway through `i3-msg` or `swaymsg`, with
 bounds scaled to capture pixels when every output has the same scale.

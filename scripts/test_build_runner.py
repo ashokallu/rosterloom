@@ -340,6 +340,22 @@ class BuildRunnerTests(unittest.TestCase):
 
 
 
+    def test_package_recovery_checks_terminal_before_reading_state(self):
+        recovery = module('package_recovery_under_test', ROOT / 'scripts/lib/build_package_recovery.py')
+        with patch.object(recovery.os, 'geteuid', return_value=0), \
+                patch.object(runner, 'require_build_terminal', side_effect=RuntimeError('BUILD_INTEGRATED_TERMINAL_REQUIRED')), \
+                patch.object(runner, 'private_json', side_effect=AssertionError('state read before terminal gate')):
+            with self.assertRaisesRegex(RuntimeError, 'BUILD_INTEGRATED_TERMINAL_REQUIRED'):
+                recovery.recover(runner, 'fixture-spec', 'fixture-request', True)
+
+    def test_terminal_gate_returns_the_diagnostic_code(self):
+        error = subprocess.CalledProcessError(1, ['fixture-command'], stderr='Error: BUILD_INTEGRATED_TERMINAL_REQUIRED\n')
+        owner = SimpleNamespace(pw_uid=1000, pw_name='fixture-owner')
+        with patch.object(runner.pwd, 'getpwuid', return_value=owner), \
+                patch.object(runner, 'owner_command', side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, '^BUILD_INTEGRATED_TERMINAL_REQUIRED$'):
+                runner.require_build_terminal()
+
     def test_failed_init_recovery_keeps_verified_cleanup_and_refuses_live_lock(self):
         self.enterContext(patch.object(runner, 'require_build_terminal'))
         cache=self.root/'home/.cache/codex-desktop-dev';cache.mkdir(parents=True)
@@ -465,7 +481,10 @@ class BuildRunnerTests(unittest.TestCase):
             def verify_npm_cache(self, value): events.append('npm-cache')
             def verify_plan(self, value): return (run/'plan.json').exists()
         def command(value,args,**kwargs):
-            step=args[2];events.append(step)
+            step = args[2]
+            if args[:3] == ['/usr/bin/node', '--input-type=module', '-e']:
+                step = 'terminal-proof'
+            events.append(step)
             if step=='init':
                 run.mkdir();(run/'plan.json').write_text(json.dumps({'deb':str(self.root/'built.deb')}))
             return subprocess.CompletedProcess(args,0)
@@ -474,7 +493,7 @@ class BuildRunnerTests(unittest.TestCase):
              patch.object(runner,'owner_command',side_effect=command),patch.object(runner,'checked_receipt',return_value=True),\
              patch.object(runner.os,'geteuid',return_value=0) as effective_uid,patch.object(runner.os,'chown'):
             with self.assertRaises(artifacts.AuditBlocked): runner.run(spec_file,True)
-            self.assertEqual(events,['cleanup-pre'])
+            self.assertEqual(events, ['terminal-proof', 'cleanup-pre'])
             self.assertIsNone(json.loads((state_dir/'runner-state.json').read_text())['running'])
             # The initial rejected audit still needs root on its next attempt.
             runner.run(spec_file,True,through_build=True)
@@ -486,9 +505,14 @@ class BuildRunnerTests(unittest.TestCase):
             runner.run(spec_file,True)
             completed_events=list(events)
             runner.run(spec_file,True)
-            self.assertEqual(events,completed_events+['handoff'],'A completed build must not compile or clean again')
-            events.pop()
-        self.assertEqual(events,['cleanup-pre','cleanup-pre','npm-cache','init','preflight','build-app','package','verify-package','finalize','cleanup-post','handoff'])
+            self.assertEqual(events, completed_events + ['terminal-proof', 'handoff'],'A completed build must not compile or clean again')
+        self.assertEqual(completed_events, [
+            'terminal-proof', 'cleanup-pre',
+            'terminal-proof', 'cleanup-pre', 'npm-cache', 'init', 'preflight',
+            'build-app', 'package', 'verify-package', 'finalize',
+            'terminal-proof',
+            'terminal-proof', 'cleanup-post', 'handoff',
+        ])
         state=json.loads((state_dir/'runner-state.json').read_text())
         self.assertIsNone(state['running']); self.assertIn('cleanup-after',state['completed'])
 
