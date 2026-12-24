@@ -1745,6 +1745,13 @@ function acpCouncilActivityViewFactory() {
     }).join("");
   }
 
+  function recapRoleColorStyle() {
+    return Object.keys(ROLE_NAME_COLORS).map(function (key) {
+      return "[data-council-recap-role][data-acp-role-name=\"" + key + "\"]" +
+        "{color:light-dark(" + ROLE_NAME_COLORS[key].join(",") + ")}";
+    }).join("");
+  }
+
   var TONE_STYLE =
     "[data-tone=active]{color:light-dark(#166534,#86efac);border-color:light-dark(#2a7a4b,#4ea670);" +
     "background:color-mix(in srgb,light-dark(#16a34a,#4ade80) 12%,transparent)}" +
@@ -1833,7 +1840,38 @@ function acpCouncilActivityViewFactory() {
     "[data-council-duty-id]{margin-left:6px;font-size:11px;font-weight:400;white-space:nowrap;color:color-mix(in srgb,CanvasText 58%,Canvas)}" +
     "[data-council-duty-intro]{flex:1 0 100%}" +
     "[data-council-section] p,[data-council-section] dl{margin:2px 0;font-size:12px}" +
-    "[data-council-live]{position:absolute;width:1px;height:1px;overflow:hidden;" +
+    // History only: one line at every width. The role names give way to a
+    // count first, then the call count goes; the hidden text keeps them all.
+    "[data-council-activity-view][data-council-recap-band]:not([data-council-panel]){padding:7px 12px}" +
+    "[data-council-details]>summary[data-council-recap-summary]{flex-wrap:nowrap;padding:7px 12px}" +
+    "[data-council-recap]{position:relative;display:flex;flex:1 1 auto;flex-wrap:nowrap;align-items:center;gap:10px;min-width:0;" +
+    "overflow:hidden;white-space:nowrap;font-size:12.5px;font-weight:400;line-height:1.45}" +
+    "[data-council-recap]>*{flex:none}" +
+    "[data-council-activity-view] [data-council-recap]>[data-council-recap-title]{display:block;flex:0 1 auto;min-width:0;" +
+    "overflow:hidden;text-overflow:ellipsis;padding:0;border:0;border-radius:0;background:transparent;color:CanvasText;" +
+    "font-size:inherit;font-weight:600;line-height:inherit}" +
+    "[data-council-recap-fact],[data-council-recap-role-count]{color:color-mix(in srgb,CanvasText 72%,Canvas);" +
+    "font-variant-numeric:tabular-nums}" +
+    "[data-council-recap-roles]{display:inline-flex;gap:8px;font-weight:500}" +
+    "[data-council-recap-role-count]{display:none}" +
+    recapRoleColorStyle() +
+    "@container council-band (max-width:40rem){" +
+    "[data-council-recap-roles=many]{display:none}[data-council-recap-role-count=many]{display:inline}}" +
+    "@container council-band (max-width:28rem){" +
+    "[data-council-recap-roles]{display:none}[data-council-recap-role-count]{display:inline}}" +
+    "@container council-band (max-width:20rem){[data-council-recap-fact=calls]{display:none}}" +
+    // Unconfirmed sessions make the row longer, so roles and calls give way
+    // sooner. The unconfirmed count itself never shrinks or hides.
+    "[data-council-recap-fact=unconfirmed]{color:CanvasText;font-weight:600}" +
+    "@container council-band (max-width:48rem){" +
+    "[data-council-recap=mixed]>[data-council-recap-roles=many]{display:none}" +
+    "[data-council-recap=mixed]>[data-council-recap-role-count=many]{display:inline}}" +
+    "@container council-band (max-width:36rem){" +
+    "[data-council-recap=mixed]>[data-council-recap-roles]{display:none}" +
+    "[data-council-recap=mixed]>[data-council-recap-role-count]{display:inline}}" +
+    "@container council-band (max-width:30rem){[data-council-recap=mixed]>[data-council-recap-fact=calls]{display:none}}" +
+    "@container council-band (max-width:26rem){[data-council-recap=mixed]>[data-council-recap-role-count]{display:none}}" +
+    "[data-council-live],[data-council-recap-text]{position:absolute;width:1px;height:1px;overflow:hidden;" +
     "clip:rect(0 0 0 0);white-space:nowrap}";
 
   // Ten separated dimensions plus custody (§4.1). Empty sections are omitted
@@ -2153,6 +2191,64 @@ function acpCouncilActivityViewFactory() {
     }
     el.textContent = summary.sentence;
     return el;
+  }
+
+  // Recorded history folds to one line, which names any unconfirmed sessions.
+  // An unsettled call or any unfinished progress keeps the full summary.
+  function historyOnly(view, summary) {
+    var sessions = summary.sessions;
+    if (summary.chip !== "History" || !sessions) return false;
+    if (summary.counters.some(function (text) { return text.indexOf("Usage:") !== 0; })) return false;
+    var pending = function (dimension, keys) {
+      return dimensionKnown(dimension) && keys.some(function (key) { return dimension[key] > 0; });
+    };
+    return !pending(view.operationalUsage, ["callsReserved", "callsUncertain"]) &&
+      !pending(view.progress, ["active", "uncertain", "queuedDemand", "reserved", "contacting", "reconciling"]);
+  }
+
+  function buildHistoryRecap(doc, view, summary, titleAttribute) {
+    var historical = summary.sessions.historical;
+    var unconfirmed = summary.sessions.unconfirmed;
+    var counts = [];
+    if (!unconfirmed) counts.push(["sessions", historical + " " + plural(historical, "session", "sessions")]);
+    else {
+      if (historical > 0) counts.push(["historical", historical + " historical"]);
+      counts.push(["unconfirmed", unconfirmed + " unconfirmed"]);
+    }
+    // The same enabled roles the Roles fact lists in the full summary.
+    var roles = dimensionKnown(view.availability) && Array.isArray(view.availability.roles) ? view.availability.roles : [];
+    var usage = view.operationalUsage;
+    var callsText = dimensionKnown(usage) && reportedCount(usage.callsActual)
+      ? usage.callsActual + " " + plural(usage.callsActual, "call", "calls") : "";
+    var spoken = ["Council history"].concat(counts.map(function (count) {
+      return count[0] === "sessions" ? count[1] : count[1] + " " + plural(count[0] === "historical" ? historical : unconfirmed, "session", "sessions");
+    }));
+    if (roles.length) spoken.push("enabled roles: " + roles.map(roleLabel).join(", "));
+    if (callsText) spoken.push(callsText);
+
+    var row = node(doc, "span", { "data-council-recap": unconfirmed ? "mixed" : "", title: spoken.join(" · ") });
+    row.appendChild(node(doc, "span", { "data-council-recap-text": "" }, spoken.join("; ") + "."));
+    var titleAttributes = { "data-council-recap-title": "", "data-tone": summary.tone, "aria-hidden": "true" };
+    titleAttributes[titleAttribute] = "";
+    row.appendChild(node(doc, "span", titleAttributes, "Council history"));
+    counts.forEach(function (count) {
+      row.appendChild(node(doc, "span", { "data-council-recap-fact": count[0], "aria-hidden": "true" }, count[1]));
+    });
+    if (roles.length) {
+      var size = roles.length > 2 ? "many" : "few";
+      var names = node(doc, "span", { "data-council-recap-roles": size, "aria-hidden": "true" });
+      roles.slice(0, 4).forEach(function (role) {
+        names.appendChild(node(doc, "span", {
+          "data-council-recap-role": "", "data-acp-role-name": roleNameKey(role)
+        }, roleLabel(role)));
+      });
+      if (roles.length > 4) names.appendChild(node(doc, "span", null, "+" + (roles.length - 4)));
+      row.appendChild(names);
+      row.appendChild(node(doc, "span", { "data-council-recap-role-count": size, "aria-hidden": "true" },
+        roles.length + " " + plural(roles.length, "role", "roles")));
+    }
+    if (callsText) row.appendChild(node(doc, "span", { "data-council-recap-fact": "calls", "aria-hidden": "true" }, callsText));
+    return row;
   }
 
   function buildFactsStrip(doc, view, summary) {
@@ -2644,26 +2740,38 @@ function acpCouncilActivityViewFactory() {
     state.lastLiveRowsSig = liveRowsSignature(live);
     var summary = summaryFor(view, live);
     var hasOpenSessions = Boolean(summary.sessions && (summary.sessions.active > 0 || summary.sessions.waiting > 0));
+    var recap = historyOnly(view, summary);
     if (state.mode === "inline") {
       // B01 quiet rule: the ordinary inline thread surface renders nothing
-      // unless there are live open sessions to display.
-      if (view.quiet && view.quiet.inlineQuiet === true && !hasOpenSessions) return;
+      // unless there are live open sessions or recorded history to display.
+      // The host's quiet flag does not count recorded sessions.
+      var hasHistory = summary.chip === "History";
+      if (view.quiet && view.quiet.inlineQuiet === true && !hasOpenSessions && !hasHistory) return;
       // The enclosing ACP activity disclosure owns live status and costs.
       // Keep safety holds, live delivery uncertainty, and live open sessions visible.
       if (view.availability && view.availability.acpEnabled === false &&
           !(view.holds && view.holds.list && view.holds.list.length) &&
           !(view.progress && view.progress.uncertain) &&
-          !hasOpenSessions) return;
+          !hasOpenSessions && !hasHistory) return;
     }
     var style = node(doc, "style", null, BAND_STYLE);
     var band = node(doc, "div", {
       "data-council-activity-view": "v1",
       "data-council-panel": state.mode === "inline" ? null : "",
+      "data-council-recap-band": recap ? "" : null,
       "data-council-state": view.completion ? safeText(view.completion.state, "open") : "open",
       role: "group",
       "aria-label": "Council activity"
     });
     band.appendChild(style);
+    if (state.mode === "inline" && recap) {
+      band.appendChild(buildHistoryRecap(doc, view, summary, "data-council-chip"));
+      band.appendChild(node(doc, "div", {
+        "data-council-live": "", "aria-live": "polite", "aria-atomic": "true"
+      }, ""));
+      container.appendChild(band);
+      return;
+    }
     if (state.mode === "inline") {
       // Compact inline band: status chip, concise headline, and clearly
       // separated labeled semantic facts without a disclosure.
@@ -2689,18 +2797,24 @@ function acpCouncilActivityViewFactory() {
     // headline, counters, and labeled semantic facts at a glance.
     var detailsId = "council-activity-details-" + (state.serial || 0);
     var details = node(doc, "details", { "data-council-details": "" });
-    var disclosure = node(doc, "summary", { "aria-expanded": "false", "aria-controls": detailsId });
-    var summaryHead = node(doc, "span", { "data-council-summary-head": "" });
-    summaryHead.appendChild(node(doc, "span", {
-      "data-council-title": "", "data-tone": summary.tone
-    }, summary.glyph + " " + summary.chip));
-    summaryHead.appendChild(buildSummaryElement(doc, "span", view, summary));
-    var panelCounters = summary.counters.filter(function (c) { return c.indexOf("Usage:") !== 0; });
-    for (var j = 0; j < panelCounters.length; j++) {
-      summaryHead.appendChild(node(doc, "span", { "data-council-counter": "" }, panelCounters[j]));
+    var disclosure = node(doc, "summary", {
+      "aria-expanded": "false", "aria-controls": detailsId, "data-council-recap-summary": recap ? "" : null
+    });
+    if (recap) {
+      disclosure.appendChild(buildHistoryRecap(doc, view, summary, "data-council-title"));
+    } else {
+      var summaryHead = node(doc, "span", { "data-council-summary-head": "" });
+      summaryHead.appendChild(node(doc, "span", {
+        "data-council-title": "", "data-tone": summary.tone
+      }, summary.glyph + " " + summary.chip));
+      summaryHead.appendChild(buildSummaryElement(doc, "span", view, summary));
+      var panelCounters = summary.counters.filter(function (c) { return c.indexOf("Usage:") !== 0; });
+      for (var j = 0; j < panelCounters.length; j++) {
+        summaryHead.appendChild(node(doc, "span", { "data-council-counter": "" }, panelCounters[j]));
+      }
+      disclosure.appendChild(summaryHead);
+      disclosure.appendChild(buildFactsStrip(doc, view, summary));
     }
-    disclosure.appendChild(summaryHead);
-    disclosure.appendChild(buildFactsStrip(doc, view, summary));
     details.addEventListener("toggle", function () {
       disclosure.setAttribute("aria-expanded", details.open ? "true" : "false");
     });

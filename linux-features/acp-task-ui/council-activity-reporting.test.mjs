@@ -163,7 +163,8 @@ test("compact Council reflects live waiting sessions via liveRows and syncLiveRo
   await setImmediate();
 
   // Before live waiting rows arrive, historical + missing metadata stays calm ("History"), never "Uncertain".
-  assert.match(container.querySelector("[data-council-chip]").textContent, /History/);
+  assert.match(container.querySelector("[data-council-chip]").textContent, /Council history/);
+  assert.match(container.querySelector("[data-council-recap]").textContent, /54 historical.*3 unconfirmed/s);
   assert.equal(container.querySelector("[data-council-chip]").getAttribute("data-tone"), "muted");
 
   // Once 10 open waiting sessions populate liveRows, syncLiveRows updates compact Council without extra host RPC.
@@ -276,10 +277,11 @@ test("Workbench keeps saved and settled sessions historical and unconfirmed runn
     ] },
   };
   const panel = await render(t, "mountPanelAvailability", facts);
-  assert.match(panel.querySelector("[data-council-title]").textContent, /History/);
+  assert.match(panel.querySelector("[data-council-title]").textContent, /Council history/);
   assert.equal(panel.querySelector("[data-council-title]").getAttribute("data-tone"), "muted");
-  assert.match(fact(panel, "sessions").textContent, /2 historical/);
-  assert.match(fact(panel, "sessions").textContent, /1 unconfirmed/);
+  assert.deepEqual(panel.querySelectorAll("[data-council-recap-fact]").map(el => el.textContent.trim()), ["2 historical", "1 unconfirmed"]);
+  assert.match(section(panel, "assignments"), /2 historical/);
+  assert.match(section(panel, "assignments"), /1 unconfirmed/);
   assert.match(section(panel, "assignments"), /None/);
   assert.match(section(panel, "operationalUsage"), /Call count unavailable/);
 });
@@ -415,4 +417,115 @@ test("unknown duties and states fall back without a guess and never count as met
   assert.match(text, /Unrecognized Council check\s+constructor\s+Met/);
   assert.match(text, /No ID reported/);
   assert.match(text, /2 open.*1 met/s);
+});
+
+// What the host sends once every recorded session has settled: the quiet flag is set even
+// though there is history to show.
+const settledHistory = (overrides) => ({
+  availability: { presence: "none", acpEnabled: true, enabledCount: 2, roles: ["critic", "architect"] },
+  duties: { presence: "unavailable", obligations: [] },
+  assignments: { presence: "none", roles: Array.from({ length: 17 }, () =>
+    recordedSession("critic", { reason: "succeeded", status: "succeeded", live: false, displayState: "saved" })) },
+  progress: { presence: "none", settled: 17, uncertain: 0 },
+  operationalUsage: { presence: "none", callsActual: 7 },
+  quiet: { inlineQuiet: true },
+  ...overrides,
+});
+const visibleRecap = row => row.children.filter(child => child.getAttribute("aria-hidden") === "true");
+
+for (const [surface, mode] of [["inline", "mountInlineBand"], ["Workbench", "mountPanelAvailability"]]) {
+  test(`${surface} folds settled Council history to one row`, async t => {
+    const root = await render(t, mode, settledHistory());
+    const rows = root.querySelectorAll("[data-council-recap]");
+    assert.equal(rows.length, 1, "history is shown even though the host calls the task quiet");
+    const [row] = rows;
+    assert.equal(row.querySelector("[data-council-recap-title]").textContent.trim(), "Council history");
+    assert.deepEqual(row.querySelectorAll("[data-council-recap-fact]").map(el => el.textContent.trim()), ["17 sessions", "7 calls"]);
+    const roles = row.querySelectorAll("[data-council-recap-role]");
+    assert.deepEqual(roles.map(el => el.textContent.trim()), ["Critic", "Architect"]);
+    assert.deepEqual(roles.map(el => el.getAttribute("data-acp-role-name")), ["critic", "architect"]);
+    // The narrow layout swaps the names for a count; the unhidden text keeps every value.
+    assert.equal(row.querySelector("[data-council-recap-role-count]").textContent.trim(), "2 roles");
+    const spoken = row.querySelector("[data-council-recap-text]");
+    assert.equal(spoken.getAttribute("aria-hidden"), null);
+    for (const value of ["17 sessions", "Critic, Architect", "7 calls"]) assert.ok(spoken.textContent.includes(value));
+    assert.equal(visibleRecap(row).length, row.children.length - 1);
+    assert.doesNotMatch(row.textContent, /Recorded session|historical|Settled|Unavailable|Duties|Progress/);
+    assert.equal(root.querySelector("[data-council-facts]"), null);
+    assert.equal(root.querySelector("[data-council-summary]"), null);
+
+    const details = root.querySelector("[data-council-details]");
+    if (surface === "inline") {
+      assert.equal(details, null);
+      return;
+    }
+    assert.equal(details.children[0].tagName, "summary", "the row is the expand control");
+    assert.equal(details.children[0].querySelector("[data-council-recap]"), row);
+    assert.match(section(root, "assignments"), /17 historical/);
+    assert.equal(root.querySelectorAll("[data-council-history-row]").length, 17);
+  });
+
+  test(`${surface} history omits unreported facts and never folds unsettled state`, async t => {
+    const bare = await render(t, mode, settledHistory({
+      availability: { presence: "unavailable", roles: [] }, operationalUsage: { presence: "unavailable" },
+    }));
+    const row = bare.querySelector("[data-council-recap]");
+    assert.deepEqual(visibleRecap(row).map(el => el.textContent.trim()), ["Council history", "17 sessions"]);
+    assert.doesNotMatch(row.textContent, /role|call|Unavailable/);
+
+    const settled = settledHistory().assignments.roles;
+    const withSession = overrides => ({ assignments: { presence: "none", roles: [...settled, recordedSession("critic", overrides)] } });
+    for (const [name, overrides, shown] of [
+      ["active", withSession({ displayState: "running" }), /1 active/],
+      ["waiting", withSession({}), /1 waiting/],
+      ["uncertain delivery", { progress: { presence: "none", uncertain: 1 }, quiet: { inlineQuiet: false } }, /Uncertain/],
+      ["uncertain call", { operationalUsage: { presence: "none", callsActual: 7, callsUncertain: 1 } }, /1 uncertain/],
+    ]) {
+      const root = await render(t, mode, settledHistory(overrides));
+      assert.equal(root.querySelector("[data-council-recap]"), null, name + " keeps the full summary");
+      assert.match(root.querySelector("[data-council-facts]").textContent, shown, name);
+    }
+  });
+}
+
+for (const [surface, mode] of [["inline", "mountInlineBand"], ["Workbench", "mountPanelAvailability"]]) {
+  test(`${surface} history with an unconfirmed session is one row that keeps the uncertainty visible`, async t => {
+    const settled = settledHistory().assignments.roles.slice(0, 16);
+    const unconfirmed = recordedSession("critic", { live: false, displayState: null });
+    const root = await render(t, mode, settledHistory({
+      assignments: { presence: "none", roles: [...settled, unconfirmed] },
+      progress: { presence: "none", settled: 16, uncertain: 0 },
+    }));
+    assert.equal(root.querySelectorAll("[data-council-recap]").length, 1);
+    const row = root.querySelector("[data-council-recap]");
+    assert.equal(row.getAttribute("data-council-recap"), "mixed");
+    const facts = row.querySelectorAll("[data-council-recap-fact]");
+    assert.deepEqual(facts.map(el => el.textContent.trim()), ["16 historical", "1 unconfirmed", "7 calls"]);
+    assert.match(row.querySelector("[data-council-recap-text]").textContent,
+      /16 historical sessions; 1 unconfirmed session; enabled roles: Critic, Architect; 7 calls/);
+    assert.equal(root.querySelector("[data-council-facts]"), null);
+    assert.doesNotMatch(row.textContent, /Recorded session|Settled|Unavailable|Duties/);
+
+    const css = root.querySelector("[data-council-activity-view]").children[0].textContent;
+    assert.match(css, /max-width:30rem\)\{\[data-council-recap=mixed\]>\[data-council-recap-fact=calls\]\{display:none\}/);
+    assert.match(css, /max-width:26rem\)\{\[data-council-recap=mixed\]>\[data-council-recap-role-count\]\{display:none\}/);
+    assert.doesNotMatch(css, /recap-fact=(unconfirmed|historical)\]\{display:none/);
+    if (surface === "Workbench") {
+      assert.match(section(root, "assignments"), /1 unconfirmed/);
+      assert.equal(root.querySelectorAll("[data-council-history-row]").length, 17);
+    }
+  });
+}
+
+test("inline stays empty for a quiet task without history, and the history row never wraps", async t => {
+  const empty = await render(t, "mountInlineBand", settledHistory({ assignments: { presence: "none", roles: [] } }));
+  assert.equal(empty.children.length, 0);
+  const off = await render(t, "mountInlineBand", settledHistory({ availability: { presence: "none", acpEnabled: false, roles: [] } }));
+  assert.ok(off.querySelector("[data-council-recap]"), "recorded history survives ACP being turned off");
+
+  const root = await render(t, "mountInlineBand", settledHistory());
+  const css = root.querySelector("[data-council-activity-view]").children[0].textContent;
+  assert.match(css, /\[data-council-recap\]\{[^}]*flex-wrap:nowrap;[^}]*overflow:hidden;white-space:nowrap/);
+  assert.match(css, /max-width:28rem\)\{\[data-council-recap-roles\]\{display:none\}\[data-council-recap-role-count\]\{display:inline\}/);
+  assert.match(css, /\[data-council-recap-role\]\[data-acp-role-name="critic"\]\{color:light-dark\(/);
 });
