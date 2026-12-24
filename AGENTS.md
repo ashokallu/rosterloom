@@ -37,6 +37,10 @@ Before a Rosterloom close, restart or install handover, follow the
 
 ## Changes and checks
 
+Before any maintainer build or retry, pass the [integrated terminal
+gate](.codex/skills/codex-desktop-custom-build/references/scripted-build-checkpoints.md#integrated-terminal-gate)
+in the current task’s Workbench terminal. Run all build stages there.
+
 Before a maintainer build, complete the mandatory
 [ACP runtime refresh](.codex/skills/codex-desktop-custom-build/references/acp-harness-lifecycle.md#mandatory-pre-build-refresh).
 Run `node scripts/build-workflow.mjs check-acp-refresh` before changing

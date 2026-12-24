@@ -285,8 +285,16 @@ async function installedCheck(plan) {
   if (version !== plan.packageVersion) throw Error('BUILD_INSTALLED_VERSION_MISMATCH');
 }
 
+import { requireBuildTerminal } from './lib/build-terminal.mjs';
+
 export async function main(argv) {
   const command = argv.shift(), options = {};
+  if (command === 'check-build-terminal') {
+    if (argv.length) throw Error('BUILD_ARGUMENT_UNKNOWN');
+    requireBuildTerminal();
+    console.log('BUILD_TERMINAL_READY');
+    return;
+  }
   if (command === 'check-acp-refresh') {
     if (argv.length) throw Error('BUILD_ARGUMENT_UNKNOWN');
     const featureDir = path.join(repository, 'linux-features/acp-task-ui');
@@ -296,6 +304,7 @@ export async function main(argv) {
     return;
   }
   if (command === '--help' && !argv.length) {
+    console.log('First run in the integrated Workbench terminal: node scripts/build-workflow.mjs check-build-terminal');
     console.log('Before updating any ACP runtime: node scripts/build-workflow.mjs check-acp-refresh (read only)');
     console.log('Usage: node scripts/build-workflow.mjs init --run DIR --upstream-deb DEB --signed-dir DIR --reference-app DIR --reference-deb DEB --prebuilt-root DIR --asar-bin FILE --updater FILE [--mode strict-final|rapid-alpha] [--running-app DIR] [--features FILE] [--package-version VERSION]\nThen: preflight | build-app | package | verify-package | finalize | handoff | installed-check --plan FILE\nSee .codex/skills/codex-desktop-custom-build/references/scripted-build-checkpoints.md');
     console.log('For OpenCode and DeepSeek preflight, set CODEX_BUILD_DESKTOP_PATH to the effective Desktop PATH for both source and package checks. ' +
@@ -311,6 +320,7 @@ export async function main(argv) {
     const allowed = ['--run', '--upstream-deb', '--signed-dir', '--reference-app', '--reference-deb', '--prebuilt-root', '--asar-bin', '--updater', '--mode', '--running-app', '--features', '--package-version'];
     if (Object.keys(options).some(key => !allowed.includes(key))) throw Error('BUILD_ARGUMENT_UNKNOWN');
     for (const name of ['--run', '--upstream-deb', '--signed-dir', '--reference-app', '--reference-deb', '--prebuilt-root', '--asar-bin', '--updater']) absolute(options[name]);
+    requireBuildTerminal();
     const root = absolute(options['--run']);
     const tmp = path.join(root, 't'), work = path.join(root, 'work');
     if (Buffer.byteLength(tmp) > 50) throw Error('BUILD_SHORT_DISK_TMPDIR_REQUIRED');
@@ -370,6 +380,8 @@ export async function main(argv) {
   const file = absolute(options['--plan']), plan = readJson(file);
   if (plan.schemaVersion !== 1 || plan.pin?.repo !== repository || file !== path.join(plan.run, 'plan.json')) throw Error('BUILD_PLAN_INVALID');
   plan.digest = fileHash(file);
+  // Guarded workers run detached after the parent gate and verify their guard below.
+  if (command !== 'installed-check' && command !== '_worker') requireBuildTerminal();
   if (command === '_worker') { await worker(plan, options['--stage']); return; }
   assertPins(plan, command === 'installed-check');
   const self = new URL(import.meta.url).pathname;
@@ -434,6 +446,7 @@ export async function main(argv) {
       package: plan.deb, sha256: verified.packageSha256, installedAcceptance: 'pending',
       nextBuildStorageReady: nextBuild.passed, nextBuildCapacityEvidence: capacityFile,
       cleanupEvidence: cleanupFile, cleanupSkipped: cleanup.targets.filter(row => ['skipped', 'partial'].includes(row.outcome)).length,
+      cleanupAuditIssues: [...new Set(cleanup.targets.map(row => row.auditIssue).filter(Boolean))],
       ...install,
       installedCheckCommand: `node scripts/build-workflow.mjs installed-check --plan ${shellQuote(file)}`,
       providerModelPrompts: 0, automaticInstall: false, automaticRestart: false }));
@@ -458,4 +471,6 @@ export async function main(argv) {
 if (process.argv[1] && path.resolve(process.argv[1]) === new URL(import.meta.url).pathname)
   main(process.argv.slice(2)).catch(error => { console.error(JSON.stringify({ state: 'BUILD_WORKFLOW_BLOCKED',
     reason: /^[A-Z0-9_]+(?::[A-Za-z0-9._-]+)?$/.test(error.message) ? error.message : 'BUILD_CHECK_FAILED',
+    ...(error.message.startsWith('BUILD_INTEGRATED_TERMINAL_REQUIRED') || error.message.startsWith('BUILD_AUDIT_REQUIRED:')
+      ? { action: 'Use this task’s integrated Workbench terminal and verify noninteractive access to the installed audit helper.' } : {}),
     installed: false, providerModelPrompts: 0 })); process.exitCode = 1; });

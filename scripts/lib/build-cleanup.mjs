@@ -1,15 +1,51 @@
 // Post-handoff reclaim of one verified run's disposable construction files.
 // Targets are derived from the frozen plan and checked again here. Anything
 // that cannot be proven safe is left in place and reported; nothing throws.
+import { spawnSync } from 'node:child_process';
+import { processUse } from './build-process-audit.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertPlanPaths, treeDigest } from './build-workflow.mjs';
 
 const within = (file, root) => file === root || file.startsWith(root + path.sep);
 const gone = error => error.code === 'ENOENT' || error.code === 'ESRCH';
-const denied = error => error.code === 'EACCES' || error.code === 'EPERM';
 
 function skip(reason) { return Object.assign(Error(reason), { skipReason: reason }); }
+
+const auditor = '/usr/local/libexec/rosterloom-build-process-audit.mjs';
+
+export function installedAudit(target, launch = spawnSync) {
+  // Only an administrator-installed, matching standalone checker can run
+  // with elevated visibility. Never run the checkout or the handoff as root.
+  try {
+    for (let file = auditor; file !== '/'; file = path.dirname(file)) {
+      const st = fs.lstatSync(file);
+      if (st.uid !== 0 || (st.mode & 0o022) || (file === auditor ? !st.isFile() : !st.isDirectory()))
+        return 'audit-helper-unsafe';
+    }
+    if (!fs.readFileSync(auditor).equals(fs.readFileSync(new URL('./build-process-audit.mjs', import.meta.url))))
+      return 'audit-helper-outdated';
+    const result = launch('/usr/bin/sudo', ['-n', '--', auditor], {
+      input: JSON.stringify(target), encoding: 'utf8', timeout: 30000,
+      cwd: '/', env: { PATH: '/usr/bin:/bin' }, maxBuffer: 1024,
+    });
+    if (result.status === 0 && !result.error && !result.signal) {
+      if (result.stdout === 'clear\n') return 'clear';
+      if (result.stdout === 'in-use\n') return 'in-use';
+    }
+  } catch (error) {
+    if (gone(error)) return 'audit-helper-missing';
+  }
+  return 'audit-helper-unavailable';
+}
+
+export function checkProcessUse(target, procRoot, audit = installedAudit) {
+  const usage = processUse(target, procRoot);
+  if (usage !== 'incomplete-process-audit' || procRoot !== '/proc') return usage;
+  const result = audit(target);
+  if (result === 'clear' || result === 'in-use') return result;
+  throw Object.assign(skip(usage), { auditIssue: result });
+}
 
 // Files the run was given, or must keep, are never inside a reclaimed tree.
 function protectedPaths(plan, repo) {
@@ -26,43 +62,6 @@ function protectedPaths(plan, repo) {
 function mountPoints(procRoot) {
   return fs.readFileSync(path.join(procRoot, 'self/mountinfo'), 'utf8').split('\n').filter(Boolean)
     .map(line => line.split(' ')[4].replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8))));
-}
-
-// Every path a visible process holds open, maps, runs from or names.
-function liveReferences(procRoot) {
-  const references = new Set();
-  for (const pid of fs.readdirSync(procRoot).filter(name => /^\d+$/.test(name))) {
-    const base = path.join(procRoot, pid);
-    let blocked = false;
-    const attempt = read => {
-      try { return read(); }
-      catch (error) {
-        if (denied(error)) blocked = true; else if (!gone(error)) throw error;
-        return null;
-      }
-    };
-    const link = file => { const value = attempt(() => fs.readlinkSync(file)); if (value) references.add(value); };
-    for (const name of ['cwd', 'exe', 'root']) link(path.join(base, name));
-    for (const fd of attempt(() => fs.readdirSync(path.join(base, 'fd'))) ?? []) link(path.join(base, 'fd', fd));
-    for (const line of (attempt(() => fs.readFileSync(path.join(base, 'maps'), 'utf8')) ?? '').split('\n')) {
-      const start = line.indexOf('/');
-      if (start !== -1) references.add(line.slice(start));
-    }
-    for (const arg of (attempt(() => fs.readFileSync(path.join(base, 'cmdline'), 'utf8')) ?? '').split('\0')) {
-      if (!arg) continue;
-      references.add(arg);
-      if (arg.includes('=')) references.add(arg.slice(arg.indexOf('=') + 1));
-    }
-    if (blocked && fs.existsSync(base)) throw skip('incomplete-process-audit');
-  }
-  let sockets = '';
-  try { sockets = fs.readFileSync(path.join(procRoot, 'net/unix'), 'utf8'); }
-  catch (error) { if (!gone(error)) throw error; }
-  for (const line of sockets.split('\n')) {
-    const start = line.indexOf('/');
-    if (start !== -1) references.add(line.slice(start));
-  }
-  return [...references];
 }
 
 // One owned filesystem, with no checkout inside. Symlinks are never followed.
@@ -86,7 +85,8 @@ function reclaim(target, { keep, procRoot, identity }) {
   inspectTree(target, before.dev);
   if (identity) identity();
   // Scan last, after the slow digest, so a newly started user is seen.
-  if (liveReferences(procRoot).some(file => within(file, target))) throw skip('in-use');
+  const usage = checkProcessUse(target, procRoot);
+  if (usage !== 'clear') throw skip(usage);
   const now = fs.lstatSync(target);
   if (now.dev !== before.dev || now.ino !== before.ino) throw skip('replaced-path');
   try { fs.rmSync(target, { recursive: true }); }
@@ -104,7 +104,8 @@ export function reclaimBuildScratch(plan, { repo, checkpoint, procRoot = '/proc'
   const attempt = (name, target, action) => {
     try { targets.push({ name, path: target, ...action() }); }
     catch (error) {
-      targets.push({ name, path: target, outcome: 'skipped', reason: error.skipReason ?? 'safety-check-failed' });
+      targets.push({ name, path: target, outcome: 'skipped', reason: error.skipReason ?? 'safety-check-failed',
+        ...(error.auditIssue ? { auditIssue: error.auditIssue } : {}) });
     }
   };
   let keep;

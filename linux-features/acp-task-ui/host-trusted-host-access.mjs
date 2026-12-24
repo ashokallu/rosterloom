@@ -771,6 +771,19 @@ function sameLaunchAfterUpdate(before, after) {
 // (the current route unless toDigest names a retained one) must still be
 // launch-ready, so disabling the route ends continuation. Without `live` this
 // answers whether the earlier grant may launch the updated runtime instead.
+// A new turn may select an already refreshed executable while the picker
+// still carries older catalog revisions. No executable changes in this case.
+// Require the exact approved launch digest AND the adapter's fresh proof.
+export function selectedRuntimeIsCurrent(routes, held, revision, freshlyVerified = false) {
+  const route = routes?.get?.(held.routeId);
+  if (!revision || !held.runtimeDigest || route?.launchReady !== true ||
+      route.kind !== held.agentKind || !route.accessModes.includes('trusted-full-host') ||
+      route.runtimeDigest !== held.runtimeDigest) return false;
+  const descriptor = routes.runtime(held.routeId, held.runtimeDigest);
+  return descriptor?.agentKind === held.agentKind &&
+    (descriptor.runtimeRevision == null ? freshlyVerified === true : descriptor.runtimeRevision === revision);
+}
+
 export function isTrustedHostRuntimeUpdate({ routes, routeId, fromDigest, fromRevision,
   live = false, fromIdentity = null, toDigest = null, toRevision } = {}) {
   const current = routes?.get?.(routeId) ?? null;

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { checkProcessUse, installedAudit } from './build-cleanup.mjs';
+import { processUse, auditRequest } from './build-process-audit.mjs';
 import { reclaimBuildScratch } from './build-cleanup.mjs';
 import { treeDigest } from './build-workflow.mjs';
 
@@ -182,4 +184,57 @@ test('handoff reclaims after the apt handoff and before next-build capacity', ()
   assert.equal(order.includes(-1), false);
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   assert.equal(source.match(/reclaimBuildScratch\(/g).length, 1);
+});
+
+test('restricted proc needs an independent clear verdict and never overrides visible live use', t => {
+  const f = fixture(t);
+  const original = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (dir, ...rest) => {
+    if (dir === '/proc') return ['10', '11'];
+    if (dir === '/proc/10/fd') throw Object.assign(Error(), { code: 'EACCES' });
+    if (dir === '/proc/11/fd') return [];
+    return original(dir, ...rest);
+  });
+  let busy = false;
+  t.mock.method(fs, 'readlinkSync', file => busy && file === '/proc/11/cwd' ? f.plan.app : '/');
+  t.mock.method(fs, 'readFileSync', () => '');
+  t.mock.method(fs, 'statSync', () => ({}));
+  assert.equal(processUse(f.plan.app), 'incomplete-process-audit');
+  const check = verdict => checkProcessUse(f.plan.app, '/proc', () => verdict);
+  assert.equal(check('clear'), 'clear');
+  assert.equal(check('in-use'), 'in-use');
+  assert.throws(() => check('audit-helper-missing'), {
+    skipReason: 'incomplete-process-audit', auditIssue: 'audit-helper-missing',
+  });
+  busy = true;
+  assert.equal(checkProcessUse(f.plan.app, '/proc', () => assert.fail('must not elevate')), 'in-use');
+});
+
+test('process checker requires trusted installation and a successful, exact read-only reply', t => {
+  const target = '/example/codex-app-build-01234567-run';
+  const file = '/usr/local/libexec/rosterloom-build-process-audit.mjs';
+  let owner = 1;
+  t.mock.method(fs, 'lstatSync', name => ({
+    uid: owner, mode: 0o755, isFile: () => name === file, isDirectory: () => name !== file,
+  }));
+  t.mock.method(fs, 'readFileSync', () => Buffer.from('same'));
+  assert.equal(installedAudit(target, () => assert.fail()), 'audit-helper-unsafe');
+  owner = 0;
+  let invocation;
+  const run = reply => installedAudit(target, (...args) => { invocation = args; return reply; });
+  assert.equal(run({ status: 0, stdout: 'clear\n' }), 'clear');
+  const [exe, args, options] = invocation;
+  assert.equal(exe, '/usr/bin/sudo');
+  assert.deepEqual(args, ['-n', '--', file]);
+  assert.equal(JSON.parse(options.input), target);
+  assert.equal(run({ status: 0, stdout: 'in-use\n' }), 'in-use');
+  for (const reply of [
+    { status: 1, stdout: 'clear\n' }, { status: 0, stdout: 'incomplete-process-audit\n' },
+    { status: 0, stdout: 'clear\nextra' }, { status: null, signal: 'SIGTERM' },
+  ]) assert.equal(run(reply), 'audit-helper-unavailable');
+});
+
+test('read-only audit rejects arbitrary paths and invalid caller identities', () => {
+  assert.throws(() => auditRequest('/etc', 1000), /invalid-target/);
+  assert.throws(() => auditRequest('/example/codex-app-build-01234567-run', 0), /invalid-target/);
 });

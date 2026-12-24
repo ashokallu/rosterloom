@@ -4,6 +4,20 @@ Use these checkpoints for a Debian build. A build is separate from installing,
 restarting or running an agent against a live provider. Check the current
 command help and report each result at the level actually exercised.
 
+## Integrated terminal gate
+
+Before runtime refresh, preparation or any resumed build, open or reuse the
+visible integrated Workbench terminal for the current task. Confirm its identity
+and run `node scripts/build-workflow.mjs check-build-terminal` there. Continue
+only after `BUILD_TERMINAL_READY`. Run the runner and all checkpoints in that
+same terminal. An external shell or agent PTY cannot substitute.
+
+If blocked, stop before cleanup or assembly. Verify the matching installed
+[audit helper](cleanup.md) and its helper-only noninteractive sudo rule. If
+authorized setup requires authentication, recheck the exact terminal before
+asking the owner to authenticate there. Keep credentials out of chat and rerun
+the gate. Passing this check never authorizes a build, installation or restart.
+
 ## Inputs
 
 - Complete the [mandatory ACP runtime refresh](acp-harness-lifecycle.md#mandatory-pre-build-refresh)
@@ -96,6 +110,12 @@ When a verified package needs storage recovery, use the saved runner's
 failed-run evidence, and perform cleanup only within the authorized scope.
 
 ## Handoff
+
+Follow [next-build storage closeout](cleanup.md#next-build-storage-closeout).
+Check the fresh source/plan/package-bound capacity result and retained paths.
+The projection assumes absent future output paths. Resolve any restricted
+process audit before retrying cleanup. If `BUILD_NEXT_BUILD_CAPACITY_HELD`
+is reported, share the verified install command and flag the storage hold.
 
 Report the retained package path and verification result. Copy the handoff's
 `ownerInstallCommand` or runner's `installCommand` verbatim. It points to a

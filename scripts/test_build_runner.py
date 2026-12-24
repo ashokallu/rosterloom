@@ -25,6 +25,16 @@ runner = module('runner_under_test', ROOT/'scripts/build-runner.py')
 artifacts = module('artifacts_under_test', ROOT/'scripts/lib/build_artifacts.py')
 
 class BuildRunnerTests(unittest.TestCase):
+    def test_build_gate_precedes_run_state_or_cleanup(self):
+        with patch.object(runner, "private_json", return_value={}), \
+             patch.object(runner, "verify_spec"), \
+             patch.object(runner.os, "geteuid", return_value=0), \
+             patch.object(runner, "require_build_terminal", side_effect=PermissionError("terminal")), \
+             patch.object(runner, "run_locked") as launch:
+            with self.assertRaisesRegex(PermissionError, "terminal"):
+                runner.run(None, True)
+            launch.assert_not_called()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='runner-fixture-')
         self.addCleanup(self.temp.cleanup)
@@ -110,6 +120,7 @@ class BuildRunnerTests(unittest.TestCase):
         self.assertEqual(receipt['protectedExternalInodes'],1);self.assertEqual(receipt['skippedProtectedFiles'],2)
 
     def test_postcleanup_recovery_is_bounded_and_does_not_rebuild_or_repeat_removal(self):
+        self.enterContext(patch.object(runner, 'require_build_terminal'))
         state=self.root/'state';run=self.root/'run';state.mkdir();run.mkdir()
         spec=dict(owner=dict(uid=os.getuid(),gid=os.getgid()),sourceCommit='a'*40,
             controlSourceCommit='b'*40,stateDirectory=str(state),runDirectory=str(run),node=dict(file='/pinned/node'))
@@ -330,6 +341,7 @@ class BuildRunnerTests(unittest.TestCase):
 
 
     def test_failed_init_recovery_keeps_verified_cleanup_and_refuses_live_lock(self):
+        self.enterContext(patch.object(runner, 'require_build_terminal'))
         cache=self.root/'home/.cache/codex-desktop-dev';cache.mkdir(parents=True)
         old=cache/'old.state';old.mkdir();specfile=cache/'old.json'
         file=cache/'frozen.json';file.write_text('[]')
@@ -381,6 +393,7 @@ class BuildRunnerTests(unittest.TestCase):
         self.assertTrue((old_run/'plan.json').exists())
 
     def test_real_archive_cleanup_and_external_package_retention(self):
+        self.enterContext(patch.object(runner, 'require_build_terminal'))
         repo=self.root/'repo';repo.mkdir()
         (repo/'.gitignore').write_text('dist/\n')
         subprocess.run(['git','init','-q',str(repo)],check=True)

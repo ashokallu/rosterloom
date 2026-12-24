@@ -12,6 +12,10 @@ Select lanes/effects in
 
 ## Mandatory Entry
 
+Before every maintainer build or retry, run
+`node scripts/build-workflow.mjs check-build-terminal` in the current task’s
+integrated Workbench terminal. Pass this gate before runtime refresh or setup.
+
 1. Select one lane using **Lane Map** in the
    [routing policy](references/routing-policy.md#lane-map). Source-only work reads
    its complete active section and prerequisites; it does not preload machine,

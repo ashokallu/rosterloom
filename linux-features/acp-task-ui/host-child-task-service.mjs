@@ -29,7 +29,7 @@ import { createHostDiagnostics, DIAGNOSTIC_OPERATIONS } from './host-diagnostics
 import { createLocalHostDiagnosticsBroker } from './host-diagnostics-broker.mjs';
 import { bindTrustedHostCheckoutReservation, createTrustedHostRoutes, createTrustedHostSelection,
   describeEffectiveAccess, trustedWorkspaceIdentity, assertTrustedWorkspaceIdentity, TRUSTED_HOST_LAUNCH_HOLD,
-  TRUSTED_HOST_LAUNCH_READY, evaluateRuntimeUpdate, normalizeRuntimeUpdateIdentity, isTrustedHostRuntimeUpdate, isTrustedHostSuccessor, succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
+  TRUSTED_HOST_LAUNCH_READY, evaluateRuntimeUpdate, normalizeRuntimeUpdateIdentity, isTrustedHostRuntimeUpdate, isTrustedHostSuccessor, selectedRuntimeIsCurrent, succeedTrustedHostSelection } from './host-trusted-host-access.mjs';
 import { inspectCheckoutCustody, inspectCheckoutCustodySync, inspectPlainCheckout } from "./host-current-checkout-target.mjs";
 import { createProtectedActEvidenceProducer } from "./host-council-production.mjs";
 import { assertAssignedFolderRoute, assignedFolderMountArgs, verifyAssignedFolderForLaunch,
@@ -12943,13 +12943,28 @@ export function createAcpChildTaskHost(options = {}) {
   // current catalog; the marker is bound to the exact turn-grant generation and
   // the adopted revisions, and every other granted config field must still
   // match exactly (no substitution).
+  // Some adapters attest a launch digest separately from catalog readiness.
+  // Re-probe that exact route when the descriptor carries no catalog revision.
+  async function verifySelectedRoute(held, projectRoot, revision) {
+    const routes = trustedHostRoutes;
+    if (selectedRuntimeIsCurrent(routes, held, revision)) return true;
+    if (!selectedRuntimeIsCurrent(routes, held, revision, true) ||
+        typeof options.isTrustedHostRouteCurrent !== "function") return false;
+    try {
+      const current = await options.isTrustedHostRouteCurrent(held.agentKind, routes.get(held.routeId),
+        { projectRoot, deepSeekTeamwork: held.deepSeekTeamwork === true });
+      return selectedRuntimeIsCurrent(routes, held, revision, current);
+    } catch { return false; }
+  }
+
   // A new launch may follow an in-place update when the adapter proves both
   // revisions belong to the same trusted route and the grant still names the
   // exact tuple and scope. Existing sessions keep their own selection.
   async function followTrustedHostRuntimeUpdate(request, adapter, readiness, { refreshRoute }) {
     const parent = request.trustedHostSelection;
     const { routeId, runtimeDigest } = parent.snapshot();
-    if (trustedHostRoutes.runtime(routeId, runtimeDigest)?.updateAnchor == null) return null;
+    const canFollowUpdate = trustedHostRoutes.runtime(routeId, runtimeDigest)?.updateAnchor != null;
+    if (!canFollowUpdate && !refreshRoute) return null;
     const grantKey = `${request.parentTaskId}\u0000${request.originTurnId}`;
     const configKey = JSON.stringify([request.agentKind, request.agentConfig.modelId, request.agentConfig.effortId]);
     const grantHolds = () => {
@@ -12981,6 +12996,14 @@ export function createAcpChildTaskHost(options = {}) {
       }
       selected = grantHolds();
       if (selected === null) return refuse("current-grant-mismatch");
+      // Only fresh launches can reconcile catalog drift against the grant's
+      // own verified route. Never rebind a live child to a new process.
+      if (refreshRoute && await verifySelectedRoute(parent.snapshot(), request.projectRoot, readiness.runtimeRevision)) {
+        if (grantHolds() === null) return refuse("current-grant-mismatch");
+        successor = { ok: true, selection: parent };
+        break;
+      }
+      if (!canFollowUpdate) return null;
       successor = succeedTrustedHostSelection({ selection: parent, routes: trustedHostRoutes,
         fromRevision: selected.runtimeRevision, toRevision: readiness.runtimeRevision });
       // The first check may join a route probe started before the runtime
@@ -34543,7 +34566,8 @@ export function createAcpChildTaskHost(options = {}) {
             trusted.assertCurrent();
             const saved = trusted.snapshot();
             const current = trustedHostRoutes.get(saved.routeId);
-            return current?.launchReady === true && current.runtimeDigest === saved.runtimeDigest;
+            return current?.launchReady === true && current.runtimeDigest === saved.runtimeDigest &&
+              !selectedRuntimeIsCurrent(trustedHostRoutes, saved, result.json?.runtimeRevision);
           } catch { return false; }
         }));
       if (needsRetry) {
@@ -34556,7 +34580,8 @@ export function createAcpChildTaskHost(options = {}) {
     if (!result.ok) return result;
     const data = result.json;
     let trustedHostRouteReady = true;
-    const selections = chosen.map(config => {
+    const checks = new Map();
+    const selections = await Promise.all(chosen.map(async config => {
       const trusted = trustedHostForConfig(selected.grant, config);
       const runtimeChanged = config.runtimeRevision !== data.runtimeRevision;
       const catalogChanged = config.catalogRevision !== data.catalogRevision;
@@ -34567,8 +34592,13 @@ export function createAcpChildTaskHost(options = {}) {
           const saved = trusted.snapshot();
           const current = trustedHostRoutes.get(saved.routeId);
           trusted.assertCurrent();
+          if (runtimeChanged && !checks.has(saved.routeId))
+            checks.set(saved.routeId, verifySelectedRoute(saved, selected.projectRoot, data.runtimeRevision));
+          const verified = runtimeChanged && await checks.get(saved.routeId);
+          trusted.assertCurrent();
           routeMatches = routeRefresh?.ok !== false && current?.launchReady === true && (runtimeChanged
-            ? isTrustedHostRuntimeUpdate({ routes: trustedHostRoutes, routeId: saved.routeId,
+            ? (verified && selectedRuntimeIsCurrent(trustedHostRoutes, saved, data.runtimeRevision, true)) ||
+              isTrustedHostRuntimeUpdate({ routes: trustedHostRoutes, routeId: saved.routeId,
               fromDigest: saved.runtimeDigest, fromRevision: config.runtimeRevision, toRevision: data.runtimeRevision })
             : current.runtimeDigest === saved.runtimeDigest);
         } catch { routeMatches = false; }
@@ -34580,7 +34610,9 @@ export function createAcpChildTaskHost(options = {}) {
         accessMode: config.accessMode === TRUSTED_ACCESS || trusted != null ? TRUSTED_ACCESS : 'ordinary',
         targetMode: config.targetMode ?? 'read-only',
         offered, grantMatches: offered && routeMatches, runtimeChanged, catalogChanged };
-    });
+    }));
+    if (!grantUnchanged())
+      return fail('The ACP grant changed during model refresh', { code: 'council_turn_changed' });
     const grantMatches = selections.length > 0 && selections.every(item => item.grantMatches);
     return succeed({ kind, refreshed: true, selections,
       grantMatches,

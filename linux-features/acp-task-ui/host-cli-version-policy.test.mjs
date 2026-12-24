@@ -113,7 +113,8 @@ async function piSystemFixture(home, cliVersion, adapterVersion) {
   return { bin, adapterRoot };
 }
 
-for (const [cliVersion, adapterVersion] of [['1.6.0', '0.0.35'], ['1.5.1', '0.0.34'], ['9.4.0', '0.0.40']]) {
+import { PI_TESTED_CLI_VERSION, PI_TESTED_ADAPTER_VERSION } from './host-pi-system.mjs';
+for (const [cliVersion, adapterVersion] of [[PI_TESTED_CLI_VERSION, PI_TESTED_ADAPTER_VERSION], ['1.5.1', '0.0.34'], ['9.4.0', '0.0.40']]) {
   test(`Pi candidate observes system versions ${cliVersion} and ${adapterVersion} without blocking drift`, async () => {
     await fixture(async home => {
       const { bin } = await piSystemFixture(home, cliVersion, adapterVersion);
@@ -122,7 +123,7 @@ for (const [cliVersion, adapterVersion] of [['1.6.0', '0.0.35'], ['1.5.1', '0.0.
       assert.equal(candidate.cliInstalledVersion, cliVersion);
       assert.equal(candidate.installedVersion, adapterVersion);
       assert.equal(candidate.eligible, false);
-      if (cliVersion !== '1.6.0') assert.match(candidate.reason, /differs from the tested version/);
+    if (cliVersion !== PI_TESTED_CLI_VERSION || adapterVersion !== PI_TESTED_ADAPTER_VERSION) assert.match(candidate.reason, /differs from the tested version/);
       else assert.doesNotMatch(candidate.reason, /differs from the tested version/);
     });
   });

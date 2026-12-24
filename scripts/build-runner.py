@@ -19,6 +19,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 AUTH_CONTROL_FILES = {
+    "scripts/lib/build-terminal.mjs", "scripts/lib/build-cleanup.mjs",
+    "scripts/lib/build-process-audit.mjs",
     "scripts/acp/mcode-auth-preflight.mjs", "scripts/acp/pi-tree-digest.mjs",
     "scripts/acp/grok-auth-preflight.mjs",
     "linux-features/acp-task-ui/host-grok-auth.mjs",
@@ -92,6 +94,16 @@ def owner_command(spec, args, **kwargs):
         raise PermissionError("Run as the repository owner or through sudo")
     kwargs.setdefault("check", True)
     return subprocess.run(command, cwd=ROOT, **kwargs)
+
+
+def require_build_terminal():
+    # Derive the unprivileged user from the checkout, never a supplied plan.
+    owner = pwd.getpwuid(ROOT.stat().st_uid)
+    if not owner.pw_uid:
+        raise PermissionError("The build checkout must belong to a non-root owner")
+    owner_command({"owner": {"name": owner.pw_name, "uid": owner.pw_uid}},
+                  ["/usr/bin/node", "--input-type=module", "-e",
+                   "import {requireBuildTerminal} from './scripts/lib/build-terminal.mjs';requireBuildTerminal()"])
 
 
 def install_command(spec):
@@ -180,6 +192,7 @@ def prepare(request_file, output, previous_spec=None, next_run=None):
     if os.geteuid() != identity.pw_uid or identity.pw_uid == 0:
         raise PermissionError("Prepare the plan as the repository owner, without sudo")
     owner = dict(uid=identity.pw_uid, gid=identity.pw_gid, name=identity.pw_name, home=identity.pw_dir)
+    require_build_terminal()
     spec = dict(request, schemaVersion=1, repository=str(ROOT), owner=owner, sourceCommit=source_commit())
     for field in ["runDirectory", "stateDirectory", "recoveryDirectory", "previousRun"]:
         canonical(spec[field])
@@ -264,6 +277,7 @@ def recover_init(spec_file, output, next_run=None):
     old = private_json(spec_file)
     if old["repository"] != str(ROOT) or os.geteuid() != old["owner"]["uid"]:
         raise PermissionError("Recover as the repository owner, without sudo")
+    require_build_terminal()
     prior_state = Path(old["stateDirectory"]) / "runner-state.json"
     progress = private_json(prior_state)
     previous_run = Path(old["runDirectory"])
@@ -343,6 +357,7 @@ def run(spec_file, cleanup_approved, through_build=False):
         if (os.geteuid() != spec["owner"]["uid"] or "cleanup-before" not in progress["completed"]
             or progress["specSha256"] != digest(spec_file) or not artifact_module().verify_precleanup(spec)):
             raise PermissionError("Owner build continuation requires verified completed root cleanup")
+    require_build_terminal()
     state_dir = canonical(spec["stateDirectory"])
     fd = os.open(state_dir / "runner.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -440,6 +455,7 @@ def resume_cleanup(spec_file, cleanup_approved):
         stdout=subprocess.PIPE,text=True).stdout.splitlines())
     if changed - allowed:
         raise ValueError('Cleanup recovery cannot change packaged source: ' + ', '.join(sorted(changed-allowed)))
+    require_build_terminal()
     control_file, spec = build_control_spec(spec_file)
     state_dir = canonical(original['stateDirectory'])
     fd = os.open(state_dir/'runner.lock', os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)

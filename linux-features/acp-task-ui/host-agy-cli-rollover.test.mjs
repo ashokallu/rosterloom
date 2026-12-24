@@ -318,6 +318,27 @@ test('a new AGY launch follows a verified in-place CLI update under the same gra
   assert.equal(f.launches(), 2);
 });
 
+test('AGY launch after a new turn binds an already refreshed route to saved catalog options', { skip: !linux }, async t => {
+  const f = await fixture(t);
+  const prior = f.proof.runtimeRevision;
+  await f.register(await f.install('two'));
+  const latest = f.proof.runtimeRevision;
+  f.proof.runtimeRevision = prior;
+  await f.nextTurn('next-after-refresh');
+  f.proof.runtimeRevision = latest;
+  const refreshed = await f.refresh();
+  assert.equal(refreshed.ok, true, refreshed.error);
+  assert.equal(refreshed.json.nextAction, 'ready');
+  assert.equal(refreshed.json.selections[0].runtimeChanged, true);
+  assert.equal(f.launches(), 0);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sent = await f.send();
+    assert.equal(sent.ok, true, sent.error);
+    await f.replied(sent.json.childId, 'peer two turn 1');
+  }
+  assert.equal(f.launches(), 2);
+});
+
 test('a new AGY launch rechecks a route refresh that returned the old runtime', { skip: !linux }, async t => {
   const f = await fixture(t, { routeChecksBeforeRegister: 2 });
   f.stage(await f.install('two'));

@@ -201,13 +201,31 @@ for removed, absent, skipped or partially removed targets. Incomplete process
 visibility prevents removal. Never elevate the Node handoff or purge the shared
 cache.
 
-The handoff runs unprivileged and no privileged cleanup pass is wired up. On a
-standard Linux `/proc` it cannot read every process owned by another user, so
-targets report `incomplete-process-audit`, handoff frees nothing and counts them
-in `cleanupSkipped`. That is the intended fail-closed result: do not report
-those paths as reclaimed. Name them as retained, and ask the owner before any
-removal outside this gate.
+The handoff runs as the build owner. If Linux denies access to process
+references, the handoff can request a fresh, read-only check from a trusted
+system copy of the scanner. A visible live reference always holds the target.
+The helper never deletes files or receives a caller-selected process root.
+Only an explicit clear result permits the owner to continue normal checks.
 
+On restricted hosts an administrator can review and install the standalone
+scanner once, and refresh it when the tracked file changes. It requires
+`/usr/bin/node`. Installation and sudo policy changes require separate
+authorization. Never run a writable checkout script through sudo.
+
+```bash
+sudo install -o root -g root -m 0755 -D scripts/lib/build-process-audit.mjs /usr/local/libexec/rosterloom-build-process-audit.mjs
+```
+
+The handoff uses `sudo -n` with that exact executable and no arguments.
+Use an existing authorized credential or an administrator-approved rule
+limited to that executable without arguments, with environment reset and
+no permission to set environment variables. Never grant unrestricted Node
+execution. Without a matching installed copy or a complete result, expect
+`incomplete-process-audit`. Check `cleanupAuditIssues` and each retained
+target's `auditIssue` for missing, unsafe, outdated or unavailable helper
+status. Report these targets as retained.
+
+After eligible cleanup, the capacity portion of the handoff check deletes nothing and grants no cleanup authority.
 It records fresh source/plan/package-bound capacity evidence on each invocation.
 Insufficient or unknown capacity returns `BUILD_NEXT_BUILD_CAPACITY_HELD`;
 the verified package and install commands remain available, but storage closeout
