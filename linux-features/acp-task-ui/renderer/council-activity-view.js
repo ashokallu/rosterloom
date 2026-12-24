@@ -1677,9 +1677,10 @@ function acpCouncilActivityViewFactory() {
       return;
     }
     if (dutiesKnown(view) && view.duties.obligations.length > 0) {
-      out.chip = "Duty pending";
-      out.glyph = "◷";
-      out.tone = "waiting";
+      var counts = dutyCounts(view.duties.obligations);
+      out.chip = counts.open ? "Duty pending" : counts.settled ? "Duties settled" : "Duties met";
+      out.glyph = counts.open ? "◷" : "✓";
+      out.tone = counts.open ? "waiting" : "ok";
       out.sentence = quietSentence(view);
       return;
     }
@@ -1706,20 +1707,22 @@ function acpCouncilActivityViewFactory() {
     var enabled = enabledRolesText(view.availability);
     var haveDuties = dutiesKnown(view);
     var duties = haveDuties ? view.duties.obligations : [];
-    var dutyText = duties.length > 0
-      ? duties.length + " required " + plural(duties.length, "duty", "duties") + " active."
-      : null;
+    var counts = dutyCounts(duties);
+    var dutySentence = !counts.total ? null
+      : (counts.open && counts.open < counts.total ? counts.open + " of " : "") + counts.total +
+        " required " + plural(counts.total, "duty", "duties") + " " +
+        (counts.open ? "open." : counts.settled ? "settled." : "met.");
     // Only a fully reported pair of facts can say none is needed. A missing
     // half is named as such and the provenance is not claimed.
     if (!enabled && !haveDuties) return "Role availability and required duties are not reported.";
     if (!haveDuties) return enabled + " · required duties not reported.";
-    if (!enabled) return "Role availability not reported · " + (dutyText || "no required duties recorded.");
+    if (!enabled) return "Role availability not reported · " + (dutySentence || "no required duties recorded.");
     var provenance = "Baseline only";
     for (var i = 0; i < duties.length; i++) {
       if (duties[i] && duties[i].policyProvenance === "overlay_applied") provenance = "Overlay applied";
     }
     return provenance + " · " + enabled + ", " +
-      (dutyText || "none needed for this request.");
+      (dutySentence || "none needed for this request.");
   }
 
   function node(doc, tag, attrs, text) {
@@ -1821,6 +1824,14 @@ function acpCouncilActivityViewFactory() {
     "[data-council-kv-row]{display:grid;grid-template-columns:minmax(6.5rem,auto) minmax(0,1fr);align-items:baseline;gap:4px 10px;min-width:0}" +
     "[data-council-kv-label]{margin:0;font-size:11.5px;font-weight:500;line-height:1.4;color:color-mix(in srgb,CanvasText 58%,Canvas)}" +
     "[data-council-kv-value]{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:0;min-width:0;font-size:12px;line-height:1.45;color:CanvasText;overflow-wrap:anywhere}" +
+    // One shape at every width: title and ID, state at the end, explanation on its own line.
+    "[data-council-kv-row=duty]{grid-template-columns:minmax(0,1fr) fit-content(45%);gap:1px 10px;padding-top:6px;" +
+    "border-top:1px solid color-mix(in srgb,CanvasText 12%,Canvas)}" +
+    "[data-council-kv-row=duty]>[data-council-kv-label]{font-size:12px;color:CanvasText;overflow-wrap:anywhere}" +
+    "[data-council-kv-row=duty]>[data-council-kv-label]+[data-council-kv-value]{justify-content:flex-end}" +
+    "[data-council-kv-row=duty]>[data-council-duty-about]{grid-column:1/-1}" +
+    "[data-council-duty-id]{margin-left:6px;font-size:11px;font-weight:400;white-space:nowrap;color:color-mix(in srgb,CanvasText 58%,Canvas)}" +
+    "[data-council-duty-intro]{flex:1 0 100%}" +
     "[data-council-section] p,[data-council-section] dl{margin:2px 0;font-size:12px}" +
     "[data-council-live]{position:absolute;width:1px;height:1px;overflow:hidden;" +
     "clip:rect(0 0 0 0);white-space:nowrap}";
@@ -1884,6 +1895,20 @@ function acpCouncilActivityViewFactory() {
     return row;
   }
 
+  function dutyRowElement(doc, row) {
+    var title = node(doc, "span", null);
+    title.appendChild(node(doc, "span", { "data-council-duty-name": "" }, row.text.name));
+    title.appendChild(node(doc, "span", { "data-council-duty-id": "" }, row.text.id || "No ID reported"));
+    var element = kvRow(doc, title, [
+      statusBadge(doc, row.state.label + (row.count > 1 ? " ×" + row.count : ""), row.state.tone),
+      row.overlay ? statusBadge(doc, "Project policy", "assigned") : null
+    ], "duty");
+    var about = node(doc, "dd", { "data-council-kv-value": "", "data-council-duty-about": "" });
+    about.appendChild(node(doc, "span", { "data-council-note": "" }, row.text.about));
+    element.appendChild(about);
+    return element;
+  }
+
   function factGroup(doc, key, label, valueNodes) {
     var wrap = node(doc, "span", { "data-council-fact": key });
     wrap.appendChild(node(doc, "span", { "data-council-fact-label": "" }, label));
@@ -1922,6 +1947,119 @@ function acpCouncilActivityViewFactory() {
     unavailable: "Unavailable",
     not_applicable: "Not applicable"
   };
+
+  // Plain-language names for the sub-obligations in contract.v1.json, whose
+  // coverageAndOrdinaryRelease text is the authority. This copy only explains a
+  // duty: it never decides whether one applies or is met. A regression compares
+  // both, so a contract change forces a wording review here.
+  var DUTY_TEXT = {
+    "G01.a": ["Confirm authority to act", "Current authority must cover the agent, how it is reached, the target and the effect."],
+    "G01.b": ["Recheck authority before acting", "Authority is checked again immediately before the operation."],
+    "G02.a": ["Classify evidence sensitivity", "Evidence needs a known sensitivity level and audience."],
+    "G02.b": ["Check that sharing is allowed", "The recipient, transport, storage and retention must all be permitted."],
+    "G03.a": ["Confirm who owns the work", "The agent doing the work must be its assigned owner or have a recorded transfer."],
+    "G03.b": ["Respect role assignments", "Roles that are off or kept by Main are not sent out or shown as unassigned."],
+    "G04.a": ["Avoid sending work twice", "Each request to an agent is recorded first. Earlier attempts and their effects are checked before a retry or replacement."],
+    "G05.a": ["Use an independent judge", "The judge must not have contributed to the work or inherited its author's context."],
+    "G05.b": ["Use distinct reviewers", "Where another rule requires coverage, it must come from separate eligible reviewers."],
+    "G06.a": ["Match evidence to this version", "Evidence and judgments must refer to the current version of the work."],
+    "G06.b": ["Check the current version itself", "The work itself needs a sufficient, up-to-date check for this step."],
+    "S01.a": ["Plan first when required", "Planning is completed first, or the reason for skipping it is recorded."],
+    "S01.b": ["Get Critic acceptance", "Each proposal that needs Critic acceptance must have it for its current version."],
+    "S01.c": ["Name the exact decision", "Each required decision must identify its exact subject and version."],
+    "S02.a": ["Resolve conflicting claims", "Every conflicting claim is released, isolated, transferred or held by one owner."],
+    "S02.b": ["Protect uncommitted work", "Existing changes are attributed, then preserved, transferred or separated."],
+    "S02.c": ["Confirm state before changing it", "A change must start from the latest recorded version and a fresh check of anything outside it."],
+    "P01.a": ["Test allowed and denied access", "Targeted allow and deny checks must pass on the exact version."],
+    "P01.b": ["Check access recovery", "Recovery behavior must be analyzed and adequate."],
+    "P01.c": ["Get independent access review", "A favorable independent judgment must cover the exact version."],
+    "P02.a": ["Confirm irreversible action details", "The scope, destination and preconditions must be established."],
+    "P02.b": ["Set recovery limits", "The limits of recovery and containment must be established."],
+    "P02.c": ["Challenge irreversible action first", "An independent challenge must finish favorably before the action."],
+    "P03.a": ["Confirm release authority", "Authority must name this operation, destination and version."],
+    "P03.b": ["Verify before and after release", "Earlier verification must be current, and the follow-up check must be defined."],
+    "P03.c": ["Review release consequences", "A favorable independent judgment must cover every consequence that was not delegated."],
+    "P04.a": ["Use the previously accepted policy", "A policy change is judged under the policy accepted before it."],
+    "P04.b": ["Review policy changes independently", "A favorable independent review must cover changes that weaken or alter how rules are enforced."],
+    "P05.a": ["Establish missing facts", "Missing facts must be established by evidence."],
+    "P05.b": ["Challenge key technical reasoning", "Where required, important reasoning must pass an independent challenge."],
+    "P05.c": ["Confirm the owner's intent", "Owner intent must come from a current decision that applies, or a new one."],
+    "P06.a": ["Meet the local safeguard", "The project's trusted safeguard must be satisfied or shown not to apply."],
+    "V01.a": ["Support the claimed result", "Evidence must support the result claimed, with no significant open finding against it."],
+    "V01.b": ["State limits and skipped checks", "Limitations and checks that were not performed must be stated."],
+    "V01.c": ["Keep repairs within limits", "Repair work must stay within the Council's repair limits."],
+    "E01.a": ["Justify optional assignments", "An optional assignment names its contribution, who uses it and how it joins, or is left out."]
+  };
+
+  // The host sends the evaluator's resolution. Only "satisfied" means met; an
+  // exception or owner ruling settles a duty without claiming that it was met.
+  var DUTY_STATES = {
+    satisfied: ["Met", "ok", "met"],
+    owner_resolved: ["Settled by owner decision", "neutral", "settled"],
+    excepted: ["Exception applied", "neutral", "settled"],
+    waived: ["Waived", "neutral", "settled"],
+    not_applicable: ["Not needed", "neutral", "settled"],
+    outstanding: ["Not yet met", "waiting", "open"],
+    due: ["Not checked yet", "waiting", "open"],
+    pending: ["Not checked yet", "waiting", "open"]
+  };
+
+  function dutyText(ruleId) {
+    var id = safeText(ruleId, "");
+    if (Object.prototype.hasOwnProperty.call(DUTY_TEXT, id)) return { id: id, name: DUTY_TEXT[id][0], about: DUTY_TEXT[id][1] };
+    return { id: id, name: "Unrecognized Council check", about: "This view has no description for this check." };
+  }
+
+  // An unfamiliar state keeps its own words and counts as open, never as met.
+  function dutyState(duty) {
+    var key = safeText(duty && duty.status, "due").toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(DUTY_STATES, key)) {
+      return { label: DUTY_STATES[key][0], tone: DUTY_STATES[key][1], group: DUTY_STATES[key][2] };
+    }
+    return { label: humanToken(key, "Not checked yet"), tone: "waiting", group: "open" };
+  }
+
+  function dutyCounts(duties) {
+    var counts = { total: duties.length, open: 0, met: 0, settled: 0 };
+    duties.forEach(function (duty) { counts[dutyState(duty).group] += 1; });
+    return counts;
+  }
+
+  function dutyCountBadges(doc, duties) {
+    var counts = dutyCounts(duties), badges = [];
+    if (!counts.total) return [statusBadge(doc, "None", "neutral", { "data-zero": "" })];
+    if (counts.open) badges.push(statusBadge(doc, counts.open + " open", "waiting"));
+    if (counts.met) badges.push(statusBadge(doc, counts.met + " met", "ok"));
+    if (counts.settled) badges.push(statusBadge(doc, counts.settled + " settled", "neutral"));
+    return badges;
+  }
+
+  function dutyFromOverlay(duty) {
+    return Boolean(duty) && (duty.origin === "overlay" || duty.policyProvenance === "overlay_applied");
+  }
+
+  // Said once for the list; only a duty added by project policy is marked again.
+  function dutySourceText(duties) {
+    var overlay = duties.filter(dutyFromOverlay).length;
+    if (!overlay) return "Standard Council rules";
+    if (overlay === duties.length) return "Project policy";
+    return "Standard Council rules, plus " + overlay + " from project policy";
+  }
+
+  // Open duties first, otherwise in host order. Rows that would read the same
+  // become one row with a count, so the totals above still add up.
+  function dutyRows(duties) {
+    var rows = [], seen = new Map();
+    duties.forEach(function (duty) {
+      var text = dutyText(duty && duty.ruleId), state = dutyState(duty), overlay = dutyFromOverlay(duty);
+      var key = JSON.stringify([text.id, state.label, overlay]);
+      if (seen.has(key)) { seen.get(key).count += 1; return; }
+      var row = { text: text, state: state, overlay: overlay, count: 1 };
+      seen.set(key, row); rows.push(row);
+    });
+    return rows.filter(function (row) { return row.state.group === "open"; })
+      .concat(rows.filter(function (row) { return row.state.group !== "open"; }));
+  }
 
   function humanToken(value, fallback) {
     var raw = safeText(value, fallback || "");
@@ -2072,12 +2210,7 @@ function acpCouncilActivityViewFactory() {
 
     var dutyNodes = [];
     if (dutiesKnown(view)) {
-      var obligations = view.duties.obligations;
-      if (obligations.length > 0) {
-        dutyNodes.push(statusBadge(doc, obligations.length + " active", "waiting"));
-      } else {
-        dutyNodes.push(statusBadge(doc, "None", "neutral", { "data-zero": "" }));
-      }
+      dutyNodes = dutyCountBadges(doc, view.duties.obligations);
     } else {
       dutyNodes.push(statusBadge(doc, unreportedDimensionLabel(view.duties), "muted", {
         title: "Required duties not reported — distinct from zero duties"
@@ -2164,18 +2297,21 @@ function acpCouncilActivityViewFactory() {
         ], "status"));
         return list;
       }
-      list.appendChild(kvRow(doc, "Status", [
-        duties.length > 0
-          ? statusBadge(doc, duties.length + " active", "waiting")
-          : statusBadge(doc, "None", "neutral", { "data-zero": "" })
-      ], "status"));
-      duties.forEach(function (duty) {
-        var dutyVals = [
-          statusBadge(doc, humanToken(duty.origin, "Baseline"), duty.origin === "overlay" ? "assigned" : "neutral"),
-          statusBadge(doc, humanToken(duty.status, "Due"), duty.status === "satisfied" ? "ok" : "waiting"),
-          node(doc, "span", { "data-council-note": "" }, humanToken(duty.policyProvenance, "Baseline only"))
-        ];
-        list.appendChild(kvRow(doc, safeText(duty.ruleId, "Rule"), dutyVals, "duty"));
+      var statusNodes = dutyCountBadges(doc, duties);
+      if (dutyCounts(duties).open) {
+        statusNodes.push(node(doc, "span", { "data-council-note": "", "data-council-duty-intro": "" },
+          "The Council checks these automatically. Open checks still need evidence."));
+      }
+      list.appendChild(kvRow(doc, "Status", statusNodes, "status"));
+      if (!duties.length) return list;
+      var checkpoints = Array.from(new Set(duties.map(function (duty) { return safeText(duty && duty.scope, ""); })))
+        .filter(function (scope) { return /^B\d{2}$/.test(scope); });
+      list.appendChild(kvRow(doc, "Source", [
+        node(doc, "span", null, dutySourceText(duties)),
+        checkpoints.length ? node(doc, "span", { "data-council-note": "" }, "Checkpoint " + checkpoints.join(", ")) : null
+      ], "source"));
+      dutyRows(duties).forEach(function (row) {
+        list.appendChild(dutyRowElement(doc, row));
       });
       return list;
     }

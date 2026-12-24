@@ -2229,9 +2229,27 @@ test("a known duty is reported instead of none needed", () => {
     availability: { presence: "none", enabledCount: 3, roles: [], acpEnabled: true, eligibilityState: "observational" },
     duties: { presence: "none", obligations: [{ ruleId: "r1", origin: "baseline", status: "open", policyProvenance: "overlay_applied" }] }
   }));
-  assert.equal(summary.sentence, "Overlay applied · 3 roles enabled, 1 required duty active.");
+  assert.equal(summary.sentence, "Overlay applied · 3 roles enabled, 1 required duty open.");
   assert.equal(summary.chip, "Duty pending", "a known required duty is never labelled Direct");
   assert.notEqual(summary.chip, "Direct");
+});
+
+test("met duties are neither counted as open nor called pending", () => {
+  const summaryOf = (...statuses) => acpCouncilActivityViewFactory().summaryFor(viewWith({
+    availability: { presence: "none", enabledCount: 3, roles: [], acpEnabled: true, eligibilityState: "observational" },
+    duties: { presence: "none", obligations: statuses.map((status) =>
+      ({ ruleId: "G01.a", origin: "baseline", status, policyProvenance: "baseline_only" })) }
+  }));
+  const mixed = summaryOf("satisfied", "outstanding", "due");
+  assert.equal(mixed.chip, "Duty pending");
+  assert.match(mixed.sentence, /2 of 3 required duties open\.$/);
+  const met = summaryOf("satisfied", "satisfied");
+  assert.equal(met.chip, "Duties met");
+  assert.match(met.sentence, /2 required duties met\.$/);
+  const settled = summaryOf("satisfied", "excepted");
+  assert.equal(settled.chip, "Duties settled", "an exception is never reported as met");
+  assert.match(settled.sentence, /2 required duties settled\.$/);
+  assert.equal(summaryOf("satisfied", "new_state").chip, "Duty pending", "an unknown state stays open");
 });
 
 test("the Direct chip and the active-duty sentence never appear together", () => {
@@ -2240,7 +2258,7 @@ test("the Direct chip and the active-duty sentence never appear together", () =>
   const duty = { ruleId: "r1", origin: "baseline", status: "open", policyProvenance: "baseline_only" };
   const withDuty = factory.summaryFor(viewWith({ availability, duties: { presence: "none", obligations: [duty] } }));
   assert.equal(withDuty.chip, "Duty pending");
-  assert.match(withDuty.sentence, /1 required duty active/);
+  assert.match(withDuty.sentence, /1 required duty open/);
   const noDuty = factory.summaryFor(viewWith({ availability, duties: { presence: "none", obligations: [] } }));
   assert.equal(noDuty.chip, "Direct", "a reported zero duties keeps Direct");
   assert.match(noDuty.sentence, /none needed/);

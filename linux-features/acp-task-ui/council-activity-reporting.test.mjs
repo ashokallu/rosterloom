@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 
@@ -359,4 +361,58 @@ test("Council styles define light/dark status and role accents, muted labels, an
   assert.match(source, /\[data-council-fact-label\]\{[^}]*color:color-mix\(/);
   assert.match(source, /@container council-band \(max-width:30rem\)/);
   assert.match(source, /@container council-details \(max-width:34rem\)/);
+});
+
+const dutyContract = JSON.parse(readFileSync(new URL("./contract.v1.json", import.meta.url), "utf8")).subObligations;
+const duty = (ruleId, status, overrides) => ({ ruleId, status, scope: "B07", origin: "baseline", policyProvenance: "baseline_only", ...overrides });
+const renderDuties = (t, obligations) => render(t, "mountPanelAvailability", { duties: { presence: "none", obligations } });
+
+test("every contract duty has its own plain name and explanation, reviewed against the current definitions", async t => {
+  const root = await renderDuties(t, dutyContract.map(item => duty(item.id, "outstanding")));
+  const textOf = selector => root.querySelectorAll(selector).map(node => node.textContent.trim());
+  const names = textOf("[data-council-duty-name]"), ids = textOf("[data-council-duty-id]");
+  const text = section(root, "duties");
+  assert.doesNotMatch(text, /Unrecognized Council check|no description/);
+  assert.deepEqual(ids, dutyContract.map(item => item.id), "every ID stays available for diagnosis");
+  assert.equal(names.length, dutyContract.length);
+  assert.ok(names.every(name => !/[A-Z]\d{2}\./.test(name)), "an ID is never the name");
+  assert.equal(new Set(names).size, dutyContract.length, "names are distinct");
+  // A changed definition needs a fresh look at DUTY_TEXT before this digest moves.
+  assert.equal(createHash("sha256").update(dutyContract.map(item => `${item.id}|${item.coverageAndOrdinaryRelease}`).join("\n")).digest("hex"),
+    "1b1f5e02d5fb015dacc095d76c59746023690dfbd30754954856504a7b594beb");
+});
+
+test("duty states, counts and provenance read clearly and are not repeated", async t => {
+  const root = await renderDuties(t, [duty("G01.a", "satisfied"), duty("S02.a", "outstanding"), duty("S02.a", "outstanding"),
+    duty("V01.b", "due"), duty("P05.c", "owner_resolved"), duty("P06.a", "excepted", { origin: "overlay", policyProvenance: "overlay_applied" })]);
+  const text = section(root, "duties");
+  assert.match(text, /3 open.*1 met.*2 settled/s);
+  assert.match(fact(root, "duties").textContent, /3 open.*1 met.*2 settled/s);
+  assert.match(text, /Resolve conflicting claims\s+S02\.a\s+Not yet met ×2/);
+  assert.match(text, /State limits and skipped checks\s+V01\.b\s+Not checked yet/);
+  assert.match(text, /Settled by owner decision/);
+  assert.match(text, /Exception applied\s+Project policy/);
+  assert.equal(text.split("Standard Council rules").length, 2, "the source is stated once");
+  assert.equal(text.split("Checkpoint B07").length, 2, "the checkpoint is stated once");
+  assert.doesNotMatch(text, /Baseline|Outstanding|Satisfied|\d active/);
+  assert.match(text, /The Council checks these automatically\. Open checks still need evidence\./);
+  for (const row of root.querySelectorAll("[data-council-kv-row]").filter(node => node.getAttribute("data-council-kv-row") === "duty")) {
+    assert.deepEqual(row.children.map(child => child.tagName), ["dt", "dd", "dd"]);
+    assert.ok(row.children[1].querySelectorAll("[data-council-badge]").length > 0, "the state sits beside the title");
+    assert.equal(row.children[2].querySelectorAll("[data-council-badge]").length, 0, "the explanation has its own line");
+    assert.equal(row.children[2].querySelectorAll("[data-council-note]").length, 1);
+  }
+  assert.ok(text.indexOf("Resolve conflicting claims") < text.indexOf("Confirm authority to act"), "open duties come first");
+
+  const met = section(await renderDuties(t, [duty("G01.a", "satisfied")]), "duties");
+  assert.match(met, /1 met/);
+  assert.doesNotMatch(met, /\bopen\b|still need evidence/i);
+});
+
+test("unknown duties and states fall back without a guess and never count as met", async t => {
+  const text = section(await renderDuties(t, [duty("Z99.z", "new_state"), duty("constructor", "satisfied"), duty(null, null)]), "duties");
+  assert.match(text, /Unrecognized Council check\s+Z99\.z\s+New state/);
+  assert.match(text, /Unrecognized Council check\s+constructor\s+Met/);
+  assert.match(text, /No ID reported/);
+  assert.match(text, /2 open.*1 met/s);
 });
