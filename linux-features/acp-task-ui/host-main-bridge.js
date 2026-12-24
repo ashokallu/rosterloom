@@ -647,7 +647,7 @@ readAcpControlState:function(threadId){var key=typeof threadId==="string"?thread
 checkPlanApproval:function(params,context){return typeof globalThis.__codexLinuxAcpCheckPlanApprovalV1==="function"&&globalThis.__codexLinuxAcpCheckPlanApprovalV1(params,undefined,context)===true;},
 checkPlanFolderApproval:function(params,context){if(typeof globalThis.__codexLinuxAcpCheckPlanFolderApprovalV1!=="function")return false;var approved=globalThis.__codexLinuxAcpCheckPlanFolderApprovalV1(params,context);if(approved===true)return true;return context&&context.wantGeneration===true&&typeof approved==="string"&&/^sha256:[a-f0-9]{64}$/.test(approved)?approved:false;},
 explainPlanApproval:function(params){return typeof globalThis.__codexLinuxAcpExplainPlanApprovalV1==="function"?globalThis.__codexLinuxAcpExplainPlanApprovalV1(params):"diagnostic-unavailable";}});
-if(activeRouter&&activeRouter.available!==false&&((activeRouter.host&&typeof activeRouter.host.list==="function")||typeof activeRouter.route==="function"))activeHostRouter=activeRouter;
+if(activeRouter&&activeRouter.available!==false&&((activeRouter.host&&typeof activeRouter.host.list==="function")||typeof activeRouter.route==="function")){var prevRouter=activeHostRouter;activeHostRouter=activeRouter;if(prevRouter!==activeRouter&&storedCouncilViewPending!==null)advanceCouncilAuthz();}
 return activeRouter;
 })().catch(function(error){pending=null;return refuse("the ACP child-task host runtime failed to load: "+describe(error));});
 return pending;
@@ -691,15 +691,16 @@ var generation=acpChatGen(conversationId);
 var result=await router.host.list({conversationId:conversationId,grantOnly:true},{deferRecovery:true,reconcileFirstLoad:false});
 var grant=result?.json;
 if(router!==activeHostRouter||!acpChatEffective(conversationId)||acpChatGen(conversationId)!==generation||
-result?.ok!==true||grant?.threadId!==conversationId||grant.state!=="active")return null;
-var roles=grant.roles;
+result?.ok!==true||grant?.threadId!==conversationId)return null;
+var roles=grant.state==="active"?grant.roles:grant.councilGrantState==="active"?grant.currentCouncilRoles:null;
 if(!Array.isArray(roles?.activeRoles)||!Array.isArray(roles.mainRoles))return null;
 var mainRoles=[...new Set(roles.mainRoles)];
 return {
 enabledRoles:roles.activeRoles,
 mainExecutionRoles:mainRoles,
 selfReview:mainRoles.some(function(role){return role==="critic"||role==="code-reviewer";})&&
-mainRoles.some(function(role){return role!=="critic"&&role!=="code-reviewer";})
+mainRoles.some(function(role){return role!=="critic"&&role!=="code-reviewer";}),
+turnId:typeof grant.turnId==="string"&&grant.turnId.trim()!==""?grant.turnId:null
 };
 }
 // Phase 5B stored-state Council activity projector wired to Phase 5A
@@ -736,7 +737,7 @@ if(!router||router.available===false||params.taskId!==params.conversationId||typ
 var report=await router.host.readCouncilReporting(params.conversationId);
 return router===activeHostRouter?report:null;
 },
-getAcpEnabled:function(){return typeof acpStartupEnabled==="boolean"?acpStartupEnabled:null;}
+getAcpEnabled:function(conversationId){return typeof acpStartupEnabled==="boolean"?acpChatEffective(conversationId??null):null;}
 })
 :null;
 return module.createStoredCouncilActivityView({readStoredFacts:readStoredFacts,evidencePolicy:evidencePolicy,workspaceTrust:workspaceTrust});
@@ -870,6 +871,7 @@ var persisted=persistAcpChatAvailability();
 var chatGen=acpChatGen(chatKey);
 if(!params.enabled){var chatOffCount=(acpChatOffCount.get(chatKey)??0)+1;acpChatOffCount.set(chatKey,chatOffCount);chatGen=acpChatGen(chatKey);if(pending!==null)pending.then(function(router){router.disableAutopilotForThread?.(chatKey,chatGen);}).catch(function(){})}
 if(params.enabled&&acpChatEffective(chatKey)){if(pending!==null)pending.then(function(router){router.resumeFollowUpQueues?.(chatKey);}).catch(function(){})}
+if(storedCouncilViewPending!==null)advanceCouncilAuthz();
 return{ok:true,json:{enabled:acpStartupEnabled,defaultEnabled:acpDefaultEnabled,revision:acpStartupRevision,chats:acpChatAvailabilitySnapshot(),chatEnabled:acpChatEffective(chatKey),chatIntent:params.enabled===true,chatRevision:chatRev,conversationId:chatKey,persisted:persisted}};
 }
 if(params.priorityKinds!==undefined&&(!Array.isArray(params.priorityKinds)||params.priorityKinds.length>64||
@@ -896,6 +898,7 @@ if(!params.enabled)router.disableAutopilotForAcpOff?.(disabledAutopilotGeneratio
 if(params.enabled)router.resumeFollowUpQueues?.();
 router.setAuthMaintenanceActive?.(acpStartupEnabled);
 }).catch(function(){});
+if(storedCouncilViewPending!==null)advanceCouncilAuthz();
 return{ok:true,json:{enabled:acpStartupEnabled,defaultEnabled:acpDefaultEnabled,revision:acpStartupRevision,chats:acpChatAvailabilitySnapshot()}};
 }
 if(action==="readAcpCouncilLayout")return{ok:true,json:{layout:acpCouncilLayout,source:acpCouncilLayoutSource}};
@@ -1059,6 +1062,7 @@ typeof params?.threadId==="string"&&typeof params?.turnId==="string"){
 var selected=Array.isArray(params.agentConfigs)&&params.agentConfigs.length>0||
 Array.isArray(params?.councilPreferences?.mainRoles)&&params.councilPreferences.mainRoles.length>0;
 var key=JSON.stringify([params.threadId,params.turnId]);if(selected)selectedTurns.add(key);else selectedTurns.delete(key);
+if(storedCouncilViewPending!==null)advanceCouncilAuthz();
 }
 if(action==="codexGrant"&&!acpChatEffective(params?.conversationId)&&result?.ok===true&&result?.json)
 return{...result,json:{...result.json,acpEnabled:false,acpDisabledReason:"The existing turn grant is retained, but new ACP dispatch is disabled."}};

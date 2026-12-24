@@ -243,3 +243,54 @@ test("partial or inconsistent call ledgers do not become reported totals", () =>
   assert.equal(store.readCallUsage("missing-bound-task"), null);
   assert.equal(store.readCallUsage("incomplete-bound-task"), null);
 });
+
+test("production reports real current-turn dispatch duties and clears them on grant, control or coverage changes", async () => {
+  const f = productionFixture();
+  const dispatchRequest = overrides => ({
+    parentTaskId: task,
+    actor: "codex",
+    agentKind: "claude-code",
+    agentConfig: { modelId: "claude-opus", effortId: "high" },
+    targetMode: "read-only",
+    message: "review",
+    councilAssignment: { role: "critic" },
+    ...overrides,
+  });
+
+  await f.routes.admit(dispatchRequest({ actor: "user" }));
+  assert.deepEqual(f.routes.readCouncilReporting(task), unavailable);
+
+  await f.routes.admit(dispatchRequest());
+  const report = f.routes.readCouncilReporting(task);
+  assert.equal(report.dutyEvaluation?.boundary, "B02");
+  assert.equal(report.dutyEvaluation?.advisory, false);
+  assert.equal(report.dutyEvaluation?.simulated, false);
+  assert.ok(report.dutyEvaluation.duties.some(duty => duty.status === "due" && duty.subObligation === "G01.a"));
+  const facts = buildStoredCouncilFacts({ councilReporting: report });
+  assert.equal(facts.duties.presence, "none");
+  assert.ok(facts.duties.obligations.some(duty => duty.ruleId === "G01.a" && duty.scope === "B02"));
+  assert.deepEqual(f.routes.readCouncilReporting(otherTask), unavailable);
+  assert.ok(!JSON.stringify(report).includes(task));
+
+  // A mediated protected-act report on the same live grant is not downgraded by a later dispatch.
+  evaluateExposure(f.routes, task);
+  assert.equal(f.routes.readCouncilReporting(task).dutyEvaluation?.boundary, "B10");
+  await f.routes.admit(dispatchRequest());
+  assert.equal(f.routes.readCouncilReporting(task).dutyEvaluation?.boundary, "B10");
+
+  // Pausing, disabling, losing coverage, or replacing the grant clears duties with no cross-turn carry-over.
+  for (const transition of [
+    async fx => { fx.setControl({ paused: true }); },
+    async fx => { fx.setControl({ enabled: false, generation: 1 }); },
+    async fx => { fx.setControl({ generation: 2 }); },
+    async fx => { fx.setCovered(false); await fx.routes.admit(dispatchRequest()); },
+    async fx => { fx.setGrant({ state: "live", source: {}, revision: 2 }); },
+    async fx => { fx.setGrant({ ...fx.authorityFor(task), state: "revoked" }); },
+  ]) {
+    const fx = productionFixture();
+    await fx.routes.admit(dispatchRequest());
+    assert.equal(fx.routes.readCouncilReporting(task).dutyEvaluation?.boundary, "B02");
+    await transition(fx);
+    assert.equal(fx.routes.readCouncilReporting(task).dutyEvaluation, null);
+  }
+});

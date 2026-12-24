@@ -65,6 +65,13 @@ function section(root, name) {
   return target.textContent;
 }
 
+function fact(root, name) {
+  const target = root.querySelectorAll("[data-council-fact]")
+    .find(node => node.getAttribute("data-council-fact") === name);
+  assert.ok(target, "Expected Council fact " + name);
+  return target;
+}
+
 function recordedSession(role, overrides) {
   return {
     recorded: true,
@@ -79,36 +86,183 @@ function recordedSession(role, overrides) {
   };
 }
 
-test("preview and Workbench keep uncertainty visible with reported active and idle sessions", async t => {
-  for (const active of [true, false]) {
-    const roles = ["architect", "critic"].flatMap(role =>
-      Array.from({ length: 6 }, (_, index) =>
-        recordedSession(role, active && role === "architect" && index === 0 ? { displayState: null } : {})));
-    const facts = {
-      availability: { presence: "unavailable", enabledCount: 0, roles: [] },
-      duties: { presence: "unavailable", obligations: [] },
-      assignments: { presence: "none", roles },
-      operationalUsage: { presence: "unavailable", callsActual: 0 },
-    };
-    const inline = await render(t, "mountInlineBand", facts);
-    const panel = await render(t, "mountPanelAvailability", facts);
-    const sessions = active ? /Council sessions: 1 active · 11 idle\./ : /Council sessions: 12 idle\./;
-    assert.match(inline.querySelector("[data-council-chip]").textContent, /Uncertain/);
-    assert.equal(panel.querySelector("[data-council-title]").textContent.trim(), "Uncertain");
-    for (const root of [inline, panel]) {
-      const summary = root.querySelector("[data-council-summary]").textContent;
-      assert.match(summary, sessions);
-      assert.match(summary, /Role availability and required duties are not reported/);
-      assert.equal(root.querySelectorAll("[data-council-counter]").length, 0);
-    }
-    assert.match(section(panel, "availability"), /Availability: not reported/);
-    assert.match(section(panel, "duties"), /Required duties: unavailable/);
-    assert.match(section(panel, "assignments"), /Current assignments: none/);
-    assert.match(section(panel, "assignments"), sessions);
-    assert.match(section(panel, "operationalUsage"), /Call count unavailable/);
-    assert.equal(panel.querySelectorAll("[data-council-history-row]").length, 12);
-    assert.equal(inline.querySelector("[data-council-history]"), null);
+test("Preview 26 compact and Workbench show open waiting sessions even with zero active and avoid scary Uncertain", async t => {
+  const waiting = Array.from({ length: 10 }, (_, index) =>
+    recordedSession(index % 2 === 0 ? "architect" : "critic"));
+  const historical = Array.from({ length: 54 }, () =>
+    recordedSession("workhorse", { reason: "succeeded", status: "succeeded", live: false, displayState: null }));
+  const unconfirmed = Array.from({ length: 3 }, () =>
+    recordedSession("critic", { live: false, displayState: null }));
+  const facts = {
+    availability: { presence: "unavailable", enabledCount: 0, roles: [] },
+    duties: { presence: "unavailable", obligations: [] },
+    assignments: { presence: "none", roles: [...waiting, ...historical, ...unconfirmed] },
+    operationalUsage: { presence: "none", callsActual: 45 },
+    quiet: { inlineQuiet: true },
+  };
+  const inline = await render(t, "mountInlineBand", facts);
+  const panel = await render(t, "mountPanelAvailability", facts);
+
+  const chip = inline.querySelector("[data-council-chip]");
+  assert.ok(chip, "compact Council renders when open waiting sessions exist even if inlineQuiet is true");
+  assert.match(chip.textContent, /Waiting/);
+  assert.equal(chip.getAttribute("data-tone"), "waiting");
+  assert.doesNotMatch(chip.textContent, /Uncertain/);
+
+  const title = panel.querySelector("[data-council-title]");
+  assert.match(title.textContent, /Waiting/);
+  assert.equal(title.getAttribute("data-tone"), "waiting");
+
+  for (const root of [inline, panel]) {
+    const sessionsText = fact(root, "sessions").textContent;
+    assert.match(sessionsText, /10 waiting/);
+    assert.match(sessionsText, /54 historical/);
+    assert.match(sessionsText, /3 unconfirmed/);
+    assert.match(fact(root, "roles").textContent, /Not reported/);
+    assert.match(fact(root, "duties").textContent, /Unavailable/);
+    assert.match(fact(root, "usage").textContent, /45 calls/);
+    assert.doesNotMatch(root.textContent, /not a genuine zero-duty result/);
   }
+  assert.equal(inline.querySelector("[data-council-history]"), null);
+  assert.equal(panel.querySelectorAll("[data-council-history-row]").length, 67);
+});
+
+test("compact Council reflects live waiting sessions via liveRows and syncLiveRows even when stored snapshot has only history", async t => {
+  const renderer = acpCouncilActivityViewFactory();
+  const container = new TestNode("div");
+  const doc = {
+    createElement: tag => new TestNode(tag),
+    createDocumentFragment: () => new TestNode(null),
+  };
+  let live = [];
+  const view = {
+    schema: "CouncilActivityView.v1",
+    binding: { authzGeneration: 1, snapshotRevision: 1 },
+    availability: { presence: "unavailable", enabledCount: 0, roles: [] },
+    duties: { presence: "unavailable", obligations: [] },
+    assignments: {
+      presence: "none",
+      roles: [
+        ...Array.from({ length: 54 }, () =>
+          recordedSession("workhorse", { reason: "succeeded", status: "succeeded", live: false, displayState: null })),
+        ...Array.from({ length: 3 }, () =>
+          recordedSession("critic", { live: false, displayState: null })),
+      ],
+    },
+    operationalUsage: { presence: "none", callsActual: 45 },
+    quiet: { inlineQuiet: false },
+  };
+  const handle = renderer.mountInlineBand(container, {
+    doc,
+    host: { readCouncilActivityView: async () => view },
+    liveRows: () => live,
+  });
+  t.after(() => handle.release());
+  await setImmediate();
+
+  // Before live waiting rows arrive, historical + missing metadata stays calm ("History"), never "Uncertain".
+  assert.match(container.querySelector("[data-council-chip]").textContent, /History/);
+  assert.equal(container.querySelector("[data-council-chip]").getAttribute("data-tone"), "muted");
+
+  // Once 10 open waiting sessions populate liveRows, syncLiveRows updates compact Council without extra host RPC.
+  live = Array.from({ length: 10 }, () => ({ role: "architect", model: "claude-opus", status: "waiting", live: true }));
+  handle.syncLiveRows();
+  assert.match(container.querySelector("[data-council-chip]").textContent, /Waiting/);
+  assert.equal(container.querySelector("[data-council-chip]").getAttribute("data-tone"), "waiting");
+  assert.match(fact(container, "sessions").textContent, /10 waiting/);
+  assert.match(fact(container, "sessions").textContent, /54 historical/);
+  assert.match(fact(container, "sessions").textContent, /3 unconfirmed/);
+});
+
+test("Workbench at 1 active / 9 waiting renders labeled semantic values, role accents, and clean drawer sections", async t => {
+  const roles = [
+    { role: "critic", ownerType: "external", selfReviewFlag: false, reason: "Host observed active Council assignment" },
+    recordedSession("critic", { displayState: null }),
+    ...Array.from({ length: 9 }, (_, index) => recordedSession(index % 2 === 0 ? "critic" : "architect")),
+  ];
+  const facts = {
+    availability: { presence: "none", enabledCount: 2, roles: ["critic", "architect"], acpEnabled: true, eligibilityState: "observational" },
+    duties: { presence: "unavailable", obligations: [] },
+    assignments: { presence: "none", roles },
+    progress: { presence: "none", queuedDemand: 0, reserved: 0, contacting: 0, active: 1, reconciling: 0, settled: 54, uncertain: 0 },
+    operationalUsage: { presence: "none", callsActual: 45, callsReserved: 0, callsUncertain: 0 },
+    completion: { state: "open", qualifiers: [] },
+  };
+  const inline = await render(t, "mountInlineBand", facts);
+  const panel = await render(t, "mountPanelAvailability", facts);
+
+  assert.match(inline.querySelector("[data-council-chip]").textContent, /Assigned/);
+  assert.equal(inline.querySelector("[data-council-chip]").getAttribute("data-tone"), "assigned");
+  assert.match(panel.querySelector("[data-council-title]").textContent, /Assigned/);
+  assert.equal(panel.querySelector("[data-council-title]").getAttribute("data-tone"), "assigned");
+
+  for (const root of [inline, panel]) {
+    const rolePills = root.querySelectorAll("[data-council-role-pill]");
+    assert.ok(rolePills.some(el => el.getAttribute("data-acp-role-name") === "critic" && el.textContent.trim() === "Critic"));
+    assert.ok(rolePills.some(el => el.getAttribute("data-acp-role-name") === "architect" && el.textContent.trim() === "Architect"));
+    assert.match(fact(root, "sessions").textContent, /1 active/);
+    assert.match(fact(root, "sessions").textContent, /9 waiting/);
+    assert.match(fact(root, "assignments").textContent, /1 external/);
+    assert.match(fact(root, "duties").textContent, /Unavailable/);
+    assert.match(fact(root, "progress").textContent, /Active 1/);
+    assert.match(fact(root, "usage").textContent, /45 calls/);
+    assert.doesNotMatch(root.textContent, /not a genuine zero-duty result|critic = external/);
+  }
+
+  assert.match(section(panel, "availability"), /Critic/);
+  assert.match(section(panel, "availability"), /Architect/);
+  assert.match(section(panel, "availability"), /2 enabled/);
+  assert.match(section(panel, "duties"), /Unavailable/);
+  assert.match(section(panel, "duties"), /Not confirmed as zero/);
+  assert.match(section(panel, "assignments"), /1 external/);
+  assert.match(section(panel, "assignments"), /1 active/);
+  assert.match(section(panel, "assignments"), /9 waiting/);
+  assert.match(section(panel, "progress"), /Active 1/);
+  assert.match(section(panel, "progress"), /Settled 54/);
+  assert.match(section(panel, "operationalUsage"), /45 calls actual/);
+  assert.equal(panel.querySelectorAll("[data-council-kv]").length >= 5, true);
+  assert.equal(panel.querySelector("[data-council-details]").querySelector("[data-council-scroll]").getAttribute("tabindex"), "0");
+});
+
+test("genuine live delivery uncertainty and delayed assessments keep the Uncertain badge while missing metadata alone does not", async t => {
+  const missingOnly = await render(t, "mountPanelAvailability", {
+    availability: { presence: "unavailable", enabledCount: 0, roles: [] },
+    duties: { presence: "unavailable", obligations: [] },
+    assignments: { presence: "none", roles: [] },
+    operationalUsage: { presence: "unavailable" },
+  });
+  assert.match(missingOnly.querySelector("[data-council-title]").textContent, /Not reported/);
+  assert.equal(missingOnly.querySelector("[data-council-title]").getAttribute("data-tone"), "muted");
+  assert.doesNotMatch(missingOnly.querySelector("[data-council-title]").textContent, /Uncertain|Direct/);
+
+  const liveUncertain = await render(t, "mountInlineBand", {
+    availability: { presence: "unavailable", enabledCount: 0, roles: [] },
+    duties: { presence: "unavailable", obligations: [] },
+    assignments: { presence: "none", roles: [] },
+    progress: { presence: "none", active: 0, uncertain: 2 },
+    quiet: { inlineQuiet: false },
+  });
+  assert.match(liveUncertain.querySelector("[data-council-chip]").textContent, /Uncertain/);
+  assert.equal(liveUncertain.querySelector("[data-council-chip]").getAttribute("data-tone"), "uncertain");
+
+  const delayedAssessment = await render(t, "mountPanelAvailability", {
+    critiqueAccounting: {
+      presence: "none",
+      activeRoundOrdinal: 1,
+      activeRoundState: "active_consumed",
+      roundConsumed: 1,
+      roundLimitEffective: 3,
+      doctrineRoundMax: 3,
+      assessmentsArrived: 1,
+      assessmentsPending: 1,
+      assessmentsRequired: 2,
+      assessmentsDelayedOrIncomplete: 1,
+      roundExhausted: false,
+    },
+  });
+  assert.match(delayedAssessment.querySelector("[data-council-title]").textContent, /Uncertain/);
+  assert.equal(delayedAssessment.querySelector("[data-council-title]").getAttribute("data-tone"), "uncertain");
+  assert.doesNotMatch(section(delayedAssessment, "critiqueAccounting"), /per C10\.2|G04\.a/);
 });
 
 test("Workbench keeps saved and settled sessions historical and unconfirmed running records out of active totals", async t => {
@@ -120,9 +274,11 @@ test("Workbench keeps saved and settled sessions historical and unconfirmed runn
     ] },
   };
   const panel = await render(t, "mountPanelAvailability", facts);
-  assert.equal(panel.querySelector("[data-council-title]").textContent.trim(), "Uncertain");
-  assert.match(panel.querySelector("[data-council-summary]").textContent, /2 historical · 1 status unconfirmed/);
-  assert.match(section(panel, "assignments"), /Current assignments: none/);
+  assert.match(panel.querySelector("[data-council-title]").textContent, /History/);
+  assert.equal(panel.querySelector("[data-council-title]").getAttribute("data-tone"), "muted");
+  assert.match(fact(panel, "sessions").textContent, /2 historical/);
+  assert.match(fact(panel, "sessions").textContent, /1 unconfirmed/);
+  assert.match(section(panel, "assignments"), /None/);
   assert.match(section(panel, "operationalUsage"), /Call count unavailable/);
 });
 
@@ -138,14 +294,17 @@ test("preview and Workbench keep current assignments and recorded sessions in se
   const inline = await render(t, "mountInlineBand", facts);
   const panel = await render(t, "mountPanelAvailability", facts);
   for (const root of [inline, panel]) {
-    assert.equal(root.querySelector("[data-council-summary]").textContent,
-      "Main owns Architect (explicitly assigned).");
-    const counters = root.querySelectorAll("[data-council-counter]");
-    assert.equal(counters.length, 1);
-    assert.equal(counters[0].textContent, "Architect, Critic enabled · Council sessions: 1 idle · 1 historical.");
+    assert.match(root.querySelector("[data-council-summary]").textContent, /Main owns/);
+    assert.match(root.querySelector("[data-council-summary]").textContent, /Architect/);
+    assert.match(fact(root, "roles").textContent, /Architect/);
+    assert.match(fact(root, "roles").textContent, /Critic/);
+    assert.match(fact(root, "sessions").textContent, /1 waiting/);
+    assert.match(fact(root, "sessions").textContent, /1 historical/);
+    assert.match(fact(root, "assignments").textContent, /1 main/);
   }
-  assert.match(section(panel, "availability"), /Architect, Critic enabled/);
-  assert.match(section(panel, "assignments"), /Current assignments: 1 recorded/);
+  assert.match(section(panel, "availability"), /Architect/);
+  assert.match(section(panel, "availability"), /Critic/);
+  assert.match(section(panel, "assignments"), /1 main/);
   assert.equal(panel.querySelectorAll("[data-council-history-row]").length, 2);
 });
 
@@ -156,10 +315,10 @@ test("a retained failed turn counts as historical even if the session is open", 
     ] },
   });
   assert.match(section(panel, "assignments"), /1 historical/);
-  assert.doesNotMatch(section(panel, "assignments"), /status unconfirmed/);
+  assert.doesNotMatch(section(panel, "assignments"), /unconfirmed/);
 });
 
-test("Workbench displays reported zeroes and available fields in a partial report", async t => {
+test("Workbench displays reported zeroes and available fields in a partial report while keeping unknown distinct from zero", async t => {
   const partial = await render(t, "mountPanelAvailability", {
     availability: { presence: "none", roles: ["Architect"] },
     duties: { presence: "none" },
@@ -167,10 +326,10 @@ test("Workbench displays reported zeroes and available fields in a partial repor
     progress: { presence: "none", active: 0 },
     operationalUsage: { presence: "none", callsReserved: 2 },
   });
-  assert.match(partial.querySelector("[data-council-summary]").textContent, /Architect enabled · required duties not reported/);
-  assert.match(section(partial, "duties"), /Required duties: unavailable/);
-  assert.match(section(partial, "assignments"), /Current assignments: unavailable/);
-  assert.match(section(partial, "progress"), /active 0/);
+  assert.match(partial.querySelector("[data-council-summary]").textContent, /Required duties not reported/);
+  assert.match(section(partial, "duties"), /Unavailable/);
+  assert.match(section(partial, "assignments"), /Unavailable/);
+  assert.match(section(partial, "progress"), /Active 0/);
   assert.doesNotMatch(section(partial, "progress"), /Queued 0/);
   const partialUsage = section(partial, "operationalUsage");
   assert.match(partialUsage, /2 reserved/);
@@ -183,9 +342,21 @@ test("Workbench displays reported zeroes and available fields in a partial repor
     assignments: { presence: "none", roles: [] },
     operationalUsage: { presence: "none", callsActual: 0 },
   });
-  assert.match(section(empty, "availability"), /Availability: 0 enabled/);
-  assert.match(section(empty, "duties"), /Required duties: none/);
-  assert.match(section(empty, "assignments"), /Current assignments: none/);
+  assert.match(section(empty, "availability"), /0 enabled/);
+  assert.match(section(empty, "duties"), /None/);
+  assert.match(section(empty, "assignments"), /None/);
   assert.match(section(empty, "operationalUsage"), /0 calls actual/);
   assert.doesNotMatch(section(empty, "operationalUsage"), /Call count unavailable/);
+});
+
+test("Council styles define light/dark status and role accents, muted labels, and responsive container breakpoints", () => {
+  const source = acpCouncilActivityViewFactory.toString();
+  assert.match(source, /\[data-council-role-pill\]\[data-acp-role-name=/);
+  assert.match(source, /\[data-tone=active\]\{color:light-dark\(/);
+  assert.match(source, /\[data-tone=waiting\]\{color:light-dark\(/);
+  assert.match(source, /\[data-tone=assigned\]\{color:light-dark\(/);
+  assert.match(source, /\[data-tone=muted\]\{[^}]*border-style:dashed/);
+  assert.match(source, /\[data-council-fact-label\]\{[^}]*color:color-mix\(/);
+  assert.match(source, /@container council-band \(max-width:30rem\)/);
+  assert.match(source, /@container council-details \(max-width:34rem\)/);
 });

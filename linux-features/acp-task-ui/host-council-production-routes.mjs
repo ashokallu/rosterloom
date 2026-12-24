@@ -28,6 +28,7 @@ const CONFINED_DISPATCH_PURPOSES = new Set([
   "launch", "follow_up", "automatic", "compaction", "steer",
 ]);
 const JUDGE_ROLES = new Set(["critic", "code-reviewer"]);
+const DISPATCH_DUTY_BOUNDARIES = new Set(["B02", "B03", "B04", "B05", "B06", "B07"]);
 const PROTECTED_BOUNDARIES = new Set(["B08", "B09", "B10", "B11"]);
 const PROTECTED_RULE_IDS = new Set(["P01", "P02", "P03", "P04"]);
 
@@ -696,10 +697,10 @@ function attemptCallUsage(snapshot, recordId) {
   });
 }
 
-function reportableDutyEvaluation(answer, { boundary, candidate, contractId }) {
+function reportableDutyEvaluation(answer, { boundary, candidate = null, contractId, requireCandidate = true }) {
   if (answer?.failed === true || answer?.result === "not_evaluable" ||
       answer?.advisory !== false || answer.simulated !== false || answer.boundary !== boundary ||
-      typeof candidate !== "string" || !candidate.trim() || answer.candidate !== candidate ||
+      (requireCandidate && (typeof candidate !== "string" || !candidate.trim() || answer.candidate !== candidate)) ||
       typeof contractId !== "string" || !contractId || answer.contractId !== contractId ||
       !Array.isArray(answer.duties)) return null;
   const duties = [];
@@ -1086,12 +1087,61 @@ export function createProductionCouncilRoutes(council, { now = Date.now, flushDe
       const current = connectedHost?.authority?.(conversationId);
       if (modeOf() !== "off" && current?.state === "live" && current.source === saved.source &&
           reportingRevisionOf(current) === saved.revision && current.control?.enabled === true &&
-          current.control.generation === saved.controlGeneration) {
+          current.control.paused !== true && current.control.generation === saved.controlGeneration) {
         return saved.evaluation;
       }
     } catch { /* unknown authority */ }
     dutyReports.delete(conversationId);
     return null;
+  }
+  function recordDispatchDutyReport(decision) {
+    if (modeOf() === "off" || connectedHost === null || !isObject(decision)) return;
+    if (decision.request?.actor !== "codex") return;
+    const task = decision.view?.parentTaskId;
+    if (typeof task !== "string" || !task.trim()) return;
+    let currentAuth = null;
+    try { currentAuth = typeof connectedHost.authority === "function" ? connectedHost.authority(task) : null; }
+    catch { currentAuth = null; }
+    if (currentAuth?.state !== "live" || currentAuth.source == null) {
+      dutyReports.delete(task);
+      return;
+    }
+    const saved = dutyReports.get(task);
+    const facts = isObject(decision.facts) ? decision.facts : null;
+    const answer = isObject(decision.answer) ? decision.answer : null;
+    const trusted = isObject(facts?.trusted) ? facts.trusted : null;
+    const revision = reportingRevisionOf(currentAuth);
+    const controlValid = currentAuth.control?.enabled === true &&
+      Number.isSafeInteger(currentAuth.control.generation) &&
+      currentAuth.control.paused !== true;
+    const covered = Array.isArray(trusted?.authority?.grants) &&
+      trusted.authority.grants.some(grant => Array.isArray(grant?.effects) && grant.effects.length > 0);
+    const controlBlocked = Array.isArray(facts?.findings) && facts.findings.some(item =>
+      item?.reason === "acp_off_or_route_paused" || item?.reason === "control_state_unknown");
+    const factsCurrent = trusted?.authority?.state === "live" && covered && !controlBlocked;
+    if (!controlValid || (facts !== null && !factsCurrent) || answer?.failed === true) {
+      if (saved && saved.source === currentAuth.source) dutyReports.delete(task);
+      return;
+    }
+    const boundary = facts?.boundary;
+    const contractId = facts?.policy?.contract?.contractId;
+    const evaluation = revision !== undefined && DISPATCH_DUTY_BOUNDARIES.has(boundary) &&
+      typeof contractId === "string" && contractId !== ""
+      ? reportableDutyEvaluation(answer?.evaluation, { boundary, contractId, requireCandidate: false })
+      : null;
+    if (!evaluation) return;
+    if (saved && saved.source === currentAuth.source && saved.revision === revision &&
+        saved.controlGeneration === currentAuth.control.generation &&
+        PROTECTED_BOUNDARIES.has(saved.evaluation?.boundary)) {
+      return;
+    }
+    if (dutyReports.size >= PRODUCTION_BOUNDS.tasks) dutyReports.delete(dutyReports.keys().next().value);
+    dutyReports.set(task, {
+      source: currentAuth.source,
+      revision,
+      controlGeneration: currentAuth.control.generation,
+      evaluation,
+    });
   }
   // The evaluator's snapshot (contract, policy, overlays, modes), built as the ordinary
   // admission builds it: the activation's snapshot merged with the resolved effective policy.
@@ -1231,7 +1281,10 @@ export function createProductionCouncilRoutes(council, { now = Date.now, flushDe
       },
       delivery: deliveryOf, result: accounting.result, observed: accounting.observed,
       lifecycle: () => ({ ledgerIds: [] }), fault: request => faulted.add(request),
-      ...(capture ? { decided: decision => decide(decision) } : {}) },
+      decided: decision => {
+        quietly(() => recordDispatchDutyReport(decision));
+        if (capture) decide(decision);
+      } },
     phase4: null,
     now,
   });

@@ -627,10 +627,16 @@ const LIVE_ACTIVITY_STATES = new Set(["starting", "working", "cancelling", "idle
 const OPEN_CHILD_STATUSES = new Set(["starting", "running", "cancelling", "active", "working", "waiting", "queued", "pending", "idle"]);
 const SAFE_CHILD_QUEUED = new Set(["queued", "pending", "waiting"]);
 const SAFE_CHILD_CONTACTING = new Set(["contacting", "connecting", "dispatching"]);
-const SAFE_CHILD_ACTIVE = new Set(["running", "active", "starting", "streaming", "working"]);
+const SAFE_CHILD_ACTIVE = new Set(["running", "active", "starting", "streaming", "working", "cancelling"]);
 const SAFE_CHILD_RECONCILING = new Set(["reconciling", "cleanup_pending", "recovering"]);
-const SAFE_CHILD_SETTLED = new Set(["completed", "settled", "stopped", "cancelled", "closed", "done"]);
+const SAFE_CHILD_SETTLED = new Set(["succeeded", "completed", "settled", "stopped", "cancelled", "closed", "done"]);
 const SAFE_CHILD_UNCERTAIN = new Set(["uncertain", "unknown", "failed_uncertain", "orphaned"]);
+const HISTORICAL_RECONCILIATION_TITLES = new Set([
+  "Session unavailable: the app restarted without resuming this ACP connection",
+  "App restart interrupted the session; its last turn was confirmed complete",
+  "Startup transport drained; reopen the saved session before sending a message",
+  "Session unavailable: the bound ACP connection is not live in this app run",
+]);
 
 /**
  * Adapts host-evidence-policy.mjs to the { filter(viewer, field, value) }
@@ -839,14 +845,46 @@ function childRetainedFailedTurn(child) {
     ["failed-unconfirmed", "failed-after-response", "write-denied"].includes(child.lastActivity.stage);
 }
 
+function childInTurn(child, currentTurnId) {
+  if (typeof currentTurnId !== "string" || currentTurnId === "") return false;
+  if (child.originTurnId === currentTurnId) return true;
+  return Array.isArray(child.turnIds) && child.turnIds.includes(currentTurnId);
+}
+
+function cleanupReconciliationSettled(value) {
+  if (value === "clean") return true;
+  if (!isPlainObject(value)) return false;
+  return value.disposition === "abandoned" || value.transport === "confirmed";
+}
+
+// Prior-run or already-settled reconciliation-required records are old
+// failures, not current uncertainty. Live in-process fences, current-turn
+// failures, and unexplained reconciliation rows stay unconfirmed.
+function childIsOldReconciliationFailure(child, status, { storedOnly, currentTurnId }) {
+  if (status !== "reconciliation-required") return false;
+  if (child.inProcessReconciliation === true) return false;
+  if (childInTurn(child, currentTurnId)) return false;
+  if (cleanupReconciliationSettled(child.cleanupReconciliation)) return true;
+  if (isPlainObject(child.progress) && HISTORICAL_RECONCILIATION_TITLES.has(child.progress.title)) return true;
+  if (storedOnly || child.savedFallback === true) return true;
+  return child.canReconcileSession === true && isPlainObject(child.progress) && child.progress.status === "failed";
+}
+
 // Mirrors the Sessions cards in renderer/task-inline.js (sessionCardStatusLabel,
 // waitingForFollowUpSession and authoritativeStatusBucket), so history never
 // calls a waiting, stale, saved or failed session "Running".
-function childDisplayState(child, status, { storedOnly, now }) {
+function childDisplayState(child, status, { storedOnly, now, currentTurnId = null }) {
   const open = status === "starting" || status === "running" || status === "cancelling";
   const saved = storedOnly || child.savedFallback === true || child.recoveryPending === true;
   if (!saved && ["preparing", "waiting", "attempting"].includes(child.automaticResume?.status)) return "recovering";
   if (saved && open) return "saved";
+  if (status === "reconciliation-required") {
+    if (child.inProcessReconciliation === true || childInTurn(child, currentTurnId)) return null;
+    if (childIsOldReconciliationFailure(child, status, { storedOnly, currentTurnId }) || childRetainedFailedTurn(child)) {
+      return "failed";
+    }
+    return null;
+  }
   if (childRetainedFailedTurn(child)) return "failed";
   if (!open) return null;
   const activity = typeof child.activityState === "string" ? child.activityState : "";
@@ -936,6 +974,7 @@ export function buildStoredCouncilFacts({
   const hasChildren = Array.isArray(children);
   const childList = hasChildren ? children.filter(isPlainObject) : [];
   const wf = isPlainObject(councilWorkflow) ? councilWorkflow : null;
+  const currentTurnId = typeof wf?.turnId === "string" && wf.turnId.trim() !== "" ? wf.turnId : null;
 
   // Availability (observational only — never "checked" without a stored check).
   const enabledRoles = Array.isArray(wf?.enabledRoles) ? wf.enabledRoles.map(role => safeLabel(role, null)) : null;
@@ -975,7 +1014,7 @@ export function buildStoredCouncilFacts({
     const current = currentRows.length === 1 ? currentRows[0] : null;
     const role = (current ?? rows.at(-1))?.role;
     const status = typeof child.status === "string" ? child.status.trim().toLowerCase() : "";
-    const displayState = childDisplayState(child, status, { storedOnly, now });
+    const displayState = childDisplayState(child, status, { storedOnly, now, currentTurnId });
     const live = !storedOnly && childHasLiveActivityProof(child, status);
     // The host list only overlays starting/working on the exact in-flight
     // assignment. A retained current marker can outlive that operation.
@@ -999,7 +1038,11 @@ export function buildStoredCouncilFacts({
       // The stored session status, so a live "running" or "waiting" session is
       // not flattened into "recorded".
       status: status === "" ? null : status.slice(0, 32),
-      reason: SAFE_CHILD_SETTLED.has(status) || status === "failed" ? status : "recorded",
+      reason: SAFE_CHILD_SETTLED.has(status) || status === "failed"
+        ? status
+        : status === "reconciliation-required" && displayState === "failed"
+          ? "failed"
+          : "recorded",
       live,
       ...(displayState === null ? {} : { displayState }),
       ...(sessionKey === null ? {} : { sessionKey }),
@@ -1045,11 +1088,18 @@ export function buildStoredCouncilFacts({
     else if (status === "reserved") { counts.reserved += 1; }
     else if (SAFE_CHILD_CONTACTING.has(status)) { counts.contacting += 1; }
     else if (SAFE_CHILD_ACTIVE.has(status)) {
-      const shown = childDisplayState(child, status, { storedOnly, now });
-      if (shown === null || shown === "cancelling") counts.active += 1;
+      const shown = childDisplayState(child, status, { storedOnly, now, currentTurnId });
+      const liveChild = !storedOnly && childHasLiveActivityProof(child, status);
+      if (liveChild && (shown === null || shown === "cancelling")) counts.active += 1;
+      else if (shown === "recovering") counts.reconciling += 1;
+    }
+    else if (status === "reconciliation-required") {
+      const shown = childDisplayState(child, status, { storedOnly, now, currentTurnId });
+      if (shown === "failed") counts.settled += 1;
+      else counts.reconciling += 1;
     }
     else if (SAFE_CHILD_RECONCILING.has(status)) { counts.reconciling += 1; }
-    else if (SAFE_CHILD_SETTLED.has(status)) { counts.settled += 1; }
+    else if (SAFE_CHILD_SETTLED.has(status) || status === "failed") { counts.settled += 1; }
     else if (SAFE_CHILD_UNCERTAIN.has(status)) {
       counts.uncertain += 1;
       holdsList.push(freeze({
@@ -1068,8 +1118,11 @@ export function buildStoredCouncilFacts({
         releasePath = "Inspect worktree state before reuse";
       }
     }
-    if (child.cleanupReconciliation && child.cleanupReconciliation !== "clean") {
-      custodyState = safeLabel(String(child.cleanupReconciliation), custodyState);
+    if (child.cleanupReconciliation && !cleanupReconciliationSettled(child.cleanupReconciliation)) {
+      const reconciliationLabel = isPlainObject(child.cleanupReconciliation)
+        ? child.cleanupReconciliation.disposition ?? child.cleanupReconciliation.transport ?? "reconciliation-pending"
+        : String(child.cleanupReconciliation);
+      custodyState = safeLabel(reconciliationLabel, custodyState);
       dirtyHolder = dirtyHolder ?? "reconciliation pending";
     }
   }
@@ -1163,7 +1216,7 @@ export function createStoredCouncilFactsAdapter({
     let acpEnabled = null;
     if (typeof getAcpEnabled === "function") {
       try {
-        const flag = getAcpEnabled();
+        const flag = getAcpEnabled(conversationId);
         if (typeof flag === "boolean") acpEnabled = flag;
       } catch {
         acpEnabled = null;

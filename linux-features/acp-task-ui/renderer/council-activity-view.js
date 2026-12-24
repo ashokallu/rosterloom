@@ -51,12 +51,17 @@ function acpCouncilActivityViewFactory() {
   }
 
   // Consequential-state copy. Priority: completion, delayed assessments,
-  // holds, diversity, assignments, critique accounting, progress, quiet.
-  function summaryFor(view) {
-    var out = { chip: "Direct", glyph: "·", sentence: "", counters: [] };
+  // holds, diversity, assignments, critique accounting, live delivery
+  // uncertainty, live active/waiting sessions, duties, history, quiet.
+  // Historical sessions or missing metadata alone never produce a scary
+  // "Uncertain" badge, while genuine live uncertainty and unknown-vs-zero
+  // stay explicitly preserved.
+  function summaryFor(view, liveRows) {
+    var out = { chip: "Direct", glyph: "·", tone: "neutral", sentence: "", counters: [], sessions: null };
     if (!view || typeof view !== "object") {
       out.chip = "Uncertain";
       out.glyph = "?";
+      out.tone = "uncertain";
       out.sentence = "Status unavailable — re-read required.";
       return out;
     }
@@ -66,66 +71,61 @@ function acpCouncilActivityViewFactory() {
     var diversity = view.diversity || {};
     var holds = (view.holds && Array.isArray(view.holds.list)) ? view.holds.list : [];
     var assignments = currentRoles(view);
+    var sessions = recordedSessionSummary(view, liveRows);
+    out.sessions = sessions;
     var delayed = Number.isSafeInteger(accounting.assessmentsDelayedOrIncomplete) ? accounting.assessmentsDelayedOrIncomplete : 0;
 
     if (completion.state === "owner_accepted") {
       out.chip = "Owner accepted — qualified";
       out.glyph = "⚑";
+      out.tone = "warning";
       out.sentence = "Owner accepted (qualified) — not verified.";
     } else if (completion.state === "verified") {
       out.chip = "Verified";
       out.glyph = "✓";
+      out.tone = "ok";
       out.sentence = "Verified — independent review and inspection are complete.";
     } else if (delayed > 0) {
       out.chip = "Uncertain";
       out.glyph = "⏳";
+      out.tone = "uncertain";
       out.sentence = delayed + " " + plural(delayed, "assessment delayed", "assessments delayed") +
         "; acceptance waits while unaffected work continues.";
     } else if (holds.length > 0) {
       var unsupportedOnly = holds.every(function (hold) { return hold && hold.mode === "unsupported"; });
       out.chip = unsupportedOnly ? "Observation only" : "Held";
       out.glyph = unsupportedOnly ? "◌" : "■";
+      out.tone = unsupportedOnly ? "warning" : "danger";
       out.sentence = safeText(holds[0] && holds[0].summary,
         unsupportedOnly ? "Observation only — this host cannot enforce the affected surface."
           : "A protected action is held.");
     } else if (diversity.state === "same_family_fallback") {
       out.chip = "Active";
       out.glyph = "▶";
+      out.tone = "active";
       out.sentence = "Reduced reviewer diversity — selected reviewers share one model family.";
     } else if (assignments.length > 0) {
       out.chip = "Assigned";
-      out.glyph = "·";
+      out.glyph = "●";
+      out.tone = "assigned";
       out.sentence = assignmentsSentence(assignments);
     } else if ((accounting.activeRoundState && accounting.activeRoundState !== "none") ||
       accounting.roundExhausted === true) {
       if (accounting.presence !== "unavailable") {
         out.chip = "Active";
         out.glyph = "▶";
+        out.tone = "active";
         out.sentence = critiqueSentence(accounting);
       } else {
-        quietSummary(out, view);
+        quietSummary(out, view, sessions);
       }
     } else if (view.progress && view.progress.uncertain > 0) {
       out.chip = "Uncertain";
       out.glyph = "⏳";
+      out.tone = "uncertain";
       out.sentence = "Delivery is uncertain for part of this task; completion stays withheld.";
     } else {
-      quietSummary(out, view);
-      var sessions = recordedSessionSummary(view);
-      if (sessions) {
-        if (out.chip !== "Uncertain") {
-          if (sessions.active > 0) {
-            out.chip = "Active";
-            out.glyph = "▶";
-          } else if (sessions.idle > 0) {
-            out.chip = "Idle";
-            out.glyph = "◷";
-          } else if (out.chip !== "Duty pending") {
-            out.chip = "Council details";
-          }
-        }
-        out.sentence = sessions.sentence + " " + out.sentence;
-      }
+      quietSummary(out, view, sessions);
     }
 
     if (accounting.activeRoundState && accounting.activeRoundState !== "none" &&
@@ -134,14 +134,6 @@ function acpCouncilActivityViewFactory() {
     }
     if (dimensionKnown(usage) && reportedCount(usage.callsActual) && usage.callsActual > 0) {
       out.counters.push("Usage: " + usage.callsActual + " " + plural(usage.callsActual, "call", "calls"));
-    }
-    if (out.chip === "Assigned" && out.counters.length < 2) {
-      var context = [];
-      var enabled = enabledRolesText(view.availability);
-      var assignedSessions = recordedSessionSummary(view);
-      if (enabled) context.push(enabled);
-      if (assignedSessions) context.push(assignedSessions.sentence);
-      if (context.length > 0) out.counters.push(context.join(" · "));
     }
     out.counters = out.counters.slice(0, 2);
     return out;
@@ -157,27 +149,115 @@ function acpCouncilActivityViewFactory() {
     return rolesFor(view).filter(function (entry) { return entry && entry.recorded; });
   }
 
-  function recordedSessionSummary(view) {
+  function isWaitingStatus(status) {
+    var raw = safeText(status, "").trim().toLowerCase();
+    return raw === "waiting" || raw === "idle" || raw === "queued" || raw === "pending";
+  }
+
+  function liveRowBucket(entry) {
+    if (!entry || entry.live !== true) return null;
+    var raw = safeText(entry.status, "").trim().toLowerCase();
+    if (raw === "running" || raw === "active" || raw === "working" || raw === "starting" ||
+        raw === "streaming" || raw === "cancelling" || raw === "recovering") return "active";
+    if (raw === "waiting" || raw === "idle" || raw === "queued" || raw === "pending" || raw === "stale") return "waiting";
+    return null;
+  }
+
+  function readLiveRows(state) {
+    if (!state || !state.liveRows) return [];
+    try {
+      var rows = typeof state.liveRows === "function" ? state.liveRows() : state.liveRows;
+      return Array.isArray(rows) ? rows : [];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function liveRowsSignature(rows) {
+    var active = 0, waiting = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var bucket = liveRowBucket(rows[i]);
+      if (bucket === "active") active++;
+      else if (bucket === "waiting") waiting++;
+    }
+    return active + ":" + waiting;
+  }
+
+  function recordedSessionSummary(view, liveRows) {
     var records = recordedRoles(view);
-    if (!records.length) return null;
-    var counts = { active: 0, idle: 0, historical: 0, "status unconfirmed": 0 };
+    var counts = { active: 0, waiting: 0, historical: 0, unconfirmed: 0 };
+    var waitingFollowUp = 0;
     records.forEach(function (entry) {
       if (entry.displayState === "saved" || entry.displayState === "failed" ||
           (entry.reason !== "cancelling" && isSettledReason(entry.reason)) ||
           (entry.status !== "cancelling" && entry.status !== "reconciliation-required" && isSettledReason(entry.status))) {
         counts.historical++;
-      } else if (isActiveHistoryRow(entry)) {
+      } else if (isActiveHistoryRow(entry) || (entry.live === true && entry.displayState === "recovering")) {
         counts.active++;
-      } else if (entry.displayState === "idle" || entry.displayState === "waiting-follow-up" ||
-          (!entry.displayState && entry.live === true && entry.status === "idle")) {
-        counts.idle++;
+      } else if (entry.displayState === "waiting-follow-up" || entry.displayState === "idle" ||
+          (entry.live === true && entry.displayState === "stale") ||
+          (!entry.displayState && entry.live === true && isWaitingStatus(entry.status))) {
+        counts.waiting++;
+        if (entry.displayState === "waiting-follow-up" || safeText(entry.status, "").trim().toLowerCase() === "waiting") {
+          waitingFollowUp++;
+        }
       } else {
-        counts["status unconfirmed"]++;
+        counts.unconfirmed++;
       }
     });
-    var parts = Object.keys(counts).filter(function (key) { return counts[key] > 0; })
-      .map(function (key) { return counts[key] + " " + key; });
-    return { active: counts.active, idle: counts.idle, sentence: "Council sessions: " + parts.join(" · ") + "." };
+    var fromLive = false;
+    if (counts.active === 0 && counts.waiting === 0 && Array.isArray(liveRows) && liveRows.length > 0) {
+      var liveActive = 0, liveWaiting = 0;
+      for (var i = 0; i < liveRows.length; i++) {
+        var bucket = liveRowBucket(liveRows[i]);
+        if (bucket === "active") liveActive++;
+        else if (bucket === "waiting") liveWaiting++;
+      }
+      if (liveActive > 0 || liveWaiting > 0) {
+        counts.active = liveActive;
+        counts.waiting = liveWaiting;
+        waitingFollowUp = liveWaiting;
+        fromLive = true;
+      }
+    }
+    var items = [];
+    if (counts.active > 0) {
+      items.push({ key: "active", count: counts.active, label: counts.active + " active", tone: "active" });
+    }
+    if (counts.waiting > 0) {
+      items.push({
+        key: "waiting",
+        count: counts.waiting,
+        label: counts.waiting + " waiting",
+        tone: "waiting",
+        title: waitingFollowUp > 0
+          ? counts.waiting + " open " + plural(counts.waiting, "session", "sessions") + " waiting for follow-up"
+          : counts.waiting + " open idle " + plural(counts.waiting, "session", "sessions")
+      });
+    }
+    if (counts.historical > 0) {
+      items.push({ key: "historical", count: counts.historical, label: counts.historical + " historical", tone: "neutral" });
+    }
+    if (counts.unconfirmed > 0) {
+      items.push({
+        key: "unconfirmed",
+        count: counts.unconfirmed,
+        label: counts.unconfirmed + " unconfirmed",
+        tone: "muted",
+        title: counts.unconfirmed + " stored " + plural(counts.unconfirmed, "session", "sessions") + " with unconfirmed status"
+      });
+    }
+    if (!items.length) return null;
+    return {
+      active: counts.active,
+      waiting: counts.waiting,
+      idle: counts.waiting,
+      historical: counts.historical,
+      unconfirmed: counts.unconfirmed,
+      fromLive: fromLive,
+      items: items,
+      sentence: "Council sessions: " + items.map(function (item) { return item.label; }).join(" · ") + "."
+    };
   }
   // Bound both disclosures independently of the virtualized chat height.
   // History can render alone, without the activity band's stylesheet.
@@ -1510,9 +1590,10 @@ function acpCouncilActivityViewFactory() {
     for (var i = 0; i < assignments.length; i++) {
       var entry = assignments[i] || {};
       if (entry.selfReviewFlag === true) selfReview = true;
-      if (entry.ownerType === "main_explicit") mainRoles.push(safeText(entry.role, "a role"));
-      else if (entry.ownerType === "external") externalRoles.push(safeText(entry.role, "a role"));
-      else other.push(safeText(entry.role, "a role") + " " + safeText(entry.ownerType, "unassigned"));
+      var label = entry.role ? roleLabel(entry.role) : "a role";
+      if (entry.ownerType === "main_explicit") mainRoles.push(label);
+      else if (entry.ownerType === "external") externalRoles.push(label);
+      else other.push(label + " " + safeText(entry.ownerType, "unassigned"));
     }
     var parts = [];
     if (mainRoles.length > 0) parts.push("Main owns " + joinRoles(mainRoles) + " (explicitly assigned)");
@@ -1555,9 +1636,9 @@ function acpCouncilActivityViewFactory() {
       dimension.presence !== "not_applicable";
   }
   function unreportedDimensionLabel(dimension) {
-    if (dimension && dimension.presence === "unsupported") return "unsupported";
-    if (dimension && dimension.presence === "not_applicable") return "not applicable";
-    return "unavailable";
+    if (dimension && dimension.presence === "unsupported") return "Unsupported";
+    if (dimension && dimension.presence === "not_applicable") return "Not applicable";
+    return "Unavailable";
   }
   function reportedCount(value) {
     return Number.isSafeInteger(value) && value >= 0;
@@ -1567,7 +1648,7 @@ function acpCouncilActivityViewFactory() {
     var count = availability.enabledCount;
     if (reportedCount(count)) return count + " " + plural(count, "role", "roles") + " enabled";
     var roles = availability.roles;
-    return Array.isArray(roles) && roles.length > 0 ? joinRoles(roles) + " enabled" : null;
+    return Array.isArray(roles) && roles.length > 0 ? joinRoles(roles.map(roleLabel)) + " enabled" : null;
   }
   function dutiesKnown(view) {
     return dimensionKnown(view.duties) && Array.isArray(view.duties.obligations);
@@ -1575,16 +1656,49 @@ function acpCouncilActivityViewFactory() {
 
   // "Direct" says the council has nothing to do for this request. That is
   // only a claim the host's availability and duty facts can support, so
-  // without them the chip stays uncertain, and a reported required duty with
-  // no assignment yet is a pending duty, never "Direct".
-  function quietSummary(out, view) {
-    out.sentence = quietSentence(view);
-    if (!enabledRolesText(view.availability) || !dutiesKnown(view)) {
-      out.chip = "Uncertain";
-      out.glyph = "?";
-    } else if (view.duties.obligations.length > 0) {
+  // without them the chip never claims "Direct", and a reported required duty
+  // with no assignment yet is a pending duty. Live active/waiting sessions
+  // take precedence over missing metadata, and historical or missing metadata
+  // alone stays calm ("History" / "Not reported") instead of scary "Uncertain".
+  function quietSummary(out, view, sessions) {
+    if (sessions && sessions.active > 0) {
+      out.chip = "Active";
+      out.glyph = "▶";
+      out.tone = "active";
+      out.sentence = sessions.active + " active " + plural(sessions.active, "session", "sessions") +
+        (sessions.waiting > 0 ? ", " + sessions.waiting + " waiting for follow-up" : "") + ".";
+      return;
+    }
+    if (sessions && sessions.waiting > 0) {
+      out.chip = "Waiting";
+      out.glyph = "◷";
+      out.tone = "waiting";
+      out.sentence = sessions.waiting + " open " + plural(sessions.waiting, "session", "sessions") + " waiting for follow-up.";
+      return;
+    }
+    if (dutiesKnown(view) && view.duties.obligations.length > 0) {
       out.chip = "Duty pending";
       out.glyph = "◷";
+      out.tone = "waiting";
+      out.sentence = quietSentence(view);
+      return;
+    }
+    if (sessions) {
+      out.chip = "History";
+      out.glyph = "·";
+      out.tone = "muted";
+      out.sentence = sessions.sentence;
+      return;
+    }
+    out.sentence = quietSentence(view);
+    if (!enabledRolesText(view.availability) || !dutiesKnown(view)) {
+      out.chip = "Not reported";
+      out.glyph = "◌";
+      out.tone = "muted";
+    } else {
+      out.chip = "Direct";
+      out.glyph = "·";
+      out.tone = "neutral";
     }
   }
 
@@ -1619,29 +1733,78 @@ function acpCouncilActivityViewFactory() {
     return el;
   }
 
-  var BAND_STYLE = "[data-council-activity-view]{display:block;box-sizing:border-box;max-width:100%;margin:0;font:inherit;line-height:1.45;" +
-    "border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:10px;" +
-    "padding:8px 12px;background:" + ACTIVITY_SURFACE + ";color:CanvasText}" +
-    "[data-council-chip]{display:inline-flex;align-items:center;gap:6px;font-weight:600;" +
-    "border:1px solid color-mix(in srgb,CanvasText 30%,transparent);border-radius:999px;" +
-    "padding:2px 10px;margin:0 8px 4px 0}" +
-    "[data-council-summary]{margin:4px 0;overflow-wrap:anywhere}" +
-    "[data-council-counter]{display:inline-block;margin:2px 10px 2px 0;padding:1px 8px;" +
-    "border:1px solid color-mix(in srgb,CanvasText 20%,transparent);border-radius:6px;font-size:.92em}" +
+  function rolePillColorStyle() {
+    return Object.keys(ROLE_NAME_COLORS).map(function (key) {
+      return "[data-council-role-pill][data-acp-role-name=\"" + key + "\"]" +
+        "{color:light-dark(" + ROLE_NAME_COLORS[key].join(",") + ");" +
+        "border-color:color-mix(in srgb,light-dark(" + ROLE_NAME_COLORS[key].join(",") + ") 36%,transparent);" +
+        "background:color-mix(in srgb,light-dark(" + ROLE_NAME_COLORS[key].join(",") + ") 11%,transparent)}";
+    }).join("");
+  }
+
+  var TONE_STYLE =
+    "[data-tone=active]{color:light-dark(#166534,#86efac);border-color:light-dark(#2a7a4b,#4ea670);" +
+    "background:color-mix(in srgb,light-dark(#16a34a,#4ade80) 12%,transparent)}" +
+    "[data-tone=waiting]{color:light-dark(#92400e,#fcd34d);border-color:light-dark(#d97706,#f59e0b);" +
+    "background:color-mix(in srgb,light-dark(#d97706,#f59e0b) 12%,transparent)}" +
+    "[data-tone=assigned]{color:light-dark(#0369a1,#7dd3fc);border-color:light-dark(#0284c7,#38bdf8);" +
+    "background:color-mix(in srgb,light-dark(#0284c7,#38bdf8) 12%,transparent)}" +
+    "[data-tone=info]{color:light-dark(#0e7490,#67e8f9);border-color:light-dark(#0891b2,#22d3ee);" +
+    "background:color-mix(in srgb,light-dark(#0891b2,#22d3ee) 11%,transparent)}" +
+    "[data-tone=ok]{color:light-dark(#166534,#86efac);border-color:light-dark(#16a34a,#34d399);" +
+    "background:color-mix(in srgb,light-dark(#16a34a,#34d399) 12%,transparent)}" +
+    "[data-tone=warning]{color:light-dark(#92400e,#fcd34d);border-color:light-dark(#d97706,#f59e0b);" +
+    "background:color-mix(in srgb,light-dark(#d97706,#f59e0b) 12%,transparent)}" +
+    "[data-tone=uncertain]{color:light-dark(#9a3412,#fdba74);border-color:light-dark(#ea580c,#fb923c);" +
+    "background:color-mix(in srgb,light-dark(#ea580c,#fb923c) 12%,transparent)}" +
+    "[data-tone=danger]{color:light-dark(#9f1239,#fda4af);border-color:light-dark(#e11d48,#fb7185);" +
+    "background:color-mix(in srgb,light-dark(#e11d48,#fb7185) 12%,transparent)}" +
+    "[data-tone=neutral]{color:color-mix(in srgb,CanvasText 80%,Canvas);border-color:color-mix(in srgb,CanvasText 22%,transparent);" +
+    "background:color-mix(in srgb,CanvasText 5%,transparent)}" +
+    "[data-tone=muted]{color:color-mix(in srgb,CanvasText 64%,Canvas);border-color:color-mix(in srgb,CanvasText 20%,transparent);" +
+    "border-style:dashed;background:transparent}";
+
+  var BAND_STYLE = "[data-council-activity-view]{display:grid;gap:8px;box-sizing:border-box;max-width:100%;margin:0;font:inherit;font-size:12.5px;line-height:1.45;" +
+    "container-type:inline-size;container-name:council-band;" +
+    "border:1px solid color-mix(in srgb,CanvasText 16%,transparent);border-radius:10px;" +
+    "padding:9px 12px;background:" + ACTIVITY_SURFACE + ";color:CanvasText}" +
+    "[data-council-header]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0}" +
+    "[data-council-chip],[data-council-details]>summary [data-council-title]{display:inline-flex;align-items:center;gap:5px;" +
+    "font-size:12px;font-weight:600;line-height:1.45;white-space:nowrap;" +
+    "border:1px solid color-mix(in srgb,CanvasText 26%,transparent);border-radius:999px;padding:1px 9px;margin:0}" +
+    "[data-council-summary]{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:0;min-width:0;" +
+    "font-size:12.5px;font-weight:400;line-height:1.45;color:color-mix(in srgb,CanvasText 84%,Canvas);overflow-wrap:anywhere}" +
+    "[data-council-counter]{display:inline-flex;align-items:center;margin:0;padding:1px 8px;" +
+    "border:1px solid color-mix(in srgb,CanvasText 20%,transparent);border-radius:999px;font-size:11.5px;font-weight:500;line-height:1.45;" +
+    "color:color-mix(in srgb,CanvasText 78%,Canvas);background:color-mix(in srgb,CanvasText 4%,transparent)}" +
+    "[data-council-facts]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;min-width:0}" +
+    "[data-council-fact]{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}" +
+    "[data-council-fact-label]{font-size:11px;font-weight:500;line-height:1.35;color:color-mix(in srgb,CanvasText 58%,Canvas);white-space:nowrap}" +
+    "[data-council-fact-values]{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}" +
+    "[data-council-badge],[data-council-role-pill]{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;" +
+    "border:1px solid color-mix(in srgb,CanvasText 20%,transparent);border-radius:999px;font-size:11.5px;font-weight:600;line-height:1.4;white-space:nowrap}" +
+    "[data-council-badge][data-zero]{opacity:.68;font-weight:500}" +
+    "[data-council-role-pill]{color:CanvasText;background:color-mix(in srgb,CanvasText 6%,transparent)}" +
+    "[data-council-note]{font-size:11.5px;font-weight:400;line-height:1.4;color:color-mix(in srgb,CanvasText 60%,Canvas);overflow-wrap:anywhere}" +
+    "[data-council-owner-label]{font-size:12px;font-weight:500;color:color-mix(in srgb,CanvasText 74%,Canvas)}" +
+    "[data-council-sep]{color:color-mix(in srgb,CanvasText 42%,Canvas);user-select:none}" +
+    TONE_STYLE + rolePillColorStyle() +
     // The panel band is only a wrapper: the disclosure draws the one outline.
-    "[data-council-activity-view][data-council-panel]{padding:0;border:0;border-radius:0;background:transparent}" +
+    "[data-council-activity-view][data-council-panel]{display:block;padding:0;border:0;border-radius:0;background:transparent}" +
     accordionStyle("[data-council-details]", "[data-council-details]>summary") +
-    "[data-council-details]>summary{flex-wrap:wrap;row-gap:4px}" +
-    "[data-council-details]>summary [data-council-title]{white-space:nowrap}" +
-    "[data-council-details]>summary [data-council-title]" + HEADING_TYPE +
-    "[data-council-details]>summary [data-council-summary]{flex:1 1 0;min-width:12ch;margin:0;font-size:12px;" +
-    "font-weight:400;line-height:1.4;color:color-mix(in srgb,CanvasText 72%,Canvas)}" +
-    "[data-council-details]>summary [data-council-counter]{margin:0 0 0 auto;padding:0 8px;font-size:12px;font-weight:400;line-height:16px}" +
-    // Too narrow for one line: the title keeps the same first row as the
-    // history, and the sentence takes a full row under it, indented to the title.
+    "[data-council-details]>summary{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}" +
+    "[data-council-summary-head]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;flex:1 1 18rem;min-width:0}" +
+    "[data-council-details]>summary [data-council-summary]{flex:1 1 auto;min-width:0;font-size:12.5px;line-height:1.4}" +
+    "[data-council-details]>summary [data-council-counter]{margin:0 0 0 auto;font-size:11.5px;line-height:1.45}" +
+    "[data-council-details]>summary [data-council-facts]{flex:1 0 100%;padding-left:15px;padding-top:2px}" +
     "[data-council-details]{container-type:inline-size;container-name:council-details}" +
     "@container council-details (max-width:34rem){" +
-    "[data-council-details]>summary [data-council-summary]{order:1;flex-basis:100%;padding-left:15px}}" +
+    "[data-council-details]>summary [data-council-summary]{flex-basis:100%}" +
+    "[data-council-details]>summary [data-council-counter]{margin-left:0}" +
+    "[data-council-details]>summary [data-council-facts]{padding-left:0}}" +
+    "@container council-band (max-width:30rem){" +
+    "[data-council-facts]{gap:5px 8px}" +
+    "[data-council-kv-row]{grid-template-columns:minmax(0,1fr);gap:2px}}" +
     "[data-council-details]>[data-council-scroll]{display:flex;flex-direction:column;gap:8px;padding:0 14px;" +
     "scrollbar-gutter:auto!important}" +
     "[data-council-details][open]{padding-bottom:12px}" +
@@ -1652,9 +1815,13 @@ function acpCouncilActivityViewFactory() {
     "border:1px solid color-mix(in srgb,CanvasText 14%,transparent);" +
     "border-left:3px solid var(--acp-council-section-accent,color-mix(in srgb,CanvasText 18%,transparent));" +
     "border-radius:10px}" +
-    "[data-council-section] h4{margin:0 0 4px;font-size:.95em;" +
-    "color:color-mix(in srgb,var(--acp-council-section-accent,CanvasText) 60%,CanvasText)}" +
-    "[data-council-section] p,[data-council-section] dl{margin:2px 0;font-size:.92em}" +
+    "[data-council-section] h4{margin:0 0 6px;font-size:12px;font-weight:700;letter-spacing:.01em;" +
+    "color:color-mix(in srgb,var(--acp-council-section-accent,CanvasText) 62%,CanvasText)}" +
+    "[data-council-kv]{display:grid;gap:5px;margin:0;min-width:0}" +
+    "[data-council-kv-row]{display:grid;grid-template-columns:minmax(6.5rem,auto) minmax(0,1fr);align-items:baseline;gap:4px 10px;min-width:0}" +
+    "[data-council-kv-label]{margin:0;font-size:11.5px;font-weight:500;line-height:1.4;color:color-mix(in srgb,CanvasText 58%,Canvas)}" +
+    "[data-council-kv-value]{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:0;min-width:0;font-size:12px;line-height:1.45;color:CanvasText;overflow-wrap:anywhere}" +
+    "[data-council-section] p,[data-council-section] dl{margin:2px 0;font-size:12px}" +
     "[data-council-live]{position:absolute;width:1px;height:1px;overflow:hidden;" +
     "clip:rect(0 0 0 0);white-space:nowrap}";
 
@@ -1687,162 +1854,540 @@ function acpCouncilActivityViewFactory() {
     return Object.prototype.hasOwnProperty.call(SECTION_ACCENTS, key) ? SECTION_ACCENTS[key] : "#94a3b8";
   }
 
-  function sectionBody(doc, key, view) {
-    var frag = doc.createDocumentFragment();
+  function rolePill(doc, role) {
+    var key = roleNameKey(role);
+    return node(doc, "span", {
+      "data-council-role-pill": "",
+      "data-acp-role-name": key
+    }, roleLabel(role));
+  }
+
+  function statusBadge(doc, text, tone, attrs) {
+    var merged = { "data-council-badge": "", "data-tone": tone || "neutral" };
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) { merged[k] = attrs[k]; });
+    }
+    return node(doc, "span", merged, text);
+  }
+
+  function kvRow(doc, label, valueNodes, rowKey) {
+    var row = node(doc, "div", { "data-council-kv-row": rowKey || "" });
+    var dt = node(doc, "dt", { "data-council-kv-label": "" });
+    if (typeof label === "string") dt.textContent = label;
+    else if (label) dt.appendChild(label);
+    var dd = node(doc, "dd", { "data-council-kv-value": "" });
+    for (var i = 0; i < valueNodes.length; i++) {
+      if (valueNodes[i]) dd.appendChild(valueNodes[i]);
+    }
+    row.appendChild(dt);
+    row.appendChild(dd);
+    return row;
+  }
+
+  function factGroup(doc, key, label, valueNodes) {
+    var wrap = node(doc, "span", { "data-council-fact": key });
+    wrap.appendChild(node(doc, "span", { "data-council-fact-label": "" }, label));
+    var values = node(doc, "span", { "data-council-fact-values": "" });
+    for (var i = 0; i < valueNodes.length; i++) {
+      if (valueNodes[i]) values.appendChild(valueNodes[i]);
+    }
+    wrap.appendChild(values);
+    return wrap;
+  }
+
+  var HUMAN_TOKENS = {
+    baseline: "Baseline",
+    overlay: "Overlay",
+    baseline_only: "Baseline only",
+    overlay_applied: "Overlay applied",
+    main_explicit: "Main (explicit)",
+    external: "External",
+    unassigned: "Unassigned",
+    observational: "Observational",
+    same_family_fallback: "Same-family fallback",
+    diverse: "Diverse families",
+    unknown_family: "Unknown family",
+    active_consumed: "Active",
+    reserved: "Reserved",
+    none: "None",
+    open: "Open",
+    verified: "Verified",
+    owner_accepted: "Owner accepted (not verified)",
+    unsupported: "Observation only",
+    enforced: "Enforced",
+    due: "Due",
+    pending: "Pending",
+    satisfied: "Satisfied",
+    waived: "Waived",
+    unavailable: "Unavailable",
+    not_applicable: "Not applicable"
+  };
+
+  function humanToken(value, fallback) {
+    var raw = safeText(value, fallback || "");
+    if (!raw) return fallback || "";
+    var key = raw.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(HUMAN_TOKENS, key)) return HUMAN_TOKENS[key];
+    return raw.replace(/_/g, " ").replace(/^\w/, function (c) { return c.toUpperCase(); });
+  }
+
+  function formatMoney(value) {
+    if (typeof value === "number" && Number.isFinite(value)) return "$" + value.toFixed(2);
+    return safeText(value, "—");
+  }
+
+  function appendSessionBadges(doc, target, sessions) {
+    if (!sessions || !Array.isArray(sessions.items)) return;
+    sessions.items.forEach(function (item) {
+      target.push(statusBadge(doc, item.label, item.tone, item.title ? { title: item.title } : null));
+    });
+  }
+
+  function appendProgressBadges(doc, target, progress, includeZeroes) {
+    var stages = [
+      ["active", "Active", "active"],
+      ["uncertain", "Uncertain", "uncertain"],
+      ["queuedDemand", "Queued", "waiting"],
+      ["reserved", "Reserved", "waiting"],
+      ["contacting", "Contacting", "waiting"],
+      ["reconciling", "Reconciling", "waiting"],
+      ["settled", "Settled", "neutral"]
+    ];
+    var reported = stages.filter(function (stage) { return reportedCount(progress[stage[0]]); });
+    if (!reported.length) return 0;
+    var nonZero = reported.filter(function (stage) { return progress[stage[0]] > 0; });
+    var chosen = includeZeroes ? reported : (nonZero.length > 0 ? nonZero : reported.slice(0, 3));
+    chosen.forEach(function (stage) {
+      var val = progress[stage[0]];
+      var isZero = val === 0;
+      target.push(statusBadge(doc, stage[1] + " " + val, isZero ? "neutral" : stage[2], isZero ? { "data-zero": "" } : null));
+    });
+    return chosen.length;
+  }
+
+  function buildSummaryElement(doc, tag, view, summary) {
+    var el = node(doc, tag, { "data-council-summary": "" });
+    var assignments = currentRoles(view);
+    if (summary.chip === "Assigned" && assignments.length > 0 && assignments.length <= 4 && summary.sentence.length <= 240) {
+      var mainRoles = [], externalRoles = [], other = [], selfReview = false;
+      for (var i = 0; i < assignments.length; i++) {
+        var entry = assignments[i] || {};
+        if (entry.selfReviewFlag === true) selfReview = true;
+        if (entry.ownerType === "main_explicit") mainRoles.push(entry.role || "Unassigned");
+        else if (entry.ownerType === "external") externalRoles.push(entry.role || "Unassigned");
+        else other.push(entry);
+      }
+      var hasPrior = false;
+      if (mainRoles.length > 0) {
+        el.appendChild(node(doc, "span", { "data-council-owner-label": "" }, "Main owns"));
+        mainRoles.forEach(function (r) { el.appendChild(rolePill(doc, r)); });
+        el.appendChild(node(doc, "span", { "data-council-note": "" }, "explicit"));
+        hasPrior = true;
+      }
+      if (externalRoles.length > 0) {
+        if (hasPrior) el.appendChild(node(doc, "span", { "data-council-sep": "" }, "·"));
+        externalRoles.forEach(function (r) { el.appendChild(rolePill(doc, r)); });
+        el.appendChild(statusBadge(doc, externalRoles.length === 1 ? "External" : "External seats", "assigned"));
+        hasPrior = true;
+      }
+      other.forEach(function (item) {
+        if (hasPrior) el.appendChild(node(doc, "span", { "data-council-sep": "" }, "·"));
+        el.appendChild(rolePill(doc, item.role));
+        el.appendChild(statusBadge(doc, humanToken(item.ownerType, "Unassigned"), "muted"));
+        hasPrior = true;
+      });
+      if (selfReview) {
+        el.appendChild(statusBadge(doc, "Self-review — not independent", "danger"));
+      }
+      return el;
+    }
+    if (summary.chip === "History") {
+      el.textContent = "Recorded session history.";
+      return el;
+    }
+    if (summary.chip === "Not reported") {
+      var hasRoles = Boolean(enabledRolesText(view.availability));
+      var hasDuties = dutiesKnown(view);
+      el.textContent = !hasRoles && !hasDuties
+        ? "Role availability and duties not reported."
+        : (!hasDuties ? "Required duties not reported." : "Role availability not reported.");
+      return el;
+    }
+    el.textContent = summary.sentence;
+    return el;
+  }
+
+  function buildFactsStrip(doc, view, summary) {
+    var strip = node(doc, "span", { "data-council-facts": "" });
+    var sessions = summary.sessions;
+    if (sessions) {
+      var sessionNodes = [];
+      appendSessionBadges(doc, sessionNodes, sessions);
+      if (sessionNodes.length) strip.appendChild(factGroup(doc, "sessions", "Sessions", sessionNodes));
+    }
+
+    var current = currentRoles(view);
+    if (current.length > 0) {
+      var extCount = 0, mainCount = 0;
+      current.forEach(function (entry) {
+        if (entry.ownerType === "external") extCount++;
+        else if (entry.ownerType === "main_explicit") mainCount++;
+      });
+      var assignNodes = [];
+      if (extCount > 0) assignNodes.push(statusBadge(doc, extCount + " external", "assigned"));
+      if (mainCount > 0) assignNodes.push(statusBadge(doc, mainCount + " main", "neutral"));
+      if (!assignNodes.length) assignNodes.push(statusBadge(doc, current.length + " recorded", "assigned"));
+      strip.appendChild(factGroup(doc, "assignments", "Assignments", assignNodes));
+    } else if (view.assignments && !dimensionKnown(view.assignments)) {
+      strip.appendChild(factGroup(doc, "assignments", "Assignments", [
+        statusBadge(doc, unreportedDimensionLabel(view.assignments), "muted", {
+          title: "Current assignments not reported — distinct from zero assignments"
+        })
+      ]));
+    }
+
+    var availability = view.availability || {};
+    var roleNodes = [];
+    if (dimensionKnown(view.availability)) {
+      var availRoles = Array.isArray(availability.roles) ? availability.roles : [];
+      if (availRoles.length > 0) {
+        availRoles.slice(0, 4).forEach(function (r) { roleNodes.push(rolePill(doc, r)); });
+        if (availRoles.length > 4) {
+          roleNodes.push(statusBadge(doc, "+" + (availRoles.length - 4), "neutral"));
+        }
+      } else if (reportedCount(availability.enabledCount)) {
+        roleNodes.push(statusBadge(doc, availability.enabledCount + " enabled", "neutral",
+          availability.enabledCount === 0 ? { "data-zero": "" } : null));
+      } else {
+        roleNodes.push(statusBadge(doc, "Not reported", "muted", {
+          title: "Role availability not reported — distinct from 0 enabled"
+        }));
+      }
+    } else {
+      roleNodes.push(statusBadge(doc, "Not reported", "muted", {
+        title: "Role availability not reported — distinct from 0 enabled"
+      }));
+    }
+    strip.appendChild(factGroup(doc, "roles", "Roles", roleNodes));
+
+    var dutyNodes = [];
+    if (dutiesKnown(view)) {
+      var obligations = view.duties.obligations;
+      if (obligations.length > 0) {
+        dutyNodes.push(statusBadge(doc, obligations.length + " active", "waiting"));
+      } else {
+        dutyNodes.push(statusBadge(doc, "None", "neutral", { "data-zero": "" }));
+      }
+    } else {
+      dutyNodes.push(statusBadge(doc, unreportedDimensionLabel(view.duties), "muted", {
+        title: "Required duties not reported — distinct from zero duties"
+      }));
+    }
+    strip.appendChild(factGroup(doc, "duties", "Duties", dutyNodes));
+
+    if (dimensionKnown(view.progress)) {
+      var progressNodes = [];
+      if (appendProgressBadges(doc, progressNodes, view.progress, false) > 0) {
+        strip.appendChild(factGroup(doc, "progress", "Progress", progressNodes));
+      }
+    }
+
+    var usage = view.operationalUsage || {};
+    if (dimensionKnown(view.operationalUsage)) {
+      var usageNodes = [];
+      if (reportedCount(usage.callsActual)) {
+        usageNodes.push(statusBadge(doc,
+          usage.callsActual + " " + plural(usage.callsActual, "call", "calls"),
+          usage.callsActual > 0 ? "info" : "neutral",
+          usage.callsActual === 0 ? { "data-zero": "" } : null));
+      }
+      if (reportedCount(usage.callsReserved) && usage.callsReserved > 0) {
+        usageNodes.push(statusBadge(doc, usage.callsReserved + " reserved", "waiting"));
+      }
+      if (reportedCount(usage.callsUncertain) && usage.callsUncertain > 0) {
+        usageNodes.push(statusBadge(doc, usage.callsUncertain + " uncertain", "uncertain"));
+      }
+      if (!reportedCount(usage.callsActual) && usageNodes.length > 0) {
+        usageNodes.push(statusBadge(doc, "Actual unavailable", "muted"));
+      }
+      if (usageNodes.length > 0) strip.appendChild(factGroup(doc, "usage", "Usage", usageNodes));
+      else strip.appendChild(factGroup(doc, "usage", "Usage", [
+        statusBadge(doc, "Unavailable", "muted", { title: "Call count not reported — not confirmed as zero" })
+      ]));
+    } else if (view.operationalUsage) {
+      strip.appendChild(factGroup(doc, "usage", "Usage", [
+        statusBadge(doc, unreportedDimensionLabel(view.operationalUsage), "muted", {
+          title: "Operational usage not reported — not confirmed as zero"
+        })
+      ]));
+    }
+
+    return strip;
+  }
+
+  function sectionBody(doc, key, view, summary) {
+    var list = node(doc, "dl", { "data-council-kv": "" });
     if (key === "availability") {
       var availability = view.availability || {};
       if (!dimensionKnown(view.availability)) {
-        frag.appendChild(node(doc, "p", null, "Availability: not reported (not a genuine zero-role result)"));
-        return frag;
+        list.appendChild(kvRow(doc, "Roles", [
+          statusBadge(doc, "Not reported", "muted"),
+          node(doc, "span", { "data-council-note": "" }, "Not confirmed as zero")
+        ], "roles"));
+        return list;
       }
       var roles = Array.isArray(availability.roles) ? availability.roles : [];
-      frag.appendChild(node(doc, "p", null, roles.length > 0
-        ? "Availability: " + joinRoles(roles) + " enabled"
-        : reportedCount(availability.enabledCount)
-          ? "Availability: " + availability.enabledCount + " enabled"
-          : "Availability: not reported (not a genuine zero-role result)"));
-      frag.appendChild(node(doc, "p", null, "Eligibility: " + safeText(availability.eligibilityState, "observational")));
-      return frag;
+      var roleVals = [];
+      if (roles.length > 0) {
+        roles.forEach(function (r) { roleVals.push(rolePill(doc, r)); });
+        var count = reportedCount(availability.enabledCount) ? availability.enabledCount : roles.length;
+        roleVals.push(node(doc, "span", { "data-council-note": "" }, count + " enabled"));
+      } else if (reportedCount(availability.enabledCount)) {
+        roleVals.push(statusBadge(doc, availability.enabledCount + " enabled", "neutral",
+          availability.enabledCount === 0 ? { "data-zero": "" } : null));
+      } else {
+        roleVals.push(statusBadge(doc, "Not reported", "muted"));
+        roleVals.push(node(doc, "span", { "data-council-note": "" }, "Not confirmed as zero"));
+      }
+      list.appendChild(kvRow(doc, "Roles", roleVals, "roles"));
+      list.appendChild(kvRow(doc, "Eligibility", [
+        statusBadge(doc, humanToken(availability.eligibilityState, "Observational"), "neutral")
+      ], "eligibility"));
+      return list;
     }
     if (key === "duties") {
       var duties = (view.duties && Array.isArray(view.duties.obligations)) ? view.duties.obligations : [];
       if (!dutiesKnown(view)) {
-        frag.appendChild(node(doc, "p", null, "Required duties: " +
-          unreportedDimensionLabel(view.duties) +
-          " (not a genuine zero-duty result)"));
-        return frag;
+        list.appendChild(kvRow(doc, "Status", [
+          statusBadge(doc, unreportedDimensionLabel(view.duties), "muted"),
+          node(doc, "span", { "data-council-note": "" }, "Not confirmed as zero")
+        ], "status"));
+        return list;
       }
-      frag.appendChild(node(doc, "p", null, "Required duties: " + (duties.length > 0 ? duties.length + " active" : "none")));
+      list.appendChild(kvRow(doc, "Status", [
+        duties.length > 0
+          ? statusBadge(doc, duties.length + " active", "waiting")
+          : statusBadge(doc, "None", "neutral", { "data-zero": "" })
+      ], "status"));
       duties.forEach(function (duty) {
-        frag.appendChild(node(doc, "p", null,
-          safeText(duty.ruleId, "rule") + " · " + safeText(duty.origin, "baseline") +
-          " · " + safeText(duty.status, "status") + " · " + safeText(duty.policyProvenance, "baseline_only")));
+        var dutyVals = [
+          statusBadge(doc, humanToken(duty.origin, "Baseline"), duty.origin === "overlay" ? "assigned" : "neutral"),
+          statusBadge(doc, humanToken(duty.status, "Due"), duty.status === "satisfied" ? "ok" : "waiting"),
+          node(doc, "span", { "data-council-note": "" }, humanToken(duty.policyProvenance, "Baseline only"))
+        ];
+        list.appendChild(kvRow(doc, safeText(duty.ruleId, "Rule"), dutyVals, "duty"));
       });
-      return frag;
+      return list;
     }
     if (key === "assignments") {
-      var roles = currentRoles(view);
+      var current = currentRoles(view);
+      var sessions = summary && summary.sessions ? summary.sessions : recordedSessionSummary(view);
       if (!dimensionKnown(view.assignments) || !Array.isArray(view.assignments.roles)) {
-        frag.appendChild(node(doc, "p", null, "Current assignments: " +
-          unreportedDimensionLabel(view.assignments) +
-          " (not a genuine zero-assignment result)"));
-        return frag;
+        list.appendChild(kvRow(doc, "Current", [
+          statusBadge(doc, unreportedDimensionLabel(view.assignments), "muted"),
+          node(doc, "span", { "data-council-note": "" }, "Not confirmed as zero")
+        ], "current"));
+      } else {
+        var currentSummary = [];
+        if (current.length > 0) {
+          var ext = current.filter(function (e) { return e && e.ownerType === "external"; }).length;
+          var main = current.filter(function (e) { return e && e.ownerType === "main_explicit"; }).length;
+          if (ext > 0) currentSummary.push(statusBadge(doc, ext + " external", "assigned"));
+          if (main > 0) currentSummary.push(statusBadge(doc, main + " main", "neutral"));
+          if (!currentSummary.length) currentSummary.push(statusBadge(doc, current.length + " recorded", "assigned"));
+        } else {
+          currentSummary.push(statusBadge(doc, "None", "neutral", { "data-zero": "" }));
+        }
+        list.appendChild(kvRow(doc, "Current", currentSummary, "current"));
+        current.forEach(function (entry) {
+          var rowVals = [
+            statusBadge(doc, humanToken(entry.ownerType, "Unassigned"),
+              entry.ownerType === "external" ? "assigned" : (entry.ownerType === "main_explicit" ? "neutral" : "muted"))
+          ];
+          if (entry.selfReviewFlag === true) {
+            rowVals.push(statusBadge(doc, "Self-review — not independent", "danger"));
+          }
+          if (entry.reason) {
+            rowVals.push(node(doc, "span", { "data-council-note": "" }, safeText(entry.reason, "")));
+          }
+          list.appendChild(kvRow(doc, rolePill(doc, entry.role), rowVals, "assignment"));
+        });
       }
-      frag.appendChild(node(doc, "p", null, "Current assignments: " + (roles.length > 0 ? roles.length + " recorded" : "none")));
-      roles.forEach(function (entry) {
-        frag.appendChild(node(doc, "p", null,
-          safeText(entry.role, "role") + " = " + safeText(entry.ownerType, "unassigned") +
-          (entry.selfReviewFlag === true ? " · self-review: not independent coverage" : "") +
-          (entry.reason ? " · " + safeText(entry.reason, "") : "")));
-      });
-      var sessions = recordedSessionSummary(view);
-      if (sessions) frag.appendChild(node(doc, "p", null, sessions.sentence));
-      return frag;
+      if (sessions) {
+        var sessionBadges = [];
+        appendSessionBadges(doc, sessionBadges, sessions);
+        list.appendChild(kvRow(doc, "Sessions", sessionBadges, "sessions"));
+      }
+      return list;
     }
     if (key === "progress") {
       var progress = dimensionKnown(view.progress) ? view.progress : {};
-      var stages = [["queuedDemand", "Queued"], ["reserved", "reserved"], ["contacting", "contacting"],
-        ["active", "active"], ["reconciling", "reconciling"], ["settled", "settled"], ["uncertain", "uncertain"]];
-      var reported = stages.filter(function (stage) { return reportedCount(progress[stage[0]]); })
-        .map(function (stage) { return stage[1] + " " + progress[stage[0]]; });
-      frag.appendChild(node(doc, "p", null,
-        reported.length > 0 ? reported.join(" · ") : "Execution progress: unavailable"));
-      return frag;
+      var progressBadges = [];
+      if (appendProgressBadges(doc, progressBadges, progress, true) > 0) {
+        list.appendChild(kvRow(doc, "Stages", progressBadges, "stages"));
+      } else {
+        list.appendChild(kvRow(doc, "Status", [statusBadge(doc, "Unavailable", "muted")], "status"));
+      }
+      return list;
     }
     if (key === "coverage") {
       var subjects = (view.coverage && Array.isArray(view.coverage.subjects)) ? view.coverage.subjects : [];
       subjects.forEach(function (subject) {
-        frag.appendChild(node(doc, "p", null,
-          safeText(subject.subject, "subject") + " · " + safeText(subject.state, "pending") +
-          (subject.candidateDigestPrefix ? " · candidate " + subject.candidateDigestPrefix : "")));
+        var vals = [
+          statusBadge(doc, humanToken(subject.state, "Pending"),
+            subject.state === "covered" || subject.state === "verified" ? "ok" : "waiting")
+        ];
+        if (subject.candidateDigestPrefix) {
+          vals.push(node(doc, "span", { "data-council-note": "" }, "Candidate " + subject.candidateDigestPrefix));
+        }
+        list.appendChild(kvRow(doc, safeText(subject.subject, "Subject"), vals, "subject"));
       });
-      return frag;
+      return list;
     }
     if (key === "diversity") {
       var diversity = view.diversity || {};
-      frag.appendChild(node(doc, "p", null, "Diversity: " + safeText(diversity.state, "unknown_family") +
-        (diversity.catalogBasis ? " · catalog " + safeText(diversity.catalogBasis, "") : "")));
-      if (diversity.correlatedBlindSpotNote) {
-        frag.appendChild(node(doc, "p", null, safeText(diversity.correlatedBlindSpotNote, "")));
+      var divTone = diversity.state === "same_family_fallback" ? "warning"
+        : (diversity.state === "diverse" ? "ok" : "muted");
+      list.appendChild(kvRow(doc, "Status", [
+        statusBadge(doc, humanToken(diversity.state, "Unknown family"), divTone)
+      ], "status"));
+      if (diversity.catalogBasis) {
+        list.appendChild(kvRow(doc, "Catalog", [
+          node(doc, "span", { "data-council-note": "" }, safeText(diversity.catalogBasis, ""))
+        ], "catalog"));
       }
-      return frag;
+      if (diversity.correlatedBlindSpotNote) {
+        list.appendChild(kvRow(doc, "Note", [
+          node(doc, "span", { "data-council-note": "" }, safeText(diversity.correlatedBlindSpotNote, ""))
+        ], "note"));
+      }
+      return list;
     }
     if (key === "critiqueAccounting") {
       var accounting = view.critiqueAccounting || {};
       if (accounting.presence === "unavailable") {
-        frag.appendChild(node(doc, "p", null, "Critique accounting: unavailable"));
-        return frag;
+        list.appendChild(kvRow(doc, "Status", [statusBadge(doc, "Unavailable", "muted")], "status"));
+        return list;
       }
-      frag.appendChild(node(doc, "p", null,
-        "Active round " + accounting.activeRoundOrdinal + " (" + safeText(accounting.activeRoundState, "none") +
-        " per C10.2) · " + accounting.roundConsumed + " of " + accounting.roundLimitEffective +
-        " effective" + (accounting.roundExhausted === true ? " — exhausted" : "") +
-        " · doctrine cap " + accounting.doctrineRoundMax));
-      frag.appendChild(node(doc, "p", null,
-        accounting.assessmentsArrived + " arrived, " + accounting.assessmentsPending + " pending" +
-        (accounting.assessmentsDelayedOrIncomplete > 0
-          ? " · " + accounting.assessmentsDelayedOrIncomplete + " delayed or incomplete (delivery uncertain, G04.a)"
-          : "")));
-      return frag;
+      var roundTone = accounting.roundExhausted === true ? "warning"
+        : (accounting.activeRoundState === "reserved" ? "waiting" : "active");
+      list.appendChild(kvRow(doc, "Round", [
+        statusBadge(doc, "Round " + accounting.activeRoundOrdinal + " of " + accounting.roundLimitEffective, roundTone),
+        statusBadge(doc, accounting.roundExhausted === true ? "Exhausted" : humanToken(accounting.activeRoundState, "None"), roundTone),
+        node(doc, "span", { "data-council-note": "" },
+          accounting.roundConsumed + " of " + accounting.roundLimitEffective + " used · cap " + accounting.doctrineRoundMax)
+      ], "round"));
+      var assessVals = [
+        statusBadge(doc, accounting.assessmentsArrived + " arrived",
+          accounting.assessmentsArrived > 0 ? "ok" : "neutral",
+          accounting.assessmentsArrived === 0 ? { "data-zero": "" } : null),
+        statusBadge(doc, accounting.assessmentsPending + " pending",
+          accounting.assessmentsPending > 0 ? "waiting" : "neutral",
+          accounting.assessmentsPending === 0 ? { "data-zero": "" } : null)
+      ];
+      if (accounting.assessmentsDelayedOrIncomplete > 0) {
+        assessVals.push(statusBadge(doc,
+          accounting.assessmentsDelayedOrIncomplete + " delayed — delivery uncertain", "uncertain"));
+      }
+      list.appendChild(kvRow(doc, "Assessments", assessVals, "assessments"));
+      return list;
     }
     if (key === "operationalUsage") {
       var usage = view.operationalUsage || {};
       var haveUsage = dimensionKnown(view.operationalUsage);
       var haveActualCalls = haveUsage && reportedCount(usage.callsActual);
-      var calls = [];
+      var callNodes = [];
       if (haveUsage) {
         if (haveActualCalls) {
-          calls.push(usage.callsActual + " " + plural(usage.callsActual, "call", "calls") + " actual");
+          callNodes.push(statusBadge(doc,
+            usage.callsActual + " " + plural(usage.callsActual, "call", "calls") + " actual",
+            usage.callsActual > 0 ? "info" : "neutral",
+            usage.callsActual === 0 ? { "data-zero": "" } : null));
         }
-        if (reportedCount(usage.callsReserved)) calls.push(usage.callsReserved + " reserved");
-        if (reportedCount(usage.callsUncertain)) calls.push(usage.callsUncertain + " uncertain");
-        if (calls.length > 0) frag.appendChild(node(doc, "p", null, "Usage: " + calls.join(", ")));
-        if (usage.spendActual != null || usage.spendBounded != null) {
-          frag.appendChild(node(doc, "p", null,
-            "Spend: " + (usage.spendActual != null ? usage.spendActual : "—") + " actual, " +
-            (usage.spendBounded != null ? usage.spendBounded : "—") + " bounded"));
+        if (reportedCount(usage.callsReserved)) {
+          callNodes.push(statusBadge(doc, usage.callsReserved + " reserved",
+            usage.callsReserved > 0 ? "waiting" : "neutral",
+            usage.callsReserved === 0 ? { "data-zero": "" } : null));
+        }
+        if (reportedCount(usage.callsUncertain)) {
+          callNodes.push(statusBadge(doc, usage.callsUncertain + " uncertain",
+            usage.callsUncertain > 0 ? "uncertain" : "neutral",
+            usage.callsUncertain === 0 ? { "data-zero": "" } : null));
         }
       }
       if (!haveActualCalls) {
-        frag.appendChild(node(doc, "p", null, "Call count unavailable"));
+        callNodes.push(statusBadge(doc, "Call count unavailable", "muted"));
       }
-      return frag;
+      list.appendChild(kvRow(doc, "Calls", callNodes, "calls"));
+      if (haveUsage && (usage.spendActual != null || usage.spendBounded != null)) {
+        var spendNodes = [];
+        spendNodes.push(statusBadge(doc, formatMoney(usage.spendActual) + " actual",
+          usage.spendActual != null ? "info" : "muted"));
+        spendNodes.push(statusBadge(doc, formatMoney(usage.spendBounded) + " bounded",
+          usage.spendBounded != null ? "neutral" : "muted"));
+        list.appendChild(kvRow(doc, "Spend", spendNodes, "spend"));
+      }
+      return list;
     }
     if (key === "holds") {
       var holds = (view.holds && Array.isArray(view.holds.list)) ? view.holds.list : [];
       holds.forEach(function (hold) {
-        frag.appendChild(node(doc, "p", null,
-          safeText(hold.summary, "Held") + " · " + safeText(hold.code, "code") +
-          " · mode " + safeText(hold.mode, "unsupported")));
-        if (hold.releasePath) frag.appendChild(node(doc, "p", null, "Release path: " + safeText(hold.releasePath, "")));
-        if (hold.unaffectedWork) frag.appendChild(node(doc, "p", null, "Unaffected: " + safeText(hold.unaffectedWork, "")));
+        var holdTone = hold.mode === "unsupported" ? "warning" : "danger";
+        list.appendChild(kvRow(doc, "Hold", [
+          statusBadge(doc, humanToken(hold.mode, "Observation only"), holdTone),
+          statusBadge(doc, safeText(hold.code, "held"), "neutral"),
+          node(doc, "span", null, safeText(hold.summary, "Held"))
+        ], "hold"));
+        if (hold.releasePath) {
+          list.appendChild(kvRow(doc, "Release path", [
+            node(doc, "span", { "data-council-note": "" }, safeText(hold.releasePath, ""))
+          ], "release-path"));
+        }
+        if (hold.unaffectedWork) {
+          list.appendChild(kvRow(doc, "Unaffected", [
+            node(doc, "span", { "data-council-note": "" }, safeText(hold.unaffectedWork, ""))
+          ], "unaffected"));
+        }
       });
-      return frag;
+      return list;
     }
     if (key === "completion") {
       var completion = view.completion || {};
-      frag.appendChild(node(doc, "p", null, "Completion: " + safeText(completion.state, "open") +
-        (completion.state === "owner_accepted" ? " (not verified)" : "")));
+      var compTone = completion.state === "verified" ? "ok"
+        : (completion.state === "owner_accepted" ? "warning" : "neutral");
+      list.appendChild(kvRow(doc, "Status", [
+        statusBadge(doc, humanToken(completion.state, "Open"), compTone)
+      ], "status"));
       var qualifiers = Array.isArray(completion.qualifiers) ? completion.qualifiers : [];
       qualifiers.forEach(function (qualifier) {
-        frag.appendChild(node(doc, "p", null, "Qualifier: " + safeText(qualifier, "")));
+        list.appendChild(kvRow(doc, "Qualifier", [
+          node(doc, "span", { "data-council-note": "" }, safeText(qualifier, ""))
+        ], "qualifier"));
       });
-      return frag;
+      return list;
     }
     if (key === "custody") {
       var custody = view.custody || {};
       if (custody.presence === "unavailable") {
-        frag.appendChild(node(doc, "p", null, "Custody: unavailable"));
-        return frag;
+        list.appendChild(kvRow(doc, "Status", [statusBadge(doc, "Unavailable", "muted")], "status"));
+        return list;
       }
-      frag.appendChild(node(doc, "p", null,
-        "Custody: " + safeText(custody.claimState, "none") +
-        (custody.dirtyCustodyHolder ? " held by " + safeText(custody.dirtyCustodyHolder, "") : "") +
-        (custody.attributionClass ? " · " + safeText(custody.attributionClass, "") : "")));
-      if (custody.releasePath) frag.appendChild(node(doc, "p", null, "Release path: " + safeText(custody.releasePath, "")));
-      return frag;
+      var custodyVals = [statusBadge(doc, humanToken(custody.claimState, "None"), "neutral")];
+      if (custody.dirtyCustodyHolder) {
+        custodyVals.push(node(doc, "span", { "data-council-note": "" }, "Held by " + safeText(custody.dirtyCustodyHolder, "")));
+      }
+      if (custody.attributionClass) {
+        custodyVals.push(statusBadge(doc, humanToken(custody.attributionClass, ""), "muted"));
+      }
+      list.appendChild(kvRow(doc, "Claim", custodyVals, "claim"));
+      if (custody.releasePath) {
+        list.appendChild(kvRow(doc, "Release path", [
+          node(doc, "span", { "data-council-note": "" }, safeText(custody.releasePath, ""))
+        ], "release-path"));
+      }
+      return list;
     }
-    return frag;
+    return list;
   }
 
   function sectionHasContent(key, view) {
@@ -1857,7 +2402,7 @@ function acpCouncilActivityViewFactory() {
     return false;
   }
 
-  function buildDrawer(doc, view, detailsId) {
+  function buildDrawer(doc, view, detailsId, summary) {
     var body = scrollRegion(doc, "div", "Council details");
     body.setAttribute("id", detailsId);
     for (var i = 0; i < SECTIONS.length; i++) {
@@ -1865,7 +2410,7 @@ function acpCouncilActivityViewFactory() {
       var section = node(doc, "section", { "data-council-section": SECTIONS[i].key, "aria-label": SECTIONS[i].title });
       section.style.setProperty("--acp-council-section-accent", sectionAccent(SECTIONS[i].key));
       section.appendChild(node(doc, "h4", null, SECTIONS[i].title));
-      section.appendChild(sectionBody(doc, SECTIONS[i].key, view));
+      section.appendChild(sectionBody(doc, SECTIONS[i].key, view, summary));
       body.appendChild(section);
     }
     return body;
@@ -1959,14 +2504,20 @@ function acpCouncilActivityViewFactory() {
       // twice, so this surface keeps the stored history only.
       container.appendChild(assignmentHistory(doc, records, state));
     }
+    var live = readLiveRows(state);
+    state.lastLiveRowsSig = liveRowsSignature(live);
+    var summary = summaryFor(view, live);
+    var hasOpenSessions = Boolean(summary.sessions && (summary.sessions.active > 0 || summary.sessions.waiting > 0));
     if (state.mode === "inline") {
-      // B01 quiet rule: the ordinary inline thread surface renders nothing.
-      if (view.quiet && view.quiet.inlineQuiet === true) return;
+      // B01 quiet rule: the ordinary inline thread surface renders nothing
+      // unless there are live open sessions to display.
+      if (view.quiet && view.quiet.inlineQuiet === true && !hasOpenSessions) return;
       // The enclosing ACP activity disclosure owns live status and costs.
-      // Keep safety holds visible even if a user disables new dispatch.
+      // Keep safety holds, live delivery uncertainty, and live open sessions visible.
       if (view.availability && view.availability.acpEnabled === false &&
           !(view.holds && view.holds.list && view.holds.list.length) &&
-          !(view.progress && view.progress.uncertain)) return;
+          !(view.progress && view.progress.uncertain) &&
+          !hasOpenSessions) return;
     }
     var style = node(doc, "style", null, BAND_STYLE);
     var band = node(doc, "div", {
@@ -1976,16 +2527,21 @@ function acpCouncilActivityViewFactory() {
       role: "group",
       "aria-label": "Council activity"
     });
-    var summary = summaryFor(view);
-    if (state.mode === "inline" && summary.chip === "Council details") return;
     band.appendChild(style);
     if (state.mode === "inline") {
-      // The inline seam stays the concise band: one line, no disclosure.
-      band.appendChild(node(doc, "span", { "data-council-chip": "" }, summary.glyph + " " + summary.chip));
-      band.appendChild(node(doc, "p", { "data-council-summary": "" }, summary.sentence));
-      for (var i = 0; i < summary.counters.length; i++) {
-        band.appendChild(node(doc, "span", { "data-council-counter": "" }, summary.counters[i]));
+      // Compact inline band: status chip, concise headline, and clearly
+      // separated labeled semantic facts without a disclosure.
+      var header = node(doc, "div", { "data-council-header": "" });
+      header.appendChild(node(doc, "span", {
+        "data-council-chip": "", "data-tone": summary.tone
+      }, summary.glyph + " " + summary.chip));
+      header.appendChild(buildSummaryElement(doc, "p", view, summary));
+      var inlineCounters = summary.counters.filter(function (c) { return c.indexOf("Usage:") !== 0; });
+      for (var i = 0; i < inlineCounters.length; i++) {
+        header.appendChild(node(doc, "span", { "data-council-counter": "" }, inlineCounters[i]));
       }
+      band.appendChild(header);
+      band.appendChild(buildFactsStrip(doc, view, summary));
       band.appendChild(node(doc, "div", {
         "data-council-live": "", "aria-live": "polite", "aria-atomic": "true"
       }, ""));
@@ -1993,22 +2549,27 @@ function acpCouncilActivityViewFactory() {
       return;
     }
     // The panel is one padded accordion summary, the same shape as the
-    // inline session cards. The chip that named a storage mode and the
-    // separate "Details" pill are gone; the summary carries the title, the
-    // sentence and the counters.
+    // inline session cards. The summary carries the accented status pill,
+    // headline, counters, and labeled semantic facts at a glance.
     var detailsId = "council-activity-details-" + (state.serial || 0);
     var details = node(doc, "details", { "data-council-details": "" });
     var disclosure = node(doc, "summary", { "aria-expanded": "false", "aria-controls": detailsId });
-    disclosure.appendChild(node(doc, "span", { "data-council-title": "" }, summary.chip));
-    disclosure.appendChild(node(doc, "span", { "data-council-summary": "" }, summary.sentence));
-    for (var j = 0; j < summary.counters.length; j++) {
-      disclosure.appendChild(node(doc, "span", { "data-council-counter": "" }, summary.counters[j]));
+    var summaryHead = node(doc, "span", { "data-council-summary-head": "" });
+    summaryHead.appendChild(node(doc, "span", {
+      "data-council-title": "", "data-tone": summary.tone
+    }, summary.glyph + " " + summary.chip));
+    summaryHead.appendChild(buildSummaryElement(doc, "span", view, summary));
+    var panelCounters = summary.counters.filter(function (c) { return c.indexOf("Usage:") !== 0; });
+    for (var j = 0; j < panelCounters.length; j++) {
+      summaryHead.appendChild(node(doc, "span", { "data-council-counter": "" }, panelCounters[j]));
     }
+    disclosure.appendChild(summaryHead);
+    disclosure.appendChild(buildFactsStrip(doc, view, summary));
     details.addEventListener("toggle", function () {
       disclosure.setAttribute("aria-expanded", details.open ? "true" : "false");
     });
     details.appendChild(disclosure);
-    var drawer = buildDrawer(doc, view, detailsId);
+    var drawer = buildDrawer(doc, view, detailsId, summary);
     details.appendChild(drawer);
     restoreDisclosure(state, details, drawer, "details");
     band.appendChild(details);
@@ -2236,6 +2797,7 @@ function acpCouncilActivityViewFactory() {
       highestSnapshotRevision: 0,
       lastChip: null,
       lastSentence: null,
+      lastLiveRowsSig: null,
       // The open group cards, by group key.
       historyGroupOpen: Object.create(null),
       unmounted: false,
@@ -2268,6 +2830,13 @@ function acpCouncilActivityViewFactory() {
     refresh(state);
     return {
       refresh: function () { if (state.unmounted !== true) refresh(state); },
+      syncLiveRows: function () {
+        if (state.unmounted === true || !state.view) return;
+        var sig = liveRowsSignature(readLiveRows(state));
+        if (sig === state.lastLiveRowsSig) return;
+        state.lastLiveRowsSig = sig;
+        render(state);
+      },
       release: function () {
         if (state.unmounted) return;
         state.unmounted = true;

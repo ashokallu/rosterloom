@@ -10528,6 +10528,9 @@ function acpTaskInlineFactory() {
       return { item: item, bucket: authoritativeStatusBucket(item, state) };
     });
     updateMiniRoleGroups(state);
+    if (state.councilBand && typeof state.councilBand.syncLiveRows === "function") {
+      state.councilBand.syncLiveRows();
+    }
     state.visibleActivityCards = visibleCards;
     state.visibleActivityGroups = visibleGroups;
     state.groupByChanged = false;

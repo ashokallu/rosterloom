@@ -32639,8 +32639,9 @@ export function createAcpChildTaskHost(options = {}) {
     if (params?.grantOnly === true) {
       const key = activeTurnByThread.get(parentTaskId);
       const grant = key == null ? null : turnGrants.get(key);
-      const active = grant != null && !grant.revoked && !grant.superseded &&
-        grant.agentKinds.size > 0 && currentCouncilPolicy(grant);
+      const grantCurrent = grant != null && !grant.revoked && !grant.superseded &&
+        currentCouncilPolicy(grant);
+      const active = grantCurrent && grant.agentKinds.size > 0;
       const turnId = key == null ? null : key.slice(parentTaskId.length + 1);
       const approvalReason = active ? planApprovalReason({ sourceThreadId: parentTaskId, sourceTurnId: turnId }) : null;
       const approvalHolds = new Set(["explicit-refusal", "input-conflict", "input-pending", "input-answer-unverified",
@@ -32680,6 +32681,8 @@ export function createAcpChildTaskHost(options = {}) {
       const lastSelection = [...turnGrants.entries()].reverse().find(([candidateKey, candidate]) =>
         candidateKey.startsWith(parentTaskId + '\u0000') && candidate.agentConfigs?.size > 0);
       const currentGrantView = active ? displayGrant(grant, key) : null;
+      const currentCouncilGrantView = !active && grantCurrent && grant.councilPreferences != null
+        ? displayGrant(grant, key) : null;
       const lastAgentGrant = currentGrantView ?? (lastSelection ? displayGrant(lastSelection[1], lastSelection[0]) : null);
       const retainedForks = promptForksForSource({ conversationId: parentTaskId, sourceThreadId: parentTaskId,
         sourceTurnId: turnId, sourceHostId: "local" });
@@ -32714,6 +32717,8 @@ export function createAcpChildTaskHost(options = {}) {
           accessMode: live.trustedFullHost ? "trusted-full-host" : "ordinary",
         })),
         ...(active ? { roles: currentGrantView.roles, scope: currentGrantView.scope ?? null } : {}),
+        ...(currentCouncilGrantView !== null
+          ? { councilGrantState: 'active', currentCouncilRoles: currentCouncilGrantView.roles } : {}),
         autoApproval: active ? { selectedForTurn: grantAutoApprovalCurrent(grant, parentTaskId),
           hold: approvalHolds.has(approvalReason) ? approvalReason : null } : null,
         // This is the owner selection, not a claim that a particular child
@@ -32946,6 +32951,7 @@ export function createAcpChildTaskHost(options = {}) {
         activityObservedAt: recoveryPending || unobservedLive ? null : new Date().toISOString(),
         ...(openCodeRetry && !recoveryPending && !reconciliationRequired.has(childId) ? { openCodeRetry } : {}),
         ...(recoveryPending ? { recoveryPending: true } : {}),
+        ...(reconciliationRequired.has(childId) ? { inProcessReconciliation: true } : {}),
         ...(child.cleanupReconciliation ? { cleanupReconciliation: child.cleanupReconciliation } : {}),
         ...(typeof store.recordSessionCleanup === "function" &&
             isHistoricalCleanupStatus(child.status) && historicalCleanupIdle(childId)

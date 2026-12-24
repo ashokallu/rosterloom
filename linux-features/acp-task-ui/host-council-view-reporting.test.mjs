@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -7,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createChildTaskStore } from "./child-task-store.mjs";
 import { createAcpChildTaskHost } from "./host-child-task-service.mjs";
+import { loadProjectCouncilDefaults } from "./host-council-defaults.mjs";
 import {
   buildStoredCouncilFacts,
   createStoredCouncilActivityView,
@@ -336,4 +338,211 @@ test("The service drops a duty report when its turn changes during the read", as
   const result = await pending;
   assert.equal(result.dutyEvaluation, null);
   assert.equal(result.operationalUsage.callsActual, 1);
+});
+
+test("Preview 26 host reporting: open idle/active sessions stay live and old reconciliation failures stay historical while true unknowns stay unconfirmed", async () => {
+  const activeTurnId = `${privateText}-turn-current`;
+  const openIdle = Array.from({ length: 10 }, (_, index) =>
+    child(index, { role: index % 2 === 0 ? "critic" : "architect", activityState: "idle" }));
+  const historicalClosed = [
+    child(10, { status: "succeeded", activityState: "closed" }),
+    child(11, { status: "failed", activityState: "closed" }),
+    child(12, { status: "cancelled", activityState: "closed" }),
+  ];
+  const oldReconciliationFailures = [
+    child(13, {
+      status: "reconciliation-required",
+      activityState: "unavailable",
+      progress: {
+        kind: "status",
+        title: "Session unavailable: the app restarted without resuming this ACP connection",
+        status: "failed",
+      },
+    }),
+    child(14, {
+      status: "reconciliation-required",
+      activityState: "unavailable",
+      cleanupReconciliation: { transport: "confirmed", disposition: "abandoned" },
+    }),
+    child(15, {
+      status: "reconciliation-required",
+      activityState: "unavailable",
+      canReconcileSession: true,
+      originTurnId: `${privateText}-turn-old`,
+      progress: { kind: "status", title: "Session unavailable: the ACP adapter failed; delivery or cleanup needs review", status: "failed" },
+    }),
+  ];
+
+  const idleView = await project(buildStoredCouncilFacts({
+    children: [...openIdle, ...historicalClosed, ...oldReconciliationFailures],
+    now,
+    conversationId,
+  }));
+  const idleRecorded = idleView.assignments.roles.filter(row => row.recorded);
+  assert.equal(idleView.assignments.roles.filter(row => !row.recorded).length, 0);
+  assert.equal(idleRecorded.filter(row => row.displayState === "waiting-follow-up" && row.live).length, 10);
+  assert.equal(idleRecorded.filter(row => row.status === "succeeded" && row.reason === "succeeded").length, 1);
+  assert.equal(idleRecorded.filter(row => row.status === "reconciliation-required" && row.displayState === "failed" && row.reason === "failed").length, 3);
+  assert.equal(idleView.progress.active, 0);
+  assert.equal(idleView.progress.settled, 6);
+  assert.equal(idleView.progress.reconciling, 0);
+  assert.equal(idleView.progress.uncertain, 0);
+  assert.equal(idleView.holds.list.length, 0);
+  assert.equal(idleView.custody.presence, "unavailable");
+
+  // Transition 1 of the 10 sessions to active with live turn grant + available duties.
+  const activeChildren = [...openIdle, ...historicalClosed, ...oldReconciliationFailures];
+  activeChildren[0] = child(0, { role: "critic", activityState: "working" });
+  const dutyEvaluation = evaluateHostBoundary({ boundary: "B02", trusted: {} });
+  const activeView = await project(buildStoredCouncilFacts({
+    children: activeChildren,
+    councilWorkflow: { enabledRoles: ["critic", "architect"], mainExecutionRoles: [], turnId: activeTurnId },
+    councilReporting: { dutyEvaluation, operationalUsage: { callsActual: 45, callsReserved: 0, callsUncertain: 0 } },
+    acpEnabled: true,
+    now,
+    conversationId,
+  }));
+  assert.deepEqual(activeView.availability.roles, ["critic", "architect"]);
+  assert.equal(activeView.duties.presence, "none");
+  assert.ok(activeView.duties.obligations.length > 0);
+  assert.deepEqual(
+    activeView.assignments.roles.filter(row => !row.recorded).map(row => [row.role, row.ownerType]),
+    [["critic", "external"]],
+  );
+  assert.equal(activeView.progress.active, 1);
+  assert.equal(activeView.progress.settled, 6);
+  assert.equal(activeView.operationalUsage.callsActual, 45);
+  assert.equal(JSON.stringify(activeView).includes(activeTurnId), false);
+
+  // True unknowns and current-run/current-turn uncertainty must remain unconfirmed.
+  const unknownsView = await project(buildStoredCouncilFacts({
+    children: [
+      child(20, { status: "reconciliation-required", activityState: "unavailable", inProcessReconciliation: true,
+        progress: { kind: "status", title: "Session unavailable: the ACP adapter failed; delivery or cleanup needs review", status: "failed" } }),
+      child(21, { status: "reconciliation-required", activityState: "unavailable", originTurnId: activeTurnId,
+        canReconcileSession: true, progress: { kind: "status", title: "Session needs reconciliation", status: "failed" } }),
+      child(22, { status: "reconciliation-required", activityState: "unavailable" }),
+      child(23, { status: "running", activityState: "unknown", progress: null }),
+      child(24, { status: "reconciliation-required", activityState: "unavailable",
+        cleanupReconciliation: { transport: "unconfirmed", disposition: null } }),
+    ],
+    councilWorkflow: { enabledRoles: ["critic"], mainExecutionRoles: [], turnId: activeTurnId },
+    now,
+    conversationId,
+  }));
+  assert.equal(unknownsView.progress.active, 0);
+  assert.equal(unknownsView.progress.reconciling, 4);
+  assert.equal(unknownsView.progress.settled, 0);
+  assert.equal(unknownsView.assignments.roles.every(row => row.displayState === undefined && row.reason === "recorded"), true);
+  assert.equal(unknownsView.custody.claimState, "unconfirmed");
+  assert.equal(unknownsView.custody.dirtyCustodyHolder, "reconciliation pending");
+  assert.equal(JSON.stringify(unknownsView).includes(activeTurnId), false);
+});
+
+test("Main-only live turn grant reports current roles without external dispatch state and clears when superseded", async t => {
+  const root = await mkdtemp(join(tmpdir(), "council-main-only-grant-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", root]);
+  await mkdir(join(root, ".codex-council"));
+  const allRoles = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+  const seat = { agent: "muse", model: "model", "reasoning-effort": "high" };
+  await writeFile(join(root, ".codex-council/config.jsonc"), JSON.stringify({
+    version: 2,
+    roles: Object.fromEntries(allRoles.map(role => [role, { quorum: 1, width: 1, seats: [seat] }])),
+  }));
+  const council = await loadProjectCouncilDefaults({ projectRoot: root });
+  const host = createAcpChildTaskHost({ rootDir: join(root, "children"), storeFactory: createChildTaskStore });
+  t.after(() => host.shutdown());
+  const readView = createBridge({ host });
+
+  const preferences = {
+    version: 1,
+    revision: council.turnPolicy.revision,
+    rankWorkhorses: false,
+    mainRoles: ["workhorse"],
+    parallelAgents: Object.fromEntries(allRoles.map(role => [role, role === "workhorse" ? 1 : 0])),
+    selectedMembers: Object.fromEntries(allRoles.map(role => [role, [{ kind: "muse", modelId: seat.model, effortId: "high" }]])),
+  };
+  const mainSelection = {
+    conversationId,
+    projectRoot: root,
+    agentKinds: [],
+    agentConfigs: [],
+    councilPreferences: preferences,
+  };
+  const prepared = await host.prepareGrant(mainSelection);
+  assert.equal(prepared.ok, true, prepared.error);
+  const committed = await host.grantCommit({
+    ...mainSelection, threadId: conversationId, turnId: "main-only-turn-1", intentId: prepared.json.intentId,
+  });
+  assert.equal(committed.ok, true, committed.error);
+
+  const rawGrant = await host.list({ conversationId, grantOnly: true }, { deferRecovery: true, reconcileFirstLoad: false });
+  assert.equal(rawGrant.ok, true);
+  assert.equal(rawGrant.json.state, "none");
+  assert.equal(rawGrant.json.councilGrantState, "active");
+  assert.deepEqual(rawGrant.json.currentCouncilRoles.activeRoles, ["workhorse"]);
+
+  const view = await readView();
+  assert.equal(view.ok, true);
+  assert.equal(view.json.availability.presence, "none");
+  assert.deepEqual(view.json.availability.roles, ["workhorse"]);
+  assert.equal(view.json.assignments.roles.some(row => !row.recorded && row.ownerType === "main_explicit" && row.role === "workhorse"), true);
+
+  // Superseding with a turn that carries no council preferences drops the prior grant (no stale cross-turn authority).
+  const plainSelection = { conversationId, agentKinds: [], agentConfigs: [] };
+  const prepared2 = await host.prepareGrant(plainSelection);
+  assert.equal(prepared2.ok, true);
+  const committed2 = await host.grantCommit({
+    ...plainSelection, threadId: conversationId, turnId: "plain-turn-2", intentId: prepared2.json.intentId,
+  });
+  assert.equal(committed2.ok, true);
+
+  const cleared = await readView();
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.json.availability.presence, "unavailable");
+  assert.equal(cleared.json.assignments.roles.some(row => row.ownerType === "main_explicit"), false);
+});
+
+test("Host bridge advances council authzGeneration on per-chat ACP toggle and respects per-chat acpEnabled", async () => {
+  const runtime = `export const createStoredAcpActivityReader = () => ({ list: () => ({ ok: true, json: { children: [], storedOnly: true } }) });`;
+  const fixtureRequire = name => {
+    if (name === "electron") return { app: { on() {}, quit() {} } };
+    if (name === "node:fs") return { existsSync: path => basename(path) === RUNTIME_MODULE };
+    if (name === "node:url") return { pathToFileURL: path => basename(path) === RUNTIME_MODULE
+      ? new URL(`data:text/javascript,${encodeURIComponent(runtime)}`) : pathToFileURL(path) };
+    return require(name);
+  };
+  const globals = { __codexLinuxAcpWorkspaceTrustStoreV1: {} };
+  const host = {
+    list(params) {
+      if (params.grantOnly === true) {
+        return { ok: true, json: { threadId: conversationId, state: "active", turnId: "toggle-turn",
+          roles: { activeRoles: ["critic", "architect"], mainRoles: [] } } };
+      }
+      return { ok: true, json: { children: [] } };
+    },
+  };
+  const source = hostLoaderSource()
+    .replace("activeHostRouter=null", "activeHostRouter=fixtureRouter")
+    .replace("acpStartupEnabled=false", "acpStartupEnabled=true")
+    .replace("acpDefaultEnabled=false", "acpDefaultEnabled=true");
+  const install = new Function("require", "process", "globalThis", "fixtureRouter", source);
+  install(fixtureRequire, { env: { [FEATURE_DIR_ENV]: featureDir } }, globals, { host });
+  const route = globals[ROUTE_GLOBAL];
+
+  const first = await route("readCouncilActivityView", { conversationId }, localSender, { id: 1 });
+  assert.equal(first.ok, true);
+  assert.equal(first.json.availability.acpEnabled, true);
+  assert.deepEqual(first.json.availability.roles, ["critic", "architect"]);
+
+  const toggled = await route("setAcpStartupEnabled", { conversationId, enabled: false }, localSender, { id: 1 });
+  assert.equal(toggled.ok, true);
+  await new Promise(resolve => setImmediate(resolve));
+
+  const afterOff = await route("readCouncilActivityView", { conversationId }, localSender, { id: 1 });
+  assert.equal(afterOff.ok, true);
+  assert.equal(afterOff.json.availability.acpEnabled, false);
+  assert.equal(afterOff.json.availability.presence, "unavailable");
+  assert.ok(afterOff.json.binding.authzGeneration > first.json.binding.authzGeneration);
 });

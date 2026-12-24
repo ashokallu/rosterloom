@@ -258,8 +258,10 @@ test("B02 opened panel shows availability separated from duties, assignments and
   await new Promise((resolve) => setImmediate(resolve));
   const text = container.walk().map((node) => node.textContent).join("\n");
   assert.match(text, /Baseline only · 3 roles enabled, none needed for this request\./);
-  assert.match(text, /Required duties: none/);
-  assert.match(text, /Current assignments: none/);
+  const sections = Object.fromEntries(container.querySelectorAll("[data-council-section]")
+    .map((node) => [node.getAttribute("data-council-section"), node.textContent]));
+  assert.match(sections.duties, /None/);
+  assert.match(sections.assignments, /None/);
   handle.release();
 });
 
@@ -721,7 +723,7 @@ test("stored assignments stay collapsed in the Workbench surface and never inlin
       quiet: { inlineQuiet: false }, progress: { settled: 55 },
     });
     const summary = factory.summaryFor(view);
-    assert.equal(summary.chip, "Uncertain");
+    assert.equal(summary.chip, "History");
     assert.equal(summary.counters.length, 0);
 
     // The inline seam never carries the Assignment history.
@@ -2211,7 +2213,7 @@ test("an unreported availability or duty fact never reads as Direct, none needed
   ];
   for (const view of cases) {
     const summary = factory.summaryFor(view);
-    assert.equal(summary.chip, "Uncertain");
+    assert.equal(summary.chip, "Not reported");
     assert.doesNotMatch(summary.sentence, /none needed|Baseline only/);
     assert.match(summary.sentence, /not reported/);
   }
@@ -2263,10 +2265,14 @@ test("the opened panel marks unreported availability, duties and assignments ins
   }, doc });
   await new Promise((resolve) => setImmediate(resolve));
   const text = container.walk().map((node) => node.textContent).join("\n");
-  assert.match(text, /Availability: not reported/);
-  assert.match(text, /Required duties: unavailable \(not a genuine zero-duty result\)/);
-  assert.match(text, /Current assignments: unavailable \(not a genuine zero-assignment result\)/);
-  assert.doesNotMatch(text, /0 enabled|Required duties: none|Current assignments: none|Eligibility:/);
+  const sections = Object.fromEntries(container.querySelectorAll("[data-council-section]")
+    .map((node) => [node.getAttribute("data-council-section"), node.textContent]));
+  assert.match(sections.availability, /Not reported/);
+  assert.match(sections.duties, /Unavailable/);
+  assert.match(sections.duties, /Not confirmed as zero/);
+  assert.match(sections.assignments, /Unavailable/);
+  assert.match(sections.assignments, /Not confirmed as zero/);
+  assert.doesNotMatch(text, /0 enabled|Eligibility|not a genuine zero-duty result/);
   handle.release();
 });
 
