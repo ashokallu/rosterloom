@@ -1786,7 +1786,6 @@ function acpCouncilActivityViewFactory() {
     "container-type:inline-size;container-name:council-band;" +
     "border:1px solid color-mix(in srgb,CanvasText 16%,transparent);border-radius:10px;" +
     "padding:9px 12px;background:" + ACTIVITY_SURFACE + ";color:CanvasText}" +
-    "[data-council-header]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0}" +
     "[data-council-chip],[data-council-overview]>summary [data-council-title],[data-council-details]>summary [data-council-title]{display:inline-flex;align-items:center;gap:5px;" +
     "font-size:12px;font-weight:600;line-height:1.45;white-space:nowrap;" +
     "border:1px solid color-mix(in srgb,CanvasText 26%,transparent);border-radius:999px;padding:1px 9px;margin:0}" +
@@ -2719,7 +2718,7 @@ function acpCouncilActivityViewFactory() {
   // it back on its equivalent. A sort key is matched by column and scope, a
   // session button by the opaque key it opens; neither goes into the page.
   var historyOpenKeys = new WeakMap();
-  function focusedHistoryControl(container, doc) {
+  function focusedHistoryControl(container, doc, previous, state, revoked) {
     var focused = doc.activeElement;
     if (!focused || typeof focused.getAttribute !== "function" ||
         typeof container.contains !== "function" || !container.contains(focused)) return null;
@@ -2728,9 +2727,25 @@ function acpCouncilActivityViewFactory() {
     var sortKey = focused.getAttribute("data-council-history-sort");
     if (sortKey) return { sort: sortKey, scope: focused.getAttribute("data-council-history-sort-scope") || "" };
     var openKey = historyOpenKeys.get(focused);
-    return openKey ? { open: openKey } : null;
+    if (openKey) return { open: openKey };
+    if (revoked || !state || state.error === true || !state.view) return null;
+    var summaryAttr = null;
+    var owner = null;
+    if (focused.getAttribute("data-council-overview-summary") !== null) {
+      summaryAttr = "data-council-overview-summary";
+      owner = previous && previous.overview;
+    } else if (focused.getAttribute("data-council-details-summary") !== null) {
+      summaryAttr = "data-council-details-summary";
+      owner = previous && previous.details;
+    } else if (focused.getAttribute("data-council-recap-summary") !== null) {
+      summaryAttr = "data-council-recap-summary";
+      owner = previous && previous.details;
+    }
+    if (!summaryAttr || !owner || owner.generation !== state.authzGeneration ||
+        owner.task !== state.expectedTaskId) return null;
+    return { summary: summaryAttr };
   }
-  function restoreHistoryFocus(container, target) {
+  function restoreHistoryFocus(container, target, next) {
     if (!target) return;
     var found = null;
     if (target.control) {
@@ -2742,6 +2757,14 @@ function acpCouncilActivityViewFactory() {
         return entry.getAttribute("data-council-history-sort") === target.sort &&
           (entry.getAttribute("data-council-history-sort-scope") || "") === target.scope;
       })[0];
+    } else if (target.summary) {
+      // A nested Details summary inside a collapsed Overview is hidden and must not receive focus.
+      if (target.summary === "data-council-details-summary" &&
+          next && next.overview && next.overview.element && !next.overview.element.open) {
+        return;
+      }
+      found = container.querySelectorAll("[" + target.summary + "]")[0];
+      if (found && (found.hidden || (typeof found.closest === "function" && found.closest("[hidden]")))) return;
     } else {
       found = Array.prototype.filter.call(container.querySelectorAll("[data-council-history-open]"), function (entry) {
         return historyOpenKeys.get(entry) === target.open;
@@ -2775,9 +2798,9 @@ function acpCouncilActivityViewFactory() {
     for (var card = 0; card < cards.length; card++) {
       noteGroupOpen(state, cards[card].getAttribute("data-council-history-group-card"), cards[card].open === true);
     }
-    var focusTarget = focusedHistoryControl(container, doc);
+    var focusTarget = focusedHistoryControl(container, doc, previous, state, revoked);
     container.replaceChildren(...fragment.children);
-    restoreHistoryFocus(container, focusTarget);
+    restoreHistoryFocus(container, focusTarget, next);
     state.disclosures = next;
     Object.keys(next).forEach(function (name) {
       if (next[name].element.open && positions[name]) next[name].region.scrollTop = positions[name];

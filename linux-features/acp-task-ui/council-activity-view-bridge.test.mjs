@@ -2656,4 +2656,192 @@ test("Council overview box matches Sessions by role in both Preview and Workbenc
   assert.match(inlineSource, /\[data-council-activity-view\]:not\(:has\(>\[data-council-overview\],>\[data-council-details\]\)\)/);
   assert.match(inlineSource, /:is\(\[data-council-overview\],\[data-council-details\]\)\[open\]>summary\{border-bottom:var\(--acp-card-border\)\}/);
   assert.match(inlineSource, /\[data-council-overview\]>summary \[data-council-title\]\{font-size:12px;font-weight:600;line-height:1\.45\}/);
+  assert.match(inlineSource, /:is\([^)]*\[data-council-overview\][^)]*\)>summary::-webkit-details-marker\{display:none\}/);
+  assert.doesNotMatch(councilCss, /\[data-council-header\]/);
+});
+
+test("Council overview, nested Details, and recap summaries keep keyboard focus across same-scope repaints only", async (t) => {
+  const doc = makeDoc();
+  const focused = [];
+  const proto = Object.getPrototypeOf(doc.createElement("div"));
+  proto.focus = function () { focused.push(this); doc.activeElement = this; };
+  proto.contains = function (other) { return other === this || this.walk().includes(other); };
+  t.after(() => { delete proto.focus; delete proto.contains; });
+  const factory = acpCouncilActivityViewFactory();
+  const makeView = (taskId, gen, rev, overrides = {}) => ({
+    schemaVersion: 1,
+    binding: { taskId, snapshotRevision: rev, authzGeneration: gen },
+    generatedAt: "2026-12-25T20:00:00Z",
+    availability: { presence: "none", enabledCount: 3, roles: ["Workhorse", "Architect", "Critic"], acpEnabled: true, eligibilityState: "observational" },
+    duties: { presence: "none", obligations: [] },
+    assignments: {
+      presence: "none",
+      roles: [
+        { role: "Workhorse", ownerType: "main_explicit", selfReviewFlag: false, reason: "explicitly assigned" },
+        { role: "Critic", ownerType: "external", selfReviewFlag: false, reason: "external seat" },
+      ],
+    },
+    progress: { presence: "none", active: 0, uncertain: 0, queuedDemand: 0, settled: 1 },
+    operationalUsage: { presence: "none", callsActual: 4, callsReserved: 0, callsUncertain: 0 },
+    completion: { state: "open", qualifiers: [] },
+    holds: { presence: "none", list: [] },
+    quiet: { inlineQuiet: false, reason: null },
+    ...overrides,
+  });
+
+  // Preview (inline): Overview summary retains focus across refresh and syncLiveRows, including while collapsed.
+  let inlineView = makeView("task-focus", 1, 1);
+  let live = [];
+  const inlineRoot = doc.createElement("div");
+  const inlineHandle = factory.mountInlineBand(inlineRoot, {
+    conversationId: "task-focus",
+    doc,
+    liveRows: () => live,
+    host: {
+      readCouncilActivityView: async () => inlineView,
+      onCouncilActivityAuthzInvalidation: () => () => {},
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const inlineSummary = () => inlineRoot.querySelector("[data-council-overview-summary]");
+  const firstInlineSummary = inlineSummary();
+  doc.activeElement = firstInlineSummary;
+  live = [{ role: "critic", model: "claude-sonnet", status: "waiting", live: true }];
+  inlineHandle.syncLiveRows();
+  assert.notEqual(inlineSummary(), firstInlineSummary, "syncLiveRows repainted the inline overview");
+  assert.equal(focused.at(-1), inlineSummary(), "inline overview summary kept focus across syncLiveRows");
+
+  focused.length = 0;
+  inlineRoot.querySelector("[data-council-overview]").open = false;
+  doc.activeElement = inlineSummary();
+  inlineView = makeView("task-focus", 1, 2, {
+    operationalUsage: { presence: "none", callsActual: 5, callsReserved: 0, callsUncertain: 0 },
+  });
+  inlineHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(focused.at(-1), inlineSummary(), "collapsed inline overview summary kept focus across accepted refresh");
+
+  // External focus outside the band is never stolen.
+  focused.length = 0;
+  const outside = doc.createElement("button");
+  doc.activeElement = outside;
+  inlineView = makeView("task-focus", 1, 3, {
+    operationalUsage: { presence: "none", callsActual: 6, callsReserved: 0, callsUncertain: 0 },
+  });
+  inlineHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(focused.length, 0, "focus outside the band is untouched");
+  inlineHandle.release();
+
+  // Workbench (panel): Overview and nested Details summaries keep focus within same task & grant only.
+  let panelView = makeView("task-focus", 1, 1);
+  let invalidate = null;
+  const panelRoot = doc.createElement("div");
+  const panelHandle = factory.mountPanelAvailability(panelRoot, {
+    conversationId: "task-focus",
+    doc,
+    host: {
+      readCouncilActivityView: async () => panelView,
+      onCouncilActivityAuthzInvalidation: (cb) => { invalidate = cb; return () => {}; },
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const panelOverview = () => panelRoot.querySelector("[data-council-overview]");
+  const panelOverviewSummary = () => panelRoot.querySelector("[data-council-overview-summary]");
+  const panelDetailsSummary = () => panelRoot.querySelector("[data-council-details-summary]");
+
+  // Same-grant accepted refresh preserves Overview summary focus.
+  focused.length = 0;
+  const prevOverviewSummary = panelOverviewSummary();
+  doc.activeElement = prevOverviewSummary;
+  panelView = makeView("task-focus", 1, 2, {
+    operationalUsage: { presence: "none", callsActual: 7, callsReserved: 0, callsUncertain: 0 },
+  });
+  panelHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.notEqual(panelOverviewSummary(), prevOverviewSummary, "refresh repainted the panel overview");
+  assert.equal(focused.at(-1), panelOverviewSummary(), "panel overview summary kept focus");
+
+  // Same-grant accepted refresh preserves nested Details summary focus when Overview is open.
+  focused.length = 0;
+  const prevDetailsSummary = panelDetailsSummary();
+  doc.activeElement = prevDetailsSummary;
+  panelView = makeView("task-focus", 1, 3, {
+    operationalUsage: { presence: "none", callsActual: 8, callsReserved: 0, callsUncertain: 0 },
+  });
+  panelHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.notEqual(panelDetailsSummary(), prevDetailsSummary, "refresh repainted the nested details summary");
+  assert.equal(focused.at(-1), panelDetailsSummary(), "nested details summary kept focus when visible");
+
+  // Nested Details summary must not receive focus when enclosing Overview is collapsed.
+  focused.length = 0;
+  panelOverview().open = false;
+  doc.activeElement = panelDetailsSummary();
+  panelView = makeView("task-focus", 1, 4, {
+    operationalUsage: { presence: "none", callsActual: 9, callsReserved: 0, callsUncertain: 0 },
+  });
+  panelHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(focused.length, 0, "hidden nested details summary does not receive focus");
+
+  // Grant change (without prior invalidation) never restores focus across generations.
+  focused.length = 0;
+  doc.activeElement = panelOverviewSummary();
+  panelView = makeView("task-focus", 2, 5);
+  panelHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(focused.length, 0, "new authz generation does not restore focus");
+
+  // Task change (with higher generation so acceptSnapshot accepts the repaint) never restores focus.
+  focused.length = 0;
+  doc.activeElement = panelOverviewSummary();
+  panelView = makeView("task-other", 3, 6);
+  panelHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(focused.length, 0, "different taskId repaint does not restore focus");
+
+  // Authz invalidation never restores focus.
+  focused.length = 0;
+  doc.activeElement = panelOverviewSummary();
+  invalidate({ authzGeneration: 4, conversationId: "task-focus" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(focused.length, 0, "revocation repaint does not restore focus");
+  panelHandle.release();
+
+  // History-only recap summary preserves focus on same-scope accepted refresh.
+  const recapView = (rev, count) => makeView("task-recap", 1, rev, {
+    duties: { presence: "unavailable", obligations: [] },
+    quiet: { inlineQuiet: true, reason: null },
+    assignments: {
+      presence: "none",
+      roles: Array.from({ length: count }, () => ({
+        role: "Critic", recorded: true, model: "claude-sonnet", status: "succeeded", live: false, reason: "succeeded", displayState: "saved",
+      })),
+    },
+    progress: { presence: "none", active: 0, uncertain: 0, queuedDemand: 0, reserved: 0, contacting: 0, reconciling: 0, settled: count },
+    operationalUsage: { presence: "none", callsActual: count, callsReserved: 0, callsUncertain: 0 },
+  });
+  let currentRecap = recapView(1, 3);
+  const recapRoot = doc.createElement("div");
+  const recapHandle = factory.mountPanelAvailability(recapRoot, {
+    conversationId: "task-recap",
+    doc,
+    host: {
+      readCouncilActivityView: async () => currentRecap,
+      onCouncilActivityAuthzInvalidation: () => () => {},
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const recapSummary = () => recapRoot.querySelector("[data-council-recap-summary]");
+  assert.ok(recapSummary(), "panel renders recap summary");
+  focused.length = 0;
+  const prevRecapSummary = recapSummary();
+  doc.activeElement = prevRecapSummary;
+  currentRecap = recapView(2, 4);
+  recapHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.notEqual(recapSummary(), prevRecapSummary, "refresh repainted the recap summary");
+  assert.equal(focused.at(-1), recapSummary(), "recap summary kept focus across same-scope accepted refresh");
+  recapHandle.release();
 });
