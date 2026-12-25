@@ -55,12 +55,21 @@ keyboard input without a focus event. It follows the same single-dispatch path
 with an explicit monitoring warning. A no-fixed-focus session can still dispatch
 without that PointerRoot warning.
 
-The embedded backend incorporates Computer Use 0.7.75. Community pointer
+The embedded backend incorporates Computer Use 0.7.76. Community pointer
 actions use fresh window bounds, an exact target, and the input lease
 described above. Relative clicks and scrolls are measured from the target
 window's screenshot and checked against its current bounds. `get_app_state`
 can report a `typing` summary for the observed accessibility tree, including
 the focused field or a single identifiable page field.
+
+Use `get_app_state` with `visible_only=true` to limit web content to
+on-screen controls and headings plus text fields. Read the screenshot for
+page text. When Chromium or Electron exposes only its window frame,
+`wake_page=true` asks for page accessibility. This remains enabled until
+the application exits and may slow pages with frequent updates. Without
+page evidence, the browser's typing target is omitted to avoid suggesting
+the address bar. If GNOME reports an outdated screenshot extension, load
+version 5 or newer before retrying.
 
 On Wayland compositors with wlr-screencopy, `grim` is tried before the DBus
 screenshot routes when installed. On Umbriel, `dms screenshot all` captures

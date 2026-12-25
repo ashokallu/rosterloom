@@ -268,11 +268,57 @@ fn probe_extension_method(destination: &str, method: &str) -> ProbeCheck {
 }
 
 fn call_extension_probe(destination: &str, method: &str) -> std::result::Result<String, String> {
-    let connection = zbus::blocking::connection::Builder::session()
+    let connection = probe_connection()?;
+    let proxy = probe_proxy(&connection, Some(destination))?;
+    proxy
+        .call(method, &())
+        .map_err(|error| error.to_string())
+}
+
+/// What the extension answers to a capture path that it does not accept.
+pub(crate) const CAPTURE_PATH_REFUSED: &str = "must be an absolute Codex temp PNG path";
+pub(crate) const OLD_EXTENSION: &str = "the loaded extension refuses the private directory that captures go to. An extension from before version 5 does so: run setup_window_targeting, then log out and back in. A version 5 extension does so when XDG_RUNTIME_DIR and TMPDIR differ between this process and GNOME Shell";
+
+/// Whether the loaded extension is too old for the capture route. Nothing is
+/// captured: the path is in a directory that does not exist, so a current
+/// extension accepts it and then cannot create the file.
+pub(crate) fn extension_refuses_captures() -> bool {
+    std::thread::spawn(|| refuses_captures(&probe_connection()?))
+        .join()
+        .is_ok_and(|refuses| refuses == Ok(true))
+}
+
+fn refuses_captures(connection: &zbus::blocking::Connection) -> std::result::Result<bool, String> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    // Random, so that nobody can create the directory in a shared base first.
+    let suffix = getrandom::u64().map_err(|error| error.to_string())?;
+    let missing = base
+        .join(format!(
+            "cul-extension-shot-{}-{suffix:016x}",
+            std::process::id()
+        ))
+        .join("screen.png");
+    let (ok, message): (bool, String) = probe_proxy(connection, None)?
+        .call("CaptureScreenshot", &(missing.to_string_lossy().as_ref(),))
+        .map_err(|error| error.to_string())?;
+    Ok(!ok && message.contains(CAPTURE_PATH_REFUSED))
+}
+
+fn probe_connection() -> std::result::Result<zbus::blocking::Connection, String> {
+    zbus::blocking::connection::Builder::session()
         .map(|builder| builder.method_timeout(PROBE_TIMEOUT))
         .and_then(|builder| builder.build())
-        .map_err(|error| format!("failed to connect to session bus: {error}"))?;
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&connection)
+        .map_err(|error| format!("failed to connect to session bus: {error}"))
+}
+
+fn probe_proxy<'a>(
+    connection: &'a zbus::blocking::Connection,
+    expected_owner: Option<&str>,
+) -> std::result::Result<zbus::blocking::Proxy<'a>, String> {
+    let dbus = zbus::blocking::fdo::DBusProxy::new(connection)
         .map_err(|error| format!("failed to create session-bus identity proxy: {error}"))?;
     let owner = |name: &str| {
         BusName::try_from(name)
@@ -286,19 +332,16 @@ fn call_extension_probe(destination: &str, method: &str) -> std::result::Result<
     let shell_owner = owner(GNOME_SHELL_SERVICE)?;
     ensure_extension_owner_matches_shell(extension_owner.as_str(), shell_owner.as_str())
         .map_err(|error| error.to_string())?;
-    if extension_owner.as_str() != destination {
+    if expected_owner.is_some_and(|destination| extension_owner.as_str() != destination) {
         return Err("GNOME Shell extension owner changed during the probe".into());
     }
-    let proxy = zbus::blocking::Proxy::new(
-        &connection,
+    zbus::blocking::Proxy::new(
+        connection,
         extension_owner,
         GNOME_SHELL_EXTENSION_OBJECT_PATH,
         GNOME_SHELL_EXTENSION_SERVICE,
     )
-    .map_err(|error| error.to_string())?;
-    proxy
-        .call(method, &())
-        .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())
 }
 
 pub fn probe_introspect() -> BackendProbe {
@@ -574,6 +617,9 @@ pub async fn capture_extension_screenshot(filename: &str) -> Result<String> {
     if ok {
         Ok(message)
     } else {
+        if message.contains(CAPTURE_PATH_REFUSED) {
+            bail!("{OLD_EXTENSION}");
+        }
         bail!("Codex GNOME Shell extension refused screenshot: {message}")
     }
 }
@@ -1352,5 +1398,48 @@ mod tests {
         let wayland = serde_json::json!([window(7, [0, 0, 5, 5], None)]).to_string();
         let windows = parse_window_geometry(&wayland).unwrap();
         assert!(!is_x11_application(&windows, &frame((0, 0))));
+    }
+
+    /// Answers a capture request as the extension does.
+    struct FakeExtension(&'static str);
+
+    #[zbus::interface(name = "com.openai.Codex.WindowControl")]
+    impl FakeExtension {
+        fn capture_screenshot(&self, filename: String) -> (bool, String) {
+            let dir = std::path::Path::new(&filename).parent().unwrap();
+            assert!(!dir.exists(), "nothing may be captured: {filename}");
+            (false, self.0.to_string())
+        }
+    }
+
+    #[test]
+    fn an_extension_before_version_5_is_reported() {
+        if GNOME_SHELL_EXTENSION_SERVICE != identity::DEFAULT_DBUS_SERVICE {
+            return;
+        }
+        for (answer, refuses) in [
+            (
+                "Screenshot path must be an absolute Codex temp PNG path",
+                true,
+            ),
+            (
+                "Failed to start GNOME Shell screenshot: No such file or directory",
+                false,
+            ),
+        ] {
+            let bus = crate::test_sockets::PrivateBus::start("codex-old-extension");
+            let connect = || zbus::blocking::connection::Builder::address(bus.address()).unwrap();
+            let _shell = connect()
+                .name(GNOME_SHELL_SERVICE)
+                .unwrap()
+                .name(GNOME_SHELL_EXTENSION_SERVICE)
+                .unwrap()
+                .serve_at(GNOME_SHELL_EXTENSION_OBJECT_PATH, FakeExtension(answer))
+                .unwrap()
+                .build()
+                .unwrap();
+            let client = connect().build().unwrap();
+            assert_eq!(refuses_captures(&client), Ok(refuses), "{answer}");
+        }
     }
 }

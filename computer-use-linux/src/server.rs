@@ -10,7 +10,7 @@ use crate::atspi_tree::{
     snapshot_tree_for_exact_pid_complete, snapshot_tree_for_exact_text_window,
     wait_for_accessible_name_change, AccessibilityAction, AccessibilityNode, AccessibleAppSummary,
     Bounds, EditableTextSetOutcome, EditableTextState,
-    FocusedTextInsert, NativeFrameEntryFocus, ValueSetInvocation, MAX_EDITABLE_TEXT_CHARS, MAX_TEXT_READBACK_CHARS,
+    FocusedTextInsert, NativeFrameEntryFocus, TreeLimits, ValueSetInvocation, MAX_EDITABLE_TEXT_CHARS, MAX_TEXT_READBACK_CHARS,
 };
 use crate::desktop_context::{
     inspect_desktop_context, parse_desktop_context, redact_desktop_context_markers,
@@ -2696,7 +2696,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "get_app_state",
         output_schema = rmcp::handler::server::tool::schema_for_output::<GetAppStateOutput>(),
-        description = "Get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Nodes are compact (empty fields left out, actions by name; verbose=true returns every field). Pass interactive_only=true for only actionable nodes, headings and status regions, with the same element_index values. A title or window_id target narrows an app with several windows under one AT-SPI root (Chromium) to that window, keeping the app's popups and dialogs. A window-targeted screenshot needs that window visible and already focused (outside Hyprland background mode); otherwise screenshot_error is set and the tree still returns, so use the screenshot tool to raise and capture it. A tree too large to return inline is written whole to the private file in accessibility_tree_spill. The result's snapshot_id names the tree: element_index and selector actions that pass it are refused once a later tree replaced it. Screenshot results always include coordinate_width, coordinate_height, scale, and format, plus quality for jpeg; callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the screenshot there instead of returning image content; screenshot.file_path then names it.",
+        description = "Get a size-bounded screenshot and accessibility state for a Linux app. Use visible_only=true for on-screen web controls, headings and text fields. For an empty Chromium or Electron tree, wake_page=true enables accessibility until exit and can slow frequently changing pages. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Nodes are compact (empty fields left out, actions by name; verbose=true returns every field). Pass interactive_only=true for only actionable nodes, headings and status regions, with the same element_index values. A title or window_id target narrows an app with several windows under one AT-SPI root (Chromium) to that window, keeping the app's popups and dialogs. A window-targeted screenshot needs that window visible and already focused (outside Hyprland background mode); otherwise screenshot_error is set and the tree still returns, so use the screenshot tool to raise and capture it. A tree too large to return inline is written whole to the private file in accessibility_tree_spill. The result's snapshot_id names the tree: element_index and selector actions that pass it are refused once a later tree replaced it. Screenshot results always include coordinate_width, coordinate_height, scale, and format, plus quality for jpeg; callers can request jpeg/quality for compression before resizing. Pass screenshot_file_path (an absolute path to a new file, stdio only; an existing path is refused) to save the screenshot there instead of returning image content; screenshot.file_path then names it.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2874,8 +2874,12 @@ impl ComputerUseLinux {
                     target_pid,
                     window_title.as_deref(),
                     pid_fallback_name.as_deref(),
-                    max_nodes,
-                    max_depth,
+                    TreeLimits {
+                        max_nodes,
+                        max_depth,
+                        visible_only: params.visible_only.unwrap_or(false),
+                        wake_page: params.wake_page.unwrap_or(false),
+                    },
                 )
                 .await
                 {
@@ -9622,6 +9626,18 @@ struct GetAppStateParams {
     /// Maximum AT-SPI traversal depth (default 32, hard max 64).
     #[serde(default)]
     max_depth: Option<u32>,
+    /// Below a web page, read only the controls and headings that are on screen,
+    /// and its text fields (default false). A field that is not on screen lacks
+    /// the showing state. Much faster on a long page. Page text is left out:
+    /// take it from the screenshot, or read the tree without this.
+    #[serde(default)]
+    visible_only: Option<bool>,
+    /// Chrome, Chromium and Electron windows may show only an empty shell. Set
+    /// true to ask such a window for its page the way a screen reader does
+    /// (default false). The app's accessibility then stays on until it exits,
+    /// and a large page that changes all the time can stutter.
+    #[serde(default)]
+    wake_page: Option<bool>,
     #[serde(default)]
     include_screenshot: Option<bool>,
     /// Maximum returned screenshot width in pixels (default 1920, hard-capped).
@@ -13707,8 +13723,12 @@ impl ComputerUseLinux {
                 target_pid,
                 window_title.as_deref(),
                 fallback_name.as_deref(),
-                max_nodes,
-                max_depth,
+                TreeLimits {
+                    max_nodes,
+                    max_depth,
+                    visible_only: false,
+                    wake_page: false,
+                },
             )
             .await
             {
@@ -15806,8 +15826,12 @@ impl ComputerUseLinux {
             window_title.as_deref(),
             // Recovery re-finds an element by its verified owner only.
             None,
-            max_nodes,
-            max_depth,
+            TreeLimits {
+                max_nodes,
+                max_depth,
+                visible_only: params.visible_only.unwrap_or(false),
+                wake_page: params.wake_page.unwrap_or(false),
+            },
         )
         .await?;
         Ok(RefreshedAccessibilitySnapshot {
@@ -17292,7 +17316,7 @@ fn shell_only_accessibility_tree_note(
         !node.supports_editable_text && node.value.is_none() && !has_content_text
     })
         .then_some(
-            "AT-SPI exposes only window/menu chrome; no content controls were observed. If this is an Electron/Chromium app, relaunch it with --force-renderer-accessibility to expose renderer content. Screenshots can still be used for observation; this tree does not establish that the UI is empty.",
+            "AT-SPI exposes only window/menu chrome; no content controls were observed. If this is an Electron/Chromium app, call get_app_state with wake_page=true, or relaunch it with --force-renderer-accessibility, to expose renderer content. Screenshots can still be used for observation; this tree does not establish that the UI is empty.",
         )
 }
 

@@ -172,6 +172,13 @@ pub(crate) fn typing_fields(nodes: &[AccessibilityNode], truncated: bool) -> Opt
         })
         .filter_map(|node| node.bounds.as_ref().map(|bounds| bounds.y))
         .min();
+    // The address bar is told by the page below it. A truncated tree or a
+    // browser that does not expose its page leaves nothing to tell it by, so
+    // any field of that window may be the address bar.
+    let unplaced = page_top.is_none()
+        && inside
+            .values()
+            .any(|at| at.window == Some(current) && at.browser);
     // The highest field, and above the page. A find bar lies over the page or
     // below it, and is all there is when full screen hides the address bar.
     let address_bar = page_top.and_then(|page_top| {
@@ -203,7 +210,7 @@ pub(crate) fn typing_fields(nodes: &[AccessibilityNode], truncated: bool) -> Opt
             }
         });
     Some(TypingFields {
-        target,
+        target: target.filter(|_| !unplaced),
         focused,
         address_bar,
         page_fields: page_fields(&fields),
@@ -433,6 +440,20 @@ mod tests {
         nodes.push(node(40, Some(1), "document web", -3000, ""));
         let got = found(&nodes);
         assert_eq!((got.target, got.address_bar), (Some(4), Some(2)));
+    }
+
+    #[test]
+    fn a_browser_without_its_page_has_no_target() {
+        for truncated in [false, true] {
+            for bar in [FIELD, IN_USE] {
+                // The page was not read, or the browser does not expose it.
+                let mut nodes = browser(bar, &[]);
+                nodes.retain(|node| node.index != 1 && node.index != 3);
+                let got = typing_fields(&nodes, truncated).unwrap();
+                assert_eq!((got.target, got.address_bar), (None, None));
+                assert_eq!(got.focused, (bar == IN_USE).then_some(2));
+            }
+        }
     }
 
     #[test]

@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Sync Computer Use 0.7.76. Page snapshots can limit web content to visible
+  controls, headings and text fields. Chromium accessibility can be requested
+  explicitly. GNOME reports outdated screenshot support and replies even if
+  the caller check fails. Browser typing suggestions require a visible page.
+
 - Sync Computer Use 0.7.75. Community rechecks window focus before protected
   key, coordinate click, and scroll delivery. Community's `type_text` requires
   the window, element, and snapshot identity of the focused AT-SPI field.

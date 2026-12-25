@@ -807,7 +807,7 @@ desktops, dependencies, permissions, and troubleshooting.
 ## Supported operations
 
 The embedded backend incorporates changes from standalone computer-use-linux
-v0.7.75 and applies the Community input controls described above. GNOME scaled
+v0.7.76 and applies the Community input controls described above. GNOME scaled
 pointer sessions use portal EIS regions when available and retain the legacy
 route when negotiation fails. Selkies containers can configure `PIXELFLUX_CU`
 and `PIXELFLUX_CU_TOKEN` for screenshot capture. Pixelflux is capture-only in
@@ -830,6 +830,15 @@ windows through
 `zwlr_foreign_toplevel_manager_v1`. The i3 backend also lists and focuses native
 Wayland and Xwayland windows on Sway through `i3-msg` or `swaymsg`, with
 bounds scaled to capture pixels when every output has the same scale.
+
+Use `get_app_state` with `visible_only=true` to limit web content to
+on-screen controls and headings plus text fields. Read the screenshot for
+page text. When Chromium or Electron exposes only its window frame,
+`wake_page=true` asks for page accessibility. This remains enabled until
+the application exits and may slow pages with frequent updates. Without
+page evidence, the browser's typing target is omitted to avoid suggesting
+the address bar. If GNOME reports an outdated screenshot extension, load
+version 5 or newer before retrying.
 
 The in-app API supports window listing, accessibility inspection, screenshots,
 and bounded input subject to the Community controls above. Semantic text entry

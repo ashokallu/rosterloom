@@ -870,6 +870,14 @@ fn windowing_report(platform: &PlatformReport) -> WindowingReport {
     let codex_gnome_shell_extension = backend_check(GNOME_SHELL_EXTENSION_BACKEND);
     let codex_gnome_shell_extension_screenshot =
         check_from_backend_probe(&probe_extension_screenshot());
+    let codex_gnome_shell_extension_screenshot = if codex_gnome_shell_extension_screenshot.ok
+        && codex_gnome_shell_extension.ok
+        && crate::windowing::backends::gnome::extension_refuses_captures()
+    {
+        Check::fail(crate::windowing::backends::gnome::OLD_EXTENSION)
+    } else {
+        codex_gnome_shell_extension_screenshot
+    };
     let cosmic_helper = backend_check(COSMIC_WAYLAND_BACKEND);
     let kwin = backend_check(KWIN_BACKEND);
     let hyprland = backend_check(HYPRLAND_BACKEND);
