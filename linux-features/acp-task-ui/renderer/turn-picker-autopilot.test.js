@@ -1040,6 +1040,7 @@ function draftAutopilotFixture() {
       if (flags.duringCommit) await flags.duringCommit(threadId);
       if (!flags.commit) return { error: "refused" };
       const mode = task(threadId);
+      if (flags.keepPriorGrant) return { committed: true, threadId, turnId };
       mode.available = agentConfigs.map((config) => ({ ...fullRow(config.kind, config.modelId, config.effortId, 0),
         targetMode: config.targetMode || "read-only",
         accessMode: config.accessMode === "trusted-full-host" ? "trusted-full-host" : "ordinary" }));
@@ -1103,6 +1104,13 @@ function draftAutopilotFixture() {
         (node) => node.getAttribute?.("data-acp-writer-target-choice") === "read-only"));
     };
     const chat = { mount, settle, show, full: () => attr("data-acp-autopilot-full"),
+      draftRoster: () => attr("data-acp-autopilot-draft-roster"),
+      liveRoster: () => attr("data-acp-autopilot-roster"),
+      async refreshAutopilot() { focus("autopilot-refresh-choices").fire("click"); await settle(); },
+      async clearSelection() {
+        const box = findFullNode(mount, (node) => node.tagName === "INPUT" && node.value === "codex-acp");
+        box.checked = false; box.fire("change"); await settle();
+      },
       action: () => attr("data-acp-autopilot-full")?.getAttribute("data-acp-autopilot-action") ?? null,
       has: (name) => attr(name) != null,
       feedback: () => attr("data-acp-autopilot-feedback").textContent,
@@ -1124,8 +1132,152 @@ function draftAutopilotFixture() {
       } };
     return chat;
   };
-  return { open, calls, prepared, flags, document, picker };
+  return { open, calls, prepared, flags, document, picker, task };
 }
+
+function previousClaudeAutopilot(fixture, taskName, { full = true, live = 0 } = {}) {
+  const mode = fixture.task(taskName);
+  Object.assign(mode, { enabled: true, includeUnstarted: true, available: [
+    { ...fullRow("claude", "opus", "medium", live), targetMode: "current-branch", accessMode: "trusted-full-host", selected: true },
+    { ...fullRow("claude", "sonnet", "default", 0), targetMode: "isolated", accessMode: "trusted-full-host", selected: full }
+  ] });
+  return mode;
+}
+
+test("full Autopilot follows an equal-count Council switch immediately and through Refresh", async () => {
+  const f = draftAutopilotFixture(), taskName = "council-switch";
+  previousClaudeAutopilot(f, taskName);
+  const chat = await f.open(taskName);
+  assert.equal(chat.action(), "disable");
+  assert.match(chat.liveRoster().textContent, /claude.*opus/);
+  const oldSelectAll = findFullNode(chat.mount, (node) => node.getAttribute?.("data-acp-autopilot-all") != null);
+
+  await chat.select();
+  await chat.addChoice();
+  const preview = chat.draftRoster().textContent;
+  assert.equal(chat.draftRoster().children.length, 2);
+  assert.match(preview, /codex-acp/);
+  assert.doesNotMatch(chat.liveRoster().textContent, /claude/);
+  assert.match(chat.liveRoster().textContent, /0 live/);
+  oldSelectAll.fire("change");
+  await chat.refreshAutopilot();
+  assert.equal(chat.draftRoster().textContent, preview);
+  assert.doesNotMatch(chat.liveRoster().textContent, /claude/);
+  assert.equal(f.calls.length, 0);
+
+  await chat.send("first-codex-send");
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].allowAll, false);
+  assert.equal(f.calls[0].includeUnstarted, true);
+  assert.deepEqual(f.calls[0].choices.map(choiceKey).sort(), f.prepared[0].agentConfigs.map(choiceKey).sort());
+  assert.equal(chat.draftRoster(), null);
+  assert.equal(chat.action(), "disable");
+});
+
+test("a refused Send or stale grant read cannot activate the changed full selection", async () => {
+  const f = draftAutopilotFixture(), taskName = "council-stale-confirmation";
+  previousClaudeAutopilot(f, taskName);
+  const chat = await f.open(taskName);
+  await chat.select(true);
+  assert.match(chat.draftRoster().textContent, /trusted full host/);
+  f.flags.commit = false;
+  await chat.send("refused-codex-send");
+  assert.equal(f.calls.length, 0);
+  assert.match(chat.draftRoster().textContent, /codex-acp/);
+
+  f.flags.commit = true;
+  f.flags.keepPriorGrant = true;
+  await chat.send("stale-grant-read");
+  assert.equal(f.calls.length, 0);
+  assert.match(chat.feedback(), /current grant does not match/);
+  await chat.refreshAutopilot();
+  assert.match(chat.draftRoster().textContent, /codex-acp/);
+  assert.doesNotMatch(chat.liveRoster().textContent, /claude/);
+  assert.equal(f.calls.length, 0);
+});
+
+test("changing the Council preserves actual live sessions and does not replace an explicit Autopilot subset", async () => {
+  for (const full of [true, false]) {
+    const f = draftAutopilotFixture(), taskName = "council-with-live-session";
+    previousClaudeAutopilot(f, taskName, { full, live: 1 });
+    const chat = await f.open(taskName);
+    await chat.select();
+    await chat.refreshAutopilot();
+    assert.match(chat.draftRoster().textContent, /codex-acp/);
+    assert.match(chat.liveRoster().textContent, /claude.*opus.*1 live session/);
+    assert.equal(f.calls.length, 0);
+    if (!full) {
+      assert.match(chat.liveRoster().textContent, /1 of 2 selected/);
+      await chat.send("explicit-subset-send");
+      assert.equal(f.calls.length, 0);
+    }
+  }
+});
+
+test("explicitly enabling full Autopilot with a previous grant waits for the edited draft's Send", async () => {
+  const f = draftAutopilotFixture(), taskName = "council-arm-with-grant";
+  previousClaudeAutopilot(f, taskName, { full: false });
+  const chat = await f.open(taskName);
+  const oldEnable = chat.full();
+  await chat.select();
+  oldEnable.fire("click");
+  assert.equal(f.calls.length, 0);
+  assert.equal(chat.action(), "arm-draft");
+  await chat.press();
+  await chat.addChoice();
+  await chat.refreshAutopilot();
+  assert.equal(chat.action(), "cancel-draft");
+  assert.equal(chat.draftRoster().children.length, 2);
+  assert.equal(f.calls.length, 0);
+  await chat.send("edited-draft-send");
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.calls[0].choices.map(choiceKey).sort(), f.prepared[0].agentConfigs.map(choiceKey).sort());
+});
+
+test("full Autopilot follows an access-only edit after a matching Send", async () => {
+  const f = draftAutopilotFixture(), taskName = "council-access-edit";
+  const chat = await f.open(taskName);
+  await chat.select();
+  await chat.press();
+  await chat.send("initial-ordinary-send");
+  assert.equal(chat.action(), "disable");
+  assert.equal(f.calls.length, 1);
+
+  await chat.clearSelection();
+  await chat.select(true);
+  await chat.refreshAutopilot();
+  assert.equal(chat.draftRoster().children.length, 1);
+  assert.match(chat.draftRoster().textContent, /trusted full host/);
+  assert.equal(f.calls.length, 1);
+  await chat.send("confirmed-trusted-send");
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.task(taskName).available[0].accessMode, "trusted-full-host");
+  assert.deepEqual(f.calls[1].choices.map(choiceKey), f.calls[0].choices.map(choiceKey));
+  assert.equal(chat.draftRoster(), null);
+});
+
+test("turning full Autopilot off during the replacement Send cannot re-enable it", async () => {
+  const f = draftAutopilotFixture(), taskName = "council-off-during-send";
+  previousClaudeAutopilot(f, taskName);
+  const chat = await f.open(taskName);
+  await chat.select();
+  f.flags.duringCommit = () => chat.press();
+  await chat.send("replacement-send-with-autopilot-off");
+  assert.deepEqual(f.calls.map((call) => call.enabled), [false]);
+  assert.notEqual(chat.action(), "disable");
+});
+
+test("clearing the Council draft cannot bring the previous full Autopilot grant back into the pending list", async () => {
+  const f = draftAutopilotFixture(), taskName = "council-cleared";
+  previousClaudeAutopilot(f, taskName);
+  const chat = await f.open(taskName);
+  await chat.select();
+  await chat.clearSelection();
+  await chat.refreshAutopilot();
+  assert.match(chat.mount.textContent, /current draft has no ready agents/);
+  assert.doesNotMatch(chat.liveRoster().textContent, /claude/);
+  assert.equal(f.calls.length, 0);
+});
 const createdBy = (threadId, turnId = "turn-1") => async () => ({ threadId, turnId,
   creation: { status: "created", conversationId: threadId, firstTurn: { status: "accepted", turnId } } });
 
