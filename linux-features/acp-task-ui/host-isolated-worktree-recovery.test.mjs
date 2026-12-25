@@ -19,6 +19,7 @@ import { captureBaseline, inventoryCheckout } from './host-output-inventory.mjs'
 import { DISPATCH_CAPABILITIES } from './host-release-contracts.mjs';
 import { createProcReader, writerBindingFingerprint } from './host-writer-release-producer.mjs';
 import { createWriterJobRegistry, writerScopeGenerationDigest } from './host-writer-scope.mjs';
+import { canRetryResumeRefusal } from './host-auto-resume.mjs';
 import { assertReusedMountBeforeSpawn } from '../../scripts/acp/stdio-transport.mjs';
 
 const { coreIngress } = createRequire(import.meta.url)('./host-native-origin.js');
@@ -147,7 +148,6 @@ test('an unverified output history cannot authorize a writer handoff', async (t)
     agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(successor.ok, false);
-  assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(fx.observedSessions.length, sessions, 'an incomplete history scan must not authorize a successor');
 });
@@ -350,8 +350,15 @@ test('a partial output character cannot be classified as preserved', async (t) =
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(successor.ok, false);
   assert.equal(successor.body.code, 'prior_writer_unreconciled');
-  assert.equal(successor.body.releaseNextAction, 'await-output-drain');
-  assert.match(successor.body.releaseRecovery, /verify any partial output/iu);
+  assert.equal(successor.body.releaseNextAction, 'retain-and-inspect');
+  assert.match(successor.body.releaseRecovery, /verify the named writer, scope, output or effect/iu);
+  assert.equal(canRetryResumeRefusal({
+    status: 'failed',
+    delivery: 'not-dispatched',
+    hasRecoveryHold: false,
+    code: successor.body.code,
+    releaseNextAction: successor.body.releaseNextAction,
+  }), false, 'terminal OUTPUT_INVALID must schedule no automatic resume retry');
   assert.equal(fx.observedSessions.length, sessions);
 });
 

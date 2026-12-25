@@ -209,24 +209,46 @@ export function latestSubmittedPrompt(child) {
 export function latestDispatchedPromptId(child) {
   const messages = Array.isArray(child?.messages) ? child.messages : [];
   const activity = Array.isArray(child?.activity) ? child.activity : [];
+  const failurePromptId = child?.lastFailure?.promptMessageId ?? null;
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
-    if (!message || message.actor === 'agent') continue;
-    const latest = activity.findLast(entry => entry?.messageId === message.messageId);
-    if (latest?.stage === 'steered' ||
-        latest?.stage === 'failed-unconfirmed' && latest.prelaunchInterrupted === true) continue;
-    return message.messageId ?? null;
+    if (!message || message.actor === 'agent' || typeof message.messageId !== 'string' ||
+        !message.messageId.length) continue;
+    if (failurePromptId !== null && message.messageId === failurePromptId) return message.messageId;
+    const hasAgentReplyAfter = messages.slice(index + 1).some(entry => entry?.actor === 'agent');
+    const stages = activity.filter(entry => entry?.messageId === message.messageId);
+    const latest = stages.at(-1);
+    const anyInvokedOrObserved = stages.some(entry => INVOKED_OR_OBSERVED_RECOVERY_STAGES.has(entry?.stage));
+    const isOutputOwner = child?.durableOutput?.promptMessageId === message.messageId;
+    if (!hasAgentReplyAfter && !isOutputOwner && !anyInvokedOrObserved &&
+        (latest?.stage === 'steered' ||
+          (latest?.stage === 'failed-unconfirmed' && latest.prelaunchInterrupted === true))) continue;
+    return message.messageId;
   }
   return null;
 }
 
 // A turn the journal finished cleanly: nothing about its delivery, output or
-// recovery is left open. Once its scope is verified empty and the prior owner
-// is gone, such an idle session has no checkout effects still in flight.
+// recovery is left open. An earlier turn's failure does not taint a later
+// clean turn unless it left an output or recovery fence open. Once its scope
+// is verified empty and the prior owner is gone, such an idle session has no
+// checkout effects still in flight.
 export function isCleanCompletedTurn(child, promptMessageId = latestDispatchedPromptId(child)) {
-  if (typeof promptMessageId !== 'string' || !promptMessageId || child?.lastFailure ||
+  if (typeof promptMessageId !== 'string' || !promptMessageId ||
       child?.recoveryFence || child?.outputReconciliation || child?.resumeState?.phase === 'starting' ||
-      child?.durableOutput?.invalidated === true || child?.durableOutput?.invalidationUnverified === true) return false;
+      isOutputInvalidatedFailure(child) || child?.durableOutput?.partial === true) return false;
+  const messages = Array.isArray(child?.messages) ? child.messages : [];
+  const promptIndex = messages.findLastIndex(message => message && message.actor !== 'agent' &&
+    message.messageId === promptMessageId);
+  if (promptIndex < 0) return false;
+  if (child?.lastFailure) {
+    const failurePromptId = child.lastFailure.promptMessageId;
+    if (typeof failurePromptId !== 'string' || !failurePromptId || failurePromptId === promptMessageId) return false;
+    const failureIndex = messages.findLastIndex(message => message && message.actor !== 'agent' &&
+      message.messageId === failurePromptId);
+    if (failureIndex >= promptIndex) return false;
+    if (failureIndex < 0 && child?.historyTruncated !== true) return false;
+  }
   const activity = Array.isArray(child?.activity) ? child.activity : [];
   return activity.findLast(entry => entry?.messageId === promptMessageId)?.stage === 'complete';
 }
@@ -714,6 +736,7 @@ export function classifyFailedTurnRecovery({
   recovering = false,
   trustedScopeState = null,
   sameBootBoundDrainProven = false,
+  sameBootPriorOwnerGone = false,
   sameBootResumeAttemptDrainProven = false,
   settledScopeDrainProven = false,
   resumeAttemptFence = null,
@@ -798,8 +821,17 @@ export function classifyFailedTurnRecovery({
     (!child.recoveryFence || child.recoveryFence.reason === 'TRUSTED_HOST_SCOPE_CLEANUP') &&
     (child.status !== 'reconciliation-required' || child.recoveryFence ||
       isAppRestartReconciliationTitle(child.progress?.title));
+  const restartRequiresPriorOwnerGone = Boolean(
+    isTrustedHost &&
+    child.status === 'reconciliation-required' &&
+    !isResumeHold &&
+    !child.recoveryFence &&
+    isAppRestartReconciliationTitle(child.progress?.title) &&
+    !openPromptFreeDrained,
+  );
   const retainedBoundScopeDrained = Boolean(
     sameBootBoundDrainProven && isTrustedHost && bindingOk &&
+    (!restartRequiresPriorOwnerGone || sameBootPriorOwnerGone) &&
     (delivery === 'observed' || isCleanCompletedTurn(child) || openPromptFreeDrained) &&
     trustedScopeState?.exists === true && trustedScopeState.unreadable !== true &&
     trustedScopeState.state === 'bound' &&
@@ -863,7 +895,9 @@ export function classifyFailedTurnRecovery({
       (bindingOk
         ? (trustedScopeState?.exists === true &&
             ((trustedScopeState.bindingMatches === true &&
-              (trustedScopeState.state === 'drained' || retainedBoundScopeDrained ||
+              ((trustedScopeState.state === 'drained' &&
+                  (!restartRequiresPriorOwnerGone || trustedScopeState.sameBoot === false || sameBootPriorOwnerGone)) ||
+                retainedBoundScopeDrained ||
                 (trustedScopeState.state === 'bound' && trustedScopeState.sameBoot === false &&
                   (child.recoveryFence?.reason === 'TRUSTED_HOST_SCOPE_CLEANUP' ||
                     (!child.recoveryFence && isAppRestartReconciliationTitle(child.progress?.title)))))) ||

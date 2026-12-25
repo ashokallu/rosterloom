@@ -4639,6 +4639,19 @@ test('open prompt-free cancelled trusted-host current-branch session stays fail-
 
 // A dead pid stands in for the app process that owned the scope before a restart.
 const deadOwner = () => ({ ownerPid: spawnSync('true').pid, ownerStartTicks: 1 });
+const spawnLiveOwner = async (t) => {
+  const proc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const closed = new Promise(resolve => proc.once('close', resolve));
+  t.after(async () => {
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+    await closed;
+  });
+  const statText = await readFile(`/proc/${proc.pid}/stat`, 'utf8');
+  const fields = statText.slice(statText.lastIndexOf(')') + 1).trim().split(/\s+/u);
+  const startTicks = Number(fields[19]);
+  assert.equal(Number.isSafeInteger(startTicks) && startTicks > 0, true);
+  return { ownerPid: proc.pid, ownerStartTicks: startTicks };
+};
 const resumeAfterRestartCases = [
   { name: 'a completed turn after a reboot', reopens: true },
   { name: 'a completed turn after a same-boot app restart', boot: 'same', owner: 'dead', reopens: true },
@@ -4654,9 +4667,27 @@ const resumeAfterRestartCases = [
   { name: 'an isolated worktree after a reboot', targetMode: 'isolated-worktree', reopens: true },
   { name: 'an isolated worktree after a same-boot app restart', targetMode: 'isolated-worktree',
     boot: 'same', owner: 'dead', reopens: true },
+  { name: 'an isolated worktree after a clean same-boot shutdown', targetMode: 'isolated-worktree',
+    boot: 'same', owner: 'dead', scope: 'drained', reopens: true },
+  { name: 'an isolated worktree with a same-boot live owner', targetMode: 'isolated-worktree', boot: 'same' },
+  { name: 'an isolated worktree with a drained same-boot live owner', targetMode: 'isolated-worktree',
+    boot: 'same', scope: 'drained' },
+  { name: 'an isolated worktree with a drained same-boot different live owner', targetMode: 'isolated-worktree',
+    boot: 'same', scope: 'drained', owner: 'other-live' },
   { name: 'an isolated worktree with an uncertain follow-up', targetMode: 'isolated-worktree',
     followUp: { state: 'interrupted-uncertain', delivery: 'uncertain' } },
+  { name: 'an isolated worktree with a held follow-up', targetMode: 'isolated-worktree',
+    followUp: { state: 'held', delivery: 'not-dispatched' } },
   { name: 'a read-only session after a reboot', targetMode: 'read-only', reopens: true },
+  { name: 'a read-only session after a same-boot app restart', targetMode: 'read-only',
+    boot: 'same', owner: 'dead', reopens: true },
+  { name: 'a read-only session with a same-boot live owner', targetMode: 'read-only', boot: 'same' },
+  { name: 'a read-only session with a drained same-boot live owner', targetMode: 'read-only',
+    boot: 'same', scope: 'drained' },
+  { name: 'a read-only session with a drained same-boot different live owner', targetMode: 'read-only',
+    boot: 'same', scope: 'drained', owner: 'other-live' },
+  { name: 'a read-only session with a held follow-up', targetMode: 'read-only',
+    followUp: { state: 'held', delivery: 'not-dispatched' } },
 ];
 for (const scenario of resumeAfterRestartCases) {
   test(`trusted-host restart recovery: ${scenario.name} ${scenario.reopens ? 'reopens prompt-free' : 'stays held'}`, async t => {
@@ -4692,9 +4723,11 @@ for (const scenario of resumeAfterRestartCases) {
       createHash('sha256').update(childId).digest('hex'), 'scope.json');
     const scopeRecord = JSON.parse(await readFile(scopePath, 'utf8'));
     assert.equal(scopeRecord.state, 'bound');
+    const ownerPatch = scenario.owner === 'dead' ? deadOwner()
+      : scenario.owner === 'other-live' ? await spawnLiveOwner(t) : {};
     await writeFile(scopePath, JSON.stringify({ ...scopeRecord,
       ...(scenario.boot === 'same' ? {} : { bootId: '00000000-0000-0000-0000-000000000000' }),
-      ...(scenario.owner === 'dead' ? deadOwner() : {}),
+      ...ownerPatch,
       ...(scenario.scope ? { state: scenario.scope } : {}),
       ...scenario.scopePatch }));
     const saved = (await f.store.read({ childId })).child;
@@ -4732,6 +4765,244 @@ for (const scenario of resumeAfterRestartCases) {
       assert.equal((await f.store.read({ childId })).child.checkoutWriteEffectsReconciled, undefined);
     } else {
       assert.deepEqual(f.stats(), before);
+      assert.equal(await readFile(scopePath, 'utf8'), scopeBefore, 'refused reopen must not mutate scope.json');
     }
   });
 }
+
+test('trusted-host restart recovery: retained failure then successful follow-up reopens prompt-free after app restart', async t => {
+  const f = await setupIsolatedWriterSessionFixture(t, {
+    agentKind: 'claude-code', modelId: 'opus', effortId: 'medium', targetMode: 'current-branch',
+    directBranch: true,
+  });
+  await f.commitTurn('retained-then-ok-1');
+  f.setSendBehavior(async ({ onLocalWrite }) => {
+    await onLocalWrite?.({ method: 'session/prompt', completed: true, requestId: 1, observedAt: new Date().toISOString() });
+    return {
+      turnComplete: false, sessionClosed: false, sessionRetained: true, nextJobId: 'retained-followup-job',
+      terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR' },
+      messages: [{ actor: 'agent', text: 'Partial reply before retained error', messageId: 'm_retained_fail_1' }],
+    };
+  });
+  const first = await f.callChatAcp('retained-then-ok-1', 'retained-then-ok-call-1', {
+    agent_kind: 'claude-code', model_id: 'opus', effort_id: 'medium', target_mode: 'current-branch',
+    message: 'Turn 1 fails with retained session', intent_id: 'retained-then-ok-intent-1',
+    council_role: 'workhorse', phase_id: 'implement', source_revision: f.initialHead,
+    write_scope: { prefixes: ['src'] },
+  });
+  assert.equal(first.raw.success, false);
+  const childId = first.json.childId;
+  assert.equal((await f.store.read({ childId })).child.lastFailure?.diagnostic?.sessionRetained, true);
+
+  // Follow-up succeeds cleanly on the retained session while the journal still exposes the earlier failure.
+  f.setSendBehavior(async (_ctx, _transport, emitOutput) => {
+    await emitOutput('Turn 2 succeeded cleanly');
+    return {
+      turnComplete: true, sessionClosed: false, nextJobId: 'retained-followup-job-2',
+      terminalSummary: { outcome: 'SUCCEEDED', completeness: 'COMPLETE', reason: 'END_TURN' },
+      messages: [{ actor: 'agent', text: 'Turn 2 succeeded cleanly', messageId: 'm_retained_ok_2' }],
+    };
+  });
+  const followUpRequest = {
+    conversationId: f.taskId, projectRoot: f.root, agentKind: 'claude-code',
+    targetMode: 'current-branch', childId, agentConfig: f.agentConfig,
+    acknowledgedDirectBranch: true, message: 'Turn 2 succeeds cleanly',
+  };
+  const directFollowUp = await f.getHost().commitOwnerDirectSend(followUpRequest);
+  assert.equal(directFollowUp.ok, true, directFollowUp.error);
+  const second = await f.getHost().send({ ...followUpRequest, ownerDirectToken: directFollowUp.json.ownerDirectToken });
+  assert.equal(second.ok, true, second.error);
+  const afterSuccess = (await f.store.read({ childId })).child;
+  assert.ok(afterSuccess.lastFailure, 'journal retains earlier turn failure evidence');
+  assert.notEqual(afterSuccess.lastFailure.promptMessageId,
+    afterSuccess.messages.findLast(message => message.actor !== 'agent')?.messageId);
+
+  await f.recreateHost({ abandonBoundScopeForChild: childId });
+  await f.store.setStatus({ childId, status: 'reconciliation-required', progress: {
+    kind: 'status', title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: 'failed', observedAt: new Date().toISOString(),
+  } });
+  const scopePath = path.join(f.rootDir, 'trusted-host-scopes',
+    createHash('sha256').update(childId).digest('hex'), 'scope.json');
+  const scopeRecord = JSON.parse(await readFile(scopePath, 'utf8'));
+  await writeFile(scopePath, JSON.stringify({ ...scopeRecord, ...deadOwner() }));
+
+  const before = f.stats();
+  const scopeBefore = await readFile(scopePath, 'utf8');
+  const preflight = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
+  assert.equal(preflight.ok, true, preflight.error);
+  assert.equal(preflight.json.child.recoveryDecision.actions.resume.allowed, true,
+    preflight.json.child.recoveryDecision.actions.resume.reasonCode);
+  assert.equal(preflight.json.child.recoveryDecision.actions.closeForReplacement.allowed, true);
+  assert.equal(await readFile(scopePath, 'utf8'), scopeBefore, 'preflight is read-only');
+
+  await f.commitTurn('retained-then-ok-reopen');
+  const reopened = await f.callChatAcp('retained-then-ok-reopen', 'retained-then-ok-reopen-call', {
+    resume_child_id: childId, message: '',
+  });
+  assert.equal(reopened.raw.success, true, reopened.json.error);
+  assert.equal(reopened.json.childId, childId);
+  assert.equal(f.stats().prompts, before.prompts, 'zero prompt replays');
+  assert.equal(f.stats().resumes, before.resumes + 1);
+  assert.equal((await f.store.read({ childId })).child.checkoutWriteEffectsReconciled, undefined);
+});
+
+test('trusted-host restart recovery: direct submit without preflight blocks live owner and uncertain or held follow-ups', async t => {
+  for (const targetMode of ['isolated-worktree', 'read-only']) {
+    for (const variant of ['live-owner-uncertain-followup', 'reboot-held-followup', 'reboot-protected-queued-tail']) {
+      const f = await setupIsolatedWriterSessionFixture(t, {
+        agentKind: 'claude-code', modelId: 'opus', effortId: 'medium', targetMode,
+        directBranch: false,
+      });
+      await f.commitTurn(`direct-init-${targetMode}-${variant}`);
+      const ownerSend = async extra => {
+        const request = { conversationId: f.taskId, projectRoot: f.root, agentKind: 'claude-code',
+          targetMode, agentConfig: f.agentConfig, ...extra };
+        const direct = await f.getHost().commitOwnerDirectSend(request);
+        assert.equal(direct.ok, true, direct.error);
+        const sent = await f.getHost().send({ ...request, ownerDirectToken: direct.json.ownerDirectToken });
+        return { raw: { success: sent.ok }, json: { ...sent.json, error: sent.error } };
+      };
+      const first = targetMode === 'read-only' ? await ownerSend({ message: 'Turn 1' })
+        : await f.callChatAcp(`direct-init-${targetMode}-${variant}`, `direct-call-${targetMode}-${variant}`, {
+          agent_kind: 'claude-code', model_id: 'opus', effort_id: 'medium', target_mode: targetMode,
+          message: 'Turn 1', intent_id: `direct-intent-${targetMode}-${variant}`,
+          council_role: 'workhorse', phase_id: 'implement', source_revision: f.initialHead,
+          write_scope: { prefixes: ['src'] },
+        });
+      assert.equal(first.raw.success, true, first.json.error);
+      const childId = first.json.childId;
+      await f.recreateHost({ abandonBoundScopeForChild: childId });
+      await f.store.setStatus({ childId, status: 'reconciliation-required', progress: {
+        kind: 'status', title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+        status: 'failed', observedAt: new Date().toISOString(),
+      } });
+      const scopePath = path.join(f.rootDir, 'trusted-host-scopes',
+        createHash('sha256').update(childId).digest('hex'), 'scope.json');
+      const scopeRecord = JSON.parse(await readFile(scopePath, 'utf8'));
+      if (variant === 'reboot-held-followup' || variant === 'reboot-protected-queued-tail') {
+        await writeFile(scopePath, JSON.stringify({ ...scopeRecord, bootId: '00000000-0000-0000-0000-000000000000' }));
+      }
+      const qDir = path.join(f.rootDir, 'follow-up-queues', childId);
+      await mkdir(qDir, { recursive: true });
+      if (variant === 'reboot-protected-queued-tail') {
+        const floor = { schema: 1, bootId: 'prev-host', childId, parentTaskId: f.taskId,
+          messageId: 'direct-q-codex-floor', actor: 'codex', text: 'held floor', ordinal: 1,
+          queuedAt: new Date().toISOString(), state: 'held', delivery: 'not-dispatched',
+          custodyCohortId: 'cohort-tail', custodyHold: { heldAt: new Date().toISOString(), reason: 'custody' } };
+        const tail = { schema: 1, bootId: 'prev-host', childId, parentTaskId: f.taskId,
+          messageId: 'direct-q-tail', actor: 'user', text: 'protected queued tail', ordinal: 2,
+          queuedAt: new Date().toISOString(), state: 'queued', delivery: 'queued',
+          custodyCohortId: 'cohort-tail' };
+        for (const row of [floor, tail]) {
+          await writeFile(path.join(qDir, `${row.messageId}.json`),
+            JSON.stringify({ ...row, integrity: createHash('sha256').update(JSON.stringify(row)).digest('hex') }));
+        }
+      } else {
+        const body = { schema: 1, bootId: 'prev-host', childId, parentTaskId: f.taskId,
+          messageId: `direct-q-${variant}`, actor: 'user', text: 'queued prompt',
+          queuedAt: new Date().toISOString(),
+          ...(variant === 'live-owner-uncertain-followup'
+            ? { state: 'interrupted-uncertain', delivery: 'uncertain' }
+            : { state: 'held', delivery: 'not-dispatched' }) };
+        await writeFile(path.join(qDir, `direct-q-${variant}.json`),
+          JSON.stringify({ ...body, integrity: createHash('sha256').update(JSON.stringify(body)).digest('hex') }));
+      }
+
+      const before = f.stats();
+      const scopeBefore = await readFile(scopePath, 'utf8');
+      await f.commitTurn(`direct-reopen-${targetMode}-${variant}`);
+      // Intentionally skip preflight and invoke direct prompt-free submit.
+      const reopened = targetMode === 'read-only'
+        ? await ownerSend({ resumeChildId: childId, resumeWithoutPrompt: true, message: '' })
+        : await f.callChatAcp(`direct-reopen-${targetMode}-${variant}`, `direct-reopen-call-${targetMode}-${variant}`, {
+          resume_child_id: childId, message: '',
+        });
+      assert.equal(reopened.raw.success, false, `${targetMode}/${variant}`);
+      assert.deepEqual(f.stats(), before, `${targetMode}/${variant}`);
+      assert.equal(await readFile(scopePath, 'utf8'), scopeBefore, `${targetMode}/${variant} must not mutate scope.json`);
+    }
+  }
+});
+
+test('trusted-host restart recovery: closeForReplacement outcome matches preflight across reboot and same-boot restart', async t => {
+  const cases = [
+    { label: 'reboot bound', boot: 'reboot', scope: 'bound', closes: true },
+    { label: 'same-boot dead bound', boot: 'same', owner: 'dead', scope: 'bound', closes: true },
+    { label: 'same-boot dead drained', boot: 'same', owner: 'dead', scope: 'drained', closes: true },
+    { label: 'reboot retired queued follow-up', boot: 'reboot', scope: 'bound',
+      followUp: { state: 'queued', delivery: 'queued' }, closes: true },
+    { label: 'same-boot live bound', boot: 'same', owner: 'live', scope: 'bound', closes: false },
+    { label: 'same-boot live drained', boot: 'same', owner: 'live', scope: 'drained', closes: false },
+    { label: 'reboot held follow-up', boot: 'reboot', scope: 'bound',
+      followUp: { state: 'held', delivery: 'not-dispatched' }, closes: false },
+  ];
+  for (const targetMode of ['current-branch', 'read-only']) {
+    for (const c of cases) {
+      const f = await setupIsolatedWriterSessionFixture(t, {
+        agentKind: 'claude-code', modelId: 'opus', effortId: 'medium', targetMode,
+        directBranch: targetMode === 'current-branch',
+      });
+      const tag = `${targetMode}-${c.label.replace(/\s+/gu, '-')}`;
+      await f.commitTurn(`close-init-${tag}`);
+      const first = targetMode === 'read-only'
+        ? await (async () => {
+          const request = { conversationId: f.taskId, projectRoot: f.root, agentKind: 'claude-code',
+            targetMode, agentConfig: f.agentConfig, message: 'Turn 1' };
+          const direct = await f.getHost().commitOwnerDirectSend(request);
+          assert.equal(direct.ok, true, direct.error);
+          const sent = await f.getHost().send({ ...request, ownerDirectToken: direct.json.ownerDirectToken });
+          return { raw: { success: sent.ok }, json: { ...sent.json, error: sent.error } };
+        })()
+        : await f.callChatAcp(`close-init-${tag}`, `close-call-${tag}`, {
+          agent_kind: 'claude-code', model_id: 'opus', effort_id: 'medium', target_mode: targetMode,
+          message: 'Turn 1', intent_id: `close-intent-${tag}`, council_role: 'workhorse',
+          phase_id: 'implement', source_revision: f.initialHead, write_scope: { prefixes: ['src'] },
+        });
+      assert.equal(first.raw.success, true, first.json.error);
+      const childId = first.json.childId;
+      await f.recreateHost({ abandonBoundScopeForChild: childId });
+      await f.store.setStatus({ childId, status: 'reconciliation-required', progress: {
+        kind: 'status', title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+        status: 'failed', observedAt: new Date().toISOString(),
+      } });
+      const scopePath = path.join(f.rootDir, 'trusted-host-scopes',
+        createHash('sha256').update(childId).digest('hex'), 'scope.json');
+      const scopeRecord = JSON.parse(await readFile(scopePath, 'utf8'));
+      await writeFile(scopePath, JSON.stringify({ ...scopeRecord,
+        ...(c.boot === 'same' ? {} : { bootId: '00000000-0000-0000-0000-000000000000' }),
+        ...(c.owner === 'dead' ? deadOwner() : {}),
+        state: c.scope }));
+      if (c.followUp) {
+        const qDir = path.join(f.rootDir, 'follow-up-queues', childId);
+        await mkdir(qDir, { recursive: true });
+        const body = { schema: 1, bootId: 'prev-host', childId, parentTaskId: f.taskId,
+          messageId: `close-q-${tag}`, actor: 'user', text: 'queued prompt',
+          queuedAt: new Date().toISOString(), ...c.followUp };
+        await writeFile(path.join(qDir, `close-q-${tag}.json`),
+          JSON.stringify({ ...body, integrity: createHash('sha256').update(JSON.stringify(body)).digest('hex') }));
+      }
+
+      const scopeBefore = await readFile(scopePath, 'utf8');
+      const preflight = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
+      assert.equal(preflight.ok, true, `${tag}: ${preflight.error}`);
+      assert.equal(preflight.json.child.recoveryDecision.actions.closeForReplacement.allowed, c.closes,
+        `${tag}: preflight ${preflight.json.child.recoveryDecision.actions.closeForReplacement.reasonCode}`);
+      assert.equal(await readFile(scopePath, 'utf8'), scopeBefore, `${tag}: preflight is read-only`);
+
+      const closed = await f.getHost().closeFailedTurn({ conversationId: f.taskId, childId });
+      assert.equal(closed.ok, c.closes, `${tag}: closeFailedTurn ${closed.code}: ${closed.error}`);
+      const after = (await f.store.read({ childId })).child;
+      if (c.closes) {
+        assert.equal(after.status, 'failed', tag);
+        assert.equal(after.checkoutWriteEffectsReconciled, undefined, tag);
+        if (c.boot === 'same') {
+          assert.equal(JSON.parse(await readFile(scopePath, 'utf8')).state, 'drained', tag);
+        }
+      } else {
+        assert.equal(after.status, 'reconciliation-required', tag);
+        assert.equal(await readFile(scopePath, 'utf8'), scopeBefore, `${tag}: refused close must not mutate scope.json`);
+      }
+    }
+  }
+});

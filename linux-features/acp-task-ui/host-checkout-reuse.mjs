@@ -621,12 +621,25 @@ export function releaseRecoveryFor(inspection, reason = null) {
   return { firstHold, nextAction, recovery };
 }
 
-// Output that could not be finalized is the release contract's output hold, so
-// the refusal names that next step. Other evidence names no action, so nothing
-// retries it automatically.
+function hasDurableOutputInvalidation(child) {
+  const diagnostic = child?.lastFailure?.diagnostic;
+  return Boolean(
+    child?.outputReconciliation ||
+    child?.durableOutput?.invalidated === true ||
+    child?.durableOutput?.invalidationUnverified === true ||
+    diagnostic?.outputInvalidated === true ||
+    ["OUTPUT_INVALID", "OUTPUT_LATE", "POST_TERMINAL_UPDATE",
+      "OUTPUT_PERSISTENCE_FAILED", "OUTPUT_IDENTITY_MISMATCH"].includes(diagnostic?.reason),
+  );
+}
+
+// Durable output invalidation (such as terminal OUTPUT_INVALID or OUTPUT_LATE)
+// cannot clear by waiting, so it requires inspection/reconciliation rather than
+// await-output-drain. Other evidence names no action; neither schedules
+// automatic resume retries.
 function unresolvedEvidenceHold(child) {
-  const detail = child?.lastFailure?.diagnostic?.reason === "OUTPUT_INVALID"
-    ? releaseRecoveryFor({ nextAction: "await-output-drain" }) : null;
+  const detail = hasDurableOutputInvalidation(child)
+    ? releaseRecoveryFor({ nextAction: "retain-and-inspect" }) : null;
   return { error: "prior writer has unresolved output or recovery evidence; checkout remains held",
     code: "prior_writer_unreconciled",
     ...(detail ? { releaseNextAction: detail.nextAction, releaseRecovery: detail.recovery } : {}) };
@@ -1150,7 +1163,7 @@ export function createCheckoutReuseInspector({
       catch { return { error: "prior writer recovery state could not be verified",
         code: "prior_writer_unreconciled" }; }
       if (!current || current.childId !== priorId || hasUnresolvedRecoveryEvidence(current)) {
-        return unresolvedEvidenceHold(current);
+        return unresolvedEvidenceHold(current?.childId === priorId ? current : null);
       }
     }
     const currentEpoch = priorLock?.ownerEpoch ?? worktree.ownerEpoch ?? 1;

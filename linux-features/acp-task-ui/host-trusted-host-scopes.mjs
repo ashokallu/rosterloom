@@ -90,17 +90,35 @@ async function currentBoot() {
   return boot;
 }
 
+async function readPrivateBytes(file, uid, maxBytes, label) {
+  let handle;
+  try {
+    handle = await fs.open(file, C.O_RDONLY | C.O_NOFOLLOW);
+    const info = await handle.stat();
+    if (!info.isFile() || (uid !== undefined && info.uid !== uid) || info.nlink !== 1 ||
+        (info.mode & 0o077) !== 0 || info.size > maxBytes)
+      throw Error(`${label} is not private`);
+    const bytes = await handle.readFile();
+    const after = await handle.stat();
+    if (bytes.length !== info.size || info.dev !== after.dev || info.ino !== after.ino ||
+        info.size !== after.size || info.mtimeMs !== after.mtimeMs || info.ctimeMs !== after.ctimeMs)
+      throw Error(`${label} changed while reading`);
+    return bytes;
+  } finally { await handle?.close(); }
+}
+
 // Confined sessions have no transient scope. The host records the Linux boot
 // before every launch, then ties that record to the launch's saved binding. A
 // record from an earlier boot proves every process of that launch, and of any
 // launch before it, has ended. A missing, altered or same-boot record proves
 // nothing.
 export function createConfinedLaunchBootStore({ rootDir }) {
+  const uid = process.getuid?.();
   const directory = path.join(rootDir, 'confined-launch-boots');
   const keyFile = path.join(directory, 'key');
   const fileFor = childId => path.join(directory, `${createHash('sha256').update(childId).digest('hex')}.json`);
   const readKey = async () => {
-    const key = await fs.readFile(keyFile);
+    const key = await readPrivateBytes(keyFile, uid, 32, 'confined launch key');
     if (key.length !== 32) throw Error('confined launch key is invalid');
     return key;
   };
@@ -115,11 +133,11 @@ export function createConfinedLaunchBootStore({ rootDir }) {
     createHmac('sha256', key).update(JSON.stringify([1, childId, bootId, bindingDigest])).digest('hex');
   // null: never recorded. false: recorded but not trustworthy.
   const read = async childId => {
-    let text;
-    try { text = await fs.readFile(fileFor(childId), 'utf8'); }
+    let bytes;
+    try { bytes = await readPrivateBytes(fileFor(childId), uid, 16 * 1024, 'confined launch record'); }
     catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
     try {
-      const record = JSON.parse(text);
+      const record = JSON.parse(bytes.toString('utf8'));
       const expected = Buffer.from(sign(await readKey(), record));
       const actual = Buffer.from(String(record.mac));
       return record.childId === childId && BOOT.test(record.bootId ?? '') &&
@@ -183,22 +201,12 @@ function validRecord(value, childId) {
 }
 
 async function readRecord(file, childId, uid) {
-  let handle;
   try {
-    handle = await fs.open(file, C.O_RDONLY | C.O_NOFOLLOW);
-    const info = await handle.stat();
-    if (!info.isFile() || info.uid !== uid || info.nlink !== 1 || (info.mode & 0o077) !== 0 || info.size > 16 * 1024)
-      throw Error('trusted-host scope record is not private');
-    const bytes = await handle.readFile();
-    const after = await handle.stat();
-    if (bytes.length !== info.size || info.dev !== after.dev || info.ino !== after.ino ||
-        info.size !== after.size || info.mtimeMs !== after.mtimeMs || info.ctimeMs !== after.ctimeMs)
-      throw Error('trusted-host scope record changed while reading');
+    const bytes = await readPrivateBytes(file, uid, 16 * 1024, 'trusted-host scope record');
     const value = JSON.parse(bytes.toString('utf8'));
     if (!validRecord(value, childId) || value.uid !== uid) throw Error('trusted-host scope record is invalid');
     return value;
   } catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
-  finally { await handle?.close(); }
 }
 
 // The cgroup2 events file reports whether this group or any sub-group still

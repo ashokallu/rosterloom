@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildRecoveryCheckpoint, verifyRecoveryCheckpoint,
   chooseRecovery, recoveryContext, isResumable, RESUMABLE_REASONS,
-  latestSubmittedPrompt, assessLinkedReplacementPrompt, classifyDeliveryProof,
+  latestSubmittedPrompt, latestDispatchedPromptId, isCleanCompletedTurn,
+  assessLinkedReplacementPrompt, classifyDeliveryProof,
   classifyFailedTurnRecovery, summarizeSessionContinuation,
   claudeUsageLimitNotice, claudeUsageLimitNoticeFromError, acpRemoteErrorLabel,
   isCleanlyClosedTransportFailure, isSettledRetainedProviderFailure, supportsSameSessionReconnect } from './host-recovery-policy.mjs';
@@ -584,4 +585,151 @@ test('classifyDeliveryProof trusts before-prompt-write detail only before local 
     },
   };
   assert.equal(classifyDeliveryProof(withoutPreWriteCause, prompt), 'uncertain');
+});
+
+test('isCleanCompletedTurn allows a later clean turn after an earlier failure while retaining output and recovery fences', () => {
+  const base = {
+    messages: [
+      { messageId: 'p1', actor: 'user', text: 'turn 1' },
+      { messageId: 'p2', actor: 'user', text: 'turn 2' },
+      { messageId: 'a2', actor: 'agent', text: 'ok' },
+    ],
+    activity: [
+      { messageId: 'p1', stage: 'adapter-invoked' },
+      { messageId: 'p2', stage: 'adapter-invoked' },
+      { messageId: 'p2', stage: 'complete' },
+    ],
+    lastFailure: {
+      promptMessageId: 'p1',
+      jobId: 'job-1',
+      diagnostic: {
+        outcome: 'FAILED', completeness: 'COMPLETE', reason: 'REMOTE_ERROR',
+        sessionClosed: false, cleanupComplete: false, sessionRetained: true, detail: '',
+      },
+    },
+    durableOutput: { promptMessageId: 'p2', jobId: 'job-2', partial: false, bytes: 2 },
+  };
+  assert.equal(isCleanCompletedTurn(base), true);
+  assert.equal(isCleanCompletedTurn({ ...base, messages: base.messages.slice(1), historyTruncated: true }), true);
+  assert.equal(isCleanCompletedTurn({ ...base, messages: base.messages.slice(1), historyTruncated: false }), false);
+  assert.equal(isCleanCompletedTurn({ ...base, lastFailure: { ...base.lastFailure, promptMessageId: 'p2' } }), false);
+  assert.equal(isCleanCompletedTurn({ ...base, lastFailure: { ...base.lastFailure, promptMessageId: '' } }), false);
+  assert.equal(isCleanCompletedTurn({
+    ...base,
+    activity: [{ messageId: 'p1', stage: 'complete' }, { messageId: 'p2', stage: 'adapter-invoked' }],
+    lastFailure: { ...base.lastFailure, promptMessageId: 'p2' },
+  }, 'p1'), false);
+  assert.equal(isCleanCompletedTurn({
+    ...base,
+    lastFailure: { ...base.lastFailure, diagnostic: { ...base.lastFailure.diagnostic, outputInvalidated: true } },
+  }), false);
+  assert.equal(isCleanCompletedTurn({
+    ...base,
+    lastFailure: { ...base.lastFailure, diagnostic: { ...base.lastFailure.diagnostic, reason: 'OUTPUT_LATE' } },
+  }), false);
+  assert.equal(isCleanCompletedTurn({ ...base, durableOutput: { ...base.durableOutput, partial: true } }), false);
+  assert.equal(isCleanCompletedTurn({ ...base, durableOutput: { ...base.durableOutput, invalidated: true } }), false);
+  assert.equal(isCleanCompletedTurn({ ...base, outputReconciliation: { reason: 'OUTPUT_LATE' } }), false);
+  assert.equal(isCleanCompletedTurn({ ...base, recoveryFence: { reason: 'IN_PROCESS_RECONCILIATION' } }), false);
+  assert.equal(isCleanCompletedTurn({ ...base, resumeState: { phase: 'starting' } }), false);
+});
+
+test('latestDispatchedPromptId preserves steered or prelaunch-interrupted prompts with reply, output, invocation, or failure evidence', () => {
+  const cleanRetired = {
+    messages: [
+      { messageId: 'p1', actor: 'user', text: 'done' },
+      { messageId: 'a1', actor: 'agent', text: 'reply' },
+      { messageId: 'p2', actor: 'user', text: 'queued' },
+    ],
+    activity: [
+      { messageId: 'p1', stage: 'complete' },
+      { messageId: 'p2', stage: 'failed-unconfirmed', prelaunchInterrupted: true },
+    ],
+  };
+  assert.equal(latestDispatchedPromptId(cleanRetired), 'p1');
+  assert.equal(isCleanCompletedTurn(cleanRetired), true);
+  assert.equal(latestDispatchedPromptId({
+    ...cleanRetired,
+    activity: [{ messageId: 'p1', stage: 'complete' }, { messageId: 'p2', stage: 'steered' }],
+  }), 'p1');
+  assert.equal(latestDispatchedPromptId({
+    ...cleanRetired,
+    messages: [...cleanRetired.messages, { messageId: 'a2', actor: 'agent', text: 'late reply' }],
+  }), 'p2');
+  assert.equal(latestDispatchedPromptId({
+    ...cleanRetired,
+    durableOutput: { promptMessageId: 'p2', partial: false },
+  }), 'p2');
+  assert.equal(latestDispatchedPromptId({
+    ...cleanRetired,
+    activity: [
+      { messageId: 'p1', stage: 'complete' },
+      { messageId: 'p2', stage: 'adapter-invoked' },
+      { messageId: 'p2', stage: 'failed-unconfirmed', prelaunchInterrupted: true },
+    ],
+  }), 'p2');
+  const withFailureOnTrailing = {
+    ...cleanRetired,
+    lastFailure: {
+      promptMessageId: 'p2',
+      jobId: null,
+      diagnostic: {
+        outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR',
+        sessionClosed: true, cleanupComplete: true, detail: '',
+      },
+    },
+  };
+  assert.equal(latestDispatchedPromptId(withFailureOnTrailing), 'p2');
+  assert.equal(isCleanCompletedTurn(withFailureOnTrailing), false);
+});
+
+test('classifyFailedTurnRecovery requires sameBootPriorOwnerGone for same-boot APP_RESTARTED scopes', () => {
+  for (const targetMode of ['isolated-worktree', 'read-only']) {
+    const child = {
+      childId: `child-${targetMode}`,
+      status: 'reconciliation-required',
+      accessMode: 'trusted-full-host',
+      targetMode,
+      binding: { sessionId: 'sess-1', connectionId: 'conn-1' },
+      progress: { kind: 'status', title: RECONCILIATION_PROGRESS.APP_RESTARTED, status: 'failed' },
+      messages: [
+        { messageId: 'p1', actor: 'user', text: 'turn 1' },
+        { messageId: 'a1', actor: 'agent', text: 'done' },
+      ],
+      activity: [{ messageId: 'p1', stage: 'complete' }],
+    };
+    const sameBootDrainedHeld = classifyFailedTurnRecovery({
+      child,
+      trustedScopeState: { exists: true, state: 'drained', sameBoot: true, bindingMatches: true },
+      sameBootPriorOwnerGone: false,
+    });
+    assert.equal(sameBootDrainedHeld.proof.cleanupProven, false, targetMode);
+    assert.equal(sameBootDrainedHeld.actions.resume.allowed, false, targetMode);
+    assert.equal(sameBootDrainedHeld.actions.closeForReplacement.allowed, false, targetMode);
+
+    const sameBootDrainedGone = classifyFailedTurnRecovery({
+      child,
+      trustedScopeState: { exists: true, state: 'drained', sameBoot: true, bindingMatches: true },
+      sameBootPriorOwnerGone: true,
+    });
+    assert.equal(sameBootDrainedGone.proof.cleanupProven, true, targetMode);
+    assert.equal(sameBootDrainedGone.actions.resume.allowed, true, targetMode);
+    assert.equal(sameBootDrainedGone.actions.closeForReplacement.allowed, true, targetMode);
+
+    const sameBootBoundHeld = classifyFailedTurnRecovery({
+      child,
+      trustedScopeState: { exists: true, state: 'bound', sameBoot: true, bindingMatches: true },
+      sameBootBoundDrainProven: true,
+      sameBootPriorOwnerGone: false,
+    });
+    assert.equal(sameBootBoundHeld.proof.cleanupProven, false, targetMode);
+    assert.equal(sameBootBoundHeld.actions.resume.allowed, false, targetMode);
+
+    const rebootBound = classifyFailedTurnRecovery({
+      child,
+      trustedScopeState: { exists: true, state: 'bound', sameBoot: false, bindingMatches: true },
+    });
+    assert.equal(rebootBound.proof.cleanupProven, true, targetMode);
+    assert.equal(rebootBound.actions.resume.allowed, true, targetMode);
+  }
 });

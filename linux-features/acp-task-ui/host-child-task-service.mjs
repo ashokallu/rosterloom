@@ -15859,19 +15859,30 @@ export function createAcpChildTaskHost(options = {}) {
     } catch { return false; }
   }
 
+  function isRestartedTrustedHostHold(child) {
+    return [STATUS_RUNNING, STATUS_RECONCILIATION_REQUIRED].includes(child?.status) &&
+      child.accessMode === "trusted-full-host" &&
+      child.resumeState?.phase !== "starting" &&
+      !child.recoveryFence &&
+      child.progress?.title === RECONCILIATION_PROGRESS.APP_RESTARTED &&
+      !isOpenPromptFreeResume(child);
+  }
+
   async function proveTrustedResumeDrain(child, retainedSameScope) {
     const childId = child.childId;
     const expectedBindingDigest = trustedHostBindingDigest(child.binding);
     if (!expectedBindingDigest || startupRecoveryBusy(childId) || isolatedVerificationBlocked(child)) return false;
+    const requirePriorOwnerGone = isRestartedTrustedHostHold(child);
     try {
       if (!await queueOwnershipAvailable()) return false;
       return await options.trustedHostScopes?.withAlreadyDrainedProof?.(childId, proof =>
         isTrustedHostScopeReceipt(proof) && proof.childId === childId && proof.scopeEmpty === true &&
+        (!requirePriorOwnerGone || proof.priorOwnerGone === true) &&
         proof.bindingDigest === expectedBindingDigest && !startupRecoveryBusy(childId) &&
         trustedResumeOwnedGroupEmpty(childId, proof), {
           expectedBindingDigest,
           allowStaleBound: mayReadStaleBoundScopeForResume(child, retainedSameScope),
-          allowCurrentOwner: true,
+          allowCurrentOwner: !requirePriorOwnerGone,
         }) === true;
     } catch { return false; }
   }
@@ -15904,13 +15915,15 @@ export function createAcpChildTaskHost(options = {}) {
   async function proveResumeWriterGone(child) {
     const childId = child.childId;
     const expectedBindingDigest = trustedHostBindingDigest(child.binding);
-    if (!expectedBindingDigest) return false;
+    if (!expectedBindingDigest || startupRecoveryBusy(childId) || isolatedVerificationBlocked(child)) return false;
     try {
+      if (!await queueOwnershipAvailable()) return false;
       return await options.trustedHostScopes?.withAlreadyDrainedProof?.(childId, proof =>
-        isTrustedHostScopeReceipt(proof) && proof.childId === childId && proof.priorOwnerGone === true &&
-        proof.bindingDigest === expectedBindingDigest && trustedResumeOwnedGroupEmpty(childId, proof), {
+        isTrustedHostScopeReceipt(proof) && proof.childId === childId && proof.scopeEmpty === true &&
+        proof.priorOwnerGone === true && proof.bindingDigest === expectedBindingDigest &&
+        !startupRecoveryBusy(childId) && trustedResumeOwnedGroupEmpty(childId, proof), {
           expectedBindingDigest, allowStaleBound: mayReadStaleBoundScopeForResume(child, false),
-          allowCurrentOwner: true,
+          allowCurrentOwner: false,
         }) === true;
     } catch { return false; }
   }
@@ -15933,7 +15946,7 @@ export function createAcpChildTaskHost(options = {}) {
     return { checkout: child.currentCheckout, inventoryDigest: inventory.observationDigest, operation: scopeOperationReference(operation) };
   }
 
-  async function settleScopedHostForResume(childId, parentTaskId, child, { manualPromptFree = false, alreadyDrainedOnly = false, allowDrain = false, retainedSameScope = false, allowUnbound = false, allowSettledTransportLoss = false, boundStartupRequest = null, normalResume = false, currentCheckoutRequest = null } = {}) {
+  async function settleScopedHostForResume(childId, parentTaskId, child, { manualPromptFree = false, alreadyDrainedOnly = false, allowDrain = false, retainedSameScope = false, allowUnbound = false, allowSettledTransportLoss = false, boundStartupRequest = null, normalResume = false, restartedClose = false, currentCheckoutRequest = null } = {}) {
     const recoveryPromptId = manualPromptFree ? manualRecoveryPromptId(child, allowSettledTransportLoss) : null;
     const scopes = options.trustedHostScopes;
     const retireCurrentScope = currentCheckoutRequest !== null && manualPromptFree && retainedSameScope &&
@@ -15947,7 +15960,9 @@ export function createAcpChildTaskHost(options = {}) {
         child.parentTaskId !== parentTaskId || (!unboundSettlement && !expectedBindingDigest) ||
         hasLocalChildActivity(childId) || typeof proveDrained !== 'function' ||
         typeof store.settleTrustedHostScope !== 'function') return null;
-    const allowStaleBound = normalResume && manualPromptFree && mayReadStaleBoundScopeForResume(child, retainedSameScope);
+    const requirePriorOwnerGone = !unboundSettlement && isRestartedTrustedHostHold(child);
+    const allowStaleBound = (normalResume && manualPromptFree && mayReadStaleBoundScopeForResume(child, retainedSameScope)) ||
+      (restartedClose && requirePriorOwnerGone && mayReadStaleBoundScopeForResume(child, false));
     try {
       if (retireCurrentScope) {
         // Retire only the recorded process scope, after taking this desktop's
@@ -15963,7 +15978,7 @@ export function createAcpChildTaskHost(options = {}) {
           ? (proof?.bindingDigest === null && trustedHostUnboundScopeDigest(proof, childId) !== null)
           : proof?.bindingDigest === expectedBindingDigest;
         if (!isTrustedHostScopeReceipt(proof) || !proofMatches || hasLocalChildActivity(childId)) return null;
-        if (normalResume && (startupRecoveryBusy(childId) || !trustedResumeOwnedGroupEmpty(childId, proof))) return null;
+        if ((normalResume || restartedClose) && (startupRecoveryBusy(childId) || !trustedResumeOwnedGroupEmpty(childId, proof))) return null;
         const confirmRetired = () => typeof options.confirmTrustedHostScopeRetired !== "function" ||
           options.confirmTrustedHostScopeRetired(childId, proof, unboundSettlement ? { allowUnbound: true } : undefined) === true;
         if (boundStartupRequest === null && !confirmRetired()) return null;
@@ -15992,11 +16007,15 @@ export function createAcpChildTaskHost(options = {}) {
           const currentCheckoutRecovery = retireCurrentScope
             ? await reconcileRetainedCurrentCheckout(current, adapters.get(current.agentKind), currentCheckoutRequest) : null;
           if (retireCurrentScope && (currentCheckoutRecovery === null || startupRecoveryBusy(childId))) return null;
+          const restartedCurrent = !unboundSettlement && isRestartedTrustedHostHold(current);
+          if (restartedCurrent && boundStartupRequest === null && recoveryPromptId === null &&
+              proof.priorOwnerGone !== true) return null;
           let provenNotDispatchedPromptIds = [];
           const writerGoneResume = manualPromptFree && normalResume && boundStartupRequest === null &&
             recoveryPromptId === null && proof.priorOwnerGone === true;
-          const completedTurnResume = writerGoneResume && current.targetMode === "current-branch" &&
-            isCleanCompletedTurn(current);
+          const writerGoneClose = restartedClose && restartedCurrent && boundStartupRequest === null &&
+            recoveryPromptId === null && proof.priorOwnerGone === true;
+          const completedTurnResume = (writerGoneResume || writerGoneClose) && isCleanCompletedTurn(current);
           if (recoveryPromptId !== null) {
             if (manualRecoveryPromptId(current, allowSettledTransportLoss) !== recoveryPromptId) return null;
             const recovered = await recoverFollowUps(childId);
@@ -16004,9 +16023,10 @@ export function createAcpChildTaskHost(options = {}) {
             const classified = await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, current, recovered.entries, recoveryPromptId);
             if (classified.blocked) return null;
             provenNotDispatchedPromptIds = classified.provenNotDispatchedPromptIds;
-          } else if (completedTurnResume) {
-            // The store accepts a completed turn here, so no queued or
-            // uncertain follow-up may be left behind it.
+          } else if (completedTurnResume || writerGoneResume || writerGoneClose) {
+            // Restarted trusted-host settlement must block held, protected
+            // queued, and uncertain follow-ups across all target modes, even
+            // when recovery has already appended a held prompt to the journal.
             const recovered = await recoverFollowUps(childId);
             if (recovered.error !== null) return null;
             const classified = await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, current,
@@ -16019,8 +16039,9 @@ export function createAcpChildTaskHost(options = {}) {
                 entry.delivery === "uncertain" || entry.delivery === "invoked-unconfirmed" ||
                 entry.delivery === "local-write-unconfirmed" || entry.state === "interrupted-uncertain"))
               return null;
-          } else if (writerGoneResume) {
-            // The same follow-up rule the resume preflight applies.
+          } else if (manualPromptFree && normalResume && boundStartupRequest === null) {
+            // Enforce the same uncertain-follow-up hold as resume preflight;
+            // never settle a prompt-free reopen without inspecting follow-ups.
             const recovered = await recoverFollowUps(childId);
             if (recovered.error !== null ||
                 (await inspectRecoveredFollowUpsForDecision(childId, parentTaskId, current, recovered.entries)).uncertain)
@@ -16063,7 +16084,7 @@ export function createAcpChildTaskHost(options = {}) {
           return (await store.read({ childId })).child;
         };
         return boundStartupRequest === null ? settle() : withFollowUpQueueLock(childId, settle);
-      }, { allowCurrentOwner: true, ...(normalResume
+      }, { allowCurrentOwner: !requirePriorOwnerGone, ...((normalResume || restartedClose)
         ? { expectedBindingDigest, allowStaleBound, persistDrainIf: result => result?.childId === childId } : {}) });
     } catch { return null; }
   }
@@ -16199,6 +16220,11 @@ export function createAcpChildTaskHost(options = {}) {
       trustedScopeState.bindingMatches === true && await proveTrustedResumeDrain(child,
         child.recoveryFence?.reason === "IN_PROCESS_RECONCILIATION" &&
         await isProvenSameScopeRetainedFollowUpFence(childId, child));
+    const sameBootPriorOwnerGone = isRestartedTrustedHostHold(child) &&
+      trustedScopeState?.exists === true && trustedScopeState.unreadable !== true &&
+      trustedScopeState.sameBoot === true && trustedScopeState.bindingMatches === true &&
+      ["bound", "drained"].includes(trustedScopeState.state) &&
+      await proveResumeWriterGone(child);
     const resumeAttemptFence = child.accessMode === "trusted-full-host" && child.resumeState?.phase === "starting" &&
       typeof store.verifyResumeAttemptFence === "function"
       ? await store.verifyResumeAttemptFence({
@@ -16266,17 +16292,21 @@ export function createAcpChildTaskHost(options = {}) {
     }
     const { uncertain: followUpQueueUncertain, provenNotDispatchedPromptIds } =
       await inspectRecoveredFollowUpsForDecision(childId, parentTaskId, child, entries);
-    // Submit settles a completed current-branch turn only with no follow-up left
-    // behind it, so preflight must report the same hold.
-    const completedTurnCandidate = child.status === STATUS_RECONCILIATION_REQUIRED &&
-      child.targetMode === "current-branch" && child.accessMode === "trusted-full-host" &&
-      trustedScopeState?.exists === true && trustedScopeState.bindingMatches === true &&
-      isCleanCompletedTurn(child);
+    // Submit settles a restarted trusted-host hold only with no held,
+    // protected queued, or uncertain follow-up left behind it, across all
+    // target modes (even if recovery appended a held prompt to messages).
+    const restartedTrustedHold = isRestartedTrustedHostHold(child) &&
+      trustedScopeState?.exists === true && trustedScopeState.bindingMatches === true;
+    const completedTurnCandidate = restartedTrustedHold && isCleanCompletedTurn(child);
+    const restartedFollowUps = restartedTrustedHold && !queueInspectionFailed
+      ? await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child, unsettledFollowUps(entries))
+      : null;
     const startupQueueBlocked = (boundStartupHold && (queueInspectionFailed ||
       (await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child, entries)).blocked)) ||
-      (completedTurnCandidate && (queueInspectionFailed ||
-        (await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child,
-          unsettledFollowUps(entries))).blocked));
+      (restartedTrustedHold && (queueInspectionFailed || restartedFollowUps?.blocked === true));
+    const decisionProvenNotDispatched = restartedFollowUps?.provenNotDispatchedPromptIds?.length
+      ? [...new Set([...provenNotDispatchedPromptIds, ...restartedFollowUps.provenNotDispatchedPromptIds])]
+      : provenNotDispatchedPromptIds;
     let authorityMatches = true;
     let authorityReason = null;
     let routeAvailable = true;
@@ -16368,7 +16398,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
     }
     const completedTurnResumeProven = completedTurnCandidate &&
-      await proveResumeWriterGone(child);
+      (trustedScopeState?.sameBoot === true ? sameBootPriorOwnerGone : await proveResumeWriterGone(child));
     const checkoutWriteEffectsUnreconciled = child.status === STATUS_RECONCILIATION_REQUIRED &&
       child.targetMode === "current-branch" && !completedTurnResumeProven &&
       child.checkoutWriteEffectsReconciled !== true &&
@@ -16415,7 +16445,7 @@ export function createAcpChildTaskHost(options = {}) {
       worktreeReason = unavailableReason;
     }
     const decisionChild = child.status === STATUS_RUNNING && !liveTransportOpen &&
-        child.accessMode === "trusted-full-host" && !child.lastFailure
+        child.accessMode === "trusted-full-host" && (!child.lastFailure || isCleanCompletedTurn(child))
       ? { ...child, status: STATUS_RECONCILIATION_REQUIRED } : child;
     return classifyFailedTurnRecovery({
       child: decisionChild,
@@ -16427,6 +16457,7 @@ export function createAcpChildTaskHost(options = {}) {
       recovering,
       trustedScopeState,
       sameBootBoundDrainProven,
+      sameBootPriorOwnerGone,
       sameBootResumeAttemptDrainProven,
       settledScopeDrainProven,
       resumeAttemptFence,
@@ -16438,7 +16469,7 @@ export function createAcpChildTaskHost(options = {}) {
       hasResumedSuccessor,
       hasReplacementSuccessor,
       followUpQueueUncertain: followUpQueueUncertain || startupQueueBlocked,
-      ...(provenNotDispatchedPromptIds.length ? { provenNotDispatchedPromptIds } : {}),
+      ...(decisionProvenNotDispatched.length ? { provenNotDispatchedPromptIds: decisionProvenNotDispatched } : {}),
       authorityMatches,
       authorityReason,
       ownerResumeBlocked,
@@ -29136,15 +29167,19 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("a successor already exists for this session",
         { code: "successor_exists", delivery: "not-dispatched" });
     }
+    const restartedHoldClose = isRestartedTrustedHostHold(child);
+    const completedRestartClose = restartedHoldClose && isCleanCompletedTurn(child);
     const recovered = await recoverFollowUps(childId);
     const classified = recovered.error === null
-      ? await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child, recovered.entries, null)
+      ? await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child,
+          restartedHoldClose ? unsettledFollowUps(recovered.entries) : recovered.entries, null)
       : { blocked: true };
     if (recovered.error !== null || classified.blocked) {
       return fail("uncertain or pending follow-ups must settle before closing for replacement",
         { code: "queued_delivery_uncertain", delivery: "not-dispatched" });
     }
     if (child.targetMode === "current-branch" && child.checkoutWriteEffectsReconciled !== true &&
+        !completedRestartClose &&
         classifyDeliveryProof(child) !== "not-dispatched") {
       return fail("this writer's checkout write effects are not reconciled; reconcile the checkout before verified closure",
         { code: "checkout_write_effects_unreconciled", status: STATUS_RECONCILIATION_REQUIRED, delivery: "not-dispatched" });
@@ -29259,7 +29294,12 @@ export function createAcpChildTaskHost(options = {}) {
       const sameBootUnboundExited = Boolean(isUnbound && scopeState?.exists === true &&
         !scopeState.hasBindingDigest && scopeState.state === "bound" && scopeState.sameBoot === true &&
         !hasLocalChildActivity(childId) && options.trustedHostOwnedGroupEmpty?.(childId) === true);
-      const scopeAlreadyDrained = Boolean(sameBootUnboundExited || (scopeState?.exists === true &&
+      const appRestartedHold = !child.recoveryFence && child.progress?.title === RECONCILIATION_PROGRESS.APP_RESTARTED;
+      const restartedHold = !isUnbound && isRestartedTrustedHostHold(child);
+      const sameBootRestartDrained = Boolean(restartedHold && scopeState?.exists === true &&
+        scopeState.bindingMatches === true && scopeState.state === "bound" && scopeState.sameBoot === true &&
+        mayReadStaleBoundScopeForResume(child, false) && await proveResumeWriterGone(child));
+      const scopeAlreadyDrained = Boolean(sameBootUnboundExited || sameBootRestartDrained || (scopeState?.exists === true &&
         (isUnbound
           ? (!scopeState.hasBindingDigest &&
               (['unstarted', 'drained'].includes(scopeState.state) ||
@@ -29284,7 +29324,6 @@ export function createAcpChildTaskHost(options = {}) {
             { code: "transport_bound", status: STATUS_RECONCILIATION_REQUIRED, delivery: "not-dispatched" });
         }
       } else {
-        const appRestartedHold = !child.recoveryFence && child.progress?.title === RECONCILIATION_PROGRESS.APP_RESTARTED;
         if (manualRecoveryPromptId(child) === null &&
             child.recoveryFence?.reason !== "TRUSTED_HOST_SCOPE_CLEANUP" &&
             !appRestartedHold && !isUnbound) {
@@ -29295,6 +29334,7 @@ export function createAcpChildTaskHost(options = {}) {
           { manualPromptFree: manualRecoveryPromptId(child) !== null,
             alreadyDrainedOnly: !sameBootUnboundExited,
             ...(sameBootUnboundExited ? { allowDrain: true } : {}),
+            ...(restartedHold ? { restartedClose: true } : {}),
             allowUnbound: isUnbound });
       }
     } else {

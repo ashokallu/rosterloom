@@ -23,6 +23,7 @@ import { pathToFileURL } from 'node:url';
 import { createChildTransferLedger } from './host-child-transfer-ledger.mjs';
 import { checkoutTargetId, produceWriterRelease } from './host-writer-release-producer.mjs';
 import { summarizeReleaseDecision } from './host-writer-release.mjs';
+import { canRetryResumeRefusal, createAutoResumeSupervisor } from './host-auto-resume.mjs';
 
 const BOOT = 'b007-7f3a';
 const GENERATION = 'ctrl-gen-12';
@@ -189,6 +190,8 @@ async function createFixture(t, {
   accessMode = null,
   writerHostScope = undefined,
   proveSameChildStopped = null,
+  hasUnresolvedRecoveryEvidence = undefined,
+  storeRead = undefined,
 } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'checkout-reuse-recovery-'));
   t.after(async () => { await rm(root, { recursive: true, force: true }); });
@@ -284,7 +287,10 @@ async function createFixture(t, {
 
   const worktreeStateWrites = [];
   const inspector = createCheckoutReuseInspector({
-    store: { async setWorktreeState(request) { worktreeStateWrites.push(request); } },
+    store: {
+      async setWorktreeState(request) { worktreeStateWrites.push(request); },
+      ...(typeof storeRead === 'function' ? { read: storeRead } : {}),
+    },
     transferLedger: ledgerProxy,
     collectInventory: async (checkoutPath, baseline) => ({
       ok: true,
@@ -309,6 +315,7 @@ async function createFixture(t, {
     acquireReleaseAuthority,
     autoReleaseWriter: () => autoRelease,
     proveSameChildStopped,
+    ...(typeof hasUnresolvedRecoveryEvidence === 'function' ? { hasUnresolvedRecoveryEvidence } : {}),
   });
 
   const priorChild = {
@@ -890,4 +897,116 @@ test('a retained checkout with a large ignored tree keeps a handoff digest', asy
   for (const name of names) await writeFile(path.join(root, 'ignored', name), 'fixture');
   const many = await computeRetainedWorktreeStateDigest(root, inventory);
   assert.match(many, /^[a-f0-9]{64}$/u);
+});
+
+test('terminal OUTPUT_INVALID returns retain-and-inspect with no retry while verified pending writes emit await-output-drain', async (t) => {
+  const invalidFixture = await createFixture(t, {
+    status: 'reconciliation-required',
+    unsettled: true,
+    hasUnresolvedRecoveryEvidence: (child) => child?.durableOutput?.invalidated === true ||
+      child?.lastFailure?.diagnostic?.reason === 'OUTPUT_INVALID',
+  });
+  const invalidPrior = {
+    ...invalidFixture.priorChild,
+    durableOutput: { promptMessageId: 'p1', jobId: 'job-1', partial: true, invalidated: true, pendingCharacter: true },
+    lastFailure: {
+      promptMessageId: 'p1',
+      jobId: 'job-1',
+      diagnostic: {
+        outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'OUTPUT_INVALID',
+        sessionClosed: false, cleanupComplete: false, detail: '',
+      },
+    },
+  };
+  const invalidHold = await invalidFixture.inspector.reconcileAndInspectPriorIsolatedWorktree(invalidPrior, {});
+  assert.equal(invalidHold.code, 'prior_writer_unreconciled');
+  assert.equal(invalidHold.releaseNextAction, 'retain-and-inspect');
+  assert.match(invalidHold.releaseRecovery, /verify the named writer, scope, output or effect/iu);
+  assert.equal((await invalidFixture.lock()).state, 'active');
+  assert.equal(canRetryResumeRefusal({
+    status: 'failed',
+    delivery: 'not-dispatched',
+    hasRecoveryHold: false,
+    code: invalidHold.code,
+    releaseNextAction: invalidHold.releaseNextAction,
+  }), false);
+
+  const scheduled = [];
+  let attempts = 0;
+  const supervisor = createAutoResumeSupervisor({
+    clock: {
+      now: () => 1000,
+      random: () => 0,
+      schedule: (fn, ms) => { const entry = { fn, ms }; scheduled.push(entry); return entry; },
+      cancel: (entry) => { const idx = scheduled.indexOf(entry); if (idx >= 0) scheduled.splice(idx, 1); },
+    },
+  });
+  const started = supervisor.start({
+    childId: SUCCESSOR_ID,
+    immediate: true,
+    attempt: async () => {
+      attempts += 1;
+      const retryable = canRetryResumeRefusal({
+        status: 'failed',
+        delivery: 'not-dispatched',
+        hasRecoveryHold: false,
+        code: invalidHold.code,
+        releaseNextAction: invalidHold.releaseNextAction,
+      });
+      return { outcome: retryable ? 'retry' : 'held', reason: invalidHold.code };
+    },
+  });
+  assert.equal(started, true);
+  assert.equal(scheduled.length, 1);
+  await scheduled.shift().fn();
+  assert.equal(attempts, 1);
+  assert.equal(scheduled.length, 0, 'terminal OUTPUT_INVALID must schedule zero retries');
+  assert.equal(supervisor.status(SUCCESSOR_ID)?.status, 'held');
+
+  const pendingFixture = await createFixture(t, {
+    status: 'failed',
+    unsettled: false,
+    sourceOverrides: {
+      journal: {
+        async observe() {
+          return {
+            pendingWrites: 2, acceptedThrough: 12, flushedThrough: 10,
+            classified: false, partial: true, partialPreserved: false,
+          };
+        },
+      },
+    },
+  });
+  const pendingHold = await pendingFixture.inspector.reconcileAndInspectPriorIsolatedWorktree(
+    pendingFixture.priorChild, {},
+  );
+  assert.equal(pendingHold.code, 'checkout_reconciliation_evidence_required');
+  assert.equal(pendingHold.releaseFirstHold, 'output-pending:2');
+  assert.equal(pendingHold.releaseNextAction, 'await-output-drain');
+  assert.match(pendingHold.releaseRecovery, /output to flush/iu);
+  assert.equal(canRetryResumeRefusal({
+    status: 'failed',
+    delivery: 'not-dispatched',
+    hasRecoveryHold: false,
+    code: 'prior_writer_unreconciled',
+    releaseNextAction: pendingHold.releaseNextAction,
+  }), true, 'verified pending writes allow bounded local drain rechecks');
+});
+
+test('mismatched childId on post-inspection re-read does not inspect another child failure', async (t) => {
+  const fixture = await createFixture(t, {
+    status: 'failed',
+    unsettled: false,
+    hasUnresolvedRecoveryEvidence: () => false,
+    storeRead: async () => ({
+      child: {
+        childId: 'different-child-id',
+        lastFailure: { diagnostic: { reason: 'OUTPUT_INVALID', outputInvalidated: true } },
+      },
+    }),
+  });
+  const result = await fixture.inspector.reconcileAndInspectPriorIsolatedWorktree(fixture.priorChild, {});
+  assert.equal(result.code, 'prior_writer_unreconciled');
+  assert.equal(result.releaseNextAction, undefined);
+  assert.equal(result.releaseRecovery, undefined);
 });

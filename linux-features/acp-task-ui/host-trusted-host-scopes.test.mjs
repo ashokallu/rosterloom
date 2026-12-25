@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { createTrustedHostScopeManager, isTrustedHostScopeReceipt, trustedHostBindingDigest } from './host-trusted-host-scopes.mjs';
+import { createConfinedLaunchBootStore, createTrustedHostScopeManager, isTrustedHostScopeReceipt, trustedHostBindingDigest } from './host-trusted-host-scopes.mjs';
 import { createTrustedHostActiveRegistry } from './host-trusted-host-access.mjs';
 import { confirmTrustedHostScopeRetired, retryTrustedHostMcpStartupCleanup } from './host-runtime.mjs';
 
@@ -374,4 +374,60 @@ test('a changed cgroup mount cannot be mistaken for an empty recorded scope', as
   assert.equal(await manager.drain(scope), null);
   await writeFile(recordPath, original);
   assert.equal(isTrustedHostScopeReceipt(await manager.drain(scope)), true);
+});
+
+test('createConfinedLaunchBootStore enforces O_NOFOLLOW, privacy mode, and size bounds on read', async (t) => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'confined-boot-hardening-'));
+  await chmod(rootDir, 0o700);
+  t.after(() => rm(rootDir, { recursive: true, force: true }));
+
+  const store = createConfinedLaunchBootStore({ rootDir });
+  const childId = 'confined-hardening-child';
+  const binding = { sessionId: 'sess-hard', connectionId: 'conn-hard' };
+  const dir = path.join(rootDir, 'confined-launch-boots');
+  const keyFile = path.join(dir, 'key');
+  const recordFile = path.join(dir, `${createHash('sha256').update(childId).digest('hex')}.json`);
+
+  assert.equal(await store.inspect(childId, binding), 'unrecorded');
+  await store.record(childId);
+  await store.attach(childId, binding);
+  assert.equal(await store.inspect(childId, binding), 'unproven');
+
+  // Non-private record permissions fail closed.
+  const originalRecord = await readFile(recordFile);
+  await chmod(recordFile, 0o644);
+  await assert.rejects(() => store.inspect(childId, binding), /not private/u);
+  await chmod(recordFile, 0o600);
+  assert.equal(await store.inspect(childId, binding), 'unproven');
+
+  // Oversized record fails closed before parsing.
+  await writeFile(recordFile, 'x'.repeat(16 * 1024 + 1), { mode: 0o600 });
+  await assert.rejects(() => store.inspect(childId, binding), /not private/u);
+
+  // Symlinked record fails closed with O_NOFOLLOW.
+  const decoy = path.join(rootDir, 'decoy.json');
+  await writeFile(decoy, originalRecord, { mode: 0o600 });
+  await rm(recordFile);
+  await symlink(decoy, recordFile);
+  await assert.rejects(() => store.inspect(childId, binding), (error) => error?.code === 'ELOOP');
+  await rm(recordFile);
+  await writeFile(recordFile, originalRecord, { mode: 0o600 });
+
+  // Non-private, oversized, or symlinked key file fails closed and is never overwritten.
+  const originalKey = await readFile(keyFile);
+  await chmod(keyFile, 0o644);
+  assert.equal(await store.inspect(childId, binding), 'unproven');
+  await assert.rejects(() => store.record(childId), /not private/u);
+  await chmod(keyFile, 0o600);
+
+  await writeFile(keyFile, Buffer.alloc(64, 7), { mode: 0o600 });
+  assert.equal(await store.inspect(childId, binding), 'unproven');
+  await assert.rejects(() => store.record(childId), /not private/u);
+
+  const decoyKey = path.join(rootDir, 'decoy.key');
+  await writeFile(decoyKey, originalKey, { mode: 0o600 });
+  await rm(keyFile);
+  await symlink(decoyKey, keyFile);
+  assert.equal(await store.inspect(childId, binding), 'unproven');
+  await assert.rejects(() => store.record(childId), (error) => error?.code === 'ELOOP');
 });

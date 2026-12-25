@@ -3403,6 +3403,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     );
     const writerGoneCompleted = completedTurnResume === true && !unboundSettlement && proof.priorOwnerGone === true &&
       isCleanCompletedTurn({ ...record, ...reconciliation, lastFailure: state.failure,
+        historyTruncated: state.totalMessages > (record.messages?.length ?? 0),
         ...(output ? { durableOutput: output } : {}) }, activePromptId);
     if (record.targetMode === 'current-branch' && record.checkoutWriteEffectsReconciled !== true &&
         settlementDelivery !== 'not-dispatched' && !checkoutReconciled && !openPromptFreeCancelled &&
