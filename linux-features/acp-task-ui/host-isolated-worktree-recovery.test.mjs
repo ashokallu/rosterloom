@@ -28,6 +28,56 @@ const testWithTransfer = (name, fn) => test(name, { skip: transferPending }, fn)
 
 import { createReuseFixture, fixtureWriterSession } from './host-isolated-worktree-reuse.fixture.mjs';
 
+// Real adapters report the prompt's transport write for writer sessions too.
+// Without it the host must treat delivery as uncertain and refuses any handoff
+// before the output, release and hold checks below are ever reached.
+const reportPromptWritten = req => req.onLocalWrite?.({ method: 'session/prompt', requestId: 1,
+  observedAt: new Date().toISOString(), completed: true });
+
+// Adapters return a provider failure as a terminal result after closing the
+// session. A thrown error is uncertain delivery instead and keeps the checkout
+// held, which has its own case below.
+const failedWriterTurn = ({ text = 'Preserved partial reply', cleanupComplete = true } = {}) => ({
+  turnComplete: false, sessionClosed: true, cleanupComplete,
+  // The terminal carries the streamed text; anything else is an output mismatch.
+  messages: text ? [{ actor: 'agent', text, messageId: 'm_fixture_failed_reply' }] : [], terminalSummary: { outcome: 'FAILED', completeness: 'PARTIAL',
+    reason: 'REMOTE_ERROR', stopReason: null, cleanup: cleanupComplete ? 'CONFIRMED_EMPTY' : 'UNPROVEN' } });
+
+// Positive control for the holds below: the same failed turn with no late
+// output, hold or unclean cleanup does hand its checkout over. Each refusal
+// below is therefore caused by the condition it names.
+for (const { name, turn, handsOff } of [
+  { name: 'a cleanly failed writer hands its checkout to a successor', turn: () => failedWriterTurn(), handsOff: true },
+  { name: 'a thrown adapter error leaves delivery uncertain and keeps the checkout held', handsOff: false,
+    turn: () => { throw Object.assign(new Error('fixture adapter failure'),
+      { code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true }); } },
+]) {
+  test(name, async (t) => {
+    const bootId = await createProcReader().bootId();
+    const proc = { async bootId() { return bootId; }, async list() { return []; },
+      async cgroupProcs() { return new Set(); }, async cgroup() { return null; } };
+    const fx = await createReuseFixture(t, { writerReleaseProc: proc });
+    fx.sessionHooks.piCreate = async req => fixtureWriterSession(req, bootId, 'wg_failed_control_fixture');
+    fx.sessionHooks.piSend = async req => {
+      await reportPromptWritten(req);
+      return turn();
+    };
+    const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
+      writeScope: { prefixes: ['src'] }, message: 'Fail after the prompt is written' });
+    assert.equal(first.ok, false);
+    const sessions = fx.observedSessions.length;
+    const successor = await fx.invokeNativeSend({ reopenChildId: first.body.childId,
+      agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
+      message: 'Attempt to continue', preRecordRelease: false });
+    assert.equal(successor.ok, handsOff, successor.body.code);
+    if (handsOff) assert.ok(fx.observedSessions.length > sessions);
+    else {
+      assert.equal(successor.body.code, 'WRITE_SCOPE_UNVERIFIED');
+      assert.equal(fx.observedSessions.length, sessions);
+    }
+  });
+}
+
 test('a persisted output reconciliation hold overrides an earlier clean writer observation', async (t) => {
   const bootId = await createProcReader().bootId();
   const proc = { async bootId() { return bootId; }, async list() { return []; },
@@ -40,11 +90,11 @@ test('a persisted output reconciliation hold overrides an earlier clean writer o
     emitChunk = req.onOutputChunk;
     return fixtureWriterSession(req, bootId, 'wg_persisted_hold_fixture');
   };
-  fx.sessionHooks.piSend = async ({ jobId }) => {
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    const { jobId } = req;
     await emitChunk('Preserved partial reply', jobId);
-    throw Object.assign(new Error('fixture adapter failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true,
-    });
+    return failedWriterTurn();
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail after a cleanly preserved reply' });
@@ -58,6 +108,7 @@ test('a persisted output reconciliation hold overrides an earlier clean writer o
     agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(successor.ok, false);
+  assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(fx.observedSessions.length, sessions, 'the earlier observation must not authorize a successor');
 });
 
@@ -81,11 +132,11 @@ test('an unverified output history cannot authorize a writer handoff', async (t)
     emitChunk = req.onOutputChunk;
     return fixtureWriterSession(req, bootId, 'wg_unverified_output_fixture');
   };
-  fx.sessionHooks.piSend = async ({ jobId }) => {
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    const { jobId } = req;
     await emitChunk('Preserved partial reply', jobId);
-    throw Object.assign(new Error('fixture adapter failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true,
-    });
+    return failedWriterTurn();
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail after a cleanly preserved reply' });
@@ -96,6 +147,7 @@ test('an unverified output history cannot authorize a writer handoff', async (t)
     agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(successor.ok, false);
+  assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(fx.observedSessions.length, sessions, 'an incomplete history scan must not authorize a successor');
 });
@@ -110,12 +162,12 @@ test('late output after release prevents a successor from mounting the checkout'
     emitChunk = req.onOutputChunk;
     return fixtureWriterSession(req, bootId, 'wg_late_after_release_fixture');
   };
-  fx.sessionHooks.piSend = async ({ jobId }) => {
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    const { jobId } = req;
     writerJobId = jobId;
     await emitChunk('Preserved partial reply', jobId);
-    throw Object.assign(new Error('fixture adapter failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true,
-    });
+    return failedWriterTurn();
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail before handoff' });
@@ -138,6 +190,7 @@ test('late output after release prevents a successor from mounting the checkout'
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(lateObserved, true, 'the late output must arrive after the release was recorded');
   assert.equal(successor.ok, false);
+  assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(fx.observedSessions.length, sessions, 'no successor may start after output is invalidated');
   const retry = await fx.invokeNativeSend({ reopenChildId: first.body.childId,
     agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
@@ -168,12 +221,12 @@ test('late output blocks a released worktree while its durable hold is pending',
     emitChunk = request.onOutputChunk;
     return fixtureWriterSession(request, bootId, 'wg_pending_output_hold_fixture');
   };
-  fx.sessionHooks.piSend = async ({ jobId }) => {
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    const { jobId } = req;
     writerJobId = jobId;
     await emitChunk('Preserved partial reply', jobId);
-    throw Object.assign(new Error('fixture adapter failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true,
-    });
+    return failedWriterTurn();
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail before handoff' });
@@ -197,6 +250,7 @@ test('late output blocks a released worktree while its durable hold is pending',
       message: 'Attempt to continue', preRecordRelease: false });
     assert.ok(latePromise, 'the late output must arrive after release');
     assert.equal(successor.ok, false);
+    assert.equal(successor.body.code, 'prior_writer_unreconciled');
     assert.equal(fx.observedMounts.length, mounts, 'no successor may mount before the output hold is durable');
   } finally {
     releaseHold();
@@ -215,12 +269,12 @@ test('late output during successor startup prevents the reused checkout mount', 
     emitChunk = req.onOutputChunk;
     return fixtureWriterSession(req, bootId, 'wg_late_before_mount_fixture');
   };
-  fx.sessionHooks.piSend = async ({ jobId }) => {
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    const { jobId } = req;
     writerJobId = jobId;
     await emitChunk('Preserved partial reply', jobId);
-    throw Object.assign(new Error('fixture adapter failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true,
-    });
+    return failedWriterTurn();
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail before handoff' });
@@ -237,6 +291,7 @@ test('late output during successor startup prevents the reused checkout mount', 
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(lateObserved, true, 'the output must arrive during successor startup');
   assert.equal(successor.ok, false);
+  assert.equal(successor.body.code, 'session_create_failed');
   assert.equal(fx.observedMounts.length, mounts, 'the source hold must prevent the guarded mount');
   assert.equal(fx.observedSessions.filter(item => item.kind === 'muse' && item.phase === 'sendMessage').length, 0);
 });
@@ -246,11 +301,17 @@ test('a writer with unconfirmed cleanup keeps its checkout held', async (t) => {
   const proc = { async bootId() { return bootId; }, async list() { return []; },
     async cgroupProcs() { return new Set(); }, async cgroup() { return null; } };
   const fx = await createReuseFixture(t, { writerReleaseProc: proc });
-  fx.sessionHooks.piCreate = async req => fixtureWriterSession(req, bootId, 'wg_unclean_fixture');
-  fx.sessionHooks.piSend = async () => {
-    throw Object.assign(new Error('fixture cleanup failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: false,
-    });
+  // Neither the adapter nor the host's own scope observation confirms the drain.
+  // A host-observed closed, empty scope would release the writer regardless of
+  // the adapter's report.
+  fx.sessionHooks.piCreate = async req => {
+    const session = fixtureWriterSession(req, bootId, 'wg_unclean_fixture');
+    return { ...session, observeWriterScope: async () => ({
+      ...await session.observeWriterScope(), closed: false, membershipComplete: false }) };
+  };
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    return failedWriterTurn({ cleanupComplete: false });
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail without confirmed cleanup' });
@@ -260,6 +321,7 @@ test('a writer with unconfirmed cleanup keeps its checkout held', async (t) => {
     agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(successor.ok, false);
+  assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(fx.observedSessions.length, sessions);
 });
 
@@ -273,11 +335,11 @@ test('a partial output character cannot be classified as preserved', async (t) =
     emitChunk = req.onOutputChunk;
     return fixtureWriterSession(req, bootId, 'wg_partial_character_fixture');
   };
-  fx.sessionHooks.piSend = async ({ jobId }) => {
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    const { jobId } = req;
     await emitChunk('\ud83d', jobId);
-    throw Object.assign(new Error('fixture adapter failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true,
-    });
+    return failedWriterTurn({ text: '\ud83d' });
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail with an incomplete output character' });
@@ -287,6 +349,7 @@ test('a partial output character cannot be classified as preserved', async (t) =
     agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(successor.ok, false);
+  assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(successor.body.releaseNextAction, 'await-output-drain');
   assert.match(successor.body.releaseRecovery, /verify any partial output/iu);
   assert.equal(fx.observedSessions.length, sessions);
@@ -303,7 +366,9 @@ test('a positively never-spawned registered job does not block a clean writer ha
     generation = session.writerScopeGeneration;
     return session;
   };
-  fx.sessionHooks.piSend = async ({ target }) => {
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    const { target } = req;
     await writeFile(path.join(target, 'src/app.js'), 'export const retainedJobWork = true;\n');
     return { turnComplete: false, sessionClosed: true, cleanupComplete: true, sessionRetained: false,
       terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR' } };
@@ -341,7 +406,7 @@ test('a started-then-failed registered job without closed namespace proof keeps 
     generation = session.writerScopeGeneration;
     return session;
   };
-  fx.sessionHooks.piSend = async () => ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
+  fx.sessionHooks.piSend = async req => await reportPromptWritten(req) ?? ({ turnComplete: false, sessionClosed: true, cleanupComplete: true,
     sessionRetained: false, terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'REMOTE_ERROR' } });
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail after a job started' });
@@ -365,6 +430,7 @@ test('a started-then-failed registered job without closed namespace proof keeps 
     agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
     message: 'Attempt to continue', preRecordRelease: false });
   assert.equal(successor.ok, false);
+  assert.equal(successor.body.code, 'prior_writer_unreconciled');
   assert.equal(successor.body.releaseFirstHold, 'writer-job-scope-unproven',
     `hold code: ${successor.body.code ?? 'missing'}; reason: ${successor.body.releaseReason ?? 'missing'}`);
   assert.equal(fx.observedSessions.length, sessions);

@@ -621,6 +621,17 @@ export function releaseRecoveryFor(inspection, reason = null) {
   return { firstHold, nextAction, recovery };
 }
 
+// Output that could not be finalized is the release contract's output hold, so
+// the refusal names that next step. Other evidence names no action, so nothing
+// retries it automatically.
+function unresolvedEvidenceHold(child) {
+  const detail = child?.lastFailure?.diagnostic?.reason === "OUTPUT_INVALID"
+    ? releaseRecoveryFor({ nextAction: "await-output-drain" }) : null;
+  return { error: "prior writer has unresolved output or recovery evidence; checkout remains held",
+    code: "prior_writer_unreconciled",
+    ...(detail ? { releaseNextAction: detail.nextAction, releaseRecovery: detail.recovery } : {}) };
+}
+
 export function durableReleaseRecorded({ lock, childId } = {}) {
   if (!lock || typeof lock !== "object") return false;
   if (typeof childId !== "string" || childId.length === 0) return false;
@@ -717,8 +728,7 @@ export function createCheckoutReuseInspector({
     const isManualSameChildAsIsReopen = isOwnerManualNoPromptReopen && sameChild && !request?.automaticResumeGuard;
     let sameChildStopped = false;
     if (typeof hasUnresolvedRecoveryEvidence === "function" && hasUnresolvedRecoveryEvidence(priorChild)) {
-      return { error: "prior writer has unresolved output or recovery evidence; checkout remains held",
-        code: "prior_writer_unreconciled" };
+      return unresolvedEvidenceHold(priorChild);
     }
     if (typeof transferLedger?.readCheckoutOwnership !== "function" ||
         typeof transferLedger?.reserveCheckoutHandoff !== "function" ||
@@ -1140,8 +1150,7 @@ export function createCheckoutReuseInspector({
       catch { return { error: "prior writer recovery state could not be verified",
         code: "prior_writer_unreconciled" }; }
       if (!current || current.childId !== priorId || hasUnresolvedRecoveryEvidence(current)) {
-        return { error: "prior writer has unresolved output or recovery evidence; checkout remains held",
-          code: "prior_writer_unreconciled" };
+        return unresolvedEvidenceHold(current);
       }
     }
     const currentEpoch = priorLock?.ownerEpoch ?? worktree.ownerEpoch ?? 1;
