@@ -3,7 +3,7 @@
 // These scopes track the processes started inside them; they do not claim that
 // arbitrary work delegated to an unrelated host service is contained.
 import { execFile } from 'node:child_process';
-import { randomUUID, createHash } from 'node:crypto';
+import { randomUUID, randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { constants as C, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -88,6 +88,69 @@ async function currentBoot() {
   const boot = (await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
   if (!BOOT.test(boot)) throw Error('host boot identity unavailable');
   return boot;
+}
+
+// Confined sessions have no transient scope. The host records the Linux boot
+// before every launch, then ties that record to the launch's saved binding. A
+// record from an earlier boot proves every process of that launch, and of any
+// launch before it, has ended. A missing, altered or same-boot record proves
+// nothing.
+export function createConfinedLaunchBootStore({ rootDir }) {
+  const directory = path.join(rootDir, 'confined-launch-boots');
+  const keyFile = path.join(directory, 'key');
+  const fileFor = childId => path.join(directory, `${createHash('sha256').update(childId).digest('hex')}.json`);
+  const readKey = async () => {
+    const key = await fs.readFile(keyFile);
+    if (key.length !== 32) throw Error('confined launch key is invalid');
+    return key;
+  };
+  const ensureKey = async () => {
+    try { return await readKey(); }
+    catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    try { await publishFile(keyFile, randomBytes(32)); }
+    catch (error) { if (error?.code !== 'EEXIST') throw error; }
+    return readKey();
+  };
+  const sign = (key, { childId, bootId, bindingDigest }) =>
+    createHmac('sha256', key).update(JSON.stringify([1, childId, bootId, bindingDigest])).digest('hex');
+  // null: never recorded. false: recorded but not trustworthy.
+  const read = async childId => {
+    let text;
+    try { text = await fs.readFile(fileFor(childId), 'utf8'); }
+    catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
+    try {
+      const record = JSON.parse(text);
+      const expected = Buffer.from(sign(await readKey(), record));
+      const actual = Buffer.from(String(record.mac));
+      return record.childId === childId && BOOT.test(record.bootId ?? '') &&
+        actual.length === expected.length && timingSafeEqual(actual, expected) ? record : false;
+    } catch { return false; }
+  };
+  const write = async (childId, bootId, bindingDigest) => {
+    const record = { childId, bootId, bindingDigest };
+    record.mac = sign(await ensureKey(), record);
+    await publishFile(fileFor(childId), JSON.stringify(record), { replace: true });
+  };
+  return Object.freeze({
+    // Call before the launch. The last saved binding is kept, so a launch that
+    // never binds still leaves this boot on record until the next reboot.
+    async record(childId) {
+      const previous = await read(childId);
+      await write(childId, await currentBoot(), previous ? previous.bindingDigest : null);
+    },
+    async attach(childId, binding) {
+      const previous = await read(childId), bootId = await currentBoot();
+      if (!previous || previous.bootId !== bootId) throw Error('confined launch was not recorded');
+      await write(childId, bootId, trustedHostBindingDigest(binding));
+    },
+    async inspect(childId, binding) {
+      const record = await read(childId);
+      if (record === null) return 'unrecorded';
+      const digest = trustedHostBindingDigest(binding);
+      return record && digest !== null && record.bindingDigest === digest &&
+        record.bootId !== await currentBoot() ? 'prior-boot' : 'unproven';
+    },
+  });
 }
 
 async function checkedExecutable(file, uid) {
@@ -217,11 +280,12 @@ export async function createTrustedHostScopeManager({ rootDir, env = process.env
   async function publish(record) {
     await publishFile(fileFor(record.childId), JSON.stringify(record), { replace: true });
   }
-  function receipt(record, sameBootBoundDrain = false) {
+  function receipt(record, sameBootBoundDrain = false, priorOwnerGone = false) {
     const value = Object.freeze({ childId: record.childId, unit: record.unit, bootId: record.bootId,
       invocationId: record.invocationId, controlGroup: record.controlGroup, scope: 'systemd-user-scope',
       bindingDigest: record.bindingDigest ?? null,
       ...(sameBootBoundDrain ? { sameBootBoundDrain: true } : {}),
+      ...(priorOwnerGone ? { priorOwnerGone: true } : {}),
       ...(record.resumeAttemptId ? { resumeAttemptId: record.resumeAttemptId } : {}),
       ...(record.drainedPriorBindingDigest ? { drainedPriorBindingDigest: record.drainedPriorBindingDigest } : {}),
       scopeEmpty: true, hostWideNonOverlapProven: false });
@@ -563,12 +627,19 @@ export async function createTrustedHostScopeManager({ rootDir, env = process.env
             record.bindingDigest != null ||
             record.drainedPriorBindingDigest !== trustedHostBindingDigest(resumeAttempt.binding) ||
             resumeAttempt.isCurrent() !== true)) return null;
-      if (record.bootId !== await currentBoot()) return operation(receipt(record));
+      // A reboot ends every process of the recorded scope and its owner.
+      if (record.bootId !== await currentBoot()) return operation(receipt(record, false, true));
+      // Within one boot, the recorded owner must itself be gone (app restart).
+      let ownerGone = false;
+      try {
+        const recordedOwner = await processIdentity(record.ownerPid);
+        ownerGone = !recordedOwner || recordedOwner.startTicks !== record.ownerStartTicks || recordedOwner.state === 'Z';
+      } catch { /* An unreadable owner is treated as still present. */ }
       if (record.state === 'unstarted') {
         let unit;
         try { unit = await show(record.unit); } catch { return null; }
         if (unit.LoadState !== 'not-found') return null;
-        return operation(receipt(record));
+        return operation(receipt(record, false, ownerGone));
       }
       const staleBound = record.state === 'bound';
       if (staleBound) {
@@ -591,7 +662,7 @@ export async function createTrustedHostScopeManager({ rootDir, env = process.env
             (unit.InvocationID && !/^0+$/u.test(unit.InvocationID))))) return null;
       const observation = await cgroupObservation(record.controlGroup, record);
       if (observation?.empty !== true || (resumeAttempt !== null && resumeAttempt.isCurrent() !== true)) return null;
-      const result = await operation(receipt(record, staleBound));
+      const result = await operation(receipt(record, staleBound, ownerGone));
       // Only a successful consuming operation may retire the durable scope.
       // Preflight leaves the record untouched and submission proves it again.
       if (staleBound && persistDrainIf?.(result) === true) await publish({ ...record, state: 'drained' });

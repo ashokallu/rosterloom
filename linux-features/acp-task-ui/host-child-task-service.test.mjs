@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+import { createConfinedLaunchBootStore, trustedHostBindingDigest } from "./host-trusted-host-scopes.mjs";
 import { createRequire } from "node:module";
 import { execFileSync, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
@@ -412,8 +413,8 @@ async function fixture(t, { storeKind = "v1", sessionClosed = false, cancelledTu
     await store.setStatus({ childId, status });
     return childId;
   }
-  async function seedCompletedOrphan({ status = "running", cleanup = true } = {}) {
-    const childId = await seedPrior({ status: "running" });
+  async function seedCompletedOrphan({ status = "running", cleanup = true, ...prior } = {}) {
+    const childId = await seedPrior({ status: "running", ...prior });
     const saved = (await store.read({ childId })).child;
     const messageId = saved.messages[0].messageId;
     await store.recordActivity({ childId, messageId, stage: "adapter-invoked" });
@@ -8537,3 +8538,125 @@ test("already-fenced confined read-only retained failure stays fail-closed when 
   assert.equal(refused5.code, "resume_reconciliation_required");
   assert.equal(f5.resumeCalls.length, 0);
 });
+
+// Confined reboot evidence: the host's own launch record, with no adapter proof.
+const launchRecordPath = (rootDir, childId) => path.join(rootDir, "confined-launch-boots",
+  `${createHash("sha256").update(childId).digest("hex")}.json`);
+const readLaunchRecord = async (rootDir, childId) =>
+  JSON.parse(await fs.readFile(launchRecordPath(rootDir, childId), "utf8"));
+async function rewriteLaunchRecord(rootDir, childId, patch, { sign = true } = {}) {
+  const record = { ...await readLaunchRecord(rootDir, childId), ...patch };
+  if (sign) record.mac = createHmac("sha256",
+    await fs.readFile(path.join(rootDir, "confined-launch-boots", "key")))
+    .update(JSON.stringify([1, record.childId, record.bootId, record.bindingDigest])).digest("hex");
+  await fs.writeFile(launchRecordPath(rootDir, childId), JSON.stringify(record));
+}
+const earlierBoot = "00000000-0000-0000-0000-000000000000";
+async function restartConfinedHost(t, f, childId) {
+  await f.store.setStatus({ childId, status: "reconciliation-required", progress: {
+    kind: "status", title: RECONCILIATION_PROGRESS.APP_RESTARTED,
+    status: "failed", observedAt: new Date().toISOString(),
+  } });
+  await fs.rm(path.join(f.rootDir, "follow-up-queue-owner.json"), { force: true });
+  const host = createAcpChildTaskHost({ rootDir: f.rootDir, storeFactory: createChildTaskStoreV2 });
+  t.after(async () => { await host.shutdown(); });
+  f.registerOn(host);
+  return host;
+}
+
+test("confined reboot evidence reopens a completed session, including after a subsequent resume", async (t) => {
+  const f = await fixture(t, { storeKind: "v2" });
+  const sent = await sendInitial(f);
+  assert.equal(sent.ok, true, sent.error);
+  const childId = sent.json.childId;
+  for (let i = 0; i < 200 && (await f.store.read({ childId })).child.activity.at(-1)?.stage !== "complete"; i++)
+    await new Promise(resolve => setTimeout(resolve, 25));
+  const launched = await readLaunchRecord(f.rootDir, childId);
+  assert.equal(launched.bindingDigest,
+    trustedHostBindingDigest((await f.store.read({ childId })).child.binding));
+  const prompts = f.prompts.length;
+
+  await rewriteLaunchRecord(f.rootDir, childId, { bootId: earlierBoot });
+  const host2 = await restartConfinedHost(t, f, childId);
+  const preflight = await host2.read({ conversationId: "parent", childId, resumePreflight: true });
+  assert.equal(preflight.json.child.recoveryDecision.actions.resume.allowed, true,
+    preflight.json.child.recoveryDecision.actions.resume.reasonCode);
+  const first = await promptFreeResumeOn(host2, f, childId);
+  assert.equal(first.ok, true, first.error);
+  const reopened = (await f.store.read({ childId })).child;
+  const resumedRecord = await readLaunchRecord(f.rootDir, childId);
+  assert.notEqual(resumedRecord.bootId, earlierBoot);
+  assert.equal(resumedRecord.bindingDigest, trustedHostBindingDigest(reopened.binding));
+  assert.notEqual(resumedRecord.bindingDigest, launched.bindingDigest);
+
+  // Same boot: the resumed launch is not proven ended.
+  const host3 = await restartConfinedHost(t, f, childId);
+  const held = await promptFreeResumeOn(host3, f, childId);
+  assert.equal(held.code, "resume_reconciliation_required");
+  assert.equal(f.resumeCalls.length, 1);
+  await rewriteLaunchRecord(f.rootDir, childId, { bootId: earlierBoot });
+  const again = await promptFreeResumeOn(host3, f, childId);
+  assert.equal(again.ok, true, again.error);
+  assert.equal(f.resumeCalls.length, 2);
+  assert.equal(f.prompts.length, prompts, "no prompt is replayed");
+  assert.equal(f.confinedRestartCalls.length, 0);
+});
+
+for (const [name, spoil] of [
+  ["the same boot", async () => {}],
+  ["an altered record", (f, childId) => rewriteLaunchRecord(f.rootDir, childId, { bootId: earlierBoot }, { sign: false })],
+  ["another binding", (f, childId) => rewriteLaunchRecord(f.rootDir, childId,
+    { bootId: earlierBoot, bindingDigest: "b".repeat(64) })],
+  ["no record at all", (f, childId) => fs.rm(launchRecordPath(f.rootDir, childId))],
+  ["an uncertain follow-up", async (f, childId) => {
+    await rewriteLaunchRecord(f.rootDir, childId, { bootId: earlierBoot });
+    await f.seedRecoveredFollowUp(childId, "interrupted-uncertain");
+  }],
+  ["an unfinished turn", async (f, childId) => {
+    await rewriteLaunchRecord(f.rootDir, childId, { bootId: earlierBoot });
+    await f.store.appendMessage({ childId, messageId: "unfinished-prompt", actor: "user", text: "more" });
+    await f.store.recordActivity({ childId, messageId: "unfinished-prompt", stage: "adapter-invoked" });
+  }],
+]) {
+  test(`confined reboot evidence does not release ${name}`, async (t) => {
+    const f = await fixture(t, { storeKind: "v2" });
+    const childId = await f.seedCompletedOrphan({ cleanup: false });
+    const launches = createConfinedLaunchBootStore({ rootDir: f.rootDir });
+    await launches.record(childId);
+    await launches.attach(childId, (await f.store.read({ childId })).child.binding);
+    await spoil(f, childId);
+    const host2 = await restartConfinedHost(t, f, childId);
+    const refused = await promptFreeResumeOn(host2, f, childId);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "resume_reconciliation_required");
+    assert.equal(f.resumeCalls.length, 0);
+    assert.equal(f.prompts.length, 0);
+  });
+}
+
+for (const [name, sameBoot] of [["an earlier boot", false], ["the current boot", true]]) {
+  test(`confined reboot evidence from an older isolated writer binding recorded in ${name}`, async (t) => {
+    const f = await fixture(t, { storeKind: "v2" });
+    const childId = await f.seedCompletedOrphan({ cleanup: false,
+      targetMode: "isolated-worktree", target: "/worktrees/w1" });
+    const saved = (await f.store.read({ childId })).child;
+    const worktreePath = path.join(f.rootDir, "worktrees", childId);
+    await f.store.setWorktree({ childId, sourcePath: f.rootDir, sourceBranch: "main",
+      baseHead: "1".repeat(40), branch: `acp/child/${childId}`, path: worktreePath,
+      lifecycleState: "active", cleanupEligible: false, proofKind: "native-core-project",
+      rootIdentity: "1:1", gitIdentity: "1:2", objectsIdentity: "1:3", creatorChildId: childId, ownerEpoch: 1 });
+    const { createChildTransferLedger } = await import("./host-child-transfer-ledger.mjs");
+    const ledger = createChildTransferLedger({ rootDir: f.rootDir });
+    await ledger.bindInitialCheckout({ parentTaskId: "parent", childId, worktreePath, sourcePath: f.rootDir,
+      sourceBranch: "main", baseHead: "1".repeat(40), branch: `acp/child/${childId}` });
+    const bootId = sameBoot
+      ? (await fs.readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim() : earlierBoot;
+    await ledger.bindCheckoutWriter({ parentTaskId: "parent", creatorChildId: childId, worktreePath, childId,
+      sessionId: saved.binding.sessionId, jobId: `job-${childId}`, connectionId: saved.binding.connectionId,
+      controllerGeneration: "gen-1", bootId, hostScope: null, boundAt: new Date().toISOString() });
+    const host2 = await restartConfinedHost(t, f, childId);
+    const preflight = await host2.read({ conversationId: "parent", childId, resumePreflight: true });
+    const resume = preflight.json.child.recoveryDecision.actions.resume;
+    assert.equal(preflight.json.child.recoveryDecision.proof.cleanupProven, !sameBoot, resume.reasonCode);
+  });
+}

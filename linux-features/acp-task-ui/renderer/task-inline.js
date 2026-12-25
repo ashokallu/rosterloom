@@ -12625,8 +12625,8 @@ function acpTaskInlineFactory() {
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-council-activity-band]{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--acp-gutter);min-width:0;padding:var(--acp-gutter) var(--acp-gutter) 0}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-council-activity-band]:not(:has(>:not(style))){display:none}" +
       "[data-acp-task-id] [data-acp-activity-details] :is([data-council-history],[data-council-activity-view]){margin:0;width:100%;max-width:100%;min-width:0;box-sizing:border-box;padding:0;overflow:hidden;border:var(--acp-card-border);border-radius:var(--acp-card-radius);background:var(--acp-card-surface)}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-council-activity-view]:not(:has(>[data-council-details])){padding:var(--acp-card-pad-y) var(--acp-card-pad-x)}" +
-      "[data-acp-task-id] [data-acp-activity-details] :is([data-council-details],[data-council-role-groups]){margin:0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-council-activity-view]:not(:has(>[data-council-overview],>[data-council-details])){padding:var(--acp-card-pad-y) var(--acp-card-pad-x)}" +
+      "[data-acp-task-id] [data-acp-activity-details] :is([data-council-overview],[data-council-details],[data-council-role-groups]){margin:0}" +
       // Activity details is one continuous box with the Sessions card's frame,
       // radius and inset. Its summary is the header, the sections follow on
       // hairlines, and the update time sits below the box, outside it.
@@ -12649,15 +12649,17 @@ function acpTaskInlineFactory() {
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-cost-details]{margin:0;padding:0;border:0;border-radius:0;background:transparent}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-cost-details][open]{padding-bottom:var(--acp-card-pad-y)}" +
       // One section heading: size, weight, marker and padding.
-      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-details],[data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-cost-details])>summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;box-sizing:border-box;margin:0;list-style:none;font-size:14px;font-weight:700;line-height:1.4;color:CanvasText;cursor:pointer}" +
-      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-details])>summary{padding:var(--acp-card-pad-y) var(--acp-card-pad-x)}" +
+      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-overview],[data-council-details],[data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-cost-details])>summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;box-sizing:border-box;margin:0;list-style:none;font-size:14px;font-weight:700;line-height:1.4;color:CanvasText;cursor:pointer}" +
+      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-overview],[data-council-details])>summary{padding:var(--acp-card-pad-y) var(--acp-card-pad-x)}" +
       "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-cost-details])>summary{padding:var(--acp-card-pad-y) 0}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-more]>summary{border:0;border-radius:0;background:transparent}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-more][open]>summary{border-bottom:var(--acp-card-border)}" +
       "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-details],[data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-cost-details],[data-acp-activity-body]>[data-acp-diagnostics])>summary::-webkit-details-marker{display:none}" +
-      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-details],[data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-cost-details],[data-acp-activity-body]>[data-acp-diagnostics])>summary::before{content:'▸';display:inline-block;flex:none;width:auto;height:auto;margin:0;border:0;border-radius:0;background:none;box-shadow:none;transform:none;opacity:1;font-size:13px;font-weight:400;color:CanvasText}" +
-      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-details],[data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-cost-details],[data-acp-activity-body]>[data-acp-diagnostics])[open]>summary::before{content:'▾'}" +
-      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-section-title=overview],[data-acp-section-title=filters],[data-acp-section-title=sessions],[data-council-title],[data-council-history-title]){font-size:14px;font-weight:700;line-height:1.4}" +
+      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-overview],[data-council-details],[data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-cost-details],[data-acp-activity-body]>[data-acp-diagnostics])>summary::before{content:'▸';display:inline-block;flex:none;width:auto;height:auto;margin:0;border:0;border-radius:0;background:none;box-shadow:none;transform:none;opacity:1;font-size:13px;font-weight:400;color:CanvasText}" +
+      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-activity-more],[data-council-history],[data-council-overview],[data-council-details],[data-acp-toolbar],[data-acp-resume-details],[data-acp-sessions-section],[data-acp-cost-details],[data-acp-activity-body]>[data-acp-diagnostics])[open]>summary::before{content:'▾'}" +
+      "[data-acp-task-id] [data-acp-activity-details] :is([data-acp-section-title=overview],[data-acp-section-title=filters],[data-acp-section-title=sessions],[data-council-title],[data-council-overview-title],[data-council-history-title]){font-size:14px;font-weight:700;line-height:1.4}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-council-overview]>summary [data-council-title]{font-size:12px;font-weight:600;line-height:1.45}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-council-overview-body]>[data-council-details]>summary{padding:7px 10px;font-size:12px;font-weight:600;line-height:1.4}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-council-history-count]{margin:0}" +
       // Footer text and the quiet Diagnostics disclosure align with card text.
       "[data-acp-task-id] [data-acp-activity-details]>[data-acp-snapshot-time]{margin:0 var(--acp-gutter) var(--acp-gutter);padding-inline:var(--acp-card-pad-x)}" +
@@ -12665,7 +12667,8 @@ function acpTaskInlineFactory() {
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-body]>[data-acp-diagnostics]>summary{display:flex;align-items:center;gap:8px;padding-inline:15px;list-style:none;cursor:pointer}" +
       // Buttons and the count no longer touch the Sessions toolbar border.
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-toolbar]{padding:8px 10px}" +
-      "[data-acp-task-id] [data-acp-activity-details] :is([data-council-history],[data-council-details])>summary{border-bottom:0;background:transparent}" +
+      "[data-acp-task-id] [data-acp-activity-details] :is([data-council-history],[data-council-overview],[data-council-details])>summary{border-bottom:0;background:transparent}" +
+      "[data-acp-task-id] [data-acp-activity-details] :is([data-council-overview],[data-council-details])[open]>summary{border-bottom:var(--acp-card-border)}" +
       // Status banners inside a section use the section inset, not a second one.
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-activity-status][data-acp-activity-severity]{margin-inline:0}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-native-sessions]>strong+button{margin-inline-start:var(--acp-item-gap)}" +
@@ -12744,7 +12747,7 @@ function acpTaskInlineFactory() {
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-failed-row]>*{grid-column:auto;white-space:nowrap}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-failed-row]>[data-acp-activity-mini-model]{white-space:normal}}" +
       // The mounted view is the card: its inner disclosure draws no second frame.
-      "[data-acp-task-id] [data-acp-activity-details] [data-council-activity-view]>[data-council-details]{border:0;border-radius:0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-council-activity-view]>:is([data-council-overview],[data-council-details]){border:0;border-radius:0}" +
       "[data-acp-task-id] [hidden]{display:none!important}");
     state.details = node("details");
     state.details.setAttribute("data-acp-activity-details", "");

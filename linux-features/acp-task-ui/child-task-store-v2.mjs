@@ -11,7 +11,7 @@ import { isTrustedHostScopeReceipt, trustedHostBindingDigest, trustedHostUnbound
 import { codexResumeScope, isDrainedResumeRefusal } from './host-catalog-lease.mjs';
 import { RECONCILIATION_PROGRESS, isResumeClaimAwaitingRetirement } from './host-reconciliation-progress.mjs';
 import { nativeSessionHomeInUse, recordedSessionHome } from './host-native-sessions.mjs';
-import { classifyDeliveryProof, isBoundStartupRecoveryHold, isBoundExceededCleanupFailure, isDrainedFailureSettlementReason, isLegacyTrustedHostPreWriteRefusal, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isPreWritePromptRefusalFailure, isProvenUnboundPrePromptFailure } from './host-recovery-policy.mjs';
+import { classifyDeliveryProof, isCleanCompletedTurn, isBoundStartupRecoveryHold, isBoundExceededCleanupFailure, isDrainedFailureSettlementReason, isLegacyTrustedHostPreWriteRefusal, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isPreWritePromptRefusalFailure, isProvenUnboundPrePromptFailure } from './host-recovery-policy.mjs';
 import { createLockHoldRecorder } from './journal-lock-holds.mjs';
 import { createChildTaskStore as createLegacyStore, validateRecord, childSummary, hasDurableResume, messageTiming, requireId, snapshot, markPartialActivityHistory } from './child-task-store.mjs';
 import { createChildJournal, withJournalLock, journalQueueDepth, withJournalSharedLock, journalLockHeldInContext, journalSharedLockHeldInContext, publishFile, safeDirectory, syncDirectory,
@@ -3330,7 +3330,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   // An authenticated scope receipt proves only process cleanup for the exact
   // saved connection. Keep uncertain delivery and partial output in history;
   // this transition does not send or replay any prompt.
-  api.settleTrustedHostScope = locked(async ({ childId, parentTaskId, expectedHistoryHead, proof, manualRecoveryPromptId, provenNotDispatchedPromptIds, retainedSameScopeVerified = false, currentCheckoutRecovery = null, allowUnbound = false, boundStartupResume = false }) => {
+  api.settleTrustedHostScope = locked(async ({ childId, parentTaskId, expectedHistoryHead, proof, manualRecoveryPromptId, provenNotDispatchedPromptIds, retainedSameScopeVerified = false, currentCheckoutRecovery = null, allowUnbound = false, boundStartupResume = false , completedTurnResume}) => {
     requireId(childId, 'childId');
     const notDispatchedSet = validateProvenNotDispatchedPromptIds(provenNotDispatchedPromptIds);
     const unboundSettlement = allowUnbound === true && proof?.bindingDigest === null;
@@ -3401,8 +3401,12 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         ...(output ? { durableOutput: output } : {}),
       }),
     );
+    const writerGoneCompleted = completedTurnResume === true && !unboundSettlement && proof.priorOwnerGone === true &&
+      isCleanCompletedTurn({ ...record, ...reconciliation, lastFailure: state.failure,
+        ...(output ? { durableOutput: output } : {}) }, activePromptId);
     if (record.targetMode === 'current-branch' && record.checkoutWriteEffectsReconciled !== true &&
-        settlementDelivery !== 'not-dispatched' && !checkoutReconciled && !openPromptFreeCancelled)
+        settlementDelivery !== 'not-dispatched' && !checkoutReconciled && !openPromptFreeCancelled &&
+        !writerGoneCompleted)
       throw journalError('CHECKOUT_WRITE_EFFECTS_UNRECONCILED',
         'Current-branch checkout write effects are not reconciled');
     const settledUnboundPrePrompt = Boolean(

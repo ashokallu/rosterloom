@@ -786,7 +786,7 @@ test("long Council history and Details keep a bounded scroll position only withi
   // The disclosures are selected by contract, not by child position.
   const band = () => root.children.find(el => el.getAttribute("data-council-activity-view") === "v1");
   const disclosures = () => [root.querySelector("[data-council-history]"),
-    band().children.find(el => el.getAttribute("data-council-details") === "")];
+    band().querySelector("[data-council-details]")];
   const summary = band().querySelector("[data-council-summary]");
   assert.ok(summary, "the panel summary stays inside its accordion");
   assert.match(summary.textContent, /58 current assignments/);
@@ -2525,4 +2525,135 @@ test("the Sort row keeps the approved layout hooks and the narrow single column"
   assert.match(css, /\[data-council-history-sort-row\] select,\[data-council-history-sort-row\] button\{/);
   assert.match(css, /\[data-council-history-sort-row\] :is\(select,button\):focus-visible\{outline:2px solid/);
   assert.match(css, /@container council-history \(max-width:30rem\)\{[^}]*\[data-council-history-sort-row\]/);
+});
+
+test("Council overview box matches Sessions by role in both Preview and Workbench with grouped boxes and preserved disclosure state", async () => {
+  const doc = makeDoc();
+  const factory = acpCouncilActivityViewFactory();
+  const baseView = (gen = 1, rev = 1, overrides = {}) => ({
+    schemaVersion: 1,
+    binding: { taskId: "task-overview", snapshotRevision: rev, authzGeneration: gen },
+    generatedAt: "2026-12-25T14:00:00Z",
+    availability: { presence: "none", enabledCount: 3, roles: ["Workhorse", "Architect", "Critic"], acpEnabled: true, eligibilityState: "observational" },
+    duties: { presence: "none", obligations: [] },
+    assignments: {
+      presence: "none",
+      roles: [
+        { role: "Workhorse", ownerType: "main_explicit", selfReviewFlag: false, reason: "explicitly assigned" },
+        { role: "Critic", ownerType: "external", selfReviewFlag: false, reason: "external seat" },
+        { role: "Workhorse", recorded: true, model: "gpt-5.4-codex", status: "succeeded", live: false, reason: "succeeded", displayState: "saved" },
+      ],
+    },
+    progress: { presence: "none", active: 0, uncertain: 0, queuedDemand: 0, settled: 1 },
+    operationalUsage: { presence: "none", callsActual: 4, callsReserved: 0, callsUncertain: 0 },
+    completion: { state: "open", qualifiers: [] },
+    holds: { presence: "none", list: [] },
+    quiet: { inlineQuiet: false, reason: null },
+    ...overrides,
+  });
+
+  // Preview (inline): named open Council overview with 3 grouped boxes and no Council details.
+  let inlineGen = 1, inlineRev = 1;
+  let live = [];
+  const inlineRoot = doc.createElement("div");
+  const inlineHandle = factory.mountInlineBand(inlineRoot, {
+    conversationId: "task-overview",
+    doc,
+    liveRows: () => live,
+    host: {
+      readCouncilActivityView: async () => baseView(inlineGen, inlineRev++),
+      onCouncilActivityAuthzInvalidation: () => () => {},
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const inlineOverview = () => inlineRoot.querySelector("[data-council-overview]");
+  const inlineSummary = () => inlineRoot.querySelector("[data-council-overview-summary]");
+  assert.ok(inlineOverview(), "inline renders Council overview disclosure");
+  assert.equal(inlineOverview().open, true, "Council overview defaults to open");
+  assert.equal(inlineSummary().getAttribute("aria-expanded"), "true");
+  assert.equal(inlineSummary().getAttribute("aria-controls"), inlineRoot.querySelector("[data-council-overview-body]").getAttribute("id"));
+  assert.equal(inlineRoot.querySelector("[data-council-overview-title]").textContent, "Council overview");
+  assert.match(inlineRoot.querySelector("[data-council-chip]").textContent, /Assigned/);
+  assert.equal(inlineRoot.querySelector("[data-council-details]"), null, "inline stays compact without Council details");
+  assert.equal(inlineRoot.querySelector("[data-council-facts]").getAttribute("data-group-count"), "3");
+  assert.deepEqual(
+    inlineRoot.querySelectorAll("[data-council-fact-card]").map(el => el.getAttribute("data-council-fact-card")),
+    ["sessions-progress", "assignments-roles", "duties-usage"]
+  );
+
+  // User collapses inline Council overview; syncLiveRows and refresh preserve collapse until new grant.
+  inlineOverview().open = false;
+  live = [{ role: "critic", model: "claude-sonnet", status: "waiting", live: true }];
+  inlineHandle.syncLiveRows();
+  assert.equal(inlineOverview().open, false, "syncLiveRows preserves collapsed Council overview");
+  assert.equal(inlineSummary().getAttribute("aria-expanded"), "false");
+  inlineHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(inlineOverview().open, false, "refresh preserves collapsed Council overview");
+  inlineGen = 2;
+  inlineHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(inlineOverview().open, true, "new authz generation resets Council overview to open");
+  inlineHandle.release();
+
+  // Workbench (panel): Council overview wraps the grouped boxes and nested closed Council details.
+  let panelGen = 1, panelRev = 1;
+  let panelView = baseView(panelGen, panelRev++);
+  const panelRoot = doc.createElement("div");
+  const panelHandle = factory.mountPanelAvailability(panelRoot, {
+    conversationId: "task-overview",
+    doc,
+    host: {
+      readCouncilActivityView: async () => panelView,
+      onCouncilActivityAuthzInvalidation: () => () => {},
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const panelOverview = () => panelRoot.querySelector("[data-council-overview]");
+  const panelDetails = () => panelRoot.querySelector("[data-council-details]");
+  assert.ok(panelOverview(), "Workbench renders Council overview disclosure");
+  assert.equal(panelOverview().open, true);
+  assert.match(panelRoot.querySelector("[data-council-title]").textContent, /Assigned/);
+  assert.ok(panelDetails(), "Workbench preserves Council details");
+  assert.equal(panelDetails().open, false, "Council details starts closed");
+  assert.equal(panelRoot.querySelector("[data-council-overview-body]").querySelector("[data-council-details]"), panelDetails());
+  assert.equal(panelRoot.querySelector("[data-council-details-title]").textContent, "Council details");
+  assert.match(panelRoot.querySelector("[data-council-details-count]").textContent, /\d+ sections?/);
+
+  // Open Council details, scroll it, then collapse Council overview and refresh; both states survive.
+  panelDetails().open = true;
+  panelDetails().querySelector("[data-council-scroll]").scrollTop = 96;
+  panelOverview().open = false;
+  panelView = baseView(panelGen, panelRev++);
+  panelHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panelOverview().open, false, "panel keeps collapsed Council overview");
+  assert.equal(panelDetails().open, true, "panel keeps open Council details across refresh");
+  assert.equal(panelDetails().querySelector("[data-council-scroll]").scrollTop, 96);
+
+  // When neither sessions nor progress is reported, only 2 grouped boxes render (no empty slot).
+  panelView = baseView(panelGen = 2, panelRev++, {
+    assignments: { presence: "none", roles: [{ role: "Workhorse", ownerType: "main_explicit", selfReviewFlag: false, reason: "explicitly assigned" }] },
+    progress: { presence: "unavailable" },
+  });
+  panelHandle.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panelOverview().open, true, "new grant resets Council overview to open");
+  assert.equal(panelDetails().open, false, "new grant resets Council details to closed");
+  assert.equal(panelRoot.querySelector("[data-council-facts]").getAttribute("data-group-count"), "2");
+  assert.deepEqual(
+    panelRoot.querySelectorAll("[data-council-fact-card]").map(el => el.getAttribute("data-council-fact-card")),
+    ["assignments-roles", "duties-usage"]
+  );
+  panelHandle.release();
+
+  // Responsive grouped-box CSS and task-inline override contracts.
+  const councilCss = acpCouncilActivityViewFactory.toString();
+  assert.match(councilCss, /\[data-council-overview\]\[open\]>summary\{border-bottom:1px solid/);
+  assert.match(councilCss, /@container council-overview \(max-width:20rem\)/);
+  assert.match(councilCss, /@container council-overview \(min-width:30rem\)/);
+  assert.match(councilCss, /@container council-overview \(min-width:46rem\)/);
+  assert.match(inlineSource, /\[data-council-activity-view\]:not\(:has\(>\[data-council-overview\],>\[data-council-details\]\)\)/);
+  assert.match(inlineSource, /:is\(\[data-council-overview\],\[data-council-details\]\)\[open\]>summary\{border-bottom:var\(--acp-card-border\)\}/);
+  assert.match(inlineSource, /\[data-council-overview\]>summary \[data-council-title\]\{font-size:12px;font-weight:600;line-height:1\.45\}/);
 });

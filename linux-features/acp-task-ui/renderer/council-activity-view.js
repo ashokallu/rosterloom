@@ -269,12 +269,20 @@ function acpCouncilActivityViewFactory() {
     });
   }
 
-  function restoreDisclosure(state, element, region, name) {
+  function restoreDisclosure(state, element, region, name, defaultOpen, summaryNode) {
     var prior = state.disclosures && state.disclosures[name];
-    if (prior && prior.element.open && prior.generation === state.authzGeneration &&
-        prior.task === state.expectedTaskId) {
-      element.open = true;
-      if (name === "details") element.querySelector("summary")?.setAttribute("aria-expanded", "true");
+    var sameScope = prior && prior.generation === state.authzGeneration &&
+      prior.task === state.expectedTaskId;
+    if (sameScope) {
+      element.open = Boolean(prior.element.open);
+    } else if (defaultOpen !== undefined) {
+      element.open = Boolean(defaultOpen);
+    }
+    if (name === "details" || name === "overview") {
+      var target = summaryNode || (typeof element.querySelector === "function" ? element.querySelector("summary") : null);
+      if (target && typeof target.setAttribute === "function") {
+        target.setAttribute("aria-expanded", element.open ? "true" : "false");
+      }
     }
     state.nextDisclosures[name] = { element: element, region: region, generation: state.authzGeneration,
       task: state.expectedTaskId };
@@ -1779,7 +1787,7 @@ function acpCouncilActivityViewFactory() {
     "border:1px solid color-mix(in srgb,CanvasText 16%,transparent);border-radius:10px;" +
     "padding:9px 12px;background:" + ACTIVITY_SURFACE + ";color:CanvasText}" +
     "[data-council-header]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0}" +
-    "[data-council-chip],[data-council-details]>summary [data-council-title]{display:inline-flex;align-items:center;gap:5px;" +
+    "[data-council-chip],[data-council-overview]>summary [data-council-title],[data-council-details]>summary [data-council-title]{display:inline-flex;align-items:center;gap:5px;" +
     "font-size:12px;font-weight:600;line-height:1.45;white-space:nowrap;" +
     "border:1px solid color-mix(in srgb,CanvasText 26%,transparent);border-radius:999px;padding:1px 9px;margin:0}" +
     "[data-council-summary]{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:0;min-width:0;" +
@@ -1787,22 +1795,54 @@ function acpCouncilActivityViewFactory() {
     "[data-council-counter]{display:inline-flex;align-items:center;margin:0;padding:1px 8px;" +
     "border:1px solid color-mix(in srgb,CanvasText 20%,transparent);border-radius:999px;font-size:11.5px;font-weight:500;line-height:1.45;" +
     "color:color-mix(in srgb,CanvasText 78%,Canvas);background:color-mix(in srgb,CanvasText 4%,transparent)}" +
-    "[data-council-facts]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;min-width:0}" +
-    "[data-council-fact]{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}" +
+    "[data-council-facts]{display:grid;grid-template-columns:minmax(0,1fr);align-items:stretch;gap:8px;min-width:0}" +
+    "[data-council-fact-card]{display:flex;flex-direction:column;gap:5px;min-width:0;padding:7px 10px;border-radius:9px;" +
+    "border:1px solid color-mix(in srgb,var(--acp-council-group-accent,#94a3b8) 28%,color-mix(in srgb,CanvasText 14%,transparent));" +
+    "background:color-mix(in srgb,var(--acp-council-group-accent,#94a3b8) 5%,transparent)}" +
+    "[data-council-fact-card-title]{font-size:11px;font-weight:600;line-height:1.3;letter-spacing:.01em;" +
+    "color:color-mix(in srgb,var(--acp-council-group-accent,#94a3b8) 66%,CanvasText)}" +
+    "[data-council-fact-card-rows]{display:grid;gap:4px;min-width:0}" +
+    "[data-council-fact]{display:grid;grid-template-columns:minmax(4.35rem,max-content) minmax(0,1fr);align-items:center;gap:2px 8px;min-width:0}" +
+    "[data-council-fact]+[data-council-fact]{padding-top:4px;border-top:1px dotted color-mix(in srgb,CanvasText 16%,transparent)}" +
     "[data-council-fact-label]{font-size:11px;font-weight:500;line-height:1.35;color:color-mix(in srgb,CanvasText 58%,Canvas);white-space:nowrap}" +
-    "[data-council-fact-values]{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}" +
+    "[data-council-fact-values]{display:flex;flex-wrap:wrap;align-items:center;gap:3px 4px;min-width:0}" +
     "[data-council-badge],[data-council-role-pill]{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;" +
     "border:1px solid color-mix(in srgb,CanvasText 20%,transparent);border-radius:999px;font-size:11.5px;font-weight:600;line-height:1.4;white-space:nowrap}" +
+    "[data-council-overview-body] [data-council-fact-values] :is([data-council-badge],[data-council-role-pill]){padding:0 6px;font-size:11px;line-height:1.45}" +
     "[data-council-badge][data-zero]{opacity:.68;font-weight:500}" +
     "[data-council-role-pill]{color:CanvasText;background:color-mix(in srgb,CanvasText 6%,transparent)}" +
     "[data-council-note]{font-size:11.5px;font-weight:400;line-height:1.4;color:color-mix(in srgb,CanvasText 60%,Canvas);overflow-wrap:anywhere}" +
     "[data-council-owner-label]{font-size:12px;font-weight:500;color:color-mix(in srgb,CanvasText 74%,Canvas)}" +
     "[data-council-sep]{color:color-mix(in srgb,CanvasText 42%,Canvas);user-select:none}" +
     TONE_STYLE + rolePillColorStyle() +
-    // The panel band is only a wrapper: the disclosure draws the one outline.
-    "[data-council-activity-view][data-council-panel]{display:block;padding:0;border:0;border-radius:0;background:transparent}" +
+    // The band is only a wrapper when the overview or recap disclosure draws the one outline.
+    "[data-council-activity-view][data-council-panel],[data-council-activity-view]:has(>[data-council-overview]){display:block;padding:0;border:0;border-radius:0;background:transparent}" +
+    accordionStyle("[data-council-overview]", "[data-council-overview]>summary") +
+    "[data-council-overview]>summary{flex-wrap:wrap;gap:4px 8px;min-width:0}" +
+    "[data-council-overview][open]>summary{border-bottom:1px solid color-mix(in srgb,CanvasText 15%,transparent)}" +
+    "[data-council-overview-title]" + HEADING_TYPE +
+    "[data-council-overview]>summary [data-council-counter]{margin:0 0 0 auto;font-size:11.5px;line-height:1.45}" +
+    "[data-council-overview-body]{container-type:inline-size;container-name:council-overview;display:grid;gap:8px;min-width:0;padding:10px 14px 12px}" +
+    "[data-council-overview-lead]{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0}" +
+    "@container council-overview (max-width:20rem){" +
+    "[data-council-fact]{grid-template-columns:minmax(0,1fr);gap:3px}}" +
+    "@container council-overview (min-width:30rem){" +
+    "[data-council-facts]{grid-template-columns:repeat(2,minmax(0,1fr))}" +
+    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child{grid-column:1/-1}" +
+    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child>[data-council-fact-card-rows]{grid-template-columns:repeat(auto-fit,minmax(min(100%,11rem),1fr));gap:4px 14px}" +
+    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child [data-council-fact]+[data-council-fact]{padding-top:0;border-top:0}}" +
+    "@container council-overview (min-width:46rem){" +
+    "[data-council-facts][data-group-count=\"3\"]{grid-template-columns:repeat(3,minmax(0,1fr))}" +
+    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child{grid-column:auto}" +
+    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child>[data-council-fact-card-rows]{grid-template-columns:minmax(0,1fr);gap:4px}" +
+    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child [data-council-fact]+[data-council-fact]{padding-top:4px;border-top:1px dotted color-mix(in srgb,CanvasText 16%,transparent)}}" +
     accordionStyle("[data-council-details]", "[data-council-details]>summary") +
     "[data-council-details]>summary{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}" +
+    "[data-council-overview-body]>[data-council-details]{border-radius:9px;border-color:color-mix(in srgb,CanvasText 14%,transparent);background:color-mix(in srgb,CanvasText 2%,transparent)}" +
+    "[data-council-overview-body]>[data-council-details]>summary{padding:7px 10px;font-size:12px;font-weight:600;line-height:1.4}" +
+    "[data-council-overview-body]>[data-council-details][open]>summary{border-bottom:1px solid color-mix(in srgb,CanvasText 14%,transparent)}" +
+    "[data-council-details-title]{font-size:12px;font-weight:600;line-height:1.4;color:CanvasText}" +
+    "[data-council-details-count]{margin:0 0 0 auto;font-size:11px;font-weight:500;line-height:1.4;color:color-mix(in srgb,CanvasText 60%,Canvas);white-space:nowrap}" +
     "[data-council-summary-head]{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;flex:1 1 18rem;min-width:0}" +
     "[data-council-details]>summary [data-council-summary]{flex:1 1 auto;min-width:0;font-size:12.5px;line-height:1.4}" +
     "[data-council-details]>summary [data-council-counter]{margin:0 0 0 auto;font-size:11.5px;line-height:1.45}" +
@@ -1813,11 +1853,12 @@ function acpCouncilActivityViewFactory() {
     "[data-council-details]>summary [data-council-counter]{margin-left:0}" +
     "[data-council-details]>summary [data-council-facts]{padding-left:0}}" +
     "@container council-band (max-width:30rem){" +
-    "[data-council-facts]{gap:5px 8px}" +
+    "[data-council-overview]>summary [data-council-counter]{margin-left:0}" +
+    "[data-council-facts]{gap:6px}" +
     "[data-council-kv-row]{grid-template-columns:minmax(0,1fr);gap:2px}}" +
-    "[data-council-details]>[data-council-scroll]{display:flex;flex-direction:column;gap:8px;padding:0 14px;" +
+    "[data-council-details]>[data-council-scroll]{display:flex;flex-direction:column;gap:8px;padding:8px 10px 10px;" +
     "scrollbar-gutter:auto!important}" +
-    "[data-council-details][open]{padding-bottom:12px}" +
+    "[data-council-details][open]{padding-bottom:0}" +
     // Each section is a bordered card with its own accent, so the drawer
     // reads as a set of named parts instead of one long column. The title
     // stays, so colour is never the only signal.
@@ -2251,15 +2292,32 @@ function acpCouncilActivityViewFactory() {
     return row;
   }
 
+  function factCard(doc, key, title, accent, rows) {
+    var kept = [];
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i]) kept.push(rows[i]);
+    }
+    if (!kept.length) return null;
+    var card = node(doc, "section", { "data-council-fact-card": key, "aria-label": title });
+    card.style.setProperty("--acp-council-group-accent", accent);
+    card.appendChild(node(doc, "span", { "data-council-fact-card-title": "" }, title));
+    var body = node(doc, "div", { "data-council-fact-card-rows": "" });
+    for (var j = 0; j < kept.length; j++) body.appendChild(kept[j]);
+    card.appendChild(body);
+    return card;
+  }
+
   function buildFactsStrip(doc, view, summary) {
-    var strip = node(doc, "span", { "data-council-facts": "" });
+    var strip = node(doc, "div", { "data-council-facts": "" });
+    var sessionsFact = null;
     var sessions = summary.sessions;
     if (sessions) {
       var sessionNodes = [];
       appendSessionBadges(doc, sessionNodes, sessions);
-      if (sessionNodes.length) strip.appendChild(factGroup(doc, "sessions", "Sessions", sessionNodes));
+      if (sessionNodes.length) sessionsFact = factGroup(doc, "sessions", "Sessions", sessionNodes);
     }
 
+    var assignmentsFact = null;
     var current = currentRoles(view);
     if (current.length > 0) {
       var extCount = 0, mainCount = 0;
@@ -2271,13 +2329,13 @@ function acpCouncilActivityViewFactory() {
       if (extCount > 0) assignNodes.push(statusBadge(doc, extCount + " external", "assigned"));
       if (mainCount > 0) assignNodes.push(statusBadge(doc, mainCount + " main", "neutral"));
       if (!assignNodes.length) assignNodes.push(statusBadge(doc, current.length + " recorded", "assigned"));
-      strip.appendChild(factGroup(doc, "assignments", "Assignments", assignNodes));
+      assignmentsFact = factGroup(doc, "assignments", "Assignments", assignNodes);
     } else if (view.assignments && !dimensionKnown(view.assignments)) {
-      strip.appendChild(factGroup(doc, "assignments", "Assignments", [
+      assignmentsFact = factGroup(doc, "assignments", "Assignments", [
         statusBadge(doc, unreportedDimensionLabel(view.assignments), "muted", {
           title: "Current assignments not reported — distinct from zero assignments"
         })
-      ]));
+      ]);
     }
 
     var availability = view.availability || {};
@@ -2302,7 +2360,7 @@ function acpCouncilActivityViewFactory() {
         title: "Role availability not reported — distinct from 0 enabled"
       }));
     }
-    strip.appendChild(factGroup(doc, "roles", "Roles", roleNodes));
+    var rolesFact = factGroup(doc, "roles", "Roles", roleNodes);
 
     var dutyNodes = [];
     if (dutiesKnown(view)) {
@@ -2312,15 +2370,17 @@ function acpCouncilActivityViewFactory() {
         title: "Required duties not reported — distinct from zero duties"
       }));
     }
-    strip.appendChild(factGroup(doc, "duties", "Duties", dutyNodes));
+    var dutiesFact = factGroup(doc, "duties", "Duties", dutyNodes);
 
+    var progressFact = null;
     if (dimensionKnown(view.progress)) {
       var progressNodes = [];
       if (appendProgressBadges(doc, progressNodes, view.progress, false) > 0) {
-        strip.appendChild(factGroup(doc, "progress", "Progress", progressNodes));
+        progressFact = factGroup(doc, "progress", "Progress", progressNodes);
       }
     }
 
+    var usageFact = null;
     var usage = view.operationalUsage || {};
     if (dimensionKnown(view.operationalUsage)) {
       var usageNodes = [];
@@ -2339,18 +2399,25 @@ function acpCouncilActivityViewFactory() {
       if (!reportedCount(usage.callsActual) && usageNodes.length > 0) {
         usageNodes.push(statusBadge(doc, "Actual unavailable", "muted"));
       }
-      if (usageNodes.length > 0) strip.appendChild(factGroup(doc, "usage", "Usage", usageNodes));
-      else strip.appendChild(factGroup(doc, "usage", "Usage", [
+      if (usageNodes.length > 0) usageFact = factGroup(doc, "usage", "Usage", usageNodes);
+      else usageFact = factGroup(doc, "usage", "Usage", [
         statusBadge(doc, "Unavailable", "muted", { title: "Call count not reported — not confirmed as zero" })
-      ]));
+      ]);
     } else if (view.operationalUsage) {
-      strip.appendChild(factGroup(doc, "usage", "Usage", [
+      usageFact = factGroup(doc, "usage", "Usage", [
         statusBadge(doc, unreportedDimensionLabel(view.operationalUsage), "muted", {
           title: "Operational usage not reported — not confirmed as zero"
         })
-      ]));
+      ]);
     }
 
+    var cards = [
+      factCard(doc, "sessions-progress", "Sessions & progress", sectionAccent("progress"), [sessionsFact, progressFact]),
+      factCard(doc, "assignments-roles", "Assignments & roles", sectionAccent("assignments"), [assignmentsFact, rolesFact]),
+      factCard(doc, "duties-usage", "Duties & usage", sectionAccent("duties"), [dutiesFact, usageFact])
+    ].filter(Boolean);
+    strip.setAttribute("data-group-count", String(cards.length));
+    for (var c = 0; c < cards.length; c++) strip.appendChild(cards[c]);
     return strip;
   }
 
@@ -2772,57 +2839,74 @@ function acpCouncilActivityViewFactory() {
       container.appendChild(band);
       return;
     }
-    if (state.mode === "inline") {
-      // Compact inline band: status chip, concise headline, and clearly
-      // separated labeled semantic facts without a disclosure.
-      var header = node(doc, "div", { "data-council-header": "" });
-      header.appendChild(node(doc, "span", {
-        "data-council-chip": "", "data-tone": summary.tone
-      }, summary.glyph + " " + summary.chip));
-      header.appendChild(buildSummaryElement(doc, "p", view, summary));
-      var inlineCounters = summary.counters.filter(function (c) { return c.indexOf("Usage:") !== 0; });
-      for (var i = 0; i < inlineCounters.length; i++) {
-        header.appendChild(node(doc, "span", { "data-council-counter": "" }, inlineCounters[i]));
-      }
-      band.appendChild(header);
-      band.appendChild(buildFactsStrip(doc, view, summary));
-      band.appendChild(node(doc, "div", {
-        "data-council-live": "", "aria-live": "polite", "aria-atomic": "true"
-      }, ""));
-      container.appendChild(band);
-      return;
-    }
-    // The panel is one padded accordion summary, the same shape as the
-    // inline session cards. The summary carries the accented status pill,
-    // headline, counters, and labeled semantic facts at a glance.
-    var detailsId = "council-activity-details-" + (state.serial || 0);
-    var details = node(doc, "details", { "data-council-details": "" });
-    var disclosure = node(doc, "summary", {
-      "aria-expanded": "false", "aria-controls": detailsId, "data-council-recap-summary": recap ? "" : null
-    });
-    if (recap) {
-      disclosure.appendChild(buildHistoryRecap(doc, view, summary, "data-council-title"));
+    if (state.mode === "panel" && recap) {
+      // History-only recap stays a single-line accordion directly in the band.
+      var recapDetailsId = "council-activity-details-" + (state.serial || 0);
+      var recapDetails = node(doc, "details", { "data-council-details": "" });
+      var recapDisclosure = node(doc, "summary", {
+        "aria-expanded": "false", "aria-controls": recapDetailsId, "data-council-recap-summary": ""
+      });
+      recapDisclosure.appendChild(buildHistoryRecap(doc, view, summary, "data-council-title"));
+      recapDetails.addEventListener("toggle", function () {
+        recapDisclosure.setAttribute("aria-expanded", recapDetails.open ? "true" : "false");
+      });
+      recapDetails.appendChild(recapDisclosure);
+      var recapDrawer = buildDrawer(doc, view, recapDetailsId, summary);
+      recapDetails.appendChild(recapDrawer);
+      restoreDisclosure(state, recapDetails, recapDrawer, "details", undefined, recapDisclosure);
+      band.appendChild(recapDetails);
     } else {
-      var summaryHead = node(doc, "span", { "data-council-summary-head": "" });
-      summaryHead.appendChild(node(doc, "span", {
-        "data-council-title": "", "data-tone": summary.tone
-      }, summary.glyph + " " + summary.chip));
-      summaryHead.appendChild(buildSummaryElement(doc, "span", view, summary));
-      var panelCounters = summary.counters.filter(function (c) { return c.indexOf("Usage:") !== 0; });
-      for (var j = 0; j < panelCounters.length; j++) {
-        summaryHead.appendChild(node(doc, "span", { "data-council-counter": "" }, panelCounters[j]));
+      // Both Preview (inline) and Workbench (panel) render the named Council
+      // overview box matching Sessions by role: header, disclosure, open-only
+      // divider, lead summary, and compact responsive grouped boxes.
+      var isInline = state.mode === "inline";
+      var overviewBodyId = "council-overview-body-" + (state.serial || 0);
+      var overview = node(doc, "details", { "data-council-overview": "" });
+      var overviewSummary = node(doc, "summary", {
+        "data-council-overview-summary": "", "aria-expanded": "true", "aria-controls": overviewBodyId
+      });
+      overviewSummary.appendChild(node(doc, "span", { "data-council-overview-title": "" }, "Council overview"));
+      var statusAttrs = { "data-tone": summary.tone };
+      statusAttrs[isInline ? "data-council-chip" : "data-council-title"] = "";
+      overviewSummary.appendChild(node(doc, "span", statusAttrs, summary.glyph + " " + summary.chip));
+      var visibleCounters = summary.counters.filter(function (c) { return c.indexOf("Usage:") !== 0; });
+      for (var j = 0; j < visibleCounters.length; j++) {
+        overviewSummary.appendChild(node(doc, "span", { "data-council-counter": "" }, visibleCounters[j]));
       }
-      disclosure.appendChild(summaryHead);
-      disclosure.appendChild(buildFactsStrip(doc, view, summary));
+      overview.addEventListener("toggle", function () {
+        overviewSummary.setAttribute("aria-expanded", overview.open ? "true" : "false");
+      });
+      var overviewBody = node(doc, "div", { "id": overviewBodyId, "data-council-overview-body": "" });
+      var overviewLead = node(doc, "div", { "data-council-overview-lead": "" });
+      overviewLead.appendChild(buildSummaryElement(doc, isInline ? "p" : "span", view, summary));
+      overviewBody.appendChild(overviewLead);
+      overviewBody.appendChild(buildFactsStrip(doc, view, summary));
+      if (!isInline) {
+        var detailsId = "council-activity-details-" + (state.serial || 0);
+        var details = node(doc, "details", { "data-council-details": "" });
+        var disclosure = node(doc, "summary", {
+          "data-council-details-summary": "", "aria-expanded": "false", "aria-controls": detailsId
+        });
+        var drawer = buildDrawer(doc, view, detailsId, summary);
+        var sectionCount = drawer.children ? drawer.children.length : 0;
+        disclosure.appendChild(node(doc, "span", { "data-council-details-title": "" }, "Council details"));
+        if (sectionCount > 0) {
+          disclosure.appendChild(node(doc, "span", { "data-council-details-count": "" },
+            sectionCount + " " + plural(sectionCount, "section", "sections")));
+        }
+        details.addEventListener("toggle", function () {
+          disclosure.setAttribute("aria-expanded", details.open ? "true" : "false");
+        });
+        details.appendChild(disclosure);
+        details.appendChild(drawer);
+        restoreDisclosure(state, details, drawer, "details", undefined, disclosure);
+        overviewBody.appendChild(details);
+      }
+      overview.appendChild(overviewSummary);
+      overview.appendChild(overviewBody);
+      restoreDisclosure(state, overview, overviewBody, "overview", true, overviewSummary);
+      band.appendChild(overview);
     }
-    details.addEventListener("toggle", function () {
-      disclosure.setAttribute("aria-expanded", details.open ? "true" : "false");
-    });
-    details.appendChild(disclosure);
-    var drawer = buildDrawer(doc, view, detailsId, summary);
-    details.appendChild(drawer);
-    restoreDisclosure(state, details, drawer, "details");
-    band.appendChild(details);
     band.appendChild(node(doc, "div", {
       "data-council-live": "", "aria-live": "polite", "aria-atomic": "true"
     }, ""));

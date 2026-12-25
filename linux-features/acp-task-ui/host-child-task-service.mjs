@@ -41,7 +41,7 @@ import { PROJECT_FOLDER_SCHEMA, assertProjectFolderMatchesGrant, assertProjectFo
   resolveProjectFolderBinding, verifyProjectFolderForLaunchBinding } from './host-project-folder-launch.mjs';
 import { isTrustedHostScopeReceipt, trustedHostBindingDigest, trustedHostUnboundScopeDigest,
   trustedHostScopeProvesBinding, trustedHostScopeProvesResumeDrain,
-  trustedHostScopeProvesHistoricalResumeDrain } from './host-trusted-host-scopes.mjs';
+  trustedHostScopeProvesHistoricalResumeDrain, createConfinedLaunchBootStore } from './host-trusted-host-scopes.mjs';
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { createIsolatedWorktree, removeCreatedIsolatedWorktree,
@@ -70,7 +70,7 @@ import { createOutputSink } from "./host-output-sink.mjs";
 import { acpRemoteErrorLabel, claudeUsageLimitNoticeFromError, isCleanlyClosedTransportFailure, isSettledClosedEmptyReply, isSettledRetainedProviderFailure, isSettledTransportLoss, supportsSameSessionReconnect } from "./host-recovery-policy.mjs";
 import { inspectAgentOutputParent, openAgentOutputFolder, withAgentOutputFolder } from "./host-output-folder.mjs";
 import { sessionHomeIdentity, withResumeHomeGuard } from "./host-session-home.mjs";
-import { assessLinkedReplacementPrompt, buildRecoveryCheckpoint, claudeUsageLimitNotice, recoveryContext, classifyDeliveryProof, classifyFailedTurnRecovery, isBoundExceededCleanupFailure, isBoundStartupRecoveryCandidate, isBoundStartupRecoveryHold, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isProvenUnboundPrePromptFailure, isReopenablePromptFailure, isResumable, latestSubmittedPrompt, isOpenPromptFreeResume, storedClaudeUsageLimitNotice, summarizeSessionContinuation } from "./host-recovery-policy.mjs";
+import { assessLinkedReplacementPrompt, buildRecoveryCheckpoint, claudeUsageLimitNotice, recoveryContext, classifyDeliveryProof, classifyFailedTurnRecovery, isCleanCompletedTurn, latestDispatchedPromptId, isBoundExceededCleanupFailure, isBoundStartupRecoveryCandidate, isBoundStartupRecoveryHold, isManualPromptFreeRecoveryFailure, isOutputInvalidatedFailure, isProvenUnboundPrePromptFailure, isReopenablePromptFailure, isResumable, latestSubmittedPrompt, isOpenPromptFreeResume, storedClaudeUsageLimitNotice, summarizeSessionContinuation } from "./host-recovery-policy.mjs";
 import { canRetryResumeRefusal, createAutoResumeSupervisor, shouldProbeResumeProvider } from "./host-auto-resume.mjs";
 import { compareHostGrants } from "./host-grant-changes.mjs";
 import { inspectHostWorkflowReadiness } from "./host-workflow-readiness.mjs";
@@ -3243,6 +3243,7 @@ export function createAcpChildTaskHost(options = {}) {
   const writerReleaseRoutes = new Map();
   const writerReleaseRouteFor = childId => writerReleaseRoutes.get(childId) ?? configuredWriterReleaseRoute;
   const writerReleaseProc = options.writerReleaseProc ?? createProcReader();
+  const confinedLaunches = createConfinedLaunchBootStore({ rootDir });
   const writerReleaseNow = typeof options.writerReleaseNow === "function"
     ? options.writerReleaseNow : () => new Date().toISOString();
   const dispatchWriteHooks = new Map();
@@ -14479,6 +14480,10 @@ export function createAcpChildTaskHost(options = {}) {
     } catch { return false; }
   }
 
+  // A row a restart retired as never sent is settled and is not replayed.
+  const unsettledFollowUps = entries => (entries ?? []).filter(entry =>
+    !(entry?.state === "interrupted-not-dispatched" && entry.delivery === "not-dispatched"));
+
   async function classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child, entries, recoveryPromptId = null) {
     const provenNotDispatchedPromptIds = [];
     const workspaceCohorts = new Set((entries ?? []).filter(entry => entry.workspaceHold?.schema === 1 &&
@@ -14701,6 +14706,26 @@ export function createAcpChildTaskHost(options = {}) {
         expectedHomeIdentity: child.binding.sessionHomeIdentity,
         ...(requireExactBinding ? { requireExactBinding: true } : {}),
       }) === true;
+    } catch { return false; }
+  }
+
+  // Host-recorded reboot evidence for a confined session, independent of the
+  // adapter. Older isolated writers carry the same fact in their writer binding.
+  async function confinedPriorBootProven(childId, child) {
+    if (!isAppRestartedSavedSession(child) || hasLocalChildActivity(childId) ||
+        hasUnresolvedRecoveryEvidence(child) || !isNonEmptyString(child.binding?.sessionId) ||
+        !isNonEmptyString(child.binding?.connectionId)) return false;
+    try {
+      const recorded = await confinedLaunches.inspect(childId, child.binding);
+      if (recorded !== 'unrecorded') return recorded === 'prior-boot';
+      if (child.targetMode !== "isolated-worktree" || !child.worktree?.path) return false;
+      const writer = (await transferLedger?.readCheckoutOwnership?.({ parentTaskId: child.parentTaskId,
+        creatorChildId: child.worktree.creatorChildId ?? childId, worktreePath: child.worktree.path }))?.writerBinding;
+      return writer?.childId === childId && writer.ownerEpoch === (child.worktree.ownerEpoch ?? 1) &&
+        writer.provider?.sessionId === child.binding.sessionId &&
+        writer.provider?.connectionId === child.binding.connectionId &&
+        /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(writer.bootId ?? '') &&
+        writer.bootId !== await currentBootId();
     } catch { return false; }
   }
 
@@ -15074,7 +15099,7 @@ export function createAcpChildTaskHost(options = {}) {
       // The adapter's read-only restart proof can stand in for it, but only
       // a consuming Resume may settle on it (after writing the durable
       // matched proof below); a read-only preflight stays held.
-      if (await confinedRestartCleanupProven(childId, child))
+      if (await confinedPriorBootProven(childId, child) || await confinedRestartCleanupProven(childId, child))
         return { child, complete: false, confinedRestartCleanupProven: true };
       return { child, complete: false, reason: cleanup.reason };
     }
@@ -15781,7 +15806,7 @@ export function createAcpChildTaskHost(options = {}) {
       (retainedSameScope === true ||
         ((!hasBroaderScopeHold(child) || manualRecoveryPromptId(child) !== null) &&
           (classifyDeliveryProof(child, latestSubmittedPrompt(child)) === "observed" ||
-            isOpenPromptFreeResume(child))));
+            isCleanCompletedTurn(child) || isOpenPromptFreeResume(child))));
   }
 
   function trustedResumeOwnedGroupEmpty(childId, proof) {
@@ -15875,6 +15900,21 @@ export function createAcpChildTaskHost(options = {}) {
     } catch { return false; }
   }
 
+  // Read-only: the recorded scope is empty and the host that owned it is gone.
+  async function proveResumeWriterGone(child) {
+    const childId = child.childId;
+    const expectedBindingDigest = trustedHostBindingDigest(child.binding);
+    if (!expectedBindingDigest) return false;
+    try {
+      return await options.trustedHostScopes?.withAlreadyDrainedProof?.(childId, proof =>
+        isTrustedHostScopeReceipt(proof) && proof.childId === childId && proof.priorOwnerGone === true &&
+        proof.bindingDigest === expectedBindingDigest && trustedResumeOwnedGroupEmpty(childId, proof), {
+          expectedBindingDigest, allowStaleBound: mayReadStaleBoundScopeForResume(child, false),
+          allowCurrentOwner: true,
+        }) === true;
+    } catch { return false; }
+  }
+
   async function reconcileRetainedCurrentCheckout(child, adapter, request) {
     const operation = await store.readContract({ childId: child.childId, kind: "dispatch-operation" });
     const intent = operation && await transferLedger.readSendIntent(child.parentTaskId, operation.intentId);
@@ -15953,6 +15993,10 @@ export function createAcpChildTaskHost(options = {}) {
             ? await reconcileRetainedCurrentCheckout(current, adapters.get(current.agentKind), currentCheckoutRequest) : null;
           if (retireCurrentScope && (currentCheckoutRecovery === null || startupRecoveryBusy(childId))) return null;
           let provenNotDispatchedPromptIds = [];
+          const writerGoneResume = manualPromptFree && normalResume && boundStartupRequest === null &&
+            recoveryPromptId === null && proof.priorOwnerGone === true;
+          const completedTurnResume = writerGoneResume && current.targetMode === "current-branch" &&
+            isCleanCompletedTurn(current);
           if (recoveryPromptId !== null) {
             if (manualRecoveryPromptId(current, allowSettledTransportLoss) !== recoveryPromptId) return null;
             const recovered = await recoverFollowUps(childId);
@@ -15960,11 +16004,26 @@ export function createAcpChildTaskHost(options = {}) {
             const classified = await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, current, recovered.entries, recoveryPromptId);
             if (classified.blocked) return null;
             provenNotDispatchedPromptIds = classified.provenNotDispatchedPromptIds;
+          } else if (completedTurnResume) {
+            // The store accepts a completed turn here, so no queued or
+            // uncertain follow-up may be left behind it.
+            const recovered = await recoverFollowUps(childId);
+            if (recovered.error !== null) return null;
+            const classified = await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, current,
+              unsettledFollowUps(recovered.entries));
+            if (classified.blocked) return null;
+            provenNotDispatchedPromptIds = classified.provenNotDispatchedPromptIds;
           } else if (isOpenPromptFreeResume(current)) {
             const recovered = await recoverFollowUps(childId);
             if (recovered.error !== null || recovered.entries.some(entry =>
                 entry.delivery === "uncertain" || entry.delivery === "invoked-unconfirmed" ||
                 entry.delivery === "local-write-unconfirmed" || entry.state === "interrupted-uncertain"))
+              return null;
+          } else if (writerGoneResume) {
+            // The same follow-up rule the resume preflight applies.
+            const recovered = await recoverFollowUps(childId);
+            if (recovered.error !== null ||
+                (await inspectRecoveredFollowUpsForDecision(childId, parentTaskId, current, recovered.entries)).uncertain)
               return null;
           }
           const startupAuthorityCurrent = () => !startupRecoveryBusy(childId) &&
@@ -15979,6 +16038,7 @@ export function createAcpChildTaskHost(options = {}) {
             ...(retainedSameScope ? { retainedSameScopeVerified: true } : {}),
             ...(currentCheckoutRecovery ? { currentCheckoutRecovery } : {}),
             ...(unboundSettlement ? { allowUnbound: true } : {}),
+            ...(completedTurnResume ? { completedTurnResume: true } : {}),
           });
           if (boundStartupRequest === null) await commitSettlement();
           else {
@@ -16206,8 +16266,17 @@ export function createAcpChildTaskHost(options = {}) {
     }
     const { uncertain: followUpQueueUncertain, provenNotDispatchedPromptIds } =
       await inspectRecoveredFollowUpsForDecision(childId, parentTaskId, child, entries);
-    const startupQueueBlocked = boundStartupHold && (queueInspectionFailed ||
-      (await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child, entries)).blocked);
+    // Submit settles a completed current-branch turn only with no follow-up left
+    // behind it, so preflight must report the same hold.
+    const completedTurnCandidate = child.status === STATUS_RECONCILIATION_REQUIRED &&
+      child.targetMode === "current-branch" && child.accessMode === "trusted-full-host" &&
+      trustedScopeState?.exists === true && trustedScopeState.bindingMatches === true &&
+      isCleanCompletedTurn(child);
+    const startupQueueBlocked = (boundStartupHold && (queueInspectionFailed ||
+      (await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child, entries)).blocked)) ||
+      (completedTurnCandidate && (queueInspectionFailed ||
+        (await classifyRecoveredFollowUpsForSettlement(childId, parentTaskId, child,
+          unsettledFollowUps(entries))).blocked));
     let authorityMatches = true;
     let authorityReason = null;
     let routeAvailable = true;
@@ -16298,10 +16367,14 @@ export function createAcpChildTaskHost(options = {}) {
         confinedRestartResumeProven = orphan.confinedRestartCleanupProven === true || orphan.complete === true;
       }
     }
+    const completedTurnResumeProven = completedTurnCandidate &&
+      await proveResumeWriterGone(child);
     const checkoutWriteEffectsUnreconciled = child.status === STATUS_RECONCILIATION_REQUIRED &&
-      child.targetMode === "current-branch" &&
+      child.targetMode === "current-branch" && !completedTurnResumeProven &&
       child.checkoutWriteEffectsReconciled !== true &&
-      classifyDeliveryProof(child) !== "not-dispatched" &&
+      // Judge the same prompt the store settles on, not a retired queued one.
+      classifyDeliveryProof(child, child.messages?.find(message =>
+        message.messageId === latestDispatchedPromptId(child)) ?? latestSubmittedPrompt(child)) !== "not-dispatched" &&
       !(child.accessMode === "trusted-full-host" && isOpenPromptFreeResume(child) &&
         child.resumeState?.previousStatus === "cancelled" && child.worktree == null &&
         !hasBroaderScopeHold(child));
@@ -24412,6 +24485,8 @@ export function createAcpChildTaskHost(options = {}) {
             if (writerScopeAuthority && !writerScopeAuthority.isCurrent())
               throw Object.assign(new Error("writer authority retired before adapter invocation"), { code: "ACP_STARTUP_RETIRED" });
           };
+          // Recorded ahead of the final checks, which stay next to the launch.
+          if (request.trustedHostSelection == null) await confinedLaunches.record(childId);
           invokeCheckedSync();
           if (!await startupStillAuthorized())
             throw Object.assign(new Error("authorization retired before adapter invocation"), { code: "ACP_STARTUP_RETIRED" });
@@ -24985,6 +25060,11 @@ export function createAcpChildTaskHost(options = {}) {
         // previous process scope belonging to the same child record.
         await options.trustedHostScopes.attachBinding(childId,
           { sessionId, connectionId: trimmed(session?.connectionId) });
+      }
+      if (request.trustedHostSelection == null) {
+        // Without the attached binding a later reboot proves nothing: fail closed.
+        await confinedLaunches.attach(childId, { sessionId, connectionId: trimmed(session?.connectionId) })
+          .catch(() => {});
       }
       recordStartupPhase(rootDir, childId, "session-binding");
     } catch (error) {

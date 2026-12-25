@@ -204,6 +204,33 @@ export function latestSubmittedPrompt(child) {
   }
   return null;
 }
+// The newest prompt that could have reached the provider. A queued message
+// that a restart retired before launch is not a turn.
+export function latestDispatchedPromptId(child) {
+  const messages = Array.isArray(child?.messages) ? child.messages : [];
+  const activity = Array.isArray(child?.activity) ? child.activity : [];
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (!message || message.actor === 'agent') continue;
+    const latest = activity.findLast(entry => entry?.messageId === message.messageId);
+    if (latest?.stage === 'steered' ||
+        latest?.stage === 'failed-unconfirmed' && latest.prelaunchInterrupted === true) continue;
+    return message.messageId ?? null;
+  }
+  return null;
+}
+
+// A turn the journal finished cleanly: nothing about its delivery, output or
+// recovery is left open. Once its scope is verified empty and the prior owner
+// is gone, such an idle session has no checkout effects still in flight.
+export function isCleanCompletedTurn(child, promptMessageId = latestDispatchedPromptId(child)) {
+  if (typeof promptMessageId !== 'string' || !promptMessageId || child?.lastFailure ||
+      child?.recoveryFence || child?.outputReconciliation || child?.resumeState?.phase === 'starting' ||
+      child?.durableOutput?.invalidated === true || child?.durableOutput?.invalidationUnverified === true) return false;
+  const activity = Array.isArray(child?.activity) ? child.activity : [];
+  return activity.findLast(entry => entry?.messageId === promptMessageId)?.stage === 'complete';
+}
+
 // Decide whether the latest prompt can be replayed into a linked replacement
 // without duplicating provider work. Only a journal that positively proves the
 // prompt was never dispatched is safe for an automatic replay. A reply, an
@@ -773,7 +800,7 @@ export function classifyFailedTurnRecovery({
       isAppRestartReconciliationTitle(child.progress?.title));
   const retainedBoundScopeDrained = Boolean(
     sameBootBoundDrainProven && isTrustedHost && bindingOk &&
-    (delivery === 'observed' || openPromptFreeDrained) &&
+    (delivery === 'observed' || isCleanCompletedTurn(child) || openPromptFreeDrained) &&
     trustedScopeState?.exists === true && trustedScopeState.unreadable !== true &&
     trustedScopeState.state === 'bound' &&
     trustedScopeState.sameBoot === true && trustedScopeState.bindingMatches === true,

@@ -66,6 +66,9 @@ export async function isolatedGit(cwd, args) {
   return { stdout: '' };
 }
 
+export async function verifyRecordedScopedIsolatedWorktree() {
+  throw new Error('scoped-isolated verification is not part of this fixture');
+}
 export async function verifyRecordedIsolatedWorktree(params) {
   const owner = params.creatorChildId ?? params.childId;
   const expected = path.join(params.rootDir, 'worktrees', owner);
