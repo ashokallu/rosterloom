@@ -215,12 +215,12 @@ npm install --global @opencode/cli@2.6.7
 ### Pi: `pi`
 
 - Needs both `pi` and the `pi-acp` adapter.
-- Tested: CLI `1.11.0`, adapter `0.0.36`.
+- Tested: CLI `1.12.0`, adapter `0.0.36`.
 - Vendors: [Pi](https://github.com/earendil-works/pi),
   [adapter](https://github.com/svkozak/pi-acp).
 
 ```bash
-npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.11.0
+npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.12.0
 npm install --global pi-acp@0.0.36
 ```
 

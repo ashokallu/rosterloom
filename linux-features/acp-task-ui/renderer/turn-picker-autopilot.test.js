@@ -1005,9 +1005,9 @@ const draftKit = new Function("assert", "REVISION",
   draftSlice("function findAll(", "function pickerFixture(") +
   "return { createDom, fakeStorage, makeAgent };")(assert, "a".repeat(64));
 
-function draftAutopilotFixture() {
+function draftAutopilotFixture(real) {
   const { document, Element } = draftKit.createDom();
-  const listeners = [], calls = [], prepared = [], tasks = new Map();
+  const listeners = [], calls = [], prepared = [], commits = [], tasks = new Map();
   const flags = { enabled: true, commit: true, failReads: false, changeGrant: null };
   let serial = 1;
   document.addEventListener = (name, handler) => { listeners.push([name, handler]); };
@@ -1018,7 +1018,9 @@ function draftAutopilotFixture() {
     if (!tasks.has(id)) tasks.set(id, { enabled: false, includeUnstarted: false, revision: fullRevision(serial++), available: [] });
     return tasks.get(id);
   };
-  const agents = [draftKit.makeAgent()];
+  const agents = [real?.agent || draftKit.makeAgent({ capabilities: {
+    sessionEffort: true, readOnly: true, assignedFolderWriter: true
+  } })];
   const bridge = {
     get acpEnabled() { return flags.enabled; }, acpStartupPending: false, acpEnabledForChat: () => flags.enabled,
     agentInventoryReady: true, agentInventoryObservedAtMs: Date.now(), agents,
@@ -1034,31 +1036,58 @@ function draftAutopilotFixture() {
     async readPlanAutoApproval() { return { enabled: false, version: 1, generation: 1 }; },
     async prepareGrant(params) {
       prepared.push(structuredClone(params));
+      if (real) return real.bridge.prepareGrant(params);
       return { prepared: true, intentId: `intent-${prepared.length}` };
     },
-    async grantCommit({ threadId, turnId, agentConfigs }) {
+    async grantCommit(params) {
+      const { threadId, turnId, agentConfigs } = params;
       if (flags.duringCommit) await flags.duringCommit(threadId);
       if (!flags.commit) return { error: "refused" };
+      if (real) {
+        const result = await real.bridge.grantCommit(params);
+        commits.push(result.committed === true);
+        if (result.committed && flags.afterCommit) await flags.afterCommit(threadId, turnId);
+        return result;
+      }
       const mode = task(threadId);
-      if (flags.keepPriorGrant) return { committed: true, threadId, turnId };
-      mode.available = agentConfigs.map((config) => ({ ...fullRow(config.kind, config.modelId, config.effortId, 0),
-        targetMode: config.targetMode || "read-only",
-        accessMode: config.accessMode === "trusted-full-host" ? "trusted-full-host" : "ordinary" }));
-      if (flags.changeGrant) flags.changeGrant(mode.available);
-      mode.revision = fullRevision(serial++);
-      return { committed: true, threadId, turnId };
+      if (!flags.keepPriorGrant) {
+        const projectRoot = prepared.at(-1).projectRoot || null;
+        const priorAgents = mode.agents || [], priorAvailable = mode.available;
+        mode.turnId = turnId;
+        mode.agents = agentConfigs.map((config) => ({ ...config, projectRoot,
+          targetMode: config.targetMode || "read-only",
+          accessMode: config.accessMode === "trusted-full-host" ? "trusted-full-host" : "ordinary" }));
+        mode.available = mode.agents.map((config) => ({ ...fullRow(config.kind, config.modelId, config.effortId, 0),
+          targetMode: config.targetMode, accessMode: config.accessMode,
+          selected: priorAgents.some((prior, index) => priorAvailable[index]?.selected &&
+            JSON.stringify(prior) === JSON.stringify(config)) }));
+        if (flags.changeGrant) flags.changeGrant(mode.available);
+        mode.revision = fullRevision(serial++);
+      }
+      return { committed: true, threadId, turnId, agentConfigs };
     },
-    async abortGrant() {},
+    async getGrantStatus({ conversationId }) {
+      if (real) return real.bridge.getGrantStatus({ conversationId });
+      const mode = task(conversationId);
+      return { threadId: conversationId, turnId: mode.turnId, state: mode.agents?.length ? "active" : "none",
+        agents: mode.agents || [], observedAt: new Date().toISOString() };
+    },
+    async chooseFolder({ kind }) {
+      return { canceled: false, valid: true, kind, path: flags.folder };
+    },
+    async abortGrant(params) { if (real) return real.bridge.abortGrant(params); },
     async readAutopilotMode({ conversationId }) {
       if (flags.failReads) throw new Error("status unavailable");
+      if (real) return real.bridge.readAutopilotMode({ conversationId });
       const mode = task(conversationId), available = structuredClone(mode.available);
-      const choices = available.filter(() => mode.includeUnstarted);
+      const choices = available.filter((row) => mode.includeUnstarted || row.liveSessionCount > 0);
       return { conversationId, enabled: mode.enabled, revision: mode.revision, includeUnstarted: mode.includeUnstarted,
         availableChoices: available, choices,
         allowAll: mode.enabled && choices.length > 0 && choices.every((item) => item.selected) };
     },
     async setAutopilotMode(args) {
       calls.push(structuredClone(args));
+      if (real) return real.bridge.setAutopilotMode(args);
       const mode = task(args.conversationId);
       if (args.enabled && args.expectedRevision !== mode.revision)
         return { enabled: mode.enabled, revision: mode.revision, conflict: true };
@@ -1083,7 +1112,7 @@ function draftAutopilotFixture() {
       picker.Entry({ jsx: (_, props) => props, taskId, projectRoot, submitKey() {} }).ref(mount);
       await settle();
     };
-    await show("/proj");
+    await show(real?.projectRoot || "/proj");
     const attr = (name) => findFullNode(mount, (node) => node.getAttribute?.(name) != null);
     const focus = (token) => findFullNode(mount, (node) => node.getAttribute?.("data-acp-focus") === token);
     const pick = async (token, value) => { const node = focus(token); node.value = value; node.fire("change"); await settle(); };
@@ -1115,10 +1144,10 @@ function draftAutopilotFixture() {
       has: (name) => attr(name) != null,
       feedback: () => attr("data-acp-autopilot-feedback").textContent,
       press: async () => { attr("data-acp-autopilot-full").fire("click"); await settle(); },
-      async select(trusted = false) {
+      async select(trusted = false, model = "gpt-standard") {
         const box = findFullNode(mount, (node) => node.tagName === "INPUT" && node.value === "codex-acp");
         box.checked = true; box.fire("change"); await settle();
-        await pick("codex-acp:model", "gpt-standard"); await pick("codex-acp:effort", "medium");
+        await pick("codex-acp:model", model); await pick("codex-acp:effort", "medium");
         await access(0, trusted);
       },
       async addChoice(model = "gpt-fast", trusted = false) {
@@ -1126,13 +1155,28 @@ function draftAutopilotFixture() {
         await pick("codex-acp:choice:0:model", model); await pick("codex-acp:choice:0:effort", "high");
         await access(1, trusted);
       },
+      async assignFolder(folder, writable = false) {
+        flags.folder = folder;
+        findFullNode(mount, (node) => node.getAttribute?.("data-acp-folder-choose") === "workspace" && !node.disabled).fire("click");
+        await settle();
+        if (writable) {
+          const write = findFullNode(mount, (node) => node.getAttribute?.("data-acp-assigned-access") === "read-write");
+          assert.ok(write && !write.disabled);
+          write.checked = true; write.fire("change"); await settle();
+        }
+      },
+      async changeFastMode() {
+        const fast = attr("data-acp-fast-mode-toggle");
+        assert.ok(fast && !fast.disabled);
+        fast.checked = true; fast.fire("change"); await settle();
+      },
       async send(turnId, submit) {
         await picker.wrap(submit || (async () => ({ threadId: taskId, turnId })), taskId)();
         await settle();
       } };
     return chat;
   };
-  return { open, calls, prepared, flags, document, picker, task };
+  return { open, calls, prepared, commits, flags, document, picker, task };
 }
 
 function previousClaudeAutopilot(fixture, taskName, { full = true, live = 0 } = {}) {
@@ -1144,10 +1188,18 @@ function previousClaudeAutopilot(fixture, taskName, { full = true, live = 0 } = 
   return mode;
 }
 
+async function openFollowingPreviousGrant(fixture, taskName, live = 0) {
+  previousClaudeAutopilot(fixture, taskName, { full: false, live });
+  const chat = await fixture.open(taskName);
+  await chat.press();
+  assert.equal(chat.action(), "disable");
+  fixture.calls.length = 0;
+  return chat;
+}
+
 test("full Autopilot follows an equal-count Council switch immediately and through Refresh", async () => {
   const f = draftAutopilotFixture(), taskName = "council-switch";
-  previousClaudeAutopilot(f, taskName);
-  const chat = await f.open(taskName);
+  const chat = await openFollowingPreviousGrant(f, taskName);
   assert.equal(chat.action(), "disable");
   assert.match(chat.liveRoster().textContent, /claude.*opus/);
   const oldSelectAll = findFullNode(chat.mount, (node) => node.getAttribute?.("data-acp-autopilot-all") != null);
@@ -1176,8 +1228,7 @@ test("full Autopilot follows an equal-count Council switch immediately and throu
 
 test("a refused Send or stale grant read cannot activate the changed full selection", async () => {
   const f = draftAutopilotFixture(), taskName = "council-stale-confirmation";
-  previousClaudeAutopilot(f, taskName);
-  const chat = await f.open(taskName);
+  const chat = await openFollowingPreviousGrant(f, taskName);
   await chat.select(true);
   assert.match(chat.draftRoster().textContent, /trusted full host/);
   f.flags.commit = false;
@@ -1192,15 +1243,14 @@ test("a refused Send or stale grant read cannot activate the changed full select
   assert.match(chat.feedback(), /current grant does not match/);
   await chat.refreshAutopilot();
   assert.match(chat.draftRoster().textContent, /codex-acp/);
-  assert.doesNotMatch(chat.liveRoster().textContent, /claude/);
   assert.equal(f.calls.length, 0);
 });
 
 test("changing the Council preserves actual live sessions and does not replace an explicit Autopilot subset", async () => {
   for (const full of [true, false]) {
     const f = draftAutopilotFixture(), taskName = "council-with-live-session";
-    previousClaudeAutopilot(f, taskName, { full, live: 1 });
-    const chat = await f.open(taskName);
+    if (!full) previousClaudeAutopilot(f, taskName, { full: false, live: 1 });
+    const chat = full ? await openFollowingPreviousGrant(f, taskName, 1) : await f.open(taskName);
     await chat.select();
     await chat.refreshAutopilot();
     assert.match(chat.draftRoster().textContent, /codex-acp/);
@@ -1258,8 +1308,7 @@ test("full Autopilot follows an access-only edit after a matching Send", async (
 
 test("turning full Autopilot off during the replacement Send cannot re-enable it", async () => {
   const f = draftAutopilotFixture(), taskName = "council-off-during-send";
-  previousClaudeAutopilot(f, taskName);
-  const chat = await f.open(taskName);
+  const chat = await openFollowingPreviousGrant(f, taskName);
   await chat.select();
   f.flags.duringCommit = () => chat.press();
   await chat.send("replacement-send-with-autopilot-off");
@@ -1269,8 +1318,7 @@ test("turning full Autopilot off during the replacement Send cannot re-enable it
 
 test("clearing the Council draft cannot bring the previous full Autopilot grant back into the pending list", async () => {
   const f = draftAutopilotFixture(), taskName = "council-cleared";
-  previousClaudeAutopilot(f, taskName);
-  const chat = await f.open(taskName);
+  const chat = await openFollowingPreviousGrant(f, taskName);
   await chat.select();
   await chat.clearSelection();
   await chat.refreshAutopilot();
@@ -1494,4 +1542,158 @@ test("canceling in the created chat while its grant commits enables nothing", as
   assert.equal(f.calls.length, 0);
   assert.notEqual(created.action(), "cancel-draft");
   assert.notEqual(home.action(), "cancel-draft");
+});
+
+
+async function hostBackedAutopilot(t) {
+  const { createChildTaskStore } = await import("../child-task-store-v2.mjs");
+  const { createAcpChildTaskHost } = await import("../host-child-task-service.mjs");
+  const { tmpdir } = require("node:os");
+  const tmp = await fs.promises.mkdtemp(path.join(tmpdir(), "autopilot-picker-"));
+  const projectRoot = path.join(tmp, "project");
+  const folders = ["first", "second"].map((name) => path.join(tmp, name));
+  for (const dir of [projectRoot, ...folders, path.join(tmp, "state")]) await fs.promises.mkdir(dir);
+  const host = createAcpChildTaskHost({ rootDir: path.join(tmp, "state"), storeFactory: createChildTaskStore,
+    readAcpControlState: () => ({ enabled: true, generation: 1 }) });
+  t.after(async () => {
+    await host.shutdown();
+    await fs.promises.rm(tmp, { recursive: true, force: true });
+  });
+  const agent = draftKit.makeAgent();
+  host.registerAgentAdapter({
+    kind: agent.kind, label: agent.label, readOnlyRole: { roleId: "readonly" },
+    assignedFolderWriterRole: { roleId: "writer" },
+    readinessCheck: async () => ({ eligible: true, status: "ready",
+      expectedVersion: "1", installedVersion: "1", expectedCliVersion: "1", installedCliVersion: "1",
+      runtimeIdentityVerified: true, confinementVerified: true, runtimeRevision: agent.runtimeRevision,
+      modelOptions: agent.modelOptions, modelDiscovery: agent.modelDiscovery }),
+    discoverModelOptions: async () => ({ refreshed: false }),
+    resolveTarget: async () => ({ target: projectRoot }),
+    createSession: async () => { assert.fail("Autopilot selection must not start a session"); },
+    sendMessage: async () => { assert.fail("Autopilot selection must not send a message"); },
+    cancel: async () => { assert.fail("Autopilot selection must not cancel a session"); },
+    shutdown: async () => ({ confirmedEmpty: true }),
+  });
+  const unwrap = (result) => result.ok ? result.json : { error: result.error };
+  const inventory = unwrap(await host.eligibleAgents({ projectRoot }));
+  const ready = inventory.agents.find((item) => item.kind === agent.kind);
+  assert.ok(ready?.eligible, "the fixture adapter is grant-eligible");
+  const { rendererBridgeSource } = require("../host-renderer-bridge.js");
+  const { ROUTES } = require("../host-main-bridge.js");
+  const requestHandlers = new Map(["prepareGrant", "grantCommit", "abortGrant",
+    "list", "readAutopilotMode", "setAutopilotMode"].map((action) => [ROUTES[action], host[action]]));
+  const sandbox = {
+    console: { warn() {}, error() {}, log() {} },
+    document: { addEventListener() {}, dispatchEvent() {} },
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => ({ unref() {} }), clearInterval() {},
+    Event: class { constructor(type) { this.type = type; } },
+    fixtureRequire: () => ({ createHostRequest: async (route, { params }) => {
+      const handle = requestHandlers.get(route);
+      return handle ? structuredClone(await handle(params)) : { ok: false, error: "unexpected fixture request" };
+    } }),
+  };
+  sandbox.fixtureRequire.e = () => Promise.resolve();
+  vm.runInNewContext(rendererBridgeSource({ requestAsset: "request-fixture.js",
+    requestExportName: "createHostRequest", requestModuleId: "request-fixture-module",
+    requestChunkId: 0, requireName: "fixtureRequire", initialEnabledForTests: true }), sandbox);
+  const fixture = draftAutopilotFixture({ bridge: sandbox.__codexLinuxAcpTaskUiBridge, projectRoot, agent: ready });
+  return { ...fixture, folders, host, mode: (id) => unwrap(host.readAutopilotMode({ conversationId: id })) };
+}
+
+test("host grants preserve an explicit Autopilot subset through shrink, refresh and expansion", async (t) => {
+  const f = await hostBackedAutopilot(t), id = "subset";
+  const chat = await f.open(id);
+  await chat.select();
+  await chat.addChoice();
+  await chat.press();
+  await chat.send("initial");
+  assert.equal(f.mode(id).choices.filter((row) => row.selected).length, 2);
+  const optOut = findFullNode(chat.liveRoster(), (node) =>
+    node.getAttribute?.("data-acp-autopilot-choice")?.includes("gpt-fast"));
+  assert.ok(optOut?.checked);
+  optOut.checked = false; optOut.fire("change"); await chat.settle();
+  assert.equal(f.mode(id).choices.filter((row) => row.selected).length, 1);
+  const calls = f.calls.length;
+
+  await chat.clearSelection();
+  await chat.select();
+  await chat.send("shrink");
+  await chat.refreshAutopilot();
+  assert.equal(f.mode(id).allowAll, true, "host reports complete coverage of the smaller grant");
+
+  await chat.addChoice();
+  await chat.send("expand");
+  assert.equal(f.calls.length, calls, "an explicit opt-out prevents automatic enrollment");
+  assert.deepEqual(f.mode(id).choices.map((row) => row.selected).sort(), [false, true]);
+});
+
+test("host grants follow an exact assigned folder move and Fast mode change after Send", async (t) => {
+  const f = await hostBackedAutopilot(t), id = "workspace";
+  const chat = await f.open(id);
+  await chat.select(false, "gpt-fast");
+  await chat.assignFolder(f.folders[0]);
+  await chat.press();
+  await chat.send("initial");
+  assert.equal(f.commits[0], true, "the host committed the assigned folder grant");
+  assert.equal(f.mode(id).choices.filter((row) => row.selected).length, 1);
+
+  await chat.assignFolder(f.folders[1]);
+  assert.ok(chat.draftRoster().textContent.includes(f.folders[1]));
+  assert.match(chat.draftRoster().textContent, /read-only/);
+  assert.equal(f.calls.length, 1);
+  await chat.send("folder-move");
+  assert.equal(f.calls.length, 2, "the host invalidated and then renewed the folder approval");
+  assert.equal(f.mode(id).choices[0].selected, true);
+
+  await chat.changeFastMode();
+  assert.match(chat.draftRoster().textContent, /Fast mode/);
+  assert.equal(f.calls.length, 2);
+  await chat.send("fast-mode");
+  assert.equal(f.calls.length, 3, "the host invalidated and then renewed the Fast mode approval");
+  assert.equal(f.mode(id).choices[0].selected, true);
+});
+
+test("host grants keep a writable folder preview and successful unchanged Send consistent", async (t) => {
+  const f = await hostBackedAutopilot(t), id = "writable";
+  const chat = await f.open(id);
+  await chat.select();
+  await chat.assignFolder(f.folders[0], true);
+  await chat.press();
+  assert.ok(chat.draftRoster().textContent.includes(f.folders[0]));
+  assert.match(chat.draftRoster().textContent, /read-write/);
+  assert.doesNotMatch(chat.draftRoster().textContent, /read-only/);
+  assert.equal(f.calls.length, 0);
+  await chat.send("initial");
+  assert.equal(f.commits[0], true, "the host committed the assigned folder grant");
+  assert.equal(f.prepared[0].agentConfigs[0].targetMode, "current-branch");
+  assert.equal(f.prepared[0].agentConfigs[0].workspace.access, "read-write");
+  assert.equal(f.mode(id).choices[0].selected, true);
+  assert.equal(chat.draftRoster(), null);
+  await chat.send("unchanged");
+  assert.equal(f.calls.length, 1, "unchanged grant approvals stay in place");
+  assert.equal(f.mode(id).choices[0].selected, true);
+});
+
+test("host grants with the same visible agents cannot replace the Send being confirmed", async (t) => {
+  for (const reuseTurn of [false, true]) {
+    const f = await hostBackedAutopilot(t), id = "superseded";
+    const chat = await f.open(id);
+    await chat.select();
+    await chat.assignFolder(f.folders[0]);
+    await chat.press();
+    f.flags.afterCommit = async (threadId, turnId) => {
+      const selection = structuredClone(f.prepared.at(-1));
+      if (reuseTurn) selection.agentConfigs[0].workspace.path = f.folders[1];
+      const prepared = await f.host.prepareGrant(selection);
+      assert.equal(prepared.ok, true);
+      const committed = await f.host.grantCommit({ ...selection, threadId,
+        turnId: reuseTurn ? turnId : "replacement", intentId: prepared.json.intentId });
+      assert.equal(committed.ok, true);
+    };
+    await chat.send("original");
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.mode(id).availableChoices.length, 1);
+    assert.equal(f.mode(id).availableChoices[0].selected, false);
+    assert.match(chat.feedback(), /current grant does not match/);
+  }
 });

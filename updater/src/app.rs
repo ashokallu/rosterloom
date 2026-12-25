@@ -482,6 +482,40 @@ async fn check(
         == Some(metadata.version.as_str())
         && state.installed_upstream_sha256.as_deref() == Some(metadata.sha256.as_str())
         && state.candidate_version.is_none();
+    if !already_installed && matches_manual_install(config, state, &metadata) {
+        // The package manager already reports the external install. Keep the
+        // existing rollback until the previous artifact's name and version are confirmed.
+        let previous_version = state
+            .artifact_paths
+            .package_path
+            .as_deref()
+            .filter(|path| path.is_file())
+            .and_then(|path| {
+                install::ensure_codex_package(path)
+                    .and_then(|()| install::package_version(path))
+                    .ok()
+            });
+        if let Some(version) = previous_version {
+            rollback::record_current_package_as_known_good(state);
+            if state.artifact_paths.rollback_package_path == state.artifact_paths.package_path {
+                state.last_known_good_version = Some(version);
+            }
+        }
+        state.installed_upstream_version = Some(metadata.version);
+        state.installed_upstream_sha256 = Some(metadata.sha256.clone());
+        state.upstream_package_sha256 = Some(metadata.sha256);
+        state.candidate_version = None;
+        state.candidate_architecture = None;
+        state.candidate_repository_path = None;
+        state.artifact_paths.upstream_package_path = None;
+        state.artifact_paths.workspace_dir = None;
+        state.artifact_paths.package_path = None;
+        state.artifact_paths.package_candidate_sha256 = None;
+        state.waiting_for_app_exit_auto_install = false;
+        state.install_after_app_exit_requested = false;
+        state.status = UpdateStatus::Idle;
+        return state.save_updater(&paths.state_file);
+    }
     if already_installed
         || preserves_failed_candidate(
             same_failed_candidate,
@@ -552,6 +586,48 @@ async fn check(
         );
     }
     install_ready(config, state, paths, false, restart_on_replacement).await
+}
+
+fn matches_manual_install(
+    config: &RuntimeConfig,
+    state: &PersistedState,
+    metadata: &upstream::PackageMetadata,
+) -> bool {
+    // Never resolve a transaction, staged artifact or rollback block from
+    // upstream identity alone. Those require the exact rebuilt package.
+    if state.installed_version == "unknown"
+        || state.manual_recovery_required
+        || state.install_transaction.is_some()
+        || state.install_auth_retry_is_blocked()
+        || state.rollback_blocked_package_sha256.as_ref() == Some(&metadata.sha256)
+        || (state.candidate_version.is_some()
+            && (state.artifact_paths.package_path.is_some()
+                || state.candidate_version.as_ref() != Some(&metadata.version)
+                || state.upstream_package_sha256.as_ref() != Some(&metadata.sha256)))
+        || !config.app_executable_path.is_file()
+    {
+        return false;
+    }
+    let path = config
+        .app_executable_path
+        .with_file_name(".codex-linux")
+        .join("build-info.json");
+    let Some(info) = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    let pkg = &info["upstreamLinuxPackage"];
+    info["appIdentity"]["id"] == install::PACKAGE_NAME
+        && pkg["signatureVerification"] == "verified"
+        && pkg["package"] == metadata.package
+        && pkg["repository"] == metadata.repository
+        && pkg["repositoryPath"] == metadata.repository_path
+        && pkg["architecture"] == metadata.architecture
+        && pkg["version"] == metadata.version
+        && pkg["sha256"] == metadata.sha256
+        && install::configured_package_version().as_ref() == Some(&state.installed_version)
 }
 
 fn preserves_failed_candidate(
@@ -1417,6 +1493,203 @@ mod replacement_tests {
         state.artifact_paths.package_candidate_sha256 = state.upstream_package_sha256.clone();
         state.status = UpdateStatus::ReadyToInstall;
         state
+    }
+
+    fn manual_upgrade_fixture(
+        dir: &tempfile::TempDir,
+    ) -> Result<(RuntimePaths, RuntimeConfig, install::TestProgramPathGuard)> {
+        let paths = fixture_paths(dir.path());
+        paths.ensure_dirs()?;
+        let mut config = RuntimeConfig::default_with_paths(&paths);
+        config.notifications = false;
+        config.app_executable_path = dir.path().join("ChatGPT");
+        fs::write(&config.app_executable_path, b"app")?;
+        let query = dir.path().join("dpkg-query");
+        fs::write(
+            &query,
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$1\" = -f ] && [ \"$2\" = -- ]; then\n",
+                "  case \"$4\" in\n",
+                "    Package) exec sed -n '1p' -- \"$3\" ;;\n",
+                "    Version) exec sed -n '2p' -- \"$3\" ;;\n",
+                "    *) exit 1 ;;\n",
+                "  esac\n",
+                "fi\n",
+                "[ \"$1\" = -W ] || exit 1\n",
+                "[ \"$3\" = rosterloom ] || exit 1\n",
+                "case \"$2\" in\n",
+                "  '-f=${Package}\t${Status}\t${Version}') printf 'rosterloom\\thold ok installed\\t';;\n",
+                "  '-f=${Version}') ;;\n",
+                "  *) exit 1 ;;\n",
+                "esac\n",
+                "echo 2.0\n",
+            ),
+        )?;
+        fs::set_permissions(&query, fs::Permissions::from_mode(0o755))?;
+        let _query = install::test_dpkg_query(&query);
+        config.builder_bundle_root = dir.path().join("builder");
+        fs::create_dir_all(config.builder_bundle_root.join("scripts/lib"))?;
+        let metadata = serde_json::json!({
+            "package": "chatgpt", "version": "new", "architecture": "amd64",
+            "repositoryPath": "pool/new.deb", "sha256": "new-sha",
+            "size": 1, "repository": config.repository_url, "signatureVerification": "verified"
+        });
+        fs::write(
+            config.builder_bundle_root.join("scripts/lib/upstream-linux-package.js"),
+            format!("if (!process.argv.includes('--metadata-only')) throw Error('unexpected download');
+                require('node:fs').writeFileSync(process.argv[process.argv.indexOf('--metadata') + 1], JSON.stringify({metadata}));"),
+        )?;
+        fs::create_dir_all(dir.path().join(".codex-linux"))?;
+        let info = dir.path().join(".codex-linux/build-info.json");
+        let build = serde_json::json!({
+            "appIdentity": {"id": "rosterloom"}, "upstreamLinuxPackage": metadata
+        });
+        fs::write(info, serde_json::to_vec(&build)?)?;
+        Ok((paths, config, _query))
+    }
+
+    #[tokio::test]
+    async fn manual_upgrade_retains_previous_package_across_cleanup() -> Result<()> {
+        assert_manual_upgrade_rollback(b"rosterloom\n1.0\n", true).await
+    }
+
+    #[tokio::test]
+    async fn manual_upgrade_preserves_rollback_when_previous_package_is_invalid() -> Result<()> {
+        for contents in [
+            b"rosterloom\n".as_slice(),
+            b"codex-desktop\n1.0\n",
+            b"chatgpt\n1.0\n",
+            b"",
+        ] {
+            assert_manual_upgrade_rollback(contents, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn assert_manual_upgrade_rollback(contents: &[u8], promote: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (paths, config, _query) = manual_upgrade_fixture(&dir)?;
+        let previous = config.workspace_root.join("workspaces/previous/dist/a.deb");
+        let older = config
+            .workspace_root
+            .join("workspaces/older/dist/older.deb");
+        for path in [&previous, &older] {
+            fs::create_dir_all(path.parent().unwrap())?;
+        }
+        fs::write(&previous, contents)?;
+        fs::write(&older, b"rosterloom\n0.9\n")?;
+        let mut state = PersistedState::new(true);
+        state.status = UpdateStatus::Installed;
+        state.installed_version = "1.0".into();
+        state.installed_upstream_version = Some("previous".into());
+        state.installed_upstream_sha256 = Some("previous-sha".into());
+        state.artifact_paths.package_path = Some(previous.clone());
+        state.artifact_paths.rollback_package_path = Some(older.clone());
+        state.last_known_good_version = Some("0.9".into());
+        state.last_known_good_upstream_version = Some("older".into());
+        state.last_known_good_upstream_sha256 = Some("older-sha".into());
+        let (retained, discarded, expected_version, expected_upstream, expected_sha) = if promote {
+            (&previous, &older, "1.0", "previous", "previous-sha")
+        } else {
+            (&older, &previous, "0.9", "older", "older-sha")
+        };
+        state.save_updater(&paths.state_file)?;
+        for _ in 0..2 {
+            assert!(prepare_mutation_state(&config, &mut state, &paths)?);
+            check(&config, &mut state, &paths, false, false).await?;
+            state = PersistedState::load_or_default(&paths.state_file, true)?;
+            assert_eq!(state.status, UpdateStatus::Idle);
+            assert_eq!(
+                state.artifact_paths.rollback_package_path.as_ref(),
+                Some(retained)
+            );
+            assert!(retained.is_file());
+            assert!(state.artifact_paths.package_path.is_none());
+            assert_eq!(state.installed_version, "2.0");
+            assert_eq!(
+                state.last_known_good_version.as_deref(),
+                Some(expected_version)
+            );
+            assert_eq!(
+                state.last_known_good_upstream_version.as_deref(),
+                Some(expected_upstream)
+            );
+            assert_eq!(
+                state.last_known_good_upstream_sha256.as_deref(),
+                Some(expected_sha)
+            );
+        }
+        assert!(!discarded.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_upgrade_supersedes_failed_download() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (paths, config, _query) = manual_upgrade_fixture(&dir)?;
+        let info = dir.path().join(".codex-linux/build-info.json");
+        let build: serde_json::Value = serde_json::from_slice(&fs::read(&info)?)?;
+        let mut state = PersistedState::new(true);
+        state.status = UpdateStatus::Failed;
+        state.installed_upstream_version = Some("old".into());
+        state.installed_upstream_sha256 = Some("old-sha".into());
+        state.candidate_version = Some("new".into());
+        state.upstream_package_sha256 = Some("new-sha".into());
+        state.error_message = Some("download aborted".into());
+        state.artifact_paths.rollback_package_path = Some(dir.path().join("old.deb"));
+        for (section, field, value) in [
+            ("appIdentity", "id", "codex-desktop"),
+            ("appIdentity", "id", "chatgpt"),
+            ("upstreamLinuxPackage", "package", "rosterloom"),
+            ("upstreamLinuxPackage", "signatureVerification", "skipped"),
+            (
+                "upstreamLinuxPackage",
+                "repository",
+                "https://example.invalid",
+            ),
+            ("upstreamLinuxPackage", "repositoryPath", "pool/other.deb"),
+            ("upstreamLinuxPackage", "version", "0.0"),
+            ("upstreamLinuxPackage", "sha256", "other"),
+            ("upstreamLinuxPackage", "architecture", "arm64"),
+        ] {
+            let mut invalid = build.clone();
+            invalid[section][field] = value.into();
+            fs::write(&info, serde_json::to_vec(&invalid)?)?;
+            let mut rejected = state.clone();
+            check(&config, &mut rejected, &paths, false, false).await?;
+            assert_eq!(rejected.status, UpdateStatus::Failed, "{field}");
+            assert_eq!(
+                rejected.installed_upstream_version,
+                state.installed_upstream_version
+            );
+            assert_eq!(
+                rejected.artifact_paths.rollback_package_path,
+                state.artifact_paths.rollback_package_path
+            );
+        }
+        fs::write(&info, serde_json::to_vec(&build)?)?;
+        let mut blocked = state.clone();
+        blocked.rollback_blocked_package_sha256 = blocked.upstream_package_sha256.clone();
+        check(&config, &mut blocked, &paths, false, false).await?;
+        assert_eq!(blocked.status, UpdateStatus::Failed);
+        let mut explicit = state.clone();
+        check(&config, &mut explicit, &paths, false, true).await?;
+        assert_eq!(explicit.status, UpdateStatus::Idle);
+        check(&config, &mut state, &paths, false, false).await?;
+        let saved = PersistedState::load_or_default(&paths.state_file, true)?;
+        assert_eq!(saved.installed_version, "2.0");
+        assert_eq!(saved.status, UpdateStatus::Idle);
+        assert_eq!(saved.installed_upstream_version.as_deref(), Some("new"));
+        assert_eq!(saved.installed_upstream_sha256.as_deref(), Some("new-sha"));
+        assert!(saved.candidate_version.is_none());
+        assert!(saved.error_message.is_none());
+        assert_eq!(
+            saved.artifact_paths.rollback_package_path,
+            Some(dir.path().join("old.deb"))
+        );
+        check(&config, &mut state, &paths, false, true).await?;
+        Ok(())
     }
 
     #[tokio::test]
