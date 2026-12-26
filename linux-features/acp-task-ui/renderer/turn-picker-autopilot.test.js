@@ -36,7 +36,12 @@ test("Autopilot never substitutes a project, missing choice or different access"
 test("a late Autopilot Send cannot label a draft with another project", () => {
   const begin = source.indexOf("function rememberAutopilotSend(");
   assert.ok(begin >= 0 && begin < start);
-  const remember = vm.runInNewContext("(" + source.slice(begin, start).trim() + ")");
+  const keysBegin = source.indexOf("function autopilotGrantKeys(");
+  const keysEnd = source.indexOf("function autopilotIsFull(", keysBegin);
+  assert.ok(keysBegin >= 0 && keysEnd > keysBegin);
+  const remember = vm.runInNewContext(
+    source.slice(keysBegin, keysEnd) + source.slice(begin, start) + "\nrememberAutopilotSend;"
+  );
   const state = { projectRoot: "first" }, target = { projectRoot: "first" };
   const configs = [{ enabled: true }];
   remember(state, target, "first", configs, {});
@@ -86,6 +91,29 @@ function findFullNode(root, predicate) {
   }
   return null;
 }
+function assertAutopilotPreview(mount, full, title, count, expanded) {
+  const attr = (root, name) => findFullNode(root, (node) => node.getAttribute?.(name) != null);
+  const panel = attr(mount, "data-acp-autopilot");
+  const preset = attr(panel, "data-acp-autopilot-preset");
+  const preview = attr(panel, "data-acp-autopilot-preview");
+  const body = attr(preview, "data-acp-disclosure-body");
+  const toggle = attr(preview, "data-acp-autopilot-preview-toggle");
+  const feedback = attr(panel, "data-acp-autopilot-feedback");
+  assert.equal(preset.children[0], full);
+  assert.equal(attr(preset, "data-acp-autopilot-feedback"), feedback);
+  assert.match(preset.textContent, /1 trusted full host/);
+  assert.equal(panel.children.indexOf(preview), panel.children.indexOf(preset) + 1);
+  assert.equal(attr(preset, "data-acp-autopilot-preview-list"), null);
+  assert.equal(findFullNode(preview, (node) => node.tagName?.toLowerCase() === "h3").textContent, title);
+  assert.equal(attr(preview, "data-acp-disclosure-count").textContent, String(count));
+  assert.equal(attr(body, "data-acp-autopilot-preview-list").children.length, count);
+  assert.equal(toggle.tagName.toLowerCase(), "button");
+  assert.equal(toggle.getAttribute("aria-label"), `${expanded ? "Collapse" : "Expand"} ${title}`);
+  assert.equal(toggle.getAttribute("aria-controls"), body.id);
+  assert.equal(toggle.getAttribute("aria-expanded"), String(expanded));
+  assert.equal(body.hidden, !expanded);
+  return { body, toggle };
+}
 async function settleFull() {
   for (let i = 0; i < 6; i++) await Promise.resolve();
   await new Promise((resolve) => setImmediate(resolve));
@@ -133,6 +161,34 @@ async function withFullAutopilot(options, body) {
     globalThis.document = saved[0]; globalThis.__codexLinuxAcpTaskUiBridge = saved[1];
   }
 }
+
+test("Full Autopilot grant preview keeps the action above a collapsed counted roster", async () => {
+  const model = "provider/long-model-name-with-a-complete-revision-suffix";
+  const available = Array.from({ length: 10 }, (_, index) => fullRow("codex", `model-${index}`, "medium", 0));
+  available[0] = { ...fullRow("opencode", model, "xhigh", 1), accessMode: "trusted-full-host",
+    targetMode: "isolated-worktree", toolNetworkDisabled: true };
+  available[1] = { ...available[1], kind: "deepseek", deepSeekTeamwork: true };
+  await withFullAutopilot({ available }, async ({ mount, full, press, calls }) => {
+    const preview = (open) => assertAutopilotPreview(mount, full(), "Review eligible agents", 10, open);
+    await press(preview(false).toggle);
+    const { body, toggle } = preview(true);
+    const list = findFullNode(body, (node) => node.getAttribute?.("data-acp-autopilot-grant-preview") != null);
+    const part = (row, name) => findFullNode(list.children[row], (node) =>
+      node.getAttribute?.("data-acp-autopilot-part") === name).textContent;
+    assert.equal(part(0, "agent"), "opencode");
+    assert.equal(part(0, "model"), model);
+    assert.equal(part(0, "effort"), "xhigh");
+    assert.equal(part(0, "workspace"), "isolated worktree");
+    assert.equal(part(0, "warning"), "trusted full host");
+    assert.equal(part(0, "network"), "network disabled");
+    assert.equal(part(0, "sessions"), "1 live session");
+    assert.equal(part(1, "flag"), "Teamwork");
+    assert.equal(part(1, "sessions"), "not started");
+    await press(toggle);
+    preview(false);
+    assert.equal(calls.length, 0);
+  });
+});
 
 test("Full Autopilot submits the exact visible availableChoices, unstarted included, as explicit revision-bound choices", async () => {
   await withFullAutopilot({}, async ({ mode, calls, full, rowBox, press }) => {
@@ -1178,6 +1234,26 @@ function draftAutopilotFixture(real) {
   };
   return { open, calls, prepared, commits, flags, document, picker, task };
 }
+
+test("Full Autopilot draft preview keeps the selected roster open across picker updates", async () => {
+  for (const taskName of [null, "autopilot-preview-draft"]) {
+    const fixture = draftAutopilotFixture();
+    const chat = taskName == null ? await fixture.open(null) : await openFollowingPreviousGrant(fixture, taskName);
+    const preview = (count, open) => assertAutopilotPreview(chat.mount, chat.full(), "Selected agents", count, open);
+    await chat.select(true);
+    preview(1, false).toggle.fire("click");
+    await chat.settle();
+    preview(1, true);
+    await chat.addChoice();
+    const { toggle } = preview(2, true);
+    assert.match(chat.draftRoster().textContent, /trusted full host/);
+    assert.match(chat.draftRoster().textContent, /ordinary access/);
+    toggle.fire("click");
+    await chat.settle();
+    preview(2, false);
+    assert.equal(fixture.calls.length, 0);
+  }
+});
 
 function previousClaudeAutopilot(fixture, taskName, { full = true, live = 0 } = {}) {
   const mode = fixture.task(taskName);

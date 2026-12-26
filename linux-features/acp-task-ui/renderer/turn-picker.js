@@ -4160,7 +4160,7 @@ function acpTurnPickerFactory() {
         var target = choiceTargetMode(state, kind, choice, access);
         var workspace = choiceGrantWorkspace(state, kind, choice, target);
         var model = agent?.modelOptions.find(function (entry) { return entry.id === choice.modelId; });
-        rows.push({ kind: kind, modelId: choice.modelId, effortId: choice.effortId,
+        rows.push({ kind: kind, modelId: choice.modelId, providerId: choice.providerId, effortId: choice.effortId,
           ...workspace, targetMode: target ? workspace.targetMode || "read-only" : null,
           accessMode: access, toolNetworkDisabled: state.toolNetworkDisabled?.get(key) === true,
           fastMode: choice.fastMode === true && modelSupportsFastMode(kind, model),
@@ -4208,17 +4208,56 @@ function acpTurnPickerFactory() {
     return autopilotCanFollow(state.autopilot) &&
       autopilotDraftDiffers(state, autopilotDraftChoices(state), state.autopilot.availableChoices);
   }
-  function autopilotDraftRoster(draft) {
-    var roster = el("div"); roster.setAttribute("data-acp-autopilot-draft-roster", "");
-    draft.rows.forEach(function (row) {
-      var workspace = row.workspace ? row.workspace.path + " (" + row.workspace.access + ")"
-        : row.projectFolder ? row.projectFolder + " (" + row.targetMode + ")" : row.targetMode;
-      roster.appendChild(el("div", [row.kind, row.modelId, row.effortId, workspace || "workspace pending",
-        row.accessMode === "trusted-full-host" ? "trusted full host" : row.accessMode ? "ordinary access" : "access pending",
-        row.fastMode ? "Fast mode" : "", row.toolNetworkDisabled ? "network disabled" : "",
-        row.deepSeekTeamwork ? "Teamwork" : ""].filter(Boolean).join(" · ")));
+  function autopilotPreviewRoster(state, key, rows, draft) {
+    var openKey = draft ? "autopilotDraftPreviewOpen" : "autopilotGrantPreviewOpen";
+    var disclosure = createCollapsibleSection({
+      sectionAttr: "data-acp-autopilot-preview",
+      title: draft ? "Selected agents" : "Review eligible agents",
+      countText: String(rows.length),
+      toggleAttr: "data-acp-autopilot-preview-toggle",
+      toggleFocusId: "autopilot-preview-toggle",
+      expanded: state[openKey] === true,
+      onToggle: function (open) { state[openKey] = open; render(key, null, true); }
     });
-    return roster;
+    var list = el("ul");
+    list.setAttribute("data-acp-autopilot-preview-list", "");
+    list.setAttribute(draft ? "data-acp-autopilot-draft-roster" : "data-acp-autopilot-grant-preview", "");
+    rows.forEach(function (row) {
+      var item = el("li");
+      function addPart(parent, name, value) {
+        var part = el("span", value);
+        part.setAttribute("data-acp-autopilot-part", name);
+        parent.appendChild(part);
+      }
+      addPart(item, "agent", row.kind);
+      var model = row.modelId;
+      if (row.providerId && !model.startsWith(row.providerId + "/")) model += " · " + row.providerId;
+      addPart(item, "model", model);
+      addPart(item, "effort", row.effortId);
+      var folder = row.assignedWorkspace || row.workspace;
+      var projectFolder = row.projectFolder?.relativePath || row.projectFolder;
+      var target = row.targetMode === "current-branch" ? "current checkout"
+        : row.targetMode === "isolated-worktree" ? "isolated worktree" : row.targetMode;
+      var workspace = folder?.path ? folder.path + (folder.access ? " (" + folder.access + ")" : "")
+        : projectFolder ? projectFolder + (target ? " (" + target + ")" : "") : target;
+      addPart(item, "workspace", workspace || "workspace pending");
+      var access = el("span"); access.setAttribute("data-acp-autopilot-preview-access", "");
+      var trusted = row.accessMode === "trusted-full-host";
+      addPart(access, trusted || !row.accessMode ? "warning" : "access",
+        trusted ? "trusted full host" : row.accessMode ? "ordinary access" : "access pending");
+      if (row.fastMode === true) addPart(access, "flag", "Fast mode");
+      if (row.deepSeekTeamwork === true) addPart(access, "flag", "Teamwork");
+      else if (row.kind === "deepseek" && row.deepSeekTeamwork === false) addPart(access, "flag", "Standard");
+      if (row.toolNetworkDisabled || row.toolNetwork === "disabled") addPart(access, "network", "network disabled");
+      var output = row.outputFolder?.path || row.outputFolder?.parentPath;
+      if (output) addPart(access, "flag", "Report output: " + output);
+      if (Number.isSafeInteger(row.liveSessionCount)) addPart(access, "sessions", row.liveSessionCount === 0 ? "not started" :
+        row.liveSessionCount + (row.liveSessionCount === 1 ? " live session" : " live sessions"));
+      item.appendChild(access);
+      list.appendChild(item);
+    });
+    disclosure.body.appendChild(list);
+    return disclosure.section;
   }
   // Why a request ended stays visible across routine status reads until the owner acts.
   function endAutopilotDraft(control, message) {
@@ -4307,7 +4346,7 @@ function acpTurnPickerFactory() {
     preview.appendChild(note);
     if (draft.trusted) {
       var warning = el("strong", " · " + draft.trusted + " trusted full host");
-      warning.setAttribute("data-acp-severity", "warning"); preview.appendChild(warning);
+      warning.setAttribute("data-acp-severity", "warning"); note.appendChild(warning);
     }
     var control = state.autopilot, feedback = autopilotFeedbackRegionFor(state);
     feedback.id = pickerDisclosureId("codex-acp-autopilot-feedback", serial);
@@ -4316,8 +4355,8 @@ function acpTurnPickerFactory() {
     else feedback.removeAttribute("data-acp-severity");
     button.setAttribute("aria-describedby", control.feedback ? note.id + " " + feedback.id : note.id);
     preview.appendChild(feedback);
-    if (draft.count) preview.appendChild(autopilotDraftRoster(draft));
     preset.append(button, preview); box.append(legend, preset);
+    if (draft.count) box.appendChild(autopilotPreviewRoster(state, key, draft.rows, true));
     return box;
   }
   // The new chat takes over a request only when Desktop confirmed that this Send created it.
@@ -4756,9 +4795,9 @@ function acpTurnPickerFactory() {
     note.id = pickerDisclosureId("codex-acp-autopilot-note", noteSerial);
     preview.appendChild(note);
     if (trustedCount) {
-      var warning = el("strong", " · " + trustedCount + " trusted full host");
+      var warning = el("strong", (noteText ? " · " : "") + trustedCount + " trusted full host");
       warning.setAttribute("data-acp-severity", "warning");
-      preview.appendChild(warning);
+      note.appendChild(warning);
     }
     var feedbackEl = autopilotFeedbackRegionFor(state);
     feedbackEl.id = pickerDisclosureId("codex-acp-autopilot-feedback", noteSerial);
@@ -4770,17 +4809,9 @@ function acpTurnPickerFactory() {
     }
     enableAll.setAttribute("aria-describedby", feedback ? note.id + " " + feedbackEl.id : note.id);
     preview.appendChild(feedbackEl);
-    if (showDraft && draft.count) preview.appendChild(autopilotDraftRoster(draft));
-    if (!full && !showDraft && available.length) {
-      var roster = el("details");
-      roster.appendChild(el("summary", "Review agents and access"));
-      available.forEach(function (item) {
-        roster.appendChild(el("div", [item.kind, item.modelId, item.effortId, item.targetMode,
-          item.accessMode, item.toolNetworkDisabled ? "network disabled" : ""].filter(Boolean).join(" · ")));
-      });
-      preview.appendChild(roster);
-    }
     preset.append(enableAll, preview); box.appendChild(preset);
+    if (showDraft && draft.count) box.appendChild(autopilotPreviewRoster(state, key, draft.rows, true));
+    if (!full && !showDraft && available.length) box.appendChild(autopilotPreviewRoster(state, key, available, false));
     var label = el("label"), toggle = el("input"); toggle.type = "checkbox";
     toggle.checked = control.enabled === true; toggle.disabled = control.pending || !validPlanApprovalRevision(control.revision) ||
       !control.enabled && !autopilotListCurrent(control);
@@ -11095,10 +11126,20 @@ function acpTurnPickerFactory() {
       "[data-codex-acp-turn-picker] [data-acp-autopilot-launch]{display:flex;flex-direction:column;align-items:flex-start;gap:7px;margin-top:14px;padding-top:12px;border-top:1px solid var(--acp-overview-subborder)}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] label{display:flex;align-items:flex-start;gap:7px;margin:5px 0;overflow-wrap:anywhere}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot] small{display:block;margin:7px 0 0;color:var(--acp-muted)}" +
-      "[data-codex-acp-turn-picker] [data-acp-autopilot-preset]{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:4px 0 10px;line-height:1.5}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preset]{display:flex;align-items:flex-start;flex-wrap:wrap;gap:6px 14px;margin:4px 0 10px;line-height:1.5}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot-preset]>div{min-width:0;flex:1 1 260px;overflow-wrap:anywhere}" +
-      "[data-codex-acp-turn-picker] [data-acp-autopilot-preset] summary{cursor:pointer;color:var(--acp-muted)}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot-preset] button{padding:8px 12px;border-radius:7px;font-weight:600}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preview]{margin-bottom:8px}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preview-list]{list-style:none;margin:0;padding:0;line-height:1.4}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preview-list]>li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.4fr) minmax(0,.9fr) minmax(0,2fr) minmax(0,1.7fr);gap:2px 10px;align-items:start;padding:5px 0;overflow-wrap:anywhere}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preview-list]>li+li{border-top:1px solid var(--acp-border)}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-preview-access]{display:flex;flex-wrap:wrap;gap:2px 8px;min-width:0}" +
+      "[data-codex-acp-turn-picker] [data-acp-autopilot-part=flag]{color:var(--acp-accent)}" +
+      "@container (max-width:540px){" +
+        "[data-codex-acp-turn-picker] [data-acp-autopilot-preview-list]>li{grid-template-columns:repeat(6,minmax(0,1fr))}" +
+        "[data-codex-acp-turn-picker] [data-acp-autopilot-preview-list] [data-acp-autopilot-part=agent]{grid-column:span 2}" +
+        "[data-codex-acp-turn-picker] [data-acp-autopilot-preview-list] :is([data-acp-autopilot-part=model],[data-acp-autopilot-part=workspace],[data-acp-autopilot-preview-access]){grid-column:span 3}" +
+      "}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot-preset] button[data-acp-autopilot-full][aria-busy=true],[data-codex-acp-turn-picker][data-acp-layout=ledger] [data-acp-ledger-section] button[data-acp-autopilot-full][aria-busy=true]{cursor:progress}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot-feedback]{display:block;margin:4px 0 0;font-weight:500}" +
       "[data-codex-acp-turn-picker] [data-acp-autopilot-feedback]:empty{margin:0}" +
