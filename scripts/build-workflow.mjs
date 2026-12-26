@@ -12,6 +12,7 @@ import { sha256, fileHash, readJson, writeNew, sourcePin, assertSourcePin, git,
 import { assertDesktopClosed, selectBuildRuntime } from './lib/desktop-process-ownership.mjs';
 import { inspectAcpBuildVersions } from './lib/acp-build-versions.mjs';
 import { checkAcpRefresh } from './lib/acp-refresh-gate.mjs';
+import { trackAcpUpgrades } from './lib/acp-upgrade-cleanup.mjs';
 import { shellQuote } from './lib/build-workflow.mjs';
 import { reclaimBuildScratch } from './lib/build-cleanup.mjs';
 
@@ -215,12 +216,15 @@ async function verifyAcpVersions(plan, featureDir, reportName, { checkReleases =
   const reportFile = path.join(plan.run, reportName);
   writeNew(reportFile, report);
   if (checkReleases) {
-    const { inventory, summary, state } = await checkAcpRefresh(featureDir, report);
+    const gate = await checkAcpRefresh(featureDir, report);
+    const { inventory, summary, state } = gate;
     writeNew(path.join(plan.run, 'acp-release-versions.json'), inventory);
     writeNew(path.join(plan.run, 'acp-refresh-gate.json'), { state, summary });
     if (state === 'BUILD_ACP_RUNTIME_IN_USE' || state === 'BUILD_ACP_CONSUMERS_UNVERIFIED')
       throw Error(state);
     if (report.passed && state !== 'ACP_REFRESH_NOT_REQUIRED') throw Error('BUILD_ACP_REFRESH_REQUIRED');
+    if (report.passed) writeNew(path.join(plan.run, 'acp-upgrade-cleanup.json'),
+      await trackAcpUpgrades(featureDir, report, gate));
   }
   if (!report.passed) throw Error('BUILD_ACP_VERSION_MISMATCH: ' + reportFile);
   return report;
@@ -298,16 +302,21 @@ export async function main(argv) {
     return;
   }
   if (command === 'check-acp-refresh') {
-    if (argv.length) throw Error('BUILD_ARGUMENT_UNKNOWN');
+    const track = argv.length === 1 && argv[0] === '--track-upgrades';
+    if (argv.length && !track) throw Error('BUILD_ARGUMENT_UNKNOWN');
     const featureDir = path.join(repository, 'linux-features/acp-task-ui');
-    const { state, summary } = await checkAcpRefresh(featureDir, await inspectAcpBuildVersions(featureDir));
-    console.log(JSON.stringify({ state, summary }));
+    const report = await inspectAcpBuildVersions(featureDir);
+    const gate = await checkAcpRefresh(featureDir, report);
+    const { state, summary } = gate;
+    const cleanup = track ? await trackAcpUpgrades(featureDir, report, gate) : undefined;
+    console.log(JSON.stringify({ state, summary, cleanup }));
     if (state.startsWith('BUILD_')) throw Error(state);
     return;
   }
   if (command === '--help' && !argv.length) {
     console.log('First run in the background Workbench terminal (activate: false): node scripts/build-workflow.mjs check-build-terminal');
     console.log('Before updating any ACP runtime: node scripts/build-workflow.mjs check-acp-refresh (read only)');
+    console.log('For upgrades, add --track-upgrades before replacement and after pin verification to retire unused versions.');
     console.log('Usage: node scripts/build-workflow.mjs init --run DIR --upstream-deb DEB --signed-dir DIR --reference-app DIR --reference-deb DEB --prebuilt-root DIR --asar-bin FILE --updater FILE [--mode strict-final|rapid-alpha] [--running-app DIR] [--features FILE] [--package-version VERSION]\nThen: preflight | build-app | package | verify-package | finalize | handoff | installed-check --plan FILE\nSee .codex/skills/codex-desktop-custom-build/references/scripted-build-checkpoints.md');
     console.log('For OpenCode and DeepSeek preflight, set CODEX_BUILD_DESKTOP_PATH to the effective Desktop PATH for both source and package checks. ' +
       'Without it, OpenCode uses a labeled fallback PATH and DeepSeek uses the current PATH.');

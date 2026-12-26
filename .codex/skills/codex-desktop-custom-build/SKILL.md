@@ -1,6 +1,6 @@
 ---
 name: codex-desktop-custom-build
-description: Use for roadmapping, inspecting, updating, building, installing, smoke-testing, rolling back, diagnosing or cleaning the custom ChatGPT Community / codex-desktop Linux build. Covers signed upstream drift, Linux features, installed ACP authentication and runtime lifecycle, package provenance, fresh-task acceptance and generated artifacts. Not for ordinary Codex or unrelated repositories.
+description: Maintain the custom ChatGPT Community / codex-desktop Linux build. Covers planning, signed upstream drift, features, ACP authentication and runtime upgrades, package provenance, install, smoke tests, rollback, diagnostics, acceptance and cleanup.
 ---
 
 # Codex Desktop Custom Build

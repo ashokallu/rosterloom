@@ -45,8 +45,9 @@ interactive sudo authentication is actually needed.
 
 Before a maintainer build, complete the mandatory
 [ACP runtime refresh](.codex/skills/codex-desktop-custom-build/references/acp-harness-lifecycle.md#mandatory-pre-build-refresh).
-Run `node scripts/build-workflow.mjs check-acp-refresh` before changing
-installed runtimes. Stop on a blocked check. Include other chats and idle
+Run `node scripts/build-workflow.mjs check-acp-refresh --track-upgrades`
+before changing installed runtimes and again after verifying the new pins.
+Stop on a blocked check. Include other chats and idle
 follow-up sessions when checking for use of an affected adapter or CLI.
 Update installed ACP adapters and CLIs through their supported channels,
 verify the executables Desktop resolves, and align the source version pins

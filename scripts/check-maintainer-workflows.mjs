@@ -14,6 +14,7 @@ const { runGuardedCommand, runtimeReport }=createRequire(import.meta.url)(
 const commands=[
   ['/usr/bin/python3','-B','-m','unittest','scripts/test_build_runner.py','scripts/test_owner_terminal.py','scripts/test_preserve_build_evidence.py'],
   [process.execPath,'--test','scripts/lib/build-workflow-durable-state.test.mjs',
+    'scripts/lib/acp-upgrade-cleanup.test.mjs',
     'scripts/ci/custom-build-guard.test.js',
     'scripts/test-agent-doc-contracts.mjs','scripts/ui-preview.test.mjs',
     'linux-features/acp-task-ui/host-credential-expiry.test.mjs',

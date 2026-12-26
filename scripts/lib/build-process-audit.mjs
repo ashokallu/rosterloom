@@ -71,10 +71,16 @@ export function processUse(target, procRoot = '/proc') {
 }
 
 // Never accept a proc root, options, or code from the caller. Only report a
-// verdict for the caller's own build outputs, never process names or paths.
+// verdict for the caller's own build outputs or versioned runtime directories.
+// Never accept an arbitrary install root or inspect credentials.
+export function runtimeAuditPath(target) {
+  return /^\/home\/[^/]+\/\.local\/(?:lib\/qwen-code-\d+\.\d+\.\d+(?:\.[A-Za-z0-9]{8})?|share\/opencode-cli\/\d+\.\d+\.\d+\.[A-Za-z0-9]{8}|share\/antigravity-acp\/\d+\.\d+\.\d+)$/.test(target);
+}
+
 export function auditRequest(target, uid) {
   if (!Number.isSafeInteger(uid) || uid <= 0 || !path.isAbsolute(target) ||
-      !/(?:\/(?:codex-app|deb-root)-build-[0-9a-f]{8}-[^/]+|\/(?:codex-desktop-dev|codex-builds)\/.+\/t\/[^/]+)$/.test(target) ||
+      !(runtimeAuditPath(target) ||
+        /(?:\/(?:codex-app|deb-root)-build-[0-9a-f]{8}-[^/]+|\/(?:codex-desktop-dev|codex-builds)\/.+\/t\/[^/]+)$/.test(target)) ||
       fs.realpathSync(target) !== target || fs.lstatSync(target).uid !== uid)
     throw Error('invalid-target');
   return processUse(target);

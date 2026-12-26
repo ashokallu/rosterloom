@@ -33,9 +33,10 @@ the matching source pins and install guide. Proceed under that authorization
 and honor any owner exclusions. On clean CI hosts with no owner-installed
 runtimes, record an empty inventory.
 
-Run `node scripts/build-workflow.mjs check-acp-refresh` with the effective
+Run `node scripts/build-workflow.mjs check-acp-refresh --track-upgrades`
+with the effective
 Desktop PATH and the same user and state directory as the running host.
-Run it again immediately before each update. This read-only snapshot is
+Run it again immediately before each update. The session snapshot is
 not a lock. Keep new starts on affected routes paused during replacement.
 
 - `ACP_REFRESH_NOT_REQUIRED` permits continuing without changing runtimes.
@@ -47,6 +48,20 @@ not a lock. Keep new starts on affected routes paused during replacement.
   including idle sessions, pending follow-ups and recovery. Never close
   another chat's sessions automatically. Resolve incomplete inventory,
   version mismatches or release lookup failures before retrying.
+
+Repeat the tracked check after verifying the new executables and matching
+source pins. Without the flag the standalone check stays read-only.
+The tracked check records only observed versioned Qwen Code, OpenCode and
+standalone Antigravity server installs under the owner's local directory.
+After successful release verification it automatically retires unchanged,
+older copies. Other package managers retain ownership of their own stores.
+Never sweep sibling directories, auth profiles or unrecorded installations.
+
+Source preflight also retries deferred cleanup and records
+`acp-upgrade-cleanup.json`. A held copy stays in place if another chat,
+process, launcher, mount or uncertain check prevents removal. Do not stop
+a session to free storage. If the process audit is unavailable, check the
+[installed audit helper](cleanup.md) before the next build.
 
 Preflight repeats the check and records `acp-refresh-gate.json`. A safe
 update decision does not satisfy the existing requirement for current

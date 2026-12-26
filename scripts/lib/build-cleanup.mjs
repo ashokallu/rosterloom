@@ -59,7 +59,7 @@ function protectedPaths(plan, repo) {
   });
 }
 
-function mountPoints(procRoot) {
+export function mountPoints(procRoot) {
   return fs.readFileSync(path.join(procRoot, 'self/mountinfo'), 'utf8').split('\n').filter(Boolean)
     .map(line => line.split(' ')[4].replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8))));
 }
