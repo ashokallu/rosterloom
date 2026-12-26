@@ -310,6 +310,16 @@ async function listStore(root) {
   return { pointers, ids: [...new Set([...pointers, ...histories])].sort(), queued };
 }
 
+async function readQueueItem(file, id, messageId) {
+  const { integrity, ...item } = await readPresent(() => readJson(file, QUEUE_BYTES));
+  // Reject any row the host itself would refuse to read back.
+  demand(QUEUE_ID.test(messageId) && item.schema === 1 && item.childId === id && item.messageId === messageId &&
+    typeof item.text === 'string' && item.text.length > 0 &&
+    typeof item.queuedAt === 'string' && Number.isFinite(Date.parse(item.queuedAt)) &&
+    sha256(JSON.stringify(item)) === integrity);
+  return { item, integrity };
+}
+
 async function inventory(root, proc, canRetry) {
   const info = await statOrNull(root);
   // No store at all: this account has never saved an ACP child session.
@@ -319,6 +329,7 @@ async function inventory(root, proc, canRetry) {
   const prior = new Set();
   const listing = await listStore(root);
   const kinds = new Map(), open = new Map(), positions = new Map();
+  const cancelled = new Map(), historicalHolds = [];
   const failedClaude = new Set();
   for (const id of listing.ids) {
     const { record, closedByOwner, seq, writtenAt } = await inspectChild(root, id, listing.pointers.has(id));
@@ -328,6 +339,10 @@ async function inventory(root, proc, canRetry) {
     demand(typeof record.agentKind === 'string' && KIND.test(record.agentKind) &&
       (OPEN.has(record.status) || CLOSED.has(record.status)));
     kinds.set(id, record.agentKind);
+    if (seq > 0 && record.status === 'cancelled' &&
+        (record.resumeState == null || record.resumeState.phase === 'open') &&
+        typeof record.parentTaskId === 'string' && record.parentTaskId.length > 0)
+      cancelled.set(id, record);
     if (owner.cutoff !== null && writtenAt < owner.cutoff) prior.add(id);
     const retained = prior.has(id) || (record.status === 'reconciliation-required' &&
       (closedByOwner || (owner.startedAt !== null && writtenAt < owner.startedAt)));
@@ -339,15 +354,20 @@ async function inventory(root, proc, canRetry) {
   // A follow-up that has not been delivered will reopen its session.
   for (const [id, name] of listing.queued) {
     const file = path.join(root, 'follow-up-queues', id, name);
-    const { integrity, ...item } = await readPresent(() => readJson(file, QUEUE_BYTES));
-    // Reject any row the host itself would refuse to read back, so an edited
-    // state or agent kind cannot retire a pending follow-up silently.
     const messageId = name.slice(0, -5);
-    demand(QUEUE_ID.test(messageId) && item.schema === 1 && item.childId === id && item.messageId === messageId &&
-      typeof item.text === 'string' && item.text.length > 0 &&
-      typeof item.queuedAt === 'string' && Number.isFinite(Date.parse(item.queuedAt)) &&
-      sha256(JSON.stringify(item)) === integrity);
+    const { item, integrity } = await readQueueItem(file, id, messageId);
     if (SETTLED_FOLLOW_UP.has(item.state)) continue;
+    // Historical holds may predate durable retirement. Require both the
+    // journal-backed cancellation and the exact undispatched queue receipt.
+    const closed = cancelled.get(id);
+    if (closed && (item.state === 'held' || item.state === 'interrupted-not-dispatched') &&
+        item.delivery === 'not-dispatched' && item.startedAt === null && item.ack == null &&
+        (item.workspaceHold?.schema === 1 || isObject(item.custodyHold)) &&
+        item.parentTaskId === closed.parentTaskId && item.agentKind === closed.agentKind &&
+        item.sessionId === (closed.binding?.sessionId ?? null)) {
+      historicalHolds.push({ file, id, messageId, integrity });
+      continue;
+    }
     // An undispatched row under a custody or workspace hold can be queued
     // again by recovery. Without a hold it is only history.
     if (item.state === 'interrupted-not-dispatched') {
@@ -371,6 +391,8 @@ async function inventory(root, proc, canRetry) {
     for (const [id, seq] of positions) {
       if (seq !== null) unchanged(await statOrNull(framePath(root, id, seq + 1)) === null);
     }
+    for (const { file, id, messageId, integrity } of historicalHolds)
+      unchanged((await readQueueItem(file, id, messageId)).integrity === integrity);
   } catch (error) {
     // A later store race cannot erase positive transport evidence or a hard
     // process-read failure. The combined observation must hold the gate.

@@ -265,8 +265,8 @@ test("bracketed context suffixes reach the picker for Claude only, and stay unse
 });
 
 test("the bridge forwards only well-formed observed turn IDs", async () => {
-  const { bridge, calls } = installBridge((route) => {
-    if (route === ROUTES.list) return { ok: true, json: { children: [{ childId: "child-1" }] } };
+  const { bridge, calls } = installBridge((route, params) => {
+    if (route === ROUTES.list) return { ok: true, json: { children: [{ childId: "child-1", parentTaskId: params.conversationId }] } };
     if (route === ROUTES.cancel) return { ok: true, json: { cancelled: true, status: "cancelled" } };
     return { ok: false, error: "unexpected fixture route" };
   });
@@ -885,6 +885,20 @@ test("only stored activity lists forward the opt-in fresh reader flag", async ()
   assert.deepEqual(requests.map(({ storedFallback, freshStored }) => [storedFallback, freshStored]), [
     [undefined, undefined], [true, undefined], [true, true],
   ]);
+});
+
+test("activity lists distinguish authoritative emptiness from malformed or foreign data", async () => {
+  const conversationId = "activity-list-chat";
+  let projection = {};
+  const { bridge } = installBridge((route) => route === ROUTES.list
+    ? { ok: true, json: projection }
+    : { ok: false, error: "fixture route unavailable" });
+  const list = () => bridge.list({ conversationId });
+  assert.match((await list()).error, /no verified session list/);
+  projection = { children: [{ childId: "foreign-activity", parentTaskId: "different-chat" }] };
+  assert.match((await list()).error, /no verified session list/);
+  projection = { children: [] };
+  assert.equal((await list()).children.length, 0);
 });
 
 test("list and read sanitize resumeTurnIds and drop them from unresumed records", async () => {

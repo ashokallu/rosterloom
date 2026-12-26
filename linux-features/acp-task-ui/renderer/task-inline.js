@@ -2316,8 +2316,14 @@ function acpTaskInlineFactory() {
     if (filter === "older") return age > LAST_ACTIVITY_WINDOW_MS["24h"];
     return age <= LAST_ACTIVITY_WINDOW_MS[filter];
   }
+  var LIVE_ACTIVITY_MS = 45000;
+  var LAST_KNOWN_ACTIVITY_MS = 60000;
+  function recentActivityTime(at, maxAge) {
+    var now = Date.now();
+    return at > 0 && now >= at && now - at <= maxAge;
+  }
   function freshSnapshot(state) {
-    return !state.snapshotFailed && state.snapshotAt > 0 && Date.now() >= state.snapshotAt && Date.now() - state.snapshotAt <= 45000;
+    return !state.snapshotFailed && recentActivityTime(state.snapshotAt, LIVE_ACTIVITY_MS);
   }
   function liveActivitySnapshot(state) {
     return !state.storedOnly && freshSnapshot(state);
@@ -2325,15 +2331,43 @@ function acpTaskInlineFactory() {
   function liveActivityCard(state, card) {
     return liveActivitySnapshot(state) && card.data.savedFallback !== true;
   }
-  function activeNow(item, state) {
-    return freshActivity(item, state) && filterOpenSession(item) && ["starting", "working", "cancelling"].includes(item.activityState);
+  // Display may keep recent evidence while a list is slow or the store is
+  // busy. Reads and actions still use the strictly fresh snapshot gates.
+  function activityDisplayFreshness(state) {
+    if (state.storedOnly || !taskAcpOn(state.taskId)) return "unavailable";
+    if (freshSnapshot(state)) return "live";
+    if ((state.snapshotBusy || state.loading && !state.snapshotFailed) &&
+        recentActivityTime(state.snapshotAt, LAST_KNOWN_ACTIVITY_MS)) return "last-known";
+    return "unavailable";
   }
-  function idleNow(item, state) {
-    return freshActivity(item, state) && filterOpenSession(item) && item.activityState === "idle";
+  function displayedActivity(item, state, freshness) {
+    freshness = freshness || activityDisplayFreshness(state);
+    if (freshness !== "last-known") return freshness === "live" && freshActivity(item, state);
+    var observed = timeValue(item.activityObservedAt);
+    return !savedConnectionUnverified(item, state) && observed <= state.snapshotAt &&
+      state.snapshotAt - observed <= LIVE_ACTIVITY_MS && recentActivityTime(observed, LAST_KNOWN_ACTIVITY_MS);
+  }
+  function nextActivityExpiry(state, freshness, items) {
+    if (freshness === "unavailable") return 0;
+    var maxAge = freshness === "live" ? LIVE_ACTIVITY_MS : LAST_KNOWN_ACTIVITY_MS;
+    var next = 0;
+    items.forEach(function (item) {
+      var expiry = timeValue(item.activityObservedAt) + maxAge;
+      if ((!next || expiry < next) && displayedActivity(item, state, freshness)) next = expiry;
+    });
+    return next;
+  }
+  function activeNow(item, state, display) {
+    return (display ? displayedActivity(item, state) : freshActivity(item, state)) &&
+      filterOpenSession(item) && ["starting", "working", "cancelling"].includes(item.activityState);
+  }
+  function idleNow(item, state, display) {
+    return (display ? displayedActivity(item, state) : freshActivity(item, state)) &&
+      filterOpenSession(item) && item.activityState === "idle";
   }
   function freshActivity(item, state) {
-    var observed = timeValue(item.activityObservedAt);
-    return !savedConnectionUnverified(item, state) && freshSnapshot(state) && observed > 0 && Date.now() >= observed && Date.now() - observed <= 45000;
+    return !savedConnectionUnverified(item, state) && freshSnapshot(state) &&
+      recentActivityTime(timeValue(item.activityObservedAt), LIVE_ACTIVITY_MS);
   }
   function teamMember(item, turnId) {
     return !!turnId && item.council && item.council.version === 1 && Array.isArray(item.council.assignments) &&
@@ -7783,7 +7817,7 @@ function acpTaskInlineFactory() {
   }
   function matchesStatus(state, item) {
     return !hasStatusFilters(state) || state.onlyOpen && verifiedOpenSession(item, state) ||
-      state.onlyIdle && idleNow(item, state) || state.onlyWaiting && waitingForFollowUpSession(item, state) ||
+      state.onlyIdle && idleNow(item, state, true) || state.onlyWaiting && waitingForFollowUpSession(item, state) ||
       state.onlyFailedTurns && retainedFailedTurn(item) ||
       state.onlyFailed && problemSession(item) || state.onlyClosed && closedOrUnavailableSession(item, state) ||
       state.onlyCancelled && item.status === "cancelled";
@@ -7794,7 +7828,7 @@ function acpTaskInlineFactory() {
   // conversation with hundreds of sessions.
   function cardViewSignature(state) {
     return [state.snapshotFailed ? "1" : "0", state.storedOnly ? "1" : "0",
-      freshSnapshot(state) ? "1" : "0", state.activeTurnId || "", state.taskId || ""].join("|");
+      activityDisplayFreshness(state), state.activeTurnId || "", state.taskId || ""].join("|");
   }
   var STATUS_GROUP_META = {
     recovering: { label: "Recovering", tone: "recovering" },
@@ -7839,25 +7873,27 @@ function acpTaskInlineFactory() {
     }
     // Align live status grouping with the card's activity-freshness gate so an
     // expired observation or stale snapshot never buckets as working or waiting.
-    if (!freshSnapshot(state) ||
-        (!freshActivity(item, state) && (timeValue(item.activityObservedAt) > 0 || !!idleEvidence(item)))) {
+    var freshness = activityDisplayFreshness(state);
+    var hasActivity = displayedActivity(item, state);
+    if (freshness === "unavailable" || !hasActivity &&
+        (freshness === "last-known" || timeValue(item.activityObservedAt) > 0 || !!idleEvidence(item))) {
       return { key: "stale", label: STATUS_GROUP_META.stale.label, tone: "stale" };
     }
-    if (item.status === "cancelling" || (freshActivity(item, state) && item.activityState === "cancelling")) {
+    if (item.status === "cancelling" || (hasActivity && item.activityState === "cancelling")) {
       return { key: "cancelling", label: STATUS_GROUP_META.cancelling.label, tone: "cancelling" };
     }
-    if (idleNow(item, state)) {
+    if (hasActivity && filterOpenSession(item) && item.activityState === "idle") {
       return { key: "idle", label: STATUS_GROUP_META.idle.label, tone: "idle" };
     }
     if (waitingForFollowUpSession(item, state)) {
       return { key: "waiting", label: STATUS_GROUP_META.waiting.label, tone: "idle" };
     }
-    if ((freshActivity(item, state) && item.activityState === "starting") ||
-        (freshSnapshot(state) && item.status === "starting" && !["working", "idle", "cancelling"].includes(item.activityState))) {
+    if ((hasActivity && item.activityState === "starting") ||
+        (freshness === "live" && item.status === "starting" && !["working", "idle", "cancelling"].includes(item.activityState))) {
       return { key: "starting", label: STATUS_GROUP_META.starting.label, tone: "starting" };
     }
-    if ((freshActivity(item, state) && item.activityState === "working") ||
-        (freshSnapshot(state) && item.status === "running")) {
+    if ((hasActivity && item.activityState === "working") ||
+        (freshness === "live" && item.status === "running")) {
       return { key: "working", label: STATUS_GROUP_META.working.label, tone: "working" };
     }
     return { key: "stale", label: STATUS_GROUP_META.stale.label, tone: "stale" };
@@ -7882,7 +7918,7 @@ function acpTaskInlineFactory() {
     return viewSignature + "|" + JSON.stringify(item, function (key, value) {
       if (key && (OBSERVED_AT_KEYS.includes(key) || DERIVED_ELAPSED_KEYS.includes(key))) return undefined;
       return value;
-    }) + "|" + (freshActivity(item, state) ? "1" : "0") +
+    }) + "|" + (displayedActivity(item, state) ? "1" : "0") +
       "|" + (replacement ? replacement.childId : "") +
       "|" + (sessionFastMode(item, card) ? "F1" : "F0") +
       "|" + (sessionSlowMode(item) ? "S1" : "S0");
@@ -7935,10 +7971,11 @@ function acpTaskInlineFactory() {
     return ["running", "starting"].includes(item.status) ? "Saved · connection unverified" : "saved status · " + item.status;
   }
   function sessionCardStatusLabel(item, state, bindingState) {
+    var lastKnown = state.snapshotFailed || activityDisplayFreshness(state) === "last-known";
     var emptyBadge = emptyResultBadgeLabel(item, state);
     if (emptyBadge !== null && !savedConnectionUnverified(item, state)) {
       var badgeState = emptyBadge;
-      if (state.snapshotFailed && !state.storedOnly && !item.recoveryPending && item.savedFallback !== true)
+      if (lastKnown && !state.storedOnly && !item.recoveryPending && item.savedFallback !== true)
         badgeState = "last known · " + badgeState;
       return badgeState || "unknown";
     }
@@ -7949,14 +7986,14 @@ function acpTaskInlineFactory() {
           ? "failed turn · closed & drained" : "failed turn · session retained") :
       item.status === "starting" ? (bindingState === "confirmed" ? "session starting" :
         bindingState === "none" ? "starting before ACP session" : "starting · ACP session pending") :
-      activeNow(item, state) && item.activityState === "working" ? "session open · working" :
-      activeNow(item, state) && item.activityState === "starting" ? "session open · starting turn" :
+      activeNow(item, state, true) && item.activityState === "working" ? "session open · working" :
+      activeNow(item, state, true) && item.activityState === "starting" ? "session open · starting turn" :
       waitingForFollowUpSession(item, state) ? "Waiting for follow-up" :
       item.status === "running" ? "session open (may be idle)" :
       item.status === "cancelled" ? (bindingState === "none" ? "cancelled before session" :
         bindingState === "confirmed" ? "cancelled · session closed" : "cancelled") :
       item.status === "reconciliation-required" ? "session unavailable · needs review" : item.status;
-    if (state.snapshotFailed && !state.storedOnly && !item.recoveryPending && item.savedFallback !== true) sessionState = "last known · " + sessionState;
+    if (lastKnown && !state.storedOnly && !item.recoveryPending && item.savedFallback !== true) sessionState = "last known · " + sessionState;
     return sessionState || "unknown";
   }
   function updateReplacementCard(card, item, state) {
@@ -8580,7 +8617,9 @@ function acpTaskInlineFactory() {
     captureMiniCards(state, "role:");
     host.replaceChildren();
     if (!groups.size) {
-      var empty = node("p", "No open ACP sessions.");
+      var unverified = state.hasSnapshot && state.renderedActivityFreshness === "unavailable" &&
+        !state.storedOnly && taskAcpOn(state.taskId);
+      var empty = node("p", unverified ? "Open ACP sessions are unverified." : "No open ACP sessions.");
       empty.setAttribute("data-acp-activity-mini-empty", "");
       empty.setAttribute("role", "status");
       host.appendChild(empty);
@@ -8658,7 +8697,7 @@ function acpTaskInlineFactory() {
         // The live rate comes from the same measurement the session list
         // shows, so the two never disagree. It says live, and it is only
         // there when the session reported one.
-        var tps = collapsedSessionTpsNode(entry.item, false);
+        var tps = state.renderedActivityFreshness === "live" && collapsedSessionTpsNode(entry.item, false);
         if (tps) row.appendChild(tps);
         else {
           // No measurement: a dash holds the column and no rate is invented.
@@ -10046,6 +10085,7 @@ function acpTaskInlineFactory() {
     // so a large conversation costs the changed children instead of all of
     // them. Every user action renders the page in full.
     var quiet = !!(options && options.quiet);
+    var activityFreshness = state.renderedActivityFreshness = activityDisplayFreshness(state);
     var viewSignature = cardViewSignature(state);
     var turnId = state.turnId;
     var lastTurnId = state.previousTurnId;
@@ -10171,12 +10211,12 @@ function acpTaskInlineFactory() {
       return turnScopeIds.some(function (id) { return touchedInTurn(item, id); }) &&
         matchesStatus(state, item) && selectedRoles(state).includes(roleId(item)) &&
         agentKindSelected(state, item.agentKind) && lastActivityMatches(state, item) &&
-        (!state.activeFilter.checked || activeNow(item, state));
+        (!state.activeFilter.checked || activeNow(item, state, true));
     }) : hintTurnId ? state.children.filter(function (item) {
       return (touchedInTurn(item, hintTurnId) || teamMember(item, hintTurnId)) &&
         matchesStatus(state, item) && selectedRoles(state).includes(roleId(item)) &&
         agentKindSelected(state, item.agentKind) && lastActivityMatches(state, item) &&
-        (!state.activeFilter.checked || activeNow(item, state)) &&
+        (!state.activeFilter.checked || activeNow(item, state, true)) &&
         (!state.teamFilter.checked || teamMember(item, turnId)) &&
         (!state.panelOriginFilter.checked || createdInPanel(item));
     }) : [];
@@ -10254,11 +10294,12 @@ function acpTaskInlineFactory() {
     // appear while the filter is Any time.
     if (lastActivityFilter !== "any")
       scoped = scoped.filter(function (item) { return lastActivityMatches(state, item); });
+    state.renderedActivityExpiry = nextActivityExpiry(state, activityFreshness, scoped);
     ensureAgentInputs(state);
     var roles = selectedRoles(state);
     var agents = selectedAgents(state);
     syncSessionFacets(state, scoped, roles, agents);
-    scoped = scoped.filter(function (item) { return roles.includes(roleId(item)) && agentKindSelected(state, item.agentKind) && (!state.activeFilter.checked || activeNow(item, state)); });
+    scoped = scoped.filter(function (item) { return roles.includes(roleId(item)) && agentKindSelected(state, item.agentKind) && (!state.activeFilter.checked || activeNow(item, state, true)); });
     var problems = scoped.filter(problemSession);
     var closedOnlyCount = scoped.filter(function (item) { return closedOrUnavailableSession(item, state); }).length;
     var cancelled = scoped.filter(function (item) { return item.status === "cancelled"; });
@@ -10294,10 +10335,10 @@ function acpTaskInlineFactory() {
       state.revealTargetId = null;
     }
     [[state.toggleOpen, "Open", state.onlyOpen, function (item) { return verifiedOpenSession(item, state); }, true],
-      [state.toggleIdle, "Idle now", state.onlyIdle, function (item) { return idleNow(item, state); }, true],
+      [state.toggleIdle, "Idle now", state.onlyIdle, function (item) { return idleNow(item, state, true); }, true],
       [state.toggleWaiting, "Waiting for follow-up", state.onlyWaiting, function (item) { return waitingForFollowUpSession(item, state); }, true]]
       .forEach(function (row) {
-        var count = !state.hasSnapshot || row[4] && (state.storedOnly || !freshSnapshot(state)) ? "—" : scoped.filter(row[3]).length;
+        var count = !state.hasSnapshot || row[4] && activityFreshness !== "live" ? "—" : scoped.filter(row[3]).length;
         setText(row[0], row[1] + " (" + count + ")");
         setAttr(row[0], "aria-pressed", String(row[2]));
       });
@@ -10517,15 +10558,12 @@ function acpTaskInlineFactory() {
       if (!groupedCards.has(kind) && group.element.parentNode) group.element.parentNode.removeChild(group.element);
     });
     // The compact expansion and the header counts describe every open
-    // session in scope, not only the rows on this page. A failed snapshot or
-    // an app-wide ACP off leaves no live evidence, so there is nothing to
-    // count.
-    var liveScope = !state.snapshotFailed && taskAcpOn(state.taskId) ? scoped : [];
-    state.miniOpenRows = liveScope.filter(function (item) {
+    // session in scope, including rows outside the current page.
+    state.miniOpenRows = [];
+    if (activityFreshness !== "unavailable") scoped.forEach(function (item) {
       var bucket = authoritativeStatusBucket(item, state);
-      return MINI_OPEN_STATUSES.has(bucket.key) && !(retainedFailedTurn(item) && !activeNow(item, state));
-    }).map(function (item) {
-      return { item: item, bucket: authoritativeStatusBucket(item, state) };
+      if (MINI_OPEN_STATUSES.has(bucket.key) && !(retainedFailedTurn(item) && !activeNow(item, state, true)))
+        state.miniOpenRows.push({ item: item, bucket: bucket });
     });
     updateMiniRoleGroups(state);
     if (state.councilBand && typeof state.councilBand.syncLiveRows === "function") {
@@ -10580,23 +10618,25 @@ function acpTaskInlineFactory() {
     // nodes it already has.
     var activitySignature = state.storedOnly ? "saved|" + savedActivityLabel(state)
       : !state.hasSnapshot ? "pending"
-      : !freshSnapshot(state) ? "stale"
-      : "counts|" + displayValid.filter(function (item) { return activeNow(item, state); }).length +
-        "|" + displayValid.filter(function (item) { return idleNow(item, state); }).length +
+      : activityFreshness === "unavailable" ? "stale"
+      : activityFreshness + "|" + displayValid.filter(function (item) { return activeNow(item, state, true); }).length +
+        "|" + displayValid.filter(function (item) { return idleNow(item, state, true); }).length +
         "|" + savedRunning;
     if (state.sessionActivitySignature !== activitySignature) {
       state.sessionActivitySignature = activitySignature;
       if (state.storedOnly) state.sessionActivity.textContent = savedActivityLabel(state);
       else if (!state.hasSnapshot) state.sessionActivity.textContent = "Not reported";
-      else if (!freshSnapshot(state)) state.sessionActivity.textContent = "Live counts unavailable";
+      else if (activityFreshness === "unavailable") state.sessionActivity.textContent = "Live counts unavailable";
       else {
-        var activeCount = displayValid.filter(function (item) { return activeNow(item, state); }).length;
-        var idleCount = displayValid.filter(function (item) { return idleNow(item, state); }).length;
+        var activeCount = displayValid.filter(function (item) { return activeNow(item, state, true); }).length;
+        var idleCount = displayValid.filter(function (item) { return idleNow(item, state, true); }).length;
         var activeSpan = node("span", activeCount + " active");
         activeSpan.setAttribute("data-acp-overview-count", "active");
         var idleSpan = node("span", idleCount + " idle");
         idleSpan.setAttribute("data-acp-overview-count", "idle");
         state.sessionActivity.replaceChildren(activeSpan, document.createTextNode(" · "), idleSpan);
+        if (activityFreshness === "last-known")
+          state.sessionActivity.insertBefore(document.createTextNode("Last known · "), activeSpan);
         if (savedRunning) {
           var savedSpan = node("span", savedRunning + " saved");
           savedSpan.setAttribute("data-acp-overview-count", "saved");
@@ -10609,6 +10649,7 @@ function acpTaskInlineFactory() {
     setActivityStatus(state, listRefreshing ? (state.hasSnapshot
       ? "Session updates delayed · Showing the last known list. Retrying automatically."
       : "Waiting for the session list · Retrying automatically") :
+      activityFreshness === "last-known" ? "Session updates delayed · Showing the last known list while refreshing." :
       state.snapshotFailed && state.hasSnapshot ? "ACP activity refresh failed: " + (state.snapshotError || "host did not confirm") + ". Showing the last known session list; statuses may be out of date. Retrying automatically." + (state.children.some(function (item) { return item.savedFallback === true; }) ? " Sessions missing from that list show saved status only." : "") : !state.hasSnapshot ? (state.snapshotFailed ? "Session activity unavailable" : "Loading activity…") : valid.length ? "" : state.onlyOpen || state.onlyIdle || state.onlyWaiting || state.onlyFailedTurns ?
       "No sessions matching the selected status filters" : state.onlyProblems ?
       "No " + (state.onlyFailed && state.onlyCancelled ? "failed, cancelled, or unavailable" : state.onlyCancelled ? "cancelled" : "failed or unavailable") + " sessions" + (state.panelOriginFilter.checked ? " created in the ACP panel" :
@@ -10623,7 +10664,7 @@ function acpTaskInlineFactory() {
       agents.length !== Object.keys(state.agentInputs).length ? "No sessions for the selected agents" :
       state.currentTurnFilter.checked && turnId ? "No sessions in this turn" : state.showClosed ? "No sessions" : "No open or recovering sessions", listRefreshing ? "warning" : state.snapshotFailed ? "error" : null);
     setProp(state.status, "title", listRefreshing ? state.snapshotError : "");
-    setFlag(state.status, "hidden", !!valid.length && !state.snapshotFailed);
+    setFlag(state.status, "hidden", !!valid.length && !state.snapshotFailed && activityFreshness !== "last-known");
     var pagingHidden = displayValid.length <= ACTIVITY_PAGE_SIZE;
     setFlag(state.older, "hidden", pagingHidden);
     setFlag(state.newer, "hidden", pagingHidden);
@@ -11143,25 +11184,16 @@ function acpTaskInlineFactory() {
     // Summarize the same filtered rows as Sessions, before pagination.
     var activityBridge = bridge();
     var acpOff = activityBridge && !taskAcpOn(state.taskId);
-    var open = 0;
-    var waiting = 0;
-    var liveSessions = [];
     var failedTurnCount = 0;
     var failedTurns = new Map();
     var cancelledCount = 0;
     var closed = 0;
     if (state.hasSnapshot) valid.forEach(function (item) {
-      if (!state.snapshotFailed && activeNow(item, state)) {
-        var phase = item.activityState === "working" ? "Running" :
-          item.activityState === "starting" ? "Starting" : "Cancelling";
-        liveSessions.push(sessionRole(item) + " · " + (item.modelId || "Model unavailable") + " · " + phase);
-      } else if (retainedFailedTurn(item)) {
+      if (retainedFailedTurn(item)) {
         if (!failedTurns.has(item.childId)) failedTurnCount++;
         failedTurns.set(item.childId, item);
       }
       else if (item.status === "cancelled") cancelledCount++;
-      else if (!acpOff && !state.snapshotFailed && waitingForFollowUpSession(item, state)) waiting++;
-      else if (!acpOff && !state.snapshotFailed && verifiedOpenSession(item, state)) open++;
       else if (closedOrUnavailableSession(item, state)) closed++;
     });
     updateMiniFailedTurns(state, Array.from(failedTurns.values()));
@@ -11176,6 +11208,7 @@ function acpTaskInlineFactory() {
       // come from the same open rows the expansion shows.
       activeRows > 0 && ["open", activeRows + " active"],
       waitingRows > 0 && ["waiting", waitingRows + " waiting for follow-up"],
+      activityFreshness === "last-known" && (activeRows > 0 || waitingRows > 0) && ["problem", "Last known"],
       failedTurnCount > 0 && ["problem", failedTurnCount + (failedTurnCount === 1 ? " failed turn" : " failed turns")],
 
       cancelledCount > 0 && ["problem", cancelledCount + " cancelled"],
@@ -11331,11 +11364,19 @@ function acpTaskInlineFactory() {
       // panel's own share of a poll is visible without opening DevTools.
       var report = state.panelTiming;
       var listStartedAt = Date.now();
-      return host.list({ conversationId: state.taskId, ...(validResumeTurnId(state.turnId) ? { sourceTurnId: validResumeTurnId(state.turnId) } : {}), ...(report ? { panelTiming: report } : {}) })
-        .then(function (result) {
-          state.panelListMs = Date.now() - listStartedAt;
-          return result;
-        });
+      var sourceTurnId = validResumeTurnId(state.turnId);
+      var key = options?.pollLists && JSON.stringify([taskAtStart, sourceTurnId, enabledAtStart]);
+      var shared = options?.pollLists?.get(key);
+      if (!shared || shared.host !== host) {
+        var request = { conversationId: taskAtStart, ...(sourceTurnId ? { sourceTurnId: sourceTurnId } : {}),
+          ...(report ? { panelTiming: report } : {}) };
+        shared = { host: host, reply: Promise.resolve(host.list(request)) };
+        if (key) options.pollLists.set(key, shared);
+      }
+      return shared.reply.then(function (result) {
+        state.panelListMs = Date.now() - listStartedAt;
+        return result;
+      });
     }).then(function (result) {
       if (skipped || !active(state)) return;
       if (acpEpochAtStart !== state.acpEpoch || enabledAtStart !== taskAcpOn(state.taskId)) { state.reloadAfterLoad = true; return; }
@@ -11694,24 +11735,29 @@ function acpTaskInlineFactory() {
     if (state.onTurnChange) document.removeEventListener("codex-acp-turn-change", state.onTurnChange);
     if (state.onRevealChild) document.removeEventListener("codex-acp-reveal-child", state.onRevealChild);
   }
-  // The conversation and the Workbench can both mount this surface for one
-  // task at the same time. Each mount used to own a poll, so an open
-  // conversation asked the host twice a cycle and rendered twice, which on a
-  // guest without accelerated compositing meant twice the repaints of a
-  // 3774x2051 window. One ticker now drives every mounted surface, so the
-  // cost of a poll is paid once per cycle.
+  // Mounts keep their own filters and cards. A tick shares the list request
+  // for the same chat and turn, then each mount renders the result once.
+  // Manual and event-driven refreshes take their own snapshots.
   var pollers = new Set();
   var pollTimer = null;
   var POLL_INTERVAL_MS = 3000;
   function pollMountedSurfaces() {
+    var pollLists = new Map();
     pollers.forEach(function (state) {
       if (!active(state)) { dispose(state); return; }
       state.pollTick += 1;
+      if (document.visibilityState !== "visible") return;
       // A conversation with no working session polls on the slow cadence; a
       // session that is actually working keeps the fast one.
-      if (!state.loading && document.visibilityState === "visible" && (panelBusy(state) || state.pollTick % 4 === 0) &&
+      if (!state.loading && (panelBusy(state) || state.pollTick % 4 === 0) &&
           (!state.snapshotFailed || Date.now() >= (state.snapshotRetryAt || 0))) {
-        renderPage(state, undefined, undefined, { quiet: true }); load(state, false, { quiet: true });
+        load(state, false, { quiet: true, pollLists: pollLists });
+      }
+      // A pending request has no result to paint. Repaint only when time
+      // changes what the last observation may say, including expiry.
+      if (state.hasSnapshot && (state.renderedActivityFreshness !== activityDisplayFreshness(state) ||
+          state.renderedActivityExpiry && Date.now() > state.renderedActivityExpiry)) {
+        renderPage(state, false, false, { quiet: true });
       }
     });
   }

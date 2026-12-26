@@ -21,6 +21,9 @@ const MAX_PROJECTION_BYTES = 512 * 1024;
 // A task can legitimately have hundreds of retained sessions. Eight entries
 // made each sorted list evict the previous list's entire working set.
 const MAX_CACHE = 256;
+// Activity polls for different chats share the store. Small list projections
+// need room for several chats even when the full state cache is at capacity.
+const MAX_LIST_SUMMARIES = 4096;
 // A list can contain more children than the state cache, and one child can
 // have both an output and reconciliation view. Keep these small verdicts
 // across state eviction while retaining the existing total byte limit.
@@ -545,7 +548,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     if (bytes > MAX_CACHE_SERIALIZED_BYTES) return;
     listSummaryCache.set(id, { signature, summary });
     listSummarySizes.set(id, bytes); listSummaryBytes += bytes;
-    while (listSummaryCache.size > MAX_CACHE || listSummaryBytes > MAX_CACHE_SERIALIZED_BYTES) {
+    while (listSummaryCache.size > MAX_LIST_SUMMARIES || listSummaryBytes > MAX_CACHE_SERIALIZED_BYTES) {
       forgetListSummary(listSummaryCache.keys().next().value);
     }
   }
@@ -1491,7 +1494,6 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     { label: fn.name, onTiming: recordLockHold });
   // A busy lock is bounded. Stale projections are opt-in and must be visibly
   // marked by their consumer; authority-sensitive callers require fresh data.
-  const copyChild = child => structuredClone(child);
   const lockedList = async (args, options = {}) => {
     const parentTaskId = args?.parentTaskId;
     const startedAt = Date.now();
@@ -1509,7 +1511,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       const cached = lastListProjection.get(parentTaskId);
       // Without a locked projection there is nothing consistent to serve.
       if (!cached) throw error;
-      return { children: cached.children.map(copyChild), summaryCache: { ...emptyListSummary },
+      return { children: cached.children, summaryCache: { ...emptyListSummary },
         poll: { waitMs: Date.now() - startedAt, busy: 1, stale: 1,
           staleAgeMs: Date.now() - cached.at, queueDepth } };
     }
@@ -1517,8 +1519,9 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       poll: { waitMs: (acquiredAt ?? Date.now()) - startedAt, busy: 0, stale: 0,
         staleAgeMs: 0, queueDepth } };
     if (typeof parentTaskId === 'string') {
-      lastListProjection.set(parentTaskId, { at: Date.now(),
-        children: (projection.children ?? []).map(copyChild) });
+      // The projection is privately owned. listShared copies it for each
+      // caller, including callers served from this fallback.
+      lastListProjection.set(parentTaskId, { at: Date.now(), children: projection.children });
       while (lastListProjection.size > LIST_PROJECTION_CACHE_LIMIT) {
         lastListProjection.delete(lastListProjection.keys().next().value);
       }
@@ -1976,7 +1979,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       const cached = verifyBindingsFresh ? null : listSummaryCache.get(id);
       if (cached && cached.signature === signature) {
         reused += 1;
-        children.push(structuredClone(cached.summary));
+        children.push(cached.summary);
         return;
       }
       const deriveStartedAt = performance.now();
@@ -1997,8 +2000,10 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
           ...(binding.resumedFromChildId === undefined ? {} : { resumeSuccessorConsumesSource: successorConsumesSource(state) }),
           messageTiming: state.record.messageTiming ?? null, currentPrompt: currentPromptSummary(state),
           ...(state.cleanupReconciliation ? { cleanupReconciliation: { ...state.cleanupReconciliation } } : {}) };
-        rememberListSummary(id, signature, summary);
-        children.push(structuredClone(summary));
+        // Take ownership once so cached projections never alias mutable state.
+        const owned = structuredClone(summary);
+        if (!verifyBindingsFresh) rememberListSummary(id, signature, owned);
+        children.push(owned);
       }
       deriveWorkerMs += performance.now() - deriveStartedAt;
       rememberListParent(id, recordSignature, state.record.parentTaskId);
@@ -2056,7 +2061,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     if (failed) throw failure;
     return { children: children.sort((a, b) => a.childId.localeCompare(b.childId)),
       summaryCache: { reused, derived, scanned, skipped, deriveWorkerMs: Math.round(deriveWorkerMs),
-        slowestChildMs: Math.round(slowestChildMs), poisoned } };
+        slowestChildMs: Math.round(slowestChildMs), poisoned,
+        entries: listSummaryCache.size, serializedBytes: listSummaryBytes } };
   }
   async function verifyResumeClaim(args, priorId) {
       const priorState = await loadState(priorId);
@@ -2539,7 +2545,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       return Promise.reject(journalError('INVALID_INPUT', 'Invalid parent identity'));
     // A nested reader must not join a list queued behind its own held lock.
     if (journalLockHeldInContext(root)) return withJournalLock(root, () => list({ parentTaskId }),
-      { onTiming: options?.onLockTiming, label: 'list' });
+      { onTiming: options?.onLockTiming, label: 'list' }).then(value => structuredClone(value));
     const allowStale = options?.allowStale === true;
     const pendingKey = `${parentTaskId}\u0000${allowStale ? 'stale' : 'fresh'}`;
     let entry = pendingLists.get(pendingKey);

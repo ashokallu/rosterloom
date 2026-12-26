@@ -23,12 +23,13 @@ test("the inline expansion is compact, grouped and closed behind a second accord
   assert.match(inlineSource, /data-acp-activity-more-summary/);
   // Only the open sessions belong in the compact expansion.
   assert.match(inlineSource, /MINI_OPEN_STATUSES = new Set\(\[\"working\", \"waiting\", \"starting\", \"recovering\", \"idle\", \"cancelling\", \"stale\"\]\)/);
-  // The collapsed header is untouched, so the Workbench button stays there.
-  assert.match(inlineSource, /state\.details\.append\(state\.summary, state\.miniExpansion, state\.miniFailed, state\.openError, state\.openNotice, moreDetails, state\.snapshotTime\)/);
-  // The update time is appended below the details box, never inside it.
+  // Sessions by role owns the compact rows and failed turns within Activity.
+  assert.match(inlineSource, /state\.sessionsGrid\.append\(state\.miniExpansion, state\.miniFailed\)/);
+  assert.match(inlineSource, /state\.details\.append\(state\.summary, state\.sessionsByRole, state\.openError, state\.openNotice, moreDetails, state\.snapshotTime\)/);
+  // The update time stays outside the Activity details footer.
   assert.doesNotMatch(inlineSource, /footer\.append\(state\.costDetails, state\.snapshotTime\)/);
   // A retained failed turn that is not running is not a live role card.
-  assert.match(inlineSource, /MINI_OPEN_STATUSES\.has\(bucket\.key\) && !\(retainedFailedTurn\(item\) && !activeNow\(item, state\)\)/);
+  assert.match(inlineSource, /MINI_OPEN_STATUSES\.has\(bucket\.key\) && !\(retainedFailedTurn\(item\) && !activeNow\(item, state, true\)\)/);
 });
 
 test("the inline surface never carries the Assignment history", () => {

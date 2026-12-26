@@ -86,6 +86,8 @@ test('the poll serves the last locked projection while the root lock stays busy'
   assert.equal(fresh.children.length, 1);
   assert.equal(fresh.poll.busy, 0);
   assert.equal(fresh.poll.stale, 0);
+  const originalHead = fresh.children[0].historyHead.seq;
+  fresh.children[0].historyHead.seq = -1;
   // An agent's writer holds the same root lock. It releases on its own, so a
   // poll that ignores its budget fails the test instead of hanging it.
   let announce, release, timer;
@@ -102,8 +104,10 @@ test('the poll serves the last locked projection while the root lock stays busy'
   assert.equal(served.poll.stale, 1);
   assert.ok(served.poll.staleAgeMs >= 0);
   assert.equal(served.children.length, 1);
+  assert.equal(served.children[0].historyHead.seq, originalHead);
   assert.equal(served.children[0].childId, fresh.children[0].childId);
   assert.equal(served.summaryCache.scanned, 0, 'a served projection reads no records');
+  await assert.rejects(store.list({ parentTaskId: input.parentTaskId }), { code: 'STORE_BUSY' });
   // Without a locked projection there is nothing consistent to serve.
   const coldStore = createChildTaskStore({ rootDir, pollLockWaitMs: 50 });
   await assert.rejects(coldStore.list({ parentTaskId: input.parentTaskId }), { code: 'STORE_BUSY' });

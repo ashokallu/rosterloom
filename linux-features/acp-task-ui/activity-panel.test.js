@@ -691,6 +691,95 @@ test("quiet ticks do not queue another list behind an in-flight activity refresh
   assert.equal(calls, 1);
 });
 
+test("a slow or busy refresh preserves last-known status and open messages at 18 sessions", async () => {
+  const observedAt = new Date().toISOString();
+  const olderObservation = new Date(Date.parse(observedAt) - 10000).toISOString();
+  const f = fixture({ childCount: 18, messageCount: 1, mountWorkbench: true, manualClock: true,
+    childData: (index, record) => ({ ...record, activityState: index <= 16 ? "working" : "idle",
+      activityObservedAt: index === 16 ? olderObservation : observedAt }) });
+  await flush();
+  const summary = (root) => find(root, n => n.tagName === "summary" && n.textContent.startsWith("ACP activity"));
+  const rows = (root) => findAll(root, n => n.getAttribute("data-acp-activity-mini-row") !== null);
+  const empty = () => find(f.workbenchMount, n => n.getAttribute("data-acp-activity-mini-empty") !== null).textContent;
+  assert.equal(rows(f.workbenchMount).length, 18);
+  assert.match(summary(f.workbenchMount).textContent, /16 active.*2 waiting for follow-up/);
+  const activeFilter = find(f.mount, n => n.getAttribute("data-acp-active-filter") !== null);
+  const working = new Set(f.children.filter(child => child.activityState === "working" &&
+    child.activityObservedAt !== olderObservation).map(child => child.childId));
+  const card = find(f.mount, n => working.has(n.getAttribute("data-acp-session-card")));
+  assert.ok(card, "the current page has an active card");
+  card.open = true;
+  card.fire("toggle");
+  await flush();
+  assert.ok(card?.textContent.includes("message 1"), "an active card has loaded messages");
+
+  let settle;
+  f.bridge.list = () => new Promise(resolve => { settle = resolve; });
+  const row = rows(f.workbenchMount)[0];
+  f.fireTimer(); await tick();
+  assert.ok(rows(f.workbenchMount)[0] === row, "starting a poll does not rebuild the existing rows");
+
+  f.advanceClock(46000);
+  f.fireTimer(); await tick();
+  assert.match(summary(f.workbenchMount).textContent, /16 active.*2 waiting for follow-up/);
+  assert.match(summary(f.workbenchMount).textContent, /last known/i);
+  assert.ok(f.mount.contains(card) && card.textContent.includes("message 1"));
+  f.advanceClock(7000);
+  f.fireTimer(); await tick();
+  assert.match(summary(f.workbenchMount).textContent, /15 active.*2 waiting for follow-up/);
+  const staleRows = rows(f.workbenchMount).filter(row => find(row, n =>
+    n.getAttribute("data-acp-activity-mini-status") !== null && n.getAttribute("data-tone") === "stale"));
+  assert.equal(staleRows.length, 1, "only the older observation turns stale during the pending poll");
+  assert.match(summary(f.workbenchMount).textContent, /last known/i);
+  activeFilter.fire("click");
+  settle({ code: "STORE_BUSY", error: "Journal mutex temporarily contended" });
+  await flush();
+  assert.ok(f.mount.contains(card) && card.textContent.includes("message 1"));
+  activeFilter.fire("click");
+  await flush();
+  assert.equal(rows(f.workbenchMount).length, 18);
+
+  f.advanceClock(8000);
+  f.fireTimer(); await tick();
+  assert.equal(rows(f.workbenchMount).length, 0, "expired evidence is removed even while the retry is pending");
+  assert.doesNotMatch(summary(f.workbenchMount).textContent, /active|waiting for follow-up/);
+  assert.match(empty(), /unverified/);
+  settle({ children: [] });
+  await flush();
+  assert.equal(empty(), "No open ACP sessions.");
+});
+
+test("authoritative closure and a chat switch retire older activity at 18 sessions", async () => {
+  const f = fixture({ childCount: 18, mountWorkbench: true,
+    childData: (_, record) => ({ ...record, activityState: "idle", activityObservedAt: new Date().toISOString() }) });
+  await flush();
+  const summary = (root) => find(root, n => n.tagName === "summary" && n.textContent.startsWith("ACP activity"));
+  const refresh = (root) => find(root, n => n.getAttribute("aria-label") === "Refresh ACP activity").fire("click");
+  assert.match(summary(f.mount).textContent, /18 waiting for follow-up/);
+  const original = await f.bridge.list();
+  f.bridge.list = async () => ({ children: [{ ...original.children[0], status: "succeeded", activityState: "closed" }] });
+  refresh(f.mount); await flush();
+  assert.doesNotMatch(summary(f.mount).textContent, /waiting for follow-up/);
+  f.bridge.list = async () => ({ children: [] });
+  refresh(f.mount); await flush();
+  assert.equal(summary(f.mount).textContent, "ACP activity");
+
+  let settleOld;
+  f.bridge.list = ({ conversationId }) => conversationId === TASK
+    ? new Promise(resolve => { settleOld = resolve; }) : Promise.resolve({ children: [] });
+  refresh(f.mount); await tick();
+  f.props.ref(null);
+  const next = f.factory.Entry({ jsx: (_, props) => props, conversationId: "activity-other-chat", entries: [] });
+  next.ref(f.mount);
+  mountedPanels.add(() => next.ref(null));
+  await flush();
+  settleOld(original);
+  await flush();
+  assert.equal(summary(f.mount).textContent, "ACP activity");
+  assert.match(summary(f.workbenchMount).textContent, /18 waiting for follow-up/,
+    "the original chat's mounted Workbench view retains its own data");
+});
+
 test("a failed activity refresh keeps the last list visibly stale until a verified refresh", async () => {
   const f = fixture({ childCount: 3 });
   await flush();
@@ -7017,7 +7106,7 @@ test("a quiet poll keeps the turn diagnostics instead of rebuilding them", async
 });
 
 test("the conversation surface and the Workbench surface share one poll", async () => {
-  const f = fixture({ childCount: 2, mountWorkbench: true });
+  const f = fixture({ childCount: 18, mountWorkbench: true });
   await flush();
   assert.ok(f.workbenchMount, "the Workbench surface mounts alongside the conversation");
   const lists = f.bridge.lists;
@@ -7025,8 +7114,8 @@ test("the conversation surface and the Workbench surface share one poll", async 
   // One tick drives every mounted surface, so both are polled in the same
   // cycle instead of each owning a timer of its own.
   for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
-  assert.equal(f.bridge.lists, lists + 2,
-    "one shared tick polls both mounted surfaces");
+  assert.equal(f.bridge.lists, lists + 1,
+    "one list request per tick supplies both mounted surfaces for the same chat and turn");
 
 });
 

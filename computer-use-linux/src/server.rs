@@ -8,9 +8,9 @@ use crate::atspi_tree::{
     accessible_object_is_focused, accessible_window_relative_bounds, set_accessible_text_selection,
     native_frame_entry_focus, set_element_value, snapshot_accessibility_tree, snapshot_tree_for_exact_pid,
     snapshot_tree_for_exact_pid_complete, snapshot_tree_for_exact_text_window,
-    wait_for_accessible_name_change, AccessibilityAction, AccessibilityNode, AccessibleAppSummary,
+    wait_for_accessible_name_change, AccessibilityAction, AccessibilityNode, AccessibleAppSummary, AppLookup,
     Bounds, EditableTextSetOutcome, EditableTextState,
-    FocusedTextInsert, NativeFrameEntryFocus, TreeLimits, ValueSetInvocation, MAX_EDITABLE_TEXT_CHARS, MAX_TEXT_READBACK_CHARS,
+    FocusedTextInsert, NativeFrameEntryFocus, TreeLimits, ValueSetInvocation, WindowTreeTarget, MAX_EDITABLE_TEXT_CHARS, MAX_TEXT_READBACK_CHARS,
 };
 use crate::desktop_context::{
     inspect_desktop_context, parse_desktop_context, redact_desktop_context_markers,
@@ -2757,6 +2757,8 @@ impl ComputerUseLinux {
         let app_filter = self
             .resolve_accessibility_app_filter(&params, window_context.as_ref(), window_enumerated)
             .await;
+        let (app_filter, pidless_window_filter) =
+            split_window_filter(app_filter, &params, window_context.as_ref());
         let mut screenshot_captured = None;
         let mut capture_note = None;
         // A path that cannot be written is reported without a capture.
@@ -2843,9 +2845,13 @@ impl ComputerUseLinux {
         let mut accessibility_tree_truncated = false;
         let mut shell_only_note = None;
         let mut unmatched_pid_note = None;
+        let mut app_name_note = None;
         let mut window_scope = None;
         let mut interactive_note = None;
         let detail = NodeDetail::from_verbose(verbose);
+        let window_title = accessibility_window_title(&params, window_context.as_ref());
+        let tree_target =
+            WindowTreeTarget::from_request(params.window_id.is_some(), window_title.as_deref());
         let (
             mut accessibility_tree,
             accessibility_tree_raw_count,
@@ -2853,7 +2859,7 @@ impl ComputerUseLinux {
             tree_read,
             typing,
         ) =
-            if diagnostics.readiness.can_build_accessibility_tree {
+            if diagnostics.readiness.can_build_accessibility_tree || tree_target.diagnostic().is_some() {
                 let target_pid = accessibility_snapshot_target_pid(
                     app_filter.as_deref(),
                     window_context
@@ -2861,19 +2867,18 @@ impl ComputerUseLinux {
                         .and_then(|window| window.pid)
                         .or(params.pid.filter(|_| params.window_id.is_none())),
                 );
-                let window_title = accessibility_window_title(&params, window_context.as_ref());
                 // A listed window is alive even when its pid owns no AT-SPI
                 // root (a Flatpak app behind xdg-dbus-proxy); its title finds it.
                 let window_pid = window_context.as_ref().and_then(|window| window.pid);
-                let pid_fallback_name = accessibility_filter_candidates(window_context.as_ref())
-                    .into_iter()
-                    .next()
-                    .filter(|_| window_pid.is_some() && window_pid == target_pid);
+                let window_lookup = window_lookup(window_context.as_ref()).filter(|_| {
+                    pidless_window_filter.is_some()
+                        || (window_pid.is_some() && window_pid == target_pid)
+                });
                 match snapshot_accessibility_tree(
                     app_filter.as_deref(),
                     target_pid,
-                    window_title.as_deref(),
-                    pid_fallback_name.as_deref(),
+                    tree_target,
+                    window_lookup.as_ref(),
                     TreeLimits {
                         max_nodes,
                         max_depth,
@@ -2884,10 +2889,16 @@ impl ComputerUseLinux {
                 .await
                 {
                     Ok(snapshot) => {
-                        unmatched_pid_note = unmatched_accessibility_pid_note(
-                            target_pid,
-                            snapshot.root_pid,
-                            snapshot.app_filter_matched,
+                        if snapshot.window_scope_error.is_none() {
+                            unmatched_pid_note = unmatched_accessibility_pid_note(
+                                target_pid,
+                                snapshot.root_pid,
+                                snapshot.app_filter_matched,
+                            );
+                        }
+                        app_name_note = app_name_match_note(
+                            params.app_name_or_bundle_identifier.as_deref(),
+                            &snapshot,
                         );
                         tree_scoped = snapshot.scoped;
                         tree_root_pid = snapshot.root_pid;
@@ -2912,7 +2923,9 @@ impl ComputerUseLinux {
                         } else {
                             TreeRead::Nodes
                         };
-                        (nodes, raw_count, None, read, typing)
+                        (
+                            nodes, raw_count, snapshot.window_scope_error.map(str::to_string), read, typing,
+                        )
                     }
                     Err(error) => (Vec::new(), 0, Some(format!("{error:#}")), TreeRead::Failed, None),
                 }
@@ -3051,8 +3064,12 @@ impl ComputerUseLinux {
         }
         if let Some(window) = window_scope {
             message.push_str(&format!(
-                " The app exposes several windows; the tree covers only the window named {window:?}."
+                " The accessibility tree is scoped to the window named {window:?}."
             ));
+        }
+        if let Some(note) = app_name_note {
+            message.push(' ');
+            message.push_str(&note);
         }
         if let Some(note) = interactive_note {
             message.push(' ');
@@ -13689,19 +13706,12 @@ impl ComputerUseLinux {
             // Flatpak app registers through xdg-dbus-proxy) its title finds
             // the root instead. A bound element owner gets no such fallback.
             let window_pid = resolved_window.as_ref().and_then(|window| window.pid);
-            let candidates = accessibility_filter_candidates(resolved_window.as_ref());
-            let fallback_name = candidates
-                .first()
-                .filter(|_| !bound && window_pid.is_some() && window_pid == target_pid)
-                .cloned();
-            let app_filter = if target_pid.is_none() {
-                candidates.into_iter().next()
-            } else {
-                None
-            };
+            // A window without a pid is found the same way.
+            let window_lookup = window_lookup(resolved_window.as_ref())
+                .filter(|_| target_pid.is_none() || (!bound && window_pid == target_pid));
             let accessibility_target_requested = target.is_some_and(WindowTarget::has_target)
                 || target_pid.is_some()
-                || app_filter.is_some();
+                || window_lookup.is_some();
             let (max_nodes, max_depth) = crate::atspi_tree::snapshot_limits(None, None);
             let window_title = post_action_window_title(
                 target,
@@ -13711,6 +13721,10 @@ impl ComputerUseLinux {
                     .as_ref()
                     .map(|cached| (cached.scope.clone(), cached.pid)),
             );
+            let tree_target = WindowTreeTarget::from_request(
+                target.is_some_and(|target| target.window_id.is_some()),
+                window_title.as_deref(),
+            );
             // Without a window_id or title of its own, a narrowed tree was
             // narrowed through the previous snapshot's window scope.
             let narrowed_through_cache = cached_tree.filter(|_| {
@@ -13719,10 +13733,10 @@ impl ComputerUseLinux {
                         .is_some_and(|target| target.window_id.is_some() || target.title.is_some())
             });
             match snapshot_accessibility_tree(
-                app_filter.as_deref(),
+                None,
                 target_pid,
-                window_title.as_deref(),
-                fallback_name.as_deref(),
+                tree_target,
+                window_lookup.as_ref(),
                 TreeLimits {
                     max_nodes,
                     max_depth,
@@ -13734,6 +13748,7 @@ impl ComputerUseLinux {
             {
                 Ok(snapshot)
                     if snapshot.nodes.is_empty()
+                        && snapshot.window_scope_error.is_none()
                         && !tokio::task::spawn_blocking(
                             crate::diagnostics::can_build_accessibility_tree_now,
                         )
@@ -13780,7 +13795,10 @@ impl ComputerUseLinux {
                     ) {
                         notes.push(warning.to_string());
                     }
-                    if let Some(note) = unmatched_accessibility_pid_note(
+                    if let Some(note) = snapshot.window_scope_error {
+                        notes.push(note.to_string());
+                        observation.accessibility_error = Some(note.to_string());
+                    } else if let Some(note) = unmatched_accessibility_pid_note(
                         target_pid,
                         snapshot.root_pid,
                         snapshot.app_filter_matched,
@@ -15823,7 +15841,7 @@ impl ComputerUseLinux {
         let snapshot = snapshot_accessibility_tree(
             app_filter.as_deref(),
             accessibility_snapshot_target_pid(app_filter.as_deref(), target_pid),
-            window_title.as_deref(),
+            WindowTreeTarget::from_request(params.window_id.is_some(), window_title.as_deref()),
             // Recovery re-finds an element by its verified owner only.
             None,
             TreeLimits {
@@ -17294,6 +17312,46 @@ fn unmatched_accessibility_pid_note(
     ))
 }
 
+/// Note for a tree whose application does not have the name the caller asked
+/// for as such: it has it inside another word, or only a window title has it.
+fn app_name_match_note(
+    requested: Option<&str>,
+    snapshot: &crate::atspi_tree::AccessibilitySnapshot,
+) -> Option<String> {
+    let requested = trimmed_nonempty(requested)?;
+    if requested.starts_with(':') || snapshot.root_pid.is_some() {
+        return None;
+    }
+    let found: Vec<&str> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.parent_index.is_none())
+        .map(|node| node.name.as_deref().unwrap_or_default().trim())
+        .collect();
+    let needle = requested.to_ascii_lowercase();
+    if found.is_empty()
+        || (!snapshot.matched_by_window_title
+            && found
+                .iter()
+                .any(|name| crate::atspi_tree::has_whole_name(name, &needle)))
+    {
+        return None;
+    }
+    let found = found
+        .iter()
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = if snapshot.matched_by_window_title {
+        "which has it in a window title, and covers only the windows with that title"
+    } else {
+        "which has it as a part of its name"
+    };
+    Some(format!(
+        "No AT-SPI application is named {requested:?}. The tree is of {found}, {reason}. If this is not the app you meant, run list_apps and pass its accessibility name."
+    ))
+}
+
 fn shell_only_accessibility_tree_note(
     nodes: &[AccessibilityNode],
     scoped: bool,
@@ -17649,12 +17707,15 @@ fn targeted_window_title(
     if window_id.is_none() && requested_title.is_none() {
         return None;
     }
-    window
+    let resolved_title = window
+        .filter(|window| window_id.is_none_or(|id| window.window_id == id))
         .and_then(|window| window.title.as_deref())
         .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .or(requested_title)
-        .map(str::to_string)
+        .filter(|title| !title.is_empty());
+    if window_id.is_some() {
+        return resolved_title.map(str::to_string);
+    }
+    resolved_title.or(requested_title).map(str::to_string)
 }
 
 fn should_keep_accessibility_node(node: &AccessibilityNode) -> bool {
@@ -17780,6 +17841,36 @@ fn select_accessibility_app_id_filter(
         return UNMATCHABLE_ACCESSIBILITY_APP_FILTER.to_string();
     }
     first.object_ref.clone()
+}
+
+/// What finds the app of a listed window that its pid does not: its title,
+/// else its class or app id.
+fn window_lookup(window: Option<&WindowInfo>) -> Option<AppLookup> {
+    if let Some(title) = window.and_then(|window| trimmed_nonempty(window.title.as_deref())) {
+        return Some(AppLookup::Title(title.to_string()));
+    }
+    accessibility_filter_candidates(window)
+        .into_iter()
+        .next()
+        .map(AppLookup::App)
+}
+
+/// Splits a filter that came from a window without a pid, its title or class,
+/// from an app name: `(app name, from the window)`. The window's own text goes
+/// through `window_lookup`, since another app can have the name that a window
+/// shows.
+fn split_window_filter(
+    app_filter: Option<String>,
+    params: &GetAppStateParams,
+    window: Option<&WindowInfo>,
+) -> (Option<String>, Option<String>) {
+    let explicit = trimmed_nonempty(params.app_name_or_bundle_identifier.as_deref()).is_some();
+    let from_window = accessibility_filter_candidates(window).into_iter().next();
+    if !explicit && app_filter.is_some() && app_filter == from_window {
+        (None, app_filter)
+    } else {
+        (app_filter, None)
+    }
 }
 
 fn accessibility_snapshot_target_pid(
@@ -24713,8 +24804,33 @@ esac
             })
             .await;
         assert_eq!(filter.as_deref(), Some("Qt app"));
+        // The title of a pidless window is looked up among window names; the
+        // same text given as an app name stays an app name.
+        assert_eq!(
+            split_window_filter(filter.clone(), &params, Some(&pidless)),
+            (None, Some("Qt app".to_string()))
+        );
+        let named: GetAppStateParams = serde_json::from_value(
+            serde_json::json!({ "app_name_or_bundle_identifier": "Qt app" }),
+        )
+        .unwrap();
+        assert_eq!(
+            split_window_filter(filter, &named, Some(&pidless)),
+            (Some("Qt app".to_string()), None)
+        );
 
+        // So is the class of one without a title.
         pidless.title = None;
+        pidless.wm_class = Some("code".to_string());
+        assert_eq!(
+            split_window_filter(Some("code".to_string()), &params, Some(&pidless)),
+            (None, Some("code".to_string()))
+        );
+        assert_eq!(
+            window_lookup(Some(&pidless)),
+            Some(AppLookup::App("code".to_string()))
+        );
+
         pidless.app_id = None;
         pidless.wm_class = None;
         let filter = backend
@@ -29791,20 +29907,33 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
         let address = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
         let other = zbus::connection::Builder::address(address.as_str())
             .unwrap()
-            .serve_at(
-                ROOT_PATH,
-                FixtureAccessible {
-                    name: "Other app".to_string(),
-                    role: "application",
-                    children: Vec::new(),
-                    has_action: false,
-                    application: None,
-                },
-            )
-            .unwrap()
             .build()
             .await
             .unwrap();
+        let window_path = "/org/a11y/atspi/accessible/window";
+        let window_ref = (
+            other.unique_name().unwrap().to_string(),
+            window_path.try_into().unwrap(),
+        );
+        for (path, name, role, children) in [
+            (window_path, "Other app", "frame", Vec::new()),
+            (ROOT_PATH, "other", "application", vec![window_ref]),
+        ] {
+            other
+                .object_server()
+                .at(
+                    path,
+                    FixtureAccessible {
+                        name: name.to_string(),
+                        role,
+                        children,
+                        has_action: false,
+                        application: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
         let roots = env::var("CUL_PID_FIXTURE_ROOTS").unwrap();
         let children = roots
             .split(',')
@@ -29923,7 +30052,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
             .iter()
             .map(|node| node["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["Other app"], "{proxied}");
+        assert_eq!(names, ["other", "Other app"], "{proxied}");
         assert_eq!(server.last_snapshot.lock().unwrap().pid, None);
         assert!(!proxied["message"]
             .as_str()
@@ -29945,7 +30074,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
             .await;
         assert_eq!(
             observation.accessibility_tree_raw_count,
-            Some(1),
+            Some(2),
             "{observation:?}; {notes:?}"
         );
         assert_eq!(server.last_snapshot.lock().unwrap().pid, None);
@@ -29971,7 +30100,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
             .await;
         assert_eq!(
             observation.accessibility_tree_raw_count,
-            Some(1),
+            Some(2),
             "{observation:?}; {notes:?}"
         );
 
@@ -30336,6 +30465,7 @@ mod action_recovery_tests {
                 app_filter_matched: true,
                 truncated: false,
                 window_scope: None,
+                matched_by_window_title: false,
             },
             target_pid,
             window: None,

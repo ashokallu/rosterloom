@@ -2650,9 +2650,10 @@ test("Council overview box matches Sessions by role in both Preview and Workbenc
   // Responsive grouped-box CSS and task-inline override contracts.
   const councilCss = acpCouncilActivityViewFactory.toString();
   assert.match(councilCss, /\[data-council-overview\]\[open\]>summary\{border-bottom:1px solid/);
-  assert.match(councilCss, /@container council-overview \(max-width:20rem\)/);
-  assert.match(councilCss, /@container council-overview \(min-width:30rem\)/);
-  assert.match(councilCss, /@container council-overview \(min-width:46rem\)/);
+  assert.match(councilCss, /\[data-council-fact\]\{display:grid;grid-template-columns:minmax\(0,1fr\);gap:3px;/);
+  assert.match(councilCss, /@container council-overview \(min-width:30rem\)\{\[data-council-facts\]\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(councilCss, /@container council-overview \(min-width:46rem\)[\s\S]*?\[data-council-facts\]\[data-group-count=.*?\]\{grid-template-columns:repeat\(3,minmax\(0,1fr\)\)/);
+  assert.doesNotMatch(councilCss, /\[data-council-fact-card\]:last-child\{[^}]*grid-column/);
   assert.match(inlineSource, /\[data-council-activity-view\]:not\(:has\(>\[data-council-overview\],>\[data-council-details\]\)\)/);
   assert.match(inlineSource, /:is\(\[data-council-overview\],\[data-council-details\]\)\[open\]>summary\{border-bottom:var\(--acp-card-border\)\}/);
   assert.match(inlineSource, /\[data-council-overview\]>summary \[data-council-title\]\{font-size:12px;font-weight:600;line-height:1\.45\}/);

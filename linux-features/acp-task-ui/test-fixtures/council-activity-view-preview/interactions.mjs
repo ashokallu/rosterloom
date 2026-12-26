@@ -18,12 +18,14 @@ const args = process.argv.slice(2);
 const html = args[0];
 let modulesRoot = null;
 let browserPath = null;
+let factsLayoutOnly = false;
 for (let i = 1; i < args.length; i++) {
   if (args[i] === "--modules") modulesRoot = args[++i];
   else if (args[i] === "--browser") browserPath = args[++i];
+  else if (args[i] === "--facts-layout") factsLayoutOnly = true;
 }
 if (!html || !modulesRoot || !browserPath) {
-  throw new Error("Usage: node interactions.mjs <preview.html> --modules <node_modules> --browser <chrome>");
+  throw new Error("Usage: node interactions.mjs <preview.html> --modules <node_modules> --browser <chrome> [--facts-layout]");
 }
 
 const requireFrom = createRequire(path.join(modulesRoot, "noop.js"));
@@ -45,12 +47,63 @@ function assert(condition, label) {
   }
 }
 
+async function checkFactsLayout(page) {
+  await page.evaluate(() => window.setPreviewState("b11b-drawer-expanded"));
+  await page.evaluate(() => {
+    const activity = document.querySelector("#activity");
+    const workbench = document.createElement("div");
+    workbench.id = "workbench-activity";
+    activity.after(workbench);
+    // Use the same Activity mount and panel mode as the Workbench tab.
+    window.acpTaskInlineFactory().mount(workbench, activity.getAttribute("data-acp-task-id"),
+      undefined, undefined, "workbench");
+    workbench.querySelector("details[data-acp-activity-details]").open = true;
+  });
+
+  const widths = [{ width: 1100, columns: 3 }, { width: 660, columns: 2 }, { width: 420, columns: 1 }];
+  for (const { width, columns } of widths) {
+    await page.setViewportSize({ width, height: 1000 });
+    for (const [surface, selector] of [["Preview", "#activity"], ["Workbench", "#workbench-activity"]]) {
+      const facts = page.locator(`${selector} [data-council-overview-body] [data-council-facts]`);
+      await facts.waitFor({ state: "visible" });
+      const layout = await facts.evaluate((strip) => {
+        const cards = Array.from(strip.children, (card) => card.getBoundingClientRect());
+        const rows = Array.from(strip.querySelectorAll("[data-council-fact]"), (row) => {
+          const label = row.querySelector("[data-council-fact-label]").getBoundingClientRect();
+          const value = row.querySelector("[data-council-fact-values]").getBoundingClientRect();
+          return value.top >= label.bottom && Math.abs(value.left - label.left) < 1;
+        });
+        const dividers = Array.from(strip.querySelectorAll("[data-council-fact]+[data-council-fact]"), (row) => {
+          const style = getComputedStyle(row);
+          return [style.borderTopWidth, style.borderTopStyle, style.paddingTop].join(" ");
+        });
+        return { cards: cards.length, columns: new Set(cards.map(card => Math.round(card.left))).size,
+          sameWidth: cards.every(card => Math.abs(card.width - cards[0].width) < 1),
+          stacked: rows.length > 0 && rows.every(Boolean), dividers,
+          overflow: strip.scrollWidth > strip.clientWidth + 1 };
+      });
+      const label = `${surface} at ${width}px`;
+      assert(layout.cards === 3 && layout.columns === columns, `${label} puts three cards in ${columns} columns`);
+      assert(layout.sameWidth, `${label} uses equal card widths`);
+      assert(layout.stacked, `${label} stacks every label above its value`);
+      assert(layout.dividers.length >= 2 && layout.dividers.every(value => value === layout.dividers[0]) &&
+        !layout.dividers[0].startsWith("0px"), `${label} uses matching row dividers and spacing`);
+      assert(!layout.overflow, `${label} fits the overview without horizontal overflow`);
+      console.log(`FACTS_LAYOUT_OK ${label} columns=${columns}`);
+    }
+  }
+}
+
 (async () => {
-  const browser = await chromium.launch({ executablePath: browserPath });
+  const browser = await chromium.launch({ executablePath: browserPath, chromiumSandbox: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1100 } });
   await page.goto(pathToFileURL(path.resolve(html)).href);
   await page.waitForFunction(() => typeof window.setPreviewState === "function");
+  if (factsLayoutOnly) {
+    await checkFactsLayout(page);
+    return;
+  }
 
   const forbidden = new Set(["inspectWorkflowReadiness", "prepareGrant", "grantCommit", "startGrantedChild",
     "sendGrantedFollowUp", "revokeGrant", "rebindCheckout", "setAcpStartupEnabled"]);

@@ -8,7 +8,7 @@ import path from 'node:path';
 // tested versions. A runtime may report drift without blocking admission.
 export const TESTED_ACP_VERSIONS = Object.freeze({
   agy: Object.freeze({ cli: '1.6.4', server: '1.5.2' }),
-  'claude-code': Object.freeze({ adapter: '0.119.2', cli: '2.1.358' }),
+  'claude-code': Object.freeze({ adapter: '0.120.1', cli: '2.1.358' }),
   'codex-acp': Object.freeze({ adapter: '2.18.0', cli: '0.180.0' }),
   muse: Object.freeze({ adapter: '1.5.5', cli: '1.5.5' }),
   opencode: Object.freeze({ cli: '2.6.7' }),

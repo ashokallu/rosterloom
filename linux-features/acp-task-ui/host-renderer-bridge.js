@@ -1714,8 +1714,10 @@ if(payload.freshStored===true)request.freshStored=true;
 }
 return call("list",request).then(function(result){
 if(!result.ok)return{...bridgeError(result.error),...(typeof result.code==="string"?{code:result.code}:{})};
+if(!Array.isArray(result.json?.children)||result.json.children.some(function(child){return child?.parentTaskId!==conversationId;}))
+return bridgeError("the host returned no verified session list for this conversation");
 noteHostCapabilities(result.json);
-var children=(Array.isArray(result.json.children)?result.json.children:[]).map(sanitizeChildResumeTurns);
+var children=result.json.children.map(sanitizeChildResumeTurns);
 for(var i=0;i<children.length;i++){var id=firstText(children[i]&&children[i].childId);if(id!==null)parents[id]=conversationId;}
 return{children:children,costSummary:result.json.costSummary??null,dispatchCapabilities:result.json.dispatchCapabilities??null,storedOnly:result.json.storedOnly===true};
 });

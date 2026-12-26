@@ -55,7 +55,7 @@ keyboard input without a focus event. It follows the same single-dispatch path
 with an explicit monitoring warning. A no-fixed-focus session can still dispatch
 without that PointerRoot warning.
 
-The embedded backend incorporates Computer Use 0.7.76. Community pointer
+The embedded backend incorporates Computer Use 0.7.77. Community pointer
 actions use fresh window bounds, an exact target, and the input lease
 described above. Relative clicks and scrolls are measured from the target
 window's screenshot and checked against its current bounds. `get_app_state`
@@ -213,11 +213,13 @@ fields are left out and actions are listed by name. `verbose=true` returns full
 nodes and the full diagnostics dump. `interactive_only=true` keeps only nodes
 with an action, editable text or a value, plus headings, status and live
 regions, windows and dialogs, with the same `element_index` values as the full
-tree. A `title` or `window_id` target narrows an app with several windows under
-one AT-SPI root (Chromium) to that window's subtree, keeping its popups and
-dialogs. A compositor title that decorates the frame name, such as
-`PlanetScale - Chromium (Profile 1)` for the frame `PlanetScale - Chromium`,
-narrows to that frame.
+tree. A `title` or `window_id` target narrows the tree to one window matched
+across the candidate AT-SPI roots. Some toolkits expose associated popups and
+dialogs alongside the matched window. GTK 4 windows exposed with the
+`application` role are limited to the matched subtree. A missing, ambiguous,
+or unreadable match returns an empty scoped tree with a diagnostic. A
+compositor title that decorates the frame name, such as `PlanetScale - Chromium
+(Profile 1)` for the frame `PlanetScale - Chromium`, narrows to that frame.
 
 Scope `get_app_state` with `app_name_or_bundle_identifier` or a window target
 (`window_id`, `pid`, `app_id`, `wm_class`, `title`). Without one it returns the
@@ -226,7 +228,16 @@ whole desktop AT-SPI tree, reports `tree_scoped=false`, and appends a warning to
 case-insensitive and accepts a full reverse-DNS desktop ID or its final
 dot-separated segment. Exact matches take precedence, ambiguous aliases are
 rejected, and an unresolved explicit `app_id` returns an empty scoped tree
-rather than falling back to the desktop. `accessibility_tree_truncated=true`
+rather than falling back to the desktop. An app name selects the application
+that has it as a word of its AT-SPI name, then one that has it inside another
+word. Only when no application has it do window titles count: the tree then holds
+just the windows with that title, and `message` names the application found. A
+window whose process owns no AT-SPI application, such as a Flatpak app behind
+xdg-dbus-proxy, or that has no pid can be found by a conventional window role
+with exactly its title. GTK's `application` role is insufficient for this
+cross-process lookup. An explicit untitled window ID has no usable title to
+bind to an accessibility subtree and returns an empty scoped tree.
+`accessibility_tree_truncated=true`
 means the node, depth, read, or time budget stopped traversal with unread
 elements left; recover by scoping to a narrower target and raising `max_nodes`
 or `max_depth` (hard caps 10000 and 64), not by lowering `max_nodes`. A large
@@ -476,3 +487,18 @@ COSMIC window crops use its window geometry and logical output origins.
 Mixed-monitor mapping has fixture coverage; physical mixed-monitor validation
 remains pending. GNOME Introspect verifies existing app focus without opening
 the overview; the Community input guards still apply.
+
+## Manual tree scoping regression
+
+The tree scoping regression checks that `get_app_state` returns only the app or
+window it was asked for. It runs GTK 4 apps in its own Xvfb display and private
+D-Bus session, and requires Python 3 with GTK 4 PyGObject, Xvfb, openbox, wmctrl,
+at-spi2-core and dbus-run-session.
+
+```bash
+cargo build --locked -p codex-computer-use-linux
+/usr/bin/python3 computer-use-linux/scripts/tree_scope_test.py \
+  target/debug/codex-computer-use-linux
+```
+
+This is a manual check; the script is not run by the default CI jobs.

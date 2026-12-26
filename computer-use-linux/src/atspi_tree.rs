@@ -422,7 +422,7 @@ pub async fn list_accessible_apps(limit: usize) -> Result<Vec<AccessibleAppSumma
 #[derive(Debug, Clone)]
 pub(crate) struct AccessibilitySnapshot {
     pub nodes: Vec<AccessibilityNode>,
-    /// True when registry roots were filtered to an app name and/or pid.
+    /// True when the read was constrained to an app, pid, or window target.
     pub scoped: bool,
     /// The pid every root belongs to, when roots were matched by pid. None
     /// when they were matched by app name alone or not filtered at all: those
@@ -431,9 +431,28 @@ pub(crate) struct AccessibilitySnapshot {
     pub app_filter_matched: bool,
     /// True when limits, deadlines, or failed reads left elements unread.
     pub truncated: bool,
-    /// Name of the AT-SPI window the tree was narrowed to, when an app root
-    /// exposed several windows and exactly one matched the window title.
+    /// Name of the AT-SPI window uniquely matched across the selected roots.
     pub window_scope: Option<String>,
+    pub window_scope_error: Option<&'static str>,
+    /// True when no application had the requested name and the roots were
+    /// found through a window title that contains it. The tree then holds
+    /// only those windows of an application the caller did not name.
+    pub matched_by_window_title: bool,
+}
+
+impl AccessibilitySnapshot {
+    fn withheld_window(note: &'static str, truncated: bool) -> Self {
+        Self {
+            nodes: Vec::new(),
+            scoped: true,
+            root_pid: None,
+            app_filter_matched: false,
+            truncated,
+            window_scope: None,
+            window_scope_error: Some(note),
+            matched_by_window_title: false,
+        }
+    }
 }
 
 pub async fn snapshot_tree(
@@ -445,7 +464,7 @@ pub async fn snapshot_tree(
     Ok(snapshot_accessibility_tree(
         app_name_or_bundle_identifier,
         target_pid,
-        None,
+        WindowTreeTarget::App,
         None,
         TreeLimits {
             max_nodes,
@@ -456,6 +475,16 @@ pub async fn snapshot_tree(
     )
     .await?
     .nodes)
+}
+
+/// What a window the compositor listed gives to find its app by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AppLookup {
+    /// The window title, compared with the names of windows.
+    Title(String),
+    /// The class or app id of a window without a title, compared with the
+    /// names of applications.
+    App(String),
 }
 
 /// How much of the tree a snapshot reads.
@@ -471,25 +500,56 @@ pub(crate) struct TreeLimits {
     pub wake_page: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum WindowTreeTarget<'a> {
+    App,
+    Title(&'a str),
+    Untitled,
+}
+
+impl<'a> WindowTreeTarget<'a> {
+    pub(crate) fn from_request(window_id_requested: bool, title: Option<&'a str>) -> Self {
+        match title {
+            Some(title) => Self::Title(title),
+            None if window_id_requested => Self::Untitled,
+            None => Self::App,
+        }
+    }
+
+    pub(crate) fn diagnostic(self) -> Option<&'static str> {
+        matches!(self, Self::Untitled).then_some(WindowScopeError::Untitled.note())
+    }
+}
+
 /// Read the accessibility tree of the matching app roots. With
-/// `window_title`, an app root that exposes several windows (Chromium puts
-/// every browser window under one application) is read only through the
-/// window whose name matches it; its other children stay.
-/// `pid_fallback_name` finds the roots by name when `target_pid` owns none;
-/// pass it only for a pid read from a window the compositor listed.
+/// `window_title`, an app root is read through the window whose name matches
+/// it, with associated popups and dialogs where the toolkit exposes them beside it.
+/// `window_lookup` is taken from a window the compositor listed: it
+/// finds the window's app when `target_pid` owns no root, or when the window
+/// has no pid and there is no app name to go by.
 pub(crate) async fn snapshot_accessibility_tree(
     app_name_or_bundle_identifier: Option<&str>,
     target_pid: Option<u32>,
-    window_title: Option<&str>,
-    pid_fallback_name: Option<&str>,
+    window: WindowTreeTarget<'_>,
+    window_lookup: Option<&AppLookup>,
     limits: TreeLimits,
 ) -> Result<AccessibilitySnapshot> {
+    let window_title = match window {
+        WindowTreeTarget::App => None,
+        WindowTreeTarget::Title(title) => Some(title),
+        WindowTreeTarget::Untitled => {
+            return Ok(AccessibilitySnapshot::withheld_window(
+                WindowScopeError::Untitled.note(),
+                false,
+            ));
+        }
+    };
     snapshot_with_pid_policy(
         app_name_or_bundle_identifier,
         target_pid,
         false,
         window_title,
-        pid_fallback_name,
+        window_lookup,
         limits,
     )
     .await
@@ -627,6 +687,9 @@ pub async fn snapshot_tree_for_exact_text_window(
     let snapshot = snapshot_with_pid_policy(
         None, Some(target_pid), true, Some(window_title), None, TreeLimits { max_nodes, max_depth, visible_only: false, wake_page: false },
     ).await?;
+    if let Some(note) = snapshot.window_scope_error {
+        bail!("{note}");
+    }
     if snapshot.truncated || snapshot.root_pid != Some(target_pid) {
         bail!("the target window accessibility tree is incomplete");
     }
@@ -638,7 +701,7 @@ async fn snapshot_with_pid_policy(
     target_pid: Option<u32>,
     require_target_pid: bool,
     window_title: Option<&str>,
-    pid_fallback_name: Option<&str>,
+    window_lookup: Option<&AppLookup>,
     limits: TreeLimits,
 ) -> Result<AccessibilitySnapshot> {
     let (max_nodes, max_depth) = snapshot_limits(Some(limits.max_nodes), Some(limits.max_depth));
@@ -660,7 +723,7 @@ async fn snapshot_with_pid_policy(
             window_title
                 .map(str::trim)
                 .filter(|title| !title.is_empty()),
-            pid_fallback_name,
+            window_lookup,
             limits,
             stop_reading,
         ),
@@ -674,7 +737,7 @@ async fn snapshot_tree_inner(
     target_pid: Option<u32>,
     require_target_pid: bool,
     window_title: Option<&str>,
-    pid_fallback_name: Option<&str>,
+    window_lookup: Option<&AppLookup>,
     limits: TreeLimits,
     stop_reading: Instant,
 ) -> Result<AccessibilitySnapshot> {
@@ -700,29 +763,48 @@ async fn snapshot_tree_inner(
         roots,
         app_name_or_bundle_identifier,
         target_pid,
-        pid_fallback_name,
+        window_lookup,
         &mut remaining_filter_reads,
     )
     .await;
     if require_target_pid && selected_roots.pid != target_pid {
         bail!("the exact target process has no matching accessibility root");
     }
-    let scoped = selected_roots.scoped;
+    let scoped = selected_roots.scoped || window_title.is_some();
     let root_pid = selected_roots.pid;
     let app_filter_matched = selected_roots.app_filter_matched;
+    let window_needle = selected_roots.window_needle;
+    let mut truncated = registry_incomplete || selected_roots.incomplete;
+    let (roots, mut scoped_children, window_scope) = if let Some(title) = window_title {
+        let matched = if truncated {
+            Err(WindowScopeError::Incomplete)
+        } else {
+            timeout_at(
+                stop_reading,
+                select_window_root(&conn, selected_roots.roots, title, &mut remaining_filter_reads),
+            )
+            .await
+            .unwrap_or(Err(WindowScopeError::Incomplete))
+        };
+        match matched {
+            Ok(window) => (vec![window.root], Some(window.children), Some(window.name)),
+            Err(error) => return Ok(AccessibilitySnapshot::withheld_window(
+                error.note(), error == WindowScopeError::Incomplete,
+            )),
+        }
+    } else {
+        (selected_roots.roots, None, None)
+    };
     if scoped && wake_page {
-        for root in &selected_roots.roots {
+        for root in &roots {
             wake_chromium(&conn, root).await;
         }
     }
     let mut nodes = Vec::new();
-    let mut truncated = registry_incomplete || selected_roots.incomplete;
-    let mut window_scope = None;
     let mut traversal = BoundedTraversal::new(max_nodes);
 
     traversal.enqueue(
-        selected_roots
-            .roots
+        roots
             .into_iter()
             .map(|object_ref| (object_ref, 0_u32, None)),
     );
@@ -744,8 +826,7 @@ async fn snapshot_tree_inner(
             };
             let node = read_node(&proxy, &object_ref, index, parent_index, depth).await;
             let cut;
-            let mut scope = None;
-            if visible_only && depth < max_depth && remaining > 0 && node.child_count > 0 {
+            if visible_only && scoped_children.is_none() && depth < max_depth && remaining > 0 && node.child_count > 0 {
                 if let Some(found) = visible_in_page(&proxy, &object_ref).await {
                     // A control that hangs must not take the time of what comes
                     // after the page, such as the browser's toolbar.
@@ -753,24 +834,29 @@ async fn snapshot_tree_inner(
                     let half = now + stop_reading.saturating_duration_since(now) / 2;
                     let (controls, cut) =
                         read_in_page(conn.connection(), &node, found, remaining, half).await;
-                    return Some((node, Vec::new(), cut, scope, controls));
+                    return Some((node, Vec::new(), cut, controls));
                 }
             }
-            let child_refs = if depth < max_depth && remaining > 0 {
+            let child_refs = if depth >= max_depth || remaining == 0 {
+                // Depth or node cap reached: any child this node reports is unread.
+                cut = node.child_count > 0;
+                Vec::new()
+            } else if let Some(children) = scoped_children.take() {
+                // This list already belongs to the one selected root.
+                cut = false;
+                children
+            } else {
                 match children_up_to(&proxy, remaining, &mut remaining_traversal_reads).await {
                     Ok(batch) => {
                         // A read-budget cut inside the fetch reports `incomplete`; an
                         // already-exhausted budget returns the I/O-free empty batch, so
                         // fall back to the child_count read_node already fetched.
                         cut = batch.incomplete || (batch.attempted == 0 && node.child_count > 0);
-                        match window_title.filter(|_| depth == 0) {
-                            Some(title) => {
-                                let (children, matched) =
-                                    scope_to_window(&conn, batch.items, title).await;
-                                scope = matched;
-                                children
+                        match (depth, window_needle.as_deref()) {
+                            (0, Some(needle)) => {
+                                windows_titled(&conn, batch.items, needle).await
                             }
-                            None => batch.items,
+                            _ => batch.items,
                         }
                     }
                     Err(_) => {
@@ -778,16 +864,11 @@ async fn snapshot_tree_inner(
                         Vec::new()
                     },
                 }
-            } else {
-                // Depth or node cap reached: any child this node reports is unread.
-                cut = node.child_count > 0;
-                Vec::new()
             };
             Some((
                 node,
                 child_refs,
                 cut,
-                scope,
                 Vec::<AccessibilityNode>::new(),
             ))
         })
@@ -796,14 +877,11 @@ async fn snapshot_tree_inner(
             truncated = true;
             break;
         };
-        let Some((node, child_refs, cut, scope, controls)) = read else {
+        let Some((node, child_refs, cut, controls)) = read else {
             truncated = true;
             continue;
         };
         truncated |= cut;
-        if scope.is_some() {
-            window_scope = scope;
-        }
         nodes.push(node);
         traversal.spend(controls.len());
         nodes.extend(controls);
@@ -823,6 +901,8 @@ async fn snapshot_tree_inner(
         app_filter_matched,
         truncated,
         window_scope,
+        window_scope_error: None,
+        matched_by_window_title: window_needle.is_some(),
     })
 }
 
@@ -1154,78 +1234,189 @@ async fn page_is_read(conn: &AccessibilityConnection, window: &ObjectRefOwned) -
     }
 }
 
-/// Children of an app root, narrowed to the window named `title` when the root
-/// holds several windows. Returns the children to read and the matched window
-/// name. Only the other named frames are dropped: popups, menus, dialogs and
-/// unnamed windows are kept, since Chromium puts a window's popups and dialogs
-/// beside it under the app root.
-async fn scope_to_window(
+/// The `(role, name)` of one direct app-root child.
+async fn child_label(
     conn: &AccessibilityConnection,
-    children: Vec<ObjectRefOwned>,
-    title: &str,
-) -> (Vec<ObjectRefOwned>, Option<String>) {
-    // An app root has a handful of windows; read them in order.
-    let mut labels = Vec::with_capacity(children.len());
-    for child in &children {
-        labels.push(match open_accessible(conn, child).await {
-            Ok(proxy) => (
-                role_name(&proxy).await,
-                optional_string(proxy.name().await.ok()),
-            ),
-            Err(_) => (String::new(), None),
-        });
+    child: &ObjectRefOwned,
+) -> Option<(String, Option<String>)> {
+    let proxy = open_accessible(conn, child).await.ok()?;
+    let role = role_name(&proxy).await;
+    if role == UNKNOWN_ROLE || role.is_empty() {
+        return None;
     }
-    let Some(chosen) = matching_window(&labels, title) else {
-        return (children, None);
-    };
-    let name = labels[chosen].1.clone();
-    let keep = kept_beside_window(&labels, chosen);
-    let kept = children
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(child, keep)| keep.then_some(child))
-        .collect();
-    (kept, name)
+    let name = proxy.name().await.ok()?;
+    Some((role, optional_string(Some(name))))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowScopeError {
+    Untitled,
+    Missing,
+    Ambiguous,
+    Incomplete,
+}
+
+impl WindowScopeError {
+    fn note(&self) -> &'static str {
+        match self {
+            Self::Untitled => "The requested window has no usable title to match its accessibility subtree.",
+            Self::Missing => "No accessibility window matched the requested title. The app's other content was withheld.",
+            Self::Ambiguous => "More than one accessibility window matched the requested title. The app's content was withheld.",
+            Self::Incomplete => "The accessibility window list was incomplete. A unique title match could not be verified.",
+        }
+    }
+}
+
+struct ScopedWindow {
+    root: ObjectRefOwned,
+    children: Vec<ObjectRefOwned>,
+    name: String,
+}
+
+const MUTTER_DECORATION_APP: &str = "mutter-x11-frames";
+
+/// Prove one window match across the selected roots before reading any subtree.
+async fn select_window_root(
+    conn: &AccessibilityConnection,
+    roots: Vec<ObjectRefOwned>,
+    title: &str,
+    remaining_child_reads: &mut usize,
+) -> std::result::Result<ScopedWindow, WindowScopeError> {
+    let mut matched = None;
+    for root in roots {
+        let proxy = open_accessible(conn, &root).await.map_err(|_| WindowScopeError::Incomplete)?;
+        let app_name = proxy.name().await.map_err(|_| WindowScopeError::Incomplete)?;
+        if app_name == MUTTER_DECORATION_APP {
+            continue;
+        }
+        if *remaining_child_reads == 0 {
+            return Err(WindowScopeError::Incomplete);
+        }
+        let batch = children_up_to(&proxy, MAX_DISCOVERY_ROOTS, remaining_child_reads)
+            .await.map_err(|_| WindowScopeError::Incomplete)?;
+        if batch.incomplete {
+            return Err(WindowScopeError::Incomplete);
+        }
+        let mut labels = Vec::with_capacity(batch.items.len());
+        for child in &batch.items {
+            labels.push(child_label(conn, child).await.ok_or(WindowScopeError::Incomplete)?);
+        }
+        let chosen = match window_match(&labels, title) {
+            Ok(chosen) => chosen,
+            Err(WindowScopeError::Missing) => continue,
+            Err(error) => return Err(error),
+        };
+        if matched.is_some() {
+            return Err(WindowScopeError::Ambiguous);
+        }
+        let name = labels[chosen].1.clone().ok_or(WindowScopeError::Missing)?;
+        let children = batch.items.into_iter().zip(kept_beside_window(&labels, chosen))
+            .filter_map(|(child, keep)| keep.then_some(child)).collect();
+        matched = Some(ScopedWindow { root, children, name });
+    }
+    matched.ok_or(WindowScopeError::Missing)
 }
 
 /// Which app root children (`(role, name)`) stay when `chosen` is the targeted
-/// window: it, and every child that is not another named frame.
+/// window: it, and every child that is not another named top-level window.
+/// GTK 3, Qt and Chromium give a top-level window the role `frame`, and
+/// Chromium gives its popups the role `window`, so beside a `frame` a named
+/// `window` stays. GTK 4 gives a top-level window the role `window`, so
+/// beside a `window`, or a dialog of an app that has no `frame`, the other
+/// named ones are the app's other windows.
 fn kept_beside_window(children: &[(String, Option<String>)], chosen: usize) -> Vec<bool> {
+    // GTK can export a top-level window as `application`. Only the matched
+    // subtree is attributable to that window.
+    let application_window = children[chosen].0 == "application";
+    let window_is_top_level =
+        children[chosen].0 == "window" || children.iter().all(|(role, _)| role != "frame");
     children
         .iter()
         .enumerate()
         .map(|(index, (role, name))| {
-            index == chosen
-                || role != "frame"
+            if index == chosen {
+                return true;
+            }
+            if application_window || role == "application" {
+                return false;
+            }
+            !(role == "frame" || (window_is_top_level && role == "window"))
                 || name.as_deref().is_none_or(|name| name.trim().is_empty())
         })
         .collect()
+}
+
+/// Read only matching windows when an app root was found through a title.
+async fn windows_titled(
+    conn: &AccessibilityConnection,
+    children: Vec<ObjectRefOwned>,
+    needle: &str,
+) -> Vec<ObjectRefOwned> {
+    let mut labels = Vec::with_capacity(children.len());
+    for child in &children {
+        labels.push(child_label(conn, child).await.unwrap_or_default());
+    }
+    children
+        .into_iter()
+        .zip(kept_for_window_needle(&labels, needle))
+        .filter_map(|(child, keep)| keep.then_some(child))
+        .collect()
+}
+
+/// A title match grants access only to the matching direct window subtrees.
+fn kept_for_window_needle(children: &[(String, Option<String>)], needle: &str) -> Vec<bool> {
+    children
+        .iter()
+        .map(|(role, name)| {
+            is_app_child_window_role(role)
+                && name.as_deref().is_some_and(|name| name.to_ascii_lowercase().contains(needle))
+        })
+        .collect()
+}
+
+/// Whether `name` holds `needle` (lower case) as whole words: "Google Chrome"
+/// has "chrome", "ghostwriter" does not have "writer".
+pub(crate) fn has_whole_name(name: &str, needle: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !needle.is_empty()
+        && name.match_indices(needle).any(|(start, found)| {
+            !name[..start].ends_with(char::is_alphanumeric)
+                && !name[start + found.len()..].starts_with(char::is_alphanumeric)
+        })
 }
 
 pub(crate) fn is_window_role(role: &str) -> bool {
     matches!(role, "frame" | "window" | "dialog" | "file chooser")
 }
 
+// Only direct children of a registered app root can use the GTK window alias.
+fn is_app_child_window_role(role: &str) -> bool {
+    is_window_role(role) || role == "application"
+}
+
 /// Index of the one window among an app root's children (`(role, name)`)
-/// that `title` names, when the root has at least two windows. An exact name
-/// wins, then a case-insensitive one, then the one name that contains
-/// `title`, ignoring case. A tie at the first rule that matches returns
-/// `None`, which keeps every window. With no match at all, the longest name
+/// that `title` names. An exact name wins, then a case-insensitive one, then
+/// the one name that contains `title`, ignoring case. A tie at the first rule
+/// that matches returns `None`. With no match at all, the longest name
 /// that `title` starts with, followed by a decoration (` (...)` or
 /// ` - ...`), wins: a compositor title such as Chromium's
 /// "PlanetScale - Chromium (Profile 1)" decorates the AT-SPI frame name
 /// "PlanetScale - Chromium".
 fn matching_window(children: &[(String, Option<String>)], title: &str) -> Option<usize> {
+    window_match(children, title).ok()
+}
+
+fn window_match(children: &[(String, Option<String>)], title: &str) -> std::result::Result<usize, WindowScopeError> {
     let windows: Vec<(usize, &str)> = children
         .iter()
         .enumerate()
-        .filter(|(_, (role, _))| is_window_role(role))
+        .filter(|(_, (role, _))| is_app_child_window_role(role))
         .map(|(index, (_, name))| (index, name.as_deref().unwrap_or_default().trim()))
         .collect();
-    if windows.is_empty() {
-        return None;
-    }
     let title = title.trim();
+    if title.is_empty() {
+        return Err(WindowScopeError::Missing);
+    }
     let lowered = title.to_lowercase();
     let rules: [&dyn Fn(&str) -> bool; 3] = [
         &|name| name == title,
@@ -1235,7 +1426,7 @@ fn matching_window(children: &[(String, Option<String>)], title: &str) -> Option
     for rule in rules {
         let mut matches = windows.iter().filter(|(_, name)| rule(name));
         if let Some((index, _)) = matches.next() {
-            return matches.next().is_none().then_some(*index);
+            return matches.next().is_none().then_some(*index).ok_or(WindowScopeError::Ambiguous);
         }
     }
     let decorated = |name: &str| {
@@ -1249,10 +1440,10 @@ fn matching_window(children: &[(String, Option<String>)], title: &str) -> Option
     let longest = decorated_matches
         .clone()
         .map(|(_, name)| name.len())
-        .max()?;
+        .max().ok_or(WindowScopeError::Missing)?;
     let mut longest_matches = decorated_matches.filter(|(_, name)| name.len() == longest);
-    let (index, _) = longest_matches.next()?;
-    longest_matches.next().is_none().then_some(*index)
+    let (index, _) = longest_matches.next().ok_or(WindowScopeError::Missing)?;
+    longest_matches.next().is_none().then_some(*index).ok_or(WindowScopeError::Ambiguous)
 }
 
 /// Compact description of the AT-SPI element that currently holds keyboard
@@ -2786,6 +2977,9 @@ struct SelectedRoots {
     app_filter_matched: bool,
     /// Some roots could not be assigned to a process and might match the target.
     incomplete: bool,
+    /// The requested name, when no application had it and the roots were
+    /// found through a window title that contains it.
+    window_needle: Option<String>,
 }
 
 /// Normalized app-name filter, or `None` when the caller passed nothing usable.
@@ -2802,7 +2996,7 @@ async fn select_roots(
     roots: Vec<ObjectRefOwned>,
     app_name_or_bundle_identifier: Option<&str>,
     target_pid: Option<u32>,
-    pid_fallback_name: Option<&str>,
+    window_lookup: Option<&AppLookup>,
     remaining_child_reads: &mut usize,
 ) -> SelectedRoots {
     let needle = app_name_needle(app_name_or_bundle_identifier);
@@ -2840,6 +3034,7 @@ async fn select_roots(
                 pid: Some(target_pid),
                 app_filter_matched: true,
                 incomplete,
+                window_needle: None,
             };
         }
         if !pid_matches.is_empty() {
@@ -2849,20 +3044,17 @@ async fn select_roots(
                 pid: Some(target_pid),
                 app_filter_matched: needle.is_none(),
                 incomplete,
+                window_needle: None,
             };
         }
 
         if needle.is_none() {
             // A listed window's pid can own no root: a Flatpak app registers
-            // through xdg-dbus-proxy. Its name then finds the root, and the
+            // through xdg-dbus-proxy. Its title then finds the root, and the
             // tree records no pid, so element calls check each node's owner.
-            if let Some(fallback) = app_name_needle(pid_fallback_name) {
-                let mut selected = Vec::new();
-                for object_ref in non_pid_matches {
-                    if root_matches(conn, &object_ref, &fallback, remaining_child_reads).await {
-                        selected.push(object_ref);
-                    }
-                }
+            if let Some(lookup) = window_lookup {
+                let selected =
+                    looked_up_roots(conn, non_pid_matches, lookup, remaining_child_reads).await;
                 if !selected.is_empty() {
                     return SelectedRoots {
                         roots: selected,
@@ -2870,6 +3062,7 @@ async fn select_roots(
                         pid: None,
                         app_filter_matched: true,
                         incomplete,
+                        window_needle: None,
                     };
                 }
             }
@@ -2880,6 +3073,7 @@ async fn select_roots(
                 pid: None,
                 app_filter_matched: false,
                 incomplete,
+                window_needle: None,
             };
         }
 
@@ -2887,24 +3081,66 @@ async fn select_roots(
     }
 
     let Some(needle) = needle.as_deref() else {
+        if let Some(lookup) = window_lookup {
+            let selected = looked_up_roots(conn, remaining, lookup, remaining_child_reads).await;
+            return SelectedRoots {
+                app_filter_matched: !selected.is_empty(),
+                roots: selected,
+                scoped: true,
+                pid: None,
+                incomplete,
+                window_needle: None,
+            };
+        }
         return SelectedRoots {
             roots: remaining,
             scoped: false,
             pid: None,
             app_filter_matched: true,
             incomplete,
+            window_needle: None,
         };
     };
 
-    let mut selected = Vec::new();
+    // An application that has the name wins, before one that has it inside
+    // another word. Window titles are read only when no application has it,
+    // since a title can hold any text: a terminal that shows the name is not
+    // the app.
+    let mut named = Vec::new();
+    let mut partly_named = Vec::new();
+    let mut unnamed = Vec::new();
     for object_ref in remaining {
-        if root_matches(conn, &object_ref, needle, remaining_child_reads).await {
+        match root_name_match(conn, &object_ref, needle).await {
+            NameMatch::Whole => named.push(object_ref),
+            NameMatch::Partial => partly_named.push(object_ref),
+            NameMatch::None => unnamed.push(object_ref),
+        }
+    }
+    if named.is_empty() {
+        named = partly_named;
+    }
+    if !named.is_empty() {
+        return SelectedRoots {
+            roots: named,
+            scoped: true,
+            pid: None,
+            app_filter_matched: true,
+            incomplete,
+            window_needle: None,
+        };
+    }
+
+    let has_needle = |name: &str| name.to_ascii_lowercase().contains(needle);
+    let mut selected = Vec::new();
+    for object_ref in unnamed {
+        if has_window(conn, &object_ref, has_needle, true, remaining_child_reads).await {
             selected.push(object_ref);
         }
     }
 
     SelectedRoots {
         app_filter_matched: !selected.is_empty(),
+        window_needle: (!selected.is_empty()).then(|| needle.to_string()),
         roots: selected,
         scoped: true,
         pid: None,
@@ -2912,48 +3148,130 @@ async fn select_roots(
     }
 }
 
+/// Whether an app root, or one of its first windows, carries `needle`. For
+/// roots that are already the target's own, such as those of its pid.
 async fn root_matches(
     conn: &AccessibilityConnection,
     object_ref: &ObjectRefOwned,
     needle: &str,
     remaining_child_reads: &mut usize,
 ) -> bool {
-    let Ok(proxy) = open_accessible(conn, object_ref).await else {
-        return object_ref_id(object_ref)
-            .to_ascii_lowercase()
-            .contains(needle);
-    };
+    root_name_match(conn, object_ref, needle).await != NameMatch::None
+        || has_window(
+            conn,
+            object_ref,
+            |name| name.to_ascii_lowercase().contains(needle),
+            true,
+            remaining_child_reads,
+        )
+        .await
+}
 
-    if proxy_matches(&proxy, object_ref, needle).await {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameMatch {
+    /// The name has the needle as whole words, or the needle is the app's
+    /// AT-SPI reference.
+    Whole,
+    /// The name has the needle inside another word.
+    Partial,
+    None,
+}
+
+/// How an app root matches `needle` (lower case): by its name, or by a
+/// reference (`:1.41/org/a11y/atspi/accessible/root`) on its bus name.
+async fn root_name_match(
+    conn: &AccessibilityConnection,
+    object_ref: &ObjectRefOwned,
+    needle: &str,
+) -> NameMatch {
+    if needle.starts_with(':') {
+        let bus_name = |id: &str| id.split('/').next().unwrap_or_default().to_string();
+        return if bus_name(&object_ref_id(object_ref)) == bus_name(needle) {
+            NameMatch::Whole
+        } else {
+            NameMatch::None
+        };
     }
+    let Ok(proxy) = open_accessible(conn, object_ref).await else {
+        return NameMatch::None;
+    };
+    let name = proxy.name().await.unwrap_or_default();
+    if has_whole_name(&name, needle) {
+        NameMatch::Whole
+    } else if name.to_ascii_lowercase().contains(needle) {
+        NameMatch::Partial
+    } else {
+        NameMatch::None
+    }
+}
 
+/// The app roots of a window the compositor listed: those with a window of
+/// exactly its title, or, for a window without one, those that have its class
+/// as a word of their name. Nothing else ties the window to an app here, so a
+/// name that is only a part of the title, or an app named like the title, can
+/// belong to any other window.
+async fn looked_up_roots(
+    conn: &AccessibilityConnection,
+    roots: Vec<ObjectRefOwned>,
+    lookup: &AppLookup,
+    remaining_child_reads: &mut usize,
+) -> Vec<ObjectRefOwned> {
+    let mut selected = Vec::new();
+    for object_ref in roots {
+        let found = match lookup {
+            AppLookup::Title(title) => {
+                let title = title.trim().to_lowercase();
+                let is_title = |name: &str| name.trim().to_lowercase() == title;
+                // A title alone must not bind an explicit window to another
+                // process through the GTK role alias.
+                has_window(conn, &object_ref, is_title, false, remaining_child_reads).await
+            }
+            AppLookup::App(app) => {
+                let app = app.trim().to_ascii_lowercase();
+                root_name_match(conn, &object_ref, &app).await == NameMatch::Whole
+            }
+        };
+        if found {
+            selected.push(object_ref);
+        }
+    }
+    selected
+}
+
+/// Whether one of an app root's first children is a window whose name
+/// satisfies `matches`.
+async fn has_window(
+    conn: &AccessibilityConnection,
+    object_ref: &ObjectRefOwned,
+    matches: impl Fn(&str) -> bool,
+    allow_application_window: bool,
+    remaining_child_reads: &mut usize,
+) -> bool {
+    let Ok(proxy) = open_accessible(conn, object_ref).await else {
+        return false;
+    };
+    // Mutter mirrors other processes' window titles in its decoration tree.
+    // Reject the root before matching any child role.
+    if !proxy.name().await.is_ok_and(|name| name != MUTTER_DECORATION_APP) {
+        return false;
+    }
     for child_ref in children_up_to(&proxy, ROOT_MATCH_CHILD_LIMIT, remaining_child_reads)
         .await
         .map(|batch| batch.items)
         .unwrap_or_default()
     {
-        let Ok(child_proxy) = open_accessible(conn, &child_ref).await else {
+        let Ok(child) = open_accessible(conn, &child_ref).await else {
             continue;
         };
-        if proxy_matches(&child_proxy, &child_ref, needle).await {
+        if !matches(&child.name().await.unwrap_or_default()) {
+            continue;
+        }
+        let role = role_name(&child).await;
+        if is_window_role(&role) || (allow_application_window && role == "application") {
             return true;
         }
     }
-
     false
-}
-
-async fn proxy_matches(
-    proxy: &AccessibleProxy<'_>,
-    object_ref: &ObjectRefOwned,
-    needle: &str,
-) -> bool {
-    let name = proxy.name().await.unwrap_or_default();
-    let role = role_name(proxy).await;
-    format!("{} {} {}", object_ref_id(object_ref), name, role)
-        .to_ascii_lowercase()
-        .contains(needle)
 }
 
 async fn read_app_summary(
@@ -3794,6 +4112,7 @@ mod tests {
     }
 
     struct FakeAccessible {
+        role: atspi::Role,
         name: String,
         children: Vec<(String, OwnedObjectPath)>,
         has_action: bool,
@@ -3801,6 +4120,14 @@ mod tests {
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl FakeAccessible {
+        fn get_role(&self) -> u32 {
+            self.role as u32
+        }
+
+        fn get_role_name(&self) -> &str {
+            self.role.name()
+        }
+
         #[zbus(property)]
         fn child_count(&self) -> i32 {
             self.children.len() as i32
@@ -4561,6 +4888,7 @@ mod tests {
                     .serve_at(
                         root_path,
                         FakeAccessible {
+                            role: atspi::Role::Application,
                             name: "qt-app".into(),
                             children,
                             has_action: false,
@@ -4617,29 +4945,27 @@ mod tests {
         assert!(selected.scoped);
         assert!(!selected.app_filter_matched);
 
-        // A listed window whose pid owns no root (a Flatpak app behind
-        // xdg-dbus-proxy) finds the root by name. No pid is recorded.
+        // An app named like a listed window's title is not that window's app.
         let selected = select_roots(
             &conn,
             roots.clone(),
             None,
             Some(u32::MAX),
-            Some("qt-app"),
+            Some(&AppLookup::Title("qt-app".into())),
             &mut budget,
         )
         .await;
-        assert_eq!(selected.roots, roots);
+        assert!(selected.roots.is_empty());
         assert_eq!(selected.pid, None);
         assert!(selected.scoped);
-        assert!(selected.app_filter_matched);
 
-        // The name is a fallback only: the pid's own roots win.
+        // The title is a fallback only: the pid's own roots win.
         let selected = select_roots(
             &conn,
             roots.clone(),
             None,
             Some(pid),
-            Some("no such window"),
+            Some(&AppLookup::Title("no such window".into())),
             &mut budget,
         )
         .await;
@@ -4651,7 +4977,7 @@ mod tests {
             roots,
             None,
             Some(u32::MAX),
-            Some("no such window"),
+            Some(&AppLookup::Title("no such window".into())),
             &mut budget,
         )
         .await;
@@ -4673,6 +4999,7 @@ mod tests {
             .serve_at(
                 child_path,
                 FakeAccessible {
+                    role: atspi::Role::Application,
                     name: "WebKit page".into(),
                     children: Vec::new(),
                     has_action: true,
@@ -4690,6 +5017,7 @@ mod tests {
             .serve_at(
                 "/org/a11y/atspi/accessible/root",
                 FakeAccessible {
+                    role: atspi::Role::Application,
                     name: "GTK socket".into(),
                     has_action: false,
                     children: vec![
@@ -4959,6 +5287,8 @@ mod tests {
             app_filter_matched: true,
             truncated: false,
             window_scope: None,
+            window_scope_error: None,
+            matched_by_window_title: false,
         };
         assert!(require_complete_snapshot(&complete).is_ok());
         let truncated = AccessibilitySnapshot {
@@ -5016,6 +5346,400 @@ mod tests {
             kept_beside_window(&chromium, chosen),
             [false, true, true, true, true]
         );
+    }
+
+    #[test]
+    fn narrowing_a_gtk4_window_drops_the_apps_other_windows() {
+        // GTK 4 gives every top-level window the role `window`.
+        let gtk4 = app_children(&[
+            ("window", "Fixture Window A"),
+            ("window", "Fixture Window B"),
+            ("window", ""),
+            ("dialog", "Open File"),
+        ]);
+        let chosen = matching_window(&gtk4, "Fixture Window A").unwrap();
+        assert_eq!(kept_beside_window(&gtk4, chosen), [true, false, true, true]);
+        // Beside a `frame`, a named `window` is a popup of the app and stays.
+        let chromium = app_children(&[
+            ("frame", "GitHub - Chromium"),
+            ("frame", "PlanetScale - Chromium"),
+            ("window", "Bookmarks"),
+        ]);
+        let chosen = matching_window(&chromium, "GitHub").unwrap();
+        assert_eq!(kept_beside_window(&chromium, chosen), [true, false, true]);
+    }
+
+    #[test]
+    fn a_root_found_through_a_window_title_keeps_only_those_windows() {
+        let terminal = app_children(&[
+            ("frame", "dev@host: ~/myapp"),
+            ("frame", "dev@host: ~/secrets"),
+            ("window", "Bookmarks"),
+            ("frame", ""),
+            ("dialog", "Preferences"),
+            ("file chooser", "Open File"),
+        ]);
+        assert_eq!(
+            kept_for_window_needle(&terminal, "myapp"),
+            [true, false, false, false, false, false]
+        );
+        // Without a `frame`, a named `window` is one of the app's windows.
+        let gtk4 = app_children(&[("window", "myapp"), ("window", "secrets"), ("window", "")]);
+        assert_eq!(kept_for_window_needle(&gtk4, "myapp"), [true, false, false]);
+    }
+
+    #[test]
+    fn gtk_application_role_windows_are_scoped_as_app_children() {
+        let children = [
+            ("application".into(), Some("Window A".into())),
+            ("application".into(), Some("Window B".into())),
+            ("application".into(), None),
+            ("panel".into(), Some("Window A".into())),
+        ];
+
+        assert!(!is_window_role("application"));
+        assert_eq!(matching_window(&children, "Window A"), Some(0));
+        assert_eq!(kept_beside_window(&children, 0), [true, false, false, false]);
+        assert_eq!(
+            kept_for_window_needle(&children, "window b"),
+            [false, true, false, false]
+        );
+        assert_eq!(matching_window(&children, "Window"), None);
+        assert_eq!(
+            kept_for_window_needle(&children, "missing"),
+            [false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn a_dialog_target_of_a_gtk4_app_drops_the_apps_windows() {
+        let gtk4 = app_children(&[
+            ("window", "Main A"),
+            ("window", "Main B"),
+            ("dialog", "Preferences"),
+        ]);
+        let chosen = matching_window(&gtk4, "Preferences").unwrap();
+        assert_eq!(kept_beside_window(&gtk4, chosen), [false, false, true]);
+    }
+
+    #[test]
+    fn a_whole_name_is_not_part_of_another_word() {
+        assert!(has_whole_name("Google Chrome", "chrome"));
+        assert!(has_whole_name("org.gnome.Nautilus", "nautilus"));
+        assert!(!has_whole_name("ghostwriter", "writer"));
+        assert!(!has_whole_name("Résumé", "sum"));
+        assert!(!has_whole_name("anything", ""));
+    }
+
+    async fn serve_scope_root(
+        bus: &PrivateBus,
+        name: &str,
+        windows: &[(&str, atspi::Role)],
+    ) -> (zbus::Connection, ObjectRefOwned) {
+        let root_path = "/org/a11y/atspi/accessible/root";
+        let peer = zbus::connection::Builder::address(bus.address())
+            .unwrap().build().await.unwrap();
+        let unique = peer.unique_name().unwrap().to_string();
+        let mut children = Vec::new();
+        for (index, (title, role)) in windows.iter().enumerate() {
+            let path = format!("/org/a11y/atspi/accessible/window{index}");
+            peer.object_server().at(path.as_str(), FakeAccessible {
+                role: *role,
+                name: (*title).into(),
+                children: Vec::new(),
+                has_action: false,
+            }).await.unwrap();
+            children.push((unique.clone(), path.as_str().try_into().unwrap()));
+        }
+        peer.object_server().at(root_path, FakeAccessible {
+            role: atspi::Role::Application,
+            name: name.into(),
+            children,
+            has_action: false,
+        }).await.unwrap();
+        (peer, object_ref_from_id(&format!("{unique}{root_path}")).unwrap())
+    }
+
+    #[tokio::test]
+    async fn decoration_roots_are_excluded_from_both_title_lookups_for_all_roles() {
+        use atspi::Role::{Application, Frame, Window};
+
+        let bus = PrivateBus::start("cul-decorations");
+        let windows = [("Decorated window", Window), ("Decorated frame", Frame), ("Decorated GTK window", Application)];
+        let (_peer, root) = serve_scope_root(&bus, MUTTER_DECORATION_APP, &windows).await;
+        let conn = AccessibilityConnection::from_address(bus.address().parse().unwrap()).await.unwrap();
+        for (title, _) in windows {
+            let mut reads = MAX_DISCOVERY_CHILD_READS;
+            let selected = select_roots(&conn, vec![root.clone()], None, None,
+                Some(&AppLookup::Title(title.into())), &mut reads).await;
+            assert!(selected.roots.is_empty());
+            let selected = select_roots(&conn, vec![root.clone()], Some(title), None, None, &mut reads).await;
+            assert!(selected.roots.is_empty());
+            assert_eq!(reads, MAX_DISCOVERY_CHILD_READS);
+        }
+    }
+
+    #[tokio::test]
+    async fn window_scope_resolves_a_unique_match_across_all_candidate_roots() {
+        use atspi::Role::{Application, Frame, Window};
+
+        let bus = PrivateBus::start("cul-window-roots");
+        let (_first, first) = serve_scope_root(&bus, "editor", &[("Main window", Frame), ("Shared", Window)]).await;
+        let (_second, second) = serve_scope_root(&bus, "editor", &[("Focused document", Application), ("Shared", Application)]).await;
+        let (_unnamed, unnamed) = serve_scope_root(&bus, "blank editor", &[("", Frame)]).await;
+        let conn = AccessibilityConnection::from_address(bus.address().parse().unwrap()).await.unwrap();
+        for (app, pid) in [(Some("editor"), None), (None, Some(std::process::id()))] {
+            let mut reads = MAX_DISCOVERY_CHILD_READS;
+            let selected = select_roots(&conn, vec![first.clone(), second.clone()], app, pid, None, &mut reads).await;
+            assert_eq!(selected.roots.len(), 2);
+            let matched = select_window_root(&conn, selected.roots.clone(), "Focused document", &mut reads).await.unwrap();
+            assert!(matched.root == second);
+            assert_eq!(matched.children.len(), 1);
+            assert!(matches!(select_window_root(&conn, selected.roots.clone(), "Shared", &mut reads).await,
+                Err(WindowScopeError::Ambiguous)));
+            assert!(matches!(select_window_root(&conn, selected.roots, "Focused document", &mut 2).await,
+                Err(WindowScopeError::Incomplete)));
+        }
+        let mut reads = MAX_DISCOVERY_CHILD_READS;
+        for only_root in [first, unnamed] {
+            assert!(matches!(select_window_root(&conn, vec![only_root], "Compositor title", &mut reads).await,
+                Err(WindowScopeError::Missing)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_in_a_window_title_is_not_the_app() {
+        let bus = PrivateBus::start("cul-atspi-titles");
+        let root_path = "/org/a11y/atspi/accessible/root";
+        // An app named for what it is, and a terminal whose windows show the
+        // other app's name in their titles.
+        let mut peers = Vec::new();
+        let frame = atspi::Role::Frame;
+        for (app, role, titles) in [
+            ("myapp", frame, vec!["MyApp"]),
+            (
+                "ptyxis",
+                frame,
+                vec!["dev@host: ~/myapp", "dev@host: ~/secrets"],
+            ),
+            ("code", frame, vec!["main.rs"]),
+            ("console", frame, vec!["code"]),
+            ("Terminal", frame, vec!["Terminal"]),
+            (
+                "Firefox",
+                frame,
+                vec!["Terminal - Wikipedia \u{2014} Mozilla Firefox"],
+            ),
+            ("ghostcode", frame, vec!["Untitled"]),
+            ("panel", atspi::Role::Menu, vec!["Signal"]),
+        ] {
+            let peer = zbus::connection::Builder::address(bus.address())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let unique = peer.unique_name().unwrap().to_string();
+            let mut children = Vec::new();
+            for (index, title) in titles.into_iter().enumerate() {
+                let path = format!("/org/a11y/atspi/accessible/window{index}");
+                peer.object_server()
+                    .at(
+                        path.as_str(),
+                        FakeAccessible {
+                            role,
+                            name: title.into(),
+                            children: Vec::new(),
+                            has_action: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                children.push((unique.clone(), path.as_str().try_into().unwrap()));
+            }
+            peer.object_server()
+                .at(
+                    root_path,
+                    FakeAccessible {
+                        role: atspi::Role::Application,
+                        name: app.into(),
+                        children,
+                        has_action: false,
+                    },
+                )
+                .await
+                .unwrap();
+            peers.push(peer);
+        }
+        let conn = AccessibilityConnection::from_address(bus.address().parse().unwrap())
+            .await
+            .unwrap();
+        let roots = peers
+            .iter()
+            .map(|peer| {
+                object_ref_from_id(&format!("{}{root_path}", peer.unique_name().unwrap())).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let (app, terminal) = (roots[0].clone(), roots[1].clone());
+        let mut budget = MAX_DISCOVERY_CHILD_READS;
+
+        // The app that has the name wins over a window title that contains it.
+        let selected =
+            select_roots(&conn, roots.clone(), Some("MyApp"), None, None, &mut budget).await;
+        assert_eq!(selected.roots, vec![app.clone()]);
+        assert!(selected.app_filter_matched);
+        assert_eq!(selected.window_needle, None);
+
+        // With no such app, the title finds the terminal, and the snapshot
+        // records that, so only the windows with the name are read.
+        let selected = select_roots(
+            &conn,
+            vec![terminal.clone()],
+            Some("MyApp"),
+            None,
+            None,
+            &mut budget,
+        )
+        .await;
+        assert_eq!(selected.roots, vec![terminal.clone()]);
+        assert_eq!(selected.window_needle.as_deref(), Some("myapp"));
+
+        // A listed window whose pid owns no root finds its app by its whole
+        // title, never a terminal whose title contains it.
+        let selected = select_roots(
+            &conn,
+            roots.clone(),
+            None,
+            Some(u32::MAX),
+            Some(&AppLookup::Title("MyApp".into())),
+            &mut budget,
+        )
+        .await;
+        assert_eq!(selected.roots, vec![app]);
+        let selected = select_roots(
+            &conn,
+            vec![terminal.clone()],
+            None,
+            Some(u32::MAX),
+            Some(&AppLookup::Title("MyApp".into())),
+            &mut budget,
+        )
+        .await;
+        assert!(selected.roots.is_empty());
+        assert!(selected.scoped);
+        assert!(!selected.app_filter_matched);
+
+        // Only a window with exactly that title counts: not an app that is
+        // named like it, nor a window named like the start of it.
+        for (title, expected) in [
+            ("code", &roots[3]),
+            ("Terminal - Wikipedia \u{2014} Mozilla Firefox", &roots[5]),
+        ] {
+            for pid in [None, Some(u32::MAX)] {
+                let mut budget = MAX_DISCOVERY_CHILD_READS;
+                let selected = select_roots(
+                    &conn,
+                    roots.clone(),
+                    None,
+                    pid,
+                    Some(&AppLookup::Title(title.into())),
+                    &mut budget,
+                )
+                .await;
+                assert_eq!(selected.roots, vec![expected.clone()], "{title} {pid:?}");
+                assert!(selected.scoped);
+            }
+        }
+        // A listed window whose app is not there gets no other app's tree,
+        // and does not widen to the desktop.
+        for title in ["Terminal - Something", "ptyxis", "no such window"] {
+            for pid in [None, Some(u32::MAX)] {
+                let mut budget = MAX_DISCOVERY_CHILD_READS;
+                let selected = select_roots(
+                    &conn,
+                    roots.clone(),
+                    None,
+                    pid,
+                    Some(&AppLookup::Title(title.into())),
+                    &mut budget,
+                )
+                .await;
+                assert!(selected.roots.is_empty(), "{title} {pid:?}");
+                assert!(selected.scoped);
+            }
+        }
+        // A window without a title is found by its class among app names.
+        let class = AppLookup::App("Firefox".into());
+        let mut budget = MAX_DISCOVERY_CHILD_READS;
+        let selected = select_roots(
+            &conn,
+            roots.clone(),
+            None,
+            Some(u32::MAX),
+            Some(&class),
+            &mut budget,
+        )
+        .await;
+        assert_eq!(selected.roots, vec![roots[5].clone()]);
+        // A window titled like the class is another app's.
+        let class = AppLookup::App("Untitled".into());
+        let selected = select_roots(
+            &conn,
+            roots.clone(),
+            None,
+            Some(u32::MAX),
+            Some(&class),
+            &mut budget,
+        )
+        .await;
+        assert!(selected.roots.is_empty());
+
+        // A menu is no window.
+        let selected = select_roots(
+            &conn,
+            roots.clone(),
+            Some("signal"),
+            None,
+            None,
+            &mut budget,
+        )
+        .await;
+        assert!(selected.roots.is_empty());
+
+        // An app name goes to the app that has it as a word, not to one that
+        // has it inside another word, and never to every root by its role.
+        let selected =
+            select_roots(&conn, roots.clone(), Some("code"), None, None, &mut budget).await;
+        assert_eq!(selected.roots, vec![roots[2].clone()]);
+        let selected =
+            select_roots(&conn, roots.clone(), Some("ghost"), None, None, &mut budget).await;
+        assert_eq!(selected.roots, vec![roots[6].clone()]);
+        assert_eq!(selected.window_needle, None);
+        let selected = select_roots(
+            &conn,
+            roots.clone(),
+            Some("application"),
+            None,
+            None,
+            &mut budget,
+        )
+        .await;
+        assert!(selected.roots.is_empty());
+
+        // A window's own reference selects its app.
+        let window_ref = format!(
+            "{}/org/a11y/atspi/accessible/window0",
+            peers[1].unique_name().unwrap()
+        );
+        let selected = select_roots(
+            &conn,
+            roots.clone(),
+            Some(&window_ref),
+            None,
+            None,
+            &mut budget,
+        )
+        .await;
+        assert_eq!(selected.roots, vec![roots[1].clone()]);
     }
 
     #[test]
@@ -5340,10 +6064,6 @@ mod tests {
             let node = read_node(&proxy, field, 0, None, 0).await;
             assert_eq!(node.role, expected);
             assert_eq!(role_name(&proxy).await, expected);
-            assert_eq!(
-                proxy_matches(&proxy, field, &CALLED.to_ascii_lowercase()).await,
-                expected == CALLED
-            );
         }
     }
 

@@ -8,6 +8,8 @@ const durableReceipt = value => value?.durable === true && Number.isSafeInteger(
 const HIGH = code => code >= 0xD800 && code <= 0xDBFF;
 const LOW = code => code >= 0xDC00 && code <= 0xDFFF;
 const OUTPUT_LIMIT_BYTES = 16 * 1024 * 1024;
+const FLUSH_TARGET_BYTES = 64 * 1024;
+const QUEUED_BATCH_BYTES = 192 * 1024;
 const PENDING_SURROGATE_BYTES = 3;
 function splitUnicode(text, pendingHighSurrogate) {
   const combined = pendingHighSurrogate + text;
@@ -31,6 +33,7 @@ export function createOutputSink({ childId, promptMessageId, jobId, persist, onD
   if (![childId,promptMessageId,jobId].every((value) => typeof value === 'string' && value.length > 0) || typeof persist !== 'function') throw new TypeError('Exact output sink identity and persistence callback required');
   let ordinal = 0, flushedThrough = 0, receivedBytes = 0, completeUnits = 0, pendingBytes = 0, queuedBytes = 0;
   let timer = null, tail = Promise.resolve(), error = null, state = 'open';
+  let acceptedPushes = 0, flushRequested = false;
   let scheduledBatches = 0, durabilityGap = false, terminalDurable = false;
   let terminalComplete = false, lateOutput = false, outputRejection = null;
   let queued = []; const digest = createHash('sha256');
@@ -74,9 +77,17 @@ export function createOutputSink({ childId, promptMessageId, jobId, persist, onD
     }
     return batch;
   };
-  function flushBatch() {
+  function flushBatch(force = false) {
     clearTimeout(timer); timer = null;
     if (!queued.length) return tail;
+    // A timer or the soft size target can request the next write without
+    // sealing its batch behind a slow predecessor. A hard size boundary or
+    // an explicit flush still seals the exact set of events it observed.
+    if (!force && scheduledBatches > 0) {
+      flushRequested = true;
+      return tail;
+    }
+    flushRequested = false;
     const events = queued; const bytes = queuedBytes; const completion = batch;
     queued = []; queuedBytes = 0; batch = null;
     const compact = [];
@@ -117,7 +128,10 @@ export function createOutputSink({ childId, promptMessageId, jobId, persist, onD
       }
       pendingBytes -= bytes; completion.resolve();
     }).catch((cause) => { error ??= cause; durabilityGap = true; completion.reject(error); throw error; })
-      .finally(() => { scheduledBatches--; });
+      .finally(() => {
+        scheduledBatches--;
+        if (scheduledBatches === 0 && flushRequested) flushBatch();
+      });
     tail.catch(() => {});
     return tail;
   }
@@ -145,6 +159,7 @@ export function createOutputSink({ childId, promptMessageId, jobId, persist, onD
       (pendingHighSurrogate || split.pending ? 256 : 0);
     if (pendingBytes + encoded > maxPendingBytes)
       reject('OUTPUT_BACKPRESSURE', 'Undurable output backlog is full');
+    acceptedPushes++;
     receivedBytes += completeBytes; completeUnits += split.complete.length;
     if (split.complete) digest.update(split.complete);
     pendingHighSurrogate = split.pending;
@@ -158,7 +173,7 @@ export function createOutputSink({ childId, promptMessageId, jobId, persist, onD
         const entry = { ordinal: ordinal++, text: fragment, sha256: hashText(fragment) };
         rememberTail(entry.ordinal, entry.text);
         const size = Buffer.byteLength(JSON.stringify(entry));
-        if (fragments.length && fragmentBytes + size > 192 * 1024) {
+        if (fragments.length && fragmentBytes + size > QUEUED_BATCH_BYTES) {
           events.push({ kind: 'chunk', fragments, resolvesPending: resolvesPending && events.length === 0 });
           fragments = []; fragmentBytes = 0;
         }
@@ -173,27 +188,31 @@ export function createOutputSink({ childId, promptMessageId, jobId, persist, onD
     const promises = [];
     for (const event of events) {
       const size = Buffer.byteLength(JSON.stringify(event));
-      if (queuedBytes + size > 192 * 1024) flushBatch();
+      if (queuedBytes + size > QUEUED_BATCH_BYTES) flushBatch(true);
       queued.push(event); queuedBytes += size; pendingBytes += size;
       promises.push(batchPromise().promise);
     }
-    if (queuedBytes >= 64 * 1024) flushBatch();
-    else if (!timer) timer = setTimeout(() => flushBatch(), flushIntervalMs);
+    if (!flushRequested) {
+      if (queuedBytes >= FLUSH_TARGET_BYTES) flushBatch();
+      else if (!timer) timer = setTimeout(() => flushBatch(), flushIntervalMs);
+    }
     return Promise.all(promises);
   }
-  async function flushQueued() { await flushBatch(); if (error) throw error; }
+  async function flushQueued() { await flushBatch(true); if (error) throw error; }
   async function flush() {
+    const acceptedAtStart = acceptedPushes;
     if (outputRejection) {
       await flushQueued().catch(() => {});
       throw outputRejection;
     }
     await flushQueued();
+    if (outputRejection) throw outputRejection;
     // Chunk persistence alone cannot acknowledge a checkpoint while the
     // terminal output record is still being written by finalize().
     if (state === 'finalizing') throw failure('OUTPUT_FINALIZATION_PENDING', 'Final output persistence is pending');
     // A producer may have queued another fragment while persistence yielded.
     // This flush did not include it, so its caller must retry or hold.
-    if (queued.length || scheduledBatches || flushedThrough !== ordinal ||
+    if (acceptedAtStart !== acceptedPushes || queued.length || scheduledBatches || flushedThrough !== ordinal ||
         (pendingHighSurrogate && !pendingDurable))
       throw failure('OUTPUT_PENDING', 'Output arrived while the flush was in progress');
   }

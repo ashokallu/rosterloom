@@ -1801,7 +1801,7 @@ function acpCouncilActivityViewFactory() {
     "[data-council-fact-card-title]{font-size:11px;font-weight:600;line-height:1.3;letter-spacing:.01em;" +
     "color:color-mix(in srgb,var(--acp-council-group-accent,#94a3b8) 66%,CanvasText)}" +
     "[data-council-fact-card-rows]{display:grid;gap:4px;min-width:0}" +
-    "[data-council-fact]{display:grid;grid-template-columns:minmax(4.35rem,max-content) minmax(0,1fr);align-items:center;gap:2px 8px;min-width:0}" +
+    "[data-council-fact]{display:grid;grid-template-columns:minmax(0,1fr);gap:3px;min-width:0}" +
     "[data-council-fact]+[data-council-fact]{padding-top:4px;border-top:1px dotted color-mix(in srgb,CanvasText 16%,transparent)}" +
     "[data-council-fact-label]{font-size:11px;font-weight:500;line-height:1.35;color:color-mix(in srgb,CanvasText 58%,Canvas);white-space:nowrap}" +
     "[data-council-fact-values]{display:flex;flex-wrap:wrap;align-items:center;gap:3px 4px;min-width:0}" +
@@ -1823,18 +1823,9 @@ function acpCouncilActivityViewFactory() {
     "[data-council-overview]>summary [data-council-counter]{margin:0 0 0 auto;font-size:11.5px;line-height:1.45}" +
     "[data-council-overview-body]{container-type:inline-size;container-name:council-overview;display:grid;gap:8px;min-width:0;padding:10px 14px 12px}" +
     "[data-council-overview-lead]{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0}" +
-    "@container council-overview (max-width:20rem){" +
-    "[data-council-fact]{grid-template-columns:minmax(0,1fr);gap:3px}}" +
-    "@container council-overview (min-width:30rem){" +
-    "[data-council-facts]{grid-template-columns:repeat(2,minmax(0,1fr))}" +
-    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child{grid-column:1/-1}" +
-    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child>[data-council-fact-card-rows]{grid-template-columns:repeat(auto-fit,minmax(min(100%,11rem),1fr));gap:4px 14px}" +
-    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child [data-council-fact]+[data-council-fact]{padding-top:0;border-top:0}}" +
+    "@container council-overview (min-width:30rem){[data-council-facts]{grid-template-columns:repeat(2,minmax(0,1fr))}}" +
     "@container council-overview (min-width:46rem){" +
-    "[data-council-facts][data-group-count=\"3\"]{grid-template-columns:repeat(3,minmax(0,1fr))}" +
-    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child{grid-column:auto}" +
-    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child>[data-council-fact-card-rows]{grid-template-columns:minmax(0,1fr);gap:4px}" +
-    "[data-council-facts][data-group-count=\"3\"]>[data-council-fact-card]:last-child [data-council-fact]+[data-council-fact]{padding-top:4px;border-top:1px dotted color-mix(in srgb,CanvasText 16%,transparent)}}" +
+    "[data-council-facts][data-group-count=\"3\"]{grid-template-columns:repeat(3,minmax(0,1fr))}}" +
     accordionStyle("[data-council-details]", "[data-council-details]>summary") +
     "[data-council-details]>summary{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}" +
     "[data-council-overview-body]>[data-council-details]{border-radius:9px;border-color:color-mix(in srgb,CanvasText 14%,transparent);background:color-mix(in srgb,CanvasText 2%,transparent)}" +

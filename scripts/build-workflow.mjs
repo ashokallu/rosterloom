@@ -316,7 +316,7 @@ export async function main(argv) {
   if (command === '--help' && !argv.length) {
     console.log('First run in the background Workbench terminal (activate: false): node scripts/build-workflow.mjs check-build-terminal');
     console.log('Before updating any ACP runtime: node scripts/build-workflow.mjs check-acp-refresh (read only)');
-    console.log('For upgrades, add --track-upgrades before replacement and after pin verification to retire unused versions.');
+    console.log('For upgrades, add --track-upgrades before replacement and after pin verification to track versioned installs.');
     console.log('Usage: node scripts/build-workflow.mjs init --run DIR --upstream-deb DEB --signed-dir DIR --reference-app DIR --reference-deb DEB --prebuilt-root DIR --asar-bin FILE --updater FILE [--mode strict-final|rapid-alpha] [--running-app DIR] [--features FILE] [--package-version VERSION]\nThen: preflight | build-app | package | verify-package | finalize | handoff | installed-check --plan FILE\nSee .codex/skills/codex-desktop-custom-build/references/scripted-build-checkpoints.md');
     console.log('For OpenCode and DeepSeek preflight, set CODEX_BUILD_DESKTOP_PATH to the effective Desktop PATH for both source and package checks. ' +
       'Without it, OpenCode uses a labeled fallback PATH and DeepSeek uses the current PATH.');

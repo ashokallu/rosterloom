@@ -30,6 +30,80 @@ test('many small updates retain exact order while sharing durable chunk records'
   assert.equal(fragments.map(fragment => fragment.text).join(''), 'x'.repeat(1000));
   assert.equal((await sink.finalize('x'.repeat(1000), { complete: true })).complete, true);
 });
+
+test('timer ticks coalesce behind a slow write while pending characters stay ordered', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let enterFirst, releaseFirst;
+  const entered = new Promise(resolve => { enterFirst = resolve; });
+  const held = new Promise(resolve => { releaseFirst = resolve; });
+  const writes = [];
+  const sink = createOutputSink({ ...identity, persist: async event => {
+    writes.push(event);
+    if (writes.length === 1) { enterFirst(); await held; }
+    return receipt();
+  } });
+  const first = sink.push('first:', identity.jobId);
+  const initialFlush = assert.rejects(sink.flush(), { code: 'OUTPUT_PENDING' });
+  await entered;
+
+  const updates = ['a', 'b', 'c', '\uD83D', '\uDE00', 'd', 'e', 'f'];
+  const pending = [];
+  let acknowledged = 0;
+  for (const text of updates) {
+    pending.push(sink.push(text, identity.jobId).then(() => { acknowledged++; }));
+    t.mock.timers.tick(250);
+  }
+  // Release before asserting so the gated producer is drained even on a failure.
+  const before = sink.snapshot();
+  const acknowledgedBeforeRelease = acknowledged;
+  releaseFirst();
+  await initialFlush;
+  await Promise.all([first, ...pending]);
+  await sink.finalize('first:' + updates.join(''), { complete: true });
+
+  assert.equal(before.pendingWrites, 2, 'one write in flight and one batch still open');
+  assert.equal(before.flushedThrough, 0);
+  assert.equal(acknowledgedBeforeRelease, 0);
+  assert.deepEqual(writes.map(event => event.kind), ['chunk', 'chunk', 'output-pending', 'chunk', 'turn-final']);
+  const fragments = writes.filter(event => event.kind === 'chunk').flatMap(event => event.fragments);
+  assert.ok(fragments.every((fragment, index) => fragment.ordinal === index));
+  assert.equal(fragments.map(fragment => fragment.text).join(''), 'first:' + updates.join(''));
+  assert.equal(sink.snapshot().pendingBytes, 0);
+});
+
+test('queued output splits at the hard batch cap before an exact terminal flush', async () => {
+  let enterFirst, releaseFirst;
+  const entered = new Promise(resolve => { enterFirst = resolve; });
+  const held = new Promise(resolve => { releaseFirst = resolve; });
+  const writes = [];
+  const sink = createOutputSink({ ...identity, persist: async event => {
+    writes.push(event);
+    if (writes.length === 1) { enterFirst(); await held; }
+    return receipt();
+  } });
+  const prefix = 'p'.repeat(64 * 1024);
+  const pending = [sink.push(prefix, identity.jobId)];
+  await entered;
+
+  const updates = Array.from({ length: 12 }, (_, index) => String.fromCharCode(97 + index).repeat(24 * 1024));
+  for (const text of updates) pending.push(sink.push(text, identity.jobId));
+  const completeText = prefix + updates.join('');
+  const final = sink.finalize(completeText, { complete: true });
+  releaseFirst();
+  await Promise.all(pending);
+  await final;
+
+  assert.deepEqual(writes.map(event => event.kind), ['chunk', 'chunk', 'chunk', 'turn-final']);
+  const chunks = writes.filter(event => event.kind === 'chunk');
+  assert.ok(chunks.every(event => Buffer.byteLength(JSON.stringify(event)) <= 192 * 1024));
+  const fragments = chunks.flatMap(event => event.fragments);
+  assert.ok(fragments.every((fragment, index) => fragment.ordinal === index));
+  assert.equal(fragments.map(fragment => fragment.text).join(''), completeText);
+  const observed = sink.snapshot();
+  assert.equal(observed.pendingBytes + observed.pendingWrites, 0);
+  assert.equal(observed.terminalDurable, true);
+});
+
 test('flush precedes final; Unicode output has stable digest and deterministic final ID', async () => {
   const events = []; const sink = createOutputSink({ ...identity, persist:async (event)=>{ events.push(event); return receipt(); } });
   const text = '😀abc'.repeat(20_000);
@@ -252,14 +326,24 @@ test('a host-reported late frame invalidates only its exact sink', async () => {
 
 test('backpressured output holds the final while preserving accepted fragments', async () => {
   const events = [];
+  let enterWrite, releaseWrite;
+  const entered = new Promise(resolve => { enterWrite = resolve; });
+  const held = new Promise(resolve => { releaseWrite = resolve; });
   const sink = createOutputSink({ ...identity, maxPendingBytes: 1024, persist: async event => {
-    events.push(event); return receipt();
+    events.push(event);
+    enterWrite(); await held;
+    return receipt();
   } });
-  const pending = sink.push('kept', identity.jobId);
-  assert.throws(() => sink.push('x'.repeat(2048), identity.jobId), { code: 'OUTPUT_BACKPRESSURE' });
-  const final = sink.finalize('kept', { complete: true });
+  const accepted = 'a'.repeat(450);
+  const pending = sink.push(accepted, identity.jobId);
+  const flush = assert.rejects(sink.flush(), { code: 'OUTPUT_BACKPRESSURE' });
+  await entered;
+  // Either callback fits alone. The first still counts while in flight.
+  assert.throws(() => sink.push('b'.repeat(450), identity.jobId), { code: 'OUTPUT_BACKPRESSURE' });
+  const final = sink.finalize(accepted, { complete: true });
+  releaseWrite();
   const finalCode = await final.then(() => null, error => error.code);
-  await pending;
+  await Promise.all([pending, flush]);
   assert.equal(finalCode, 'OUTPUT_BACKPRESSURE');
   assert.equal(events.filter(event => event.kind === 'chunk').length, 1);
   assert.equal(events.some(event => event.kind === 'turn-final'), false);
@@ -377,7 +461,8 @@ test('missing durable acknowledgements prevent finalization success', async () =
   assert.equal(missingFinal.snapshot().partial, true);
 });
 
-test('a later durable batch cannot hide an earlier acknowledgement gap', async () => {
+test('a later durable batch cannot hide an earlier acknowledgement gap', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let writes = 0, begin, release;
   const started = new Promise(resolve => { begin = resolve; });
   const held = new Promise(resolve => { release = resolve; });
@@ -387,14 +472,16 @@ test('a later durable batch cannot hide an earlier acknowledgement gap', async (
   } });
   const first = sink.push('one', identity.jobId); const firstFlush = sink.flush(); await started;
   const second = sink.push('two', identity.jobId); const secondFlush = sink.flush();
-  const outcomes = [firstFlush, first, secondFlush, second];
+  const deferred = sink.push('three', identity.jobId);
+  t.mock.timers.tick(250);
+  const outcomes = [firstFlush, first, secondFlush, second, deferred];
   for (const promise of outcomes) promise.catch(() => {});
   release();
   for (const promise of outcomes)
     await assert.rejects(promise, { code: 'OUTPUT_DURABILITY_UNCONFIRMED' });
   assert.equal(writes, 1, 'a later batch cannot pass an unacknowledged prefix');
   const observed = sink.snapshot();
-  assert.deepEqual([observed.acceptedThrough, observed.flushedThrough], [2, 0]);
+  assert.deepEqual([observed.acceptedThrough, observed.flushedThrough], [3, 0]);
   assert.equal(observed.durabilityGap, true);
   assert.equal(observed.authoritative, false);
 });

@@ -4,7 +4,8 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { inspectRuntimeConsumers } from './acp-runtime-consumers.mjs';
-import { checkProcessUse, mountPoints } from './build-cleanup.mjs';
+import { mountPoints } from './build-cleanup.mjs';
+import { processUse } from './build-process-audit.mjs';
 
 // Only side-by-side layouts whose previous active installation we witnessed.
 // npm global prefixes, vendor-managed stores and ACP profile roots are opaque.
@@ -33,7 +34,6 @@ function newer(a, b) {
 }
 
 function installation(route, root, name, version) {
-  requireSafe(typeof name === 'string' && route.pattern.exec(name)?.[1] === version);
   const dir = path.join(root, name);
   requireSafe(fs.realpathSync(dir) === dir && fs.lstatSync(dir).isDirectory());
   const entries = fs.readdirSync(dir);
@@ -52,6 +52,15 @@ function installation(route, root, name, version) {
     requireSafe(data.name === pkg && data.version === version);
   }
   return { dir, executable };
+}
+
+function existingPath(file) {
+  try { return fs.lstatSync(file, { bigint: true }); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
+}
+
+function samePath(left, right) {
+  return left && right && left.dev === right.dev && left.ino === right.ino && left.ctimeNs === right.ctimeNs;
 }
 
 // Detect replacements and files added since the previous successful selection.
@@ -97,7 +106,7 @@ function checkLinks(bin, old, current, command, env) {
 
 export async function trackAcpUpgrades(featureDir, versions, gate, {
   home = os.homedir(), env = process.env, consumers = inspectRuntimeConsumers,
-  audit = checkProcessUse, resolveCommand,
+  audit = processUse, resolveCommand,
 } = {}) {
   const results = [];
   const verified = gate.state === 'ACP_REFRESH_NOT_REQUIRED' && gate.inventory?.passed;
@@ -121,6 +130,7 @@ export async function trackAcpUpgrades(featureDir, versions, gate, {
       const link = path.join(bin, command);
       requireSafe(fs.lstatSync(link).isSymbolicLink());
       const name = path.relative(root, fs.realpathSync(link)).split(path.sep)[0];
+      requireSafe(route.pattern.exec(name)?.[1] === version);
       const current = installation(route, root, name, version);
       const resolve = resolveCommand ?? (await import(pathToFileURL(
         path.resolve(featureDir, 'host-system-runtime.mjs')).href)).resolveSystemExecutable;
@@ -150,33 +160,63 @@ export async function trackAcpUpgrades(featureDir, versions, gate, {
         result.outcome = 'unchanged';
       }
       if (!pending.length) continue;
-      result.removed = 0;
       result.held = 0;
+      result.inUse = 0;
+      result.unfenced = 0;
+      result.auditIncomplete = 0;
+      result.absent = 0;
+      result.changed = 0;
+      result.receiptErrors = 0;
       for (const file of pending) {
         try {
           requireSafe(verified);
           const saved = path.join(state, file);
-          const stat = fs.lstatSync(saved);
-          requireSafe(stat.isFile() && stat.uid === process.getuid() && !(stat.mode & 0o077) && stat.size < 4096);
+          const stat = existingPath(saved);
+          requireSafe(stat?.isFile() && stat.uid === BigInt(process.getuid()) && !(stat.mode & 0o077n) && stat.size < 4096n);
           const prior = JSON.parse(fs.readFileSync(saved, 'utf8'));
-          requireSafe(file === receipt(prior.name) && newer(version, prior.version));
-          const old = installation(route, root, prior.name, prior.version);
-          requireSafe(old.dir !== current.dir && fingerprint(old.dir) === prior.digest);
-          requireSafe(unused(await consumers(), kind));
-          checkLinks(bin, old.dir, current.executable, command, env);
-          requireSafe(audit(old.dir, '/proc') === 'clear');
+          requireSafe(typeof prior.name === 'string' && route.pattern.exec(prior.name)?.[1] === prior.version &&
+            file === receipt(prior.name) && newer(version, prior.version));
+          const old = path.join(root, prior.name);
+          requireSafe(old !== current.dir && fs.realpathSync(root) === root);
           await checkCurrent();
+          if (!existingPath(old)) {
+            result.absent++;
+            try {
+              requireSafe(samePath(stat, existingPath(saved)) && !existingPath(old));
+              fs.unlinkSync(saved);
+            } catch {
+              result.receiptErrors++;
+            }
+            continue;
+          }
           requireSafe(unused(await consumers(), kind));
-          checkLinks(bin, old.dir, current.executable, command, env);
-          requireSafe(fs.realpathSync(old.dir) === old.dir && fingerprint(old.dir) === prior.digest);
-          fs.rmSync(old.dir, { recursive: true });
-          result.removed++;
-          fs.unlinkSync(saved);
+          checkLinks(bin, old, current.executable, command, env);
+          requireSafe(unused(await consumers(), kind));
+          checkLinks(bin, old, current.executable, command, env);
+          const checked = existingPath(old);
+          requireSafe(checked?.isDirectory() && fs.realpathSync(old) === old);
+          if (fingerprint(old) !== prior.digest) {
+            // Includes interrupted removal by an earlier version. Keep the
+            // receipt and all remaining files for inspection.
+            result.changed++;
+            continue;
+          }
+          let usage;
+          try { usage = audit(old, '/proc'); }
+          catch { result.auditIncomplete++; throw Error('unverified'); }
+          requireSafe(samePath(checked, existingPath(old)) && fs.realpathSync(link) === current.executable);
+          if (usage === 'in-use') result.inUse++;
+          else if (usage === 'clear') result.unfenced++;
+          else result.auditIncomplete++;
+          // Neither launcher links nor a process scan fence a subsequent
+          // open through an absolute path. Preserve the installation.
+          result.held++;
         } catch {
           result.held++;
         }
       }
-      result.outcome = result.held ? 'held' : 'removed';
+      result.outcome = result.receiptErrors ? 'receipt-error' : result.changed ? 'changed' :
+        result.held ? 'held' : 'absent';
     } catch {
       // Never fail a verified upgrade or disclose runtime or session paths.
     }

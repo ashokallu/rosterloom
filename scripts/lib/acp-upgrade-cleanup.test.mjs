@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { trackAcpUpgrades } from './acp-upgrade-cleanup.mjs';
-import { runtimeAuditPath } from './build-process-audit.mjs';
+import { processUse, runtimeAuditPath } from './build-process-audit.mjs';
 import { checkAcpRefresh } from './acp-refresh-gate.mjs';
 
 function fixture(t, kind = 'qwen-code') {
@@ -37,29 +37,32 @@ function fixture(t, kind = 'qwen-code') {
     fs.symlinkSync(exe, link);
     return dir;
   }
-  async function run(status = 'current') {
+  async function runReport(status = 'current') {
     const row = { kind, component, installed: version, expected: version, status: 'verified' };
     const report = { passed: true, components: [row] };
     const gate = await checkAcpRefresh('', report, { consumers: settings.consumers,
       releases: async () => ({ passed: status === 'current', components: [{ ...row, status }] }) });
     const result = await trackAcpUpgrades('', report, gate, settings);
-    return result[0]?.outcome;
+    return result[0];
   }
-  return { settings, bin, link, install, run };
+  const run = async status => (await runReport(status))?.outcome;
+  return { settings, bin, link, install, run, runReport };
 }
 
 for (const kind of ['qwen-code', 'opencode', 'agy']) {
-  test(kind + ' retires only the witnessed predecessor and repeats safely', async t => {
+  test(kind + ' holds only the witnessed predecessor when starts are unfenced', async t => {
     const f = fixture(t, kind);
     const unknown = f.install('1.0.0');
     const old = f.install('1.9.0');
     assert.equal(await f.run('version-drift'), 'tracked');
     const active = f.install('1.10.0');
-    assert.equal(await f.run(), 'removed');
-    assert.ok(!fs.existsSync(old));
+    const result = await f.runReport();
+    assert.equal(result.outcome, 'held');
+    assert.equal(result.unfenced, 1);
+    assert.ok(fs.existsSync(old));
     assert.ok(fs.existsSync(unknown));
     assert.ok(fs.realpathSync(f.link).startsWith(active + '/'));
-    assert.equal(await f.run(), 'unchanged');
+    assert.equal(await f.run(), 'held');
   });
 }
 
@@ -69,7 +72,6 @@ for (const [name, change] of [
   ['late session start', f => { let n = 0; f.settings.consumers = async () => ({ verified: true, counts: { 'qwen-code': n++ } }); }],
   ['open process', f => { f.settings.audit = () => 'in-use'; }],
   ['incomplete audit', f => { f.settings.audit = () => { throw Error(); }; }],
-  ['new user file', (_, old) => fs.writeFileSync(path.join(old, 'lib', 'important'), '')],
   ['replaced directory', (_, old) => { fs.renameSync(old, old + '.saved'); fs.symlinkSync(old + '.saved', old); }],
   ['other launcher', (f, old) => fs.symlinkSync(old, path.join(f.bin, 'other'))],
   ['Desktop path disagreement', f => { f.settings.resolveCommand = async () => null; }],
@@ -98,7 +100,7 @@ test('unverified upgrade, pending drift and rollback do not retire versions', as
   assert.ok(fs.existsSync(old) && fs.existsSync(next));
 });
 
-test('deferred cleanup retries after the last consumer leaves', async t => {
+test('a clear process audit still holds an unfenced installation', async t => {
   const f = fixture(t);
   const old = f.install('1.0.0');
   await f.run();
@@ -106,8 +108,8 @@ test('deferred cleanup retries after the last consumer leaves', async t => {
   f.settings.audit = () => 'in-use';
   assert.equal(await f.run(), 'held');
   f.settings.audit = () => 'clear';
-  assert.equal(await f.run(), 'removed');
-  assert.ok(!fs.existsSync(old));
+  assert.equal((await f.runReport()).unfenced, 1);
+  assert.ok(fs.existsSync(old));
 });
 
 test('audit helper limits requests to version roots', () => {
@@ -129,8 +131,8 @@ test('a held version is retried across two successive upgrades', async t => {
   assert.equal(await f.run(), 'held');
   const latest = f.install('3.0.0');
   f.settings.audit = () => 'clear';
-  assert.equal(await f.run(), 'removed');
-  assert.ok(!fs.existsSync(first) && !fs.existsSync(second) && fs.existsSync(latest));
+  assert.equal((await f.runReport()).unfenced, 2);
+  assert.ok(fs.existsSync(first) && fs.existsSync(second) && fs.existsSync(latest));
 });
 
 test('an unobserved installation is never adopted by scanning siblings', async t => {
@@ -141,7 +143,7 @@ test('an unobserved installation is never adopted by scanning siblings', async t
   assert.ok(fs.existsSync(unknown));
 });
 
-test('a file added during final consumer inspection blocks removal', async t => {
+test('a file added during final consumer inspection is reported as changed', async t => {
   const f = fixture(t);
   const old = f.install('1.0.0');
   await f.run();
@@ -151,6 +153,68 @@ test('a file added during final consumer inspection blocks removal', async t => 
     if (++checks === 2) fs.writeFileSync(path.join(old, 'lib', 'new'), '');
     return { verified: true, counts: {} };
   };
-  assert.equal(await f.run(), 'held');
+  assert.equal(await f.run(), 'changed');
   assert.ok(fs.existsSync(old));
+});
+
+test('the process audit sees a file opened during the final consumer inspection', async t => {
+  const f = fixture(t);
+  const old = f.install('1.0.0');
+  await f.run();
+  const file = fs.realpathSync(f.link);
+  f.install('2.0.0');
+  let checks = 0;
+  f.settings.consumers = async () => {
+    if (++checks === 2) {
+      const descriptor = fs.openSync(file, 'r');
+      t.after(() => fs.closeSync(descriptor));
+    }
+    return { verified: true, counts: {} };
+  };
+  f.settings.audit = processUse;
+  const result = await f.runReport();
+  assert.equal(result.outcome, 'held');
+  assert.equal(result.inUse, 1);
+  assert.ok(fs.existsSync(old));
+});
+
+test('an incomplete local process audit reports a held installation', async t => {
+  const f = fixture(t);
+  const old = f.install('1.0.0');
+  await f.run();
+  f.install('2.0.0');
+  for (const audit of [() => 'incomplete-process-audit', () => { throw Error(old); }]) {
+    f.settings.audit = audit;
+    const result = await f.runReport();
+    assert.equal(result.outcome, 'held');
+    assert.equal(result.auditIncomplete, 1);
+    assert.ok(!JSON.stringify(result).includes(old));
+    assert.ok(fs.existsSync(old));
+  }
+});
+
+test('an absent predecessor retires its surviving receipt', async t => {
+  const f = fixture(t);
+  const old = f.install('1.0.0');
+  await f.run();
+  f.install('2.0.0');
+  fs.rmSync(old, { recursive: true });
+  const result = await f.runReport();
+  assert.equal(result.outcome, 'absent');
+  assert.equal(result.absent, 1);
+  assert.equal(await f.run(), 'unchanged');
+});
+
+test('interrupted removal is reported as changed and preserves remaining files', async t => {
+  const f = fixture(t);
+  const old = f.install('1.0.0');
+  await f.run();
+  const file = fs.realpathSync(f.link);
+  f.install('2.0.0');
+  fs.unlinkSync(file);
+  const result = await f.runReport();
+  assert.equal(result.outcome, 'changed');
+  assert.equal(result.changed, 1);
+  assert.ok(fs.existsSync(old));
+  assert.equal(await f.run(), 'changed');
 });

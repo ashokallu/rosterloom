@@ -53,15 +53,14 @@ Repeat the tracked check after verifying the new executables and matching
 source pins. Without the flag the standalone check stays read-only.
 The tracked check records only observed versioned Qwen Code, OpenCode and
 standalone Antigravity server installs under the owner's local directory.
-After successful release verification it automatically retires unchanged,
-older copies. Other package managers retain ownership of their own stores.
-Never sweep sibling directories, auth profiles or unrecorded installations.
-
-Source preflight also retries deferred cleanup and records
-`acp-upgrade-cleanup.json`. A held copy stays in place if another chat,
-process, launcher, mount or uncertain check prevents removal. Do not stop
-a session to free storage. If the process audit is unavailable, check the
-[installed audit helper](cleanup.md) before the next build.
+Source preflight also checks the tracked versions and records
+`acp-upgrade-cleanup.json`. It preserves older installations because a
+clear process scan cannot prevent a new launch by absolute path. It retires
+receipts for confirmed absent installs and reports changed installs for
+inspection, including any left incomplete by an earlier removal.
+Other package managers retain ownership of their stores. Never sweep
+sibling directories, auth profiles or unrecorded installations, and do not
+stop a session to free storage.
 
 Preflight repeats the check and records `acp-refresh-gate.json`. A safe
 update decision does not satisfy the existing requirement for current

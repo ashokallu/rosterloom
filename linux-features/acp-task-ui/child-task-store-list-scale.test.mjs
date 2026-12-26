@@ -35,6 +35,53 @@ async function world(t, { own = OWN, other = OTHER } = {}) {
   return { rootDir, store };
 }
 
+test('alternating large chats keep unchanged list summaries and see an independent writer', async t => {
+  const { rootDir, store } = await world(t, { own: 152, other: 0 });
+  const second = { parentTaskId: 'second-retained-chat' };
+  for (let index = 0; index < 142; index += 1) {
+    await store.create({ ...input, ...second, text: `Second chat child ${index}` });
+  }
+  const firstWarm = await store.list(parent);
+  const secondWarm = await store.list(second);
+  const cachedBytes = (...lists) => lists.flatMap(list => list.children)
+    .reduce((total, child) => total + Buffer.byteLength(JSON.stringify(child)), 0);
+  function assertBounds(result, expectedBytes) {
+    assert.equal(result.summaryCache.entries, 294);
+    assert.equal(result.summaryCache.serializedBytes, expectedBytes);
+    assert.ok(result.summaryCache.entries <= 4096);
+    assert.ok(result.summaryCache.serializedBytes <= 32 * 1024 * 1024);
+  }
+  for (let pass = 0; pass < 3; pass += 1) {
+    for (const [chat, size] of [[parent, 152], [second, 142]]) {
+      const listed = await store.list(chat);
+      assert.equal(listed.children.length, size);
+      assert.ok(listed.children.every(child => child.parentTaskId === chat.parentTaskId));
+      assert.equal(listed.summaryCache.derived, 0);
+      assert.equal(listed.summaryCache.reused, size);
+    }
+  }
+  assertBounds(secondWarm, cachedBytes(firstWarm, secondWarm));
+
+  const writer = createChildTaskStore({ rootDir });
+  const updatedId = firstWarm.children[0].childId;
+  await writer.setStatus({ childId: updatedId, status: 'cancelled' });
+  const updated = await store.list(parent);
+  assert.equal(updated.children.find(child => child.childId === updatedId).status, 'cancelled');
+  assert.equal(updated.summaryCache.derived, 1);
+  assert.equal(updated.summaryCache.reused, 151);
+  assertBounds(updated, cachedBytes(updated, secondWarm));
+
+  const [first, coalesced] = await Promise.all([store.list(parent), store.list(parent)]);
+  const originalHead = first.children[0].historyHead.seq;
+  first.children[0].historyHead.seq = -1;
+  assert.equal(coalesced.children[0].historyHead.seq, originalHead);
+  const other = await store.list(second);
+  assert.equal(other.summaryCache.derived, 0);
+  const again = await store.list(parent);
+  assert.equal(again.summaryCache.derived, 0);
+  assert.equal(again.children[0].historyHead.seq, originalHead);
+});
+
 // Counts the calls made on child record files: each asynchronous one is a thread-pool round trip.
 function countWork(t, rootDir) {
   const children = path.join(rootDir, 'children') + path.sep;

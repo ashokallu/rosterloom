@@ -1665,6 +1665,34 @@ test('the ACP tool list returns retained sessions without walking their journals
   assert.ok(reads > 0);
 });
 
+test('Activity polls read the route pause policy once and observe changes on the next list', async t => {
+  let reads = 0;
+  let pausedKinds = [];
+  const f = await fixture(t, { hostOptions: {
+    readRoutePausePolicy: () => {
+      reads += 1;
+      return { ok: true, policy: { schemaVersion: 1, pausedKinds, allowedTuples: {} } };
+    },
+  } });
+  const childId = await f.seedPrior();
+  await f.seedPrior();
+  await f.seedPrior();
+  const { child } = await f.store.read({ childId });
+  const list = async () => {
+    reads = 0;
+    const reply = await f.host.list({ conversationId: child.parentTaskId }, { deferRecovery: true });
+    assert.equal(reply.ok, true);
+    assert.equal(reply.json.children.length, 3);
+    assert.equal(reads, 1);
+    return reply.json.children.map(item => item.observationRevision);
+  };
+  const before = await list();
+  pausedKinds = [child.agentKind];
+  const after = await list();
+  assert.ok(after.every((revision, index) => revision !== before[index]));
+  assert.deepEqual(await list(), after);
+});
+
 test("ACP list applies inclusive recorded activity bounds across polls", async t => {
   const { host, seedPrior, agentConfig } = await fixture(t, { storeKind: "v2" });
   const childId = await seedPrior({ status: "succeeded" });
@@ -2229,6 +2257,60 @@ test("resumeChildId shape: mutual exclusivity and non-empty string", async (t) =
   assert.match(missing.error, /resumeChildId must be a non-empty string/);
   assert.deepEqual(f.creates, [], "shape rejections must not mint a session");
   assert.deepEqual(f.prompts, [], "shape rejections must not dispatch a prompt");
+});
+
+test("cancellation retires a durable workspace hold absent from memory only after a confirmed stop", async t => {
+  for (const confirmed of [true, false]) {
+    await t.test(confirmed ? "confirmed stop" : "unconfirmed stop", async t => {
+      const f = await fixture(t, { storeKind: "v2" });
+      const childId = await f.seedPrior({ status: "failed" });
+      const resumed = await f.attemptResume({ resumeChildId: childId, message: "Start retained session" });
+      assert.equal(resumed.ok, true);
+      const { child } = await f.store.read({ childId });
+      assert.equal(child.status, "running");
+      const directory = path.join(f.rootDir, "follow-up-queues", childId);
+      await fs.mkdir(directory, { recursive: true });
+      const writeRow = async (messageId, extra) => {
+        const row = { schema: 1, childId, messageId, parentTaskId: child.parentTaskId,
+          agentKind: child.agentKind, sessionId: child.binding.sessionId, actor: "codex",
+          text: "Retained draft", queuedAt: new Date().toISOString(), startedAt: null,
+          state: "held", delivery: "not-dispatched",
+          workspaceHold: { schema: 1, code: "workspace_repair_held" }, ...extra };
+        const integrity = createHash("sha256").update(JSON.stringify(row)).digest("hex");
+        const file = path.join(directory, `${messageId}.json`);
+        await fs.writeFile(file, JSON.stringify({ ...row, integrity }));
+        return file;
+      };
+      const held = await writeRow("draft", {});
+      const uncertain = await writeRow("ambiguous", { state: "dispatching", delivery: "uncertain" });
+      const uncertainBefore = await fs.readFile(uncertain, "utf8");
+      const scope = { conversationId: child.parentTaskId, childId };
+      const promptsBefore = f.prompts.length;
+      if (!confirmed) f.setCancelError(new Error("cancel transport unavailable"));
+      const result = await f.host.cancel(scope);
+      assert.equal(result.ok, confirmed);
+      const { child: after } = await f.store.read({ childId });
+      assert.equal(after.status, confirmed ? "cancelled" : "reconciliation-required");
+      const { integrity, ...retained } = JSON.parse(await fs.readFile(held, "utf8"));
+      assert.equal(integrity, createHash("sha256").update(JSON.stringify(retained)).digest("hex"));
+      assert.equal(retained.state, confirmed ? "failed" : "held");
+      assert.equal(retained.delivery, "not-dispatched");
+      assert.equal(retained.startedAt, null);
+      assert.equal(retained.text, "Retained draft");
+      assert.equal(after.messages.some(message => message.messageId === retained.messageId), false);
+      assert.equal(await fs.readFile(uncertain, "utf8"), uncertainBefore);
+      assert.equal(f.prompts.length, promptsBefore);
+      if (confirmed) {
+        const orphan = await writeRow("retry-draft", {});
+        const cancelsBefore = f.cancelCalls.length;
+        const retried = await f.host.cancel(scope);
+        assert.equal(retried.ok, true);
+        assert.equal(JSON.parse(await fs.readFile(orphan, "utf8")).state, "failed");
+        assert.equal(f.cancelCalls.length, cancelsBefore);
+        assert.equal(f.prompts.length, promptsBefore);
+      }
+    });
+  }
 });
 
 test("a confirmed cancelled turn records cancellation instead of prompt completion", async t => {

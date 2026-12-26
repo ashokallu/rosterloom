@@ -2303,8 +2303,7 @@ export function createAcpChildTaskHost(options = {}) {
   }
   // An unavailable policy holds the route without asserting that the owner
   // paused it. The route identity is always the registered adapter kind.
-  function routePauseStatus(kind, modelId, effortId) {
-    const state = pausePolicyState();
+  function routePauseStatus(kind, modelId, effortId, state = pausePolicyState()) {
     if (!state.ok) return { state: 'unavailable', reason: state.reason };
     const decision = routePauseDecision(state.policy, { kind, modelId, effortId });
     return { state: decision.paused ? 'paused' : 'unpaused', reason: decision.reason };
@@ -4567,10 +4566,9 @@ export function createAcpChildTaskHost(options = {}) {
   // Recovery rewrites old queue rows and may claim ownership. Startup
   // eligibility instead reads their evidence as-is, including current-host
   // rows that the recovery scan deliberately skips.
-  async function inspectStartupFollowUps(childId) {
+  async function readPersistedFollowUps(childId) {
     const directory = path.join(followUpQueueDir, childId);
-    const entries = [...(followUpQueues.get(childId) ?? []), ...(followUpRecent.get(childId) ?? []),
-      ...(recoveredFollowUps.get(childId)?.entries ?? [])];
+    const entries = [];
     try {
       let names;
       try { names = await readdir(directory); }
@@ -4584,7 +4582,59 @@ export function createAcpChildTaskHost(options = {}) {
     } catch { return { entries, error: "follow-up-queue-unavailable" }; }
   }
 
+  async function inspectStartupFollowUps(childId) {
+    const persisted = await readPersistedFollowUps(childId);
+    return { ...persisted, entries: [...(followUpQueues.get(childId) ?? []), ...(followUpRecent.get(childId) ?? []),
+      ...(recoveredFollowUps.get(childId)?.entries ?? []), ...persisted.entries] };
+  }
+
+  async function retireCancelledFollowUpHolds(childId, parentTaskId, authorize) {
+    // Join a recovery that already read these rows before taking the queue lock.
+    await recoveredFollowUpWork.get(childId);
+    return withFollowUpQueueLock(childId, async () => {
+      try { await lstat(path.join(followUpQueueDir, childId)); }
+      catch (error) { if (error?.code === "ENOENT") return 0; throw error; }
+      const ownership = await ensureQueueOwnership({ waitMs: FOLLOW_UP_QUEUE_LOCK_WAIT_MS, verifyOnDisk: true });
+      if (!ownership.owner) throw new Error(ownership.reason);
+      const { child } = await store.read({ childId });
+      if (child.status !== STATUS_CANCELLED || child.parentTaskId !== parentTaskId ||
+          (child.resumeState != null && child.resumeState.phase !== "open") ||
+          child.recoveryFence != null || child.outputReconciliation != null ||
+          reconciliationRequired.has(childId)) return 0;
+
+      const { entries, error } = await readPersistedFollowUps(childId);
+      if (error) throw new Error(error);
+      const queued = entries.filter(row => row.state === "queued");
+      const held = entries.filter(row =>
+        (row.state === "held" || row.state === "interrupted-not-dispatched") &&
+        row.delivery === "not-dispatched" && row.startedAt === null && row.ack == null &&
+        (row.workspaceHold?.schema === 1 ||
+          (row.custodyHold != null && typeof row.custodyHold === "object" && !Array.isArray(row.custodyHold))) &&
+        row.parentTaskId === parentTaskId && row.agentKind === child.agentKind &&
+        row.sessionId === (child.binding?.sessionId ?? null) &&
+        // A held floor can preserve a queued successor during recovery.
+        !queued.some(tail => (tail.ordinal ?? 0) > (row.ordinal ?? 0)) &&
+        (!child.messages?.some(message => message.messageId === row.messageId) ||
+          isStoredPreWritePromptRefusal(child, row.messageId)));
+      if (held.length && (followUpDraining.has(childId) || sendingChildren.has(childId)))
+        throw new Error("a follow-up operation is still settling");
+      for (const row of held) {
+        authorize?.({ allowCancelling: true });
+        const settled = await settlePersistedFollowUp(childId, row.messageId, "failed", "not-dispatched",
+          "the child task was cancelled before this held follow-up was dispatched", true);
+        if (!settled) throw new Error("held follow-up retirement could not be persisted");
+        const remaining = (followUpQueues.get(childId) ?? []).filter(item => item.messageId !== row.messageId);
+        if (remaining.length) followUpQueues.set(childId, remaining);
+        else followUpQueues.delete(childId);
+      }
+      return held.length;
+    });
+  }
+
   async function recoverFollowUps(childId, { bounded = false } = {}) {
+    if (cancellingChildren.has(childId)) {
+      return { entries: [], error: "follow-up-recovery-pending", recoveryPending: true };
+    }
     const cached = recoveredFollowUps.get(childId);
     if (cached?.error === null && cached.entries.length > 0) return cached;
     if (recoveredFollowUpWork.has(childId)) {
@@ -32901,7 +32951,10 @@ export function createAcpChildTaskHost(options = {}) {
     // contextOccupancyForChild). The next poll re-reads, so a compact
     // recorded between polls is visible then.
     const compactionSnapshot = compactionState.getSnapshot();
-    const listedPauseRevision = pausePolicyRevision(pausePolicyState());
+    // The list projects one policy observation. Execution paths still read
+    // the policy when they make their own decision.
+    const listedPausePolicy = pausePolicyState();
+    const listedPauseRevision = pausePolicyRevision(listedPausePolicy);
     let worktreeVerifyMs = 0;
     let orphanReconciliationMs = 0, orphanCount = 0;
     for (let child of raw) {
@@ -33026,8 +33079,6 @@ export function createAcpChildTaskHost(options = {}) {
             lifecycle.terminalCause !== "cancelled")),
       );
       const listAdapter = child.agentKind == null ? null : adapters.get(child.agentKind);
-      const listRoutePaused = listAdapter == null || pausedRequestFailure(listAdapter,
-        { agentKind: child.agentKind, agentConfig: { modelId: child.modelId, effortId: child.effortId } }) !== null;
       const liveIdleNudgeEligible = Boolean(
         !recoveryPending &&
         !orphaned &&
@@ -33049,7 +33100,7 @@ export function createAcpChildTaskHost(options = {}) {
         retainedMatchesChild &&
         !retainedOnLive.outputInvalidated &&
         !retainedOnLive.claudeUsageLimit &&
-        !listRoutePaused &&
+        listAdapter != null && routePauseStatus(listAdapter.kind, child.modelId, child.effortId, listedPausePolicy).state === 'unpaused' &&
         !recoveryAuthorityHolds(child) &&
         !storedClaudeUsageLimitNotice(child) &&
         ["not-dispatched", "observed"].includes(retainedOnLive.delivery),
@@ -34148,10 +34199,10 @@ export function createAcpChildTaskHost(options = {}) {
     // Cancellation retires the ordered tail before the active prompt is
     // stopped. A queued follow-up is already owner-authorized, but sending it
     // after a cancellation request would contradict that exact decision.
-    if ((followUpQueues.get(childId)?.length ?? 0) > 0) {
-      void failFollowUpQueue(childId,
-        "the child task was cancelled before this queued follow-up was dispatched").catch(() => {});
-    }
+    const retiringQueue = LIVE_STATUSES.includes(child.status) && (followUpQueues.get(childId)?.length ?? 0) > 0
+      ? failFollowUpQueue(childId,
+        "the child task was cancelled before this queued follow-up was dispatched").catch(() => {})
+      : null;
     // Do not stop a connection that a follow-up reconnect is already closing.
     const reconnecting = followUpReconnects.get(childId);
     if (reconnecting) await reconnecting.closed;
@@ -34203,6 +34254,17 @@ export function createAcpChildTaskHost(options = {}) {
       });
     }
     if (child.status === STATUS_SUCCEEDED || child.status === STATUS_FAILED || child.status === STATUS_CANCELLED) {
+      if (child.status === STATUS_CANCELLED && !hasLocalChildActivity(childId)) {
+        cancellingChildren.add(childId);
+        try {
+          await retiringQueue;
+          const retired = await retireCancelledFollowUpHolds(childId, parentTaskId, authorize);
+          if (retired > 0) return succeed({ childId, status: STATUS_CANCELLED, cancelled: true, resumeAuthorized: false });
+        } catch {
+          return fail("the child task is cancelled, but held follow-up retirement could not be confirmed",
+            { childId, status: STATUS_CANCELLED, cancelled: true, code: "FOLLOW_UP_RETIREMENT_PENDING" });
+        } finally { cancellingChildren.delete(childId); }
+      }
       if (stoppedRecovery) return succeed({ childId, status: child.status, cancelled: true, automaticResumeStopped: true });
       return fail("this child task has already ended and cannot be cancelled");
     }
@@ -34477,7 +34539,13 @@ export function createAcpChildTaskHost(options = {}) {
     }
     reconciliationRequired.delete(childId);
     if (child.accessMode === "trusted-full-host") unconfirmedTrustedHostChildren.delete(childId);
-    releaseLiveChild(childId);
+    try {
+      await retiringQueue;
+      await retireCancelledFollowUpHolds(childId, parentTaskId, authorize);
+    } catch {
+      return fail("the child task is cancelled, but held follow-up retirement could not be confirmed",
+        { childId, status: STATUS_CANCELLED, cancelled: true, code: "FOLLOW_UP_RETIREMENT_PENDING" });
+    } finally { releaseLiveChild(childId); }
     return succeed({ childId, status: STATUS_CANCELLED, cancelled: true, resumeAuthorized: false,
       ...(child.accessMode === "trusted-full-host" ? {
         transportEmpty: true, providerCancellationConfirmed: false,

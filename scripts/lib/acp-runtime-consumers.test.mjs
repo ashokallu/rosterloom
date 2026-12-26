@@ -96,6 +96,44 @@ test('journal frames newer than the saved record decide the status', async t => 
   assert.deepEqual(await inspect(), { verified: true, counts: { grok: 1, pi: 1 } });
 });
 
+test('inventory exempts only exact undispatched holds on journal-backed cancelled sessions', async t => {
+  const { child, rootDir, inspect } = await fixture(t);
+  const hold = { state: 'held', delivery: 'not-dispatched', startedAt: null, sessionId: null,
+    parentTaskId: input.parentTaskId, agentKind: input.agentKind, workspaceHold: { schema: 1 } };
+  const cancelled = await child(input.agentKind, 'cancelled');
+  await queue(rootDir, cancelled, 'held', hold);
+  await queue(rootDir, cancelled, 'interrupted-not-dispatched', {
+    ...hold, state: 'interrupted-not-dispatched', workspaceHold: null, custodyHold: { schema: 1 },
+  });
+  assert.deepEqual(await inspect(), { verified: true, counts: {} });
+
+  const liveCases = [
+    ['cancelled', { delivery: 'uncertain' }],
+    ['cancelled', { startedAt: new Date().toISOString() }],
+    ['cancelled', { startedAt: undefined }],
+    ['cancelled', { ack: {} }],
+    ['cancelled', { sessionId: 'other' }],
+    ['cancelled', { parentTaskId: 'other' }],
+    ['cancelled', { agentKind: 'pi' }],
+    ['cancelled', { state: 'queued' }],
+    ['cancelled', { state: 'dispatching' }],
+    ['failed', {}],
+    ['running', {}],
+  ];
+  for (const [status, extra] of liveCases) {
+    const protectedId = await child(input.agentKind, status);
+    await queue(rootDir, protectedId, 'held', { ...hold, ...extra });
+  }
+  assert.deepEqual(await inspect(), { verified: true, counts: { 'codex-acp': liveCases.length } });
+
+  const directory = path.join(rootDir, 'follow-up-queues', cancelled);
+  const [name] = await fs.readdir(directory);
+  const file = path.join(directory, name);
+  const row = JSON.parse(await fs.readFile(file, 'utf8'));
+  await fs.writeFile(file, JSON.stringify({ ...row, integrity: 'invalid' }));
+  assert.deepEqual(await inspect(), { verified: false, counts: {} });
+});
+
 test('an undelivered follow-up keeps a closed session in use and counts it once', async t => {
   const { rootDir, child, inspect } = await fixture(t);
   const closed = await child('pi', 'succeeded');
