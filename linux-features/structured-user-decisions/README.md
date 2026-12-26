@@ -47,7 +47,9 @@ including reused files, and binds that evidence to the selected prebuilt CLI.
 Only pre-existing files with a current replacement and an unchanged identity
 are eligible. The current compiler cache and verified package are retained.
 Cleanup skips when the evidence or cache changes, the target is busy, or the
-process audit cannot verify it is unused. Hosts that need elevated process
+process audit cannot verify it is unused. If the evidence cannot be initialized,
+for example because the target is on a separately mounted filesystem, the build
+reports it and continues without cleanup evidence. Hosts that need elevated process
 visibility must have the matching standalone build-process auditor installed.
 
 Then add `structured-user-decisions` to `linux-features/features.json` and run

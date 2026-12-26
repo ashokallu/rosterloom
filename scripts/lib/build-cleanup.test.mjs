@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { checkProcessUse, installedAudit } from './build-cleanup.mjs';
+import { checkProcessUse, cleanupSummary, installedAudit } from './build-cleanup.mjs';
 import { processUse, auditRequest } from './build-process-audit.mjs';
 
 test('invisible processes and denied socket reads require the installed audit', t => {
@@ -264,4 +264,35 @@ test('process checker requires trusted installation and a successful, exact read
 test('read-only audit rejects arbitrary paths and invalid caller identities', () => {
   assert.throws(() => auditRequest('/etc', 1000), /invalid-target/);
   assert.throws(() => auditRequest('/example/codex-app-build-01234567-run', 0), /invalid-target/);
+});
+
+test('process audit accepts the CLI dependency cache only as an owned canonical directory', t => {
+  const cache = path.join(os.homedir(), '.cache', 'codex-desktop-dev');
+  fs.mkdirSync(cache, { recursive: true });
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(cache, 'audit-test-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const release = name => path.join(root, name, 'target/structured-user-decisions-cli/release');
+  for (const name of ['real', 'linked', 'file']) fs.mkdirSync(release(name), { recursive: true });
+  const deps = path.join(release('real'), 'deps');
+  fs.mkdirSync(deps);
+  const uid = process.getuid();
+  assert.match(auditRequest(deps, uid), /^(clear|in-use|incomplete-process-audit)$/);
+  assert.throws(() => auditRequest(deps, uid + 1), /invalid-target/);
+  assert.throws(() => auditRequest(path.join(release('real'), 'build'), uid), /invalid-target/);
+  fs.symlinkSync(deps, path.join(release('linked'), 'deps'));
+  assert.throws(() => auditRequest(path.join(release('linked'), 'deps'), uid), /invalid-target/);
+  fs.writeFileSync(path.join(release('file'), 'deps'), '');
+  assert.throws(() => auditRequest(path.join(release('file'), 'deps'), uid), /invalid-target/);
+});
+
+test('handoff summary counts CLI artifact cleanup problems with the build scratch ones', () => {
+  const targets = [{ outcome: 'removed' }, { outcome: 'skipped', auditIssue: 'audit-helper-missing' }];
+  assert.deepEqual(cleanupSummary(targets, { outcome: 'removed' }),
+    { cleanupSkipped: 1, cleanupAuditIssues: ['audit-helper-missing'] });
+  assert.deepEqual(cleanupSummary(targets, { outcome: 'partial', auditIssue: 'audit-helper-outdated' }),
+    { cleanupSkipped: 2, cleanupAuditIssues: ['audit-helper-missing', 'audit-helper-outdated'] });
+  assert.deepEqual(cleanupSummary(targets, { outcome: 'skipped', auditIssue: 'audit-helper-missing' }),
+    { cleanupSkipped: 2, cleanupAuditIssues: ['audit-helper-missing'] });
+  assert.deepEqual(cleanupSummary([], { outcome: 'skipped', reason: 'cli-not-selected' }),
+    { cleanupSkipped: 0, cleanupAuditIssues: [] });
 });

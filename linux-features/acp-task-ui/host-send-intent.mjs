@@ -152,6 +152,9 @@ export function transitionSendIntent(record, patch) {
   if (!record || record.tombstone === true) throw journalError("CONFLICT", "Send intent is expired");
   if (record.schema !== 1) throw journalError("CONTRACT_UNSUPPORTED", "Unknown send-intent version cannot execute");
   if (patch.provenNoContact === true && patch.hostProof !== undefined) return retractContactMarker(record, patch);
+  if (patch.requireInvokedPrompt === true && (record.state !== "prompt-invoked" || record.fenceHold === true)) {
+    throw journalError("CONFLICT", "Send intent no longer owns an invoked prompt");
+  }
   if (patch.requireNoContact === true && (patch.settled !== true ||
       !["preparing", "reserved"].includes(record.state) || record.contactPossible === true ||
       record.followUpPublished === true)) {

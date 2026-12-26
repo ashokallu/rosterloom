@@ -686,3 +686,29 @@ test("the approval change uses the checkbox that fired in either picker placemen
   assert.equal(checkbox(inline)?.checked === true, false);
   assert.equal(checkbox(workbench)?.checked === true, false);
 });
+
+test("hidden picker ancestors suppress grant refresh until visible again", async () => {
+  let grantReads = 0;
+  const f = fixture({
+    approvalBridge: {
+      async getGrantStatus() {
+        grantReads += 1;
+        return grantStatus();
+      },
+    },
+  });
+  await f.settle();
+  const initialReads = grantReads;
+
+  const panel = new f.Element("div");
+  f.mount.parentNode = panel;
+  panel.style = { display: "none" };
+  f.dispatch("visibilitychange");
+  await f.settle();
+  assert.equal(grantReads, initialReads, "hidden ancestor skips grant refresh on visibilitychange");
+
+  panel.style = { display: "" };
+  f.dispatch("visibilitychange");
+  await f.settle();
+  assert.equal(grantReads, initialReads + 1, "visible ancestor runs grant refresh on visibilitychange");
+});

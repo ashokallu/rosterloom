@@ -3293,6 +3293,46 @@ function acpTaskInlineFactory() {
     return state.alive && state.root.isConnected &&
       state.root.getAttribute("data-acp-task-id") === state.taskId;
   }
+  function hasHiddenClass(element, computed) {
+    if (computed && computed.display && computed.display !== "none") return false;
+    if (element.classList && typeof element.classList.contains === "function" &&
+        element.classList.contains("hidden")) return true;
+    return typeof element.className === "string" && /(?:^|\s)hidden(?:\s|$)/.test(element.className);
+  }
+  function isSurfaceVisible(root) {
+    if (!root || root.isConnected === false) return false;
+    var doc = root.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (doc && doc.visibilityState === "hidden") return false;
+    if (typeof root.checkVisibility === "function") {
+      try {
+        if (!root.checkVisibility({ visibilityProperty: true })) return false;
+      } catch (err) { }
+    }
+    var view = (doc && doc.defaultView) || (typeof window !== "undefined" ? window : null);
+    var child = null;
+    for (var el = root; el && el !== doc; child = el, el = el.parentNode) {
+      if (el.hidden === true || el.inert === true) return false;
+      if (typeof el.hasAttribute === "function" &&
+          (el.hasAttribute("hidden") || el.hasAttribute("inert"))) return false;
+      if (typeof el.getAttribute === "function" &&
+          el.getAttribute("aria-hidden") === "true") return false;
+      if (String(el.tagName || "").toUpperCase() === "DETAILS" && !el.open &&
+          (!child || String(child.tagName || "").toUpperCase() !== "SUMMARY")) return false;
+      var style = el.style;
+      if (style && (style.display === "none" || style.visibility === "hidden" ||
+          style.contentVisibility === "hidden" ||
+          (!style.display && typeof style.cssText === "string" &&
+            /(?:^|;)\s*display\s*:\s*none\b/i.test(style.cssText)))) return false;
+      var computed = null;
+      if (view && typeof view.getComputedStyle === "function") {
+        try { computed = view.getComputedStyle(el); } catch (err) { computed = null; }
+        if (computed && (computed.display === "none" || computed.visibility === "hidden" ||
+            computed.contentVisibility === "hidden")) return false;
+      }
+      if (hasHiddenClass(el, computed)) return false;
+    }
+    return true;
+  }
   function displayMessage(text) {
     var match = /^Host-bound project context:\n([\s\S]*?)\nTask:\n([\s\S]*)$/.exec(text);
     if (!match) return text;
@@ -10531,8 +10571,11 @@ function acpTaskInlineFactory() {
       if (refreshOpenCards) card.listResumeRevision = resumeEvidenceRevision(item);
       if (card.element.open && (wasHidden || refreshOpenCards && (forceDetails || awaitingUncertainFollowUpReceipt(card) || needsCompactRead(card) || card.resumeUnconfirmed === true || card.loadedRevision !== detailRevision(item) ||
           !state.resumeChecking && !card.resuming && resumeRowChangedSinceRead(card) ||
-          card.detailStoredOnly !== !taskAcpOn(state.taskId))))
+          card.detailStoredOnly !== !taskAcpOn(state.taskId)))) {
+        // A read that starts now already covers a change deferred while hidden.
+        if (!card.reading) card.detailDeferredWhileHidden = false;
         cardsToRead.push(card);
+      }
     }
     var visibleGroups = [];
     groupedCards.forEach(function (value) {
@@ -11320,10 +11363,19 @@ function acpTaskInlineFactory() {
   function scheduleActivityRefresh(state) {
     if (!active(state) || state.loading || state.activityRefreshTimer != null ||
         document.visibilityState !== "visible" || !(state.activityRefreshPending || state.snapshotBusy)) return;
+    if (!isSurfaceVisible(state.root)) {
+      state.wasHidden = true;
+      return;
+    }
     var delay = Math.max(250, (state.snapshotRetryAt || 0) - Date.now());
     state.activityRefreshTimer = setTimeout(function () {
       state.activityRefreshTimer = null;
       if (!active(state) || state.loading || document.visibilityState !== "visible") return;
+      if (!isSurfaceVisible(state.root)) {
+        state.wasHidden = true;
+        state.activityRefreshPending = true;
+        return;
+      }
       if (Date.now() < (state.snapshotRetryAt || 0)) { scheduleActivityRefresh(state); return; }
       load(state, false, { quiet: true });
     }, delay);
@@ -11427,6 +11479,7 @@ function acpTaskInlineFactory() {
       state.refreshDetails = false;
       var renderStartedAt = Date.now();
       renderPage(state, refreshDetails, true, options);
+      readDeferredCards(state);
       // Report the cost of this poll with the next one: how long the host
       // took, how long the render took, and how many cards were rebuilt.
       state.panelTiming = { renderMs: Date.now() - renderStartedAt,
@@ -11725,6 +11778,14 @@ function acpTaskInlineFactory() {
     }
     leavePoll(state);
     for (var card of state.cards.values()) detachSlashMenu(card);
+    if (state.visibilityObserver) {
+      try { state.visibilityObserver.disconnect(); } catch (err) { }
+      state.visibilityObserver = null;
+    }
+    if (state.resizeObserver) {
+      try { state.resizeObserver.disconnect(); } catch (err) { }
+      state.resizeObserver = null;
+    }
     if (state.activityRefreshTimer != null) clearTimeout(state.activityRefreshTimer);
     state.activityRefreshTimer = null;
     if (state.onVisibilityChange) document.removeEventListener("visibilitychange", state.onVisibilityChange);
@@ -11741,12 +11802,108 @@ function acpTaskInlineFactory() {
   var pollers = new Set();
   var pollTimer = null;
   var POLL_INTERVAL_MS = 3000;
+  // A child change that arrived while the panel was hidden skipped the read an
+  // open card needs. The list summary need not differ, so read it explicitly.
+  function readDeferredCards(state) {
+    if (!active(state) || !isSurfaceVisible(state.root)) return;
+    state.cards.forEach(function (card) {
+      if (!card.detailDeferredWhileHidden) return;
+      // Without a live list the read would be refused, so keep it for the next one.
+      if (card.element.open && !liveActivityCard(state, card)) return;
+      card.detailDeferredWhileHidden = false;
+      if (card.element.open)
+        readChild(state, card, { preservePage: true, force: true, automatic: true });
+    });
+  }
+  function syncSurfaceVisibility(state, fromDocumentVisibility) {
+    if (!active(state)) return;
+    var visible = isSurfaceVisible(state.root);
+    if (!visible) {
+      state.wasHidden = true;
+      if (state.activityRefreshTimer != null) {
+        clearTimeout(state.activityRefreshTimer);
+        state.activityRefreshTimer = null;
+        state.activityRefreshPending = true;
+      }
+      if (state.councilBand && typeof state.councilBand.syncVisibility === "function") {
+        state.councilBand.syncVisibility();
+      }
+      return;
+    }
+    var returned = state.wasHidden === true;
+    state.wasHidden = false;
+    if (!returned && !fromDocumentVisibility) return;
+    var needsRender = state.hiddenRenderPending === true;
+    state.hiddenRenderPending = false;
+    var needsLoad = state.activityRefreshPending === true || state.hiddenPollSkipped === true ||
+      (state.hasSnapshot && !freshSnapshot(state));
+    state.hiddenPollSkipped = false;
+    if (returned || fromDocumentVisibility) loadModelWaitPreferences(true);
+    if (needsRender) renderPage(state, false, false, { quiet: true });
+    if (needsLoad) {
+      if (!state.loading && (!state.snapshotFailed || Date.now() >= (state.snapshotRetryAt || 0))) {
+        load(state, false, { quiet: true });
+      } else {
+        state.activityRefreshPending = true;
+        scheduleActivityRefresh(state);
+      }
+    } else if (state.snapshotBusy) {
+      scheduleActivityRefresh(state);
+    }
+    // A load in progress reads these cards once its list has rendered.
+    if (!state.snapshotBusy && !state.loading) readDeferredCards(state);
+    if (state.councilBand && typeof state.councilBand.syncVisibility === "function") {
+      state.councilBand.syncVisibility();
+    }
+  }
+  function observeSurfaceVisibility(state) {
+    var root = state.root;
+    var doc = (root && root.ownerDocument) || (typeof document !== "undefined" ? document : null);
+    var view = (doc && doc.defaultView) || (typeof window !== "undefined" ? window : null);
+    var MutationObserverCtor = (view && view.MutationObserver) ||
+      (typeof MutationObserver === "function" ? MutationObserver : null);
+    if (typeof MutationObserverCtor === "function") {
+      try {
+        var mo = new MutationObserverCtor(function () {
+          syncSurfaceVisibility(state, false);
+        });
+        for (var el = root; el && el !== doc; el = el.parentNode) {
+          mo.observe(el, {
+            attributes: true,
+            attributeFilter: ["style", "class", "hidden", "inert", "aria-hidden"]
+          });
+        }
+        state.visibilityObserver = mo;
+      } catch (err) { state.visibilityObserver = null; }
+    }
+    var ResizeObserverCtor = (view && view.ResizeObserver) ||
+      (typeof ResizeObserver === "function" ? ResizeObserver : null);
+    if (typeof ResizeObserverCtor === "function") {
+      try {
+        var ro = new ResizeObserverCtor(function () {
+          syncSurfaceVisibility(state, false);
+        });
+        ro.observe(root);
+        state.resizeObserver = ro;
+      } catch (err) { state.resizeObserver = null; }
+    }
+    state.wasHidden = !isSurfaceVisible(root);
+  }
   function pollMountedSurfaces() {
     var pollLists = new Map();
     pollers.forEach(function (state) {
       if (!active(state)) { dispose(state); return; }
       state.pollTick += 1;
       if (document.visibilityState !== "visible") return;
+      if (!isSurfaceVisible(state.root)) {
+        state.wasHidden = true;
+        state.hiddenPollSkipped = true;
+        return;
+      }
+      if (state.wasHidden) {
+        syncSurfaceVisibility(state, false);
+        return;
+      }
       // A conversation with no working session polls on the slow cadence; a
       // session that is actually working keeps the fast one.
       if (!state.loading && (panelBusy(state) || state.pollTick % 4 === 0) &&
@@ -11861,6 +12018,14 @@ function acpTaskInlineFactory() {
       var detail = event && event.detail;
       if (!detail || !detail.taskId || detail.taskId === taskId) {
         state.activityRefreshPending = true;
+        if (!isSurfaceVisible(state.root)) {
+          state.wasHidden = true;
+          if (detail && detail.childId) {
+            var hiddenCard = state.cards.get(detail.childId);
+            if (hiddenCard && hiddenCard.element.open) hiddenCard.detailDeferredWhileHidden = true;
+          }
+          return;
+        }
         scheduleActivityRefresh(state);
         if (state.snapshotBusy || state.loading) return;
         if (detail && detail.childId) {
@@ -11872,14 +12037,12 @@ function acpTaskInlineFactory() {
       }
     };
     state.onVisibilityChange = function () {
-      if (active(state) && document.visibilityState === "visible") {
-        loadModelWaitPreferences(true);
-        if (state.hasSnapshot && !freshSnapshot(state) && !state.snapshotFailed && !state.loading) {
-          load(state, false, { quiet: true });
-          return;
-        }
+      if (!active(state)) return;
+      if (document.visibilityState === "visible") {
+        syncSurfaceVisibility(state, true);
+      } else {
+        syncSurfaceVisibility(state, false);
       }
-      scheduleActivityRefresh(state);
     };
     state.onModelWaitChange = function (event) {
       var host = bridge();
@@ -11894,18 +12057,34 @@ function acpTaskInlineFactory() {
         });
         modelWaitState.error = null;
         modelWaitState.loaded = true;
-        if (active(state)) renderPage(state, undefined, undefined, { quiet: true });
+        if (active(state)) {
+          if (isSurfaceVisible(state.root)) renderPage(state, undefined, undefined, { quiet: true });
+          else { state.wasHidden = true; state.hiddenRenderPending = true; }
+        }
         return;
       }
-      if (active(state)) loadModelWaitPreferences(true);
+      if (active(state)) {
+        if (isSurfaceVisible(state.root)) loadModelWaitPreferences(true);
+        else { state.wasHidden = true; state.hiddenRenderPending = true; }
+      }
     };
     state.onDraftChange = function () {
       if (!active(state)) return;
+      if (!isSurfaceVisible(state.root)) {
+        state.wasHidden = true;
+        state.hiddenRenderPending = true;
+        return;
+      }
       for (var card of state.cards.values()) refreshChildActions(state, card);
     };
     state.onTurnChange = function (event) {
       if (active(state) && event.detail && event.detail.taskId === taskId) {
         state.page = 0;
+        if (!isSurfaceVisible(state.root)) {
+          state.wasHidden = true;
+          state.hiddenRenderPending = true;
+          return;
+        }
         renderPage(state);
       }
     };
@@ -13704,6 +13883,7 @@ function acpTaskInlineFactory() {
     renderPage(state);
     load(state);
     state.pollTick = 0;
+    observeSurfaceVisibility(state);
     joinPoll(state);
     // A Workbench tab that mounts after a model name was chosen claims that choice.
     if (inWorkbench) claimWorkbenchReveal(state);

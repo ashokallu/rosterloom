@@ -375,7 +375,8 @@ export async function createReuseFixture(t, hostOptions = {}, { includeDeepSeek 
   }
 
   async function invokeNativeSend(inputOverrides, toolName = 'acp_send_child_task') {
-    const { preRecordRelease = true, originHead = head, assertCheckoutHook = null, ...requestOverrides } = inputOverrides ?? {};
+    const { preRecordRelease = true, originHead = head, assertCheckoutHook = null,
+      assertCurrentHook = null, ...requestOverrides } = inputOverrides ?? {};
     if (requestOverrides.reopenChildId && preRecordRelease)
       await recordFixtureRelease(requestOverrides.reopenChildId);
     callCounter += 1;
@@ -424,7 +425,7 @@ export async function createReuseFixture(t, hostOptions = {}, { includeDeepSeek 
           const lease = origin.acquireFollowUpTurnLease(getCommittedTurnId);
           const bind = (view) => ({
             checkout: { checkoutRoot: source, head: originHead },
-            assertCurrent: view.assertCurrent,
+            assertCurrent: () => { assertCurrentHook?.(); return view.assertCurrent(); },
             assertCheckout: async () => {
               if (assertCheckoutHook) await assertCheckoutHook();
               assert.equal(git('rev-parse', 'HEAD'), originHead);

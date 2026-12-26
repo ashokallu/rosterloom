@@ -1,12 +1,28 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { patchBreaksJavaScriptSyntax } = require("../../scripts/patches/lib/javascript-syntax.js");
 const {
+  HIDDEN_SECONDARY_PANE_ASSET_NEEDLES,
+  SOFTWARE_COMPOSITING_CHANNEL,
+  SOFTWARE_REDRAW_GUARD_MARKER,
+  applyBrowserSoftwareCompositingStatusPatch,
+  applyBrowserSoftwareRedrawGuardPatch,
+  applyHiddenSecondaryPanePatch,
+  codexLinuxIsSoftwareCompositing,
+  createBrowserSoftwareRedrawGuardSource,
+  matchesHiddenSecondaryPaneContract,
   patchAnnotationMutationScans,
   patchAnnotationSurfaceObserver,
   patchBrowserRuntimeSnapshots,
+  patchBrowserSoftwareCompositingStatus,
+  patchBrowserSoftwareRedrawGuard,
+  patchHiddenSecondaryPane,
 } = require("./browser-performance.js");
 
 const transport = [
@@ -256,11 +272,745 @@ test("Browser performance patches skip duplicate, drifted and already patched co
     [patchBrowserRuntimeSnapshots, transport, "receiveAnnotationMessage"],
     [patchAnnotationSurfaceObserver, surfaceRegistry, '"disposed"'],
     [patchAnnotationMutationScans, annotationDetector, "composedPath"],
+    [patchBrowserSoftwareCompositingStatus, softwareCompositingMainFixture, "getGPUFeatureStatus"],
+    [patchBrowserSoftwareRedrawGuard, browserPreloadFixture, "codex_desktop:connect-browser-page"],
   ]) {
     const patched = patch(source);
     assert.ok(patched);
     assert.equal(patch(patched), null);
     assert.equal(patch(source + source), null);
     assert.equal(patch(source.replace(needle, "contractDrift")), null);
+  }
+});
+
+const softwareCompositingMainFixture = [
+  'function checkBackdrop(){return "enabled"===tP.app.getGPUFeatureStatus().gpu_compositing}',
+  'function bindGuest(t){eux.has(t)||(eux.add(t),t.on("ipc-message-sync",(e,r)=>{if("codex_desktop:get-browser-annotation-api-policy"===r){e.returnValue={enabled:!0}}}))}',
+].join("\n");
+
+const browserPreloadFixture = [
+  'const { ipcRenderer } = require("electron");',
+  'ipcRenderer.postMessage("codex_desktop:connect-browser-page", void 0, []);',
+  'ipcRenderer.sendSync("codex_desktop:get-browser-annotation-api-policy");',
+  "//# sourceMappingURL=browser-page-preload.js.map",
+].join("\n");
+
+const hiddenSecondaryPaneFixture = [
+  "function renderSecondary(a,f,L,gl,p,o,mU){",
+  "let b,I,D=a.standalone||f&&!a.open;",
+  "b=(0,o.jsx)(p.X,{view:gl,getInput:()=>({...a,hasStrip:!1,hidden:D})});",
+  'let t=L,n=f,r=D;I=n?(0,o.jsx)(mU.Y,{mode:r?"hidden":"visible",children:t}):!r&&t;',
+  "return {hidden:D,rendered:I};}",
+  "function renderFallback(Q,eo,Z,e2,o,tI){",
+  'let e5=Q&&!eo,k=Z?(0,o.jsx)(tI.Y,{mode:e5?"visible":"hidden",children:e2}):!eo&&e2;',
+  "return k;}",
+].join("\n");
+
+test("Browser software compositing IPC reports software vs hardware accurately without breaking policy IPC", () => {
+  assert.equal(codexLinuxIsSoftwareCompositing({ getGPUFeatureStatus: () => ({ gpu_compositing: "enabled" }) }), false);
+  assert.equal(codexLinuxIsSoftwareCompositing({ getGPUFeatureStatus: () => ({ gpu_compositing: "enabled_on" }) }), false);
+  assert.equal(codexLinuxIsSoftwareCompositing({ getGPUFeatureStatus: () => ({ gpu_compositing: "disabled_software" }) }), true);
+  assert.equal(codexLinuxIsSoftwareCompositing({ getGPUFeatureStatus: () => ({ gpu_compositing: "unavailable_off" }) }), true);
+  assert.equal(
+    codexLinuxIsSoftwareCompositing({
+      getGPUFeatureStatus: () => ({}),
+      commandLine: { hasSwitch: name => name === "disable-gpu-compositing" },
+    }),
+    true,
+  );
+  assert.equal(codexLinuxIsSoftwareCompositing(null), false);
+
+  const renamed = softwareCompositingMainFixture
+    .replace(/\btP\b/g, "elMod")
+    .replace(/\beux\b/g, "seenSet");
+  const patched = patchBrowserSoftwareCompositingStatus(renamed);
+  assert.ok(patched);
+  assert.doesNotThrow(() => new Function(patched));
+
+  let status = { gpu_compositing: "disabled_software" };
+  let syncListener = null;
+  const guest = {
+    on(event, fn) {
+      if (event === "ipc-message-sync") syncListener = fn;
+    },
+  };
+  const context = {
+    elMod: { app: { getGPUFeatureStatus: () => status, commandLine: { hasSwitch: () => false } } },
+    seenSet: new WeakSet(),
+  };
+  vm.runInNewContext(`${patched}\nbindGuest(guest);`, { ...context, guest });
+  assert.equal(typeof syncListener, "function");
+
+  const swEvent = { returnValue: null };
+  syncListener(swEvent, SOFTWARE_COMPOSITING_CHANNEL);
+  assert.equal(swEvent.returnValue, true);
+
+  status = { gpu_compositing: "enabled" };
+  const hwEvent = { returnValue: null };
+  syncListener(hwEvent, SOFTWARE_COMPOSITING_CHANNEL);
+  assert.equal(hwEvent.returnValue, false);
+
+  const policyEvent = { returnValue: null };
+  syncListener(policyEvent, "codex_desktop:get-browser-annotation-api-policy");
+  assert.deepEqual({ ...policyEvent.returnValue }, { enabled: true });
+});
+
+function createRedrawGuardHarness({ softwareCompositing, userActivation = false }) {
+  const intervals = new Map();
+  const windowCaptureListeners = new Map();
+  const windowBubbleListeners = new Map();
+  const documentListeners = new Map();
+  const videos = [];
+  const animations = [];
+  let pointElements = [];
+
+  function addListener(map, type, fn) {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push(fn);
+  }
+
+  function dispatch(map, type, event) {
+    for (const fn of map.get(type) || []) fn(event);
+  }
+
+  function makeElement(tagName, { attrs = {}, className = "", parent = null, videosInside = [] } = {}) {
+    return {
+      tagName,
+      className,
+      parentElement: parent,
+      parentNode: parent,
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
+      removeAttribute(name) { delete attrs[name]; },
+      querySelectorAll(selector) { return selector === "video" ? videosInside : []; },
+    };
+  }
+
+  function makeVideo(overrides = {}) {
+    const attrs = overrides.autoplay ? { autoplay: "" } : {};
+    const video = {
+      ...makeElement("VIDEO", { attrs }),
+      muted: true,
+      defaultMuted: false,
+      volume: 1,
+      loop: false,
+      autoplay: Boolean(overrides.autoplay),
+      paused: false,
+      srcObject: null,
+      pauseCalls: 0,
+      pause() {
+        this.paused = true;
+        this.pauseCalls += 1;
+      },
+      play() {
+        this.paused = false;
+        dispatch(documentListeners, "play", { type: "play", target: this });
+        dispatch(documentListeners, "playing", { type: "playing", target: this });
+      },
+      playAsync() {
+        this.paused = false;
+        return new Promise(resolve => {
+          setImmediate(() => {
+            if (!this.paused) dispatch(documentListeners, "play", { type: "play", target: this });
+            if (!this.paused) dispatch(documentListeners, "playing", { type: "playing", target: this });
+            resolve();
+          });
+        });
+      },
+      ...overrides,
+    };
+    videos.push(video);
+    return video;
+  }
+
+  function makeAnimation(iterations, playState = "running") {
+    return {
+      playState,
+      pauseCalls: 0,
+      effect: { getTiming: () => ({ iterations }) },
+      pause() {
+        this.playState = "paused";
+        this.pauseCalls += 1;
+      },
+    };
+  }
+
+  const document = {
+    readyState: "complete",
+    visibilityState: "visible",
+    activeElement: null,
+    addEventListener(type, fn) { addListener(documentListeners, type, fn); },
+    querySelectorAll(selector) { return selector === "video" ? videos : []; },
+    getAnimations() { return animations; },
+    elementsFromPoint() { return pointElements; },
+  };
+  const window = {
+    addEventListener(type, fn, capture) {
+      addListener(capture ? windowCaptureListeners : windowBubbleListeners, type, fn);
+    },
+  };
+  const sandbox = {
+    globalThis: null,
+    window,
+    document,
+    navigator: { userActivation: { hasBeenActive: userActivation } },
+    require(name) {
+      if (name === "electron") {
+        return {
+          ipcRenderer: {
+            sendSync(channel) {
+              assert.equal(channel, SOFTWARE_COMPOSITING_CHANNEL);
+              return softwareCompositing;
+            },
+          },
+        };
+      }
+      throw new Error(`unexpected require: ${name}`);
+    },
+    Date,
+    Set,
+    WeakMap,
+    WeakSet,
+    Number,
+    Boolean,
+    Promise,
+    queueMicrotask,
+    setTimeout,
+    clearTimeout,
+    setInterval(fn, delay) {
+      const id = intervals.size + 1;
+      intervals.set(id, { fn, delay });
+      return id;
+    },
+    clearInterval(id) { intervals.delete(id); },
+  };
+  sandbox.globalThis = sandbox;
+
+  const guardSource = createBrowserSoftwareRedrawGuardSource();
+  assert.doesNotThrow(() => new Function(guardSource));
+  vm.runInNewContext(guardSource, sandbox);
+
+  const flushMicrotasks = () => Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve());
+
+  return {
+    sandbox,
+    document,
+    windowListeners: windowCaptureListeners,
+    windowBubbleListeners,
+    documentListeners,
+    videos,
+    animations,
+    intervals,
+    makeElement,
+    makeVideo,
+    makeAnimation,
+    setPointElements(list) { pointElements = list; },
+    async emitWindow(type, event, targetAction, { stopPropagation = false } = {}) {
+      const ev = { type, ...event };
+      dispatch(windowCaptureListeners, type, ev);
+      // Blink runs a microtask checkpoint between native event listeners (before target onclick).
+      await flushMicrotasks();
+      if (typeof targetAction === "function") targetAction(ev);
+      await flushMicrotasks();
+      if (!stopPropagation) {
+        dispatch(windowBubbleListeners, type, ev);
+        await flushMicrotasks();
+      }
+    },
+    emitDocument(type, event) { dispatch(documentListeners, type, { type, ...event }); },
+    flushMicrotasks,
+    waitNextTask() { return new Promise(resolve => setTimeout(resolve, 10)); },
+  };
+}
+
+test("Browser software redraw guard stays completely inactive under hardware compositing", () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: false });
+  assert.equal(harness.windowListeners.size, 0);
+  assert.equal(harness.documentListeners.size, 0);
+  const video = harness.makeVideo({ muted: true, autoplay: true, loop: true });
+  video.play();
+  assert.equal(video.paused, false);
+  assert.equal(video.pauseCalls, 0);
+});
+
+test("Browser software redraw guard stops unattended video/infinite animations while preserving intentional playback", async () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
+
+  // Unattended muted feed video and looping GIF-video are paused and autoplay stripped.
+  const feedVideo = harness.makeVideo({ muted: true, autoplay: true });
+  const gifVideo = harness.makeVideo({ muted: false, loop: true, autoplay: true });
+  // Live WebRTC stream and intentional unmuted non-looping playback are preserved.
+  const liveStreamVideo = harness.makeVideo({ muted: true, srcObject: { id: "stream-1" } });
+  const intentionalUnmutedVideo = harness.makeVideo({ muted: false, volume: 0.8, loop: false, autoplay: false });
+
+  feedVideo.play();
+  gifVideo.play();
+  liveStreamVideo.play();
+  intentionalUnmutedVideo.play();
+
+  assert.equal(feedVideo.paused, true);
+  assert.equal(feedVideo.autoplay, false);
+  assert.equal(gifVideo.paused, true);
+  assert.equal(liveStreamVideo.paused, false);
+  assert.equal(intentionalUnmutedVideo.paused, false);
+
+  // Untrusted clicks and unrelated tweet Like clicks/scroll keys do NOT unlock feedVideo.
+  const article = harness.makeElement("ARTICLE", { videosInside: [feedVideo] });
+  const likeButton = harness.makeElement("BUTTON", { attrs: { "aria-label": "Like" }, parent: article });
+  await harness.emitWindow("click", { isTrusted: false, target: feedVideo, composedPath: () => [feedVideo] });
+  await harness.emitWindow("click", { isTrusted: true, target: likeButton, clientX: 20, clientY: 20 });
+  await harness.emitWindow("keydown", { isTrusted: true, key: "ArrowDown", target: likeButton });
+  feedVideo.play();
+  assert.equal(feedVideo.paused, true);
+
+  // Clicking a transparent overlay positioned over feedVideo unlocks intentional playback.
+  const overlay = harness.makeElement("DIV", { parent: article });
+  harness.setPointElements([overlay, feedVideo]);
+  await harness.emitWindow("pointerdown", { isTrusted: true, target: overlay, clientX: 120, clientY: 240 });
+  feedVideo.play();
+  assert.equal(feedVideo.paused, false);
+
+  // Clicking an explicit media play button inside the player container unlocks gifVideo.
+  harness.setPointElements([]);
+  const playerBox = harness.makeElement("DIV", {
+    attrs: { "data-testid": "videoPlayer" },
+    parent: article,
+    videosInside: [gifVideo],
+  });
+  const playButton = harness.makeElement("BUTTON", {
+    attrs: { "data-testid": "playButton", "aria-label": "Play" },
+    parent: playerBox,
+  });
+  await harness.emitWindow("click", { isTrusted: true, target: playButton });
+  gifVideo.play();
+  assert.equal(gifVideo.paused, false);
+
+  // Unmuting a video after a trusted click also preserves playback.
+  const unmutedLater = harness.makeVideo({ muted: true, autoplay: true });
+  unmutedLater.play();
+  assert.equal(unmutedLater.paused, true);
+  const customUnmute = harness.makeElement("BUTTON", { parent: article });
+  await harness.emitWindow("click", { isTrusted: true, target: customUnmute });
+  unmutedLater.muted = false;
+  unmutedLater.volume = 1;
+  harness.emitDocument("volumechange", { target: unmutedLater });
+  unmutedLater.play();
+  assert.equal(unmutedLater.paused, false);
+
+  // Infinite CSS/Web animations are paused while finite animations & transitions stay running.
+  const spinner = harness.makeAnimation(Infinity);
+  const transition = harness.makeAnimation(1);
+  const finite = harness.makeAnimation(3);
+  harness.animations.push(spinner, transition, finite);
+  harness.emitDocument("animationstart", { target: { getAnimations: () => [spinner, transition] } });
+  harness.emitDocument("visibilitychange", {});
+  assert.equal(spinner.playState, "paused");
+  assert.equal(transition.playState, "running");
+  assert.equal(finite.playState, "running");
+});
+
+test("Browser software redraw guard stops late script animations within one bounded sweep", () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: true });
+  assert.equal(harness.intervals.size, 1);
+  const [sweep] = harness.intervals.values();
+  assert.ok(sweep.delay >= 1000 && sweep.delay <= 5000);
+
+  // Element.animate() after load: no load, animationstart or visibility event follows.
+  const lateSpinner = harness.makeAnimation(Infinity);
+  const lateFinite = harness.makeAnimation(3);
+  harness.animations.push(lateSpinner, lateFinite);
+  sweep.fn();
+  assert.equal(lateSpinner.playState, "paused");
+  assert.equal(lateFinite.playState, "running");
+  assert.equal(lateFinite.pauseCalls, 0);
+  lateSpinner.playState = "running";
+  sweep.fn();
+  assert.equal(lateSpinner.playState, "paused");
+
+  // Repeated visibility events keep one timer, and a hidden page keeps none.
+  harness.emitDocument("visibilitychange", {});
+  assert.equal(harness.intervals.size, 1);
+  harness.document.visibilityState = "hidden";
+  harness.emitDocument("visibilitychange", {});
+  assert.equal(harness.intervals.size, 0);
+  harness.document.visibilityState = "visible";
+  harness.emitDocument("visibilitychange", {});
+  assert.equal(harness.intervals.size, 1);
+
+  assert.equal(createRedrawGuardHarness({ softwareCompositing: false }).intervals.size, 0);
+});
+
+test("Browser software redraw guard preserves plain, localized, and keyboard Play controls in div and body without unlocking unrelated autoplay", async () => {
+  // Case 1: <div><video autoplay loop muted playsinline></video><button onclick="video.play()">Play</button></div>
+  // plus a sibling unrelated autoplay video that must stay paused.
+  const divHarness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
+  const body = divHarness.makeElement("BODY");
+  const wrapper = divHarness.makeElement("DIV", { parent: body });
+  const targetVideo = divHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: wrapper, parentNode: wrapper });
+  const unrelatedVideo = divHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: body, parentNode: body });
+  await targetVideo.playAsync();
+  await unrelatedVideo.playAsync();
+  assert.equal(targetVideo.paused, true);
+  assert.equal(unrelatedVideo.paused, true);
+
+  // Plain <button> with no aria-label/data-testid (or localized text) clicking targetVideo.play().
+  // emitWindow drains microtasks between capture and onclick just like Blink.
+  const plainPlayButton = divHarness.makeElement("BUTTON", { parent: wrapper });
+  let playTask;
+  await divHarness.emitWindow("click", { isTrusted: true, target: plainPlayButton, detail: 1, clientX: 40, clientY: 40 }, () => {
+    playTask = targetVideo.playAsync();
+  });
+  await playTask;
+  assert.equal(targetVideo.paused, false, "plain Play button inside div keeps video playing after Blink inter-listener microtasks");
+
+  // Unrelated autoplay video must remain guarded after the Play click.
+  await unrelatedVideo.playAsync();
+  assert.equal(unrelatedVideo.paused, true, "clicking Play on one video does not unlock unrelated autoplay videos");
+
+  // Case 2: Both <video> and plain <button> directly inside <body> (localized text / icon button).
+  const bodyHarness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
+  const directBody = bodyHarness.makeElement("BODY");
+  const bodyVideo = bodyHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: directBody, parentNode: directBody });
+  const bodyOtherVideo = bodyHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: directBody, parentNode: directBody });
+  await bodyVideo.playAsync();
+  await bodyOtherVideo.playAsync();
+  assert.equal(bodyVideo.paused, true);
+  assert.equal(bodyOtherVideo.paused, true);
+
+  // Untrusted synthetic click calling bodyVideo.play() must NOT unlock it.
+  const localizedButton = bodyHarness.makeElement("BUTTON", { parent: directBody });
+  let untrustedTask;
+  await bodyHarness.emitWindow("click", { isTrusted: false, target: localizedButton, detail: 1 }, () => {
+    untrustedTask = bodyVideo.playAsync();
+  });
+  await untrustedTask;
+  assert.equal(bodyVideo.paused, true, "untrusted synthetic click does not unlock autoplay video");
+
+  // Genuine click on plain localized button directly in body (even via async microtask handler).
+  let bodyPlayTask;
+  await bodyHarness.emitWindow("click", { isTrusted: true, target: localizedButton, detail: 1, clientX: 12, clientY: 12 }, () => {
+    Promise.resolve().then(() => { bodyPlayTask = bodyVideo.playAsync(); });
+  });
+  await bodyPlayTask;
+  assert.equal(bodyVideo.paused, false, "plain localized Play button directly in body keeps video playing");
+  await bodyOtherVideo.playAsync();
+  assert.equal(bodyOtherVideo.paused, true, "sibling autoplay video directly in body stays paused");
+
+  // Case 2b: stopPropagation() prevents window bubble, yet the started video still stays playing
+  // and an unrelated sibling video stays paused once the tight next-task cleanup runs.
+  const stopHarness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
+  const stopBody = stopHarness.makeElement("BODY");
+  const stopVideo = stopHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: stopBody, parentNode: stopBody });
+  const stopUnrelated = stopHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: stopBody, parentNode: stopBody });
+  await stopVideo.playAsync();
+  await stopUnrelated.playAsync();
+  const stopBtn = stopHarness.makeElement("BUTTON", { parent: stopBody });
+  let stopPlayTask;
+  await stopHarness.emitWindow(
+    "click",
+    { isTrusted: true, target: stopBtn, detail: 1, clientX: 16, clientY: 16 },
+    () => { stopPlayTask = stopVideo.playAsync(); },
+    { stopPropagation: true },
+  );
+  await stopPlayTask;
+  assert.equal(stopVideo.paused, false, "stopPropagation() Play click keeps video playing");
+  await stopHarness.waitNextTask();
+  await stopUnrelated.playAsync();
+  assert.equal(stopUnrelated.paused, true, "unrelated autoplay video stays paused after stopPropagation() cleanup");
+
+  // Case 3: Keyboard activation (Enter/Space/localized KeyK) preserves explicit play,
+  // while keyboard click at (0,0) on an unrelated button does not hit a video at (0,0).
+  const keyHarness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
+  const keyBody = keyHarness.makeElement("BODY");
+  const keyVideo = keyHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: keyBody, parentNode: keyBody });
+  const cornerVideo = keyHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: keyBody, parentNode: keyBody });
+  await keyVideo.playAsync();
+  await cornerVideo.playAsync();
+  assert.equal(keyVideo.paused, true);
+  assert.equal(cornerVideo.paused, true);
+
+  // Keyboard click (detail: 0, clientX: 0, clientY: 0) on an unrelated button must not unlock cornerVideo at (0,0).
+  const unrelatedBtn = keyHarness.makeElement("BUTTON", { parent: keyBody });
+  keyHarness.setPointElements([cornerVideo]);
+  await keyHarness.emitWindow("click", { isTrusted: true, target: unrelatedBtn, detail: 0, clientX: 0, clientY: 0 });
+  await cornerVideo.playAsync();
+  assert.equal(cornerVideo.paused, true, "keyboard click at (0,0) does not unlock unrelated video at viewport origin");
+
+  // Keyboard keydown (localized layout key with code KeyK) explicitly calling keyVideo.play().
+  let keyPlayTask;
+  keyHarness.document.activeElement = localizedButton;
+  await keyHarness.emitWindow("keydown", { isTrusted: true, key: "л", code: "KeyK", target: localizedButton }, () => {
+    keyPlayTask = keyVideo.playAsync();
+  });
+  await keyPlayTask;
+  assert.equal(keyVideo.paused, false, "keyboard activation calling play() preserves playback");
+});
+
+test("Browser software redraw guard keeps a watched video playing when the user mutes it", async () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: true });
+  const body = harness.makeElement("BODY");
+  const localizedMute = harness.makeElement("BUTTON", { attrs: { "aria-label": "Ton aus" }, parent: body });
+  const cases = [
+    ["m key", "keydown", { key: "m", target: body }, video => { video.muted = true; }],
+    ["volume key", "keydown", { key: "ArrowDown", target: body }, video => { video.volume = 0; }],
+    ["localized button", "click", { target: localizedMute }, video => { video.muted = true; }],
+  ];
+  for (const [label, type, event, mute] of cases) {
+    const video = harness.makeVideo({ muted: false, volume: 0.8, paused: true });
+    video.play();
+    assert.equal(video.paused, false, label);
+    await harness.emitWindow(type, { isTrusted: true, ...event }, () => mute(video));
+    harness.emitDocument("volumechange", { target: video });
+    harness.emitDocument("visibilitychange", {});
+    assert.equal(video.paused, false, label);
+  }
+
+  // A page that starts a silent video near an unrelated key press stays blocked.
+  const feed = harness.makeVideo({ muted: true, paused: true });
+  await harness.emitWindow("keydown", { isTrusted: true, key: "ArrowDown", target: body });
+  feed.paused = false;
+  harness.emitDocument("volumechange", { target: feed });
+  assert.equal(feed.paused, true);
+
+  // Without user input, a page muting its own video no longer looks watched.
+  const quiet = createRedrawGuardHarness({ softwareCompositing: true, userActivation: true });
+  const selfMuted = quiet.makeVideo({ muted: false, volume: 0.8, paused: true });
+  selfMuted.play();
+  selfMuted.muted = true;
+  quiet.emitDocument("volumechange", { target: selfMuted });
+  assert.equal(selfMuted.paused, true);
+});
+
+test("Browser software redraw guard covers open shadow roots within a bounded scan", async () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: true });
+  const [sweep] = harness.intervals.values();
+  let visited = 0;
+  harness.document.createTreeWalker = scope => {
+    const nodes = scope === harness.document ? lightNodes : scope.elements;
+    let index = 0;
+    return { nextNode() { visited += 1; return nodes[index++] ?? null; } };
+  };
+  function attach(host, videos = [], elements = []) {
+    const listeners = new Map();
+    const root = { nodeType: 11, host, elements, videos, animations: [], added: 0,
+      addEventListener(type, fn) { root.added += 1; listeners.set(type, fn); },
+      querySelectorAll: selector => selector === "video" ? videos : [],
+      getAnimations: () => root.animations,
+      emit(type, target) { listeners.get(type)?.({ type, target }); } };
+    host.shadowRoot = root;
+    host.isConnected = true;
+    return root;
+  }
+  const video = () => {
+    const item = harness.makeVideo({ muted: true, loop: true, paused: true });
+    harness.videos.pop(); // Not reachable from the document's own query.
+    return item;
+  };
+  const start = (root, item) => { item.paused = false; root.emit("play", item); };
+
+  // A late nested component: autoplay and an infinite animation are both stopped.
+  const nestedVideo = video();
+  const nestedHost = harness.makeElement("X-INNER");
+  const nested = attach(nestedHost, [nestedVideo]);
+  const spinner = harness.makeAnimation(Infinity);
+  const finite = harness.makeAnimation(2);
+  nested.animations.push(spinner, finite);
+  nestedVideo.paused = false;
+  const outerHost = harness.makeElement("X-OUTER");
+  attach(outerHost, [], [nestedHost]);
+  const closedHost = harness.makeElement("X-CLOSED");
+  closedHost.shadowRoot = null;
+  const lightNodes = [closedHost, outerHost];
+  sweep.fn();
+  assert.equal(nestedVideo.paused, true);
+  assert.equal(spinner.playState, "paused");
+  assert.equal(finite.playState, "running");
+  start(nested, nestedVideo);
+  assert.equal(nestedVideo.paused, true, "later autoplay inside the root is stopped by its own listener");
+  const added = nested.added;
+  sweep.fn();
+  assert.equal(nested.added, added, "a root is only listened to once");
+
+  // A Play button in a root no scan has reached yet still starts its video.
+  const playerVideo = video();
+  const playerHost = harness.makeElement("X-PLAYER");
+  const player = attach(playerHost, [playerVideo]);
+  const button = { ...harness.makeElement("BUTTON", { parent: null }), parentNode: player, getRootNode: () => player };
+  await harness.emitWindow("click", { isTrusted: true, target: playerHost,
+    composedPath: () => [button, player, playerHost] }, () => start(player, playerVideo));
+  sweep.fn();
+  assert.equal(playerVideo.paused, false);
+  start(nested, nestedVideo);
+  assert.equal(nestedVideo.paused, true, "another root's autoplay stays blocked");
+
+  // A large page costs a fixed number of steps per sweep and is still finished.
+  const lateVideo = video();
+  lateVideo.paused = false;
+  const lateHost = harness.makeElement("X-LATE");
+  attach(lateHost, [lateVideo]);
+  lightNodes.push(...Array(12_000).fill(closedHost), lateHost);
+  for (let i = 0; i < 4 && !lateVideo.paused; i += 1) {
+    visited = 0;
+    sweep.fn();
+    assert.ok(visited <= 5000);
+  }
+  assert.equal(lateVideo.paused, true);
+});
+
+test("Browser software redraw guard allows one deferred start from the control's own container", async () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: true });
+  const body = harness.makeElement("BODY");
+  const make = () => {
+    const videosInside = [];
+    const box = harness.makeElement("DIV", { parent: body, videosInside });
+    const video = harness.makeVideo({ muted: true, loop: true, paused: true });
+    videosInside.push(video);
+    return { video, videosInside, button: harness.makeElement("BUTTON", { attrs: { "aria-label": "Abspielen" }, parent: box }) };
+  };
+  const chosen = make();
+  const other = make();
+  await harness.emitWindow("click", { isTrusted: true, target: chosen.button });
+  await harness.waitNextTask();
+  other.video.play();
+  assert.equal(other.video.paused, true, "a video outside the control's container stays blocked");
+  chosen.video.play();
+  assert.equal(chosen.video.paused, false);
+
+  // Pausing arms nothing, and neither does an ambiguous or synthetic click.
+  const crowded = make();
+  crowded.videosInside.push(harness.makeVideo({ muted: true, paused: true }));
+  await harness.emitWindow("click", { isTrusted: true, target: crowded.button });
+  await harness.waitNextTask();
+  crowded.video.play();
+  assert.equal(crowded.video.paused, true);
+  await harness.emitWindow("click", { isTrusted: false, target: other.button });
+  await harness.waitNextTask();
+  other.video.play();
+  assert.equal(other.video.paused, true);
+});
+
+test("Browser software redraw guard needs the main-process status handler", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-browser-perf-"));
+  const build = path.join(root, ".vite", "build");
+  const main = path.join(build, "main.js");
+  const preload = path.join(build, "browser-page-preload.js");
+  try {
+    fs.mkdirSync(build, { recursive: true });
+    fs.writeFileSync(preload, browserPreloadFixture);
+    fs.writeFileSync(main, softwareCompositingMainFixture.replaceAll("getGPUFeatureStatus", "driftedStatus")
+      .replaceAll("codex_desktop:get-browser-annotation-api-policy", "codex_desktop:drifted-policy"));
+    assert.equal(applyBrowserSoftwareCompositingStatusPatch(root).changed, false);
+    assert.equal(applyBrowserSoftwareRedrawGuardPatch(root).changed, false);
+    assert.equal(fs.readFileSync(preload, "utf8"), browserPreloadFixture);
+
+    fs.writeFileSync(main, softwareCompositingMainFixture);
+    assert.equal(applyBrowserSoftwareCompositingStatusPatch(root).changed, true);
+    assert.equal(applyBrowserSoftwareRedrawGuardPatch(root).changed, true);
+    assert.ok(fs.readFileSync(preload, "utf8").includes(SOFTWARE_REDRAW_GUARD_MARKER));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Browser software redraw guard keeps sourceMappingURL last and fails closed on foreign preloads", () => {
+  const patched = patchBrowserSoftwareRedrawGuard(browserPreloadFixture);
+  assert.ok(patched);
+  assert.ok(patched.includes(SOFTWARE_REDRAW_GUARD_MARKER));
+  assert.ok(patched.indexOf(SOFTWARE_REDRAW_GUARD_MARKER) < patched.indexOf("//# sourceMappingURL="));
+  assert.equal(patchBrowserSoftwareRedrawGuard(patched), null);
+});
+
+test("Hidden secondary pane patch hides non-retained collapsed panes while preserving retained and open panes", () => {
+  assert.equal(matchesHiddenSecondaryPaneContract(hiddenSecondaryPaneFixture), true);
+  const patched = patchHiddenSecondaryPane(hiddenSecondaryPaneFixture);
+  assert.ok(patched);
+  assert.notEqual(patched, hiddenSecondaryPaneFixture);
+  assert.equal(matchesHiddenSecondaryPaneContract(patched), true);
+  assert.equal(patchHiddenSecondaryPane(patched), patched);
+  assert.doesNotThrow(() => new Function(patched));
+
+  const jsx = (type, props) => ({ type, props });
+  const o = { jsx };
+  const p = { X: "View" };
+  const mU = { Y: "Activity" };
+  const { renderSecondary: evalSecondary, renderFallback: evalFallback } = vm.runInNewContext(
+    `${patched}\n({ renderSecondary, renderFallback })`,
+  );
+
+  // Non-retained + Hide tabs (open: false) must now hide and unmount the secondary body.
+  assert.deepEqual({ ...evalSecondary({ standalone: false, open: false }, false, "BODY", "gl", p, o, mU) }, {
+    hidden: true,
+    rendered: false,
+  });
+  // Non-retained + Show tabs (open: true) still mounts cleanly.
+  assert.deepEqual({ ...evalSecondary({ standalone: false, open: true }, false, "BODY", "gl", p, o, mU) }, {
+    hidden: false,
+    rendered: "BODY",
+  });
+  // Retained + Hide tabs keeps Activity mode="hidden".
+  const retainedHidden = evalSecondary({ standalone: false, open: false }, true, "BODY", "gl", p, o, mU);
+  assert.equal(retainedHidden.hidden, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(retainedHidden.rendered)), {
+    type: "Activity",
+    props: { mode: "hidden", children: "BODY" },
+  });
+  // Non-ee fallback unmounts when open is false and retain is false.
+  assert.equal(evalFallback(false, false, false, "BODY", o, mU), false);
+  assert.equal(evalFallback(true, false, false, "BODY", o, mU), "BODY");
+  assert.deepEqual(JSON.parse(JSON.stringify(evalFallback(false, false, true, "BODY", o, mU))), {
+    type: "Activity",
+    props: { mode: "hidden", children: "BODY" },
+  });
+
+  // Drift and duplicates fail closed.
+  assert.equal(matchesHiddenSecondaryPaneContract(hiddenSecondaryPaneFixture + hiddenSecondaryPaneFixture), false);
+  assert.equal(patchHiddenSecondaryPane(hiddenSecondaryPaneFixture.replace("standalone", "detached")), null);
+});
+
+const SIGNED_EXTRACTED_APP = process.env.CODEX_SIGNED_EXTRACTED_APP || "";
+test("Signed extracted app matches browser software redraw and hidden secondary pane contracts", { skip: !SIGNED_EXTRACTED_APP }, () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "codex-browser-perf-"));
+  try {
+    const srcBuild = path.join(SIGNED_EXTRACTED_APP, ".vite", "build");
+    const dstBuild = path.join(tempRoot, ".vite", "build");
+    fs.mkdirSync(dstBuild, { recursive: true });
+    for (const name of fs.readdirSync(srcBuild)) {
+      if (!name.endsWith(".js")) continue;
+      fs.copyFileSync(path.join(srcBuild, name), path.join(dstBuild, name));
+    }
+
+    const ipcFirst = applyBrowserSoftwareCompositingStatusPatch(tempRoot);
+    assert.equal(ipcFirst.changed, true);
+    assert.equal(ipcFirst.assetNames.length, 1);
+    assert.deepEqual(applyBrowserSoftwareCompositingStatusPatch(tempRoot), { changed: false, assetNames: [] });
+    const mainOrig = fs.readFileSync(path.join(SIGNED_EXTRACTED_APP, ipcFirst.assetNames[0]), "utf8");
+    const mainPatched = fs.readFileSync(path.join(tempRoot, ipcFirst.assetNames[0]), "utf8");
+    assert.equal(patchBreaksJavaScriptSyntax(mainOrig, mainPatched), false);
+
+    const guardFirst = applyBrowserSoftwareRedrawGuardPatch(tempRoot);
+    assert.equal(guardFirst.changed, true);
+    assert.deepEqual(guardFirst.assetNames, [path.join(".vite", "build", "browser-page-preload.js")]);
+    assert.deepEqual(applyBrowserSoftwareRedrawGuardPatch(tempRoot), { changed: false, assetNames: [] });
+    const preloadOrig = fs.readFileSync(path.join(SIGNED_EXTRACTED_APP, ".vite", "build", "browser-page-preload.js"), "utf8");
+    const preloadPatched = fs.readFileSync(path.join(tempRoot, ".vite", "build", "browser-page-preload.js"), "utf8");
+    assert.equal(patchBreaksJavaScriptSyntax(preloadOrig, preloadPatched), false);
+
+    const asyncDir = path.join(SIGNED_EXTRACTED_APP, "webview", "assets", "async");
+    const secondaryOwners = fs.readdirSync(asyncDir)
+      .filter(name => name.endsWith(".js"))
+      .map(name => ({ name, source: fs.readFileSync(path.join(asyncDir, name), "utf8") }))
+      .filter(({ source }) => matchesHiddenSecondaryPaneContract(source));
+    assert.equal(secondaryOwners.length, 1);
+    // The engine selects candidates by these needles before running the matcher.
+    for (const needle of HIDDEN_SECONDARY_PANE_ASSET_NEEDLES) {
+      assert.ok(secondaryOwners[0].source.includes(needle), needle);
+    }
+    const patchedSecondary = applyHiddenSecondaryPanePatch(secondaryOwners[0].source);
+    assert.notEqual(patchedSecondary, secondaryOwners[0].source);
+    assert.equal(matchesHiddenSecondaryPaneContract(patchedSecondary), true);
+    assert.equal(applyHiddenSecondaryPanePatch(patchedSecondary), patchedSecondary);
+    assert.equal(patchBreaksJavaScriptSyntax(secondaryOwners[0].source, patchedSecondary), false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

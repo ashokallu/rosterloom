@@ -21,6 +21,7 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync,
   lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
   renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, readFile, readlink, rename, rm, writeFile } from "node:fs/promises";
+import { constants as fsFlags } from "node:fs";
 import path from "node:path";
 import { createCatalogLease, isCatalogSelectionRefused, isBeforeTransportRefusal, isBeforePromptWriteRefusal, isDrainedResumeRefusal,
   isConfinedAttemptDrained, isCodexSessionInUse, codexResumeScope, claudeLimitedUntil } from './host-catalog-lease.mjs';
@@ -1366,7 +1367,7 @@ export function replayContactedSendIntent(existing, declaredFieldDigestsValue) {
 // it exists, never claim "not-dispatched" without a current-dispatcher,
 // no-contact proof, and leave a held intent uncertain.
 export async function settleFailedSendIntent({ transferLedger, parentTaskId, intentId,
-  sendResult, attempted = false, provenNoContact = false } = {}) {
+  sendResult, attempted = false, provenNoContact = false, claimedFollowUp = false } = {}) {
   if (!transferLedger || typeof transferLedger.readSendIntent !== "function" ||
       typeof intentId !== "string" || !intentId) return sendResult;
   let intent;
@@ -1431,8 +1432,13 @@ export async function settleFailedSendIntent({ transferLedger, parentTaskId, int
       ? { ...failure, newIntentIdRequired: true, error: failure.error +
         " This intentId is finished: once that session settles, send the same message again with a new intentId." }
       : failure;
+    // A published follow-up normally cannot be settled as undelivered, because
+    // its queue may still dispatch it. The drain that claimed the row is that
+    // queue, so with no contact marker its refusal is the proof.
     await transferLedger.updateSendIntent(parentTaskId, intentId,
-      { settled: true, receipt, requireNoContact: true, requireCurrentDispatcher: true });
+      { settled: true, receipt, requireCurrentDispatcher: true,
+        ...(claimedFollowUp && intent.followUpPublished === true
+          ? { provenNoContact: true } : { requireNoContact: true }) });
     if (sendResult?.ok === false && typeof sendResult === "object") {
       if (receipt !== failure) Object.assign(sendResult, receipt);
       sendResult.delivery ??= "not-dispatched";
@@ -3148,6 +3154,35 @@ export function createAcpChildTaskHost(options = {}) {
   // queue behind unrelated journal activity or recheck its checkout. This
   // cache never grants dispatch, checkout access, or result acceptance.
   const previewSnapshots = new Map();
+  // The exact folder the child was launched with and the directory identity
+  // recorded for it. A narrower folder always wins over its project root.
+  function previewWorkspace(child) {
+    const bound = (workspacePath, identity) => ({ path: workspacePath,
+      identity: typeof identity === "string" ? identity : `${identity?.dev}:${identity?.ino}` });
+    if (child.targetMode === "isolated-worktree")
+      return child.worktree?.lifecycleState === "active"
+        ? { ...bound(child.worktree.path, child.worktree.rootIdentity), isolated: true } : null;
+    if (child.targetMode !== "current-branch" && (child.targetMode !== "read-only" || child.readOnlyBranch)) return null;
+    if (child.projectFolder != null)
+      return bound(path.join(child.projectFolder.projectRoot, child.projectFolder.relativePath), child.projectFolder.identity);
+    if (child.assignedWorkspace != null) return bound(child.assignedWorkspace.path, child.assignedWorkspace.identity);
+    if (child.currentCheckout != null) return bound(child.currentCheckout.checkoutPath, child.currentCheckout.rootIdentity);
+    const root = child.target === "/workspace" ? child.projectRoot : child.target;
+    // A whole-project read-only record keeps no root identity. Pin the directory
+    // seen when its reply was read, so a later replacement is still refused.
+    try { return bound(root, child.trustedWorkspaceIdentity ?? trustedWorkspaceIdentity(root)); }
+    catch { return null; }
+  }
+
+  // An isolated copy can be retired while its directory still exists. Reports
+  // from a cached snapshot need its record to verify again; the reply does not.
+  async function revalidatePreviewWorkspace(childId, workspace) {
+    try {
+      const child = await verifyLoadedWorktreeInspectionOnly((await store.read({ childId })).child);
+      const current = child.worktreeVerification === "verified" ? previewWorkspace(child) : null;
+      return current?.path === workspace.path && current.identity === workspace.identity ? current : null;
+    } catch { return null; }
+  }
   function rememberPreviewSnapshot(child) {
     if (!child || typeof child.childId !== "string" || typeof child.parentTaskId !== "string" ||
         !Array.isArray(child.messages)) return;
@@ -3155,7 +3190,7 @@ export function createAcpChildTaskHost(options = {}) {
       typeof message.messageId === "string" && typeof message.text === "string")
       .map(message => [message.messageId, { text: message.text }]));
     previewSnapshots.delete(child.childId);
-    previewSnapshots.set(child.childId, { parentTaskId: child.parentTaskId, messages });
+    previewSnapshots.set(child.childId, { parentTaskId: child.parentTaskId, workspace: previewWorkspace(child), messages });
     if (previewSnapshots.size > 8) previewSnapshots.delete(previewSnapshots.keys().next().value);
   }
   // Read-only host diagnostics and the host-authority route registry. Both are
@@ -7833,7 +7868,11 @@ export function createAcpChildTaskHost(options = {}) {
       let changed = false;
       for (const row of rows) {
         if (row.state !== "sent" && row.state !== "sending") continue;
-        const stage = child.activity.filter(entry => entry.messageId === row.messageId).at(-1)?.stage;
+        const latest = child.activity.filter(entry => entry.messageId === row.messageId).at(-1);
+        const stage = latest?.stage;
+        // A refusal recorded before launch is not a failed turn. The drain that
+        // still holds this row settles it with the exact reason.
+        if (row.state === "sending" && latest?.prelaunchInterrupted === true) continue;
         if (stage === "complete" || stage === "response-observed") {
           await settlePersistedFollowUp(childId, row.messageId, "delivered", "delivered", null).catch(() => false);
           Object.assign(row, { state: "delivered", delivery: "delivered", settledAt: new Date().toISOString() });
@@ -7864,6 +7903,7 @@ export function createAcpChildTaskHost(options = {}) {
   // Unreconciled/held replacements remain reserved even after followUpClaims clears.
   function scopeConflict(request, childId) {
     if (request.targetMode !== "current-branch") return false;
+    if (acceptedStartScopeConflict(request, childId)) return true;
     for (const [peerId, live] of liveChildren) {
       if (peerId === childId || live.targetMode !== "current-branch" ||
           live.projectRoot !== request.projectRoot) continue;
@@ -7883,6 +7923,44 @@ export function createAcpChildTaskHost(options = {}) {
       }
       if (!request.writeScope || scopesOverlap(request.writeScope, held.scope) ||
           (held.previousScope && scopesOverlap(request.writeScope, held.previousScope))) return true;
+    }
+    return false;
+  }
+
+  const currentCheckoutStarts = new Set();
+
+  function acceptedStartScopeConflict(request, childId) {
+    for (const peer of currentCheckoutStarts) {
+      if (peer === request || (!peer.acceptWritableStart && !request.acceptWritableStart)) continue;
+      // A start holds its claim until its first turn settles. Steering and queued
+      // messages for the child it created belong to that same writer.
+      if (childId !== null && peer.resolvedChildId === childId) continue;
+      const sameCheckout = peer.projectRoot === request.projectRoot ||
+        (peer.directBranchProof?.rootIdentity != null &&
+          peer.directBranchProof.rootIdentity === request.directBranchProof?.rootIdentity);
+      if (!sameCheckout) continue;
+      // Only compare relative scopes that share a verified base directory.
+      const peerBase = peer.projectFolderTargetPath ?? peer.projectRoot;
+      const requestBase = request.projectFolderTargetPath ?? request.projectRoot;
+      if (peerBase !== requestBase || !peer.writeScope || !request.writeScope ||
+          scopesOverlap(peer.writeScope, request.writeScope)) return true;
+    }
+    if (!request.acceptWritableStart) return false;
+    for (const [peerId, live] of liveChildren) {
+      if (peerId === childId || live.targetMode !== "current-branch") continue;
+      const sameCheckout = live.projectRoot === request.projectRoot ||
+        (live.currentCheckoutRootIdentity != null &&
+          live.currentCheckoutRootIdentity === request.directBranchProof?.rootIdentity);
+      if (!sameCheckout) continue;
+      if (!activePromptMessages.has(peerId) && !sendingChildren.has(peerId) &&
+          !followUpClaims.has(peerId) && !cancellingChildren.has(peerId) &&
+          !reconciliationRequired.has(peerId) && !unexpectedOutputHolds.has(peerId) &&
+          !startingChildren.has(peerId) && !followUpDraining.has(peerId) &&
+          !followUpSteering.has(peerId) && !promptSettlements.has(peerId) &&
+          !interruptingTurns.has(peerId)) continue;
+      const requestBase = request.projectFolderTargetPath ?? request.projectRoot;
+      if (live.currentCheckoutScopeBase !== requestBase || !live.authorizedWriteScope || !request.writeScope ||
+          scopesOverlap(live.authorizedWriteScope, request.writeScope)) return true;
     }
     return false;
   }
@@ -19081,7 +19159,7 @@ export function createAcpChildTaskHost(options = {}) {
     return candidate;
   }
 
-  function validateSendRequest(params, { directBranchConfirmed = false, actor = "user" } = {}) {
+  function validateSendRequest(params, { directBranchConfirmed = false, actor = "user", acceptWritableStart = false } = {}) {
     const parentTaskId = trimmed(params?.conversationId);
     if (parentTaskId === null) {
       return { error: "a parent conversation is required" };
@@ -19148,7 +19226,9 @@ export function createAcpChildTaskHost(options = {}) {
       return { error: "that intentId prefix is reserved for the host" };
     }
     if (params?.completion === "accepted" && childId === null) {
-      return { error: "accepted completion requires an existing child" };
+      if (!acceptWritableStart || targetMode === "read-only" || reopenChildId !== null || resumeChildId !== null) {
+        return { error: "accepted completion requires an existing child or a fresh native writable start" };
+      }
     }
     if (params?.inputs !== undefined && params.inputs !== null && !Array.isArray(params.inputs)) {
       return { error: "inputs must be an array when supplied" };
@@ -21153,9 +21233,10 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function acknowledgeInvokedPrompt(request,childId,messageId,operation,extras) {
-    // Dispatch acknowledgements may return before the provider finishes. Keep
-    // the original turn lease available for a later safe, prompt-free resume.
-    if (request.dispatchAck && request.actor === "codex" && request.nativeOrigin && !request.followUpTurnLease) {
+    // Dispatch acknowledgements and accepted writable starts may return before
+    // the provider finishes, which retires the native call. Keep the original
+    // turn lease available for a later safe, prompt-free resume.
+    if ((request.dispatchAck || request.acceptWritableStart) && request.actor === "codex" && request.nativeOrigin && !request.followUpTurnLease) {
       try { await retainFollowUpTurn(request); } catch { /* recovery will report unavailable authority */ }
     }
     // Observe rejection and register the operation before the first publication await.
@@ -21165,6 +21246,9 @@ export function createAcpChildTaskHost(options = {}) {
     request.dispatchAckOwned=true;
     const deliveryState=request.dispatchDelivery??{value:"invoked-unconfirmed",listeners:new Set()};
     request.dispatchDelivery=deliveryState;
+    // Any return below may precede the adapter's own settlement. The checkout
+    // claim belongs to that settlement, not to the call that reports it.
+    request.checkoutClaimHeldForSettlement=true;
     const settlement=trackOperation(async()=>{
       const durable=await invocation;
       let receipt;
@@ -21174,7 +21258,10 @@ export function createAcpChildTaskHost(options = {}) {
           await settlePersistedFollowUp(childId, messageId, "delivered", "delivered").catch(() => false);
         return receipt;
       }
-      finally {await releaseDispatchFence(request,childId);if(request.laneReleaseUncertain && receipt){receipt.laneReleaseUncertain=true;receipt.laneReleaseReason=request.laneReleaseUncertain;}}
+      finally {
+        try {await releaseDispatchFence(request,childId);if(request.laneReleaseUncertain && receipt){receipt.laneReleaseUncertain=true;receipt.laneReleaseReason=request.laneReleaseUncertain;}}
+        finally {currentCheckoutStarts.delete(request);}
+      }
     });
     try {
       await recordPromptInvoked(childId,messageId);
@@ -21185,15 +21272,16 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("invocation evidence could not be persisted: "+errorMessage(error),{childId,intentId:request.intentId,
         operationId:request.sendIntent.operationId,status:STATUS_RECONCILIATION_REQUIRED,delivery:"invoked-unconfirmed"});
     }
-    if (!request.dispatchAck) return settlement;
-    // The window comes from the adapter's own declaration or from the bounded
-    // host default. There is no per-request override: the request object is
-    // built from a fixed field list, so a caller cannot retire a dispatch at
-    // zero milliseconds or hold it without bound.
+    const acceptStart = request.acceptWritableStart;
+    if (!request.dispatchAck && !acceptStart) return settlement;
+    // Dispatch uses the adapter's bounded ACK window. A writable acceptance
+    // needs durable local-write evidence, so absent that evidence it settles
+    // through the original call. Neither path accepts a caller timeout.
     const waited=await waitForInvocationAck({operation:settlement,currentDelivery:()=>deliveryState.value,
       subscribe(listener){deliveryState.listeners.add(listener);return ()=>deliveryState.listeners.delete(listener);},
-      timeoutMs:adapterDispatchAckTimeoutMs(request.adapter)});
+      timeoutMs:acceptStart ? null : adapterDispatchAckTimeoutMs(request.adapter)});
     if (waited.kind==="settled") return waited.result;
+    if (acceptStart && waited.kind !== "delivery") return settlement;
     if (waited.kind === "rejected") return fail("settlement publication failed: " + errorMessage(waited.error),
       { childId, delivery: "uncertain", uncertain: true, code: "ack-persistence-uncertain" });
     // An unconfirmed ACK retires the request, on every route. The caller has
@@ -21204,26 +21292,39 @@ export function createAcpChildTaskHost(options = {}) {
     // through the host's own API carries none.
     if (waited.kind==="timeout" && waited.delivery==="invoked-unconfirmed")
       request.dispatchAckExpired=true;
-    const child=(await store.read({childId})).child;
-    const receipt=ackReceipt({intent:request.sendIntent,childId,promptMessageId:messageId,requestDigest:request.sendIntent.requestDigest,
-      delivery:waited.delivery||"invoked-unconfirmed",promptState:"dispatched",inputsDigest:request.inputsDigest,
-      historyHead:child.historyHead,targetReceipt:request.targetReceipt??{mode:child.targetMode,target:child.target,worktree:child.worktree??null}});
     try {
+      const child=(await store.read({childId})).child;
+      const receipt=ackReceipt({intent:request.sendIntent,childId,promptMessageId:messageId,requestDigest:request.sendIntent.requestDigest,
+        delivery:waited.delivery||"invoked-unconfirmed",promptState:"dispatched",inputsDigest:request.inputsDigest,
+        historyHead:child.historyHead,targetReceipt:request.targetReceipt??{mode:child.targetMode,target:child.target,worktree:child.worktree??null},
+        completion: acceptStart ? "accepted" : "dispatch"});
+      if (acceptStart) {
+        const accepted = succeed(receipt);
+        await transferLedger.updateSendIntent(request.parentTaskId, request.intentId, {
+          receipt: accepted, delivery: receipt.delivery, requireCurrentDispatcher: true, requireInvokedPrompt: true,
+        });
+        recordStartupPhase(rootDir,childId,"dispatch-ack");
+        // Only the native response can finish early. The original send still
+        // owns its workspace admission, council lifecycle and call accounting.
+        acceptStart(accepted);
+        return settlement;
+      }
       const current = await transferLedger.readSendIntent(request.parentTaskId, request.intentId);
       const terminal = terminalDispatchAck(withLocalDispatchHold(current));
       if (terminal) return terminal;
       const published = await persistIntentPhase(request, childId, { receipt: succeed(receipt), delivery: receipt.delivery });
       const publishedTerminal = terminalDispatchAck(withLocalDispatchHold(published));
       if (publishedTerminal) return publishedTerminal;
+      recordStartupPhase(rootDir,childId,"dispatch-ack");
+      return succeed(receipt);
     } catch(error) {
+      if (acceptStart) return settlement;
       const current = await transferLedger.readSendIntent(request.parentTaskId, request.intentId).catch(() => null);
       const terminal = terminalDispatchAck(withLocalDispatchHold(current));
       if (terminal) return terminal;
       return fail("ACK publication is uncertain: " + errorMessage(error),
         { childId, intentId: request.intentId, delivery: "uncertain", uncertain: true, code: "ack-persistence-uncertain" });
     }
-    recordStartupPhase(rootDir,childId,"dispatch-ack");
-    return succeed(receipt);
   }
 
   // The slot is derived only from the caller's stable intent, so a replay of
@@ -22268,7 +22369,8 @@ export function createAcpChildTaskHost(options = {}) {
         if (grantRevoked && !draining && !cancellingChildren.has(child.childId) &&
             !reconciliationRequired.has(child.childId) && !activePromptMessages.has(child.childId) &&
             child.status === STATUS_RUNNING) {
-          const recorded = await recordFailedActivity(child.childId, messageId);
+          const recorded = await recordFailedActivity(child.childId, messageId, null,
+            { prelaunchInterrupted: request.dispatchState.attempted !== true && request.sendIntent?.contactPossible !== true });
           return fail("the Codex turn grant was revoked during output setup; the idle session was retained", {
             childId: child.childId, messageId,
             status: child.status,
@@ -22299,7 +22401,12 @@ export function createAcpChildTaskHost(options = {}) {
           if (!draining && (!await nativeWriteAllowed(request) || !codexDispatchAllowed(request)) &&
               !cancellingChildren.has(child.childId) && !reconciliationRequired.has(child.childId) &&
               !activePromptMessages.has(child.childId) && child.status === STATUS_RUNNING) {
-            const recorded = await recordFailedActivity(child.childId, messageId);
+            // The adapter was not called, so only a marker from an earlier
+            // dispatch could still stand for a prompt the provider received.
+            const notContacted = request.dispatchState.attempted !== true && contactMarkedHere;
+            if (notContacted) request.dispatchState.provenNoContact = true;
+            const recorded = await recordFailedActivity(child.childId, messageId, null,
+              { prelaunchInterrupted: notContacted });
             return fail("the Codex turn grant was revoked before follow-up invocation; the idle session was retained", {
               childId: child.childId, messageId,
               status: child.status,
@@ -22470,6 +22577,8 @@ export function createAcpChildTaskHost(options = {}) {
       if (request.queuedFollowUpCurrent && !codexDispatchAllowed(request)) {
         // The queue owns settlement of the already-recorded message and intent.
         // Preserve the idle session and attribute no failure to its provider.
+        if (request.dispatchState.attempted !== true && (contactMarkedHere || !request.useIntent))
+          request.dispatchState.provenNoContact = true;
         return fail("the queued follow-up's authorization is no longer current; it was not dispatched",
           { code: "follow_up_authority_revoked", delivery: "not-dispatched" });
       }
@@ -25174,6 +25283,10 @@ export function createAcpChildTaskHost(options = {}) {
       readiness: request.readiness ?? null,
       ownerWholeTargetStart,
       unprovenRecoveredWriter: request.unprovenRecoveredWriter === true,
+      ...(request.targetMode === "current-branch" ? {
+        currentCheckoutScopeBase: resolvedTarget,
+        currentCheckoutRootIdentity: request.directBranchProof?.rootIdentity ?? null,
+      } : {}),
       authorizedWriteScope: request.writeScope == null ? null : structuredClone(request.writeScope) });
     try {
       await store.setStatus({ childId, status: STATUS_RUNNING });
@@ -25502,7 +25615,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
       beginPrompt(childId, created.messageId, request);
       notifyObservation(childId);
-      if (request.dispatchAck === true) {
+      if (request.dispatchAck === true || request.acceptWritableStart) {
         sendingChildren.add(childId);
         request.dispatchDelivery = { value: "invoked-unconfirmed", listeners: new Set() };
         dispatchWriteHooks.set(childId, (stage) => {
@@ -25782,16 +25895,19 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function sendInternal(params, actor, { attemptId = null, followUpAdmission = null, resumeCompact = null,
-    linkedReplacementSourceHeld = false, ownerFollowUpWriteScope = null, scopeReplacement = null } = {}) {
+    linkedReplacementSourceHeld = false, ownerFollowUpWriteScope = null, scopeReplacement = null,
+    acceptWritableStart = null } = {}) {
     if (draining) return refuseWhileDraining();
     const directBranchConfirmed = actor === "user" && params?.acknowledgedDirectBranch !== true
       ? await ownerDirectBranchConfirmation(params) : false;
-    const validated = validateSendRequest(params, { directBranchConfirmed, actor });
+    const validated = validateSendRequest(params, { directBranchConfirmed, actor,
+      acceptWritableStart: acceptWritableStart !== null });
     if (validated.error != null) {
       return fail(validated.error,
         validated.code ? { code: validated.code, delivery: validated.delivery ?? "not-dispatched" } : undefined);
     }
     const request = validated.request;
+    request.acceptWritableStart = acceptWritableStart;
     if (scopeReplacement) request.scopeReplacement = scopeReplacement;
     if (ownerFollowUpWriteScope != null) inheritWriterScope(request, ownerFollowUpWriteScope);
     const heldWriter = request.childId != null && !request.resumeWithoutPrompt
@@ -25970,11 +26086,15 @@ export function createAcpChildTaskHost(options = {}) {
   }
 
   async function sendUnderLineage(request) {
-    if (request.reopenChildId === null || request.linkedReplacementSourceHeld === true)
-      return sendAdmittedInner(request);
-    const release = await acquireLinkedReplacementSource(request.parentTaskId, request.reopenChildId);
-    try { return await sendAdmittedInner(request); }
-    finally { release(); }
+    try {
+      if (request.reopenChildId === null || request.linkedReplacementSourceHeld === true)
+        return await sendAdmittedInner(request);
+      const release = await acquireLinkedReplacementSource(request.parentTaskId, request.reopenChildId);
+      try { return await sendAdmittedInner(request); }
+      finally { release(); }
+    } finally {
+      if (!request.checkoutClaimHeldForSettlement) currentCheckoutStarts.delete(request);
+    }
   }
 
   async function sendAdmittedInner(request) {
@@ -25999,7 +26119,7 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("owner-panel sends keep the settled completion barrier");
     }
     request.dispatchAck = request.completion === "dispatch" && request.actor === "codex";
-    request.acceptedCompletion = request.completion === "accepted";
+    request.acceptedCompletion = request.completion === "accepted" && request.childId !== null;
     request.useIntent = !!request.intentId;
     if (request.dispatchAck && request.targetMode !== "read-only")
       return fail("writable tasks require settled completion", {code:"dispatch-lifetime-unsupported", delivery:"not-dispatched"});
@@ -27345,6 +27465,15 @@ export function createAcpChildTaskHost(options = {}) {
       const bindingRefusal = await trustedHostBindingRefusal(adapter, request);
       if (bindingRefusal !== null) return bindingRefusal;
     }
+    if (request.targetMode === "current-branch" && request.childId === null) {
+      // Check and claim synchronously before intent preparation or startup can
+      // yield. The native receipt does not end this in-flight claim.
+      if (acceptedStartScopeConflict(request, null)) {
+        return fail("an overlapping writer owns this checkout scope",
+          { code: "checkout_writer_busy", delivery: "not-dispatched" });
+      }
+      currentCheckoutStarts.add(request);
+    }
     if (request.useIntent && !request.sendIntent) {
       const intentStartedAt = Date.now();
       const prepared = await prepareDispatchIntent(request);
@@ -27500,7 +27629,8 @@ export function createAcpChildTaskHost(options = {}) {
               !dispatchState.attempted && request.sendIntent.contactPossible !== true))
           await settleFailedSendIntent({ transferLedger, parentTaskId: request.parentTaskId,
             intentId: request.intentId, sendResult, attempted: dispatchState.attempted,
-            provenNoContact: dispatchState.provenNoContact === true });
+            provenNoContact: dispatchState.provenNoContact === true,
+            claimedFollowUp: request.fromFollowUpQueue === true });
         const id = request.reservedChildId;
         if (id && !request.dispatchState.attempted && !request.childId && !request.resumeOpenedWithoutPrompt &&
             request.resumeClaimRestored !== true) {
@@ -29516,7 +29646,7 @@ export function createAcpChildTaskHost(options = {}) {
     finally { if (linkedReplacementFlights.get(sourceKey) === flight) linkedReplacementFlights.delete(sourceKey); }
   }
 
-  async function codexSend(params, nativeOrigin = null, autopilot = null) {
+  async function codexSend(params, nativeOrigin = null, autopilot = null, acceptWritableStart = null) {
     // Read before any params copy below: the marker is host-private and keyed
     // on the original object, never on a client-supplied field.
     const hostTransfer = transferRequests.get(params);
@@ -30078,10 +30208,14 @@ export function createAcpChildTaskHost(options = {}) {
           // receipts also cover an already-running host that recorded the old
           // failure stage before the durable pre-dispatch marker existed.
           const lastMessageId = linkedChild?.lastActivity?.messageId;
+          const lastFollowUp = (followUpRecent.get(linkedChildId) ?? []).find(item => item.messageId === lastMessageId);
+          // A row can say "uncertain" only because its settlement was not
+          // recorded. The intent ledger still proves whether contact was possible.
           const refusedBeforeDispatch = linkedChild?.lastActivity?.stage === "failed-unconfirmed" &&
             (linkedChild.lastActivity.prelaunchInterrupted === true ||
-              (followUpRecent.get(linkedChildId) ?? []).some(item => item.messageId === lastMessageId &&
-                ["failed", "interrupted-not-dispatched"].includes(item.state) && item.delivery === "not-dispatched"));
+              ["failed", "interrupted-not-dispatched"].includes(lastFollowUp?.state) &&
+                lastFollowUp.delivery === "not-dispatched" ||
+              await isIntentProvenNotDispatchedFollowUp(linkedChildId, linkedChild.parentTaskId, linkedChild, lastFollowUp));
           const reusableAfterRefusal = refusedBeforeDispatch && linkedChild?.status === "running" &&
             linkedChild.progress?.status === "idle" && !childPromptActive(linkedChildId) &&
             currentRole != null && requestedRole === currentRole.role && tupleMatches &&
@@ -30181,7 +30315,7 @@ export function createAcpChildTaskHost(options = {}) {
       pending.effortId = safeRequestedTuple(requestAgentConfig?.effortId);
       pendingPhase("host-admission");
       const result = await sendInternal(requestParams, "codex", { attemptId: pending.attemptId, followUpAdmission, scopeReplacement,
-        linkedReplacementSourceHeld: replacementAdmission != null });
+        linkedReplacementSourceHeld: replacementAdmission != null, acceptWritableStart });
       if (replacementAdmission && result?.ok === true && result.json && typeof result.json === "object") {
         return { ...result, json: { ...result.json, linkedReplacement: true,
           replacedChildId: replacementAdmission.childId,
@@ -31897,6 +32031,8 @@ export function createAcpChildTaskHost(options = {}) {
       projectRoot: selected.projectRoot, councilWorkflow,
       grantChanges: compareHostGrants(finalGrant.comparisonBaseline ?? null, grantComparisonView(finalGrant)),
       dispatchCapabilities: { ...DISPATCH_CAPABILITIES,
+        acceptedWritableStart: [...selected.agentConfigs.values()].some(config =>
+          config.targetMode === "current-branch" || config.targetMode === "isolated-worktree"),
         retainedWorkspaceFreshness: { schema: 1, resume: true, followUps: true, queuedFollowUps: true, scoped: true },
         followUps: { schema: 1, queue: true,
           steeringKinds: [...new Set([...selected.agentConfigs.values()].map(config => config.kind))]
@@ -33290,6 +33426,69 @@ export function createAcpChildTaskHost(options = {}) {
     });
   }
 
+  // Snapshot bounded Markdown reports while the host can verify the opened file.
+  // The browser must never dereference a workspace path after this check.
+  async function previewReports(content, workspace, directory, render) {
+    const reports = [];
+    const root = workspace?.path;
+    if (typeof root !== "string" || !path.isAbsolute(root) || root === "/" ||
+        await realpath(root).catch(() => null) !== root) return reports;
+    // Hold the verified directory open so every report resolves beneath it even
+    // if its pathname is replaced while the preview is being prepared.
+    const directoryHandle = await open(root, fsFlags.O_RDONLY | fsFlags.O_DIRECTORY | fsFlags.O_NOFOLLOW);
+    try {
+      const { dev, ino } = await directoryHandle.stat({ bigint: true });
+      if (`${dev}:${ino}` !== workspace.identity) return reports;
+      await collectPreviewReports(content, root, directoryHandle, directory, render, reports);
+      return reports;
+    } finally {
+      await directoryHandle.close();
+    }
+  }
+
+  async function collectPreviewReports(content, root, directoryHandle, directory, render, reports) {
+    const { default: marked } = await import("./markdown-preview/vendor/marked.umd.js");
+    // Only links that can name a workspace file are candidates. Lookups stay
+    // bounded, and just the reports actually included use the allowance.
+    const links = new Map();
+    marked.walkTokens(marked.lexer(content, { gfm: true }), token => {
+      if (token.type !== "link" || links.size >= 256 || links.has(token.href)) return;
+      const target = token.href.split(/[?#]/, 1)[0];
+      if (!/\.(?:md|markdown)$/i.test(target)) return;
+      let local;
+      try { local = decodeURIComponent(target); } catch { return; }
+      if (/[\\:\x00-\x1f\x7f]/.test(local) || path.isAbsolute(local) || local.split("/").includes("..")) return;
+      links.set(token.href, local);
+    });
+    let remaining = 4 * 1024 * 1024;
+    for (const [href, local] of links) {
+      if (reports.length >= 32) break;
+      try {
+        const file = path.join(root, local);
+        if (await realpath(file) !== file || !(await lstat(file)).isFile()) continue;
+        const handle = await open(`/proc/self/fd/${directoryHandle.fd}/${path.relative(root, file)}`,
+          fsFlags.O_RDONLY | fsFlags.O_NOFOLLOW | fsFlags.O_NONBLOCK);
+        let markdown;
+        try {
+          const stat = await handle.stat();
+          if (!stat.isFile() || stat.size > remaining || await readlink(`/proc/self/fd/${handle.fd}`) !== file) continue;
+          const bytes = Buffer.alloc(stat.size);
+          if ((await handle.read(bytes)).bytesRead !== bytes.length || bytes.includes(0)) continue;
+          markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          remaining -= bytes.length;
+        } finally {
+          await handle.close();
+        }
+        const name = `report-${reports.length}.html`;
+        const key = encodeURI(href).replace(/%25/g, "%");
+        await writeFile(path.join(directory, name), render(markdown), { mode: 0o600, flag: "wx" });
+        reports.push([key, name + key.slice(key.search(/[?#]|$/))]);
+      } catch {
+        // Missing, malformed or unreadable reports leave their link inert.
+      }
+    }
+  }
+
   // Open a private, locally rendered copy, never the durable message or artifact.
   async function previewReply(params) {
     const parentTaskId = trimmed(params?.conversationId);
@@ -33300,10 +33499,12 @@ export function createAcpChildTaskHost(options = {}) {
     const snapshot = previewSnapshots.get(childId);
     if (snapshot && snapshot.parentTaskId !== parentTaskId) return fail("child task does not exist");
     let message = snapshot?.messages.get(messageId);
+    let workspace = snapshot?.workspace;
     if (!message) {
       const bound = await loadBoundChild(childId, parentTaskId, { evidenceOnly: true });
       if (bound.error != null) return fail(bound.error);
       rememberPreviewSnapshot(bound.child);
+      workspace = previewWorkspace(bound.child);
       message = bound.child.messages?.find(entry => entry.messageId === messageId && entry.actor === "agent");
     }
     if (typeof message?.text !== "string") return fail("the requested reply was not found");
@@ -33322,6 +33523,8 @@ export function createAcpChildTaskHost(options = {}) {
           await readArtifact({ childId, sha256: marker[2], bytes }));
       } catch { return fail("the full reply artifact could not be verified"); }
     }
+    if (snapshot?.messages.has(messageId) && workspace?.isolated)
+      workspace = /\.(?:md|markdown)/i.test(content) ? await revalidatePreviewWorkspace(childId, workspace) : null;
     let directory;
     try {
       const previews = path.join(rootDir, "previews");
@@ -33332,15 +33535,17 @@ export function createAcpChildTaskHost(options = {}) {
       const assets = path.join(path.dirname(fileURLToPath(import.meta.url)), "markdown-preview");
       const asset = name => pathToFileURL(path.join(assets, name)).href
         .replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-      const encoded = Buffer.from(content, "utf8").toString("base64");
-      const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+      const render = (source, reports = []) => `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
         `<meta name="viewport" content="width=device-width, initial-scale=1">` +
-        `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src file: 'unsafe-inline'; img-src file: data: https: http:; font-src file: data:; connect-src 'none'; base-uri 'none'; form-action 'none'">` +
+        `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src file: 'unsafe-inline'; img-src data: https: http:; font-src file: data:; connect-src 'none'; base-uri 'none'; form-action 'none'">` +
         `<title>ACP reply</title><link rel="stylesheet" href="${asset("viewer.css")}"></head>` +
         `<body data-mermaid="${asset("vendor/mermaid.min.js")}"><main><p id="message" role="status"></p>` +
-        `<article id="content"></article></main><script type="application/json" id="source">${JSON.stringify(encoded)}</script>` +
+        `<article id="content"></article></main><script type="application/json" id="source">${JSON.stringify(Buffer.from(source).toString("base64"))}</script>` +
+        `<script type="application/json" id="reports">${JSON.stringify(reports).replace(/</g, "\\u003c")}</script>` +
         `<script src="${asset("vendor/marked.umd.js")}"></script><script src="${asset("vendor/purify.min.js")}"></script>` +
         `<script src="${asset("viewer.js")}"></script></body></html>`;
+      const reports = await previewReports(content, workspace, directory, render).catch(() => []);
+      const html = render(content, reports);
       const rendered = path.join(directory, "ACP reply.html");
       await writeFile(rendered, html, { encoding: "utf8", mode: 0o600, flag: "wx" });
       return succeed({ path: rendered });
@@ -35519,7 +35724,20 @@ export function createAcpChildTaskHost(options = {}) {
     codexSettleTransfer: (params) => withCodexAccount("transfer", codexSettleTransfer, params),
     nativeSend: (params, origin, witnesses) => {
       options.registerNativeWitness?.(origin, witnesses);
-      return trackOperation(() => withCodexAccount("send", (p) => codexSend(p, origin), params));
+      if (params?.completion !== "accepted" || params.childId != null ||
+          params.reopenChildId != null || params.resumeChildId != null || origin?.tool !== "acp_send_child_task") {
+        return trackOperation(() => withCodexAccount("send", (p) => codexSend(p, origin), params));
+      }
+      return withCodexAccount("send", p => {
+        if (!validWriteIntent(p.intentId)) {
+          return fail("accepted writable starts require a caller-minted intentId",
+            { code: "write_intent_required", delivery: "not-dispatched" });
+        }
+        let acceptWritableStart;
+        const accepted = new Promise(resolve => { acceptWritableStart = resolve; });
+        const settled = trackOperation(() => codexSend(p, origin, null, acceptWritableStart));
+        return Promise.race([settled, accepted]);
+      }, params);
     },
     nativeDispatchTransfer: (params, origin, witnesses) => {
       options.registerNativeWitness?.(origin, witnesses);

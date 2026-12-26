@@ -1,6 +1,8 @@
 // Busy writable Workhorse follow-ups via native ingress.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { createReuseFixture } from './host-isolated-worktree-reuse.fixture.mjs';
 
 async function waitForFollowUp(fx, childId, messageId, state) {
@@ -685,4 +687,125 @@ test('queued follow-up matching the published scope is still denied after revoca
   const { item, calls } = await settled('failed');
   assert.equal(item.delivery, 'not-dispatched');
   assert.equal(calls, 2);
+});
+
+// The owner's next message can retire the turn after the queue has claimed a
+// follow-up and written its dispatch marker, but before the adapter is called.
+// `retireWhen` sees the durable queue row and send intent at each owner check.
+async function queueRetiredAfterClaim(t, { intentId, retireWhen = () => false, onRetire = null, queuedReply = null }) {
+  const fx = await createReuseFixture(t);
+  let calls = 0;
+  let releaseFirst;
+  let enteredFirst;
+  const firstEntered = new Promise(resolve => { enteredFirst = resolve; });
+  fx.sessionHooks.museSend = async () => {
+    calls += 1;
+    if (calls === 1) {
+      enteredFirst();
+      await new Promise(resolve => { releaseFirst = resolve; });
+    } else if (calls === 2 && queuedReply !== null) return queuedReply();
+    return {
+      messages: [{ actor: 'agent', messageId: `reply-${calls}`, text: 'complete' }],
+      turnComplete: true, sessionClosed: false, cleanupComplete: false,
+      sessionRetained: true, nextJobId: `muse-job-${calls}`,
+    };
+  };
+  const durable = () => {
+    const records = readdirSync(fx.rootDir, { recursive: true }).filter(name => name.endsWith('.json')).flatMap(name => {
+      try { return [JSON.parse(readFileSync(path.join(fx.rootDir, name), 'utf8'))]; } catch { return []; }
+    }).filter(record => record?.intentId === intentId);
+    const recorded = readdirSync(fx.rootDir, { recursive: true }).some(name => {
+      if (!/\.jsonl?$/.test(name) || name.includes('follow-up') || name.includes('send-intents')) return false;
+      try { return /"stage":\s*"recorded"/.test(readFileSync(path.join(fx.rootDir, name), 'utf8').split('queued work')[1] ?? ''); }
+      catch { return false; }
+    });
+    return { recorded, row: records.find(record => record.state === 'dispatching') ?? null,
+      intent: records.find(record => typeof record.contactPossible === 'boolean') ?? null };
+  };
+  const scope = { prefixes: ['src'] };
+  const first = fx.invokeNativeSend({ writeScope: scope, message: 'first work' });
+  await firstEntered;
+  const childId = (await fx.host.list({ conversationId: 'parent' })).json.children[0].childId;
+  let retired = false;
+  const queued = await fx.invokeNativeSend({ childId, intentId, writeScope: scope, message: 'queued work',
+    assertCurrentHook: () => {
+      if (!retired && retireWhen(durable())) {
+        retired = true;
+        onRetire?.(fx);
+      }
+      if (retired) throw new Error('the native turn retired');
+    } });
+  assert.equal(queued.body.queued, true, JSON.stringify(queued.body));
+  releaseFirst();
+  assert.equal((await first).ok, true);
+  // Keep reading while the drain settles, as an open panel does. A read must
+  // not settle the claimed row before the queue records its own refusal.
+  let item = null;
+  for (const deadline = Date.now() + 10000; item === null && Date.now() < deadline;) {
+    const view = (await fx.host.read({ conversationId: 'parent', childId })).json;
+    item = view.followUps?.recent?.find(row => row.messageId === queued.body.messageId && row.state === 'failed') ?? null;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.notEqual(item, null, 'the queued follow-up must fail');
+  assert.equal(retired, queuedReply === null, 'the turn must retire after the queue claimed the follow-up');
+  return { fx, childId, item, scope, callCount: () => calls };
+}
+
+for (const [name, retireWhen, reason] of [
+  ['before the message is recorded', ({ row }) => row !== null, /revoked before ACP dispatch/],
+  ['during output setup', (() => {
+    let checks = 0;
+    // The owner checks that follow the recorded message come after its append.
+    return ({ row, recorded }) => row !== null && recorded && ++checks > 3;
+  })(), /revoked during output setup/],
+  ['after the contact marker is written', ({ row, intent }) => row !== null && intent?.contactPossible === true,
+    /revoked before follow-up invocation/],
+]) {
+  test(`a claimed follow-up whose turn retires ${name} is not dispatched and leaves the session reusable`, async (t) => {
+    const intentId = 'queued_retired_intent';
+    const { fx, childId, item, scope, callCount } = await queueRetiredAfterClaim(t, { intentId, retireWhen });
+    assert.match(item.reason, reason);
+    assert.equal(callCount(), 1);
+    assert.equal(item.delivery, 'not-dispatched');
+    await supersedeTurn(fx, fx.selection, 'next-turn');
+    const replay = await fx.invokeNativeSend({ childId, intentId, sourceTurnId: 'next-turn', writeScope: scope,
+      message: 'queued work' });
+    assert.equal(replay.ok, false, 'the settled intent replays its refusal');
+    assert.equal(callCount(), 1, 'a refused intent is never dispatched again');
+    const fresh = await fx.invokeNativeSend({ childId, intentId: 'fresh_intent', sourceTurnId: 'next-turn',
+      writeScope: scope, message: 'fresh work' });
+    assert.equal(fresh.ok, true, JSON.stringify(fresh.body));
+    assert.equal(callCount(), 2);
+  });
+}
+
+test('a claimed follow-up whose refusal could not be settled is reusable once its intent proves no contact', async (t) => {
+  let intents;
+  const { fx, childId, item, scope, callCount } = await queueRetiredAfterClaim(t, { intentId: 'unsettled_intent',
+    retireWhen: ({ row }) => row !== null,
+    onRetire: (fixture) => {
+      const entry = readdirSync(fixture.rootDir, { recursive: true }).find(name => path.basename(name) === 'send-intents');
+      intents = path.join(fixture.rootDir, entry);
+      chmodSync(intents, 0o500);
+    } });
+  chmodSync(intents, 0o700);
+  assert.equal(item.delivery, 'uncertain', 'an unrecorded settlement stays uncertain');
+  assert.equal(callCount(), 1);
+  await supersedeTurn(fx, fx.selection, 'next-turn');
+  const fresh = await fx.invokeNativeSend({ childId, intentId: 'fresh_intent', sourceTurnId: 'next-turn',
+    writeScope: scope, message: 'fresh work' });
+  assert.equal(fresh.ok, true, JSON.stringify(fresh.body));
+  assert.equal(callCount(), 2);
+});
+
+test('a queued follow-up lost after adapter invocation stays uncertain and blocks a fresh follow-up', async (t) => {
+  const { fx, childId, item, scope, callCount } = await queueRetiredAfterClaim(t, { intentId: 'lost_intent',
+    queuedReply: () => { throw new Error('connection lost'); } });
+  assert.equal(item.delivery, 'uncertain');
+  assert.equal(callCount(), 2);
+  await supersedeTurn(fx, fx.selection, 'next-turn');
+  const fresh = await fx.invokeNativeSend({ childId, intentId: 'fresh_intent', sourceTurnId: 'next-turn',
+    writeScope: scope, message: 'fresh work' });
+  assert.equal(fresh.ok, false);
+  assert.equal(callCount(), 2, 'an uncertain delivery must not be followed by another prompt');
 });

@@ -258,9 +258,17 @@ that host-chosen file once and verify its UTF-8 length and SHA-256. Page
 `inlineDelivered` / `requiresArtifactRead` describe delivery; `verdict: false` on
 a reference-only result is a host evidence gate, not the model's judgment token.
 
-New writable children use settled completion unless the running host explicitly
-supports another mode. An existing child's follow-up may use accepted completion
-when advertised, including for a writer; acceptance is not delivery or completion.
+For a fresh native writable start, use accepted completion when the current
+tool advertises it. The host requires a caller-chosen intent and the ordinary
+writer admission. An early receipt confirms durable host-side prompt-write
+evidence. Keep the intent, child and prompt IDs, then observe that prompt and
+read its final intent state. The writer fences remain in force through
+settlement. Use settled completion when the current tool lacks this mode.
+If receipt persistence fails after invocation, assume the writer may still
+be working. Check the original intent and child through settlement. Do not
+resend or assign an overlapping scope while delivery remains uncertain.
+Existing-child accepted follow-ups can also return queue or unconfirmed-write
+receipts. Check the receipt's delivery state before drawing conclusions.
 Prepared working inputs require the host's supported guest verifier. Report
 actual unsupported routes. A source check alone does not establish installed
 behavior or target transfer.

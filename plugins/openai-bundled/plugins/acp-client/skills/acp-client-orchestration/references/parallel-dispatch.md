@@ -111,16 +111,23 @@ sequence of individually completed reviews.
 Each new-child send issues from its own `functions.exec` cell, first line
 the early-yield directive; the cell yields (`Script running` + a cell ID)
 while pending. When one cell yields, send the next if capacity permits. Once
-slots are full, observe and refill as each prompt settles; join its result
-before dependent work.
+send cells are full, collect an early receipt to free a cell. Refill as host
+admission and workspace capacity permit. Join each prompt before dependent work.
 
 Never put more than one session start in the same cell, including
 `Promise.all`, `Promise.allSettled` and loops. Yielding a shared cell does
-not establish independent native starts. Writable new-child sends use
-`completion: "settled"` or omit the field. For an existing-child follow-up,
-use `completion: "accepted"` when the current host advertises it for the exact
-session; otherwise use settled. An accepted or queued receipt is not a
-completed turn. `completion: "dispatch"` is restricted to read-only sends.
+not establish independent native starts. When the current tool advertises
+acceptance for fresh native writable starts, send each with
+`completion: "accepted"`, its own `intent_id`, and the admitted write scope.
+An early receipt confirms a durable local prompt write and includes the child
+and prompt IDs. Observe that exact prompt separately. The host retains its
+writer fences and reports the final result through observation and intent
+readback. If the current tool lacks this mode, use `"settled"` from the start.
+An early or missing receipt does not release the writer's scope. You can
+steer or queue a follow-up on that same child. If another child receives
+`checkout_writer_busy`, wait for settlement or choose a disjoint scope.
+For an existing-child follow-up use `"accepted"` when advertised for that
+session. `completion: "dispatch"` is restricted to read-only sends.
 
 For `completion: "dispatch"` or `completion: "accepted"`, supply a fresh
 caller-chosen `intent_id` for every semantic send, including read-only

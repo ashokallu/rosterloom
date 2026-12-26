@@ -3718,6 +3718,55 @@ test("selected OpenCode councils stay quiet for five hours, catch up once on res
   assert.equal(fixture.bridge.discoveryCalls, 2, "an unmounted composer has no model warming timer");
 });
 
+for (const reveal of ["ancestor attribute", "stylesheet only"]) {
+  test(`a mounted council revealed by CSS (${reveal}) catches up while the document stays visible`, async () => {
+    const fixture = timedCouncilPicker();
+    const observers = [];
+    const observerClass = kind => class {
+      constructor(callback) { Object.assign(this, { kind, callback, targets: new Set() }); observers.push(this); }
+      observe(target) { this.targets.add(target); }
+      disconnect() { this.targets.clear(); }
+    };
+    const watching = () => observers.filter(entry => entry.targets.size);
+    fixture.document.defaultView = {
+      MutationObserver: observerClass("attribute"), ResizeObserver: observerClass("size"),
+    };
+    const panel = { tagName: "DIV", parentNode: null, style: { display: "" } };
+    fixture.mount.parentNode = panel;
+    fixture.select();
+    await fixture.advance(0);
+    assert.equal(fixture.bridge.inventoryCalls, 1);
+    assert.equal(watching().length, 0, "a visible picker is not watched");
+
+    // The refresh falls due while the panel is hidden. Nothing else redraws it.
+    panel.style.display = "none";
+    await fixture.advance(330 * 60 * 1000);
+    await fixture.advance(0);
+    assert.equal(fixture.bridge.inventoryCalls, 1, "a hidden picker does not refresh");
+    assert.equal(fixture.bridge.discoveryCalls, 0);
+    const watch = watching();
+    assert.deepEqual(watch.map(entry => entry.kind).sort(), ["attribute", "size"]);
+    assert.ok(watch.find(entry => entry.kind === "attribute").targets.has(panel));
+    for (const observer of watch) observer.callback([]);
+    await fixture.advance(0);
+    assert.equal(fixture.bridge.discoveryCalls, 0, "a change that reveals nothing stays quiet");
+
+    panel.style.display = "";
+    watching().find(entry => entry.kind === (reveal === "stylesheet only" ? "size" : "attribute")).callback([]);
+    for (let pass = 0; pass < 3; pass += 1) { await settlePicker(); await fixture.advance(0); }
+    assert.equal(fixture.bridge.discoveryCalls, 1, "the expired catalog refreshes once");
+    assert.equal(watching().length, 0, "the watch ends with the reveal");
+
+    // Detaching while hidden must not leave an observer behind.
+    panel.style.display = "none";
+    await fixture.advance(330 * 60 * 1000);
+    assert.equal(watching().length, 2);
+    fixture.detach();
+    await settlePicker();
+    assert.equal(watching().length, 0, "an unmounted picker is not watched");
+  });
+}
+
 test("a fresh OpenCode inventory and model catalog remain cached for five full hours", async () => {
   const fixture = timedCouncilPicker();
   fixture.bridge.agentInventoryObservedAtMs = fixture.now();

@@ -2952,15 +2952,50 @@ function acpCouncilActivityViewFactory() {
         entry.displayState !== "saved" && (entry.displayState !== "failed" || entry.live === true);
     });
   }
-  function isShowing(state) {
+  function hasHiddenClass(element, computed) {
+    if (computed && computed.display && computed.display !== "none") return false;
+    if (element.classList && typeof element.classList.contains === "function" &&
+        element.classList.contains("hidden")) return true;
+    return typeof element.className === "string" && /(?:^|\s)hidden(?:\s|$)/.test(element.className);
+  }
+  function isContainerVisible(state) {
     var element = state.container;
-    if (state.mode === "inline" || state.unmounted === true || state.doc.visibilityState === "hidden" ||
+    if (state.unmounted === true || state.doc.visibilityState === "hidden" ||
         element.isConnected === false) return false;
-    var history = element.querySelector("[data-council-history]");
-    if (history && !history.open) return false;
-    for (; element; element = element.parentNode) {
-      if (element.hidden === true || element.tagName === "DETAILS" && !element.open) return false;
+    if (typeof element.checkVisibility === "function") {
+      try {
+        if (!element.checkVisibility({ visibilityProperty: true })) return false;
+      } catch (err) { }
     }
+    var view = state.doc && state.doc.defaultView;
+    var child = null;
+    for (; element && element !== state.doc; child = element, element = element.parentNode) {
+      if (element.hidden === true || element.inert === true) return false;
+      if (typeof element.hasAttribute === "function" &&
+          (element.hasAttribute("hidden") || element.hasAttribute("inert"))) return false;
+      if (typeof element.getAttribute === "function" &&
+          element.getAttribute("aria-hidden") === "true") return false;
+      if (String(element.tagName || "").toUpperCase() === "DETAILS" && !element.open &&
+          (!child || String(child.tagName || "").toUpperCase() !== "SUMMARY")) return false;
+      var style = element.style;
+      if (style && (style.display === "none" || style.visibility === "hidden" ||
+          style.contentVisibility === "hidden" ||
+          (!style.display && typeof style.cssText === "string" &&
+            /(?:^|;)\s*display\s*:\s*none\b/i.test(style.cssText)))) return false;
+      var computed = null;
+      if (view && typeof view.getComputedStyle === "function") {
+        try { computed = view.getComputedStyle(element); } catch (err) { computed = null; }
+        if (computed && (computed.display === "none" || computed.visibility === "hidden" ||
+            computed.contentVisibility === "hidden")) return false;
+      }
+      if (hasHiddenClass(element, computed)) return false;
+    }
+    return true;
+  }
+  function isShowing(state) {
+    if (state.mode === "inline" || !isContainerVisible(state)) return false;
+    var history = state.container.querySelector("[data-council-history]");
+    if (history && !history.open) return false;
     return true;
   }
   function cancelPoll(state) {
@@ -2981,6 +3016,15 @@ function acpCouncilActivityViewFactory() {
   }
   // Opening or reopening reads at once. Any other toggle changes nothing.
   function syncShowing(state) {
+    var visible = isContainerVisible(state);
+    if (visible && state.liveRowsPending && state.view) {
+      state.liveRowsPending = false;
+      var sig = liveRowsSignature(readLiveRows(state));
+      if (sig !== state.lastLiveRowsSig) {
+        state.lastLiveRowsSig = sig;
+        render(state);
+      }
+    }
     var showing = isShowing(state);
     var opened = showing && state.showing === false;
     state.showing = showing;
@@ -3149,6 +3193,9 @@ function acpCouncilActivityViewFactory() {
       // The open group cards, by group key.
       historyGroupOpen: Object.create(null),
       unmounted: false,
+      liveRowsPending: false,
+      visibilityObserver: null,
+      resizeObserver: null,
       unbind: null
     };
     // Restored before the first read, so the first paint already carries them.
@@ -3175,11 +3222,50 @@ function acpCouncilActivityViewFactory() {
       doc.addEventListener("toggle", state.onShowing, true);
       doc.addEventListener("visibilitychange", state.onShowing);
     }
+    if (mode === "panel") {
+      var view = doc && doc.defaultView;
+      var MutationObserverCtor = (view && view.MutationObserver) ||
+        (typeof MutationObserver === "function" ? MutationObserver : null);
+      if (typeof MutationObserverCtor === "function") {
+        try {
+          var mo = new MutationObserverCtor(function () {
+            if (state.unmounted !== true) syncShowing(state);
+          });
+          for (var node = container; node && node !== doc; node = node.parentNode) {
+            mo.observe(node, {
+              attributes: true,
+              attributeFilter: ["style", "class", "hidden", "inert", "aria-hidden"]
+            });
+          }
+          state.visibilityObserver = mo;
+        } catch (err) { state.visibilityObserver = null; }
+      }
+      var ResizeObserverCtor = (view && view.ResizeObserver) ||
+        (typeof ResizeObserver === "function" ? ResizeObserver : null);
+      if (typeof ResizeObserverCtor === "function") {
+        try {
+          var ro = new ResizeObserverCtor(function () {
+            if (state.unmounted !== true) syncShowing(state);
+          });
+          ro.observe(container);
+          state.resizeObserver = ro;
+        } catch (err) { state.resizeObserver = null; }
+      }
+    }
+    state.showing = isShowing(state);
     refresh(state);
     return {
       refresh: function () { if (state.unmounted !== true) refresh(state); },
+      syncVisibility: function () { if (state.unmounted !== true) syncShowing(state); },
       syncLiveRows: function () {
         if (state.unmounted === true || !state.view) return;
+        if (!isContainerVisible(state)) {
+          state.showing = false;
+          state.liveRowsPending = true;
+          cancelPoll(state);
+          return;
+        }
+        state.liveRowsPending = false;
         var sig = liveRowsSignature(readLiveRows(state));
         if (sig === state.lastLiveRowsSig) return;
         state.lastLiveRowsSig = sig;
@@ -3189,6 +3275,14 @@ function acpCouncilActivityViewFactory() {
         if (state.unmounted) return;
         state.unmounted = true;
         cancelPoll(state);
+        if (state.visibilityObserver) {
+          try { state.visibilityObserver.disconnect(); } catch (err) { }
+          state.visibilityObserver = null;
+        }
+        if (state.resizeObserver) {
+          try { state.resizeObserver.disconnect(); } catch (err) { }
+          state.resizeObserver = null;
+        }
         if (state.onShowing) {
           doc.removeEventListener("toggle", state.onShowing, true);
           doc.removeEventListener("visibilitychange", state.onShowing);

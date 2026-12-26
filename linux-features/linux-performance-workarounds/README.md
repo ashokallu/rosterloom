@@ -60,6 +60,37 @@ in each annotation observer delivery. It uses each node's current DOM parent
 after moves. Attribute records and additions in separate shadow trees keep
 their own processing.
 
+`browser-software-compositing-status` exposes a read-only synchronous IPC check
+(`codex_desktop:linux-browser-software-compositing`) on attached Workbench
+browser guest `webContents`, reporting whether Chromium's `gpu_compositing`
+feature status is non-`"enabled*"` (or `--disable-gpu` /
+`--disable-gpu-compositing` is active). `browser-software-redraw-guard` queries
+that check in `browser-page-preload.js` and activates only under software
+compositing, leaving hardware-accelerated sessions untouched. When active, it
+pauses unattended muted, looping, or non-user-activated autoplaying `<video>`
+panels and infinite (`iterations === Infinity`) CSS/Web animations that ignore
+`prefers-reduced-motion`, while preserving intentional user-initiated playback
+(direct video, overlay, player-control, or unmute interaction), `<audio>`, live
+`srcObject` streams, and finite animations/transitions. Script-created
+animations raise no DOM event, so a two-second sweep of the visible page catches
+infinite ones that start after load. The sweep stops while the page is hidden.
+Muting a video that is already playing with sound does not pause it. The build
+adds the guard only when the status check was added to the main process, because
+a synchronous query without a reply could stall every page load.
+
+The guard also covers open shadow roots. It finds them from trusted input and
+from a bounded walk on the same two-second sweep, so a large page can take
+several sweeps to cover, and it watches at most 1,000 roots at once. Closed
+shadow roots are left alone. A control may start its video up to 1.5 seconds
+after the click when that video is the only one in the control's own container
+below `<body>`, `<main>`, `<article>` or `<section>`; other late silent starts
+stay paused.
+
+`hidden-secondary-pane` fixes the collapsed workspace secondary-pane visibility
+predicate when `retain` is `false` so hiding tabs hides (`display: none`) and
+unmounts the collapsed secondary body instead of leaving it mounted inside a
+zero-width aside while preserving the tab store for prompt reopening.
+
 The backdrop blur sweep also covers the blur variables that the browser
 window type, the modal surfaces and the image viewer declare in custom
 properties. Those declarations never name `blur(` in a backdrop filter, so
@@ -126,6 +157,7 @@ The community feature catalog lists these user-facing capabilities separately:
 
 - **Sidebar scrolling workaround** (`sidebar-scrolling`): Apply the measured Linux sidebar scrolling workaround.
 - **Tab layout workaround** (`tab-layout`): Disable the affected app-shell tab layout animation.
+- **Hidden secondary pane workaround** (`hidden-secondary-pane`): Hide non-retained collapsed workspace panes instead of keeping their hidden bodies mounted.
 - **Streaming Markdown workaround** (`streaming-markdown`): Reduce the affected streaming Markdown animation overhead.
 - **Attachment editor backdrop workaround** (`image-sheet-backdrop`): Use a dimmed backdrop without full-window blur in the attachment editor.
 - **Backdrop blur workaround** (`backdrop-blur`): Drop CPU-rasterized backdrop blurs on guests without accelerated 3D.
@@ -133,6 +165,8 @@ The community feature catalog lists these user-facing capabilities separately:
 - **Browser runtime snapshot deduplication** (`browser-runtime-snapshots`): Skip identical runtime snapshots during ordinary browsing on the same guest connection.
 - **Browser annotation surface observation** (`browser-annotation-surface-observer`): Observe the page for detached annotation surfaces while at least one surface is registered.
 - **Browser annotation mutation scans** (`browser-annotation-mutation-scans`): Traverse overlapping added subtrees once per annotation observer delivery.
+- **Browser software compositing status** (`browser-software-compositing-status`): Report Chromium software-compositing status to attached Workbench browser guests.
+- **Browser software redraw guard** (`browser-software-redraw-guard`): Pause unattended autoplaying videos and infinite CSS/Web animations in Workbench browser tabs only when software compositing is active.
 - **Attachment editor cursor workaround** (`image-editor-cursor`): Keep a visible native cursor over the attachment editor surface so the pointer stays exact while brush tools are active.
 - **Sidebar pagination retry guard** (`sidebar-pagination`): Stop the sidebar thread list from re-requesting the next page in a loop when a request returns nothing new.
 - **Worked for disclosure workaround** (`worked-for-disclosure`): Resize the expanding or collapsing turn activity body once instead of on every animation frame.

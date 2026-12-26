@@ -100,14 +100,25 @@ verify_source_tree
 }
 # A target alias must not bypass the producer lock or publish proof for a
 # different cache. Hold the directory lock across the entire test/build chain.
-[[ "$(realpath -m -- "$target_dir")" == "$target_dir" ]] || exit 1
+[[ "$(realpath -m -- "$target_dir")" == "$target_dir" ]] || {
+    echo "CLI Cargo target directory must be a canonical path: no symlinks, '..' or trailing slash. Unset CARGO_TARGET_DIR, or run from the real checkout path." >&2
+    exit 1
+}
 evidence_tool="$repository_dir/scripts/lib/cli-artifact-cleanup.mjs"
+evidence_ready=true
 if [[ "$target_dir" == "$canonical_target" ]]; then
     mkdir -p -- "$target_dir"
     exec 9<"$target_dir"
     flock -x 9
-    [[ "$target_dir" -ef "/proc/$$/fd/9" ]] || exit 1
-    node "$evidence_tool" begin "$repository_dir" "$work_dir/artifacts-before.json"
+    [[ "$target_dir" -ef "/proc/$$/fd/9" ]] || {
+        echo "CLI Cargo target directory was replaced while it was being locked." >&2
+        exit 1
+    }
+    # Evidence only permits later cleanup. Failing to collect it must not stop the build.
+    node "$evidence_tool" begin "$repository_dir" "$work_dir/artifacts-before.json" || {
+        evidence_ready=false
+        echo "CLI artifact evidence could not be initialized; building without it, and cleanup stays disabled for this cache." >&2
+    }
 fi
 cd "$source_dir/codex-rs"
 check_rust_toolchain
@@ -184,7 +195,7 @@ temporary_provenance="$output_dir/.source-provenance.json.tmp.$$"
 printf '%s\n' "{\"schemaVersion\":1,\"tag\":\"$source_tag\",\"commit\":\"$source_commit\",\"patchSha256\":\"$patch_sha256\",\"sha256\":\"$source_sha256\"}" >"$temporary_provenance"
 chmod 0600 "$temporary_provenance"
 mv -f "$temporary_provenance" "$output_dir/source-provenance.json"
-if [[ "$target_dir" == "$canonical_target" ]]; then
+if [[ "$target_dir" == "$canonical_target" && "$evidence_ready" == true ]]; then
     node "$evidence_tool" record "$repository_dir" "$work_dir/artifacts-before.json" "$source_sha256" "${cargo_reports[@]}" ||
         echo "Current CLI artifact evidence unavailable; maintainer cleanup will skip this cache." >&2
 fi

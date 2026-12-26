@@ -18,13 +18,14 @@ export async function waitForInvocationAck({ operation, currentDelivery, subscri
     (error) => ({ kind: "rejected", error }),
   );
   let timer;
-  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs); });
+  const contenders = [delivery.then(value => ({ kind: "delivery", delivery: value })), settled];
+  if (timeoutMs !== null) {
+    contenders.push(new Promise(resolve => {
+      timer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
+    }));
+  }
   try {
-    const winner = await Promise.race([
-      delivery.then((value) => ({ kind: "delivery", delivery: value })),
-      settled,
-      timeout,
-    ]);
+    const winner = await Promise.race(contenders);
     if (winner.kind === "timeout") return { kind: "timeout", delivery: currentDelivery() || "invoked-unconfirmed" };
     if (winner.kind === "delivery") return winner;
     return winner.kind === "settled"
@@ -36,7 +37,8 @@ export async function waitForInvocationAck({ operation, currentDelivery, subscri
   }
 }
 
-export function ackReceipt({ intent, childId, promptMessageId, requestDigest, delivery, promptState, inputsDigest, historyHead, observeCursor, targetReceipt }) {
+export function ackReceipt({ intent, childId, promptMessageId, requestDigest, delivery, promptState, inputsDigest,
+  historyHead, observeCursor, targetReceipt, completion = "dispatch" }) {
   return {
     schema: 1,
     operationId: intent.operationId,
@@ -50,8 +52,8 @@ export function ackReceipt({ intent, childId, promptMessageId, requestDigest, de
     inputsDigest: inputsDigest ?? null,
     historyHead: historyHead ?? null,
     observeCursor: observeCursor ?? null,
-    completion: "dispatch",
+    completion,
     providerAcceptance: false,
-    capabilities: { dispatchAck: true },
+    capabilities: completion === "accepted" ? { acceptedWritableStart: true } : { dispatchAck: true },
   };
 }

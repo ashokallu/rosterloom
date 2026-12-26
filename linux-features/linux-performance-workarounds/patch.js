@@ -2,9 +2,14 @@
 
 const { extractedAppPatch, webviewAssetPatch } = require("../../scripts/patches/descriptor.js");
 const {
+  HIDDEN_SECONDARY_PANE_ASSET_NEEDLES,
   applyAnnotationMutationScanPatch,
   applyAnnotationSurfaceObserverPatch,
   applyBrowserRuntimeSnapshotPatch,
+  applyBrowserSoftwareCompositingStatusPatch,
+  applyBrowserSoftwareRedrawGuardPatch,
+  applyHiddenSecondaryPanePatch,
+  matchesHiddenSecondaryPaneContract,
 } = require("./browser-performance.js");
 const {
   IMAGE_EDITOR_CURSOR_ASSET_NEEDLES,
@@ -49,6 +54,17 @@ module.exports = [
     missingDescription: "app-shell tab layout bundle",
     skipDescription: "app-shell tab layout performance workaround",
     apply: applyLinuxAppShellTabLayoutPerformancePatch,
+  }),
+  webviewAssetPatch({
+    id: "hidden-secondary-pane",
+    phase: "webview-asset",
+    order: 20_115,
+    ciPolicy: "optional",
+    assetNeedles: HIDDEN_SECONDARY_PANE_ASSET_NEEDLES,
+    assetMatch: matchesHiddenSecondaryPaneContract,
+    missingDescription: "workspace secondary pane bundle",
+    skipDescription: "hidden secondary pane workaround",
+    apply: applyHiddenSecondaryPanePatch,
   }),
   // The rspack stylesheet lives in webview/assets/async/*.css, which the
   // script-only webview-asset index does not cover.
@@ -104,6 +120,20 @@ module.exports = [
     order: 20_153,
     ciPolicy: "optional",
     apply: applyAnnotationMutationScanPatch,
+  }),
+  extractedAppPatch({
+    id: "browser-software-compositing-status",
+    phase: "extracted-app:post-webview",
+    order: 20_154,
+    ciPolicy: "optional",
+    apply: applyBrowserSoftwareCompositingStatusPatch,
+  }),
+  extractedAppPatch({
+    id: "browser-software-redraw-guard",
+    phase: "extracted-app:post-webview",
+    order: 20_155,
+    ciPolicy: "optional",
+    apply: applyBrowserSoftwareRedrawGuardPatch,
   }),
   // The attachment editor hides the native pointer while a brush tool is
   // active and draws its own ring instead. That ring is repositioned on every

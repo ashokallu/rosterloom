@@ -14,7 +14,7 @@ import { inspectAcpBuildVersions } from './lib/acp-build-versions.mjs';
 import { checkAcpRefresh } from './lib/acp-refresh-gate.mjs';
 import { trackAcpUpgrades } from './lib/acp-upgrade-cleanup.mjs';
 import { shellQuote } from './lib/build-workflow.mjs';
-import { reclaimBuildScratch } from './lib/build-cleanup.mjs';
+import { cleanupSummary, reclaimBuildScratch } from './lib/build-cleanup.mjs';
 import { captureCliArtifactEvidence, reclaimCliArtifacts } from './lib/cli-artifact-cleanup.mjs';
 
 const require = createRequire(import.meta.url);
@@ -461,8 +461,7 @@ export async function main(argv) {
       package: plan.deb, sha256: verified.packageSha256, installedAcceptance: 'pending',
       nextBuildStorageReady: nextBuild.passed, nextBuildCapacityEvidence: capacityFile,
       cleanupEvidence: cleanupFile, cliArtifacts,
-      cleanupSkipped: cleanup.targets.filter(row => ['skipped', 'partial'].includes(row.outcome)).length,
-      cleanupAuditIssues: [...new Set(cleanup.targets.map(row => row.auditIssue).filter(Boolean))],
+      ...cleanupSummary(cleanup.targets, cliArtifacts),
       ...install,
       installedCheckCommand: `node scripts/build-workflow.mjs installed-check --plan ${shellQuote(file)}`,
       providerModelPrompts: 0, automaticInstall: false, automaticRestart: false }));

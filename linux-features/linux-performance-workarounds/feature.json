@@ -17,6 +17,12 @@
       "enabledWhen": "parent"
     },
     {
+      "id": "hidden-secondary-pane",
+      "title": "Hidden secondary pane workaround",
+      "description": "Hide non-retained collapsed workspace panes instead of keeping their hidden bodies mounted.",
+      "enabledWhen": "parent"
+    },
+    {
       "id": "streaming-markdown",
       "title": "Streaming Markdown workaround",
       "description": "Reduce the affected streaming Markdown animation overhead.",
@@ -56,6 +62,18 @@
       "id": "browser-annotation-mutation-scans",
       "title": "Browser annotation mutation scans",
       "description": "Traverse overlapping added subtrees once per annotation observer delivery.",
+      "enabledWhen": "parent"
+    },
+    {
+      "id": "browser-software-compositing-status",
+      "title": "Browser software compositing status",
+      "description": "Report Chromium software-compositing status to attached Workbench browser guests.",
+      "enabledWhen": "parent"
+    },
+    {
+      "id": "browser-software-redraw-guard",
+      "title": "Browser software redraw guard",
+      "description": "Pause unattended autoplaying videos and infinite CSS/Web animations in Workbench browser tabs only when software compositing is active.",
       "enabledWhen": "parent"
     },
     {

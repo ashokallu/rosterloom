@@ -429,6 +429,7 @@ function acpTurnPickerFactory() {
   var inventoryTimer = null;
   var projectConfigTimer = null;
   var compositeWarmTimer = null;
+  var hiddenPickerWatch = null;
   var compositeLastAttemptAt = new Map();
   var compositeUnofferedAttempts = new Map();
   var inventorySuspended = false;
@@ -5043,19 +5044,108 @@ function acpTurnPickerFactory() {
     if (state && !state.projectContextPending && host && typeof host.setAgentProjectRoot === "function")
       host.setAgentProjectRoot(state.projectRoot);
   }
+  function hasHiddenClass(element, computed) {
+    if (computed && computed.display && computed.display !== "none") return false;
+    if (element.classList && typeof element.classList.contains === "function" &&
+        element.classList.contains("hidden")) return true;
+    return typeof element.className === "string" && /(?:^|\s)hidden(?:\s|$)/.test(element.className);
+  }
+  function isNodeVisible(node) {
+    if (!node || !node.isConnected) return false;
+    var doc = node.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (doc && doc.visibilityState === "hidden") return false;
+    if (typeof node.checkVisibility === "function") {
+      try {
+        if (!node.checkVisibility({ visibilityProperty: true })) return false;
+      } catch (err) { }
+    }
+    var view = (doc && doc.defaultView) || (typeof window !== "undefined" ? window : null);
+    var child = null;
+    for (var el = node; el && el !== doc; child = el, el = el.parentNode) {
+      if (el.hidden === true || el.inert === true) return false;
+      if (typeof el.hasAttribute === "function" &&
+          (el.hasAttribute("hidden") || el.hasAttribute("inert"))) return false;
+      if (typeof el.getAttribute === "function" &&
+          el.getAttribute("aria-hidden") === "true") return false;
+      if (String(el.tagName || "").toUpperCase() === "DETAILS" && !el.open &&
+          (!child || String(child.tagName || "").toUpperCase() !== "SUMMARY")) return false;
+      var style = el.style;
+      if (style && (style.display === "none" || style.visibility === "hidden" ||
+          style.contentVisibility === "hidden" ||
+          (!style.display && typeof style.cssText === "string" &&
+            /(?:^|;)\s*display\s*:\s*none\b/i.test(style.cssText)))) return false;
+      var computed = null;
+      if (view && typeof view.getComputedStyle === "function") {
+        try { computed = view.getComputedStyle(el); } catch (err) { computed = null; }
+        if (computed && (computed.display === "none" || computed.visibility === "hidden" ||
+            computed.contentVisibility === "hidden")) return false;
+      }
+      if (hasHiddenClass(el, computed)) return false;
+    }
+    return true;
+  }
+  // Background refreshes stop while every picker is hidden. A tab or panel
+  // reveals the same mounted node with CSS alone, without a document
+  // visibility change, so hidden pickers are watched until one shows again.
+  function stopHiddenPickerWatch() {
+    if (!hiddenPickerWatch) return;
+    hiddenPickerWatch.forEach(function (observer) { observer.disconnect(); });
+    hiddenPickerWatch = null;
+  }
+  function watchHiddenPickers() {
+    stopHiddenPickerWatch();
+    // The document's own visibilitychange listener covers a hidden window.
+    if (!acpIsEnabled() || typeof document === "undefined" || document.visibilityState === "hidden") return;
+    var hidden = [];
+    Array.from(taskDrafts.entries()).concat(homeNodes.size ? [[NEW_CHAT_DRAFT_KEY, drafts.get(NEW_CHAT_DRAFT_KEY)]] : [])
+      .forEach(function (entry) {
+        if (!entry[1] || typeof entry[0] === "string" && !acpIsEnabled(entry[0])) return;
+        entry[1].nodes.forEach(function (node) {
+          if (node.isConnected && !isNodeVisible(node)) hidden.push(node);
+        });
+      });
+    if (!hidden.length) return;
+    var view = document.defaultView || (typeof window !== "undefined" ? window : null);
+    var MutationObserverCtor = (view && view.MutationObserver) ||
+      (typeof MutationObserver === "function" ? MutationObserver : null);
+    var ResizeObserverCtor = (view && view.ResizeObserver) ||
+      (typeof ResizeObserver === "function" ? ResizeObserver : null);
+    var observers = [];
+    function onChange() {
+      if (hiddenPickerWatch !== observers) return;
+      if (!hidden.some(isNodeVisible)) return;
+      stopHiddenPickerWatch();
+      scheduleInventoryRefresh();
+    }
+    // Any ancestor attribute can drive the hiding rule, so none is filtered.
+    if (MutationObserverCtor) {
+      var ancestors = new MutationObserverCtor(onChange);
+      hidden.forEach(function (node) {
+        for (var el = node; el && el !== document; el = el.parentNode) ancestors.observe(el, { attributes: true });
+      });
+      observers.push(ancestors);
+    }
+    // A stylesheet or media change shows the node without touching attributes.
+    if (ResizeObserverCtor) {
+      var sizes = new ResizeObserverCtor(onChange);
+      hidden.forEach(function (node) { sizes.observe(node); });
+      observers.push(sizes);
+    }
+    if (observers.length) hiddenPickerWatch = observers;
+  }
   function visibleCouncil() {
     if (!acpIsEnabled() || typeof document === "undefined" || document.visibilityState === "hidden") return false;
     var states = Array.from(taskDrafts.entries()).concat(Array.from(homeNodes).length ? [[NEW_CHAT_DRAFT_KEY, drafts.get(NEW_CHAT_DRAFT_KEY)]] : []);
     return states.some(function (entry) {
       var key = entry[0], state = entry[1];
       if (typeof key === "string" && !acpIsEnabled(key)) return false;
-      return state && state.selected.size && Array.from(state.nodes).some(function (node) { return node.isConnected; });
+      return state && state.selected.size && Array.from(state.nodes).some(function (node) { return isNodeVisible(node); });
     });
   }
   function projectConfigVisible(key, state) {
     return acpIsEnabled(key) && state?.projectRoot && !state.projectContextPending &&
       document.visibilityState !== "hidden" && Array.from(state.nodes).some(function (node) {
-        return node.isConnected && (state.openByNode?.get(node) ?? state.councilOpen) === true;
+        return isNodeVisible(node) && (state.openByNode?.get(node) ?? state.councilOpen) === true;
       });
   }
   function rememberProjectConfigSource(state, kind) {
@@ -5183,6 +5273,7 @@ function acpTurnPickerFactory() {
         if (projectConfigVisible(key, state)) void refreshProjectConfig(key, state, host);
       }
       scheduleProjectConfigRefresh();
+      if (projectConfigTimer === null) watchHiddenPickers();
     }, 1500);
     projectConfigTimer?.unref?.();
   }
@@ -5227,6 +5318,7 @@ function acpTurnPickerFactory() {
   function scheduleInventoryRefresh() {
     scheduleProjectConfigRefresh();
     if (inventoryTimer !== null) { clearTimeout(inventoryTimer); inventoryTimer = null; }
+    watchHiddenPickers();
     if (!acpIsEnabled()) {
       if (compositeWarmTimer !== null) { clearTimeout(compositeWarmTimer); compositeWarmTimer = null; }
       return;
@@ -5245,6 +5337,7 @@ function acpTurnPickerFactory() {
     inventoryTimer = setTimeout(function () {
       inventoryTimer = null;
       if (visibleCouncil()) refreshInventory("automatic").catch(function () { /* Visible status explains the pause. */ });
+      else watchHiddenPickers();
     }, Math.max(0, dueAt - Date.now()));
     if (inventoryTimer && typeof inventoryTimer.unref === "function") inventoryTimer.unref();
   }
@@ -5765,7 +5858,7 @@ function acpTurnPickerFactory() {
     var due = Math.min.apply(null, candidates.map(function (entry) { return entry.due; }));
     compositeWarmTimer = setTimeout(function () {
       compositeWarmTimer = null;
-      if (!visibleCouncil()) return;
+      if (!visibleCouncil()) { watchHiddenPickers(); return; }
       var now = Date.now();
       for (var entry of compositeWarmCandidates()) {
         if (entry.due <= now) {
@@ -17362,7 +17455,7 @@ function acpTurnPickerFactory() {
       if (document.visibilityState !== "hidden") loadCouncilLayoutPreference(true);
       if (!acpIsEnabled()) return;
       if (document.visibilityState !== "hidden") for (var entry of Array.from(taskDrafts.entries()))
-        if (acpIsEnabled(entry[0]) && Array.from(entry[1].nodes).some(function (node) { return node.isConnected; })) refreshGrantStatus(entry[0], true);
+        if (acpIsEnabled(entry[0]) && Array.from(entry[1].nodes).some(function (node) { return isNodeVisible(node); })) refreshGrantStatus(entry[0], true);
       if (!visibleCouncil()) { scheduleInventoryRefresh(); return; }
       if (!inventorySuspended && !inventoryInFlight && inventoryLastAttemptAt &&
           Date.now() - inventoryLastAttemptAt >= inventoryFreshMs())

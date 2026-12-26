@@ -94,7 +94,8 @@ function makeOrigin({ threadId = SYNTHETIC_THREAD_ID, turnId = "turn-1", callId 
   };
 }
 
-async function setupHarness(t, { onFirstTurn, onSecondTurn, adapterOptions = {} } = {}) {
+async function setupHarness(t, { onFirstTurn, onSecondTurn, onPrompt, adapterOptions = {},
+  storeFactory = createChildTaskStore, hostOptions = {} } = {}) {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "acp-queued-cc-"));
 
   const repoDir = await createSyntheticRepo(tmpDir, "checkout");
@@ -103,7 +104,7 @@ async function setupHarness(t, { onFirstTurn, onSecondTurn, adapterOptions = {} 
   const promptsReceived = [];
   let sessionSeq = 0;
 
-  const host = createAcpChildTaskHost({ rootDir, storeFactory: createChildTaskStore });
+  const host = createAcpChildTaskHost({ rootDir, storeFactory, ...hostOptions });
   t.after(async () => {
     try { await host.shutdown(); }
     finally { await rm(tmpDir, { recursive: true, force: true }); }
@@ -172,6 +173,7 @@ async function setupHarness(t, { onFirstTurn, onSecondTurn, adapterOptions = {} 
         : null;
       promptsReceived.push({ text: params.text, sessionId: params.sessionId, verified });
       const nextJobId = `job-next-${turnIndex + 1}`;
+      await onPrompt?.(params);
       if (turnIndex === 0 && typeof onFirstTurn === "function") {
         const res = await onFirstTurn({ params, repoDir, verified });
         return { nextJobId, ...res };
@@ -236,6 +238,397 @@ async function setupHarness(t, { onFirstTurn, onSecondTurn, adapterOptions = {} 
   const activeRef = { active: true };
   return { tmpDir, repoDir, rootDir, host, promptsReceived, activeRef, grantThread };
 }
+
+function writableStart(harness, index, { call = 0, ...overrides } = {}) {
+  const { host, repoDir, activeRef } = harness;
+  return dispatchNative(host, makeOrigin({ cwd: repoDir, activeRef, callId: `writer-${index}-${call}` }), {
+    agent_kind: SYNTHETIC_AGENT_KIND,
+    model_id: SYNTHETIC_MODEL_ID,
+    effort_id: SYNTHETIC_EFFORT_ID,
+    target_mode: "current-branch",
+    purpose_label: "Write a disjoint report",
+    message: `Write report ${index}`,
+    completion: "accepted",
+    intent_id: `writer-${index}`,
+    write_scope: { prefixes: [`reports/${index}.md`] },
+    ...overrides,
+  });
+}
+
+async function confirmPromptWrite(params) {
+  await params.assertPromptRouteNotPaused();
+  await params.onLocalWrite({
+    method: "session/prompt", requestId: 1, completed: true, observedAt: new Date().toISOString(),
+  });
+}
+
+function readWritableIntent(host, index) {
+  return host.codexRead({
+    conversationId: SYNTHETIC_THREAD_ID, sourceThreadId: SYNTHETIC_THREAD_ID,
+    sourceTurnId: "turn-1", sourceHostId: "local", intentId: `writer-${index}`,
+  });
+}
+
+test("six disjoint writable starts return durable receipts while replies are held", async t => {
+  const replies = deferred();
+  const harness = await setupHarness(t, {
+    async onPrompt(params) {
+      await confirmPromptWrite(params);
+      await replies.promise;
+    },
+  });
+  const { host, promptsReceived } = harness;
+  const starts = Array.from({ length: 6 }, (_, index) => writableStart(harness, index));
+  let receipts;
+  const readIntent = index => readWritableIntent(host, index);
+  try {
+    let returned = false;
+    const all = Promise.all(starts);
+    void all.then(() => { returned = true; }, () => { returned = true; });
+    await waitFor(() => returned);
+    receipts = await all;
+    assert.equal(receipts.filter(result => result.ok && result.json?.completion === "accepted").length, 6);
+    assert.equal(promptsReceived.length, 6);
+    assert.equal(new Set(receipts.map(result => result.json.childId)).size, 6);
+    for (const [index, { json }] of receipts.entries()) {
+      assert.equal(json.delivery, "local-write-complete");
+      assert.equal(json.providerAcceptance, false);
+      const persisted = (await readIntent(index)).json?.intent;
+      assert.equal(persisted?.state, "prompt-invoked");
+      assert.ok(persisted.childId === json.childId);
+      assert.ok(persisted.promptMessageId === json.promptMessageId);
+      assert.equal(persisted.receipt.json.completion, "accepted");
+    }
+    const replay = await writableStart(harness, 0, { call: 1 });
+    assert.ok(replay.ok && replay.json.childId === receipts[0].json.childId);
+    const differentPrompt = await writableStart(harness, 0, { call: 2, message: "Changed report objective" });
+    assert.equal(differentPrompt.code, "intent-conflict");
+    for (const [index, completion] of ["accepted", "settled"].entries()) {
+      const overlaps = await writableStart(harness, 6 + index, {
+        completion, write_scope: { prefixes: ["reports/0.md"] },
+      });
+      assert.equal(overlaps.code, "checkout_writer_busy");
+      assert.equal(overlaps.delivery, "not-dispatched");
+    }
+    assert.equal(promptsReceived.length, 6);
+  } finally {
+    replies.resolve();
+    await Promise.allSettled(starts);
+  }
+  for (const [index, { json }] of receipts.entries()) {
+    await waitFor(async () => (await readIntent(index)).json?.intent?.state === "settled");
+    const settled = (await readIntent(index)).json.intent;
+    assert.ok(settled.receipt.ok && settled.childId === json.childId);
+    assert.equal(settled.delivery, "response-observed");
+  }
+});
+
+test("writable acceptance preserves the pre-write boundary and settled behavior", async t => {
+  const entered = deferred();
+  const continuePrompt = deferred();
+  const reply = deferred();
+  const harness = await setupHarness(t, {
+    async onPrompt(params) {
+      entered.resolve();
+      await continuePrompt.promise;
+      await confirmPromptWrite(params);
+      await reply.promise;
+    },
+  });
+  const missingIntent = await writableStart(harness, 0, { intent_id: undefined });
+  assert.equal(missingIntent.code, "write_intent_required");
+  assert.equal(missingIntent.delivery, "not-dispatched");
+  assert.equal(harness.promptsReceived.length, 0);
+  const start = writableStart(harness, 1);
+  let returned = false;
+  void start.then(() => { returned = true; }, () => { returned = true; });
+  try {
+    await awaitTurnEntry(start, entered.promise);
+    assert.equal(returned, false);
+    // Revoke the exact call while its adapter is waiting at the prompt gate.
+    harness.activeRef.active = false;
+    continuePrompt.resolve();
+    const refused = await start;
+    assert.equal(refused.ok, false);
+    assert.equal(refused.json?.completion, undefined);
+  } finally {
+    continuePrompt.resolve();
+    reply.resolve();
+    await Promise.allSettled([start]);
+  }
+
+  const settledEntered = deferred();
+  const settledReply = deferred();
+  const settledHarness = await setupHarness(t, {
+    async onPrompt(params) {
+      await confirmPromptWrite(params);
+      settledEntered.resolve();
+      await settledReply.promise;
+    },
+  });
+  const settled = writableStart(settledHarness, 2, { completion: "settled" });
+  let settledReturned = false;
+  void settled.then(() => { settledReturned = true; }, () => { settledReturned = true; });
+  try {
+    await awaitTurnEntry(settled, settledEntered.promise);
+    const overlap = await writableStart(settledHarness, 3, { write_scope: { prefixes: ["reports/2.md"] } });
+    assert.equal(overlap.code, "checkout_writer_busy");
+    assert.equal(overlap.delivery, "not-dispatched");
+    assert.equal(settledReturned, false);
+    assert.equal(settledHarness.promptsReceived.length, 1);
+  } finally {
+    settledReply.resolve();
+    await Promise.allSettled([settled]);
+  }
+  assert.equal((await settled).ok, true);
+});
+
+test("a writable start stays cancellable after the native receipt returns", async t => {
+  const reply = deferred();
+  let promptJob;
+  let cancelledJob;
+  const harness = await setupHarness(t, {
+    async onPrompt(params) {
+      promptJob = params.jobId;
+      await confirmPromptWrite(params);
+      await reply.promise;
+    },
+    adapterOptions: {
+      async cancel({ jobId }) {
+        cancelledJob = jobId;
+        reply.resolve();
+        return { cancelled: true, reconciled: true, jobId, descendants: [] };
+      },
+    },
+  });
+  const start = writableStart(harness, 0);
+  try {
+    let returned = false;
+    void start.then(() => { returned = true; }, () => { returned = true; });
+    await waitFor(() => returned);
+    const accepted = await start;
+    assert.ok(accepted.ok && accepted.json.completion === "accepted");
+    const origin = {
+      ...makeOrigin({ cwd: harness.repoDir, activeRef: harness.activeRef, callId: "cancel-writer" }),
+      tool: "acp_cancel_child_task",
+    };
+    const cancelled = await dispatchNative(harness.host, origin, { child_id: accepted.json.childId });
+    assert.ok(cancelled.ok && cancelled.json.cancelled);
+    assert.ok(typeof promptJob === "string" && promptJob === cancelledJob);
+  } finally {
+    reply.resolve();
+    await Promise.allSettled([start]);
+  }
+});
+
+test("a post-receipt writer failure replaces acceptance with a durable hold", async t => {
+  const reply = deferred();
+  const harness = await setupHarness(t, {
+    async onPrompt(params) {
+      await confirmPromptWrite(params);
+      await reply.promise;
+      throw new Error("synthetic adapter failure after prompt write");
+    },
+  });
+  const start = writableStart(harness, 0);
+  try {
+    let returned = false;
+    void start.then(() => { returned = true; }, () => { returned = true; });
+    await waitFor(() => returned);
+    const accepted = await start;
+    assert.ok(accepted.ok && accepted.json.completion === "accepted");
+    reply.resolve();
+    await waitFor(async () => (await readWritableIntent(harness.host, 0)).json?.intent?.held === true);
+    const held = (await readWritableIntent(harness.host, 0)).json.intent;
+    assert.ok(held.childId === accepted.json.childId);
+    assert.equal(held.receipt.ok, false);
+    const replay = await writableStart(harness, 0, { call: 1 });
+    assert.equal(replay.ok, false);
+    assert.equal(harness.promptsReceived.length, 1);
+  } finally {
+    reply.resolve();
+    await Promise.allSettled([start]);
+  }
+});
+
+test("a writer whose invocation evidence fails to persist keeps its scope until the adapter settles", async t => {
+  const reply = deferred();
+  let failures = 0;
+  const harness = await setupHarness(t, {
+    storeFactory: options => {
+      const store = createChildTaskStore(options);
+      return { ...store, async recordActivity(entry) {
+        if (entry.stage === "adapter-invoked" && failures === 0) {
+          failures += 1;
+          throw new Error("synthetic invocation evidence failure");
+        }
+        return store.recordActivity(entry);
+      } };
+    },
+    async onPrompt() { if (harness.promptsReceived.length === 1) await reply.promise; },
+  });
+  const overlap = { write_scope: { prefixes: ["reports/0.md"] } };
+  try {
+    // The caller learns of the failure while the first adapter call is pending.
+    const failed = await writableStart(harness, 0);
+    assert.equal(failures, 1);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.json?.delivery ?? failed.delivery, "invoked-unconfirmed");
+    await waitFor(() => harness.promptsReceived.length === 1);
+    assert.equal(harness.promptsReceived.length, 1);
+    for (const [index, completion] of ["settled", "accepted"].entries()) {
+      const refused = await writableStart(harness, 1 + index, { completion, ...overlap });
+      assert.equal(refused.code, "checkout_writer_busy");
+      assert.equal(refused.delivery, "not-dispatched");
+    }
+    assert.equal(harness.promptsReceived.length, 1);
+    const disjoint = await writableStart(harness, 3, { completion: "settled" });
+    assert.equal(disjoint.ok, true);
+  } finally {
+    reply.resolve();
+  }
+  // Settlement releases the claim, so the failure does not strand the scope.
+  let released;
+  await waitFor(async () => {
+    released = await writableStart(harness, 4, { completion: "settled", ...overlap });
+    return released.code !== "checkout_writer_busy";
+  });
+  assert.equal(released.ok, true);
+});
+
+test("an accepted writer can be steered and followed up without fencing itself", async t => {
+  const reply = deferred();
+  const steered = [];
+  const overlap = { write_scope: { prefixes: ["reports/0.md"] } };
+  const harness = await setupHarness(t, {
+    async onPrompt(params) {
+      await confirmPromptWrite(params);
+      if (harness.promptsReceived.length === 1) await reply.promise;
+    },
+    adapterOptions: {
+      turnControls: () => ({ steer: true }),
+      async steerMessage(params) {
+        await params.assertPromptRouteNotPaused();
+        steered.push(params.childId);
+        return { steered: true };
+      },
+    },
+  });
+  const start = writableStart(harness, 0);
+  try {
+    let returned = false;
+    void start.then(() => { returned = true; }, () => { returned = true; });
+    await waitFor(() => returned);
+    const accepted = await start;
+    assert.ok(accepted.ok && accepted.json.completion === "accepted");
+    const { childId } = accepted.json;
+    const read = await harness.host.read({ conversationId: SYNTHETIC_THREAD_ID, childId });
+    const active = read.json.child.messages.findLast(message => message.actor !== "agent");
+    const steer = await harness.host.sendGrantedFollowUp({ conversationId: SYNTHETIC_THREAD_ID, childId,
+      steerTurnMessageId: active.messageId, idempotencyKey: "steer-accepted-writer", message: "Narrow the report" });
+    assert.ok(steer.ok, steer.code);
+    assert.ok(steered.length === 1 && steered[0] === childId);
+
+    // The claim still fences every other child.
+    for (const [index, completion] of ["settled", "accepted"].entries()) {
+      const refused = await writableStart(harness, 1 + index, { completion, ...overlap });
+      assert.equal(refused.code, "checkout_writer_busy");
+      assert.equal(refused.delivery, "not-dispatched");
+    }
+
+    const queued = await dispatchNative(harness.host,
+      makeOrigin({ cwd: harness.repoDir, activeRef: harness.activeRef, callId: "follow-accepted-writer" }), {
+        child_id: childId, agent_kind: SYNTHETIC_AGENT_KIND, model_id: SYNTHETIC_MODEL_ID,
+        effort_id: SYNTHETIC_EFFORT_ID, target_mode: "current-branch", completion: "accepted",
+        message: "Continue the report",
+      });
+    assert.ok(queued.ok && queued.json.queued, queued.code);
+    reply.resolve();
+    assert.ok(await waitFor(async () => {
+      if (harness.promptsReceived.length < 2) return false;
+      const state = await harness.host.read({ conversationId: SYNTHETIC_THREAD_ID, childId });
+      return state.json?.followUps?.queueLength === 0 &&
+        state.json.child.messages.some(message => message.actor === "agent" && message.text === "reply-2");
+    }), "the queued follow-up was not delivered");
+    assert.equal(harness.promptsReceived.length, 2);
+  } finally {
+    reply.resolve();
+    await Promise.allSettled([start]);
+  }
+});
+
+test("an accepted writer keeps its turn lease for recovery after the receipt", async t => {
+  const reply = deferred();
+  let leases = 0;
+  let releases = 0;
+  let callReturned = false;
+  const harness = await setupHarness(t, {
+    // The retry normally waits thirty seconds. Keep enough delay for the first
+    // turn to finish settling.
+    hostOptions: { automaticResumeClock: { schedule: fn => setTimeout(fn, 500) } },
+    async onPrompt(params) {
+      await confirmPromptWrite(params);
+      if (harness.promptsReceived.length === 1) await reply.promise;
+    },
+    async onFirstTurn() {
+      return {
+        messages: [],
+        terminalSummary: { outcome: "FAILED", completeness: "COMPLETE", reason: "EMPTY_RESULT",
+          stopReason: "NORMAL_COMPLETION" },
+        turnComplete: false, sessionRetained: true, sessionClosed: false, cleanupComplete: true,
+      };
+    },
+  });
+  const origin = makeOrigin({ cwd: harness.repoDir, activeRef: harness.activeRef, callId: "leased-writer" });
+  const acquire = origin.acquireFollowUpTurnLease;
+  origin.acquireFollowUpTurnLease = getCommittedTurnId => {
+    // The desktop retires the native call once its response is sent.
+    if (callReturned) throw new Error("native call retired");
+    leases += 1;
+    const lease = acquire(getCommittedTurnId);
+    return { ...lease, release() { releases += 1; lease.release(); } };
+  };
+  try {
+    const accepted = await dispatchNative(harness.host, origin, {
+      agent_kind: SYNTHETIC_AGENT_KIND, model_id: SYNTHETIC_MODEL_ID, effort_id: SYNTHETIC_EFFORT_ID,
+      target_mode: "current-branch", purpose_label: "Write a report", message: "Write report 0",
+      completion: "accepted", intent_id: "writer-0", write_scope: { prefixes: ["reports/0.md"] },
+    });
+    callReturned = true;
+    assert.ok(accepted.ok && accepted.json.completion === "accepted");
+    assert.deepEqual([leases, releases], [1, 0]);
+    reply.resolve();
+    assert.ok(await waitFor(() => harness.promptsReceived.length === 2),
+      "the empty reply was not retried");
+    assert.ok(await waitFor(() => releases === 1), "the lease was not released");
+    assert.equal(leases, 1);
+  } finally {
+    reply.resolve();
+  }
+});
+
+test("a writer held for late output keeps its scope from a new accepted start", async t => {
+  let lateOutput;
+  const overlap = { write_scope: { prefixes: ["reports/0.md"] } };
+  const harness = await setupHarness(t, {
+    onPrompt: confirmPromptWrite,
+    adapterOptions: {
+      async createSession(params) {
+        lateOutput ??= params.onOutputChunk;
+        await params.verifyCurrentCheckout?.();
+        return { provider: "synthetic-provider", model: SYNTHETIC_MODEL_ID, effort: SYNTHETIC_EFFORT_ID,
+          sessionId: "sess-late", connectionId: "conn-late", jobId: "job-late" };
+      },
+    },
+  });
+  const first = await writableStart(harness, 0, { completion: "settled" });
+  assert.equal(first.ok, true);
+  await assert.rejects(Promise.resolve(lateOutput("late", "job-unknown")));
+  const refused = await writableStart(harness, 1, overlap);
+  assert.equal(refused.code, "checkout_writer_busy");
+  assert.equal(refused.delivery, "not-dispatched");
+  assert.equal(harness.promptsReceived.length, 1);
+});
 
 async function awaitTurnEntry(turnPromise, enteredPromise) {
   await Promise.race([

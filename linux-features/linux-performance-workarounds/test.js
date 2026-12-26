@@ -9,6 +9,7 @@ const vm = require("node:vm");
 
 const manifest = require("./feature.json");
 const descriptors = require("./patch.js");
+const { HIDDEN_SECONDARY_PANE_ASSET_NEEDLES } = require("./browser-performance.js");
 const { findWebviewAssetsContaining } = require("../../scripts/patches/lib/assets.js");
 const { javascriptSourceParses } = require("../../scripts/patches/lib/javascript-syntax.js");
 const {
@@ -194,21 +195,29 @@ test("linux-performance-workarounds remains an opt-in renderer-only feature", ()
     [
       ["sidebar-scroll", "webview-asset"],
       ["app-shell-tab-layout", "webview-asset"],
+      ["hidden-secondary-pane", "webview-asset"],
       ["markdown-animation", "extracted-app:post-webview"],
       ["image-sheet-backdrop", "extracted-app:post-webview"],
       ["backdrop-blur", "extracted-app:post-webview"],
       ["browser-page-performance", "extracted-app:post-webview"],
+      ["browser-runtime-snapshots", "extracted-app:post-webview"],
+      ["browser-annotation-surface-observer", "extracted-app:post-webview"],
+      ["browser-annotation-mutation-scans", "extracted-app:post-webview"],
+      ["browser-software-compositing-status", "extracted-app:post-webview"],
+      ["browser-software-redraw-guard", "extracted-app:post-webview"],
       ["image-editor-cursor", "webview-asset"],
       ["sidebar-pagination", "webview-asset"],
       ["worked-for-disclosure", "extracted-app:post-webview"],
       ["scroll-fade", "extracted-app:post-webview"],
     ],
   );
-  assert.deepEqual(descriptors[0].assetNeedles, SIDEBAR_ASSET_NEEDLES);
-  assert.deepEqual(descriptors[1].assetNeedles, TAB_ASSET_NEEDLES);
-  assert.deepEqual(descriptors[6].assetNeedles, IMAGE_EDITOR_CURSOR_ASSET_NEEDLES);
-  assert.deepEqual(descriptors[7].assetNeedles, SIDEBAR_PAGINATION_ASSET_NEEDLES);
-  assert.equal(descriptors[7].allowMultipleAssets, true);
+  const byId = (id) => descriptors.find((descriptor) => descriptor.id === id);
+  assert.deepEqual(byId("sidebar-scroll").assetNeedles, SIDEBAR_ASSET_NEEDLES);
+  assert.deepEqual(byId("hidden-secondary-pane").assetNeedles, HIDDEN_SECONDARY_PANE_ASSET_NEEDLES);
+  assert.deepEqual(byId("app-shell-tab-layout").assetNeedles, TAB_ASSET_NEEDLES);
+  assert.deepEqual(byId("image-editor-cursor").assetNeedles, IMAGE_EDITOR_CURSOR_ASSET_NEEDLES);
+  assert.deepEqual(byId("sidebar-pagination").assetNeedles, SIDEBAR_PAGINATION_ASSET_NEEDLES);
+  assert.equal(byId("sidebar-pagination").allowMultipleAssets, true);
   assert.ok(descriptors.every(({ pattern }) => pattern == null));
   for (const needle of SIDEBAR_ASSET_NEEDLES) assert.ok(currentSidebarFixture().includes(needle), needle);
   for (const needle of TAB_ASSET_NEEDLES) assert.ok(currentAppShellTabLayoutFixture().includes(needle), needle);
@@ -326,7 +335,8 @@ test("attachment editor cursor workaround fails closed for a drifted or duplicat
 
 test("attachment editor cursor descriptor patches the single upstream editor bundle", () => {
   const source = currentImageEditorCursorFixture();
-  const descriptor = descriptors[6];
+  const descriptor = descriptors.find(({ id }) => id === "image-editor-cursor");
+  assert.ok(descriptor);
   assert.equal(descriptor.id, "image-editor-cursor");
   assert.equal(descriptor.assetMatch(source), true);
   const patched = descriptor.apply(source);

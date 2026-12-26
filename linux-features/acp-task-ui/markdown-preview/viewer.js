@@ -9,11 +9,23 @@
     const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
     markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     if (!globalThis.marked || !globalThis.DOMPurify) throw new Error("Markdown renderer unavailable");
-    content.innerHTML = DOMPurify.sanitize(marked.parse(markdown, { gfm: true }));
-    content.querySelectorAll("a[href]").forEach(link => {
-      link.setAttribute("target", "_blank");
-      link.setAttribute("rel", "noopener noreferrer");
+    const reports = new Map(JSON.parse(document.getElementById("reports").textContent));
+    const fragment = DOMPurify.sanitize(marked.parse(markdown, { gfm: true }), {
+      RETURN_DOM_FRAGMENT: true, USE_PROFILES: { html: true }, FORBID_TAGS: ["style", "template"],
     });
+    fragment.querySelectorAll("[href]").forEach(link => {
+      const href = link.getAttribute("href");
+      if (href.startsWith("#")) return;
+      if (reports.has(href)) {
+        link.setAttribute("href", reports.get(href));
+      } else if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+        link.setAttribute("target", "_blank");
+        link.setAttribute("rel", "noopener noreferrer");
+      } else {
+        link.removeAttribute("href");
+      }
+    });
+    content.replaceChildren(fragment);
   } catch (error) {
     message.textContent = "The formatted preview could not be loaded. The original Markdown is shown below.";
     const pre = document.createElement("pre");
@@ -46,6 +58,10 @@
       const figure = document.createElement("figure");
       figure.className = "diagram";
       figure.innerHTML = DOMPurify.sanitize(result.svg, { USE_PROFILES: { svg: true, svgFilters: true } });
+      figure.querySelectorAll("a").forEach(link => {
+        link.removeAttribute("href");
+        link.removeAttribute("xlink:href");
+      });
       if (!figure.querySelector("svg")) throw new Error("Diagram unavailable");
       code.parentElement.replaceWith(figure);
     } catch (error) {

@@ -106,7 +106,7 @@ test("source build is pinned and staging never invokes Cargo", () => {
   assert.match(commands, /^for test_filter in structured_ request_user_decision auth_bound flattened_mcp_; do$/m);
   assert.doesNotMatch(commands, /^[ \t]*(?:CARGO_TARGET_DIR=\S+[ \t]+)?cargo[ \t]+(?:build|test)\b/m);
   const evidenceInput = '"$repository_dir" "$work_dir/artifacts-before.json"';
-  const begin = commands.indexOf('\n    node "$evidence_tool" begin ' + evidenceInput + "\n");
+  const begin = commands.indexOf('\n    node "$evidence_tool" begin ' + evidenceInput + " ||");
   const record = commands.indexOf('\n    node "$evidence_tool" record ' + evidenceInput +
     ' "$source_sha256" "${cargo_reports[@]}"');
   const published = commands.indexOf('\nmv -f "$temporary_provenance" "$output_dir/source-provenance.json"\n');
@@ -131,6 +131,85 @@ test("source build is pinned and staging never invokes Cargo", () => {
   assert.doesNotMatch(patch, /Decision: \{\}\\nVersion: \{\}/);
   assert.doesNotMatch(patch, /Authorize only the exact decision/);
 });
+
+for (const [name, evidenceFails, groupWritable] of [
+  ["continues without cleanup evidence when it cannot start", true, false],
+  ["records cleanup evidence", false, false],
+  ["continues in a group-writable checkout that the real evidence tool rejects", true, true],
+]) {
+  test(`source build ${name}`, (t) => {
+    const cache = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "codex-desktop-dev");
+    fs.mkdirSync(cache, { recursive: true });
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(cache, "cli-build-test-")));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const write = (file, content) => {
+      const target = path.join(repo, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content, { mode: 0o755 });
+    };
+    const feature = path.join(repo, "linux-features/structured-user-decisions");
+    fs.mkdirSync(feature, { recursive: true });
+    for (const file of ["build-source.sh", "rust-toolchain-version"])
+      fs.copyFileSync(path.join(featureDir, file), path.join(feature, file));
+    write("linux-features/structured-user-decisions/codex-0.181.0-alpha.23.patch", "");
+    write("linux-features/structured-user-decisions/patch-digest.sh", "echo digest\n");
+    write("linux-features/structured-user-decisions/native-launch-check.cjs", "");
+    const log = path.join(repo, "steps.log");
+    write("scripts/lib/cli-artifact-cleanup.mjs", `import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(log)}, process.argv[2] + "\\n");
+if (${evidenceFails}) { console.error("unsafe-path"); process.exit(1); }
+`);
+    if (groupWritable) {
+      const tool = path.join(featureDir, "../../scripts/lib/cli-artifact-cleanup.mjs");
+      write("scripts/lib/cli-artifact-cleanup.mjs", `import fs from "node:fs";
+import { spawnSync } from "node:child_process";
+fs.appendFileSync(${JSON.stringify(log)}, process.argv[2] + "\\n");
+process.exitCode = spawnSync(process.execPath, [${JSON.stringify(tool)}, ...process.argv.slice(2)],
+  { stdio: "inherit" }).status;
+`);
+      fs.chmodSync(repo, 0o775);
+    }
+    write("bin/rustc", "#!/bin/bash\necho 'rustc 1.99.1 (fixture)'\n");
+    write("bin/git", `#!/bin/bash
+case "$*" in
+  clone*) mkdir -p "\${@: -1}/codex-rs" ;;
+  *rev-parse*) echo 73adfb04db67c661281955624a338d24e60dd09a ;;
+  *write-tree*) echo tree ;;
+esac
+`);
+    // Cargo runs only while the producer lock is held.
+    write("bin/cargo", `#!/bin/bash
+flock -n "$CARGO_TARGET_DIR" true && { echo "producer lock is free" >&2; exit 1; }
+echo cargo >>${JSON.stringify(log)}
+echo '{"reason":"build-finished","success":true}'
+if [[ "$1" == build ]]; then
+  mkdir -p "$CARGO_TARGET_DIR/release"
+  printf '#!/bin/bash\\necho "${candidateVersion}"\\n' >"$CARGO_TARGET_DIR/release/codex"
+  chmod 755 "$CARGO_TARGET_DIR/release/codex"
+elif [[ "$*" == *--list ]]; then
+  printf '%s: test\\n' structured_a request_user_decision_a auth_bound_a flattened_mcp_a \\
+    host_roots::project_skill_directory_policy_is_scoped_and_opt_in
+fi
+`);
+    write("tmp/.keep", "");
+    const env = { ...process.env, PATH: `${path.join(repo, "bin")}:${process.env.PATH}`, TMPDIR: path.join(repo, "tmp") };
+    for (const name of ["CARGO_TARGET_DIR", "CODEX_STRUCTURED_USER_DECISIONS_OUTPUT_DIR",
+      "CODEX_STRUCTURED_USER_DECISIONS_PREPARED_SOURCE_DIR", "CODEX_STRUCTURED_USER_DECISIONS_SOURCE_DIR"]) delete env[name];
+    const alias = run("bash", [path.join(feature, "build-source.sh")],
+      { env: { ...env, CARGO_TARGET_DIR: path.join(repo, "target/structured-user-decisions-cli") + "/" } });
+    assert.equal(alias.status, 1);
+    assert.match(alias.stderr, /must be a canonical path/);
+    assert.equal(fs.existsSync(log), false);
+    const result = run("bash", [path.join(feature, "build-source.sh")], { env });
+    assert.equal(result.status, 0, result.stderr);
+    const steps = fs.readFileSync(log, "utf8").trim().split("\n");
+    assert.deepEqual(steps, ["begin", ...Array(8).fill("cargo"), ...(evidenceFails ? [] : ["record"])]);
+    assert.equal(/evidence could not be initialized/.test(result.stderr), evidenceFails);
+    assert.equal(/^unsafe-path$/m.test(result.stderr), evidenceFails);
+    assert.ok(fs.existsSync(path.join(feature, "target/release/codex")));
+    assert.ok(fs.existsSync(path.join(feature, "target/release/source-provenance.json")));
+  });
+}
 
 test("launcher enables only the explicit runtime gate", () => {
   const result = run("bash", [path.join(featureDir, "launcher-hook.sh")]);

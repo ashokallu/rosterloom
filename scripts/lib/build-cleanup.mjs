@@ -131,3 +131,12 @@ export function reclaimBuildScratch(plan, { repo, checkpoint, procRoot = '/proc'
   }
   return { performed: targets.some(row => row.outcome === 'removed'), targets };
 }
+
+// An unselected CLI build has nothing to reclaim, so it is not a skipped cleanup.
+export function cleanupSummary(targets, cliArtifacts) {
+  const rows = cliArtifacts.reason === 'cli-not-selected' ? targets : [...targets, cliArtifacts];
+  return {
+    cleanupSkipped: rows.filter(row => ['skipped', 'partial'].includes(row.outcome)).length,
+    cleanupAuditIssues: [...new Set(rows.map(row => row.auditIssue).filter(Boolean))],
+  };
+}
