@@ -230,10 +230,18 @@ export function parseGrokUsage(value) {
   return limits;
 }
 
-// The `x.ai/billing` reply that Grok's own /usage view reads. A missing
-// percentage stays unknown rather than becoming zero.
+function grokPeriodTimestamp(value) {
+  if (typeof value !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  // Date parsing can normalize impossible calendar days.
+  const day = value.slice(0, 10);
+  return resetDate(day + 'T00:00:00Z')?.slice(0, 10) === day ? resetDate(value) : null;
+}
+
+// The `x.ai/billing` reply that Grok's own /usage view reads.
 function parseGrokBilling(reply) {
   const config = reply?.config;
+  const period = config?.currentPeriod;
   let usedPercent = config?.creditUsagePercent;
   const budget = config?.monthlyLimit?.val;
   // proto3 JSON omits a zero cent value, so an empty `used` object is $0.
@@ -241,11 +249,20 @@ function parseGrokBilling(reply) {
   const legacy = !safePercent(usedPercent) && Number.isFinite(budget) && budget > 0 &&
     Number.isFinite(spent) && spent >= 0;
   if (legacy) usedPercent = Math.min(100, 100 * spent / budget);
-  if (!safePercent(usedPercent)) return [];
-  const type = String(config.currentPeriod?.type ?? '');
+  if (!safePercent(usedPercent)) {
+    // Grok Build 1.0.116 omits a zero percentage in its complete unified weekly reply.
+    if (config?.isUnifiedBillingUser !== true || Object.hasOwn(config, 'creditUsagePercent') ||
+        typeof period?.type !== 'string' || !/WEEKLY$/.test(period.type) ||
+        typeof config.billingPeriodStart !== 'string' || typeof config.billingPeriodEnd !== 'string' ||
+        ![config.onDemandCap, config.onDemandUsed, config.prepaidBalance].every(amount => Number.isFinite(amount?.val))) return [];
+    const start = grokPeriodTimestamp(period.start);
+    const end = grokPeriodTimestamp(period.end);
+    return start && end && start < end ? [{ label: 'Weekly', usedPercent: 0, resetsAt: end }] : [];
+  }
+  const type = String(period?.type ?? '');
   const label = /WEEKLY$/.test(type) ? 'Weekly' : /MONTHLY$/.test(type) || legacy ? 'Monthly' : 'Plan limit';
   return [{ label, usedPercent: Math.round(usedPercent * 10) / 10,
-    resetsAt: resetDate(config.currentPeriod?.end ?? config.billingPeriodEnd) }];
+    resetsAt: resetDate(period?.end ?? config.billingPeriodEnd) }];
 }
 
 // Asks the installed CLI for billing over its ACP stdio agent: initialize and

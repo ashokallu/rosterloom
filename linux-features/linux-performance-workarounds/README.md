@@ -47,6 +47,19 @@ animation, transition and scroll behavior, including timing that its scripts
 rely on. The patch checks the preload identity and installs one stylesheet
 per document.
 
+`browser-runtime-snapshots` skips identical ordinary-browse snapshots on the
+same guest connection. It sends the first snapshot for each connection and
+forwards changes, annotation commands, and runtime messages during capture.
+`browser-annotation-surface-observer` defers the document-wide surface cleanup
+observer until a page registers a surface and disconnects it when the last
+surface is removed. The site annotation API and feature discovery keep their
+upstream lifecycle.
+
+`browser-annotation-mutation-scans` visits the outermost connected additions
+in each annotation observer delivery. It uses each node's current DOM parent
+after moves. Attribute records and additions in separate shadow trees keep
+their own processing.
+
 The backdrop blur sweep also covers the blur variables that the browser
 window type, the modal surfaces and the image viewer declare in custom
 properties. Those declarations never name `blur(` in a backdrop filter, so
@@ -117,6 +130,9 @@ The community feature catalog lists these user-facing capabilities separately:
 - **Attachment editor backdrop workaround** (`image-sheet-backdrop`): Use a dimmed backdrop without full-window blur in the attachment editor.
 - **Backdrop blur workaround** (`backdrop-blur`): Drop CPU-rasterized backdrop blurs on guests without accelerated 3D.
 - **Integrated browser page workaround** (`browser-page-performance`): Disable CPU-rasterized backdrop filters inside the integrated browser page.
+- **Browser runtime snapshot deduplication** (`browser-runtime-snapshots`): Skip identical runtime snapshots during ordinary browsing on the same guest connection.
+- **Browser annotation surface observation** (`browser-annotation-surface-observer`): Observe the page for detached annotation surfaces while at least one surface is registered.
+- **Browser annotation mutation scans** (`browser-annotation-mutation-scans`): Traverse overlapping added subtrees once per annotation observer delivery.
 - **Attachment editor cursor workaround** (`image-editor-cursor`): Keep a visible native cursor over the attachment editor surface so the pointer stays exact while brush tools are active.
 - **Sidebar pagination retry guard** (`sidebar-pagination`): Stop the sidebar thread list from re-requesting the next page in a loop when a request returns nothing new.
 - **Worked for disclosure workaround** (`worked-for-disclosure`): Resize the expanding or collapsing turn activity body once instead of on every animation frame.

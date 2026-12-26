@@ -7,17 +7,20 @@ command help and report each result at the level actually exercised.
 ## Integrated terminal gate
 
 Before runtime refresh, preparation or any resumed build, open or reuse the
-visible integrated Workbench terminal for the current task. Confirm its identity
-and run `node scripts/build-workflow.mjs check-build-terminal` there. Continue
-only after `BUILD_TERMINAL_READY`. Run the runner and all checkpoints in that
-same terminal. An external shell or agent PTY cannot substitute.
+integrated Workbench terminal for the current task in the background. Create
+with `activate: false` and bind commands and readback to the exact terminal ID.
+No foreground chat is required for routine builds, refreshes, audits or retries.
+Run `node scripts/build-workflow.mjs check-build-terminal` there. Continue
+only after `BUILD_TERMINAL_READY`. Run all checkpoints in the same terminal.
+An external shell or agent PTY cannot substitute.
 For sudo runner commands, the checkout owner must be able to read the
 Workbench ancestor process records in `/proc`. If those records are hidden,
 the terminal check stops before cleanup or assembly.
 
 If blocked, stop before cleanup or assembly. Verify the matching installed
 [audit helper](cleanup.md) and its helper-only noninteractive sudo rule. If
-authorized setup requires authentication, recheck the exact terminal before
+authorized setup needs interactive sudo authentication, only then request
+the foreground chat, show the exact terminal and verify the prompt before
 asking the owner to authenticate there. Keep credentials out of chat and rerun
 the gate. Passing this check never authorizes a build, installation or restart.
 

@@ -13,7 +13,7 @@ export const TESTED_ACP_VERSIONS = Object.freeze({
   muse: Object.freeze({ adapter: '1.5.5', cli: '1.5.5' }),
   opencode: Object.freeze({ cli: '2.6.7' }),
   mcode: Object.freeze({ cli: '0.9.2' }),
-  deepseek: Object.freeze({ cli: '0.3.0-rc.4' }),
+  deepseek: Object.freeze({ cli: '0.3.0-rc.5' }),
 });
 
 const digests = new Map();

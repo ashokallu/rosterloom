@@ -14,7 +14,8 @@ Select lanes/effects in
 
 Before every maintainer build or retry, run
 `node scripts/build-workflow.mjs check-build-terminal` in the current task’s
-integrated Workbench terminal. Pass this gate before runtime refresh or setup.
+background Workbench terminal. Pass this gate before runtime refresh or setup.
+Use `activate: false`. Only request visibility for interactive sudo authentication.
 
 1. Select one lane using **Lane Map** in the
    [routing policy](references/routing-policy.md#lane-map). Source-only work reads

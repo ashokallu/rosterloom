@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decideCustomBuild, scriptedBuildGateCurrent, scriptedBuildFixtureInput } from './workflow-policy.mjs';
@@ -21,4 +22,17 @@ test('packaging still requires the scripted preflight and an explicit feature st
     preflightComplete: true, packageInputsCurrent: true, guardReady: true, artifactKind: 'installable-package', sourceCleanCommitted: true };
   assert.equal(decideCustomBuild(input).exitProof, 'scripted-build-gate-gap');
   assert.equal(scriptedBuildGateCurrent({ ...base, scriptedGate: { ...base.scriptedGate, acpEnabled: undefined } }), false);
+});
+
+test('background builds request visibility only for interactive sudo authentication', () => {
+  for (const mirror of ['.codex', '.claude', '.agents']) {
+    const root = new URL('../' + mirror + '/skills/codex-desktop-custom-build/', import.meta.url);
+    const policy = readFileSync(new URL('references/scripted-build-checkpoints.md', root), 'utf8');
+    const gate = policy.split('## Integrated terminal gate')[1].split('## Inputs')[0];
+    assert.match(gate, /activate: false/);
+    assert.match(gate, /No foreground chat is required/);
+    assert.match(gate, /interactive sudo authentication, only then request/);
+    assert.match(gate, /BUILD_TERMINAL_READY/);
+    assert.match(readFileSync(new URL('SKILL.md', root), 'utf8'), /activate: false/);
+  }
 });

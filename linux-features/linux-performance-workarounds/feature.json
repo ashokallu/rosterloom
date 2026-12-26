@@ -41,6 +41,24 @@
       "enabledWhen": "parent"
     },
     {
+      "id": "browser-runtime-snapshots",
+      "title": "Browser runtime snapshot deduplication",
+      "description": "Skip identical runtime snapshots during ordinary browsing on the same guest connection.",
+      "enabledWhen": "parent"
+    },
+    {
+      "id": "browser-annotation-surface-observer",
+      "title": "Browser annotation surface observation",
+      "description": "Observe the page for detached annotation surfaces while at least one surface is registered.",
+      "enabledWhen": "parent"
+    },
+    {
+      "id": "browser-annotation-mutation-scans",
+      "title": "Browser annotation mutation scans",
+      "description": "Traverse overlapping added subtrees once per annotation observer delivery.",
+      "enabledWhen": "parent"
+    },
+    {
       "id": "image-editor-cursor",
       "title": "Attachment editor cursor workaround",
       "description": "Keep a visible native cursor over the attachment editor surface so the pointer stays exact while brush tools are active.",

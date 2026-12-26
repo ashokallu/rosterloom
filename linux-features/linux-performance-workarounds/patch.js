@@ -2,6 +2,11 @@
 
 const { extractedAppPatch, webviewAssetPatch } = require("../../scripts/patches/descriptor.js");
 const {
+  applyAnnotationMutationScanPatch,
+  applyAnnotationSurfaceObserverPatch,
+  applyBrowserRuntimeSnapshotPatch,
+} = require("./browser-performance.js");
+const {
   IMAGE_EDITOR_CURSOR_ASSET_NEEDLES,
   SIDEBAR_ASSET_NEEDLES,
   SIDEBAR_PAGINATION_ASSET_NEEDLES,
@@ -78,6 +83,27 @@ module.exports = [
     order: 20_150,
     ciPolicy: "optional",
     apply: applyLinuxBrowserPagePerformancePatch,
+  }),
+  extractedAppPatch({
+    id: "browser-runtime-snapshots",
+    phase: "extracted-app:post-webview",
+    order: 20_151,
+    ciPolicy: "optional",
+    apply: applyBrowserRuntimeSnapshotPatch,
+  }),
+  extractedAppPatch({
+    id: "browser-annotation-surface-observer",
+    phase: "extracted-app:post-webview",
+    order: 20_152,
+    ciPolicy: "optional",
+    apply: applyAnnotationSurfaceObserverPatch,
+  }),
+  extractedAppPatch({
+    id: "browser-annotation-mutation-scans",
+    phase: "extracted-app:post-webview",
+    order: 20_153,
+    ciPolicy: "optional",
+    apply: applyAnnotationMutationScanPatch,
   }),
   // The attachment editor hides the native pointer while a brush tool is
   // active and draws its own ring instead. That ring is repositioned on every

@@ -483,6 +483,58 @@ test('Grok billing handles cent budgets and never invents a missing percentage',
   assert.match(unknown.error, /no usage percentage/);
 });
 
+const unifiedWeeklyBilling = {
+  isUnifiedBillingUser: true,
+  currentPeriod: {
+    type: 'CREDIT_PERIOD_TYPE_WEEKLY',
+    start: '2026-01-15T00:00:00Z',
+    end: '2026-01-22T00:00:00Z',
+  },
+  onDemandCap: { val: 200 },
+  onDemandUsed: { val: 150 },
+  prepaidBalance: { val: 35 },
+  billingPeriodStart: '2026-01-01T00:00:00Z',
+  billingPeriodEnd: '2026-02-01T00:00:00Z',
+};
+const checkBillingConfig = (config) => checkShellRoute((request) => ({ result: request.id === 1 ? {} : { config } }), {});
+
+test('Grok billing reports omitted zero on a complete unified weekly reply and preserves explicit percentages', async () => {
+  const omitted = await checkBillingConfig(unifiedWeeklyBilling);
+  assert.equal(omitted.ok, true);
+  assert.deepEqual(omitted.json.limits, [
+    { label: 'Weekly', usedPercent: 0, resetsAt: '2026-01-22T00:00:00.000Z' },
+  ]);
+  const explicit = await checkBillingConfig({ ...unifiedWeeklyBilling, creditUsagePercent: 12.5 });
+  assert.equal(explicit.ok, true);
+  assert.deepEqual(explicit.json.limits, [
+    { label: 'Weekly', usedPercent: 12.5, resetsAt: '2026-01-22T00:00:00.000Z' },
+  ]);
+});
+
+test('Grok billing keeps incomplete and malformed unified weekly replies unknown', async () => {
+  const period = unifiedWeeklyBilling.currentPeriod;
+  const invalid = [
+    ['null percentage', { creditUsagePercent: null }],
+    ['string percentage', { creditUsagePercent: '0' }],
+    ['unrelated billing', { isUnifiedBillingUser: false }],
+    ['missing period', { currentPeriod: undefined }],
+    ['monthly period', { currentPeriod: { ...period, type: 'CREDIT_PERIOD_TYPE_MONTHLY' } }],
+    ['invalid period end', { currentPeriod: { ...period, end: '2026-02-30T00:00:00Z' } }],
+    ['reversed periods', { currentPeriod: { ...period, start: period.end, end: period.start } }],
+    ['numeric period end', { currentPeriod: { ...period, end: 1769040000 } }],
+    ['missing cap amount', { onDemandCap: {} }],
+    ['non-numeric spend', { onDemandUsed: { val: '150' } }],
+    ['missing balance', { prepaidBalance: undefined }],
+    ['missing billing start', { billingPeriodStart: undefined }],
+    ['non-string billing end', { billingPeriodEnd: null }],
+  ];
+  for (const [name, changes] of invalid) {
+    const outcome = await checkBillingConfig({ ...unifiedWeeklyBilling, ...changes });
+    assert.equal(outcome.ok, false, name);
+    assert.match(outcome.error, /no usage percentage/, name);
+  }
+});
+
 test('Grok billing refusals are classified without echoing vendor text', async () => {
   for (const [error, message] of [
     [{ code: -32000, message: 'Authentication required to fetch billing data', data: 'private-detail' }, /grok login/],

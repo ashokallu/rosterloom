@@ -39,7 +39,9 @@ Before a Rosterloom close, restart or install handover, follow the
 
 Before any maintainer build or retry, pass the [integrated terminal
 gate](.codex/skills/codex-desktop-custom-build/references/scripted-build-checkpoints.md#integrated-terminal-gate)
-in the current task’s Workbench terminal. Run all build stages there.
+in the current task’s background Workbench terminal. Run all stages there
+without bringing the chat to the foreground. Only request visibility when
+interactive sudo authentication is actually needed.
 
 Before a maintainer build, complete the mandatory
 [ACP runtime refresh](.codex/skills/codex-desktop-custom-build/references/acp-harness-lifecycle.md#mandatory-pre-build-refresh).
