@@ -24,6 +24,41 @@ test('packaging still requires the scripted preflight and an explicit feature st
   assert.equal(scriptedBuildGateCurrent({ ...base, scriptedGate: { ...base.scriptedGate, acpEnabled: undefined } }), false);
 });
 
+function assertWorkflowOrder(source, steps) {
+  let previous = -1;
+  for (const step of steps) {
+    const position = source.indexOf(step);
+    assert.ok(position > previous, `Missing or out-of-order workflow step: ${step.trim()}`);
+    previous = position;
+  }
+}
+
+test('maintainer plans register artifact proof against the selected prebuilt CLI', () => {
+  const workflow = readFileSync(new URL('./build-workflow.mjs', import.meta.url), 'utf8');
+  assertWorkflowOrder(workflow, [
+    '\n    const helpers = captureHelpers(repository, prebuiltRoot, enabled);',
+    "\n    const cliArtifactEvidence = captureCliArtifactEvidence(repository, helpers.find(row => row.id === 'structured-decisions'));",
+    '\n      helpers, cliArtifactEvidence, packageVersion: version,',
+    "\n    writeNew(path.join(root, 'plan.json'), plan);",
+  ]);
+});
+
+test('maintainer handoff consumes CLI artifact proof after package verification', () => {
+  const workflow = readFileSync(new URL('./build-workflow.mjs', import.meta.url), 'utf8');
+  const handoff = /^  \} else if \(command === 'handoff'\) \{\n([\s\S]*?)^  \} else if \(command === 'installed-check'\)/m.exec(workflow)?.[1];
+  assert.ok(handoff);
+  assertWorkflowOrder(handoff, [
+    "checkpoint(plan, 'finalization');",
+    "const verified = checkpoint(plan, 'verification');",
+    "\n    if (verified.packageSha256 !== fileHash(plan.deb)) throw Error('BUILD_PACKAGE_CHANGED');",
+    '\n    const cleanup = reclaimBuildScratch(plan,',
+    "\n    const cliArtifacts = reclaimCliArtifacts(repository, plan.helpers.find(row => row.id === 'structured-decisions'),\n" +
+      '      plan.cliArtifactEvidence);',
+    '\n      sourceCommit: plan.pin.commit, ...cleanup, cliArtifacts });',
+    '\n    const nextBuild = nextBuildCapacity(plan);',
+  ]);
+});
+
 test('background builds request visibility only for interactive sudo authentication', () => {
   for (const mirror of ['.codex', '.claude', '.agents']) {
     const root = new URL('../' + mirror + '/skills/codex-desktop-custom-build/', import.meta.url);

@@ -40,6 +40,16 @@ Keep the Cargo target and the verified prepared checkout between builds. Before
 rebuilding the same pinned version, reuse that checkout and target rather than
 starting with a new source path; changing paths can trigger recompilation.
 
+At verified maintainer package handoff, the build workflow can remove
+superseded hashed Codex artifacts from the default target's `release/deps`.
+It uses the union of Cargo artifacts reported by every compile and test command,
+including reused files, and binds that evidence to the selected prebuilt CLI.
+Only pre-existing files with a current replacement and an unchanged identity
+are eligible. The current compiler cache and verified package are retained.
+Cleanup skips when the evidence or cache changes, the target is busy, or the
+process audit cannot verify it is unused. Hosts that need elevated process
+visibility must have the matching standalone build-process auditor installed.
+
 Then add `structured-user-decisions` to `linux-features/features.json` and run
 the ordinary build/install workflow. The feature automatically includes
 `attention-alerts`. Before that later staging run, independently record the

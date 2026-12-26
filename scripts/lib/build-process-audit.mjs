@@ -78,10 +78,12 @@ export function runtimeAuditPath(target) {
 }
 
 export function auditRequest(target, uid) {
+  const cliDeps = target.endsWith('/target/structured-user-decisions-cli/release/deps');
   if (!Number.isSafeInteger(uid) || uid <= 0 || !path.isAbsolute(target) ||
-      !(runtimeAuditPath(target) ||
+      !(cliDeps || runtimeAuditPath(target) ||
         /(?:\/(?:codex-app|deb-root)-build-[0-9a-f]{8}-[^/]+|\/(?:codex-desktop-dev|codex-builds)\/.+\/t\/[^/]+)$/.test(target)) ||
-      fs.realpathSync(target) !== target || fs.lstatSync(target).uid !== uid)
+      fs.realpathSync(target) !== target || fs.lstatSync(target).uid !== uid ||
+      cliDeps && !fs.lstatSync(target).isDirectory())
     throw Error('invalid-target');
   return processUse(target);
 }

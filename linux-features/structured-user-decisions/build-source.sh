@@ -18,7 +18,8 @@ source_url="https://github.com/openai/codex.git"
 source_tag="rust-v0.181.0-alpha.23"
 source_commit="73adfb04db67c661281955624a338d24e60dd09a"
 output_dir="${CODEX_STRUCTURED_USER_DECISIONS_OUTPUT_DIR:-$feature_dir/target/release}"
-target_dir="${CARGO_TARGET_DIR:-$repository_dir/target/structured-user-decisions-cli}"
+canonical_target="$repository_dir/target/structured-user-decisions-cli"
+target_dir="${CARGO_TARGET_DIR:-$canonical_target}"
 prepared_source="${CODEX_STRUCTURED_USER_DECISIONS_PREPARED_SOURCE_DIR:-}"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-structured-user-decisions.XXXXXX")"
 source_dir="$work_dir/source"
@@ -97,6 +98,17 @@ verify_source_tree
     echo "CLI Cargo artifacts must stay under this repository's target directory." >&2
     exit 1
 }
+# A target alias must not bypass the producer lock or publish proof for a
+# different cache. Hold the directory lock across the entire test/build chain.
+[[ "$(realpath -m -- "$target_dir")" == "$target_dir" ]] || exit 1
+evidence_tool="$repository_dir/scripts/lib/cli-artifact-cleanup.mjs"
+if [[ "$target_dir" == "$canonical_target" ]]; then
+    mkdir -p -- "$target_dir"
+    exec 9<"$target_dir"
+    flock -x 9
+    [[ "$target_dir" -ef "/proc/$$/fd/9" ]] || exit 1
+    node "$evidence_tool" begin "$repository_dir" "$work_dir/artifacts-before.json"
+fi
 cd "$source_dir/codex-rs"
 check_rust_toolchain
 # Retain code-generation artifacts across an authorized retry, without retaining
@@ -107,33 +119,45 @@ export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 # Compile crate test code as well as the CLI, and exercise both composed policies.
 # libtest's thread stack is smaller than the upstream nextest runner's stack.
 export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
-core_tests="$(CARGO_TARGET_DIR="$target_dir" cargo test --locked \
+cargo_reports=()
+cargo_report() {
+    local command="$1" report="$work_dir/cargo-${#cargo_reports[@]}.jsonl"
+    shift
+    cargo_reports+=("$report")
+    CARGO_TARGET_DIR="$target_dir" cargo "$command" --message-format=json-render-diagnostics "$@" >"$report"
+    # Cargo's JSON stream ends before the test binary writes its output.
+    awk 'finished { print } /^\{"reason":"build-finished",/ { finished = 1 }' "$report"
+}
+
+cargo_report test --locked \
     --manifest-path "$source_dir/codex-rs/Cargo.toml" \
-    --release -p codex-core --lib -- --list)"
+    --release -p codex-core --lib -- --list >"$work_dir/test-list"
+core_tests="$(<"$work_dir/test-list")"
 for test_filter in structured_ request_user_decision auth_bound flattened_mcp_; do
     printf '%s\n' "$core_tests" | awk -v filter="$test_filter" \
         'index($0, filter) && /: test$/ { count++ } END { exit count < 1 }' || {
         echo "Required native test filter discovered no cases: $test_filter" >&2
         exit 1
     }
-    CARGO_TARGET_DIR="$target_dir" cargo test --locked \
+    cargo_report test --locked \
         --manifest-path "$source_dir/codex-rs/Cargo.toml" \
         --release -p codex-core --lib "$test_filter"
 done
 skills_test="host_roots::project_skill_directory_policy_is_scoped_and_opt_in"
-skills_tests="$(CARGO_TARGET_DIR="$target_dir" cargo test --locked \
+cargo_report test --locked \
     --manifest-path "$source_dir/codex-rs/Cargo.toml" \
-    --release -p codex-skills-extension --lib -- --list)"
+    --release -p codex-skills-extension --lib -- --list >"$work_dir/test-list"
+skills_tests="$(<"$work_dir/test-list")"
 printf '%s\n' "$skills_tests" | awk -v expected="$skills_test: test" \
     '$0 == expected { count++ } END { exit count != 1 }' || {
     echo "Project skill-root policy test was not discovered exactly once" >&2
     exit 1
 }
-CARGO_TARGET_DIR="$target_dir" cargo test --locked \
+cargo_report test --locked \
     --manifest-path "$source_dir/codex-rs/Cargo.toml" \
     --release -p codex-skills-extension --lib "$skills_test" -- --exact
 
-CARGO_TARGET_DIR="$target_dir" cargo build --locked \
+cargo_report build --locked \
     --manifest-path "$source_dir/codex-rs/Cargo.toml" \
     --release \
     --bin codex
@@ -160,5 +184,9 @@ temporary_provenance="$output_dir/.source-provenance.json.tmp.$$"
 printf '%s\n' "{\"schemaVersion\":1,\"tag\":\"$source_tag\",\"commit\":\"$source_commit\",\"patchSha256\":\"$patch_sha256\",\"sha256\":\"$source_sha256\"}" >"$temporary_provenance"
 chmod 0600 "$temporary_provenance"
 mv -f "$temporary_provenance" "$output_dir/source-provenance.json"
+if [[ "$target_dir" == "$canonical_target" ]]; then
+    node "$evidence_tool" record "$repository_dir" "$work_dir/artifacts-before.json" "$source_sha256" "${cargo_reports[@]}" ||
+        echo "Current CLI artifact evidence unavailable; maintainer cleanup will skip this cache." >&2
+fi
 echo "Structured user decision Codex CLI built from $source_tag ($source_commit): $output_dir/codex" >&2
 echo "Operator-bound candidate SHA-256: $source_sha256" >&2

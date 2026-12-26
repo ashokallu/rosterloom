@@ -88,10 +88,33 @@ test("source build is pinned and staging never invokes Cargo", () => {
   assert.equal(fs.readFileSync(path.join(featureDir, "rust-toolchain-version"), "utf8").trim(), "1.99.1");
   assert.match(build, /rustc \$required_rust/);
   assert.match(build, /git -C "\$source_dir" apply --check/);
-  assert.match(build, /cargo build/);
+  const commands = build.replace(/[ \t]*\\\n[ \t]*/g, " ");
+  const wrapper = /^cargo_report\(\) \{\n([\s\S]*?)^\}/m.exec(commands)?.[1];
+  assert.ok(wrapper);
+  assert.match(wrapper, /^[ \t]+cargo_reports\+=\("\$report"\)$/m);
+  assert.match(wrapper, /^[ \t]+CARGO_TARGET_DIR="\$target_dir" cargo "\$command" --message-format=json-render-diagnostics "\$@" >"\$report"$/m);
+  const cargoSteps = [...commands.matchAll(
+    /^[ \t]*cargo_report (test|build) --locked --manifest-path "\$source_dir\/codex-rs\/Cargo\.toml" --release ([^\n]+)/gm,
+  )].map(([, command, args]) => `${command} ${args}`);
+  assert.deepEqual(cargoSteps, [
+    'test -p codex-core --lib -- --list >"$work_dir/test-list"',
+    'test -p codex-core --lib "$test_filter"',
+    'test -p codex-skills-extension --lib -- --list >"$work_dir/test-list"',
+    'test -p codex-skills-extension --lib "$skills_test" -- --exact',
+    "build --bin codex",
+  ]);
+  assert.match(commands, /^for test_filter in structured_ request_user_decision auth_bound flattened_mcp_; do$/m);
+  assert.doesNotMatch(commands, /^[ \t]*(?:CARGO_TARGET_DIR=\S+[ \t]+)?cargo[ \t]+(?:build|test)\b/m);
+  const evidenceInput = '"$repository_dir" "$work_dir/artifacts-before.json"';
+  const begin = commands.indexOf('\n    node "$evidence_tool" begin ' + evidenceInput + "\n");
+  const record = commands.indexOf('\n    node "$evidence_tool" record ' + evidenceInput +
+    ' "$source_sha256" "${cargo_reports[@]}"');
+  const published = commands.indexOf('\nmv -f "$temporary_provenance" "$output_dir/source-provenance.json"\n');
+  assert.ok(begin >= 0 && begin < commands.indexOf("\ncargo_report test --locked"));
+  assert.ok(published >= 0 && record > published);
   assert.match(build, /--release/);
   assert.match(build, /source-provenance\.json/);
-  assert.doesNotMatch(stage, /cargo\s+(?:build|install)/);
+  assert.doesNotMatch(stage, /cargo\s+(?:build|install|test)|cargo_report/);
   assert.match(stage, /codex\.upstream/);
   assert.match(stage, /mv -f "\$temporary" "\$target_binary"/);
   assert.match(patch, /const GIVE_FEEDBACK_LABEL: &str = "Give feedback"/);

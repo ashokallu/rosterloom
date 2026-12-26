@@ -15,6 +15,7 @@ import { checkAcpRefresh } from './lib/acp-refresh-gate.mjs';
 import { trackAcpUpgrades } from './lib/acp-upgrade-cleanup.mjs';
 import { shellQuote } from './lib/build-workflow.mjs';
 import { reclaimBuildScratch } from './lib/build-cleanup.mjs';
+import { captureCliArtifactEvidence, reclaimCliArtifacts } from './lib/cli-artifact-cleanup.mjs';
 
 const require = createRequire(import.meta.url);
 const repository = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
@@ -349,6 +350,7 @@ export async function main(argv) {
     const version = options['--package-version'] ?? new Date().toISOString().replace(/[-:TZ]/g, '').replace(/(\d{4})(\d{2})(\d{2})(\d{6}).*/, '$1.$2.$3.$4');
     if (!/^\d[0-9A-Za-z.+:~-]*$/.test(version)) throw Error('BUILD_PACKAGE_VERSION_INVALID');
     const helpers = captureHelpers(repository, prebuiltRoot, enabled);
+    const cliArtifactEvidence = captureCliArtifactEvidence(repository, helpers.find(row => row.id === 'structured-decisions'));
     const helperInfo = readJson(path.join(prebuiltRoot, '.codex-linux/source-info.json'));
     const updaterFile = absolute(options['--updater']);
     const installedUpdater = prebuiltRoot === '/opt/rosterloom/update-builder' && updaterFile === '/usr/bin/rosterloom-update-manager' &&
@@ -363,7 +365,7 @@ export async function main(argv) {
       runningApp: options['--running-app'] ? absolute(options['--running-app']) : null,
       asar: { file: absolute(options['--asar-bin']), sha256: fileHash(options['--asar-bin']) },
       updater: { file: absolute(options['--updater']), sha256: fileHash(options['--updater']), sourceCommit: helperInfo.commit },
-      helpers, packageVersion: version,
+      helpers, cliArtifactEvidence, packageVersion: version,
       app: path.join(repository, 'codex-app-build-' + tag), packageRoot: path.join(repository, 'dist/deb-root-build-' + tag),
       deb: path.join(repository, `dist/rosterloom_${version}_${metadata.architecture}.deb`) };
     const reference = readJson(path.join(plan.referenceApp, '.codex-linux/build-info.json'));
@@ -446,9 +448,11 @@ export async function main(argv) {
     const evidence = fs.mkdtempSync(path.join(plan.run, 'handoff-'));
     // Only now is this run's construction output disposable; measure capacity after.
     const cleanup = reclaimBuildScratch(plan, { repo: repository, checkpoint: stage => checkpoint(plan, stage) });
+    const cliArtifacts = reclaimCliArtifacts(repository, plan.helpers.find(row => row.id === 'structured-decisions'),
+      plan.cliArtifactEvidence);
     const cleanupFile = path.join(evidence, 'cleanup.json');
     writeNew(cleanupFile, { schemaVersion: 1, stage: 'handoff-cleanup', planSha256: plan.digest,
-      sourceCommit: plan.pin.commit, ...cleanup });
+      sourceCommit: plan.pin.commit, ...cleanup, cliArtifacts });
     const nextBuild = nextBuildCapacity(plan);
     const capacityFile = path.join(evidence, 'capacity.json');
     writeNew(capacityFile, { schemaVersion: 1, stage: 'handoff-capacity', checkedAt: new Date().toISOString(),
@@ -456,7 +460,8 @@ export async function main(argv) {
     console.log(JSON.stringify({ state: !nextBuild.passed ? 'PACKAGE_VERIFIED_NEXT_BUILD_CAPACITY_HELD' : 'PACKAGE_VERIFIED_NOT_INSTALLED',
       package: plan.deb, sha256: verified.packageSha256, installedAcceptance: 'pending',
       nextBuildStorageReady: nextBuild.passed, nextBuildCapacityEvidence: capacityFile,
-      cleanupEvidence: cleanupFile, cleanupSkipped: cleanup.targets.filter(row => ['skipped', 'partial'].includes(row.outcome)).length,
+      cleanupEvidence: cleanupFile, cliArtifacts,
+      cleanupSkipped: cleanup.targets.filter(row => ['skipped', 'partial'].includes(row.outcome)).length,
       cleanupAuditIssues: [...new Set(cleanup.targets.map(row => row.auditIssue).filter(Boolean))],
       ...install,
       installedCheckCommand: `node scripts/build-workflow.mjs installed-check --plan ${shellQuote(file)}`,
