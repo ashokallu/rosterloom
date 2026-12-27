@@ -4306,11 +4306,13 @@ function acpTurnPickerFactory() {
       return;
     }
     control.draftArm = null;
-    showAutopilotFeedback(key, state, "Pending full autopilot canceled. Nothing was enabled.", "info");
+    showAutopilotFeedback(key, state, control.enabled
+      ? "Pending full autopilot canceled. The current Autopilot selection stays on."
+      : "Pending full autopilot canceled. Nothing was enabled.", "info");
   }
   function describeAutopilotDraftButton(button, armed, draft) {
     button.setAttribute("data-acp-autopilot-action", armed ? "cancel-draft" : "arm-draft");
-    button.title = armed ? "Cancel the pending request. Nothing has been enabled."
+    button.title = armed ? "Cancel the pending request"
       : "Turn on full autopilot for " + draft.count + (draft.count === 1 ? " agent" : " agents") +
         " in the current draft after the next successful Send";
   }
@@ -4322,15 +4324,21 @@ function acpTurnPickerFactory() {
     return { label: label, toggle: toggle };
   }
   function appendArmedAutopilotControls(box, key, state, armed) {
+    var pending = el("div");
+    pending.setAttribute("data-acp-autopilot-draft-controls", "");
+    pending.setAttribute("role", "group");
+    pending.setAttribute("aria-label", "Full Autopilot after Send");
     var master = autopilotMasterControl();
     master.toggle.checked = true;
+    master.toggle.setAttribute("data-acp-autopilot-draft-toggle", "");
+    master.toggle.setAttribute("aria-label", "Enable ACP Autopilot after Send succeeds");
+    if (state.autopilot.enabled) master.toggle.removeAttribute("data-acp-autopilot-toggle");
     master.toggle.addEventListener("change", function () { changeAutopilotDraft(key, state, armed); });
     master.label.append(master.toggle, el("span", "Enable ACP Autopilot after Send succeeds"));
-    box.appendChild(master.label);
     var options = el("div"); options.setAttribute("data-acp-autopilot-options", "");
     for (var [attr, labelText] of [
-      ["data-acp-autopilot-include-unstarted", "Include agents that have not started yet"],
-      ["data-acp-autopilot-select-all", "Select all eligible agents"]
+      ["data-acp-autopilot-include-unstarted", "Include unstarted agents after Send"],
+      ["data-acp-autopilot-select-all", "Select all eligible agents after Send"]
     ]) {
       var label = el("label"), checkbox = el("input"); checkbox.type = "checkbox";
       checkbox.checked = true;
@@ -4339,7 +4347,8 @@ function acpTurnPickerFactory() {
       label.append(checkbox, el("span", labelText));
       options.appendChild(label);
     }
-    box.appendChild(options);
+    pending.append(master.label, options);
+    box.appendChild(pending);
   }
   // A chat without a task has no grant, revision or live session. Offer only the
   // request that its first Send can carry into the confirmed new chat.
@@ -4842,13 +4851,17 @@ function acpTurnPickerFactory() {
     if (armed) appendArmedAutopilotControls(box, key, state, armed);
     if (showDraft && draft.count) box.appendChild(autopilotPreviewRoster(state, key, draft.rows, true));
     if (!full && !showDraft && available.length) box.appendChild(autopilotPreviewRoster(state, key, available, false));
-    if (!armed) {
+    if (!armed || control.enabled) {
       var master = autopilotMasterControl(), toggle = master.toggle;
-      toggle.checked = control.enabled === true; toggle.disabled = control.pending || !validPlanApprovalRevision(control.revision) ||
-        !control.enabled && !autopilotListCurrent(control);
+      toggle.checked = control.enabled === true;
+      toggle.disabled = !control.enabled && (control.pending || !autopilotListCurrent(control));
       toggle.addEventListener("change", function () {
-        if (toggle.checked && !grantControlsCurrent()) return;
-        setTaskAutopilot(key, state, toggle.checked, control.allowAll,
+        if (!toggle.checked) {
+          setTaskAutopilot(key, state, false, false, [], false);
+          return;
+        }
+        if (!grantControlsCurrent()) return;
+        setTaskAutopilot(key, state, true, control.allowAll,
           control.choices.filter(function (item) { return item.selected; })
             .map(function (item) { return autopilotSelectors(control.availableChoices, item); }));
       });

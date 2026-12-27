@@ -30,7 +30,8 @@ In **Advanced → Automation**, **Enable full autopilot** selects all eligible
 agents, including those that have yet to start. For a Council draft, the
 checked controls show a pending request. Autopilot takes effect only after a
 successful Send confirms the grant. For an existing grant, the controls show
-the host-confirmed selection, and you can clear individual choices.
+the host-confirmed selection, and you can clear individual choices. Turning
+off the current Autopilot selection also cancels any pending draft request.
 
 Once a Send commits the current turn's grant, a new child can start from that
 grant in one click: the host derives the run target, process access, workspace

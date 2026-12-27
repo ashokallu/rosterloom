@@ -1311,6 +1311,46 @@ async function openFollowingPreviousGrant(fixture, taskName, live = 0) {
   return chat;
 }
 
+test("an armed Full Autopilot draft keeps a direct off control for the live partial grant", async () => {
+  const f = draftAutopilotFixture(), taskName = "mixed-autopilot";
+  const mode = previousClaudeAutopilot(f, taskName, { full: false, live: 1 });
+  const chat = await f.open(taskName);
+  await chat.select();
+  await chat.press();
+  assert.equal(chat.action(), "cancel-draft");
+  const checkbox = (attr) => findFullNode(chat.mount, node => node.getAttribute?.(attr) != null);
+  const draft = checkbox("data-acp-autopilot-draft-toggle");
+  const live = checkbox("data-acp-autopilot-toggle");
+  const pending = checkbox("data-acp-autopilot-draft-controls");
+  assert.ok(draft?.checked && live?.checked);
+  assert.notEqual(draft, live);
+  assert.ok(pending.contains(draft));
+  assert.ok(pending.contains(checkbox("data-acp-autopilot-select-all")));
+  assert.ok(!pending.contains(live));
+  assert.equal(live.disabled, false);
+
+  draft.checked = false;
+  draft.fire("change");
+  await chat.settle();
+  assert.equal(mode.enabled, true);
+  assert.equal(f.calls.length, 0);
+  assert.match(chat.feedback(), /current Autopilot selection stays on/);
+
+  await chat.press();
+  const liveOff = checkbox("data-acp-autopilot-toggle");
+  assert.equal(chat.action(), "cancel-draft");
+  liveOff.checked = false;
+  liveOff.fire("change");
+  await chat.settle();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].enabled, false);
+  assert.deepEqual(f.calls[0].choices, []);
+  assert.equal(mode.enabled, false);
+  assert.ok(!checkbox("data-acp-autopilot-draft-toggle"));
+  await chat.send("after-live-revocation");
+  assert.equal(f.calls.length, 1, "a later Send does not reauthorize Autopilot");
+});
+
 test("full Autopilot follows an equal-count Council switch immediately and through Refresh", async () => {
   const f = draftAutopilotFixture(), taskName = "council-switch";
   const chat = await openFollowingPreviousGrant(f, taskName);

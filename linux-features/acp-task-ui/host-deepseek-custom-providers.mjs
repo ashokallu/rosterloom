@@ -15,11 +15,15 @@ const MAX_MODELS = 512;
 const PROVIDER_ID = /^[a-z][a-z0-9-]{0,79}$/u;
 const CREDENTIAL_REF = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/u;
 const APIS = new Set(['openai-completions', 'openai-responses', 'anthropic-messages']);
-const profileFields = ['displayName', 'api', 'baseURL', 'apiKeyEnv', 'models', 'modelOverrides',
+const OPENCODE_GO = 'opencode-go';
+// DSH 0.3.0-rc.5 and its installed pi-ai provider use this native reference.
+const OPENCODE_GO_CREDENTIAL = 'OPENCODE_API_KEY';
+const profileFields = ['displayName', 'api', 'baseURL', 'apiKeyEnv',
   'compat', 'defaultContextWindow', 'defaultMaxTokens', 'defaultInput', 'headers', 'reasoning',
   'thinkingBudgets', 'cacheRetention', 'transport', 'timeoutMs', 'websocketConnectTimeoutMs',
   'streamIdleTimeoutMs', 'maxRequestImageBytes', 'maxRequestImages', 'imageOffloadCountQuantum',
   'requestImagePixelBudget', 'requestImageMaxBytes', 'retryPolicy'];
+const modelFields = ['id', 'name', 'contextWindow', 'maxTokens', 'input', 'reasoningEfforts', 'compat'];
 
 const validText = value => typeof value === 'string' && value.length > 0 && value.length <= 256 &&
   !/[\x00-\x1f\x7f]/u.test(value);
@@ -53,26 +57,64 @@ export function deepSeekCustomEndpoint(baseURL, api) {
   return url.toString();
 }
 
-export function normalizeDeepSeekProviderProfiles(value) {
+function openCodeGoDefaults(models) {
+  const defaults = new Map();
+  if (!Array.isArray(models)) return defaults;
+  for (const model of models) {
+    if (!validText(model?.id) || !deepSeekCustomEndpoint(model.baseUrl, model.api)) continue;
+    const url = new URL(model.baseUrl);
+    if (url.origin !== 'https://opencode.ai' || !url.pathname.startsWith('/inference/go/')) continue;
+    defaults.set(model.id, model);
+  }
+  return defaults;
+}
+
+export function normalizeDeepSeekProviderProfiles(value, installedOpenCodeGo = []) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > MAX_PROVIDERS)
     throw Error('DeepSeek custom provider configuration is invalid');
   const providers = {}, publicRows = [];
+  const catalog = openCodeGoDefaults(installedOpenCodeGo);
   let modelCount = 0, omitted = 0;
   for (const [id, source] of Object.entries(value)) {
     if (!PROVIDER_ID.test(id) || id === 'deepseek-official' || !source || typeof source !== 'object' ||
-        Array.isArray(source) || !APIS.has(source.api) || !deepSeekCustomEndpoint(source.baseURL, source.api) ||
+        Array.isArray(source) ||
         source.apiKeyEnv !== undefined && !CREDENTIAL_REF.test(source.apiKeyEnv) ||
-        !validDeepSeekProviderHeaders(source.headers) || !Array.isArray(source.models) || source.models.length === 0) { omitted++; continue; }
-    const models = [];
-    for (const model of source.models) {
+        !validDeepSeekProviderHeaders(source.headers) ||
+        source.models !== undefined && !Array.isArray(source.models) ||
+        source.models?.length && Object.keys(source.modelOverrides ?? {}).length) { omitted++; continue; }
+    const fromOverrides = id === OPENCODE_GO && !source.models?.length &&
+      source.modelOverrides && typeof source.modelOverrides === 'object' && !Array.isArray(source.modelOverrides);
+    const inherited = id === OPENCODE_GO && (fromOverrides || source.api === undefined || source.baseURL === undefined);
+    const configured = fromOverrides
+      ? Object.entries(source.modelOverrides).flatMap(([modelId, override]) =>
+        catalog.has(modelId) && override && typeof override === 'object' && !Array.isArray(override) &&
+        !Object.hasOwn(override, 'id') ? [{ ...override, id: modelId }] : [])
+      : source.models ?? [];
+    const models = [], routes = [];
+    for (const model of configured) {
       if (!model || typeof model !== 'object' || Array.isArray(model) || !deepSeekCustomModelId(id, model.id)) continue;
+      const base = inherited ? catalog.get(model.id) : undefined;
+      const api = source.api === undefined ? base?.api : source.api;
+      const baseURL = source.baseURL === undefined ? base?.baseUrl : source.baseURL;
+      if (!deepSeekCustomEndpoint(baseURL, api)) continue;
       if (++modelCount > MAX_MODELS) throw Error('DeepSeek custom model catalog exceeds its limit');
-      models.push(model);
+      models.push(Object.fromEntries(modelFields.filter(key => Object.hasOwn(model, key)).map(key => [key, model[key]])));
+      if (inherited) {
+        routes.push([model.id, { api, baseURL, maxTokens: base?.maxTokens,
+          maxTokensField: base?.api === api ? base.compat?.maxTokensField : undefined,
+          reasoning: base?.reasoning, thinkingLevelMap: base?.thinkingLevelMap }]);
+      }
       publicRows.push({ id: deepSeekCustomModelId(id, model.id), provider: id, model: model.id });
     }
     if (!models.length) { omitted++; continue; }
     const profile = Object.fromEntries(profileFields.filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]));
     profile.models = models;
+    if (inherited) {
+      profile.modelRoutes = Object.fromEntries(routes);
+      // An explicit endpoint keeps its existing credential policy.
+      if (source.baseURL === undefined && source.apiKeyEnv === undefined)
+        profile.apiKeyEnv = OPENCODE_GO_CREDENTIAL;
+    }
     providers[id] = profile;
   }
   // This identity is kept inside the host. It is not returned to the renderer;
@@ -82,12 +124,38 @@ export function normalizeDeepSeekProviderProfiles(value) {
   return { providers, publicRows, omitted, digest, providerDigests };
 }
 
-const parserProgram = `const fs=require('node:fs'); const yaml=require('/opt/dsh/node_modules/yaml');
+export function deepSeekCustomModelRoute(profile, modelId) {
+  const model = profile?.models?.find(entry => entry.id === modelId);
+  if (!model) return null;
+  const route = Object.hasOwn(profile.modelRoutes ?? {}, modelId) ? profile.modelRoutes[modelId] : null;
+  const api = route?.api ?? profile.api;
+  return {
+    api,
+    endpoint: deepSeekCustomEndpoint(route?.baseURL ?? profile.baseURL, api),
+    maxTokens: model.maxTokens ?? route?.maxTokens ?? profile.defaultMaxTokens ?? 128000,
+    maxTokensField: model.compat?.maxTokensField ?? profile.compat?.maxTokensField ?? route?.maxTokensField,
+  };
+}
+
+const parserProgram = `import fs from 'node:fs';import {createRequire} from 'node:module';
+const yaml=createRequire('/opt/dsh/package.json')('yaml');
 const value=yaml.parse(fs.readFileSync(0,'utf8'),{maxAliasCount:100});
 if(!Array.isArray(value))throw Error('invalid profile');
 const rows=value.filter(row=>row&&row.id==='llm-pi-ai');
 if(rows.length>1)throw Error('ambiguous profile');
-process.stdout.write(JSON.stringify(rows[0]?.config?.providers??{}));`;
+const providers=rows[0]?.config?.providers??{};
+const profile=providers['opencode-go'];
+let installedOpenCodeGo=[];
+if(profile&&(profile.api===undefined||profile.baseURL===undefined||!profile.models?.length)){
+  try{
+    const catalogURL=import.meta.resolve('@earendil-works/pi-ai/providers/all',
+      'file:///opt/dsh/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/provider-row.js');
+    const {getBuiltinModels}=await import(catalogURL);
+    installedOpenCodeGo=getBuiltinModels('opencode-go').map(({id,api,baseUrl,maxTokens,compat,reasoning,thinkingLevelMap})=>
+      ({id,api,baseUrl,maxTokens,compat,reasoning,thinkingLevelMap}));
+  }catch{}
+}
+process.stdout.write(JSON.stringify({providers,installedOpenCodeGo}));`;
 
 async function parseWithInstalledDsh(text, files) {
   if (![files?.bwrap, files?.node, files?.cliRoot].every(p => typeof p === 'string' && path.isAbsolute(p)))
@@ -96,7 +164,7 @@ async function parseWithInstalledDsh(text, files) {
     '--ro-bind', '/bin', '/bin', '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64',
     '--proc', '/proc', '--dev', '/dev', '--dir', '/opt', '--ro-bind', files.cliRoot, '/opt/dsh',
     '--ro-bind', files.node, '/opt/node', '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin',
-    '--', '/opt/node', '-e', parserProgram];
+    '--', '/opt/node', '--input-type=module', '--experimental-import-meta-resolve', '-e', parserProgram];
   return await new Promise((resolve, reject) => {
     const child = spawn(files.bwrap, args, { stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin' } });
     const chunks = []; let bytes = 0, finished = false;
@@ -122,8 +190,8 @@ async function parseWithInstalledDsh(text, files) {
   });
 }
 
-export async function readDeepSeekProviderProfiles({ home, files, parse = parseWithInstalledDsh, includeSourceBytes = false } = {}) {
-  if (typeof home !== 'string' || !path.isAbsolute(home) || typeof parse !== 'function')
+export async function readDeepSeekProviderProfiles({ home, files, parse, includeSourceBytes = false } = {}) {
+  if (typeof home !== 'string' || !path.isAbsolute(home) || parse !== undefined && typeof parse !== 'function')
     throw Error('DeepSeek custom provider profile path is invalid');
   const file = path.join(home, '.dsh/profiles/web/cordis.patch.yml');
   let handle;
@@ -146,7 +214,8 @@ export async function readDeepSeekProviderProfiles({ home, files, parse = parseW
         info.ctimeMs !== after.ctimeMs || info.dev !== after.dev || info.ino !== after.ino)
       throw Error('DeepSeek custom provider profile changed while it was read');
     const text = bytes.toString('utf8');
-    return { ...normalizeDeepSeekProviderProfiles(await parse(text, files)),
+    const parsed = parse ? { providers: await parse(text, files) } : await parseWithInstalledDsh(text, files);
+    return { ...normalizeDeepSeekProviderProfiles(parsed.providers, parsed.installedOpenCodeGo),
       sourceDigest: createHash('sha256').update(bytes).digest('hex'), sourcePath: file,
       ...(includeSourceBytes ? { sourceBytes: bytes } : {}) };
   } catch (error) {
@@ -157,7 +226,7 @@ export async function readDeepSeekProviderProfiles({ home, files, parse = parseW
 
 export function deepSeekGuestCustomProviders(providers, baseURL) {
   return Object.fromEntries(Object.entries(providers).map(([id, profile]) => {
-    const { headers, ...safe } = profile;
+    const { headers, modelRoutes, ...safe } = profile;
     return [id, { streamIdleTimeoutMs: DEEPSEEK_MAX_STREAM_IDLE_MS, ...safe, apiKeyEnv: 'DEEPSEEK_API_KEY', transport: 'sse',
       baseURL: `${baseURL}/custom/${encodeURIComponent(id)}` }];
   }));

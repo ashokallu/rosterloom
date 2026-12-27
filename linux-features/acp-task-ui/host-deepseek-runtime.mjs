@@ -8,7 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startDeepSeekBroker, isDeepSeekSelectionId, DEEPSEEK_MAX_OUTPUT_TOKENS } from './host-deepseek-broker.mjs';
-import { DEEPSEEK_MAX_STREAM_IDLE_MS, deepSeekCustomEndpoint, deepSeekGuestCustomProviders, deepSeekProviderDigest,
+import { DEEPSEEK_MAX_STREAM_IDLE_MS, deepSeekCustomModelRoute, deepSeekGuestCustomProviders, deepSeekProviderDigest,
   readDeepSeekProviderProfiles } from './host-deepseek-custom-providers.mjs';
 import { createDeepSeekPromptBudget } from './host-deepseek-prompt-budget.mjs';
 import { projectReadOnlyMount, attestProjectMount, currentCheckoutMountArgs, verifyCurrentCheckoutForLaunch } from './host-project-context.mjs';
@@ -694,9 +694,9 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
     const custom = await readDeepSeekProviderProfiles({ home, files });
     const providerId = options.providerId ?? 'deepseek-official';
     const provider = providerId === 'deepseek-official' ? null : custom.providers[providerId];
-    const selectedCustomModel = provider?.models.find(model => model.id === options.upstreamModelId);
+    const selectedCustomRoute = deepSeekCustomModelRoute(provider, options.upstreamModelId);
     if (providerId !== 'deepseek-official' && (!provider ||
-        typeof options.upstreamModelId !== 'string' || !selectedCustomModel ||
+        typeof options.upstreamModelId !== 'string' || !selectedCustomRoute?.endpoint ||
         options.providerConfigDigest !== deepSeekProviderDigest(provider)))
       throw Error('DeepSeek custom provider settings changed; refresh models');
     await verifyCurrentCheckoutForLaunch(options);
@@ -710,7 +710,7 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
     const outputTokens = maxOutputTokens ?? DEEPSEEK_MAX_OUTPUT_TOKENS;
     // The selected custom route has its own documented output limit. The
     // official DeepSeek profile and its independent limit remain unchanged.
-    const customOutputTokens = provider ? selectedCustomModel.maxTokens ?? provider.defaultMaxTokens ?? 128000 : null;
+    const customOutputTokens = selectedCustomRoute?.maxTokens ?? null;
     if (provider && (!Number.isSafeInteger(customOutputTokens) || customOutputTokens < 1))
       throw Error('DeepSeek custom model output limit is invalid');
     const brokerOutputTokens = provider ? (maxOutputTokens === undefined ? customOutputTokens : Math.min(outputTokens, customOutputTokens)) : outputTokens;
@@ -788,10 +788,10 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
       const credentialRef = provider?.apiKeyEnv ?? (provider ? null : 'DEEPSEEK_API_KEY');
       const key = options.discovery ? 'discovery-placeholder' : credentialRef === null ? ''
         : await readDeepSeekApiKey(files, credentialRef, env);
-      const maxTokensField = selectedCustomModel?.compat?.maxTokensField ?? provider?.compat?.maxTokensField;
-      const customRoute = provider === null ? null : { providerId, api: provider.api,
-        endpoint: deepSeekCustomEndpoint(provider.baseURL, provider.api), headers: provider.headers ?? {},
-        ...(provider.api === 'openai-completions' && ['max_tokens', 'max_completion_tokens'].includes(maxTokensField)
+      const maxTokensField = selectedCustomRoute?.maxTokensField;
+      const customRoute = provider === null ? null : { providerId, api: selectedCustomRoute.api,
+        endpoint: selectedCustomRoute.endpoint, headers: provider.headers ?? {},
+        ...(selectedCustomRoute.api === 'openai-completions' && ['max_tokens', 'max_completion_tokens'].includes(maxTokensField)
           ? { maxTokensField } : {}) };
       // The broker records the usage the provider reported in a host-owned
       // directory beside the run root, not inside it. The run root is mounted

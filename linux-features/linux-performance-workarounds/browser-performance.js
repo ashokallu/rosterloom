@@ -270,7 +270,7 @@ function startBrowserSoftwareRedrawGuard() {
     const CONTROL_INPUT_TYPES = new Set(["button", "submit", "reset", "image", "range", "checkbox", "radio"]);
     const MEDIA_TESTID = /video|play|pause|mute|unmute|sound|volume|scrubber|gif|player/i;
     const MEDIA_LABEL = /\b(?:play|pause|mute|unmute|sound|audio|volume|video|gif|captions|fullscreen)\b/i;
-    const MEDIA_CLASS = /\b(?:video-js|html5-video-player|ytp-)/i;
+    const MEDIA_CLASS = /\b(?:video-js|vjs-play-control|vjs-big-play-button|html5-video-player|ytp-)/i;
     const INTERACTIVE_ANCESTOR = "a[href],button,input,select,textarea,summary,video,audio,canvas," +
       "[contenteditable],[tabindex],[role=button],[role=link],[role=switch]," +
       "[role=slider],[role=progressbar],[aria-live]";
@@ -279,6 +279,8 @@ function startBrowserSoftwareRedrawGuard() {
     const pausingVideos = new WeakSet();
     const suppressedAutoplay = new WeakMap();
     const pendingStarts = new WeakMap();
+    const pendingMutes = new WeakMap();
+    const mutedPlayback = new WeakMap();
     const playingVideos = new Set();
     const watchedShadowRoots = new Set();
     const listeningShadowRoots = new WeakSet();
@@ -336,6 +338,8 @@ function startBrowserSoftwareRedrawGuard() {
       allowedVideos.add(video);
       suppressedAutoplay.delete(video);
       pendingStarts.delete(video);
+      pendingMutes.delete(video);
+      mutedPlayback.delete(video);
       playingVideos.delete(video);
     }
 
@@ -364,19 +368,24 @@ function startBrowserSoftwareRedrawGuard() {
     }
 
     function videoForControl(control, mediaControl) {
-      const id = attrOf(control, "aria-controls").trim();
-      if (id) {
+      const references = attrOf(control, "aria-controls").trim();
+      if (references) {
         // ID references are local to the control's own document or shadow root.
         const root = control.getRootNode?.() || document;
-        const linked = root.getElementById?.(id);
-        if (isVideo(linked)) return linked;
-        if (!mediaControl && !isMediaControl(linked)) return null;
-        const linkedVideos = linked?.querySelectorAll?.("video");
-        return linkedVideos?.length === 1 ? linkedVideos[0] : null;
+        const videos = new Set();
+        for (const id of references.split(/\s+/)) {
+          const linked = root.getElementById?.(id);
+          if (isVideo(linked)) videos.add(linked);
+          else if (mediaControl || isMediaControl(linked)) {
+            for (const video of linked?.querySelectorAll?.("video") || []) videos.add(video);
+          }
+          if (videos.size > 1) return null;
+        }
+        return videos.values().next().value;
       }
 
-      // Plain and localized buttons can be paired with a video alongside
-      // them. Only media controls may search farther up their local player.
+      // A plain or localized button can start the one paused video in its
+      // nearest local container, including when it is nested in a control bar.
       const parent = parentOf(control);
       let box = mediaControl ? control : parent;
       for (let depth = 0; box && depth < 6; depth += 1) {
@@ -389,19 +398,60 @@ function startBrowserSoftwareRedrawGuard() {
         if (videos?.length) {
           if (videos.length !== 1) return null;
           const video = videos[0];
-          return (mediaControl && !boundary) || parentOf(video) === box ? video : null;
+          return parentOf(video) === box || (!boundary && (mediaControl || video.paused)) ? video : null;
         }
-        if (!mediaControl || boundary) return null;
+        if (boundary) return null;
         box = parentOf(box);
       }
       return null;
+    }
+
+    function isUnmodifiedKeyDown(event) {
+      return event.type === "keydown" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        document.visibilityState !== "hidden";
+    }
+
+    function isVolumeKey(event) {
+      return VOLUME_KEYS.has(event.key) || VOLUME_KEYS.has(event.code);
+    }
+
+    function videoSource(video) {
+      return video.src || video.currentSrc || "";
+    }
+
+    function isVideoVisible(video) {
+      if (typeof video.checkVisibility === "function" &&
+          !video.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+      const bounds = video.getBoundingClientRect?.();
+      return bounds && bounds.width > 0 && bounds.height > 0 &&
+        bounds.right > 0 && bounds.bottom > 0 && bounds.left < window.innerWidth && bounds.top < window.innerHeight;
+    }
+
+    function rememberMuteShortcut(event) {
+      if (!isUnmodifiedKeyDown(event) || !(event.code === "KeyM" || event.key === "m" || isVolumeKey(event))) return;
+      const watched = collectVideos().filter(video =>
+        video.isConnected !== false && !video.paused && !video.ended && !video.muted && video.volume > 0 && isVideoVisible(video));
+      if (watched.length !== 1) return;
+      const [video] = watched;
+      pendingMutes.set(video, { at: Date.now(), source: videoSource(video) });
+    }
+
+    function authorizeBodyShortcut(event, target) {
+      if (document.activeElement !== target || !isUnmodifiedKeyDown(event) || event.repeat) return;
+      const playKey = event.code === "KeyK" || event.key === "k" ||
+        event.key === "MediaPlay" || event.key === "MediaPlayPause";
+      if (!playKey) return;
+      const videos = collectVideos().filter(video => video.isConnected !== false);
+      if (videos.length !== 1) return;
+      const [video] = videos;
+      if (video.paused && video.srcObject == null && isVideoVisible(video)) authorizeVideo(video);
     }
 
     function allowVideosFromInteraction(event) {
       if (!event || event.isTrusted !== true) return;
       lastGuestActivityAt = Date.now();
       const keyboard = event.type === "keydown" || event.type === "keyup";
-      const volumeKey = keyboard && VOLUME_KEYS.has(event.key);
+      const volumeKey = keyboard && isVolumeKey(event);
       if (keyboard && !volumeKey && !ACTIVATION_KEYS.has(event.key) && !ACTIVATION_CODES.has(event.code)) return;
       const activatesButton = !keyboard || event.key === "Enter" || event.key === " " ||
         event.key === "Spacebar" || event.code === "Enter" || event.code === "NumpadEnter" || event.code === "Space";
@@ -424,21 +474,45 @@ function startBrowserSoftwareRedrawGuard() {
         authorizeVideo(directVideo);
         return;
       }
+      if (target === document.body) {
+        if (document.activeElement === target) rememberMuteShortcut(event);
+        authorizeBodyShortcut(event, target);
+        return;
+      }
 
+      const controls = [];
       for (let control = target, depth = 0; control && depth < 5; control = parentOf(control), depth += 1) {
         if (CONTROL_CONTAINER_BOUNDARIES.has(tagOf(control)) || isTypingTarget(control)) break;
+        controls.push(control);
+      }
+      // A decorative icon's media hint cannot override its button's exact target.
+      const owner = controls.find(control => isControl(control) || attrOf(control, "aria-controls"));
+      if (owner && attrOf(owner, "aria-controls")) {
+        const video = videoForControl(owner, isMediaControl(owner));
+        if (video) authorizeVideo(video);
+        return;
+      }
+
+      let handledControl = false;
+      for (const control of controls) {
         const mediaControl = isMediaControl(control);
         const linked = Boolean(attrOf(control, "aria-controls"));
-        if (mediaControl || linked || isControl(control)) {
+        const interactive = isControl(control);
+        if (mediaControl || linked || interactive) {
+          handledControl = true;
           const button = ["BUTTON", "INPUT"].includes(tagOf(control)) || attrOf(control, "role") === "button";
           if (mediaControl || linked || (activatesButton && button)) {
             const video = videoForControl(control, mediaControl);
-            if (video) authorizeVideo(video);
+            if (video) {
+              authorizeVideo(video);
+              return;
+            }
           }
-          return;
+          if (linked || (mediaControl && interactive)) return;
         }
       }
-
+      rememberMuteShortcut(event);
+      if (handledControl) return;
       const hasPointerCoords =
         (event.type === "pointerdown" || event.type === "mousedown" ||
           (event.type === "click" && event.detail !== 0)) &&
@@ -466,10 +540,24 @@ function startBrowserSoftwareRedrawGuard() {
       );
     }
 
+    function autoplayWasSuppressed(video, source) {
+      const previous = suppressedAutoplay.get(video);
+      if (previous === undefined) return false;
+      // A <source> can be selected after the initial sweep strips autoplay.
+      if (source && previous === "") suppressedAutoplay.set(video, source);
+      else if (source && previous !== source) {
+        suppressedAutoplay.delete(video);
+        return false;
+      }
+      return true;
+    }
+
     function guardVideo(video) {
       if (!isVideo(video) || document.visibilityState === "hidden") return false;
       if (video.isConnected === false) {
         playingVideos.delete(video);
+        pendingMutes.delete(video);
+        mutedPlayback.delete(video);
         return false;
       }
       const armedAt = pendingStarts.get(video);
@@ -480,18 +568,33 @@ function startBrowserSoftwareRedrawGuard() {
         }
         pendingStarts.delete(video);
       }
-      if (video.paused || video.ended || allowedVideos.has(video) || video.srcObject != null) {
+      const source = videoSource(video);
+      const mutedSource = mutedPlayback.get(video);
+      if (mutedSource !== undefined && mutedSource !== source) mutedPlayback.delete(video);
+      const watchedMute = mutedSource === source;
+      if (video.paused || video.ended || allowedVideos.has(video) || watchedMute || video.srcObject != null) {
         playingVideos.delete(video);
       } else if (playingVideos.size < MAX_TRACKED_VIDEOS) {
         playingVideos.add(video);
       }
-      if (allowedVideos.has(video) || video.srcObject != null) return false;
+      if (allowedVideos.has(video) || watchedMute || video.srcObject != null) return false;
       const autoplay = hasAutoplay(video);
-      const source = video.src || video.currentSrc || "";
       // Removing the attribute must not make a script retry look intentional.
       if (autoplay) suppressedAutoplay.set(video, source);
-      if (!autoplay && suppressedAutoplay.get(video) !== source &&
-          !video.muted && !video.defaultMuted && video.volume !== 0 && !video.loop) return false;
+      const suppressed = autoplayWasSuppressed(video, source);
+      const silent = video.muted || video.volume === 0;
+      const pendingMute = pendingMutes.get(video);
+      if (silent && pendingMute) {
+        pendingMutes.delete(video);
+        const elapsed = Date.now() - pendingMute.at;
+        if (pendingMute.source === source && elapsed >= 0 && elapsed <= ACTIVATION_WINDOW_MS &&
+            !video.paused && !video.ended && !suppressed && !video.loop) {
+          mutedPlayback.set(video, source);
+          playingVideos.delete(video);
+          return false;
+        }
+      }
+      if (!suppressed && !silent && !video.defaultMuted && !video.loop) return false;
       try {
         if (video.autoplay) video.autoplay = false;
         if (typeof video.removeAttribute === "function" && typeof video.hasAttribute === "function" &&
@@ -572,11 +675,20 @@ function startBrowserSoftwareRedrawGuard() {
     }
 
     function listenForMedia(scope) {
-      for (const type of ["play", "playing", "loadedmetadata", "canplay", "volumechange"]) {
+      scope.addEventListener("play", event => {
+        pendingMutes.delete(event.target);
+        mutedPlayback.delete(event.target);
+        guardVideo(event.target);
+      }, true);
+      for (const type of ["playing", "loadedmetadata", "canplay", "volumechange"]) {
         scope.addEventListener(type, event => guardVideo(event.target), true);
       }
       for (const type of ["pause", "ended", "emptied"]) {
-        scope.addEventListener(type, event => playingVideos.delete(event.target), true);
+        scope.addEventListener(type, event => {
+          playingVideos.delete(event.target);
+          pendingMutes.delete(event.target);
+          mutedPlayback.delete(event.target);
+        }, true);
       }
       scope.addEventListener("animationstart", onAnimationStart, true);
     }

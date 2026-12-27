@@ -205,7 +205,7 @@ const ATTENTION_SOUND_HELPER =
   // The task can be disabled while a request is waiting for the grace timer
   // or while an episode is repeating. Verify again before launching audio.
   // Count from the first audible pulse, after the request grace period.
-  `let now=Date.now();for(let[id,event]of ${ATTENTION_ACTIVE_EVENTS_MARKER}){` +
+  `let now=globalThis.performance.now();for(let[id,event]of ${ATTENTION_ACTIVE_EVENTS_MARKER}){` +
   `let mode=codexLinuxAttentionAlertTaskMode(event.task);event.firstPulseAt??=now;` +
   `if(!mode||mode===\`short\`&&now-event.firstPulseAt>=1e4)${ATTENTION_ACTIVE_EVENTS_MARKER}.delete(id)}` +
   `if(${ATTENTION_ACTIVE_EVENTS_MARKER}.size===0){codexLinuxAttentionAlertEnd();return}` +

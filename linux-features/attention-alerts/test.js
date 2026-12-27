@@ -108,6 +108,7 @@ function runSoundHelper({
   const context = {
     __codexLinuxAcpTaskAttentionAlertsEnabled: task => task === "alert-test-task",
     Date: { now: () => now },
+    performance: { now: () => now },
     clearTimeout(id) {
       const index = timers.findIndex((timer) => timer.id === id);
       if (index !== -1) timers.splice(index, 1);
@@ -167,6 +168,7 @@ function runTaskSoundSequence({ events, taskMode, players = ["/usr/bin/paplay"] 
     __codexLinuxAcpTaskAttentionAlertsEnabled: task => task === "alert-test-task",
     clock,
     Date: { now: () => clock.now },
+    performance: { now: () => clock.now },
     clearTimeout() {},
     setTimeout() { return 1; },
     process: {
@@ -221,6 +223,7 @@ function runInputAcknowledgementSequence({
   }
   const context = {
     __codexLinuxAcpTaskAttentionAlertsEnabled: task => task === "alert-test-task",
+    performance,
     clearTimeout() { clearCount += 1; },
     setTimeout() { return 1; },
     process: {
@@ -536,6 +539,7 @@ test("an abandoned request cannot keep an episode alive", () => {
   const context = {
     __codexLinuxAcpTaskAttentionAlertsEnabled: task => task === "alert-test-task",
     Date: { now: () => now },
+    performance: { now: () => now },
     clearTimeout(id) {
       const index = timers.findIndex((timer) => timer.id === id);
       if (index !== -1) timers.splice(index, 1);

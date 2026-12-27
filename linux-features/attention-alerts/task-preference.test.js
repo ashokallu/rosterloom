@@ -12,9 +12,11 @@ const { ATTENTION_SOUND_HELPER } = require("./patch.js");
 function recordingHost(root) {
   const timers = new Map();
   let now = 0;
+  let wallClockOffset = 0;
   let plays = 0;
   const context = vm.createContext({
-    Date: { now: () => now },
+    Date: { now: () => now + wallClockOffset },
+    performance: { now: () => now },
     process: { platform: "linux", env: { CODEX_LINUX_ACP_CHILD_TASK_ROOT: root } },
     require(name) {
       if (name === "electron") return {
@@ -54,6 +56,7 @@ function recordingHost(root) {
         callback();
       }
     },
+    shiftWallClock(ms) { wallClockOffset += ms; },
     get plays() { return plays; },
   };
 }
@@ -70,6 +73,7 @@ test("short alerts persist per task, stop after ten seconds, and leave legacy al
   const short = recordingHost(root);
   await short.setAcp(true);
   short.play("turn-complete", "short-outcome", shortTask);
+  short.shiftWallClock(-60_000);
   for (let i = 0; i < 10; i++) short.tick();
   assert.equal(short.plays, 10);
   short.tick();

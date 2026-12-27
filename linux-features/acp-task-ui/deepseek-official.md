@@ -8,6 +8,14 @@ The selector reads the web profile at `~/.dsh/profiles/web/cordis.patch.yml`;
 other DSH profiles are not automatically imported. The profile must be an
 owner-controlled, private file (`chmod 600`); it can contain custom headers
 and settings that redirect provider credentials.
+
+OpenCode Go model customizations can inherit the API and endpoint for each
+named model from the installed DSH catalog. ACP includes models whose
+protocol the host broker supports and keeps their reasoning settings.
+An inherited OpenCode Go endpoint uses the `OPENCODE_API_KEY` credential
+reference. An explicit endpoint keeps the credential reference set in the
+profile. The sandbox uses the broker's local route.
+
 If an OpenAI-compatible provider rejects the `developer` message role, set
 `compat.supportsDeveloperRole: false` on that provider in the web profile.
 DeepSeek then sends its system instructions using the provider's `system` role.

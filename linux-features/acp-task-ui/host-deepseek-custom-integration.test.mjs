@@ -8,6 +8,49 @@ import { fileURLToPath } from 'node:url';
 import { createDeepSeekAdapter } from './host-deepseek-adapter.mjs';
 import { createDeepSeekRuntime } from './host-deepseek-runtime.mjs';
 
+test('installed DeepSeek discovers inherited OpenCode Go models without a credential or prompt', {
+  skip: process.env.CODEX_DEEPSEEK_RUNTIME_INTEGRATION !== '1'
+    ? 'set CODEX_DEEPSEEK_RUNTIME_INTEGRATION=1' : false,
+  timeout: 120000,
+}, async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dh-go-'));
+  const stateVariable = process.env.CODEX_LINUX_ACP_CHILD_TASK_ROOT;
+  process.env.CODEX_LINUX_ACP_CHILD_TASK_ROOT = path.join(home, 'state');
+  const featureDir = path.dirname(fileURLToPath(import.meta.url));
+  const coreDir = path.resolve(featureDir, '../../scripts/acp');
+  let adapter, runtime;
+  const modelIds = [
+    'claude-haiku-5-5', 'minimax-m3', 'minimax-m4', 'qwen3.7-plus',
+    'deepseek-v4-pro', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-fast',
+    'glm-5.3', 'glm-5.3-fast', 'glm-5.3-flash', 'gpt-5.6-luna', 'gpt-6-luna', 'grok-4.7',
+  ];
+  try {
+    const web = path.join(home, '.dsh/profiles/web');
+    await mkdir(web, { recursive: true, mode: 0o700 });
+    const patch = [{ id: 'llm-pi-ai', config: { providers: {
+      'opencode-go': { models: modelIds.map(id => id === 'gpt-6-luna'
+        ? { id, reasoningEfforts: { high: 'high' } } : { id }) },
+    } } }];
+    await writeFile(path.join(web, 'cordis.patch.yml'), JSON.stringify(patch), { mode: 0o600 });
+    runtime = createDeepSeekRuntime({ featureDir, coreDir, home, env: { PATH: process.env.PATH } });
+    adapter = await createDeepSeekAdapter({ featureDir, coreDir, runtime });
+    const discovery = await adapter.discoverModelOptions();
+    assert.equal(discovery.refreshed, true, String(discovery.reason ?? '').replaceAll(home, '<fixture-home>'));
+    const ready = await adapter.readinessCheck();
+    const models = ready.modelOptions.filter(row => row.id.startsWith('opencode-go/'));
+    assert.deepEqual(models.map(row => row.id).sort(), modelIds.map(id => 'opencode-go/' + id).sort());
+    const reasoning = models.find(row => row.id === 'opencode-go/gpt-6-luna').effortOptions;
+    assert.ok(reasoning.some(effort => effort.id === 'high'));
+    assert.ok(!reasoning.some(effort => effort.id === 'low'));
+  } finally {
+    await adapter?.shutdown();
+    await runtime?.shutdown();
+    if (stateVariable === undefined) delete process.env.CODEX_LINUX_ACP_CHILD_TASK_ROOT;
+    else process.env.CODEX_LINUX_ACP_CHILD_TASK_ROOT = stateVariable;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 // Optional machine integration: the installed DSH talks only to this fake
 // loopback service, with a synthetic home and credentials, never a provider.
 test('installed DeepSeek sends custom chat and responses models through the host broker', {

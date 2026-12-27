@@ -88,13 +88,15 @@ every page load.
 The guard also covers open shadow roots. It finds them from trusted input and
 from a bounded walk on the same two-second sweep, so a large page can take
 several sweeps to cover, and it watches at most 1,000 roots at once. Closed
-shadow roots are left alone. Trusted input authorizes only the video it
-targets. A Play control can identify its player through `aria-controls` or
-through an unambiguous local player container. Plain buttons can pair with
-a single direct-sibling video in a local container, including a section or
-article. The guard requires a video-specific interaction even after Chromium
-grants page-wide activation. A paused video has up to 1.5 seconds to begin
-after its own control is used.
+shadow roots are left alone. Trusted input authorizes one video at a time.
+A Play control can identify its video through `aria-controls` references
+that resolve to a single video or through the nearest unambiguous local
+player container. A section or article supports direct sibling pairing.
+With focus on the page body, the unmodified **K** or media Play shortcut can
+start the guest's only video when it is visible. A mute or volume shortcut
+can keep a single visible, already audible video playing as it goes silent.
+That permission applies to the current playback and expires on a new play
+event. An authorized paused video has up to 1.5 seconds to begin playback.
 
 `hidden-secondary-pane` fixes the collapsed workspace secondary-pane visibility
 predicate when `retain` is `false` so hiding tabs hides (`display: none`) and
