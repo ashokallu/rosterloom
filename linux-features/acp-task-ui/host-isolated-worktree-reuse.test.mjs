@@ -28,6 +28,17 @@ const testWithTransfer = (name, fn) => test(name, { skip: transferPending }, fn)
 
 import { createReuseFixture, fixtureWriterSession } from './host-isolated-worktree-reuse.fixture.mjs';
 
+// Adapters report the prompt's transport write, stream the reply, then return a
+// provider failure as a terminal result carrying that same text. A thrown error
+// or a turn with no observed reply is uncertain delivery, which stays held.
+const reportPromptWritten = req => req.onLocalWrite?.({ method: 'session/prompt', requestId: 1,
+  observedAt: new Date().toISOString(), completed: true });
+const failedWriterTurn = (text, { reason = 'REMOTE_ERROR', cleanupComplete = true } = {}) => ({
+  turnComplete: false, sessionClosed: true, cleanupComplete, sessionRetained: false,
+  messages: text ? [{ actor: 'agent', text, messageId: 'm_fixture_failed_reply' }] : [],
+  terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason },
+});
+
 test('reuse fixture removes its root when setup fails', async (t) => {
   let root;
   t.after(async () => {
@@ -769,17 +780,31 @@ for (const cleanupComplete of [true, false]) test(
     async bootId() { return bootId; }, async list() { return []; },
     async cgroupProcs() { return new Set(); }, async cgroup() { return null; },
   };
-  const fx = await createReuseFixture(t, { writerReleaseProc: proc }, { includeMcode: true, includeDeepSeek: true });
-  fx.sessionHooks.mcodeCreate = async req => fixtureWriterSession(req, bootId, 'wg_mcode_fixture');
-  fx.sessionHooks.mcodeSend = async ({ target }) => {
+  // A cleanly closed session schedules its own prompt-free recovery. Hold that
+  // timer so the replacement always arrives while recovery is still pending.
+  const recoveryTimers = new Set();
+  const automaticResumeClock = {
+    schedule: run => { const timer = { run }; recoveryTimers.add(timer); return timer; },
+    cancel: timer => { recoveryTimers.delete(timer); },
+  };
+  const fx = await createReuseFixture(t, { writerReleaseProc: proc, automaticResumeClock },
+    { includeMcode: true, includeDeepSeek: true });
+  let emitChunk;
+  fx.sessionHooks.mcodeCreate = async req => {
+    emitChunk = req.onOutputChunk;
+    return fixtureWriterSession(req, bootId, 'wg_mcode_fixture');
+  };
+  fx.sessionHooks.mcodeSend = async req => {
+    const { target, jobId } = req;
+    await reportPromptWritten(req);
+    await emitChunk('Partial MiniMax reply', jobId);
     await writeFile(path.join(target, 'src/app.js'), 'modified by minimax\n');
     await writeFile(path.join(target, 'src/staged.js'), 'staged by minimax\n');
     execFileSync('/usr/bin/git', ['-C', target, 'add', 'src/staged.js']);
     await writeFile(path.join(target, 'src/untracked.txt'), 'untracked by minimax\n');
     await mkdir(path.join(target, 'node_modules'), { recursive: true });
     await writeFile(path.join(target, 'node_modules/kept.txt'), 'ignored by git\n');
-    return { turnComplete: false, sessionClosed: true, cleanupComplete, sessionRetained: false,
-      terminalSummary: { outcome: 'FAILED', completeness: 'INCOMPLETE', reason: 'EVIDENCE_BOUND_EXCEEDED' } };
+    return failedWriterTurn('Partial MiniMax reply', { reason: 'EVIDENCE_BOUND_EXCEEDED', cleanupComplete });
   };
   const failed = await fx.invokeNativeSend({ agentKind: 'mcode', modelId: fx.mcodeSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Work before an interrupted session' });
@@ -789,6 +814,7 @@ for (const cleanupComplete of [true, false]) test(
   if (!cleanupComplete)
     assert.equal(prior.recoveryFence?.reason, 'IN_PROCESS_RECONCILIATION',
       'the interrupted session retains a protocol-resume hold');
+  assert.equal(recoveryTimers.size, cleanupComplete ? 1 : 0);
   const target = prior.worktree.path;
   let observed = false;
   fx.sessionHooks.deepseekSend = async request => {
@@ -808,6 +834,7 @@ for (const cleanupComplete of [true, false]) test(
   assert.equal(successor.ok, true, JSON.stringify(successor.body));
   assert.equal(successor.body.reusedFromChildId, failed.body.childId);
   assert.equal(observed, true);
+  assert.equal(recoveryTimers.size, 0, 'the replacement retires the predecessor recovery');
   if (!cleanupComplete) {
     const released = (await fx.host.read({ conversationId: 'parent', childId: failed.body.childId })).json.child;
     assert.equal(released.recoveryFence?.reason, 'IN_PROCESS_RECONCILIATION',
@@ -937,7 +964,7 @@ test('a closed failed Workhorse hands its retained checkout and missing-intent e
   assert.equal(fx.observedSessions.length, sessions, 'an exact transfer replay must not contact another writer');
 });
 
-test('a thrown, cleanly closed writer preserves partial output and hands its checkout to a successor', async (t) => {
+test('a failed, cleanly closed writer preserves partial output and hands its checkout to a successor', async (t) => {
   const bootId = await createProcReader().bootId();
   const proc = { async bootId() { return bootId; }, async list() { return []; },
     async cgroupProcs() { return new Set(); }, async cgroup() { return null; } };
@@ -947,12 +974,11 @@ test('a thrown, cleanly closed writer preserves partial output and hands its che
     emitChunk = req.onOutputChunk;
     return fixtureWriterSession(req, bootId, 'wg_throw_fixture');
   };
-  fx.sessionHooks.piSend = async ({ target, jobId }) => {
-    await writeFile(path.join(target, 'src/app.js'), 'export const partialWork = true;\n');
-    await emitChunk('Retained partial reply', jobId);
-    throw Object.assign(new Error('fixture adapter failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true,
-    });
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    await writeFile(path.join(req.target, 'src/app.js'), 'export const partialWork = true;\n');
+    await emitChunk('Retained partial reply', req.jobId);
+    return failedWriterTurn('Retained partial reply');
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Write before a clean adapter failure' });
@@ -985,12 +1011,11 @@ test('late output during a failed writer handoff keeps its checkout held', async
     emitChunk = req.onOutputChunk;
     return fixtureWriterSession(req, bootId, 'wg_late_fixture');
   };
-  fx.sessionHooks.piSend = async ({ jobId }) => {
-    writerJobId = jobId;
-    await emitChunk('Partial reply', jobId);
-    throw Object.assign(new Error('fixture adapter failure'), {
-      code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true,
-    });
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    writerJobId = req.jobId;
+    await emitChunk('Partial reply', req.jobId);
+    return failedWriterTurn('Partial reply');
   };
   const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
     writeScope: { prefixes: ['src'] }, message: 'Fail after output' });
@@ -1014,10 +1039,14 @@ test('late output during a failed writer handoff keeps its checkout held', async
   assert.equal(fx.observedSessions.length, sessions, 'no successor may start while output is unresolved');
 });
 
-for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'cancelled repair']) {
+for (const mode of ['idle', 'integrated', 'integrated retry', 'integrated staged',
+  'queued', 'failed verification', 'source drift', 'cancelled repair']) {
   test('retained workspace conflict holds the original until repair verification for ' + mode, async t => {
     const fx = await createReuseFixture(t);
-    const scope = { prefixes: ['.'] };
+    const integrated = mode.startsWith('integrated');
+    // Only the overlap and its retained copy are writable. The source
+    // absorbs an already present README edit outside the repair scope.
+    const scope = { prefixes: integrated ? ['p00-overlap.txt', 'p00-retained.txt'] : ['.'] };
     const prompts = [];
     let worktree;
     let settleBusy;
@@ -1027,12 +1056,18 @@ for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'ca
     let sourceHead;
     const original = 'Continue the authorized work after preparation.';
     const tail = 'Continue after the earlier queued task.';
-    const remainsHeld = ['failed verification', 'source drift', 'cancelled repair'].includes(mode);
+    const remainsHeld = ['integrated staged', 'failed verification', 'source drift', 'cancelled repair'].includes(mode);
     const gitInTarget = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' }).trim();
     fx.sessionHooks.museSend = async req => {
       worktree = req.target;
       prompts.push({ text: req.text, sessionId: req.sessionId, connectionId: req.connectionId });
       if (prompts.length === 1) await writeFile(path.join(worktree, 'p00-overlap.txt'), 'retained local work\n');
+      if (prompts.length === 1 && mode === 'integrated staged') {
+        await writeFile(path.join(worktree, 'README.md'), 'distinct staged input');
+        gitInTarget('add', 'README.md');
+      }
+      if (prompts.length === 1 && integrated)
+        await writeFile(path.join(worktree, 'README.md'), 'unrelated source change');
       if (req.text === 'Occupy the retained session.') {
         signalBusy();
         await busyGate;
@@ -1044,7 +1079,10 @@ for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'ca
         assert.ok(!req.text.includes(original));
         await writeFile(path.join(worktree, 'p00-retained.txt'), await readFile(path.join(worktree, 'p00-overlap.txt')));
         await rm(path.join(worktree, 'p00-overlap.txt'));
+        if (integrated) gitInTarget('restore', '--staged', '--worktree', 'README.md');
         gitInTarget('merge', '--ff-only', sourceHead);
+        if (mode === 'integrated retry')
+          await writeFile(path.join(worktree, 'README.md'), 'unexpected edit');
         if (mode === 'source drift') {
           await writeFile(path.join(fx.source, 'p00-drift.txt'), 'later source revision\n');
           fx.git('add', 'p00-drift.txt');
@@ -1072,6 +1110,10 @@ for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'ca
       }
       await writeFile(path.join(fx.source, 'p00-overlap.txt'), 'updated source work\n');
       fx.git('add', 'p00-overlap.txt');
+      if (integrated) {
+        await writeFile(path.join(fx.source, 'README.md'), 'unrelated source change');
+        fx.git('add', 'README.md');
+      }
       fx.git('commit', '-qm', 'advance source into an untracked collision');
       sourceHead = fx.git('rev-parse', 'HEAD');
       const originalRequest = { ...continuing, originHead: sourceHead, sourceRevision: mode === 'queued' ? fx.head : sourceHead,
@@ -1114,7 +1156,22 @@ for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'ca
         }
         assert.ok(prompts.findIndex(prompt => prompt.text === original) < prompts.findIndex(prompt => prompt.text === tail));
       } else {
-        const result = await originalSend;
+        let result = await originalSend;
+        if (mode === 'integrated staged') {
+          assert.equal(result.body.repairReadback, 'workspace-effects-unverified');
+          assert.equal(result.body.beforeContact, true);
+        }
+        if (mode === 'integrated retry') {
+          assert.equal(result.body.code, 'workspace_repair_held');
+          assert.equal(result.body.beforeContact, true);
+          assert.equal(result.body.repairStage, 'readback');
+          assert.equal(result.body.repairReadback, 'workspace-effects-unverified');
+          assert.equal(gitInTarget('rev-parse', 'HEAD'), sourceHead);
+          assert.equal(prompts.length, 2);
+          assert.equal(await readFile(path.join(worktree, 'README.md'), 'utf8'), 'unexpected edit');
+          gitInTarget('restore', 'README.md');
+          result = await fx.invokeNativeSend({ ...originalRequest, intentId: 'retry-integrated-edit' });
+        }
         assert.equal(result.ok, !remainsHeld, result.body?.code ?? 'fixture_send_receipt_missing');
       }
 
@@ -1125,7 +1182,7 @@ for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'ca
       assert.equal(gitInTarget('show', 'stash@{0}^3:p00-overlap.txt'), 'retained local work');
       if (remainsHeld) {
         assert.equal(prompts.filter(prompt => prompt.text === original).length, 0);
-        const retained = mode === 'source drift' ? 'p00-retained.txt' : 'p00-overlap.txt';
+        const retained = mode === 'source drift' || mode === 'integrated staged' ? 'p00-retained.txt' : 'p00-overlap.txt';
         assert.equal(await readFile(path.join(worktree, retained), 'utf8'), 'retained local work\n');
       } else {
         assert.equal(prompts.filter(prompt => prompt.text === original).length, 1);
@@ -1241,23 +1298,23 @@ for (const fault of ['none', 'backup', 'outside scope']) {
   });
 }
 
-test('failed backup publishes no repair lease and allows an authorized retry', async t => {
+async function prepareRepairCollision(t, afterMerge) {
   const fx = await createReuseFixture(t);
-  let sends = 0;
-  let repairTurns = 0;
+  const counts = { sends: 0, repairTurns: 0 };
   let checkout;
   let sourceHead;
   fx.sessionHooks.museSend = async request => {
     checkout = request.target;
-    sends++;
-    if (sends === 1) await writeFile(path.join(checkout, 'backup-collision.txt'), 'retained before backup\n');
+    counts.sends++;
+    if (counts.sends === 1) await writeFile(path.join(checkout, 'backup-collision.txt'), 'retained before backup\n');
     if (request.text.startsWith('Workspace repair only.')) {
-      repairTurns++;
+      counts.repairTurns++;
       await rm(path.join(checkout, 'backup-collision.txt'));
       execFileSync('git', ['merge', '--ff-only', sourceHead], { cwd: checkout, stdio: 'ignore' });
+      await afterMerge?.(fx, checkout);
     }
     return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
-      messages: [{ actor: 'agent', messageId: 'backup-fixture-' + sends, text: 'Fixture turn complete.' }] };
+      messages: [{ actor: 'agent', messageId: 'backup-fixture-' + counts.sends, text: 'Fixture turn complete.' }] };
   };
   const scope = { prefixes: ['.'] };
   const start = await fx.invokeNativeSend({ agentKind: 'muse', modelId: fx.museSeat.model,
@@ -1267,14 +1324,19 @@ test('failed backup publishes no repair lease and allows an authorized retry', a
   fx.git('add', 'backup-collision.txt');
   fx.git('commit', '-qm', 'advance into a collision');
   sourceHead = fx.git('rev-parse', 'HEAD');
-  const unavailable = path.join(fx.rootDir, 'workspace-repair-backups');
-  await writeFile(unavailable, 'fixture blocks the host backup directory');
   const childId = start.body.childId;
   const params = { childId, agentKind: 'muse', modelId: fx.museSeat.model, writeScope: scope,
     originHead: sourceHead, sourceRevision: sourceHead, intentId: 'backup-follow', message: 'Continue the task.' };
+  return { fx, checkout, childId, params, counts };
+}
+
+test('failed backup publishes no repair lease and allows an authorized retry', async t => {
+  const { fx, checkout, childId, params, counts } = await prepareRepairCollision(t);
+  const unavailable = path.join(fx.rootDir, 'workspace-repair-backups');
+  await writeFile(unavailable, 'fixture blocks the host backup directory');
   const failed = await fx.invokeNativeSend(params);
   assert.equal(failed.ok, false);
-  assert.equal(sends, 1);
+  assert.equal(counts.sends, 1);
   const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
   const lock = await ledger.readCheckoutOwnership({ parentTaskId: fx.selection.conversationId,
     creatorChildId: childId, worktreePath: checkout });
@@ -1283,10 +1345,56 @@ test('failed backup publishes no repair lease and allows an authorized retry', a
 
   await rm(unavailable);
   assert.equal((await fx.invokeNativeSend({ ...params, intentId: 'backup-follow-retry' })).ok, true);
-  assert.equal(repairTurns, 1);
-  assert.equal(sends, 3);
+  assert.equal(counts.repairTurns, 1);
+  assert.equal(counts.sends, 3);
   assert.equal((await fx.invokeNativeSend(params)).ok, false);
-  assert.equal(sends, 3);
+  assert.equal(counts.sends, 3);
+});
+
+test('a settled repair refreshes an advanced source before sending one authorized follow-up', async t => {
+  const edits = Array.from({ length: 4 }, (_, i) => 'retained-' + i + '.txt');
+  const { fx, checkout, childId, params, counts } = await prepareRepairCollision(t, async fixture => {
+    await writeFile(path.join(fixture.source, 'latest.txt'), 'new source');
+    fixture.git('add', 'latest.txt');
+    fixture.git('commit', '-m', 'advance while repairing');
+  });
+  for (const name of edits) await writeFile(path.join(checkout, name), name);
+  const held = await fx.invokeNativeSend(params);
+  assert.equal(held.ok, false);
+  assert.deepEqual(counts, { sends: 2, repairTurns: 1 });
+  const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+  const lock = await ledger.readCheckoutOwnership({ parentTaskId: fx.selection.conversationId,
+    creatorChildId: childId, worktreePath: checkout });
+  assert.equal(lock.workspaceRepair.state, 'held');
+  assert.equal(lock.workspaceRepair.settled, true);
+  assert.equal(lock.workspaceRepair.evidence.target, params.originHead);
+  const latest = fx.git('rev-parse', 'HEAD');
+  assert.notEqual(latest, params.originHead);
+  const retry = { ...params, intentId: 'retry-after-advance', originHead: latest, sourceRevision: latest };
+  const stale = await fx.invokeNativeSend({ ...params, intentId: 'stale-after-advance', message: 'check stale authority' });
+  assert.equal(stale.ok, false);
+  const sequencer = path.join(checkout, '.git', 'sequencer');
+  await mkdir(sequencer);
+  const unfinished = await fx.invokeNativeSend({ ...retry, intentId: 'unfinished-after-advance', message: 'check while Git is busy' });
+  assert.equal(unfinished.ok, false);
+  assert.deepEqual(counts, { sends: 2, repairTurns: 1 });
+  await rm(sequencer, { recursive: true });
+
+  const send = fx.sessionHooks.museSend;
+  let headAtSend;
+  fx.sessionHooks.museSend = async request => {
+    headAtSend = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: checkout, encoding: 'utf8' }).trim();
+    return send(request);
+  };
+  const result = await fx.invokeNativeSend(retry);
+  assert.equal(result.ok, true);
+  assert.deepEqual(counts, { sends: 3, repairTurns: 1 });
+  assert.ok(headAtSend);
+  assert.equal(headAtSend, latest);
+  assert.equal(await readFile(path.join(checkout, 'latest.txt'), 'utf8'), 'new source');
+  for (const name of edits) assert.equal(await readFile(path.join(checkout, name), 'utf8'), name);
+  assert.equal((await fx.invokeNativeSend(retry)).ok, true);
+  assert.deepEqual(counts, { sends: 3, repairTurns: 1 });
 });
 
 test('a transient branch hold re-arms the exact queued task ahead of later work', async t => {

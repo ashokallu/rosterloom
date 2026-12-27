@@ -6992,6 +6992,53 @@ function elapsedFixture(options = {}) {
   return f;
 }
 
+test("quiet Activity refresh indexes replacement links once across a large history", async (t) => {
+  const count = 287;
+  const f = observedFixture({ childCount: count });
+  await flush();
+  const list = f.bridge.list;
+  let reads = 0;
+  f.bridge.list = async function (params) {
+    const result = await list.call(this, params);
+    for (const child of result.children) {
+      Object.defineProperty(child, "reopenedFromChildId", {
+        configurable: true,
+        get() { reads++; return undefined; },
+      });
+    }
+    return result;
+  };
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  const firstReads = reads;
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  const report = f.reports.at(-1);
+  assert.ok(report.cards > 1);
+  assert.equal(report.rebuilt, 0);
+  const linearSearchReads = count * report.cards;
+  t.diagnostic("replacement reads " + firstReads + " previous minimum " + linearSearchReads);
+  assert.ok(firstReads >= count && firstReads < linearSearchReads);
+  assert.ok(reads > firstReads);
+});
+
+test("quiet Activity refresh picks up added and removed replacement links", async () => {
+  const f = observedFixture({ childCount: 2 });
+  await flush();
+  const list = f.bridge.list;
+  let linked = true, label;
+  f.bridge.list = async function (params) {
+    const result = await list.call(this, params);
+    const [first, second] = result.children;
+    label = "Replacement: " + second.childId;
+    if (linked) second.reopenedFromChildId = first.childId;
+    return result;
+  };
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  assert.ok(label && find(f.mount, node => node.textContent === label));
+  linked = false;
+  for (let i = 0; i < 4; i++) { f.fireTimer(); await flush(); }
+  assert.ok(!find(f.mount, node => node.textContent === label));
+});
+
 test("a poll that only moved the host observation rebuilds no session card", async () => {
   const f = observedFixture({ childCount: 3 });
   await flush();

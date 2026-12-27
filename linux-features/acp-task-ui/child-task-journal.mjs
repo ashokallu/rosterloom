@@ -17,6 +17,8 @@ const ZERO = '0'.repeat(64);
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const queues = new Map();
+const WRITER_LEASE_MAX_OPERATIONS = 4;
+const WRITER_LEASE_REUSE_MS = 50;
 const sharedLockLeases = new Map();
 const SHARED_LOCK_MAX = 8;
 const SHARED_LOCK_JOIN_MS = 1000;
@@ -393,10 +395,14 @@ export function withJournalLock(root, operation, options = {}) {
       error => { timing.bodyMs = Math.max(0, Math.round(performance.now() - requestedAt)); report('failed'); throw error; });
   }
   let queue = queues.get(root);
-  if (!queue) { queue = { tail: Promise.resolve(), pending: 0 }; queues.set(root, queue); }
+  if (!queue) {
+    queue = { tail: Promise.resolve(), pending: 0, lastTicket: 0, writer: null };
+    queues.set(root, queue);
+  }
   timing.queueDepth = queue.pending;
   if (queue.pending >= 128) { report('rejected'); return Promise.reject(journalError('STORE_BUSY', 'Journal queue is full')); }
   queue.pending += 1;
+  const ticket = ++queue.lastTicket;
   let counted = true;
   const retirePending = () => {
     if (!counted) return;
@@ -409,16 +415,17 @@ export function withJournalLock(root, operation, options = {}) {
   let expired = false;
   let started = false;
   let timer = null;
-  const run = queue.tail.then(async () => {
-    started = true;
-    const queueStarted = measure ? performance.now() : 0;
-    if (measure) timing.queueWaitMs = Math.max(0, Math.round(queueStarted - requestedAt));
-    if (expired) throw journalError('STORE_BUSY', 'Journal lock wait expired');
+  const acquire = async (queueStarted, throughTicket) => {
     // The root is resolved by the lock's own check below, so that a root
     // that cannot be resolved is reported as corruption rather than repaired.
     await safeDirectory(root, { resolve: false });
     const rootFd = await fs.open(root, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW);
     let fd, child, ended;
+    const close = async () => {
+      child?.stdin.destroy();
+      if (ended) await ended;
+      try { await fd?.close(); } finally { await rootFd.close(); }
+    };
     try {
       const rootInfo = await rootFd.stat({ bigint: true });
       let initialRealRoot;
@@ -489,6 +496,39 @@ export function withJournalLock(root, operation, options = {}) {
         if (!await readLockIdentity(identityPath, expected) || !await readLockHeader(fd))
           throw journalError('STORE_CORRUPT', 'Journal lock identity is missing');
       };
+      return { check, close, throughTicket, reuseUntil: performance.now() + WRITER_LEASE_REUSE_MS };
+    } catch (error) {
+      await close();
+      throw error;
+    }
+  };
+  const run = queue.tail.then(async () => {
+    started = true;
+    const queueStarted = performance.now();
+    if (measure) timing.queueWaitMs = Math.max(0, Math.round(queueStarted - requestedAt));
+    let writer = queue.writer;
+    queue.writer = null;
+    try {
+      if (expired) throw journalError('STORE_BUSY', 'Journal lock wait expired');
+      if (writer) {
+        if (queueStarted < writer.reuseUntil) await writer.check();
+        if (performance.now() >= writer.reuseUntil) {
+          const { close } = writer;
+          writer = null;
+          await close();
+          if (expired) throw journalError('STORE_BUSY', 'Journal lock wait expired');
+        } else if (measure) {
+          timing.setupMs = Math.max(0, Math.round(performance.now() - queueStarted));
+          timing.flockMs = 0;
+        }
+      }
+      if (!writer) {
+        // Only this prefix of the existing FIFO may share the acquired flock.
+        // Competing processes get a fresh kernel acquisition between batches.
+        const throughTicket = Math.min(queue.lastTicket, ticket + WRITER_LEASE_MAX_OPERATIONS - 1);
+        writer = await acquire(queueStarted, throughTicket);
+      }
+      const { check } = writer;
       const lease = { held: true, check, pending: new Set(), frames: 0 };
       held = lease;
       const context = new Map(lockContext.getStore() ?? []); context.set(root, lease);
@@ -512,18 +552,24 @@ export function withJournalLock(root, operation, options = {}) {
           try { await check(); } catch (error) { checkFailure = error; }
           if (lease.pending.size) continue;
           // No await between the final empty check and retiring this lease.
-          // Later callbacks must queue for a new lock.
+          // Later callbacks must queue behind operations already waiting.
           lease.held = false;
           if (checkFailure) throw checkFailure;
           if (failed) throw failure;
+          if (queue.pending > 1 && ticket < writer.throughTicket && performance.now() < writer.reuseUntil) {
+            queue.writer = writer;
+            writer = null;
+          }
           return value;
         }
       }
       finally {
         if (measure) timing.bodyMs = Math.max(0, Math.round(performance.now() - bodyStarted));
-        lease.held = false; child.stdin.end(); await ended;
+        lease.held = false;
       }
-    } finally { child?.stdin.destroy(); if (ended) await ended; await fd?.close(); await rootFd.close(); retirePending(); }
+    } finally {
+      try { await writer?.close(); } finally { retirePending(); }
+    }
   });
   queue.tail = run.catch(() => {}).finally(retirePending);
   let result = run;

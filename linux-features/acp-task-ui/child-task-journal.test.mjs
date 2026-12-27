@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { createChildJournal, digest, journalQueueDepth, journalWriterLockBusy, withJournalLock, withJournalSharedLock } from './child-task-journal.mjs';
 const moduleURL = new URL('./child-task-journal.mjs', import.meta.url).href;
 async function fixture(t) {
@@ -11,8 +12,8 @@ async function fixture(t) {
   t.after(() => fs.rm(rootDir, { recursive: true, force: true }));
   return { rootDir, childId: 'ct_test' };
 }
-function child(code, args = []) {
-  const proc = spawn(process.execPath, ['--input-type=module', '-e', code, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+function child(code, args = [], { stdin = 'ignore' } = {}) {
+  const proc = spawn(process.execPath, ['--input-type=module', '-e', code, ...args], { stdio: [stdin, 'pipe', 'pipe'] });
   let out = '', err = '';
   proc.stdout.on('data', (value) => { out += value; });
   proc.stderr.on('data', (value) => { err += value; });
@@ -105,28 +106,51 @@ test('the writer-lock fence reports a held exclusive lock', async t => {
 
 test('a shared fence in another process blocks a writer until it is released', async t => {
   const { rootDir } = await fixture(t);
-  await withJournalLock(rootDir, async () => {});
-  const reader = child(`import {withJournalSharedLock} from ${JSON.stringify(moduleURL)};
-    await withJournalSharedLock(process.argv[2], async () => {
-      process.stdout.write('fence-held\\n');
-      await new Promise(resolve => process.stdin.once('data', resolve));
-      process.stdout.write('fence-released\\n');
-    });`, [rootDir]);
-  const writer = child(`import {withJournalLock} from ${JSON.stringify(moduleURL)};
-    await withJournalLock(process.argv[2], async () => process.stdout.write('writer-entered\\n'));`, [rootDir]);
-  let fenceHeld = false;
-  let writerEntered = false;
-  reader.proc.stdout.once('data', data => { if (data.toString().includes('fence-held')) fenceHeld = true; });
-  writer.proc.stdout.once('data', data => { if (data.toString().includes('writer-entered')) writerEntered = true; });
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(fenceHeld, true, 'the child process acquired its shared fence');
-  assert.equal(writerEntered, false, 'an exclusive writer cannot publish while the shared fence is held');
-  reader.proc.stdin.end('release\n');
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(writerEntered, true, 'the writer proceeds after the shared fence closes');
-  const [readerResult, writerResult] = await Promise.all([reader.done, writer.done]);
-  assert.equal(readerResult.exit, 0, readerResult.err);
-  assert.equal(writerResult.exit, 0, writerResult.err);
+  await withJournalLock(rootDir, () => {});
+  const reader = child(`
+    import { withJournalSharedLock } from ${JSON.stringify(moduleURL)};
+    const [, root] = process.argv;
+    await withJournalSharedLock(root, async () => {
+      const released = new Promise(resolve => process.stdin.once('end', resolve));
+      process.stdin.resume();
+      process.stdout.write('FENCE_HELD\\n');
+      await released;
+    });
+  `, [rootDir], { stdin: 'pipe' });
+  const input = reader.proc.stdin;
+  const output = createInterface({ input: reader.proc.stdout });
+  const terminateReader = () => reader.proc.kill();
+  t.signal.addEventListener('abort', terminateReader, { once: true });
+
+  try {
+    const readiness = await Promise.race([
+      output[Symbol.asyncIterator]().next(),
+      reader.done.then(() => ({ done: true })),
+    ]);
+    assert.equal(readiness.value, 'FENCE_HELD', 'Reader must acquire its shared fence before contention is tested');
+    assert.equal(await withJournalSharedLock(rootDir, () => true), true);
+
+    const contender = spawnSync('/usr/bin/flock', ['--nonblock', '--conflict-exit-code', '75',
+      path.join(rootDir, 'writer.lock'), '/bin/true'], { timeout: 2000 });
+    assert.equal(contender.status, 75, 'The kernel must exclude another process from the writer lock');
+
+    let expiredWriterEntered = false;
+    await assert.rejects(withJournalLock(rootDir, () => { expiredWriterEntered = true; }, { waitMs: 50 }),
+      { code: 'STORE_BUSY' });
+    assert.equal(expiredWriterEntered, false);
+
+    const writer = withJournalLock(rootDir, () => true);
+    input.end();
+    const [readerResult, writerEntered] = await Promise.all([reader.done, writer]);
+    assert.equal(readerResult.exit, 0);
+    assert.equal(writerEntered, true);
+    assert.equal(expiredWriterEntered, false, 'The expired writer must stay out after the fence is released');
+  } finally {
+    output.close();
+    if (!input.destroyed && !input.writableEnded) input.end();
+    await reader.done;
+    t.signal.removeEventListener('abort', terminateReader);
+  }
 });
 
 test('a replaced writer lock is treated as busy', async t => {

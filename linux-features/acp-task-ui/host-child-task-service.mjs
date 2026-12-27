@@ -6401,10 +6401,10 @@ export function createAcpChildTaskHost(options = {}) {
     return null;
   }
 
-  async function hasInProgressGitOperation(gitDirectory) {
+  async function hasInProgressGitOperation(gitDirectory, extraMarkers = []) {
     if (!isNonEmptyString(gitDirectory)) return true;
     const markers = ["MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply",
-      "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"];
+      "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", ...extraMarkers];
     for (const marker of markers) {
       try {
         await lstat(path.join(gitDirectory, marker));
@@ -17103,6 +17103,11 @@ export function createAcpChildTaskHost(options = {}) {
     if (priorRepair?.state === 'held') {
       const evidence = priorRepair.evidence;
       const scope = request.writeScope ?? liveChildren.get(child.childId)?.authorizedWriteScope ?? evidence?.writeScope;
+      // A completed repair can cover an earlier tip. Prove that exact
+      // checkpoint first, then run normal admission for the newer source.
+      const advanced = allowRefresh && !freshness.current && priorRepair.settled === true &&
+        evidence?.backup != null && !isScopedIsolatedRecord(worktree) && !evidence.scopedRefresh &&
+        priorRepair.sourceHead === evidence.target && evidence.target !== freshness.sourceHead;
       const reopenOnly = priorRepair.settled === true && evidence?.backup != null && !isScopedIsolatedRecord(worktree) &&
         !request.transfer && !request.inputs?.length &&
         (isExplicitPromptFreeResume(request) || isNativeSandboxedPromptFreeResume(request));
@@ -17110,24 +17115,37 @@ export function createAcpChildTaskHost(options = {}) {
           sha256(JSON.stringify(scope)) === evidence.scopeDigest &&
           (priorRepair.settled || custody.lock.ownerEpoch > priorRepair.epoch ||
             (resumeAttemptId !== null && custody.lock.sameChildResume?.attemptId === resumeAttemptId)) &&
-          (freshness.current || evidence.scopedRefresh?.sourceHead === freshness.sourceHead || reopenOnly) &&
+          (freshness.current || advanced || evidence.scopedRefresh?.sourceHead === freshness.sourceHead || reopenOnly) &&
           (request.actor === "user" ? ownerWorkspaceSourceCurrent(request, child) : await nativeWriteAllowed(request)) &&
           codexDispatchAllowed(request)) {
         try {
           const scopedRefresh = evidence.scopedRefresh ?? custody.lock.scopedRefresh ?? null;
-          const after = scopedRefresh === null ? freshness : await inspectIsolatedWorktreeFreshness({
+          // An inventory base must be an ancestor of both tips. Freshness
+          // alone cannot distinguish an older source from an unfinished merge.
+          const after = advanced || scopedRefresh !== null ? await inspectIsolatedWorktreeFreshness({
             ...recordedCheckoutVerification(child), scopedRefresh,
-          });
-          const head = scopedRefresh?.head ?? after.sourceHead;
-          const readback = after.current ? await inspectWorkspaceRepairEffects(child, evidence, scope, after, head) : null;
+            ...(advanced ? { inventoryBaseHead: evidence.target } : {}),
+          }) : freshness;
+          if (advanced) {
+            if (after.sourceHead !== freshness.sourceHead || after.checkoutHead !== freshness.checkoutHead ||
+                await hasInProgressGitOperation(path.join(worktree.path, ".git"), ["sequencer"]) ||
+                (await isolatedGit(worktree.path, ["ls-files", "--unmerged", "-z"])).stdout)
+              return refuse("The previous workspace repair needs verified reconciliation.", "workspace_repair_held");
+          }
+          const head = advanced ? evidence.target : scopedRefresh?.head ?? after.sourceHead;
+          const readback = (after.current || advanced) ? await inspectWorkspaceRepairEffects(child, evidence, scope, after, head) : null;
           if (readback?.verified) {
+            if (advanced && (!readAcpControlState(child.parentTaskId).enabled || !codexDispatchAllowed(request) ||
+                !(request.actor === "user" ? ownerWorkspaceSourceCurrent(request, child) : await nativeWriteAllowed(request))))
+              return refuse("Workspace authority changed during repair verification.", "workspace_repair_held");
             await transferLedger.recordCheckoutRefresh({ ...custody.key, expectedEpoch: custody.expectedEpoch,
               expectedBaseHead: custody.expectedBaseHead, expectedWriterBindingDigest: custody.expectedWriterBindingDigest,
               expectedScopeDigest: evidence.scopeDigest, resumeAttemptId, head, scopedRefresh, repairId: priorRepair.id,
-              verifiedSourceHead: after.sourceHead });
+              verifiedSourceHead: advanced ? evidence.target : after.sourceHead });
             request.workspaceRepairBackup = evidence.backup;
             request.workspaceRepairSourceHead = after.sourceHead;
-            return await prepareRetainedWorkspace(request, child, { allowRefresh: false, resumeAttemptId });
+            return await prepareRetainedWorkspace(request, child, { allowRefresh: advanced, resumeAttemptId,
+              reproveRetainedState, returningFromChild });
           }
           if (reopenOnly) {
             const repairReadback = readback && head === evidence.target ? readback :

@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
 import { lstat, open, readdir, readFile, readlink, realpath, stat, statfs } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { isolatedGit } from './host-isolated-worktree.mjs';
+import { GIT_CONFIG_STDIN_ARGS, isolatedGit, knownGitConfigVerdict, readLocalGitConfig,
+  recordGitConfigVerdict } from './host-isolated-worktree.mjs';
 import { openVerifiedRoot } from './host-input-staging.mjs';
 import { classifyDirtyEntries } from './host-resource-custody.mjs';
 
@@ -637,13 +638,21 @@ function trustedGitSync() {
   throw Error('GIT_UNAVAILABLE');
 }
 
-function hostGitSync(cwd, args, { maxBuffer = 4 * 1024 * 1024 } = {}) {
+function hostGitSync(cwd, args, { maxBuffer = 4 * 1024 * 1024, input } = {}) {
   const output = execFileSync(trustedGitSync(), ['-C', cwd, ...SYNC_GIT_FLAGS, ...args],
-    { encoding: 'utf8', maxBuffer, timeout: 30_000, env: SYNC_GIT_ENV });
+    { encoding: 'utf8', maxBuffer, timeout: 30_000, env: SYNC_GIT_ENV, ...(input === undefined ? {} : { input }) });
   return typeof output === 'string' ? output : String(output);
 }
 
 function assertSafeGitConfigSync(cwd) {
+  // The bytes are reread on every check; only Git's parse of them is reused.
+  const local = readLocalGitConfig(cwd);
+  if (local) {
+    const verdict = knownGitConfigVerdict(local.bytes) ??
+      recordGitConfigVerdict(local.bytes, hostGitSync(cwd, GIT_CONFIG_STDIN_ARGS, { input: local.bytes }));
+    if (verdict.unsafe) throw Error('UNSAFE_GIT_CONFIG');
+    return;
+  }
   const names = hostGitSync(cwd, ['-c', 'extensions.worktreeConfig=false', 'config', '--local',
     '--no-includes', '--name-only', '--null', '--list']);
   if (names.split('\0').some(key => key && UNSAFE_GIT_CONFIG_KEY.test(key))) throw Error('UNSAFE_GIT_CONFIG');

@@ -2260,10 +2260,20 @@ function acpTaskInlineFactory() {
       typeof item.messageId === "string" && item.messageId !== "" &&
       typeof item.at === "string" && item.at !== "";
   }
-  function compareSessions(state, sort, left, right) {
-    var priority = sort === "active" ? Number(activeNow(right, state)) - Number(activeNow(left, state)) : 0;
-    var stamp = function (item) { return sort === "message" ? timeValue(item.messageTiming && item.messageTiming.lastMessageAt) : activityTime(item); };
-    return priority || stamp(right) - stamp(left) || left.childId.localeCompare(right.childId);
+  function sessionComparator(state, sort) {
+    // Keep the clock-dependent priority local to this sort.
+    var keys = new Map();
+    function key(item) {
+      if (!keys.has(item)) keys.set(item, {
+        priority: sort === "active" ? Number(activeNow(item, state)) : 0,
+        stamp: sort === "message" ? timeValue(item.messageTiming && item.messageTiming.lastMessageAt) : activityTime(item)
+      });
+      return keys.get(item);
+    }
+    return function (left, right) {
+      var a = key(left), b = key(right);
+      return b.priority - a.priority || b.stamp - a.stamp || left.childId.localeCompare(right.childId);
+    };
   }
   function sessionSortControl(label) {
     var select = node("select");
@@ -3014,10 +3024,10 @@ function acpTaskInlineFactory() {
   // headers so browsing/paging retained turns never eager-loads transcripts.
   function collectRetainedTurnIndex(state, currentId, lastTurnId, recentTurnId, excludeItem) {
     var historyOrder = [];
-    var historySet = new Set();
+    var historyIndex = new Map();
     var pushHistoryId = function (id) {
-      if (typeof id === "string" && id && !historySet.has(id)) {
-        historySet.add(id);
+      if (typeof id === "string" && id && !historyIndex.has(id)) {
+        historyIndex.set(id, historyOrder.length);
         historyOrder.push(id);
       }
     };
@@ -3038,7 +3048,7 @@ function acpTaskInlineFactory() {
       ids.forEach(function (id) {
         var entry = byTurn.get(id);
         if (!entry) {
-          var histIdx = historyOrder.indexOf(id);
+          var histIdx = historyIndex.has(id) ? historyIndex.get(id) : -1;
           entry = {
             turnId: id,
             sessionCount: 0,
@@ -8884,12 +8894,16 @@ function acpTaskInlineFactory() {
   }
   function replacementSuccessorFor(state, item) {
     if (!item || !Array.isArray(state.children)) return null;
-    for (var i = 0; i < state.children.length; i++) {
-      var sibling = state.children[i];
-      if (sibling && sibling.childId !== item.childId && sibling.reopenedFromChildId === item.childId)
-        return sibling;
+    if (state.successorSource !== state.children) {
+      var successors = new Map();
+      state.children.forEach(function (sibling) {
+        var from = sibling && sibling.reopenedFromChildId;
+        if (from && sibling.childId !== from && !successors.has(from)) successors.set(from, sibling);
+      });
+      state.successorSource = state.children;
+      state.successors = successors;
     }
-    return null;
+    return state.successors.get(item.childId) || null;
   }
   function replacementPredecessorId(item, card) {
     if (item && typeof item.reopenedFromChildId === "string" && item.reopenedFromChildId)
@@ -9503,7 +9517,7 @@ function acpTaskInlineFactory() {
     var roles = selectedRoles(filters), agents = selectedAgents(filters);
     candidates = scopedCandidates.filter(function (item) {
       return roles.includes(roleId(item)) && agents.some(function (kind) { return agentKindMatches(kind, item.agentKind); });
-    }).sort(function (left, right) { return compareSessions(state, state.resumeSort.value, left, right); });
+    }).sort(sessionComparator(state, state.resumeSort.value));
     var selectedEntry = scope === "turn" && turnId ? retainedInfo.byTurn.get(turnId) : null;
     var summaryLabel = scope === "recent" ? "Earlier ACP turn"
       : scope === "current" ? "Current turn"
@@ -9521,7 +9535,7 @@ function acpTaskInlineFactory() {
       scopeHasCandidates: scopeHasCandidates,
       roles: roles,
       agents: agents,
-      olderTurns: retainedInfo.olderTurns,
+      olderTurns: retainedInfo ? retainedInfo.olderTurns : [],
       noTurnCount: scope === "all" ? candidates.filter(itemHasNoRetainedTurn).length : 0
     };
   }
@@ -9570,7 +9584,7 @@ function acpTaskInlineFactory() {
   }
   function renderResumeSessions(state, lastTurnId, recentTurnId, recentTurnDistance, currentTurnId, retainedInfo) {
     if (!state.resumeDetails) return;
-    if (!retainedInfo) {
+    if (!retainedInfo && state.resumeScope === "turn") {
       retainedInfo = collectRetainedTurnIndex(state, currentTurnId, lastTurnId, recentTurnId,
         function (item) { return isConfirmedLiveResumeNoise(state, item); });
     }
@@ -10150,13 +10164,23 @@ function acpTaskInlineFactory() {
     var viewSignature = cardViewSignature(state);
     var turnId = state.turnId;
     var lastTurnId = state.previousTurnId;
-    var recentTurnId = (state.pastTurnIds || []).find(function (id) {
-      return state.children.some(function (item) { return touchedInTurn(item, id); });
-    }) || null;
+    // Index touched turns once instead of scanning every session for each
+    // empty turn in a long history. Eligibility can change between polls.
+    var touched = new Set(), resumeTouched = new Set();
+    if (state.pastTurnIds && state.pastTurnIds.length) state.children.forEach(function (item) {
+      var includeResume = !isConfirmedLiveResumeNoise(state, item);
+      function add(id) {
+        if (!id) return;
+        touched.add(id);
+        if (includeResume) resumeTouched.add(id);
+      }
+      add(item.originTurnId);
+      if (Array.isArray(item.turnIds)) item.turnIds.forEach(add);
+      add(item.lastActivity && item.lastActivity.sourceTurnId);
+    });
+    var recentTurnId = (state.pastTurnIds || []).find(function (id) { return touched.has(id); }) || null;
     var recentTurnDistance = recentTurnId ? state.pastTurnIds.indexOf(recentTurnId) + 1 : 0;
-    var resumeRecentTurnId = (state.pastTurnIds || []).find(function (id) {
-      return state.children.some(function (item) { return touchedInTurn(item, id) && !isConfirmedLiveResumeNoise(state, item); });
-    }) || null;
+    var resumeRecentTurnId = (state.pastTurnIds || []).find(function (id) { return resumeTouched.has(id); }) || null;
     var resumeRecentTurnDistance = resumeRecentTurnId ? state.pastTurnIds.indexOf(resumeRecentTurnId) + 1 : 0;
     // The chat-turn scopes combine as OR: any checked current, previous or
     // earlier turn contributes its host-recorded sessions to the list.
@@ -10165,9 +10189,11 @@ function acpTaskInlineFactory() {
     if (state.lastTurnFilter.checked && lastTurnId) turnScopeIds.push(lastTurnId);
     if (state.recentTurnFilter.checked && recentTurnId) turnScopeIds.push(recentTurnId);
     turnScopeIds = turnScopeIds.filter(function (id, index) { return turnScopeIds.indexOf(id) === index; });
-    var retainedInfo = collectRetainedTurnIndex(state, turnId, lastTurnId, recentTurnId);
-    var resumeRetainedInfo = collectRetainedTurnIndex(state, turnId, lastTurnId, resumeRecentTurnId,
-      function (item) { return isConfirmedLiveResumeNoise(state, item); });
+    // Only an explicit retained-turn selection needs the full sorted history.
+    // Derive it from this poll so an expired live row can re-enter Resume.
+    var resumeRetainedInfo = state.resumeScope === "turn"
+      ? collectRetainedTurnIndex(state, turnId, lastTurnId, resumeRecentTurnId,
+        function (item) { return isConfirmedLiveResumeNoise(state, item); }) : null;
     ensureAgentInputs(state, state.resumeFilters);
     var resolvedResume = resolveResumeScopeState(state, resumeRetainedInfo, lastTurnId, resumeRecentTurnId, resumeRecentTurnDistance, turnId);
     var resolvedResumeSig = JSON.stringify(resolvedResume.candidates.map(function (item) { return item.childId; }).sort());
@@ -10250,6 +10276,7 @@ function acpTaskInlineFactory() {
       return card.element.open && card.element.isConnected && state.cardsNode.contains(card.element);
     });
     var previousOrder = new Map((state.sessionOrder || []).map(function (id, index) { return [id, index]; }));
+    var compare = sessionComparator(state, state.sort.value);
     state.children.sort(function (left, right) {
       if (keepOrder) {
         var leftIndex = previousOrder.get(left.childId), rightIndex = previousOrder.get(right.childId);
@@ -10257,8 +10284,10 @@ function acpTaskInlineFactory() {
         if (leftIndex !== undefined) return -1;
         if (rightIndex !== undefined) return 1;
       }
-      return compareSessions(state, state.sort.value, left, right);
+      return compare(left, right);
     });
+    // First successor wins in display order, which may change in place.
+    state.successorSource = null;
     state.sessionOrder = state.children.map(function (item) { return item.childId; });
     state.reorderRequested = false;
     state.currentTurnHint.replaceChildren();
@@ -10435,7 +10464,8 @@ function acpTaskInlineFactory() {
         : "Showing " + valid.length + " of " + state.children.length + " sessions";
     var statusFilterText = selectedStatuses.length ? selectedStatuses.join(" or ") :
       state.showClosed ? "All statuses" : "Open and recovering sessions";
-    var turnFilterEntry = state.filterRetainedTurnId ? retainedInfo.byTurn.get(state.filterRetainedTurnId) : null;
+    var turnFilterEntry = state.filterRetainedTurnId
+      ? collectRetainedTurnIndex(state, turnId, lastTurnId, recentTurnId).byTurn.get(state.filterRetainedTurnId) : null;
     var turnScopeLabels = [];
     if (state.currentTurnFilter.checked && turnId) turnScopeLabels.push("Current chat turn");
     if (state.lastTurnFilter.checked && lastTurnId) turnScopeLabels.push("Previous chat turn");
@@ -11201,15 +11231,6 @@ function acpTaskInlineFactory() {
       }
       return cards;
     };
-    var eligibleModels = new Map();
-    var selectedCostSessions = scoped.filter(function (child) {
-      var model = costModelIdentity(child);
-      eligibleModels.set(model.key, model);
-      return !state.costStore.excludedModels.has(model.key);
-    });
-    var selectedModelCount = Array.from(eligibleModels.keys()).filter(function (key) {
-      return !state.costStore.excludedModels.has(key);
-    }).length;
     // The breakdown is only built while it is open.
     //
     // A collapsed breakdown is a few thousand nodes that nobody can see, and
@@ -11218,6 +11239,15 @@ function acpTaskInlineFactory() {
     // and the open state of every card is remembered across polls, so the
     // reader finds the breakdown exactly as they left it.
     if (state.costDetails.open) {
+      var eligibleModels = new Map();
+      var selectedCostSessions = scoped.filter(function (child) {
+        var model = costModelIdentity(child);
+        eligibleModels.set(model.key, model);
+        return !state.costStore.excludedModels.has(model.key);
+      });
+      var selectedModelCount = Array.from(eligibleModels.keys()).filter(function (key) {
+        return !state.costStore.excludedModels.has(key);
+      }).length;
       // The Models panel is rebuilt only when what it shows has changed.
       var costModelAggregates = state.costModels.open ? costAggregate(scoped, costModelIdentity) : null;
       var costModelsSignature = [
@@ -12957,25 +12987,22 @@ function acpTaskInlineFactory() {
       // wraps the words and not the marker.
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-resume-details]>summary{display:block}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-resume-details][data-acp-resume-details]>summary::before{margin-inline-end:8px}" +
-      // Every role box and the failed-turns card are cells of one grid, so they
-      // share a column width and each row shares its tallest height. The grid
-      // follows the width of its own surface through a size container, not the
-      // window: the Workbench and the conversation each pick their columns.
-      // One column under 19rem, two from 19rem, three from 29rem and four
-      // from 38rem of usable width.
+      // Cards align at the top of each row and keep their content height.
+      // Container queries let the Workbench and conversation each pick columns.
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-by-role]>[data-acp-sessions-by-role-body]{container:acp-sessions/inline-size;min-width:0;padding:var(--acp-gutter)}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat(var(--acp-sessions-columns),minmax(0,22rem));align-items:stretch;gap:var(--acp-item-gap);min-width:0}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat(var(--acp-sessions-columns),minmax(0,22rem));align-items:start;gap:var(--acp-item-gap);min-width:0}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini],[data-acp-activity-mini-groups],[data-acp-activity-mini-failed]){display:contents}" +
-      // Cards wrap before rows do: a column is added only when every card can
-      // keep about 18rem, and no track grows past 22rem.
+      // Add a column only when each card has about 18rem of usable width.
       "@container acp-sessions (min-width:37rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:2}}" +
       "@container acp-sessions (min-width:56rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:3}}" +
       "@container acp-sessions (min-width:75rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid]{--acp-sessions-columns:4}}" +
+      // A three-role Workbench uses the full row at two and three columns.
+      // Count only role cards; the failed-turn card occupies its own row.
+      "@container acp-sessions (min-width:37rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid=workbench]:has([data-acp-activity-mini-group]:nth-child(3):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}}" +
+      "@container acp-sessions (min-width:56rem){[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid=workbench]:has([data-acp-activity-mini-group]:nth-child(3):last-child){grid-template-columns:repeat(3,minmax(0,1fr))}}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] [data-acp-activity-mini-empty]{grid-column:1/-1}" +
-      // Each card is a native disclosure, open by default. An open card fills
-      // its row; a collapsed one shrinks to its header.
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini-group],[data-acp-failed-card]){display:block;box-sizing:border-box;width:auto;min-width:0;max-width:none;align-self:stretch;padding:8px var(--acp-card-pad-x);border-radius:var(--acp-card-radius)}" +
-      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini-group],[data-acp-failed-card]):not([open]){align-self:start;padding-block:4px}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini-group],[data-acp-failed-card]){display:block;box-sizing:border-box;width:auto;min-width:0;max-width:none;padding:8px var(--acp-card-pad-x);border-radius:var(--acp-card-radius)}" +
+      "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] :is([data-acp-activity-mini-group],[data-acp-failed-card]):not([open]){padding-block:4px}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] summary[data-acp-activity-mini-head]{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;min-width:0;list-style:none;cursor:pointer}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] summary[data-acp-activity-mini-head]::-webkit-details-marker{display:none}" +
       "[data-acp-task-id] [data-acp-activity-details] [data-acp-sessions-grid] summary[data-acp-activity-mini-head]::before{content:'▸';flex:none;font-size:.7rem;color:CanvasText}" +
@@ -13055,13 +13082,10 @@ function acpTaskInlineFactory() {
     state.sessionsByRole.hidden = true;
     var sessionsByRoleSummary = node("summary", "Sessions by role");
     sessionsByRoleSummary.setAttribute("data-acp-sessions-by-role-summary", "");
-    // One grid holds every role box and the failed-turns card, so they share a
-    // column width and a row height. The two hosts only group what each render
-    // pass fills; they take no box of their own. The body is the size
-    // container the column count follows, so the Workbench and the
-    // conversation each choose their own columns from their own width.
+    // The two hosts group the cards without adding boxes to the grid.
+    // The accordion body supplies the usable width for the column queries.
     state.sessionsGrid = node("div");
-    state.sessionsGrid.setAttribute("data-acp-sessions-grid", "");
+    state.sessionsGrid.setAttribute("data-acp-sessions-grid", inWorkbench ? "workbench" : "");
     state.sessionsGrid.append(state.miniExpansion, state.miniFailed);
     var sessionsByRoleBody = node("div");
     sessionsByRoleBody.setAttribute("data-acp-sessions-by-role-body", "");

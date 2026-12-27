@@ -194,7 +194,7 @@ function fakePickerDocument() {
   const document = {
     activeElement: null,
     createElement: (tag) => new Element(tag),
-    createTextNode: (value) => ({ textContent: value }),
+    createTextNode: (value) => ({ textContent: value, remove: Element.prototype.remove }),
     dispatchEvent() {},
     addEventListener() {},
     removeEventListener() {},
@@ -6625,6 +6625,12 @@ test("ACP activity separates current-turn team, live work, roles, timestamps and
   }
 });
 
+function showUnavailableSessions(root) {
+  const toggle = findNode(root, node => node.tagName === "button" && node.textContent.startsWith("Show closed / unavailable"));
+  assert.ok(toggle);
+  toggle.fire("click");
+}
+
 test("ACP activity loads saved history while off and refreshes across opt-in", async () => {
   const saved = [globalThis.document, globalThis.__codexLinuxAcpTaskUiBridge,
     globalThis.__codexLinuxAcpChildIdentity, globalThis.__codexLinuxAcpTurnLifecycle];
@@ -6664,6 +6670,8 @@ test("ACP activity loads saved history while off and refreshes across opt-in", a
     assert.equal(lists, 1);
     release({ children, storedOnly: true }); await flush(); await flush();
     assert.match(root.textContent, /142 sessions/);
+    assert.equal(findNode(root, node => node.getAttribute?.("data-acp-session-card") != null), null);
+    showUnavailableSessions(root);
     assert.equal(summary.getAttribute("aria-label"), "ACP activity, ACP off, 142 closed");
     assert.equal(findNode(summary, n => n.getAttribute?.("data-acp-summary-row") === "counts")?.textContent || "", "ACP off142 closed");
     assert.match(root.textContent, /Saved · ACP off/);
@@ -6736,6 +6744,7 @@ test("an open saved session refreshes its binding when ACP is enabled even when 
   const flush = () => new Promise(setImmediate);
   try {
     entry.ref(root); await flush(); await flush();
+    showUnavailableSessions(root);
     const card = findNode(root, node => node.getAttribute?.('data-acp-session-card') === 'prior');
     card.open = true; card.fire('toggle'); await flush(); await flush();
     assert.match(card.textContent, /Saved conversation · live status unavailable/);
@@ -6829,6 +6838,7 @@ test("an open session refreshes resume availability when its agent becomes ready
   const flush = () => new Promise(setImmediate);
   try {
     entry.ref(root); await flush(); await flush();
+    showUnavailableSessions(root);
     const card = findNode(root, node => node.getAttribute?.('data-acp-session-card') === 'prior');
     card.open = true; card.fire('toggle'); await flush();
     enabled = true; events['codex-acp-inventory-change'](); await flush(); await flush();
@@ -7156,6 +7166,35 @@ test("ACP activity shows sessions used in the actual previous turn after restart
   } finally {
     root.isConnected = false; entry.ref(null); await flush();
     keys.forEach((key, index) => { globalThis[key] = saved[index]; });
+  }
+});
+
+test("Sessions by role opts into the wider grid only in Workbench", async () => {
+  const { document, Element } = fakePickerDocument();
+  const createElement = document.createElement;
+  document.createElement = tag => Object.assign(createElement(tag), { style: {} });
+  document.addEventListener = () => {};
+  document.removeEventListener = () => {};
+  const savedDocument = globalThis.document;
+  globalThis.document = document;
+  const factory = acpTaskInlineFactory();
+  const inlineRoot = Object.assign(new Element("div"), { style: {} });
+  const workbenchRoot = Object.assign(new Element("div"), { style: {} });
+  const gridMode = root => findNode(root, node => node.getAttribute?.("data-acp-sessions-grid") != null)
+    ?.getAttribute("data-acp-sessions-grid");
+  const inline = factory.Entry({ conversationId: "layout-fixture", entries: [], jsx: (_tag, props) => props });
+  let releaseWorkbench;
+  try {
+    inline.ref(inlineRoot);
+    releaseWorkbench = factory.mount(workbenchRoot, "layout-fixture", [], undefined, "workbench");
+    assert.equal(gridMode(inlineRoot), "");
+    assert.equal(gridMode(workbenchRoot), "workbench");
+  } finally {
+    releaseWorkbench?.();
+    inlineRoot.isConnected = false;
+    inline.ref(null);
+    await new Promise(setImmediate);
+    globalThis.document = savedDocument;
   }
 });
 
@@ -7774,7 +7813,7 @@ test("ACP activity failure filter composes with turn scope and preserves task-lo
   const createElement = document.createElement;
   document.createElement = tag => Object.assign(createElement(tag), { style: {} });
   Element.prototype.insertBefore = function (child, before) {
-    child.remove(); this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child); child.parentNode = this;
+    child.remove?.(); this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child); child.parentNode = this;
   };
   Element.prototype.remove = function () {
     if (this.parentNode) { this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
@@ -7856,17 +7895,16 @@ test("ACP activity failure filter composes with turn scope and preserves task-lo
     setFilterState(turn(), false);
     assert.deepEqual(cards(), ["cancelled", "panel-cancelled"], "cancellation can be selected without failures");
     cancelled().fire("click");
-    assert.deepEqual(cards(), children.map(child => child.childId).sort(),
-      "the chat-turn choice left closed sessions shown");
+    setFilterState(closed(), true);
+    assert.deepEqual(cards(), children.map(child => child.childId).sort());
     closed().fire("click");
     assert.deepEqual(cards(), ["healthy", "starting"], "the open view excludes retained failed turns");
     assert.equal(closed().disabled, false);
     failures().fire("click");
     events["codex-acp-reveal-child"]({ detail: { taskId: "failure-task", childId: "healthy" } });
     await flush();
-    assert.equal(failures().getAttribute("aria-pressed"), "false", "session shortcuts reveal healthy sessions too");
+    assert.equal(failures().getAttribute("aria-pressed"), "true", "revealing a session preserves the failure filter");
     assert.ok(cards().includes("healthy"));
-    failures().fire("click");
     const panel = findNode(root, n => n.getAttribute?.("aria-label") === "Show only sessions created in the ACP panel");
     setFilterState(panel, true);
     assert.deepEqual(cards(), [], "failed-only does not include panel cancellation");
@@ -7881,10 +7919,10 @@ test("ACP activity failure filter composes with turn scope and preserves task-lo
     setFilterState(turn(), true);
     assert.deepEqual(cards(), [], "a narrower scope resets pagination rather than leaking old results");
     await render("failure-task", "current");
-    const all = findNode(root, n => n.tagName === "button" && n.textContent === "All 70 sessions");
-    assert.ok(all);
-    all.fire("click");
-    assert.equal(failures().getAttribute("aria-pressed"), "true", "all-session shortcuts retain the failure scope");
+    assert.equal(filterState(turn()), true);
+    setFilterState(turn(), false);
+    assert.equal(failures().getAttribute("aria-pressed"), "true", "expanding turn scope retains the failure filter");
+    setFilterState(turn(), true);
     assert.equal(filterState(turn()), true);
     assert.match(root.textContent, /70 sessions/);
   } finally {
@@ -8043,10 +8081,14 @@ test("council links refresh missing sessions and reveal closed conversations acr
     assert.equal(filterState(filter()), false);
     setFilterState(filter(), true);
     reveal("child-065"); await flush();
-    assert.equal(filterState(filter()), false);
+    assert.equal(filterState(filter()), true);
+    assert.match(root.textContent, /1 revealed outside current filters/);
     assert.equal(reads.at(-1), "child-065");
     const card = findNode(root, n => n.tagName === "details" && n.querySelector("summary")?.textContent.includes("Conversation 65"));
     assert.equal(card.open, true);
+    setFilterState(filter(), false);
+    showUnavailableSessions(root);
+    reveal("child-065"); await flush();
     assert.match(root.textContent, /61–66/);
     // The panel can see a child before the slower activity poll does.
     children.push({ ...children[0], childId: "child-099", label: "Newly discovered" });
@@ -27562,9 +27604,12 @@ function currentTurnToggleOf(root) {
 }
 
 // A saved-only child has no verified connection, so the default view counts it
-// without listing it. The current-turn filter lists that turn in every status.
+// without listing it. Select the turn and include closed or unavailable sessions.
 async function showAllCurrentTurnSessions(h) {
   setFilterState(currentTurnToggleOf(h.root), true); await h.flush();
+  const closed = findNode(h.root, n => n.tagName === "button" && /^Show closed \/ unavailable/.test(n.textContent));
+  setFilterState(closed, true);
+  await h.flush();
 }
 
 test("a failed refresh adds the third architect absent from the 128-session list as stale saved status", async () => {
@@ -27703,7 +27748,7 @@ test("a failed refresh completes a pending reveal when the saved fallback lists 
     assert.ok(card, "the saved child is listed");
     assert.equal(card.open, true, "the saved child opens");
     assert.notEqual(findNode(card, n => n.tagName === "summary").focusOptions, undefined, "the saved child receives focus");
-    assert.match(h.root.textContent, /of 129/);
+    assert.match(h.root.textContent, /1 revealed outside current filters/);
   } finally { await h.restore(); }
 });
 

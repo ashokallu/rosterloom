@@ -5,7 +5,7 @@
 
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, open, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -50,6 +50,91 @@ function absolute(value, label) {
   return path.resolve(value);
 }
 
+const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
+const MAX_CONFIG_VERDICTS = 128;
+const UNSAFE_CONFIG_KEY = /^(include\.|includeif\.|filter\.|diff\..*\.(command|textconv)$|diff\.external$|core\.(sshcommand|gitproxy|worktree)$)/i;
+const configVerdicts = new Map();
+const configDigest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+export const GIT_CONFIG_STDIN_ARGS = Object.freeze(["config", "--file", "-", "--no-includes", "--name-only", "--null", "--list"]);
+
+// Git's key list is a pure function of the configuration bytes, so only that
+// parse is remembered. Callers reread the bytes for every command; a path,
+// timestamp or earlier check never stands in for the current content.
+export function knownGitConfigVerdict(bytes) { return configVerdicts.get(configDigest(bytes)) ?? null; }
+export function recordGitConfigVerdict(bytes, names) {
+  const keys = names.split("\0");
+  const verdict = Object.freeze({ unsafe: keys.some((key) => UNSAFE_CONFIG_KEY.test(key)),
+    shared: keys.some((key) => key.toLowerCase() === "core.sharedrepository") });
+  if (configVerdicts.size >= MAX_CONFIG_VERDICTS) configVerdicts.delete(configVerdicts.keys().next().value);
+  configVerdicts.set(configDigest(bytes), verdict);
+  return verdict;
+}
+
+// Returns null for anything but a bounded regular file. O_NONBLOCK keeps a
+// FIFO swapped into place from stalling the host.
+function readGitMetadata(file, limit) {
+  let fd;
+  try { fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK); }
+  catch { return null; }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > limit) return null;
+    // One spare byte detects growth without an unbounded read.
+    const buffer = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const count = readSync(fd, buffer, offset, buffer.length - offset, offset);
+      if (count === 0) break;
+      offset += count;
+    }
+    return offset === info.size ? buffer.subarray(0, offset) : null;
+  } catch { return null; }
+  finally { closeSync(fd); }
+}
+
+// Resolves a `gitdir:` or `commondir` pointer from its canonical directory.
+// Git lets the kernel walk it, so `link/..` leaves the symlink's target rather
+// than cancelling out as text. Only leading `..` parts are the same either way;
+// return null for any other `..` and for bytes that are not exact UTF-8.
+function resolveMetadataPointer(base, file, prefix) {
+  const bytes = readGitMetadata(file, 16 * 1024), text = bytes?.toString("utf8");
+  if (!bytes || !Buffer.from(text, "utf8").equals(bytes) || !text.startsWith(prefix)) return null;
+  const value = text.slice(prefix.length).replace(/\n$/, "");
+  if (!value || /[\0\r\n]/.test(value)) return null;
+  const parts = value.split("/").filter((part) => part && part !== ".");
+  const named = path.isAbsolute(value) ? 0 : parts.findIndex((part) => part !== "..");
+  if (named !== -1 && parts.indexOf("..", named) !== -1) return null;
+  return realpathSync(path.resolve(base, value));
+}
+
+// Locates the configuration Git will use for a canonical checkout root without
+// starting Git. This accepts less than Git's own repository discovery does:
+// where Git might skip `.git` and pick another repository, return null so the
+// caller asks Git itself.
+export function readLocalGitConfig(root) {
+  try {
+    if (realpathSync(root) !== root) return null;
+    const dotGit = path.join(root, ".git"), entry = lstatSync(dotGit);
+    let gitDirectory = dotGit;
+    if (entry.isFile()) {
+      gitDirectory = resolveMetadataPointer(root, dotGit, "gitdir: ");
+      if (!gitDirectory) return null;
+    } else if (!entry.isDirectory()) return null;
+    const head = readGitMetadata(path.join(gitDirectory, "HEAD"), 4096)?.toString("utf8") ?? "";
+    if (!/^(?:ref: refs\/[^\0-\x20\x7f]+|[0-9a-f]{40}|[0-9a-f]{64})\n?$/.test(head)) return null;
+    let commonDirectory = gitDirectory, linked = true;
+    try { lstatSync(path.join(gitDirectory, "commondir")); }
+    catch (error) { if (error?.code !== "ENOENT") return null; linked = false; }
+    if (linked) {
+      commonDirectory = resolveMetadataPointer(gitDirectory, path.join(gitDirectory, "commondir"), "");
+      if (!commonDirectory) return null;
+    }
+    for (const name of ["objects", "refs"]) accessSync(path.join(commonDirectory, name), fsConstants.X_OK);
+    const bytes = readGitMetadata(path.join(commonDirectory, "config"), MAX_GIT_CONFIG_BYTES);
+    return bytes && { bytes, worktreeConfig: path.join(gitDirectory, "config.worktree") };
+  } catch { return null; }
+}
+
 // Git runs on the host, not inside the agent sandbox. Never inherit injected
 // Git configuration, helpers, tracing paths or an agent-selected executable.
 // Callers supply commands, not an agent-provided argv. Commits are host-owned.
@@ -92,27 +177,43 @@ export async function isolatedGit(cwd, args, { encoding = "utf8", maxBuffer = 10
     // --local checks the common config without following includes. Inspect
     // config.worktree separately; enabling that layer is harmless by itself.
     const inspectFlags = [...flags, "-c", "extensions.worktreeConfig=false"];
-    const unsafe = (names) => names.split("\0").some((key) =>
-      /^(include\.|includeif\.|filter\.|diff\..*\.(command|textconv)$|diff\.external$|core\.(sshcommand|gitproxy|worktree)$)/i.test(key));
-    const { stdout } = await execFile(executable, ["-C", cwd, ...flags,
-      "-c", "extensions.worktreeConfig=false", "config", "--local", "--no-includes", "--name-only", "--null", "--list"], options);
-    if (unsafe(stdout)) {
-      fail("UNSAFE_GIT_CONFIG", "host Git refuses executable filters, diff drivers or included configuration");
+    const refuseUnsafe = (verdict) => {
+      if (verdict.unsafe)
+        fail("UNSAFE_GIT_CONFIG", "host Git refuses executable filters, diff drivers or included configuration");
+    };
+    const inspectBytes = async (bytes) => {
+      const known = knownGitConfigVerdict(bytes);
+      if (known) return known;
+      // Git parses these exact bytes from stdin, so a concurrent rewrite of the
+      // file cannot attach one version's verdict to another version's content.
+      const parse = execFile(executable, ["-C", cwd, ...inspectFlags, ...GIT_CONFIG_STDIN_ARGS], options);
+      parse.child.stdin.on("error", () => {});
+      parse.child.stdin.end(bytes);
+      return recordGitConfigVerdict(bytes, (await parse).stdout);
+    };
+    // A caller below the checkout root can sit inside another repository that
+    // Git would select first, so only the root itself is read directly.
+    const local = directory === await realpath(cwd) ? readLocalGitConfig(directory) : null;
+    let worktreeConfig;
+    if (local) {
+      refuseUnsafe(await inspectBytes(local.bytes));
+      worktreeConfig = marker.isDirectory() ? path.resolve(cwd, ".git", "config.worktree") : local.worktreeConfig;
+    } else {
+      const { stdout } = await execFile(executable, ["-C", cwd, ...inspectFlags,
+        "config", "--local", "--no-includes", "--name-only", "--null", "--list"], options);
+      if (stdout.split("\0").some((key) => UNSAFE_CONFIG_KEY.test(key))) refuseUnsafe({ unsafe: true });
+      const reported = (await execFile(executable, ["-C", cwd, ...inspectFlags,
+        "rev-parse", "--git-path", "config.worktree"], options)).stdout.trim();
+      worktreeConfig = path.resolve(cwd, reported);
     }
-    const reported = (await execFile(executable, ["-C", cwd, ...inspectFlags,
-      "rev-parse", "--git-path", "config.worktree"], options)).stdout.trim();
-    const worktreeConfig = path.resolve(cwd, reported);
     let configInfo;
     try { configInfo = await lstat(worktreeConfig); }
     catch (error) { if (error?.code !== "ENOENT") throw error; }
     if (configInfo) {
-      if (!configInfo.isFile() || configInfo.isSymbolicLink() || configInfo.nlink !== 1 ||
-          configInfo.size > 1024 * 1024 || await realpath(worktreeConfig) !== worktreeConfig)
-        fail("UNSAFE_GIT_CONFIG", "host Git refuses unsafe worktree configuration");
-      const names = (await execFile(executable, ["-C", cwd, ...inspectFlags,
-        "config", "--file", worktreeConfig, "--no-includes", "--name-only", "--null", "--list"], options)).stdout;
-      if (unsafe(names))
-        fail("UNSAFE_GIT_CONFIG", "host Git refuses executable filters, diff drivers or included configuration");
+      const bytes = !configInfo.isFile() || configInfo.isSymbolicLink() || configInfo.nlink !== 1 ||
+        await realpath(worktreeConfig) !== worktreeConfig ? null : readGitMetadata(worktreeConfig, MAX_GIT_CONFIG_BYTES);
+      if (!bytes) fail("UNSAFE_GIT_CONFIG", "host Git refuses unsafe worktree configuration");
+      refuseUnsafe(await inspectBytes(bytes));
     }
   }
   const command = execFile(executable, ["-C", cwd, ...flags, ...args], { ...options, encoding, maxBuffer });
@@ -158,6 +259,16 @@ async function gitLines(cwd, args, expected) {
   const lines = (await git(cwd, args)).split("\n");
   if (lines.length !== expected) fail("GIT_FAILED", "Git returned an unexpected isolated-worktree readback");
   return lines;
+}
+
+// Reads core.sharedRepository only when the current configuration can set it.
+async function sharedRepositoryMode(checkout) {
+  const local = readLocalGitConfig(checkout);
+  if (local && knownGitConfigVerdict(local.bytes)?.shared === false) {
+    try { await lstat(local.worktreeConfig); }
+    catch (error) { if (error?.code === "ENOENT") return ""; }
+  }
+  return gitOptional(checkout, ["config", "--get", "core.sharedRepository"]);
 }
 
 async function gitIsAncestor(cwd, ancestor, descendant) {
@@ -306,13 +417,13 @@ async function pinnedSource(sourcePath, expectedHead) {
   await directory(sourcePath, "source checkout");
   const source = await realpath(sourcePath);
   if (source !== sourcePath) fail("SOURCE_IDENTITY", "source checkout path must be canonical");
-  if (await git(source, ["rev-parse", "--show-toplevel"]) !== source) {
-    fail("SOURCE_IDENTITY", "source checkout must be the repository top level");
-  }
-  const head = await git(source, ["rev-parse", "--verify", "HEAD"]);
+  const [topLevel, head, symbolicHead] = await gitLines(source,
+    ["rev-parse", "--revs-only", "--show-toplevel", "HEAD", "--symbolic-full-name", "HEAD", "--"], 3);
+  if (topLevel !== source) fail("SOURCE_IDENTITY", "source checkout must be the repository top level");
   if (!SHA.test(head) || head !== expectedHead) fail("SOURCE_IDENTITY", "source HEAD no longer matches the recorded base");
-  const branch = await git(source, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-  if (!branch) fail("DETACHED_SOURCE", "an isolated worktree requires a non-detached source HEAD");
+  if (!symbolicHead.startsWith("refs/heads/"))
+    fail("DETACHED_SOURCE", "an isolated worktree requires a non-detached source HEAD");
+  const branch = symbolicHead.slice("refs/heads/".length);
   // The clone checks out the recorded commit, never the source index or work
   // files. Concurrent staged, unstaged and untracked edits stay in the source.
   return { source, head, branch };
@@ -321,51 +432,60 @@ async function pinnedSource(sourcePath, expectedHead) {
 async function recordedSource(sourcePath, expectedHead, sourceBranch) {
   await directory(sourcePath, "recorded source checkout");
   const source = await realpath(sourcePath);
-  if (source !== sourcePath || await git(source, ["rev-parse", "--show-toplevel"]) !== source) {
-    fail("SOURCE_IDENTITY", "recorded source checkout identity is invalid");
-  }
+  const assertTopLevel = (topLevel) => {
+    if (source !== sourcePath || topLevel !== source)
+      fail("SOURCE_IDENTITY", "recorded source checkout identity is invalid");
+  };
+  if (source !== sourcePath) assertTopLevel(null);
   if (typeof sourceBranch !== "string" || !SOURCE_BRANCH.test(sourceBranch)) {
     fail("SOURCE_IDENTITY", "recorded source branch is invalid");
   }
+  let topLevel, objectPath, sourceHead, descends;
   try {
-    await isolatedGit(source, ["cat-file", "-e", `${expectedHead}^{commit}`]);
-  } catch {
-    fail("SOURCE_IDENTITY", "recorded source does not contain the recorded base commit");
+    [topLevel, objectPath, sourceHead] = await gitLines(source, ["rev-parse", "--revs-only", "--show-toplevel",
+      "--git-path", "objects", `refs/heads/${sourceBranch}`, "--"], 3);
+    // The ancestry walk also proves the recorded base exists as a commit.
+    descends = topLevel === source && await gitIsAncestor(source, expectedHead, sourceHead);
+  } catch (error) {
+    // Name the specific failure: repository, then base commit, then branch.
+    assertTopLevel(await git(source, ["rev-parse", "--show-toplevel"]));
+    try { await isolatedGit(source, ["cat-file", "-e", `${expectedHead}^{commit}`]); }
+    catch { fail("SOURCE_IDENTITY", "recorded source does not contain the recorded base commit"); }
+    throw error;
   }
-  const sourceHead = await git(source, ["rev-parse", "--verify", `refs/heads/${sourceBranch}`]);
-  if (!await gitIsAncestor(source, expectedHead, sourceHead)) {
-    fail("SOURCE_IDENTITY", "recorded base is not an ancestor of the recorded source branch");
-  }
-  return source;
+  assertTopLevel(topLevel);
+  if (!descends) fail("SOURCE_IDENTITY", "recorded base is not an ancestor of the recorded source branch");
+  return { source, sourceHead, objectPath: resolveGitPath(source, objectPath) };
 }
 
-async function verifyClone({ sourcePath, destination, expectedHead, branch, requireExactHead = true }) {
+async function verifyClone({ sourcePath, destination, expectedHead, branch, requireExactHead = true,
+  sourceObjectPath = null }) {
   await directory(destination, "isolated worktree");
   const gitDir = path.join(destination, ".git");
   await directory(gitDir, "isolated worktree .git");
-  // One Git process reports the clone's Git directory, object directory and ref
-  // directory. Each value is still resolved and checked where it is used.
-  const [cloneGitDir, cloneObjectPath, cloneRefPath] = await gitLines(destination,
-    ["rev-parse", "--absolute-git-dir", "--git-path", "objects", "--git-path", "refs"], 3);
+  // One Git process reports the clone's Git, object and ref directories with its
+  // HEAD and branch. Each value is still resolved and checked where it is used.
+  const [cloneGitDir, cloneObjectPath, cloneRefPath, head, symbolicHead] = await gitLines(destination,
+    ["rev-parse", "--revs-only", "--absolute-git-dir", "--git-path", "objects", "--git-path", "refs",
+      "HEAD", "--symbolic-full-name", "HEAD", "--"], 5);
   const cloneObjectDirectory = resolveGitPath(destination, cloneObjectPath);
   const cloneRefDirectory = resolveGitPath(destination, cloneRefPath);
-  const sourceObjects = await realpath(await gitPath(sourcePath, "objects"));
+  const sourceObjects = await realpath(sourceObjectPath ?? await gitPath(sourcePath, "objects"));
   const cloneObjects = await realpath(path.join(cloneGitDir, "objects"));
   if (cloneGitDir !== gitDir || cloneObjects !== path.join(gitDir, "objects"))
     fail("REDIRECTED_OBJECTS", "isolated clone metadata or objects are redirected");
   if (sourceObjects === cloneObjects) fail("SHARED_OBJECTS", "isolated clone shares the source object database");
   const alternates = path.join(cloneObjects, "info", "alternates");
   if (await exists(alternates)) fail("ALTERNATES", "isolated clone has object alternates");
-  const head = await git(destination, ["rev-parse", "HEAD"]);
   if (requireExactHead ? head !== expectedHead : !await gitIsAncestor(destination, expectedHead, head)) {
     fail(requireExactHead ? "HEAD_MISMATCH" : "BASE_NOT_ANCESTOR",
       requireExactHead ? "isolated clone HEAD differs from the recorded source base" :
         "recorded source base is not an ancestor of the isolated clone HEAD");
   }
-  if (await git(destination, ["symbolic-ref", "--quiet", "--short", "HEAD"]) !== branch) {
+  if (symbolicHead !== `refs/heads/${branch}`) {
     fail("BRANCH_MISMATCH", "isolated clone branch differs from its recorded child branch");
   }
-  const shared = await gitOptional(destination, ["config", "--get", "core.sharedRepository"]);
+  const shared = await sharedRepositoryMode(destination);
   if (shared && !["false", "0"].includes(shared.toLowerCase())) {
     fail("SHARED_REPOSITORY", "isolated clone enables shared Git repository mode");
   }
@@ -507,8 +627,8 @@ export async function verifyRecordedIsolatedWorktree({ rootDir, childId, creator
     fail("ROOT_IDENTITY_CHANGED", "recorded isolated checkout directory was replaced");
   if (!inspectRefreshMarker && await refreshPending(path.join(expected, ".git")))
     fail("REFRESH_PENDING", "an interrupted workspace refresh needs reconciliation before reuse");
-  const source = await recordedSource(absolute(sourcePath, "source checkout"), baseHead, sourceBranch);
-  const verified = await verifyClone({ sourcePath: source, destination: expected,
+  const { source, objectPath: sourceObjectPath } = await recordedSource(absolute(sourcePath, "source checkout"), baseHead, sourceBranch);
+  const verified = await verifyClone({ sourcePath: source, sourceObjectPath, destination: expected,
     expectedHead: baseHead, branch, requireExactHead: false });
   if (verified.path !== expected || path.dirname(verified.path) !== worktrees) {
     fail("PATH_MISMATCH", "isolated worktree is not directly beneath its canonical worktrees root");
@@ -1985,22 +2105,23 @@ async function deleteScopedPath(rootHandle, rel) {
   }
 }
 
-async function verifyScopedClone({ sourcePath, destination, expectedScopedHead, expectedBranch, subtreeOid, allowDescendants = false }) {
+async function verifyScopedClone({ sourcePath, destination, expectedScopedHead, expectedBranch, subtreeOid, allowDescendants = false,
+  sourceObjectPath = null }) {
   await directory(destination, "scoped isolated worktree");
   const gitDir = path.join(destination, ".git");
   await directory(gitDir, "scoped isolated worktree .git");
-  const [cloneGitDir, cloneObjectPath, cloneRefPath] = await gitLines(destination,
-    ["rev-parse", "--absolute-git-dir", "--git-path", "objects", "--git-path", "refs"], 3);
+  const [cloneGitDir, cloneObjectPath, cloneRefPath, head, symbolicHead] = await gitLines(destination,
+    ["rev-parse", "--revs-only", "--absolute-git-dir", "--git-path", "objects", "--git-path", "refs",
+      "HEAD", "--symbolic-full-name", "HEAD", "--"], 5);
   const cloneObjectDirectory = resolveGitPath(destination, cloneObjectPath);
   const cloneRefDirectory = resolveGitPath(destination, cloneRefPath);
-  const sourceObjects = await realpath(await gitPath(sourcePath, "objects"));
+  const sourceObjects = await realpath(sourceObjectPath ?? await gitPath(sourcePath, "objects"));
   const cloneObjects = await realpath(path.join(cloneGitDir, "objects"));
   if (cloneGitDir !== gitDir || cloneObjects !== path.join(gitDir, "objects"))
     fail("REDIRECTED_OBJECTS", "scoped isolated clone metadata or objects are redirected");
   if (sourceObjects === cloneObjects) fail("SHARED_OBJECTS", "scoped isolated clone shares the source object database");
   const alternates = path.join(cloneObjects, "info", "alternates");
   if (await exists(alternates)) fail("ALTERNATES", "scoped isolated clone has object alternates");
-  const head = await git(destination, ["rev-parse", "HEAD"]);
   // The writer may commit on top of the synthetic baseline. Its history must
   // still start at the recorded scoped head and never borrow parent history.
   let descendant = false;
@@ -2018,10 +2139,10 @@ async function verifyScopedClone({ sourcePath, destination, expectedScopedHead, 
     }
     descendant = true;
   }
-  if (await git(destination, ["symbolic-ref", "--quiet", "--short", "HEAD"]) !== expectedBranch) {
+  if (symbolicHead !== `refs/heads/${expectedBranch}`) {
     fail("BRANCH_MISMATCH", "scoped isolated clone branch differs from the recorded branch");
   }
-  const shared = await gitOptional(destination, ["config", "--get", "core.sharedRepository"]);
+  const shared = await sharedRepositoryMode(destination);
   if (shared && !["false", "0"].includes(shared.toLowerCase())) {
     fail("SHARED_REPOSITORY", "scoped isolated clone enables shared Git repository mode");
   }
@@ -2261,7 +2382,7 @@ export async function verifyRecordedScopedIsolatedWorktree({ rootDir, childId, c
     fail("ROOT_IDENTITY_CHANGED", "recorded scoped isolated checkout directory was replaced");
   if (!inspectRefreshMarker && await refreshPending(path.join(expected, ".git")))
     fail("REFRESH_PENDING", "an interrupted refresh needs reconciliation before scoped reuse");
-  const source = await recordedSource(absolute(sourcePath, "source checkout"), baseHead, sourceBranch);
+  const { source, objectPath: sourceObjectPath } = await recordedSource(absolute(sourcePath, "source checkout"), baseHead, sourceBranch);
   // Revalidate the binding against the recorded source. The source proof is
   // performed on the host, not by the scoped repository.
   const binding = await scopedValidateProjectFolderBinding(projectFolder, { source, branch: sourceBranch }, { live: false });
@@ -2276,6 +2397,7 @@ export async function verifyRecordedScopedIsolatedWorktree({ rootDir, childId, c
   }
   const verified = await verifyScopedClone({
     sourcePath: source,
+    sourceObjectPath,
     destination: expected,
     expectedScopedHead,
     expectedBranch: branch,
@@ -2405,10 +2527,8 @@ async function prepareScopedRefresh(input, checkout, source, assertCurrent) {
 // contains the source tip is fresh even if it has additional commits of its own.
 export async function inspectIsolatedWorktreeFreshness(input) {
   const checkout = await verifyRecordedCheckout(input);
-  const source = await recordedSource(input.sourcePath, input.baseHead, input.sourceBranch);
-  const sourceHead = await git(source, ["rev-parse", "--verify", `refs/heads/${input.sourceBranch}`]);
-  if (!SHA.test(sourceHead) || !await gitIsAncestor(source, input.baseHead, sourceHead))
-    fail("SOURCE_IDENTITY", "the current source no longer descends from the recorded checkout base");
+  // This also proves the current source tip descends from the recorded base.
+  const { source, sourceHead } = await recordedSource(input.sourcePath, input.baseHead, input.sourceBranch);
   if ((await pinnedSource(source, sourceHead)).branch !== input.sourceBranch)
     fail("SOURCE_IDENTITY", "the recorded source branch is no longer selected");
   const unresolved = await unresolvedIsolatedWorktree(checkout);

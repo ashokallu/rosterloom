@@ -107,7 +107,7 @@ function codexLinuxStatsBarEmptyTurnStats() {
   // Cache uses the latest request's context. Tokens IN and OUT measure all
   // requests in the turn, including input context repeated across requests.
   return { in: null, cached: null, inputTotal: 0, cachedTotal: 0, out: 0, reasoning: 0, reqs: 0, calls: 0, toolCalls: 0, toolMs: 0,
-    seen: false, completed: false, inputIncomplete: false, cacheIncomplete: false, paceIncomplete: false, lastUsageSig: null };
+    seen: false, completed: false, serverStartedAt: null, inputIncomplete: false, cacheIncomplete: false, paceIncomplete: false, lastUsageSig: null };
 }
 
 function codexLinuxStatsBarEmptyThread() {
@@ -706,8 +706,7 @@ function codexLinuxStatsBarRuntimeSource() {
     "return null;}catch(e){return null;}}\n" +
     "function displayThreadIdFor(root){var id=domThreadId(root);\n" +
     "if(id==null)id=routeThreadId();return id;}\n" +
-    "function diagTick(){if(!diagEnabled())return;\n" +
-    "var roots=[];try{roots=findComposers();}catch(e){roots=[];}\n" +
+    "function diagTick(roots){if(!diagEnabled())return;\n" +
     "var live=0,vis=0;for(var i=0;i<bars.length;i++){var b=bars[i].bar;if(!b)continue;\n" +
     "var inDoc=false;try{inDoc=document.contains(b);}catch(e){}\n" +
     "if(!inDoc)continue;live++;\n" +
@@ -760,11 +759,13 @@ function codexLinuxStatsBarRuntimeSource() {
     "@media(max-width:760px){.codex-linux-stats-bar{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);border-radius:8px;gap:8px;padding:7px 10px;}" +
     ".codex-linux-stats-bar .rail-div{display:none;}}' ;\n" +
     "if(document.head)document.head.appendChild(s);}\n" +
-    "function findComposers(){var anchors=[];\n" +
-    "try{var direct=document.querySelectorAll('[data-codex-composer-root]');if(direct&&direct.length)anchors=direct;}catch(e){}\n" +
-    "try{if(!anchors.length)anchors=document.querySelectorAll(" +
+    "var directSelector='[data-codex-composer-root]',anchorSelector=" +
     "\"[data-codex-composer-request-navigation],[data-composer-attachments-row]," +
-    "textarea,[contenteditable]:not([contenteditable='false']),[data-above-composer-portal],[data-above-composer-queue-portal]\");" +
+    "textarea,[contenteditable]:not([contenteditable='false']),[data-above-composer-portal],[data-above-composer-queue-portal]\";\n" +
+    "var relevantSelector=directSelector+','+anchorSelector+',[data-conversation-id],[data-above-composer-conversation-id]';\n" +
+    "function findComposers(){var anchors=[];\n" +
+    "try{var direct=document.querySelectorAll(directSelector);if(direct&&direct.length)anchors=direct;}catch(e){}\n" +
+    "try{if(!anchors.length)anchors=document.querySelectorAll(anchorSelector);" +
     "}catch(e){return [];}\n" +
     "var roots=[];\n" +
     "for(var i=0;i<anchors.length;i++){var a=anchors[i];var t=null;\n" +
@@ -821,7 +822,11 @@ function codexLinuxStatsBarRuntimeSource() {
     "var uncachedTokens,cachedTokens,outputTokens,cachedInputTokens,reqs=null,toolTiming=null;\n" +
     "var total=thread.total||history?.total,last=thread.last||history?.last;\n" +
     "var active=observed&&thread.currentTurnId===scopeId;\n" +
-    "var historicalUsage=!active&&total?total:scope?null:last;\n" +
+    // Show idle totals alongside a measured request. With only an aggregate
+    // or an empty successor turn, keep thread totals in the hover details.
+    "var historicalUsage=null;\n" +
+    "if(!scope&&last)historicalUsage=total||last;\n" +
+    "else if(!active&&scope?.reqs>0)historicalUsage=total;\n" +
     "var live=scope?((scope.in!=null)?{inputTokens:scope.in,cachedInputTokens:scope.cached}:null):last;\n" +
     "if(live)cachedInputTokens=live.cachedInputTokens;\n" +
     "if(scope){reqs=scope.reqs;toolTiming=restored?restored.toolTiming:codexLinuxStatsBarToolTiming(thread,scopeId,Date.now());\n" +
@@ -830,7 +835,7 @@ function codexLinuxStatsBarRuntimeSource() {
     "if(historicalUsage){cachedTokens=historicalUsage.cachedInputTokens;outputTokens=historicalUsage.outputTokens;\n" +
     "if(Number.isFinite(historicalUsage.inputTokens)&&Number.isFinite(cachedTokens)&&cachedTokens>=0)\n" +
     "uncachedTokens=historicalUsage.inputTokens-cachedTokens;}\n" +
-    "if(!scope&&!historicalUsage)return null;\n" +
+    "if(!scope&&!historicalUsage&&!total)return null;\n" +
     "var cache=codexLinuxStatsBarCacheFraction(live?.inputTokens,cachedInputTokens);\n" +
     "var anchorMs=restored?.completedAt??scope?.completedAt??scope?.updatedAt;\n" +
     "var cstate=codexLinuxStatsBarCacheState(live?.inputTokens,cachedInputTokens,Date.now()-anchorMs,observed||!!restored,active);\n" +
@@ -850,7 +855,9 @@ function codexLinuxStatsBarRuntimeSource() {
     "return {cache:(deadCache?'—':codexLinuxStatsBarFmtPct(cache)),cstate:cstate||'',\n" +
     "tokenLabel:historicalUsage?(total?'THREAD TOKENS':'LAST REQUEST'):'TOKENS',\n" +
     "uncachedT:codexLinuxStatsBarFmtCount(uncachedTokens),cachedT:codexLinuxStatsBarFmtCount(cachedTokens),outT:codexLinuxStatsBarFmtCount(outputTokens),\n" +
-    "reqT:codexLinuxStatsBarFmtCount(reqs),toolT:codexLinuxStatsBarFmtSecs(toolTiming?.ms),\n" +
+    // A measured turn with no calls spent zero time in tools. Missing timing
+    // for an observed call (or a missing turn) must still show as unknown.
+    "reqT:codexLinuxStatsBarFmtCount(reqs),toolT:codexLinuxStatsBarFmtSecs(scope?.calls===0?0:toolTiming?.ms),\n" +
     "toolPartial:toolTiming!=null&&(toolTiming.timedCalls<scope.calls||scope.unplacedToolMs>0),\n" +
     "toolTitle:toolTiming&&scope.calls>0?'Timing recorded for '+toolTiming.timedCalls+' of '+scope.calls+' observed tool calls. Overlapping calls count once. Calls without a time window contribute a lower bound.':'Elapsed tool activity.',\n" +
     "callsT:codexLinuxStatsBarFmtCount(scope?scope.calls:null),\n" +
@@ -883,12 +890,12 @@ function codexLinuxStatsBarRuntimeSource() {
     "setText(c.hover.inT,m.hover.inT);setText(c.hover.outT,m.hover.outT);\n" +
     "setText(c.hover.cacheT,m.hover.cacheT);setText(c.hover.toolsT,m.hover.toolsT);\n" +
     "setText(c.hover.turnsT,m.hover.turnsT);setText(c.hover.reqT,m.hover.reqT);}\n" +
-    "function render(){ensureBars();\n" +
+    "function render(){var roots=ensureBars();\n" +
     "for(var i=0;i<bars.length;i++){var bar=bars[i].bar;if(!bar||bar.hidden)continue;\n" +
     "var inDoc=false;try{inDoc=document.contains(bar);}catch(e){}\n" +
     "if(!inDoc)continue;\n" +
     "var tid=displayThreadIdFor(bars[i].root);var thread=tid==null?null:state.threads[tid]||null;\n" +
-    "paintRail(bars[i],metricText(tid,thread));}}\n" +
+    "paintRail(bars[i],metricText(tid,thread));}return roots;}\n" +
     "function schedule(){var now=Date.now();if(now-lastRenderMs>=500){lastRenderMs=now;render();return;}\n" +
     "if(pendingTimer!=null)return;pendingTimer=setTimeout(function(){pendingTimer=null;lastRenderMs=Date.now();render();},500);}\n" +
     "function syncAcpStrip(){var enabled=false;\n" +
@@ -896,17 +903,23 @@ function codexLinuxStatsBarRuntimeSource() {
     "document.documentElement?.toggleAttribute?.('data-acp-hide-composer-strip',!enabled);}\n" +
     "function composerStatsChanged(){syncAcpStrip();ensureBar();}\n" +
     "syncAcpStrip();\n" +
-    "function ensureBars(){installStyle();\n" +
-    "var roots=[];try{roots=findComposers();}catch(e){roots=[];}\n" +
+    "var observer=null,watching=false;\n" +
+    "function watchComposers(on){if(!observer||watching===on)return;\n" +
+    "if(on)observer.observe(document.documentElement||document.body,{childList:true,subtree:true,attributes:true});\n" +
+    "else if(observer.disconnect)observer.disconnect();watching=on;}\n" +
+    "function ensureBars(){\n" +
     "var kept=[];\n" +
     "for(var i=0;i<bars.length;i++){var inDoc=false;\n" +
     "try{inDoc=document.contains(bars[i].bar);}catch(e){}\n" +
+    "if(inDoc&&bars[i].root.isConnected===false){bars[i].bar.remove();continue;}\n" +
     "if(inDoc)kept.push(bars[i]);}\n" +
     "bars=kept;var enabled=false;\n" +
     "try{enabled=window.localStorage.getItem('codex-linux-show-composer-metrics')==='true';}catch(e){}\n" +
-    "var hidden=!enabled||isDotRoute();\n" +
+    "var hidden=!enabled||document.hidden||isDotRoute();\n" +
+    "try{watchComposers(!hidden);}catch(e){observer=null;}\n" +
     "for(var h=0;h<bars.length;h++){var rail=bars[h].bar;if(rail.hidden!==hidden)rail.hidden=hidden;}\n" +
-    "if(hidden)return bars;\n" +
+    "if(hidden)return [];\n" +
+    "installStyle();var roots=[];try{roots=findComposers();}catch(e){roots=[];}\n" +
     "for(var j=0;j<roots.length;j++){var root=roots[j];var found=null;\n" +
     "for(var k=0;k<bars.length;k++){if(bars[k].root===root){found=bars[k].bar;break;}}\n" +
     "if(found||!root.parentNode)continue;\n" +
@@ -914,8 +927,8 @@ function codexLinuxStatsBarRuntimeSource() {
     "try{root.parentNode.insertBefore(el,root.nextSibling);}catch(e){continue;}\n" +
     "var cells=null;try{cells=buildRail(el);}catch(e){cells=null;}\n" +
     "bars.push({root:root,bar:el,cells:cells});}\n" +
-    "return bars;}\n" +
-    "function ensureBar(){render();diagTick();\n" +
+    "return roots;}\n" +
+    "function ensureBar(){diagTick(render());\n" +
     "if(!attachedLogged&&bars.length){attachedLogged=true;try{console.info('[codex-linux-stats-bar] attached under composer');}catch(e){}}}\n" +
     "globalThis." + NOTIFY_GLOBAL + "=function(params){try{\n" +
     "if(codexLinuxStatsBarApplyUsage(state,params||{},Date.now()," + MAX_TRACKED_TURNS + ")){\n" +
@@ -937,19 +950,29 @@ function codexLinuxStatsBarRuntimeSource() {
     "['pushState','replaceState'].forEach(function(k){if(typeof hp[k]!=='function'||hp[k].__codexLinuxStatsBarWrapped)return;\n" +
     "var orig=hp[k];var wrapped=function(){var r=orig.apply(this,arguments);try{ensureBar();}catch(e){}return r;};\n" +
     "wrapped.__codexLinuxStatsBarWrapped=true;try{hp[k]=wrapped;}catch(e){}});}catch(e){}}\n" +
+    // Inspect only changed subtrees. Siblings can supply the conversation ID.
+    "function affectsComposer(m){var t=m.target;\n" +
+    "if(m.type==='attributes'){\n" +
+    "if(m.attributeName==='class')return bars.some(function(b){return b.root===t;})||\n" +
+    "t.matches(\"[class*='composer']\")&&!!(t.matches(anchorSelector)||t.querySelector(anchorSelector));\n" +
+    "return m.attributeName==='data-composer-overlay-floating-ui'||relevantSelector.includes('['+m.attributeName+']');}\n" +
+    "if(m.type!=='childList')return true;\n" +
+    "for(var i=0;i<bars.length;i++)if(t===bars[i].root.parentNode||bars[i].bar.isConnected===false||bars[i].root.isConnected===false)return true;\n" +
+    "for(var list of [m.addedNodes,m.removedNodes])for(var n of list){\n" +
+    "if(n.nodeType===1&&(n.matches(relevantSelector)||n.querySelector(relevantSelector)))return true;}return false;}\n" +
     "function boot(){try{\n" +
-    "ensureBar();\n" +
-    "try{if('MutationObserver' in window){var obsThrottle=null;new MutationObserver(function(muts){\n" +
+    "try{if('MutationObserver' in window){var obsThrottle=null;observer=new MutationObserver(function(muts){\n" +
     "if(obsThrottle!=null)return;muts=muts||[];\n" +
     "var outside=false;for(var mi=0;mi<muts.length;mi++){var tg=muts[mi].target;var mine=false;\n" +
-    "if(tg===diagEl)continue;\n" +
+    "if(tg===diagEl||!affectsComposer(muts[mi]))continue;\n" +
     "try{mine=!!(tg&&tg.closest&&tg.closest('.'+BAR_CLASS));}catch(e){mine=false;}\n" +
     "if(!mine){outside=true;break;}}\n" +
     "if(!outside)return;obsThrottle=true;\n" +
     "try{if(typeof setTimeout==='function'){setTimeout(function(){obsThrottle=null;try{ensureBar();}catch(e){}},300);}\n" +
     "else{obsThrottle=null;try{ensureBar();}catch(e){}}}catch(e){obsThrottle=null;}\n" +
-    "})" +
-    ".observe(document.documentElement||document.body,{childList:true,subtree:true,attributes:true});}}catch(e){}\n" +
+    "});}}catch(e){observer=null;}\n" +
+    "ensureBar();\n" +
+    "try{document.addEventListener('visibilitychange',ensureBar);}catch(e){}\n" +
     "try{if(typeof setInterval==='function'){setInterval(ensureBar,2000);}}catch(e){}\n" +
     "try{hookHistory();}catch(e){}\n" +
     "try{if(window.addEventListener)window.addEventListener('popstate',function(){try{ensureBar();}catch(e){}});}catch(e){}\n" +

@@ -38,7 +38,7 @@ const PARENT_TASK = 'task-reconciled-resume';
 const PRIOR_ID = 'child-reconciled';
 
 const HOST_STUB = Symbol.for('acp.checkout-reuse.test.host-stub');
-globalThis[HOST_STUB] = { head: HEAD_SHA };
+globalThis[HOST_STUB] = { head: HEAD_SHA, scopedVerifications: [] };
 
 const stubDir = await mkdtemp(path.join(tmpdir(), 'checkout-reuse-recon-stub-'));
 const stubFile = path.join(stubDir, 'host-isolated-worktree.stub.mjs');
@@ -61,6 +61,10 @@ export async function verifyRecordedIsolatedWorktree(params) {
   if (params.expectedRootIdentity != null && params.expectedRootIdentity !== undefined &&
       \`\${info.dev}:\${info.ino}\` !== params.expectedRootIdentity) throw new Error('identity mismatch');
   return { path: params.worktreePath, head: state.head };
+}
+export async function verifyRecordedScopedIsolatedWorktree(params) {
+  state.scopedVerifications.push(params);
+  return verifyRecordedIsolatedWorktree(params);
 }`);
 await writeFile(loaderFile, `export async function resolve(specifier, context, next) {
   if (specifier === './host-isolated-worktree.mjs' &&
@@ -193,6 +197,36 @@ test('owner manual no-prompt reopen opens dirty/outside checkout as-is', async (
   assert.equal(result.handoff.worktree.path, fixture.priorChild.worktree.path);
   // No write authority granted: handoff retains prior scope digest, not expanded.
   // Subsequent prompts still enforce writeScope checks (verified by next tests).
+});
+
+test('a scoped record reopens only through the scoped verifier with its recorded scope proof', async (t) => {
+  const { scopedVerifications } = globalThis[HOST_STUB];
+  const request = { actor: 'user', resumeWithoutPrompt: true, resumeChildId: PRIOR_ID };
+  const options = { allowSelfReservationForChildId: PRIOR_ID };
+  const plain = await makeFixture(t);
+  scopedVerifications.length = 0;
+  const opened = await plain.inspector.reconcileAndInspectPriorIsolatedWorktree(plain.priorChild, request, options);
+  assert.equal(opened.ok, true, opened.error);
+  assert.equal(scopedVerifications.length, 0, 'a full clone never uses the scoped verifier');
+
+  const scoped = await makeFixture(t);
+  const projectFolder = { relativePath: 'sub' };
+  Object.assign(scoped.priorChild.worktree, { scopeKind: 'scoped-isolated', projectFolder,
+    scopedHead: 'e'.repeat(40), subtreeOid: 'f'.repeat(40) });
+  const reopened = await scoped.inspector.reconcileAndInspectPriorIsolatedWorktree(scoped.priorChild, request, options);
+  assert.equal(reopened.ok, true, reopened.error);
+  assert.ok(scopedVerifications.length > 0);
+  for (const params of scopedVerifications) {
+    assert.deepEqual(params.projectFolder, projectFolder);
+    assert.equal(params.expectedScopedHead, 'e'.repeat(40));
+    assert.equal(params.expectedSubtreeOid, 'f'.repeat(40));
+  }
+
+  // The scoped proof still fails closed when the checkout was replaced.
+  scoped.priorChild.worktree.rootIdentity = '0:0';
+  const replaced = await scoped.inspector.reconcileAndInspectPriorIsolatedWorktree(scoped.priorChild, request, options);
+  assert.notEqual(replaced.ok, true);
+  assert.equal(replaced.handoff, undefined);
 });
 
 test('manual same-child as-is never invokes content inventory', async (t) => {

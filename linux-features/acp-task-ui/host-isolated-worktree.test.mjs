@@ -709,7 +709,7 @@ test("a recorded scoped snapshot still verifies after its live source folder is 
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
 
-test("scoped verification anchors to the snapshot and ignores live source folder identities", async () => {
+test("scoped verification ignores the live source folder identity but still binds the source checkout root", async () => {
   const f = await scopedFixture();
   try {
     const rootDir = scopedRootDir(f, "scoped-verify");
@@ -718,15 +718,31 @@ test("scoped verification anchors to the snapshot and ignores live source folder
       branch: "acp/child/scoped-verify", projectFolder: f.projectFolder,
     });
     // Recorded verification is anchored to the snapshot, not the live source
-    // folder: its live identities are provenance and no longer gate a follow-up.
+    // folder, whose identity is provenance. The source checkout root still
+    // gates a follow-up: its history anchors the recorded base.
     const recorded = {
       rootDir, childId: "scoped-verify", sourcePath: created.sourcePath, sourceBranch: created.sourceBranch,
       baseHead: created.baseHead, branch: created.branch, worktreePath: created.worktreePath,
       expectedScopedHead: created.scopedHead,
     };
     const staleLive = await verifyRecordedScopedIsolatedWorktree({
-      ...recorded, projectFolder: { ...created.projectFolder, identity: "0:0", rootIdentity: "0:0" } });
+      ...recorded, projectFolder: { ...created.projectFolder, identity: "0:0" } });
     assert.equal(staleLive.path, created.worktreePath);
+    const rootReplaced = { code: "SOURCE_IDENTITY", message: /source checkout root was replaced/ };
+    await assert.rejects(
+      verifyRecordedScopedIsolatedWorktree({
+        ...recorded, projectFolder: { ...created.projectFolder, rootIdentity: "0:0" } }),
+      rootReplaced,
+    );
+    // An identical copy at the same path is a different checkout.
+    const original = `${f.source}.original`;
+    await rename(f.source, original);
+    await execFile("cp", ["-a", original, f.source]);
+    await assert.rejects(
+      verifyRecordedScopedIsolatedWorktree({ ...recorded, projectFolder: created.projectFolder }), rootReplaced);
+    await rm(f.source, { recursive: true });
+    await rename(original, f.source);
+    await verifyRecordedScopedIsolatedWorktree({ ...recorded, projectFolder: created.projectFolder });
     // A binding for a different project root is still refused.
     await assert.rejects(
       verifyRecordedScopedIsolatedWorktree({

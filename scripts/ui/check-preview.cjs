@@ -26,6 +26,9 @@ async function runCase(page, name, config, file, out) {
   await page.goto(pathToFileURL(file).href);
   const activity = page.locator("[data-acp-task-id] > details > summary");
   await activity.click();
+  const more = page.locator('[data-acp-activity-more]');
+  if (!await more.evaluate(details => details.open))
+    await more.locator(':scope > [data-acp-activity-more-summary]').click();
   const sessions = page.locator("[data-acp-task-id] summary").filter({ hasText: /^\s*Sessions\b/i }).first();
   if (!(await sessions.evaluate(summary => summary.parentElement.open))) await sessions.click();
   await page.locator('[data-acp-session-card="ct_fixture_muse"] > summary').click();

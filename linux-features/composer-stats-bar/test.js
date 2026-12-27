@@ -1104,6 +1104,20 @@ function railHover(bar) {
   return figs;
 }
 
+test("execution distinguishes an observed turn with no calls from an untimed call", () => {
+  const usage = usageParams();
+  const { threadId, turnId } = usage;
+  const { sandbox, document } = runRuntime({ pathname: "/local/" + threadId });
+  const execution = railCell(findBar(document), "execution");
+  assert.deepEqual(railVals(execution), ["—", "—", "—"]);
+  sandbox[TURN_START_GLOBAL]({ threadId, turn: { id: turnId } });
+  sandbox[NOTIFY_GLOBAL](usage);
+  assert.deepEqual(railVals(execution), ["0ms", "0", "1"]);
+  sandbox[ITEM_GLOBAL]({ threadId, turnId, item: { id: "untimed", type: "commandExecution" } });
+  sandbox[STATE_GLOBAL].render();
+  assert.deepEqual(railVals(execution), ["—", "1", "1"]);
+});
+
 test("runtime renders placeholders then live metrics", () => {
   const source = codexLinuxStatsBarRuntimeSource();
   assert.equal(source.split(RUNTIME_MARKER).length - 1, 1);
@@ -1247,6 +1261,12 @@ test("expired usage decays cache display past retention", () => {
   assert.equal(railState(bar), "expired");
 });
 
+function enableComposerMetrics(sandbox) {
+  sandbox.window.localStorage = {
+    getItem(key) { return key === "codex-linux-show-composer-metrics" ? "true" : null; },
+  };
+}
+
 test("runtime attaches a bar under every composer root", () => {
   const created = [];
   const insertedRefs = [];
@@ -1294,6 +1314,7 @@ test("runtime attaches a bar under every composer root", () => {
     setTimeout() { return 999; },
     Date,
   };
+  enableComposerMetrics(sandbox);
   vm.createContext(sandbox);
   vm.runInContext(codexLinuxStatsBarRuntimeSource(), sandbox);
   assert.deepEqual(insertedRefs, [firstRef, secondRef]);
@@ -1481,6 +1502,7 @@ test("runtime attaches under the composer root", () => {
     setTimeout() { return 999; },
     Date,
   };
+  enableComposerMetrics(sandbox);
   vm.createContext(sandbox);
   vm.runInContext(codexLinuxStatsBarRuntimeSource(), sandbox);
   assert.ok(seen.length > 0 && seen.every((s) => s === "[data-codex-composer-root]"));
@@ -1530,12 +1552,90 @@ test("runtime falls back to broad anchors without roots", () => {
     setTimeout() { return 999; },
     Date,
   };
+  enableComposerMetrics(sandbox);
   vm.createContext(sandbox);
   vm.runInContext(codexLinuxStatsBarRuntimeSource(), sandbox);
   assert.equal(seen[0], "[data-codex-composer-root]");
   assert.ok(seen[1].includes("[contenteditable]:not([contenteditable='false'])"));
   assert.equal(insertedRef, rootRef);
   assert.ok(findBar(document));
+});
+
+test("composer discovery sleeps while disabled or hidden and resumes on relevant changes", (t) => {
+  const { document, inserted } = makeFakeDom();
+  const listeners = new Map(), timers = [];
+  const listen = (name, fn) => listeners.set(name, fn);
+  document.addEventListener = listen;
+  let enabled = false, scans = 0, interval, notify, watching = false;
+  const query = document.querySelectorAll;
+  document.querySelectorAll = function (selector) {
+    scans++;
+    return query.call(this, selector);
+  };
+  class Observer {
+    constructor(fn) { notify = fn; }
+    observe() { watching = true; }
+    disconnect() { watching = false; }
+  }
+  const window = {
+    addEventListener: listen, MutationObserver: Observer, location: { pathname: "/" },
+    localStorage: { getItem(key) { return key === "codex-linux-show-composer-metrics" ? String(enabled) : null; } },
+  };
+  vm.runInNewContext(codexLinuxStatsBarRuntimeSource(), {
+    document, window, MutationObserver: Observer, console: { info() {} },
+    setInterval(fn) { interval = fn; }, setTimeout(fn) { timers.push(fn); },
+  });
+  for (let i = 0; i < 30; i++) interval();
+  assert.equal(scans, 0);
+  assert.equal(watching, false);
+  enabled = true;
+  listeners.get("codex-linux-composer-stats-change")();
+  assert.equal(scans, 1);
+  assert.equal(watching, true);
+  const rail = inserted.at(-1);
+  assert.equal(rail.className, "codex-linux-stats-bar");
+  const target = { closest() { return null; } };
+  for (let i = 0; i < 30; i++) {
+    notify([{ type: "attributes", attributeName: "style", target }]);
+    notify([{ type: "childList", target, addedNodes: [{ nodeType: 3 }], removedNodes: [] }]);
+  }
+  assert.equal(timers.length, 0);
+  notify([{ type: "attributes", attributeName: "data-conversation-id", target }]);
+  notify([{ type: "attributes", attributeName: "contenteditable", target }]);
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  assert.equal(scans, 2);
+  notify([{ type: "childList", target, addedNodes: [
+    { nodeType: 1, matches: () => false, querySelector: selector => selector.includes("textarea") },
+  ], removedNodes: [] }]);
+  assert.equal(timers.length, 1);
+  document.hidden = true;
+  listeners.get("visibilitychange")();
+  timers.shift()();
+  interval();
+  assert.equal(scans, 2);
+  assert.equal(rail.hidden, true);
+  document.hidden = false;
+  listeners.get("visibilitychange")();
+  assert.equal(scans, 3);
+  assert.equal(rail.hidden, false);
+  window.location.pathname = "/dots";
+  listeners.get("popstate")();
+  interval();
+  assert.equal(scans, 3);
+  window.location.pathname = "/";
+  listeners.get("popstate")();
+  assert.equal(scans, 4);
+  enabled = false;
+  listeners.get("storage")({ key: "codex-linux-show-composer-metrics" });
+  assert.equal(watching, false);
+  assert.equal(rail.hidden, true);
+  enabled = true;
+  listeners.get("storage")({ key: "codex-linux-show-composer-metrics" });
+  assert.equal(scans, 5);
+  assert.equal(rail.hidden, false);
+  assert.equal(inserted.at(-1), rail);
+  t.diagnostic("30 disabled intervals and 60 unrelated mutation batches triggered 0 discoveries");
 });
 
 test("mutation observer throttles attach scans", () => {
@@ -1556,6 +1656,7 @@ test("mutation observer throttles attach scans", () => {
     setTimeout(fn, ms) { timers.push([fn, ms]); return timers.length; },
     Date,
   };
+  enableComposerMetrics(sandbox);
   vm.createContext(sandbox);
   vm.runInContext(codexLinuxStatsBarRuntimeSource(), sandbox);
   assert.deepEqual(JSON.parse(JSON.stringify(observedOpts)), { childList: true, subtree: true, attributes: true });
@@ -1650,6 +1751,7 @@ test("runtime leaves unchanged rail values untouched", () => {
     console: { info() {} },
     Date: class extends Date { static now() { return 1000; } },
   };
+  enableComposerMetrics(sandbox);
   vm.createContext(sandbox);
   vm.runInContext(codexLinuxStatsBarRuntimeSource(), sandbox);
   const beforeUsage = writes;
@@ -1875,6 +1977,20 @@ test("runtime injection keeps the trailing export clause last", () => {
   assert.ok(withSourceMap.lastIndexOf(RUNTIME_MARKER) < withSourceMap.lastIndexOf("//# sourceMappingURL="));
 });
 
+test("a turn without a server start uses its own local clock after a server-timed turn", () => {
+  const state = freshState();
+  const { threadId, turnId } = usageParams();
+  const next = turnId + "-next";
+  codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: turnId, startedAt: 12 } }, 13000);
+  codexLinuxStatsBarApplyTurnStart(state, { threadId, turn: { id: next } }, 15000);
+  const thread = state.threads[threadId];
+  assert.equal(thread.turnStats[turnId].serverStartedAt, 12000);
+  assert.equal(thread.turnStartedAt[turnId], 12000);
+  assert.equal(thread.turnStats[next].serverStartedAt, null);
+  assert.equal(thread.turnStartedAt[next], 15000);
+  assert.equal(codexLinuxStatsBarEmptyTurnStats().serverStartedAt, null);
+});
+
 test("turn scope accumulates per-turn totals and resets on turn start", () => {
   const state = freshState();
   assert.equal(codexLinuxStatsBarApplyTurnStart(state,
@@ -2048,6 +2164,27 @@ test("bar scopes Requests to the current turn across multi-turn threads", () => 
   // while the hover card carries the cumulative turns.
   assert.deepEqual(railVals(railCell(bar, "execution"))[2], "1");
   assert.equal(railHover(bar).TURNS, "2");
+});
+
+test("restoring an empty successor keeps prior thread totals out of the turn cells", () => {
+  const usage = usageParams();
+  const { threadId, turnId } = usage;
+  const pathname = "/local/" + threadId;
+  const { sandbox, localStorage } = runRuntime({ pathname });
+  sandbox[TURN_START_GLOBAL]({ threadId, turn: { id: turnId } });
+  sandbox[NOTIFY_GLOBAL](usage);
+  sandbox[TURN_GLOBAL]({ threadId, turn: { id: turnId, durationMs: 900 } });
+  const next = turnId + "-next";
+  sandbox[TURN_START_GLOBAL]({ threadId, turn: { id: next } });
+  sandbox[TURN_GLOBAL]({ threadId, turn: { id: next, durationMs: 300 } });
+  const keys = ["codex-linux-stats-bar-completed-v1", "codex-linux-stats-bar-usage-v1"];
+  const seedStorage = Object.fromEntries(keys.map(key => [key, localStorage.getItem(key)]));
+  assert.ok(keys.every(key => seedStorage[key]));
+  const restored = runRuntime({ pathname, seedStorage });
+  const bar = findBar(restored.document);
+  assert.deepEqual(railVals(railCell(bar, "tokens")), ["—", "—", "—"]);
+  assert.deepEqual(railVals(railCell(bar, "execution")), ["0ms", "0", "0"]);
+  assert.match(bar.title, /Thread total/);
 });
 
 test("known thread totals stay visible when idle and after a completed-turn snapshot is restored", () => {
@@ -2247,6 +2384,8 @@ test("history-only usage keeps context absent", () => {
     },
   }));
   const bar = findBar(document);
+  assert.match(bar.title, /Thread total/);
+  assert.deepEqual(railVals(railCell(bar, "execution")), ["—", "—", "—"]);
   assert.deepEqual(railVals(railCell(bar, "tokens")), ["—", "—", "—"]);
   assert.equal(railWalk(bar, n => n.attrs?.["data-cell"] === "context"), null);
 });

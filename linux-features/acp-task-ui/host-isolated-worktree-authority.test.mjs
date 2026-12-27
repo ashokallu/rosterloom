@@ -332,6 +332,7 @@ test('AC3: active writer and uncertain failed startup keep the retained checkout
   const listRes = await fx.host.list({ conversationId: 'parent' });
   const runningChildAId = listRes.json.children[0].childId;
 
+  const sessionsWhileActive = fx.observedSessions.length;
   let prematureReuse;
   let prematureReconcile;
   try {
@@ -346,16 +347,22 @@ test('AC3: active writer and uncertain failed startup keep the retained checkout
       modelId: fx.piSeat.model,
       message: 'Attempt reuse while A is still active'
     });
+    assert.equal(fx.observedSessions.length, sessionsWhileActive, 'no successor may start beside an active writer');
   } finally {
     releaseASend();
   }
   assert.equal(prematureReconcile.ok, false);
   assert.equal(prematureReconcile.code, 'prior_writer_unreconciled');
   assert.equal(prematureReuse.ok, false);
-  assert.equal(prematureReuse.body.code, 'prior_writer_unreconciled');
+  // An unsettled prompt cannot prove the scope a replacement would inherit, so
+  // admission refuses before the writer-release checks are reached.
+  assert.equal(prematureReuse.body.code, 'WRITE_SCOPE_UNVERIFIED');
+  assert.equal(prematureReuse.body.delivery, 'not-dispatched');
 
   const aDone = await aPromise;
   assert.equal(aDone.ok, true);
+  const settledA = (await fx.host.read({ conversationId: 'parent', childId: runningChildAId, complete: true })).json.child;
+  assert.equal(settledA.worktree.reusedByChildId, undefined, 'the refused reuse leaves A its checkout');
   fx.sessionHooks.museSend = null;
 
   await t.test('successor startup failure preserves and fences the prior checkout',

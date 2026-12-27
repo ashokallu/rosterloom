@@ -211,13 +211,21 @@ export async function inventoryCheckout(root,baseline,{
       if(baseline.states?.[name]?.kind==='unsupported')
         unsupported.push({path:name,kind:'baseline-unsupported',reason:baseline.states[name].reason});
       const previous=baseTree.get(name)??null,committed=headTree.get(name)??null,indexRows=cached.get(name)??null;
-      // Incoming changes may replace only a clean, untouched pre-repair path.
-      // Dirt and pre-existing writer commits keep their original baseline.
-      const fromIncoming=incomingPaths.has(name) && !Object.hasOwn(baseline.states??{},name) &&
-        JSON.stringify(previous)===JSON.stringify(commonTree.get(name)??null);
-      const original=fromIncoming ? incomingTree.get(name)??null : previous;
-      const baselineIndex=Object.hasOwn(baseline.indexStates??{},name)?baseline.indexStates[name]:original?[{mode:original.mode,oid:original.oid,stage:0}]:null;
       const input=baseline.states?.[name];
+      const incoming=incomingTree?.get(name)??null;
+      const savedIndex=baseline.indexStates?.[name];
+      // An incoming commit can absorb a pre-existing edit without changing
+      // its bytes or mode. Never absorb a distinct staged version, a conflict,
+      // ignored scratch, or a writer commit relative to the common ancestor.
+      const absorbed = incomingPaths.has(name) && incoming?.type === 'blob' &&
+        input?.kind === 'file' && input.gitOid === incoming.oid && input.mode === incoming.mode &&
+        !ignoredSet.has(name) && savedIndex?.length === 1 && savedIndex[0].stage === 0 &&
+        [previous, incoming].some(entry => entry?.oid === savedIndex[0].oid && entry.mode === savedIndex[0].mode);
+      const fromIncoming=incomingPaths.has(name) && (absorbed || !Object.hasOwn(baseline.states??{},name)) &&
+        JSON.stringify(previous)===JSON.stringify(commonTree.get(name)??null);
+      const original=fromIncoming ? incoming : previous;
+      const baselineIndex=!fromIncoming && Object.hasOwn(baseline.indexStates??{},name)
+        ? savedIndex : original?[{mode:original.mode,oid:original.oid,stage:0}]:null;
       const workChanged=input ? current.kind!==input.kind || current.sha256!==input.sha256 || current.mode!==input.mode : current.kind==='deleted' ? original!==null : !original || current.gitOid!==original.oid || current.mode!==original.mode;
       const headChanged=JSON.stringify(original)!==JSON.stringify(committed),indexChanged=JSON.stringify(baselineIndex)!==JSON.stringify(indexRows);
       if(!workChanged && !headChanged && !indexChanged)continue;
