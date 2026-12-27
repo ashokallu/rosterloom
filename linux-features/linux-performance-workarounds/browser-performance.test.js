@@ -318,7 +318,12 @@ test("Browser software compositing IPC reports software vs hardware accurately w
     }),
     true,
   );
-  assert.equal(codexLinuxIsSoftwareCompositing(null), false);
+  assert.equal(codexLinuxIsSoftwareCompositing(null), null);
+  assert.equal(codexLinuxIsSoftwareCompositing({ getGPUFeatureStatus: () => ({ gpu_compositing: "unknown" }) }), null);
+  assert.equal(codexLinuxIsSoftwareCompositing({
+    getGPUFeatureStatus: () => ({ gpu_compositing: "enabled" }),
+    commandLine: { hasSwitch: name => name === "disable-gpu-compositing" },
+  }), true);
 
   const renamed = softwareCompositingMainFixture
     .replace(/\btP\b/g, "elMod")
@@ -355,7 +360,10 @@ test("Browser software compositing IPC reports software vs hardware accurately w
   assert.deepEqual({ ...policyEvent.returnValue }, { enabled: true });
 });
 
-function createRedrawGuardHarness({ softwareCompositing, userActivation = false }) {
+function createRedrawGuardHarness({
+  softwareCompositing, userActivation = false, visibilityState = "visible",
+  setTimer = setTimeout, clearTimer = clearTimeout,
+}) {
   const intervals = new Map();
   const windowCaptureListeners = new Map();
   const windowBubbleListeners = new Map();
@@ -437,9 +445,12 @@ function createRedrawGuardHarness({ softwareCompositing, userActivation = false 
 
   const document = {
     readyState: "complete",
-    visibilityState: "visible",
+    visibilityState,
     activeElement: null,
     addEventListener(type, fn) { addListener(documentListeners, type, fn); },
+    removeEventListener(type, fn) {
+      documentListeners.set(type, (documentListeners.get(type) || []).filter(listener => listener !== fn));
+    },
     querySelectorAll(selector) { return selector === "video" ? videos : []; },
     getAnimations() { return animations; },
     elementsFromPoint() { return pointElements; },
@@ -460,7 +471,7 @@ function createRedrawGuardHarness({ softwareCompositing, userActivation = false 
           ipcRenderer: {
             sendSync(channel) {
               assert.equal(channel, SOFTWARE_COMPOSITING_CHANNEL);
-              return softwareCompositing;
+              return typeof softwareCompositing === "function" ? softwareCompositing() : softwareCompositing;
             },
           },
         };
@@ -475,8 +486,8 @@ function createRedrawGuardHarness({ softwareCompositing, userActivation = false 
     Boolean,
     Promise,
     queueMicrotask,
-    setTimeout,
-    clearTimeout,
+    setTimeout: setTimer,
+    clearTimeout: clearTimer,
     setInterval(fn, delay) {
       const id = intervals.size + 1;
       intervals.set(id, { fn, delay });
@@ -533,6 +544,110 @@ test("Browser software redraw guard stays completely inactive under hardware com
   assert.equal(video.pauseCalls, 0);
 });
 
+test("Browser software redraw guard retries unknown status while selected and suspends checks when hidden", () => {
+  let status;
+  let queries = 0;
+  const timers = new Set();
+  const harness = createRedrawGuardHarness({
+    visibilityState: "hidden", softwareCompositing: () => { queries += 1; return status; },
+    setTimer(callback) { timers.add(callback); return callback; },
+    clearTimer(callback) { timers.delete(callback); },
+  });
+  assert.equal(queries, 0);
+  assert.equal(harness.sandbox[SOFTWARE_REDRAW_GUARD_MARKER], "checking");
+  harness.document.visibilityState = "visible";
+  harness.emitDocument("visibilitychange", { isTrusted: false });
+  assert.equal(queries, 0);
+  harness.emitDocument("visibilitychange", { isTrusted: true });
+  assert.equal(harness.intervals.size, 0);
+  harness.document.visibilityState = "hidden";
+  harness.emitDocument("visibilitychange", { isTrusted: true });
+  assert.equal(timers.size, 0);
+  status = null;
+  harness.document.visibilityState = "visible";
+  harness.emitDocument("visibilitychange", { isTrusted: true });
+  assert.equal(queries, 2);
+  status = true;
+  const [retry] = timers;
+  timers.delete(retry);
+  retry();
+  assert.equal(harness.sandbox[SOFTWARE_REDRAW_GUARD_MARKER], "active");
+  assert.equal(harness.intervals.size, 1);
+  harness.emitDocument("visibilitychange", { isTrusted: true });
+  assert.equal(queries, 3);
+});
+
+test("Browser software redraw guard rechecks playback changes while visible and preserves media streams", async () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: true });
+  const unnoticed = harness.makeVideo({ muted: false, paused: true });
+  const deliberate = harness.makeVideo({ muted: true, paused: true });
+  const stream = harness.makeVideo({ muted: true, paused: true, srcObject: {} });
+  const detached = harness.makeVideo({ muted: false, paused: true, isConnected: true });
+  unnoticed.play();
+  stream.play();
+  detached.play();
+  await harness.emitWindow("click", { isTrusted: true, target: deliberate }, () => deliberate.play());
+  assert.equal(unnoticed.paused, false);
+  unnoticed.loop = true; // No volumechange or playing event follows this assignment.
+  detached.loop = true;
+  detached.isConnected = false;
+  const [sweep] = harness.intervals.values();
+  sweep.fn();
+  assert.equal(unnoticed.paused, true);
+  assert.equal(deliberate.paused, false);
+  assert.equal(stream.paused, false);
+  assert.equal(detached.paused, false);
+
+  harness.document.visibilityState = "hidden";
+  harness.emitDocument("visibilitychange", {});
+  const hidden = harness.makeVideo({ paused: true });
+  hidden.play();
+  assert.equal(hidden.paused, false);
+  harness.document.visibilityState = "visible";
+  harness.emitDocument("visibilitychange", {});
+  assert.equal(hidden.paused, true);
+});
+
+test("Browser software redraw guard pauses recurrent decoration and preserves finite controls and scrolling", async () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: true });
+  harness.document.timeline = {};
+  function fixture({ interactive = false, scrolling = false } = {}) {
+    const animation = Object.assign(harness.makeAnimation(1), {
+      animationName: "decoration",
+      timeline: scrolling ? {} : harness.document.timeline,
+    });
+    const target = {
+      closest(selector) { return selector === '[aria-hidden="true"]' || interactive ? this : null; },
+      getAnimations() { return [animation]; },
+    };
+    return { animation, target };
+  }
+  function start({ target }) {
+    harness.emitDocument("animationstart", { target, isTrusted: true, animationName: "decoration" });
+  }
+  const decoration = fixture();
+  const control = fixture({ interactive: true });
+  const scrolling = fixture({ scrolling: true });
+  const once = fixture();
+  start(once);
+  for (let i = 0; i < 2; i++) start(decoration);
+  assert.equal(decoration.animation.pauseCalls, 0);
+  start(decoration);
+  for (let i = 0; i < 3; i++) {
+    start(control);
+    start(scrolling);
+  }
+  assert.equal(decoration.animation.pauseCalls, 1);
+  assert.equal(once.animation.pauseCalls, 0);
+  assert.equal(control.animation.pauseCalls, 0);
+  assert.equal(scrolling.animation.pauseCalls, 0);
+
+  const duringInput = fixture();
+  await harness.emitWindow("wheel", { isTrusted: true, target: duringInput.target });
+  for (let i = 0; i < 3; i++) start(duringInput);
+  assert.equal(duringInput.animation.pauseCalls, 0);
+});
+
 test("Browser software redraw guard stops unattended video/infinite animations while preserving intentional playback", async () => {
   const harness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
 
@@ -585,11 +700,12 @@ test("Browser software redraw guard stops unattended video/infinite animations w
   gifVideo.play();
   assert.equal(gifVideo.paused, false);
 
-  // Unmuting a video after a trusted click also preserves playback.
+  // A local control can unmute and start its paired video.
   const unmutedLater = harness.makeVideo({ muted: true, autoplay: true });
   unmutedLater.play();
   assert.equal(unmutedLater.paused, true);
-  const customUnmute = harness.makeElement("BUTTON", { parent: article });
+  const audioBox = harness.makeElement("DIV", { parent: article, videosInside: [unmutedLater] });
+  const customUnmute = harness.makeElement("BUTTON", { attrs: { "aria-label": "Unmute" }, parent: audioBox });
   await harness.emitWindow("click", { isTrusted: true, target: customUnmute });
   unmutedLater.muted = false;
   unmutedLater.volume = 1;
@@ -640,13 +756,72 @@ test("Browser software redraw guard stops late script animations within one boun
   assert.equal(createRedrawGuardHarness({ softwareCompositing: false }).intervals.size, 0);
 });
 
-test("Browser software redraw guard preserves plain, localized, and keyboard Play controls in div and body without unlocking unrelated autoplay", async () => {
+test("Browser software redraw guard blocks programmatic video during unrelated clicks and typing", async () => {
+  const harness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: true });
+  const body = harness.makeElement("BODY");
+  const unrelated = harness.makeElement("BUTTON", {
+    attrs: { "aria-controls": "post-details" }, parent: body,
+  });
+  const typing = harness.makeElement("INPUT", {
+    attrs: { "aria-controls": "editor-video" }, parent: body,
+  });
+  harness.document.activeElement = typing;
+
+  for (const [type, event] of [
+    ["click", { target: unrelated }],
+    ["keydown", { target: typing, key: "k", code: "KeyK" }],
+    ["keydown", { target: typing, key: " ", code: "Space" }],
+  ]) {
+    const muted = harness.makeVideo({ paused: true });
+    const loop = harness.makeVideo({ paused: true, muted: false, loop: true });
+    const autoplay = harness.makeVideo({ paused: true, muted: false, autoplay: true });
+    const audible = harness.makeVideo({ paused: true, muted: false });
+    const details = harness.makeElement("DIV", { parent: body, videosInside: [muted] });
+    harness.document.getElementById = id => id === "editor-video" ? muted : details;
+    await harness.emitWindow(type, { isTrusted: true, ...event }, () => {
+      muted.play();
+      loop.play();
+      autoplay.play();
+      audible.play();
+    });
+    assert.equal(muted.paused, true, type);
+    assert.equal(loop.paused, true, type);
+    assert.equal(autoplay.paused, true, type);
+    assert.equal(autoplay.autoplay, false, type);
+    autoplay.play();
+    assert.equal(autoplay.paused, true, "removing autoplay must not unlock a script retry");
+    assert.equal(audible.paused, false, "ordinary audible playback stays available");
+  }
+});
+
+test("Browser software redraw guard allows direct-sibling Play in a section or article", async () => {
+  for (const tag of ["SECTION", "ARTICLE", "BODY"]) {
+    const harness = createRedrawGuardHarness({ softwareCompositing: true });
+    const videos = [];
+    const container = harness.makeElement(tag, { videosInside: videos });
+    const play = harness.makeElement("BUTTON", { parent: container });
+    const video = harness.makeVideo({ paused: true, loop: true, parentElement: container });
+    const unrelated = harness.makeVideo({ paused: true, loop: true });
+    videos.push(video);
+
+    await harness.emitWindow("click", { isTrusted: true, target: play }, () => {
+      video.play();
+      unrelated.play();
+    });
+    assert.equal(video.paused, tag === "BODY", tag);
+    assert.equal(unrelated.paused, true, tag);
+  }
+});
+
+test("Browser software redraw guard preserves plain, linked, and keyboard Play controls without unlocking unrelated autoplay", async () => {
   // Case 1: <div><video autoplay loop muted playsinline></video><button onclick="video.play()">Play</button></div>
   // plus a sibling unrelated autoplay video that must stay paused.
   const divHarness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
   const body = divHarness.makeElement("BODY");
-  const wrapper = divHarness.makeElement("DIV", { parent: body });
+  const wrapperVideos = [];
+  const wrapper = divHarness.makeElement("DIV", { parent: body, videosInside: wrapperVideos });
   const targetVideo = divHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: wrapper, parentNode: wrapper });
+  wrapperVideos.push(targetVideo);
   const unrelatedVideo = divHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: body, parentNode: body });
   await targetVideo.playAsync();
   await unrelatedVideo.playAsync();
@@ -658,16 +833,17 @@ test("Browser software redraw guard preserves plain, localized, and keyboard Pla
   const plainPlayButton = divHarness.makeElement("BUTTON", { parent: wrapper });
   let playTask;
   await divHarness.emitWindow("click", { isTrusted: true, target: plainPlayButton, detail: 1, clientX: 40, clientY: 40 }, () => {
-    playTask = targetVideo.playAsync();
+    playTask = Promise.all([targetVideo.playAsync(), unrelatedVideo.playAsync()]);
   });
   await playTask;
   assert.equal(targetVideo.paused, false, "plain Play button inside div keeps video playing after Blink inter-listener microtasks");
 
+  assert.equal(unrelatedVideo.paused, true, "a simultaneous sibling start must stay guarded");
   // Unrelated autoplay video must remain guarded after the Play click.
   await unrelatedVideo.playAsync();
   assert.equal(unrelatedVideo.paused, true, "clicking Play on one video does not unlock unrelated autoplay videos");
 
-  // Case 2: Both <video> and plain <button> directly inside <body> (localized text / icon button).
+  // A body-level localized or icon button names its player explicitly.
   const bodyHarness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
   const directBody = bodyHarness.makeElement("BODY");
   const bodyVideo = bodyHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: directBody, parentNode: directBody });
@@ -678,7 +854,10 @@ test("Browser software redraw guard preserves plain, localized, and keyboard Pla
   assert.equal(bodyOtherVideo.paused, true);
 
   // Untrusted synthetic click calling bodyVideo.play() must NOT unlock it.
-  const localizedButton = bodyHarness.makeElement("BUTTON", { parent: directBody });
+  bodyHarness.document.getElementById = id => id === "body-player" ? bodyVideo : null;
+  const localizedButton = bodyHarness.makeElement("BUTTON", {
+    attrs: { "aria-controls": "body-player" }, parent: directBody,
+  });
   let untrustedTask;
   await bodyHarness.emitWindow("click", { isTrusted: false, target: localizedButton, detail: 1 }, () => {
     untrustedTask = bodyVideo.playAsync();
@@ -696,15 +875,17 @@ test("Browser software redraw guard preserves plain, localized, and keyboard Pla
   await bodyOtherVideo.playAsync();
   assert.equal(bodyOtherVideo.paused, true, "sibling autoplay video directly in body stays paused");
 
-  // Case 2b: stopPropagation() prevents window bubble, yet the started video still stays playing
-  // and an unrelated sibling video stays paused once the tight next-task cleanup runs.
+  // A linked control still works when its handler stops propagation.
   const stopHarness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: false });
   const stopBody = stopHarness.makeElement("BODY");
   const stopVideo = stopHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: stopBody, parentNode: stopBody });
   const stopUnrelated = stopHarness.makeVideo({ muted: true, loop: true, autoplay: true, parentElement: stopBody, parentNode: stopBody });
   await stopVideo.playAsync();
   await stopUnrelated.playAsync();
-  const stopBtn = stopHarness.makeElement("BUTTON", { parent: stopBody });
+  stopHarness.document.getElementById = id => id === "stopped-player" ? stopVideo : null;
+  const stopBtn = stopHarness.makeElement("BUTTON", {
+    attrs: { "aria-controls": "stopped-player" }, parent: stopBody,
+  });
   let stopPlayTask;
   await stopHarness.emitWindow(
     "click",
@@ -736,10 +917,14 @@ test("Browser software redraw guard preserves plain, localized, and keyboard Pla
   await cornerVideo.playAsync();
   assert.equal(cornerVideo.paused, true, "keyboard click at (0,0) does not unlock unrelated video at viewport origin");
 
-  // Keyboard keydown (localized layout key with code KeyK) explicitly calling keyVideo.play().
+  // A focused custom control can use its localized keyboard shortcut.
   let keyPlayTask;
-  keyHarness.document.activeElement = localizedButton;
-  await keyHarness.emitWindow("keydown", { isTrusted: true, key: "л", code: "KeyK", target: localizedButton }, () => {
+  keyHarness.document.getElementById = id => id === "keyboard-player" ? keyVideo : null;
+  const keyControl = keyHarness.makeElement("DIV", {
+    attrs: { role: "button", "aria-controls": "keyboard-player" }, parent: keyBody,
+  });
+  keyHarness.document.activeElement = keyControl;
+  await keyHarness.emitWindow("keydown", { isTrusted: true, key: "л", code: "KeyK", target: keyControl }, () => {
     keyPlayTask = keyVideo.playAsync();
   });
   await keyPlayTask;
@@ -749,14 +934,17 @@ test("Browser software redraw guard preserves plain, localized, and keyboard Pla
 test("Browser software redraw guard keeps a watched video playing when the user mutes it", async () => {
   const harness = createRedrawGuardHarness({ softwareCompositing: true, userActivation: true });
   const body = harness.makeElement("BODY");
-  const localizedMute = harness.makeElement("BUTTON", { attrs: { "aria-label": "Ton aus" }, parent: body });
+  const localizedMute = harness.makeElement("BUTTON", {
+    attrs: { "aria-label": "Ton aus", "aria-controls": "watched-player" }, parent: body,
+  });
   const cases = [
-    ["m key", "keydown", { key: "m", target: body }, video => { video.muted = true; }],
-    ["volume key", "keydown", { key: "ArrowDown", target: body }, video => { video.volume = 0; }],
+    ["m key", "keydown", { key: "m", target: localizedMute }, video => { video.muted = true; }],
+    ["volume key", "keydown", { key: "ArrowDown", target: localizedMute }, video => { video.volume = 0; }],
     ["localized button", "click", { target: localizedMute }, video => { video.muted = true; }],
   ];
   for (const [label, type, event, mute] of cases) {
     const video = harness.makeVideo({ muted: false, volume: 0.8, paused: true });
+    harness.document.getElementById = id => id === "watched-player" ? video : null;
     video.play();
     assert.equal(video.paused, false, label);
     await harness.emitWindow(type, { isTrusted: true, ...event }, () => mute(video));
@@ -815,6 +1003,13 @@ test("Browser software redraw guard covers open shadow roots within a bounded sc
   const spinner = harness.makeAnimation(Infinity);
   const finite = harness.makeAnimation(2);
   nested.animations.push(spinner, finite);
+  delete nested.getAnimations;
+  nested.children = [{
+    getAnimations(options) {
+      assert.equal(options.subtree, true);
+      return nested.animations;
+    },
+  }];
   nestedVideo.paused = false;
   const outerHost = harness.makeElement("X-OUTER");
   attach(outerHost, [], [nestedHost]);
@@ -835,6 +1030,7 @@ test("Browser software redraw guard covers open shadow roots within a bounded sc
   const playerVideo = video();
   const playerHost = harness.makeElement("X-PLAYER");
   const player = attach(playerHost, [playerVideo]);
+  playerVideo.parentNode = player;
   const button = { ...harness.makeElement("BUTTON", { parent: null }), parentNode: player, getRootNode: () => player };
   await harness.emitWindow("click", { isTrusted: true, target: playerHost,
     composedPath: () => [button, player, playerHost] }, () => start(player, playerVideo));
@@ -859,11 +1055,13 @@ test("Browser software redraw guard covers open shadow roots within a bounded sc
 
 test("Browser software redraw guard allows one deferred start from the control's own container", async () => {
   const harness = createRedrawGuardHarness({ softwareCompositing: true });
+  let now = Date.now();
+  harness.sandbox.Date = { now: () => now };
   const body = harness.makeElement("BODY");
   const make = () => {
     const videosInside = [];
     const box = harness.makeElement("DIV", { parent: body, videosInside });
-    const video = harness.makeVideo({ muted: true, loop: true, paused: true });
+    const video = harness.makeVideo({ muted: true, loop: true, paused: true, parentElement: box });
     videosInside.push(video);
     return { video, videosInside, button: harness.makeElement("BUTTON", { attrs: { "aria-label": "Abspielen" }, parent: box }) };
   };
@@ -887,6 +1085,10 @@ test("Browser software redraw guard allows one deferred start from the control's
   await harness.waitNextTask();
   other.video.play();
   assert.equal(other.video.paused, true);
+  await harness.emitWindow("click", { isTrusted: true, target: other.button });
+  now += 1501;
+  other.video.play();
+  assert.equal(other.video.paused, true, "a delayed script must not inherit an expired interaction");
 });
 
 test("Browser software redraw guard needs the main-process status handler", () => {

@@ -73,7 +73,7 @@
     {
       "id": "browser-software-redraw-guard",
       "title": "Browser software redraw guard",
-      "description": "Pause unattended autoplaying videos and infinite CSS/Web animations in Workbench browser tabs only when software compositing is active.",
+      "description": "Reduce redraws from unattended video and continuous animation in visible Workbench browser guests using software compositing.",
       "enabledWhen": "parent"
     },
     {

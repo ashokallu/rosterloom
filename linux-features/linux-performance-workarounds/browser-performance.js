@@ -167,19 +167,21 @@ function applyAnnotationMutationScanPatch(extractedDir) {
 
 function codexLinuxIsSoftwareCompositing(app) {
   try {
+    const cmd = app && app.commandLine;
+    if (cmd && typeof cmd.hasSwitch === "function" &&
+        (cmd.hasSwitch("disable-gpu") || cmd.hasSwitch("disable-gpu-compositing"))) return true;
+  } catch {}
+  try {
     const status = app && typeof app.getGPUFeatureStatus === "function"
       ? app.getGPUFeatureStatus()
       : null;
-    const compositing = status && typeof status.gpu_compositing === "string"
-      ? status.gpu_compositing
-      : "";
-    if (compositing) return !compositing.startsWith("enabled");
-    const cmd = app && app.commandLine;
-    if (cmd && typeof cmd.hasSwitch === "function") {
-      return Boolean(cmd.hasSwitch("disable-gpu") || cmd.hasSwitch("disable-gpu-compositing"));
+    if (typeof status?.gpu_compositing === "string") {
+      if (status.gpu_compositing.startsWith("enabled")) return false;
+      if (/^(disabled|unavailable)_/.test(status.gpu_compositing)) return true;
     }
   } catch {}
-  return false;
+  // Electron can report no status before gpu-info-update.
+  return null;
 }
 
 function patchBrowserSoftwareCompositingStatus(source) {
@@ -206,23 +208,51 @@ function patchBrowserSoftwareCompositingStatus(source) {
   return source.slice(0, match.index) + replacement + source.slice(match.index + match[0].length);
 }
 
-function installBrowserSoftwareRedrawGuard(channel, marker) {
+function installBrowserSoftwareRedrawGuard(channel, marker, activate) {
   try {
-    if (globalThis[marker]) return;
-    let softwareCompositing = false;
-    try {
-      const electron = typeof require === "function" ? require("electron") : null;
-      const ipc = electron && electron.ipcRenderer;
-      if (ipc && typeof ipc.sendSync === "function") {
-        softwareCompositing = ipc.sendSync(channel) === true;
-      }
-    } catch {}
-    globalThis[marker] = true;
-    if (!softwareCompositing || typeof document === "undefined" || !document) return;
+    if (globalThis[marker] || typeof document === "undefined" || !document) return;
+    const electron = typeof require === "function" ? require("electron") : null;
+    const ipc = electron?.ipcRenderer;
+    if (typeof ipc?.sendSync !== "function") return;
+    globalThis[marker] = "checking";
+    let attempts = 0;
+    let timer = null;
+    let listening = false;
 
+    function check() {
+      timer = null;
+      if (document.visibilityState !== "hidden") {
+        let status;
+        try { status = ipc.sendSync(channel); } catch {}
+        if (status === true || status === false) {
+          if (listening) document.removeEventListener("visibilitychange", onVisibility);
+          globalThis[marker] = status === true && activate() ? "active" : "inactive";
+          return;
+        }
+        if (++attempts < 6) timer = setTimeout(check, 500);
+      }
+      if (!listening) {
+        document.addEventListener("visibilitychange", onVisibility);
+        listening = true;
+      }
+    }
+
+    function onVisibility(event) {
+      if (event.isTrusted !== true) return;
+      if (timer !== null) clearTimeout(timer);
+      attempts = 0;
+      check();
+    }
+    check();
+  } catch {}
+}
+
+function startBrowserSoftwareRedrawGuard() {
+  try {
     const ACTIVATION_WINDOW_MS = 1500;
-    const STOPPED_PROPAGATION_WINDOW_MS = 100;
-    const ANIMATION_SWEEP_INTERVAL_MS = 2000;
+    const REDRAW_SWEEP_INTERVAL_MS = 2000;
+    const DECORATIVE_RESTART_WINDOW_MS = 2500;
+    const MAX_TRACKED_VIDEOS = 512;
     const SHADOW_SCAN_SWEEP_BUDGET = 5000;
     const SHADOW_SCAN_LOAD_BUDGET = 20000;
     const MAX_WATCHED_SHADOW_ROOTS = 1000;
@@ -235,28 +265,25 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
     const ACTIVATION_CODES = new Set([
       "Enter", "NumpadEnter", "Space", "KeyK", "KeyM", "KeyP", "MediaPlayPause", "MediaPlay",
     ]);
-    const STOP_TAGS = new Set(["HTML", "MAIN"]);
-    const START_CONTROL_TAGS = new Set(["BUTTON", "SUMMARY", "INPUT", "A"]);
+    const VOLUME_KEYS = new Set(["ArrowDown", "ArrowUp", "AudioVolumeDown", "AudioVolumeUp", "AudioVolumeMute"]);
     const CONTROL_CONTAINER_BOUNDARIES = new Set(["BODY", "HTML", "MAIN", "ARTICLE", "SECTION"]);
+    const CONTROL_INPUT_TYPES = new Set(["button", "submit", "reset", "image", "range", "checkbox", "radio"]);
     const MEDIA_TESTID = /video|play|pause|mute|unmute|sound|volume|scrubber|gif|player/i;
     const MEDIA_LABEL = /\b(?:play|pause|mute|unmute|sound|audio|volume|video|gif|captions|fullscreen)\b/i;
     const MEDIA_CLASS = /\b(?:video-js|html5-video-player|ytp-)/i;
+    const INTERACTIVE_ANCESTOR = "a[href],button,input,select,textarea,summary,video,audio,canvas," +
+      "[contenteditable],[tabindex],[role=button],[role=link],[role=switch]," +
+      "[role=slider],[role=progressbar],[aria-live]";
 
     const allowedVideos = new WeakSet();
-    const attendedVideos = new WeakSet();
     const pausingVideos = new WeakSet();
+    const suppressedAutoplay = new WeakMap();
     const pendingStarts = new WeakMap();
+    const playingVideos = new Set();
     const watchedShadowRoots = new Set();
     const listeningShadowRoots = new WeakSet();
-    const dispatchesByEvent = new WeakMap();
-    let lastTrustedActivationAt = 0;
-    let lastTrustedInputAt = 0;
-    let activeTrustedDispatches = [];
-
-    function scheduleMicrotask(fn) {
-      if (typeof queueMicrotask === "function") queueMicrotask(fn);
-      else if (typeof Promise === "function") Promise.resolve().then(fn);
-    }
+    const decorativeStarts = new WeakMap();
+    let lastGuestActivityAt = -Infinity;
 
     function tagOf(node) {
       return node && typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
@@ -274,7 +301,7 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
       }
     }
 
-    function collectVideos(root) {
+    function collectVideos() {
       const found = [];
       const seen = new Set();
       const addFrom = (scope) => {
@@ -290,7 +317,6 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
       };
       addFrom(document);
       for (const shadowRoot of watchedShadowRoots) addFrom(shadowRoot);
-      if (root && root !== document) addFrom(root);
       return found;
     }
 
@@ -307,133 +333,78 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
     }
 
     function allowVideo(video) {
-      if (isVideo(video)) allowedVideos.add(video);
+      allowedVideos.add(video);
+      suppressedAutoplay.delete(video);
+      pendingStarts.delete(video);
+      playingVideos.delete(video);
     }
 
-    function allowVideosForControl(control) {
-      let box = control;
+    function authorizeVideo(video) {
+      if (!isVideo(video) || video.isConnected === false) return;
+      if (video.paused || video.ended) pendingStarts.set(video, Date.now());
+      else allowVideo(video);
+    }
+
+    function parentOf(node) {
+      return node?.parentElement || node?.parentNode || node?.host;
+    }
+
+    function isTypingTarget(node) {
+      const tag = tagOf(node);
+      const role = attrOf(node, "role");
+      return node?.isContentEditable || tag === "TEXTAREA" || role === "textbox" || role === "searchbox" ||
+        (tag === "INPUT" && !CONTROL_INPUT_TYPES.has(node.type || attrOf(node, "type")));
+    }
+
+    function isControl(node) {
+      const tag = tagOf(node);
+      const role = attrOf(node, "role");
+      return tag === "BUTTON" || tag === "INPUT" || tag === "A" || tag === "SUMMARY" ||
+        role === "button" || role === "link" || role === "slider" || role === "switch";
+    }
+
+    function videoForControl(control, mediaControl) {
+      const id = attrOf(control, "aria-controls").trim();
+      if (id) {
+        // ID references are local to the control's own document or shadow root.
+        const root = control.getRootNode?.() || document;
+        const linked = root.getElementById?.(id);
+        if (isVideo(linked)) return linked;
+        if (!mediaControl && !isMediaControl(linked)) return null;
+        const linkedVideos = linked?.querySelectorAll?.("video");
+        return linkedVideos?.length === 1 ? linkedVideos[0] : null;
+      }
+
+      // Plain and localized buttons can be paired with a video alongside
+      // them. Only media controls may search farther up their local player.
+      const parent = parentOf(control);
+      let box = mediaControl ? control : parent;
       for (let depth = 0; box && depth < 6; depth += 1) {
         const tag = tagOf(box);
-        if (STOP_TAGS.has(tag)) break;
-        if (typeof box.querySelectorAll === "function") {
-          const videos = box.querySelectorAll("video");
-          const limit = tag === "BODY" ? 1 : 2;
-          if (videos && videos.length > 0 && videos.length <= limit) {
-            for (const video of videos) allowVideo(video);
-            return;
-          }
+        const boundary = CONTROL_CONTAINER_BOUNDARIES.has(tag);
+        // A semantic player wrapper can pair siblings without opening up an
+        // ancestor search through the surrounding article or section.
+        if (boundary && !(box === parent && (tag === "ARTICLE" || tag === "SECTION"))) return null;
+        const videos = box.querySelectorAll?.("video");
+        if (videos?.length) {
+          if (videos.length !== 1) return null;
+          const video = videos[0];
+          return (mediaControl && !boundary) || parentOf(video) === box ? video : null;
         }
-        box = box.parentElement || box.parentNode || box.host;
+        if (!mediaControl || boundary) return null;
+        box = parentOf(box);
       }
-    }
-
-    // Some players start their video a moment after the click. Remember the one
-    // paused video that shares the control's own container, for one start only.
-    function expectDeferredStart(target) {
-      let node = target;
-      for (let depth = 0; node && depth < 5; depth += 1) {
-        if (START_CONTROL_TAGS.has(tagOf(node)) || attrOf(node, "role") === "button") break;
-        node = node.parentElement || node.parentNode || node.host;
-        if (depth === 4) node = null;
-      }
-      for (let depth = 0; node && depth < 6; depth += 1) {
-        if (CONTROL_CONTAINER_BOUNDARIES.has(tagOf(node))) return;
-        const videos = typeof node.querySelectorAll === "function" ? node.querySelectorAll("video") : [];
-        if (videos.length > 0) {
-          if (videos.length === 1 && videos[0].paused) pendingStarts.set(videos[0], Date.now());
-          return;
-        }
-        node = node.parentElement || node.parentNode || node.host;
-      }
-    }
-
-    function takeDeferredStart(video) {
-      const armedAt = pendingStarts.get(video);
-      pendingStarts.delete(video);
-      return armedAt !== undefined && Date.now() - armedAt <= ACTIVATION_WINDOW_MS;
-    }
-
-    function commitTrustedDispatch(dispatch) {
-      if (!dispatch) return;
-      for (const video of collectVideos(dispatch.root)) {
-        if (!video.paused && !dispatch.alreadyPlaying.has(video)) allowVideo(video);
-      }
-    }
-
-    function cleanupTrustedDispatch(dispatch) {
-      if (!dispatch || dispatch.cleaned) return;
-      dispatch.cleaned = true;
-      if (dispatch.timer != null && typeof clearTimeout === "function") {
-        clearTimeout(dispatch.timer);
-      }
-      dispatch.timer = null;
-      const index = activeTrustedDispatches.indexOf(dispatch);
-      if (index !== -1) activeTrustedDispatches.splice(index, 1);
-    }
-
-    function beginTrustedDispatch(event, target) {
-      const targetRoot = target && typeof target.getRootNode === "function"
-        ? target.getRootNode()
-        : null;
-      const root = targetRoot && targetRoot !== document ? targetRoot : null;
-      const alreadyPlaying = new Set();
-      for (const video of collectVideos(root)) {
-        if (!video.paused) alreadyPlaying.add(video);
-      }
-      const dispatch = {
-        root,
-        alreadyPlaying,
-        startedAt: Date.now(),
-        bubbled: false,
-        cleaned: false,
-        timer: null,
-      };
-      if (event && typeof event === "object") dispatchesByEvent.set(event, dispatch);
-      activeTrustedDispatches.push(dispatch);
-      // Fallback when target stops propagation before window bubble runs:
-      // commit transitioned videos and expire at the next macrotask boundary.
-      if (typeof setTimeout === "function") {
-        dispatch.timer = setTimeout(() => {
-          dispatch.timer = null;
-          commitTrustedDispatch(dispatch);
-          cleanupTrustedDispatch(dispatch);
-        }, 0);
-      }
-    }
-
-    function finishTrustedDispatch(event) {
-      if (!event || typeof event !== "object") return;
-      const dispatch = dispatchesByEvent.get(event);
-      if (!dispatch || dispatch.bubbled) return;
-      dispatch.bubbled = true;
-      commitTrustedDispatch(dispatch);
-      if (dispatch.timer != null && typeof clearTimeout === "function") {
-        clearTimeout(dispatch.timer);
-        dispatch.timer = null;
-      }
-      scheduleMicrotask(() => {
-        commitTrustedDispatch(dispatch);
-        cleanupTrustedDispatch(dispatch);
-      });
-    }
-
-    function isTrustedVideoActivation(video) {
-      const now = Date.now();
-      for (const dispatch of activeTrustedDispatches) {
-        if (!dispatch.cleaned && !dispatch.alreadyPlaying.has(video) &&
-            now - dispatch.startedAt <= STOPPED_PROPAGATION_WINDOW_MS) {
-          return true;
-        }
-      }
-      return false;
+      return null;
     }
 
     function allowVideosFromInteraction(event) {
       if (!event || event.isTrusted !== true) return;
-      lastTrustedInputAt = Date.now();
-      if ((event.type === "keydown" || event.type === "keyup") &&
-          !ACTIVATION_KEYS.has(event.key) && !ACTIVATION_CODES.has(event.code)) return;
-      lastTrustedActivationAt = Date.now();
+      lastGuestActivityAt = Date.now();
+      const keyboard = event.type === "keydown" || event.type === "keyup";
+      const volumeKey = keyboard && VOLUME_KEYS.has(event.key);
+      if (keyboard && !volumeKey && !ACTIVATION_KEYS.has(event.key) && !ACTIVATION_CODES.has(event.code)) return;
+      const activatesButton = !keyboard || event.key === "Enter" || event.key === " " ||
+        event.key === "Spacebar" || event.code === "Enter" || event.code === "NumpadEnter" || event.code === "Space";
       let eventPath = [];
       if (typeof event.composedPath === "function") {
         try {
@@ -441,11 +412,32 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
         } catch {}
       }
       // Outside an open shadow root event.target is only its host.
-      const target = eventPath[0] || event.target;
-      for (const node of eventPath) allowVideo(node);
-      allowVideo(target);
+      let target = eventPath[0] || event.target;
+      if (keyboard && !eventPath.length) {
+        target = document.activeElement || target;
+        while (target?.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
+      }
+      if (isTypingTarget(target) || isTypingTarget(event.target) || eventPath.some(isTypingTarget)) return;
       for (const node of eventPath) watchShadowRoot(node);
-      beginTrustedDispatch(event, target);
+      const directVideo = isVideo(target) ? target : eventPath.find(isVideo);
+      if (directVideo) {
+        authorizeVideo(directVideo);
+        return;
+      }
+
+      for (let control = target, depth = 0; control && depth < 5; control = parentOf(control), depth += 1) {
+        if (CONTROL_CONTAINER_BOUNDARIES.has(tagOf(control)) || isTypingTarget(control)) break;
+        const mediaControl = isMediaControl(control);
+        const linked = Boolean(attrOf(control, "aria-controls"));
+        if (mediaControl || linked || isControl(control)) {
+          const button = ["BUTTON", "INPUT"].includes(tagOf(control)) || attrOf(control, "role") === "button";
+          if (mediaControl || linked || (activatesButton && button)) {
+            const video = videoForControl(control, mediaControl);
+            if (video) authorizeVideo(video);
+          }
+          return;
+        }
+      }
 
       const hasPointerCoords =
         (event.type === "pointerdown" || event.type === "mousedown" ||
@@ -456,53 +448,50 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
         for (const scope of [document, ...eventPath.filter(isOpenShadowRoot)]) {
           if (typeof scope.elementsFromPoint !== "function") continue;
           try {
-            for (const node of scope.elementsFromPoint(event.clientX, event.clientY)) {
-              allowVideo(node);
+            const stack = scope.elementsFromPoint(event.clientX, event.clientY);
+            const overlay = stack.indexOf(target);
+            if (overlay !== -1 && isVideo(stack[overlay + 1])) {
+              authorizeVideo(stack[overlay + 1]);
+              return;
             }
           } catch {}
         }
       }
 
-      let cursor = target;
-      if (event.type === "keydown" || event.type === "keyup") {
-        cursor = document.activeElement || target;
-        while (cursor.shadowRoot && cursor.shadowRoot.activeElement) cursor = cursor.shadowRoot.activeElement;
-      }
-      expectDeferredStart(cursor);
-      for (let depth = 0; cursor && depth < 5; depth += 1) {
-        const tag = tagOf(cursor);
-        if (isMediaControl(cursor)) {
-          allowVideosForControl(cursor);
-          break;
-        }
-        if (CONTROL_CONTAINER_BOUNDARIES.has(tag)) break;
-        cursor = cursor.parentElement || cursor.parentNode || cursor.host;
-      }
     }
 
-    function isUnattendedVideo(video) {
-      if (!isVideo(video)) return false;
-      if (allowedVideos.has(video)) return false;
-      if (video.srcObject != null) return false;
-      const muted = Boolean(video.muted || video.defaultMuted || video.volume === 0);
-      const looping = Boolean(video.loop);
-      if (muted || looping) return true;
-      const hasAutoplay = Boolean(
+    function hasAutoplay(video) {
+      return Boolean(
         video.autoplay || (typeof video.hasAttribute === "function" && video.hasAttribute("autoplay")),
       );
-      if (!hasAutoplay) return false;
-      const userActivated = Boolean(
-        typeof navigator !== "undefined" && navigator && navigator.userActivation &&
-        navigator.userActivation.hasBeenActive,
-      );
-      return !userActivated && (Date.now() - lastTrustedActivationAt > ACTIVATION_WINDOW_MS);
     }
 
     function guardVideo(video) {
-      if (!isUnattendedVideo(video)) {
-        if (isVideo(video) && !video.paused) attendedVideos.add(video);
+      if (!isVideo(video) || document.visibilityState === "hidden") return false;
+      if (video.isConnected === false) {
+        playingVideos.delete(video);
         return false;
       }
+      const armedAt = pendingStarts.get(video);
+      if (armedAt !== undefined) {
+        if (Date.now() - armedAt <= ACTIVATION_WINDOW_MS) {
+          if (!video.paused && !video.ended) allowVideo(video);
+          return false;
+        }
+        pendingStarts.delete(video);
+      }
+      if (video.paused || video.ended || allowedVideos.has(video) || video.srcObject != null) {
+        playingVideos.delete(video);
+      } else if (playingVideos.size < MAX_TRACKED_VIDEOS) {
+        playingVideos.add(video);
+      }
+      if (allowedVideos.has(video) || video.srcObject != null) return false;
+      const autoplay = hasAutoplay(video);
+      const source = video.src || video.currentSrc || "";
+      // Removing the attribute must not make a script retry look intentional.
+      if (autoplay) suppressedAutoplay.set(video, source);
+      if (!autoplay && suppressedAutoplay.get(video) !== source &&
+          !video.muted && !video.defaultMuted && video.volume !== 0 && !video.loop) return false;
       try {
         if (video.autoplay) video.autoplay = false;
         if (typeof video.removeAttribute === "function" && typeof video.hasAttribute === "function" &&
@@ -517,28 +506,64 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
         } catch {} finally {
           pausingVideos.delete(video);
         }
+        if (video.paused) playingVideos.delete(video);
         return true;
       }
       return false;
     }
 
-    function pauseInfiniteAnimations(list) {
+    function pauseContinuousAnimations(list, repeated) {
       if (!list) return;
       for (const anim of list) {
         try {
           if (!anim || anim.playState !== "running" || typeof anim.pause !== "function") continue;
+          // Scroll- and view-driven timelines are part of the page's interaction.
+          if (anim.timeline && document.timeline && anim.timeline !== document.timeline) continue;
           const timing = anim.effect && typeof anim.effect.getTiming === "function"
             ? anim.effect.getTiming()
             : null;
-          if (timing && timing.iterations === Infinity) anim.pause();
+          const repeatedDecoration = repeated && anim.animationName === repeated.animationName &&
+            (anim.effect?.pseudoElement || "") === (repeated.pseudoElement || "");
+          if (timing?.iterations === Infinity || repeatedDecoration) anim.pause();
         } catch {}
       }
     }
 
-    function pauseAnimationsIn(scope) {
+    function pauseAnimationsIn(scope, repeated) {
+      if (document.visibilityState === "hidden") return;
       try {
-        if (typeof scope.getAnimations === "function") pauseInfiniteAnimations(scope.getAnimations());
+        if (typeof scope.getAnimations === "function") {
+          pauseContinuousAnimations(scope.getAnimations(), repeated);
+        } else if (isOpenShadowRoot(scope)) {
+          for (const child of scope.children || []) {
+            pauseContinuousAnimations(child.getAnimations({ subtree: true }));
+          }
+        }
       } catch {}
+    }
+
+    function isDecorativeTarget(target) {
+      let decorative = false;
+      for (let node = target; typeof node?.closest === "function"; node = node.getRootNode?.()?.host) {
+        if (node.isContentEditable || node.closest(INTERACTIVE_ANCESTOR)) return false;
+        decorative ||= Boolean(node.closest('[aria-hidden="true"]'));
+      }
+      return decorative && !target.querySelector?.(INTERACTIVE_ANCESTOR);
+    }
+
+    function onAnimationStart(event) {
+      const target = event?.target;
+      if (!target || document.visibilityState === "hidden") return;
+      let repeated = null;
+      if (event.isTrusted === true && event.animationName && isDecorativeTarget(target)) {
+        const now = Date.now();
+        const last = decorativeStarts.get(target);
+        const count = last?.name === event.animationName && last.pseudo === event.pseudoElement &&
+          now - last.at <= DECORATIVE_RESTART_WINDOW_MS ? last.count + 1 : 1;
+        decorativeStarts.set(target, { name: event.animationName, pseudo: event.pseudoElement, at: now, count });
+        if (count >= 3 && now - lastGuestActivityAt > ACTIVATION_WINDOW_MS) repeated = event;
+      }
+      pauseAnimationsIn(target, repeated);
     }
 
     function sweepAnimations() {
@@ -546,41 +571,14 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
       for (const shadowRoot of watchedShadowRoots) pauseAnimationsIn(shadowRoot);
     }
 
-    function onMediaEvent(event) {
-      const video = event && event.target;
-      if (!isVideo(video)) return;
-      if ((event.type === "play" || event.type === "playing") &&
-          (isTrustedVideoActivation(video) || takeDeferredStart(video))) {
-        allowVideo(video);
-        return;
-      }
-      guardVideo(video);
-    }
-
-    function onVolumeChange(event) {
-      const video = event && event.target;
-      if (!isVideo(video)) return;
-      if (!video.muted && video.volume > 0 &&
-          Date.now() - lastTrustedActivationAt <= ACTIVATION_WINDOW_MS) {
-        allowVideo(video);
-      } else if (!video.paused && attendedVideos.has(video) &&
-          Date.now() - lastTrustedInputAt <= ACTIVATION_WINDOW_MS) {
-        // Muting a video the user is already watching must not stop it.
-        allowVideo(video);
-      } else {
-        guardVideo(video);
-      }
-    }
-
     function listenForMedia(scope) {
-      for (const type of ["play", "playing", "loadedmetadata", "canplay"]) {
-        scope.addEventListener(type, onMediaEvent, true);
+      for (const type of ["play", "playing", "loadedmetadata", "canplay", "volumechange"]) {
+        scope.addEventListener(type, event => guardVideo(event.target), true);
       }
-      scope.addEventListener("volumechange", onVolumeChange, true);
-      scope.addEventListener("animationstart", (event) => {
-        const target = event && event.target;
-        if (target) pauseAnimationsIn(target);
-      }, true);
+      for (const type of ["pause", "ended", "emptied"]) {
+        scope.addEventListener(type, event => playingVideos.delete(event.target), true);
+      }
+      scope.addEventListener("animationstart", onAnimationStart, true);
     }
 
     function isOpenShadowRoot(node) {
@@ -630,41 +628,47 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
     }
 
     function sweepPeriodically() {
+      for (const video of playingVideos) guardVideo(video);
       scanShadowRoots(SHADOW_SCAN_SWEEP_BUDGET);
       sweepAnimations();
     }
 
     // Element.animate() and Animation.play() raise no DOM event, and the page's
     // own prototypes are out of reach from this isolated preload. A slow sweep
-    // bounds how long such an animation can keep repainting, and stops while the
-    // page is hidden.
-    let animationSweepTimer = null;
-    function syncAnimationSweep() {
+    // bounds how long such an animation can keep repainting. The same sweep
+    // catches playback that becomes unattended without another media event.
+    let redrawSweepTimer = null;
+    function syncRedrawSweep() {
       const wanted = document.visibilityState !== "hidden";
-      if (wanted && animationSweepTimer === null && typeof setInterval === "function") {
-        animationSweepTimer = setInterval(sweepPeriodically, ANIMATION_SWEEP_INTERVAL_MS);
-      } else if (!wanted && animationSweepTimer !== null) {
-        clearInterval(animationSweepTimer);
-        animationSweepTimer = null;
+      if (wanted && redrawSweepTimer === null && typeof setInterval === "function") {
+        redrawSweepTimer = setInterval(sweepPeriodically, REDRAW_SWEEP_INTERVAL_MS);
+      } else if (!wanted && redrawSweepTimer !== null) {
+        clearInterval(redrawSweepTimer);
+        redrawSweepTimer = null;
       }
     }
 
     function sweepDocument() {
+      syncRedrawSweep();
+      if (document.visibilityState === "hidden") return;
       try {
         if (typeof document.querySelectorAll === "function") {
-          for (const video of collectVideos(null)) guardVideo(video);
+          for (const video of collectVideos()) guardVideo(video);
         }
       } catch {}
       scanShadowRoots(SHADOW_SCAN_LOAD_BUDGET);
       sweepAnimations();
-      syncAnimationSweep();
     }
 
     const hostWindow = typeof window !== "undefined" && window ? window : document;
     if (typeof hostWindow.addEventListener === "function") {
       for (const type of ACTIVATION_EVENTS) {
         hostWindow.addEventListener(type, allowVideosFromInteraction, true);
-        hostWindow.addEventListener(type, finishTrustedDispatch, false);
+      }
+      for (const type of ["pointermove", "touchmove", "wheel", "scroll"]) {
+        hostWindow.addEventListener(type, event => {
+          if (event.isTrusted === true) lastGuestActivityAt = Date.now();
+        }, { capture: true, passive: true });
       }
       hostWindow.addEventListener("load", sweepDocument);
     }
@@ -676,11 +680,12 @@ function installBrowserSoftwareRedrawGuard(channel, marker) {
       }
     }
     if (document.readyState !== "loading") sweepDocument();
+    return true;
   } catch {}
 }
 
 function createBrowserSoftwareRedrawGuardSource() {
-  return `;(${installBrowserSoftwareRedrawGuard.toString()})(${JSON.stringify(SOFTWARE_COMPOSITING_CHANNEL)},${JSON.stringify(SOFTWARE_REDRAW_GUARD_MARKER)});`;
+  return `;(${installBrowserSoftwareRedrawGuard.toString()})(${JSON.stringify(SOFTWARE_COMPOSITING_CHANNEL)},${JSON.stringify(SOFTWARE_REDRAW_GUARD_MARKER)},${startBrowserSoftwareRedrawGuard.toString()});`;
 }
 
 function patchBrowserSoftwareRedrawGuard(source) {

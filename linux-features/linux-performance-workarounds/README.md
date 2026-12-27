@@ -65,26 +65,36 @@ their own processing.
 browser guest `webContents`, reporting whether Chromium's `gpu_compositing`
 feature status is non-`"enabled*"` (or `--disable-gpu` /
 `--disable-gpu-compositing` is active). `browser-software-redraw-guard` queries
-that check in `browser-page-preload.js` and activates only under software
-compositing, leaving hardware-accelerated sessions untouched. When active, it
-pauses unattended muted, looping, or non-user-activated autoplaying `<video>`
-panels and infinite (`iterations === Infinity`) CSS/Web animations that ignore
-`prefers-reduced-motion`, while preserving intentional user-initiated playback
-(direct video, overlay, player-control, or unmute interaction), `<audio>`, live
-`srcObject` streams, and finite animations/transitions. Script-created
-animations raise no DOM event, so a two-second sweep of the visible page catches
-infinite ones that start after load. The sweep stops while the page is hidden.
-Muting a video that is already playing with sound does not pause it. The build
-adds the guard only when the status check was added to the main process, because
-a synchronous query without a reply could stall every page load.
+that check in `browser-page-preload.js`. If Chromium's status is still unknown,
+the preload retries for a bounded interval while the guest is visible and
+tries again when it becomes visible. A hardware-compositing reply leaves the
+guard inactive.
+
+The guard pauses unattended muted, looping, or autoplaying
+`<video>` and infinite CSS/Web animations on ordinary time-based timelines.
+A two-second sweep of the visible guest catches script-created animations
+and rechecks ongoing video whose playback properties changed without an event.
+The guard preserves intentional playback, `<audio>`, live `srcObject` streams,
+and scroll-driven animations. Muting a watched video through its controls
+keeps it playing. Finite CSS animations identified as decorative by
+`aria-hidden` can also be paused after three consecutive starts no more than
+2.5 seconds apart. This rule skips controls, live regions and recent input or
+scrolling. The guard leaves other finite animations and transitions, page
+scripts, and `requestAnimationFrame` scheduling alone. The sweep stops when the
+guest is hidden. The build adds the guard only when the main-process status
+check is present, because a synchronous query without a reply could stall
+every page load.
 
 The guard also covers open shadow roots. It finds them from trusted input and
 from a bounded walk on the same two-second sweep, so a large page can take
 several sweeps to cover, and it watches at most 1,000 roots at once. Closed
-shadow roots are left alone. A control may start its video up to 1.5 seconds
-after the click when that video is the only one in the control's own container
-below `<body>`, `<main>`, `<article>` or `<section>`; other late silent starts
-stay paused.
+shadow roots are left alone. Trusted input authorizes only the video it
+targets. A Play control can identify its player through `aria-controls` or
+through an unambiguous local player container. Plain buttons can pair with
+a single direct-sibling video in a local container, including a section or
+article. The guard requires a video-specific interaction even after Chromium
+grants page-wide activation. A paused video has up to 1.5 seconds to begin
+after its own control is used.
 
 `hidden-secondary-pane` fixes the collapsed workspace secondary-pane visibility
 predicate when `retain` is `false` so hiding tabs hides (`display: none`) and
@@ -166,7 +176,9 @@ The community feature catalog lists these user-facing capabilities separately:
 - **Browser annotation surface observation** (`browser-annotation-surface-observer`): Observe the page for detached annotation surfaces while at least one surface is registered.
 - **Browser annotation mutation scans** (`browser-annotation-mutation-scans`): Traverse overlapping added subtrees once per annotation observer delivery.
 - **Browser software compositing status** (`browser-software-compositing-status`): Report Chromium software-compositing status to attached Workbench browser guests.
-- **Browser software redraw guard** (`browser-software-redraw-guard`): Pause unattended autoplaying videos and infinite CSS/Web animations in Workbench browser tabs only when software compositing is active.
+- **Browser software redraw guard** (`browser-software-redraw-guard`): Reduce
+  redraws from unattended video and continuous animation in visible Workbench
+  browser guests using software compositing.
 - **Attachment editor cursor workaround** (`image-editor-cursor`): Keep a visible native cursor over the attachment editor surface so the pointer stays exact while brush tools are active.
 - **Sidebar pagination retry guard** (`sidebar-pagination`): Stop the sidebar thread list from re-requesting the next page in a loop when a request returns nothing new.
 - **Worked for disclosure workaround** (`worked-for-disclosure`): Resize the expanding or collapsing turn activity body once instead of on every animation frame.
