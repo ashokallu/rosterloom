@@ -118,13 +118,13 @@ npm install --global @openai/codex@0.180.0 @agentclientprotocol/codex-acp@2.18.0
 ### DeepSeek Harness: `deepseek`
 
 - Needs `dsh`. ACP support is part of the CLI.
-- Tested: CLI `0.3.0-rc.5` with Node 24.24.0. It needs Node 24.22.3 or newer in
+- Tested: CLI `0.4.0-rc.1` with Node 24.24.0. It needs Node 24.22.3 or newer in
   24.x, or 26.13.1 or newer.
 - `0.2.2-rc.5` is the newest release for Node 24.9.0 up to those versions.
 - Vendor: [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
 ```bash
-npm install --global @deepseek-ai/dsh@0.3.0-rc.5
+npm install --global @deepseek-ai/dsh@0.4.0-rc.1
 ```
 
 If your default Node is older, give `dsh` its own Node. Desktop runs `dsh` with
@@ -135,7 +135,7 @@ lookup ambiguous, which can move other agents to the system Node.
 ```bash
 dsh_node="$HOME/.local/share/deepseek-harness/node-24.24.0"
 mise install-into node@24.24.0 "$dsh_node"
-PATH="$dsh_node/bin:$PATH" npm install --global --prefix "$dsh_node" @deepseek-ai/dsh@0.3.0-rc.5
+PATH="$dsh_node/bin:$PATH" npm install --global --prefix "$dsh_node" @deepseek-ai/dsh@0.4.0-rc.1
 ln -s "$dsh_node/bin/dsh" "$HOME/.local/bin/dsh"
 ```
 
