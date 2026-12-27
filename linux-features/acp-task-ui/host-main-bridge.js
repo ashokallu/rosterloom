@@ -426,12 +426,24 @@ try{
 var stored=JSON.parse(nodeFs.readFileSync(acpTaskAttentionAlertsFile,"utf8"));
 if(stored?.version!==1||!Array.isArray(stored.enabledTasks)||!stored.enabledTasks.every(acpChatAvailabilityKey))
 throw Error("Task attention alerts storage is invalid");
-return new Set(stored.enabledTasks);
-}catch(error){if(error.code==="ENOENT")return new Set();throw error;}
+var tasks=new Map(stored.enabledTasks.map(function(key){return [key,"standard"];}));
+if(stored.shortTasks!==undefined){
+if(!Array.isArray(stored.shortTasks)||!stored.shortTasks.every(function(key){return tasks.has(key);}))
+throw Error("Task attention alerts storage is invalid");
+for(var key of stored.shortTasks)tasks.set(key,"short");
 }
+return tasks;
+}catch(error){if(error.code==="ENOENT")return new Map();throw error;}
+}
+globalThis.__codexLinuxAcpTaskAttentionAlertMode=function(conversationId){
+try{
+if(acpChatAvailabilityKey(conversationId)!==null&&acpChatEffective(conversationId))
+return readTaskAttentionAlerts().get(conversationId)||"off";
+}catch(_){}
+return "off";
+};
 globalThis.__codexLinuxAcpTaskAttentionAlertsEnabled=function(conversationId){
-try{return acpChatAvailabilityKey(conversationId)!==null&&acpChatEffective(conversationId)&&readTaskAttentionAlerts().has(conversationId);}
-catch(_){return false;}
+return globalThis.__codexLinuxAcpTaskAttentionAlertMode(conversationId)!=="off";
 };
 var electronApp=null;
 try{electronApp=require("electron").app;}catch(electronError){}
@@ -823,17 +835,21 @@ if(action==="readTaskAttentionAlerts"||action==="setTaskAttentionAlerts"){
 var conversationId=acpChatAvailabilityKey(params?.conversationId);
 if(conversationId===null)return{ok:false,error:"An exact task is required"};
 try{
-var enabledTasks=readTaskAttentionAlerts();
+var tasks=readTaskAttentionAlerts();
 if(action==="setTaskAttentionAlerts"){
-if(typeof params.enabled!=="boolean")return{ok:false,error:"An explicit attention alerts preference is required"};
-if(params.enabled)enabledTasks.add(conversationId);else enabledTasks.delete(conversationId);
+if(typeof params.enabled!=="boolean"||(params.short!==undefined&&typeof params.short!=="boolean")||
+  (params.short===true&&!params.enabled))return{ok:false,error:"An explicit attention alerts preference is required"};
+if(params.enabled)tasks.set(conversationId,params.short===true?"short":"standard");else tasks.delete(conversationId);
 nodeFs.mkdirSync(nodePath.dirname(acpTaskAttentionAlertsFile),{recursive:true,mode:0o700});
 var tmp=acpTaskAttentionAlertsFile+".tmp-"+process.pid;
-nodeFs.writeFileSync(tmp,JSON.stringify({version:1,enabledTasks:[...enabledTasks]}),{mode:0o600});
+var shortTasks=[...tasks].filter(function(entry){return entry[1]==="short";}).map(function(entry){return entry[0];});
+nodeFs.writeFileSync(tmp,JSON.stringify({version:1,enabledTasks:[...tasks.keys()],shortTasks:shortTasks}),{mode:0o600});
 nodeFs.renameSync(tmp,acpTaskAttentionAlertsFile);
 if(!params.enabled&&typeof codexLinuxAttentionAlertSilenceTask==="function")codexLinuxAttentionAlertSilenceTask(conversationId);
 }
-return{ok:true,json:{conversationId,enabled:enabledTasks.has(conversationId)}};
+var preference={conversationId,enabled:tasks.has(conversationId)};
+if(tasks.get(conversationId)==="short")preference.short=true;
+return{ok:true,json:preference};
 }catch(_){return{ok:false,error:"Task attention alerts preference is unavailable"};}
 }
 if(action==="acpStartupStatus"){var statusJson={enabled:acpStartupEnabled,defaultEnabled:acpDefaultEnabled,revision:acpStartupRevision};var chatKey=params&&typeof params.conversationId==="string"?acpChatAvailabilityKey(params.conversationId):null;statusJson.chats=acpChatAvailabilitySnapshot();

@@ -1774,7 +1774,7 @@ test('a repeated list reuses the derived summary instead of re-reading every rec
   recordBytes = 0;
   const second = await store.list({ parentTaskId: 'parent' });
   assert.equal(second.children.length, 1);
-  assert.ok(recordBytes <= 1024, 'a repeated list reads only the record header');
+  assert.equal(recordBytes, 0, "an unchanged retained record needs no header read");
 });
 
 test('a repeated read reuses the durable output view instead of walking the journal again', async t => {

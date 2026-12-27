@@ -149,6 +149,7 @@ async function withFullAutopilot(options, body) {
       mode.revision = fullRevision(++serial);
       return { conversationId: mode.conversationId, enabled: mode.enabled, revision: mode.revision };
     } };
+  Object.assign(globalThis.__codexLinuxAcpTaskUiBridge, options.attentionBridge);
   const mount = new Element("div"), picker = acpTurnPickerFactory();
   const entry = picker.Entry({ jsx: (_, props) => props, taskId: mode.conversationId, submitKey: () => {} });
   const full = () => findFullNode(mount, (node) => node.getAttribute?.("data-acp-autopilot-full") != null);
@@ -191,7 +192,7 @@ test("Full Autopilot grant preview keeps the action above a collapsed counted ro
 });
 
 test("Full Autopilot submits the exact visible availableChoices, unstarted included, as explicit revision-bound choices", async () => {
-  await withFullAutopilot({}, async ({ mode, calls, full, rowBox, press }) => {
+  await withFullAutopilot({}, async ({ mode, calls, mount, full, rowBox, press }) => {
     assert.equal(full().textContent, "Enable full autopilot");
     assert.equal(full().disabled, false);
     const shown = mode.revision, visible = mode.available.map((item) => ({ kind: item.kind, modelId: item.modelId, effortId: item.effortId }));
@@ -206,8 +207,45 @@ test("Full Autopilot submits the exact visible availableChoices, unstarted inclu
     for (const item of calls[0].choices) assert.deepEqual(Object.keys(item).sort(), ["effortId", "kind", "modelId"]);
     // Only the host-confirmed result is drawn: every listed agent is selected and the button offers the way back.
     assert.equal(mode.enabled, true);
+    assertAutopilotControlsChecked(mount);
     assert.equal(full().textContent, "Turn off full autopilot");
     for (const item of mode.available) assert.equal(rowBox(item).checked, true);
+  });
+});
+
+function assertAutopilotControlsChecked(mount) {
+  for (const attr of ["data-acp-autopilot-toggle", "data-acp-autopilot-include-unstarted", "data-acp-autopilot-select-all"]) {
+    const checkbox = findFullNode(mount, (node) => node.getAttribute?.(attr) != null);
+    assert.equal(checkbox?.checked, true, attr);
+  }
+}
+
+test("task attention options switch between usual, short and off", async () => {
+  const writes = [];
+  const attentionBridge = {
+    readTaskAttentionAlerts: async ({ conversationId }) => ({ conversationId, enabled: false }),
+    setTaskAttentionAlerts: async (preference) => { writes.push(preference); return preference; },
+  };
+  await withFullAutopilot({ attentionBridge }, async ({ mount, settle }) => {
+    const get = (attr) => findFullNode(mount, (node) => node.getAttribute?.(attr) != null);
+    const normal = () => get("data-acp-attention-alerts-toggle");
+    const short = () => get("data-acp-short-attention-alerts-toggle");
+    async function choose(option, checked) {
+      assert.equal(option().disabled, false);
+      option().checked = checked;
+      option().fire("change");
+      await settle();
+    }
+    const checked = () => [normal().checked, short().checked];
+    assert.deepEqual(checked(), [false, false]);
+    await choose(normal, true);
+    assert.deepEqual(checked(), [true, false]);
+    await choose(short, true);
+    assert.deepEqual(checked(), [false, true]);
+    await choose(short, false);
+    assert.deepEqual(checked(), [false, false]);
+    assert.deepEqual(writes.map(({ enabled, short }) => [enabled, short === true]),
+      [[true, false], [true, true], [false, false]]);
   });
 });
 
@@ -1410,6 +1448,7 @@ test("Enable full autopilot before the first Send follows draft edits and activa
   await chat.select();
   assert.equal(chat.action(), "arm-draft");
   await chat.press();
+  assertAutopilotControlsChecked(chat.mount);
   assert.equal(chat.action(), "cancel-draft");
   assert.equal(chat.feedback(), "", "the status line is not repeated as feedback");
   assert.equal(chat.mount.textContent.split("nothing is enabled yet").length, 2);
@@ -1532,6 +1571,8 @@ test("a new chat offers only the draft request and activates it in the chat its 
     for (const name of ["data-acp-autopilot-toggle", "data-acp-autopilot-roster", "data-acp-autopilot-launch"])
       assert.equal(home.has(name), false);
     await home.press();
+    assertAutopilotControlsChecked(home.mount);
+    assert.equal(f.calls.length, 0);
     assert.equal(home.action(), "cancel-draft");
     assert.equal(home.mount.textContent.split("nothing is enabled yet").length, 2);
     await home.send("turn-1", createdBy("created-chat"));

@@ -2336,7 +2336,7 @@ function acpTaskInlineFactory() {
   function activityDisplayFreshness(state) {
     if (state.storedOnly || !taskAcpOn(state.taskId)) return "unavailable";
     if (freshSnapshot(state)) return "live";
-    if ((state.snapshotBusy || state.loading && !state.snapshotFailed) &&
+    if ((state.snapshotBusy || state.snapshotRestored || state.loading && !state.snapshotFailed) &&
         recentActivityTime(state.snapshotAt, LAST_KNOWN_ACTIVITY_MS)) return "last-known";
     return "unavailable";
   }
@@ -10688,7 +10688,7 @@ function acpTaskInlineFactory() {
       }
     }
     setText(state.snapshotTime, state.hasSnapshot ? (freshSnapshot(state) ? "Updated " : "Stale · last checked ") + readableTime(new Date(state.snapshotAt).toISOString()) : "");
-    var listRefreshing = state.snapshotFailed && state.snapshotBusy;
+    var listRefreshing = state.snapshotFailed && (state.snapshotBusy || state.snapshotRestored);
     setActivityStatus(state, listRefreshing ? (state.hasSnapshot
       ? "Session updates delayed · Showing the last known list. Retrying automatically."
       : "Waiting for the session list · Retrying automatically") :
@@ -11298,13 +11298,45 @@ function acpTaskInlineFactory() {
     renderResumeSessions(state, lastTurnId, resumeRecentTurnId, resumeRecentTurnDistance, turnId, resumeRetainedInfo);
     updateActivityToolbar(state);
   }
+  // Inline and Workbench share list evidence, never cards, drafts, grants or
+  // action readiness. Keep the original observation time across remounts.
+  var recentLists = new Map();
+  var listSequence = 0;
+  function rememberActivityList(state, host, sequence) {
+    var previous = recentLists.get(state.taskId);
+    if (previous && previous.sequence > sequence) return;
+    recentLists.delete(state.taskId);
+    if (!state.storedOnly && taskAcpOn(state.taskId)) {
+      recentLists.set(state.taskId, { host: host, sequence: sequence, at: state.snapshotAt,
+        children: state.children.slice() });
+      while (recentLists.size > 8) recentLists.delete(recentLists.keys().next().value);
+    }
+  }
+  function restoreActivityList(state) {
+    var saved = recentLists.get(state.taskId);
+    // The list can outlast its live counts, just as on a panel left open.
+    // activityDisplayFreshness expires those independently using saved.at.
+    if (!saved || saved.host !== bridge() || !taskAcpOn(state.taskId) ||
+        state.hasSnapshot && saved.at <= state.snapshotAt) return;
+    state.children = saved.children.filter(function (item) { return validChild(item, state.taskId); });
+    state.snapshotAt = saved.at;
+    state.hasSnapshot = true;
+    state.snapshotFailed = true;
+    state.snapshotRestored = true;
+  }
   function noteSnapshotFailure(state, detail, code) {
     state.snapshotFailed = true;
     state.snapshotFailureEpoch = (state.snapshotFailureEpoch || 0) + 1;
     state.snapshotError = String(detail || "host did not confirm").slice(0, 512);
-    state.snapshotBusy = code === "STORE_BUSY" || /(?:^|:\s*)Journal lock wait expired[.!]?$/i.test(state.snapshotError);
+    state.snapshotBusy = code === "STORE_BUSY" || (!code && /(?:^|:\s*)Journal lock wait expired[.!]?$/i.test(state.snapshotError));
+    if (state.snapshotBusy) restoreActivityList(state);
+    else recentLists.delete(state.taskId);
+    state.snapshotRestored = false;
     state.snapshotFailures = Math.min((state.snapshotFailures || 0) + 1, 6);
-    state.snapshotRetryAt = Date.now() + Math.min(60000, 3000 * Math.pow(2, state.snapshotFailures));
+    // A queued poll can miss the short journal deadline during a send.
+    // Keep trying at the working-session cadence instead of backing off to a minute.
+    state.snapshotRetryAt = Date.now() + (state.snapshotBusy ? POLL_INTERVAL_MS :
+      Math.min(60000, 3000 * Math.pow(2, state.snapshotFailures)));
     if (state.resumeGeneration) {
       state.resumeGeneration += 1;
       state.resumeSelection.clear();
@@ -11360,6 +11392,10 @@ function acpTaskInlineFactory() {
     state.children = current.concat(added);
     return true;
   }
+  // Both surfaces hear the same child events. Share only requests started
+  // within the debounce window so an event never joins a pre-event read.
+  var automaticLists = new Map();
+  var ACTIVITY_DEBOUNCE_MS = 250;
   function scheduleActivityRefresh(state) {
     if (!active(state) || state.loading || state.activityRefreshTimer != null ||
         document.visibilityState !== "visible" || !(state.activityRefreshPending || state.snapshotBusy)) return;
@@ -11367,7 +11403,7 @@ function acpTaskInlineFactory() {
       state.wasHidden = true;
       return;
     }
-    var delay = Math.max(250, (state.snapshotRetryAt || 0) - Date.now());
+    var delay = Math.max(ACTIVITY_DEBOUNCE_MS, (state.snapshotRetryAt || 0) - Date.now());
     state.activityRefreshTimer = setTimeout(function () {
       state.activityRefreshTimer = null;
       if (!active(state) || state.loading || document.visibilityState !== "visible") return;
@@ -11377,7 +11413,7 @@ function acpTaskInlineFactory() {
         return;
       }
       if (Date.now() < (state.snapshotRetryAt || 0)) { scheduleActivityRefresh(state); return; }
-      load(state, false, { quiet: true });
+      load(state, false, { quiet: true, automatic: true });
     }, delay);
   }
   function load(state, forceDetails, options) {
@@ -11408,7 +11444,7 @@ function acpTaskInlineFactory() {
     var enabledAtStart = taskAcpOn(state.taskId);
     var acpEpochAtStart = state.acpEpoch;
     var revealAtStart = state.pendingReveal;
-    var verified = false, skipped = false;
+    var verified = false, skipped = false, sequence;
     var taskAtStart = state.taskId;
     var loadPromise = Promise.resolve().then(function () {
       if (options?.canDispatch && !options.canDispatch()) { skipped = true; return; }
@@ -11417,14 +11453,19 @@ function acpTaskInlineFactory() {
       var report = state.panelTiming;
       var listStartedAt = Date.now();
       var sourceTurnId = validResumeTurnId(state.turnId);
-      var key = options?.pollLists && JSON.stringify([taskAtStart, sourceTurnId, enabledAtStart]);
-      var shared = options?.pollLists?.get(key);
-      if (!shared || shared.host !== host) {
+      var key = options?.automatic && JSON.stringify([taskAtStart, sourceTurnId, enabledAtStart, acpEpochAtStart]);
+      var shared = key && automaticLists.get(key);
+      if (!shared || shared.host !== host || listStartedAt - shared.started >= ACTIVITY_DEBOUNCE_MS) {
         var request = { conversationId: taskAtStart, ...(sourceTurnId ? { sourceTurnId: sourceTurnId } : {}),
           ...(report ? { panelTiming: report } : {}) };
-        shared = { host: host, reply: Promise.resolve(host.list(request)) };
-        if (key) options.pollLists.set(key, shared);
+        shared = { host: host, started: listStartedAt, sequence: ++listSequence, reply: Promise.resolve(host.list(request)) };
+        if (key) {
+          automaticLists.set(key, shared);
+          var release = function () { if (automaticLists.get(key) === shared) automaticLists.delete(key); };
+          shared.reply.then(release, release);
+        }
       }
+      sequence = shared.sequence;
       return shared.reply.then(function (result) {
         state.panelListMs = Date.now() - listStartedAt;
         return result;
@@ -11432,7 +11473,7 @@ function acpTaskInlineFactory() {
     }).then(function (result) {
       if (skipped || !active(state)) return;
       if (acpEpochAtStart !== state.acpEpoch || enabledAtStart !== taskAcpOn(state.taskId)) { state.reloadAfterLoad = true; return; }
-      if (!result || !Array.isArray(result.children)) {
+      if (!result || result.ok === false || result.error || !Array.isArray(result.children)) {
         var listError = result && typeof result.error === "string" && result.error || "host returned no verified list";
         noteSnapshotFailure(state, listError, result && result.code);
         renderPage(state);
@@ -11450,6 +11491,8 @@ function acpTaskInlineFactory() {
         refreshGrantAgents(state);
       state.snapshotAt = Date.now();
       state.snapshotFailed = false;
+      state.snapshotRestored = false;
+      rememberActivityList(state, host, sequence);
       state.snapshotError = null;
       state.snapshotBusy = false;
       state.snapshotFailures = 0;
@@ -11890,7 +11933,6 @@ function acpTaskInlineFactory() {
     state.wasHidden = !isSurfaceVisible(root);
   }
   function pollMountedSurfaces() {
-    var pollLists = new Map();
     pollers.forEach(function (state) {
       if (!active(state)) { dispose(state); return; }
       state.pollTick += 1;
@@ -11908,7 +11950,7 @@ function acpTaskInlineFactory() {
       // session that is actually working keeps the fast one.
       if (!state.loading && (panelBusy(state) || state.pollTick % 4 === 0) &&
           (!state.snapshotFailed || Date.now() >= (state.snapshotRetryAt || 0))) {
-        load(state, false, { quiet: true, pollLists: pollLists });
+        load(state, false, { quiet: true, automatic: true });
       }
       // A pending request has no result to paint. Repaint only when time
       // changes what the last observation may say, including expiry.
@@ -11964,6 +12006,8 @@ function acpTaskInlineFactory() {
       var enabled = taskAcpOn(taskId);
       if (active(state) && enabled !== state.acpWasEnabled) {
         state.acpWasEnabled = enabled;
+        recentLists.delete(taskId);
+        state.snapshotRestored = false;
         state.acpEpoch++;
         state.resumeGeneration++;
         state.resumeScopeGeneration = (state.resumeScopeGeneration || 0) + 1;
@@ -13880,8 +13924,9 @@ function acpTaskInlineFactory() {
     state.release = function () { if (state.alive) dispose(state); };
     mounts.set(root, state);
     syncTurn(state, entries);
+    restoreActivityList(state);
     renderPage(state);
-    load(state);
+    load(state, false, { automatic: true });
     state.pollTick = 0;
     observeSurfaceVisibility(state);
     joinPoll(state);

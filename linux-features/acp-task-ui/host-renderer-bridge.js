@@ -340,12 +340,19 @@ return{ok:true,json:json===null?{}:json,...(response.deduplicated===true?{dedupl
 function taskAttentionAlerts(action,payload){
 var conversationId=payload?.conversationId,write=action==="setTaskAttentionAlerts";
 if(typeof conversationId!=="string"||!/^[A-Za-z0-9:._-]{1,256}$/.test(conversationId)||
-(write&&typeof payload.enabled!=="boolean"))return Promise.resolve(bridgeError("an exact task and preference are required"));
-return call(action,write?{conversationId:conversationId,enabled:payload.enabled}:{conversationId:conversationId}).then(function(result){
+(write&&(typeof payload.enabled!=="boolean"||(payload.short!==undefined&&typeof payload.short!=="boolean")||
+  (payload.short===true&&!payload.enabled))))return Promise.resolve(bridgeError("an exact task and preference are required"));
+var params={conversationId:conversationId};
+if(write){params.enabled=payload.enabled;if(payload.short===true)params.short=true;}
+return call(action,params).then(function(result){
 if(!result.ok)return bridgeError(result.error);
 var json=result.json;
-return json?.conversationId===conversationId&&typeof json.enabled==="boolean"&&(!write||json.enabled===payload.enabled)
-?{conversationId:conversationId,enabled:json.enabled}:bridgeError("the host did not confirm the task's attention alerts preference");
+var short=json?.short===true;
+if(json?.conversationId!==conversationId||typeof json.enabled!=="boolean"||
+  (json.short!==undefined&&typeof json.short!=="boolean")||(short&&!json.enabled)||
+  (write&&(json.enabled!==params.enabled||short!==(params.short===true))))
+return bridgeError("the host did not confirm the task's attention alerts preference");
+return short?{conversationId:conversationId,enabled:true,short:true}:{conversationId:conversationId,enabled:json.enabled};
 });
 }
 // Opaque authz invalidation channel (Phase 5B). One stored-state subscription

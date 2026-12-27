@@ -193,17 +193,21 @@ const ATTENTION_SOUND_HELPER =
   `codexLinuxAttentionAlertTimer!=null&&(clearTimeout(codexLinuxAttentionAlertTimer),codexLinuxAttentionAlertTimer=null);` +
   `try{codexLinuxAttentionAlertPlayer?.kill?.()}catch{}` +
   `codexLinuxAttentionAlertPlayer=null,codexLinuxAttentionAlertPulseCount=0}` +
-  `function codexLinuxAttentionAlertTaskEnabled(task){` +
-  `if(typeof task!==\`string\`||!/^[A-Za-z0-9:._-]{1,256}$/.test(task))return false;` +
-  `try{return globalThis.__codexLinuxAcpTaskAttentionAlertsEnabled?.(task)===true}catch{return false}}` +
+  `function codexLinuxAttentionAlertTaskMode(task){` +
+  `if(typeof task!==\`string\`||!/^[A-Za-z0-9:._-]{1,256}$/.test(task))return null;` +
+  `try{let read=globalThis.__codexLinuxAcpTaskAttentionAlertMode;` +
+  `if(typeof read===\`function\`){let mode=read(task);return mode===\`short\`||mode===\`standard\`?mode:null}` +
+  `return globalThis.__codexLinuxAcpTaskAttentionAlertsEnabled?.(task)===true?\`standard\`:null}catch{return null}}` +
   `function codexLinuxAttentionAlertSilenceTask(task){` +
   `for(let[id,event]of ${ATTENTION_ACTIVE_EVENTS_MARKER})if(task===void 0||event.task===task)${ATTENTION_ACTIVE_EVENTS_MARKER}.delete(id);` +
   `if(${ATTENTION_ACTIVE_EVENTS_MARKER}.size===0)codexLinuxAttentionAlertEnd()}` +
   `function codexLinuxAttentionAlertPulse(){` +
   // The task can be disabled while a request is waiting for the grace timer
   // or while an episode is repeating. Verify again before launching audio.
-  `for(let[id,event]of ${ATTENTION_ACTIVE_EVENTS_MARKER})` +
-  `if(!codexLinuxAttentionAlertTaskEnabled(event.task))${ATTENTION_ACTIVE_EVENTS_MARKER}.delete(id);` +
+  // Count from the first audible pulse, after the request grace period.
+  `let now=Date.now();for(let[id,event]of ${ATTENTION_ACTIVE_EVENTS_MARKER}){` +
+  `let mode=codexLinuxAttentionAlertTaskMode(event.task);event.firstPulseAt??=now;` +
+  `if(!mode||mode===\`short\`&&now-event.firstPulseAt>=1e4)${ATTENTION_ACTIVE_EVENTS_MARKER}.delete(id)}` +
   `if(${ATTENTION_ACTIVE_EVENTS_MARKER}.size===0){codexLinuxAttentionAlertEnd();return}` +
   `try{codexLinuxAttentionAlertPlayer?.kill?.()}catch{}` +
   `codexLinuxAttentionAlertPlayer=codexLinuxAttentionAlertSpawn(),codexLinuxAttentionAlertPulseCount+=1;` +
@@ -266,7 +270,7 @@ const ATTENTION_SOUND_HELPER =
   `e===\`interrupted\`||e===\`cancelled\`?\`cancellation\`:null}` +
   `function ${ATTENTION_SOUND_MARKER}(e,t,n,task){` +
   `if(process.platform!==\`linux\`||typeof n!==\`string\`||n.length===0||n.length>256)return;` +
-  `if(!codexLinuxAttentionAlertTaskEnabled(task))return;` +
+  `if(!codexLinuxAttentionAlertTaskMode(task))return;` +
   `if(e===\`turn-complete\`){` +
   `let r=String(process.env.CODEX_LINUX_TASK_ALERT_SOUND??\`all\`).trim().toLowerCase();` +
   `if(![\`all\`,\`completion\`,\`failure\`,\`cancellation\`,\`off\`].includes(r))r=\`off\`;` +

@@ -637,6 +637,81 @@ test("two expanded sessions keep metrics visible and retain independent details"
   assert.equal(detailsOf(refreshedSecond).open, false);
 });
 
+test("Activity remounts share a busy retry and retain only the same chat's last verified list", async () => {
+  const f = fixture({ childCount: 167, manualClock: true, childData: (index, record) => ({
+    ...record, activityObservedAt: new Date().toISOString(), activityState: index === 0 ? "working" : "idle"
+  }) });
+  await flush();
+  const total = root => find(root, n => n.getAttribute("data-acp-overview-count") === "total")?.textContent;
+  assert.equal(total(f.mount), "167 sessions");
+  f.props.ref(null);
+  const goodList = f.bridge.list;
+  let calls = 0;
+  f.bridge.list = async () => {
+    calls++;
+    return { code: "STORE_BUSY", error: "Journal lock wait expired" };
+  };
+  const releases = [];
+  function open(task, surface) {
+    const root = new Element("div");
+    f.body.appendChild(root);
+    releases.push(f.factory.mount(root, task, [{ turn: { turnId: TURN } }], undefined, surface));
+    return root;
+  }
+  try {
+    const inline = open(TASK);
+    const workbench = open(TASK, "workbench");
+    for (const root of [inline, workbench]) {
+      assert.equal(total(root), "167 sessions");
+      assert.match(root.textContent, /Stale · last checked/);
+    }
+    await flush();
+    assert.equal(calls, 1);
+    for (let retry = 0; retry < 3; retry++) {
+      f.advanceClock(3000);
+      for (let tick = 0; tick < 4; tick++) f.fireTimer();
+      await flush();
+      assert.equal(calls, retry + 2);
+      assert.match(workbench.textContent, /Session updates delayed/);
+    }
+    f.advanceClock(61000);
+    const late = open(TASK, "workbench");
+    await flush();
+    assert.equal(total(late), "167 sessions");
+    assert.match(late.textContent, /Live counts unavailable/);
+    assert.match(late.textContent, /Session updates delayed/);
+    const other = open(TASK + "-other");
+    await flush();
+    assert.equal(total(other), undefined);
+    assert.match(other.textContent, /Waiting for the session list/);
+    f.bridge.list = goodList;
+    f.advanceClock(3000);
+    for (let tick = 0; tick < 4; tick++) f.fireTimer();
+    await flush();
+    for (const root of [inline, workbench, late]) {
+      assert.equal(total(root), "167 sessions");
+      assert.doesNotMatch(root.textContent, /Session updates delayed|Stale · last checked/);
+    }
+    assert.doesNotMatch(other.textContent, /167 sessions/);
+  } finally {
+    releases.forEach(release => release());
+  }
+});
+
+test("Activity remount never treats an explicit list failure as a busy or successful snapshot", async () => {
+  const f = fixture({ childCount: 3 });
+  await flush();
+  f.bridge.list = async () => ({ ok: false, code: "STORE_CORRUPT", error: "Invalid record", children: [] });
+  const root = new Element("div");
+  f.body.appendChild(root);
+  const release = f.factory.mount(root, TASK, [{ turn: { turnId: TURN } }], undefined, "workbench");
+  try {
+    await flush();
+    assert.match(root.textContent, /ACP activity refresh failed: Invalid record/);
+    assert.doesNotMatch(root.textContent, /Session updates delayed/);
+  } finally { release(); }
+});
+
 test("journal lock contention keeps the last list and automatically recovers after backoff", async () => {
   const f = fixture({ childCount: 3, manualClock: true });
   await flush();

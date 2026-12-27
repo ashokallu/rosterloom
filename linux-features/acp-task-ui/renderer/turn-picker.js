@@ -4314,6 +4314,33 @@ function acpTurnPickerFactory() {
       : "Turn on full autopilot for " + draft.count + (draft.count === 1 ? " agent" : " agents") +
         " in the current draft after the next successful Send";
   }
+  function autopilotMasterControl() {
+    var label = el("label"), toggle = el("input"); toggle.type = "checkbox";
+    toggle.setAttribute("data-acp-autopilot-toggle", "");
+    toggle.setAttribute("aria-label", "Enable ACP Autopilot");
+    label.setAttribute("data-acp-autopilot-master", "");
+    return { label: label, toggle: toggle };
+  }
+  function appendArmedAutopilotControls(box, key, state, armed) {
+    var master = autopilotMasterControl();
+    master.toggle.checked = true;
+    master.toggle.addEventListener("change", function () { changeAutopilotDraft(key, state, armed); });
+    master.label.append(master.toggle, el("span", "Enable ACP Autopilot after Send succeeds"));
+    box.appendChild(master.label);
+    var options = el("div"); options.setAttribute("data-acp-autopilot-options", "");
+    for (var [attr, labelText] of [
+      ["data-acp-autopilot-include-unstarted", "Include agents that have not started yet"],
+      ["data-acp-autopilot-select-all", "Select all eligible agents"]
+    ]) {
+      var label = el("label"), checkbox = el("input"); checkbox.type = "checkbox";
+      checkbox.checked = true;
+      checkbox.disabled = true;
+      checkbox.setAttribute(attr, "");
+      label.append(checkbox, el("span", labelText));
+      options.appendChild(label);
+    }
+    box.appendChild(options);
+  }
   // A chat without a task has no grant, revision or live session. Offer only the
   // request that its first Send can carry into the confirmed new chat.
   function autopilotNewChatPanel(state, key, host) {
@@ -4357,6 +4384,7 @@ function acpTurnPickerFactory() {
     button.setAttribute("aria-describedby", control.feedback ? note.id + " " + feedback.id : note.id);
     preview.appendChild(feedback);
     preset.append(button, preview); box.append(legend, preset);
+    if (armed) appendArmedAutopilotControls(box, key, state, armed);
     if (draft.count) box.appendChild(autopilotPreviewRoster(state, key, draft.rows, true));
     return box;
   }
@@ -4811,20 +4839,22 @@ function acpTurnPickerFactory() {
     enableAll.setAttribute("aria-describedby", feedback ? note.id + " " + feedbackEl.id : note.id);
     preview.appendChild(feedbackEl);
     preset.append(enableAll, preview); box.appendChild(preset);
+    if (armed) appendArmedAutopilotControls(box, key, state, armed);
     if (showDraft && draft.count) box.appendChild(autopilotPreviewRoster(state, key, draft.rows, true));
     if (!full && !showDraft && available.length) box.appendChild(autopilotPreviewRoster(state, key, available, false));
-    var label = el("label"), toggle = el("input"); toggle.type = "checkbox";
-    toggle.checked = control.enabled === true; toggle.disabled = control.pending || !validPlanApprovalRevision(control.revision) ||
-      !control.enabled && !autopilotListCurrent(control);
-    toggle.setAttribute("data-acp-autopilot-toggle", ""); toggle.setAttribute("aria-label", "Enable ACP Autopilot");
-    toggle.addEventListener("change", function () {
-      if (toggle.checked && !grantControlsCurrent()) return;
-      setTaskAutopilot(key, state, toggle.checked, control.allowAll,
-        control.choices.filter(function (item) { return item.selected; })
-          .map(function (item) { return autopilotSelectors(control.availableChoices, item); }));
-    });
-    label.setAttribute("data-acp-autopilot-master", "");
-    label.append(toggle, el("span", "Let the orchestrator control selected live sessions")); box.appendChild(label);
+    if (!armed) {
+      var master = autopilotMasterControl(), toggle = master.toggle;
+      toggle.checked = control.enabled === true; toggle.disabled = control.pending || !validPlanApprovalRevision(control.revision) ||
+        !control.enabled && !autopilotListCurrent(control);
+      toggle.addEventListener("change", function () {
+        if (toggle.checked && !grantControlsCurrent()) return;
+        setTaskAutopilot(key, state, toggle.checked, control.allowAll,
+          control.choices.filter(function (item) { return item.selected; })
+            .map(function (item) { return autopilotSelectors(control.availableChoices, item); }));
+      });
+      master.label.append(toggle, el("span", "Let the orchestrator control selected live sessions"));
+      box.appendChild(master.label);
+    }
     if (control.enabled) {
       var scopeOptions = el("div");
       scopeOptions.setAttribute("data-acp-autopilot-options", "");
@@ -4842,6 +4872,7 @@ function acpTurnPickerFactory() {
       includeLabel.append(include, el("span", "Include agents from the latest grant that have not started yet"));
       scopeOptions.appendChild(includeLabel);
       var allLabel = el("label"), all = el("input"); all.type = "checkbox";
+      all.setAttribute("data-acp-autopilot-select-all", "");
       // Only the host-confirmed state is drawn; a pending change never shows a checked box.
       all.checked = control.allowAll;
       // With no live agent listed and unstarted agents hidden, the first press only lists the grant's agents for review.
@@ -4858,7 +4889,7 @@ function acpTurnPickerFactory() {
       allBody.append(allText, allHint);
       allLabel.setAttribute("data-acp-autopilot-scope", "all"); allLabel.setAttribute("data-acp-checked", String(all.checked));
       allLabel.append(all, allBody); scopeOptions.appendChild(allLabel);
-      if (!followsDraft) box.appendChild(scopeOptions);
+      if (!armed) box.appendChild(scopeOptions);
       var liveRows = control.choices.filter(function (item) { return item.liveSessionCount > 0; });
       var shownChoices = followsDraft ? liveRows : control.choices;
       var selectedChoices = shownChoices.filter(function (item) { return control.allowAll || item.selected; }).length;
@@ -9915,75 +9946,79 @@ function acpTurnPickerFactory() {
     box.setAttribute("data-acp-attention-alerts", "");
     var legend = el("legend", "Attention alerts for this task");
     legend.appendChild(createHelpButton("Attention alerts for this task",
-      "Plays an alert sound when this task needs attention, such as a completed turn or a question waiting for your reply. Applies to this task only and stays off by default for new tasks until you check it.",
+      "Plays a sound when this task needs attention, such as a completed turn or a question waiting for your reply. Choose Attention alerts for the usual duration or Short attention alerts for up to 10 seconds. Uncheck the selected option to turn sounds off.",
       "attention-alerts-help"));
     box.appendChild(legend);
-    var label = el("label"), checkbox = el("input"), copy = el("span", "Attention alerts");
-    checkbox.type = "checkbox";
-    checkbox.disabled = true;
-    checkbox.checked = false;
-    checkbox.setAttribute("data-acp-attention-alerts-toggle", "");
-    checkbox.setAttribute("data-acp-focus", "attention-alerts");
-    checkbox.setAttribute("aria-label", "Attention alerts");
-    label.append(checkbox, copy);
-    box.appendChild(label);
+    var normalSelector = "[data-acp-attention-alerts-toggle]";
+    var shortSelector = "[data-acp-short-attention-alerts-toggle]";
+    function addOption(title, attr, focus) {
+      var label = el("label"), checkbox = el("input");
+      checkbox.type = "checkbox";
+      checkbox.disabled = true;
+      checkbox.setAttribute(attr, "");
+      checkbox.setAttribute("data-acp-focus", focus);
+      checkbox.setAttribute("aria-label", title);
+      label.append(checkbox, el("span", title));
+      box.appendChild(label);
+      return checkbox;
+    }
+    var normal = addOption("Attention alerts", "data-acp-attention-alerts-toggle", "attention-alerts");
+    var short = addOption("Short attention alerts (10s)", "data-acp-short-attention-alerts-toggle", "short-attention-alerts");
     var hint = el("small");
     hint.setAttribute("data-acp-attention-alerts-hint", "");
     box.appendChild(hint);
     var host = bridge();
     if (typeof key !== "string") {
       hint.textContent = "Available after the first Send creates a task. Attention alert sounds stay off by default and apply to one task at a time.";
-      label.title = "Attention alerts can be enabled per task after the first Send";
       return box;
     }
+    var unavailable = "Attention alerts preference is unavailable for this task.";
     if (!/^[A-Za-z0-9:._-]{1,256}$/.test(key) ||
         typeof host?.readTaskAttentionAlerts !== "function" || typeof host?.setTaskAttentionAlerts !== "function") {
-      hint.textContent = "Attention alerts preference is unavailable for this task. Alert sounds stay off until the host confirms this task's setting.";
-      label.title = "Task attention alerts preference is unavailable";
+      hint.textContent = unavailable;
       return box;
     }
-    hint.textContent = "Off by default for new tasks. When checked, plays attention alert sounds for this task only until unchecked.";
-    function applyValue(targetCheckbox, targetLabel, targetHint, value) {
-      var verified = value?.conversationId === key && typeof value.enabled === "boolean";
-      targetCheckbox.checked = verified && value.enabled;
-      targetCheckbox.disabled = !verified;
-      targetLabel.title = verified ? "Play attention alert sounds for this task" : "Task attention alerts preference is unavailable";
-      if (targetHint) {
-        targetHint.textContent = verified
-          ? "Off by default for new tasks. When checked, plays attention alert sounds for this task only until unchecked."
-          : "Attention alerts preference is unavailable for this task. Alert sounds stay off until the host confirms this task's setting.";
-      }
-      return verified;
+    var instructions = "Choose one alert length, or leave both unchecked to keep sounds off for this task.";
+    hint.textContent = instructions;
+    function updateBox(target, value, saving) {
+      var targetNormal = target.querySelector(normalSelector), targetShort = target.querySelector(shortSelector);
+      if (!targetNormal || !targetShort) return;
+      var verified = value?.conversationId === key && typeof value.enabled === "boolean" &&
+        (value.short === undefined || typeof value.short === "boolean") && (!value.short || value.enabled);
+      targetNormal.checked = verified && value.enabled && value.short !== true;
+      targetShort.checked = verified && value.enabled && value.short === true;
+      targetNormal.disabled = targetShort.disabled = saving || !verified;
+      target.querySelector("[data-acp-attention-alerts-hint]").textContent =
+        saving ? "Saving attention alert preference…" : verified ? instructions : unavailable;
     }
-    function show(value) {
-      applyValue(checkbox, label, hint, value);
-      if (state && state.nodes) {
-        for (var peer of state.nodes) {
-          if (!peer || !peer.querySelector || peer.contains(checkbox)) continue;
-          var peerToggle = peer.querySelector("[data-acp-attention-alerts-toggle]");
-          if (peerToggle) {
-            var peerBox = peer.querySelector("[data-acp-attention-alerts]");
-            var peerLabel = peerToggle.parentNode || label;
-            var peerHint = peerBox ? peerBox.querySelector("[data-acp-attention-alerts-hint]") : null;
-            applyValue(peerToggle, peerLabel, peerHint, value);
-          }
-        }
+    function show(value, saving) {
+      updateBox(box, value, saving);
+      for (var peer of state.nodes || []) {
+        var target = peer?.querySelector?.("[data-acp-attention-alerts]");
+        if (target && target !== box) updateBox(target, value, saving);
       }
     }
-    function read() {
-      return Promise.resolve().then(function () { return host.readTaskAttentionAlerts({ conversationId: key }); });
-    }
-    (state.attentionAlertsWrite || read()).then(show, function () { show(null); });
-    checkbox.addEventListener("change", function () {
-      if (state.attentionAlertsWrite) return;
-      var enabled = checkbox.checked;
-      checkbox.disabled = true;
-      checkbox.checked = false;
-      state.attentionAlertsWrite = Promise.resolve().then(function () {
-        return host.setTaskAttentionAlerts({ conversationId: key, enabled: enabled });
-      }).finally(function () { state.attentionAlertsWrite = null; });
-      state.attentionAlertsWrite.then(show, function () { show(null); });
+    var observedRevision = state.attentionAlertsRevision;
+    var read = state.attentionAlertsWrite || Promise.resolve().then(function () {
+      return host.readTaskAttentionAlerts({ conversationId: key });
     });
+    function showIfCurrent(value) {
+      if (state.attentionAlertsRevision === observedRevision) show(value, false);
+    }
+    read.then(showIfCurrent, function () { showIfCurrent(null); });
+    function save(checkbox) {
+      if (state.attentionAlertsWrite) return;
+      var preference = { conversationId: key, enabled: checkbox.checked };
+      if (checkbox === short && checkbox.checked) preference.short = true;
+      state.attentionAlertsRevision = (state.attentionAlertsRevision || 0) + 1;
+      show(preference, true);
+      state.attentionAlertsWrite = Promise.resolve().then(function () {
+        return host.setTaskAttentionAlerts(preference);
+      }).finally(function () { state.attentionAlertsWrite = null; });
+      state.attentionAlertsWrite.then(function (value) { show(value, false); }, function () { show(null, false); });
+    }
+    normal.addEventListener("change", function () { save(normal); });
+    short.addEventListener("change", function () { save(short); });
     return box;
   }
   // A section near the end can lack the content below it to scroll up under the

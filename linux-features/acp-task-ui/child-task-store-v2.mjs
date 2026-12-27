@@ -1940,6 +1940,12 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     async function readChildSummary(name) {
       const id = name.slice(0, -5);
       scanned += 1;
+      // Retained sessions in this conversation also have stable owners.
+      // Avoid four filesystem round trips per unchanged pointer under the
+      // root lock. The journal and genesis checks below still run every poll.
+      const owner = listParentCache.get(id);
+      if (!verifyBindingsFresh && owner?.parentTaskId === parentTaskId && sameRecord(id, owner.signature))
+        return deriveSummary(id, owner.signature);
       // Both the legacy record and the v2 projection put the owner near the
       // start. Read only that header for other tasks; never replay or migrate
       // their histories just to list this task's children. Unknown layouts
@@ -1970,6 +1976,9 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         rememberListParent(id, recordSignature, headerParent);
         return;
       }
+      return deriveSummary(id, recordSignature);
+    }
+    async function deriveSummary(id, recordSignature) {
       // Reuse the derived summary while the record, the journal head and the
       // genesis frame are unchanged. A caller that asks for fresh bindings
       // always goes through the journal, so it never reads a cached summary.

@@ -10,9 +10,11 @@ const { hostLoaderSource, ROUTE_GLOBAL } = require("../acp-task-ui/host-main-bri
 const { ATTENTION_SOUND_HELPER } = require("./patch.js");
 
 function recordingHost(root) {
-  const timers = new Set();
+  const timers = new Map();
+  let now = 0;
   let plays = 0;
   const context = vm.createContext({
+    Date: { now: () => now },
     process: { platform: "linux", env: { CODEX_LINUX_ACP_CHILD_TASK_ROOT: root } },
     require(name) {
       if (name === "electron") return {
@@ -21,7 +23,7 @@ function recordingHost(root) {
       };
       return require(name);
     },
-    setTimeout(callback) { timers.add(callback); return callback; },
+    setTimeout(callback, delay) { timers.set(callback, now + delay); return callback; },
     clearTimeout(callback) { timers.delete(callback); },
   });
   vm.runInContext(ATTENTION_SOUND_HELPER + hostLoaderSource(), context);
@@ -35,24 +37,64 @@ function recordingHost(root) {
       const result = await route("readTaskAttentionAlerts", { conversationId });
       return result.ok ? result.json.enabled : undefined;
     },
-    async set(conversationId, enabled) {
-      const result = await route("setTaskAttentionAlerts", { conversationId, enabled });
+    async set(conversationId, enabled, short) {
+      const result = await route("setTaskAttentionAlerts", { conversationId, enabled, short });
       assert.equal(result.ok, true);
       assert.equal(result.json.conversationId, conversationId);
       assert.equal(result.json.enabled, enabled);
+      assert.equal(result.json.short === true, short === true);
     },
     play(kind, eventId, conversationId) {
       context.codexLinuxAttentionAlertPlay(kind, "completed", eventId, conversationId);
     },
     tick() {
-      for (const callback of [...timers]) {
+      for (const [callback, due] of [...timers]) {
         timers.delete(callback);
+        now = due;
         callback();
       }
     },
     get plays() { return plays; },
   };
 }
+
+test("short alerts persist per task, stop after ten seconds, and leave legacy alerts at their usual duration", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "attention-duration-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const shortTask = "short-task", usualTask = "usual-task";
+  fs.writeFileSync(path.join(root, "acp-task-attention-alerts.json"),
+    JSON.stringify({ version: 1, enabledTasks: [usualTask] }));
+  const first = recordingHost(root);
+  await first.set(shortTask, true, true);
+
+  const short = recordingHost(root);
+  await short.setAcp(true);
+  short.play("turn-complete", "short-outcome", shortTask);
+  for (let i = 0; i < 10; i++) short.tick();
+  assert.equal(short.plays, 10);
+  short.tick();
+  assert.equal(short.plays, 10);
+
+  short.play("question", "short-question", shortTask);
+  short.tick();
+  for (let i = 0; i < 10; i++) short.tick();
+  assert.equal(short.plays, 20, "queued requests get ten pulses after the grace period");
+
+  const usual = recordingHost(root);
+  await usual.setAcp(true);
+  usual.play("turn-complete", "usual-outcome", usualTask);
+  for (let i = 0; i < 35; i++) usual.tick();
+  assert.equal(usual.plays, 30);
+
+  await short.set(shortTask, true);
+  await usual.set(usualTask, false);
+  const reloaded = recordingHost(root);
+  await reloaded.setAcp(true);
+  reloaded.play("turn-complete", "disabled-outcome", usualTask);
+  reloaded.play("turn-complete", "updated-outcome", shortTask);
+  for (let i = 0; i < 35; i++) reloaded.tick();
+  assert.equal(reloaded.plays, 30);
+});
 
 test("attention audio defaults off and exact opt-in and disable survive a host reload", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "task-alerts-"));

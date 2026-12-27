@@ -26,6 +26,12 @@ live ACP starts off. In a new draft, setup makes agent choices available
 before Send. A selected council enables ACP only for the chat created by
 that Send.
 
+In **Advanced → Automation**, **Enable full autopilot** selects all eligible
+agents, including those that have yet to start. For a Council draft, the
+checked controls show a pending request. Autopilot takes effect only after a
+successful Send confirms the grant. For an existing grant, the controls show
+the host-confirmed selection, and you can clear individual choices.
+
 Once a Send commits the current turn's grant, a new child can start from that
 grant in one click: the host derives the run target, process access, workspace
 and send details, so the owner only prepares the message. When the agent has

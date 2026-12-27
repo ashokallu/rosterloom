@@ -5,9 +5,12 @@ For the current Rspack bundle, the service passes its hidden-task predicate and
 message bridge to each async-question module copy. The patch verifies the
 service and every discovered listener copy before writing them together.
 
-With this optional feature enabled, turn on **Attention alerts** in the
-task's **ACP Agents → Advanced → Automation** section to hear its alerts.
-The preference is saved for that task and defaults to off. Audio plays only
+With this optional feature enabled, open the task's
+**ACP Agents → Advanced → Automation** section. Choose **Attention alerts**
+for the usual duration or **Short attention alerts (10s)** for up to 10 seconds
+of sound. Selecting either option clears the other. Uncheck the selected
+option to turn sounds off. The preference is saved for that task and defaults
+to off. Existing enabled tasks keep the usual duration. Audio plays only
 while ACP is enabled for the originating task and its opt-in can be verified.
 Turning ACP off silences the task and clears pending sounds. Turning ACP back
 on restores the saved preference for future alerts.
