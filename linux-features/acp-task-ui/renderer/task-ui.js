@@ -432,6 +432,8 @@ function acpTaskUiFactory() {
     new MutationObserver(function (records) {
       records.forEach(function (record) {
         var node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        if (node && typeof node.closest === "function" &&
+            node.closest("[data-acp-task-id],[data-acp-turn-picker],[data-acp-workbench-scroll]")) return;
         if (record.type === "childList") {
           record.addedNodes.forEach(function (added) {
             if (added.nodeType === 1) {

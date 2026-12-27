@@ -940,7 +940,8 @@ return agentRefreshPromise;
 function ensureAgents(){return agentRefreshPromise!==null?agentRefreshPromise:
   agentLoaded||agentAttempted?Promise.resolve(admitted.slice()):refreshAgents();}
 function checkPausePolicy(){
-if(!agentLoaded||pausePolicyPoll!==null||typeof pausePolicyRevision!=="string")return;
+if(!agentLoaded||pausePolicyPoll!==null||typeof pausePolicyRevision!=="string"||
+  typeof document!=="undefined"&&document.visibilityState==="hidden")return;
 pausePolicyPoll=call("eligibleAgents",{pausePolicyOnly:true}).then(function(result){
 var revision=result.ok&&result.json&&result.json.pausePolicyRevision;
 if(typeof revision==="string"&&/^[a-f0-9]{64}$/.test(revision)&&revision!==pausePolicyRevision)refreshAgents();
@@ -2335,12 +2336,13 @@ return{ok:true,projectRoot:confirmed};
 // model discovery or writer verification campaign.
 if(typeof setInterval==="function"){
 function checkAgentAuthStatus(){
+if(typeof document!=="undefined"&&document.visibilityState==="hidden")return;
 if(acpStartupEnabled&&expiryClock()!==signaledExpiryClock)signalInventory();
 if(inventory.some(function(row){return ["grok-build","mcode","claude-code"].includes(row.kind);}))bridge.refreshAgentAuthStatus().catch(function(){});
 }
 var authStatusTimer=setInterval(checkAgentAuthStatus,60000);
-var pausePolicyTimer=setInterval(checkPausePolicy,15000);
-var projectAgentSettingsTimer=setInterval(checkProjectAgentSettings,2000);
+var pausePolicyTimer=setInterval(checkPausePolicy,30000);
+var projectAgentSettingsTimer=setInterval(checkProjectAgentSettings,15000);
 if(authStatusTimer&&typeof authStatusTimer.unref==="function")authStatusTimer.unref();
 if(pausePolicyTimer&&typeof pausePolicyTimer.unref==="function")pausePolicyTimer.unref();
 if(projectAgentSettingsTimer&&typeof projectAgentSettingsTimer.unref==="function")projectAgentSettingsTimer.unref();

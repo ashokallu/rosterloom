@@ -158,15 +158,51 @@ function readBoundedPolicyFile(file) {
   }
 }
 
+// Stat-keyed read cache for the default disk reader: unchanged files need one
+// lstat instead of open/fstat/read/close/parse on every list or policy check,
+// while any edit, replacement, removal or symlink fails closed immediately.
+const policyFileCache = new Map();
+const POLICY_CACHE_MAX = 16;
+
+function policyStatIdentity(info) {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
+
+function rememberPolicyCache(file, identity, result) {
+  if (policyFileCache.has(file)) policyFileCache.delete(file);
+  policyFileCache.set(file, { identity, result });
+  while (policyFileCache.size > POLICY_CACHE_MAX) {
+    policyFileCache.delete(policyFileCache.keys().next().value);
+  }
+}
+
 // A missing policy file is a valid empty policy: nothing is paused. An
 // unreadable or malformed file is a failure, and the caller holds every route
 // rather than assuming the owner's pauses are gone.
 export function readRoutePausePolicy({ env = process.env, home = os.homedir(), readFile } = {}) {
   const file = routePausePolicyPath(env, home);
+  let statId = null;
+  if (!readFile) {
+    try {
+      const info = fs.lstatSync(file, { bigint: true });
+      if (!info.isSymbolicLink() && info.isFile() && info.size <= BigInt(MAX_POLICY_BYTES)) {
+        statId = policyStatIdentity(info);
+        const cached = policyFileCache.get(file);
+        if (cached && cached.identity === statId) return structuredClone(cached.result);
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        policyFileCache.delete(file);
+        return { ok: true, policy: EMPTY_ROUTE_PAUSE_POLICY, path: file, present: false };
+      }
+      // Fall through to readBoundedPolicyFile for consistent error handling.
+    }
+  }
   let text;
   try {
     text = readFile ? readFile(file) : readBoundedPolicyFile(file);
   } catch (error) {
+    if (!readFile) policyFileCache.delete(file);
     if (error?.code === 'ENOENT') {
       return { ok: true, policy: EMPTY_ROUTE_PAUSE_POLICY, path: file, present: false };
     }
@@ -182,10 +218,11 @@ export function readRoutePausePolicy({ env = process.env, home = os.homedir(), r
     return { ok: false, policy: null, path: file, present: true, reason: 'route pause policy is too large' };
   }
   const parsed = parseRoutePausePolicy(text);
-  if (!parsed.ok) {
-    return { ok: false, policy: null, path: file, present: true, reason: parsed.reason };
-  }
-  return { ok: true, policy: parsed.policy, path: file, present: true };
+  const result = parsed.ok
+    ? { ok: true, policy: parsed.policy, path: file, present: true }
+    : { ok: false, policy: null, path: file, present: true, reason: parsed.reason };
+  if (!readFile && statId !== null) rememberPolicyCache(file, statId, structuredClone(result));
+  return result;
 }
 
 // The single decision the host asks: is this exact route withheld?

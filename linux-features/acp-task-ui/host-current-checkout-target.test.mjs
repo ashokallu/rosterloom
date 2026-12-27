@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendFile, chmod, copyFile, mkdtemp, mkdir, open, readFile, rm, writeFile, link, symlink, rename } from 'node:fs/promises';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +36,33 @@ async function fixture(t) {
   await writeFile(path.join(linked, 'tracked'), 'existing dirty content');
   return { root, main, linked, head: git('rev-parse', 'HEAD') };
 }
+
+test('checkout reads one Git snapshot on each side of validation and detects same-commit branch drift', async t => {
+  const { main, head } = await fixture(t);
+  const inspect = () => inspectCurrentCheckout({ checkoutPath: main, headCommit: head, writerId: 'probe' });
+  const original = ChildProcess.prototype.spawn;
+  let snapshots = 0, renameAfterRead = false;
+  t.mock.method(ChildProcess.prototype, 'spawn', function (options) {
+    const result = original.call(this, options);
+    // Exclude isolatedGit's separate config.worktree location check.
+    if (options.args.includes('rev-parse') && !options.args.includes('--git-path')) {
+      snapshots++;
+      if (renameAfterRead) {
+        renameAfterRead = false;
+        this.once('exit', () => execFileSync('git', ['-C', main, 'branch', '-m', 'renamed']));
+      }
+    }
+    return result;
+  });
+  const proof = await inspect();
+  assert.equal(snapshots, 2);
+  renameAfterRead = true;
+  await assert.rejects(inspect(), /CURRENT_CHECKOUT_IDENTITY_CHANGED/);
+  assert.equal((await inspect()).branchRef, 'refs/heads/renamed');
+  assert.notEqual(proof.branchRef, 'refs/heads/renamed');
+  execFileSync('git', ['-C', main, 'checkout', '-q', '--detach']);
+  assert.equal((await inspect()).branchRef, null);
+});
 
 test('checkout metadata growth is refused without an unbounded read', async t => {
   const f = await fixture(t);

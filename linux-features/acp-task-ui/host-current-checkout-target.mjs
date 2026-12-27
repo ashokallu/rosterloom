@@ -104,6 +104,20 @@ function checkoutIncarnation(rootBirth, gitBirth) {
   return rootBirth > 0n && gitBirth > 0n ? `${rootBirth}:${gitBirth}` : null;
 }
 
+// Keep the commit expression before --symbolic-full-name. The final -- forces
+// both revisions to resolve even when the checkout contains a file named HEAD.
+const CHECKOUT_REVISIONS = ['rev-parse', '--revs-only', '--path-format=absolute',
+  '--git-dir', '--git-common-dir', 'HEAD^{commit}', '--symbolic-full-name', 'HEAD', '--'];
+
+function parseCheckoutRevisions(stdout) {
+  const fields = stdout.split('\n');
+  const [gitDirectory, gitCommonDirectory, actualHead, symbolicHead] = fields;
+  if (fields.length !== 5 || fields[4] !== '' || !safePath(gitDirectory) || !safePath(gitCommonDirectory) ||
+      !HEAD.test(actualHead) || (symbolicHead !== 'HEAD' && !/^refs\/heads\/[^\x00-\x20\x7f]+$/.test(symbolicHead)))
+    throw Error('CURRENT_CHECKOUT_PROOF_INVALID');
+  return { gitDirectory, gitCommonDirectory, actualHead, branchRef: symbolicHead === 'HEAD' ? null : symbolicHead };
+}
+
 export async function inspectCurrentCheckout({ checkoutPath, headCommit, writerId }, { trustedFullHost = false } = {}) {
   if (!HEAD.test(headCommit ?? '') || typeof writerId !== 'string' || !writerId ||
       writerId.length > 256 || /[\0\r\n]/.test(writerId)) throw Error('CURRENT_CHECKOUT_PROOF_INVALID');
@@ -115,13 +129,8 @@ export async function inspectCurrentCheckout({ checkoutPath, headCommit, writerI
   if (gitEntry.isSymbolicLink() || !(gitEntry.isDirectory() || gitEntry.isFile()) ||
       gitEntry.isFile() && (gitEntry.nlink !== 1n || gitEntry.size > 16384n)) throw Error('CURRENT_CHECKOUT_GIT_ENTRY_INVALID');
   const gitEntrySha256 = gitEntry.isFile() ? await gitFileDigest(dotGit, gitEntry) : null;
-  const run = async (...args) => (await isolatedGit(checkoutPath, args)).stdout.trim();
-  const actualHead = await run('rev-parse', '--verify', 'HEAD^{commit}');
-  const readBranch = () => run('rev-parse', '--symbolic-full-name', 'HEAD');
-  const symbolicHead = await readBranch();
-  const branchRef = symbolicHead.startsWith('refs/heads/') ? symbolicHead : null;
-  const gitDirectory = await run('rev-parse', '--path-format=absolute', '--git-dir');
-  const gitCommonDirectory = await run('rev-parse', '--path-format=absolute', '--git-common-dir');
+  const readCheckout = async () => parseCheckoutRevisions((await isolatedGit(checkoutPath, CHECKOUT_REVISIONS)).stdout);
+  const { actualHead, branchRef, gitDirectory, gitCommonDirectory } = await readCheckout();
   if (actualHead !== headCommit) throw Error('CURRENT_CHECKOUT_HEAD_CHANGED');
   const gitDirectoryIdentity = await canonicalDirectory(gitDirectory);
   const gitCommonIdentity = await canonicalDirectory(gitCommonDirectory);
@@ -145,9 +154,11 @@ export async function inspectCurrentCheckout({ checkoutPath, headCommit, writerI
   finally { await afterRoot.handle.close(); }
   const afterGitEntry = await lstat(dotGit, { bigint: true });
   if (identity(afterGitEntry) !== identity(gitEntry) || afterGitEntry.birthtimeNs !== gitEntry.birthtimeNs ||
-      gitEntrySha256 !== (gitEntry.isFile() ? await gitFileDigest(dotGit, gitEntry) : null) ||
-      await readBranch() !== symbolicHead ||
-      await run('rev-parse', '--verify', 'HEAD^{commit}') !== headCommit)
+      gitEntrySha256 !== (gitEntry.isFile() ? await gitFileDigest(dotGit, gitEntry) : null))
+    throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
+  const after = await readCheckout();
+  if (after.branchRef !== branchRef || after.actualHead !== headCommit ||
+      after.gitDirectory !== gitDirectory || after.gitCommonDirectory !== gitCommonDirectory)
     throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
   return Object.freeze({ writerId, checkoutPath, headCommit, branchRef, rootIdentity,
     checkoutIncarnation: checkoutIncarnation(rootBirth, gitEntry.birthtimeNs),
@@ -730,13 +741,10 @@ function verifyProofSync({ checkoutPath, proof, isGit, trustedFullHost = false }
     throw Error('CURRENT_CHECKOUT_PROOF_INVALID');
   if (trustedFullHost !== true) assertMetadataSymlinksSync(proof.gitCommonDirectory);
   assertSafeGitConfigSync(checkoutPath);
-  const actualHead = hostGitSync(checkoutPath, ['rev-parse', '--verify', 'HEAD^{commit}']).trim();
-  if (actualHead !== proof.headCommit) throw Error('CURRENT_CHECKOUT_HEAD_CHANGED');
-  const symbolic = hostGitSync(checkoutPath, ['rev-parse', '--symbolic-full-name', 'HEAD']).trim();
-  const branchRef = symbolic.startsWith('refs/heads/') ? symbolic : null;
-  if ((proof.branchRef ?? null) !== branchRef) throw Error('CURRENT_CHECKOUT_HEAD_CHANGED');
-  const gitDirectory = hostGitSync(checkoutPath, ['rev-parse', '--path-format=absolute', '--git-dir']).trim();
-  const gitCommonDirectory = hostGitSync(checkoutPath, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim();
+  const { actualHead, branchRef, gitDirectory, gitCommonDirectory } =
+    parseCheckoutRevisions(hostGitSync(checkoutPath, CHECKOUT_REVISIONS));
+  if (actualHead !== proof.headCommit || (proof.branchRef ?? null) !== branchRef)
+    throw Error('CURRENT_CHECKOUT_HEAD_CHANGED');
   if (gitDirectory !== proof.gitDirectory || gitCommonDirectory !== proof.gitCommonDirectory)
     throw Error('CURRENT_CHECKOUT_IDENTITY_CHANGED');
   if (gitEntry.isDirectory()) {

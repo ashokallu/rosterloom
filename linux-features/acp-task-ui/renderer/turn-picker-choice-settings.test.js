@@ -3916,7 +3916,7 @@ test("a live favourite reload keeps a choice the draft left unselected", async (
   const unchecked = { ...savedChoice("medium"), access: null };
   let choice = unchecked, revision = "1", reads = 0, poll = null;
   // The project files are polled on a timer; run each poll by hand.
-  const globals = { setTimeout: (callback, delay) => { if (delay === 1500) poll = callback; return 1; } };
+  const globals = { setTimeout: (callback, delay) => { if (delay === 10000) poll = callback; return 1; } };
   const f = fixture({ agents: [accessAgent()], projectRoot: ROOT, globals, host: accessHost([accessRoute], {
     projectCouncilPresence: async () => ({ present: true, gitCheckout: true, projectBranch: "topic/example",
       councilFiles: { roster: "1", policy: "1", favourite: revision } }),

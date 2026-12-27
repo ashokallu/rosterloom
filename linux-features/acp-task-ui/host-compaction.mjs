@@ -393,36 +393,59 @@ export function autoCompactEffectiveDecision(support, decision) {
     source: support.defaultOn === true ? 'default-on' : 'default-off' });
 }
 
+const COMPACTION_MAX_BYTES = 256 * 1024;
+const COMPACTION_MAX_RECORDS = 1024;
+function validChildId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
+}
+function validIso(value) {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+function validOutcome(value) {
+  return ['silent-success', 'delivered', 'ambiguous', 'failed'].includes(value);
+}
+
 export function createCompactionState(rootDir, ownerUid = process.getuid()) {
   if (!path.isAbsolute(rootDir ?? '')) throw Error('Compaction state root is invalid');
   const directory = path.join(path.resolve(rootDir), 'compaction-state');
   const file = path.join(directory, 'compaction.json');
+  let cachedSnapshot = null;
+  function statIdentity(info) {
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  }
   function checkedDirectory(create = false) {
     if (!existsSync(directory)) {
-      if (!create) return false;
+      if (!create) return null;
       mkdirSync(directory, { recursive: true, mode: 0o700 });
     }
-    const info = lstatSync(directory);
-    if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== ownerUid ||
-        (info.mode & 0o077) !== 0 || realpathSync(directory) !== directory)
+    const info = lstatSync(directory, { bigint: true });
+    if (!info.isDirectory() || info.isSymbolicLink() || Number(info.uid) !== ownerUid ||
+        (Number(info.mode) & 0o077) !== 0 || realpathSync(directory) !== directory)
       throw Error('Compaction state directory is unsafe');
-    return true;
+    return statIdentity(info);
   }
   function read() {
-    if (!checkedDirectory()) return {};
+    const dirId = checkedDirectory();
+    if (!dirId) { cachedSnapshot = null; return {}; }
     let info;
-    try { info = lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
-    if (!info.isFile() || info.isSymbolicLink() || info.uid !== ownerUid || info.nlink !== 1 ||
-        (info.mode & 0o077) !== 0 || info.size > COMPACTION_MAX_BYTES) throw Error('Compaction state is unsafe');
+    try { info = lstatSync(file, { bigint: true }); }
+    catch (error) { if (error.code === 'ENOENT') { cachedSnapshot = null; return {}; } throw error; }
+    if (!info.isFile() || info.isSymbolicLink() || Number(info.uid) !== ownerUid || info.nlink !== 1n ||
+        (Number(info.mode) & 0o077) !== 0 || info.size > BigInt(COMPACTION_MAX_BYTES))
+      throw Error('Compaction state is unsafe');
+    const fileId = statIdentity(info);
+    if (cachedSnapshot && cachedSnapshot.dirId === dirId && cachedSnapshot.fileId === fileId) {
+      return { ...cachedSnapshot.records };
+    }
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
     let bytes;
     try {
-      const opened = fstatSync(fd);
+      const opened = fstatSync(fd, { bigint: true });
       if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size)
         throw Error('Compaction state changed while reading');
       bytes = readFileSync(fd);
-      const after = fstatSync(fd);
-      if (bytes.length > COMPACTION_MAX_BYTES || after.size !== info.size || after.mtimeMs !== info.mtimeMs)
+      const after = fstatSync(fd, { bigint: true });
+      if (bytes.length > COMPACTION_MAX_BYTES || after.size !== info.size || after.mtimeNs !== info.mtimeNs)
         throw Error('Compaction state changed while reading');
     } finally { closeSync(fd); }
     const record = JSON.parse(bytes.toString('utf8'));
@@ -436,7 +459,8 @@ export function createCompactionState(rootDir, ownerUid = process.getuid()) {
           (entry.lastVerifiedAt !== undefined && entry.lastVerifiedAt !== null && !validIso(entry.lastVerifiedAt)))
         throw Error('Compaction state is invalid');
     }
-    return record.records;
+    cachedSnapshot = { dirId, fileId, records: record.records };
+    return { ...record.records };
   }
   function get(childId) {
     try { return read()[childId] ?? null; } catch { return null; }

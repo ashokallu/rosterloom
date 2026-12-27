@@ -33093,6 +33093,7 @@ export function createAcpChildTaskHost(options = {}) {
     const listedPauseRevision = pausePolicyRevision(listedPausePolicy);
     let worktreeVerifyMs = 0;
     let orphanReconciliationMs = 0, orphanCount = 0;
+    let queueRecoverMs = 0, queueRecoverCount = 0;
     for (let child of raw) {
       if (child === null || typeof child !== "object" || Array.isArray(child)) {
         continue;
@@ -33195,7 +33196,8 @@ export function createAcpChildTaskHost(options = {}) {
         // in the background, so a queue lock another host holds cannot stall
         // the poll.
         void recoverFollowUps(childId, { bounded: true }).catch(() => { });
-        recordRouteTiming(rootDir, "list", "queue-recover", Date.now() - queueRecoverStartedAt);
+        queueRecoverMs += Date.now() - queueRecoverStartedAt;
+        queueRecoverCount += 1;
       }
       const startupQueueEvidence = startupCandidate ? await inspectStartupFollowUps(childId) : null;
       const listedFollowUps = followUpView(childId, { recoveredEvidence: startupQueueEvidence });
@@ -33390,6 +33392,9 @@ export function createAcpChildTaskHost(options = {}) {
     const complete = children.length > 0 && reported.length === children.length &&
       children.every((child) => [STATUS_SUCCEEDED, STATUS_FAILED, STATUS_CANCELLED].includes(child.status));
     if (firstActivityScan && activityScanIncomplete) activityFirstLoadReconciled.delete(parentTaskId);
+    if (queueRecoverCount > 0) {
+      recordRouteTiming(rootDir, "list", "queue-recover", queueRecoverMs);
+    }
     recordRouteTiming(rootDir, "list", "worktree-verify", worktreeVerifyMs);
     recordRouteTiming(rootDir, "list", "orphan-reconciliation", orphanReconciliationMs, { orphanCount });
     recordRouteTiming(rootDir, "list", "total", Date.now() - listStartedAt);

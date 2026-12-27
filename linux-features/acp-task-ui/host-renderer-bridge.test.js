@@ -63,7 +63,7 @@ test("open project watches agent settings without reloading unchanged inventory"
     intervals.set(delay, callback);
     return { unref() {} };
   });
-  const poll = intervals.get(2000);
+  const poll = intervals.get(15000);
   assert.equal(typeof poll, "function");
   const tick = async () => {
     poll();

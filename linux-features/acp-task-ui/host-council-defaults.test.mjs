@@ -244,6 +244,73 @@ test('council policy guard supports linked worktrees and binds their Git pointer
   assert.throws(() => guard.assertCurrent(), /replaced|changed|Git|checkout/, 'replacing the pointer is refused even if its text is unchanged');
 });
 
+// Count real Git processes through a PATH shim, not an injected fake.
+function countGit(t) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-council-git-')), log = path.join(bin, 'log');
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim(), previous = process.env.PATH;
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho run >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  process.env.PATH = bin + path.delimiter + previous;
+  t.after(() => { process.env.PATH = previous; fs.rmSync(bin, { recursive: true, force: true }); });
+  return action => {
+    fs.writeFileSync(log, ''); action();
+    return fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length;
+  };
+}
+
+async function guardedCheckouts(t) {
+  const root = fixture(); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['-C', root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture']);
+  const linked = path.join(root, 'linked');
+  execFileSync('git', ['-C', root, 'worktree', 'add', '--quiet', '--detach', linked]);
+  fs.mkdirSync(path.join(linked, '.codex-council'));
+  for (const checkout of [root, linked])
+    fs.writeFileSync(path.join(checkout, '.codex-council/config.jsonc'), JSON.stringify(config()));
+  const revision = (await loadProjectCouncilDefaults({ projectRoot: root })).turnPolicy.revision;
+  return { root, linked, revision };
+}
+
+test('council policy guard starts no Git process while every resolution input is unchanged', async t => {
+  const { root, linked, revision } = await guardedCheckouts(t), runs = countGit(t);
+  for (const checkout of [root, linked]) {
+    let guard;
+    assert.equal(runs(() => { guard = createCouncilPolicyGuard(checkout, revision); }), 2);
+    assert.equal(runs(() => { for (let i = 0; i < 25; i++) guard.assertCurrent(); }), 0);
+    // An ordinary configuration edit is accepted, but only after asking Git again.
+    execFileSync('git', ['-C', root, 'config', 'user.name', 'changed-' + path.basename(checkout)]);
+    assert.ok(runs(() => guard.assertCurrent()) > 0);
+    assert.equal(runs(() => guard.assertCurrent()), 0);
+  }
+});
+
+test('council policy guard asks Git again for each changed resolution input and refuses what Git refuses', async t => {
+  const { root, linked, revision } = await guardedCheckouts(t), runs = countGit(t);
+  const gitDir = path.join(root, '.git'), linkedDir = path.join(gitDir, 'worktrees', 'linked');
+  const refuses = (checkout, change, undo) => {
+    const guard = createCouncilPolicyGuard(checkout, revision);
+    assert.equal(runs(() => guard.assertCurrent()), 0);
+    change();
+    try { assert.ok(runs(() => assert.throws(() => guard.assertCurrent())) > 0); } finally { undo(); }
+    assert.doesNotThrow(() => guard.assertCurrent());
+  };
+  const rewrite = (file, text) => { const original = fs.readFileSync(file); return [() => fs.writeFileSync(file, text), () => fs.writeFileSync(file, original)]; };
+  const move = file => [() => fs.renameSync(file, file + '.away'), () => fs.renameSync(file + '.away', file)];
+  refuses(root, ...rewrite(path.join(gitDir, 'HEAD'), 'not a ref\n'));
+  refuses(root, ...rewrite(path.join(gitDir, 'config'), '[core]\n\trepositoryformatversion = 99\n'));
+  refuses(root, ...rewrite(path.join(gitDir, 'config'), '[core]\n\trepositoryformatversion = 0\n\tworktree = /\n'));
+  refuses(root, ...move(path.join(gitDir, 'objects')));
+  refuses(root, ...move(path.join(gitDir, 'refs')));
+  refuses(linked, ...rewrite(path.join(linkedDir, 'commondir'), '../../missing\n'));
+  refuses(linked, ...rewrite(path.join(linkedDir, 'HEAD'), 'not a ref\n'));
+  refuses(root, () => { process.env.GIT_DIR = linkedDir; }, () => { delete process.env.GIT_DIR; });
+});
+
+test('council policy guard keeps asking Git when core.worktree makes the layout indirect', async t => {
+  const { root, revision } = await guardedCheckouts(t), runs = countGit(t);
+  execFileSync('git', ['-C', root, 'config', 'core.worktree', root]);
+  const guard = createCouncilPolicyGuard(root, revision);
+  assert.equal(runs(() => guard.assertCurrent()), 2);
+});
+
 test('new planning task needs three distinct selected Planner tuples and three parallel agents', () => {
   const seats = ['a', 'b', 'c', 'd'].map(model => ({ agent: 'muse', model, 'reasoning-effort': 'max' }));
   const roles = config({ planner: { quorum: 1, width: 4, 'parallel-agents': 4, seats } }).roles;

@@ -2939,17 +2939,35 @@ function acpCouncilActivityViewFactory() {
   // next turn without any authorization event. Reads recur only while the panel
   // history is on screen and a session can still change.
   var STATUS_POLL_MS = 10000;
+  var IDLE_STATUS_POLL_MS = 60000;
   // Everything but the measurements. A change here needs a repaint.
   function statusSignature(view) {
     return JSON.stringify(view, function (key, value) {
       return key === "binding" || key === "generatedAt" || key === "telemetry" ? undefined : value;
     });
   }
+  // Actively working sessions keep the 10s status cadence; open sessions that
+  // are idle or waiting for follow-up still poll on a slower 60s cadence so a
+  // follow-up transition is observed without hammering readCouncilActivityView
+  // -> host.list every 10 seconds while idle.
+  var ACTIVE_POLL_STATUSES = new Set(["running", "active", "working", "starting", "queued", "pending"]);
+  var IDLE_POLL_DISPLAY_STATES = new Set(["waiting-follow-up", "idle", "stale", "saved"]);
   function hasLiveRecord(view) {
     var rows = view && view.assignments && view.assignments.roles;
     return Array.isArray(rows) && rows.some(function (entry) {
       return !!entry && entry.recorded === true && isOpenStatus(entry.status) && !isSettledReason(entry.reason) &&
         entry.displayState !== "saved" && (entry.displayState !== "failed" || entry.live === true);
+    });
+  }
+  function hasBusyLiveRecord(view) {
+    var rows = view && view.assignments && view.assignments.roles;
+    return Array.isArray(rows) && rows.some(function (entry) {
+      if (!entry || entry.recorded !== true || isSettledReason(entry.reason)) return false;
+      var status = safeText(entry.status, "").trim().toLowerCase();
+      if (!ACTIVE_POLL_STATUSES.has(status)) return false;
+      var displayState = safeText(entry.displayState, "").trim().toLowerCase();
+      if (IDLE_POLL_DISPLAY_STATES.has(displayState)) return false;
+      return displayState !== "failed" || entry.live === true;
     });
   }
   function hasHiddenClass(element, computed) {
@@ -2962,9 +2980,11 @@ function acpCouncilActivityViewFactory() {
     var element = state.container;
     if (state.unmounted === true || state.doc.visibilityState === "hidden" ||
         element.isConnected === false) return false;
+    var checkedCssVisibility = false;
     if (typeof element.checkVisibility === "function") {
       try {
         if (!element.checkVisibility({ visibilityProperty: true })) return false;
+        checkedCssVisibility = true;
       } catch (err) { }
     }
     var view = state.doc && state.doc.defaultView;
@@ -2983,12 +3003,13 @@ function acpCouncilActivityViewFactory() {
           (!style.display && typeof style.cssText === "string" &&
             /(?:^|;)\s*display\s*:\s*none\b/i.test(style.cssText)))) return false;
       var computed = null;
-      if (view && typeof view.getComputedStyle === "function") {
+      var mayHaveHiddenClass = hasHiddenClass(element, null);
+      if ((!checkedCssVisibility || mayHaveHiddenClass) && view && typeof view.getComputedStyle === "function") {
         try { computed = view.getComputedStyle(element); } catch (err) { computed = null; }
         if (computed && (computed.display === "none" || computed.visibility === "hidden" ||
             computed.contentVisibility === "hidden")) return false;
       }
-      if (hasHiddenClass(element, computed)) return false;
+      if (mayHaveHiddenClass && hasHiddenClass(element, computed)) return false;
     }
     return true;
   }
@@ -3008,11 +3029,12 @@ function acpCouncilActivityViewFactory() {
     var view = state.doc && state.doc.defaultView;
     if (!state.showing || !state.pollWanted || state.flights.length ||
         !view || typeof view.setTimeout !== "function") return;
+    var delay = state.pollBusy ? STATUS_POLL_MS : IDLE_STATUS_POLL_MS;
     state.poll = { view: view, id: view.setTimeout(function () {
       state.poll = null;
       state.showing = isShowing(state);
       if (state.showing && !state.flights.length) refresh(state, true);
-    }, STATUS_POLL_MS) };
+    }, delay) };
   }
   // Opening or reopening reads at once. Any other toggle changes nothing.
   function syncShowing(state) {
@@ -3103,6 +3125,7 @@ function acpCouncilActivityViewFactory() {
         view.binding.authzGeneration === state.authzGeneration;
       state.statusSignature = signature;
       state.pollWanted = hasLiveRecord(view);
+      state.pollBusy = hasBusyLiveRecord(view);
       state.error = false;
       state.view = view;
       if (view.binding.authzGeneration !== state.historyGrant) closeRevokedHistory(state);

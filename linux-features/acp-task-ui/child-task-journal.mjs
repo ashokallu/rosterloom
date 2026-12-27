@@ -449,7 +449,7 @@ export function withJournalLock(root, operation, options = {}) {
       const flockWaitSeconds = waitMs === null ? 10 : Math.max(1, Math.ceil(waitMs / 1000));
       const flockStarted = measure ? performance.now() : 0;
       if (measure) timing.setupMs = Math.max(0, Math.round(flockStarted - queueStarted));
-      child = spawn('/bin/sh', ['-c', `/usr/bin/flock --exclusive --wait ${flockWaitSeconds} 3 || exit $?; printf "READY\\n"; cat >/dev/null`],
+      child = spawn('/bin/sh', ['-c', `/usr/bin/flock --exclusive --wait ${flockWaitSeconds} 3 || exit $?; printf "READY\\n"; IFS= read -r _ || true`],
         { stdio: ['pipe', 'pipe', 'pipe', fd.fd], env: { PATH: '/usr/bin:/bin', LANG: 'C' } });
       ended = new Promise((resolve) => { child.once('error', resolve); child.once('exit', resolve); });
       await new Promise((resolve, reject) => {
@@ -523,7 +523,7 @@ export function withJournalLock(root, operation, options = {}) {
         if (measure) timing.bodyMs = Math.max(0, Math.round(performance.now() - bodyStarted));
         lease.held = false; child.stdin.end(); await ended;
       }
-    } finally { child?.stdin.destroy(); if (ended) await ended; await fd?.close(); await rootFd.close(); }
+    } finally { child?.stdin.destroy(); if (ended) await ended; await fd?.close(); await rootFd.close(); retirePending(); }
   });
   queue.tail = run.catch(() => {}).finally(retirePending);
   let result = run;

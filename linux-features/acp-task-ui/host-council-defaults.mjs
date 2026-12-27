@@ -6,7 +6,7 @@ import { validAllowedReasoningEfforts } from "./host-agent-config.mjs";
 // invokes a provider. The renderer still checks every tuple against the live
 // host catalog before changing the draft.
 
-import { constants as fsConstants, lstatSync, realpathSync, openSync, closeSync, fstatSync, readSync } from "node:fs";
+import { constants as fsConstants, accessSync, lstatSync, realpathSync, openSync, closeSync, fstatSync, readSync } from "node:fs";
 import { mkdir, open, lstat, realpath, rename, unlink } from "node:fs/promises";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -22,6 +22,9 @@ const ROLE_POLICY_BASENAME = "role-policy.jsonc";
 const LOCAL_BASENAME = "local.jsonc";
 const SETTINGS_BASENAMES = new Set([CONFIG_BASENAME, ROLE_POLICY_BASENAME, LOCAL_BASENAME, "agents.json"]);
 const MAX_CONFIG_BYTES = 64 * 1024;
+const MAX_GIT_INPUT_BYTES = 1024 * 1024;
+// Variables that point Git at a repository other than the one found on disk.
+const GIT_REDIRECTS = Object.freeze(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]);
 const ROLE_NAMES = Object.freeze([
   "investigator", "planner", "critic", "architect", "workhorse", "code-reviewer",
 ]);
@@ -401,6 +404,73 @@ export function createCouncilPolicyGuard(projectRoot, expectedRevision) {
     try { return lstatSync(file, { bigint: true }); }
     catch (error) { if (error?.code === "ENOENT") return null; throw error; }
   };
+  // Everything `git rev-parse` consults to resolve this checkout, read afresh
+  // on every call. Null means the layout or environment is not fully accounted
+  // for here, so Git itself must answer again. Contents are hashed as well as
+  // stat-signed, because a same-size rewrite can share a timestamp tick.
+  const gitResolutionInputs = ([, gitPath, commonPath]) => {
+    try {
+      if (GIT_REDIRECTS.some(name => process.env[name] !== undefined)) return null;
+      const environment = Object.entries(process.env)
+        .filter(([name]) => name === "PATH" || name.startsWith("GIT_")).sort(([a], [b]) => a < b ? -1 : 1);
+      const uid = BigInt(process.geteuid()), entryPath = path.join(projectRoot, ".git");
+      const files = [];
+      const read = (file, optional = false) => {
+        const before = optionalStat(file);
+        if (!before && optional) { files.push(null); return null; }
+        if (!before?.isFile() || before.size > BigInt(MAX_GIT_INPUT_BYTES)) throw new Error("Unsupported Git input");
+        const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+        try {
+          const data = Buffer.alloc(Number(before.size) + 1); let count = 0, size;
+          while (count < data.length && (size = readSync(fd, data, count, data.length - count, count)) > 0) count += size;
+          if (count !== Number(before.size) || signature(fstatSync(fd, { bigint: true })) !== signature(before))
+            throw new Error("Git input changed while reading");
+          const text = data.subarray(0, count);
+          files.push([signature(before), createHash("sha256").update(text).digest("hex")]);
+          return text.toString("utf8");
+        } finally { closeSync(fd); }
+      };
+      const gitDir = realpathSync(gitPath), commonDir = realpathSync(path.resolve(projectRoot, commonPath));
+      // Follow the pointers independently: a retargeted link in either one must
+      // not leave a remembered directory looking current.
+      const entry = lstatSync(entryPath, { bigint: true });
+      const pointer = entry.isFile() ? /^gitdir: ([^\r\n]+)[\r\n]*$/.exec(read(entryPath))?.[1] : entryPath;
+      if (!pointer || realpathSync(path.resolve(projectRoot, pointer)) !== gitDir) return null;
+      const common = read(path.join(gitDir, "commondir"), true);
+      if (realpathSync(path.resolve(gitDir, common?.replace(/[\r\n]+$/, "") ?? ".")) !== commonDir) return null;
+      read(path.join(gitDir, "HEAD"));
+      // core.worktree can move the top level through paths not tracked here.
+      for (const file of [path.join(commonDir, "config"), path.join(gitDir, "config.worktree")])
+        if (/(?:^|\])\s*worktree\s*(?:=|$|[#;])/im.test(read(file, true) ?? "")) return null;
+      const directories = [projectRoot, gitDir, commonDir, path.join(commonDir, "objects"), path.join(commonDir, "refs")]
+        .map(directory => {
+          const stat = lstatSync(directory, { bigint: true });
+          if (!stat.isDirectory()) throw new Error("Unsupported Git directory");
+          accessSync(directory, fsConstants.X_OK);
+          return [identity(stat), String(stat.mode), String(stat.uid), stat.uid];
+        });
+      // For another owner's repository Git also consults safe.directory.
+      if (entry.uid !== uid || directories.slice(0, 2).some(directory => directory[3] !== uid)) return null;
+      return JSON.stringify([environment, files, directories.map(directory => directory.slice(0, 3))]);
+    } catch { return null; }
+  };
+  // Git's last answer with the inputs read after it. It is reusable only once
+  // the same inputs were also read before a Git run that gave that answer.
+  let resolved = null;
+  const resolveGit = () => {
+    const before = resolved && gitResolutionInputs(resolved.output);
+    if (before && resolved.proven && before === resolved.inputs) return resolved.output;
+    const previous = resolved;
+    resolved = null;
+    const output = execFileSync("git", ["-C", projectRoot, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"],
+      { encoding: "utf8", timeout: 5000, maxBuffer: 16 * 1024, stdio: ["ignore", "pipe", "ignore"] }).trim().split("\n");
+    if (output.length === 3) {
+      const inputs = gitResolutionInputs(output);
+      resolved = { output, inputs, proven: inputs !== null && inputs === before &&
+        JSON.stringify(output) === JSON.stringify(previous.output) };
+    }
+    return output;
+  };
   const gitIdentity = () => {
     const entryPath = path.join(projectRoot, ".git"), entry = lstatSync(entryPath, { bigint: true });
     if (entry.isSymbolicLink() || !entry.isDirectory() && !entry.isFile())
@@ -417,8 +487,7 @@ export function createCouncilPolicyGuard(projectRoot, expectedRevision) {
         entryProof += ":" + createHash("sha256").update(data.subarray(0, count)).digest("hex");
       } finally { closeSync(fd); }
     }
-    const output = execFileSync("git", ["-C", projectRoot, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"],
-      { encoding: "utf8", timeout: 5000, maxBuffer: 16 * 1024, stdio: ["ignore", "pipe", "ignore"] }).trim().split("\n");
+    const output = resolveGit();
     if (output.length !== 3 || !path.isAbsolute(output[0]) || realpathSync(output[0]) !== projectRoot || !path.isAbsolute(output[1]))
       throw new Error("Council checkout is not a readable Git top level");
     const gitDir = realpathSync(output[1]), commonDir = realpathSync(path.resolve(projectRoot, output[2]));

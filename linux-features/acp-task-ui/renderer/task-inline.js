@@ -2673,6 +2673,12 @@ function acpTaskInlineFactory() {
   // The official list entries carry the live turn object. A submitted turn ID
   // is not a lifecycle signal: use only the upstream inProgress status.
   function syncTurn(state, entries) {
+    var prevTurnId = state.turnId;
+    var prevPreviousTurnId = state.previousTurnId;
+    var prevActiveTurnId = state.activeTurnId;
+    var prevPastLen = Array.isArray(state.pastTurnIds) ? state.pastTurnIds.length : 0;
+    var prevPastHead = prevPastLen ? state.pastTurnIds[0] : null;
+    var prevHistoryHead = state.historyObservedHead;
     if (entries !== undefined) state.entries = Array.isArray(entries) ? entries : [];
     entries = state.entries;
     var orderedTurns = [], seenTurns = new Set();
@@ -2740,6 +2746,11 @@ function acpTaskInlineFactory() {
     if (state.groupStatus) state.groupStatus.checked = view?.groupStatus === true;
     state.sort.value = view?.sort || "active";
     loadTurnHistory(state);
+    var nextPastLen = Array.isArray(state.pastTurnIds) ? state.pastTurnIds.length : 0;
+    var nextPastHead = nextPastLen ? state.pastTurnIds[0] : null;
+    return state.turnId !== prevTurnId || state.previousTurnId !== prevPreviousTurnId ||
+      state.activeTurnId !== prevActiveTurnId || nextPastLen !== prevPastLen ||
+      nextPastHead !== prevPastHead || state.historyObservedHead !== prevHistoryHead;
   }
   function applyCurrentTurnFilter(state, previous) {
     state.filterPreferences = previous;
@@ -3306,9 +3317,11 @@ function acpTaskInlineFactory() {
     if (!root || root.isConnected === false) return false;
     var doc = root.ownerDocument || (typeof document !== "undefined" ? document : null);
     if (doc && doc.visibilityState === "hidden") return false;
+    var checkedCssVisibility = false;
     if (typeof root.checkVisibility === "function") {
       try {
         if (!root.checkVisibility({ visibilityProperty: true })) return false;
+        checkedCssVisibility = true;
       } catch (err) { }
     }
     var view = (doc && doc.defaultView) || (typeof window !== "undefined" ? window : null);
@@ -3327,12 +3340,17 @@ function acpTaskInlineFactory() {
           (!style.display && typeof style.cssText === "string" &&
             /(?:^|;)\s*display\s*:\s*none\b/i.test(style.cssText)))) return false;
       var computed = null;
-      if (view && typeof view.getComputedStyle === "function") {
+      var mayHaveHiddenClass = hasHiddenClass(el, null);
+      // When native checkVisibility({ visibilityProperty: true }) passed,
+      // computed display/visibility/content-visibility are already verified
+      // across ancestors; avoid 15-30 getComputedStyle() calls per check
+      // unless an ancestor actually carries the .hidden class.
+      if ((!checkedCssVisibility || mayHaveHiddenClass) && view && typeof view.getComputedStyle === "function") {
         try { computed = view.getComputedStyle(el); } catch (err) { computed = null; }
         if (computed && (computed.display === "none" || computed.visibility === "hidden" ||
             computed.contentVisibility === "hidden")) return false;
       }
-      if (hasHiddenClass(el, computed)) return false;
+      if (mayHaveHiddenClass && hasHiddenClass(el, computed)) return false;
     }
     return true;
   }
@@ -11485,8 +11503,19 @@ function acpTaskInlineFactory() {
       }
       state.storedOnly = result.storedOnly === true;
       state.children = result.children.filter(function (item) { return validChild(item, state.taskId); });
-      if (state.children.some(function (item) { return item.targetMode === "current-branch"; }))
-        refreshGrantAgents(state);
+      var currentBranchIds = state.children
+        .filter(function (item) { return item.targetMode === "current-branch"; })
+        .map(function (item) { return item.childId; }).sort().join(",");
+      if (currentBranchIds) {
+        var grantFresh = options?.automatic === true && !panelBusy(state) &&
+          state.grantEpoch === state.acpEpoch && state.grantChildrenKey === currentBranchIds &&
+          state.grantAt && Date.now() - state.grantAt < 60000;
+        if (!grantFresh) {
+          state.grantEpoch = state.acpEpoch;
+          state.grantChildrenKey = currentBranchIds;
+          refreshGrantAgents(state);
+        }
+      }
       state.snapshotAt = Date.now();
       state.snapshotFailed = false;
       state.snapshotRestored = false;
@@ -11813,6 +11842,7 @@ function acpTaskInlineFactory() {
   // Manual and event-driven refreshes take their own snapshots.
   var pollers = new Set();
   var pollTimer = null;
+  var pollTick = 0;
   var POLL_INTERVAL_MS = 3000;
   // A child change that arrived while the panel was hidden skipped the read an
   // open card needs. The list summary need not differ, so read it explicitly.
@@ -11902,13 +11932,26 @@ function acpTaskInlineFactory() {
     state.wasHidden = !isSurfaceVisible(root);
   }
   function pollMountedSurfaces() {
+    pollTick += 1;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    var idleTick = pollTick % 4 === 0;
     pollers.forEach(function (state) {
       if (!active(state)) { dispose(state); return; }
-      state.pollTick += 1;
-      if (document.visibilityState !== "visible") return;
+      state.pollTick = pollTick;
+      var due = panelBusy(state) || idleTick;
+      var expiryDue = state.hasSnapshot && (state.renderedActivityFreshness !== activityDisplayFreshness(state) ||
+          state.renderedActivityExpiry && Date.now() > state.renderedActivityExpiry);
+      // Avoid walking ancestors with checkVisibility/getComputedStyle on non-due
+      // idle ticks; MutationObserver and ResizeObserver track visibility changes.
+      if (state.wasHidden) {
+        state.hiddenPollSkipped = true;
+        if (!due && !expiryDue) return;
+      } else if (!due && !expiryDue) {
+        return;
+      }
       if (!isSurfaceVisible(state.root)) {
         state.wasHidden = true;
-        state.hiddenPollSkipped = true;
+        if (due) state.hiddenPollSkipped = true;
         return;
       }
       if (state.wasHidden) {
@@ -11917,14 +11960,13 @@ function acpTaskInlineFactory() {
       }
       // A conversation with no working session polls on the slow cadence; a
       // session that is actually working keeps the fast one.
-      if (!state.loading && (panelBusy(state) || state.pollTick % 4 === 0) &&
+      if (due && !state.loading &&
           (!state.snapshotFailed || Date.now() >= (state.snapshotRetryAt || 0))) {
         load(state, false, { quiet: true, automatic: true });
       }
       // A pending request has no result to paint. Repaint only when time
       // changes what the last observation may say, including expiry.
-      if (state.hasSnapshot && (state.renderedActivityFreshness !== activityDisplayFreshness(state) ||
-          state.renderedActivityExpiry && Date.now() > state.renderedActivityExpiry)) {
+      if (expiryDue) {
         renderPage(state, false, false, { quiet: true });
       }
     });
@@ -11943,9 +11985,11 @@ function acpTaskInlineFactory() {
     var preferenceKey = (inWorkbench ? "workbench:" : "inline:") + taskId;
     var old = mounts.get(root);
     if (old && old.taskId === taskId && old.preferenceKey === preferenceKey && old.alive) {
+      var previewChanged = old.openPreview !== openPreview;
       old.openPreview = openPreview;
-      syncTurn(old, entries);
-      renderPage(old);
+      var turnChanged = syncTurn(old, entries);
+      if (turnChanged || previewChanged || !old.hasSnapshot) renderPage(old);
+      else renderPage(old, false, false, { quiet: true });
       return old.release;
     }
     if (old) dispose(old);

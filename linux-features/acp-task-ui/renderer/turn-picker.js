@@ -5098,9 +5098,11 @@ function acpTurnPickerFactory() {
     if (!node || !node.isConnected) return false;
     var doc = node.ownerDocument || (typeof document !== "undefined" ? document : null);
     if (doc && doc.visibilityState === "hidden") return false;
+    var checkedCssVisibility = false;
     if (typeof node.checkVisibility === "function") {
       try {
         if (!node.checkVisibility({ visibilityProperty: true })) return false;
+        checkedCssVisibility = true;
       } catch (err) { }
     }
     var view = (doc && doc.defaultView) || (typeof window !== "undefined" ? window : null);
@@ -5119,12 +5121,13 @@ function acpTurnPickerFactory() {
           (!style.display && typeof style.cssText === "string" &&
             /(?:^|;)\s*display\s*:\s*none\b/i.test(style.cssText)))) return false;
       var computed = null;
-      if (view && typeof view.getComputedStyle === "function") {
+      var mayHaveHiddenClass = hasHiddenClass(el, null);
+      if ((!checkedCssVisibility || mayHaveHiddenClass) && view && typeof view.getComputedStyle === "function") {
         try { computed = view.getComputedStyle(el); } catch (err) { computed = null; }
         if (computed && (computed.display === "none" || computed.visibility === "hidden" ||
             computed.contentVisibility === "hidden")) return false;
       }
-      if (hasHiddenClass(el, computed)) return false;
+      if (mayHaveHiddenClass && hasHiddenClass(el, computed)) return false;
     }
     return true;
   }
@@ -5155,11 +5158,19 @@ function acpTurnPickerFactory() {
     var ResizeObserverCtor = (view && view.ResizeObserver) ||
       (typeof ResizeObserver === "function" ? ResizeObserver : null);
     var observers = [];
-    function onChange() {
+    var checkQueued = false;
+    function checkVisibility() {
+      checkQueued = false;
       if (hiddenPickerWatch !== observers) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       if (!hidden.some(isNodeVisible)) return;
       stopHiddenPickerWatch();
       scheduleInventoryRefresh();
+    }
+    function onChange() {
+      if (checkQueued || hiddenPickerWatch !== observers) return;
+      checkQueued = true;
+      Promise.resolve().then(checkVisibility);
     }
     // Any ancestor attribute can drive the hiding rule, so none is filtered.
     if (MutationObserverCtor) {
@@ -5227,7 +5238,7 @@ function acpTurnPickerFactory() {
     state.councilPreferences = Object.assign({}, preferences, { revision: state.turnPolicy.revision, parallelAgents: parallel });
     normalizeCouncilPreferences(state, catalog(state).rows);
   }
-  async function refreshProjectConfig(key, state, host) {
+  async function refreshProjectConfig(key, state, host, presenceCache) {
     var root = state.projectRoot;
     function available() {
       return state.projectRoot === root && projectConfigVisible(key, state) && !state.submitting &&
@@ -5236,7 +5247,12 @@ function acpTurnPickerFactory() {
     if (!available() || state.projectConfigProbe === root) return;
     state.projectConfigProbe = root;
     try {
-      var status = await host.projectCouncilPresence({ projectRoot: root, checkFiles: true });
+      var statusPromise = presenceCache && presenceCache.get(root);
+      if (!statusPromise) {
+        statusPromise = Promise.resolve(host.projectCouncilPresence({ projectRoot: root, checkFiles: true }));
+        if (presenceCache) presenceCache.set(root, statusPromise);
+      }
+      var status = await statusPromise;
       if (!available() || !status || (status.present !== false && !status.councilFiles)) return;
       var prior = state.projectConfigSnapshot;
       if (prior?.root !== root) prior = null;
@@ -5296,13 +5312,23 @@ function acpTurnPickerFactory() {
       if (state.projectConfigProbe === root) state.projectConfigProbe = null;
     }
   }
+  var PROJECT_CONFIG_POLL_MS = 10000;
+  function projectConfigStates() {
+    return Array.from(taskDrafts.entries()).concat(homeNodes.size ? [[NEW_CHAT_DRAFT_KEY, drafts.get(NEW_CHAT_DRAFT_KEY)]] : []);
+  }
+  function refreshVisibleProjectConfigs() {
+    var host = bridge();
+    if (typeof document === "undefined" || !host || typeof host.projectCouncilPresence !== "function" ||
+        typeof host.loadCouncilDefaults !== "function") return;
+    var presenceCache = new Map();
+    for (var [key, state] of projectConfigStates()) {
+      if (projectConfigVisible(key, state)) void refreshProjectConfig(key, state, host, presenceCache);
+    }
+  }
   function scheduleProjectConfigRefresh() {
     var host = bridge();
-    function states() {
-      return Array.from(taskDrafts.entries()).concat(homeNodes.size ? [[NEW_CHAT_DRAFT_KEY, drafts.get(NEW_CHAT_DRAFT_KEY)]] : []);
-    }
     var active = typeof document !== "undefined" && host && typeof host.projectCouncilPresence === "function" &&
-      typeof host.loadCouncilDefaults === "function" && states().some(function (entry) {
+      typeof host.loadCouncilDefaults === "function" && projectConfigStates().some(function (entry) {
         return projectConfigVisible(entry[0], entry[1]);
       });
     if (!active) {
@@ -5313,12 +5339,10 @@ function acpTurnPickerFactory() {
     if (projectConfigTimer !== null) return;
     projectConfigTimer = setTimeout(function () {
       projectConfigTimer = null;
-      for (var [key, state] of states()) {
-        if (projectConfigVisible(key, state)) void refreshProjectConfig(key, state, host);
-      }
+      refreshVisibleProjectConfigs();
       scheduleProjectConfigRefresh();
       if (projectConfigTimer === null) watchHiddenPickers();
-    }, 1500);
+    }, PROJECT_CONFIG_POLL_MS);
     projectConfigTimer?.unref?.();
   }
   function inventoryFreshMs() {
@@ -17520,6 +17544,10 @@ function acpTurnPickerFactory() {
         councilLayout = normalized;
         renderMountedCouncils();
       }
+    });
+    globalThis.addEventListener("focus", function () {
+      refreshVisibleProjectConfigs();
+      scheduleProjectConfigRefresh();
     });
     globalThis.addEventListener("codex-linux-composer-stats-change", syncComposerStatsControls);
     globalThis.addEventListener("storage", function (event) {
