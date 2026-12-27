@@ -119,6 +119,10 @@ export async function trackAcpUpgrades(featureDir, versions, gate, {
     const matches = r => r.kind === kind && r.component === component;
     const row = versions.components.find(matches);
     if (row?.status !== 'verified') continue;
+    if (kind === 'opencode' && row.installation === 'npm-global') {
+      results.push({ kind, component, outcome: 'npm-managed' });
+      continue;
+    }
     const result = { kind, component, outcome: 'held' };
     results.push(result);
     try {

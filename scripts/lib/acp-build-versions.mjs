@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -108,8 +108,33 @@ async function orphanedWrappers(spec, home, env) {
 
 function repairHint(spec, version) {
   const native = spec.nativePackages[process.arch] ?? `the ${spec.packageName} native package for ${process.arch}`;
-  return `Reinstall ${spec.packageName}@${version ?? '<version>'}, or install ${native} at the same version, ` +
+  return `Reinstall ${spec.packageName}@${version ?? '<version>'} with npm, including its optional dependency ${native}, ` +
     `then rerun this check. Remove the wrapper instead if this optional agent is not wanted.`;
+}
+
+// OpenCode detects npm ownership from the real executable's package and prefix.
+// The platform package can contain identical bytes but cannot self-update.
+export async function managedOpenCodeChannel(home, executable) {
+  const prefix = path.join(home, '.local/share/opencode-cli/npm');
+  const failure = { status: 'npm-prefix-mismatch', diagnostic:
+    'Repair @opencode/cli in ~/.local/share/opencode-cli/npm and link ~/.local/bin/opencode to its bin/opencode.' };
+  try {
+    if (!(await lstat(prefix)).isDirectory()) return failure;
+  } catch (error) {
+    return error.code === 'ENOENT' ? null : failure;
+  }
+  try {
+    const dir = path.join(prefix, 'lib/node_modules/@opencode/cli');
+    const manifest = path.join(dir, 'package.json');
+    if ((await stat(manifest)).size > 1024 * 1024) return failure;
+    const pkg = JSON.parse(await readFile(manifest, 'utf8'));
+    if (pkg.name !== '@opencode/cli' || typeof pkg.bin?.opencode !== 'string') return failure;
+    const entry = path.resolve(dir, pkg.bin.opencode);
+    if (path.dirname(entry) !== path.join(dir, 'bin') || executable !== entry ||
+        await realpath(path.join(prefix, 'bin/opencode')) !== entry ||
+        await realpath(path.join(home, '.local/bin/opencode')) !== entry) return failure;
+    return { installation: 'npm-global' };
+  } catch { return failure; }
 }
 
 // A present wrapper is verified only after the command Desktop resolves runs
@@ -124,6 +149,8 @@ async function checkWrappedCli(spec, manifestVersion, resolveSystemExecutable, h
       diagnostic: `Multiple OpenCode launchers match under ${pathDescription}. ` +
         'Select the intended native executable with ~/.local/bin/opencode or on Desktop’s PATH, then rerun this check.' };
   }
+  const channel = spec.command === 'opencode' ? await managedOpenCodeChannel(home, executable) : null;
+  if (channel?.diagnostic) return channel;
   if (!executable) {
     const shellExecutable = await resolveSystemExecutable(spec.command, { home, env }).catch(() => null);
     if (shellExecutable) {
@@ -149,7 +176,7 @@ async function checkWrappedCli(spec, manifestVersion, resolveSystemExecutable, h
   if (manifestVersion && probe.version !== manifestVersion) return { installed: manifestVersion,
     diagnostic: `${spec.command} at ${where} reports ${probe.version}. The selected executable’s package manifest reports ` +
       `${manifestVersion}. Reinstall that package or select a matching executable, then rerun this check.` };
-  return { installed: probe.version };
+  return { installed: probe.version, ...channel };
 }
 
 export async function inspectAcpBuildVersions(featureDir) {
@@ -243,6 +270,7 @@ export async function inspectAcpBuildVersions(featureDir) {
       const status = invalid ? 'broken' : mismatch
         ? 'mismatch' : installed ? 'verified' : 'not-installed';
       return { kind, component, expected, reported, installed, status,
+        ...(observation?.installation ? { installation: observation.installation } : {}),
         ...(kind === 'claude-code' && component === 'cli' && claudeReleaseChannel ? { releaseChannel: claudeReleaseChannel } : {}) };
     });
   });

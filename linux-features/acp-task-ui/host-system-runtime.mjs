@@ -232,6 +232,19 @@ export async function resolveSystemExecutable(name, { home = os.homedir(), env =
   let ambiguousMise = false;
   const miseShims = path.join(home, '.local/share/mise/shims');
   for (const directory of systemExecutableDirectories(home, env)) {
+    // The Desktop .deb owns /usr/bin/opencode. A graphical PATH may list it
+    // before ~/.local/bin. Prefer the user's npm launcher only for this setup.
+    if (name === 'opencode' && !trustedSystem && (directory === '/usr/bin' || directory === '/bin')) {
+      const prefix = path.join(home, '.local/share/opencode-cli/npm');
+      const cli = path.join(prefix, 'lib/node_modules/@opencode/cli/bin/opencode.exe');
+      try {
+        if (await realpath(path.join(home, '.local/bin/opencode')) === cli &&
+            await realpath(path.join(prefix, 'bin/opencode')) === cli) {
+          const info = await stat(cli);
+          if (info.isFile() && (info.mode & 0o111) !== 0) return cli;
+        }
+      } catch { /* No managed launcher. Continue normal PATH discovery. */ }
+    }
     try {
       const entry = path.join(directory, name);
       let resolved = await realpath(entry);

@@ -209,8 +209,17 @@ npm install --global @muse-code/sdk@1.5.5
 - Vendor: [OpenCode](https://opencode.ai/docs/).
 
 ```bash
-npm install --global @opencode/cli@2.6.7
+prefix="$HOME/.local/share/opencode-cli/npm"
+npm install --global --prefix "$prefix" --allow-scripts=@opencode/cli @opencode/cli@2.6.7
+mkdir -p "$HOME/.local/bin"
+ln -s "$prefix/bin/opencode" "$HOME/.local/bin/opencode"
+ln -s "$prefix/bin/opencode2" "$HOME/.local/bin/opencode2"
 ```
+
+Create the links only on first install. For upgrades reuse the same prefix
+and update the package version. Keep the npm launchers so OpenCode can
+detect its updater. Linking directly to the Linux binary breaks self-update.
+OpenCode Desktop keeps its separate launcher.
 
 ### Pi: `pi`
 

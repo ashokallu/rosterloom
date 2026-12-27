@@ -49,6 +49,17 @@ not a lock. Keep new starts on affected routes paused during replacement.
   another chat's sessions automatically. Resolve incomplete inventory,
   version mismatches or release lookup failures before retrying.
 
+For OpenCode, preserve an existing npm prefix at
+`$HOME/.local/share/opencode-cli/npm`. After the session check, update
+`@opencode/cli` with `npm install --global --prefix "$HOME/.local/share/opencode-cli/npm" --allow-scripts=@opencode/cli @opencode/cli@VERSION`
+using the verified release in place of VERSION. Keep the user launchers
+linked to the prefix's bin commands. Never point them at a platform package,
+the mise Node prefix or Desktop's `/usr/bin/opencode`. If the gate reports
+`npm-prefix-mismatch`, restore those links and verify the npm manifest
+before continuing. The package manager owns this prefix and its upgrades.
+Check `opencode update VERSION` with the exact installed version for npm
+detection, then verify Desktop resolution and prompt-free ACP initialization.
+
 Repeat the tracked check after verifying the new executables and matching
 source pins. Without the flag the standalone check stays read-only.
 The tracked check records only observed versioned Qwen Code, OpenCode and

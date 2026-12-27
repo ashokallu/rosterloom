@@ -12,6 +12,24 @@ import { describeOpenCodeCandidate } from './host-opencode-candidate.mjs';
 import { describeMimoCandidate } from './host-mimo-candidate.mjs';
 import { resolveProjectSocat } from '../../scripts/acp/opencode-shell-broker.mjs';
 
+test('OpenCode npm launcher wins over Desktop system directories but respects an explicit CLI', async t => {
+  const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'opencode-desktop-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const prefix = path.join(home, '.local/share/opencode-cli/npm');
+  const cli = path.join(prefix, 'lib/node_modules/@opencode/cli/bin/opencode.exe');
+  const bin = path.join(prefix, 'bin/opencode');
+  const alias = path.join(home, '.local/bin/opencode');
+  const custom = path.join(home, 'custom/opencode');
+  for (const file of [cli, bin, alias, custom]) await mkdir(path.dirname(file), { recursive: true });
+  for (const file of [cli, custom]) await writeFile(file, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await symlink(cli, bin);
+  await symlink(bin, alias);
+  const resolve = PATH => resolveSystemExecutable('opencode', { home, env: { PATH } });
+  assert.equal(await resolve('/usr/bin:/bin'), cli);
+  assert.equal(await resolve('/bin:/usr/bin'), cli);
+  assert.equal(await resolve(path.dirname(custom) + ':/usr/bin'), custom);
+});
+
 test('system executable resolution follows a user installation and observes upgrades', async t => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'system-acp-'));
   t.after(() => rm(home, { recursive: true, force: true }));

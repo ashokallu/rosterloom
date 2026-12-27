@@ -4,6 +4,46 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { trackAcpUpgrades } from './acp-upgrade-cleanup.mjs';
+import { managedOpenCodeChannel } from './acp-build-versions.mjs';
+
+test('OpenCode npm upgrades preserve the global prefix and reject native binary redirects', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-prefix-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const local = path.join(home, '.local');
+  const prefix = path.join(local, 'share/opencode-cli/npm');
+  const pkg = path.join(prefix, 'lib/node_modules/@opencode/cli');
+  const entry = path.join(pkg, 'bin/opencode.exe');
+  const bin = path.join(prefix, 'bin/opencode');
+  const command = path.join(local, 'bin/opencode');
+  assert.equal(await managedOpenCodeChannel(home, null), null);
+  for (const file of [entry, bin, command]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(entry, 'same binary');
+  fs.symlinkSync(entry, bin);
+  fs.symlinkSync(bin, command);
+  const manifest = path.join(pkg, 'package.json');
+  assert.equal((await managedOpenCodeChannel(home, entry)).status, 'npm-prefix-mismatch');
+  for (const version of ['1.0.0', '1.0.1']) {
+    fs.writeFileSync(manifest, JSON.stringify({
+      name: '@opencode/cli', version, bin: { opencode: './bin/opencode.exe' },
+    }));
+    const channel = await managedOpenCodeChannel(home, entry);
+    assert.equal(channel.installation, 'npm-global');
+    const row = { kind: 'opencode', component: 'cli', status: 'verified', installed: version, ...channel };
+    const result = await trackAcpUpgrades('', { passed: true, components: [row] },
+      { state: 'ACP_REFRESH_SAFE_TO_UPDATE' }, { home });
+    assert.equal(result[0].outcome, 'npm-managed');
+    assert.equal(fs.realpathSync(command), entry);
+    assert.equal(fs.existsSync(path.join(local, 'state/rosterloom/acp-upgrades')), false);
+  }
+  const native = path.join(home, 'opencode');
+  fs.linkSync(entry, native);
+  assert.equal((await managedOpenCodeChannel(home, native)).status, 'npm-prefix-mismatch');
+  fs.unlinkSync(command);
+  fs.symlinkSync(native, command);
+  assert.equal((await managedOpenCodeChannel(home, entry)).status, 'npm-prefix-mismatch');
+  fs.unlinkSync(command);
+  assert.equal((await managedOpenCodeChannel(home, null)).status, 'npm-prefix-mismatch');
+});
 import { processUse, runtimeAuditPath } from './build-process-audit.mjs';
 import { checkAcpRefresh } from './acp-refresh-gate.mjs';
 
