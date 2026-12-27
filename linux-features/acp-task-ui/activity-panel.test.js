@@ -154,8 +154,10 @@ function fixture(options = {}) {
     modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() },
   };
   const children = [];
+  const workbenchActivityAt = options.mountWorkbench ? new Date(Date.now() - 60_000).toISOString() : undefined;
   for (let index = 1; index <= childCount; index++) {
     const record = childRecord(index, childTurn(index));
+    if (workbenchActivityAt) record.createdAt = workbenchActivityAt;
     children.push(options.childData ? options.childData(index, record) : record);
   }
   const details = new Map();
@@ -300,6 +302,9 @@ function fixture(options = {}) {
     workbenchMount,
     advanceClock: (ms) => { now += ms; },
     emitChildChange: () => document.dispatchEvent({ type: "codex-acp-child-change" }),
+    revealInWorkbench: (childId) => document.dispatchEvent({
+      type: "codex-acp-reveal-child", detail: { taskId: TASK, childId, workbenchOnly: true },
+    }),
     fireStorage: (event) => { for (const callback of [...storageListeners]) callback(event); },
     storageListenerCount: () => storageListeners.size,
   };
@@ -1356,7 +1361,7 @@ test("Resume View activity reveals a session that filters and pagination would h
   assert.ok(view, "the row offers a View activity action");
   view.fire("click");
   await flush(40);
-  assert.equal(active.getAttribute("aria-pressed"), "false", "the hiding filter is released");
+  assert.equal(active.getAttribute("aria-pressed"), "true", "an exact reveal leaves the hiding filter selected");
   const card = find(f.mount, (n) => n.tagName === "details" && n.getAttribute("data-acp-session-card") === "child-22");
   assert.ok(card, "the requested session card is rendered");
   assert.equal(card.open, true, "the requested session is expanded");
@@ -1373,8 +1378,8 @@ test("Resume View activity reveals a session that filters and pagination would h
   assert.ok(card.isConnected, "the requested session is attached to the panel");
   assert.ok(card.scrollCalls > 0, "the requested session is scrolled into view");
   assert.ok(sessionCards(f.mount).length <= 15, "the revealed page still respects the page size");
-  assert.equal(find(f.mount, (n) => n.getAttribute("data-acp-session-range") !== null).textContent, "16–25 of 25",
-    "the page that shows the requested session is the one rendered");
+  assert.match(find(f.mount, (n) => n.getAttribute("data-acp-filter-summary") !== null).textContent,
+    /1 revealed outside current filters/);
   // The details live behind the second accordion, so a reveal opens it too.
   const more = find(f.mount, (n) => n.getAttribute("data-acp-activity-more") !== null);
   assert.ok(more, "the activity details carry the second accordion");
@@ -1438,6 +1443,10 @@ test("saved-only mode filters to resumed sessions when ACP is off", async () => 
     .filter(n => !isNaN(n)).sort((a, b) => a - b);
   assert.ok(scope("Resumed sessions"), "resumed sessions filter exists in saved-only mode");
   scope("Resumed sessions").fire("click");
+  const closed = find(f.mount, n => n.tagName === "button" && n.textContent.startsWith("Show closed"));
+  assert.equal(closed.getAttribute("aria-pressed"), "false");
+  assert.deepEqual(shown(), []);
+  closed.fire("click");
   await flush();
   assert.equal(scope("Resumed sessions").getAttribute("aria-pressed"), "true");
   assert.deepEqual(shown(), [1, 3], "saved-only mode displays only resumed sessions");
@@ -2070,7 +2079,7 @@ test("the header badges follow Open while keeping its waiting-for-follow-up coun
   assert.equal(sessionCards(f.mount).length, 3, "the list itself narrows to the Open selection");
 });
 
-test("the conversation and Workbench share filters and preview the same retained sessions", async () => {
+test("the conversation and Workbench use separate filters over the same retained sessions", async () => {
   const turns = ["turn-wb-old", "turn-wb-new"];
   const f = fixture({ childCount: 3, mountWorkbench: true, turnIds: turns,
     turnStatus: (turnId) => turnId === turns[1] ? "inProgress" : "completed",
@@ -2093,18 +2102,17 @@ test("the conversation and Workbench share filters and preview the same retained
   const cancelledIn = (root) => find(root, button => button.getAttribute("data-acp-cancelled-filter") !== null);
   cancelledIn(f.workbenchMount).fire("click");
   await flush();
-  assert.equal(cancelledIn(f.mount).getAttribute("aria-pressed"), "true");
-  assert.match(summary(f.mount).textContent, /2 cancelled/);
-  assert.equal(sessionCards(f.mount).length, 2);
+  assert.equal(cancelledIn(f.mount).getAttribute("aria-pressed"), "false");
+  assert.match(summary(f.workbenchMount).textContent, /2 cancelled/);
+  assert.equal(sessionCards(f.mount).length, 1);
   assert.equal(sessionCards(f.workbenchMount).length, 2);
   const scopeIn = (root, label) => scopeButtons(root).find(button => button.textContent.startsWith(label));
   scopeIn(f.mount, "Current chat turn").fire("click");
   await flush();
-  assert.equal(summary(f.workbenchMount).textContent, summary(f.mount).textContent,
-    "a turn filter selected in either placement updates both headers");
+  assert.equal(scopeIn(f.workbenchMount, "Current chat turn").getAttribute("aria-pressed"), "false");
   assert.doesNotMatch(summary(f.mount).textContent, /cancelled/);
-  assert.equal(sessionCards(f.mount).length, 0);
-  assert.equal(sessionCards(f.workbenchMount).length, 0);
+  assert.equal(sessionCards(f.mount).length, 1);
+  assert.equal(sessionCards(f.workbenchMount).length, 2);
 });
 
 test("role and task markers are stripped from session titles without hiding the label or role badge", async () => {
@@ -7229,6 +7237,11 @@ test("linked replacement links reveal the exact predecessor and successor across
         : detail,
   });
   await flush();
+  const filterState = () => findAll(f.mount, node =>
+    node.getAttribute("data-acp-session-filter") !== null || node.getAttribute("data-acp-scope-filter") !== null)
+    .map(node => node.getAttribute("aria-pressed"));
+  const before = filterState();
+  const cardFor = (child) => sessionCards(f.mount).find(card => card.getAttribute("data-acp-session-card") === child.childId);
   // Move to the page that holds the replacement and expand it.
   find(f.mount, (node) => node.tagName === "button" && node.getAttribute("aria-label") === "Older sessions").fire("click");
   await flush();
@@ -7245,12 +7258,10 @@ test("linked replacement links reveal the exact predecessor and successor across
   const openPredecessor = find(replacement,
     (node) => node.getAttribute?.("data-acp-action-open-predecessor") != null);
   assert.ok(openPredecessor, "the replacement card offers the predecessor action");
-  // A status filter that excludes the original must not hide the reveal.
-  const failedFilter = find(f.mount, (node) => node.tagName === "button" &&
-    /^Failed \/ unavailable/.test(node.textContent));
-  failedFilter.fire("click"); await flush();
+  assert.ok(openPredecessor.isConnected);
+  assert.equal(cardFor(f.children[0]), undefined, "the failed predecessor is outside the open-session filter");
   openPredecessor.fire("click"); await flush(60);
-  const original = sessionCards(f.mount).find((card) => /Original failed session/.test(card.textContent));
+  const original = cardFor(f.children[0]);
   assert.ok(original, "the predecessor is rendered after the reveal");
   assert.equal(original.open, true, "the reveal opens the exact predecessor card");
   assert.ok(original.scrollCalls > 0, "the reveal scrolls the exact session into view");
@@ -7259,17 +7270,38 @@ test("linked replacement links reveal the exact predecessor and successor across
   assert.doesNotMatch(originalRow.textContent, /child-18/, "original preview hides the raw successor ID");
   assert.ok(find(originalRow, (node) => node.tagName === "button" && /View replacement/.test(node.textContent)),
     "original preview offers View replacement navigation");
-  assert.equal(find(f.mount, (node) => node.tagName === "button" &&
-    /^Failed \/ unavailable/.test(node.textContent)).getAttribute("aria-pressed"), "false",
-    "the reveal clears the status filter that hid the predecessor");
+  assert.deepEqual(filterState(), before, "revealing the predecessor preserves the open-session filter");
   const openReplacement = find(original,
     (node) => node.getAttribute?.("data-acp-action-open-replacement") != null);
   assert.ok(openReplacement, "the original card offers the replacement action after a successor exists");
   openReplacement.fire("click"); await flush(60);
-  const revealedReplacement = sessionCards(f.mount).find((card) => /Linked replacement session/.test(card.textContent));
+  const revealedReplacement = cardFor(f.children[17]);
   assert.ok(revealedReplacement, "the successor is rendered after the reveal");
   assert.equal(revealedReplacement.open, true, "the reveal opens the exact successor card");
   assert.ok(revealedReplacement.scrollCalls > 0, "the successor reveal scrolls into view");
+  assert.deepEqual(filterState(), before, "returning to the replacement preserves the filters");
+
+  // In the opposite scope the predecessor is visible and the successor
+  // needs the exact-session exception.
+  const failedFilter = find(f.mount, node => node.tagName === "button" && /^Failed \/ unavailable/.test(node.textContent));
+  failedFilter.fire("click");
+  await flush();
+  const failedScope = filterState();
+  assert.equal(failedFilter.getAttribute("aria-pressed"), "true");
+  assert.equal(cardFor(f.children[17]), undefined);
+  const reverse = find(cardFor(f.children[0]), node => node.getAttribute("data-acp-action-open-replacement") !== null);
+  assert.ok(reverse?.isConnected);
+  reverse.fire("click");
+  await flush(60);
+  const successor = cardFor(f.children[17]);
+  assert.equal(successor?.open, true);
+  assert.deepEqual(filterState(), failedScope, "revealing the successor preserves the failed-session filter");
+  const back = find(successor, node => node.getAttribute("data-acp-action-open-predecessor") !== null);
+  assert.ok(back?.isConnected);
+  back.fire("click");
+  await flush(60);
+  assert.equal(cardFor(f.children[0])?.open, true);
+  assert.deepEqual(filterState(), failedScope);
 });
 
 test("collapsed replacement previews navigate bidirectionally and keep IDs in Session details", async () => {
@@ -8089,7 +8121,134 @@ test("activity-card helpers preserve saved fastMode across running follow-up and
   assert.equal(closedFixture.bridge.sends[0].agentConfig.fastMode, true);
 });
 
-test("Last activity stays synchronized across two placements and repeated updates", async () => {
+test("Workbench Activity defaults to open sessions from the last day and reveals exact historical links", async () => {
+  const now = Date.now();
+  const f = fixture({
+    childCount: 4,
+    mountWorkbench: true,
+    childData: (index, record) => ({
+      ...record,
+      ...(index === 3 ? { status: "closed" } : {}),
+      createdAt: index <= 3 ? new Date(now - (index === 2 ? 48 * 60 * 60 * 1000 : 60_000)).toISOString() : undefined,
+    }),
+  });
+  await flush();
+  const surface = f.workbenchMount;
+  const time = (root, value) => find(root, n => n.type === "radio" && n.value === value);
+  const status = (root, text) => find(root, n => n.tagName === "button" && n.textContent.startsWith(text));
+  const cardIds = (root) => sessionCards(root).map(card => card.getAttribute("data-acp-session-card"));
+  assert.equal(time(surface, "24h").checked, true);
+  assert.equal(time(f.mount, "any").checked, true);
+  assert.equal(status(surface, "Open & recovering").getAttribute("aria-pressed"), "true");
+  assert.equal(status(surface, "Show closed").getAttribute("aria-pressed"), "false");
+  assert.deepEqual(cardIds(surface), [f.children[0].childId]);
+
+  for (const historical of f.children.slice(1, 3)) {
+    f.revealInWorkbench(historical.childId);
+    await flush();
+    assert.deepEqual(new Set(cardIds(surface)), new Set([f.children[0].childId, historical.childId]));
+    assert.equal(sessionCards(surface).find(card => card.getAttribute("data-acp-session-card") === historical.childId).open, true);
+    assert.equal(status(surface, "Show closed").getAttribute("aria-pressed"), "false");
+    assert.equal(time(surface, "24h").checked, true);
+  }
+
+  const older = time(surface, "older");
+  older.checked = true;
+  older.fire("change");
+  f.emitChildChange();
+  f.fireTimer();
+  await flush();
+  assert.equal(older.checked, true);
+  assert.deepEqual(cardIds(surface), [f.children[1].childId]);
+
+  const remount = new Element("div");
+  f.body.appendChild(remount);
+  const release = f.factory.mount(remount, TASK, undefined, undefined, "workbench");
+  mountedPanels.add(() => { release(); remount.remove(); });
+  await flush();
+  assert.equal(time(remount, "older").checked, true);
+  assert.equal(status(remount, "Show closed").getAttribute("aria-pressed"), "false");
+
+  const newChat = new Element("div");
+  f.body.appendChild(newChat);
+  const releaseNew = f.factory.mount(newChat, "different-activity-chat", undefined, undefined, "workbench");
+  mountedPanels.add(() => { releaseNew(); newChat.remove(); });
+  await flush();
+  assert.equal(time(newChat, "24h").checked, true);
+  assert.equal(status(newChat, "Open & recovering").getAttribute("aria-pressed"), "true");
+});
+
+test("a fresh Workbench Activity open ignores the conversation's closed and turn filters", async () => {
+  const f = fixture({
+    childCount: 2,
+    childData: (index, record) => ({
+      ...record,
+      ...(index === 2 ? { status: "closed" } : {}),
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+    }),
+  });
+  await flush();
+  const status = (root, text) => find(root, n => n.tagName === "button" && n.textContent.startsWith(text));
+  const current = (root) => scopeButtons(root).find(n => n.getAttribute("data-acp-scope-filter") === "turn");
+  const time = (root, value) => find(root, n => n.type === "radio" && n.value === value);
+  const inlineClosed = status(f.mount, "Show closed");
+  inlineClosed.fire("click");
+  current(f.mount).fire("click");
+  assert.equal(inlineClosed.getAttribute("aria-pressed"), "true");
+  assert.equal(current(f.mount).getAttribute("aria-pressed"), "true");
+
+  const workbench = lateWorkbench(f);
+  await flush();
+  const workbenchClosed = status(workbench, "Show closed");
+  assert.equal(workbenchClosed.getAttribute("aria-pressed"), "false");
+  assert.equal(current(workbench).getAttribute("aria-pressed"), "false");
+  assert.equal(time(workbench, "24h").checked, true);
+  assert.equal(status(workbench, "Open & recovering").getAttribute("aria-pressed"), "true");
+
+  workbenchClosed.fire("click");
+  inlineClosed.fire("click");
+  f.emitChildChange();
+  await flush();
+  assert.equal(workbenchClosed.getAttribute("aria-pressed"), "true");
+  assert.equal(inlineClosed.getAttribute("aria-pressed"), "false");
+  assert.equal(current(f.mount).getAttribute("aria-pressed"), "true");
+  assert.equal(current(workbench).getAttribute("aria-pressed"), "false");
+});
+
+test("Workbench Activity stored-only views and turn or source filters require explicit closed visibility", async () => {
+  const f = fixture({
+    childCount: 2,
+    mountWorkbench: true,
+    acpEnabled: false,
+    storedOnly: true,
+    childData: (_, record) => ({ ...record, status: "closed", createdAt: new Date(Date.now() - 60_000).toISOString() }),
+  });
+  await flush();
+  const surface = f.workbenchMount;
+  const closed = find(surface, n => n.tagName === "button" && n.textContent.startsWith("Show closed"));
+  const open = find(surface, n => n.tagName === "button" && n.textContent.startsWith("Open & recovering"));
+  const current = scopeButtons(surface).find(n => n.getAttribute("data-acp-scope-filter") === "turn");
+  const panel = scopeButtons(surface).find(n => n.getAttribute("data-acp-scope-filter") === "panel");
+  assert.equal(closed.getAttribute("aria-pressed"), "false");
+  assert.equal(sessionCards(surface).length, 0);
+  current.fire("click");
+  panel.fire("click");
+  assert.equal(closed.getAttribute("aria-pressed"), "false");
+  panel.fire("click");
+  closed.fire("click");
+  assert.equal(closed.getAttribute("aria-pressed"), "true");
+  assert.equal(sessionCards(surface).length, 2);
+  f.emitChildChange();
+  await flush();
+  assert.equal(closed.getAttribute("aria-pressed"), "true");
+  open.fire("click");
+  assert.equal(closed.getAttribute("aria-pressed"), "false");
+  assert.equal(open.getAttribute("aria-pressed"), "true");
+  assert.equal(find(surface, n => n.type === "radio" && n.value === "24h").checked, true);
+  assert.equal(sessionCards(surface).length, 0);
+});
+
+test("Last activity retains each placement's choice across repeated updates", async () => {
   const f = fixture({ childCount: 3, mountWorkbench: true });
   await flush();
   function radios(mount) {
@@ -8104,12 +8263,12 @@ test("Last activity stays synchronized across two placements and repeated update
   assert.notEqual(radios(f.mount)[0].name, radios(f.workbenchMount)[0].name,
     "separate names prevent native radio selection from clearing the other placement");
   choose(f.mount, "6h");
-  choose(f.workbenchMount, "24h");
+  choose(f.workbenchMount, "older");
   for (let i = 0; i < 3; i++) {
     f.emitChildChange();
     await flush();
-    assert.deepEqual(radios(f.mount).filter(input => input.checked).map(input => input.value), ["24h"]);
-    assert.deepEqual(radios(f.workbenchMount).filter(input => input.checked).map(input => input.value), ["24h"]);
+    assert.deepEqual(radios(f.mount).filter(input => input.checked).map(input => input.value), ["6h"]);
+    assert.deepEqual(radios(f.workbenchMount).filter(input => input.checked).map(input => input.value), ["older"]);
   }
 });
 

@@ -8,8 +8,8 @@ function acpTaskInlineFactory() {
   "use strict";
   var mounts = new WeakMap();
   var expandedTasks = new Map();
-  // Membership filters are shared by Activity placements for the same chat.
-  var currentTurnFilters = new Map();
+  // A chat's conversation and Workbench each keep their Activity filters.
+  var activityFilters = new Map();
   var activityViewPreferences = new Map();
   var lastActivityGroupSequence = 0;
   // The Last activity filter compares the latest recorded semantic timestamp
@@ -37,7 +37,7 @@ function acpTaskInlineFactory() {
     if (expandedTasks.size > 16) expandedTasks.delete(expandedTasks.keys().next().value);
   }
   function rememberCurrentTurnFilter(state) {
-    if (!state.revealInProgress && state.revealExceptionId) {
+    if (state.revealExceptionId) {
       var revealedCard = state.cards && state.cards.get(state.revealExceptionId);
       if (revealedCard) revealedCard.element.open = false;
       state.revealExceptionId = null;
@@ -55,19 +55,21 @@ function acpTaskInlineFactory() {
       onlyActive: state.activeFilter.checked, onlyTeam: state.teamFilter.checked,
       roles: selectedRoles(state), agents: selectedAgents(state),
       allAgents: state.allAgents ? state.allAgents.checked : true,
-      lastActivity: lastActivityFilterValue(state) };
+      lastActivity: state.lastActivityPreference };
     activityViewPreferences.delete(state.preferenceKey);
     activityViewPreferences.set(state.preferenceKey, {
       groupRole: state.groupRole.checked, groupAgent: state.groupAgent.checked,
       groupStatus: Boolean(state.groupStatus && state.groupStatus.checked),
       sort: state.sort.value });
     if (activityViewPreferences.size > 16) activityViewPreferences.delete(activityViewPreferences.keys().next().value);
-    if (JSON.stringify(currentTurnFilters.get(state.taskId)) === JSON.stringify(filters)) return;
-    currentTurnFilters.delete(state.taskId);
-    currentTurnFilters.set(state.taskId, filters);
-    if (currentTurnFilters.size > 16) currentTurnFilters.delete(currentTurnFilters.keys().next().value);
+    state.filterPreferences = filters;
+    var key = state.preferenceKey;
+    if (JSON.stringify(activityFilters.get(key)) === JSON.stringify(filters)) return;
+    activityFilters.delete(key);
+    activityFilters.set(key, filters);
+    if (activityFilters.size > 16) activityFilters.delete(activityFilters.keys().next().value);
     pollers.forEach(function (peer) {
-      if (peer === state || peer.taskId !== state.taskId || !active(peer)) return;
+      if (peer === state || peer.preferenceKey !== key || !active(peer)) return;
       peer.resumeAutoView = null;
       applyCurrentTurnFilter(peer, filters);
       peer.page = 0;
@@ -2423,7 +2425,7 @@ function acpTaskInlineFactory() {
       var canonical = canonicalAgentKind(kind);
       if (!known.includes(canonical)) known.push(canonical);
     });
-    var previous = filters === state ? currentTurnFilters.get(state.taskId) : null;
+    var previous = filters === state ? state.filterPreferences : null;
     var identifierAttribute = filters === state ? "data-acp-agent-filter" : "data-acp-resume-agent-filter";
     var hadAllSelected = filters.allAgents ? filters.allAgents.checked : (!previous || previous.allAgents !== false);
     known.forEach(function (kind) {
@@ -2731,7 +2733,7 @@ function acpTaskInlineFactory() {
         } catch (err) { }
       }
     }
-    applyCurrentTurnFilter(state, currentTurnFilters.get(state.taskId));
+    applyCurrentTurnFilter(state, activityFilters.get(state.preferenceKey) || state.filterPreferences);
     var view = activityViewPreferences.get(state.preferenceKey);
     state.groupRole.checked = view?.groupRole === true;
     state.groupAgent.checked = view?.groupAgent === true;
@@ -2740,6 +2742,7 @@ function acpTaskInlineFactory() {
     loadTurnHistory(state);
   }
   function applyCurrentTurnFilter(state, previous) {
+    state.filterPreferences = previous;
     state.onlyFailed = previous?.onlyFailed === true;
     state.onlyCancelled = previous?.onlyCancelled === true;
     state.onlyClosed = previous?.onlyClosed === true;
@@ -2750,8 +2753,8 @@ function acpTaskInlineFactory() {
     state.onlyProblems = state.onlyFailed || state.onlyCancelled;
     state.activeFilter.checked = previous?.onlyActive === true;
     state.teamFilter.checked = previous?.onlyTeam === true;
-    state.lastActivityFilter.value = previous && LAST_ACTIVITY_LABELS[previous.lastActivity]
-      ? previous.lastActivity : "any";
+    state.lastActivityPreference = LAST_ACTIVITY_LABELS[previous?.lastActivity] ? previous.lastActivity : undefined;
+    state.lastActivityFilter.value = state.lastActivityPreference || (state.inWorkbench ? "24h" : "any");
     Object.keys(state.roleInputs).forEach(function (role) {
       state.roleInputs[role].checked = !previous?.roles || previous.roles.includes(role);
     });
@@ -10283,16 +10286,15 @@ function acpTaskInlineFactory() {
       link.title = retainedFailedTurn(item) ? "The last turn failed; the session is retained for review" :
         activityLabel(item, state, item.messageTiming || (card && card.derivedMessageTiming), card);
       link.setAttribute("data-acp-session-link", item.childId);
-      link.addEventListener("click", function () { revealChild(state, { childId: item.childId }, false, { preserveFilters: true }); });
+      link.addEventListener("click", function () { revealChild(state, { childId: item.childId }, false); });
       state.currentTurnHint.appendChild(link);
     });
     if (related.length > 8) {
-      var more = node("button", "All " + related.length + " sessions");
+      var more = node("button", "View sessions in this scope");
       more.type = "button";
       more.addEventListener("click", function () {
         if (!historyScope)
           state.currentTurnFilter.checked = !state.teamFilter.checked && !state.panelOriginFilter.checked;
-        state.showClosed = true;
         state.page = 0;
         rememberCurrentTurnFilter(state);
         renderPage(state);
@@ -11369,8 +11371,7 @@ function acpTaskInlineFactory() {
       if (reveal && reveal.detail && reveal.detail.childId && reveal.turnId === state.turnId &&
           state.children.some(function (item) { return item.childId === reveal.detail.childId; })) {
         state.pendingReveal = null;
-        revealChild(state, reveal.detail, true, { preserveFilters: reveal.preserveFilters === true,
-          resume: reveal.resume === true });
+        revealChild(state, reveal.detail, true, { resume: reveal.resume === true });
         return;
       }
       renderPage(state);
@@ -11482,9 +11483,6 @@ function acpTaskInlineFactory() {
         if (state.hasSnapshot && !state.snapshotBusy) requestStoredFallback(state, taskAtStart);
         return;
       }
-      if (!state.hasSnapshot && state.defaultStoredClosed && result.storedOnly === true) {
-        state.showClosed = true; rememberCurrentTurnFilter(state);
-      }
       state.storedOnly = result.storedOnly === true;
       state.children = result.children.filter(function (item) { return validChild(item, state.taskId); });
       if (state.children.some(function (item) { return item.targetMode === "current-branch"; }))
@@ -11553,46 +11551,21 @@ function acpTaskInlineFactory() {
       // A failed refresh cannot answer the request. It stays pending for the next verified list, or for the saved fallback that finds this child.
       if (!verified) return;
       state.pendingReveal = null;
-      revealChild(state, reveal.detail, true, { preserveFilters: reveal.preserveFilters === true,
-        resume: reveal.resume === true });
+      revealChild(state, reveal.detail, true, { resume: reveal.resume === true });
     });
     state.loadPromise = loadPromise;
     return loadPromise;
   }
   function revealChild(state, detail, refreshed, options) {
-    var preserveFilters = options && options.preserveFilters === true;
     var index = detail.childId ? state.children.findIndex(function (item) { return item.childId === detail.childId; }) : 0;
     if (index < 0) {
       if (refreshed && options?.resume === true) {
         state.nativeStatus.textContent = "This session could not be opened in Activity, so it was not resumed.";
       }
       if (refreshed) { state.status.hidden = false; setActivityStatus(state, "Session is not in the refreshed ACP activity snapshot.", null); return; }
-      state.pendingReveal = { detail: detail, turnId: state.turnId, preserveFilters: preserveFilters,
-        resume: options?.resume === true };
+      state.pendingReveal = { detail: detail, turnId: state.turnId, resume: options?.resume === true };
       load(state);
       return;
-    }
-    if (!preserveFilters) {
-      state.currentTurnFilter.checked = false;
-      state.lastTurnFilter.checked = false;
-      state.recentTurnFilter.checked = false;
-      state.panelOriginFilter.checked = false;
-      state.resumedFilter.checked = false;
-      state.resumedTurnFilter.checked = false;
-      state.filterRetainedTurnId = null;
-      state.showClosed = true;
-      state.onlyProblems = false;
-      state.onlyFailed = false;
-      state.onlyCancelled = false;
-      state.onlyClosed = false;
-      state.onlyOpen = false;
-      state.onlyIdle = false;
-      state.onlyWaiting = false;
-      state.onlyFailedTurns = false;
-      state.activeFilter.checked = false;
-      state.teamFilter.checked = false;
-      Object.values(state.roleInputs).forEach(function (input) { input.checked = true; });
-      Object.values(state.agentInputs || {}).forEach(function (input) { input.checked = true; });
     }
     // The page that shows this session is resolved inside renderPage, after
     // the list is sorted and filtered. Guessing here would land on the wrong
@@ -11604,9 +11577,6 @@ function acpTaskInlineFactory() {
     // The details live behind the second accordion, so it opens as well.
     if (state.moreDetails) state.moreDetails.open = true;
     if (state.sessionsSection) state.sessionsSection.open = true;
-    state.revealInProgress = true;
-    rememberCurrentTurnFilter(state);
-    state.revealInProgress = false;
     renderPage(state);
     var card = detail.childId && state.cards.get(detail.childId);
     if (card) {
@@ -11685,7 +11655,7 @@ function acpTaskInlineFactory() {
     if (Date.now() - pending.at > WORKBENCH_CLAIM_GRACE_MS || !active(state)) return;
     workbenchReveals.delete(state.taskId);
     if (pending.release) pending.release();
-    revealChild(state, { childId: pending.childId, taskId: state.taskId }, false, { preserveFilters: true });
+    revealChild(state, { childId: pending.childId, taskId: state.taskId }, false);
   }
   function showOpenError(state, helper, error) {
     if (!active(state) || !state.openError) return;
@@ -11722,7 +11692,7 @@ function acpTaskInlineFactory() {
       if (!current || current.serial !== pending.serial) return;
       workbenchReveals.delete(taskId);
       if (Date.now() - current.at > WORKBENCH_NOTICE_MS || !active(state)) return;
-      revealChild(state, { childId: current.childId, taskId: taskId }, false, { preserveFilters: true });
+      revealChild(state, { childId: current.childId, taskId: taskId }, false);
     };
     state.openNotice.hidden = false;
   }
@@ -11731,11 +11701,10 @@ function acpTaskInlineFactory() {
     // The row may be stale: the panel moved on or the session left this chat's list.
     if (!active(state) || typeof childId !== "string" || !childId ||
         !state.children.some(function (entry) { return entry.childId === childId; })) return Promise.resolve(false);
-    var options = { preserveFilters: true };
     var helper = globalThis.__codexLinuxAcpWorkbenchV1;
     if (state.inWorkbench || !helper || typeof helper.open !== "function") {
       // Already in the Workbench, or no Workbench in this window: show it here.
-      revealChild(state, { childId: childId }, false, options);
+      revealChild(state, { childId: childId }, false);
       return Promise.resolve(true);
     }
     var taskId = state.taskId;
@@ -11762,7 +11731,7 @@ function acpTaskInlineFactory() {
       }
       pending.confirmed = true;
       pending.at = Date.now();
-      var detail = { taskId: taskId, childId: childId, preserveFilters: true, workbenchOnly: true, handled: false };
+      var detail = { taskId: taskId, childId: childId, workbenchOnly: true, handled: false };
       document.dispatchEvent(new CustomEvent("codex-acp-reveal-child", { detail: detail }));
       if (detail.handled) {
         workbenchReveals.delete(taskId);
@@ -11799,7 +11768,7 @@ function acpTaskInlineFactory() {
     // The panel may have moved on, or the list changed, while hashing.
     if (!active(state) || matches.length !== 1 ||
         state.children.filter(function (item) { return item.childId === matches[0]; }).length !== 1) return false;
-    revealChild(state, { childId: matches[0] }, false, { preserveFilters: true });
+    revealChild(state, { childId: matches[0] }, false);
     var card = state.cards.get(matches[0]);
     return !!(card && card.element.isConnected && card.element.open);
   }
@@ -11971,7 +11940,7 @@ function acpTaskInlineFactory() {
   function mount(root, taskId, entries, openPreview, surface) {
     // Disclosures and ordering belong to the placement, not the chat.
     var inWorkbench = surface === "workbench";
-    var preferenceKey = inWorkbench ? "workbench:" + taskId : taskId;
+    var preferenceKey = (inWorkbench ? "workbench:" : "inline:") + taskId;
     var old = mounts.get(root);
     if (old && old.taskId === taskId && old.preferenceKey === preferenceKey && old.alive) {
       old.openPreview = openPreview;
@@ -11998,7 +11967,6 @@ function acpTaskInlineFactory() {
       snapshotFailureEpoch: 0, resumeCandidatesById: new Map(),
       historyTurns: [], historyCursor: null, historyStarted: false, historyComplete: false,
       historyLoading: false, historyFailed: false, historyGeneration: 0 };
-    state.defaultStoredClosed = !currentTurnFilters.has(taskId);
     state.acpWasEnabled = taskAcpOn(taskId);
     state.acpEpoch = 0;
     state.inventorySignature = null;
@@ -12139,7 +12107,7 @@ function acpTaskInlineFactory() {
       if (detail.workbenchOnly === true && !state.inWorkbench) return;
       detail.handled = true;
       state.pendingReveal = null;
-      revealChild(state, detail, false, detail.preserveFilters === true ? { preserveFilters: true } : undefined);
+      revealChild(state, detail, false);
     };
     document.addEventListener("codex-acp-reveal-child", state.onRevealChild);
     document.addEventListener("codex-acp-child-change", state.onChildChange);
@@ -13363,7 +13331,7 @@ function acpTaskInlineFactory() {
               }
               if (card) { resumeChild(state, card); return; }
               state.nativeStatus.textContent = "Opening this session in Activity to resume it.";
-              revealChild(state, { childId: entry.childId }, false, { preserveFilters: true, resume: true });
+        revealChild(state, { childId: entry.childId }, false, { resume: true });
             });
           } else {
             resume.disabled = true;
@@ -13490,7 +13458,6 @@ function acpTaskInlineFactory() {
           state.panelOriginFilter.checked = false;
           state.teamFilter.checked = false;
           state.filterRetainedTurnId = null;
-          state.showClosed = true;
         }
         rememberCurrentTurnFilter(state);
         state.page = 0;
@@ -13508,8 +13475,6 @@ function acpTaskInlineFactory() {
           state.panelOriginFilter.checked = false;
           state.teamFilter.checked = false;
           state.filterRetainedTurnId = null;
-          // A restart can leave all of the previous turn's sessions unavailable.
-          state.showClosed = true;
         }
         rememberCurrentTurnFilter(state);
         state.page = 0;
@@ -13526,7 +13491,6 @@ function acpTaskInlineFactory() {
           state.panelOriginFilter.checked = false;
           state.teamFilter.checked = false;
           state.filterRetainedTurnId = null;
-          state.showClosed = true;
         }
         rememberCurrentTurnFilter(state);
         state.page = 0;
@@ -13659,7 +13623,7 @@ function acpTaskInlineFactory() {
       lastActivityFields.appendChild(label);
       input.addEventListener("change", function () {
         if (!input.checked) return;
-        state.lastActivityFilter.value = value;
+        state.lastActivityPreference = state.lastActivityFilter.value = value;
         state.page = 0;
         rememberCurrentTurnFilter(state);
         renderPage(state);
