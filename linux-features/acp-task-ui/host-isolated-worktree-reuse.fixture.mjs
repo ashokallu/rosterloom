@@ -26,7 +26,28 @@ const transferPending = DISPATCH_CAPABILITIES.targetTransfer === true ? false
   : 'same-checkout transfer awaits release, scope and stability proof';
 const testWithTransfer = (name, fn) => test(name, { skip: transferPending }, fn);
 
-export async function createReuseFixture(t, hostOptions = {}, { includeDeepSeek = false, includeMcode = false, trustedCodex = false, trustedMuse = false } = {}) {
+export async function createReuseFixture(t, hostOptions = {}, options = {}) {
+  const lifecycle = { root: null, host: null, beforeShutdown: [] };
+  const setup = setupReuseFixture(lifecycle, hostOptions, options);
+  t.after(async () => {
+    // Setup may still be allocating resources when the test ends.
+    await setup.catch(() => {});
+    try {
+      const outcomes = await Promise.allSettled(lifecycle.beforeShutdown.map(async (cleanup) => cleanup()));
+      const errors = outcomes.filter((result) => result.status === 'rejected').map((result) => result.reason);
+      if (errors.length) throw new AggregateError(errors, 'Fixture cleanup failed before host shutdown');
+    } finally {
+      try {
+        await lifecycle.host?.shutdown();
+      } finally {
+        if (lifecycle.root) await rm(lifecycle.root, { recursive: true, force: true });
+      }
+    }
+  });
+  return setup;
+}
+
+async function setupReuseFixture(lifecycle, hostOptions, { includeDeepSeek = false, includeMcode = false, trustedCodex = false, trustedMuse = false }) {
   const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
   const allowedRoot = path.join(repo, 'tmp/worktrees');
   const fixtureRoot = path.resolve(process.env.ACP_REUSE_TEST_ROOT ?? allowedRoot);
@@ -34,7 +55,7 @@ export async function createReuseFixture(t, hostOptions = {}, { includeDeepSeek 
     throw new Error('ACP reuse fixtures must remain under the project worktree root');
   await mkdir(fixtureRoot, { recursive: true });
   const root = await mkdtemp(path.join(fixtureRoot, 'reuse-p0-test-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  lifecycle.root = root;
 
   const source = path.join(root, 'source');
   const rootDir = path.join(root, 'state');
@@ -166,7 +187,7 @@ export async function createReuseFixture(t, hostOptions = {}, { includeDeepSeek 
     },
 
   });
-  t.after(() => host.shutdown());
+  lifecycle.host = host;
 
   function registerFixtureAdapter(kind, models, modelId, createKey, sendKey) {
     let seq = 0;
@@ -467,6 +488,7 @@ export async function createReuseFixture(t, hostOptions = {}, { includeDeepSeek 
 
   const fx = {
     root,
+    beforeShutdown: (cleanup) => { lifecycle.beforeShutdown.push(cleanup); },
     source,
     rootDir,
     head,

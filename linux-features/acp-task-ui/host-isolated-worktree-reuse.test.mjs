@@ -28,6 +28,51 @@ const testWithTransfer = (name, fn) => test(name, { skip: transferPending }, fn)
 
 import { createReuseFixture, fixtureWriterSession } from './host-isolated-worktree-reuse.fixture.mjs';
 
+test('reuse fixture removes its root when setup fails', async (t) => {
+  let root;
+  t.after(async () => {
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  await t.test('setup throws after the root is created', async (t) => {
+    const setupFailure = new Error('injected fixture setup failure');
+    await assert.rejects(createReuseFixture(t, {
+      storeFactory({ rootDir }) {
+        root = path.dirname(rootDir);
+        throw setupFailure;
+      }
+    }), (error) => error === setupFailure);
+  });
+
+  assert.ok(root);
+  await assert.rejects(stat(root), { code: 'ENOENT' });
+});
+
+test('reuse fixture removes its root after a late shutdown write', async (t) => {
+  let root;
+  let wroteDuringShutdown = false;
+  t.after(async () => {
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  await t.test('shutdown writes into the fixture root', async (t) => {
+    const fixture = await createReuseFixture(t, {
+      councilRoutes: {
+        connect() {},
+        async flush() {
+          await mkdir(root, { recursive: true });
+          await writeFile(path.join(root, 'shutdown-marker'), 'flushed');
+          wroteDuringShutdown = true;
+        }
+      }
+    });
+    root = fixture.root;
+  });
+
+  assert.equal(wroteDuringShutdown, true);
+  await assert.rejects(stat(root), { code: 'ENOENT' });
+});
+
 test('a released isolated writer cannot receive a follow-up prompt', async (t) => {
   const fx = await createReuseFixture(t);
   fx.sessionHooks.museSend = async () => ({ turnComplete: true, sessionClosed: false,
@@ -108,7 +153,6 @@ test('an idle workhorse refreshes its workspace before a follow-up without creat
   let started, release;
   const running = new Promise(resolve => { started = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
-  t.after(() => release());
   fx.sessionHooks.museSend = async () => {
     sends++;
     started(); await gate;
@@ -118,6 +162,10 @@ test('an idle workhorse refreshes its workspace before a follow-up without creat
   const pending = fx.invokeNativeSend({ childId: first.body.childId, agentKind: 'muse', modelId: fx.museSeat.model,
     originHead: nextHead, sourceRevision: nextHead, intentId: 'busy-follow-up',
     writeScope: { prefixes: ['src/app.js'] }, message: 'Keep working' });
+  fx.beforeShutdown(async () => {
+    release();
+    await pending;
+  });
   const admission = await Promise.race([running.then(() => ({ started: true })),
     pending.then(result => ({ started: false, code: result.body.code, error: result.body.error }))]);
   assert.equal(admission.started, true, JSON.stringify(admission));
@@ -469,7 +517,7 @@ test('a completed Codex writer dynamically hands preserved checkout state to a c
   const jobChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'],
     { stdio: 'ignore' });
   const jobClosed = new Promise(resolve => jobChild.once('close', resolve));
-  t.after(async () => {
+  fx.beforeShutdown(async () => {
     if (jobChild.exitCode === null && jobChild.signalCode === null) jobChild.kill('SIGKILL');
     await jobClosed;
     settledJobs.close();
@@ -976,7 +1024,6 @@ for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'ca
     let signalBusy;
     const busy = new Promise(resolve => { signalBusy = resolve; });
     const busyGate = new Promise(resolve => { settleBusy = resolve; });
-    t.after(settleBusy);
     let sourceHead;
     const original = 'Continue the authorized work after preparation.';
     const tail = 'Continue after the earlier queued task.';
@@ -1014,6 +1061,10 @@ for (const mode of ['idle', 'queued', 'failed verification', 'source drift', 'ca
     const childId = start.body.childId;
     const continuing = { childId, agentKind: 'muse', modelId: fx.museSeat.model, writeScope: scope };
     let busySend;
+    fx.beforeShutdown(async () => {
+      settleBusy();
+      await busySend;
+    });
     try {
       if (mode === 'queued') {
         busySend = fx.invokeNativeSend({ ...continuing, intentId: 'p00-busy', message: 'Occupy the retained session.' });
