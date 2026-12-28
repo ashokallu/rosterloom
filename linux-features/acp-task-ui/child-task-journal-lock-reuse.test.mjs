@@ -48,6 +48,26 @@ test('a reused journal lease excludes other processes and releases before the ne
   assert.equal(launches(), 2);
 });
 
+test('a queued operation past the reuse deadline takes a fresh lock in FIFO order', async t => {
+  const { root, launches } = await fixture(t);
+  const entered = [];
+  // Both are queued before the first acquires, so the operation cap alone
+  // would let them share one lock. Only the 50 ms deadline separates them.
+  await Promise.all([
+    withJournalLock(root, async () => {
+      entered.push('held');
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }),
+    withJournalLock(root, () => {
+      entered.push('next');
+      assert.equal(competingWriter(root), 75);
+    }),
+  ]);
+  assert.deepEqual(entered, ['held', 'next']);
+  assert.equal(launches(), 2);
+  assert.equal(competingWriter(root), 0);
+});
+
 test('expired journal waiters never enter and arrivals after acquisition use a fresh lease', async t => {
   const { root, launches } = await fixture(t);
   const entered = Promise.withResolvers();

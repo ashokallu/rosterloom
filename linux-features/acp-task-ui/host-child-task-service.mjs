@@ -17079,7 +17079,17 @@ export function createAcpChildTaskHost(options = {}) {
       return refuse("The retained checkout or its recorded source could not be verified; no prompt was sent.",
         "workspace_freshness_unverified");
     }
-    if (request.workspaceRepairSourceHead != null && freshness.sourceHead !== request.workspaceRepairSourceHead)
+    const priorRepair = custody.lock.workspaceRepair;
+    const priorOperation = priorRepair?.evidence?.operation;
+    const retriesPriorRepair = priorRepair?.state === 'verified' && priorOperation != null &&
+      ['intentId', 'reservedMessageId', 'resumeAttemptId'].some(key => priorOperation[key] != null &&
+        priorOperation[key] === request[key]);
+    // `settled` marks a repair that ended held and was proven afterwards. Its
+    // checkpoint is complete, so the held message may use the normal refresh.
+    const refreshesProvenRepair = retriesPriorRepair && allowRefresh && priorRepair.settled === true &&
+      priorRepair.evidence.backup != null && !isScopedIsolatedRecord(worktree);
+    if (request.workspaceRepairSourceHead != null && freshness.sourceHead !== request.workspaceRepairSourceHead &&
+        !refreshesProvenRepair)
       return refuse("The source moved after workspace repair. The original task is held.", "workspace_refresh_source_changed");
     if (request.nativeOrigin?.checkout && (request.nativeOrigin.checkout.checkoutRoot !== worktree.sourcePath ||
         request.nativeOrigin.checkout.head !== freshness.sourceHead))
@@ -17088,17 +17098,19 @@ export function createAcpChildTaskHost(options = {}) {
       try { await verifyIsolatedRepairBackup(workspaceBackupRoot, request.workspaceRepairBackup); }
       catch { return refuse("The workspace repair backup is unavailable. The original task is held.", "workspace_repair_held"); }
     }
-    const priorRepair = custody.lock.workspaceRepair;
-    const priorOperation = priorRepair?.evidence?.operation;
-    if (priorRepair?.state === 'verified' && priorOperation &&
-        (['intentId', 'reservedMessageId', 'resumeAttemptId'].some(key => priorOperation[key] != null &&
-          priorOperation[key] === request[key]))) {
-      if (freshness.sourceHead !== (priorRepair.verifiedSourceHead ?? priorRepair.sourceHead) ||
+    if (retriesPriorRepair) {
+      // Dispatch checks this again after the refresh, when only the recorded
+      // refresh, not the older repair, covers the current source.
+      const refreshed = freshness.current && priorRepair.settled === true &&
+        custody.lock.inventoryBaseHead === freshness.sourceHead;
+      if ((freshness.sourceHead !== (priorRepair.verifiedSourceHead ?? priorRepair.sourceHead) &&
+            !refreshesProvenRepair && !refreshed) ||
           custody.lock.scopeDigest !== priorRepair.evidence.scopeDigest)
         return refuse("The verified repair no longer covers this source revision and scope.", "workspace_repair_held");
       try {
         if (priorRepair.evidence.backup) await verifyIsolatedRepairBackup(workspaceBackupRoot, priorRepair.evidence.backup);
       } catch { return refuse("The workspace repair backup is unavailable. The original task is held.", "workspace_repair_held"); }
+      if (refreshesProvenRepair) request.workspaceRepairSourceHead = freshness.sourceHead;
     }
     if (priorRepair?.state === 'held') {
       const evidence = priorRepair.evidence;
@@ -33182,7 +33194,13 @@ export function createAcpChildTaskHost(options = {}) {
           // Only skip re-probing when the proof was actually evaluated; a
           // failed read or status write must be retried on a later list, as
           // must a row still live behind a prior writer that has not exited.
-          if (!LIVE_STATUSES.includes(child.status) && fullChild.historyHead) orphanProbed.set(childId, `${fullChild.historyHead.seq}:${fullChild.historyHead.hash}`);
+          // This host's own fence is the one frame after the evaluated head, so
+          // it adds no evidence. Any other new frame is probed again.
+          const fenced = child.status === STATUS_RECONCILIATION_REQUIRED && child !== fullChild &&
+            child.progress?.title === RECONCILIATION_PROGRESS.APP_RESTARTED &&
+            child.historyHead?.seq === fullChild.historyHead?.seq + 1;
+          const probedHead = fenced ? child.historyHead : fullChild.historyHead;
+          if (!LIVE_STATUSES.includes(child.status) && probedHead) orphanProbed.set(childId, `${probedHead.seq}:${probedHead.hash}`);
         }
         if (externalOwner) orphaned = child.status === STATUS_RECONCILIATION_REQUIRED;
         orphanReconciliationMs += Date.now() - orphanStartedAt;

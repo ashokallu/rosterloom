@@ -5,7 +5,7 @@
 
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, open, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -129,7 +129,11 @@ export function readLocalGitConfig(root) {
       commonDirectory = resolveMetadataPointer(gitDirectory, path.join(gitDirectory, "commondir"), "");
       if (!commonDirectory) return null;
     }
-    for (const name of ["objects", "refs"]) accessSync(path.join(commonDirectory, name), fsConstants.X_OK);
+    for (const name of ["objects", "refs"]) {
+      const directory = path.join(commonDirectory, name);
+      if (!statSync(directory).isDirectory()) return null;
+      accessSync(directory, fsConstants.X_OK);
+    }
     const bytes = readGitMetadata(path.join(commonDirectory, "config"), MAX_GIT_CONFIG_BYTES);
     return bytes && { bytes, worktreeConfig: path.join(gitDirectory, "config.worktree") };
   } catch { return null; }
@@ -257,6 +261,19 @@ function resolveGitPath(cwd, reported) {
 // different line count means the answer cannot be trusted, so it fails closed.
 async function gitLines(cwd, args, expected) {
   const lines = (await git(cwd, args)).split("\n");
+  if (lines.length !== expected) fail("GIT_FAILED", "Git returned an unexpected isolated-worktree readback");
+  return lines;
+}
+
+// Runs the queries, then reports the HEAD commit and the full HEAD ref (or
+// "HEAD" when detached) as the last two values. A branch or tag that is itself
+// named HEAD makes Git omit only the ref name, so ask for that one directly.
+async function gitLinesWithHead(cwd, queries) {
+  const expected = queries.filter(query => query !== "--git-path").length + 2;
+  const lines = (await git(cwd, ["rev-parse", "--revs-only", ...queries,
+    "HEAD", "--symbolic-full-name", "HEAD", "--"])).split("\n");
+  if (lines.length === expected - 1 && SHA.test(lines.at(-1)))
+    lines.push(await gitOptional(cwd, ["symbolic-ref", "--quiet", "HEAD"]) || "HEAD");
   if (lines.length !== expected) fail("GIT_FAILED", "Git returned an unexpected isolated-worktree readback");
   return lines;
 }
@@ -417,8 +434,7 @@ async function pinnedSource(sourcePath, expectedHead) {
   await directory(sourcePath, "source checkout");
   const source = await realpath(sourcePath);
   if (source !== sourcePath) fail("SOURCE_IDENTITY", "source checkout path must be canonical");
-  const [topLevel, head, symbolicHead] = await gitLines(source,
-    ["rev-parse", "--revs-only", "--show-toplevel", "HEAD", "--symbolic-full-name", "HEAD", "--"], 3);
+  const [topLevel, head, symbolicHead] = await gitLinesWithHead(source, ["--show-toplevel"]);
   if (topLevel !== source) fail("SOURCE_IDENTITY", "source checkout must be the repository top level");
   if (!SHA.test(head) || head !== expectedHead) fail("SOURCE_IDENTITY", "source HEAD no longer matches the recorded base");
   if (!symbolicHead.startsWith("refs/heads/"))
@@ -465,9 +481,8 @@ async function verifyClone({ sourcePath, destination, expectedHead, branch, requ
   await directory(gitDir, "isolated worktree .git");
   // One Git process reports the clone's Git, object and ref directories with its
   // HEAD and branch. Each value is still resolved and checked where it is used.
-  const [cloneGitDir, cloneObjectPath, cloneRefPath, head, symbolicHead] = await gitLines(destination,
-    ["rev-parse", "--revs-only", "--absolute-git-dir", "--git-path", "objects", "--git-path", "refs",
-      "HEAD", "--symbolic-full-name", "HEAD", "--"], 5);
+  const [cloneGitDir, cloneObjectPath, cloneRefPath, head, symbolicHead] = await gitLinesWithHead(destination,
+    ["--absolute-git-dir", "--git-path", "objects", "--git-path", "refs"]);
   const cloneObjectDirectory = resolveGitPath(destination, cloneObjectPath);
   const cloneRefDirectory = resolveGitPath(destination, cloneRefPath);
   const sourceObjects = await realpath(sourceObjectPath ?? await gitPath(sourcePath, "objects"));
@@ -2110,9 +2125,8 @@ async function verifyScopedClone({ sourcePath, destination, expectedScopedHead, 
   await directory(destination, "scoped isolated worktree");
   const gitDir = path.join(destination, ".git");
   await directory(gitDir, "scoped isolated worktree .git");
-  const [cloneGitDir, cloneObjectPath, cloneRefPath, head, symbolicHead] = await gitLines(destination,
-    ["rev-parse", "--revs-only", "--absolute-git-dir", "--git-path", "objects", "--git-path", "refs",
-      "HEAD", "--symbolic-full-name", "HEAD", "--"], 5);
+  const [cloneGitDir, cloneObjectPath, cloneRefPath, head, symbolicHead] = await gitLinesWithHead(destination,
+    ["--absolute-git-dir", "--git-path", "objects", "--git-path", "refs"]);
   const cloneObjectDirectory = resolveGitPath(destination, cloneObjectPath);
   const cloneRefDirectory = resolveGitPath(destination, cloneRefPath);
   const sourceObjects = await realpath(sourceObjectPath ?? await gitPath(sourcePath, "objects"));

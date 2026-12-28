@@ -19,11 +19,85 @@ const cases = {
   "session-states-zoom": { sessionStates: true, width: 390, zoom: 1.5, light: true },
   "copy-diagnostics": { diagnostics: true }, "copy-diagnostics-mobile": { diagnostics: true, width: 390 },
   "copy-diagnostics-zoom": { diagnostics: true, width: 390, zoom: 1.5, light: true },
+  "role-grid-workbench": { grid: "workbench", width: 1400 }, "role-grid-inline": { grid: "", width: 1400 },
 };
+
+// Mounts the real renderer once more on the requested surface with three role
+// cards and one failed session, then measures the grid on both sides of every
+// container threshold. Stylesheet text alone cannot prove these widths.
+async function checkRoleGrid(page, surface) {
+  await page.evaluate(async surface => {
+    const bridge = window.__codexLinuxAcpTaskUiBridge, list = bridge.list;
+    bridge.list = async payload => {
+      const result = await list(payload), roles = new Set();
+      const children = result.children.filter(item => {
+        const role = /^\[([^\]]+)\]/.exec(item.label || "")?.[1];
+        return role && (roles.has(role) || roles.size < 3) && roles.add(role);
+      });
+      return { ...result, children: children.concat({ ...children[0], childId: "ct_grid_failed", turnStatus: "failed" }) };
+    };
+    window.setFixture("activity");
+    const taskId = document.querySelector("[data-acp-task-id]").dataset.acpTaskId;
+    const root = document.createElement("div");
+    root.id = "role-grid-check";
+    const main = document.querySelector("main");
+    main.style.maxWidth = "none";
+    main.replaceChildren(root);
+    window.acpTaskInlineFactory().mount(root, taskId, [], undefined, surface || undefined);
+  }, surface);
+  const root = page.locator("#role-grid-check");
+  // Failed turns are hidden by default; use the panel's own control.
+  await root.locator("[data-acp-activity-mini-group]").nth(2).waitFor({ state: "attached" });
+  await root.locator("button", { hasText: /^Show closed/ }).evaluate(button => button.click());
+  await root.locator("[data-acp-failed-card]").waitFor({ state: "attached" });
+  await page.evaluate(() => {
+    for (const details of document.querySelectorAll("#role-grid-check details"))
+      if (details.querySelector("[data-acp-sessions-grid]")) details.open = true;
+  });
+  await root.locator("[data-acp-failed-card]").waitFor();
+  const layouts = {};
+  for (const rem of [36.5, 37.5, 55.5, 56.5, 74.5, 75.5]) {
+    const layout = await page.evaluate(rem => {
+      const grid = document.querySelector("#role-grid-check [data-acp-sessions-grid]");
+      let body = grid.parentElement;
+      while (getComputedStyle(body).containerName !== "acp-sessions") body = body.parentElement;
+      Object.assign(body.style, { boxSizing: "content-box", width: rem * 16 + "px", maxWidth: "none" });
+      const cards = [...grid.querySelectorAll("[data-acp-activity-mini-group]")];
+      // One collapsed card makes the heights unequal, so a stretched row shows.
+      cards.forEach((card, index) => { card.open = index !== 0; });
+      const box = node => node.getBoundingClientRect();
+      const failed = box(grid.querySelector("[data-acp-failed-card]")), rows = new Map();
+      for (const card of cards) rows.set(Math.round(box(card).top), [...(rows.get(Math.round(box(card).top)) || []), card]);
+      const all = [...cards.map(box), failed];
+      return { surface: grid.dataset.acpSessionsGrid, cards: cards.length,
+        rowSizes: [...rows.values()].map(row => row.length),
+        widths: cards.map(card => Math.round(box(card).width)),
+        fillsRow: Math.abs(Math.max(...cards.map(card => box(card).right)) - box(grid).right) <= 1,
+        naturalHeight: box(cards[0]).height < box(cards[1]).height - 8,
+        failedBelow: failed.top >= Math.max(...cards.map(card => box(card).bottom)) - 1,
+        spill: all.some(rect => rect.right > box(grid).right + 1 || rect.left < box(grid).left - 1) };
+    }, rem);
+    const wanted = rem < 37 ? [1, 1, 1] : rem < 56 ? [2, 1] : [3];
+    // Three Workbench cards share the full row. Conversation cards stop at 22rem.
+    const wide = surface === "workbench" || rem < 75;
+    if (layout.surface !== surface || layout.cards !== 3 || JSON.stringify(layout.rowSizes) !== JSON.stringify(wanted) ||
+        Math.max(...layout.widths) - Math.min(...layout.widths) > 1 || !layout.naturalHeight || !layout.failedBelow || layout.spill ||
+        (surface === "workbench" && rem > 37 && !layout.fillsRow) || (!wide && layout.fillsRow) ||
+        (surface !== "workbench" && Math.max(...layout.widths) > 353))
+      throw new Error("Role grid layout at " + rem + "rem: " + JSON.stringify(layout));
+    layouts[rem] = layout.widths;
+  }
+  return layouts;
+}
 
 async function runCase(page, name, config, file, out) {
   await page.setViewportSize({ width: config.width || 1100, height: 1000 });
   await page.goto(pathToFileURL(file).href);
+  if (config.grid !== undefined) {
+    const roleGrid = await checkRoleGrid(page, config.grid);
+    await page.locator("#role-grid-check").screenshot({ path: path.join(out, name + ".png") });
+    return { roleGrid };
+  }
   const activity = page.locator("[data-acp-task-id] > details > summary");
   await activity.click();
   const more = page.locator('[data-acp-activity-more]');

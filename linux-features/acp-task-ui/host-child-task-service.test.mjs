@@ -2146,15 +2146,50 @@ test('owner resume of a council session still requires a binding, cleanup and th
 test('activity refresh does not repeatedly rewrite an already fenced orphan', async t => {
   const f = await fixture(t, { storeKind: 'v2' });
   const prior = await f.seedPrior({ status: 'running' });
+  // Only a proven stopped owner lets this host save the fence.
+  await writeStaleOwnerMarker({ rootDir: f.rootDir });
   const first = await f.host.list({ conversationId: 'parent' });
   assert.equal(first.json.children.find(child => child.childId === prior).status, 'reconciliation-required');
-  const before = (await f.store.read({ childId: prior })).child.historyHead;
+  const fenced = (await f.store.read({ childId: prior })).child;
+  assert.equal(fenced.status, 'reconciliation-required');
+  const before = fenced.historyHead;
   await f.host.list({ conversationId: 'parent' });
   const after = (await f.store.read({ childId: prior })).child.historyHead;
   assert.deepEqual(after, before, 'a held record is not rewritten on every refresh');
   const timings = (await fs.readFile(path.join(f.rootDir, 'route-timings.jsonl'), 'utf8'))
     .trim().split('\n').map(JSON.parse).filter(row => row.stage === 'orphan-reconciliation');
   assert.deepEqual(timings.map(row => row.orphanCount), [1, 0], 'timings expose transition counts without child contents');
+});
+
+test('activity refresh probes a fenced orphan again only after new journal evidence', async t => {
+  const f = await fixture(t, { storeKind: 'v2' });
+  const prior = await f.seedPrior({ status: 'running' });
+  await writeStaleOwnerMarker({ rootDir: f.rootDir });
+  const refresh = () => f.host.list({ conversationId: 'parent' });
+  await refresh();
+  await refresh();
+  await f.store.appendEvidence({ childId: prior, kind: 'lease', ordinal: 1 });
+  await refresh();
+  await refresh();
+  const probes = (await fs.readFile(path.join(f.rootDir, 'route-timings.jsonl'), 'utf8'))
+    .trim().split('\n').map(JSON.parse).filter(row => row.stage === 'orphan-reconciliation').map(row => row.orphanCount);
+  assert.deepEqual(probes, [1, 0, 1, 0]);
+});
+
+test('activity refresh keeps retrying a live orphan without a proven stopped owner, but never rewrites it', async t => {
+  const f = await fixture(t, { storeKind: 'v2' });
+  const prior = await f.seedPrior({ status: 'running' });
+  const before = (await f.store.read({ childId: prior })).child;
+  for (let i = 0; i < 2; i++) {
+    const listed = await f.host.list({ conversationId: 'parent' });
+    assert.equal(listed.json.children.find(child => child.childId === prior).status, 'reconciliation-required');
+  }
+  const after = (await f.store.read({ childId: prior })).child;
+  assert.equal(after.status, 'running');
+  assert.deepEqual(after.historyHead, before.historyHead);
+  const probes = (await fs.readFile(path.join(f.rootDir, 'route-timings.jsonl'), 'utf8'))
+    .trim().split('\n').map(JSON.parse).filter(row => row.stage === 'orphan-reconciliation').map(row => row.orphanCount);
+  assert.deepEqual(probes, [1, 1], 'a prior writer may still exit, so the row is checked again');
 });
 
 test("resume refuses a missing original home before creating a successor", async (t) => {

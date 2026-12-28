@@ -92,6 +92,34 @@ test('inventory preserves committed, index and working identities, commit ceilin
  assert.equal((await inventoryCheckout(root,baseline,{commitsAllowed:true,writerActive:true})).complete,false);
 });
 
+for(const mode of ['matching edit','mode-only difference','ignored path','conflicted index'])
+test('inventory absorbs only an exact incoming edit: '+mode,async t=>{
+ const root=await fixture(t),file=path.join(root,'file'),ignored=mode==='ignored path';
+ const commit=(...args)=>git(root,'-c','user.name=Fixture','-c','user.email=f@example.invalid','commit','-qm',...args);
+ git(root,'init','-q','-b','main');git(root,'config','core.fileMode','true');
+ if(ignored)await writeFile(path.join(root,'.gitignore'),'file\n');else await writeFile(file,'base');
+ await writeFile(path.join(root,'other'),'base');git(root,'add','.');commit('base');
+ git(root,'checkout','-q','-b','incoming');await writeFile(file,'incoming');git(root,'add','-f','file');commit('incoming');
+ const incomingHead=git(root,'rev-parse','HEAD').trim();git(root,'checkout','-q','main');
+ // The writer already holds the incoming bytes before the repair starts.
+ await writeFile(file,'incoming');
+ if(mode==='mode-only difference')await chmod(file,0o755);
+ if(mode==='conflicted index'){
+  const oid=git(root,'rev-parse','HEAD:file').trim();
+  execFileSync('git',['-C',root,'update-index','--index-info'],{input:'0 '+'0'.repeat(40)+'\tfile\n'+
+   [1,2,3].map(stage=>`100644 ${oid} ${stage}\tfile\n`).join('')});
+ }
+ const baseline=await captureBaseline(root);
+ git(root,'reset','-q','--hard',incomingHead);
+ // The repair kept the writer's own mode, which the incoming commit never had.
+ if(mode==='mode-only difference')await chmod(file,0o755);
+ const report=await inventoryCheckout(root,baseline,{incomingHead,scopePrefixes:['other']});
+ const absorbed=mode==='matching edit';
+ assert.deepEqual(report.changes.map(row=>row.path),absorbed?[]:['file']);
+ assert.deepEqual(report.outsideScope,absorbed?[]:['file']);
+ assert.equal(report.complete,absorbed);
+});
+
 test('inventory rejects out-of-scope effects and ignores ambient Git index routing',async t=>{
  const root=await fixture(t);git(root,'init','-q','-b','main');await mkdir(path.join(root,'owned'));await writeFile(path.join(root,'owned/file'),'base');await writeFile(path.join(root,'outside'),'base');git(root,'add','.');git(root,'-c','user.name=Fixture','-c','user.email=f@example.invalid','commit','-qm','base');
  const baseline=await captureBaseline(root);await writeFile(path.join(root,'outside'),'changed');await writeFile(path.join(root,'owned/file'),'owned');

@@ -93,17 +93,17 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
     assert.equal(digest(inputs[name].path), inputs[name].sha256, `${name} identity changed`);
   }
   const provenance = JSON.parse(fs.readFileSync(inputs.provenance, "utf8"));
-  assert.equal(provenance.tag, "rust-v0.181.0-alpha.30");
-  assert.equal(provenance.commit, "ee870da581849471f939ae2f7ee3a6681c66bc34");
+  assert.equal(provenance.tag, "rust-v0.181.0-alpha.32");
+  assert.equal(provenance.commit, "f0f36e63beb5626729251413a2e4e615e088af39");
   assert.equal(provenance.sha256, inputs.candidate.sha256);
   assert.equal(provenance.patchSha256, createHash("sha256")
-    .update(fs.readFileSync(path.join(__dirname, "codex-0.181.0-alpha.30.patch")))
-    .update(fs.readFileSync(path.join(__dirname, "../project-codex-skills-only/codex-0.181.0-alpha.30.patch")))
+    .update(fs.readFileSync(path.join(__dirname, "codex-0.181.0-alpha.32.patch")))
+    .update(fs.readFileSync(path.join(__dirname, "../project-codex-skills-only/codex-0.181.0-alpha.32.patch")))
     .digest("hex"));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-cli-compat-"));
   try {
     const startupResults = [];
-    for (const [name, version] of [["candidate", "0.181.0-alpha.30"], ["upstream", "0.180.0-alpha.5.1"]]) {
+    for (const [name, version] of [["candidate", "0.181.0-alpha.32"], ["upstream", "0.180.0-alpha.5.1"]]) {
       assert.equal(run(root, inputs[name].path, ["--version"]), `codex-cli ${version}`);
       const startupHelp = run(root, inputs[name].path, ["app-server", "--print-startup-config",
         "--startup-client-info", JSON.stringify({ name: "codex_desktop", title: "Codex Desktop", version: desktopVersion }), "--help"]);
@@ -157,9 +157,16 @@ test("real pinned CLI interoperates with signed native-input and startup contrac
   // Run the signed UI-capability helper and bind the keys its module exports,
   // so a changed key, MIME list or helper cannot pass as a stubbed value.
   const uiCapabilityText = signedSource(initializationSource, '"text/x-dil;profile=mcp-app"');
-  const uiExport = `${uiExtension[3]}:${uiCapabilityText},${uiExtension[2]}:"io.modelcontextprotocol/ui"`;
+  const uiExport = `${uiExtension[3]}:${uiCapabilityText}`;
+  const uiKeyExport = `${uiExtension[2]}:"io.modelcontextprotocol/ui"`;
+  // The signed bundle also exports a result checker between the two UI
+  // properties. Allow flat helpers, but never cross an export object boundary.
+  const afterCapability = initializationSource.indexOf(uiExport) + uiExport.length;
+  const keyOffset = initializationSource.indexOf(uiKeyExport);
+  assert.match(initializationSource.slice(afterCapability, keyOffset),
+    /^(?:,[\w$]+:function\([^()]*\)\{[^{}]*\})*,$/);
   const elicitationExport = `${elicitation[2]}:"openai/elicitation"`;
-  for (const signedExport of [uiExport, elicitationExport]) {
+  for (const signedExport of [uiExport, uiKeyExport, elicitationExport]) {
     assert.equal(initializationSource.split(signedExport).length, 2, "Signed initialization export changed");
   }
   const baseMimeTypes = uiCapabilityText.match(/mimeTypes:\[\.\.\.([\w$]+),/);

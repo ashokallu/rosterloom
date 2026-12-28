@@ -5,12 +5,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import childProcess, { ChildProcess } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { inspectCheckoutCustodySync, inspectCurrentCheckout } from './host-current-checkout-target.mjs';
 import { createIsolatedWorktree, inspectIsolatedWorktreeFreshness, isolatedGit,
-  verifyRecordedIsolatedWorktree } from './host-isolated-worktree.mjs';
+  readLocalGitConfig, verifyRecordedIsolatedWorktree } from './host-isolated-worktree.mjs';
 
 const runSync = childProcess.execFileSync;
 const git = (cwd, ...args) => runSync('git', ['-C', cwd, '-c', 'user.name=Fixture',
@@ -152,6 +152,24 @@ test('combined isolated queries keep each source and clone failure distinct', as
   await assert.rejects(copy.verify(), /not an ancestor of the recorded source branch/);
 });
 
+test('a branch or tag named HEAD does not hide the real HEAD of a source or clone', async t => {
+  for (const ref of ['refs/tags/HEAD', 'refs/heads/HEAD']) {
+    const f = await fixture(t);
+    // The decoy names a different commit, so reading it instead would fail.
+    const decoy = git(f.main, 'commit-tree', '-m', 'decoy', 'HEAD^{tree}');
+    git(f.main, 'update-ref', ref, decoy);
+    const copy = await isolated(f, 'ambiguous');
+    git(copy.worktree, 'update-ref', ref, f.head);
+    await copy.verify();
+    git(copy.worktree, 'checkout', '-q', '-b', 'moved', f.head);
+    await assert.rejects(copy.verify(), { code: 'BRANCH_MISMATCH' });
+    git(copy.worktree, 'checkout', '-q', '--detach', f.head);
+    await assert.rejects(copy.verify(), { code: 'BRANCH_MISMATCH' });
+    git(f.main, 'checkout', '-q', '--detach', f.head);
+    await assert.rejects(isolated(f, 'detached'), { code: 'DETACHED_SOURCE' });
+  }
+});
+
 test('the guard inspects the repository Git selects, not merely the nearest .git', async t => {
   const f = await fixture(t);
   const nested = path.join(f.main, 'nested');
@@ -171,6 +189,34 @@ test('the guard inspects the repository Git selects, not merely the nearest .git
   git(f.main, 'init', '-q', '--bare', bare);
   git(bare, 'config', 'filter.x.clean', 'false');
   await assert.rejects(isolatedGit(bare, ['rev-parse', '--git-dir']), { code: 'UNSAFE_GIT_CONFIG' });
+});
+
+test('incomplete nested metadata is screened against the repository Git selects', async t => {
+  const f = await fixture(t), nested = path.join(f.main, 'nested');
+  await mkdir(nested);
+  git(nested, 'init', '-q', '-b', 'main');
+  assert.ok(readLocalGitConfig(nested));
+  const unsafe = (cwd, on) => git(cwd, 'config', '--file', path.join(cwd, '.git', 'config'),
+    ...(on ? ['filter.x.clean', 'false'] : ['--unset', 'filter.x.clean']));
+  const query = () => isolatedGit(nested, ['rev-parse', '--git-dir']);
+  for (const name of ['objects', 'refs']) for (const mode of [0o755, 0o644, null]) {
+    const target = path.join(nested, '.git', name), saved = path.join(f.root, 'saved');
+    await rename(target, saved);
+    if (mode !== null) { await writeFile(target, 'not a directory\n'); await chmod(target, mode); }
+    assert.equal(readLocalGitConfig(nested), null, 'only Git may choose the repository here');
+    // Ask Git itself which repository it selects, then require that one's
+    // configuration, and no other, to decide.
+    const selected = git(nested, 'rev-parse', '--show-toplevel');
+    assert.ok([f.main, nested].includes(selected));
+    for (const repository of [f.main, nested]) {
+      unsafe(repository, true);
+      if (repository === selected) await assert.rejects(query(), { code: 'UNSAFE_GIT_CONFIG' });
+      else await query();
+      unsafe(repository, false);
+    }
+    await rm(target, { force: true });
+    await rename(saved, target);
+  }
 });
 
 test('metadata pointers through a symlink resolve as Git resolves them', async t => {

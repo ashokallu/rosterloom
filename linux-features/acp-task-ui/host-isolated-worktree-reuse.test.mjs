@@ -1001,6 +1001,33 @@ test('a failed, cleanly closed writer preserves partial output and hands its che
   assert.equal(successorSawWork, true);
 });
 
+test('a thrown adapter error stays uncertain and keeps its checkout from a successor', async (t) => {
+  const bootId = await createProcReader().bootId();
+  const proc = { async bootId() { return bootId; }, async list() { return []; },
+    async cgroupProcs() { return new Set(); }, async cgroup() { return null; } };
+  const fx = await createReuseFixture(t, { writerReleaseProc: proc });
+  fx.sessionHooks.piCreate = async req => fixtureWriterSession(req, bootId, 'wg_uncertain_fixture');
+  fx.sessionHooks.piSend = async req => {
+    await reportPromptWritten(req);
+    await writeFile(path.join(req.target, 'src/app.js'), 'export const partialWork = true;\n');
+    throw Object.assign(new Error('fixture adapter failure'),
+      { code: 'REMOTE_ERROR', sessionClosed: true, cleanupComplete: true });
+  };
+  const first = await fx.invokeNativeSend({ agentKind: 'pi', modelId: fx.piSeat.model,
+    writeScope: { prefixes: ['src'] }, message: 'Throw after the prompt is written' });
+  assert.equal(first.ok, false);
+  const prior = (await fx.host.read({ conversationId: 'parent', childId: first.body.childId })).json.child;
+  const sessions = fx.observedSessions.length;
+  const successor = await fx.invokeNativeSend({ reopenChildId: first.body.childId,
+    agentKind: 'muse', modelId: fx.museSeat.model, writeScope: { prefixes: ['src'] },
+    message: 'Attempt to continue', preRecordRelease: false });
+  assert.equal(successor.ok, false);
+  assert.equal(successor.body.code, 'WRITE_SCOPE_UNVERIFIED');
+  assert.equal(successor.body.delivery, 'not-dispatched');
+  assert.equal(fx.observedSessions.length, sessions, 'no successor starts');
+  assert.equal(await readFile(path.join(prior.worktree.path, 'src/app.js'), 'utf8'), 'export const partialWork = true;\n');
+});
+
 test('late output during a failed writer handoff keeps its checkout held', async (t) => {
   const bootId = await createProcReader().bootId();
   const proc = { async bootId() { return bootId; }, async list() { return []; },
@@ -1396,6 +1423,103 @@ test('a settled repair refreshes an advanced source before sending one authorize
   assert.equal((await fx.invokeNativeSend(retry)).ok, true);
   assert.deepEqual(counts, { sends: 3, repairTurns: 1 });
 });
+
+for (const mode of ['directly', 'after one refused refresh']) {
+  test('an owner message held by its repair is released once at an advanced source ' + mode, async t => {
+    const fx = await createReuseFixture(t);
+    const conversationId = fx.selection.conversationId;
+    const prompts = [];
+    let checkout, sourceHead, signalBusy, settleBusy, busySend;
+    const busy = new Promise(resolve => { signalBusy = resolve; });
+    const gate = new Promise(resolve => { settleBusy = resolve; });
+    const headOf = cwd => execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+    const advance = async (name, text) => {
+      await writeFile(path.join(fx.source, name), text);
+      fx.git('add', name);
+      fx.git('commit', '-qm', 'advance the owner project');
+      return fx.git('rev-parse', 'HEAD');
+    };
+    fx.sessionHooks.museSend = async request => {
+      checkout = request.target;
+      const repair = request.text.startsWith('Workspace repair only.');
+      prompts.push({ text: repair ? 'repair' : request.text, head: headOf(checkout) });
+      if (prompts.length === 1) await writeFile(path.join(checkout, 'owner-collision.txt'), 'retained local work\n');
+      if (request.text === 'Keep the session occupied.') {
+        signalBusy();
+        await gate;
+      }
+      if (repair) {
+        await rm(path.join(checkout, 'owner-collision.txt'));
+        execFileSync('git', ['merge', '--ff-only', sourceHead], { cwd: checkout, stdio: 'ignore' });
+        await advance('owner-latest.txt', 'advanced during repair\n');
+      }
+      return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: request.jobId,
+        messages: [{ actor: 'agent', messageId: 'owner-held-' + prompts.length, text: 'Fixture turn complete.' }] };
+    };
+    fx.beforeShutdown(async () => {
+      settleBusy();
+      await busySend?.catch(() => {});
+    });
+    // Only a writer with a recorded scope can be repaired. The owner then
+    // continues that same session from the panel.
+    const start = await fx.invokeNativeSend({ agentKind: 'muse', modelId: fx.museSeat.model,
+      intentId: 'owner-held-start', writeScope: { prefixes: ['.'] }, message: 'Start the retained checkout.' });
+    assert.equal(start.ok, true, start.body?.code);
+    const childId = start.body.childId;
+    const followUp = message => fx.host.sendGrantedFollowUp({ conversationId, childId, message });
+    const waitFor = async (label, predicate) => {
+      const deadline = Date.now() + 20000;
+      do {
+        const queue = (await fx.host.read({ conversationId, childId })).json?.followUps;
+        if (queue && predicate(queue)) return;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      } while (Date.now() < deadline);
+      assert.fail(label);
+    };
+    const ledger = createChildTransferLedger({ rootDir: fx.rootDir });
+    const repairRecord = async () => (await ledger.readCheckoutOwnership({ parentTaskId: conversationId,
+      creatorChildId: childId, worktreePath: checkout })).workspaceRepair;
+    const isHeld = messageId => queue => queue.draining === false &&
+      queue.items[0]?.messageId === messageId && queue.items[0].state === 'held';
+
+    busySend = followUp('Keep the session occupied.');
+    await busy;
+    sourceHead = await advance('owner-collision.txt', 'incoming source\n');
+    const original = await followUp('Original held task.');
+    assert.equal(original.json.queued, true);
+    settleBusy();
+    await busySend;
+    await waitFor('repair_did_not_hold_the_message', isHeld(original.json.messageId));
+    const repaired = await repairRecord();
+    assert.equal(repaired.state, 'held');
+    assert.equal(repaired.settled, true);
+
+    const triggers = ['First later task.'];
+    if (mode !== 'directly') {
+      // Git's own lock lets every read pass and stops only the merge, so the
+      // repair proof is saved before the refresh is refused.
+      const indexLock = path.join(checkout, '.git', 'index.lock');
+      await writeFile(indexLock, '');
+      assert.equal((await followUp(triggers[0])).json.queued, true);
+      const deadline = Date.now() + 20000;
+      while ((await repairRecord()).state !== 'verified' && Date.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal((await repairRecord()).state, 'verified');
+      await waitFor('refused_refresh_did_not_keep_the_hold', isHeld(original.json.messageId));
+      assert.equal(prompts.length, 3);
+      await rm(indexLock);
+      await advance('owner-later.txt', 'advanced while held\n');
+      triggers.push('Second later task.');
+    }
+    const last = await followUp(triggers.at(-1));
+    assert.equal(last.json.queued, true);
+    await waitFor('held_message_not_released', queue => queue.draining === false && queue.items.length === 0 &&
+      queue.recent.some(row => row.messageId === last.json.messageId && row.state === 'delivered'));
+    const latest = fx.git('rev-parse', 'HEAD');
+    assert.deepEqual(prompts.slice(2).map(prompt => prompt.text), ['repair', 'Original held task.', ...triggers]);
+    assert.ok(prompts.slice(3).every(prompt => prompt.head === latest));
+  });
+}
 
 test('a transient branch hold re-arms the exact queued task ahead of later work', async t => {
   const fx = await createReuseFixture(t);

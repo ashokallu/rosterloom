@@ -271,6 +271,36 @@ test('a retained record without counters is backfilled from the journal', async 
   assert.equal(again.child.agentReplies, 1);
 });
 
+test('missing counters use the journal only when the record dropped messages', async t => {
+  for (const truncated of [false, true]) {
+    const rootDir = await fixture(t);
+    const store = createChildTaskStore({ rootDir });
+    const { childId } = await store.create(input);
+    // Ten large replies push the oldest messages out of the 512 KiB record.
+    const text = 'x'.repeat(truncated ? 60_000 : 10);
+    for (let i = 0; i < 10; i++) await store.appendMessage({ childId, messageId: 'reply-' + i, actor: 'agent', text });
+    for (let i = 0; i < 40; i++) await store.appendEvidence({ childId, kind: 'lease', ordinal: i });
+    const file = path.join(rootDir, 'children', `${childId}.json`);
+    const value = JSON.parse(await fs.readFile(file, 'utf8'));
+    assert.equal(value.record.messages.length < value.totalMessages, truncated);
+    delete value.hostMessages;
+    delete value.agentReplies;
+    await fs.writeFile(file, JSON.stringify(value));
+    let frames = 0;
+    const open = fs.open;
+    const mock = t.mock.method(fs, 'open', async (...args) => {
+      if (String(args[0]).includes(path.join('history', childId)) && /\d{12}\.json$/.test(String(args[0]))) frames++;
+      return open(...args);
+    });
+    let detail;
+    try { detail = await createChildTaskStore({ rootDir }).read({ childId }); }
+    finally { mock.mock.restore(); }
+    assert.equal(detail.child.hostMessages, 1);
+    assert.equal(detail.child.agentReplies, 10);
+    assert.equal(frames >= 40, truncated, `journal frames read: ${frames}`);
+  }
+});
+
 test('a read reuses the pending verdict a locked load derived', async t => {
   const rootDir = await fixture(t);
   const store = createChildTaskStore({ rootDir });

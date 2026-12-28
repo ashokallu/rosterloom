@@ -682,6 +682,11 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       ? { hostMessages, agentReplies } : { hostMessages: null, agentReplies: null };
   }
 
+  function countByActor(messages) {
+    const agent = messages.filter(message => message?.actor === 'agent').length;
+    return { host: messages.length - agent, agent };
+  }
+
   // The authoritative per-actor split for a journal whose projection
   // predates the counters. It counts exactly the frames apply() counts, so
   // the caller can cross-check the split against the digested total; any
@@ -693,10 +698,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         const page = await journal(id).readPage({ beforeSeq, limit: 128 });
         for (const frame of page.entries ?? []) {
           if (frame?.body?.kind !== 'record') continue;
-          for (const message of frame.body.messages ?? []) {
-            if (message?.actor === 'agent') agent += 1;
-            else host += 1;
-          }
+          const counts = countByActor(frame.body.messages ?? []);
+          host += counts.host; agent += counts.agent;
         }
         const next = page.nextBeforeSeq;
         if (next === null || next === undefined) break;
@@ -1283,13 +1286,15 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     }
     if (!state.record) throw journalError('STORE_CORRUPT', 'Missing record genesis');
     if (state.record.childId !== id) throw journalError('STORE_CORRUPT', 'Journal record identity mismatch');
-    // A retained record that predates the counters backfills them from the
-    // journal the first time the locked load reaches it. The totals are
+    // A retained record that predates the counters backfills them the first
+    // time the locked load reaches it. A record that still holds every message
+    // answers by itself; only a truncated one needs the journal. The totals are
     // cross-checked against the digested total; a mismatch, or a scan that
     // cannot finish, leaves them unknown rather than estimated.
     let countsBackfilled = false;
     if (backfillMessageCounts && state.hostMessages == null) {
-      const counts = await countMessagesFromJournal(id);
+      const retained = state.record.messages ?? [];
+      const counts = retained.length === state.totalMessages ? countByActor(retained) : await countMessagesFromJournal(id);
       if (counts && counts.host + counts.agent === state.totalMessages) {
         state.hostMessages = counts.host;
         state.agentReplies = counts.agent;
