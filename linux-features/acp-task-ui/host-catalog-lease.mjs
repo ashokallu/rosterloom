@@ -21,6 +21,9 @@ const drainedResumeRefusals = new WeakSet();
 const confinedAttemptDrained = new WeakSet();
 const codexResumeScopes = new WeakMap();
 const tuple = (modelId, effortId) => JSON.stringify([modelId, effortId]);
+// Everything a catalog says about one model except its display names.
+const modelFacts = ({ label, effortOptions, ...facts }) => JSON.stringify([facts,
+  effortOptions.map(({ label: name, ...effort }) => effort)]);
 
 // A sibling route can change the aggregate catalog during clone creation.
 // Retain only catalogs actually offered here; never guess an old selection.
@@ -36,7 +39,7 @@ export function createCatalogLease({ now = Date.now } = {}) {
         !/^[a-f0-9]{64}$/.test(proof?.runtimeRevision ?? '') ||
         !/^[a-f0-9]{64}$/.test(proof?.catalogRevision ?? '') ||
         !Array.isArray(proof.modelOptions) || !proof.modelOptions.length || proof.modelOptions.length > 512) return;
-    const offered = new Set();
+    const offered = new Set(), models = new Map();
     for (const model of proof.modelOptions) {
       if (typeof model?.id !== 'string' || model.id.length > 256 || !Array.isArray(model.effortOptions) ||
           !model.effortOptions.length || model.effortOptions.length > 32) return;
@@ -44,12 +47,25 @@ export function createCatalogLease({ now = Date.now } = {}) {
         if (typeof effort?.id !== 'string' || effort.id.length > 64) return;
         offered.add(tuple(model.id, effort.id));
       }
+      // An ambiguous name is no evidence for either row.
+      models.set(model.id, models.has(model.id) ? null : modelFacts(model));
     }
     snapshots.set(proof.catalogRevision, { runtimeRevision: proof.runtimeRevision,
-      expiresAt: observedAt + DAY_MS, offered });
+      expiresAt: observedAt + DAY_MS, offered, models });
     prune();
   }
-  return Object.freeze({ remember, permits(selection, proof) {
+  // Whether only other models changed since the selection was made. Both
+  // catalogs must have been observed here on the same runtime; without that
+  // evidence the answer is no.
+  function unchanged(selection, proof) {
+    prune();
+    const prior = snapshots.get(selection?.catalogRevision), current = snapshots.get(proof?.catalogRevision);
+    const facts = prior?.models.get(selection.modelId);
+    return typeof facts === 'string' && facts === current?.models.get(selection.modelId) &&
+      [prior, current, proof].every(entry => entry.runtimeRevision === selection.runtimeRevision) &&
+      [prior, current].every(entry => entry.offered.has(tuple(selection.modelId, selection.effortId)));
+  }
+  return Object.freeze({ remember, unchanged, permits(selection, proof) {
     prune();
     const prior = snapshots.get(selection?.catalogRevision);
     return prior?.runtimeRevision === selection?.runtimeRevision &&

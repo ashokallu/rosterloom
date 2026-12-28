@@ -18,11 +18,12 @@ import { StdioJsonRpcTransport } from '../../scripts/acp/stdio-transport.mjs';
 import { createQwenAdapter, qwenTrustedHostPermission, QWEN_TRUSTED_HOST_TARGET_MODES } from './host-qwen-adapter.mjs';
 import { holdPromptResponse } from './host-assignment-startup.fixture.mjs';
 import {
-  createQwenRuntime, createQwenTrustedHostDescriptor, ensureQwenTrustedHostProfile,
+  createQwenLaunchApprovals, createQwenRuntime, createQwenTrustedHostDescriptor, createTrustedHostIsolationGate, ensureQwenTrustedHostProfile,
   qwenInstallPaths, qwenTrustedHostArgs, qwenTrustedHostClosureDigest, qwenTrustedHostEnv,
   qwenTrustedHostProfile, qwenTrustedHostProfilePath, qwenTrustedHostProfileSha256,
 } from './host-qwen-runtime.mjs';
 import { qwenSocketWorkspace } from './host-qwen-runtime.mjs';
+import { QWEN_AUTH_ENV, QWEN_BASE_URL, readQwenModels } from './host-qwen-credentials.mjs';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
 import { createTrustedHostActiveRegistry, createTrustedHostRoutes } from './host-trusted-host-access.mjs';
@@ -57,7 +58,8 @@ function qwenPeer(pair, log = {}) {
   let held = null;
   new ScriptedAgent(pair.agent, { handlers: {
     initialize(frame, agent) { agent.sendResult(frame.id, { protocolVersion: 1,
-      agentCapabilities: { sessionCapabilities: { close: {} } } }); },
+      agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } } }); },
+    'session/resume'(frame, agent) { agent.sendResult(frame.id, { configOptions: selections() }); },
     'session/new'(frame, agent) {
       log.sessionCwd = frame.params.cwd;
       agent.sendResult(frame.id, { sessionId: 'qwen-host-fixture', configOptions: selections() });
@@ -897,4 +899,125 @@ test('a Qwen session is not prompted after its installed runtime changes', async
   const verify = runtime.verifyRuntime;
   await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...session }, { prompts: () => calls.hostPeers[0].prompts ?? 0,
     change: runtimeRevision => { runtime.verifyRuntime = async () => ({ ...await verify(), runtimeRevision }); } });
+});
+
+// The real approval check, profile files, isolation gate and adapter over a
+// synthetic Qwen configuration.
+async function approvalFixture(t) {
+  const home = await tempHome(t);
+  const settingsFile = path.join(home, '.qwen/settings.json');
+  await fs.mkdir(path.dirname(settingsFile), { recursive: true, mode: 0o700 });
+  const row = (id, extra = {}) => ({ id, name: id, baseUrl: QWEN_BASE_URL, envKey: QWEN_AUTH_ENV,
+    capabilities: { reasoning: { profile: 'dashscope-effort', efforts: ['medium', 'xhigh'], defaultEffort: 'xhigh' } }, ...extra });
+  const configure = rows => fs.writeFile(settingsFile, JSON.stringify({ env: { [QWEN_AUTH_ENV]: 'synthetic-value' },
+    security: { auth: { selectedType: 'openai' } }, modelProviders: { openai: rows } }), { mode: 0o600 });
+  await configure([row(MODEL), row('qwen-other')]);
+  const state = { proof: { eligible: true, runtimeRevision: revision, runtimeDigest: 'c'.repeat(64),
+    cliDigest: 'e'.repeat(64), nodeSha256: 'f'.repeat(64), files: { node: '/opt/fixture/node', cliRoot: '/opt/fixture/cli' } },
+  onVerify: null };
+  const isolation = createTrustedHostIsolationGate();
+  const approvals = createQwenLaunchApprovals({ home, isolation });
+  // What minting a route records, without the installed CLI or its probe.
+  const offer = async ({ isolated = true } = {}) => {
+    const { proof } = state, models = await readQwenModels(home);
+    const profile = await ensureQwenTrustedHostProfile({ home, models, create: true });
+    const minted = createQwenTrustedHostDescriptor({ files: proof.files, home, profilePath: profile.path,
+      profileSha256: profile.sha256, treeSha256: proof.cliDigest, nodeSha256: proof.nodeSha256 });
+    assert.equal(minted.ok, true, minted.reason);
+    await isolation.ensure(`${proof.runtimeDigest}:${profile.sha256}`, async () => ({ ok: isolated }));
+    approvals.remember(minted.descriptor.runtimeDigest, { profile, models, proofDigest: proof.runtimeDigest,
+      node: proof.files.node, nodeSha256: proof.nodeSha256 });
+    return { runtimeDigest: minted.descriptor.runtimeDigest, profile };
+  };
+  const h = harness();
+  const verifyApproved = async input => {
+    const result = await approvals.verify({ proof: state.proof, ...input });
+    state.onVerify?.();
+    return result;
+  };
+  const adapter = await createQwenAdapter({ featureDir, coreDir, createTrustedHostTransport: h.createTrustedHostTransport,
+    runtime: { ...h.runtime, verifyApprovedTrustedHostLaunch: verifyApproved } });
+  t.after(() => adapter.shutdown());
+  assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  const ready = await adapter.readinessCheck();
+  const approve = runtimeDigest => {
+    const held = { revoked: false };
+    return { held, selection: { snapshot: () => ({ runtimeDigest }), assertCurrent: () => {
+      if (held.revoked) throw Error('fixture selection revoked');
+    } } };
+  };
+  const binding = runtimeDigest => adapter.verifyTrustedHostBinding({ runtimeDigest, agentConfig: { modelId: MODEL, effortId: EFFORT } });
+  let children = 0;
+  const open = (approval, sessionId = null) => {
+    const request = { childId: `approval-${++children}`, targetMode: 'read-only', target: '/workspace', projectRoot: PROJECT,
+      selection: selectionFor(ready), trustedHost: { selection: approval.selection } };
+    return sessionId === null ? adapter.createSession(request) : adapter.resumeSession({ ...request, sessionId });
+  };
+  return { calls: h.calls, state, row, configure, offer, approve, binding, open };
+}
+
+test('a Qwen approval launches and resumes on its own profile after another model row changes', async t => {
+  const f = await approvalFixture(t);
+  const { runtimeDigest, profile } = await f.offer();
+  const approval = f.approve(runtimeDigest), bytes = await fs.readFile(profile.path, 'utf8');
+  const first = await f.open(approval);
+  await f.configure([f.row(MODEL, { name: 'Renamed' }), f.row('qwen-other', { capabilities: undefined }), f.row('qwen-added')]);
+  // Both before and after a refresh offers the changed catalog.
+  assert.deepEqual(await f.binding(runtimeDigest), { state: 'current' });
+  await f.open(approval);
+  const refreshed = await f.offer();
+  assert.notEqual(refreshed.runtimeDigest, runtimeDigest);
+  assert.deepEqual(await f.binding(runtimeDigest), { state: 'current' });
+  await Promise.all([f.open(approval), f.open(approval), f.open(approval, first.sessionId)]);
+  assert.equal(f.calls.host.length, 5);
+  assert.equal(await fs.readFile(profile.path, 'utf8'), bytes);
+});
+
+test('a Qwen approval ends when its model, profile, installation, isolation proof or authority changes', async t => {
+  const f = await approvalFixture(t);
+  const { runtimeDigest, profile } = await f.offer();
+  const approval = f.approve(runtimeDigest);
+  const refused = async (state, changedInput) => {
+    const result = await f.binding(runtimeDigest);
+    assert.equal(result.state, state);
+    assert.equal(result.changedInput, changedInput);
+    await assert.rejects(f.open(approval), /approval cannot be used/u);
+    await assert.rejects(f.open(approval, 'saved-session'), /approval cannot be used/u);
+  };
+  const original = [f.row(MODEL), f.row('qwen-other')];
+  for (const rows of [
+    [f.row(MODEL, { capabilities: { reasoning: { profile: 'dashscope-effort', efforts: ['medium'], defaultEffort: 'medium' } } })],
+    [f.row(MODEL, { capabilities: { reasoning: { profile: 'openai-effort', efforts: ['medium', 'xhigh'], defaultEffort: 'xhigh' } } })],
+    [f.row(MODEL, { baseUrl: 'https://moved.example.test/v1' }), f.row('qwen-other')],
+    [f.row('qwen-other')],
+  ]) {
+    await f.configure(rows);
+    await refused('stale', 'provider-settings');
+    await f.offer();
+    await refused('stale', 'provider-settings');
+  }
+  await f.configure(original);
+  assert.deepEqual(await f.binding(runtimeDigest), { state: 'current' });
+
+  const bytes = await fs.readFile(profile.path);
+  await fs.writeFile(profile.path, bytes + ' ');
+  await refused('stale', 'approved-snapshot');
+  await fs.writeFile(profile.path, bytes);
+  const { proof } = f.state;
+  for (const [change, input] of [[{ nodeSha256: '1'.repeat(64) }, 'node'], [{ runtimeDigest: '1'.repeat(64) }, 'installation'],
+    [{ cliDigest: '1'.repeat(64) }, 'installation']]) {
+    f.state.proof = { ...proof, ...change };
+    await refused('stale', input);
+  }
+  f.state.proof = { eligible: false, reason: 'fixture' };
+  await refused('unavailable');
+  f.state.proof = proof;
+  await f.configure([f.row(MODEL), f.row('qwen-unproven')]);
+  const unproven = await f.offer({ isolated: false });
+  assert.equal((await f.binding(unproven.runtimeDigest)).state, 'unavailable');
+  assert.deepEqual(await f.binding('9'.repeat(64)), { state: 'stale' }, 'an unknown launch is never accepted');
+
+  f.state.onVerify = () => { approval.held.revoked = true; };
+  await assert.rejects(f.open(approval), /revoked/u);
+  assert.equal(f.calls.host.length, 0, 'nothing was launched');
 });

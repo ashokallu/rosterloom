@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
@@ -742,10 +743,90 @@ test("MiMo forwards selected host diagnostics to its project runtime", async () 
   } finally { await adapter.shutdown(); }
 });
 
-test("the real MiMo writer exposes managed tools and selected diagnostics", { timeout: 30000 }, async t => {
+// A local stand-in for the MiMo CLI. It answers the catalog and version probes,
+// and its ACP mode starts the MCP servers it is given and records their tools.
+const FAKE_MIMO_CLI = `#!/usr/bin/python3 -I
+import json, os, subprocess, sys
+MODELS = ${JSON.stringify(MIMO_MODELS)}
+if sys.argv[1:] == ['--version']:
+    print('0.0.0-fixture'); sys.exit(0)
+if sys.argv[1:2] == ['models']:
+    for model in MODELS:
+        provider, name = model.split('/')
+        print(model)
+        print(json.dumps({'id': name, 'providerID': provider, 'variants': {'high': {'reasoningEffort': 'high'}}}))
+    sys.exit(0)
+if sys.argv[1:2] != ['acp']:
+    sys.exit(2)
+clients = []
+def list_tools(server):
+    env = dict(os.environ, **{row['name']: row['value'] for row in server.get('env', [])})
+    client = subprocess.Popen([server['command'], *server.get('args', [])], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    clients.append(client)
+    def send(frame): client.stdin.write(json.dumps({'jsonrpc': '2.0', **frame}) + '\\n')
+    def call(number, method, params):
+        send({'id': number, 'method': method, 'params': params})
+        for line in client.stdout:
+            frame = json.loads(line)
+            if frame.get('id') == number: return frame['result']
+        raise RuntimeError('MCP server closed')
+    call(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'mimo-fixture', 'version': '1'}})
+    send({'method': 'notifications/initialized'})
+    return [tool['name'] for tool in call(2, 'tools/list', {})['tools']]
+for line in sys.stdin:
+    frame = json.loads(line)
+    if 'id' not in frame or 'method' not in frame: continue
+    reply = {'jsonrpc': '2.0', 'id': frame['id']}
+    if frame['method'] == 'initialize':
+        reply['result'] = {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'close': {}}}, 'authMethods': []}
+    elif frame['method'] == 'session/new':
+        try:
+            tools = [name for server in frame['params']['mcpServers'] for name in list_tools(server)]
+            with open(os.path.join(os.environ['HOME'], 'fixture-tools.json'), 'w') as out: json.dump(tools, out)
+            reply['result'] = {'sessionId': 'fixture-session'}
+        except Exception as error:
+            reply['error'] = {'code': -32603, 'message': type(error).__name__}
+    elif frame['method'] == 'session/close':
+        reply['result'] = {}
+    else:
+        reply['error'] = {'code': -32601, 'message': 'unsupported fixture method'}
+    print(json.dumps(reply), flush=True)
+`;
+
+// The installed CLI and the owner's profile are used only by explicit opt-in.
+const realMimo = process.env.CODEX_MIMO_NATIVE_PREPARATION === "1";
+const mimoVariants = [
+  { label: "a local fixture CLI", real: false, skip: false },
+  { label: "the installed CLI", real: true, skip: realMimo ? false : "requires CODEX_MIMO_NATIVE_PREPARATION=1" },
+];
+async function mimoCliRuntime(t, { real }) {
+  if (real) return { runtime: createMimoRuntime({ featureDir, coreDir }), selection: {} };
+  const probe = spawnSync("/usr/bin/bwrap", ["--unshare-user", "--ro-bind", "/", "/", "--", "/usr/bin/true"], { timeout: 5000 });
+  if (probe.status !== 0) { t.skip("Bubblewrap user namespaces are unavailable"); return null; }
+  const home = await mkdtemp(path.join(os.tmpdir(), "mm-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const bin = path.join(home, ".local/bin"), auth = path.join(home, ".local/share/mimocode");
+  for (const directory of [bin, auth, path.join(home, ".cache/codex-desktop-dev")]) await mkdir(directory, { recursive: true });
+  await writeFile(path.join(bin, "mimo"), FAKE_MIMO_CLI, { mode: 0o755 });
+  await writeFile(path.join(auth, "auth.json"), JSON.stringify({ xiaomi: { type: "api", key: "fixture-key",
+    metadata: { base_url: MIMO_API_BASE } } }), { mode: 0o600 });
+  return { runtime: createMimoRuntime({ featureDir, coreDir, home, env: { PATH: `${bin}:/usr/bin:/bin`, LANG: "C.UTF-8" } }),
+    selection: { modelId: MIMO_MODELS[0], effortId: "high" } };
+}
+async function assertMimoTools(instance, { real }) {
+  if (real) return;
+  const tools = JSON.parse(await readFile(path.join(instance.usageHome, "fixture-tools.json"), "utf8"));
+  assert.ok(tools.includes("shell"), tools.join());
+  assert.ok(tools.includes("host_diagnostics"), tools.join());
+}
+
+for (const variant of mimoVariants) test(`the MiMo writer exposes managed tools and selected diagnostics with ${variant.label}`, { timeout: 30000, skip: variant.skip }, async t => {
+  const cli = await mimoCliRuntime(t, variant);
+  if (!cli) return;
+  const { runtime, selection } = cli;
   const projectRoot = await mkdtemp(path.join(os.tmpdir(), "mimo-write-project-"));
   await mkdir(path.join(projectRoot, ".git"));
-  const runtime = createMimoRuntime({ featureDir, coreDir });
   let instance, core, job;
   t.after(async () => {
     if (core && job) await core.release(job.jobId).catch(() => {});
@@ -754,10 +835,11 @@ test("the real MiMo writer exposes managed tools and selected diagnostics", { ti
     await runtime.shutdown();
     await rm(projectRoot, { recursive: true, force: true });
   });
-  if (!(await runtime.verifyRuntime()).eligible) { t.skip("retained MiMo runtime is unavailable"); return; }
+  const proof = await runtime.verifyRuntime();
+  if (variant.real && !proof.eligible) { t.skip("retained MiMo runtime is unavailable"); return; }
+  assert.equal(proof.eligible, true, proof.reason);
   instance = await runtime.createConfinedTransport({ targetMode: "isolated-worktree", target: projectRoot,
-    projectRoot, worktree: { path: projectRoot, lifecycleState: "active" }, modelId: MIMO_MODELS[0],
-    effortId: "high", discovery: true,
+    projectRoot, worktree: { path: projectRoot, lifecycleState: "active" }, ...selection, discovery: true,
     diagnostics: { request: async () => ({ ok: true }), close: async () => ({ closed: true }) } });
   const config = JSON.parse(await readFile(path.join(instance.usageHome, '.config/mimocode/mimocode.json'), 'utf8'));
   assert.equal(config.permission.bash_delete, 'ask');
@@ -771,11 +853,14 @@ test("the real MiMo writer exposes managed tools and selected diagnostics", { ti
   job = await core.createSession({ cwd: "/workspace" });
   assert.ok(job.sessionId);
   assert.equal(instance.brokerSnapshot().requests, 0);
+  await assertMimoTools(instance, variant);
 });
 
-test("the real MiMo runtime accepts the managed project server without a provider prompt", { timeout: 30000 }, async t => {
+for (const variant of mimoVariants) test(`the MiMo runtime accepts the managed project server without a provider prompt with ${variant.label}`, { timeout: 30000, skip: variant.skip }, async t => {
+  const cli = await mimoCliRuntime(t, variant);
+  if (!cli) return;
+  const { runtime, selection } = cli;
   const projectRoot = await mkdtemp(path.join(os.tmpdir(), "mimo-project-"));
-  const runtime = createMimoRuntime({ featureDir, coreDir });
   let instance, core, job;
   t.after(async () => {
     if (core && job) await core.release(job.jobId).catch(() => {});
@@ -785,9 +870,10 @@ test("the real MiMo runtime accepts the managed project server without a provide
     await rm(projectRoot, { recursive: true, force: true });
   });
   const proof = await runtime.verifyRuntime();
-  if (!proof.eligible) { t.skip("retained MiMo runtime is unavailable"); return; }
+  if (variant.real && !proof.eligible) { t.skip("retained MiMo runtime is unavailable"); return; }
+  assert.equal(proof.eligible, true, proof.reason);
   instance = await runtime.createConfinedTransport({ targetMode: "read-only", target: "/workspace",
-    projectRoot, modelId: MIMO_MODELS[0], effortId: "high", discovery: true,
+    projectRoot, ...selection, discovery: true,
     diagnostics: { request: async () => ({ ok: true }), close: async () => ({ closed: true }) } });
   assert.equal(instance.transport.projectToolsEnabled, true);
   assert.equal(instance.transport.projectToolsDiagnosticsEnabled, true);
@@ -799,6 +885,7 @@ test("the real MiMo runtime accepts the managed project server without a provide
   job = await core.createSession({ cwd: "/workspace" });
   assert.ok(job.sessionId);
   assert.equal(instance.brokerSnapshot().requests, 0);
+  await assertMimoTools(instance, variant);
   // The CLI catches MCP startup errors internally. Verify it actually kept
   // the managed stdio client alive instead of only accepting session/new.
   const children = [instance.transport.identity.pid], seen = new Set();

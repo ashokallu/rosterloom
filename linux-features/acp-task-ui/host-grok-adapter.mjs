@@ -435,14 +435,13 @@ function trustedHostStarted(launched) {
 }
 
 // The host route cannot pass --model/--reasoning-effort (one route serves every
-// model), so the live initialize catalog must be exactly the catalog the owner
-// selected from, and must still advertise the chosen model and effort.
-function hostCatalogMatches(catalog, selection) {
-  let normalized;
-  try { normalized = normalizeCatalog(catalog); } catch { return false; }
-  return createHash("sha256").update(JSON.stringify(normalized)).digest("hex") === selection.catalogRevision &&
-    normalized.some((model) => model.id === selection.modelId &&
-      model.effortOptions.some((effort) => effort.id === selection.effortId));
+// model), so the live initialize catalog must still advertise the exact row the
+// owner selected, with the chosen effort. Other models may come and go.
+function hostCatalogMatches(catalog, selection, selectedRow) {
+  let live;
+  try { live = normalizeCatalog(catalog).filter((model) => model.id === selection.modelId); } catch { return false; }
+  return live.length === 1 && JSON.stringify(live[0]) === JSON.stringify(selectedRow) &&
+    live[0].effortOptions.some((effort) => effort.id === selection.effortId);
 }
 
 export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
@@ -656,6 +655,7 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
           model.effortOptions.some((effort) => effort.id === selection.effortId))) {
       throw new Error("Grok selected model, effort, or catalog changed before session creation; refresh models");
     }
+    const selectedRow = available.modelOptions.find((model) => model.id === selection.modelId);
     // The windows the agent's own catalog offers. A model that offers a larger
     // window is run with it, so the session gets the context the model has.
     const contextWindows = cached?.contextWindows ?? {};
@@ -825,9 +825,9 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
       if (transport.catalogError) throw transport.catalogError;
       if (hostAccess) {
         // The process starts on the CLI's default model. Nothing is prompted
-        // until the live catalog is the owner's catalog and the session's own
+        // until the live catalog offers the owner's exact model and the session's own
         // configuration echo shows the exact selected model and effort.
-        if (!hostCatalogMatches(transport.catalog, selection)) {
+        if (!hostCatalogMatches(transport.catalog, selection, selectedRow)) {
           throw new Error("Grok initialize did not advertise the owner's selected model, effort and catalog");
         }
       } else if (!grokSelectionConfirmed(transport.catalog, selection.modelId, selection.effortId)) {

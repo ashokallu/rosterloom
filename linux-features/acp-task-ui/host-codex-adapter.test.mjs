@@ -1424,3 +1424,77 @@ test("Codex compacts on the exact retained transport after an adapter update", a
   assert.equal(prompts, 1);
   await adapter.shutdown();
 });
+
+async function refreshFixture() {
+  const state = { revision, models: ["gpt-6-luna", "gpt-6-other"], onLaunch: null, launches: 0, prompts: 0, reaped: 0 };
+  const adapter = await createCodexReadOnlyAdapter({ featureDir, coreDir,
+    runtimeRole: { roleId: "codex-readonly-contributor", runtimeRevision: revision },
+    verifyRuntime: async () => ({ prerequisitesVerified: true, runtimeRevision: state.revision }),
+    resolveReadOnlyTarget: async () => "/workspace", shutdownRuntime: async () => ({ confirmedEmpty: true }),
+    createConfinedTransport: async options => {
+      state.launches++;
+      const models = [...state.models], values = { mode: "read-only", model: models[0], effort: "low" };
+      await state.onLaunch?.(options);
+      const select = (id, category, options) => ({ id, name: id, type: "select", ...(category ? { category } : {}),
+        currentValue: values[id], options: options.map(value => ({ value, name: value })) });
+      const config = () => [select("mode", null, ["read-only"]), select("model", "model", models),
+        select("effort", "thought_level", ["low"])];
+      const pair = createInMemoryTransportPair();
+      new ScriptedAgent(pair.agent, { handlers: {
+        "session/new"(frame, agent) { agent.sendResult(frame.id, { sessionId: `refresh-${state.launches}`, configOptions: config() }); },
+        "session/set_config_option"(frame, agent) {
+          values[frame.params.configId] = frame.params.value;
+          agent.sendResult(frame.id, { configOptions: config() });
+        },
+        "session/prompt"(frame, agent) { state.prompts++; agent.sendResult(frame.id, { stopReason: "end_turn" }); },
+        "session/close"(frame, agent) { agent.sendResult(frame.id, {}); },
+      } });
+      pair.client.reap = async () => { state.reaped++; return { status: "CONFIRMED_EMPTY", runRootRemoved: true }; };
+      return { confined: true, transport: pair.client };
+    } });
+  assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  const ready = await adapter.readinessCheck();
+  const open = childId => adapter.createSession({ childId, targetMode: "read-only", target: "/workspace",
+    selection: { modelId: "gpt-6-luna", effortId: "low", runtimeRevision: ready.runtimeRevision, catalogRevision: ready.catalogRevision } });
+  return { adapter, state, open };
+}
+
+test("a slow Codex refresh cannot replace the result of a newer one", async () => {
+  const { adapter, state } = await refreshFixture();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  try {
+    state.onLaunch = () => { state.onLaunch = null; return held; };
+    const older = adapter.discoverModelOptions();
+    while (state.onLaunch !== null) await new Promise(setImmediate);
+    state.models = ["gpt-6-other"];
+    assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+    release();
+    await older;
+    assert.deepEqual((await adapter.readinessCheck()).modelOptions.map(model => model.id), ["gpt-6-other"]);
+  } finally { release(); await adapter.shutdown(); }
+});
+
+test("Codex drops a starting session only when a refresh withdraws its model or runtime", async () => {
+  for (const [change, opens] of [
+    [state => { state.models = ["gpt-6-luna", "gpt-6-new"]; }, true],
+    [state => { state.models = ["gpt-6-other"]; }, false],
+    [state => { state.revision = "2".repeat(64); }, false],
+  ]) {
+    const { adapter, state, open } = await refreshFixture();
+    try {
+      state.onLaunch = async () => {
+        state.onLaunch = null;
+        change(state);
+        assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+      };
+      const reaped = state.reaped;
+      if (opens) assert.equal(typeof (await open("racing")).sessionId, "string");
+      else {
+        await assert.rejects(open("racing"), /stale/u);
+        assert.equal(state.reaped >= reaped + 2, true, "the refresh and the dropped session are both reaped");
+      }
+      assert.equal(state.prompts, 0);
+    } finally { await adapter.shutdown(); }
+  }
+});

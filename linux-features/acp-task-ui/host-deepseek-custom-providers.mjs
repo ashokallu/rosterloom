@@ -40,6 +40,16 @@ export function deepSeekCustomModelId(provider, model) {
   return `${provider}/${model}`;
 }
 
+// Every setting the owner wrote for one provider, including fields this host
+// does not interpret but dsh may. Key order carries no meaning in the profile.
+export function deepSeekProviderSourceDigest(source) {
+  const ordered = value => Array.isArray(value) ? value.map(ordered)
+    : value && typeof value === 'object'
+      ? { entries: Object.keys(value).sort().map(key => [key, ordered(value[key])]) }
+      : value;
+  return createHash('sha256').update(JSON.stringify(ordered(source ?? null))).digest('hex');
+}
+
 export function deepSeekProviderDigest(profile) {
   return createHash('sha256').update(JSON.stringify(profile ?? null)).digest('hex');
 }
@@ -216,6 +226,8 @@ export async function readDeepSeekProviderProfiles({ home, files, parse, include
     const text = bytes.toString('utf8');
     const parsed = parse ? { providers: await parse(text, files) } : await parseWithInstalledDsh(text, files);
     return { ...normalizeDeepSeekProviderProfiles(parsed.providers, parsed.installedOpenCodeGo),
+      providerSourceDigests: Object.fromEntries(Object.entries(parsed.providers)
+        .map(([id, source]) => [id, deepSeekProviderSourceDigest(source)])),
       sourceDigest: createHash('sha256').update(bytes).digest('hex'), sourcePath: file,
       ...(includeSourceBytes ? { sourceBytes: bytes } : {}) };
   } catch (error) {

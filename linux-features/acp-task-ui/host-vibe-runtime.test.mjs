@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, chown, copyFile, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -366,6 +366,70 @@ sys.stdin.read()
     if (transport) { transport.close(); await transport.reap(); }
     if (bridge) await bridge.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Another app's sandbox, as this user, that hides its PID namespace from us.
+// An execute-only file whose group its namespace does not map leaves the
+// process readable only to the initial namespace. The caller checks for a spare group.
+async function startHiddenSandbox(root) {
+  const group = process.getgroups().find(id => id !== process.getgid());
+  const file = path.join(root, 'hidden-cat');
+  await copyFile('/bin/cat', file); await chown(file, process.getuid(), group); await chmod(file, 0o111);
+  const child = spawn('/usr/bin/bwrap', ['--unshare-user', '--unshare-pid', '--die-with-parent', '--ro-bind', '/', '/',
+    '--proc', '/proc', '--dev', '/dev', file],
+  { stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } });
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  child.stdin.on('error', () => {});
+  const stop = async () => { child.stdin.end(); await exited; };
+  try {
+    child.stdin.write('ready');
+    await Promise.race([new Promise(resolve => child.stdout.once('data', resolve)),
+      exited.then(() => { throw Error('hidden sandbox did not start'); })]);
+    let hidden = 0;
+    for (const name of await readdir('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      const command = await readFile(`/proc/${name}/cmdline`, 'utf8').catch(() => '');
+      if (command.split('\0')[0] !== file) continue;
+      await assert.rejects(readlink(`/proc/${name}/ns/pid`), { code: 'EACCES' });
+      hidden++;
+    }
+    assert.equal(hidden, 1, 'the decoy must hide its PID namespace');
+    return stop;
+  } catch (error) { child.kill('SIGKILL'); await exited; throw error; }
+}
+
+test('Vibe cleanup ignores an older hidden sandbox but stays unproven for a newer one', { timeout: 15_000 }, async t => {
+  if (!process.getgroups().some(id => id !== process.getgid())) { t.skip('a supplementary group is required'); return; }
+  for (const [order, status] of [['older', 'CONFIRMED_EMPTY'], ['newer', 'UNPROVEN']]) {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'vibe-hidden-'));
+    let stopHidden = null, transport = null;
+    try {
+      if (order === 'older') {
+        stopHidden = await startHiddenSandbox(root);
+        // Process start times are recorded in clock ticks.
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      transport = new StdioJsonRpcTransport({ command: '/usr/bin/bwrap',
+        args: vibeSandboxArgs({ closureRoot: root, command: ['/bin/sh', '-c', 'read value || :'] }), cwd: root,
+        env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+        expectedExecutables: ['/usr/bin/bwrap'], captureBubblewrapInfo: true });
+      trackVibeTransport({ transport, transports: new Set() });
+      await transport.ready();
+      assert.equal((await captureVibeNamespace({ transport, coreDir })).namespaceBound, true);
+      if (order === 'newer') {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        stopHidden = await startHiddenSandbox(root);
+      }
+      transport.close();
+      const cleanup = await transport.reap();
+      assert.equal(cleanup.namespaceEmpty, order === 'older', order);
+      assert.equal(cleanup.status, status, order);
+    } finally {
+      if (transport) { transport.close(); await transport.reap(); }
+      await stopHidden?.();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 

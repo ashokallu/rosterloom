@@ -609,7 +609,8 @@ test('a deselected tuple cannot edit a queued message, but panel can', async (t)
   await fx.host.shutdown();
 });
 
-// A direct follow-up may move the writer to a new declared scope. The host
+// A direct follow-up may narrow a whole-checkout writer to a declared scope. A
+// session that already has a narrower scope keeps it. The host
 // publishes that scope only when the turn settles, so anything queued behind
 // it was accepted while the previous scope was still the live one.
 async function queueBehindScopeChange(t, { runningScope, queuedScope, beforeRelease }) {
@@ -630,11 +631,14 @@ async function queueBehindScopeChange(t, { runningScope, queuedScope, beforeRele
       sessionRetained: true, nextJobId: `muse-job-${calls}`,
     };
   };
-  const started = await fx.invokeNativeSend({ writeScope: { prefixes: ['src'] }, message: 'initial work' });
+  const started = await fx.invokeNativeSend({ writeScope: { prefixes: ['.'] }, message: 'initial work' });
   assert.equal(started.ok, true);
   const childId = (await fx.host.list({ conversationId: 'parent' })).json.children[0].childId;
   const running = fx.invokeNativeSend({ childId, writeScope: runningScope, message: 'running work' });
-  await runningEntered;
+  // Fail at once when the host refuses the turn instead of waiting for it.
+  await Promise.race([runningEntered, running.then((result) => {
+    throw new Error(`the running turn settled before the adapter: ${result.body.code ?? result.body.error}`);
+  })]);
   const queued = await fx.invokeNativeSend({ childId, writeScope: queuedScope, message: 'queued work' });
   assert.equal(queued.body.queued, true);
   await beforeRelease?.(fx);

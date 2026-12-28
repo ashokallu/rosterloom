@@ -797,6 +797,19 @@ export function qwenTrustedHostEnv({ home, profilePath, baseUrl = QWEN_BASE_URL,
 export function qwenTrustedHostArgs(files) {
   return Object.freeze([path.join(files.cliRoot, files.cliEntryRelative ?? 'lib/cli-entry.js'), '--acp', '--extensions', 'none']);
 }
+async function assertQwenTrustedHostProfileFile(file, digest) {
+  const info = await lstat(file);
+  if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid() || info.mode & 0o077 ||
+      await realpath(file) !== file || sha(await readFile(file)) !== digest)
+    throw Error('QWEN_TRUSTED_HOST_PROFILE_UNSAFE');
+}
+// Everything the profile says about one model except its display name.
+const qwenModelSettings = (models, modelId) => {
+  const row = models.find(entry => entry.id === modelId);
+  if (!row) return null;
+  const { name, ...settings } = row;
+  return JSON.stringify(settings);
+};
 // Verify, and with `create` publish, the content-addressed profile. The file
 // is immutable by name: different bytes are never accepted or replaced.
 // `models` defaults to the owner's configured catalog (ids, names and efforts
@@ -806,12 +819,7 @@ export async function ensureQwenTrustedHostProfile({ home, models, create = fals
   const rows = models ?? await readQwenModels(home);
   const bytes = qwenTrustedHostProfileBytes({ models: rows }), digest = sha(bytes);
   const file = qwenTrustedHostProfilePath(await qwenSocketWorkspace({ home }), digest);
-  const check = async () => {
-    const info = await lstat(file);
-    if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid() || info.mode & 0o077 ||
-        await realpath(file) !== file || sha(await readFile(file)) !== digest)
-      throw Error('QWEN_TRUSTED_HOST_PROFILE_UNSAFE');
-  };
+  const check = () => assertQwenTrustedHostProfileFile(file, digest);
   try { await check(); }
   catch (error) {
     if (error.code !== 'ENOENT') throw error;
@@ -1122,6 +1130,44 @@ export async function probeQwenProjectConfigIsolation({ files, home, coreDir, mo
 // callers. Only an explicit fresh request re-runs the probe, and a held result
 // stays held until then; a launch never triggers a probe and never upgrades a
 // failure.
+const MAX_OFFERED_LAUNCHES = 32;
+// What each offered launch was bound to, by its digest, least recently used
+// first. Holds paths, digests and catalog rows only, never a credential.
+export function createQwenLaunchApprovals({ home, isolation }) {
+  const offered = new Map();
+  const remember = (digest, entry) => {
+    offered.delete(digest);
+    offered.set(digest, entry);
+    while (offered.size > MAX_OFFERED_LAUNCHES) offered.delete(offered.keys().next().value);
+  };
+  // Whether one approved launch can still run exactly as approved for its model.
+  // It reads its own immutable profile, so another model's row may change. This
+  // never approves or returns a different launch.
+  async function verify({ proof, runtimeDigest, modelId }) {
+    const stale = changedInput => ({ state: 'stale', ...(changedInput ? { changedInput } : {}) });
+    const unavailable = reason => ({ state: 'unavailable', reason });
+    if (!proof.eligible) return unavailable(proof.reason ?? 'runtime-unverified');
+    const approved = offered.get(runtimeDigest);
+    if (!approved) return stale();
+    if (approved.node !== proof.files.node || approved.nodeSha256 !== proof.nodeSha256) return stale('node');
+    if (approved.proofDigest !== proof.runtimeDigest) return stale('installation');
+    let models;
+    try { models = await readQwenModels(home); }
+    catch (error) { return unavailable(`profile-unavailable: ${qwenRuntimeFailureReason(error)}`); }
+    const settings = qwenModelSettings(approved.models, modelId);
+    if (settings === null || settings !== qwenModelSettings(models, modelId)) return stale('provider-settings');
+    try { await assertQwenTrustedHostProfileFile(approved.profile.path, approved.profile.sha256); }
+    catch { return stale('approved-snapshot'); }
+    const rebuilt = createQwenTrustedHostDescriptor({ files: proof.files, home, profilePath: approved.profile.path,
+      profileSha256: approved.profile.sha256, treeSha256: proof.cliDigest, nodeSha256: proof.nodeSha256 });
+    if (!rebuilt.ok || rebuilt.descriptor.runtimeDigest !== runtimeDigest) return stale('installation');
+    const isolated = isolation.current(`${proof.runtimeDigest}:${approved.profile.sha256}`);
+    if (!isolated.ok) return unavailable(`credential isolation is unproven: ${isolated.reason}`);
+    if (offered.get(runtimeDigest) === approved) remember(runtimeDigest, approved);
+    return { state: 'current' };
+  }
+  return Object.freeze({ remember, verify });
+}
 export function createTrustedHostIsolationGate() {
   const results = new Map(), running = new Map();
   const held = reason => ({ ok: false, reason });
@@ -1151,6 +1197,7 @@ export function createQwenRuntime({ featureDir, coreDir = path.join(featureDir, 
   const owned = new Set(), starts = new Set(), heldCleanup = new Set(), verifications = new Set();
   const brokers = []; let promptDispatches = 0;
   const isolation = createTrustedHostIsolationGate();
+  const approvals = createQwenLaunchApprovals({ home, isolation });
   let closing = false, cached = null, checkedAt = 0;
   // One admission function per runtime so retries for the same runtime share
   // their draining waiter while different runtimes do not.
@@ -1425,7 +1472,12 @@ export function createQwenRuntime({ featureDir, coreDir = path.join(featureDir, 
     starts.add(probing); probing.finally(() => starts.delete(probing)).catch(() => {});
     const isolated = await probing;
     if (!isolated.ok) return { ok: false, reason: `Qwen trusted-host credential isolation is unproven: ${isolated.reason}`, descriptor: null };
+    approvals.remember(minted.descriptor.runtimeDigest, { profile, models, proofDigest: proof.runtimeDigest,
+      node: files.node, nodeSha256: proof.nodeSha256 });
     return { ok: true, reason: null, descriptor: minted.descriptor, runtimeRevision: proof.runtimeRevision };
+  }
+  async function verifyApprovedTrustedHostLaunch({ runtimeDigest, modelId } = {}) {
+    return await approvals.verify({ proof: await verifyRuntime({ fresh: true }), runtimeDigest, modelId });
   }
   async function verifyTrustedHostProfile() {
     try { await ensureQwenTrustedHostProfile({ home, create: false }); return { ok: true, reason: null }; }
@@ -1443,6 +1495,7 @@ export function createQwenRuntime({ featureDir, coreDir = path.join(featureDir, 
   }
   return Object.freeze({ verifyRuntime, createConfinedTransport, shutdown, configuredModels: () => readQwenModels(home),
     nativeRuntimeIdentity, trustedHostRuntimeDescriptor, verifyTrustedHostProfile, trustedHostIsolationProof,
+    verifyApprovedTrustedHostLaunch,
     usageSummary: () => ({ prompts: promptDispatches, requests: brokers.reduce((n, b) => n + b.snapshot().requests, 0),
       rejected: brokers.reduce((n, b) => n + b.snapshot().rejected, 0),
       completed: brokers.reduce((n, b) => n + b.snapshot().completed, 0),

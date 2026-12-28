@@ -50,7 +50,7 @@ function fixture(t, beforeReply) {
   const events = [];
   const host = createAcpChildTaskHost({ rootDir: path.join(rootDir, "state"),
     storeFactory: createChildTaskStore, diagnostics: (event) => events.push(event) });
-  const sessions = [], prompts = [];
+  const sessions = [], prompts = [], hooks = {};
   const role = { admittedBy: "fixture", roleId: "fixture", evidence: "fake adapter" };
   host.registerAgentAdapter({
     kind: "pi", label: "Pi", admission: role, readOnlyRole: role, worktreeRole: role,
@@ -73,7 +73,9 @@ function fixture(t, beforeReply) {
       return { sessionId, connectionId: "resumed-connection", jobId: "resumed-job",
         provider: "pi", model: "model" };
     },
-    sendMessage: async ({ text }) => {
+    sendMessage: async ({ text, assertPromptRouteNotPaused }) => {
+      // Every real adapter asks the host again right before it prompts.
+      await assertPromptRouteNotPaused();
       prompts.push(text);
       if (beforeReply) await beforeReply(prompts.length);
       return { messages: [{ messageId: `reply-${prompts.length}`, actor: "agent", text: "done" }],
@@ -82,8 +84,10 @@ function fixture(t, beforeReply) {
     cancel: async ({ jobId }) => ({ cancelled: true, reconciled: true, jobId, descendants: [] }),
     shutdown: async () => ({ confirmedEmpty: true }),
   });
-  host.registerCheckoutWriterProver("pi", async ({ checkout }) => ({ verified: true,
-    writerId: "fixture-writer", checkoutPath: checkout.checkoutRoot, headCommit: checkout.head }));
+  host.registerCheckoutWriterProver("pi", async ({ checkout }) => {
+    await hooks.onProve?.();
+    return { verified: true, writerId: "fixture-writer", checkoutPath: checkout.checkoutRoot, headCommit: checkout.head };
+  });
   t.after(async () => {
     await host.shutdown();
     rmSync(rootDir, { recursive: true, force: true });
@@ -91,13 +95,13 @@ function fixture(t, beforeReply) {
   const origin = { checkout: { checkoutRoot: source, head },
     assertCurrent() {}, assertCheckout: async () => {}, assertSource: async () => {} };
   let callSequence = 0;
-  async function grant({ role, targetMode, turnId, projectFolder = null }) {
+  async function grant({ role, roles = [role], targetMode, turnId, projectFolder = null }) {
     const turnPolicy = (await loadProjectCouncilDefaults({ projectRoot: source })).turnPolicy;
     const preferences = {
       version: 1, revision: turnPolicy.revision, rankWorkhorses: false,
-      parallelAgents: Object.fromEntries(ROLE_NAMES.map((name) => [name, name === role ? 1 : 0])),
+      parallelAgents: Object.fromEntries(ROLE_NAMES.map((name) => [name, roles.includes(name) ? 1 : 0])),
       selectedMembers: Object.fromEntries(ROLE_NAMES.map((name) => [name,
-        name === role ? [{ kind: "pi", modelId: "model", effortId: "high" }] : []])),
+        roles.includes(name) ? [{ kind: "pi", modelId: "model", effortId: "high" }] : []])),
     };
     const config = { kind: "pi", modelId: "model", effortId: "high",
       catalogRevision, runtimeRevision, ...(targetMode === "read-only" ? {} : { targetMode }),
@@ -125,7 +129,7 @@ function fixture(t, beforeReply) {
     const callOrigin = { ...origin, threadId: TASK, turnId, callId: params.sourceCallId };
     return { callId: params.sourceCallId, result: await host.nativeSend(params, callOrigin, []) };
   }
-  return { rootDir, host, source, events, sessions, prompts, grant, start, origin };
+  return { rootDir, host, source, events, sessions, prompts, hooks, grant, start, origin };
 }
 
 const roleDefaultEvents = (events) => events.filter((event) => event.type === "role-writer-defaults");
@@ -747,3 +751,141 @@ for (const targetMode of ["current-branch", "isolated-worktree"]) {
     assert.equal(f.prompts.length, 2);
   });
 }
+
+const NARROW = { role: "workhorse", targetMode: "current-branch", turnId: "turn-shared-checkout" };
+const WHOLE = { ...NARROW, role: "investigator" };
+
+// One session with whole-checkout access beside a writer with an explicit
+// narrow scope, both selected for the same turn.
+async function sharedCheckout(t, beforeReply, peerScope = null) {
+  const f = fixture(t, beforeReply);
+  const config = await f.grant({ ...NARROW, roles: ["investigator", "workhorse"] });
+  const peer = await f.start({ ...WHOLE, ...(peerScope === null ? {} : { writeScope: peerScope }), intentId: "peer", callSuffix: "peer" });
+  assert.equal(peer.result.ok, true, peer.result.code);
+  const writer = await f.start({ ...NARROW, writeScope: { prefixes: ["before"] }, intentId: "writer", callSuffix: "writer" });
+  assert.equal(writer.result.ok, true, writer.result.code);
+  const move = (from, to, intent) => reassign(f, NARROW, writer.result.json.childId, { prefixes: [from] }, { prefixes: [to] }, intent);
+  const wakePeer = async intentId => (await f.start({ ...WHOLE,
+    childId: peer.result.json.childId, intentId, callSuffix: intentId })).result;
+  const ownerWakesPeer = message => sendOwnerPrompt(f.host, { conversationId: TASK, childId: peer.result.json.childId,
+    agentKind: config.kind, agentConfig: config, targetMode: NARROW.targetMode, projectRoot: f.source,
+    acknowledgedDirectBranch: true, message });
+  return { ...f, ownerWakesPeer, peerId: peer.result.json.childId, writerId: writer.result.json.childId, move, wakePeer };
+}
+const heldTurn = () => {
+  let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  // A turn that ends without ever reaching the hold is a failure, not a wait.
+  const reached = async turn => assert.equal(await Promise.race([entered.then(() => "held"), turn.then(() => "ended")]), "held");
+  return { reached, release, hold: async () => { enter(); await gate; } };
+};
+
+test("a finished peer with only whole-checkout access does not block a writer's new scope", async t => {
+  const f = await sharedCheckout(t);
+  const moved = await f.move("before", "after", "moved");
+  assert.equal(moved.ok, true, moved.code);
+  assert.equal(f.prompts.length, 3);
+  // The peer keeps its own session and access afterwards.
+  const woken = await f.wakePeer("woken");
+  assert.equal(woken.ok, true, woken.error);
+  assert.equal(f.sessions.length, 2);
+});
+
+test("a peer with an explicit scope still reserves it while idle", async t => {
+  const f = await sharedCheckout(t, null, { prefixes: ["after"] });
+  const refused = await f.move("before", "after/sub", "reserved");
+  assert.equal(refused.code, "scope_conflict");
+  assert.equal(refused.delivery, "not-dispatched");
+  assert.equal(f.prompts.length, 2);
+  assert.equal((await f.move("before", "elsewhere", "free")).ok, true);
+});
+
+test("a working or queued whole-checkout peer blocks a new scope until it settles", async t => {
+  const turn = heldTurn();
+  const f = await sharedCheckout(t, async count => { if (count === 3) await turn.hold(); });
+  const working = f.wakePeer("working");
+  try {
+    await turn.reached(working);
+    assert.equal((await f.move("before", "after", "while-working")).code, "scope_conflict");
+    const queued = await f.ownerWakesPeer("queued");
+    assert.equal(queued.ok, true, queued.error);
+    assert.equal((await f.move("before", "after", "while-queued")).code, "scope_conflict");
+    assert.equal(f.prompts.length, 3);
+  } finally { turn.release(); }
+  assert.equal((await working).ok, true);
+  for (let i = 0; i < 200 && f.prompts.length < 4; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(f.prompts.length, 4, "the queued message was delivered once");
+  let settled;
+  for (let i = 0; i < 200 && settled?.ok !== true; i += 1) {
+    settled = await f.move("before", "after", "settled-" + i);
+    if (!settled.ok) { assert.equal(settled.delivery, "not-dispatched"); await new Promise(resolve => setTimeout(resolve, 10)); }
+  }
+  assert.equal(settled.ok, true, settled.code);
+});
+
+test("a whole-checkout peer cannot start working while a writer changes scope", async t => {
+  const turn = heldTurn();
+  const f = await sharedCheckout(t, async count => { if (count === 3) await turn.hold(); });
+  const moving = f.move("before", "after", "moving");
+  try {
+    await turn.reached(moving);
+    const refused = await f.wakePeer("during-move");
+    assert.equal(refused.code, "checkout_writer_busy");
+    assert.equal(refused.delivery, "not-dispatched");
+    assert.equal(f.prompts.length, 3);
+  } finally { turn.release(); }
+  assert.equal((await moving).ok, true);
+  assert.equal((await f.wakePeer("after-move")).ok, true);
+  assert.equal(f.prompts.length, 4);
+});
+
+test("a whole-checkout peer whose next turn is only being prepared blocks a new scope", async t => {
+  const f = await sharedCheckout(t);
+  const turn = heldTurn();
+  f.hooks.onProve = async () => { f.hooks.onProve = null; await turn.hold(); };
+  const preparing = f.wakePeer("preparing");
+  try {
+    await turn.reached(preparing);
+    assert.equal(f.prompts.length, 2, "nothing of the new turn is recorded or sent yet");
+    const refused = await f.move("before", "after", "while-preparing");
+    assert.equal(refused.code, "scope_conflict");
+    assert.equal(refused.delivery, "not-dispatched");
+  } finally { turn.release(); }
+  assert.equal((await preparing).ok, true);
+  assert.equal((await f.move("before", "after", "prepared")).ok, true);
+  assert.equal(f.prompts.length, 4);
+});
+
+test("a peer turn and a scope change that start together never run together", async t => {
+  for (const peerFirst of [true, false]) {
+    let running = 0, most = 0;
+    const f = await sharedCheckout(t, async () => {
+      most = Math.max(most, ++running);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      running -= 1;
+    });
+    const starts = [() => f.wakePeer("together"), () => f.move("before", "after", "together-move")];
+    const results = await Promise.all((peerFirst ? starts : starts.reverse()).map(start => start()));
+    assert.equal(most, 1);
+    for (const result of results.filter(entry => !entry.ok)) assert.equal(result.delivery, "not-dispatched");
+    assert.equal(f.prompts.length, 2 + results.filter(entry => entry.ok).length);
+  }
+});
+
+test("a whole-checkout peer with an unproven last turn or saved message still blocks a new scope", async t => {
+  const failed = await sharedCheckout(t, async count => {
+    if (count === 3) throw new Error("provider disconnect after contact");
+  });
+  assert.equal((await failed.wakePeer("lost")).ok, false);
+  assert.equal((await failed.move("before", "after", "after-loss")).code, "scope_conflict");
+  assert.equal(failed.prompts.length, 3);
+
+  const saved = await sharedCheckout(t);
+  const pending = path.join(saved.rootDir, "state", "follow-up-queues", saved.peerId);
+  mkdirSync(pending, { recursive: true });
+  writeFileSync(path.join(pending, "saved.json"), "{}");
+  assert.equal((await saved.move("before", "after", "saved-message")).code, "scope_conflict");
+  assert.equal(saved.prompts.length, 2);
+  rmSync(pending, { recursive: true });
+  assert.equal((await saved.move("before", "after", "message-gone")).ok, true);
+});

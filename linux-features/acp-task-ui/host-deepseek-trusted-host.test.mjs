@@ -10,14 +10,15 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink,
-  writeFile } from 'node:fs/promises';
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink,
+  utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInMemoryTransportPair } from '../../scripts/acp/in-memory-transport.mjs';
 import { StdioJsonRpcTransport } from '../../scripts/acp/stdio-transport.mjs';
 import { createDeepSeekAdapter } from './host-deepseek-adapter.mjs';
+import { readDeepSeekProviderProfiles } from './host-deepseek-custom-providers.mjs';
 import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { systemCodexAdapterTreeDigest } from './host-codex-system.mjs';
 import { createDeepSeekTrustedHostRouteRefresh } from './host-runtime.mjs';
@@ -437,7 +438,7 @@ const { execFileSync } = require('node:child_process');
 const readline = require('node:readline');
 const rl = readline.createInterface({ input: process.stdin });
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
-const wire = id => JSON.stringify(['deepseek-official', id]);
+const wire = id => JSON.stringify([process.env.DS_TEST_PROVIDER || 'deepseek-official', id]);
 const state = { model: wire('deepseek-flash'), effort: 'high' };
 const options = () => [
   { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: state.model,
@@ -506,15 +507,15 @@ process.stdin.on('end', () => process.exit(0));
 
 // The confined route is used only for catalog discovery. Any later confined
 // launch would be a silent sandbox fallback, so every launch is recorded.
-function confinedDiscovery(confinedLaunches) {
+function confinedDiscovery(confinedLaunches, { provider = 'deepseek-official', providerConfigDigests = null } = {}) {
   return async options => {
     confinedLaunches.push(options);
     const pair = createInMemoryTransportPair();
-    let model = JSON.stringify(['deepseek-official', 'deepseek-flash']), effort = 'high';
+    let model = JSON.stringify([provider, 'deepseek-flash']), effort = 'high';
     const configOptions = () => [
       { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model,
         options: ['deepseek-flash', 'deepseek-v4-pro'].map(id => ({
-          value: JSON.stringify(['deepseek-official', id]), name: id })) },
+          value: JSON.stringify([provider, id]), name: id })) },
       { id: 'reasoning_effort', name: 'Effort', category: 'thought_level', type: 'select',
         currentValue: effort,
         options: ['off', 'low', 'high', 'max'].map(value => ({ value, name: value })) },
@@ -530,7 +531,8 @@ function confinedDiscovery(confinedLaunches) {
       } else if (frame.method === 'session/close') reply(frame, {});
     });
     pair.client.reap = async () => { pair.client.close(); return { status: 'CONFIRMED_EMPTY', runRootRemoved: true }; };
-    return { confined: true, transport: pair.client, brokerSnapshot: () => ({}),
+    return { confined: true, transport: pair.client,
+      ...(providerConfigDigests === null ? {} : { providerConfigDigests: await providerConfigDigests() }), brokerSnapshot: () => ({}),
       beginPrompt: async () => null, endPrompt: async () => {}, revokeBrokerRequests: () => {} };
   };
 }
@@ -902,7 +904,10 @@ test('an overlapping workspace is refused while a disjoint one is admitted, and 
   const nested = await f.worktreeInput('wt-outer/nested');
   await assert.rejects(f.adapter.createSession({ childId: 'child-nested', parentTaskId: 'task-1',
     selection: f.selection(), trustedHost: { selection: f.hostSelection() }, ...nested }),
-  refusal('concurrency-refused'));
+  error => error?.code === 'ACP_TRUSTED_HOST_CONCURRENCY_REFUSED' && isBeforeTransportRefusal(error) &&
+    /holds an overlapping workspace reservation/u.test(error.message));
+  assert.equal(f.launchResults.at(-1).reason, 'concurrency-refused');
+  assert.equal(f.launchResults.at(-1).transport ?? null, null, 'no process was started');
   assert.equal(f.registry.list().length, 1, 'the refused session reserved nothing');
   const cancelled = await f.adapter.cancel({ childId: 'child-outer', ...session });
   assert.equal(cancelled.cancelled, true);
@@ -1094,4 +1099,279 @@ test('a failed trusted-host turn still publishes the measurement it already cost
     assert.equal(error.usageCaptured.outputTokens, 598);
     return true;
   });
+});
+
+// ---------------------------------------------------------------------------
+// One approval across later edits of the owner's web profile
+// ---------------------------------------------------------------------------
+
+const goProvider = (changes = {}) => ({ api: 'openai-completions', baseURL: 'https://models.example.test/v1',
+  models: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }], ...changes });
+const webProfile = (providers, rows = []) => [{ id: 'llm-pi-ai', config: { providers } }, ...rows];
+
+// The real runtime, adapter and launcher over a synthetic offline dsh install.
+async function approvalFixture(t, { teamwork = false } = {}) {
+  const root = await privateRoot('ds-approval-');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home'), cliRoot = path.join(root, 'cli'), bin = path.join(cliRoot, 'lib');
+  const profile = path.join(home, '.dsh/profiles/web/cordis.patch.yml');
+  await mkdir(path.dirname(profile), { recursive: true, mode: 0o700 });
+  await mkdir(bin, { recursive: true });
+  await mkdir(path.join(cliRoot, 'node_modules/yaml'), { recursive: true });
+  await writeFile(path.join(cliRoot, 'node_modules/yaml/package.json'), JSON.stringify({ name: 'yaml', main: 'index.js' }));
+  await writeFile(path.join(cliRoot, 'node_modules/yaml/index.js'), 'exports.parse = text => JSON.parse(text);\n');
+  await writeFile(path.join(cliRoot, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.0.0',
+    dependencies: { yaml: '*' } }));
+  const entry = path.join(bin, 'bin.js');
+  const env = { DS_TEST_PROVIDER: 'opencode-go', DS_TEST_SENTINEL: path.join(root, 'sentinel'),
+    DS_TEST_OUTSIDE: path.join(root, 'outside'), DS_TEST_USAGE_HOME: path.join(root, 'usage') };
+  await writeFile(entry, `Object.assign(process.env, ${JSON.stringify(env)});\n${FAKE_DSH}`, { mode: 0o700 });
+  await symlink(entry, path.join(bin, 'dsh'));
+  const node = path.join(bin, 'node');
+  await copyFile(await realpath(existsSync('/usr/bin/node') ? '/usr/bin/node' : process.execPath), node);
+  await chmod(node, 0o755);
+  const systemEnv = { PATH: `${bin}:/usr/bin:/bin` };
+  try { await resolveDeepSeekSystemInstall(home, systemEnv); }
+  catch (error) {
+    if (!/^System executable not found: (?:bwrap|socat1?)$/u.test(error.message)) throw error;
+    t.skip('requires system bubblewrap and socat');
+    return null;
+  }
+  const writeProfile = async (value, space) => {
+    const text = typeof value === 'string' ? value : JSON.stringify(value, null, space);
+    await writeFile(profile, text, { mode: 0o600 });
+    return text;
+  };
+  const approvedText = await writeProfile(webProfile({ 'opencode-go': goProvider(), other: goProvider() }));
+  const real = createDeepSeekRuntime({ featureDir, coreDir, home, env: systemEnv });
+  t.after(() => real.shutdown());
+  const routes = createTrustedHostRoutes(), registry = createTrustedHostActiveRegistry();
+  const routeId = teamwork ? 'deepseek-teamwork-trusted-host' : ROUTE_ID;
+  const refresh = async () => {
+    const live = await real.trustedHostRuntimeDescriptor({ fresh: true, teamwork });
+    assert.equal(live.ok, true, live.reason);
+    const registered = await registerTrustedHostRuntimeRoute({ routes, descriptor: live.descriptor, routeId,
+      replaceExisting: true });
+    assert.equal(registered.state, 'ready', registered.reason);
+    return live.descriptor;
+  };
+  await refresh();
+  const launches = [];
+  const hooks = { onVerify: null };
+  const runtime = { verifyRuntime: real.verifyRuntime, shutdown: real.shutdown,
+    createConfinedTransport: confinedDiscovery([], { provider: 'opencode-go', providerConfigDigests: async () =>
+      (await readDeepSeekProviderProfiles({ home, parse: text => JSON.parse(text)[0].config.providers })).providerDigests }),
+    trustedHostRuntimeDescriptor: real.trustedHostRuntimeDescriptor, trustedHostPreflight: real.trustedHostPreflight,
+    verifyApprovedTrustedHostLaunch: async input => {
+      const result = await real.verifyApprovedTrustedHostLaunch(input);
+      hooks.onVerify?.();
+      return result;
+    } };
+  const adapter = await createDeepSeekAdapter({ featureDir, coreDir, runtime, createTrustedHostTransport: async options => {
+    launches.push(options.childId);
+    return await createTrustedHostTransportForSelection({ selection: options.trustedHost.selection, routes,
+      sessionId: options.childId, StdioJsonRpcTransport, workspaceClaim: options.workspaceClaim,
+      activeRegistry: registry, readyTimeoutMs: 10_000 });
+  } });
+  t.after(async () => { try { await adapter.shutdown(); } catch {} });
+  const discover = async () => assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  await discover();
+  const ready = await adapter.readinessCheck();
+  assert.equal(ready.eligible, true, ready.reason);
+  const modelId = ready.modelOptions.find(row => row.id.includes('deepseek-flash')).id;
+  const mode = { deepSeekTeamwork: teamwork };
+  const config = { kind: 'deepseek', modelId, effortId: 'high', ...mode };
+  const bootId = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
+  const approve = () => {
+    const made = createTrustedHostSelection({ currentGrant: () => ({ active: true, taskId: 'task-1', turnId: 'turn-1',
+      ownerEpoch: 1, agentConfigs: [config] }), route: routes.get(routeId), agentConfig: config,
+    osUid: process.getuid(), bootId });
+    assert.equal(made.ok, true, made.reason);
+    return made.selection;
+  };
+  const input = async (name, held) => {
+    const dir = path.join(root, name);
+    await mkdir(dir, { recursive: true });
+    const now = await adapter.readinessCheck();
+    return { childId: name, parentTaskId: 'task-1', trustedHost: { selection: held },
+      selection: { modelId, effortId: 'high', catalogRevision: now.catalogRevision,
+        runtimeRevision: now.runtimeRevision, ...mode },
+      targetMode: 'isolated-worktree', target: dir, projectRoot: root, worktree: { lifecycleState: 'active', path: dir },
+      writerScopeAuthority: { schema: 1, isCurrent: () => true } };
+  };
+  // Start one session, prompt it, close it, and report the profile it loaded.
+  const run = async (name, held, { sessionId = null } = {}) => {
+    const request = await input(name, held);
+    const session = sessionId === null ? await adapter.createSession(request)
+      : await adapter.resumeSession({ ...request, sessionId });
+    const turn = await adapter.sendMessage({ childId: name, ...session, text: 'fixture' });
+    assert.equal(turn.turnComplete, true);
+    const { argv } = JSON.parse(await readFile(`${env.DS_TEST_SENTINEL}.${name}`, 'utf8'));
+    assert.equal((await adapter.cancel({ childId: name, ...session, jobId: turn.nextJobId })).cancelled, true);
+    return { sessionId: session.sessionId, snapshot: argv[argv.indexOf('--patch') + 1] };
+  };
+  const binding = held => adapter.verifyTrustedHostBinding({ runtimeDigest: held.snapshot().runtimeDigest, agentConfig: config });
+  const refused = async (held, reason, detail) => {
+    const before = launches.length;
+    const request = await input('refused', held);
+    const expected = error => error?.code === 'TRUSTED_HOST_REFUSED' && error.reason === reason &&
+      (detail === undefined || error.message.includes(detail));
+    await assert.rejects(adapter.createSession(request), expected);
+    await assert.rejects(adapter.resumeSession({ ...request, sessionId: 'host-session' }), expected);
+    assert.equal(launches.length, before, 'nothing was launched');
+  };
+  return { root, home, cliRoot, node, real, routes, routeId, refresh, discover, approve, run, binding, refused, hooks,
+    launches, writeProfile, approvedText, storage: deepSeekTrustedHostPaths(home).root };
+}
+
+for (const teamwork of [false, true]) {
+  test(`one approval serves a second batch and Resume after unrelated profile edits (teamwork ${teamwork})`, async t => {
+    const f = await approvalFixture(t, { teamwork });
+    if (f === null) return;
+    const held = f.approve(), digest = held.snapshot().runtimeDigest;
+    const names = batch => Array.from({ length: 8 }, (_, index) => `${batch}-${index}`);
+    const first = [];
+    for (const name of names('first')) first.push(await f.run(name, held));
+    // The selected provider keeps every setting; its keys, the file's layout,
+    // another provider and another row change.
+    const { api, ...rest } = goProvider();
+    await f.writeProfile(webProfile({ other: goProvider({ baseURL: 'https://moved.example.test/v1' }),
+      'opencode-go': { ...rest, api } }, [{ id: 'ui', config: { theme: 'dark' } }]), 2);
+    assert.deepEqual(await f.binding(held), { state: 'current' });
+    // Refresh models binds new selections to the edited profile.
+    const live = await f.refresh();
+    await f.discover();
+    assert.notEqual(live.runtimeDigest, digest);
+    const second = await Promise.all(names('second').map(name => f.run(name, held)));
+    const resumed = await f.run('resumed', held, { sessionId: first[0].sessionId });
+    for (const { snapshot } of [...second, resumed]) assert.equal(snapshot, first[0].snapshot);
+    assert.equal(await readFile(first[0].snapshot, 'utf8'), f.approvedText, 'the approved bytes were launched');
+    assert.equal(held.snapshot().runtimeDigest, digest, 'the approval was not moved');
+    assert.equal(f.launches.length, 17);
+    const next = await f.run('next', f.approve());
+    assert.notEqual(next.snapshot, first[0].snapshot, 'a new approval binds the edited profile');
+  });
+}
+
+test('an approval ends when its selected provider changes, even after models are refreshed', async t => {
+  const f = await approvalFixture(t);
+  if (f === null) return;
+  const held = f.approve();
+  const stale = { state: 'stale', changedInput: 'provider-settings' };
+  for (const providers of [
+    { 'opencode-go': goProvider({ baseURL: 'https://moved.example.test/v1' }) },
+    { 'opencode-go': goProvider({ headers: { 'x-fixture': 'changed' } }) },
+    // dsh may act on a field this host does not interpret.
+    { 'opencode-go': goProvider({ futureSetting: true }) },
+  ]) {
+    await f.writeProfile(webProfile({ ...providers, other: goProvider() }));
+    assert.deepEqual(await f.binding(held), stale);
+    await f.refresh();
+    await f.discover();
+    assert.deepEqual(await f.binding(held), stale);
+    await f.refused(held, 'runtime-mismatch', 'provider-settings');
+  }
+  await f.writeProfile(webProfile({ other: goProvider() }));
+  assert.deepEqual(await f.binding(held), stale, 'a removed provider withdraws the approval');
+  await f.writeProfile('not a profile');
+  assert.equal((await f.binding(held)).state, 'unavailable', 'an unreadable profile proves nothing');
+  await f.writeProfile(f.approvedText);
+  assert.deepEqual(await f.binding(held), { state: 'current' });
+});
+
+test('an approval ends when its saved profile, installation or Node changes, or it is revoked', async t => {
+  const f = await approvalFixture(t);
+  if (f === null) return;
+  const held = f.approve();
+  const { snapshot } = await f.run('approved', held);
+  await f.writeProfile(webProfile({ 'opencode-go': goProvider() }));
+  assert.deepEqual(await f.binding(held), { state: 'current' });
+
+  // The owner withdraws the approval while its launch is being verified.
+  const withdrawn = f.approve(), kept = f.approve();
+  await f.refresh();
+  f.hooks.onVerify = () => withdrawn.revoke('fixture');
+  const before = f.launches.length;
+  await f.refused(withdrawn, 'selection-changed');
+  assert.equal(f.launches.length, before);
+  f.hooks.onVerify = null;
+  assert.deepEqual(await f.binding(kept), { state: 'current' }, 'another approval is unaffected');
+
+  await chmod(snapshot, 0o600);
+  await writeFile(snapshot, f.approvedText + ' ');
+  await chmod(snapshot, 0o400);
+  const tampered = { state: 'stale', changedInput: 'approved-snapshot' };
+  assert.deepEqual(await f.binding(held), tampered);
+  await f.refused(held, 'runtime-mismatch', 'approved-snapshot');
+  await rm(snapshot);
+  assert.deepEqual(await f.binding(held), tampered, 'a missing snapshot is never replaced by the live profile');
+  await writeFile(snapshot, f.approvedText, { mode: 0o400 });
+  assert.deepEqual(await f.binding(held), { state: 'current' });
+
+  const dependency = path.join(f.cliRoot, 'node_modules/yaml/index.js'), original = await readFile(dependency);
+  await appendFile(dependency, '// changed\n');
+  assert.deepEqual(await f.binding(held), { state: 'stale', changedInput: 'installation' });
+  await f.refused(held, 'runtime-mismatch', 'installation');
+  await writeFile(dependency, original);
+  assert.deepEqual(await f.binding(held), { state: 'current' });
+  await appendFile(f.node, 'changed');
+  assert.deepEqual(await f.binding(held), { state: 'stale', changedInput: 'node' });
+});
+
+test('remembered approvals stay bounded without deleting any saved profile, including another host\'s', async t => {
+  const f = await approvalFixture(t);
+  if (f === null) return;
+  const used = f.approve(), unused = f.approve();
+  const usedDigest = used.snapshot().runtimeDigest;
+  // Written by another host sharing this home, long before this one started.
+  const foreign = Array.from({ length: 40 }, (_, index) => {
+    const text = JSON.stringify(webProfile({}, [{ id: 'other-host', config: { index } }]));
+    return { text, file: path.join(f.storage, `web-profile-${createHash('sha256').update(text).digest('hex')}.yml`) };
+  });
+  for (const { file, text } of foreign) {
+    await writeFile(file, text, { mode: 0o400 });
+    await utimes(file, 1, 1);
+  }
+  const savedProfiles = async () => (await readdir(f.storage)).filter(name => name.startsWith('web-profile-'));
+  const initial = await savedProfiles();
+  const edit = index => f.writeProfile(webProfile({ 'opencode-go': goProvider() }, [{ id: 'ui', config: { index } }]));
+  for (let index = 0; index < 34; index++) {
+    await edit(index);
+    assert.deepEqual(await f.binding(used), { state: 'current' }, `edit ${index}`);
+  }
+  assert.equal(unused.snapshot().runtimeDigest, usedDigest);
+  for (let index = 100; index < 134; index++) {
+    await edit(index);
+    assert.equal((await f.real.trustedHostRuntimeDescriptor()).ok, true);
+  }
+  assert.deepEqual(await f.binding(used), { state: 'stale' });
+  await f.refused(used, 'runtime-mismatch');
+  const saved = await savedProfiles();
+  assert.ok(initial.every(name => saved.includes(name)), 'no earlier saved profile was deleted');
+  assert.equal(saved.length, initial.length + 68, 'every profile this host saved is still there');
+  for (const { file, text } of foreign) assert.equal(await readFile(file, 'utf8'), text);
+});
+
+test('a custom provider neither profile configures is refused while the built-in provider is not', async t => {
+  const f = await approvalFixture(t);
+  if (f === null) return;
+  const verify = (held, providerId) => f.real.verifyApprovedTrustedHostLaunch({
+    runtimeDigest: held.snapshot().runtimeDigest, providerId });
+  // The model catalog still offers the provider after both profiles lost it.
+  await f.writeProfile(webProfile({ other: goProvider() }));
+  await f.refresh();
+  const held = f.approve();
+  for (const rows of [[], [{ id: 'ui', config: { theme: 'dark' } }]]) {
+    await f.writeProfile(webProfile({ other: goProvider() }, rows));
+    assert.equal((await f.binding(held)).state, 'unavailable');
+    await f.refused(held, 'runtime-mismatch', 'not configured');
+    assert.deepEqual(await verify(held, 'other'), { state: 'current' });
+    assert.deepEqual(await verify(held, 'deepseek-official'), { state: 'current' });
+  }
+  // An entry without a usable model configures nothing either.
+  await f.writeProfile(webProfile({ other: goProvider(), 'opencode-go': { models: [] } }));
+  await f.refresh();
+  const unusable = f.approve();
+  await f.writeProfile(webProfile({ other: goProvider(), 'opencode-go': { models: [] } }, [{ id: 'ui' }]));
+  assert.equal((await f.binding(unusable)).state, 'unavailable');
 });

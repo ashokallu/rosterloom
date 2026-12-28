@@ -120,7 +120,8 @@ async function fixture(t, { sandboxed = false, launchUpdates = false, routeCheck
     const runtimeRevision = hash(JSON.stringify({ identity, config, account }));
     const updateIdentity = await claudeUpdateIdentity(system, { home: root, config, account });
     const minted = mintTrustedHostRuntimeDescriptor({ agentKind: 'claude-code', command: node, args: ['-e', peer],
-      cwd: root, cwdMode: 'workspace', executableSha256: nodeSha256, dependencyClosureDigest: identity, runtimeRevision,
+      cwd: root, cwdMode: 'workspace', executableSha256: nodeSha256,
+      dependencyClosureDigest: hash(JSON.stringify([identity, runtimeRevision])), runtimeRevision,
       env: { PATH: '/usr/bin:/bin', PEER_ROOT: root, CLAUDE_CODE_EXECUTABLE: system.cli, ...env }, updateIdentity,
       updateSystem: system, updateAnchor: launchUpdates ? claudeLaunchUpdateAnchor(updateIdentity) : null });
     assert.equal(minted.ok, true, minted.reason);
@@ -411,3 +412,72 @@ test('a live Claude follow-up refuses same-version CLI/adapter tampering and ver
     });
   }
 });
+
+const settings = (options, extra = {}) => ({ config: { ...CONFIG, modelSelectionSettings: { ...extra,
+  ...(options === null ? {} : { modelPicker: { options } }) } } });
+const PICKER = [{ model: MODEL, label: 'Opus' }, { model: 'sonnet', label: 'Sonnet' }];
+// Nothing here changes what the selected model is or may do.
+const UNRELATED_SETTINGS = [
+  ['labels, descriptions and order', settings([{ model: 'sonnet', label: 'Renamed' }, { model: MODEL, label: 'Mine', description: 'new' }])],
+  ['another picker row', settings([...PICKER, { model: 'haiku', label: 'Haiku' }])],
+  ['how another model behaves', settings([PICKER[0], { model: 'sonnet', behavesAs: 'other-model' }])],
+  ['another allowed model', settings(PICKER, { availableModels: [MODEL, 'haiku'] })],
+];
+const SELECTED_SETTINGS = [
+  ['how the selected model behaves', settings([{ ...PICKER[0], behavesAs: 'other-model' }, PICKER[1]])],
+  ['the selected model through its base name', settings([...PICKER, { model: 'opus', behavesAs: 'other-model' }])],
+  ['an allowlist without the selected model', settings(PICKER, { availableModels: ['haiku'] })],
+];
+
+for (const [name, change] of UNRELATED_SETTINGS) {
+  test(`Claude keeps an approval and its live sessions when the owner changes ${name}`, { skip: !linux }, async t => {
+    for (const sandboxed of [false, true]) {
+      const f = await fixture(t, { sandboxed, launchUpdates: true });
+      await f.install('2.1.347', settings(PICKER));
+      await f.grant('turn-1b');
+      const before = await start(f);
+      await f.install('2.1.347', change);
+      if (!sandboxed) {
+        // A refresh judges the approved model, as the next launch does.
+        const refresh = await f.refresh();
+        assert.equal(refresh.ok, true, refresh.error);
+        assert.equal(refresh.json.grantMatches, true);
+        // The same approval launches again without being granted again.
+        const again = await f.send({ intentId: 'second_batch' });
+        assert.equal(again.ok, true, again.error);
+        await f.replied(again.json.childId, 'cli 2.1.347 turn 1');
+        assert.equal(f.launches(), 2);
+      }
+      await f.grant('turn-2');
+      const sent = await f.send({ childId: before.childId, intentId: 'after_settings' });
+      assert.equal(sent.ok, true, sent.error);
+      assert.deepEqual(bound(await f.replied(before.childId, 'cli 2.1.347 turn 2')), bound(before));
+    }
+  });
+}
+
+for (const [name, change] of SELECTED_SETTINGS) {
+  test(`Claude ends an approval and its live sessions when the owner changes ${name}`, { skip: !linux }, async t => {
+    for (const sandboxed of [false, true]) {
+      const f = await fixture(t, { sandboxed, launchUpdates: true });
+      await f.install('2.1.347', settings(PICKER));
+      await f.grant('turn-1b');
+      const before = await start(f);
+      await f.install('2.1.347', change);
+      if (!sandboxed) {
+        const refresh = await f.refresh();
+        assert.equal(refresh.ok, true, refresh.error);
+        assert.equal(refresh.json.grantMatches, false);
+        const again = await f.send({ intentId: 'second_batch' });
+        assert.equal(again.ok, false);
+        assert.equal(again.delivery, 'not-dispatched');
+        assert.equal(f.launches(), 1);
+      }
+      await f.grant('turn-2');
+      const refused = await f.send({ childId: before.childId, message: 'refused request', intentId: 'after_settings' });
+      assert.equal(refused.ok, false);
+      assert.equal(refused.delivery, 'not-dispatched');
+      assert.equal(await f.prompts(), 1);
+    }
+  });
+}

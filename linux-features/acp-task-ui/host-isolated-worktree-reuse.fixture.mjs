@@ -2,6 +2,7 @@
 // and read-only main checkout reviewer window stability.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
 import { chmod, mkdtemp, mkdir, writeFile, readFile, rm, stat, symlink, truncate } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,23 +27,54 @@ const transferPending = DISPATCH_CAPABILITIES.targetTransfer === true ? false
   : 'same-checkout transfer awaits release, scope and stability proof';
 const testWithTransfer = (name, fn) => test(name, { skip: transferPending }, fn);
 
+// Last resort for a root its test hooks could not remove: a failing hook makes
+// node:test skip the hooks after it, a crash-simulation host can write after
+// its test ended, and a signal runs no hooks at all. SIGKILL cannot be covered.
+const fixtureRoots = new Set();
+function sweepFixtureRoots() {
+  for (const root of fixtureRoots) {
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+    catch (error) { process.stderr.write(`ACP reuse fixture cleanup failed: ${error.code ?? error.name}\n`); }
+  }
+}
+function trackFixtureRoot(root) {
+  if (fixtureRoots.size === 0) {
+    process.once('exit', sweepFixtureRoots);
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => {
+      sweepFixtureRoots();
+      process.kill(process.pid, signal);
+    });
+  }
+  // Keep removed roots too, because a late write can recreate one.
+  fixtureRoots.add(root);
+}
+
 export async function createReuseFixture(t, hostOptions = {}, options = {}) {
   const lifecycle = { root: null, host: null, beforeShutdown: [] };
   const setup = setupReuseFixture(lifecycle, hostOptions, options);
   t.after(async () => {
     // Setup may still be allocating resources when the test ends.
     await setup.catch(() => {});
+    const removeRoot = async () => {
+      if (lifecycle.root) await rm(lifecycle.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    };
     try {
-      const outcomes = await Promise.allSettled(lifecycle.beforeShutdown.map(async (cleanup) => cleanup()));
-      const errors = outcomes.filter((result) => result.status === 'rejected').map((result) => result.reason);
-      if (errors.length) throw new AggregateError(errors, 'Fixture cleanup failed before host shutdown');
-    } finally {
       try {
-        await lifecycle.host?.shutdown();
+        const outcomes = await Promise.allSettled(lifecycle.beforeShutdown.map(async (cleanup) => cleanup()));
+        const errors = outcomes.filter((result) => result.status === 'rejected').map((result) => result.reason);
+        if (errors.length) throw new AggregateError(errors, 'Fixture cleanup failed before host shutdown');
       } finally {
-        if (lifecycle.root) await rm(lifecycle.root, { recursive: true, force: true });
+        await lifecycle.host?.shutdown();
       }
+    } catch (error) {
+      // A failing hook skips the rest, including the deferred removal below.
+      await removeRoot().catch(() => {});
+      throw error;
     }
+    // Hooks run in registration order. Tests register the shutdown of a second
+    // host on this state after this hook, and that shutdown would recreate the
+    // root, so queue the removal behind every hook registered so far.
+    t.after(removeRoot);
   });
   return setup;
 }
@@ -56,6 +88,7 @@ async function setupReuseFixture(lifecycle, hostOptions, { includeDeepSeek = fal
   await mkdir(fixtureRoot, { recursive: true });
   const root = await mkdtemp(path.join(fixtureRoot, 'reuse-p0-test-'));
   lifecycle.root = root;
+  trackFixtureRoot(root);
 
   const source = path.join(root, 'source');
   const rootDir = path.join(root, 'state');

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createInMemoryTransportPair } from '../../scripts/acp/in-memory-transport.mjs';
 import { createDeepSeekAdapter, deepSeekUsageLocator } from './host-deepseek-adapter.mjs';
 import { createDeepSeekPromptBudget } from './host-deepseek-prompt-budget.mjs';
+import { TESTED_ACP_VERSIONS } from './host-system-runtime.mjs';
 import { DISPATCH_ACK_TIMEOUT_MS } from './host-release-contracts.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
 import { createChildTransferLedger } from './host-child-transfer-ledger.mjs';
@@ -521,7 +522,7 @@ test('DeepSeek catalogs preserve runtime revisions through session creation', as
     assert.deepEqual(refreshed.json.modelOptions.map(model => [model.id, model.effortOptions.map(effort => effort.id)]),
       [['deepseek-flash', ['off', 'low', 'high', 'max']], ['deepseek-v4-pro', ['off', 'low', 'high', 'max']]]);
     const ready = await adapter.readinessCheck();
-    assert.equal(ready.expectedCliVersion, '0.3.0-rc.4');
+    assert.equal(ready.expectedCliVersion, TESTED_ACP_VERSIONS.deepseek.cli);
     assert.equal(ready.installedCliVersion, '0.3.0-rc.4');
     assert.equal(ready.modelDiscovery.source, 'acp-session-config');
     assert.equal(ready.catalogRevision, refreshed.json.catalogRevision);

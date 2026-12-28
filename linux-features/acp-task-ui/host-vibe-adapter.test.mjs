@@ -178,6 +178,8 @@ async function ready(f, options = {}) {
 
 const selection = (status, modelId = 'deepseek-v4-1-flash-1017', effortId = 'xhigh') =>
   ({ modelId, effortId, catalogRevision: status.catalogRevision, runtimeRevision: status.runtimeRevision });
+const selectedRow = f => f.state.snapshot.payload.models.find(model => model.id === 'deepseek-v4-1-flash-1017');
+const offersSelected = status => status.modelOptions.some(model => model.id === 'deepseek-v4-1-flash-1017');
 const start = (adapter, status, extra = {}) => adapter.createSession({ childId: 'child-1', parentTaskId: 'parent-1',
   targetMode: 'read-only', target: '/workspace', selection: selection(status), ...extra });
 
@@ -444,7 +446,7 @@ test('a catalog changed by the newly launched session prevents configuration and
   const observe = f.runtime.observeSessionCatalog;
   f.runtime.observeSessionCatalog = async options => {
     await observe(options);
-    f.state.snapshot.payload.models[0].label = 'changed synthetic model';
+    selectedRow(f).provider = 'changed-synthetic-route';
   };
   const priorCalls = f.state.calls.length;
   try {
@@ -468,8 +470,8 @@ test('a different live account prevents configuration and prompting', async () =
 test('changed catalog identity invalidates an old selection even when visible efforts stay the same', async () => {
   const f = fixture(); const { adapter, status } = await ready(f);
   try {
-    f.state.snapshot.payload.models[0].aliases = ['another-alias'];
-    assert.equal((await adapter.readinessCheck()).eligible, false);
+    selectedRow(f).aliases = ['another-alias'];
+    assert.equal(offersSelected(await adapter.readinessCheck()), false);
     assert.equal((await adapter.discoverModelOptions()).refreshed, true);
     const changed = await adapter.readinessCheck();
     assert.notEqual(changed.catalogRevision, status.catalogRevision);
@@ -480,11 +482,11 @@ test('changed catalog identity invalidates an old selection even when visible ef
 });
 
 test('non-display catalog metadata changes invalidate a Vibe selection', async () => {
-  const f = fixture(); f.state.snapshot.payload.models[0].provider = 'route-one';
+  const f = fixture(); selectedRow(f).provider = 'route-one';
   const { adapter, status } = await ready(f);
   try {
-    f.state.snapshot.payload.models[0].provider = 'route-two';
-    assert.equal((await adapter.readinessCheck()).eligible, false);
+    selectedRow(f).provider = 'route-two';
+    assert.equal(offersSelected(await adapter.readinessCheck()), false);
     assert.equal((await adapter.discoverModelOptions()).refreshed, true);
     const changed = await adapter.readinessCheck();
     assert.deepEqual(changed.modelOptions, status.modelOptions);
@@ -1000,5 +1002,101 @@ test('a Vibe session is not prompted after its installed runtime changes', async
     await assertRuntimeChangeStopsSession(adapter, { childId: 'child-1', ...child }, {
       change: runtimeRevision => { f.state.proof.runtimeRevision = runtimeRevision; },
       prompts: () => f.state.calls.filter(frame => frame.method === 'session/prompt').length });
+  } finally { await adapter.shutdown(); }
+});
+
+const changeOtherModels = f => {
+  const { models } = f.state.snapshot.payload;
+  models[0].provider = 'moved-route';
+  models[0].aliases = ['another-alias'];
+  models.push({ ...structuredClone(models[0]), id: 'added-later', label: 'added-later', aliases: [] });
+  selectedRow(f).label = 'renamed by the provider';
+};
+
+test('changes to other Vibe models keep the selected model through launch, prompts and a refresh', async () => {
+  const f = fixture(); const { adapter, status } = await ready(f);
+  const observe = f.runtime.observeSessionCatalog;
+  let changed = false;
+  // The launched session itself fetches the changed catalog.
+  f.runtime.observeSessionCatalog = async options => {
+    const result = await observe(options);
+    if (!changed) { changed = true; changeOtherModels(f); }
+    return result;
+  };
+  try {
+    const child = await start(adapter, status);
+    assert.equal(changed, true);
+    const prompt = async jobId => {
+      const turn = await adapter.sendMessage({ childId: 'child-1', sessionId: child.sessionId, jobId, text: 'synthetic' });
+      assert.equal(turn.turnComplete, true);
+      return turn.nextJobId;
+    };
+    const next = await prompt(child.jobId);
+    // Before a refresh only the model that changed is withdrawn.
+    const remaining = await adapter.readinessCheck();
+    assert.equal(remaining.eligible, true);
+    assert.equal(offersSelected(remaining), true);
+    assert.equal(remaining.modelOptions.length, status.modelOptions.length - 1);
+    assert.notEqual(remaining.catalogRevision, status.catalogRevision);
+    const second = await adapter.createSession({ childId: 'child-2', parentTaskId: 'parent-1', targetMode: 'read-only',
+      target: '/workspace', selection: selection(remaining) });
+    await adapter.cancel({ childId: 'child-2', sessionId: second.sessionId, jobId: second.jobId });
+    assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+    const last = await prompt(next);
+    selectedRow(f).provider = 'moved-route';
+    await assert.rejects(prompt(last), /VIBE_SELECTION_STALE/u);
+  } finally { await adapter.shutdown(); }
+});
+
+test('a Vibe refresh keeps the catalog revision when no offered model changed', async () => {
+  const f = fixture(); const { adapter, status } = await ready(f);
+  try {
+    f.state.snapshot.payload.models.reverse();
+    f.state.snapshot.payload.models.push({ id: '', label: '' });
+    assert.equal((await adapter.readinessCheck()).catalogRevision, status.catalogRevision);
+  } finally { await adapter.shutdown(); }
+});
+
+test('removing the selected Vibe model or giving its name to another row withdraws the selection', async () => {
+  for (const change of [
+    models => { models[0].aliases = ['deepseek-v4-1-flash-1017']; },
+    models => { models.splice(models.findIndex(model => model.id === 'deepseek-v4-1-flash-1017'), 1); },
+  ]) {
+    const f = fixture(); const { adapter, status } = await ready(f);
+    try {
+      change(f.state.snapshot.payload.models);
+      assert.equal(offersSelected(await adapter.readinessCheck()), false);
+      await assert.rejects(start(adapter, status), /VIBE_SELECTION_STALE/u);
+    } finally { await adapter.shutdown(); }
+  }
+});
+
+test('Vibe identifies each offered model by its own entry, account and runtime', async () => {
+  const f = fixture(); const { adapter, status } = await ready(f);
+  const chosen = 'deepseek-v4-1-flash-1017', other = status.modelOptions.find(model => model.id !== chosen).id;
+  const refresh = async () => {
+    assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+    return adapter.readinessCheck();
+  };
+  try {
+    assert.deepEqual(Object.keys(status.modelIdentities), status.modelOptions.map(model => model.id));
+    assert.equal(Object.values(status.modelIdentities).every(value => /^[0-9a-f]{64}$/u.test(value)), true);
+    changeOtherModels(f);
+    const remaining = await adapter.readinessCheck();
+    assert.equal(remaining.modelIdentities[chosen], status.modelIdentities[chosen]);
+    assert.deepEqual(Object.keys(remaining.modelIdentities), remaining.modelOptions.map(model => model.id));
+    const refreshed = await refresh();
+    assert.notEqual(refreshed.catalogRevision, status.catalogRevision);
+    assert.equal(refreshed.modelIdentities[chosen], status.modelIdentities[chosen]);
+    assert.notEqual(refreshed.modelIdentities[other], status.modelIdentities[other]);
+    selectedRow(f).provider = 'moved-route';
+    const moved = await refresh();
+    assert.deepEqual(moved.modelOptions.find(model => model.id === chosen).effortOptions,
+      status.modelOptions.find(model => model.id === chosen).effortOptions, 'the visible efforts hide the change');
+    assert.notEqual(moved.modelIdentities[chosen], status.modelIdentities[chosen]);
+    f.state.proof.accountBindingDigest = 'f'.repeat(64);
+    const signedOut = await adapter.readinessCheck();
+    assert.equal(signedOut.eligible, false);
+    assert.deepEqual(signedOut.modelIdentities, {});
   } finally { await adapter.shutdown(); }
 });

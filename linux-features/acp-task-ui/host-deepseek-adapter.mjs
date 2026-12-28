@@ -132,6 +132,24 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
     throw new TypeError('DeepSeek trusted-host transport must be a host-provided function');
   // The route is offered only when the host supplied the launcher callback and
   // the runtime can name its pinned identity. Neither alone is a launch path.
+  // One rule for Send, create and resume: the approved launch is the live one, or
+  // the runtime proves it can still run unchanged for this model's provider.
+  async function approvedLaunchState(identity, runtimeDigest, selection, chosen) {
+    if (identity?.held === true || identity?.ok !== true)
+      return { state: 'unavailable', reason: identity?.reason ?? null };
+    const live = identity.descriptor?.runtimeDigest === runtimeDigest;
+    // A custom provider needs the runtime's proof even for the live launch.
+    if (live && chosen?.providerId === DEEPSEEK_PROVIDER) return { state: 'current' };
+    if (typeof runtime.verifyApprovedTrustedHostLaunch !== 'function')
+      return live ? { state: 'unavailable', reason: 'the selected provider could not be verified' } : { state: 'stale' };
+    return await runtime.verifyApprovedTrustedHostLaunch({ runtimeDigest,
+      teamwork: selection?.deepSeekTeamwork === true, providerId: chosen?.providerId });
+  }
+  // The owner can revoke the selection while its launch is being verified.
+  function assertHostSelectionCurrent(selected) {
+    try { selected.assertCurrent(); }
+    catch (error) { throw hostRefusal('selection-changed', error?.message); }
+  }
   const hostRoute = typeof createTrustedHostTransport === 'function' &&
     typeof runtime?.trustedHostRuntimeDescriptor === 'function' &&
     typeof runtime?.trustedHostPreflight === 'function';
@@ -517,8 +535,10 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
         // A held route has no evidence for this closure and Node. It is
         // reported as held with its exact reason, never launched or replaced.
         if (identity?.held === true) throw hostRefusal('route-held', identity.reason);
-        if (identity?.ok !== true || identity.descriptor?.runtimeDigest !== hostSelection.runtimeDigest)
-          throw beforeTransportRefusal(hostRefusal('runtime-mismatch', identity?.ok === true ? null : identity?.reason));
+        const approved = await approvedLaunchState(identity, hostSelection.runtimeDigest, selection, chosen);
+        if (approved.state !== 'current')
+          throw beforeTransportRefusal(hostRefusal('runtime-mismatch', approved.changedInput ?? approved.reason));
+        assertHostSelectionCurrent(trustedHost.selection);
         const preflight = await runtime.trustedHostPreflight({ providerId: chosen.providerId,
           providerConfigDigest: chosen.providerConfigDigest });
         if (preflight?.ok !== true) throw hostRefusal('credential-unavailable', preflight?.reason);
@@ -679,8 +699,10 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
         const identity = await runtime.trustedHostRuntimeDescriptor({ fresh: false,
           teamwork: selection?.deepSeekTeamwork === true });
         if (identity?.held === true) throw hostRefusal('route-held', identity.reason);
-        if (identity?.ok !== true || identity.descriptor?.runtimeDigest !== hostSelection.runtimeDigest)
-          throw hostRefusal('runtime-mismatch', identity?.ok === true ? null : identity?.reason);
+        const approved = await approvedLaunchState(identity, hostSelection.runtimeDigest, selection, chosen);
+        if (approved.state !== 'current')
+          throw hostRefusal('runtime-mismatch', approved.changedInput ?? approved.reason);
+        assertHostSelectionCurrent(trustedHost.selection);
         const preflight = await runtime.trustedHostPreflight({ providerId: chosen.providerId,
           providerConfigDigest: chosen.providerConfigDigest });
         if (preflight?.ok !== true) throw hostRefusal('credential-unavailable', preflight?.reason);
@@ -916,9 +938,8 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
     ...(hostRoute ? { verifyTrustedHostBinding: async ({ runtimeDigest, agentConfig } = {}) => {
       const identity = await runtime.trustedHostRuntimeDescriptor({ fresh: true,
         teamwork: agentConfig?.deepSeekTeamwork === true });
-      if (identity?.held === true || identity?.ok !== true)
-        return { state: 'unavailable', reason: identity?.reason ?? null };
-      return { state: identity.descriptor?.runtimeDigest === runtimeDigest ? 'current' : 'stale' };
+      return await approvedLaunchState(identity, runtimeDigest, agentConfig,
+        catalog?.modelOptions.find(x => x.id === agentConfig?.modelId));
     } } : {}),
     resolveTarget: async ({ targetMode, checkoutWriterProof }) => {
       if (targetMode === 'current-branch' && path.isAbsolute(checkoutWriterProof?.checkoutPath ?? '')) return { target: checkoutWriterProof.checkoutPath };

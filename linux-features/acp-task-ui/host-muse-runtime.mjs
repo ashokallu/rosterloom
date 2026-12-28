@@ -67,7 +67,7 @@ export async function collectMuseModelCatalog(core, job) {
   return modelOptions;
 }
 const SOURCE_FILES = Object.freeze([
-  "host-output-folder.mjs",
+  "host-output-folder.mjs", "host-project-folder.mjs", "host-project-folder-launch.mjs",
   "agent-failure-signals.mjs", "host-owner-mcp-client.mjs", "host-assignment-mcp-client.mjs",
   "host-runtime.mjs", "host-browser-access.mjs", "browser-playwright.json", "host-memory-access.mjs", "host-agent-config.mjs", "host-trusted-host-scopes.mjs", "host-route-pause-policy.mjs", "host-muse-runtime.mjs", "host-muse-adapter.mjs", "host-project-context.mjs", "host-system-runtime.mjs",
   "host-isolated-worktree.mjs",
@@ -76,7 +76,7 @@ const SOURCE_FILES = Object.freeze([
   "host-startup-timing.mjs", "host-usage-tokens.mjs", "host-live-usage-companion.mjs",
   "child-task-journal.mjs", "host-codex-runtime.mjs", "host-codex-system.mjs",
   "host-route-timing.mjs", "host-session-home.mjs", "host-writer-release-producer.mjs", "host-writer-release.mjs",
-  "acp/core.mjs", "acp/evidence.mjs", "acp/protocol-v1.mjs",
+  "acp/core.mjs", "acp/claude-usage-limit-policy.mjs", "acp/evidence.mjs", "acp/protocol-v1.mjs",
   "acp/schema-v1-validator.mjs", "acp/verify-schema-pin.mjs",
   "acp/schema-pin.json", "acp/schema/v1/meta.json", "acp/schema/v1/schema.json",
   "acp/stdio-transport.mjs", "acp/pi-tree-digest.mjs",

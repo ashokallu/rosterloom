@@ -781,7 +781,7 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
         interruptQualified: INTERRUPT_QUALIFIED_VERSIONS.has(bound.boundVersion(proof)),
         accessMode: hostAccess ? TRUSTED_HOST_ACCESS_MODE : null,
         // What this process was started from; never rewritten while it lives.
-        launchedRuntime: launchedRuntime(proof, trustedHost),
+        launchedRuntime: launchedRuntime(proof, trustedHost, selection.modelId),
         assertTargetCurrent: hostAccess ? assertTargetCurrent : null,
         currentCheckoutProof: targetMode === 'current-branch' ? checkoutWriterProof : null,
         updates, outputLimit: typeof onOutputChunk === "function" ? 16 * 1024 * 1024 : MAX_OUTPUT_BYTES, active: null, turnSettled: null, idleCancel: null,

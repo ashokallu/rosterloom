@@ -66,6 +66,8 @@ export async function createMimoAdapter({
     hostLaunches = new Set(),
     hostTransports = new Set();
   let catalog = null,
+    discoveriesStarted = 0,
+    publishedDiscovery = 0,
     closing = false,
     hostSessionsStarted = 0,
     runtimeRevision = initial.runtimeRevision;
@@ -213,9 +215,10 @@ export async function createMimoAdapter({
   }
   async function discoverModelOptions() {
     if (closing) return { refreshed: false, reason: "MiMo is shutting down" };
+    const discovery = ++discoveriesStarted;
     let session;
     try {
-      await proof();
+      const { runtimeRevision: observedRevision } = await proof();
       session = await connect({ discovery: true });
       let job = await session.core.createSession({ cwd: "/workspace" });
       session.jobId = job.jobId;
@@ -223,6 +226,10 @@ export async function createMimoAdapter({
       const done = await release(session);
       session = null;
       if (!done.cleanupComplete) throw Error("MIMO_DISCOVERY_CLEANUP_UNPROVEN");
+      if (observedRevision !== runtimeRevision) throw Error("MIMO_RUNTIME_CHANGED_DURING_DISCOVERY");
+      // A refresh that started later has already published what it observed.
+      if (discovery < publishedDiscovery) return { refreshed: true };
+      publishedDiscovery = discovery;
       const publicCatalog = modelOptions.map(({ wireValues, ...row }) => row);
       catalog = {
         modelOptions,
@@ -446,6 +453,11 @@ export async function createMimoAdapter({
       assertMimoNativeSelection(job, model.wireValues[selection.effortId], targetMode, { trustedHost: hostAccess });
       if (closing) throw Error("MIMO_SESSION_RETIRED");
       if (hostAccess) await assertHostTarget();
+      // A refresh may have finished while this session was starting. Other
+      // models may change; this one and its runtime may not.
+      if (selection.runtimeRevision !== runtimeRevision || !catalog?.modelOptions.some((entry) => entry.id === model.id &&
+          entry.wireValues[selection.effortId] === model.wireValues[selection.effortId]))
+        throw Error("MIMO_EXACT_READ_SELECTION_REQUIRED");
       Object.assign(session, {
         assignment: sessionAssignment, assignmentHolder,
         assertTargetCurrent: hostAccess ? assertTargetCurrent : null,

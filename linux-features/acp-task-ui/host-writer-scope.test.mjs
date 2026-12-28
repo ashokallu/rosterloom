@@ -396,6 +396,38 @@ function runShellJob(broker, socketPath, { jobId, command, timeout = 5000 }) {
   });
 }
 
+test("a writer job settles once its sandbox init drains and stays unknown while it remains", { timeout: 15000 }, async t => {
+  for (const [lingers, state] of [[2, "settled"], [Infinity, "unknown"]]) {
+    const f = await fixture(t);
+    const real = createProcReader(), bootId = await real.bootId();
+    const self = (await real.list()).find(row => row.pid === process.pid);
+    const init = { ...self, pid: 2 ** 30, startTicks: self.startTicks + 1 };
+    let settling = false, polls = 0;
+    const proc = { ...real, bootId: async () => bootId,
+      list: async () => [self, ...(settling && ++polls > lingers ? [] : [init])] };
+    const jobs = createWriterJobRegistry({ rootDir: f.stateRoot, childId: f.childId, parentTaskId: "task_1", proc });
+    const controller = await beginHeldWriterScope({
+      transport: fakeTransport({ rows: [self], bootId,
+        helperSha256: createHash("sha256").update("fixture static gate").digest("hex"),
+        identity: { pid: self.pid, processGroupId: self.pgrp, startTicks: String(self.startTicks) } }),
+      rootDir: f.stateRoot, childId: f.childId, creatorChildId: f.childId, parentTaskId: "task_1", ownerEpoch: 1,
+      targetMode: "isolated-worktree", targetPath: f.targetPath,
+      worktree: { rootIdentity: "1:2", gitIdentity: "1:3", objectsIdentity: "1:4" },
+      grantGenerationId: "grant_fixture", isCurrent: () => true, helperPath: f.helperPath, jobRegistry: jobs, proc,
+      readNamespace: async () => "pid:[5]", now: () => "2026-11-05T00:00:00.000Z" });
+    assert.equal((await controller.release()).ok, true);
+    const registration = await jobs.intent({ jobKind: "shell", jobId: "drain_job", callerSessionId: "session_1",
+      callerCallId: "call_drain_job", commandDigest: "8".repeat(64), timeoutMs: 5000 });
+    await jobs.started(registration, { pid: self.pid }, { childPid: init.pid,
+      mountNamespace: 1, networkNamespace: 2, pidNamespace: 3 });
+    settling = true;
+    const settled = jobs.settled(registration, { exitCode: 0 });
+    if (state === "settled") assert.equal(await settled, true);
+    else await assert.rejects(settled, /ACP_WRITER_JOB_SANDBOX_UNDRAINED/u);
+    assert.equal(jobs.snapshot().jobs[0].state, state);
+  }
+});
+
 test("the actual shell broker registers and observes a normal job under one writer generation", {
   timeout: 30000,
 }, async (t) => {

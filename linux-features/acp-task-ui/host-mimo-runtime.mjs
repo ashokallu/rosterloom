@@ -350,6 +350,7 @@ export function mimoPermissionMap({ projectRoot = null, diagnostics = null, owne
     ...(writable ? { edit: "allow", bash: "allow", bash_delete: "ask" } : {}),
   };
 }
+const HOST_REFRESH_WAIT_MS = 10_000;
 export function createMimoRuntime({
   featureDir,
   coreDir = path.join(featureDir, "acp"),
@@ -536,12 +537,28 @@ export function createMimoRuntime({
       return { ok: false, reason: error.message, descriptor: null };
     }
   }
+  // A running refresh usually confirms the current launch. Wait for it within a
+  // bound, and start only if that same launch is still the current one.
+  async function settleHostRefresh() {
+    const before = hostState;
+    let timer, expired = false;
+    const limit = new Promise((resolve) => {
+      timer = setTimeout(() => { expired = true; resolve(); }, HOST_REFRESH_WAIT_MS);
+    });
+    try {
+      while (hostRefreshing !== null && !expired) await Promise.race([hostRefreshing.catch(() => {}), limit]);
+    } finally { clearTimeout(timer); }
+    if (closing) throw Error("MIMO_RUNTIME_HELD");
+    if (hostHeld) throw Error("MIMO_TRUSTED_HOST_HELD: " + hostHeld);
+    if (hostState !== before) throw Error("MIMO_TRUSTED_HOST_CLOSURE_CHANGED");
+  }
   // Attach one session broker behind the gateway before the shared launcher
   // starts the host process. The key is read here, in the parent, and is
   // only ever sent by the broker to the pinned Xiaomi authority.
   async function prepareTrustedHostSession({ modelId, effortId = 'high' } = {}) {
     if (closing) throw Error("MIMO_RUNTIME_HELD");
     if (hostHeld) throw Error("MIMO_TRUSTED_HOST_HELD: " + hostHeld);
+    if (hostRefreshing !== null) await settleHostRefresh();
     if (hostRefreshing !== null) throw Error("MIMO_TRUSTED_HOST_BUSY");
     const state = hostState;
     if (state === null) throw Error("MIMO_TRUSTED_HOST_ROUTE_UNAVAILABLE");

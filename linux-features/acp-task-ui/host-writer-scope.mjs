@@ -350,6 +350,8 @@ function writerJobRecord({ generation, registration, phase, identity = null, san
   };
 }
 
+const SANDBOX_DRAIN_MS = 2_000;
+
 export function createWriterJobRegistry({ rootDir, childId, parentTaskId,
   proc = createProcReader(), now = () => new Date().toISOString() } = {}) {
   if (typeof rootDir !== "string" || !path.isAbsolute(rootDir) || path.normalize(rootDir) !== rootDir ||
@@ -603,14 +605,22 @@ export function createWriterJobRegistry({ rootDir, childId, parentTaskId,
         throw Error("ACP_WRITER_JOB_SETTLE_INVALID");
       let sandbox = current.sandbox;
       if (sandbox !== null) {
-        let rows;
-        try { rows = await proc.list(); }
-        catch (error) {
-          current.state = "unknown";
-          lastFailure = { operation: "settled", reason: "ACP_WRITER_JOB_SANDBOX_UNVERIFIED" };
-          throw Error("ACP_WRITER_JOB_SANDBOX_UNVERIFIED", { cause: error });
+        // bubblewrap reports its command's exit before the kernel has torn down the
+        // namespace init, so allow that init a bounded time to disappear.
+        const drainDeadline = performance.now() + SANDBOX_DRAIN_MS;
+        let init;
+        for (;;) {
+          try { init = (await proc.list()).find(row => row.pid === sandbox.initPid); }
+          catch (error) {
+            current.state = "unknown";
+            lastFailure = { operation: "settled", reason: "ACP_WRITER_JOB_SANDBOX_UNVERIFIED" };
+            throw Error("ACP_WRITER_JOB_SANDBOX_UNVERIFIED", { cause: error });
+          }
+          if (init?.startTicks !== sandbox.initStartTicks || performance.now() >= drainDeadline) break;
+          await new Promise(resolve => setTimeout(resolve, 20));
         }
-        const init = rows.find(row => row.pid === sandbox.initPid);
+        if (jobs.get(registration.writerJobId) !== current || current.state !== "running")
+          throw Error("ACP_WRITER_JOB_SETTLE_STATE_INVALID");
         if (init?.startTicks === sandbox.initStartTicks) {
           current.state = "unknown";
           lastFailure = { operation: "settled", reason: "ACP_WRITER_JOB_SANDBOX_UNDRAINED" };

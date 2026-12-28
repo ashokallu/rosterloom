@@ -298,12 +298,31 @@ function nonEmptyIdentity(value) {
     ? value.trim() : null;
 }
 
+// The CLI rewrites this file in place when it renews a token, so one read can
+// find it missing, empty or half written. Wait briefly for a complete read that
+// nothing changed meanwhile. Undefined means it never settled; an unsafe file is
+// refused at once with null.
+const ACCOUNT_READ_ATTEMPTS = 10, ACCOUNT_READ_DELAY_MS = 50;
+async function readSettledAccount(auth) {
+  const stamp = file => [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(':');
+  for (let attempt = 0; attempt < ACCOUNT_READ_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await new Promise(resolve => setTimeout(resolve, ACCOUNT_READ_DELAY_MS));
+    try {
+      const file = await lstat(auth, { bigint: true });
+      if (!file.isFile() || file.uid !== BigInt(process.getuid()) || (file.mode & 0o077n) !== 0n ||
+          file.size > 256n * 1024n || await realpath(auth) !== auth) return null;
+      const parsed = JSON.parse(await readFile(auth, 'utf8'));
+      if (stamp(await lstat(auth, { bigint: true })) === stamp(file)) return parsed;
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && error?.code !== 'ENOENT') return null;
+    }
+  }
+  return undefined;
+}
+
 async function codexAccountDigest(auth) {
-  const file = await lstat(auth, { bigint: true });
-  if (!file.isFile() || file.uid !== BigInt(process.getuid()) || (file.mode & 0o077n) !== 0n ||
-      file.size > 256n * 1024n || await realpath(auth) !== auth) return null;
-  let parsed;
-  try { parsed = JSON.parse(await readFile(auth, 'utf8')); } catch { return null; }
+  const parsed = await readSettledAccount(auth);
+  if (parsed === undefined) return undefined;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const tokens = parsed.tokens && typeof parsed.tokens === 'object' && !Array.isArray(parsed.tokens)
     ? parsed.tokens : null;
@@ -334,7 +353,8 @@ async function codexAccountDigest(auth) {
 // The CLI package owns its wrapper, native binary and optional Code Mode
 // host. An update may replace these and the ACP package in their existing
 // locations. Bind only a stable non-secret account digest, never volatile file
-// stat metadata that changes on routine OAuth token refresh.
+// stat metadata that changes on routine OAuth token refresh. Null cannot follow
+// an update; undefined means the account could not be read at all.
 async function codexLaunchUpdateAnchor(system, { home, sourceDigest }) {
   const version = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
   if (!version.test(system.cliVersion) || !version.test(system.adapterVersion) ||
@@ -342,7 +362,7 @@ async function codexLaunchUpdateAnchor(system, { home, sourceDigest }) {
   try {
     const auth = path.join(home, '.codex/auth.json');
     const accountDigest = await codexAccountDigest(auth);
-    if (!accountDigest) return null;
+    if (!accountDigest) return accountDigest;
     const locations = await Promise.all([system.adapterPackage, system.adapter, system.command,
       system.cli, ...(system.codeModeHost ? [system.codeModeHost] : [])].map(async entry => {
       const info = await lstat(entry);
@@ -365,6 +385,9 @@ async function codexLaunchUpdateAnchor(system, { home, sourceDigest }) {
 export async function createObservedCodexTrustedHostRuntimeDescriptor({ proof, system, home, systemEnv }) {
   if (systemCodexIdentityDigest(system) !== proof.systemIdentityDigest) return null;
   const updateAnchor = await codexLaunchUpdateAnchor(system, { home, sourceDigest: proof.sourceDigest });
+  // Minting without the account would look like a different launch and end
+  // approvals for nothing. The registered route stays until the next refresh.
+  if (updateAnchor === undefined) return null;
   return codexDescriptor({ proof, files: { ...system, codex: system.cli }, home, systemEnv }, updateAnchor);
 }
 

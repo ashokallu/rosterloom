@@ -679,6 +679,9 @@ async function vibeNamespaceEmpty(scope) {
       if (error?.code === 'EACCES' || error?.code === 'EPERM') {
         try {
           if ((await stat(`/proc/${name}`)).uid !== process.getuid()) continue;
+          // A process keeps the PID namespace it was started in, so one older than
+          // this sandbox's first process (another app's own sandbox) is not in it.
+          if ((await vibeProcessIdentity(Number(name))).startTicks < scope.startTicks) continue;
           const status = await readFile(`/proc/${name}/status`, 'utf8');
           if (selfRoot && status.match(/^NSpid:[ \t]*([0-9]+)[ \t]*$/mu)?.[1] === name) continue;
         } catch (inspectionError) {

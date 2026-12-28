@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -65,7 +65,7 @@ function fixture(t, { trustedHostRoutes = null, defaultFollowUpCompletion = null
     worktreeRole: { admittedBy: "provider-free test", roleId: "test-worktree", evidence: "mock" },
     directBranchRole: { admittedBy: "provider-free test", roleId: "test-direct", evidence: "mock" },
     nativeCurrentBranchRole: { admittedBy: "provider-free test", roleId: "test-native-direct", evidence: "mock" },
-    ...(steering ? { steering: true,
+    ...(steering ? { steering: true, turnControls: () => ({ steer: true, interrupt: false }),
       steerMessage: async ({ text }) => { prompts.push(text); return { steered: true }; } } : {}),
     readinessCheck: async () => {
       if (readinessGate !== null) { readinessEntered = true; await readinessGate; }
@@ -157,6 +157,9 @@ function fixture(t, { trustedHostRoutes = null, defaultFollowUpCompletion = null
       return { release: () => { const done = sendGate; sendGate = null; release(); return done; },
         entered: () => sendEntered }; } };
 }
+
+// The host adds its shared-checkout note after every current-checkout prompt.
+const isCurrentCheckoutPrompt = (prompt, message) => prompt.includes(`${message}\n\nShared checkout: `);
 
 const waitFor = async (predicate, label) => {
   for (let attempt = 0; attempt < 400; attempt++) {
@@ -350,8 +353,11 @@ test("one-click follow-up refuses a missing session or empty prepared message", 
 
 test("one-click follow-up keeps current-checkout writing an explicit confirmation", async (t) => {
   const f = fixture(t);
+  // The store verifies a current-checkout target before a session can run.
+  const source = sourceRepo(f.rootDir);
+  f.setCurrentBranchRoot(source);
   const created = await f.store.create({ parentTaskId: CONVERSATION, agentKind: "test-agent",
-    targetMode: "current-branch", target: "/workspace", projectRoot: "/workspace",
+    targetMode: "current-branch", target: source, projectRoot: source,
     modelId: "test-model", effortId: "high", catalogRevision, runtimeRevision,
     actor: "user", text: "Initial work" });
   const childId = created.childId;
@@ -582,7 +588,11 @@ test("a grant-confirmed working current-checkout follow-up steers without a rend
   const gate = f.gateSends();
   const first = currentBranchOwnerSend(f, childId, "first working prompt");
   await waitFor(gate.entered, "the first follow-up to reach the adapter");
-  const steered = await currentBranchOwnerSend(f, childId, "steer without the checkbox");
+  // The owner steers one exact running turn; a plain send waits in the queue.
+  const active = (await f.service.read({ conversationId: CONVERSATION, childId })).json.child.messages
+    .findLast((message) => message.actor !== "agent");
+  const steered = await currentBranchOwnerSend(f, childId, "steer without the checkbox",
+    { steerTurnMessageId: active.messageId });
 
   assert.equal(steered.ok, true, steered.error);
   assert.equal(steered.json.steered, true,
@@ -605,7 +615,7 @@ test("a grant-confirmed busy current-checkout follow-up queues and later dispatc
     "the busy session returns a queued receipt instead of an acknowledgement refusal");
   gate.release();
   assert.equal((await first).ok, true);
-  await waitFor(() => f.prompts.some((prompt) => prompt.endsWith("queued without the checkbox")),
+  await waitFor(() => f.prompts.some((prompt) => isCurrentCheckoutPrompt(prompt, "queued without the checkbox")),
     "the queued follow-up to dispatch with its admitted authority");
 });
 
@@ -708,7 +718,7 @@ test("a revoked grant cannot authorize a queued implicit current-checkout send",
   assert.equal(row.state, "failed");
   assert.equal(row.delivery, "not-dispatched",
     "the revoked grant cannot authorize the delayed implicit send");
-  assert.equal(f.prompts.some((prompt) => prompt.endsWith("queued implicit write")), false,
+  assert.equal(f.prompts.some((prompt) => prompt.includes("queued implicit write")), false,
     "the revoked send reaches no adapter");
 });
 
@@ -729,7 +739,7 @@ test("an explicit current-checkout confirmation still authorizes a queued send a
   gate.release();
   assert.equal((await first).ok, true);
 
-  await waitFor(() => f.prompts.some((prompt) => prompt.endsWith("queued explicit write")),
+  await waitFor(() => f.prompts.some((prompt) => isCurrentCheckoutPrompt(prompt, "queued explicit write")),
     "the explicitly confirmed queued send to dispatch");
   const row = await waitForFollowUpRow(f, childId, queued.json.messageId, "the queued send to settle");
   assert.notEqual(row.state, "failed", "the explicit confirmation survives the revocation");
@@ -1270,6 +1280,7 @@ test("restart recovery preserves a queued tail behind a held custody head across
     fs.rmSync(nodePath.join(fx.rootDir, "follow-up-queue-owner.json"), { force: true });
     const store = createChildTaskStore({ rootDir: fx.rootDir });
     const host = createAcpChildTaskHost({ rootDir: fx.rootDir, storeFactory: () => store });
+    t.after(async () => { await host.shutdown().catch(() => {}); });
     registerAdapter(host);
     return host;
   };
@@ -1368,7 +1379,7 @@ test("restart recovery preserves a queued tail behind a held custody head across
   await host3.shutdown();
 });
 
-test("restart recovery lets the owner retire a held custody head, releasing its tail without replaying it", async (t) => {
+test("restart recovery lets the owner retire a held custody head and keeps its tail queued without replaying it", async (t) => {
   const fsPromises = await import("node:fs/promises");
   const fs = await import("node:fs");
   const nodePath = await import("node:path");
@@ -1377,6 +1388,7 @@ test("restart recovery lets the owner retire a held custody head, releasing its 
   const { createAcpChildTaskHost } = await import("./host-child-task-service.mjs");
   const fx = await createReuseFixture(t);
   const modelOptions = [{ id: fx.museSeat.model, label: "test", effortOptions: [{ id: "high", label: "High" }] }];
+  const restartPrompts = [];
   const registerAdapter = (host) => host.registerAgentAdapter({
     kind: "muse", label: "Fixture muse",
     readOnlyRole: { admittedBy: "test", roleId: "test-readonly", evidence: "mock" },
@@ -1395,8 +1407,11 @@ test("restart recovery lets the owner retire a held custody head, releasing its 
       connectionId: `conn-${resumedChildId}`, jobId: `job-${resumedChildId}`, provider: "fixture", model: fx.museSeat.model }),
     loadSession: async ({ childId: loadedChildId, sessionId }) => ({ sessionId: sessionId ?? `session-${loadedChildId}`,
       connectionId: `conn-${loadedChildId}`, jobId: `job-${loadedChildId}`, provider: "fixture", model: fx.museSeat.model }),
-    sendMessage: async () => ({ turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: "job-2",
-      messages: [{ actor: "agent", messageId: "reply", text: "answer" }] }),
+    sendMessage: async ({ text }) => {
+      restartPrompts.push(text);
+      return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: "job-2",
+        messages: [{ actor: "agent", messageId: `reply-${restartPrompts.length}`, text: "answer" }] };
+    },
     cancel: async ({ jobId }) => ({ cancelled: true, reconciled: true, jobId, descendants: [] }),
     shutdown: async () => ({ confirmedEmpty: true }),
   });
@@ -1406,6 +1421,7 @@ test("restart recovery lets the owner retire a held custody head, releasing its 
     fs.rmSync(nodePath.join(fx.rootDir, "follow-up-queue-owner.json"), { force: true });
     const store = createChildTaskStore({ rootDir: fx.rootDir });
     const host = createAcpChildTaskHost({ rootDir: fx.rootDir, storeFactory: () => store });
+    t.after(async () => { await host.shutdown().catch(() => {}); });
     registerAdapter(host);
     return host;
   };
@@ -1463,45 +1479,50 @@ test("restart recovery lets the owner retire a held custody head, releasing its 
     }
   }
 
-  let sendsAfterRestart = 0;
-  fx.sessionHooks.museSend = async () => {
-    sendsAfterRestart += 1;
-    return { turnComplete: true, sessionClosed: false, cleanupComplete: true, nextJobId: "job-after-restart",
-      messages: [{ actor: "agent", messageId: `after-restart-${sendsAfterRestart}`, text: "after restart" }] };
-  };
+  const settled = (await fx.host.read({ conversationId: "parent", childId })).json.child;
   const host2 = await crashRestart();
   const restored = (await host2.read({ conversationId: "parent", childId })).json.followUps;
   assert.equal(restored.state, "held", "the owner custody head is recovered as held after the restart");
   assert.ok(restored.items?.some((row) => row.messageId === heldMessageId && row.state === "held"),
     "the recovered held head is listed with its message id, so it can be retired");
-  assert.equal(sendsAfterRestart, 0, "recovery never replays the held head");
+  assert.deepEqual(restartPrompts, [], "recovery never replays the held head");
 
   const retired = await host2.deleteQueuedFollowUp({ conversationId: "parent", childId, messageId: heldMessageId });
   assert.equal(retired.ok, true, retired.error);
   const readRow = async (rowPath) => {
     try { return JSON.parse(await fsPromises.readFile(rowPath, "utf8")); } catch { return null; }
   };
-  const deadline = Date.now() + 5000;
-  let tailRow = await readRow(tailFilePath);
-  while (Date.now() < deadline && tailRow?.state === "queued") {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    tailRow = await readRow(tailFilePath);
-  }
-  assert.notEqual(tailRow?.state, "queued", "the waiting tail is released from behind the retired head");
+  // The restarted session is not open yet, so retiring the head sends nothing.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal((await readRow(tailFilePath))?.state, "queued", "the tail waits for the owner's Resume");
+  assert.deepEqual(restartPrompts, [], "retiring the head never contacts the provider");
   const headRow = await readRow(heldFilePath);
   assert.ok(headRow === null || headRow.state === "failed", "the retired head is durably failed, not held");
-  assert.ok(sendsAfterRestart <= 1, "only the tail may be attempted; the retired head is never replayed");
   const afterRetire = (await host2.read({ conversationId: "parent", childId })).json.followUps;
   assert.equal(afterRetire.items?.some((row) => row.messageId === heldMessageId && row.state === "held") ?? false, false);
 
+  assert.equal(afterRetire.state, "queued", "the queue is no longer held behind the retired head");
+  assert.deepEqual(afterRetire.items?.map((row) => row.messageId), [tailMessageId]);
+
+  // Retiring a row is no proof that the previous process stopped.
+  const resumeParams = { conversationId: "parent", agentKind: "muse",
+    agentConfig: { modelId: settled.modelId, effortId: settled.effortId,
+      catalogRevision: settled.catalogRevision, runtimeRevision: settled.runtimeRevision },
+    targetMode: "isolated-worktree", projectRoot: fx.source, resumeChildId: childId, message: "" };
+  const direct = await host2.commitOwnerDirectSend(resumeParams);
+  assert.equal(direct.ok, true, direct.error);
+  const resumed = await host2.send({ ...resumeParams, ownerDirectToken: direct.json.ownerDirectToken });
+  assert.equal(resumed.ok, false, "an unproven process stop still refuses Resume");
+  assert.equal((await readRow(tailFilePath))?.state, "queued", "the refused Resume keeps the tail");
+  assert.deepEqual(restartPrompts, []);
+
   // A further restart does not resurrect the retired head as a held barrier.
-  const sendsBeforeSecondRestart = sendsAfterRestart;
   const host3 = await crashRestart();
   await host3.read({ conversationId: "parent", childId });
   await new Promise((resolve) => setTimeout(resolve, 400));
   const headAfterSecond = await readRow(heldFilePath);
   assert.ok(headAfterSecond === null || headAfterSecond.state === "failed", "the retired head stays retired across a restart");
-  assert.equal(sendsAfterRestart, sendsBeforeSecondRestart, "a second restart never replays the retired head");
+  assert.deepEqual(restartPrompts, [], "a second restart replays nothing");
   await host3.shutdown();
 });
 
@@ -1646,7 +1667,7 @@ test("delivery: restart seeds a held Codex head and queued owner tail; productio
 });
 
 // Shared provider-free fixture for restart -> production Resume custody tests.
-async function custodyWriterFixture(t) {
+async function custodyWriterFixture(t, { completedTurn = false } = {}) {
   const { createReuseFixture, fixtureWriterSession } = await import("./host-isolated-worktree-reuse.fixture.mjs");
   const { createProcReader } = await import("./host-writer-release-producer.mjs");
   const { assertReusedMountBeforeSpawn } = await import("../../scripts/acp/stdio-transport.mjs");
@@ -1655,11 +1676,15 @@ async function custodyWriterFixture(t) {
     async cgroupProcs() { return new Set(); }, async cgroup() { return null; } };
   const fx = await createReuseFixture(t, { writerReleaseProc: proc });
   fx.sessionHooks.museCreate = async req => fixtureWriterSession(req, bootId, "wg_custody");
-  fx.sessionHooks.museSend = async () => null;
+  // A null result fails the turn. A completed turn leaves an open idle session.
+  fx.sessionHooks.museSend = async () => completedTurn ? { turnComplete: true, sessionClosed: false,
+    cleanupComplete: true, nextJobId: "idle-job",
+    messages: [{ actor: "agent", messageId: "completed-reply", text: "done" }] } : null;
   const first = await fx.invokeNativeSend({ agentKind: "muse", modelId: fx.museSeat.model,
     writeScope: { prefixes: ["src"] }, message: "Complete the separated writer" });
   assert.equal(first.ok, true, first.body.error);
   const childId = first.body.childId;
+  if (completedTurn) await fx.recordFixtureRelease(childId);
   const settled = (await fx.host.read({ conversationId: "parent", childId, complete: true })).json.child;
   const releasedLock = await createChildTransferLedger({ rootDir: fx.rootDir }).readCheckoutOwnership({
     parentTaskId: "parent", creatorChildId: settled.worktree.creatorChildId ?? childId,
@@ -1687,8 +1712,17 @@ async function custodyWriterFixture(t) {
     writeFileSync(path.join(queueDir, `${body.messageId}.json`),
       JSON.stringify({ ...body, integrity: createHash("sha256").update(JSON.stringify(body)).digest("hex") }));
   };
-  const crashRestart = (sent, storeFor = (store) => store) => {
-    rmSync(path.join(fx.rootDir, "follow-up-queue-owner.json"), { force: true });
+  const crashRestart = (sent, storeFor = (store) => store,
+    { onReopen = () => {}, priorProcessStopped = null } = {}) => {
+    const ownerPath = path.join(fx.rootDir, "follow-up-queue-owner.json");
+    rmSync(ownerPath, { force: true });
+    if (priorProcessStopped !== null) {
+      // A crash leaves the marker of a process that no longer runs. This start
+      // time cannot match, so the recorded owner is provably gone.
+      const { dev, ino } = lstatSync(fx.rootDir);
+      writeFileSync(ownerPath, JSON.stringify({ schema: 1, pid: process.pid, bootId: "crashed-host-run",
+        rootIdentity: `${dev}:${ino}`, processStart: "1" }), { mode: 0o600 });
+    }
     const host = createAcpChildTaskHost({ rootDir: fx.rootDir,
       storeFactory: () => storeFor(createChildTaskStore({ rootDir: fx.rootDir })),
       writerReleaseProc: proc });
@@ -1706,13 +1740,15 @@ async function custodyWriterFixture(t) {
       createSession: async ({ childId: cid, target }) => {
         if (target) assertReusedMountBeforeSpawn({ command: "/usr/bin/bwrap", args: ["--bind", target, "/workspace", "--"] });
         return { sessionId: `s-${cid}`, connectionId: `c-${cid}`, jobId: `j-${cid}`, provider: "fixture", model: fx.museSeat.model }; },
-      resumeSession: async ({ childId: cid, sessionId, target }) => {
+      resumeSession: async ({ childId: cid, sessionId, target, onOutputChunk }) => {
+        onReopen({ onOutputChunk });
         if (target) assertReusedMountBeforeSpawn({ command: "/usr/bin/bwrap", args: ["--bind", target, "/workspace", "--"] });
         return { sessionId: sessionId ?? `s-${cid}`, connectionId: `c-${cid}`, jobId: `j-${cid}`, provider: "fixture", model: fx.museSeat.model }; },
       loadSession: async ({ childId: cid, sessionId }) => ({ sessionId: sessionId ?? `s-${cid}`,
         connectionId: `c-${cid}`, jobId: `j-${cid}`, provider: "fixture", model: fx.museSeat.model }),
       sendMessage: async (req) => { sent.push(req.text); return { turnComplete: true, sessionClosed: false,
         cleanupComplete: true, nextJobId: "idle", messages: [{ actor: "agent", messageId: "reply", text: "ok" }] }; },
+      ...(priorProcessStopped === null ? {} : { inspectConfinedRestartCleanup: async () => priorProcessStopped() }),
       cancel: async ({ jobId }) => ({ cancelled: true, reconciled: true, jobId, descendants: [] }),
       shutdown: async () => ({ confirmedEmpty: true }) });
     return host;
@@ -1867,7 +1903,7 @@ for (const knownOccupancy of [true, false]) {
   });
 }
 
-test("manual prompt-free Resume with unprovable live scope keeps held rows held and contacts no provider", async (t) => {
+test("manual prompt-free Resume with unprovable live scope reopens but keeps held rows held and contacts no provider", async (t) => {
   const fixture = await custodyWriterFixture(t);
   const { childId, custodyHold, writeRecord, crashRestart, resumeParams } = fixture;
   writeRecord({ messageId: "m_scopedheld", actor: "user", text: "scoped held owner row",
@@ -1875,21 +1911,183 @@ test("manual prompt-free Resume with unprovable live scope keeps held rows held 
     reason: "the checkout was released; Resume restores it", custodyHold });
   const sent = [];
   // Make the independently proven scope unavailable to Resume: the host can no
-  // longer read the durable scope proof head, so the manual no-prompt reopen
-  // must not fall back to the lock's own creation-time digest.
+  // longer read the durable scope proof head. The owner's no-prompt reopen may
+  // open the session as it is, but it must not release any queued write.
   const host = crashRestart(sent, store => ({ ...store,
     async readScopeProofHead() { return null; } }));
   await host.read({ conversationId: "parent", childId });
   await new Promise(resolve => setTimeout(resolve, 500));
   const direct = await host.commitOwnerDirectSend(resumeParams);
   assert.equal(direct.ok, true, direct.error);
-  const refused = await host.send({ ...resumeParams, ownerDirectToken: direct.json.ownerDirectToken });
-  assert.equal(refused.ok, false, "an unproven live scope must fail the scoped Resume closed");
-  assert.match(refused.error, /scope|ownership|checkout/iu);
-  assert.equal(sent.length, 0, "the refused Resume contacts no provider");
+  const reopened = await host.send({ ...resumeParams, ownerDirectToken: direct.json.ownerDirectToken });
+  assert.equal(reopened.ok, true, reopened.error);
+  assert.equal(reopened.json.promptFree, true);
+  const later = await host.sendGrantedFollowUp({ conversationId: "parent", childId,
+    message: "write behind the unproven scope", idempotencyKey: "behind-unproven-scope" });
+  assert.equal(later.ok, true, later.error);
+  assert.equal(later.json.queued, true, "a new write waits behind the held row");
+  host.resumeFollowUpQueues("parent");
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  assert.deepEqual(sent, [], "an unproven scope contacts no provider");
   const after = (await host.read({ conversationId: "parent", childId })).json.followUps;
   assert.equal(after.state, "held", "held rows stay held when live scope cannot be proven");
   assert.ok((after.items ?? []).some(row => row.messageId === "m_scopedheld" && row.state === "held"));
+});
+
+test("a same-host reconciliation fence refuses owner deletion and preserves the held row", async (t) => {
+  const { childId, custodyHold, writeRecord, crashRestart, resumeParams, queueDir } = await custodyWriterFixture(t);
+  const held = (messageId, ordinal) => writeRecord({ messageId, actor: "user", text: `held row ${ordinal}`,
+    state: "held", delivery: "not-dispatched", ordinal, originCallId: `fence-${ordinal}`,
+    reason: "the checkout was released; Resume restores it", custodyHold });
+  held("m_beforefence", 1);
+  held("m_behindfence", 2);
+  const sent = [];
+  let provider = null;
+  // Without a scope proof the reopened session is live and its rows stay held.
+  const host = crashRestart(sent, store => ({ ...store, async readScopeProofHead() { return null; } }),
+    { onReopen: (callbacks) => { provider = callbacks; } });
+  await host.read({ conversationId: "parent", childId });
+  const direct = await host.commitOwnerDirectSend(resumeParams);
+  assert.equal(direct.ok, true, direct.error);
+  const reopened = await host.send({ ...resumeParams, ownerDirectToken: direct.json.ownerDirectToken });
+  assert.equal(reopened.ok, true, reopened.error);
+  const remove = (messageId) => host.deleteQueuedFollowUp({ conversationId: "parent", childId, messageId });
+  const control = await remove("m_beforefence");
+  assert.equal(control.ok, true, control.error);
+
+  // Provider output outside any prompt makes this host fence its own session.
+  await assert.rejects(async () => provider.onOutputChunk("late provider output", "job-without-a-prompt"));
+  const rowPath = path.join(queueDir, "m_behindfence.json");
+  const before = readFileSync(rowPath, "utf8");
+  const refused = await remove("m_behindfence");
+  assert.equal(refused.ok, false, "a fenced session refuses the deletion");
+  assert.match(refused.error, /not open; the queued follow-up was not deleted/u);
+  assert.equal(refused.status, "reconciliation-required");
+  assert.equal(readFileSync(rowPath, "utf8"), before, "the durable row is unchanged");
+  const row = JSON.parse(before);
+  assert.deepEqual([row.state, row.delivery], ["held", "not-dispatched"]);
+  const view = (await host.read({ conversationId: "parent", childId })).json.followUps;
+  assert.deepEqual(view.items?.map(({ messageId, state }) => [messageId, state]), [["m_behindfence", "held"]]);
+  assert.deepEqual(sent, [], "no held row reaches the provider");
+});
+
+async function queuedCrashFixture(t) {
+  const fixture = await custodyWriterFixture(t, { completedTurn: true });
+  const { fx, childId, custodyHold, writeRecord, resumeParams } = fixture;
+  assert.equal(fixture.settled.status, "running", "the crash interrupts an open idle session");
+  writeRecord({ messageId: "m_crashhead", actor: "user", text: "crash held head", state: "held",
+    delivery: "not-dispatched", ordinal: 1, originCallId: "crash-1",
+    reason: "the checkout was released; Resume restores it", custodyHold });
+  for (const [messageId, ordinal, text] of [["m_crashtail1", 2, "crash tail one"], ["m_crashtail2", 3, "crash tail two"]])
+    writeRecord({ messageId, actor: "user", text, state: "queued", delivery: "queued", ordinal,
+      originCallId: `crash-${ordinal}` });
+  const resume = async (host) => {
+    const direct = await host.commitOwnerDirectSend(resumeParams);
+    return direct.ok !== true ? direct
+      : host.send({ ...resumeParams, ownerDirectToken: direct.json.ownerDirectToken });
+  };
+  const queue = async (host) => (await host.read({ conversationId: "parent", childId })).json.followUps;
+  const drained = async (host, sent, count) => {
+    const deadline = Date.now() + 10_000;
+    let view = await queue(host);
+    while (Date.now() < deadline && (sent.length < count ||
+        (view.recent ?? []).filter((row) => row.state === "delivered").length < count)) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      view = await queue(host);
+    }
+    // A duplicate would arrive after the last expected delivery.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return queue(host);
+  };
+  return { ...fixture, fx, resume, queue, drained };
+}
+
+test("crash Resume with a proven process stop delivers the held and queued rows once in order", async (t) => {
+  const { crashRestart, resume, queue, drained, queueDir } = await queuedCrashFixture(t);
+  const sent = [];
+  let stopped = false;
+  const host = crashRestart(sent, undefined, { priorProcessStopped: () => stopped });
+  const refused = await resume(host);
+  assert.equal(refused.ok, false, "an unproven process stop refuses Resume");
+  assert.deepEqual((await queue(host)).items?.map((row) => [row.messageId, row.state]),
+    [["m_crashhead", "held"], ["m_crashtail1", "queued"], ["m_crashtail2", "queued"]]);
+  assert.deepEqual(sent, []);
+
+  stopped = true;
+  const resumed = await resume(host);
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.equal(resumed.json.promptFree, true, "the completed turn is never replayed");
+  const view = await drained(host, sent, 3);
+  assert.deepEqual(sent, ["crash held head", "crash tail one", "crash tail two"]);
+  assert.equal(view.queueLength, 0);
+
+  // A second crash finds no unsent rows, so neither recovery nor another
+  // Resume attempt can send one again.
+  assert.deepEqual(readdirSync(queueDir), []);
+  const next = crashRestart(sent, undefined, { priorProcessStopped: () => true });
+  assert.equal((await queue(next))?.queueLength ?? 0, 0);
+  await resume(next);
+  next.resumeFollowUpQueues("parent");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(sent.length, 3, "delivered rows are never replayed");
+});
+
+for (const [name, arrange] of [
+  ["a queued row was already being dispatched", async ({ writeRecord }) => {
+    writeRecord({ messageId: "m_crashtail1", actor: "user", text: "crash tail one", state: "dispatching",
+      delivery: "uncertain", ordinal: 2, originCallId: "crash-2", startedAt: new Date().toISOString() });
+  }],
+  ["the journal shows contact for a queued row", async ({ store, childId }) => {
+    await store.appendMessage({ childId, messageId: "m_crashtail1", actor: "user", text: "crash tail one" });
+    await store.recordActivity({ childId, messageId: "m_crashtail1", stage: "adapter-invoked" });
+  }],
+  ["the last turn never completed", async ({ store, childId }) => {
+    await store.appendMessage({ childId, messageId: "m_openturn", actor: "user", text: "unfinished turn" });
+    await store.recordActivity({ childId, messageId: "m_openturn", stage: "adapter-invoked" });
+  }],
+]) {
+  test(`crash Resume stays refused when ${name}`, async (t) => {
+    const fixture = await queuedCrashFixture(t);
+    const { fx, childId, crashRestart, resume, queue, queueDir } = fixture;
+    await arrange({ ...fixture, store: createChildTaskStore({ rootDir: fx.rootDir }) });
+    const sent = [];
+    const host = crashRestart(sent, undefined, { priorProcessStopped: () => true });
+    await queue(host);
+    const refused = await resume(host);
+    assert.equal(refused.ok, false, "a stopped process does not settle an uncertain delivery");
+    assert.equal(refused.delivery, "not-dispatched");
+    host.resumeFollowUpQueues("parent");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(sent, [], "nothing is sent past the uncertainty");
+    const row = JSON.parse(readFileSync(path.join(queueDir, "m_crashtail2.json"), "utf8"));
+    assert.deepEqual([row.state, row.text], ["queued", "crash tail two"], "the unsent row is kept");
+  });
+}
+
+test("crash Resume never sends a queued row whose Codex turn authority ended", async (t) => {
+  const { writeRecord, crashRestart, resume, drained } = await queuedCrashFixture(t);
+  writeRecord({ messageId: "m_crashtail1", actor: "codex", text: "expired Codex row", state: "queued",
+    delivery: "queued", ordinal: 2, originCallId: "crash-2" });
+  const sent = [];
+  const host = crashRestart(sent, undefined, { priorProcessStopped: () => true });
+  const resumed = await resume(host);
+  assert.equal(resumed.ok, true, resumed.error);
+  await drained(host, sent, 2);
+  assert.deepEqual(sent, ["crash held head", "crash tail two"]);
+});
+
+test("crash Resume after the held head is deleted delivers only the queued rows", async (t) => {
+  const { childId, crashRestart, resume, drained, queue } = await queuedCrashFixture(t);
+  const sent = [];
+  const host = crashRestart(sent, undefined, { priorProcessStopped: () => true });
+  await queue(host);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const deleted = await host.deleteQueuedFollowUp({ conversationId: "parent", childId, messageId: "m_crashhead" });
+  assert.equal(deleted.ok, true, deleted.error);
+  const resumed = await resume(host);
+  assert.equal(resumed.ok, true, resumed.error);
+  await drained(host, sent, 2);
+  assert.deepEqual(sent, ["crash tail one", "crash tail two"], "the deleted head is never sent");
 });
 
 test("a settled historical custody cohort never authorizes a later crash row across restarts", async (t) => {

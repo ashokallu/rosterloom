@@ -122,6 +122,7 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
   const trustedHostCapable = typeof createTrustedHostTransport === 'function' &&
     typeof runtime?.verifyTrustedHostProfile === 'function' &&
     typeof runtime?.trustedHostIsolationProof === 'function';
+  const verifiesApproval = typeof runtime?.verifyApprovedTrustedHostLaunch === 'function';
   const hostTransports = new Set(), hostLaunches = new Set();
   // An empty owned process group does not prove detached descendants stopped.
   // Retain that obligation even after the transport itself has been reaped.
@@ -149,13 +150,23 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
   async function launchTrusted({ trustedHost, childId, projectRoot, worktree, targetMode, target, modelId, effortId,
     hostTarget, diagnostics, writerScopeAuthority }) {
     if (!trustedHostCapable) throw Error('Qwen trusted-host launch is unavailable');
-    const profile = await runtime.verifyTrustedHostProfile();
-    if (profile?.ok !== true) throw Error(`Qwen trusted-host profile is unavailable: ${profile?.reason ?? 'unverified'}`);
-    // The owner's credential must not be handed to a process that repository
-    // configuration could redirect. No recorded proof for this pinned runtime
-    // means no launch.
-    const isolation = await runtime.trustedHostIsolationProof();
-    if (isolation?.ok !== true) throw Error(`Qwen trusted-host credential isolation is unproven: ${isolation?.reason ?? 'unverified'}`);
+    if (verifiesApproval) {
+      // The approved launch is checked, with its own profile and isolation
+      // proof, not whatever the owner's present catalog would produce.
+      const approved = await runtime.verifyApprovedTrustedHostLaunch({
+        runtimeDigest: trustedHost.selection.snapshot().runtimeDigest, modelId });
+      if (approved?.state !== 'current')
+        throw Error(`Qwen trusted-host approval cannot be used: ${approved?.changedInput ?? approved?.reason ?? 'runtime-mismatch'}`);
+      trustedHost.selection.assertCurrent();
+    } else {
+      const profile = await runtime.verifyTrustedHostProfile();
+      if (profile?.ok !== true) throw Error(`Qwen trusted-host profile is unavailable: ${profile?.reason ?? 'unverified'}`);
+      // The owner's credential must not be handed to a process that repository
+      // configuration could redirect. No recorded proof for this pinned runtime
+      // means no launch.
+      const isolation = await runtime.trustedHostIsolationProof();
+      if (isolation?.ok !== true) throw Error(`Qwen trusted-host credential isolation is unproven: ${isolation?.reason ?? 'unverified'}`);
+    }
     // Synchronous on purpose: the shared launcher asks before the process starts
     // and before every outgoing work frame. It fails closed when the adapter is
     // closing or the granted directory is no longer the one that was proven.
@@ -686,6 +697,10 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('Qwen target mode is unsupported');
       return { target: '/workspace' };
     }, createSession, resumeSession, sendMessage, cancel, shutdown, liveUsage,
+    // The comparison a trusted launch repeats, offered before the host reserves
+    // an intent, a child or a session.
+    ...(trustedHostCapable && verifiesApproval ? { verifyTrustedHostBinding: ({ runtimeDigest, agentConfig } = {}) =>
+      runtime.verifyApprovedTrustedHostLaunch({ runtimeDigest, modelId: agentConfig?.modelId }) } : {}),
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);

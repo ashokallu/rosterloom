@@ -689,12 +689,13 @@ function packageUpdateCompatible(before, after) {
 
 // Only the native Claude installer changes a launch path on update. Accept
 // exactly its observed CLI, within the installer slot bound by both proofs.
-function sameRouteAfterUpdate(before, after) {
+function sameRouteAfterUpdate(before, after, modelId = null) {
   if (!before?.updateAnchor || !after?.updateAnchor) return false;
+  if (!modelSettingsUnchanged(before.updateIdentity, after.updateIdentity, modelId)) return false;
   if (before.agentKind !== after.agentKind) return false;
   const claude = before.agentKind === 'claude-code';
   if ((claude || before.agentKind === 'codex-acp') && !packageUpdateCompatible(before, after)) return false;
-  if (claude && !evaluateRuntimeUpdate(before.updateIdentity, after.updateIdentity).ok) return false;
+  if (claude && !evaluateRuntimeUpdate(before.updateIdentity, after.updateIdentity, modelId).ok) return false;
   const fixed = value => {
     const env = { ...value.env };
     if (claude) {
@@ -714,8 +715,40 @@ function sameRouteAfterUpdate(before, after) {
 // change. `fixed` digests every non-replaceable input of the runtime revision,
 // `account` the signed-in account or profile (null when the runtime cannot
 // observe it), and each component is one installed executable or package with
-// the install location and owner an update has to stay within.
+// the install location and owner an update has to stay within. An adapter whose
+// owner settings can change one model at a time reports them as
+// `modelSettings`, and a session names the `modelId` it was launched with.
 const COMPONENT_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+const modelText = value => typeof value === 'string' && value.length > 0 && value.length <= 256;
+function normalizeModelSettings(value) {
+  const { availableModels, behavesAs, customModel } = value ?? {};
+  if (!(availableModels === null || Array.isArray(availableModels) && availableModels.length <= 256 &&
+        availableModels.every(modelText)) ||
+      !Array.isArray(behavesAs) || behavesAs.length > 256 ||
+      !behavesAs.every(row => Array.isArray(row) && row.length === 2 && row.every(modelText)) ||
+      !(customModel === null || modelText(customModel))) return null;
+  return Object.freeze({
+    availableModels: availableModels === null ? null : Object.freeze([...availableModels].sort()),
+    behavesAs: Object.freeze(behavesAs.map(row => Object.freeze([...row])).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)),
+    customModel });
+}
+
+// Whether the owner's model settings still mean the same for one model. Without
+// a model, or when a setting may reach it indirectly, everything has to match.
+function modelSettingsUnchanged(before, after, modelId = null) {
+  const from = before?.modelSettings, to = after?.modelSettings;
+  if (from === undefined && to === undefined) return true;
+  if (from === undefined || to === undefined) return false;
+  if (JSON.stringify(from) === JSON.stringify(to)) return true;
+  if (!modelText(modelId)) return false;
+  const base = id => id.replace(/\[1m\]$/iu, '').toLowerCase();
+  const effective = settings => JSON.stringify([
+    settings.availableModels === null || settings.availableModels.includes(modelId) ? 'allowed' : settings.availableModels,
+    settings.behavesAs.filter(([model]) => base(model) === base(modelId)),
+    settings.customModel === modelId]);
+  return effective(from) === effective(to);
+}
+
 export function normalizeRuntimeUpdateIdentity(value) {
   if (value === null || typeof value !== 'object' || !HASH.test(value.fixed ?? '') ||
       !(value.account === null || HASH.test(value.account ?? '')) ||
@@ -731,13 +764,17 @@ export function normalizeRuntimeUpdateIdentity(value) {
       owner: entry.owner, sha256: entry.sha256 }));
   }
   components.sort((left, right) => left.name < right.name ? -1 : 1);
-  return Object.freeze({ fixed: value.fixed, account: value.account, components: Object.freeze(components) });
+  const modelSettings = value.modelSettings === undefined ? undefined : normalizeModelSettings(value.modelSettings);
+  if (modelSettings === null || value.modelId !== undefined && !modelText(value.modelId)) return null;
+  return Object.freeze({ fixed: value.fixed, account: value.account, components: Object.freeze(components),
+    ...(modelSettings === undefined ? {} : { modelSettings }),
+    ...(value.modelId === undefined ? {} : { modelId: value.modelId }) });
 }
 
 // The one policy for continuing a retained session across a runtime update,
 // for every adapter and for both sandboxed and host-access sessions. Missing
 // evidence is a refusal, never a provider exemption.
-export function evaluateRuntimeUpdate(before, after) {
+export function evaluateRuntimeUpdate(before, after, modelId = before?.modelId ?? null) {
   const refuse = reason => ({ ok: false, reason });
   const [from, to] = [before, after].map(value => normalizeRuntimeUpdateIdentity(value ?? null));
   if (from === null || to === null) return refuse('update-identity-unavailable');
@@ -746,13 +783,14 @@ export function evaluateRuntimeUpdate(before, after) {
   if (from.fixed !== to.fixed) return refuse('fixed-inputs-changed');
   const places = identity => JSON.stringify(identity.components.map(({ name, slot, owner }) => [name, slot, owner]));
   if (places(from) !== places(to)) return refuse('component-location-changed');
+  if (!modelSettingsUnchanged(from, to, modelId)) return refuse('model-settings-changed');
   return { ok: true, reason: null };
 }
 
 // A host route also binds its launch fields. A component's own path and digest
 // may move with it wherever the launch names them; nothing else may.
-function sameLaunchAfterUpdate(before, after) {
-  if (!evaluateRuntimeUpdate(before?.updateIdentity, after?.updateIdentity).ok) return false;
+function sameLaunchAfterUpdate(before, after, modelId) {
+  if (!evaluateRuntimeUpdate(before?.updateIdentity, after?.updateIdentity, modelId).ok) return false;
   if (before.agentKind === 'claude-code' && !packageUpdateCompatible(before, after)) return false;
   const shape = ({ updateIdentity: { components }, ...launch }) => {
     const moved = new Map(components.flatMap(entry =>
@@ -785,7 +823,7 @@ export function selectedRuntimeIsCurrent(routes, held, revision, freshlyVerified
 }
 
 export function isTrustedHostRuntimeUpdate({ routes, routeId, fromDigest, fromRevision,
-  live = false, fromIdentity = null, toDigest = null, toRevision } = {}) {
+  live = false, fromIdentity = null, toDigest = null, toRevision, modelId: selectedModel = null } = {}) {
   const current = routes?.get?.(routeId) ?? null;
   const from = routes?.get?.(routeId, fromDigest) ?? null;
   const to = toDigest === null ? current : routes?.get?.(routeId, toDigest) ?? null;
@@ -795,10 +833,11 @@ export function isTrustedHostRuntimeUpdate({ routes, routeId, fromDigest, fromRe
   const after = routes.runtime(routeId, to.runtimeDigest);
   // The same launch digest can be registered again under another account, so
   // the evidence the session itself was launched with has to agree.
-  if (fromIdentity !== null && JSON.stringify(fromIdentity) !== JSON.stringify(before?.updateIdentity)) return false;
+  const { modelId = selectedModel, ...launchedIdentity } = fromIdentity ?? {};
+  if (fromIdentity !== null && JSON.stringify(launchedIdentity) !== JSON.stringify(before?.updateIdentity)) return false;
   // updateAnchor only lets a new launch follow the update. It says nothing
   // about the account, so it never continues a live session.
-  return (live ? sameLaunchAfterUpdate(before, after) : sameRouteAfterUpdate(before, after)) &&
+  return (live ? sameLaunchAfterUpdate(before, after, modelId) : sameRouteAfterUpdate(before, after, modelId)) &&
     before.runtimeRevision !== undefined && before.runtimeRevision === fromRevision &&
     after.runtimeRevision !== undefined && after.runtimeRevision === toRevision;
 }
@@ -819,7 +858,7 @@ export function succeedTrustedHostSelection({ selection, routes, fromRevision, t
   const before = routes.runtime(held.routeId, held.runtimeDigest);
   const after = routes.runtime(held.routeId, route.runtimeDigest);
   if (!before?.updateAnchor || !after?.updateAnchor) return refuse('update-identity-unavailable');
-  if (!sameRouteAfterUpdate(before, after)) return refuse('runtime-changed-beyond-executable');
+  if (!sameRouteAfterUpdate(before, after, held.modelId)) return refuse('runtime-changed-beyond-executable');
   if (before.runtimeRevision === undefined || before.runtimeRevision !== fromRevision ||
       after.runtimeRevision === undefined || after.runtimeRevision !== toRevision)
     return refuse('runtime-revision-mismatch');
@@ -1235,13 +1274,14 @@ export function createTrustedHostSession({ selection, session, now = () => Date.
 
 // Shared adapter side of the policy. An adapter records what each process was
 // launched from, reports it through these hooks, and asks before every prompt.
-export function launchedRuntime(proof, trustedHost = null) {
+export function launchedRuntime(proof, trustedHost = null, modelId = undefined) {
   const held = trustedHost === null ? null : trustedHost.selection?.snapshot?.() ?? null;
   // A host session without a readable selection keeps hostAccess, so it can
   // never be continued under the sandboxed rule.
   return Object.freeze({ runtimeRevision: proof.runtimeRevision, hostAccess: trustedHost !== null,
     routeId: held?.routeId ?? null, runtimeDigest: held?.runtimeDigest ?? null,
-    updateIdentity: normalizeRuntimeUpdateIdentity(proof.updateIdentity ?? null) });
+    updateIdentity: normalizeRuntimeUpdateIdentity(proof.updateIdentity == null || modelId === undefined
+      ? proof.updateIdentity ?? null : { ...proof.updateIdentity, modelId }) });
 }
 
 // `observe` returns the verified installed runtime proof, or null. Observing

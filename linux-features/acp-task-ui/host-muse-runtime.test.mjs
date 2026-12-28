@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { execFileSync } from "node:child_process";
 import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
@@ -59,6 +59,32 @@ const sdkTest = (name, options, run) => {
   if (typeof options === 'function') { run = options; options = {}; }
   return test(name, { ...options, ...(sdkDir === null ? { skip: 'Muse SDK not installed; runtime not exercised' } : {}) }, run);
 };
+
+test('the Muse source inventory holds every module the runtime, adapter and ACP core import', async () => {
+  // The core and its helpers load through dynamic imports, so each listed one is a start.
+  const inventoried = new Set(sourceFiles), seen = new Set(), missing = new Set();
+  const pending = ['host-muse-runtime.mjs', 'host-muse-adapter.mjs', ...sourceFiles.filter(name => name.startsWith('acp/'))];
+  while (pending.length) {
+    const name = pending.pop();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    if (!inventoried.has(name)) missing.add(name);
+    if (!name.endsWith('.mjs')) continue;
+    const text = await readFile(name.startsWith('acp/') ? path.join(repositoryRoot, 'scripts', name) : path.join(featureRoot, name), 'utf8');
+    for (const [, target] of text.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s*["'](\.[^"']+)["']/gmu)) {
+      pending.push(path.normalize(path.join(path.dirname(name), target)).replace(/^(?:\.\.\/)+scripts\/acp\//u, 'acp/'));
+    }
+  }
+  assert.deepEqual([...missing], []);
+});
+
+test('a Muse fixture that cannot be staged leaves nothing behind', async () => {
+  const before = new Set(fixtureRoots);
+  await assert.rejects(stage([sourceFiles[0], 'no-such-module.mjs']), { code: 'ENOENT' });
+  const made = [...fixtureRoots].filter(root => !before.has(root));
+  assert.equal(made.length, 1);
+  await assert.rejects(stat(made[0]), { code: 'ENOENT' });
+});
 
 test('the Muse model catalog joins a context limit to the model that names it', async t => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'muse-catalog-limits-'));
@@ -215,6 +241,7 @@ test('active-shell marker rejects a FIFO without waiting for a writer and refuse
 sdkTest("all current Muse pins write and read back in a real isolated clone while Git, outside paths and symlinks stay protected", { timeout: 120_000 }, async () => {
   await mkdir(path.join(repositoryRoot, "tmp/worktrees"), { recursive: true });
   const work = await mkdtemp(path.join(repositoryRoot, "tmp/worktrees/muse-write-fixture-"));
+  fixtureRoots.add(work);
   const sourceCheckout = path.join(work, "source"); await mkdir(sourceCheckout);
   const git = (...args) => execFileSync('/usr/bin/git', ['-C', sourceCheckout, '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' }).trim();
   await writeFile(path.join(sourceCheckout, '.gitignore'), 'tmp/\n');
@@ -325,9 +352,22 @@ sdkTest("all current Muse pins write and read back in a real isolated clone whil
   }
 });
 
-async function stage() {
+// Every directory a fixture makes, removed at the end even when its test fails
+// before reaching its own cleanup.
+const fixtureRoots = new Set();
+after(async () => {
+  for (const root of fixtureRoots) await rm(root, { recursive: true, force: true });
+});
+
+async function stage(files = sourceFiles) {
   const root = await mkdtemp(path.join(os.tmpdir(), "muse-runtime-test-"));
-  for (const relative of sourceFiles) {
+  fixtureRoots.add(root);
+  try { return await stageInto(root, files); }
+  catch (error) { await rm(root, { recursive: true, force: true }); throw error; }
+}
+
+async function stageInto(root, files) {
+  for (const relative of files) {
     const origin = relative.startsWith("acp/") ? path.join(repositoryRoot, "scripts", relative) : path.join(featureRoot, relative);
     const destination = path.join(root, relative);
     await mkdir(path.dirname(destination), { recursive: true });

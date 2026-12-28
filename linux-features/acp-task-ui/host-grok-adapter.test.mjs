@@ -1026,3 +1026,71 @@ test('Grok can resume a prior sessionId without a new session/new', async () => 
       targetMode: 'read-only', target: '/workspace', selection }), /prior sessionId/);
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
+
+test('a trusted Grok launch accepts changes to other models and refuses a change to the selected one', async () => {
+  const revision = 'a'.repeat(64), cliVersion = '1.0.99', cliSha256 = 'b'.repeat(64);
+  const model = (modelId, { name = modelId, tokens = 500000, efforts = ['high', 'xhigh'] } = {}) => ({ modelId, name,
+    _meta: { supportsReasoningEffort: true, totalContextTokens: tokens, contextWindows: [tokens],
+      reasoningEffort: efforts.at(-1), reasoningEfforts: efforts.map(id => ({ id, label: id })) } });
+  const offered = [model('grok-4.7'), model('grok-other')];
+  let live = offered, opened = 0, reaped = 0;
+  const launch = (host) => {
+    const pair = createInMemoryTransportPair();
+    pair.client.ready = async () => {}; pair.client.onLocalWrite = () => {};
+    pair.client.reap = async () => { if (host) reaped += 1; return host
+      ? { status: 'CONFIRMED_EMPTY', remainingMembers: 0, trustedHost: { confirmed: true, wireProcessGroupEmpty: true } }
+      : { status: 'CONFIRMED_EMPTY', remainingMembers: 0, escalated: false, runRootRemoved: true, credentialRemoved: true,
+        cleanupObligationRemoved: true, providerEgress: { closed: true, socketRemoved: true, remainingPeers: 0 } }; };
+    new ScriptedAgent(pair.agent, { handlers: {
+      initialize(frame, scripted) { scripted.sendResult(frame.id, { protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { close: {} } }, agentInfo: { name: 'Grok Build', version: cliVersion },
+        _meta: { agentVersion: cliVersion, modelState: { currentModelId: (host ? live : offered)[0].modelId,
+          availableModels: host ? live : offered } } }); },
+      'session/new'(frame, scripted) { opened += 1; scripted.sendResult(frame.id, { sessionId: `grok-drift-${opened}`,
+        configOptions: [['model', 'grok-4.7'], ['reasoning_effort', 'xhigh']].map(([id, value]) => ({ id, name: id,
+          type: 'select', currentValue: value, options: [{ value, name: value }] })) }); },
+    } });
+    return pair.client;
+  };
+  const proof = { eligible: true, runtimeIdentityVerified: true, confinementVerified: true, egressVerified: true,
+    cliVersion, cliSha256, runtimeRevision: revision };
+  const adapter = await createGrokReadOnlyAdapter({ featureDir, coreDir,
+    admission: { roleId: 'grok-readonly-contributor', modelId: 'grok-4.7', effortId: 'xhigh' },
+    verifyRuntime: async () => proof, verifyTrustedHostRuntime: async () => proof,
+    resolveReadOnlyTarget: async () => '/workspace', drainRetainedStarts: async () => ({ confirmedEmpty: true }),
+    createConfinedTransport: async () => ({ transport: launch(false), confined: true, networkAvailable: true,
+      runtimeIdentity: { cliVersion, cliSha256, runtimeRevision: revision } }),
+    createTrustedHostTransport: async ({ modelId, effortId }) => ({ ok: true, transport: launch(true),
+      hostAccess: { readHost: true, writeHost: true, runHostCommands: true }, runtimeDigest: 'c'.repeat(64),
+      plan: { agentKind: 'grok-build', accessMode: 'trusted-full-host', modelId, effortId,
+        runtimeDigest: 'c'.repeat(64) } }) });
+  try {
+    assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+    const ready = await adapter.readinessCheck();
+    const selection = { modelId: 'grok-4.7', effortId: 'xhigh', catalogRevision: ready.catalogRevision,
+      runtimeRevision: ready.runtimeRevision };
+    let children = 0;
+    const open = (extra = {}) => adapter.createSession({ childId: `drift-${++children}`, parentTaskId: 'parent',
+      projectRoot: featureDir, targetMode: 'read-only', target: '/workspace', selection: { ...selection, ...extra },
+      trustedHost: { selection: {} } });
+    live = [model('grok-added', { tokens: 256000 }), model('grok-4.7')];
+    assert.equal((await open()).observedModelId, 'grok-4.7');
+    assert.equal(opened, 1);
+    for (const [change, rows] of [
+      ['the selected effort is gone', [model('grok-4.7', { efforts: ['high'] }), model('grok-other')]],
+      ['the selected model has another context limit', [model('grok-4.7', { tokens: 256000 }), model('grok-other')]],
+      ['the selected model is gone', [model('grok-other')]],
+      ['the selected name is ambiguous', [model('grok-4.7'), model('grok-4.7')]],
+    ]) {
+      live = rows;
+      const before = reaped;
+      await assert.rejects(open(), Error, change);
+      assert.equal(opened, 1, `${change}: no session is opened`);
+      assert.equal(reaped > before, true, `${change}: the process is reaped`);
+    }
+    live = offered;
+    await assert.rejects(open({ catalogRevision: 'd'.repeat(64) }), /changed before session creation/);
+    await assert.rejects(open({ runtimeRevision: 'e'.repeat(64) }), /route changed before session creation/);
+    assert.equal(opened, 1);
+  } finally { await adapter.shutdown(); }
+});

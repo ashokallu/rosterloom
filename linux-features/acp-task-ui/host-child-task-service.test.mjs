@@ -7030,6 +7030,9 @@ for (const followUp of [false, true]) {
         return { cancelled: current, reconciled: current, jobId, descendants: [] };
       } },
     });
+    // This test reads through its own store. A store's first use deletes unfinished
+    // record writes, so open it before the host starts writing.
+    await assert.rejects(f.store.read({ childId: `ct_${"0".repeat(32)}` }), { code: "NOT_FOUND" });
     if (followUp) assert.equal((await sendInitial(f)).ok, true);
     const pending = followUp
       ? f.store.read({ childId: f.creates[0] }).then(({ child }) => f.attemptResume({

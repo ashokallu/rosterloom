@@ -719,6 +719,20 @@ export async function verifyConfinedClaudeLogin(files, { execute = execFileAsync
 // the runtime revision. Null when a version is unknown, so an unidentified
 // build is never offered as an update.
 const CLAUDE_VERSION = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
+// Picker labels, descriptions, order and plain rows only change what the picker
+// shows. The settings that change what a model may do or resolve to are kept
+// per model, so an edit for one model does not end an approval for another.
+// Settings not understood here stay fixed.
+function claudeModelSettings({ modelSelectionSettings, customModelOption, ...config } = {}) {
+  const { availableModels, modelPicker, ...unknown } = modelSelectionSettings ?? {};
+  return {
+    fixed: { ...config, modelSelectionSettings: Object.keys(unknown).length > 0 ? unknown : null },
+    modelSettings: { availableModels: availableModels ?? null, customModel: customModelOption?.id ?? null,
+      behavesAs: (modelPicker?.options ?? []).filter(row => row.behavesAs !== undefined)
+        .map(row => [row.model, row.behavesAs]) },
+  };
+}
+
 export async function claudeUpdateIdentity(system, { home, config, account }) {
   if (!CLAUDE_VERSION.test(system.cliVersion) || !CLAUDE_VERSION.test(system.adapterVersion)) return null;
   const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -727,8 +741,10 @@ export async function claudeUpdateIdentity(system, { home, config, account }) {
   // The native installer names each executable after its version, so an update
   // moves the path inside this one directory.
   const versions = path.join(home, ".local/share/claude/versions");
+  const { fixed, modelSettings } = claudeModelSettings(config);
   return Object.freeze({
-    fixed: hash({ config, root: system.root, node: system.node, nodeSha256: system.nodeSha256,
+    modelSettings,
+    fixed: hash({ config: fixed, root: system.root, node: system.node, nodeSha256: system.nodeSha256,
       bwrap: system.bwrap, bwrapSha256: system.bwrapSha256, socat: system.socat, socatSha256: system.socatSha256 }),
     account: account == null ? null : hash(account),
     components: [
@@ -1273,7 +1289,9 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
       executableSha256: system.nodeSha256, runtimeRevision: proof.runtimeRevision,
       updateIdentity: proof.updateIdentity, updateAnchor, updateSystem: system,
       dependencyClosureDigest: createHash('sha256').update(JSON.stringify({ sourceDigest, updateAnchor,
-        systemIdentityDigest: proof.systemIdentityDigest, adapterTreeDigest })).digest('hex') });
+        // One route digest per observed revision. Settings outside the anchor
+        // still move the revision, and a retained launch keeps its own evidence.
+        runtimeRevision: proof.runtimeRevision, systemIdentityDigest: proof.systemIdentityDigest, adapterTreeDigest })).digest('hex') });
   }
   return Object.freeze({ verifyRuntime, createConfinedTransport,
     nativeRuntimeIdentity, trustedHostRuntimeDescriptor, trustedHostVerificationStage: () => verificationStage,

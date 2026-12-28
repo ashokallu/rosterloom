@@ -84,6 +84,63 @@ test('reuse fixture removes its root after a late shutdown write', async (t) => 
   await assert.rejects(stat(root), { code: 'ENOENT' });
 });
 
+test('reuse fixture keeps its root until later hooks finish', async (t) => {
+  let root;
+  let presentForLaterHook = false;
+  await t.test('a hook registered after the fixture still uses its state', async (t) => {
+    const fixture = await createReuseFixture(t);
+    root = fixture.root;
+    // A second host on the same state shuts down here in the restart tests.
+    t.after(async () => {
+      presentForLaterHook = (await stat(root).catch(() => null))?.isDirectory() === true;
+      await mkdir(path.join(fixture.rootDir, 'late-shutdown'), { recursive: true });
+    });
+  });
+  assert.equal(presentForLaterHook, true);
+  await assert.rejects(stat(root), { code: 'ENOENT' });
+});
+
+test('reuse fixture leaves no root behind when hooks cannot remove it', async (t) => {
+  const allowedRoot = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'), 'tmp/worktrees');
+  await mkdir(allowedRoot, { recursive: true });
+  const scratch = await mkdtemp(path.join(allowedRoot, 'reuse-fixture-exit-'));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const fixtureUrl = new URL('./host-isolated-worktree-reuse.fixture.mjs', import.meta.url).href;
+  const cases = {
+    // The failure skips every later hook, including the fixture's own.
+    'an earlier hook fails': { code: 1, body: `
+      t.after(() => { throw new Error('injected hook failure'); });
+      await createReuseFixture(t);` },
+    'a write lands after removal': { code: 0, body: `
+      const fixture = await createReuseFixture(t);
+      process.once('beforeExit', () => mkdirSync(fixture.rootDir, { recursive: true }));` },
+    'the run is terminated': { signal: 'SIGTERM', body: `
+      await createReuseFixture(t);
+      process.kill(process.pid, 'SIGTERM');
+      await new Promise((resolve) => setTimeout(resolve, 30_000));` },
+  };
+  // Assert only after every child exits, so none can write to removed scratch.
+  const results = await Promise.allSettled(Object.entries(cases).map(async ([name, { code = null, signal = null, body }], index) => {
+    const fixtureRoot = path.join(scratch, String(index));
+    const env = { ...process.env, ACP_REUSE_TEST_ROOT: fixtureRoot };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import test from 'node:test';
+      import { mkdirSync } from 'node:fs';
+      const { createReuseFixture } = await import(${JSON.stringify(fixtureUrl)});
+      test('leak case', async (t) => {${body}
+      });`], { env, stdio: 'ignore' });
+    const outcome = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal }));
+    });
+    assert.deepEqual(outcome, { code, signal }, name);
+    // The directory itself proves that setup ran; it must hold no fixture root.
+    assert.equal((await readdir(fixtureRoot)).length, 0, name);
+  }));
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
+});
+
 test('a released isolated writer cannot receive a follow-up prompt', async (t) => {
   const fx = await createReuseFixture(t);
   fx.sessionHooks.museSend = async () => ({ turnComplete: true, sessionClosed: false,

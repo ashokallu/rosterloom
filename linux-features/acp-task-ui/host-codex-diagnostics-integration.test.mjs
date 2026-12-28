@@ -43,9 +43,17 @@ function ownerPanelFixture({ hostBridge, workspace, catalogRevision }) {
     set textContent(value) { this._text = String(value); this.children = []; }
     get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
     setAttribute(name, value) { this.attributes[name] = value; }
+    removeAttribute(name) { delete this.attributes[name]; }
     getAttribute(name) { return this.attributes[name] ?? null; }
     addEventListener(name, callback) { this.listeners[name] = callback; }
     appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+    insertBefore(child, reference) {
+      if (!reference) return this.appendChild(child);
+      child.remove();
+      const index = this.children.indexOf(reference);
+      if (index < 0) throw Error('insertBefore reference is not a child');
+      child.parentNode = this; this.children.splice(index, 0, child); return child;
+    }
     append(...children) { children.forEach(child => this.appendChild(child)); }
     replaceChildren(...children) { this._text = ''; this.children = []; this.append(...children); }
     remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
@@ -55,13 +63,14 @@ function ownerPanelFixture({ hostBridge, workspace, catalogRevision }) {
     }
     querySelectorAll(selector) {
       if (!['[data-acp-focus]', '[data-acp-role-controls] input, [data-acp-role-controls] select',
-        '[data-acp-role-write-state]'].includes(selector)) throw Error('unsupported fixture selector');
+        '[data-acp-role-write-state]', '[data-acp-view-choice]'].includes(selector)) throw Error('unsupported fixture selector');
       const found = [];
       function visit(root, inRoles = false) {
         for (const child of root.children || []) {
           const inControls = inRoles || child.attributes?.['data-acp-role-controls'] !== undefined;
           if (selector === '[data-acp-focus]' && child.attributes?.['data-acp-focus'] ||
               selector === '[data-acp-role-write-state]' && child.attributes?.['data-acp-role-write-state'] !== undefined ||
+              selector === '[data-acp-view-choice]' && child.attributes?.['data-acp-view-choice'] !== undefined ||
               selector === '[data-acp-role-controls] input, [data-acp-role-controls] select' &&
                 inControls && ['input', 'select'].includes(child.tagName)) found.push(child);
           visit(child, inControls);
@@ -273,6 +282,12 @@ test('default host diagnostics reach the Codex managed transport', { timeout: 30
   model.value = 'fixture-model'; model.fire('change');
   const effort = panel.findNode(panel.mount, node => node.attributes?.['aria-label'] === 'Codex reasoning effort');
   effort.value = 'low'; effort.fire('change');
+  const sandboxed = panel.findNode(panel.mount, node => node.attributes?.['data-acp-trusted-host-choice'] === 'read-only');
+  assert.ok(sandboxed, 'the owner must choose the process access');
+  sandboxed.checked = true; sandboxed.fire('change');
+  const readOnly = panel.findNode(panel.mount, node => node.attributes?.['data-acp-workspace-access'] === 'read-only');
+  assert.ok(readOnly, 'the owner must choose the workspace');
+  readOnly.checked = true; readOnly.fire('change');
   assert.equal(panel.findNode(panel.mount, node => node.attributes?.['data-acp-host-diagnostics'] !== undefined), null);
   await panel.picker.wrap(async () => ({ threadId: origin.conversationId, turnId: origin.sourceTurnId }),
     origin.conversationId)();

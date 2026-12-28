@@ -264,6 +264,58 @@ test('Autopilot supplies the existing trusted-host transport selection after ord
   assert.equal(providerSends(), 2, 'the existing trusted-host transport accepted the follow-up');
 });
 
+test('a one-prompt trusted session continues until a newer grant drops its host access', async t => {
+  const projectRoot = await mkdtemp(path.join(os.tmpdir(), 'trusted-host-prompt-'));
+  let service = null;
+  // Shutdown writes state, so remove the root only after it.
+  t.after(async () => {
+    try { await service?.shutdown(); } finally { await rm(projectRoot, { recursive: true, force: true }); }
+  });
+  execFileSync('git', ['init', '-q', projectRoot]);
+  const f = fixture(routeRegistry({ ready: true }), path.join(projectRoot, 'state'), { checkTransportAuthority: true });
+  service = f.service;
+  const grant = async (turnId, choice) => {
+    const selection = { conversationId: 'trusted-task', projectRoot, agentKinds: ['test-agent'],
+      agentConfigs: [CONFIG], diagnostics: [], ...choice };
+    const prepared = await service.prepareGrant(selection);
+    assert.equal(prepared.ok, true, prepared.error);
+    const committed = await service.grantCommit({ ...selection, threadId: 'trusted-task', turnId,
+      intentId: prepared.json.intentId });
+    assert.equal(committed.ok, true, committed.error);
+  };
+  const send = (turnId, params) => {
+    const callId = `${turnId}-send`;
+    return service.nativeSend({ conversationId: 'trusted-task', sourceThreadId: 'trusted-task', sourceTurnId: turnId,
+      sourceHostId: 'local', sourceCallId: callId, agentKind: 'test-agent', targetMode: 'read-only',
+      modelId: CONFIG.modelId, effortId: CONFIG.effortId, ...params },
+    { tool: 'acp_send_child_task', hostId: 'local', threadId: 'trusted-task', turnId, callId,
+      assertCurrent() {}, assertSource: async () => {} });
+  };
+
+  await grant('prompt-turn', { councilSelectionScope: 'prompt',
+    trustedHost: { accessMode: 'trusted-full-host', routeId: 'test-agent-trusted-host' } });
+  const started = await send('prompt-turn', { message: 'work' });
+  assert.equal(started.ok, true, started.error);
+  const childId = started.json.childId;
+
+  // The next turn selects no agent, so only the retained session's own access applies.
+  await grant('empty-turn', { agentKinds: [], agentConfigs: [] });
+  const followed = await send('empty-turn', { childId, message: 'continue' });
+  assert.equal(followed.ok, true, followed.error);
+  assert.equal(followed.json.childId, childId);
+  assert.equal(f.providerStarts(), 1, 'the existing session is reused');
+  assert.equal(f.providerSends(), 2, 'the trusted transport accepted the follow-up');
+
+  // A newer grant for the same model without host access governs instead.
+  await grant('sandboxed-turn', {});
+  const refused = await send('sandboxed-turn', { childId, message: 'do not deliver' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, 'process_access_mismatch');
+  assert.equal(refused.delivery, 'not-dispatched');
+  assert.equal(f.providerStarts(), 1);
+  assert.equal(f.providerSends(), 2, 'nothing reached the provider');
+});
+
 test('shutdown drains stopped owned groups and persists the host hold across restart', async t => {
   const projectRoot = await mkdtemp(path.join(os.tmpdir(), 'trusted-host-drain-'));
   t.after(() => rm(projectRoot, { recursive: true, force: true }));

@@ -251,6 +251,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
   const pendingInstances = new Set();
   const pendingHostStarts = new Set();
   let cached = null, closing = false;
+  let discoveriesStarted = 0, settledDiscovery = 0;
   const cleanupComplete = (instance, cleanup) => cleanup?.status === 'CONFIRMED_EMPTY' &&
     (instance.trustedHost === true ? cleanup.trustedHost?.confirmed === true :
       cleanup.runRootRemoved === true && cleanup.credentialRemoved === true &&
@@ -286,8 +287,11 @@ export async function createMuseReadOnlyAdapter(options = {}) {
     return { ...proof, modelOptions: [], modelDiscovery: null, catalogRevision: null };
   }
 
+  // The verified catalog stays in use while a refresh runs, and when one could
+  // not observe anything. A refresh that contradicts it withdraws it, unless one
+  // that started later has already settled.
   async function discoverModelOptions() {
-    cached = null;
+    const discovery = ++discoveriesStarted;
     const proof = await options.verifyRuntime({ fresh: true });
     if (!exactProof(proof)) return { refreshed: false, reason: proof?.reason ?? "Muse runtime is not ready" };
     const observed = await options.probeModelOptions();
@@ -297,8 +301,12 @@ export async function createMuseReadOnlyAdapter(options = {}) {
         !Array.isArray(observed.providerEgress.evidence) || observed.providerEgress.evidence.some(entry => entry.method !== 'GET' || entry.path !== '/v1/muse-code/models') || observed.providerEgress.closed !== true ||
         observed.providerEgress.socketRemoved !== true || observed?.modelDiscovery?.source !== "acp-session-config" ||
         !freshObservedAt(observed.modelDiscovery.observedAt) || observed.runtimeRevision !== proof.runtimeRevision) {
+      if (discovery > settledDiscovery) { settledDiscovery = discovery; cached = null; }
       return { refreshed: false, reason: "Muse ACP model discovery did not match its runtime" };
     }
+    if (discovery < settledDiscovery) return cached ? { refreshed: true } :
+      { refreshed: false, reason: "A newer Muse model refresh did not match its runtime" };
+    settledDiscovery = discovery;
     cached = { modelOptions: advertised, modelDiscovery: observed.modelDiscovery, runtimeRevision: proof.runtimeRevision,
       catalogRevision: catalogRevisionFor(advertised) };
     return { refreshed: true };
@@ -569,6 +577,11 @@ export async function createMuseReadOnlyAdapter(options = {}) {
       job = await core.setConfigOption(job.jobId, effort.id, selection.effortId);
       if (!echoed(job, model.id, selection.modelId) || !echoed(job, effort.id, selection.effortId))
         throw new Error("Muse ACP did not echo the owner's model and effort");
+      // A refresh may have finished while this session was starting. Other
+      // models may change; this one and its runtime may not.
+      if (cached?.runtimeRevision !== selection.runtimeRevision || !cached.modelOptions.some(entry =>
+        entry.id === selection.modelId && entry.effortOptions.some(option => option.id === selection.effortId)))
+        throw new Error("Muse runtime, owner selection, or catalog changed");
       session = { childId, core, instance, jobId: job.jobId, sessionId: job.sessionId, updates, failureCalls,
         assignment: sessionAssignment, assignmentHolder,
         museRequests: [], museCountedRows: new WeakSet(), museReasoningTokens: 0, museReasoningComplete: true, museCacheComplete: true,

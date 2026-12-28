@@ -294,17 +294,25 @@ test('the trusted route has no catalog of its own: no trusted-only discovery, an
   assert.equal(fixture.recorder.launches, 0, 'a selection from another catalog revision never launches');
 });
 
-test('a catalog change after the session opened refuses the next prompt before the CLI sees it', async t => {
+test('a trusted session outlasts changes to other models and refuses a change to its own before the CLI sees it', async t => {
   const fixture = await trustedFixture(t);
   await fixture.adapter.discoverModelOptions();
   const readiness = await fixture.adapter.readinessCheck();
   const session = await fixture.adapter.createSession({ childId: 'changed', parentTaskId: 'parent',
     projectRoot: fixture.project, targetMode: 'read-only', target: VIBE_READ_ONLY_TARGET,
     selection: selectionOf(readiness), trustedHost: grantFor(fixture) });
+  const { modelId } = selectionOf(readiness);
   fixture.confined.state.models = { ...REQUESTS, 'added-after-open': ['high'] };
+  const turn = await fixture.adapter.sendMessage({ childId: 'changed', sessionId: session.sessionId,
+    jobId: session.jobId, text: 'Reply with OK.' });
+  assert.equal(turn.turnComplete, true);
+  assert.equal(fixture.recorder.prompts.length, 1);
+  assert.equal((await fixture.adapter.discoverModelOptions()).refreshed, true);
+  session.jobId = turn.nextJobId;
+  fixture.confined.state.models = { ...REQUESTS, [modelId]: [...REQUESTS[modelId], 'low'] };
   await assert.rejects(fixture.adapter.sendMessage({ childId: 'changed', sessionId: session.sessionId,
     jobId: session.jobId, text: 'Reply with OK.' }), /VIBE_SELECTION_STALE/u);
-  assert.equal(fixture.recorder.prompts.length, 0, 'the CLI receives no prompt once the catalog has changed');
+  assert.equal(fixture.recorder.prompts.length, 1, 'the CLI receives no prompt once its model has changed');
 });
 
 test('a trusted read-only session refuses a target that is neither the sandbox name nor the granted folder', async t => {

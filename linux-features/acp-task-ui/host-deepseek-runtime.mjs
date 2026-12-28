@@ -40,6 +40,8 @@ const VERIFY_DEPENDENCY_CLOSURE = `
       observation.result.then(digest => respond({ id, digest }));
   }
 `;
+// Launches one runtime remembers, across profile versions and teamwork modes.
+const MAX_TRUSTED_HOST_APPROVALS = 32;
 const VERIFIER_STOPPING = 'deepseek_dependency_verifier_stopping';
 
 async function findDeepSeekVerifierNode() {
@@ -548,14 +550,18 @@ export async function snapshotDeepSeekTrustedHostProfile(trustedFiles, custom) {
     try { await link(temporary, file); }
     catch (error) { if (error?.code !== 'EEXIST') throw error; }
   } finally { await unlink(temporary).catch(() => {}); }
+  await verifyDeepSeekProfileSnapshot(file, custom.sourceDigest);
+  return file;
+}
+
+async function verifyDeepSeekProfileSnapshot(file, digest) {
   const handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid() || (info.mode & 0o377) ||
-        info.size > 256 * 1024 || await realpath(file) !== file || sha(await handle.readFile()) !== custom.sourceDigest)
+        info.size > 256 * 1024 || await realpath(file) !== file || sha(await handle.readFile()) !== digest)
       throw Error('DeepSeek custom provider snapshot differs from its pin');
   } finally { await handle.close(); }
-  return file;
 }
 
 // The fixed launch identity handed to the generic descriptor minter. Every
@@ -651,6 +657,9 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
   const brokers = [];
   const dependencyVerifier = createDeepSeekDependencyVerifier();
   let trustedHostLaunchDigest = null, trustedHostProfileDigest = null;
+  // What each minted launch was bound to, by its digest and least recently used
+  // first. Holds paths and digests only, never profile content.
+  const mintedLaunches = new Map();
   let closing = false, cached = null, checkedAt = 0, startupDiscoveryProofUsed = false;
   const usedLaunchProofs = new WeakSet();
 
@@ -1039,15 +1048,71 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
           `DeepSeek trusted-host files are unavailable: ${error.message}`));
         continue;
       }
-      const minted = mintTrustedHostRuntimeDescriptor(
-        deepSeekTrustedHostLaunchIdentity({ files: proof.files, home, trustedFiles,
-          nodeSha256: proof.nodeSha256, launchDigest, cliVersion: proof.cliVersion, customProfile,
-          customProfileDigest: custom.sourceDigest ?? null }));
+      const inputs = { files: proof.files, home, trustedFiles,
+        nodeSha256: proof.nodeSha256, launchDigest, cliVersion: proof.cliVersion, customProfile,
+        customProfileDigest: custom.sourceDigest ?? null };
+      const minted = mintTrustedHostRuntimeDescriptor(deepSeekTrustedHostLaunchIdentity(inputs));
+      if (minted.ok) {
+        rememberMintedLaunch(minted.descriptor.runtimeDigest,
+          { teamwork, inputs, providerSourceDigests: custom.providerSourceDigests ?? {},
+            customProviders: new Set(Object.keys(custom.providerDigests)) });
+      }
       descriptors.set(teamwork, minted.ok
         ? { ok: true, reason: null, descriptor: minted.descriptor, runtimeRevision: proof.runtimeRevision, launchDigest: observationDigest }
         : unavailableTrustedHostDescriptor(`DeepSeek trusted-host runtime descriptor is incomplete: ${minted.reason}`));
     }
     return descriptors;
+  }
+
+  // Forgetting a launch leaves its saved profile on disk: another host or a
+  // running session may still use that file.
+  function rememberMintedLaunch(digest, entry) {
+    mintedLaunches.delete(digest);
+    mintedLaunches.set(digest, entry);
+    while (mintedLaunches.size > MAX_TRUSTED_HOST_APPROVALS)
+      mintedLaunches.delete(mintedLaunches.keys().next().value);
+  }
+
+  // Whether one approved launch can still run exactly as approved. The owner's
+  // profile may have been rewritten since: the launch reads its own snapshot, so
+  // only an edit to the selected provider withdraws the approval. Every other
+  // input must be unchanged. This never approves or returns a different launch.
+  async function verifyApprovedTrustedHostLaunch({ runtimeDigest, teamwork = false, providerId } = {}) {
+    const stale = changedInput => ({ state: 'stale', ...(changedInput ? { changedInput } : {}) });
+    if (typeof providerId !== 'string' || !providerId)
+      return { state: 'unavailable', reason: 'the selected DeepSeek provider is unknown; refresh models' };
+    const live = await trustedHostRuntimeDescriptor({ teamwork });
+    if (live?.ok !== true) return { state: 'unavailable', reason: live?.reason ?? null };
+    const approved = mintedLaunches.get(runtimeDigest), current = mintedLaunches.get(live.descriptor.runtimeDigest);
+    // A cached catalog can still offer a custom provider that neither profile
+    // configures. Two absences are not evidence of unchanged settings.
+    if (approved && current && providerId !== 'deepseek-official' &&
+        !approved.customProviders.has(providerId) && !current.customProviders.has(providerId))
+      return { state: 'unavailable', reason: 'the selected custom provider is not configured; refresh models' };
+    if (approved && live.descriptor.runtimeDigest === runtimeDigest) return { state: 'current' };
+    if (!approved || !current || approved.teamwork !== teamwork) return stale();
+    const was = approved.inputs, now = current.inputs;
+    if (was.files.node !== now.files.node || was.nodeSha256 !== now.nodeSha256) return stale('node');
+    if (was.files.cliRoot !== now.files.cliRoot || was.cliVersion !== now.cliVersion ||
+        was.launchDigest !== now.launchDigest) return stale('installation');
+    if (was.trustedFiles.profile !== now.trustedFiles.profile || was.trustedFiles.workdir !== now.trustedFiles.workdir ||
+        was.trustedFiles.profileSha256 !== now.trustedFiles.profileSha256) return stale('desktop-profile');
+    const providerOf = entry => Object.hasOwn(entry.providerSourceDigests, providerId)
+      ? entry.providerSourceDigests[providerId] : null;
+    if (providerOf(approved) !== providerOf(current) || providerId !== 'deepseek-official' &&
+        !(approved.customProviders.has(providerId) && current.customProviders.has(providerId)))
+      return stale('provider-settings');
+    // Rebuild the approved launch from the inputs observed now and its own
+    // snapshot. Anything the comparisons above missed changes this digest.
+    const rebuilt = mintTrustedHostRuntimeDescriptor(deepSeekTrustedHostLaunchIdentity({ ...now,
+      customProfile: was.customProfile, customProfileDigest: was.customProfileDigest }));
+    if (!rebuilt.ok || rebuilt.descriptor.runtimeDigest !== runtimeDigest) return stale();
+    if (was.customProfile !== null) {
+      try { await verifyDeepSeekProfileSnapshot(was.customProfile, was.customProfileDigest); }
+      catch { return stale('approved-snapshot'); }
+    }
+    if (mintedLaunches.get(runtimeDigest) === approved) rememberMintedLaunch(runtimeDigest, approved);
+    return { state: 'current' };
   }
 
   // A grant compares a retained observation with its registered route. Retire
@@ -1109,7 +1174,7 @@ export function createDeepSeekRuntime({ featureDir, coreDir = path.join(featureD
   }
   return Object.freeze({ verifyRuntime, createConfinedTransport, createConfinedTransportWithProof, createStartupDiscoveryTransport, shutdown,
     nativeRuntimeIdentity, trustedHostRuntimeDescriptor, trustedHostRuntimeDescriptors, trustedHostPreflight,
-    recheckTrustedHostProfile,
+    recheckTrustedHostProfile, verifyApprovedTrustedHostLaunch,
     get trustedHostLaunchDigest() { return trustedHostLaunchDigest; },
     usageSummary: () => ({ requests: brokers.reduce((n, b) => n + b.snapshot().requests, 0),
       rejected: brokers.reduce((n, b) => n + b.snapshot().rejected, 0),

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  VIBE_ACP_CLI_VERSION, VIBE_CATALOG_MAX_AGE_MS, diffVibeCatalog, normalizeVibeCatalog, vibeCatalogFingerprint,
+  VIBE_ACP_CLI_VERSION, VIBE_CATALOG_MAX_AGE_MS, diffVibeCatalog, normalizeVibeCatalog, vibeCatalogFingerprint, vibeModelFingerprint,
   vibeModelOptions,
 } from './host-vibe-catalog.mjs';
 import { assertVibeSessionSelection, configureVibeSession, observeVibeSessionAccount, vibePermissionOptionId,
@@ -183,7 +183,9 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
     try { diffVibeCatalog([], models); } catch { throw Error('VIBE_CATALOG_INVALID'); }
     const identity = digest(['vibe-account-catalog-v2', ...proofIdentity(current),
       vibeCatalogFingerprint(models), digest(['vibe-catalog-payload-v1', serialized])]);
-    return { models, identity, observedAt: observed.observedAt, age };
+    const modelIdentity = slug => digest(['vibe-account-model-v1', ...proofIdentity(current),
+      vibeModelFingerprint({ models, payload, slug })]);
+    return { models, identity, modelIdentity, observedAt: observed.observedAt, age };
   }
 
   async function currentCatalog({ fresh = true } = {}) {
@@ -192,10 +194,20 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
     const tick = monotonicTick();
     // This is a process-local elapsed-time bound. It is not a durable,
     // suspend-aware clock or proof of the catalog's host provenance.
-    if (!catalog || catalog.identity !== observed.identity || tick < catalog.issuedTick ||
+    if (!catalog || tick < catalog.issuedTick ||
         tick - catalog.issuedTick >= catalog.remainingNs) throw Error('VIBE_SELECTION_STALE');
-    return { current, observed };
+    // Offer only the discovered models whose own entry is unchanged. A change to
+    // another entry retires that model, not the whole catalog.
+    const modelOptions = catalog.identity === observed.identity ? catalog.modelOptions
+      : catalog.modelOptions.filter(model => catalog.modelIdentities.get(model.id) === observed.modelIdentity(model.id));
+    if (!modelOptions.length) throw Error('VIBE_SELECTION_STALE');
+    const revision = modelOptions.length === catalog.modelOptions.length ? catalog.revision
+      : digest(['vibe-selection-remaining-v1', catalog.revision, modelOptions.map(model => model.id)]);
+    return { current, observed, modelOptions, revision };
   }
+
+  const offersSelection = ({ modelOptions }, selected) => modelOptions.some(model => model.id === selected.modelId &&
+    model.effortOptions.some(effort => effort.id === selected.effortId));
 
   async function reapTransport(transport) {
     try {
@@ -305,8 +317,9 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
         const finalTick = monotonicTick();
         if (closing || finalSnapshot.identity !== observed.identity || finalTick < issuedTick ||
             finalTick - issuedTick >= remainingNs) throw Error('VIBE_CATALOG_CHANGED');
-        catalog = { identity: observed.identity, modelOptions, observedAt: finalSnapshot.observedAt,
-          issuedTick, remainingNs, revision: digest(['vibe-selection-v1', observed.identity, modelOptions]) };
+        const modelIdentities = new Map(modelOptions.map(model => [model.id, observed.modelIdentity(model.id)]));
+        catalog = { identity: observed.identity, modelOptions, modelIdentities, observedAt: finalSnapshot.observedAt,
+          issuedTick, remainingNs, revision: digest(['vibe-selection-v2', modelOptions, [...modelIdentities]]) };
         return { refreshed: true };
       } catch (error) {
         catalog = null;
@@ -320,11 +333,14 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
   }
 
   async function readinessCheck(context) {
-    let runtimeProof, current;
+    let runtimeProof, current, offered;
     try {
       if (!closing) {
         runtimeProof = await proof({ fresh: context?.fresh === true });
-        if (catalog) ({ current } = await currentCatalog({ fresh: false }));
+        if (catalog) {
+          offered = await currentCatalog({ fresh: false });
+          current = offered.current;
+        }
       }
     } catch {}
     return { eligible: Boolean(current),
@@ -334,8 +350,12 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
       expectedVersion: VIBE_ACP_CLI_VERSION, installedVersion: runtimeProof?.cliVersion ?? null,
       expectedCliVersion: VIBE_ACP_CLI_VERSION, installedCliVersion: runtimeProof?.cliVersion ?? null,
       runtimeIdentityVerified: Boolean(runtimeProof), confinementVerified: Boolean(runtimeProof),
-      runtimeRevision: runtimeProof?.runtimeRevision ?? null, catalogRevision: current ? catalog.revision : null,
-      modelOptions: current ? structuredClone(catalog.modelOptions) : [],
+      runtimeRevision: runtimeProof?.runtimeRevision ?? null, catalogRevision: current ? offered.revision : null,
+      modelOptions: current ? structuredClone(offered.modelOptions) : [],
+      // One digest per offered model binds its own entry to this account and
+      // runtime, so the host can tell a change to it from changes to others.
+      modelIdentities: current ? Object.fromEntries(offered.modelOptions.map(({ id }) =>
+        [id, offered.observed.modelIdentity(id)])) : {},
       modelDiscovery: current ? { source: 'acp-session-config', observedAt: catalog.observedAt } : null };
   }
 
@@ -364,10 +384,10 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
     pendingChildren.add(childId);
     let session, launched;
     try {
-      const { current, observed } = await currentCatalog({ fresh: false });
-      if (selected.catalogRevision !== catalog.revision || selected.runtimeRevision !== current.runtimeRevision ||
-          !catalog.modelOptions.some(model => model.id === selected.modelId &&
-            model.effortOptions.some(effort => effort.id === selected.effortId))) throw Error('VIBE_SELECTION_STALE');
+      const available = await currentCatalog({ fresh: false }), { current, observed } = available;
+      if (selected.catalogRevision !== available.revision || selected.runtimeRevision !== current.runtimeRevision ||
+          !offersSelection(available, selected)) throw Error('VIBE_SELECTION_STALE');
+      const modelIdentity = observed.modelIdentity(selected.modelId);
       launched = await launch({ childId, ...(priorChildId ? { priorChildId } : {}), parentTaskId, projectRoot, targetMode, target, worktree,
         modelId: selected.modelId, effortId: selected.effortId,
         runtimeRevision: selected.runtimeRevision, catalogRevision: selected.catalogRevision, selection: selected,
@@ -398,7 +418,7 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
         (permissionPolicy ? vibePermissionOptionId({ policy: permissionPolicy, options: permission.options }) : null)
         : permissionPolicy ? permission => vibePermissionOptionId({ policy: permissionPolicy, options: permission.options }) : null, onPromptResponse);
       session = { ...built, childId, transport: launched.transport, jobId: null, updates, outputWrites,
-        cancelIntent: false, turn: null, prompt: null, catalogIdentity: observed.identity,
+        cancelIntent: false, turn: null, prompt: null, modelIdentity,
         lastCompletionTokens: 0, turnRates: [] };
       const initialized = await session.core.initialize();
       const effective = initialized?.capabilities instanceof Set ? initialized.capabilities : new Set(Array.isArray(initialized?.capabilities) ? initialized.capabilities : []);
@@ -419,12 +439,12 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
       await runtime.confirmSessionAccount({ transport: session.transport, core: session.core, jobId: job.jobId });
       await runtime.observeSessionCatalog({ transport: session.transport });
       const launchedCatalog = await catalogSnapshot(await proof({ fresh: false }));
-      if (closing || launchedCatalog.identity !== observed.identity) throw Error('VIBE_CATALOG_CHANGED');
+      if (closing || launchedCatalog.modelIdentity(selected.modelId) !== modelIdentity) throw Error('VIBE_CATALOG_CHANGED');
       const configured = await configureVibeSession({ core: session.core, jobId: job.jobId, targetMode,
         slug: selected.modelId, effortId: selected.effortId, models: observed.models });
       await runtime.observeSessionCatalog({ transport: session.transport });
       const latest = await currentCatalog({ fresh: false });
-      if (closing || latest.observed.identity !== session.catalogIdentity || selected.catalogRevision !== catalog.revision) {
+      if (closing || latest.observed.modelIdentity(selected.modelId) !== modelIdentity || !offersSelection(latest, selected)) {
         throw Error('VIBE_SELECTION_STALE');
       }
       Object.assign(session, { sessionId: job.sessionId, expected: configured.expected, selection: selected });
@@ -462,7 +482,8 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
         if (session.trusted === true) await trustedSessionCurrent(session);
         else {
           const latest = await currentCatalog();
-          if (latest.observed.identity !== session.catalogIdentity || session.selection.catalogRevision !== catalog.revision ||
+          if (latest.observed.modelIdentity(session.selection.modelId) !== session.modelIdentity ||
+              !offersSelection(latest, session.selection) ||
               latest.current.runtimeRevision !== session.selection.runtimeRevision ||
               session.cancelIntent || closing) throw Error('VIBE_SELECTION_STALE');
         }
@@ -696,13 +717,15 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
   }
 
   // Revalidates the host's ordinary selection against the confined catalog: the
-  // catalog must still be the one the selection came from, and must still offer it.
-  async function trustedCatalogCurrent(selected) {
-    const { current, observed } = await currentCatalog({ fresh: true });
-    if (selected.catalogRevision !== catalog.revision || selected.runtimeRevision !== current.runtimeRevision ||
-        !catalog.modelOptions.some(model => model.id === selected.modelId &&
-          model.effortOptions.some(effort => effort.id === selected.effortId))) throw Error('VIBE_SELECTION_STALE');
-    return { current, observed };
+  // catalog must still offer it. A launch also needs the selection's own catalog
+  // revision; an open session is held to the model entry it was launched with.
+  async function trustedCatalogCurrent(selected, launchedIdentity = null) {
+    const available = await currentCatalog({ fresh: true }), { current, observed } = available;
+    const modelIdentity = observed.modelIdentity(selected.modelId);
+    if ((launchedIdentity === null ? selected.catalogRevision !== available.revision : modelIdentity !== launchedIdentity) ||
+        selected.runtimeRevision !== current.runtimeRevision || !offersSelection(available, selected))
+      throw Error('VIBE_SELECTION_STALE');
+    return { current, observed, modelIdentity };
   }
 
   // The launched descriptor must be the one the host granted, the grant must still
@@ -726,10 +749,9 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
   // session opened under, and the target must still be the one launched.
   async function trustedSessionCurrent(session) {
     const trusted = await trustedProofNow({ fresh: true });
-    const normal = await trustedCatalogCurrent(session.selection);
+    const normal = await trustedCatalogCurrent(session.selection, session.modelIdentity);
     try { session.trustedHost.selection.assertCurrent(); } catch { throw Error('VIBE_SELECTION_STALE'); }
     if (closing || session.cancelIntent || trusted.runtimeDigest !== session.runtimeDigest ||
-        normal.observed.identity !== session.catalogIdentity ||
         normal.current.accountBindingDigest !== session.accountBindingDigest) throw Error('VIBE_SELECTION_STALE');
     session.assertTargetCurrent();
   }
@@ -803,7 +825,7 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
       session = { ...built, childId, transport: launched.transport, jobId: null, updates, outputWrites, trusted: true,
         assignment: sessionAssignment, assignmentHolder,
         accessMode: 'trusted-full-host', trustedHost, runtimeDigest: trusted.runtimeDigest,
-        accountBindingDigest: normal.current.accountBindingDigest, catalogIdentity: normal.observed.identity,
+        accountBindingDigest: normal.current.accountBindingDigest, modelIdentity: normal.modelIdentity,
         assertTargetCurrent: launched.assertTargetCurrent, cancelIntent: false, turn: null, prompt: null,
         lastCompletionTokens: 0, turnRates: [] };
       const initialized = await session.core.initialize();
@@ -827,9 +849,8 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
       }
       const configured = await configureVibeSession({ core: session.core, jobId: job.jobId, targetMode,
         slug: selected.modelId, effortId: selected.effortId, models: normal.observed.models });
-      const latest = await trustedCatalogCurrent(selected);
-      if (closing || latest.observed.identity !== session.catalogIdentity ||
-          latest.current.accountBindingDigest !== session.accountBindingDigest) throw Error('VIBE_SELECTION_STALE');
+      const latest = await trustedCatalogCurrent(selected, session.modelIdentity);
+      if (closing || latest.current.accountBindingDigest !== session.accountBindingDigest) throw Error('VIBE_SELECTION_STALE');
       Object.assign(session, { sessionId: job.sessionId, expected: configured.expected, selection: selected });
       sessions.set(childId, session);
       return { sessionId: job.sessionId, jobId: job.jobId, connectionId: session.connectionId, provider: 'mistral-vibe',

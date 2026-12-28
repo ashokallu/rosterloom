@@ -834,3 +834,108 @@ test("a Muse session is not prompted after its installed runtime changes", async
     change: (revision) => { runtimeRevision = revision; }, prompts: () => counters.prompts.length });
   await adapter.shutdown();
 });
+
+async function refreshingMuse() {
+  const counters = { created: [], cleaned: [] }, rt = runtime(counters);
+  const state = { revision: REVISION, probe: null, onCreate: null, counters };
+  const catalog = async ({ drop = null, ...changes } = {}) => {
+    const observed = await rt.probeModelOptions();
+    return { ...observed, runtimeRevision: state.revision, ...(drop === null ? {} :
+      { modelOptions: observed.modelOptions.filter(model => model.id !== drop) }), ...changes };
+  };
+  const adapter = await createMuseReadOnlyAdapter({ featureDir, runtimeRevision: REVISION, shutdownRuntime: rt.shutdown,
+    verifyRuntime: async () => ({ ...await rt.verifyRuntime(), runtimeRevision: state.revision }),
+    probeModelOptions: () => (state.probe ?? catalog)(),
+    createConfinedInstance: async options => { await state.onCreate?.(); return rt.createConfinedInstance(options); } });
+  assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  const ready = await adapter.readinessCheck();
+  const open = childId => adapter.createSession({ childId, targetMode: "read-only", target: "/workspace",
+    selection: { modelId: MODEL, effortId: "max", runtimeRevision: ready.runtimeRevision, catalogRevision: ready.catalogRevision } });
+  return { adapter, state, catalog, ready, open };
+}
+const heldProbe = () => {
+  let release, entered;
+  const reached = new Promise(resolve => { entered = resolve; });
+  const result = new Promise(resolve => { release = resolve; });
+  return { probe: () => { entered(); return result; }, reached, release };
+};
+
+test("Muse keeps its verified models usable while a refresh is running or cannot observe any", async () => {
+  const { adapter, state, catalog, ready, open } = await refreshingMuse();
+  try {
+    const held = heldProbe();
+    state.probe = held.probe;
+    const refresh = adapter.discoverModelOptions();
+    await held.reached;
+    const during = await adapter.readinessCheck();
+    assert.equal(during.eligible, true);
+    assert.equal(during.catalogRevision, ready.catalogRevision);
+    assert.equal(typeof (await open("during")).sessionId, "string");
+    held.release(await catalog());
+    assert.equal((await refresh).refreshed, true);
+    state.probe = async () => { throw Error("synthetic probe failure"); };
+    await assert.rejects(adapter.discoverModelOptions(), /synthetic probe failure/u);
+    assert.equal(typeof (await open("after-failure")).sessionId, "string");
+  } finally { await adapter.shutdown(); }
+});
+
+test("Muse stops offering its models once a refresh contradicts them or its runtime changes", async () => {
+  for (const changes of [{ cleanupComplete: false }, { runtimeRevision: "b".repeat(64) }, { drop: MODEL }]) {
+    const { adapter, state, catalog, open } = await refreshingMuse();
+    try {
+      state.probe = () => catalog(changes);
+      await adapter.discoverModelOptions();
+      await assert.rejects(open("contradicted"), /catalog changed/u);
+      assert.equal(state.counters.created.length, 0);
+    } finally { await adapter.shutdown(); }
+  }
+  const { adapter, state, catalog, open } = await refreshingMuse();
+  const held = heldProbe();
+  try {
+    state.probe = held.probe;
+    const refresh = adapter.discoverModelOptions();
+    await held.reached;
+    state.revision = "b".repeat(64);
+    await assert.rejects(open("changed-runtime"), /catalog changed/u);
+    assert.equal(state.counters.created.length, 0);
+    held.release(await catalog());
+    assert.equal((await refresh).refreshed, false);
+  } finally { await adapter.shutdown(); }
+});
+
+test("a slow Muse refresh cannot replace or clear the result of a newer one", async () => {
+  for (const late of [{}, { cleanupComplete: false }]) {
+    const { adapter, state, catalog } = await refreshingMuse();
+    try {
+      const held = heldProbe();
+      state.probe = held.probe;
+      const older = adapter.discoverModelOptions();
+      await held.reached;
+      state.probe = () => catalog({ drop: MODEL });
+      assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+      const newest = await adapter.readinessCheck();
+      held.release(await catalog(late));
+      await older;
+      const after = await adapter.readinessCheck();
+      assert.equal(after.eligible, true);
+      assert.equal(after.catalogRevision, newest.catalogRevision);
+    } finally { await adapter.shutdown(); }
+  }
+});
+
+test("Muse drops a starting session only when a refresh withdraws its model", async () => {
+  for (const [drop, opens] of [["muse-spark-1.3", true], [MODEL, false]]) {
+    const { adapter, state, catalog, open } = await refreshingMuse();
+    try {
+      state.onCreate = async () => {
+        state.probe = () => catalog({ drop });
+        assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+      };
+      if (opens) assert.equal(typeof (await open("racing")).sessionId, "string");
+      else {
+        await assert.rejects(open("racing"), /catalog changed/u);
+        assert.equal(state.counters.cleaned.length, 1);
+      }
+    } finally { await adapter.shutdown(); }
+  }
+});

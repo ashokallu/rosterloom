@@ -12,7 +12,8 @@ import { CODEX_READ_ONLY_VERIFIED_INPUTS_SCHEMA, attachCodexCleanupLease, codexR
   codexSandboxArgs, codexExternalSandboxSource, codexCurrentCheckoutSource,
   createCodexRuntime, codexSessionHomePath, codexSessionHomesRoot, prepareCodexSessionHome, prepareCodexSessionHomeAt, removeCodexRunRoot } from "./host-codex-runtime.mjs";
 import { createChildTaskStore } from "./child-task-store-v2.mjs";
-import { inspectSystemCodex } from './host-codex-system.mjs';
+import { inspectSystemCodex, systemCodexIdentityDigest } from './host-codex-system.mjs';
+import { createObservedCodexTrustedHostRuntimeDescriptor } from './host-codex-runtime.mjs';
 
 const FEATURE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CORE_DIR = path.resolve(FEATURE_DIR, "../../scripts/acp");
@@ -676,4 +677,62 @@ test("Codex verifyRuntime coalesces concurrent prerequisite probes and fails clo
       assert.equal(proof.failureStage, "runtime");
     }
   } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+async function accountFixture(t) {
+  const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const home = await mkdtemp(path.join(tmpdir(), "codex-account-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const adapterPackage = path.join(home, "adapter"), adapter = path.join(adapterPackage, "index.js");
+  const cli = path.join(home, "cli"), auth = path.join(home, ".codex/auth.json");
+  for (const dir of [adapterPackage, path.dirname(auth)]) await mkdir(dir, { recursive: true });
+  for (const file of [adapter, cli]) await writeFile(file, "{}", { mode: 0o600 });
+  const account = (id, token) => JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: id, access_token: token } });
+  const system = { root: home, adapterPackage, adapter, cli, command: cli, node: process.execPath,
+    bwrap: "/usr/bin/bwrap", socat: "/usr/bin/socat", nodeVersion: process.versions.node,
+    nodeSha256: hash("node"), bwrapSha256: hash("bwrap"), socatSha256: hash("socat"),
+    adapterVersion: "1.0.0", adapterSha256: hash("adapter"), adapterTreeSha256: hash("tree"),
+    cliVersion: "2.0.0", cliSha256: hash("cli"), commandSha256: hash("cli") };
+  const sourceDigest = hash("source"), systemIdentityDigest = systemCodexIdentityDigest(system);
+  const proof = { ...system, prerequisitesVerified: true, sourceDigest, systemIdentityDigest, runtimeRevision: hash("revision") };
+  const mint = () => createObservedCodexTrustedHostRuntimeDescriptor({ proof, system, home, systemEnv: {} });
+  await writeFile(auth, account("account-one", "first"), { mode: 0o600 });
+  return { auth, account, mint };
+}
+
+test("Codex keeps its launch identity when a refresh reads a half-written sign-in file", async t => {
+  const f = await accountFixture(t);
+  const before = await f.mint();
+  assert.match(before.updateAnchor, /^[a-f0-9]{64}$/u);
+  const renewed = f.account("account-one", "second");
+  for (const partial of ["", renewed.slice(0, renewed.length / 2)]) {
+    await writeFile(f.auth, partial);
+    const pending = f.mint();
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await writeFile(f.auth, renewed);
+    assert.equal((await pending)?.runtimeDigest === before.runtimeDigest, true, "a token renewal is not drift");
+  }
+});
+
+test("Codex never carries its launch identity to another account or an unreadable sign-in file", async t => {
+  const f = await accountFixture(t);
+  const before = await f.mint();
+  await writeFile(f.auth, "");
+  const pending = f.mint();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await writeFile(f.auth, f.account("account-two", "other"));
+  const other = await pending;
+  assert.match(other.updateAnchor, /^[a-f0-9]{64}$/u);
+  assert.equal(other.updateAnchor === before.updateAnchor, false);
+  assert.equal(other.runtimeDigest === before.runtimeDigest, false);
+  // An account that cannot be read yields no launch at all, in bounded time.
+  for (const unsettled of [() => writeFile(f.auth, '{"tokens":'), () => rm(f.auth)]) {
+    await unsettled();
+    const started = Date.now();
+    assert.equal(await f.mint() === null, true);
+    assert.equal(Date.now() - started < 5_000, true);
+  }
+  // A complete file without an account still mints, but cannot follow an update.
+  await writeFile(f.auth, "{}", { mode: 0o600 });
+  assert.equal((await f.mint()).updateAnchor, undefined);
 });

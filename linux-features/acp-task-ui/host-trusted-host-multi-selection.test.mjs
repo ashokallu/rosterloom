@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import vm from 'node:vm';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { createChildTransferLedger } from './host-child-transfer-ledger.mjs';
@@ -30,20 +30,33 @@ const config = (modelId, targetMode) => ({ kind: 'test-agent', modelId, effortId
 const hostChoice = modelId => ({ agentKind: 'test-agent', modelId, effortId: 'high',
   accessMode: 'trusted-full-host', routeId: 'test-host' });
 
+// Hosts write their state during shutdown, so a root is removed only after every host on it stops.
+const fixtureRoots = [];
+after(async () => {
+  for (const root of fixtureRoots)
+    await assert.rejects(lstat(root), { code: 'ENOENT' }, 'a fixture root was left behind');
+});
+
 async function fixture(t, targetModes = ['read-only', 'isolated-worktree', 'current-branch'],
   hostOptionsFactory = null, adapterOptions = {}, directBranch = false) {
   const { kind = 'test-agent', ...roles } = adapterOptions;
   const root = await mkdtemp(path.join(os.tmpdir(), 'multi-host-selection-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  fixtureRoots.push(root);
+  const hosts = [], roots = [root];
+  t.after(async () => {
+    try { for (const host of hosts) await host.shutdown(); }
+    finally { for (const made of roots) await rm(made, { recursive: true, force: true }); }
+  });
   execFileSync('git', ['init', '-q', root]);
   const stateRoot = path.join(root, 'state');
   const routes = createTrustedHostRoutes();
   routes.register(kind, { routeId: 'test-host', accessModes: ['trusted-full-host'],
     runtimeDigest: HASH, launchReady: true, runtimeDescriptor: { runtimeDigest: HASH } });
   const hostOptions = hostOptionsFactory === null ? {} : await hostOptionsFactory(stateRoot);
+  if (hostOptions.rootDir) { roots.push(hostOptions.rootDir); fixtureRoots.push(hostOptions.rootDir); }
   const service = createAcpChildTaskHost({ rootDir: stateRoot, trustedHostRoutes: routes,
     storeFactory: createChildTaskStore, ...hostOptions });
-  t.after(() => service.shutdown());
+  hosts.push(service);
   const sessions = [];
   const controls = { preflightError: null, startupError: null, onCreate: null, sendResult: null,
     sendGate: null, checkoutPathOverride: null, prompts: [], checkTrustedResolver: false, resolveTrusted: null };
@@ -59,7 +72,7 @@ async function fixture(t, targetModes = ['read-only', 'isolated-worktree', 'curr
     readinessCheck: async () => ({ eligible: true, status: 'ready', installedVersion: '1', installedCliVersion: '1',
       runtimeIdentityVerified: true, confinementVerified: true, runtimeRevision: HASH, modelOptions: models,
       modelDiscovery: { source: 'acp-session-config', observedAt: new Date().toISOString() } }),
-    discoverModelOptions: async () => ({ refreshed: false }),
+    discoverModelOptions: async () => ({ refreshed: controls.discovers === true }),
     resolveTarget: async ({ target, targetMode }) => ({ target: targetMode === 'current-branch' ? root : (target ?? '/workspace') }),
     createSession: async ({ childId, selection, trustedHost }) => {
       if (controls.onCreate) await controls.onCreate(childId);
@@ -88,7 +101,7 @@ async function fixture(t, targetModes = ['read-only', 'isolated-worktree', 'curr
     cancel: async ({ jobId }) => ({ cancelled: true, reconciled: true, jobId, descendants: [] }),
     shutdown: async () => ({ confirmedEmpty: true }) });
   const base = { conversationId: 'task', projectRoot: root, agentKinds: [kind], diagnostics: [] };
-  return { service, sessions, base, controls, routes, root, stateRoot };
+  return { service, sessions, base, controls, routes, root, stateRoot, hosts };
 }
 
 test('refreshing the route does not block a follow-up on an existing grant', async t => {
@@ -1033,7 +1046,7 @@ test('trusted current-branch resume does not start while host cleanup is unconfi
 
 test('host restart preserves the trusted child without launching a session', async t => {
   const first = await fixture(t);
-  const { service, sessions, base } = first;
+  const { service, sessions, base, hosts } = first;
   execFileSync('git', ['-C', base.projectRoot, 'commit', '--allow-empty', '-qm', 'init']);
   const draft = { ...base, agentConfigs: [config('first', 'isolated-worktree')], trustedHosts: [hostChoice('first')] };
   const prepared = await service.prepareGrant(draft);
@@ -1054,7 +1067,7 @@ test('host restart preserves the trusted child without launching a session', asy
     runtimeDigest: HASH, launchReady: true, runtimeDescriptor: { runtimeDigest: HASH } });
   const second = createAcpChildTaskHost({ rootDir: stateRoot, trustedHostRoutes: routes,
     storeFactory: createChildTaskStore });
-  t.after(() => second.shutdown());
+  hosts.push(second);
   second.registerCheckoutWriterProver('test-agent', async () => ({ verified: true,
     writerId: 'writer-1', checkoutPath: base.projectRoot,
     headCommit: execFileSync('git', ['-C', base.projectRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() }));
@@ -1287,7 +1300,8 @@ test('session preflight holds a follow-up the current grant selects only on anot
   assert.equal(held.delivery, 'not-dispatched');
   assert.deepEqual(held.sessionChoice, { accessMode: 'sandboxed', targetMode: 'read-only' });
   assert.deepEqual(held.grantedChoices, [{ accessMode: 'sandboxed', targetMode: 'current-branch' }]);
-  assert.match(held.reason, /This session uses Sandboxed · Project files · Read-only\./);
+  // The fixture project is a Git checkout, which the picker names as such.
+  assert.match(held.reason, /This session uses Sandboxed · Current checkout · Read-only\./);
   assert.match(held.reason, /selects test-agent first \/ high as Sandboxed · Edit current checkout\./);
   const refused = await service.codexSend(call('turn-2', 'moved-follow', { childId, message: 'follow-up' }));
   assert.equal(refused.ok, false);
@@ -1358,7 +1372,6 @@ test('a stale trusted-host binding is refused before an intent or session and ne
 
 test('a short trusted current-checkout follow-up is delivered from a checkout with thousands of changes', async t => {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'multi-host-large-state-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
   const kind = 'codex-acp', threadId = randomUUID(), turnId = randomUUID();
   const { service, sessions, base, controls, root } = await fixture(t, undefined, () => ({ rootDir: stateDir }), { kind });
   execFileSync('git', ['-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
@@ -1422,4 +1435,95 @@ test('a short trusted current-checkout follow-up is delivered from a checkout wi
   // The persisted receipt answers a repeat; the prompt is not sent again.
   assert.equal((await send(request)).success, true);
   assert.equal(controls.prompts.length, 2);
+});
+
+// Two trusted models on one route whose approved launch digest has moved on.
+async function movedRoute(t, verify, refresh = async () => ({ ok: true })) {
+  const checked = [];
+  const f = await fixture(t, undefined, () => ({ refreshTrustedHostRouteForModel: refresh }),
+    { verifyTrustedHostBinding: async input => { checked.push(input); return await verify(input.agentConfig.modelId); } });
+  f.controls.discovers = true;
+  const draft = { ...f.base, agentConfigs: [config('first'), config('second')],
+    trustedHosts: [hostChoice('first'), hostChoice('second')] };
+  const prepared = await f.service.prepareGrant(draft);
+  assert.equal(prepared.ok, true, prepared.error);
+  const committed = await f.service.grantCommit({ ...draft, threadId: 'task', turnId: 'turn', intentId: prepared.json.intentId });
+  assert.equal(committed.ok, true, committed.error);
+  const source = sourceCallId => ({ conversationId: 'task', sourceThreadId: 'task', sourceTurnId: 'turn',
+    sourceHostId: 'local', sourceCallId });
+  const move = (launchReady = true) => f.routes.register('test-agent', { routeId: 'test-host', replace: true,
+    accessModes: ['trusted-full-host'], runtimeDigest: 'b'.repeat(64), launchReady,
+    runtimeDescriptor: launchReady ? { runtimeDigest: 'b'.repeat(64) } : null,
+    launchReason: launchReady ? null : 'fixture disabled' });
+  const refreshed = async id => {
+    const result = await f.service.codexRefreshAgentModels({ ...source(id), kind: 'test-agent' });
+    assert.equal(result.ok, true, result.error);
+    return { ...result.json, row: modelId => result.json.selections.find(entry => entry.modelId === modelId) };
+  };
+  const send = (id, modelId) => f.service.codexSend({ ...source(id), agentKind: 'test-agent', modelId, effortId: 'high',
+    targetMode: 'read-only', message: 'fixture request' });
+  move();
+  return { ...f, checked, move, refreshed, send };
+}
+
+test('refresh and Send judge a retained approval separately for each selected model', async t => {
+  let second = { state: 'stale', changedInput: 'provider-settings' };
+  const f = await movedRoute(t, modelId => modelId === 'first' ? { state: 'current' } : second);
+  const mixed = await f.refreshed('mixed');
+  assert.deepEqual(f.checked.map(input => input.agentConfig.modelId).sort(), ['first', 'second']);
+  assert.ok(f.checked.every(input => input.runtimeDigest === HASH), 'the approved launch is checked, not the new route');
+  assert.equal(mixed.row('first').grantMatches, true);
+  assert.equal(mixed.row('first').trustedHostBinding, 'current');
+  assert.equal(mixed.row('second').grantMatches, false);
+  assert.equal(mixed.row('second').changedInput, 'provider-settings');
+  assert.equal(mixed.nextAction, 'trusted-host-route-unavailable');
+  const started = await f.send('first-send', 'first');
+  assert.equal(started.ok, true, started.error);
+  const refused = await f.send('second-send', 'second');
+  assert.equal(refused.code, 'trusted_host_runtime_stale');
+  assert.equal(refused.changedInput, 'provider-settings');
+  assert.match(refused.error, /settings for the selected provider changed/u);
+  assert.equal(f.sessions.length, 1);
+  second = { state: 'current' };
+  assert.equal((await f.refreshed('ready')).nextAction, 'ready');
+});
+
+test('a retained approval is refused without a ready route, a successful refresh or a clear answer', async t => {
+  let answer = { state: 'stale', changedInput: '/home/fixture/private' }, onVerify = null, ok = true;
+  const f = await movedRoute(t, () => { onVerify?.(); return answer; }, async () => ({ ok }));
+  const unknown = (await f.refreshed('unknown')).row('first');
+  assert.equal(unknown.grantMatches, false);
+  assert.equal(Object.hasOwn(unknown, 'changedInput'), false, 'an unknown input name is not repeated');
+  answer = { state: 'unavailable', reason: "ENOENT: open '/home/fixture/private file' and /home/fixture/private" };
+  const unverified = await f.send('unverified', 'first');
+  assert.equal(unverified.code, 'trusted_host_runtime_unverified');
+  assert.match(unverified.error, /ENOENT/u);
+  assert.doesNotMatch(unverified.error, /private/u);
+  answer = { state: 'current' };
+  ok = false;
+  assert.equal((await f.refreshed('failed')).row('first').grantMatches, false);
+  ok = true;
+  onVerify = () => { onVerify = null; f.move(false); };
+  assert.equal((await f.refreshed('disabled')).row('first').grantMatches, false, 'the route was disabled during the check');
+  assert.equal((await f.send('disabled-send', 'first')).ok, false);
+  assert.equal(f.sessions.length, 0);
+});
+
+test('revoking the grant while a retained approval is verified refuses refresh and Send', async t => {
+  for (const operation of ['refresh', 'send']) {
+    let onVerify = null, revoked = null;
+    const f = await movedRoute(t, async () => { await onVerify?.(); return { state: 'current' }; });
+    onVerify = async () => { revoked ??= f.service.revokeGrant({ conversationId: 'task', threadId: 'task', turnId: 'turn' }); await revoked; };
+    if (operation === 'send') {
+      const refused = await f.send('revoked-send', 'first');
+      assert.equal(refused.ok, false);
+      assert.equal(refused.delivery ?? 'not-dispatched', 'not-dispatched');
+    } else {
+      const refused = await f.service.codexRefreshAgentModels({ conversationId: 'task', sourceThreadId: 'task',
+        sourceTurnId: 'turn', sourceHostId: 'local', sourceCallId: 'revoked-refresh', kind: 'test-agent' });
+      assert.equal(refused.ok, false);
+    }
+    assert.equal((await revoked)?.ok, true, 'the grant was really revoked');
+    assert.equal(f.sessions.length, 0);
+  }
 });

@@ -185,6 +185,18 @@ export function resolveVibeSelection({ slug, effortId, models } = {}) {
     advertisedLevels: [...entry.advertisedLevels], effectiveEffort, wireEffort: effectiveEffort });
 }
 
+// What one model's catalog entry says, apart from its display label. Every row
+// that answers to the same name is included, so a new conflicting alias counts
+// as a change. `payload` is the raw catalog, which can carry routing fields this
+// module does not interpret.
+export function vibeModelFingerprint({ models, payload, slug }) {
+  const named = row => row && typeof row === 'object' && (row.id === slug ||
+    Array.isArray(row.aliases) && row.aliases.includes(slug));
+  const unlabelled = rows => rows.filter(named).map(({ label, ...row }) => row);
+  const { models: rows, ...shared } = payload;
+  return JSON.stringify({ schema: 1, slug, models: unlabelled(models), rows: unlabelled(rows), shared });
+}
+
 // Array boundaries and SDK wire capabilities are part of catalog identity.
 export function vibeCatalogFingerprint(models) {
   const rows = (Array.isArray(models) ? models : [])

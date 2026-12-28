@@ -257,6 +257,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
   const ownedProfileHomes = new Set();
   const unconfirmedHostChildren = new Set();
   let catalog = null;
+  let discoveriesStarted = 0, publishedDiscovery = 0;
   let shuttingDown = false;
   let runtimeRevision = runtimeRole.runtimeRevision;
 
@@ -321,12 +322,16 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
 
   async function discoverModelOptions() {
     if (shuttingDown) return { refreshed: false, reason: "Codex ACP adapter is shutting down" };
+    const discovery = ++discoveriesStarted;
     if (!await runtimeProof({ fresh: true, acceptChanged: true })) return { refreshed: false, reason: "Codex ACP runtime is unavailable" };
     const result = await probeCodexModelOptions({ featureDir, coreDir, verifyRuntime,
       createConfinedTransport: launchOwnedTransport });
     if (result.runtimeRevision !== runtimeRevision) {
       return { refreshed: false, reason: "Codex ACP model discovery used a different runtime revision" };
     }
+    // A refresh that started later has already published what it observed.
+    if (discovery < publishedDiscovery) return { refreshed: true };
+    publishedDiscovery = discovery;
     catalog = { ...result, catalogRevision: createHash("sha256")
       .update(JSON.stringify(result.modelOptions)).digest("hex") };
     return { refreshed: true };
@@ -684,6 +689,11 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
         throw new Error(`Codex ACP did not confirm exact model/effort and ${modeValue} mode`);
       }
       if (shuttingDown) throw new Error("Codex ACP adapter shut down during session creation");
+      // A refresh may have finished while this session was starting. Other
+      // models may change; this one and its runtime may not.
+      if (runtimeRevision !== proof.runtimeRevision || !catalog?.modelOptions.some((entry) => entry.id === selection.modelId &&
+          entry.effortOptions.some((option) => option.id === selection.effortId)))
+        throw new Error("Codex ACP selection, target, or runtime is stale");
       // The artifact this child's measurement is read from. A host-authority
       // session has no private home, so this names the owner's own history
       // and the session id that picks this child's rollout out of it.

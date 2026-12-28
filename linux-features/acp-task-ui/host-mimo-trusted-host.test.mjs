@@ -216,10 +216,11 @@ function hostFixture({ permissionPrompt = false } = {}) {
     permissionOutcome: null, hostLaunches: [] };
   function peer() {
     const pair = createInMemoryTransportPair();
-    let model = MIMO_MODELS[0] + "/high", mode = "build", active = null;
+    const offered = state.models ?? MIMO_MODELS;
+    let model = offered[0] + "/high", mode = "build", active = null;
     const config = () => [
       { id: "model", name: "Model", category: "model", type: "select", currentValue: model,
-        options: MIMO_MODELS.map((id) => ({ value: id + "/high", name: id })) },
+        options: offered.map((id) => ({ value: id + "/high", name: id })) },
       { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: mode,
         options: ["build", "plan"].map((value) => ({ value, name: value })) },
     ];
@@ -608,7 +609,8 @@ test("a selected MiMo host session runs the retained runtime as the desktop user
 });
 
 test("MiMo rebuilds idle hostState on fresh descriptor refresh after upgrade without breaking active sessions", async (t) => {
-  const root = await exactDirectory("mimo-refresh-upgrade-");
+  // Short names keep the broker socket below the Unix path limit.
+  const root = await exactDirectory("mu-");
   t.after(() => rm(root, { recursive: true, force: true }));
   const binDir = path.join(root, "bin");
   const home = path.join(root, "home");
@@ -672,5 +674,131 @@ test("a MiMo session is not prompted after its installed runtime changes", async
     await assertRuntimeChangeStopsSession(adapter, { childId: "drift", ...created }, { prompts: () => f.state.prompts,
       change: (runtimeRevision) => { f.runtime.verifyRuntime = async () => ({ ...await verify(), runtimeRevision }); } });
     await adapter.shutdown();
+  }
+});
+
+test("a MiMo host session waits for a running refresh and starts only on the launch it verified", async (t) => {
+  const root = await exactDirectory("mr-");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const binDir = path.join(root, "bin"), home = path.join(root, "home"), binary = path.join(binDir, "mimo");
+  await mkdir(binDir, { mode: 0o755 });
+  await mkdir(path.join(home, ".local/share/mimocode"), { recursive: true, mode: 0o700 });
+  await writeFile(path.join(home, ".local/share/mimocode/auth.json"), JSON.stringify({
+    xiaomi: { type: "api", metadata: { base_url: MIMO_API_BASE }, key: "synthetic-provider-key" },
+  }), { mode: 0o600 });
+  const catalogLine = `${MIMO_MODELS[0]}\n${JSON.stringify({ providerID: "xiaomi", id: MIMO_MODELS[0].split("/")[1],
+    name: "MiMo", variants: { high: { reasoningEffort: "high" } } })}\n`;
+  const install = (version) => writeFile(binary,
+    `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${version}"; exit 0; fi\nprintf %s '${catalogLine}'\n`, { mode: 0o700 });
+  await install("0.1.16");
+  const runtime = createMimoRuntime({ featureDir, coreDir, home, env: { PATH: `${binDir}:/usr/bin:/bin` } });
+  // Whatever fails below, no open session may keep this process alive.
+  const opened = new Set();
+  t.after(() => Promise.all([...opened].map((session) => session.close({ ownedGroupEmpty: true }).catch(() => {})))
+    .then(() => runtime.shutdown()).catch(() => {}));
+  const first = await runtime.trustedHostRuntimeDescriptor({ fresh: true });
+  if (!first.ok && /not found|sandbox/i.test(first.reason ?? "")) return t.skip("MiMo sandbox prerequisites unavailable");
+  assert.equal(first.ok, true, first.reason);
+  const prepare = async () => {
+    const session = await runtime.prepareTrustedHostSession({ modelId: MIMO_MODELS[0], effortId: "high" });
+    opened.add(session);
+    return session;
+  };
+
+  // Unchanged installation: the session starts once the refresh has verified it.
+  const unchanged = runtime.trustedHostRuntimeDescriptor({ fresh: true });
+  const session = await prepare();
+  assert.equal((await unchanged).descriptor.runtimeDigest === first.descriptor.runtimeDigest, true);
+  assert.equal(session.usageHome === first.descriptor.cwd, true);
+  await session.close({ ownedGroupEmpty: true });
+
+  // Two waiting sessions still cannot share the single host route.
+  const shared = runtime.trustedHostRuntimeDescriptor({ fresh: true });
+  const results = await Promise.allSettled([prepare(), prepare()]);
+  await shared;
+  assert.deepEqual(results.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
+  assert.match(results.find((result) => result.status === "rejected").reason.message, /MIMO_TRUSTED_HOST_BUSY/);
+  await results.find((result) => result.status === "fulfilled").value.close({ ownedGroupEmpty: true });
+
+  // The wait is bounded, and giving up leaves the route usable.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const slow = runtime.trustedHostRuntimeDescriptor({ fresh: true });
+  const bounded = assert.rejects(prepare(), /MIMO_TRUSTED_HOST_BUSY/);
+  t.mock.timers.tick(10_000);
+  await bounded;
+  t.mock.timers.reset();
+  assert.equal((await slow).ok, true);
+
+  // An upgrade found by the refresh is a different launch and is never used.
+  await install("0.1.17");
+  const upgraded = runtime.trustedHostRuntimeDescriptor({ fresh: true });
+  await assert.rejects(prepare(), /MIMO_TRUSTED_HOST_CLOSURE_CHANGED/);
+  const rebuilt = await upgraded;
+  assert.equal(rebuilt.ok, true, rebuilt.reason);
+  assert.equal(rebuilt.descriptor.runtimeDigest === first.descriptor.runtimeDigest, false);
+  await (await prepare()).close({ ownedGroupEmpty: true });
+
+  // A refresh that fails leaves nothing to start.
+  await rm(binary);
+  const failed = runtime.trustedHostRuntimeDescriptor({ fresh: true });
+  await assert.rejects(prepare());
+  assert.equal((await failed).ok, false);
+});
+
+test("a MiMo refresh never publishes models from an older runtime or over a newer refresh", async (t) => {
+  const f = hostFixture();
+  let current = revision, onDiscovery = null;
+  f.runtime.verifyRuntime = async () => ({ eligible: true, cliVersion: MIMO_CLI_VERSION, runtimeRevision: current });
+  const launch = f.runtime.createConfinedTransport;
+  f.runtime.createConfinedTransport = async (options) => {
+    const launched = await launch(options);
+    if (options.discovery) await onDiscovery?.();
+    return launched;
+  };
+  const { adapter } = await readyAdapter(f);
+  t.after(() => adapter.shutdown());
+  onDiscovery = async () => { onDiscovery = null; current = "2".repeat(64); await adapter.readinessCheck({ fresh: true }); };
+  assert.equal((await adapter.discoverModelOptions()).refreshed, false);
+  assert.equal((await adapter.readinessCheck()).eligible, false);
+
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  onDiscovery = () => { onDiscovery = null; return held; };
+  const older = adapter.discoverModelOptions();
+  while (onDiscovery !== null) await new Promise(setImmediate);
+  f.state.models = MIMO_MODELS.slice(1);
+  assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  release();
+  await older;
+  assert.deepEqual((await adapter.readinessCheck()).modelOptions.map((model) => model.id), MIMO_MODELS.slice(1));
+});
+
+test("MiMo drops a starting session only when a refresh withdraws its model or runtime", async () => {
+  for (const [change, opens] of [
+    [(f) => { f.state.models = MIMO_MODELS.slice(0, -1); }, true],
+    [(f) => { f.state.models = MIMO_MODELS.slice(1); }, false],
+    [(f) => { f.current = "2".repeat(64); }, false],
+  ]) {
+    const f = hostFixture();
+    f.current = revision;
+    f.runtime.verifyRuntime = async () => ({ eligible: true, cliVersion: MIMO_CLI_VERSION, runtimeRevision: f.current });
+    const launch = f.runtime.createConfinedTransport;
+    let racing = false;
+    f.runtime.createConfinedTransport = async (options) => {
+      const launched = await launch(options);
+      if (racing && !options.discovery) {
+        change(f);
+        assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+      }
+      return launched;
+    };
+    const { adapter, selection } = await readyAdapter(f);
+    try {
+      racing = true;
+      const opening = adapter.createSession({ childId: "racing", targetMode: "read-only", target: "/workspace", selection });
+      if (opens) assert.equal(typeof (await opening).sessionId, "string");
+      else await assert.rejects(opening, /MIMO_EXACT_READ_SELECTION_REQUIRED/);
+      assert.equal(f.state.prompts, 0);
+    } finally { await adapter.shutdown(); }
   }
 });

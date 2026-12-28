@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { transferLaneKey } from './host-child-transfer-ledger.mjs';
-import { councilPreferencesPolicy } from './host-council-defaults.mjs';
+import { councilPreferencesPolicy, loadProjectCouncilDefaults } from './host-council-defaults.mjs';
 import { createTrustedHostRoutes } from './host-trusted-host-access.mjs';
 const execFile = promisify(execFileCallback);
 
@@ -20,6 +20,7 @@ test('one terminal council assignment transfers to a ranked different agent with
   const kinds = ['agy', 'claude-code'];
   const option = { id: 'model', label: 'Model', effortOptions: [{ id: 'high', label: 'High' }] };
   const options = [option];
+  let destinationOptions = options;
   const catalogRevision = createHash('sha256').update(JSON.stringify(options)).digest('hex');
   const configs = kinds.map((kind) => ({ kind, modelId: 'model', effortId: 'high',
     catalogRevision, runtimeRevision: 'a'.repeat(64) }));
@@ -52,7 +53,8 @@ test('one terminal council assignment transfers to a ranked different agent with
         status: kind !== 'agy' || agyEligible ? 'ready' : 'unavailable',
         expectedVersion: '1', installedVersion: '1',
         expectedCliVersion: '1', installedCliVersion: '1', runtimeIdentityVerified: true,
-        confinementVerified: true, runtimeRevision: 'a'.repeat(64), modelOptions: options,
+        confinementVerified: true, runtimeRevision: 'a'.repeat(64),
+        modelOptions: kind === 'claude-code' ? destinationOptions : options,
         modelDiscovery: { source: 'acp-session-config', observedAt: new Date().toISOString() } }),
       discoverModelOptions: async () => ({ refreshed: false }),
       resolveTarget: async () => {
@@ -83,7 +85,7 @@ test('one terminal council assignment transfers to a ranked different agent with
       cancel: async request => ({ cancelled: true, reconciled: true, jobId: request.jobId, descendants: [] }),
       shutdown: async () => ({ confirmedEmpty: true }),
     });
-    const turnPolicy = councilPreferencesPolicy(roles);
+    const turnPolicy = councilPreferencesPolicy((await loadProjectCouncilDefaults({ projectRoot })).roles);
     const councilPreferences = { version: 1, revision: turnPolicy.revision, rankWorkhorses: false,
       parallelAgents: Object.fromEntries(Object.keys(roles).map(role => [role, role === 'investigator' ? 1 : 0])) };
     const selection = { conversationId: 'parent-1', projectRoot, agentKinds: kinds, agentConfigs: configs,
@@ -114,7 +116,8 @@ test('one terminal council assignment transfers to a ranked different agent with
       selectedMembers: Object.fromEntries(Object.keys(roles).map(role =>
       [role, []])) };
     const regrant = async (preferences, withUnrelatedHost = false) => {
-      preferences = { ...preferences, revision: councilPreferencesPolicy(roles).revision };
+      preferences = { ...preferences, revision: councilPreferencesPolicy(
+        (await loadProjectCouncilDefaults({ projectRoot })).roles).revision };
       const hostChoices = withUnrelatedHost ? [{ agentKind: 'agy', modelId: 'model', effortId: 'high',
         accessMode: 'trusted-full-host', routeId: 'agy-host' }] : [];
       // A fresh policy needs a fresh eligible grant. Restore the simulated
@@ -253,6 +256,14 @@ test('one terminal council assignment transfers to a ranked different agent with
       idempotencyKey: 'replacement-2', objective: 'Investigate the next failing case',
       acceptance: 'Return evidence and a clear finding' });
     assert.equal(prepare.ok, true, prepare.error);
+    // The destination's own model changing after the transfer was prepared stops
+    // it before contact; a change to its other models does not.
+    destinationOptions = [{ ...option, contextLimit: 1000 }];
+    const drifted = await host.codexDispatchTransfer({ ...origin('drifted'), transferId: prepare.json.transferId });
+    assert.equal(drifted.ok, false);
+    assert.match(drifted.error, /destination runtime readiness changed before dispatch/);
+    assert.equal(calls.length, 1);
+    destinationOptions = [{ ...option, id: 'added-later' }, option];
     const dispatches = await Promise.all([
       host.codexDispatchTransfer({ ...origin('dispatch'), transferId: prepare.json.transferId }),
       host.codexDispatchTransfer({ ...origin('competing-dispatch'), transferId: prepare.json.transferId }),
