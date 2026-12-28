@@ -764,7 +764,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
   fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   fs.mkdirSync(path.dirname(provenance), { recursive: true });
   const sha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(binary)).digest("hex");
-  const receipt = {schemaVersion:1, tag:"rust-v0.181.0-alpha.32", commit:"f0f36e63beb5626729251413a2e4e615e088af39",
+  const receipt = {schemaVersion:1, tag:"rust-v0.181.0-alpha.33", commit:"cc4a41c7a94a85d3fa2207e8b2a0fd4ae1bbdcf9",
     patchSha256:childProcess.execFileSync("bash", [path.join(repoRoot,"linux-features/structured-user-decisions/patch-digest.sh")],{encoding:"utf8"}).trim(), sha256};
   fs.writeFileSync(provenance, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
 
@@ -773,7 +773,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
     app,
   );
   for (const id of ["structured-user-decisions", "project-codex-skills-only"]) {
-    assert.equal(fs.existsSync(path.join(builder, "linux-features", id, "codex-0.181.0-alpha.32.patch")), true);
+    assert.equal(fs.existsSync(path.join(builder, "linux-features", id, "codex-0.181.0-alpha.33.patch")), true);
   }
   const digest = childProcess.execFileSync("bash", [path.join(builder, "linux-features/structured-user-decisions/patch-digest.sh")], {encoding:"utf8"});
   assert.equal(digest, childProcess.execFileSync("bash", [path.join(repoRoot, "linux-features/structured-user-decisions/patch-digest.sh")], {encoding:"utf8"}));
@@ -803,7 +803,7 @@ test(`update-builder carries composed CLI and patch inputs: ${selection.join(","
   );
 
   for (const id of ["structured-user-decisions", "project-codex-skills-only"]) {
-    const patch = path.join(builder,"linux-features",id,"codex-0.181.0-alpha.32.patch");
+    const patch = path.join(builder,"linux-features",id,"codex-0.181.0-alpha.33.patch");
     const original = fs.readFileSync(patch);
     fs.appendFileSync(patch,"\nchanged after CLI staging\n");
     assert.throws(() => runPackageCommon(
@@ -1146,25 +1146,30 @@ test("update-builder stages the attached CLI resource", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-update-builder-attached-cli-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const config = path.join(root, "features.json");
-  const builder = path.join(root, "builder");
   fs.writeFileSync(config, `${JSON.stringify({ enabled: ["shared-app-server-socket"] })}\n`);
 
-  runPackageCommon(
-    `CODEX_LINUX_FEATURES_CONFIG=${JSON.stringify(config)} stage_update_builder_linux_features_tree ${JSON.stringify(builder)}\n` +
-      `CODEX_LINUX_FEATURES_CONFIG=${JSON.stringify(config)} stage_update_builder_linux_features_config ${JSON.stringify(builder)}`,
-    root,
-  );
+  // Staging copies follow the umask, and every native package then normalizes
+  // its payload. Set the umask here so the caller's own cannot decide the result.
+  for (const [umask, normalize] of [["022", false], ["077", true]]) {
+    const builder = path.join(root, `builder-${umask}`);
+    runPackageCommon(
+      `umask ${umask}\nCODEX_LINUX_FEATURES_CONFIG=${JSON.stringify(config)} stage_update_builder_linux_features_tree ${JSON.stringify(builder)}\n` +
+        `CODEX_LINUX_FEATURES_CONFIG=${JSON.stringify(config)} stage_update_builder_linux_features_config ${JSON.stringify(builder)}\n` +
+        (normalize ? `normalize_package_payload_permissions ${JSON.stringify(builder)}` : ""),
+      root,
+    );
 
-  const staged = path.join(
-    builder,
-    "linux-features/shared-app-server-socket/attached-cli.sh",
-  );
-  assert.equal(fs.lstatSync(staged).isFile(), true);
-  assert.equal(fs.statSync(staged).mode & 0o777, 0o755);
-  assert.deepEqual(
-    JSON.parse(fs.readFileSync(path.join(builder, "linux-features/features.json"), "utf8")),
-    { enabled: ["shared-app-server-socket"] },
-  );
+    const staged = path.join(
+      builder,
+      "linux-features/shared-app-server-socket/attached-cli.sh",
+    );
+    assert.equal(fs.lstatSync(staged).isFile(), true);
+    assert.equal(fs.statSync(staged).mode & 0o777, 0o755, `umask ${umask}`);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(builder, "linux-features/features.json"), "utf8")),
+      { enabled: ["shared-app-server-socket"] },
+    );
+  }
 });
 
 test("update-builder omits directory-watch acceptance-only evidence", (t) => {

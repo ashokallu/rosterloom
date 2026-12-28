@@ -152,7 +152,7 @@ for (const failureMode of ['none', 'core', 'assignment']) test(failureMode === '
       if (!options.discovery) state.confined++;
       const transport = pair.client;
       transport.reap = async () => { transport.close(); return { status: "CONFIRMED_EMPTY", runRootRemoved: true }; };
-      return { transport, confined: true, beginPrompt() {}, endPrompt() {}, stopNewBrokerRequests() {}, revokeBrokerRequests() {} };
+      return { transport, confined: true, runtimeRevision: revision, beginPrompt() {}, endPrompt() {}, stopNewBrokerRequests() {}, revokeBrokerRequests() {} };
     },
     prepareTrustedHostSession: async () => ({ usageHome: "/synthetic-private-root", brokerSnapshot: () => ({ requests: 0 }),
       beginPrompt() {}, endPrompt() {}, stopNewBrokerRequests() {}, revokeBrokerRequests() {},

@@ -9,7 +9,7 @@ import { createConnection } from "node:net";
 import { PassThrough } from "node:stream";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createInMemoryTransportPair } from "../../scripts/acp/in-memory-transport.mjs";
 import {
   MIMO_CLI_VERSION,
@@ -556,6 +556,7 @@ function fixture({
       return {
         transport: pair.client,
         confined: true,
+        runtimeRevision: (await runtime.verifyRuntime()).runtimeRevision,
         ...(usageHome === null ? {} : { usageHome }),
         attestExecution: async () => { controller?.observe({ type: "execution" }); },
         beginPrompt(jobId) { onBeginPrompt?.(jobId); },
@@ -800,18 +801,38 @@ const mimoVariants = [
   { label: "a local fixture CLI", real: false, skip: false },
   { label: "the installed CLI", real: true, skip: realMimo ? false : "requires CODEX_MIMO_NATIVE_PREPARATION=1" },
 ];
+// Source-only resolution accepts the Desktop Node or a mise install, and a CI
+// runner has neither. This fixture core supplies the Node running the tests;
+// the project-tools server still checks it against the pinned digests.
+async function mimoFixtureCore(directory) {
+  const real = name => JSON.stringify(pathToFileURL(path.join(coreDir, name)).href);
+  await mkdir(directory);
+  await writeFile(path.join(directory, "stdio-transport.mjs"), `export * from ${real("stdio-transport.mjs")};\n`);
+  await writeFile(path.join(directory, "project-tools-transport.mjs"),
+    `import { createProjectToolsTransport as create } from ${real("project-tools-transport.mjs")};
+export const createProjectToolsTransport = (Transport, options, tools) =>
+  create(Transport, options, { ...tools, node: process.execPath });
+`);
+  return directory;
+}
 async function mimoCliRuntime(t, { real }) {
   if (real) return { runtime: createMimoRuntime({ featureDir, coreDir }), selection: {} };
   const probe = spawnSync("/usr/bin/bwrap", ["--unshare-user", "--ro-bind", "/", "/", "--", "/usr/bin/true"], { timeout: 5000 });
   if (probe.status !== 0) { t.skip("Bubblewrap user namespaces are unavailable"); return null; }
   const home = await mkdtemp(path.join(os.tmpdir(), "mm-"));
   t.after(() => rm(home, { recursive: true, force: true }));
+  if (process.env.ACP_PROJECT_TOOL_TEST_HOME) {
+    const previousHome = process.env.HOME;
+    process.env.HOME = process.env.ACP_PROJECT_TOOL_TEST_HOME;
+    t.after(() => { if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; });
+  }
+  const fixtureCore = await mimoFixtureCore(path.join(home, "core"));
   const bin = path.join(home, ".local/bin"), auth = path.join(home, ".local/share/mimocode");
   for (const directory of [bin, auth, path.join(home, ".cache/codex-desktop-dev")]) await mkdir(directory, { recursive: true });
   await writeFile(path.join(bin, "mimo"), FAKE_MIMO_CLI, { mode: 0o755 });
   await writeFile(path.join(auth, "auth.json"), JSON.stringify({ xiaomi: { type: "api", key: "fixture-key",
     metadata: { base_url: MIMO_API_BASE } } }), { mode: 0o600 });
-  return { runtime: createMimoRuntime({ featureDir, coreDir, home, env: { PATH: `${bin}:/usr/bin:/bin`, LANG: "C.UTF-8" } }),
+  return { runtime: createMimoRuntime({ featureDir, coreDir: fixtureCore, home, env: { PATH: `${bin}:/usr/bin:/bin`, LANG: "C.UTF-8" } }),
     selection: { modelId: MIMO_MODELS[0], effortId: "high" } };
 }
 async function assertMimoTools(instance, { real }) {
@@ -841,6 +862,7 @@ for (const variant of mimoVariants) test(`the MiMo writer exposes managed tools 
   instance = await runtime.createConfinedTransport({ targetMode: "isolated-worktree", target: projectRoot,
     projectRoot, worktree: { path: projectRoot, lifecycleState: "active" }, ...selection, discovery: true,
     diagnostics: { request: async () => ({ ok: true }), close: async () => ({ closed: true }) } });
+  assert.equal(instance.runtimeRevision, proof.runtimeRevision, 'a launch names the runtime it verified');
   const config = JSON.parse(await readFile(path.join(instance.usageHome, '.config/mimocode/mimocode.json'), 'utf8'));
   assert.equal(config.permission.bash_delete, 'ask');
   assert.equal(instance.transport.projectToolsEnabled, true);

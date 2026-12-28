@@ -555,7 +555,8 @@ test('MiMo selection failure before assignment preserves the original error', as
         }
       });
       pair.client.reap = async () => { pair.client.close(); return { status: 'CONFIRMED_EMPTY', runRootRemoved: true }; };
-      return { transport: pair.client, confined: true, attestExecution: async () => {},
+      return { transport: pair.client, confined: true,
+        runtimeRevision: (await runtime.verifyRuntime()).runtimeRevision, attestExecution: async () => {},
         beginPrompt() {}, endPrompt() {}, stopNewBrokerRequests() {}, revokeBrokerRequests() {} };
     },
     shutdown: async () => ({ confirmedEmpty: true }),

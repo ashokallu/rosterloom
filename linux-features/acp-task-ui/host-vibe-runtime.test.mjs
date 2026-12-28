@@ -189,7 +189,12 @@ test('Ubuntu Vibe sandbox writes only in the recorded isolated worktree', async 
   }
 });
 
-test('Vibe project diagnostics use the managed MCP session transport', async () => {
+test('Vibe project diagnostics use the managed MCP session transport', async (t) => {
+  if (process.env.ACP_PROJECT_TOOL_TEST_HOME) {
+    const previousHome = process.env.HOME;
+    process.env.HOME = process.env.ACP_PROJECT_TOOL_TEST_HOME;
+    t.after(() => { if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; });
+  }
   const root = await mkdtemp(path.join(os.tmpdir(), 'vibe-project-tools-'));
   const workspace = path.join(root, 'workspace');
   const frames = [];
@@ -213,7 +218,7 @@ test('Vibe project diagnostics use the managed MCP session transport', async () 
         command: ['/bin/echo'] }),
       cwd: root,
       env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
-    }, { enabled: true, diagnostics });
+    }, { enabled: true, diagnostics, node: process.execPath }); // still checked against the pinned digests
     assert.equal(transport.projectToolsEnabled, true);
     assert.equal(transport.projectToolsDiagnosticsEnabled, true);
     transport.send({ jsonrpc: '2.0', id: 1, method: 'session/new',
@@ -261,8 +266,11 @@ test('Vibe project diagnostics use the managed MCP session transport', async () 
     assert.equal(search.isError, true);
   } finally {
     await client?.close();
-    if (transport) assert.equal((await transport.reap()).status, 'CONFIRMED_EMPTY');
-    assert.equal(diagnosticsClosed, true);
+    // Without a transport there is nothing to reap; let the startup error surface.
+    if (transport) {
+      assert.equal((await transport.reap()).status, 'CONFIRMED_EMPTY');
+      assert.equal(diagnosticsClosed, true);
+    }
     await rm(root, { recursive: true, force: true });
   }
 });

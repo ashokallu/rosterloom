@@ -427,7 +427,10 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       if (!done.cleanupComplete) throw Error('Mcode discovery cleanup is unproven');
       if ((await proof()).runtimeRevision !== p.runtimeRevision) throw Error('Mcode installation changed during discovery; retry');
       const publicCatalog = modelOptions.map(({ wireValue, supportsEffort, ...row }) => row);
-      catalog = { modelOptions, observedAt: new Date().toISOString(),
+      catalog = { modelOptions,
+        modelIdentities: Object.fromEntries(modelOptions.map(row => [row.id, createHash('sha256')
+          .update(JSON.stringify(['mcode-route-v1', row.wireValue, row.supportsEffort])).digest('hex')])),
+        observedAt: new Date().toISOString(),
         catalogRevision: createHash('sha256').update(JSON.stringify(publicCatalog)).digest('hex') };
       return { refreshed: true };
     } catch (error) {
@@ -455,6 +458,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       verifiedRuntimeInputs,
       runtimeRevision: verifiedRuntimeInputs ? p.runtimeRevision : null, catalogRevision: catalog?.catalogRevision ?? null,
       modelOptions: eligible ? catalog.modelOptions.map(({ wireValue, supportsEffort, ...row }) => row) : [],
+      modelIdentities: eligible ? catalog.modelIdentities : {},
       modelDiscovery: catalog ? { source: 'acp-session-config', observedAt: catalog.observedAt,
         billing: 'managed-plan', provider: MCODE_PROVIDER } : null };
   }

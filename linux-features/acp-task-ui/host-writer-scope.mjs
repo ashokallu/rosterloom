@@ -608,19 +608,27 @@ export function createWriterJobRegistry({ rootDir, childId, parentTaskId,
         // bubblewrap reports its command's exit before the kernel has torn down the
         // namespace init, so allow that init a bounded time to disappear.
         const drainDeadline = performance.now() + SANDBOX_DRAIN_MS;
+        // Another transition can take this job while the wait below sleeps. Its
+        // record, and the registry's last failure, then belong to that one.
+        const assertStillRunning = () => {
+          if (jobs.get(registration.writerJobId) !== current || current.state !== "running")
+            throw Error("ACP_WRITER_JOB_SETTLE_STATE_INVALID");
+        };
         let init;
         for (;;) {
-          try { init = (await proc.list()).find(row => row.pid === sandbox.initPid); }
+          let rows;
+          try { rows = await proc.list(); }
           catch (error) {
+            assertStillRunning();
             current.state = "unknown";
             lastFailure = { operation: "settled", reason: "ACP_WRITER_JOB_SANDBOX_UNVERIFIED" };
             throw Error("ACP_WRITER_JOB_SANDBOX_UNVERIFIED", { cause: error });
           }
+          assertStillRunning();
+          init = rows.find(row => row.pid === sandbox.initPid);
           if (init?.startTicks !== sandbox.initStartTicks || performance.now() >= drainDeadline) break;
           await new Promise(resolve => setTimeout(resolve, 20));
         }
-        if (jobs.get(registration.writerJobId) !== current || current.state !== "running")
-          throw Error("ACP_WRITER_JOB_SETTLE_STATE_INVALID");
         if (init?.startTicks === sandbox.initStartTicks) {
           current.state = "unknown";
           lastFailure = { operation: "settled", reason: "ACP_WRITER_JOB_SANDBOX_UNDRAINED" };

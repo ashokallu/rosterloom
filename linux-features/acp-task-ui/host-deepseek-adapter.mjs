@@ -424,8 +424,15 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
       if ((await proof()).runtimeRevision !== initialProof.runtimeRevision)
         throw Error('DeepSeek installation changed during discovery; retry');
       const publicCatalog = modelOptions.map(publicModel);
+      const sha256 = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+      // A custom provider's endpoint, headers and key are not in its public row.
+      // Binding them makes an edited provider a changed catalog.
+      const customRoutes = modelOptions.filter(row => row.providerConfigDigest !== null)
+        .map(row => [row.id, row.providerConfigDigest]);
       catalog = { modelOptions, observedAt: new Date().toISOString(),
-        catalogRevision: createHash('sha256').update(JSON.stringify(publicCatalog)).digest('hex') };
+        modelIdentities: Object.fromEntries(modelOptions.map(row => [row.id, sha256(['deepseek-route-v1',
+          row.providerId, row.upstreamModelId, row.wireValue, row.providerConfigDigest, row.effortWireValues])])),
+        catalogRevision: sha256(customRoutes.length ? ['deepseek-custom-routes-v1', publicCatalog, customRoutes] : publicCatalog) };
       lastModelDiscoveryFailed = false;
       return { refreshed: true };
     } catch (error) {
@@ -451,6 +458,7 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
       verifiedRuntimeInputs,
       runtimeRevision: verifiedRuntimeInputs ? p.runtimeRevision : null, catalogRevision: catalog?.catalogRevision ?? null,
       modelOptions: eligible ? catalog.modelOptions.map(publicModel) : [],
+      modelIdentities: eligible ? catalog.modelIdentities : {},
       modelDiscovery: catalog ? { source: 'acp-session-config', observedAt: catalog.observedAt,
         billing: 'metered-api-key', provider: DEEPSEEK_PROVIDER } : null };
   }

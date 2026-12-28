@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -888,4 +888,47 @@ test("a whole-checkout peer with an unproven last turn or saved message still bl
   assert.equal(saved.prompts.length, 2);
   rmSync(pending, { recursive: true });
   assert.equal((await saved.move("before", "after", "message-gone")).ok, true);
+});
+
+test("a peer's saved message that was never sent stops blocking a new scope once the peer settles", async t => {
+  const turn = heldTurn();
+  const f = await sharedCheckout(t, async count => { if (count === 3) await turn.hold(); });
+  const working = f.wakePeer("working");
+  const next = { ...NARROW, turnId: "turn-next" };
+  const pending = path.join(f.rootDir, "state", "follow-up-queues", f.peerId);
+  const saved = () => readdirSync(pending).map(name => JSON.parse(readFileSync(path.join(pending, name), "utf8")));
+  try {
+    await turn.reached(working);
+    // Desktop keeps the sending turn's origin with a message that has to wait.
+    f.origin.retainFollowUpTurn = async () => ({ ...f.origin, threadId: TASK, turnId: NARROW.turnId, release() {} });
+    const queued = await f.wakePeer("queued");
+    assert.equal(queued.ok, true, queued.error);
+    // The next turn's grant ends the authority the queued message was sent under.
+    await f.grant({ ...next, roles: ["investigator", "workhorse"] });
+    assert.equal((await reassign(f, next, f.writerId, { prefixes: ["before"] }, { prefixes: ["after"] }, "while-queued")).code,
+      "scope_conflict");
+  } finally { turn.release(); }
+  assert.equal((await working).ok, true);
+  for (let i = 0; i < 300 && saved()[0]?.state !== "failed"; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(saved().map(row => [row.state, row.delivery]), [["failed", "not-dispatched"]]);
+  assert.equal(f.prompts.length, 3, "the expired message was never sent");
+  const woken = (await f.start({ ...WHOLE, turnId: next.turnId, childId: f.peerId, intentId: "woken", callSuffix: "woken" })).result;
+  assert.equal(woken.ok, true, woken.error);
+  assert.equal(saved().length, 1, "the owner can still read the failed message");
+
+  // The same record blocks again if it might have been sent or cannot be read.
+  const file = path.join(pending, readdirSync(pending)[0]), original = readFileSync(file, "utf8");
+  const move = intent => reassign(f, next, f.writerId, { prefixes: ["before"] }, { prefixes: ["after"] }, intent);
+  const { integrity, ...body } = JSON.parse(original);
+  const digest = value => createHash("sha256").update(value).digest("hex");
+  assert.equal(digest(JSON.stringify(body)), integrity);
+  for (const [name, change] of [["uncertain", { delivery: "uncertain" }], ["queued", { state: "queued", delivery: "queued" }],
+    ["held", { state: "held" }], ["damaged", null]]) {
+    const changed = { ...body, ...change };
+    writeFileSync(file, change === null ? original.slice(1) : JSON.stringify({ ...changed, integrity: digest(JSON.stringify(changed)) }));
+    assert.equal((await move("blocked-" + name)).code, "scope_conflict", name);
+  }
+  writeFileSync(file, original);
+  const moved = await move("settled");
+  assert.equal(moved.ok, true, moved.code);
 });

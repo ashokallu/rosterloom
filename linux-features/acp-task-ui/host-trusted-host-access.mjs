@@ -733,6 +733,15 @@ function normalizeModelSettings(value) {
     customModel });
 }
 
+// What an alias means is decided inside Claude, so its name alone never shows
+// that a row is about another model. Only two different full model IDs, or two
+// different family names, are certainly apart.
+const FULL_CLAUDE_MODEL = /^claude-.*\d/u, CLAUDE_FAMILY = /^(?:opus|sonnet|haiku|fable)$/u;
+function mayBeSameClaudeModel(left, right) {
+  const [a, b] = [left, right].map(id => id.replace(/\[1m\]$/iu, '').toLowerCase());
+  return a === b || ![FULL_CLAUDE_MODEL, CLAUDE_FAMILY].some(kind => kind.test(a) && kind.test(b));
+}
+
 // Whether the owner's model settings still mean the same for one model. Without
 // a model, or when a setting may reach it indirectly, everything has to match.
 function modelSettingsUnchanged(before, after, modelId = null) {
@@ -741,10 +750,9 @@ function modelSettingsUnchanged(before, after, modelId = null) {
   if (from === undefined || to === undefined) return false;
   if (JSON.stringify(from) === JSON.stringify(to)) return true;
   if (!modelText(modelId)) return false;
-  const base = id => id.replace(/\[1m\]$/iu, '').toLowerCase();
   const effective = settings => JSON.stringify([
     settings.availableModels === null || settings.availableModels.includes(modelId) ? 'allowed' : settings.availableModels,
-    settings.behavesAs.filter(([model]) => base(model) === base(modelId)),
+    settings.behavesAs.filter(([model]) => mayBeSameClaudeModel(model, modelId)),
     settings.customModel === modelId]);
   return effective(from) === effective(to);
 }

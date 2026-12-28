@@ -316,7 +316,9 @@ test('a one-prompt trusted session continues until a newer grant drops its host 
   assert.equal(f.providerSends(), 2, 'nothing reached the provider');
 });
 
-test('shutdown drains stopped owned groups and persists the host hold across restart', async t => {
+// Each registered agent uses one of these names for children it could not settle.
+for (const unsettled of ['unconfirmedChildIds', 'unreconciledChildIds', 'remainingChildIds'])
+test(`shutdown drains stopped owned groups and persists the host hold across restart: ${unsettled}`, async t => {
   const projectRoot = await mkdtemp(path.join(os.tmpdir(), 'trusted-host-drain-'));
   t.after(() => rm(projectRoot, { recursive: true, force: true }));
   execFileSync('git', ['init', '-q', projectRoot]);
@@ -326,6 +328,7 @@ test('shutdown drains stopped owned groups and persists the host hold across res
   const { service } = fixture(routeRegistry({ ready: true }), rootDir, options);
   const started = await startTrustedFixture(service, projectRoot);
   assert.equal(started.ok, true, started.error);
+  options.shutdownResult[unsettled] = [started.json.childId];
   const drained = await service.shutdown();
   assert.equal(drained.confirmedEmpty, false);
   assert.equal(drained.confirmedDrainedWithHostHolds, true);
@@ -342,6 +345,23 @@ test('shutdown drains stopped owned groups and persists the host hold across res
   assert.equal(history.entries.some(entry => entry.body?.kind === 'cleanup-proof'), false);
 });
 
+test('shutdown holds when an agent does not account for exactly the held children', async t => {
+  for (const report of [() => ({}), () => ({ remainingChildIds: [] }), id => ({ remainingChildIds: [id, 'another-child'] })]) {
+    const projectRoot = await mkdtemp(path.join(os.tmpdir(), 'trusted-host-unaccounted-'));
+    t.after(() => rm(projectRoot, { recursive: true, force: true }));
+    execFileSync('git', ['init', '-q', projectRoot]);
+    const shutdownResult = { confirmedEmpty: false, ownedProcessesConfirmedEmpty: true };
+    const { service } = fixture(routeRegistry({ ready: true }), path.join(projectRoot, 'state'),
+      { groupsEmpty: () => true, shutdownResult });
+    const started = await startTrustedFixture(service, projectRoot);
+    assert.equal(started.ok, true, started.error);
+    Object.assign(shutdownResult, report(started.json.childId));
+    const drained = await service.shutdown({ deadlineMs: 1500 });
+    assert.equal(drained.confirmedEmpty, false);
+    assert.equal(drained.confirmedDrainedWithHostHolds, false);
+  }
+});
+
 test('shutdown holds when a trusted owned group or its durable hold is unconfirmed', async t => {
   for (const mode of ['group', 'persistence']) {
     const projectRoot = await mkdtemp(path.join(os.tmpdir(), 'trusted-host-unconfirmed-'));
@@ -355,11 +375,13 @@ test('shutdown holds when a trusted owned group or its durable hold is unconfirm
         return store.setProgress(params);
       } };
     };
+    const shutdownResult = { confirmedEmpty: false, ownedProcessesConfirmedEmpty: true };
     const { service } = fixture(routeRegistry({ ready: true }), path.join(projectRoot, 'state'), {
-      groupsEmpty: () => mode !== 'group', storeFactory,
-      shutdownResult: { confirmedEmpty: false, ownedProcessesConfirmedEmpty: true },
+      groupsEmpty: () => mode !== 'group', storeFactory, shutdownResult,
     });
-    assert.equal((await startTrustedFixture(service, projectRoot)).ok, true);
+    const started = await startTrustedFixture(service, projectRoot);
+    assert.equal(started.ok, true, started.error);
+    shutdownResult.unreconciledChildIds = [started.json.childId];
     const drained = await service.shutdown({ deadlineMs: 1500 });
     assert.equal(drained.confirmedEmpty, false, mode);
     assert.equal(drained.confirmedDrainedWithHostHolds, false, mode);
@@ -382,6 +404,7 @@ test('trusted-host cancel releases only a positively stopped transport and retai
   const cancelled = await service.cancel({ conversationId: 'trusted-task', childId: started.json.childId });
   assert.equal(cancelled.ok, false);
   assert.equal(cancelled.status, 'reconciliation-required');
+  options.shutdownResult.unreconciledChildIds = [started.json.childId];
   const drained = await service.shutdown();
   assert.equal(drained.pendingChildren, 0);
   assert.equal(drained.confirmedDrainedWithHostHolds, true);

@@ -843,6 +843,8 @@ export function createMimoRuntime({
       return {
         transport,
         confined: true,
+        // The runtime this launch verified, which can be newer than the caller's.
+        runtimeRevision: proof.runtimeRevision,
         usageHome: root,
         brokerSnapshot: broker.snapshot,
         beginPrompt(jobId) {

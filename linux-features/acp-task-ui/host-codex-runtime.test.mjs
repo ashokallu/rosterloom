@@ -103,7 +103,8 @@ test("a failed Codex verifier refuses to mint verified input identity", async (t
   assert.equal(proof.verifiedReadOnlyInputsIdentity, undefined);
   assert.throws(() => codexReadOnlyVerifiedInputsIdentity(proof), /exact components/);
   await assert.rejects(runtime.verifiedReadOnlyInputsIdentity({ runtimeDigest: "a".repeat(64) }), (error) => {
-    assert.match(error.message, /ENOENT|Codex ACP prerequisite|Codex runtime identity/);
+    // A machine without Codex, such as a CI runner, refuses before any identity check.
+    assert.match(error.message, /ENOENT|Codex ACP prerequisite|Codex runtime identity|^System executable not found: codex(?:-acp)?$/);
     return true;
   });
 });

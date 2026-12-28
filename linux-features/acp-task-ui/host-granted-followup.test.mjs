@@ -2090,6 +2090,54 @@ test("crash Resume after the held head is deleted delivers only the queued rows"
   assert.deepEqual(sent, ["crash tail one", "crash tail two"], "the deleted head is never sent");
 });
 
+for (const uncertain of [false, true])
+test(`a second crash after the held head is deleted keeps only its unsent rows${uncertain ? ", never one that may have been sent" : ""}`, async (t) => {
+  const { childId, crashRestart, resume, drained, queue, queueDir, writeRecord } = await queuedCrashFixture(t);
+  const sent = [];
+  const options = { priorProcessStopped: () => true };
+  const remove = (host, messageId) => host.deleteQueuedFollowUp({ conversationId: "parent", childId, messageId });
+  const rows = async (host) => ((await queue(host)).items ?? []).map((row) => [row.messageId, row.state]);
+  const settle = async (host) => { await queue(host); await new Promise((resolve) => setTimeout(resolve, 300)); };
+  const tail = [["m_crashtail1", "queued"], ["m_crashtail2", "queued"]];
+
+  const first = crashRestart(sent, undefined, options);
+  await settle(first);
+  const deleted = await remove(first, "m_crashhead");
+  assert.equal(deleted.ok, true, deleted.error);
+  assert.equal(deleted.json.alreadyDeleted, undefined);
+  // The caller may have lost that answer, and may ask again after a crash too.
+  const repeated = await remove(first, "m_crashhead");
+  assert.equal(repeated.ok, true, repeated.error);
+  assert.equal(repeated.json.alreadyDeleted, true);
+  assert.equal((await remove(first, "m_unknown")).ok, false);
+  assert.deepEqual(await rows(first), tail);
+
+  const readRow = (id) => JSON.parse(readFileSync(path.join(queueDir, `${id}.json`), "utf8"));
+  assert.equal(readRow("m_crashhead").state, "failed");
+  writeRecord({ messageId: "m_unrelated", actor: "user", text: "later unrelated row", state: "queued",
+    delivery: "queued", ordinal: 4, originCallId: "crash-4" });
+  if (uncertain) writeRecord({ messageId: "m_crashtail1", actor: "user", text: "crash tail one", state: "dispatching",
+    delivery: "uncertain", ordinal: 2, originCallId: "crash-2", startedAt: new Date().toISOString() });
+
+  const second = crashRestart(sent, undefined, options);
+  await settle(second);
+  assert.deepEqual(await rows(second), uncertain ? tail.slice(1) : tail);
+  const again = await remove(second, "m_crashhead");
+  assert.equal(again.ok, true, again.error);
+  assert.equal(again.json.alreadyDeleted, true);
+  assert.deepEqual(sent, [], "recovery and deletion contact no provider");
+  const resumed = await resume(second);
+  if (uncertain) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(sent.includes("crash tail one"), false);
+  } else {
+    assert.equal(resumed.ok, true, resumed.error);
+    await drained(second, sent, 2);
+    assert.deepEqual(sent, ["crash tail one", "crash tail two"], "each original row is sent once, in order");
+  }
+  assert.equal(sent.some((text) => ["crash held head", "later unrelated row"].includes(text)), false);
+});
+
 test("a settled historical custody cohort never authorizes a later crash row across restarts", async (t) => {
   const fixture = await custodyWriterFixture(t);
   const { fx, childId, custodyHold, writeRecord, crashRestart, resumeParams } = fixture;

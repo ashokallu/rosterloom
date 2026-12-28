@@ -161,7 +161,11 @@ Pause affected launches and reconcile each outstanding send. For a runtime
 refusal before dispatch, use `acp_refresh_agent_models` once for that agent
 kind when available. A successful refresh only confirms discovery. Match the
 exact model, effort, access and target in `selections`. Require that row's
-`offered` and `grantMatches` to be true. For Trusted full host also require
+`offered` and `grantMatches` to be true. For a selection group, also require
+`selectionGroupMatches: true`. If the host returns
+`selection-group-refresh-required`, refresh the group's selections before
+retrying. A direct launch check alone cannot confirm the group.
+For Trusted full host also require
 `trustedHostRouteReady: true`. If readiness is missing or false, report the
 blocked choice and the host's next action. Do not retry the batch.
 

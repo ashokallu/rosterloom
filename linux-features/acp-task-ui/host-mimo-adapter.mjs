@@ -81,7 +81,9 @@ export async function createMimoAdapter({
     const launched = await runtime.createConfinedTransport(options);
     if (!launched.confined || typeof launched.transport?.reap !== "function")
       throw Error("MIMO_TRANSPORT_UNCONFINED");
-    return attach(launched, options, onUpdate, onUnexpectedOutput, onPromptResponse);
+    const session = await attach(launched, options, onUpdate, onUnexpectedOutput, onPromptResponse);
+    session.launchedRevision = launched.runtimeRevision;
+    return session;
   }
   // The two launchers are never interchangeable: a host selection reaches only
   // the host launcher, and a refused host launch is an error, not a sandbox.
@@ -223,10 +225,13 @@ export async function createMimoAdapter({
       let job = await session.core.createSession({ cwd: "/workspace" });
       session.jobId = job.jobId;
       const modelOptions = mimoModelOptions(job);
+      const { launchedRevision } = session;
       const done = await release(session);
       session = null;
       if (!done.cleanupComplete) throw Error("MIMO_DISCOVERY_CLEANUP_UNPROVEN");
-      if (observedRevision !== runtimeRevision) throw Error("MIMO_RUNTIME_CHANGED_DURING_DISCOVERY");
+      // These rows belong to the runtime that was launched, and nothing else has
+      // to notice an update between the check above and that launch.
+      if (launchedRevision !== observedRevision || observedRevision !== runtimeRevision) throw Error("MIMO_RUNTIME_CHANGED_DURING_DISCOVERY");
       // A refresh that started later has already published what it observed.
       if (discovery < publishedDiscovery) return { refreshed: true };
       publishedDiscovery = discovery;
@@ -234,6 +239,8 @@ export async function createMimoAdapter({
       catalog = {
         modelOptions,
         observedAt: new Date().toISOString(),
+        modelIdentities: Object.fromEntries(modelOptions.map((row) => [row.id, createHash("sha256")
+          .update(JSON.stringify(["mimo-route-v1", row.wireValues])).digest("hex")])),
         catalogRevision: createHash("sha256")
           .update(JSON.stringify(publicCatalog))
           .digest("hex"),
@@ -268,6 +275,7 @@ export async function createMimoAdapter({
       modelOptions: eligible
         ? catalog.modelOptions.map(({ wireValues, ...row }) => row)
         : [],
+      modelIdentities: eligible ? catalog.modelIdentities : {},
       modelDiscovery: catalog
         ? {
             source: "acp-session-config",

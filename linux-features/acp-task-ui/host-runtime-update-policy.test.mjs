@@ -80,6 +80,19 @@ test('each refusal names the missing or changed evidence', () => {
   assert.equal(reason(evidence(at('/opt/v/2', '/opt/v', 0))), 'component-location-changed');
 });
 
+test('a behavior row is about another Claude model only when both names show it', () => {
+  const at = behavesAs => evidence([component('cli', '/opt/v/1', '/opt/v', 'one')],
+    { modelSettings: { availableModels: null, customModel: null, behavesAs } });
+  const refusal = (selected, row) => evaluateRuntimeUpdate(at([]), at([[row, 'other-model']]), selected).reason;
+  for (const [selected, row] of [['claude-opus-5-6', 'claude-sonnet-5-6'], ['claude-opus-5-6[1m]', 'claude-haiku-5-5'],
+    ['opus', 'sonnet'], ['opus[1m]', 'haiku']]) assert.equal(refusal(selected, row), null, `${selected} and ${row}`);
+  for (const [selected, row] of [['opus', 'claude-opus-5-6'], ['opus[1m]', 'claude-opus-5-6'], ['default', 'claude-opus-5-6'],
+    ['claude-opus-5-6', 'opus'], ['claude-opus-5-6[1m]', 'default'], ['default', 'sonnet'], ['opus', 'default'],
+    ['opusplan', 'sonnet'], ['opus', 'gateway-model'], ['gateway-model', 'claude-opus-5-6'],
+    ['claude-opus-5-6', 'claude-opus-5-6[1m]'], ['opus', 'OPUS[1m]'], [null, 'claude-opus-5-6']])
+    assert.equal(refusal(selected, row), 'model-settings-changed', `${selected} and ${row}`);
+});
+
 test('shared update evidence never authorizes a new launch', () => {
   const shape = 'the command itself', before = descriptor(shape, 'one'), after = descriptor(shape, 'two');
   const routes = createTrustedHostRoutes();

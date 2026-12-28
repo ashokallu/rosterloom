@@ -162,11 +162,11 @@ npm install --global @xai-official/grok@1.0.116
 
 - Needs `mcode`. ACP support is part of the CLI. The integration also needs
   Node.js when the CLI comes from the vendor script.
-- Tested: CLI `0.9.2`.
+- Tested: CLI `0.9.3`.
 - Vendor: [MiniMax Code](https://github.com/MiniMax-AI/minimax-code).
 
 ```bash
-npm install --global @minimax-ai/code@0.9.2
+npm install --global @minimax-ai/code@0.9.3
 ```
 
 If the vendor installer manages the existing CLI, rerun the vendor installer
@@ -236,11 +236,11 @@ npm install --global pi-acp@0.0.36
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.32.0`.
+- Tested: CLI `0.33.1`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.32.0
+npm install --global @qwen-code/qwen-code@0.33.1
 ```
 
 ### Mistral Vibe: `vibe`

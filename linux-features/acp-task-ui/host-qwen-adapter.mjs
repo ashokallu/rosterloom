@@ -341,7 +341,15 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
       if ((await proof()).runtimeRevision !== discoveryProof.runtimeRevision)
         throw Error('Qwen installation changed during discovery; retry');
       const publicCatalog = modelOptions.map(({ wireValue, ...row }) => row);
+      // The owner's per-model settings also shape a launch. A name does not.
+      const settings = id => {
+        const row = configured.find(entry => (typeof entry === 'string' ? entry : entry.id) === id);
+        if (row === null || typeof row !== 'object') return null;
+        const { name, ...rest } = row; return rest;
+      };
       catalog = { modelOptions, observedAt: new Date().toISOString(),
+        modelIdentities: Object.fromEntries(modelOptions.map(row => [row.id, createHash('sha256')
+          .update(JSON.stringify(['qwen-route-v1', row.wireValue, settings(row.id)])).digest('hex')])),
         catalogRevision: createHash('sha256').update(JSON.stringify(publicCatalog)).digest('hex') };
       return { refreshed: true };
     } catch (error) {
@@ -359,6 +367,7 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
       runtimeIdentityVerified: !!p, confinementVerified: eligible,
       runtimeRevision: p?.runtimeRevision ?? null, catalogRevision: catalog?.catalogRevision ?? null,
       modelOptions: eligible ? catalog.modelOptions.map(({ wireValue, ...row }) => row) : [],
+      modelIdentities: eligible ? catalog.modelIdentities : {},
       modelDiscovery: catalog ? { source: 'acp-session-config', observedAt: catalog.observedAt,
         billing: 'managed-plan', provider: 'qwen-official' } : null };
   }

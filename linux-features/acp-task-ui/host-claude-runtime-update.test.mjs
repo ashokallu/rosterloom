@@ -426,6 +426,7 @@ const UNRELATED_SETTINGS = [
 const SELECTED_SETTINGS = [
   ['how the selected model behaves', settings([{ ...PICKER[0], behavesAs: 'other-model' }, PICKER[1]])],
   ['the selected model through its base name', settings([...PICKER, { model: 'opus', behavesAs: 'other-model' }])],
+  ['a full model ID the selected alias may mean', settings([...PICKER, { model: 'claude-opus-5-6', behavesAs: 'other-model' }])],
   ['an allowlist without the selected model', settings(PICKER, { availableModels: ['haiku'] })],
 ];
 

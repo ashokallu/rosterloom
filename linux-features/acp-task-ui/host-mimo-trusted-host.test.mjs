@@ -268,7 +268,8 @@ function hostFixture({ permissionPrompt = false } = {}) {
       if (!options.discovery) state.confined++;
       const transport = peer();
       transport.reap = async () => { transport.close(); return { status: "CONFIRMED_EMPTY", runRootRemoved: true }; };
-      return { transport, confined: true, beginPrompt() {}, endPrompt() {}, stopNewBrokerRequests() {},
+      return { transport, confined: true, runtimeRevision: (await runtime.verifyRuntime()).runtimeRevision,
+        beginPrompt() {}, endPrompt() {}, stopNewBrokerRequests() {},
         revokeBrokerRequests() {} };
     },
     prepareTrustedHostSession: async (options) => {
@@ -771,6 +772,37 @@ test("a MiMo refresh never publishes models from an older runtime or over a newe
   release();
   await older;
   assert.deepEqual((await adapter.readinessCheck()).modelOptions.map((model) => model.id), MIMO_MODELS.slice(1));
+});
+
+test("MiMo publishes models only under the runtime its discovery launched", async (t) => {
+  const f = hostFixture();
+  const updated = "2".repeat(64);
+  let current = revision, launchedBy = null;
+  f.runtime.verifyRuntime = async () => ({ eligible: true, cliVersion: MIMO_CLI_VERSION, runtimeRevision: current });
+  const launch = f.runtime.createConfinedTransport;
+  f.runtime.createConfinedTransport = async (options) => (launchedBy ?? launch)(options);
+  const adapter = await createMimoAdapter({ featureDir, coreDir, runtime: f.runtime });
+  t.after(() => adapter.shutdown());
+
+  // The update lands after the adapter's check and only the launcher sees it.
+  f.state.models = MIMO_MODELS.slice(1);
+  launchedBy = (options) => { current = updated; return launch(options); };
+  assert.equal((await adapter.discoverModelOptions()).refreshed, false);
+  current = revision;
+  const older = await adapter.readinessCheck();
+  assert.equal(older.runtimeRevision, revision);
+  assert.equal(older.eligible, false, "the older runtime never shows the newer runtime's models");
+
+  // A launch that cannot say what it ran proves nothing about its models.
+  launchedBy = async (options) => { const { runtimeRevision, ...launched } = await launch(options); return launched; };
+  assert.equal((await adapter.discoverModelOptions()).refreshed, false);
+
+  launchedBy = null;
+  current = updated;
+  assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+  const newer = await adapter.readinessCheck();
+  assert.equal(newer.runtimeRevision, updated);
+  assert.deepEqual(newer.modelOptions.map((model) => model.id), MIMO_MODELS.slice(1));
 });
 
 test("MiMo drops a starting session only when a refresh withdraws its model or runtime", async () => {

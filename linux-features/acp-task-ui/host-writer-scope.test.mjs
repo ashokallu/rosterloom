@@ -71,7 +71,14 @@ test('project tools refuse a user-writable copy of Bubblewrap', async t => {
 for (const [name, createTransport] of [["ordinary", ordinaryTransport], ["research", researchTransport]]) {
   for (const enabled of [false, true]) test(`${name} transport records and closes a real shared writer scope (project tools ${enabled ? "enabled" : "disabled"})`, { timeout: 30000 }, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), "shared-writer-scope-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
+    let transport, shellBroker;
+    // Hooks run in registration order, and a broker cannot close once its
+    // socket folder is gone. Each step runs even if the one before it failed.
+    t.after(async () => {
+      try { await shellBroker?.close(); } catch {}
+      try { transport?.close(); await transport?.reap({ allowEscalated: true }); } catch {}
+      await rm(root, { recursive: true, force: true });
+    });
     const featureDir = path.join(root, "feature"), rootDir = path.join(root, "state");
     const target = path.join(root, "checkout"), git = path.join(target, ".git"), objects = path.join(git, "objects");
     await mkdir(featureDir); await mkdir(objects, { recursive: true });
@@ -87,8 +94,6 @@ for (const [name, createTransport] of [["ordinary", ordinaryTransport], ["resear
     const identity = async dir => { const info = await stat(dir); return `${info.dev}:${info.ino}`; };
     const worktree = { path: target, creatorChildId: child.childId, ownerEpoch: 1,
       rootIdentity: await identity(target), gitIdentity: await identity(git), objectsIdentity: await identity(objects) };
-    let transport, shellBroker;
-    t.after(async () => { try { await shellBroker?.close(); transport?.close(); await transport?.reap({ allowEscalated: true }); } catch {} });
     const scopeOptions = { featureDir, rootDir, childId: child.childId,
       parentTaskId, target, worktree,
       authority: { schema: 1, generationId: "grant_fixture", isCurrent: () => true } };
@@ -119,7 +124,7 @@ for (const [name, createTransport] of [["ordinary", ordinaryTransport], ["resear
       if (shellBroker) {
         const job = await runShellJob(shellBroker, path.join(root, "shell.sock"),
           { jobId: "shell_job", command: "printf shell-tracked > shell-result" });
-        assert.equal(job.exit, 0, job.output);
+        assert.equal(job.exit, 0);
         assert.equal(await readFile(path.join(target, "shell-result"), "utf8"), "shell-tracked");
         await shellBroker.close();
       }
@@ -396,41 +401,123 @@ function runShellJob(broker, socketPath, { jobId, command, timeout = 5000 }) {
   });
 }
 
+// A running sandboxed job whose process list the test controls once it settles.
+async function drainingJob(t, listWhileSettling) {
+  const f = await fixture(t);
+  const real = createProcReader(), bootId = await real.bootId();
+  const self = (await real.list()).find(row => row.pid === process.pid);
+  const init = { ...self, pid: 2 ** 30, startTicks: self.startTicks + 1 };
+  let settling = false;
+  const proc = { ...real, bootId: async () => bootId,
+    list: async () => settling ? listWhileSettling({ self, init }) : [self, init] };
+  const jobs = createWriterJobRegistry({ rootDir: f.stateRoot, childId: f.childId, parentTaskId: "task_1", proc });
+  const controller = await beginHeldWriterScope({
+    transport: fakeTransport({ rows: [self], bootId,
+      helperSha256: createHash("sha256").update("fixture static gate").digest("hex"),
+      identity: { pid: self.pid, processGroupId: self.pgrp, startTicks: String(self.startTicks) } }),
+    rootDir: f.stateRoot, childId: f.childId, creatorChildId: f.childId, parentTaskId: "task_1", ownerEpoch: 1,
+    targetMode: "isolated-worktree", targetPath: f.targetPath,
+    worktree: { rootIdentity: "1:2", gitIdentity: "1:3", objectsIdentity: "1:4" },
+    grantGenerationId: "grant_fixture", isCurrent: () => true, helperPath: f.helperPath, jobRegistry: jobs, proc,
+    readNamespace: async () => "pid:[5]", now: () => "2026-11-05T00:00:00.000Z" });
+  assert.equal((await controller.release()).ok, true);
+  const registration = await jobs.intent({ jobKind: "shell", jobId: "drain_job", callerSessionId: "session_1",
+    callerCallId: "call_drain_job", commandDigest: "8".repeat(64), timeoutMs: 5000 });
+  await jobs.started(registration, { pid: self.pid }, { childPid: init.pid,
+    mountNamespace: 1, networkNamespace: 2, pidNamespace: 3 });
+  settling = true;
+  return { jobs, settle: () => jobs.settled(registration, { exitCode: 0 }) };
+}
+
 test("a writer job settles once its sandbox init drains and stays unknown while it remains", { timeout: 15000 }, async t => {
   for (const [lingers, state] of [[2, "settled"], [Infinity, "unknown"]]) {
-    const f = await fixture(t);
-    const real = createProcReader(), bootId = await real.bootId();
-    const self = (await real.list()).find(row => row.pid === process.pid);
-    const init = { ...self, pid: 2 ** 30, startTicks: self.startTicks + 1 };
-    let settling = false, polls = 0;
-    const proc = { ...real, bootId: async () => bootId,
-      list: async () => [self, ...(settling && ++polls > lingers ? [] : [init])] };
-    const jobs = createWriterJobRegistry({ rootDir: f.stateRoot, childId: f.childId, parentTaskId: "task_1", proc });
-    const controller = await beginHeldWriterScope({
-      transport: fakeTransport({ rows: [self], bootId,
-        helperSha256: createHash("sha256").update("fixture static gate").digest("hex"),
-        identity: { pid: self.pid, processGroupId: self.pgrp, startTicks: String(self.startTicks) } }),
-      rootDir: f.stateRoot, childId: f.childId, creatorChildId: f.childId, parentTaskId: "task_1", ownerEpoch: 1,
-      targetMode: "isolated-worktree", targetPath: f.targetPath,
-      worktree: { rootIdentity: "1:2", gitIdentity: "1:3", objectsIdentity: "1:4" },
-      grantGenerationId: "grant_fixture", isCurrent: () => true, helperPath: f.helperPath, jobRegistry: jobs, proc,
-      readNamespace: async () => "pid:[5]", now: () => "2026-11-05T00:00:00.000Z" });
-    assert.equal((await controller.release()).ok, true);
-    const registration = await jobs.intent({ jobKind: "shell", jobId: "drain_job", callerSessionId: "session_1",
-      callerCallId: "call_drain_job", commandDigest: "8".repeat(64), timeoutMs: 5000 });
-    await jobs.started(registration, { pid: self.pid }, { childPid: init.pid,
-      mountNamespace: 1, networkNamespace: 2, pidNamespace: 3 });
-    settling = true;
-    const settled = jobs.settled(registration, { exitCode: 0 });
-    if (state === "settled") assert.equal(await settled, true);
-    else await assert.rejects(settled, /ACP_WRITER_JOB_SANDBOX_UNDRAINED/u);
+    let polls = 0;
+    const { jobs, settle } = await drainingJob(t, ({ self, init }) => [self, ...(++polls > lingers ? [] : [init])]);
+    if (state === "settled") assert.equal(await settle(), true);
+    else await assert.rejects(settle(), /ACP_WRITER_JOB_SANDBOX_UNDRAINED/u);
     assert.equal(jobs.snapshot().jobs[0].state, state);
   }
+});
+
+test("a late process-list result cannot change a job another transition settled", { timeout: 15000 }, async t => {
+  for (const late of ["fails", "still shows the init"]) {
+    let polls = 0, finish, reached;
+    const waiting = new Promise(resolve => { reached = resolve; });
+    const { jobs, settle } = await drainingJob(t, ({ self, init }) => {
+      polls += 1;
+      if (polls === 1) return [self, init];
+      if (polls > 2) return [self];
+      reached();
+      return new Promise((resolve, reject) => {
+        finish = () => late === "fails" ? reject(Error("fixture process list failure")) : resolve([self, init]);
+      });
+    });
+    const first = settle();
+    first.catch(() => {});
+    await waiting;
+    assert.equal(await settle(), true);
+    const before = jobs.snapshot();
+    assert.equal(before.jobs[0].state, "settled");
+    finish();
+    await assert.rejects(first, /ACP_WRITER_JOB_SETTLE_STATE_INVALID/u);
+    assert.deepEqual(jobs.snapshot(), before);
+  }
+});
+
+// Holds a job's start callback until the test allows it. A job refused before
+// that callback must fail the wait, and cleanup must always release the hold.
+function holdJobStart() {
+  let allow, observe;
+  const allowed = new Promise(resolve => { allow = resolve; });
+  const observed = new Promise(resolve => { observe = resolve; });
+  return {
+    allow,
+    async wait() { observe(); await allowed; },
+    observedOrExit: job => Promise.race([observed, job.then(({ exit }) => {
+      throw Error(`writer job exited before its start was observed (exit ${exit})`);
+    })]),
+  };
+}
+
+async function closeHeldBroker(hold, broker) {
+  hold.allow();
+  await broker?.close();
+}
+
+test("a writer job refused before it starts fails promptly and its broker still closes", { timeout: 15000 }, async t => {
+  const hold = holdJobStart();
+  let broker;
+  t.after(() => closeHeldBroker(hold, broker));
+  const f = await fixture(t);
+  const socketPath = path.join(f.root, "shell.sock");
+  const unused = () => { throw Error("a refused job must not reach this step"); };
+  broker = await startOpenCodeShellBroker({
+    socketPath, workspace: f.targetPath, gitPlaceholder: path.join(f.targetPath, ".git"), writable: true,
+    writerJobRegistry: { intent: async () => { throw Error("fixture refusal"); },
+      started: unused, settled: unused, failed: unused },
+    writerJobGate: { fd: 3, sandboxArgs: unused, stdio: unused, attach: unused },
+  });
+  const job = runShellJob(broker, socketPath, { jobId: "refused_job", command: "true" });
+  await assert.rejects(hold.observedOrExit(job),
+    { message: "writer job exited before its start was observed (exit 126)" });
+  let released = false;
+  const held = hold.wait().then(() => { released = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(released, false);
+  await closeHeldBroker(hold, broker);
+  await held;
+  assert.equal(broker.snapshot().closed, true);
+  await assert.rejects(stat(socketPath), { code: "ENOENT" });
 });
 
 test("the actual shell broker registers and observes a normal job under one writer generation", {
   timeout: 30000,
 }, async (t) => {
+  const hold = holdJobStart();
+  let broker;
+  // Registered before the fixture's own cleanup, so a timed-out test still
+  // closes its listener before the socket folder is removed.
+  t.after(() => closeHeldBroker(hold, broker));
   const f = await fixture(t);
   const proc = createProcReader();
   const bootId = await proc.bootId();
@@ -454,9 +541,6 @@ test("the actual shell broker registers and observes a normal job under one writ
     expectedSha256: createHash("sha256").update(await readFile(gateBinary)).digest("hex"),
   });
   t.after(() => writerJobGate.close());
-  let allowStarted, startedObservedResolve;
-  const allowStartedPromise = new Promise(resolve => { allowStarted = resolve; });
-  const startedObserved = new Promise(resolve => { startedObservedResolve = resolve; });
   const gatedJobs = Object.freeze({
     bind: jobs.bind.bind(jobs),
     replay: jobs.replay.bind(jobs),
@@ -464,8 +548,7 @@ test("the actual shell broker registers and observes a normal job under one writ
     releaseObservation: jobs.releaseObservation.bind(jobs),
     intent: jobs.intent.bind(jobs),
     async started(registration, child, sandbox) {
-      startedObservedResolve();
-      await allowStartedPromise;
+      await hold.wait();
       return jobs.started(registration, child, sandbox);
     },
     settled: jobs.settled.bind(jobs),
@@ -499,7 +582,7 @@ test("the actual shell broker registers and observes a normal job under one writ
     writable: true,
     writerJobRegistry: gatedJobs,
   }), /OPENCODE_SHELL_JOB_GATE_INVALID/u);
-  const broker = await startOpenCodeShellBroker({
+  broker = await startOpenCodeShellBroker({
     socketPath,
     workspace: f.targetPath,
     gitPlaceholder: path.join(f.targetPath, ".git"),
@@ -512,22 +595,20 @@ test("the actual shell broker registers and observes a normal job under one writ
     const running = runShellJob(broker, socketPath, {
       jobId: "shell_job", command: "printf entered > pre-release.txt; sleep 2; printf scoped-host-job",
     });
-    await startedObserved;
+    await hold.observedOrExit(running);
     await assert.rejects(readFile(path.join(f.targetPath, "pre-release.txt"), "utf8"),
       { code: "ENOENT" });
-    allowStarted();
+    hold.allow();
     await Promise.race([
       waitFor(() => {
         const rows = jobs.snapshot().jobs;
         if (rows.some(job => job.state === "running")) return true;
         if (rows.some(job => ["settled", "failed", "unknown"].includes(job.state)))
-          throw Error(`writer job ended before running: ${JSON.stringify(rows)}`);
+          throw Error(`writer job ended before running: ${rows.map(job => job.state).join()}`);
         return false;
       }),
-      running.then(result => {
-        throw Error(`writer job exited before running was observed: ${JSON.stringify({
-          result, jobs: jobs.snapshot(), broker: broker.snapshot(),
-        })}`);
+      running.then(({ exit }) => {
+        throw Error(`writer job exited before running was observed (exit ${exit})`);
       }),
     ]);
     const restartedWhileRunning = await restoreWriterJobRegistry({
@@ -605,7 +686,7 @@ test("the actual shell broker registers and observes a normal job under one writ
     assert.equal(restartedAfterInterruption.releaseObservation().reason,
       "job-observation-incomplete");
   } finally {
-    await broker.close();
+    await closeHeldBroker(hold, broker);
     jobs.close();
     await controller.retire();
     await writerJobGate.close();

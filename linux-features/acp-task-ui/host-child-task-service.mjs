@@ -745,6 +745,9 @@ const TASK_COUNCIL_SCHEMA_VERSION = 1;
 const TASK_COUNCIL_MAX_BYTES = 256 * 1024;
 const TASK_COUNCIL_MAX_RECORDS = 512;
 const TASK_COUNCIL_SCOPES = Object.freeze(["task", "turn", "prompt"]);
+// Agents name the children their shutdown could not settle differently.
+const reportedUnsettledChildren = result =>
+  result?.unconfirmedChildIds ?? result?.unreconciledChildIds ?? result?.remainingChildIds;
 const MODEL_SELECTION_CACHE_MS = 24 * 60 * 60_000;
 const OPENCODE_DISCOVERY_CONCURRENCY = 2;
 const OPENCODE_DISCOVERY_QUEUE_LIMIT = 64;
@@ -2466,8 +2469,7 @@ export function createAcpChildTaskHost(options = {}) {
         continue;
       }
       const readiness = await adapterReadiness(adapter);
-      if (!readiness.eligible || !selectedModelUnchanged(adapter, config, readiness) ||
-          readiness.runtimeRevision !== config.runtimeRevision || !configIsOffered(readiness.modelOptions, config)) {
+      if (!readiness.eligible || !groupMemberIsCurrent(adapter, config, readiness)) {
         skipped.push({ kind: config.kind, modelId: config.modelId, effortId: config.effortId,
           reason: "runtime-not-ready" });
         continue;
@@ -3534,14 +3536,20 @@ export function createAcpChildTaskHost(options = {}) {
   // What each agent's catalogs said about every model, so a selection can be
   // told apart from changes to other models. OpenCode keeps its own lease above.
   const observedCatalogs = new Map();
+  // These adapters choose a provider, account or wire value that their public
+  // rows leave out, so equal rows alone never prove an unchanged model.
+  const HIDDEN_ROUTE_KINDS = new Set(["vibe", "deepseek", "qwen-code", "mimo", "mcode"]);
+  function provesEveryModel(modelOptions, modelIdentities) {
+    return modelIdentities !== null && typeof modelIdentities === "object" && Array.isArray(modelOptions) &&
+      modelOptions.every(({ id }) => Object.hasOwn(modelIdentities, id) &&
+        typeof modelIdentities[id] === "string" && /^[0-9a-f]{64}$/.test(modelIdentities[id]));
+  }
   function rememberCatalog(adapter, ready, reportedRevision, modelIdentities) {
     let observed = ready;
-    if (adapter.kind === "vibe") {
-      // Vibe's revision also binds its account and provider, which these rows
-      // do not show. Only a digest for every offered model stands in for them.
-      if (modelIdentities === null || typeof modelIdentities !== "object" ||
-          !ready.modelOptions.every(({ id }) => Object.hasOwn(modelIdentities, id) &&
-            typeof modelIdentities[id] === "string" && /^[0-9a-f]{64}$/.test(modelIdentities[id]))) return;
+    if (HIDDEN_ROUTE_KINDS.has(adapter.kind)) {
+      // Only a digest for every offered model stands in for what is hidden.
+      if ((reportedRevision !== null && reportedRevision !== ready.catalogRevision) ||
+          !provesEveryModel(ready.modelOptions, modelIdentities)) return;
       observed = { ...ready, modelOptions: ready.modelOptions.map(row =>
         ({ ...row, modelIdentity: modelIdentities[row.id] })) };
     // Any other revision that covers more than these rows cannot be judged by them.
@@ -3555,6 +3563,11 @@ export function createAcpChildTaskHost(options = {}) {
   function selectedModelUnchanged(adapter, config, readiness) {
     return readiness.catalogRevision === config?.catalogRevision ||
       observedCatalogs.get(adapter.kind)?.unchanged(config, readiness) === true;
+  }
+  // The catalog rule a new session's send applies. OpenCode has its own lease.
+  function selectionSurvivesCatalog(adapter, config, readiness) {
+    return selectedModelUnchanged(adapter, config, readiness) ||
+      (adapter.kind === "opencode" && openCodeCatalogLease().permits(config, readiness));
   }
   // Reuse the five-hour host-verified catalog at prepare/commit instead of
   // making Send repeat slow discovery. Write signatures are checked separately
@@ -4804,10 +4817,7 @@ export function createAcpChildTaskHost(options = {}) {
             }
           }
         }
-        const historicalFloors = records.filter((record) =>
-          record.actor === "codex" && record.state === "interrupted-not-dispatched" &&
-          record.delivery === "not-dispatched" && (record.custodyHold != null || record.workspaceHold?.schema === 1) &&
-          typeof record.custodyCohortId === "string");
+        const historicalFloors = records.filter(retiredCustodyFloor);
         const historicalProtections = historicalFloors.map((record) => ({
           cohortId: record.custodyCohortId,
           floorOrdinal: Number.isSafeInteger(record.ordinal) ? record.ordinal : 0,
@@ -4854,14 +4864,12 @@ export function createAcpChildTaskHost(options = {}) {
         await withFollowUpQueueLock(childId, async () => {
           const sorted = [...entries].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
           const held = sorted.filter((entry) => entry.state === "held" && (entry.custodyHold != null || entry.workspaceHold?.schema === 1));
-          // A fail-closed Codex head is an ordering floor only while its
-          // durable cohort provenance exists. It protects exactly the rows
-          // that carry its cohort id, never rows from a later crash.
-          const failedCodexFloor = sorted.filter((entry) => entry.actor === "codex" &&
-            entry.state === "interrupted-not-dispatched" && entry.delivery === "not-dispatched" &&
-            (entry.custodyHold != null || entry.workspaceHold?.schema === 1) && typeof entry.custodyCohortId === "string" &&
+          // A retired head is an ordering floor only while its durable cohort
+          // provenance exists. It protects exactly the rows that carry its
+          // cohort id, never rows from a later crash.
+          const retiredFloors = sorted.filter((entry) => retiredCustodyFloor(entry) &&
             Number.isSafeInteger(entry.ordinal));
-          const floorRows = [...held, ...failedCodexFloor];
+          const floorRows = [...held, ...retiredFloors];
           if (floorRows.length) {
             const protectedCohorts = new Set([...floorRows]
               .map((entry) => entry.custodyCohortId).filter((id) => typeof id === "string"));
@@ -5236,6 +5244,18 @@ export function createAcpChildTaskHost(options = {}) {
     if (unconfirmed) throw Object.assign(new Error("queued follow-up retirement could not be persisted"),
       { code: "FOLLOW_UP_RETIREMENT_PENDING" });
     return count;
+  }
+  const DELETED_BEFORE_DISPATCH = "deleted before dispatch";
+  function deletedBeforeDispatch(row) {
+    return row.state === "failed" && row.delivery === "not-dispatched" && row.reason === DELETED_BEFORE_DISPATCH;
+  }
+  // A held row that recovery or the owner retired without sending it. Its
+  // record still names the rows that were waiting behind it, so a later crash
+  // can keep exactly those; the retired row itself is never revived.
+  function retiredCustodyFloor(row) {
+    return (row.custodyHold != null || row.workspaceHold?.schema === 1) && typeof row.custodyCohortId === "string" &&
+      (row.actor === "codex" && row.state === "interrupted-not-dispatched" && row.delivery === "not-dispatched" ||
+        deletedBeforeDispatch(row) && Array.isArray(row.custodyCohortMembers));
   }
   function heldBeforeDispatch(item) {
     return item.state === "held" && item.delivery === "not-dispatched" &&
@@ -5636,9 +5656,16 @@ export function createAcpChildTaskHost(options = {}) {
   // that row without the live session. An in-process fence still refuses.
   function followUpDeletable(child, messageId) {
     if ([STATUS_STARTING, STATUS_RUNNING].includes(child.status)) return true;
+    if (child.status !== STATUS_RECONCILIATION_REQUIRED || reconciliationRequired.has(child.childId)) return false;
     const item = (followUpQueues.get(child.childId) ?? []).find(entry => entry.messageId === messageId);
-    return child.status === STATUS_RECONCILIATION_REQUIRED && !reconciliationRequired.has(child.childId) &&
-      item != null && heldBeforeDispatch(item);
+    // Repeating a deletion that already succeeded must be able to say so.
+    return item != null ? heldBeforeDispatch(item) : followUpDeletionConfirmed(child.childId, messageId);
+  }
+
+  function followUpDeletionConfirmed(childId, messageId) {
+    const row = [...(followUpRecent.get(childId) ?? []), ...(recoveredFollowUps.get(childId)?.entries ?? [])]
+      .find(entry => entry.messageId === messageId);
+    return row != null && deletedBeforeDispatch(row);
   }
 
   async function deleteQueuedFollowUp(params) {
@@ -5671,10 +5698,7 @@ export function createAcpChildTaskHost(options = {}) {
         // retired is an idempotent success, not a refusal: the caller is
         // told the item is gone. Anything else (sending, delivered) still
         // refuses.
-        const recent = (followUpRecent.get(childId) ?? []).find(row => row.messageId === messageId);
-        if (found.refused.code === "follow_up_not_queued" && recent != null &&
-            recent.state === "failed" && recent.delivery === "not-dispatched" &&
-            recent.reason === "deleted before dispatch") {
+        if (found.refused.code === "follow_up_not_queued" && followUpDeletionConfirmed(childId, messageId)) {
           return succeed({ deleted: true, alreadyDeleted: true, childId, messageId, state: "failed", delivery: "not-dispatched" });
         }
         return found.refused;
@@ -5686,7 +5710,7 @@ export function createAcpChildTaskHost(options = {}) {
       // whose deletion is still unconfirmed, and a retry can re-delete it.
       let confirmed;
       try {
-        confirmed = await failQueuedFollowUp(found.item, "deleted before dispatch", "not-dispatched",
+        confirmed = await failQueuedFollowUp(found.item, DELETED_BEFORE_DISPATCH, "not-dispatched",
           { retainDraft: found.item.state === "held" });
       }
       catch (error) {
@@ -7965,6 +7989,26 @@ export function createAcpChildTaskHost(options = {}) {
       ![...currentCheckoutStarts].some(start => start.resolvedChildId === peerId);
   }
 
+  // Failed messages are kept so the owner can still read them. One that is
+  // recorded as never sent is history, and waiting would not clear it. Any
+  // other, unreadable or unexpected file may still mean work.
+  async function savedFollowUpsUnsettled(childId) {
+    if (!await pendingWorkspaceRecoveryMessages(childId)) return false;
+    try {
+      const directory = path.join(followUpQueueDir, childId);
+      if (!(await lstat(directory)).isDirectory()) return true;
+      const names = await readdir(directory);
+      if (names.length > MAX_RECOVERED_QUEUE_ENTRIES || names.some(name => !name.endsWith(".json"))) return true;
+      for (const name of names) {
+        const messageId = name.slice(0, -5);
+        const record = await readFollowUpRecord(childId, messageId, followUpRecordPath(childId, messageId));
+        if (record.delivery !== "not-dispatched" || !["failed", "interrupted-not-dispatched"].includes(record.state))
+          return true;
+      }
+      return false;
+    } catch { return true; }
+  }
+
   // The durable half of that finding: the peer's last turn is fully recorded
   // and no message waits on disk. Callers repeat the synchronous check after it.
   async function idleCheckoutPeersSettled(request, childId) {
@@ -7975,7 +8019,7 @@ export function createAcpChildTaskHost(options = {}) {
       const peer = (await store.read({ childId: peerId }).catch(() => null))?.child;
       if (peer?.status !== STATUS_RUNNING || peer.binding?.sessionId !== live.sessionId ||
           peer.recoveryFence || peer.outputReconciliation || followUpLiveIdleProblem(peer) ||
-          await pendingWorkspaceRecoveryMessages(peerId) || await writerDeliveryProblem(peer)) return false;
+          await savedFollowUpsUnsettled(peerId) || await writerDeliveryProblem(peer)) return false;
     }
     return true;
   }
@@ -9675,6 +9719,14 @@ export function createAcpChildTaskHost(options = {}) {
     const model = modelOptions?.find((entry) => entry.id === config?.modelId);
     return model != null && validAllowedReasoningEfforts(config.allowedReasoningEfforts) &&
       effectiveReasoningEfforts(config).every(id => model.effortOptions.some(entry => entry.id === id));
+  }
+
+  // A selection group chooses for the caller, so it takes only a member whose
+  // own model and runtime are still the ones the owner chose. A direct launch
+  // names its choice and may adopt newer verified metadata instead.
+  function groupMemberIsCurrent(adapter, config, readiness) {
+    return selectedModelUnchanged(adapter, config, readiness) &&
+      readiness.runtimeRevision === config.runtimeRevision && configIsOffered(readiness.modelOptions, config);
   }
 
   // The exact live choices a request may bind. A resumed session keeps its
@@ -13977,7 +14029,9 @@ export function createAcpChildTaskHost(options = {}) {
       // Grok and Vibe bind selection to more than the normalized UI choices.
       // Vibe includes its account and runtime identities; recomputing a hash
       // from the visible options alone would erase that binding.
-      const boundCatalogRevision = ["grok-build", "vibe"].includes(adapter.kind)
+      // DeepSeek's revision also covers custom provider routes when it has any.
+      const boundCatalogRevision = ["grok-build", "vibe"].includes(adapter.kind) ||
+          (adapter.kind === "deepseek" && provesEveryModel(modelOptions, result?.modelIdentities))
         ? trimmed(result?.catalogRevision) : null;
       const boundCatalogVerified = adapter.kind === "grok-build"
         ? modelOptions !== null && /^[0-9a-f]{64}$/.test(boundCatalogRevision ?? "") &&
@@ -35205,6 +35259,10 @@ export function createAcpChildTaskHost(options = {}) {
     const data = result.json;
     let trustedHostRouteReady = true;
     const adapter = adapters.get(kind);
+    const inSelectionGroup = config => (config.targetMode ?? 'read-only') === 'read-only' &&
+      configAccessMode(selected.grant, config) === SANDBOXED_ACCESS &&
+      (selected.grant.selectionGroups ?? []).some(group => group.members.some(member => member.kind === config.kind &&
+        member.modelId === config.modelId && member.effortId === config.effortId));
     const selections = await Promise.all(chosen.map(async config => {
       const trusted = trustedHostForConfig(selected.grant, config);
       const runtimeChanged = config.runtimeRevision !== data.runtimeRevision;
@@ -35248,7 +35306,12 @@ export function createAcpChildTaskHost(options = {}) {
       return { modelId: config.modelId, effortId: config.effortId,
         accessMode: config.accessMode === TRUSTED_ACCESS || trusted != null ? TRUSTED_ACCESS : 'ordinary',
         targetMode: config.targetMode ?? 'read-only',
-        offered, grantMatches: offered && routeMatches, runtimeChanged, catalogChanged,
+        // A runtime update is judged by its own route rules above. Without one,
+        // the selected model itself must be unchanged or Send will refuse it.
+        offered, grantMatches: offered && routeMatches &&
+          (runtimeChanged || !catalogChanged || selectionSurvivesCatalog(adapter, config, data)),
+        runtimeChanged, catalogChanged,
+        ...(inSelectionGroup(config) ? { selectionGroupMatches: groupMemberIsCurrent(adapter, config, data) } : {}),
         ...(binding === null ? {} : { trustedHostBinding: binding.state,
           ...(binding.changedInput === null ? {} : { changedInput: binding.changedInput }) }) };
     }));
@@ -35260,7 +35323,8 @@ export function createAcpChildTaskHost(options = {}) {
       ...(requiresTrustedHost ? { trustedHostRouteReady } : {}),
       ...(routeRefresh?.revision == null ? {} : { trustedHostRoutesRevision: routeRefresh.revision }),
       nextAction: requiresTrustedHost && !trustedHostRouteReady ? 'trusted-host-route-unavailable' :
-        !grantMatches ? 'selection-refresh-required' : 'ready' });
+        !grantMatches ? 'selection-refresh-required' :
+        selections.some(item => item.selectionGroupMatches === false) ? 'selection-group-refresh-required' : 'ready' });
   }
 
   async function waitWithin(work, deadlineAt) {
@@ -35375,7 +35439,7 @@ export function createAcpChildTaskHost(options = {}) {
           }
           confirmed = outcome.value?.confirmedEmpty === true;
           ownedEmpty = confirmed || outcome.value?.ownedProcessesConfirmedEmpty === true;
-          const remaining = outcome.value?.unconfirmedChildIds ?? outcome.value?.unreconciledChildIds;
+          const remaining = reportedUnsettledChildren(outcome.value);
           unconfirmedChildren = Array.isArray(remaining) ? remaining : null;
           if (ownedEmpty || outcome.timedOut) break;
         }
@@ -35408,7 +35472,7 @@ export function createAcpChildTaskHost(options = {}) {
           } else {
             emptyAdapterKinds.delete(adapter.kind);
             if (!unconfirmedAdapters.includes(adapter.kind)) unconfirmedAdapters.push(adapter.kind);
-            const remaining = outcome.value?.unconfirmedChildIds ?? outcome.value?.unreconciledChildIds;
+            const remaining = reportedUnsettledChildren(outcome.value);
             if (Array.isArray(remaining))
               adapterUnconfirmedChildren.set(adapter.kind, remaining);
             else adapterUnconfirmedChildren.delete(adapter.kind);

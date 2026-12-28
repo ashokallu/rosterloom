@@ -1,7 +1,7 @@
 # Structured User Decisions
 
 This opt-in feature replaces the bundled Codex CLI with a locally built,
-source-pinned `0.181.0-alpha.32` binary that adds `request_user_decision`. The tool uses
+source-pinned `0.181.0-alpha.33` binary that adds `request_user_decision`. The tool uses
 the app's native blocking user-input surface for either one non-secret answer,
 an explicit `Approve`/`Decline` response, or provenance-safe steering feedback.
 `attention-alerts` is enabled as a dependency so a decision that remains open
@@ -14,11 +14,11 @@ install or update. Build the pinned binary explicitly first:
 linux-features/structured-user-decisions/build-source.sh
 ```
 
-Official tag `rust-v0.181.0-alpha.32` has annotated tag object
-`eeede760b67db0231ca277e6014cda9a9d074ec4` and resolves to source commit
-`f0f36e63beb5626729251413a2e4e615e088af39`. The build script checks out that
+Official tag `rust-v0.181.0-alpha.33` has annotated tag object
+`9c0b0d49b8d2210e99171a523f9abd3f187f1910` and resolves to source commit
+`cc4a41c7a94a85d3fa2207e8b2a0fd4ae1bbdcf9`. The build script checks out that
 commit, checks and applies both tracked patches, builds `codex` in release mode,
-and verifies `codex-cli 0.181.0-alpha.32`. Use an existing upstream Git checkout
+and verifies `codex-cli 0.181.0-alpha.33`. Use an existing upstream Git checkout
 as a source mirror:
 
 ```bash
@@ -73,7 +73,7 @@ the same staging contract; it never rebuilds the CLI or derives a replacement
 expected digest from mutable candidate bytes.
 
 Signed stable `26.1218.51550` bundles `codex-cli 0.180.0-alpha.5.1`. The
-opt-in composed candidate is `codex-cli 0.181.0-alpha.32`. Staging
+opt-in composed candidate is `codex-cli 0.181.0-alpha.33`. Staging
 checks the bundled and replacement versions separately and verifies the
 candidate digest and rollback receipt.
 The installer checks the signed bundled version before full extraction for
