@@ -16,6 +16,12 @@ controls how the plan is approved.
 Apply these instructions in order. Load each required section before its
 action and retain it while current.
 
+With or without ACP, preserve the owner's requirements and chosen examples.
+Read [independent judgment and evaluation](references/evaluation-integrity.md)
+before scoping a comparison, briefing independent work, changing owner-selected
+material, recommending a significant change or responding to a disputed result.
+For natural-use tests, keep the experimental brief outside the subject's chat.
+
 1. On every message, call `desktop_reminders_read` first when available.
    Follow the [request plane](references/request-plane.md) for authority,
    acknowledgment and steering. Read all pages before acting.

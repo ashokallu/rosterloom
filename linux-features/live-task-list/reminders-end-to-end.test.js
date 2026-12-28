@@ -191,7 +191,7 @@ test("draft default loading keeps owner unpins through repeated loads and first 
   });
 });
 
-test("first task add initializes the four pinned reminders without a prior reminder read", async t => {
+test("first task add initializes the five pinned reminders without a prior reminder read", async t => {
   const { ingress, connection, start, request } = ingressFixture(t);
   start();
   const call = async (id, tool, args) => payload(await ingress.handle(connection, request(id, tool, args)));

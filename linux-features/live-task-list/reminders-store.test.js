@@ -394,12 +394,11 @@ test("cross-chat writes never leak into another chat", t => {
 test("packaged reminder checklist matches the preset and restores a missing Workhorse gate", t => {
   const defaults = require("./default-reminders.json");
   const entries = defaults.map(entry => typeof entry === "string" ? { text: entry } : entry);
-  const skill = fs.readFileSync(path.join(__dirname, "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/SKILL.md"), "utf8");
-  const section = skill.slice(skill.indexOf("### Load default Desktop reminders"),
-    skill.indexOf("### Keep the Desktop task list current"));
+  const skill = fs.readFileSync(path.join(__dirname, "../../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/default-reminders.md"), "utf8");
+  const section = skill.split("### Load default Desktop reminders\n")[1].split("\n### ")[0];
   const entriesAfter = heading => section.split(heading + "\n\n")[1].split(/\n\n(?=\S)/)[0]
     .split(/^ *\d+\. /m).slice(1).map(text => text.replace(/\s+/g, " ").trim());
-  const pinned = entriesAfter("The four initial pins are:");
+  const pinned = entriesAfter("The five initial pins are:");
   const remaining = entriesAfter("The remaining defaults are:");
   assert.deepEqual(pinned, entries.filter(entry => entry.pinned).map(entry => entry.text));
   assert.deepEqual(remaining, entries.filter(entry => !entry.pinned).map(entry => entry.text));
@@ -497,4 +496,52 @@ test("default loaders fill 44 active rows to capacity without counting archive o
   assert.deepEqual(omitted(read().items), texts.slice(21));
   assert.equal(Boolean(draft.snapshot().find(item => item.id === draftPin.id).pinned), false);
   assert.equal(Boolean(read().items.find(item => item.id === savedPin.id).pinned), false);
+});
+
+test("integrity guidance reaches fresh chats and survives the bounded prompt", t => {
+  const { store, scope } = fixture(t);
+  const { formatRemindersForPrompt, MAX_PROMPT_BYTES } = require("./prompt-context.js");
+  const before = store.read(scope, live);
+  store.update(scope, live, {
+    expectedGeneration: before.generation, expectedRevision: before.revision,
+    operationId: "seed-integrity", operations: [{ type: "load-defaults" }],
+  }, "owner");
+  const saved = store.read(scope, live);
+  const pins = saved.items.filter(row => row.pinned);
+  assert.equal(pins.length, 5);
+  const prompt = formatRemindersForPrompt(saved);
+  assert.ok(Buffer.byteLength(prompt) <= MAX_PROMPT_BYTES);
+  for (const pin of pins) assert.ok(prompt.includes(pin.text));
+  for (const phrase of ["chosen examples", "evidence against your view", "Never coach", "without ACP"])
+    assert.ok(pins.some(row => row.text.includes(phrase)));
+  for (const phrase of ["independent judgment", "observations, inferences", "spending limit",
+    "withdraw affected conclusions", "strongest credible alternative"])
+    assert.ok(saved.items.some(row => row.text.includes(phrase)));
+});
+
+test("selective adoption adds only the chosen integrity text and leaves owner changes alone", t => {
+  const { store, scope } = fixture(t);
+  const defaults = require("./default-reminders.json").map(entry => entry.text ?? entry);
+  const write = (operationId, operations, actor) => {
+    const { generation, revision } = store.read(scope, live);
+    return store.update(scope, live, {
+      expectedGeneration: generation, expectedRevision: revision, operationId, operations,
+    }, actor);
+  };
+  const { addedIds } = write("before-upgrade", [
+    { type: "create", text: "Keep my own wording" },
+    { type: "create", text: defaults[0] },
+    { type: "create", text: defaults[1] },
+  ], "owner");
+  write("remove-one", [
+    { type: "pin", itemId: addedIds[0], pinned: true },
+    { type: "delete", itemId: addedIds[1] },
+  ], "owner");
+  const previous = store.read(scope, live).items;
+  const chosen = defaults.find(text => text.startsWith("Protect the owner's intent"));
+  write("only-selected", [{ type: "create", text: chosen }], "main");
+  const result = store.read(scope, live).items;
+  assert.deepEqual(result.filter(row => row.text !== chosen), previous);
+  assert.equal(result.filter(row => row.text === chosen).length, 1);
+  assert.equal(result.some(row => row.text === defaults[0]), false);
 });

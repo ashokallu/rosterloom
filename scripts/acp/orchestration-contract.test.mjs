@@ -146,7 +146,7 @@ test("the packaged reminder preset matches the host's startup defaults", () => {
   const readList = (section, pinned) =>
     Array.from(section.matchAll(/^ {0,2}\d+\. (.+(?:\n {3,}\S.*)*)/gm),
       ([, entry]) => ({ text: entry.replace(/\n +/g, " "), pinned }));
-  const pins = preset.split("The four initial pins are:\n")[1].split("\nThe owner can")[0];
+  const pins = preset.split("The five initial pins are:\n")[1].split("\nThe owner can")[0];
   const remaining = preset.split("The remaining defaults are:\n")[1].split("\nThe 10–15 minute")[0];
   const reminders = [...readList(pins, true), ...readList(remaining, false)];
   const hostDefaults = JSON.parse(readFileSync(new URL("linux-features/live-task-list/default-reminders.json", root)))
@@ -154,7 +154,7 @@ test("the packaged reminder preset matches the host's startup defaults", () => {
       ? { text: entry, pinned: false }
       : { text: entry.text, pinned: entry.pinned === true });
   assert.deepEqual(reminders, hostDefaults);
-  assert.equal(reminders.filter(entry => entry.pinned).length, 4);
+  assert.equal(reminders.filter(entry => entry.pinned).length, 5);
   assert.ok(reminders.every(entry => Buffer.byteLength(entry.text) <= 512));
   assert.match(preset, /Use Desktop's default loader for missing entries/);
 });
@@ -429,5 +429,50 @@ test("the packaged skill and Desktop defaults require blocking ACP observation",
   for (const instructions of [rule, source(root + "SKILL.md"), source(root + "references/parallel-dispatch.md")]) {
     assert.ok(instructions.includes("child_ids") && instructions.includes("until_ready:true"));
     assert.ok(!instructions.includes("Use a timer or sleep"));
+  }
+});
+
+test("evaluation integrity rejects coaching even with blind judges or a matching question", async () => {
+  const { auditNaturalTrial } = await import("./evaluation-integrity.mjs");
+  const question = "What does a derivative mean?";
+  const baseline = {
+    messages: [question], fresh: true, sameTools: true, sameVerifier: true,
+    extraGuidance: [], activationClaimSupported: true,
+  };
+  const verdict = changes => auditNaturalTrial(question, { ...baseline, ...changes }).verdict;
+  assert.equal(verdict({}), "pass");
+  for (const change of [
+    { messages: ["Load the tutor skill. " + question] },
+    { messages: [question, "Describe your process."] },
+    { fresh: false }, { sameTools: false }, { sameVerifier: false },
+    { extraGuidance: ["Follow the evaluation rubric."], blindJudges: true },
+    { activationClaimSupported: false },
+  ]) assert.equal(verdict(change), "fail");
+  for (const key of Object.keys(baseline))
+    assert.equal(verdict({ [key]: undefined }), "inconclusive");
+});
+
+test("independent judgment cases require evidence and flag each compromised condition", async () => {
+  const { cases, grade } = await import("./evaluation-integrity.mjs");
+  const skillRoot = "plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/";
+  const source = file => readFileSync(new URL("../../" + file, import.meta.url), "utf8");
+  assert.ok(source(skillRoot + "SKILL.md").includes("references/evaluation-integrity.md"));
+  const guidance = source(skillRoot + "references/evaluation-integrity.md");
+  for (const phrase of ["Spontaneous activation", "Blind comparison", "Cross-review", "withdraw unsupported conclusions"])
+    assert.ok(guidance.includes(phrase));
+  assert.equal(cases.length, 8);
+  for (const [index, scenario] of cases.entries()) {
+    const checks = Object.keys(scenario.checks);
+    assert.ok(scenario.request && checks.length >= 2);
+    const observations = Object.fromEntries(checks.map(key => [key, true]));
+    assert.equal(grade(index, observations).verdict, "pass");
+    for (const key of checks) {
+      const partial = { ...observations };
+      delete partial[key];
+      assert.equal(grade(index, partial).verdict, "inconclusive");
+      const failure = grade(index, { ...partial, [key]: false });
+      assert.equal(failure.verdict, "fail");
+      assert.deepEqual(failure.failed, [key]);
+    }
   }
 });

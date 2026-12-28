@@ -48,6 +48,9 @@
   An idle seat, delay, ACP being off, and a verified Workhorse start do
   not authorize Main to take over. Keep independently implementable work
   moving in parallel and share verified milestones without owner polling.
+- For existing chats requesting only the new safeguards, use
+  [selective adoption](default-reminders.md#adopt-integrity-reminders-in-an-existing-chat).
+  Do not bulk-load missing defaults for this request.
 - Use [Load default Desktop reminders](default-reminders.md#load-default-desktop-reminders) when
   the owner asks for the defaults or the initial read confirms a new, pristine
   root chat. In a pristine chat, load the defaults, read them back, and apply
