@@ -535,39 +535,82 @@ test("automatic inventory prefers checked choices while manual refresh rechecks"
   assert.equal(calls[1].preferCached, undefined);
 });
 
-test("a changed pause policy refreshes the cached panel without periodic model scans", async () => {
-  let revision = 'a'.repeat(64), paused = false, fullScans = 0, polls = 0;
-  const intervals = [];
-  const post = (_route, request) => {
-    if (request.params.pausePolicyOnly === true) {
-      polls++;
-      return Promise.resolve({ ok: true, json: { pausePolicyRevision: revision } });
+// Runs every bridge interval on a simulated clock. Selecting one timer by its
+// period would silently exercise a different poll when a cadence changes.
+async function pausePolicyPanel() {
+  const state = { revision: 'a'.repeat(64), paused: false, fullScans: 0, modelScans: 0, polls: 0 };
+  const intervals = [], document = { visibilityState: 'visible' };
+  let now = 0;
+  const post = async (route, { params }) => {
+    if (route === ROUTES.refreshAgentModels) state.modelScans++;
+    if (route !== ROUTES.eligibleAgents) return { ok: false, error: 'unused fixture route' };
+    if (params.pausePolicyOnly === true) {
+      state.polls++;
+      return { ok: true, json: { pausePolicyRevision: state.revision } };
     }
-    fullScans++;
-    const agent = paused ? { ...row(), eligible: false, modelOptions: [],
-      pausePolicy: { state: 'paused', scope: 'all' } } : row();
-    return Promise.resolve({ ...inventory(agent), json: { ...inventory(agent).json, pausePolicyRevision: revision } });
+    state.fullScans++;
+    const reply = inventory(state.paused ? { ...row(), eligible: false, modelOptions: [],
+      pausePolicy: { state: 'paused', scope: 'all' } } : row());
+    return { ...reply, json: { ...reply.json, pausePolicyRevision: state.revision } };
   };
-  const context = { post, setTimeout, clearTimeout, setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
-    clearInterval() {} };
+  const context = { post, document, setTimeout, clearTimeout, clearInterval() {},
+    setInterval: (fn, ms) => { intervals.push({ fn, ms, due: ms }); return intervals.length; } };
   vm.runInNewContext(rendererBridgeSource({ initialEnabledForTests: true, requestAsset: 'fake.js', requestExportName: 'post', inventoryTimeoutMs: 1000 })
     .replace('import("./fake.js")', 'Promise.resolve({post:post})'), context);
   const api = context.__codexLinuxAcpTaskUiBridge;
   await api.refreshEligibleAgents({ force: true });
-  const poll = intervals.find(item => item.ms === 15000);
-  assert.ok(poll);
-  poll.fn(); await tick(); await tick();
-  assert.equal(fullScans, 1);
-  paused = true; revision = 'b'.repeat(64);
-  poll.fn(); await tick(); await tick(); await tick();
-  assert.equal(polls, 2);
-  assert.equal(fullScans, 2);
+  async function advance(ms) {
+    const end = now + ms;
+    for (;;) {
+      const next = intervals.reduce((first, timer) => timer.due < first.due ? timer : first);
+      if (next.due > end) break;
+      now = next.due;
+      next.due += next.ms;
+      next.fn();
+      for (let i = 0; i < 4; i++) await tick();
+    }
+    now = end;
+  }
+  return { api, state, document, advance };
+}
+
+test("a changed pause policy refreshes the cached panel without periodic model scans", async () => {
+  const { api, state, advance } = await pausePolicyPanel();
+  assert.equal(state.fullScans, 1);
+  await advance(10 * 60_000);
+  assert.ok(state.polls > 0, "the idle panel checks the policy revision");
+  assert.ok(state.polls <= 20, "idle policy checks run at most every 30 seconds");
+  assert.equal(state.fullScans, 1, "an unchanged policy never rescans the inventory");
+
+  state.paused = true; state.revision = 'b'.repeat(64);
+  await advance(30_000);
+  assert.equal(state.fullScans, 2);
+  assert.equal(api.agents[0].eligible, false);
   assert.equal(api.agents[0].pausePolicy.state, 'paused');
-  paused = false; revision = 'c'.repeat(64);
-  poll.fn(); await tick(); await tick(); await tick();
-  assert.equal(fullScans, 3);
+
+  state.paused = false; state.revision = 'c'.repeat(64);
+  await advance(30_000);
+  assert.equal(state.fullScans, 3);
   assert.equal(api.agents[0].eligible, true);
   assert.equal(api.agents[0].modelOptions[0].id, 'old');
+
+  await advance(10 * 60_000);
+  assert.equal(state.fullScans, 3, "one policy change causes one inventory refresh");
+  assert.equal(state.modelScans, 0);
+});
+
+test("a pause policy changed while the window is hidden applies after it is shown", async () => {
+  const { api, state, document, advance } = await pausePolicyPanel();
+  document.visibilityState = 'hidden';
+  state.paused = true; state.revision = 'b'.repeat(64);
+  await advance(10 * 60_000);
+  assert.equal(state.polls, 0, "a hidden window does not poll");
+  assert.equal(state.fullScans, 1);
+
+  document.visibilityState = 'visible';
+  await advance(30_000);
+  assert.equal(state.fullScans, 2);
+  assert.equal(api.agents[0].pausePolicy.state, 'paused');
 });
 
 test("a delayed preference enable cannot pass the renderer and host after disable", async t => {

@@ -9,6 +9,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 const { acpTurnPickerFactory } = require("./turn-picker.js");
+const { rendererBridgeSource } = require("../host-renderer-bridge.js");
+const { ROUTES } = require("../host-main-bridge.js");
 
 const REVISION = "a".repeat(64);
 const TASK_ID = "choice-settings-task";
@@ -5759,4 +5761,166 @@ test("a writable assigned folder counts as selected writes", async () => {
   await pickRadio(f, "data-acp-assigned-access", "read-write");
   assert.match(counted(), /Writes selected 1/);
   assert.deepEqual(roleWriteStates(f, "workhorse"), [["selected", "Writes selected"]]);
+});
+
+// Slow model and Auto-compact preferences are read over the same host route, so
+// one unready host fails both. These cases use synthetic preferences only.
+const MIMO_MODEL = "opencode-go/mimo-v2.6-pro";
+function mimoAgent() {
+  return { ...otherAgent(), kind: "opencode", label: "OpenCode", modelOptions: [
+    { id: MIMO_MODEL, label: "MiMo-V2.6-Pro", effortOptions: [{ id: "high", label: "High" }] },
+  ] };
+}
+const SAVED_SLOW = [{ kind: "opencode", modelId: MIMO_MODEL }, { kind: "mcode", modelId: "minimax-fast" }];
+const SAVED_AUTO = [{ kind: "opencode", modelId: MIMO_MODEL, enabled: false },
+  { kind: "mcode", modelId: "minimax-fast", enabled: true }];
+
+function eventDocument() {
+  const { document } = createDom(), listeners = new Map();
+  document.addEventListener = (name, handler) => listeners.set(name, [...(listeners.get(name) ?? []), handler]);
+  document.dispatchEvent = event => { for (const handler of listeners.get(event.type) ?? []) handler(event); };
+  return document;
+}
+async function openMimoCard(f) {
+  const toggle = find(f.mount, node => node.tagName === "INPUT" && node.value === "opencode");
+  assert.ok(toggle, "OpenCode checkbox renders");
+  toggle.checked = true;
+  toggle.fire("change");
+  await f.settle();
+  for (const [token, value] of [["opencode:model", MIMO_MODEL], ["opencode:effort", "high"]]) {
+    const control = f.byFocus(token);
+    if (!control) continue;
+    control.value = value;
+    control.fire("change");
+    await f.settle();
+  }
+  return () => cardsIn(f.mount)[0];
+}
+const slowError = card => find(card, hasAttr("data-acp-slow-error"));
+const autoError = card => find(card, hasAttr("data-acp-auto-compact-error"));
+function assertSavedPreferences(card) {
+  // Compare text, not nodes: a failed node comparison would print the whole DOM.
+  assert.equal(slowError(card)?.textContent ?? "", "", "no slow-model error");
+  assert.equal(autoError(card)?.textContent ?? "", "", "no auto-compact error");
+  assert.equal(slowCheckbox(card).checked, true, "the saved slow-model choice is shown");
+  assert.equal(slowCheckbox(card).disabled, false);
+  assert.equal(autoCheckbox(card).checked, false, "the saved auto-compact opt-out is shown");
+  assert.equal(autoCheckbox(card).disabled, false);
+}
+// Fires the picker's bounded preference timeouts on demand. Other timers never run.
+function manualTimeouts() {
+  const timers = new Map();
+  let next = 0;
+  return {
+    setTimeout(fn, delay) { timers.set(++next, { fn, delay }); return next; },
+    clearTimeout(id) { timers.delete(id); },
+    expirePreferenceReads() {
+      for (const [id, timer] of [...timers]) if (timer.delay === 10000) { timers.delete(id); timer.fn(); }
+    },
+  };
+}
+// A preference host whose reads can be held, failed or answered.
+function preferenceHost() {
+  const state = { mode: "ready", reads: { slow: 0, auto: 0 } };
+  const reply = (name, value) => {
+    state.reads[name] += 1;
+    if (state.mode === "hung") return new Promise(() => {});
+    return Promise.resolve(state.mode === "failed" ? { error: "synthetic failure" } : value);
+  };
+  return { state, host: {
+    readModelWaitPreferences: () => reply("slow", { models: SAVED_SLOW.map(item => ({ ...item })) }),
+    readAutoCompactPreferences: () => reply("auto", { version: 2, decisions: SAVED_AUTO.map(item => ({ ...item })) }),
+  } };
+}
+
+test("turning ACP on app-wide with an open chat loads both model preferences", async () => {
+  const document = eventDocument(), requested = [];
+  const answers = {
+    [ROUTES.setAcpStartupEnabled]: { enabled: true, defaultEnabled: true, revision: 1, chats: {} },
+    [ROUTES.eligibleAgents]: { agents: [mimoAgent()], eligibleAgents: [mimoAgent()] },
+    [ROUTES.readModelWaitPreferences]: { models: SAVED_SLOW },
+    [ROUTES.readAutoCompactPreferences]: { version: 2, decisions: SAVED_AUTO },
+  };
+  const realBridge = { document, setTimeout: () => 1, clearTimeout() {},
+    Event: class { constructor(type) { this.type = type; } },
+    post: async route => {
+      requested.push(route);
+      return answers[route] ? { ok: true, json: structuredClone(answers[route]) } : { ok: false, error: "unused fixture route" };
+    } };
+  vm.runInNewContext(rendererBridgeSource({ requestAsset: "fake.js", requestExportName: "post" })
+    .replace('import("./fake.js")', "Promise.resolve({post:post})"), realBridge);
+  const api = realBridge.__codexLinuxAcpTaskUiBridge;
+  const f = fixture({ globals: { document, __codexLinuxAcpTaskUiBridge: api } });
+  await f.settle();
+  assert.equal(requested.includes(ROUTES.readModelWaitPreferences), false, "nothing is read while ACP is off");
+
+  assert.equal((await api.setAcpEnabled({ enabled: true })).enabled, true);
+  for (let i = 0; i < 5; i += 1) await f.settle();
+  assertSavedPreferences((await openMimoCard(f))());
+  assert.equal(requested.filter(route => route === ROUTES.setModelWaitPreference ||
+    route === ROUTES.setAutoCompactPreference).length, 0, "recovery never writes a preference");
+});
+
+test("preference reads that time out during a cold host start recover once the host answers", async () => {
+  const document = eventDocument(), timers = manualTimeouts(), { state, host } = preferenceHost();
+  state.mode = "hung";
+  const f = fixture({ agents: [mimoAgent()], host, globals: { document,
+    setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout } });
+  await f.settle();
+  const card = await openMimoCard(f);
+  timers.expirePreferenceReads();
+  await f.settle();
+  assert.match(slowError(card()).textContent, /Slow-model preferences are unavailable/);
+  assert.match(autoError(card()).textContent, /Auto-compact preferences are unavailable/);
+
+  state.mode = "ready";
+  document.dispatchEvent({ type: "codex-acp-inventory-change" });
+  await f.settle();
+  assert.ok(slowError(card()), "an event without a newer host answer does not reread");
+  f.bridge.agentInventoryObservedAtMs = Date.now() + 1000;
+  document.dispatchEvent({ type: "codex-acp-inventory-change" });
+  await f.settle();
+  assertSavedPreferences(card());
+});
+
+test("a persistent preference failure rereads once and keeps Retry", async () => {
+  const document = eventDocument(), { state, host } = preferenceHost();
+  state.mode = "failed";
+  const f = fixture({ agents: [mimoAgent()], host, globals: { document } });
+  await f.settle();
+  const card = await openMimoCard(f);
+  assert.deepEqual(state.reads, { slow: 1, auto: 1 });
+  for (let i = 1; i <= 4; i += 1) {
+    f.bridge.agentInventoryObservedAtMs = Date.now() + i * 1000;
+    document.dispatchEvent({ type: "codex-acp-inventory-change" });
+    await f.settle();
+  }
+  assert.deepEqual(state.reads, { slow: 2, auto: 2 }, "each failed read gets one automatic reread");
+  state.mode = "ready";
+  for (const error of [slowError, autoError])
+    find(error(card()), node => node.tagName === "BUTTON").click();
+  await f.settle();
+  assertSavedPreferences(card());
+});
+
+test("a failed preference save stays visible when newer inventory arrives", async () => {
+  const document = eventDocument(), { state, host } = preferenceHost();
+  const f = fixture({ agents: [mimoAgent()], globals: { document }, host: { ...host,
+    setModelWaitPreference: async () => ({ error: "synthetic save failure" }),
+    setAutoCompactPreference: async () => ({ error: "synthetic save failure" }) } });
+  await f.settle();
+  const card = await openMimoCard(f);
+  for (const checkbox of [slowCheckbox, autoCheckbox]) {
+    const input = checkbox(card());
+    input.checked = !input.checked;
+    input.fire("change");
+    await f.settle();
+  }
+  const reads = { ...state.reads };
+  f.bridge.agentInventoryObservedAtMs = Date.now() + 1000;
+  document.dispatchEvent({ type: "codex-acp-inventory-change" });
+  await f.settle();
+  assert.match(slowError(card()).textContent, /Could not save the slow-model preference/);
+  assert.match(autoError(card()).textContent, /synthetic save failure/);
+  assert.deepEqual(state.reads, reads);
 });

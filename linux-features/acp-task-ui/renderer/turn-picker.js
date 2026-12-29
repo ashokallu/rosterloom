@@ -24,9 +24,10 @@ function acpTurnPickerFactory() {
   var NEW_CHAT_HANDOVER_MS = 15 * 60 * 1000;
   var drafts = new WeakMap();
   var taskDrafts = new Map();
-  var modelWaitState = { models: [], loaded: false, pending: false, refreshAfter: false, error: null };
+  var modelWaitState = { models: [], loaded: false, pending: false, refreshAfter: false, error: null,
+    readFailedAt: null, autoRetried: false };
   var autoCompactState = { decisions: [], loaded: false, pending: false, saving: false,
-    refreshAfter: false, error: null, loadSerial: 0 };
+    refreshAfter: false, error: null, loadSerial: 0, readFailedAt: null, autoRetried: false };
   var wrappers = new WeakMap();
   var renderedKeys = new WeakMap();
   var homeNodes = new Set();
@@ -704,16 +705,16 @@ function acpTurnPickerFactory() {
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "hidden") hideCouncilTooltip();
       else {
-        if (acpIsEnabled() && (!modelWaitState.loaded || !modelWaitState.error)) loadModelWaitPreferences();
-        if (acpIsEnabled() && (!autoCompactState.loaded || !autoCompactState.error)) loadAutoCompactPreferences();
+        if (acpIsEnabled() && preferenceRefreshAllowed(modelWaitState)) loadModelWaitPreferences();
+        if (acpIsEnabled() && preferenceRefreshAllowed(autoCompactState)) loadAutoCompactPreferences();
       }
     });
     if (document.defaultView) {
       document.defaultView.addEventListener("resize", hideCouncilTooltip);
       document.defaultView.addEventListener("blur", hideCouncilTooltip);
       document.defaultView.addEventListener("focus", function () {
-        if (acpIsEnabled() && (!modelWaitState.loaded || !modelWaitState.error)) loadModelWaitPreferences();
-        if (acpIsEnabled() && (!autoCompactState.loaded || !autoCompactState.error)) loadAutoCompactPreferences();
+        if (acpIsEnabled() && preferenceRefreshAllowed(modelWaitState)) loadModelWaitPreferences();
+        if (acpIsEnabled() && preferenceRefreshAllowed(autoCompactState)) loadAutoCompactPreferences();
         var refreshed = new Set();
         function refreshOpenWorkspace(node, key) {
           var workspace = node.querySelector?.('[data-acp-workspace-accordion][data-acp-expanded="true"],[data-acp-mode-workspace]>[data-acp-writer-target]');
@@ -2870,15 +2871,41 @@ function acpTurnPickerFactory() {
     var host = bridge();
     return typeof host?.acpAppWideEnabled === "boolean" ? host.acpAppWideEnabled : acpIsEnabled();
   }
+  // Slow-model and auto-compact preferences share one host route, so an unready
+  // host fails both reads together. A failed read is recoverable; a failed save
+  // stays visible until the owner acts on it.
+  function preferenceRefreshAllowed(preference) {
+    return !preference.loaded || !preference.error || preference.readFailedAt !== null;
+  }
+  // The bridge refuses reads until an app-wide switch settles, although open
+  // chats can already render as enabled. The settling event renders again.
+  function preferenceHostSettling(host) { return host.acpStartupPending === true; }
+  function notePreferenceRead(preference, failed) {
+    preference.readFailedAt = failed ? Date.now() : null;
+    if (!failed) preference.autoRetried = false;
+  }
+  // A newer inventory proves that the host answers again. Reread once per
+  // failure, so an unreadable store keeps its error and Retry without a loop.
+  function recoverPreferenceReads(host) {
+    if (!host || preferenceHostSettling(host)) return;
+    [[modelWaitState, loadModelWaitPreferences], [autoCompactState, loadAutoCompactPreferences]].forEach(function (entry) {
+      var preference = entry[0];
+      if (preference.readFailedAt === null || preference.autoRetried || preference.pending ||
+          !(host.agentInventoryObservedAtMs > preference.readFailedAt)) return;
+      preference.autoRetried = true;
+      entry[1]();
+    });
+  }
   function loadModelWaitPreferences() {
     var host = bridge();
-    if (!host || typeof host.readModelWaitPreferences !== "function") return;
+    if (!host || typeof host.readModelWaitPreferences !== "function" || preferenceHostSettling(host)) return;
     if (modelWaitState.pending) { modelWaitState.refreshAfter = true; return; }
     modelWaitState.pending = true;
     // Disable controls during a refresh so a stale checkbox cannot race it.
     if (modelWaitState.loaded) renderMountedCouncils();
     boundedPlanApproval(function () { return host.readModelWaitPreferences(); }, "Slow-model preference check timed out").then(function (result) {
       if (!result || !Array.isArray(result.models)) throw new Error(result && result.error || "Unavailable");
+      notePreferenceRead(modelWaitState, false);
       modelWaitState.models = result.models; modelWaitState.error = null;
       try {
         if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function")
@@ -2886,6 +2913,7 @@ function acpTurnPickerFactory() {
       } catch (err) {}
     }).catch(function () {
       modelWaitState.error = "Slow-model preferences are unavailable.";
+      notePreferenceRead(modelWaitState, true);
       try {
         if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function")
           document.dispatchEvent(new CustomEvent("codex-acp-model-wait-change", { detail: { models: [], available: false } }));
@@ -3000,7 +3028,7 @@ function acpTurnPickerFactory() {
   }
   function loadAutoCompactPreferences() {
     var host = bridge();
-    if (!host || typeof host.readAutoCompactPreferences !== "function") return;
+    if (!host || typeof host.readAutoCompactPreferences !== "function" || preferenceHostSettling(host)) return;
     if (autoCompactState.pending) { autoCompactState.refreshAfter = true; return; }
     autoCompactState.pending = true;
     // A completed save bumps loadSerial, so a read that started before that
@@ -3011,9 +3039,11 @@ function acpTurnPickerFactory() {
       if (!result || !Array.isArray(result.decisions)) throw new Error(result && result.error || "Unavailable");
       if (loadSerial !== autoCompactState.loadSerial) return;
       autoCompactState.decisions = result.decisions; autoCompactState.error = null;
+      notePreferenceRead(autoCompactState, false);
     }).catch(function () {
       if (loadSerial !== autoCompactState.loadSerial) return;
       autoCompactState.error = "Auto-compact preferences are unavailable.";
+      notePreferenceRead(autoCompactState, true);
     })
       .finally(function () {
         autoCompactState.pending = false;
@@ -17474,6 +17504,7 @@ function acpTurnPickerFactory() {
         renderMountedCouncils(); scheduleInventoryRefresh(); return;
       }
       var host = bridge();
+      recoverPreferenceReads(host);
       var observedAt = host && host.agentInventoryObservedAtMs;
       var routesRevision = host && host.trustedHostRoutesRevision;
       var hasRoutesRevision = Number.isSafeInteger(routesRevision) && routesRevision >= 0;
