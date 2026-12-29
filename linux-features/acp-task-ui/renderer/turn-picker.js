@@ -25,9 +25,9 @@ function acpTurnPickerFactory() {
   var drafts = new WeakMap();
   var taskDrafts = new Map();
   var modelWaitState = { models: [], loaded: false, pending: false, refreshAfter: false, error: null,
-    readFailedAt: null, autoRetried: false };
+    failedReadInventory: null, autoRetried: false };
   var autoCompactState = { decisions: [], loaded: false, pending: false, saving: false,
-    refreshAfter: false, error: null, loadSerial: 0, readFailedAt: null, autoRetried: false };
+    refreshAfter: false, error: null, loadSerial: 0, failedReadInventory: null, autoRetried: false };
   var wrappers = new WeakMap();
   var renderedKeys = new WeakMap();
   var homeNodes = new Set();
@@ -2875,23 +2875,23 @@ function acpTurnPickerFactory() {
   // host fails both reads together. A failed read is recoverable; a failed save
   // stays visible until the owner acts on it.
   function preferenceRefreshAllowed(preference) {
-    return !preference.loaded || !preference.error || preference.readFailedAt !== null;
+    return !preference.loaded || !preference.error || preference.failedReadInventory !== null;
   }
   // The bridge refuses reads until an app-wide switch settles, although open
   // chats can already render as enabled. The settling event renders again.
   function preferenceHostSettling(host) { return host.acpStartupPending === true; }
-  function notePreferenceRead(preference, failed) {
-    preference.readFailedAt = failed ? Date.now() : null;
-    if (!failed) preference.autoRetried = false;
+  function notePreferenceRead(preference, failedReadInventory = null) {
+    preference.failedReadInventory = failedReadInventory;
+    if (failedReadInventory === null) preference.autoRetried = false;
   }
-  // A newer inventory proves that the host answers again. Reread once per
-  // failure, so an unreadable store keeps its error and Retry without a loop.
+  // Inventory may advance while an older preference read is still pending.
+  // Retry once when that read fails, even if the observation already arrived.
   function recoverPreferenceReads(host) {
     if (!host || preferenceHostSettling(host)) return;
     [[modelWaitState, loadModelWaitPreferences], [autoCompactState, loadAutoCompactPreferences]].forEach(function (entry) {
       var preference = entry[0];
-      if (preference.readFailedAt === null || preference.autoRetried || preference.pending ||
-          !(host.agentInventoryObservedAtMs > preference.readFailedAt)) return;
+      if (preference.failedReadInventory === null || preference.autoRetried || preference.pending ||
+          !(host.agentInventoryObservedAtMs > preference.failedReadInventory)) return;
       preference.autoRetried = true;
       entry[1]();
     });
@@ -2901,11 +2901,12 @@ function acpTurnPickerFactory() {
     if (!host || typeof host.readModelWaitPreferences !== "function" || preferenceHostSettling(host)) return;
     if (modelWaitState.pending) { modelWaitState.refreshAfter = true; return; }
     modelWaitState.pending = true;
+    var inventoryAtStart = host.agentInventoryObservedAtMs ?? 0;
     // Disable controls during a refresh so a stale checkbox cannot race it.
     if (modelWaitState.loaded) renderMountedCouncils();
     boundedPlanApproval(function () { return host.readModelWaitPreferences(); }, "Slow-model preference check timed out").then(function (result) {
       if (!result || !Array.isArray(result.models)) throw new Error(result && result.error || "Unavailable");
-      notePreferenceRead(modelWaitState, false);
+      notePreferenceRead(modelWaitState);
       modelWaitState.models = result.models; modelWaitState.error = null;
       try {
         if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function")
@@ -2913,7 +2914,7 @@ function acpTurnPickerFactory() {
       } catch (err) {}
     }).catch(function () {
       modelWaitState.error = "Slow-model preferences are unavailable.";
-      notePreferenceRead(modelWaitState, true);
+      notePreferenceRead(modelWaitState, inventoryAtStart);
       try {
         if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function")
           document.dispatchEvent(new CustomEvent("codex-acp-model-wait-change", { detail: { models: [], available: false } }));
@@ -2926,7 +2927,11 @@ function acpTurnPickerFactory() {
         if (!modelWaitState.error) modelWaitState.loaded = true;
         if (modelWaitState.refreshAfter && !modelWaitState.error) {
           modelWaitState.refreshAfter = false; loadModelWaitPreferences();
-        } else { modelWaitState.refreshAfter = false; renderMountedCouncils(); }
+        } else {
+          modelWaitState.refreshAfter = false;
+          if (modelWaitState.failedReadInventory !== null) recoverPreferenceReads(bridge());
+          renderMountedCouncils();
+        }
       });
   }
   // Shared effective values for the expanded settings and the collapsed summary.
@@ -3031,26 +3036,30 @@ function acpTurnPickerFactory() {
     if (!host || typeof host.readAutoCompactPreferences !== "function" || preferenceHostSettling(host)) return;
     if (autoCompactState.pending) { autoCompactState.refreshAfter = true; return; }
     autoCompactState.pending = true;
-    // A completed save bumps loadSerial, so a read that started before that
-    // save cannot restore the pre-save snapshot when it resolves afterwards.
+    var inventoryAtStart = host.agentInventoryObservedAtMs ?? 0;
     var loadSerial = ++autoCompactState.loadSerial;
     if (autoCompactState.loaded) renderMountedCouncils();
     boundedPlanApproval(function () { return host.readAutoCompactPreferences(); }, "Auto-compact preference check timed out").then(function (result) {
       if (!result || !Array.isArray(result.decisions)) throw new Error(result && result.error || "Unavailable");
       if (loadSerial !== autoCompactState.loadSerial) return;
       autoCompactState.decisions = result.decisions; autoCompactState.error = null;
-      notePreferenceRead(autoCompactState, false);
+      notePreferenceRead(autoCompactState);
     }).catch(function () {
       if (loadSerial !== autoCompactState.loadSerial) return;
       autoCompactState.error = "Auto-compact preferences are unavailable.";
-      notePreferenceRead(autoCompactState, true);
+      notePreferenceRead(autoCompactState, inventoryAtStart);
     })
       .finally(function () {
+        if (loadSerial !== autoCompactState.loadSerial) return;
         autoCompactState.pending = false;
         if (!autoCompactState.error) autoCompactState.loaded = true;
         if (autoCompactState.refreshAfter && !autoCompactState.error) {
           autoCompactState.refreshAfter = false; loadAutoCompactPreferences();
-        } else { autoCompactState.refreshAfter = false; renderMountedCouncils(); }
+        } else {
+          autoCompactState.refreshAfter = false;
+          if (autoCompactState.failedReadInventory !== null) recoverPreferenceReads(bridge());
+          renderMountedCouncils();
+        }
       });
   }
   // The effective Auto-compact decision. The expanded card and the collapsed
@@ -3125,6 +3134,9 @@ function acpTurnPickerFactory() {
       // Keep this control mounted while saving so keyboard focus is never
       // dropped to the panel; the settle render restores it via
       // data-acp-focus once enabled again.
+      // The save owns preference state immediately. A prior read cannot
+      // update the value, report an error, or clear this save's pending state.
+      autoCompactState.loadSerial += 1;
       autoCompactState.pending = true; autoCompactState.saving = true; input.disabled = true;
       box.setAttribute("data-acp-auto-compact-selected", enabled ? "true" : "false");
       box.setAttribute("data-acp-auto-compact-decision", enabled ? "opt-in" : "opt-out");
@@ -3133,10 +3145,10 @@ function acpTurnPickerFactory() {
         .then(function (result) {
           if (!result || !Array.isArray(result.decisions)) throw new Error(result && result.error || "Unavailable");
           autoCompactState.decisions = result.decisions; autoCompactState.error = null;
-          // A preference read still in flight when this save completes is
-          // stale; its captured serial no longer matches, so it is discarded.
-          autoCompactState.loadSerial += 1;
+          notePreferenceRead(autoCompactState);
         }).catch(function (error) {
+          // A save failure remains visible until the owner acts on it.
+          autoCompactState.failedReadInventory = null;
           autoCompactState.error = error && error.message && error.message !== "Unavailable"
             ? error.message : "Could not save the auto-compact preference.";
         })

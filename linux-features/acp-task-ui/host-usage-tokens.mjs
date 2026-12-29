@@ -1068,8 +1068,8 @@ async function queryAgySteps(options, known) {
 // on every sample, and the fingerprint comes from those descriptors, so a
 // replaced, truncated, checkpointed or removed file is always read again.
 async function readAgyDatabase(root, dbFile, signal, offload) {
-  // A checkpoint moves pages from the log into the database. One that lands
-  // during the copy would pair files from different moments, so copy again.
+  // A writer can change either file during the copy. Retry instead of
+  // querying a database and WAL captured at different moments.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const reading = await readAgyDatabaseOnce(root, dbFile, signal, offload);
     if (reading !== "changed") return reading;
@@ -1078,6 +1078,7 @@ async function readAgyDatabase(root, dbFile, signal, offload) {
 }
 
 async function readAgyDatabaseOnce(root, dbFile, signal, offload) {
+  const walFile = `${dbFile}-wal`;
   let source = null;
   let wal = null;
   let temporary = null;
@@ -1090,7 +1091,7 @@ async function readAgyDatabaseOnce(root, dbFile, signal, offload) {
       return null;
     }
     try {
-      wal = await openContainedFile(root, `${dbFile}-wal`);
+      wal = await openContainedFile(root, walFile);
     } catch (error) {
       if (error?.code !== "ENOENT") return null;
     }
@@ -1110,11 +1111,19 @@ async function readAgyDatabaseOnce(root, dbFile, signal, offload) {
     temporary = await createPrivateArtifactDirectory(root);
     if (temporary === null) return null;
     const databaseCopy = path.join(temporary, "trajectory.db");
-    if (!await copyHandleToFile(source, databaseCopy, SQLITE_MAX_DATABASE_BYTES, signal)) return null;
+    // Both files passed the size check before copying. Crossing that limit
+    // during a read also means the snapshot changed.
+    if (!await copyHandleToFile(source, databaseCopy, SQLITE_MAX_DATABASE_BYTES, signal)) return "changed";
     if (walStat !== null && walStat.size > 0n &&
-        !await copyHandleToFile(wal, `${databaseCopy}-wal`, SQLITE_MAX_DATABASE_BYTES, signal)) return null;
-    const copied = await fs.lstat(dbFile, { bigint: true }).catch(() => null);
-    if (fileFingerprint(copied) !== fileFingerprint(stat)) return "changed";
+        !await copyHandleToFile(wal, `${databaseCopy}-wal`, SQLITE_MAX_DATABASE_BYTES, signal)) return "changed";
+    const [dbAfterCopy, walAfterCopy] = await Promise.all([
+      fs.lstat(dbFile, { bigint: true }).catch(() => null),
+      fs.lstat(walFile, { bigint: true }).catch((error) => {
+        if (error?.code === "ENOENT") return null;
+        throw error;
+      }),
+    ]);
+    if (`${fileFingerprint(dbAfterCopy)}|${fileFingerprint(walAfterCopy)}` !== fingerprint) return "changed";
     const known = previous?.steps ?? new Map();
     const text = await queryAgySteps({ bwrap, sqlite, temporary, signal }, known);
     signal?.throwIfAborted();

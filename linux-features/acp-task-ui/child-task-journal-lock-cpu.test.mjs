@@ -253,6 +253,34 @@ test('SIGKILL crash of a lock-holding process immediately releases the direct-fl
   }
 });
 
+test('zero wait acquires an idle journal and rejects local and external contention', async (t) => {
+  const root = await makeRoot();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  assert.equal(await withJournalLock(root, async () => 'acquired', { waitMs: 0 }), 'acquired');
+
+  let enter;
+  let release;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  const local = withJournalLock(root, async () => { enter(); await hold; });
+  await entered;
+  const body = () => assert.fail('a contended nonblocking caller ran its body');
+  try {
+    await assert.rejects(withJournalLock(root, body, { waitMs: 0 }), { code: 'STORE_BUSY' });
+  } finally {
+    release();
+    await local;
+  }
+
+  const external = await spawnExternalLockHolder(root);
+  try {
+    await assert.rejects(withJournalLock(root, body, { waitMs: 0 }), { code: 'STORE_BUSY' });
+  } finally {
+    await external.release();
+  }
+  assert.equal(await withJournalLock(root, async () => 'acquired', { waitMs: 0 }), 'acquired');
+});
+
 test('bounded waitMs expiry cancels a blocked /usr/bin/flock waiter promptly without running body or leaking lock', async () => {
   const root = await makeRoot();
   let holder = null;

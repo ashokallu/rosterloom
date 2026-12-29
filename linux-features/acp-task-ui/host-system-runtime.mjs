@@ -11,9 +11,9 @@ export const TESTED_ACP_VERSIONS = Object.freeze({
   'claude-code': Object.freeze({ adapter: '0.120.1', cli: '2.1.358' }),
   'codex-acp': Object.freeze({ adapter: '2.18.0', cli: '0.180.0' }),
   muse: Object.freeze({ adapter: '1.5.5', cli: '1.5.5' }),
-  opencode: Object.freeze({ cli: '2.6.7' }),
-  mcode: Object.freeze({ cli: '0.9.3' }),
-  deepseek: Object.freeze({ cli: '0.4.0-rc.1' }),
+  opencode: Object.freeze({ cli: '2.7.0' }),
+  mcode: Object.freeze({ cli: '0.9.4' }),
+  deepseek: Object.freeze({ cli: '0.4.0-rc.2' }),
 });
 
 const digests = new Map();

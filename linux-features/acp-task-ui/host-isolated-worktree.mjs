@@ -52,11 +52,8 @@ function absolute(value, label) {
 
 const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
 const MAX_CONFIG_VERDICTS = 128;
-const MAX_ANCESTRY_VERDICTS = 256;
-const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const UNSAFE_CONFIG_KEY = /^(include\.|includeif\.|filter\.|diff\..*\.(command|textconv)$|diff\.external$|core\.(sshcommand|gitproxy|worktree)$)/i;
 const configVerdicts = new Map();
-const ancestryVerdicts = new Map();
 const configDigest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const GIT_CONFIG_STDIN_ARGS = Object.freeze(["config", "--file", "-", "--no-includes", "--name-only", "--null", "--list"]);
 
@@ -110,7 +107,11 @@ function resolveMetadataPointer(base, file, prefix) {
   return realpathSync(path.resolve(base, value));
 }
 
-function readLocalGitLayout(root) {
+// Locates the configuration Git will use for a canonical checkout root without
+// starting Git. This accepts less than Git's own repository discovery does:
+// where Git might skip `.git` and pick another repository, return null so the
+// caller asks Git itself.
+export function readLocalGitConfig(root) {
   try {
     if (realpathSync(root) !== root) return null;
     const dotGit = path.join(root, ".git"), entry = lstatSync(dotGit);
@@ -133,25 +134,9 @@ function readLocalGitLayout(root) {
       if (!statSync(directory).isDirectory()) return null;
       accessSync(directory, fsConstants.X_OK);
     }
-    const objectsDirectory = realpathSync(path.join(commonDirectory, "objects"));
     const bytes = readGitMetadata(path.join(commonDirectory, "config"), MAX_GIT_CONFIG_BYTES);
-    return bytes && {
-      bytes,
-      worktreeConfig: path.join(gitDirectory, "config.worktree"),
-      gitDirectory,
-      commonDirectory,
-      objectsDirectory,
-    };
+    return bytes && { bytes, worktreeConfig: path.join(gitDirectory, "config.worktree") };
   } catch { return null; }
-}
-
-// Locates the configuration Git will use for a canonical checkout root without
-// starting Git. This accepts less than Git's own repository discovery does:
-// where Git might skip `.git` and pick another repository, return null so the
-// caller asks Git itself.
-export function readLocalGitConfig(root) {
-  const layout = readLocalGitLayout(root);
-  return layout && { bytes: layout.bytes, worktreeConfig: layout.worktreeConfig };
 }
 
 // Git runs on the host, not inside the agent sandbox. Never inherit injected
@@ -303,74 +288,7 @@ async function sharedRepositoryMode(checkout) {
   return gitOptional(checkout, ["config", "--get", "core.sharedRepository"]);
 }
 
-function pathMissingSync(candidate) {
-  try { lstatSync(candidate); return false; }
-  catch (error) { return error?.code === "ENOENT"; }
-}
-
-function fileWitnessSync(file) {
-  try {
-    const info = lstatSync(file, { bigint: true });
-    if (!info.isFile()) return null;
-    return { file, dev: info.dev, ino: info.ino, size: info.size, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs };
-  } catch { return null; }
-}
-
-function matchesFileWitnessSync(witness) {
-  const current = fileWitnessSync(witness.file);
-  return current !== null &&
-    current.dev === witness.dev &&
-    current.ino === witness.ino &&
-    current.size === witness.size &&
-    current.mtimeNs === witness.mtimeNs &&
-    current.ctimeNs === witness.ctimeNs;
-}
-
-// Memoized ancestry is restricted strictly to successful checks on identical
-// canonical commit OIDs (never distinct endpoints, so multi-commit walks always
-// revalidate intermediate commits) backed by a loose-object witness, safe local
-// config, and absence of alternates, shallow boundaries, or grafts.
-function inspectSafeLocalSameOidRepo(cwd, oid) {
-  if (typeof oid !== "string" || !FULL_OID.test(oid)) return null;
-  let canonicalRoot;
-  try { canonicalRoot = realpathSync(cwd); } catch { return null; }
-  const layout = readLocalGitLayout(canonicalRoot);
-  if (!layout || knownGitConfigVerdict(layout.bytes)?.unsafe !== false) return null;
-  let worktreeInfo = null;
-  try { worktreeInfo = lstatSync(layout.worktreeConfig); }
-  catch (error) { if (error?.code !== "ENOENT") return null; }
-  if (worktreeInfo) {
-    if (!worktreeInfo.isFile() || worktreeInfo.isSymbolicLink() || worktreeInfo.nlink !== 1) return null;
-    try { if (realpathSync(layout.worktreeConfig) !== layout.worktreeConfig) return null; } catch { return null; }
-    const worktreeBytes = readGitMetadata(layout.worktreeConfig, MAX_GIT_CONFIG_BYTES);
-    if (!worktreeBytes || knownGitConfigVerdict(worktreeBytes)?.unsafe !== false) return null;
-  }
-  if (!pathMissingSync(path.join(layout.objectsDirectory, "info", "alternates")) ||
-      !pathMissingSync(path.join(layout.gitDirectory, "shallow")) ||
-      !pathMissingSync(path.join(layout.commonDirectory, "shallow")) ||
-      !pathMissingSync(path.join(layout.commonDirectory, "info", "grafts"))) return null;
-  const rawObjectsPath = path.join(layout.commonDirectory, "objects");
-  let objectsInfo;
-  try { objectsInfo = lstatSync(rawObjectsPath, { bigint: true }); } catch { return null; }
-  if (!objectsInfo.isDirectory() || objectsInfo.isSymbolicLink()) return null;
-  return {
-    objectsDirectory: layout.objectsDirectory,
-    key: `${objectsInfo.dev}:${objectsInfo.ino}\0${oid}`,
-  };
-}
-
 async function gitIsAncestor(cwd, ancestor, descendant) {
-  const sameOid = ancestor === descendant;
-  const repo = sameOid ? inspectSafeLocalSameOidRepo(cwd, ancestor) : null;
-  if (repo) {
-    const cached = ancestryVerdicts.get(repo.key);
-    if (cached && matchesFileWitnessSync(cached)) {
-      ancestryVerdicts.delete(repo.key);
-      ancestryVerdicts.set(repo.key, cached);
-      return true;
-    }
-    if (cached) ancestryVerdicts.delete(repo.key);
-  }
   try {
     await isolatedGit(cwd, ["merge-base", "--is-ancestor", ancestor, descendant]);
   } catch (error) {
@@ -378,18 +296,6 @@ async function gitIsAncestor(cwd, ancestor, descendant) {
     // result; every other failure remains a lifecycle failure.
     if (error?.code === 1) return false;
     fail("GIT_FAILED", `Git refused isolated-worktree ancestry verification: ${error?.stderr?.trim() || error?.message || "unknown failure"}`);
-  }
-  if (sameOid) {
-    const verifiedRepo = inspectSafeLocalSameOidRepo(cwd, ancestor);
-    if (verifiedRepo) {
-      const witness = fileWitnessSync(path.join(verifiedRepo.objectsDirectory, ancestor.slice(0, 2), ancestor.slice(2)));
-      if (witness) {
-        if (ancestryVerdicts.size >= MAX_ANCESTRY_VERDICTS) {
-          ancestryVerdicts.delete(ancestryVerdicts.keys().next().value);
-        }
-        ancestryVerdicts.set(verifiedRepo.key, witness);
-      }
-    }
   }
   return true;
 }

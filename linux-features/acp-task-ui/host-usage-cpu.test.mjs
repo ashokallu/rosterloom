@@ -4,7 +4,7 @@
 // trajectory needs, and check that saving them never serves a stale reading.
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { existsSync, promises as fs } from "node:fs";
+import { existsSync, promises as fs, unlinkSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -240,6 +240,69 @@ test("a replaced or removed database never answers from the previous one", { ski
   assert.equal((await read()).usage, null);
   await fs.symlink(`${file}.away`, file);
   assert.equal((await read()).usage, null, "a remembered reading does not excuse a symlink");
+});
+
+test("a WAL append during the copy forces a new snapshot", { skip }, async (t) => {
+  const { store, later } = await setup(t);
+  const { open, read } = await store("wal-append-during-copy");
+  const writer = open();
+  writer.put(1, step(10, 1));
+  later();
+  duringCopy = () => writer.put(2, step(20, 1));
+
+  const usage = await read();
+  assert.equal(usage.input, 30);
+  assert.equal(usage.work.copies, 2);
+  assert.equal(usage.work.queries, 1);
+});
+
+test("a WAL created during the copy is included in the retried snapshot", { skip }, async (t) => {
+  const { store, later } = await setup(t);
+  const { file, open, read } = await store("wal-created-during-copy");
+  const writer = open();
+  writer.put(1, step(10, 1));
+  writer.close();
+  await assert.rejects(fs.lstat(`${file}-wal`), { code: "ENOENT" });
+  later();
+  duringCopy = () => open().put(2, step(20, 1));
+
+  const usage = await read();
+  assert.equal(usage.input, 30);
+  assert.equal(usage.work.copies, 2);
+  assert.equal(usage.work.queries, 1);
+});
+
+test("a WAL unlinked during the copy is absent from the retried snapshot", { skip }, async (t) => {
+  const { store, later } = await setup(t);
+  const { file, open, read } = await store("wal-unlinked-during-copy");
+  const writer = open();
+  writer.put(1, step(10, 1));
+  writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  writer.put(2, step(20, 1));
+  later();
+  duringCopy = () => unlinkSync(`${file}-wal`);
+
+  const usage = await read();
+  assert.equal(usage.input, 10);
+  assert.equal(usage.work.copies, 2);
+  assert.equal(usage.work.queries, 1);
+});
+
+test("WAL changes during both copies return no usage without querying", { skip }, async (t) => {
+  const { store, later } = await setup(t);
+  const { open, read } = await store("wal-changes-through-retry");
+  const writer = open();
+  writer.put(1, step(10, 1));
+  later();
+  duringCopy = () => {
+    writer.put(2, step(20, 1));
+    duringCopy = () => writer.put(3, step(30, 1));
+  };
+
+  const usage = await read();
+  assert.equal(usage.input, null);
+  assert.equal(usage.work.copies, 2);
+  assert.equal(usage.work.queries, 0);
 });
 
 test("a checkpoint during the copy is copied again instead of mixing two moments", { skip }, async (t) => {

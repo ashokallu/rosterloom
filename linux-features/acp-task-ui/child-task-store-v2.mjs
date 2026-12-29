@@ -38,6 +38,7 @@ const LIST_READ_CONCURRENCY = 4;
 const LIST_STAT_BATCH = 128;
 const LIST_STAT_BUDGET_MS = 4;
 const LIST_INDEX_LIFETIME_MS = 60_000;
+const LIST_INDEX_SETTLED_MS = 2_000;
 // What tells a record file apart from the one that was read before.
 const recordSignatureOf = info => `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 const MAX_OUTPUT_LOOKBACK_PAGES = 64;
@@ -452,6 +453,10 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   async function directoryVersion() {
     const info = await fs.lstat(recordsDir, { bigint: true });
     if (!info.isDirectory()) throw journalError('STORE_CORRUPT', 'Unsafe records directory');
+    // Two writes can share a timestamp tick on a coarse filesystem. Wait
+    // for the directory to settle before trusting a cross-process version.
+    const now = Date.now();
+    if (now - Number(info.mtimeMs) < LIST_INDEX_SETTLED_MS || now - Number(info.ctimeMs) < LIST_INDEX_SETTLED_MS) return null;
     return `${info.dev}:${recordSignatureOf(info)}`;
   }
   function observeMembership(version) {
@@ -1038,7 +1043,11 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       ...projectionValue(state, { includeOutputReconciliation: state.checkpointIncludesOutputReconciliation === true }),
       ...(Number.isSafeInteger(state.hostMessages) ? { hostMessages: state.hostMessages } : {}),
       ...(Number.isSafeInteger(state.agentReplies) ? { agentReplies: state.agentReplies } : {}) };
-    await publishFile(pointer(state.record.childId), JSON.stringify(value), { replace: true });
+    // The legacy adapter saves and migrates through this publisher too.
+    // Drop any index built before or during the asynchronous replacement.
+    membership?.discard();
+    try { await publishFile(pointer(state.record.childId), JSON.stringify(value), { replace: true }); }
+    finally { membership?.discard(); }
     state.projectionIdentity = await fileIdentity(pointer(state.record.childId));
   }
   async function importLegacy(id, raw, legacy) {
@@ -1973,7 +1982,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     if (!verifyBindingsFresh && listParentCache.size) {
       const version = await directoryVersion();
       if (membership && membership.version !== version) membership.discard();
-      index = membership ?? observeMembership(version);
+      if (version !== null) index = membership ?? observeMembership(version);
     }
     const names = index?.byParent ? index.byParent.get(parentTaskId) ?? []
       : (await fs.readdir(recordsDir)).filter(name => name.endsWith('.json'));
@@ -2148,8 +2157,11 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         if (!groups.has(owner.parentTaskId)) groups.set(owner.parentTaskId, []);
         groups.get(owner.parentTaskId).push(name);
       }
-      if (membership === index && index.version === await directoryVersion()) index.byParent = groups;
-      else index.discard();
+      if (membership === index) {
+        const version = await directoryVersion();
+        if (membership === index && index.version === version) index.byParent = groups;
+        else index.discard();
+      }
     }
     return { children: children.sort((a, b) => a.childId.localeCompare(b.childId)),
       summaryCache: { reused, derived, scanned, skipped, deriveWorkerMs: Math.round(deriveWorkerMs),

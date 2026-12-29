@@ -2295,6 +2295,28 @@ function acpTaskInlineFactory() {
     }
     return previous.order.map(function (index) { return items[index]; });
   }
+  function activitySourceRows(state) {
+    // A poll replaces the list. Between polls the display order can differ
+    // from that list, but it must not replace the inputs to the caches.
+    if (state.children !== state.displayedActivityRows) state.activitySourceRows = state.children;
+    return state.activitySourceRows;
+  }
+  function orderActivityPage(state, sourceRows, keepOrder) {
+    if (keepOrder) {
+      var previousOrder = new Map((state.sessionOrder || []).map(function (id, index) { return [id, index]; }));
+      var compare = sessionComparator(state, state.sort.value);
+      state.children = state.children.slice().sort(function (left, right) {
+        var leftIndex = previousOrder.get(left.childId), rightIndex = previousOrder.get(right.childId);
+        if (leftIndex !== undefined && rightIndex !== undefined) return leftIndex - rightIndex;
+        if (leftIndex !== undefined) return -1;
+        if (rightIndex !== undefined) return 1;
+        return compare(left, right);
+      });
+    } else {
+      state.children = sortActivitySessions(state, sourceRows, state.sort.value, "sessionOrderCache");
+    }
+    state.displayedActivityRows = state.children;
+  }
   function sessionSortControl(label) {
     var select = node("select");
     select.setAttribute("aria-label", label);
@@ -2996,12 +3018,12 @@ function acpTaskInlineFactory() {
   // the host records in that turn, and when the latest of them was active. The
   // age uses the session's own recorded activity timestamp, never a message
   // count or a number invented from the child journal.
-  function activityTurnHistory(state, reuse) {
+  function activityTurnHistory(state, reuse, rows = state.children) {
     // List responses contain fresh objects even when the history is unchanged.
     // The projection includes only inputs to turn attribution and evidence.
     // Keep row offsets so live eligibility always reads the current rows.
     var key = JSON.stringify([state.turnId, state.previousTurnId, state.pastTurnIds,
-      state.children.map(function (item) {
+      rows.map(function (item) {
         var councilTurns = Array.isArray(item.council?.assignments) ? item.council.assignments.map(function (row) {
           return row?.turnId;
         }) : null;
@@ -3011,7 +3033,7 @@ function acpTaskInlineFactory() {
     var previous = state.activityTurnHistory;
     if (reuse && previous && previous.key === key) return previous;
     var byTurn = new Map(), retainedTurnIds = new Set();
-    state.children.forEach(function (item, index) {
+    rows.forEach(function (item, index) {
       if (Array.isArray(item.council?.assignments)) item.council.assignments.forEach(function (row) {
         if (typeof row?.turnId === "string" && row.turnId) retainedTurnIds.add(row.turnId);
       });
@@ -3037,11 +3059,11 @@ function acpTaskInlineFactory() {
     return state.activityTurnHistory = { key: key, byTurn: byTurn, recentTurnId: recentTurnId,
       retainedTurnIds: Array.from(retainedTurnIds) };
   }
-  function activityResumeRecentTurn(state, history) {
+  function activityResumeRecentTurn(state, history, rows = state.children) {
     return (state.pastTurnIds || []).find(function (id) {
       var evidence = history.byTurn.get(id);
       return evidence && evidence.offsets.some(function (index) {
-        return !isConfirmedLiveResumeNoise(state, state.children[index]);
+        return !isConfirmedLiveResumeNoise(state, rows[index]);
       });
     }) || null;
   }
@@ -3093,7 +3115,7 @@ function acpTaskInlineFactory() {
   }
   // Collects turn metadata solely from retained state.children and loaded turn
   // headers so browsing/paging retained turns never eager-loads transcripts.
-  function collectRetainedTurnIndex(state, currentId, lastTurnId, recentTurnId, excludeItem) {
+  function collectRetainedTurnIndex(state, currentId, lastTurnId, recentTurnId, excludeItem, rows = state.children || []) {
     var historyOrder = [];
     var historyIndex = new Map();
     var pushHistoryId = function (id) {
@@ -3106,7 +3128,7 @@ function acpTaskInlineFactory() {
     (state.pastTurnIds || []).forEach(pushHistoryId);
 
     var byTurn = new Map();
-    (state.children || []).forEach(function (item, index) {
+    rows.forEach(function (item, index) {
       if (!item || typeof item !== "object") return;
       if (excludeItem && excludeItem(item, index)) return;
       var ids = retainedTurnIdsForItem(item);
@@ -3160,11 +3182,11 @@ function acpTaskInlineFactory() {
     var olderTurns = turns.filter(function (entry) { return entry.turnId !== currentId; });
     return { turns: turns, olderTurns: olderTurns, byTurn: byTurn, historyOrder: historyOrder };
   }
-  function retainedActivityIndex(state, history, recentTurnId, resume) {
+  function retainedActivityIndex(state, history, recentTurnId, resume, rows = state.children) {
     // Clock and card-side action evidence can change without a new list.
     // Re-evaluate Resume exclusion before reusing the sorted historical index.
     var excluded = [];
-    if (resume) state.children.forEach(function (item, index) {
+    if (resume) rows.forEach(function (item, index) {
       if (isConfirmedLiveResumeNoise(state, item)) excluded.push(index);
     });
     var key = JSON.stringify([recentTurnId, excluded]);
@@ -3173,7 +3195,7 @@ function acpTaskInlineFactory() {
     if (previous && previous.key === key) return previous.index;
     var skip = new Set(excluded);
     var index = collectRetainedTurnIndex(state, state.turnId, state.previousTurnId, recentTurnId,
-      resume ? function (item, offset) { return skip.has(offset); } : null);
+      resume ? function (item, offset) { return skip.has(offset); } : null, rows);
     history[property] = { key: key, index: index };
     return index;
   }
@@ -9572,7 +9594,7 @@ function acpTaskInlineFactory() {
     if (severity) state.status.setAttribute("data-acp-activity-severity", severity);
     else state.status.removeAttribute("data-acp-activity-severity");
   }
-  function resolveResumeScopeState(state, retainedInfo, lastTurnId, recentTurnId, recentTurnDistance, currentTurnId, orderCache) {
+  function resolveResumeScopeState(state, retainedInfo, lastTurnId, recentTurnId, recentTurnDistance, currentTurnId, orderCache, rows = state.children) {
     var defaultScope = lastTurnId ? "last" : recentTurnId ? "recent" : "all";
     var scope = state.resumeScope || defaultScope;
     if (scope === "turn" && (!state.resumeSelectedTurnId || !retainedInfo.byTurn.has(state.resumeSelectedTurnId))) {
@@ -9588,8 +9610,8 @@ function acpTaskInlineFactory() {
       : lastTurnId;
     var scopeKey = scope === "all" ? "all" : scope + ":" + (turnId || "");
     var candidates = !state.hasSnapshot ? []
-      : scope === "all" ? state.children.filter(function (item) { return !isConfirmedLiveResumeNoise(state, item); })
-      : turnId ? state.children.filter(function (item) { return touchedInTurn(item, turnId) && !isConfirmedLiveResumeNoise(state, item); }) : [];
+      : scope === "all" ? rows.filter(function (item) { return !isConfirmedLiveResumeNoise(state, item); })
+      : turnId ? rows.filter(function (item) { return touchedInTurn(item, turnId) && !isConfirmedLiveResumeNoise(state, item); }) : [];
     var scopeHasCandidates = candidates.length > 0;
     var activityWindow = state.resumeLastActivity || "any";
     if (activityWindow !== "any") {
@@ -10255,10 +10277,11 @@ function acpTaskInlineFactory() {
     var viewSignature = cardViewSignature(state);
     var turnId = state.turnId;
     var lastTurnId = state.previousTurnId;
-    var history = activityTurnHistory(state, quiet && !forceDetails);
+    var sourceRows = activitySourceRows(state);
+    var history = activityTurnHistory(state, quiet && !forceDetails, sourceRows);
     var recentTurnId = history.recentTurnId;
     var recentTurnDistance = recentTurnId ? state.pastTurnIds.indexOf(recentTurnId) + 1 : 0;
-    var resumeRecentTurnId = activityResumeRecentTurn(state, history);
+    var resumeRecentTurnId = activityResumeRecentTurn(state, history, sourceRows);
     var resumeRecentTurnDistance = resumeRecentTurnId ? state.pastTurnIds.indexOf(resumeRecentTurnId) + 1 : 0;
     // The chat-turn scopes combine as OR: any checked current, previous or
     // earlier turn contributes its host-recorded sessions to the list.
@@ -10270,10 +10293,10 @@ function acpTaskInlineFactory() {
     // Only an explicit retained-turn selection needs the full sorted history.
     // Recheck live exclusions so an expired row can re-enter Resume.
     var resumeRetainedInfo = state.resumeScope === "turn"
-      ? retainedActivityIndex(state, history, resumeRecentTurnId, true) : null;
+      ? retainedActivityIndex(state, history, resumeRecentTurnId, true, sourceRows) : null;
     ensureAgentInputs(state, state.resumeFilters);
     var resolvedResume = resolveResumeScopeState(state, resumeRetainedInfo, lastTurnId, resumeRecentTurnId, resumeRecentTurnDistance, turnId,
-      "resumePrepassOrderCache");
+      "resumePrepassOrderCache", sourceRows);
     var resolvedResumeSig = JSON.stringify(resolvedResume.candidates.map(function (item) { return item.childId; }).sort());
     if (state.resumeScopeKey !== resolvedResume.scopeKey || state.resumeCandidateSignature !== resolvedResumeSig) {
       var resumeScopeSwitched = state.resumeScopeKey !== resolvedResume.scopeKey;
@@ -10353,19 +10376,7 @@ function acpTaskInlineFactory() {
     var keepOrder = !state.reorderRequested && Array.from(state.cards.values()).some(function (card) {
       return card.element.open && card.element.isConnected && state.cardsNode.contains(card.element);
     });
-    if (keepOrder) {
-      var previousOrder = new Map((state.sessionOrder || []).map(function (id, index) { return [id, index]; }));
-      var compare = sessionComparator(state, state.sort.value);
-      state.children.sort(function (left, right) {
-        var leftIndex = previousOrder.get(left.childId), rightIndex = previousOrder.get(right.childId);
-        if (leftIndex !== undefined && rightIndex !== undefined) return leftIndex - rightIndex;
-        if (leftIndex !== undefined) return -1;
-        if (rightIndex !== undefined) return 1;
-        return compare(left, right);
-      });
-    } else {
-      state.children = sortActivitySessions(state, state.children, state.sort.value, "sessionOrderCache");
-    }
+    orderActivityPage(state, sourceRows, keepOrder);
     // First successor wins in display order, which may change in place.
     state.successorSource = null;
     state.sessionOrder = state.children.map(function (item) { return item.childId; });
@@ -10548,7 +10559,7 @@ function acpTaskInlineFactory() {
     var statusFilterText = selectedStatuses.length ? selectedStatuses.join(" or ") :
       state.showClosed ? "All statuses" : "Open and recovering sessions";
     var turnFilterEntry = state.filterRetainedTurnId
-      ? retainedActivityIndex(state, history, recentTurnId, false).byTurn.get(state.filterRetainedTurnId) : null;
+      ? retainedActivityIndex(state, history, recentTurnId, false, sourceRows).byTurn.get(state.filterRetainedTurnId) : null;
     var turnScopeLabels = [];
     if (state.currentTurnFilter.checked && turnId) turnScopeLabels.push("Current chat turn");
     if (state.lastTurnFilter.checked && lastTurnId) turnScopeLabels.push("Previous chat turn");

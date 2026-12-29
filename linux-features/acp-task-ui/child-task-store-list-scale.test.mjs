@@ -175,7 +175,9 @@ test('a warm list yields after a batch of stats, or sooner when the stats are sl
   const { rootDir, store } = await world(t);
   // An index hit skips unrelated records. Exhaust watch capacity so every
   // timed poll checks their cached owners through the real fallback scan.
-  t.mock.method(fsSync, 'watch', () => {
+  const wallTime = Date.now.bind(Date);
+  t.mock.method(Date, 'now', () => wallTime() + 10_000);
+  const watch = t.mock.method(fsSync, 'watch', () => {
     throw Object.assign(new Error('watch limit'), { code: 'ENOSPC' });
   });
   await store.list(parent);
@@ -193,6 +195,7 @@ test('a warm list yields after a batch of stats, or sooner when the stats are sl
   for (const [perStat, expected] of [[0, 128], [1, 4], [10, 1]]) {
     cost = perStat; batch = 0; batches.length = 0;
     const listed = await store.list(parent);
+    assert.ok(watch.mock.callCount() > 0, 'the warm scan attempted to register a watcher');
     batches.push(batch);
     assert.equal(listed.summaryCache.skipped, OTHER);
     assert.equal(batches.length, Math.ceil(OTHER / expected));

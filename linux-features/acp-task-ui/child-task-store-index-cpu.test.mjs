@@ -12,7 +12,48 @@ const scope = { parentTaskId: 'local' };
 const input = { ...scope, agentKind: 'codex-acp', targetMode: 'read-only',
   target: '/workspace', actor: 'codex', text: 'list' };
 
-async function fixture(t) {
+async function simulateCoarseDirectory(t, dir) {
+  const lstat = fs.lstat.bind(fs);
+  const frozen = await lstat(dir, { bigint: true });
+  t.mock.method(fs, 'lstat', (file, options) => file === dir && options?.bigint ? Promise.resolve(frozen) : lstat(file, options));
+  t.mock.method(fsSync, 'watch', () => ({ on() {}, once() {}, close() {} }));
+  return frozen;
+}
+
+test('creating a child invalidates warmed membership even if the directory version does not change', async (t) => {
+  const { store, dir, list } = await fixture(t);
+  await simulateCoarseDirectory(t, dir);
+  let scans = 0;
+  const readdir = fs.readdir.bind(fs);
+  t.mock.method(fs, 'readdir', (file, options) => {
+    if (file === dir) scans += 1;
+    return readdir(file, options);
+  });
+  await list();
+  await list();
+  const warmScans = scans;
+  await list();
+  assert.equal(scans, warmScans, 'the test warmed the membership index');
+  const created = await store.create(input);
+  assert.ok((await list()).children.some(child => child.childId === created.childId));
+});
+
+test('recent coarse timestamps prevent membership reuse across an independent writer', async (t) => {
+  const { rootDir, dir, list } = await fixture(t, { settled: false });
+  const frozen = await simulateCoarseDirectory(t, dir);
+  t.mock.method(Date, 'now', () => Number(frozen.ctimeMs));
+  await list();
+  await list();
+  const writer = createChildTaskStore({ rootDir });
+  const created = await writer.create(input);
+  assert.ok((await list()).children.some(child => child.childId === created.childId));
+});
+
+async function fixture(t, { settled = true } = {}) {
+  if (settled) {
+    const now = Date.now.bind(Date);
+    t.mock.method(Date, 'now', () => now() + 10_000);
+  }
   const rootDir = await fs.mkdtemp(path.join(tmpdir(), 'list-index-'));
   t.after(() => fs.rm(rootDir, { recursive: true, force: true }));
   const store = createChildTaskStore({ rootDir });

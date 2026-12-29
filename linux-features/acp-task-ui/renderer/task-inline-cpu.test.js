@@ -22,7 +22,7 @@ function renderer() {
     .replace("function retainedTurnIdsForItem(item) {", "function retainedTurnIdsForItem(item) { work.retainedRows++;")
     .replace("return function (left, right) {\n      var a = key(left)",
       "return function (left, right) {\n      work.comparisons++; var a = key(left)")
-    .replace("  return { Entry: Entry,", `  return { activityTurnHistory, activityResumeRecentTurn, turnScopeEvidence,
+    .replace("  return { Entry: Entry,", `  return { activitySourceRows, orderActivityPage, activityTurnHistory, activityResumeRecentTurn, turnScopeEvidence,
       retainedActivityIndex, sortActivitySessions, resolveResumeScopeState, activityDisplayFreshness,
       nextActivityExpiry, needsOlderTurnHistory, cardRenderSignature, cardViewSignature, Entry: Entry,`);
   const view = vm.runInNewContext(`(${source})()`, { Date: TestDate, work, __codexLinuxAcpTaskUiBridge: host });
@@ -51,6 +51,40 @@ function derive(view, state, reuse) {
   const ordered = view.sortActivitySessions(state, state.children, "activity", "sessionOrderCache");
   return { history, recent, index, ordered };
 }
+
+test("quiet renders between unchanged polls reuse derivations in host order", () => {
+  const { view, work } = renderer();
+  const state = fixture();
+  const incoming = state.children.reverse();
+  state.sort = { value: "activity" };
+  const render = () => {
+    const rows = view.activitySourceRows(state);
+    const history = view.activityTurnHistory(state, true, rows);
+    view.retainedActivityIndex(state, history, history.recentTurnId, false, rows);
+    view.orderActivityPage(state, rows, false);
+    return history;
+  };
+
+  const first = render();
+  assert.ok(state.children[0] !== incoming[0], "the display order differs from the host order");
+  const measured = { ...work };
+  for (let poll = 0; poll < 3; poll++) {
+    assert.ok(render() === first, "a quiet in-place render reuses host-order history");
+    state.children = structuredClone(incoming);
+    const latest = state.children.at(-1);
+    latest.recoveryPending = true;
+    assert.ok(render() === first, "the next unchanged host list still reuses history");
+    assert.equal(state.children[0], latest);
+    assert.deepEqual(work, measured);
+  }
+
+  state.sessionOrder = state.children.map(row => row.childId);
+  state.children = structuredClone(incoming);
+  const rows = view.activitySourceRows(state);
+  view.orderActivityPage(state, rows, true);
+  assert.equal(state.children[0], rows.at(-1), "an expanded card retains the display order");
+  assert.equal(view.activitySourceRows(state), rows);
+});
 
 test("unchanged large polls reuse history and order and bind the incoming rows", () => {
   const { view, work, clock } = renderer();

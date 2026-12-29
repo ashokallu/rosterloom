@@ -381,6 +381,7 @@ export function withJournalLock(root, operation, options = {}) {
   // A bounded wait lets a reader give up instead of queueing behind the
   // writers that already hold the root lock.
   const waitMs = Number.isFinite(options?.waitMs) && options.waitMs >= 0 ? options.waitMs : null;
+  const timedWait = waitMs !== null && waitMs > 0;
   const signal = options?.signal && typeof options.signal.addEventListener === 'function' ? options.signal : null;
   const requestedAt = (measure || waitMs !== null) ? performance.now() : 0;
   // The label names the operation that holds the lock or waits for it. It is a
@@ -424,6 +425,10 @@ export function withJournalLock(root, operation, options = {}) {
     queues.set(root, queue);
   }
   timing.queueDepth = queue.pending;
+  if (waitMs === 0 && queue.pending > 0) {
+    report('rejected');
+    return Promise.reject(journalError('STORE_BUSY', 'Journal lock is busy'));
+  }
   if (queue.pending >= 128) { report('rejected'); return Promise.reject(journalError('STORE_BUSY', 'Journal queue is full')); }
   queue.pending += 1;
   const ticket = ++queue.lastTicket;
@@ -654,7 +659,7 @@ export function withJournalLock(root, operation, options = {}) {
   });
   queue.tail = run.catch(() => {}).finally(retirePending);
   let result = run;
-  if (waitMs !== null || signal !== null) {
+  if (timedWait || signal !== null) {
     // An expired or cancelled queued operation keeps its place but must never run.
     const guard = new Promise((_, reject) => {
       const cancelWait = (message) => {
@@ -668,7 +673,7 @@ export function withJournalLock(root, operation, options = {}) {
         cancelAcquire?.();
         reject(journalError('STORE_BUSY', message));
       };
-      if (waitMs !== null) {
+      if (timedWait) {
         timer = setTimeout(() => cancelWait('Journal lock wait expired'), waitMs);
         if (typeof timer.unref === 'function') timer.unref();
       }

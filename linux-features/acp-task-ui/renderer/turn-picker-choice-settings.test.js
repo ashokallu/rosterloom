@@ -5861,6 +5861,64 @@ test("turning ACP on app-wide with an open chat loads both model preferences", a
     route === ROUTES.setAutoCompactPreference).length, 0, "recovery never writes a preference");
 });
 
+for (const readFailsFirst of [true, false]) {
+  const order = readFailsFirst ? "read first" : "save first";
+  test(`auto-compact save failure survives a concurrent read failure (${order})`, async () => {
+    const document = eventDocument();
+    document.defaultView = eventDocument();
+    const { host } = preferenceHost();
+    let rejectSave;
+    host.setAutoCompactPreference = () => new Promise((_, reject) => { rejectSave = reject; });
+    const f = fixture({ agents: [mimoAgent()], globals: { document }, host });
+    await f.settle();
+    const currentCard = await openMimoCard(f);
+
+    let reads = 0;
+    let rejectRead;
+    f.bridge.readAutoCompactPreferences = () => {
+      reads += 1;
+      if (reads > 1) return Promise.resolve({ decisions: [] });
+      return new Promise((_, reject) => { rejectRead = reject; });
+    };
+    document.defaultView.dispatchEvent({ type: "focus" });
+    await f.settle();
+    assert.equal(reads, 1);
+    const input = autoCheckbox(currentCard());
+    assert.ok(input && !input.disabled);
+    input.checked = true;
+    input.fire("change");
+    await f.settle();
+    assert.equal(typeof rejectRead, "function");
+    assert.equal(typeof rejectSave, "function");
+
+    const failRead = () => rejectRead(new Error("Preference read failed"));
+    const failSave = () => rejectSave(new Error("Auto-compact save rejected"));
+    const [firstFailure, secondFailure] = readFailsFirst ? [failRead, failSave] : [failSave, failRead];
+    firstFailure();
+    await f.settle();
+    if (readFailsFirst) {
+      assert.ok(!autoError(currentCard()), "the stale read cannot show its error while the save is pending");
+      document.defaultView.dispatchEvent({ type: "focus" });
+      await f.settle();
+      assert.equal(reads, 1, "the stale read cannot clear the save's pending state");
+    }
+    secondFailure();
+    await f.settle();
+    assert.match(autoError(currentCard())?.textContent ?? "", /Auto-compact save rejected/);
+
+    f.bridge.agentInventoryObservedAtMs = Date.now() + 1000;
+    document.dispatchEvent({ type: "codex-acp-inventory-change" });
+    await f.settle();
+    assert.equal(reads, 1, "inventory does not refresh a failed save");
+    assert.match(autoError(currentCard())?.textContent ?? "", /Auto-compact save rejected/);
+
+    document.defaultView.dispatchEvent({ type: "focus" });
+    await f.settle();
+    assert.equal(reads, 1, "focus does not refresh a failed save");
+    assert.match(autoError(currentCard())?.textContent ?? "", /Auto-compact save rejected/);
+  });
+}
+
 test("preference reads that time out during a cold host start recover once the host answers", async () => {
   const document = eventDocument(), timers = manualTimeouts(), { state, host } = preferenceHost();
   state.mode = "hung";
@@ -5880,6 +5938,29 @@ test("preference reads that time out during a cold host start recover once the h
   f.bridge.agentInventoryObservedAtMs = Date.now() + 1000;
   document.dispatchEvent({ type: "codex-acp-inventory-change" });
   await f.settle();
+  assertSavedPreferences(card());
+});
+
+test("inventory received during a pending preference read triggers recovery on timeout", async () => {
+  const document = eventDocument(), timers = manualTimeouts();
+  const { state, host } = preferenceHost();
+  state.mode = "hung";
+  host.agentInventoryObservedAtMs = Date.now() - 1000;
+  const f = fixture({ agents: [mimoAgent()], host,
+    globals: { document, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout } });
+  await f.settle();
+  const card = await openMimoCard(f);
+  assert.deepEqual(state.reads, { slow: 1, auto: 1 });
+
+  state.mode = "ready";
+  f.bridge.agentInventoryObservedAtMs = Date.now();
+  document.dispatchEvent({ type: "codex-acp-inventory-change" });
+  await f.settle();
+  assert.deepEqual(state.reads, { slow: 1, auto: 1 }, "the pending reads are allowed to settle");
+
+  timers.expirePreferenceReads();
+  await f.settle();
+  assert.deepEqual(state.reads, { slow: 2, auto: 2 });
   assertSavedPreferences(card());
 });
 
