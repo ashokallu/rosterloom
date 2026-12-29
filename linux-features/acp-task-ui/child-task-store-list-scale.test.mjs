@@ -173,6 +173,11 @@ test('a list with no remembered record to stat does not yield', async t => {
 
 test('a warm list yields after a batch of stats, or sooner when the stats are slow', async t => {
   const { rootDir, store } = await world(t);
+  // An index hit skips unrelated records. Exhaust watch capacity so every
+  // timed poll checks their cached owners through the real fallback scan.
+  t.mock.method(fsSync, 'watch', () => {
+    throw Object.assign(new Error('watch limit'), { code: 'ENOSPC' });
+  });
   await store.list(parent);
   // The clock moves only when a record is stat'ed, so the batches do not depend on the machine.
   let now = 0, cost = 0, batch = 0;

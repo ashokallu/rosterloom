@@ -190,7 +190,7 @@ async function openVerifiedWriterLock(root) {
   let fd;
   try {
     await safeDirectory(root, { resolve: false });
-    rootFd = await fs.open(root, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW);
+    rootFd = await fs.open(root, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC);
     const rootInfo = await rootFd.stat({ bigint: true });
     let initialRealRoot;
     try { initialRealRoot = await fs.realpath(root); }
@@ -200,7 +200,7 @@ async function openVerifiedWriterLock(root) {
     const anchored = `/proc/self/fd/${rootFd.fd}`;
     if (!LOCAL_FS.has(Number((await fs.statfs(anchored)).type))) throw journalError('UNSUPPORTED_FILESYSTEM', 'ACP journal requires a qualified local Linux filesystem');
     const lockPath = `${anchored}/writer.lock`;
-    fd = await fs.open(lockPath, C.O_RDWR | C.O_NOFOLLOW | C.O_NONBLOCK);
+    fd = await fs.open(lockPath, C.O_RDWR | C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC);
     const lockInfo = await fd.stat({ bigint: true });
     requirePrivateLockFile(lockInfo);
     const expected = Buffer.from(JSON.stringify({ schema: 1, uid: String(rootInfo.uid),
@@ -245,6 +245,27 @@ async function verifyVerifiedWriterLock(verified) {
   if (!await readLockIdentity(`${anchored}/${LOCK_IDENTITY}`, expected) || !await readLockHeader(fd))
     throw journalError('STORE_CORRUPT', 'Journal lock identity is missing');
 }
+async function terminateLockChild(child, exited) {
+  if (!child || !exited) return;
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
+    await exited;
+    return;
+  }
+  try { child.kill('SIGTERM'); } catch {}
+  let killTimer;
+  const terminated = await Promise.race([
+    exited.then(() => true),
+    new Promise(resolve => {
+      killTimer = setTimeout(() => resolve(false), 250);
+      if (typeof killTimer.unref === 'function') killTimer.unref();
+    }),
+  ]);
+  clearTimeout(killTimer);
+  if (!terminated) {
+    try { child.kill('SIGKILL'); } catch {}
+    await exited;
+  }
+}
 async function sharedFlockCode(fd) {
   const child = spawn('/usr/bin/flock', ['--nonblock', '--shared', '3'],
     { stdio: ['ignore', 'ignore', 'ignore', fd], env: { PATH: '/usr/bin:/bin', LANG: 'C' } });
@@ -255,16 +276,14 @@ async function sharedFlockCode(fd) {
     child.once('close', value => { code = value; resolve(value); });
   });
   let timer;
-  const timedOut = new Promise(resolve => { timer = setTimeout(() => resolve(true), 250); });
+  const timedOut = new Promise(resolve => {
+    timer = setTimeout(() => resolve(true), 250);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
   const result = await Promise.race([exited.then(value => ({ closed: true, code: value })), timedOut.then(() => ({ timedOut: true }))]);
   clearTimeout(timer);
   if (result.timedOut) {
-    child.kill('SIGTERM');
-    const terminated = await Promise.race([exited.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 250))]);
-    if (!terminated) {
-      child.kill('SIGKILL');
-      await exited;
-    }
+    await terminateLockChild(child, exited);
     throw journalError('STORE_BUSY', 'Journal lock check timed out');
   }
   if (spawnFailed || typeof code !== 'number') throw journalError('STORE_BUSY', 'Journal lock check failed');
@@ -359,7 +378,11 @@ export async function withJournalSharedLock(root, operation) {
 export function withJournalLock(root, operation, options = {}) {
   const onTiming = options?.onTiming ?? null;
   const measure = typeof onTiming === 'function';
-  const requestedAt = measure ? performance.now() : 0;
+  // A bounded wait lets a reader give up instead of queueing behind the
+  // writers that already hold the root lock.
+  const waitMs = Number.isFinite(options?.waitMs) && options.waitMs >= 0 ? options.waitMs : null;
+  const signal = options?.signal && typeof options.signal.addEventListener === 'function' ? options.signal : null;
+  const requestedAt = (measure || waitMs !== null) ? performance.now() : 0;
   // The label names the operation that holds the lock or waits for it. It is a
   // caller-chosen operation name and never content, so a stall can name its
   // holder instead of appearing as an unexplained delay.
@@ -374,9 +397,6 @@ export function withJournalLock(root, operation, options = {}) {
     catch { /* Diagnostics must not affect the journal operation. */ }
   };
   root = path.resolve(root);
-  // A bounded wait lets a reader give up instead of queueing behind the
-  // writers that already hold the root lock.
-  const waitMs = Number.isFinite(options?.waitMs) && options.waitMs >= 0 ? options.waitMs : null;
   const active = lockContext.getStore()?.get(root);
   if (active?.held !== true && sharedLockContext.getStore()?.get(root)?.held === true) {
     report('rejected');
@@ -394,6 +414,10 @@ export function withJournalLock(root, operation, options = {}) {
     return nested.then(value => { timing.bodyMs = Math.max(0, Math.round(performance.now() - requestedAt)); report('settled'); return value; },
       error => { timing.bodyMs = Math.max(0, Math.round(performance.now() - requestedAt)); report('failed'); throw error; });
   }
+  if (signal?.aborted) {
+    report('rejected');
+    return Promise.reject(journalError('STORE_BUSY', 'Journal lock wait cancelled'));
+  }
   let queue = queues.get(root);
   if (!queue) {
     queue = { tail: Promise.resolve(), pending: 0, lastTicket: 0, writer: null };
@@ -410,20 +434,28 @@ export function withJournalLock(root, operation, options = {}) {
     queue.pending -= 1;
     if (!queue.pending && queues.get(root) === queue) queues.delete(root);
   };
-  // The operation must not run once the bounded wait expired, so every path
-  // that would run it checks the flag first.
+  // The operation must not run once the bounded wait expired or was cancelled,
+  // so every path that would run it checks the flag first.
   let expired = false;
+  let cancelMessage = 'Journal lock wait expired';
   let started = false;
   let timer = null;
+  let cancelAcquire = null;
+  let detachSignal = null;
+  const clearWaitGuards = () => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    if (detachSignal !== null) { detachSignal(); detachSignal = null; }
+  };
   const acquire = async (queueStarted, throughTicket) => {
     // The root is resolved by the lock's own check below, so that a root
     // that cannot be resolved is reported as corruption rather than repaired.
     await safeDirectory(root, { resolve: false });
-    const rootFd = await fs.open(root, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW);
-    let fd, child, ended;
+    const rootFd = await fs.open(root, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC);
+    let fd, child = null, ended = null, closed = false;
     const close = async () => {
-      child?.stdin.destroy();
-      if (ended) await ended;
+      if (closed) return;
+      closed = true;
+      await terminateLockChild(child, ended);
       try { await fd?.close(); } finally { await rootFd.close(); }
     };
     try {
@@ -436,7 +468,7 @@ export function withJournalLock(root, operation, options = {}) {
       const anchored = `/proc/self/fd/${rootFd.fd}`;
       if (!LOCAL_FS.has(Number((await fs.statfs(anchored)).type))) throw journalError('UNSUPPORTED_FILESYSTEM', 'ACP journal requires a qualified local Linux filesystem');
       const lockPath = `${anchored}/writer.lock`, identityPath = `${anchored}/${LOCK_IDENTITY}`;
-      fd = await fs.open(lockPath, C.O_CREAT | C.O_RDWR | C.O_NOFOLLOW | C.O_NONBLOCK, 0o600);
+      fd = await fs.open(lockPath, C.O_CREAT | C.O_RDWR | C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC, 0o600);
       const lockInfo = await fd.stat({ bigint: true });
       requirePrivateLockFile(lockInfo);
       const expected = Buffer.from(JSON.stringify({ schema: 1, uid: String(rootInfo.uid),
@@ -452,24 +484,73 @@ export function withJournalLock(root, operation, options = {}) {
             statIdentity(namedLock) !== statIdentity(lockInfo) || statIdentity(heldLock) !== statIdentity(lockInfo) ||
             realRoot !== root) throw journalError('STORE_CORRUPT', 'Journal root or lock was replaced');
       };
+      if (expired) throw journalError('STORE_BUSY', cancelMessage);
       // A bounded wait must not spend its budget waiting on another process.
-      const flockWaitSeconds = waitMs === null ? 10 : Math.max(1, Math.ceil(waitMs / 1000));
+      // Invoke /usr/bin/flock directly (without /bin/sh or stdio pipes): BSD
+      // flock(2) attaches to the inherited open file description, so our
+      // O_CLOEXEC fd retains cross-process ownership after flock exits until
+      // fd.close() or process exit/crash.
+      let flockArgs;
+      let acquireTimeoutMs;
+      if (waitMs === null) {
+        flockArgs = ['--exclusive', '--wait', '10', '3'];
+        acquireTimeoutMs = 12_000;
+      } else {
+        const remainingMs = Math.max(0, Math.ceil(waitMs - (performance.now() - requestedAt)));
+        if (expired || (waitMs > 0 && remainingMs === 0)) throw journalError('STORE_BUSY', cancelMessage);
+        if (remainingMs === 0) {
+          flockArgs = ['--exclusive', '--nonblock', '3'];
+          acquireTimeoutMs = 2_000;
+        } else {
+          flockArgs = ['--exclusive', '--wait', (remainingMs / 1000).toFixed(3), '3'];
+          acquireTimeoutMs = Math.max(2_000, remainingMs + 2_000);
+        }
+      }
       const flockStarted = measure ? performance.now() : 0;
       if (measure) timing.setupMs = Math.max(0, Math.round(flockStarted - queueStarted));
-      child = spawn('/bin/sh', ['-c', `/usr/bin/flock --exclusive --wait ${flockWaitSeconds} 3 || exit $?; printf "READY\\n"; IFS= read -r _ || true`],
-        { stdio: ['pipe', 'pipe', 'pipe', fd.fd], env: { PATH: '/usr/bin:/bin', LANG: 'C' } });
-      ended = new Promise((resolve) => { child.once('error', resolve); child.once('exit', resolve); });
+      child = spawn('/usr/bin/flock', flockArgs,
+        { stdio: ['ignore', 'ignore', 'ignore', fd.fd], env: { PATH: '/usr/bin:/bin', LANG: 'C' } });
+      let spawnError = null;
+      let exitCode = null;
+      let exitSignal = null;
+      ended = new Promise((resolve) => {
+        child.once('error', (error) => { spawnError = error; resolve(); });
+        child.once('close', (code, sig) => { exitCode = code; exitSignal = sig; resolve(); });
+      });
       await new Promise((resolve, reject) => {
-        let output = '';
-        const timer = setTimeout(() => { child.kill('SIGTERM'); reject(journalError('STORE_BUSY', 'Writer lock timed out')); }, 12_000);
-        child.once('error', (error) => { clearTimeout(timer); reject(error); });
-        child.once('exit', () => { clearTimeout(timer); reject(journalError('STORE_BUSY', 'Writer lock was not acquired')); });
-        child.stdout.on('data', (data) => {
-          output += data.toString();
-          if (output === 'READY\n') { clearTimeout(timer); resolve(); }
-          else if (output.length > 64) { clearTimeout(timer); reject(journalError('STORE_CORRUPT', 'Invalid writer-lock handshake')); }
+        let settled = false;
+        let timedOut = false;
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(acquireTimer);
+          cancelAcquire = null;
+          fn(value);
+        };
+        const acquireTimer = setTimeout(() => {
+          timedOut = true;
+          try { child.kill('SIGTERM'); } catch {}
+          finish(reject, journalError('STORE_BUSY', 'Writer lock timed out'));
+        }, acquireTimeoutMs);
+        if (typeof acquireTimer.unref === 'function') acquireTimer.unref();
+        cancelAcquire = () => {
+          try { child.kill('SIGTERM'); } catch {}
+          finish(reject, journalError('STORE_BUSY', cancelMessage));
+        };
+        if (expired) {
+          cancelAcquire();
+          return;
+        }
+        ended.then(() => {
+          if (spawnError) { finish(reject, spawnError); return; }
+          if (timedOut) { finish(reject, journalError('STORE_BUSY', 'Writer lock timed out')); return; }
+          if (expired) { finish(reject, journalError('STORE_BUSY', cancelMessage)); return; }
+          if (exitCode === 0 && exitSignal === null) { finish(resolve); return; }
+          finish(reject, journalError('STORE_BUSY', 'Writer lock was not acquired'));
         });
       });
+      child = null;
+      ended = null;
       if (measure) timing.flockMs = Math.max(0, Math.round(performance.now() - flockStarted));
       await checkNames();
       let hasIdentity = await readLockIdentity(identityPath, expected);
@@ -509,14 +590,14 @@ export function withJournalLock(root, operation, options = {}) {
     let writer = queue.writer;
     queue.writer = null;
     try {
-      if (expired) throw journalError('STORE_BUSY', 'Journal lock wait expired');
+      if (expired) throw journalError('STORE_BUSY', cancelMessage);
       if (writer) {
         if (queueStarted < writer.reuseUntil) await writer.check();
         if (performance.now() >= writer.reuseUntil) {
           const { close } = writer;
           writer = null;
           await close();
-          if (expired) throw journalError('STORE_BUSY', 'Journal lock wait expired');
+          if (expired) throw journalError('STORE_BUSY', cancelMessage);
         } else if (measure) {
           timing.setupMs = Math.max(0, Math.round(performance.now() - queueStarted));
           timing.flockMs = 0;
@@ -538,8 +619,8 @@ export function withJournalLock(root, operation, options = {}) {
         try {
           // The lock is held, so the wait is over. The operation itself is
           // real work and is not bounded.
-          if (timer !== null) { clearTimeout(timer); timer = null; }
-          if (expired) throw journalError('STORE_BUSY', 'Journal lock wait expired');
+          clearWaitGuards();
+          if (expired) throw journalError('STORE_BUSY', cancelMessage);
           value = await lockContext.run(context, () => checkedOperation(check, operation));
         }
         catch (error) { failed = true; failure = error; }
@@ -573,19 +654,32 @@ export function withJournalLock(root, operation, options = {}) {
   });
   queue.tail = run.catch(() => {}).finally(retirePending);
   let result = run;
-  if (waitMs !== null) {
-    // An expired queued operation keeps its place but must never run.
+  if (waitMs !== null || signal !== null) {
+    // An expired or cancelled queued operation keeps its place but must never run.
     const guard = new Promise((_, reject) => {
-      timer = setTimeout(() => {
+      const cancelWait = (message) => {
+        if (expired) return;
         expired = true;
-        // A timed-out reader waiting behind another operation cannot run.
+        cancelMessage = message;
+        clearWaitGuards();
+        // A timed-out or cancelled waiter behind another operation cannot run.
         // Do not let abandoned polls occupy every slot needed by writers.
         if (!started) retirePending();
-        reject(journalError('STORE_BUSY', 'Journal lock wait expired'));
-      }, waitMs);
-      if (typeof timer.unref === 'function') timer.unref();
+        cancelAcquire?.();
+        reject(journalError('STORE_BUSY', message));
+      };
+      if (waitMs !== null) {
+        timer = setTimeout(() => cancelWait('Journal lock wait expired'), waitMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }
+      if (signal !== null) {
+        const onAbort = () => cancelWait('Journal lock wait cancelled');
+        if (signal.aborted) { onAbort(); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+        detachSignal = () => signal.removeEventListener('abort', onAbort);
+      }
     });
-    result = Promise.race([run, guard]).finally(() => { if (timer !== null) clearTimeout(timer); });
+    result = Promise.race([run, guard]).finally(clearWaitGuards);
   }
   if (!measure) return result;
   return result.then(value => { report('settled'); return value; }, error => {

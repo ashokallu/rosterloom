@@ -456,6 +456,7 @@ test("task-inline reads an open card on return when its hidden change left the l
   const env = createDomEnvironment();
   const settle = async () => { for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve)); };
   let reads = 0;
+  let lastReadChildId;
   let listFails = false;
   let skew = 0;
   class Clock extends Date {
@@ -464,14 +465,19 @@ test("task-inline reads an open card on return when its hidden change left the l
   }
   const child = { childId: "child-1", parentTaskId: "task-1", turnId: "turn-1", agentKind: "agent-a",
     targetMode: "read-only", status: "running", updatedAt: "2026-12-27T00:00:00Z" };
+  const childWithActivity = { ...child, createdAt: new Clock(Clock.now() - 1000).toISOString() };
+  const childWithoutActivity = { ...child, childId: child.childId + "-untimed" };
   const { sandbox, inlineApi } = loadInlinePanel(env, {
     async list() {
       if (listFails) throw new Error("synthetic list failure");
-      return { children: [{ ...child }] };
+      return { children: [{ ...childWithActivity }, { ...childWithoutActivity }] };
     },
-    async read({ historyView }) {
+    async read({ childId: requestedChildId, historyView }) {
       // Each card read is followed by a separate timing read.
-      if (historyView !== "timing") reads += 1;
+      if (historyView !== "timing") {
+        reads += 1;
+        lastReadChildId = requestedChildId;
+      }
       return { child: { ...child, messages: [] } };
     },
   }, Clock);
@@ -488,9 +494,15 @@ test("task-inline reads an open card on return when its hidden change left the l
 
   const find = (node, match) => match(node) ? node :
     (node.children ?? []).reduce((found, item) => found ?? find(item, match), null);
-  const card = find(root, node => node.tagName === "DETAILS" &&
-    node.getAttribute("data-acp-session-card") === "child-1");
+  const activityFilters = find(root, (entry) => entry.getAttribute?.("data-acp-last-activity-filters") != null);
+  assert.ok(activityFilters);
+  const activeWindow = find(activityFilters, (entry) => entry.type === "radio" && entry.checked);
+  assert.equal(activeWindow?.value, "24h");
+
+  const findSessionCard = (id) => find(root, (entry) => entry.getAttribute?.("data-acp-session-card") === id);
+  const card = findSessionCard(child.childId);
   assert.ok(card);
+  assert.ok(!findSessionCard(childWithoutActivity.childId), "Last 24 hours excludes a session with unknown activity");
   card.open = true;
 
   // Without a hidden change, returning does not read an unchanged card again.
@@ -513,6 +525,7 @@ test("task-inline reads an open card on return when its hidden change left the l
   show(true);
   await settle();
   assert.equal(reads, baseline + 1, "the deferred change is read once on return");
+  assert.equal(lastReadChildId, child.childId, "return refreshes the previously open session");
 
   // A list failure on return keeps the deferred read for the next good list.
   show(false);
@@ -529,6 +542,13 @@ test("task-inline reads an open card on return when its hidden change left the l
   env.runIntervals();
   await settle();
   assert.equal(reads, baseline + 2, "the next good list delivers the deferred read");
+
+  const anyWindow = find(activityFilters, (entry) => entry.type === "radio" && entry.value === "any");
+  assert.ok(anyWindow);
+  anyWindow.checked = true;
+  for (const listener of anyWindow.listeners.get("change") || []) listener();
+  await settle();
+  assert.ok(findSessionCard(childWithoutActivity.childId), "Any time includes a session with unknown activity");
   release();
 });
 

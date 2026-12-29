@@ -52,8 +52,11 @@ function absolute(value, label) {
 
 const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
 const MAX_CONFIG_VERDICTS = 128;
+const MAX_ANCESTRY_VERDICTS = 256;
+const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const UNSAFE_CONFIG_KEY = /^(include\.|includeif\.|filter\.|diff\..*\.(command|textconv)$|diff\.external$|core\.(sshcommand|gitproxy|worktree)$)/i;
 const configVerdicts = new Map();
+const ancestryVerdicts = new Map();
 const configDigest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const GIT_CONFIG_STDIN_ARGS = Object.freeze(["config", "--file", "-", "--no-includes", "--name-only", "--null", "--list"]);
 
@@ -107,11 +110,7 @@ function resolveMetadataPointer(base, file, prefix) {
   return realpathSync(path.resolve(base, value));
 }
 
-// Locates the configuration Git will use for a canonical checkout root without
-// starting Git. This accepts less than Git's own repository discovery does:
-// where Git might skip `.git` and pick another repository, return null so the
-// caller asks Git itself.
-export function readLocalGitConfig(root) {
+function readLocalGitLayout(root) {
   try {
     if (realpathSync(root) !== root) return null;
     const dotGit = path.join(root, ".git"), entry = lstatSync(dotGit);
@@ -134,9 +133,25 @@ export function readLocalGitConfig(root) {
       if (!statSync(directory).isDirectory()) return null;
       accessSync(directory, fsConstants.X_OK);
     }
+    const objectsDirectory = realpathSync(path.join(commonDirectory, "objects"));
     const bytes = readGitMetadata(path.join(commonDirectory, "config"), MAX_GIT_CONFIG_BYTES);
-    return bytes && { bytes, worktreeConfig: path.join(gitDirectory, "config.worktree") };
+    return bytes && {
+      bytes,
+      worktreeConfig: path.join(gitDirectory, "config.worktree"),
+      gitDirectory,
+      commonDirectory,
+      objectsDirectory,
+    };
   } catch { return null; }
+}
+
+// Locates the configuration Git will use for a canonical checkout root without
+// starting Git. This accepts less than Git's own repository discovery does:
+// where Git might skip `.git` and pick another repository, return null so the
+// caller asks Git itself.
+export function readLocalGitConfig(root) {
+  const layout = readLocalGitLayout(root);
+  return layout && { bytes: layout.bytes, worktreeConfig: layout.worktreeConfig };
 }
 
 // Git runs on the host, not inside the agent sandbox. Never inherit injected
@@ -271,7 +286,7 @@ async function gitLines(cwd, args, expected) {
 async function gitLinesWithHead(cwd, queries) {
   const expected = queries.filter(query => query !== "--git-path").length + 2;
   const lines = (await git(cwd, ["rev-parse", "--revs-only", ...queries,
-    "HEAD", "--symbolic-full-name", "HEAD", "--"])).split("\n");
+    "HEAD^{commit}", "--symbolic-full-name", "HEAD", "--"])).split("\n");
   if (lines.length === expected - 1 && SHA.test(lines.at(-1)))
     lines.push(await gitOptional(cwd, ["symbolic-ref", "--quiet", "HEAD"]) || "HEAD");
   if (lines.length !== expected) fail("GIT_FAILED", "Git returned an unexpected isolated-worktree readback");
@@ -288,16 +303,95 @@ async function sharedRepositoryMode(checkout) {
   return gitOptional(checkout, ["config", "--get", "core.sharedRepository"]);
 }
 
+function pathMissingSync(candidate) {
+  try { lstatSync(candidate); return false; }
+  catch (error) { return error?.code === "ENOENT"; }
+}
+
+function fileWitnessSync(file) {
+  try {
+    const info = lstatSync(file, { bigint: true });
+    if (!info.isFile()) return null;
+    return { file, dev: info.dev, ino: info.ino, size: info.size, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs };
+  } catch { return null; }
+}
+
+function matchesFileWitnessSync(witness) {
+  const current = fileWitnessSync(witness.file);
+  return current !== null &&
+    current.dev === witness.dev &&
+    current.ino === witness.ino &&
+    current.size === witness.size &&
+    current.mtimeNs === witness.mtimeNs &&
+    current.ctimeNs === witness.ctimeNs;
+}
+
+// Memoized ancestry is restricted strictly to successful checks on identical
+// canonical commit OIDs (never distinct endpoints, so multi-commit walks always
+// revalidate intermediate commits) backed by a loose-object witness, safe local
+// config, and absence of alternates, shallow boundaries, or grafts.
+function inspectSafeLocalSameOidRepo(cwd, oid) {
+  if (typeof oid !== "string" || !FULL_OID.test(oid)) return null;
+  let canonicalRoot;
+  try { canonicalRoot = realpathSync(cwd); } catch { return null; }
+  const layout = readLocalGitLayout(canonicalRoot);
+  if (!layout || knownGitConfigVerdict(layout.bytes)?.unsafe !== false) return null;
+  let worktreeInfo = null;
+  try { worktreeInfo = lstatSync(layout.worktreeConfig); }
+  catch (error) { if (error?.code !== "ENOENT") return null; }
+  if (worktreeInfo) {
+    if (!worktreeInfo.isFile() || worktreeInfo.isSymbolicLink() || worktreeInfo.nlink !== 1) return null;
+    try { if (realpathSync(layout.worktreeConfig) !== layout.worktreeConfig) return null; } catch { return null; }
+    const worktreeBytes = readGitMetadata(layout.worktreeConfig, MAX_GIT_CONFIG_BYTES);
+    if (!worktreeBytes || knownGitConfigVerdict(worktreeBytes)?.unsafe !== false) return null;
+  }
+  if (!pathMissingSync(path.join(layout.objectsDirectory, "info", "alternates")) ||
+      !pathMissingSync(path.join(layout.gitDirectory, "shallow")) ||
+      !pathMissingSync(path.join(layout.commonDirectory, "shallow")) ||
+      !pathMissingSync(path.join(layout.commonDirectory, "info", "grafts"))) return null;
+  const rawObjectsPath = path.join(layout.commonDirectory, "objects");
+  let objectsInfo;
+  try { objectsInfo = lstatSync(rawObjectsPath, { bigint: true }); } catch { return null; }
+  if (!objectsInfo.isDirectory() || objectsInfo.isSymbolicLink()) return null;
+  return {
+    objectsDirectory: layout.objectsDirectory,
+    key: `${objectsInfo.dev}:${objectsInfo.ino}\0${oid}`,
+  };
+}
+
 async function gitIsAncestor(cwd, ancestor, descendant) {
+  const sameOid = ancestor === descendant;
+  const repo = sameOid ? inspectSafeLocalSameOidRepo(cwd, ancestor) : null;
+  if (repo) {
+    const cached = ancestryVerdicts.get(repo.key);
+    if (cached && matchesFileWitnessSync(cached)) {
+      ancestryVerdicts.delete(repo.key);
+      ancestryVerdicts.set(repo.key, cached);
+      return true;
+    }
+    if (cached) ancestryVerdicts.delete(repo.key);
+  }
   try {
     await isolatedGit(cwd, ["merge-base", "--is-ancestor", ancestor, descendant]);
-    return true;
   } catch (error) {
     // This command uses status 1 only for the ordinary "not an ancestor"
     // result; every other failure remains a lifecycle failure.
     if (error?.code === 1) return false;
     fail("GIT_FAILED", `Git refused isolated-worktree ancestry verification: ${error?.stderr?.trim() || error?.message || "unknown failure"}`);
   }
+  if (sameOid) {
+    const verifiedRepo = inspectSafeLocalSameOidRepo(cwd, ancestor);
+    if (verifiedRepo) {
+      const witness = fileWitnessSync(path.join(verifiedRepo.objectsDirectory, ancestor.slice(0, 2), ancestor.slice(2)));
+      if (witness) {
+        if (ancestryVerdicts.size >= MAX_ANCESTRY_VERDICTS) {
+          ancestryVerdicts.delete(ancestryVerdicts.keys().next().value);
+        }
+        ancestryVerdicts.set(verifiedRepo.key, witness);
+      }
+    }
+  }
+  return true;
 }
 
 async function exists(candidate) {
@@ -459,9 +553,11 @@ async function recordedSource(sourcePath, expectedHead, sourceBranch) {
   let topLevel, objectPath, sourceHead, descends;
   try {
     [topLevel, objectPath, sourceHead] = await gitLines(source, ["rev-parse", "--revs-only", "--show-toplevel",
-      "--git-path", "objects", `refs/heads/${sourceBranch}`, "--"], 3);
-    // The ancestry walk also proves the recorded base exists as a commit.
-    descends = topLevel === source && await gitIsAncestor(source, expectedHead, sourceHead);
+      "--git-path", "objects", `refs/heads/${sourceBranch}^{commit}`, "--"], 3);
+    // Peeling to ^{commit} proves the branch ref exists and resolves to a real
+    // commit, so equal commit IDs need no merge-base subprocess.
+    descends = topLevel === source && (expectedHead === sourceHead ||
+      await gitIsAncestor(source, expectedHead, sourceHead));
   } catch (error) {
     // Name the specific failure: repository, then base commit, then branch.
     assertTopLevel(await git(source, ["rev-parse", "--show-toplevel"]));
@@ -492,7 +588,8 @@ async function verifyClone({ sourcePath, destination, expectedHead, branch, requ
   if (sourceObjects === cloneObjects) fail("SHARED_OBJECTS", "isolated clone shares the source object database");
   const alternates = path.join(cloneObjects, "info", "alternates");
   if (await exists(alternates)) fail("ALTERNATES", "isolated clone has object alternates");
-  if (requireExactHead ? head !== expectedHead : !await gitIsAncestor(destination, expectedHead, head)) {
+  if (requireExactHead ? head !== expectedHead :
+      (head !== expectedHead && !await gitIsAncestor(destination, expectedHead, head))) {
     fail(requireExactHead ? "HEAD_MISMATCH" : "BASE_NOT_ANCESTOR",
       requireExactHead ? "isolated clone HEAD differs from the recorded source base" :
         "recorded source base is not an ancestor of the isolated clone HEAD");
@@ -736,7 +833,7 @@ export async function refreshRecordedIsolatedWorktree({ rootDir, childId, creato
   const verified = await verifyRecordedCheckout(args);
   const verifySource = async () => {
     const source = await pinnedSource(absolute(sourcePath, "source checkout"), sourceHead);
-    if (source.branch !== sourceBranch || !await gitIsAncestor(source.source, baseHead, sourceHead))
+    if (source.branch !== sourceBranch || (baseHead !== sourceHead && !await gitIsAncestor(source.source, baseHead, sourceHead)))
       fail("SOURCE_IDENTITY", "the selected source no longer descends from the recorded baseline");
     return source;
   };
@@ -758,7 +855,7 @@ export async function refreshRecordedIsolatedWorktree({ rootDir, childId, creato
   };
   if (await unresolvedIsolatedWorktree(verified))
     conflict("REFRESH_CONFLICT", "the checkout has an unfinished Git operation or unresolved index entries");
-  if (await gitIsAncestor(verified.path, targetHead, verified.head)) {
+  if (targetHead === verified.head || await gitIsAncestor(verified.path, targetHead, verified.head)) {
     await verifySource();
     await assertCurrent();
     await record();
@@ -1147,7 +1244,7 @@ async function inspectMigrationCheckoutRepo({ worktreePath, expectedRootIdentity
   if (relativeRefs === "" || relativeRefs.startsWith("..") || path.isAbsolute(relativeRefs)) {
     fail("REDIRECTED_REFS", `${label} redirects ref writes outside its own .git`);
   }
-  const head = await git(root.path, ["rev-parse", "--verify", "HEAD"]);
+  const head = await git(root.path, ["rev-parse", "--verify", "HEAD^{commit}"]);
   if (!SHA.test(head)) fail("GIT_FAILED", `${label} HEAD is invalid`);
   return Object.freeze({ path: root.path, gitDir: gitDir.path, objectsDir: objectsDir.path, head,
     rootIdentity: root.identity, gitIdentity: gitDir.identity, objectsIdentity: objectsDir.identity });
@@ -1482,7 +1579,7 @@ export async function migrateIsolatedWorktreeChanges({
     fail("MIGRATION_IN_PROGRESS_GIT_OP", "Old isolated checkout has unmerged index entries");
   }
 
-  if (!await gitIsAncestor(oldRepo.path, oldWorktree.baseHead, oldRepo.head)) {
+  if (oldWorktree.baseHead !== oldRepo.head && !await gitIsAncestor(oldRepo.path, oldWorktree.baseHead, oldRepo.head)) {
     fail("BASE_NOT_ANCESTOR", "Recorded old base commit is not an ancestor of the old checkout HEAD");
   }
   try {
@@ -1490,7 +1587,7 @@ export async function migrateIsolatedWorktreeChanges({
   } catch {
     fail("BASE_NOT_ANCESTOR", "Recorded old base commit is not in the fresh checkout ancestry");
   }
-  if (!await gitIsAncestor(verifiedFresh.path, oldWorktree.baseHead, freshWorktree.baseHead)) {
+  if (oldWorktree.baseHead !== freshWorktree.baseHead && !await gitIsAncestor(verifiedFresh.path, oldWorktree.baseHead, freshWorktree.baseHead)) {
     fail("BASE_NOT_ANCESTOR", "Recorded old base commit is not an ancestor of the fresh checkout base commit");
   }
 
@@ -2499,12 +2596,13 @@ async function verifyScopedRefresh(input, checkout, sourceHead) {
   const checkpoint = input.scopedRefresh;
   if (checkpoint == null) return { sourceHead: input.baseHead,
     subtreeOid: input.expectedSubtreeOid ?? input.subtreeOid, head: input.expectedScopedHead ?? input.scopedHead };
+  const scopedBaseHead = input.expectedScopedHead ?? input.scopedHead;
   if (![checkpoint.sourceHead, checkpoint.subtreeOid, checkpoint.head].every(value => SHA.test(value ?? "")) ||
-      !await gitIsAncestor(input.sourcePath, input.baseHead, checkpoint.sourceHead) ||
-      !await gitIsAncestor(input.sourcePath, checkpoint.sourceHead, sourceHead) ||
+      (input.baseHead !== checkpoint.sourceHead && !await gitIsAncestor(input.sourcePath, input.baseHead, checkpoint.sourceHead)) ||
+      (checkpoint.sourceHead !== sourceHead && !await gitIsAncestor(input.sourcePath, checkpoint.sourceHead, sourceHead)) ||
       await scopedGetSubtreeOid(input.sourcePath, checkpoint.sourceHead, input.projectFolder.relativePath) !== checkpoint.subtreeOid ||
-      !await gitIsAncestor(checkout.path, input.expectedScopedHead ?? input.scopedHead, checkpoint.head) ||
-      !await gitIsAncestor(checkout.path, checkpoint.head, checkout.head) ||
+      (scopedBaseHead !== checkpoint.head && !await gitIsAncestor(checkout.path, scopedBaseHead, checkpoint.head)) ||
+      (checkpoint.head !== checkout.head && !await gitIsAncestor(checkout.path, checkpoint.head, checkout.head)) ||
       await git(checkout.path, ["rev-parse", `${checkpoint.head}^{tree}`]) !== checkpoint.subtreeOid) {
     fail("SCOPE_REFRESH_UNVERIFIED", "the scoped refresh checkpoint no longer matches the retained checkout");
   }
@@ -2556,8 +2654,9 @@ export async function inspectIsolatedWorktreeFreshness(input) {
     return { current: !unresolved && subtree === checkpoint.subtreeOid,
       sourceHead, checkoutHead: checkout.head, scoped: true };
   }
-  if (input.inventoryBaseHead != null && (!await gitIsAncestor(source, input.inventoryBaseHead, sourceHead) ||
-      !await gitIsAncestor(checkout.path, input.inventoryBaseHead, checkout.head)))
+  if (input.inventoryBaseHead != null && (
+      (input.inventoryBaseHead !== sourceHead && !await gitIsAncestor(source, input.inventoryBaseHead, sourceHead)) ||
+      (input.inventoryBaseHead !== checkout.head && !await gitIsAncestor(checkout.path, input.inventoryBaseHead, checkout.head))))
     fail("SOURCE_IDENTITY", "the retained checkout or source no longer contains the verified inventory baseline");
   const sourcePresent = sourceHead === checkout.head ||
     await gitOptional(checkout.path, ["rev-parse", "--verify", "--quiet", `${sourceHead}^{commit}`]) === sourceHead;

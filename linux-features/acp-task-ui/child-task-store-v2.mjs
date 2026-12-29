@@ -33,10 +33,11 @@ const MAX_VIEW_MEMO = 4096;
 // from the journal without being retained.
 const MAX_CACHE_SERIALIZED_BYTES = 32 * 1024 * 1024;
 const LIST_READ_CONCURRENCY = 4;
-// A list checks remembered records of other tasks with blocking stats. It yields after this many,
+// A list checks remembered records with blocking stats. It yields after this many,
 // or sooner once they have held the event loop this long. One slow stat can still take longer.
 const LIST_STAT_BATCH = 128;
 const LIST_STAT_BUDGET_MS = 4;
+const LIST_INDEX_LIFETIME_MS = 60_000;
 // What tells a record file apart from the one that was read before.
 const recordSignatureOf = info => `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 const MAX_OUTPUT_LOOKBACK_PAGES = 64;
@@ -441,6 +442,41 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   // store keeps every task's children in one directory, so a poll otherwise
   // touches every task on the machine to find this task's own.
   const listParentCache = new Map(); const LIST_PARENT_CACHE_LIMIT = 4096;
+  const recordsDir = path.join(root, 'children');
+  let membership = null;
+
+  // Writers publish pointers by rename. Check the directory identity on every
+  // use, even if watch events are delayed. Also invalidate on in-place edits.
+  // Only repeated lists pay for a watcher. Drop it on the first change and
+  // periodically rebuild even on quiet stores (lost events / idle readers).
+  async function directoryVersion() {
+    const info = await fs.lstat(recordsDir, { bigint: true });
+    if (!info.isDirectory()) throw journalError('STORE_CORRUPT', 'Unsafe records directory');
+    return `${info.dev}:${recordSignatureOf(info)}`;
+  }
+  function observeMembership(version) {
+    const entry = { version, byParent: null };
+    let watcher, timer;
+    function discard() {
+      if (membership !== entry) return;
+      membership = null;
+      clearTimeout(timer);
+      watcher.close();
+    }
+    try {
+      watcher = fsSync.watch(recordsDir, { persistent: false }, discard);
+    } catch {
+      // No watch capacity: keep the full, stat-validated scan.
+      return null;
+    }
+    watcher.on('error', discard);
+    watcher.once('close', discard);
+    timer = setTimeout(discard, LIST_INDEX_LIFETIME_MS);
+    timer.unref();
+    entry.discard = discard;
+    membership = entry;
+    return membership;
+  }
   // Views derived from the journal are reused while the committed head that
   // produced them stands. The journal is append-only and hash-chained, so a
   // committed head names immutable content and a view derived from it cannot
@@ -1932,8 +1968,15 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   }
   async function list({ parentTaskId }, { verifyBindingsFresh = false } = {}) {
     if (typeof parentTaskId !== 'string' || !/^[A-Za-z0-9:._-]{1,256}$/.test(parentTaskId)) throw journalError('INVALID_INPUT', 'Invalid parent identity');
-    await safeDirectory(path.join(root, 'children'));
-    const names = (await fs.readdir(path.join(root, 'children'))).filter(name => name.endsWith('.json'));
+    await safeDirectory(recordsDir);
+    let index = null;
+    if (!verifyBindingsFresh && listParentCache.size) {
+      const version = await directoryVersion();
+      if (membership && membership.version !== version) membership.discard();
+      index = membership ?? observeMembership(version);
+    }
+    const names = index?.byParent ? index.byParent.get(parentTaskId) ?? []
+      : (await fs.readdir(recordsDir)).filter(name => name.endsWith('.json'));
     const children = [];
     // The panel polls this list every few seconds, so the count of reused
     // summaries says whether the poll reads records or reuses what it derived.
@@ -1990,8 +2033,9 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       const head = await journal(id).headSignature() ?? '';
       if (head === 'poisoned') poisoned += 1;
       const signature = `${recordSignature}|${head}|${await genesisIdentity(id)}`;
-      const cached = verifyBindingsFresh ? null : listSummaryCache.get(id);
+      const cached = verifyBindingsFresh || !head || head === 'poisoned' ? null : listSummaryCache.get(id);
       if (cached && cached.signature === signature) {
+        rememberListParent(id, recordSignature, cached.summary.parentTaskId);
         reused += 1;
         children.push(cached.summary);
         return;
@@ -2030,14 +2074,11 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       listParentCache.set(id, { signature, parentTaskId });
     }
     // Records that are gone give their places back.
-    if (listParentCache.size >= LIST_PARENT_CACHE_LIMIT) {
+    if (!index?.byParent && listParentCache.size >= LIST_PARENT_CACHE_LIMIT) {
       const present = new Set(names.map(name => name.slice(0, -5)));
       for (const id of listParentCache.keys()) if (!present.has(id)) listParentCache.delete(id);
     }
-    // Most records in a long-lived store belong to other tasks. One that is remembered as
-    // another task's and has not changed needs one stat: no file handle and no thread-pool
-    // round trips. Anything else, including a stat that fails, takes the full read, which
-    // reports what is wrong with the record.
+    // A failed stat goes through the full read, which reports what is wrong.
     function sameRecord(id, signature) {
       try {
         const info = fsSync.lstatSync(pointer(id), { bigint: true });
@@ -2045,10 +2086,23 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       } catch { return false; }
     }
     const pending = [];
+    // Long conversations exceed the journal LRU. Avoid reconstructing an
+    // evicted journal and displacing another just to check its head. Resident
+    // journals still own their poison state and must answer headSignature().
+    function unchangedSummary(id, recordSignature, cached) {
+      try {
+        const head = fsSync.lstatSync(path.join(root, 'history', id, 'head.json'), { bigint: true });
+        const genesis = fsSync.lstatSync(genesisFrame(id), { bigint: true });
+        if (!head.isFile() || !genesis.isFile()) return false;
+        return cached.signature === `${recordSignature}|${recordSignatureOf(head)}|${genesis.dev}:${recordSignatureOf(genesis)}`;
+      } catch { return false; }
+    }
     let stats = 0, batchStartedAt = 0;
     for (const name of names) {
       const id = name.slice(0, -5), known = listParentCache.get(id);
-      if (!known || known.parentTaskId === parentTaskId) { pending.push(name); continue; }
+      const matching = known?.parentTaskId === parentTaskId;
+      const cached = matching && index?.byParent && !journals.has(id) && listSummaryCache.get(id);
+      if (!known || (matching && !cached)) { pending.push(name); continue; }
       // Yield only between stats, so a list with nothing to stat never does.
       if (stats > 0 && (stats >= LIST_STAT_BATCH || performance.now() - batchStartedAt >= LIST_STAT_BUDGET_MS)) {
         await new Promise(resolve => setImmediate(resolve));
@@ -2056,8 +2110,16 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       }
       if (stats === 0) batchStartedAt = performance.now();
       stats += 1;
-      if (sameRecord(id, known.signature)) { scanned += 1; skipped += 1; }
-      else pending.push(name);
+      if (!sameRecord(id, known.signature)) {
+        index?.discard();
+        pending.push(name);
+      } else if (!matching) {
+        scanned += 1; skipped += 1;
+      } else if (unchangedSummary(id, known.signature, cached)) {
+        stats += 2;
+        scanned += 1; reused += 1;
+        children.push(cached.summary);
+      } else pending.push(name);
     }
     // All workers remain inside the root journal lock. On failure, stop
     // scheduling and wait for every in-flight recovery before releasing it.
@@ -2072,7 +2134,23 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       }
     }
     await Promise.all(Array.from({ length: Math.min(LIST_READ_CONCURRENCY, pending.length) }, worker));
-    if (failed) throw failure;
+    if (failed) {
+      index?.discard();
+      throw failure;
+    }
+    if (index && membership === index && !index.byParent) {
+      // Publish only a complete, stable scan. Migration can replace pointers
+      // under this very lock, and a capped parent cache may omit some owners.
+      const groups = new Map();
+      for (const name of names) {
+        const owner = listParentCache.get(name.slice(0, -5));
+        if (!owner) { index.discard(); break; }
+        if (!groups.has(owner.parentTaskId)) groups.set(owner.parentTaskId, []);
+        groups.get(owner.parentTaskId).push(name);
+      }
+      if (membership === index && index.version === await directoryVersion()) index.byParent = groups;
+      else index.discard();
+    }
     return { children: children.sort((a, b) => a.childId.localeCompare(b.childId)),
       summaryCache: { reused, derived, scanned, skipped, deriveWorkerMs: Math.round(deriveWorkerMs),
         slowestChildMs: Math.round(slowestChildMs), poisoned,

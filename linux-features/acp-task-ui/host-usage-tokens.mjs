@@ -41,6 +41,10 @@ const SQLITE_MAX_DATABASE_BYTES = 64 * 1024 * 1024;
 // reported as no evidence rather than silently truncated into a partial
 // total.
 const AGY_MAX_STEPS = 2_048;
+// Trajectories whose last reading is remembered between samples, and how long
+// a file must have been quiet before its timestamps can prove it unchanged.
+const AGY_MAX_REMEMBERED = 16;
+const AGY_SETTLED_MS = 2_000;
 // The largest millisecond value the Date type can render. A timestamp
 // outside this range is not a time the host can show, so it is no evidence
 // for that step instead of a value that throws while it is formatted.
@@ -935,24 +939,37 @@ function readAgyStepPayload(payload) {
   return { usage, createdAt, finishedGeneratingAt, completedAt };
 }
 
-function parseAgyRows(text) {
-  const rows = parseJsonDocument(text);
+// Returns `{ parsed, steps }`, or null when the text is not a complete query
+// result. `parsed` is null when the trajectory is no evidence. `steps` maps
+// the digest of each step payload to its decoded numbers, so the next read of
+// a changed trajectory transfers and decodes only the payloads it has not seen.
+function parseAgyRows(text, known = new Map()) {
+  // The SQLite shell prints nothing at all for a query without rows.
+  const rows = text.trim() === "" ? [] : parseJsonDocument(text);
   if (!Array.isArray(rows)) return null;
+  const steps = new Map();
   // A trajectory longer than the bound was cut by the query. Its totals would
   // be a prefix of the session, so the whole read is no evidence rather than
   // a partial total that looks complete.
-  if (rows.length > AGY_MAX_STEPS) return null;
+  if (rows.length > AGY_MAX_STEPS) return { parsed: null, steps };
   const buckets = emptyBuckets();
   const requests = [];
   let observedAt = null;
   let matched = 0;
   for (const row of rows) {
-    if (!row || typeof row !== "object" || typeof row.payload !== "string") continue;
-    const step = readAgyStepPayload(Buffer.from(row.payload, "hex"));
+    if (!row || typeof row !== "object") continue;
+    const digest = typeof row.digest === "string" && /^[0-9A-F]{64}$/.test(row.digest) ? row.digest : null;
+    let step;
+    if (typeof row.payload === "string") step = readAgyStepPayload(Buffer.from(row.payload, "hex"));
+    else if (digest === null) continue;
+    // The query withholds a payload only for a digest it was given.
+    else if (known.has(digest)) step = known.get(digest);
+    else return null;
     // A malformed step is not evidence at all, and it makes the whole
     // trajectory incomplete: the session total would be a prefix that looks
     // complete. The read is no evidence rather than a partial count.
-    if (!step) return null;
+    if (!step) return { parsed: null, steps };
+    if (digest !== null) steps.set(digest, step);
     const usage = step.usage;
     if (usage.input === null && usage.output === null && usage.cacheRead === null) continue;
     matched += 1;
@@ -979,72 +996,141 @@ function parseAgyRows(text) {
     // this conversion cannot throw and cannot discard the trajectory.
     if (step.completedAt !== null) observedAt = new Date(step.completedAt).toISOString();
   }
-  if (matched === 0) return null;
-  return { buckets, observedAt, requests };
+  return { parsed: matched === 0 ? null : { buckets, observedAt, requests }, steps };
+}
+
+// The last reading of each trajectory, least recently used first. An entry
+// holds decoded numbers and payload digests, never payloads or file copies.
+const agyReadings = new Map();
+
+function rememberAgyReading(dbFile, reading) {
+  agyReadings.delete(dbFile);
+  agyReadings.set(dbFile, reading);
+  while (agyReadings.size > AGY_MAX_REMEMBERED) agyReadings.delete(agyReadings.keys().next().value);
+}
+
+const fileFingerprint = (stat) => stat === null ? "absent"
+  : [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+
+// A write can land in the same timestamp tick as an earlier stat, so a file
+// changed moments ago (or stamped in the future) cannot be proved unchanged.
+function isSettled(stat, now) {
+  return stat === null || (now - Number(stat.mtimeMs) >= AGY_SETTLED_MS && now - Number(stat.ctimeMs) >= AGY_SETTLED_MS);
+}
+
+async function queryAgyCopy({ bwrap, sqlite, temporary, init, query, signal }) {
+  const { stdout } = await runSqliteProcess(bwrap,
+    ["--die-with-parent", "--unshare-user", "--disable-userns", "--unshare-pid",
+      "--unshare-net", "--unshare-ipc", "--unshare-uts", "--clearenv", "--proc", "/proc",
+      "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/sandbox-home", "--dir", "/store", "--dir", "/opt",
+      "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib",
+      "--ro-bind", "/lib64", "/lib64", "--ro-bind", sqlite, "/opt/sqlite3", "--bind", temporary, "/store",
+      "--setenv", "HOME", "/sandbox-home", "--setenv", "LANG", "C.UTF-8",
+      "--chdir", "/sandbox-home", "--", "/opt/sqlite3", "-init", init, "-safe", "-readonly",
+      "-batch", "-nofollow", "-noheader", "-json", "/store/trajectory.db", query],
+    { timeout: SQLITE_TIMEOUT_MS, maxBuffer: SQLITE_MAX_BYTES, cwd: temporary,
+      env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" } }, signal);
+  return stdout;
+}
+
+// Every step is digested inside the sandbox, and a payload leaves it only
+// when its digest is new. Content decides, so a step rewritten in place is
+// decoded again wherever it sits in the trajectory.
+async function queryAgySteps(options, known) {
+  const digests = [...known.keys()].map((digest) => `('${digest}')`);
+  await fs.writeFile(path.join(options.temporary, "known.sql"),
+    "CREATE TEMP TABLE known(digest TEXT PRIMARY KEY);\n" +
+    (digests.length > 0 ? `INSERT INTO known VALUES ${digests.join(",")};\n` : ""), { mode: 0o600, flag: "wx" });
+  try {
+    return await queryAgyCopy({ ...options, init: "/store/known.sql",
+      query: `WITH digested AS MATERIALIZED (SELECT rowid AS step_row, idx, hex(sha3(step_payload, 256)) AS digest
+        FROM steps ORDER BY idx LIMIT ${AGY_MAX_STEPS + 1})
+        SELECT idx, digest, CASE WHEN digest IN (SELECT digest FROM temp.known) THEN NULL
+          ELSE (SELECT hex(step_payload) FROM steps WHERE steps.rowid = step_row) END AS payload
+        FROM digested ORDER BY idx;` });
+  } catch (error) {
+    // Only a query the shell itself rejected is worth asking differently: a
+    // shell built without sha3() still answers the plain one.
+    if (options.signal?.aborted || error?.killed || typeof error?.code !== "number") throw error;
+    return await queryAgyCopy({ ...options, init: "/dev/null",
+      query: `SELECT idx, hex(step_payload) AS payload FROM steps ORDER BY idx LIMIT ${AGY_MAX_STEPS + 1};` });
+  }
 }
 
 // The AGY trajectory is a SQLite database in the child's own lease home. The
 // database is opened through the verified descriptor and copied into a
 // private host directory before the SQLite parser sees it, exactly like the
 // OpenCode store.
+//
+// The panel samples a running child every few seconds, so a trajectory whose
+// database and write-ahead log are both provably unchanged since the last
+// reading answers from that reading. The files are still opened and contained
+// on every sample, and the fingerprint comes from those descriptors, so a
+// replaced, truncated, checkpointed or removed file is always read again.
 async function readAgyDatabase(root, dbFile, signal, offload) {
-  let source;
-  try {
-    signal?.throwIfAborted();
-    source = await openContainedFile(root, dbFile);
-  } catch {
-    return null;
+  // A checkpoint moves pages from the log into the database. One that lands
+  // during the copy would pair files from different moments, so copy again.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const reading = await readAgyDatabaseOnce(root, dbFile, signal, offload);
+    if (reading !== "changed") return reading;
   }
+  return null;
+}
+
+async function readAgyDatabaseOnce(root, dbFile, signal, offload) {
+  let source = null;
+  let wal = null;
   let temporary = null;
   try {
-    const stat = await source.stat();
-    if (!stat.isFile() || stat.size > SQLITE_MAX_DATABASE_BYTES) return null;
+    signal?.throwIfAborted();
+    try {
+      source = await openContainedFile(root, dbFile);
+    } catch (error) {
+      if (error?.code === "ENOENT") agyReadings.delete(dbFile);
+      return null;
+    }
+    try {
+      wal = await openContainedFile(root, `${dbFile}-wal`);
+    } catch (error) {
+      if (error?.code !== "ENOENT") return null;
+    }
+    const now = Date.now();
+    const stat = await source.stat({ bigint: true });
+    const walStat = wal === null ? null : await wal.stat({ bigint: true });
+    for (const info of [stat, walStat])
+      if (info !== null && (!info.isFile() || info.size > SQLITE_MAX_DATABASE_BYTES)) return null;
+    const fingerprint = `${fileFingerprint(stat)}|${fileFingerprint(walStat)}`;
+    const previous = agyReadings.get(dbFile);
+    if (previous && previous.fingerprint === fingerprint && previous.offload === offload) {
+      rememberAgyReading(dbFile, previous);
+      return structuredClone(previous.parsed);
+    }
     const { bwrap, sqlite } = await resolveArtifactExecutables(signal);
     signal?.throwIfAborted();
     temporary = await createPrivateArtifactDirectory(root);
     if (temporary === null) return null;
     const databaseCopy = path.join(temporary, "trajectory.db");
     if (!await copyHandleToFile(source, databaseCopy, SQLITE_MAX_DATABASE_BYTES, signal)) return null;
-    let wal = null;
-    try {
-      wal = await openContainedFile(root, `${dbFile}-wal`);
-    } catch (error) {
-      if (error?.code !== "ENOENT") return null;
-    }
-    if (wal !== null) {
-      try {
-        const walStat = await wal.stat();
-        if (!walStat.isFile() || walStat.size > SQLITE_MAX_DATABASE_BYTES) return null;
-        if (walStat.size > 0 &&
-            !await copyHandleToFile(wal, `${databaseCopy}-wal`, SQLITE_MAX_DATABASE_BYTES, signal)) return null;
-      } finally {
-        await wal.close().catch(() => {});
-      }
-    }
-    let stdout;
-    try {
-      ({ stdout } = await runSqliteProcess(bwrap,
-        ["--die-with-parent", "--unshare-user", "--disable-userns", "--unshare-pid",
-          "--unshare-net", "--unshare-ipc", "--unshare-uts", "--clearenv", "--proc", "/proc",
-          "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/sandbox-home", "--dir", "/store", "--dir", "/opt",
-          "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib",
-          "--ro-bind", "/lib64", "/lib64", "--ro-bind", sqlite, "/opt/sqlite3", "--bind", temporary, "/store",
-          "--setenv", "HOME", "/sandbox-home", "--setenv", "LANG", "C.UTF-8",
-          "--chdir", "/sandbox-home", "--", "/opt/sqlite3", "-init", "/dev/null", "-safe", "-readonly",
-        "-batch", "-nofollow", "-noheader", "-json", "/store/trajectory.db",
-        `SELECT idx, hex(step_payload) AS payload FROM steps ORDER BY idx LIMIT ${AGY_MAX_STEPS + 1};`],
-        { timeout: SQLITE_TIMEOUT_MS, maxBuffer: SQLITE_MAX_BYTES, cwd: temporary,
-          env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" } }, signal));
-    } catch {
-      return null;
-    }
+    if (walStat !== null && walStat.size > 0n &&
+        !await copyHandleToFile(wal, `${databaseCopy}-wal`, SQLITE_MAX_DATABASE_BYTES, signal)) return null;
+    const copied = await fs.lstat(dbFile, { bigint: true }).catch(() => null);
+    if (fileFingerprint(copied) !== fileFingerprint(stat)) return "changed";
+    const known = previous?.steps ?? new Map();
+    const text = await queryAgySteps({ bwrap, sqlite, temporary, signal }, known);
     signal?.throwIfAborted();
-    return offload ? await parseArtifactOffThread({ kind: "agy-rows", text: stdout }, signal)
-      : parseAgyRows(stdout);
+    const read = offload ? await parseArtifactOffThread({ kind: "agy-rows", text, known }, signal)
+      : parseAgyRows(text, known);
+    if (!read) return null;
+    rememberAgyReading(dbFile, {
+      fingerprint: isSettled(stat, now) && isSettled(walStat, now) ? fingerprint : null,
+      offload, parsed: structuredClone(read.parsed), steps: read.steps,
+    });
+    return read.parsed;
   } catch {
     return null;
   } finally {
-    await source.close().catch(() => {});
+    await source?.close().catch(() => {});
+    await wal?.close().catch(() => {});
     if (temporary !== null) await fs.rm(temporary, { recursive: true, force: true }).catch(() => {});
   }
 }
@@ -2897,8 +2983,12 @@ if (!isMainThread && workerData?.acpUsageParse === true) {
     else if (payload?.kind === "opencode-rows") parsed = parseOpenCodeRows(payload.text, payload.sessionId, payload.mimo === true);
     else if (payload?.kind === "mcode-rows") parsed = parseMcodeRows(payload.text, payload.sessionId);
     else if (payload?.kind === "mcode-store") parsed = parseMcodeStore(payload.rows, payload.messages ?? "", payload.sessionId);
-    else if (payload?.kind === "agy-rows") parsed = parseAgyRows(payload.text);
-    if (parsed) {
+    else if (payload?.kind === "agy-rows") {
+      const read = parseAgyRows(payload.text, payload.known);
+      parsed = read && { ...read, parsed: read.parsed &&
+        { ...read.parsed, speed: summarizeRequestRates(read.parsed.requests), requests: [] } };
+    }
+    if (parsed && payload.kind !== "agy-rows") {
       // Qwen's parser also withdraws a stale last-request estimate when the
       // latest response lacks complete telemetry; retain that decision.
       const speed = payload?.kind === "lines" && payload.agentKind === "qwen"
