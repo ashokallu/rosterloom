@@ -18382,7 +18382,8 @@ export function createAcpChildTaskHost(options = {}) {
   // Reads a child and enforces the parent binding plus restart reconciliation.
   // Returns `{ child }` or `{ error }`; never returns a child that belongs to
   // a different parent task.
-  async function loadBoundChild(childId, parentTaskId, { evidenceOnly = false, inspectionOnly = false, snapshotOnly = false, metadataOnly = false, resumePreflight = false, resolved = null } = {}) {
+  async function loadBoundChild(childId, parentTaskId, { evidenceOnly = false, inspectionOnly = false, snapshotOnly = false, metadataOnly = false, resumePreflight = false, consumingResume = false, resolved = null } = {}) {
+    const readChild = () => store.read({ childId, ...(consumingResume ? { resumeParentTaskId: parentTaskId } : {}) });
     let child;
     if (resolved !== null && resolved !== undefined) {
       // The caller already read this exact child under the current grant.
@@ -18395,7 +18396,7 @@ export function createAcpChildTaskHost(options = {}) {
         if (metadataOnly && typeof store.readSnapshot === "function") {
           record = await store.readSnapshot({ childId, waitMs: FOREGROUND_READ_LOCK_WAIT_MS, metadataOnly: true });
         } else {
-          record = await store.read({ childId });
+          record = await readChild();
         }
       } catch (error) {
         if (error?.code === 'STORE_BUSY') {
@@ -18631,7 +18632,7 @@ export function createAcpChildTaskHost(options = {}) {
         !reconciliationRequired.has(childId) && !hasLocalChildActivity(childId)) {
       if (await settleOrphanedCompleteChild(childId)) {
         try {
-          const settled = await store.read({ childId });
+          const settled = await readChild();
           if (settled?.child?.status === STATUS_FAILED && !reconciliationRequired.has(childId) &&
               !hasLocalChildActivity(childId)) return { child: withEffectiveAccess(settled.child) };
         } catch {}
@@ -18650,7 +18651,7 @@ export function createAcpChildTaskHost(options = {}) {
       if (orphanEvidence?.complete === true) {
         if (await settleOrphanedCompleteChild(childId)) {
           try {
-            const settled = await store.read({ childId });
+            const settled = await readChild();
             if (settled?.child?.status === STATUS_FAILED && !reconciliationRequired.has(childId) &&
                 !hasLocalChildActivity(childId)) return { child: withEffectiveAccess(settled.child) };
           } catch {}
@@ -26693,7 +26694,7 @@ export function createAcpChildTaskHost(options = {}) {
       }
       resumingPriorChildren.add(request.resumeChildId);
       ownsResumeLock = true;
-      const prior = await loadBoundChild(request.resumeChildId, request.parentTaskId, { evidenceOnly: true });
+      const prior = await loadBoundChild(request.resumeChildId, request.parentTaskId, { evidenceOnly: true, consumingResume: true });
       if (prior.error != null) {
         return fail(prior.error, {
           ...(prior.status == null ? {} : { status: prior.status }),
@@ -26709,7 +26710,7 @@ export function createAcpChildTaskHost(options = {}) {
         // Reload through the bound loader so an open record orphaned by a host
         // restart is settled here. A raw read keeps it open, and the status gate
         // below then refuses a session whose transport is already gone.
-        const reloaded = await loadBoundChild(prior.child.childId, request.parentTaskId, { evidenceOnly: true });
+        const reloaded = await loadBoundChild(prior.child.childId, request.parentTaskId, { evidenceOnly: true, consumingResume: true });
         if (reloaded.error == null) prior.child = reloaded.child;
       }
       if (!request.resumeWithoutPrompt && isBoundExceededCleanupFailure(prior.child.lastFailure?.diagnostic) &&

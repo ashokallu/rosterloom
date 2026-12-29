@@ -1144,6 +1144,76 @@ test('a previously settled output hold cannot be claimed for resume', async t =>
     sessionHomeChildId: childId }), { code: 'RESUME_OUTPUT_RECONCILIATION_REQUIRED' });
 });
 
+for (const hasFence of [false, true]) {
+  test(`a cold resume claim ${hasFence ? 'preserves an old fence' : 'reopens a clean cancelled session'} past the reconciliation page budget`, async t => {
+    const rootDir = await fixture(t);
+    const store = createChildTaskStore({ rootDir });
+    const parentTaskId = 'resume-parent';
+    const { childId, messageId } = await store.create({
+      parentTaskId, agentKind: 'codex-acp', targetMode: 'current-branch', accessMode: 'trusted-full-host',
+      target: rootDir, actor: 'user', text: 'Initial request',
+    });
+    const binding = { sessionId: 'saved-session', connectionId: 'first-connection', provider: 'codex', model: 'fixture-model' };
+    const claimArgs = { childId, parentTaskId, sessionHomeChildId: childId, actor: 'user', text: '' };
+    await store.setBinding({ childId, ...binding });
+    await store.setStatus({ childId, status: 'running' });
+    await store.appendMessage({ childId, messageId: 'reply-0', actor: 'agent', text: 'Initial reply' });
+    await store.recordActivity({ childId, messageId, stage: 'complete' });
+    await store.setStatus({ childId, status: 'cancelled' });
+    const { attemptId } = await store.claimResume({ ...claimArgs, expectedBinding: binding });
+    await store.markResumeContact({ childId, attemptId });
+    const reopenedBinding = { ...binding, connectionId: 'reopened-connection' };
+    await store.setBinding({ childId, ...reopenedBinding, resumeAttemptId: attemptId });
+    await store.setStatus({ childId, status: 'running' });
+    await store.markResumeOpen({ childId, attemptId });
+
+    if (hasFence) {
+      await store.fenceInProcessReconciliation({ childId });
+      // A compatible projection can advance without carrying the older fence.
+      await store.setStatus({ childId, status: 'running' });
+    }
+    const detail = 'x'.repeat(500 * 1024);
+    for (let index = 0; index < 68; index++)
+      await store.appendEvidence({ childId, kind: 'lease', index, detail });
+    for (let index = 1; index < 8; index++) {
+      const messageId = `follow-up-${index}`;
+      await store.appendMessage({ childId, messageId, actor: 'user', text: 'Follow-up request' });
+      await store.appendMessage({ childId, messageId: `reply-${index}`, actor: 'agent', text: 'Follow-up reply' });
+      await store.recordActivity({ childId, messageId, stage: 'complete' });
+    }
+    await store.appendEvidence({ childId, kind: 'cleanup-proof', reason: 'desktop-shutdown',
+      binding: reopenedBinding, transportEmpty: true });
+    await store.setStatus({ childId, status: 'cancelled' });
+
+    const cold = createChildTaskStore({ rootDir });
+    const { child: saved } = await cold.readSnapshot({ childId });
+    assert.equal(saved.status, 'cancelled');
+    assert.equal(saved.lastActivity.stage, 'complete');
+    assert.equal(saved.resumeState.phase, 'open');
+    assert.equal(saved.resumeState.promptFree, true);
+    assert.equal(saved.messages.length, 16);
+    assert.equal(saved.recoveryFence?.reason, 'RECONCILIATION_UNVERIFIED');
+    assert.equal((await cold.readSnapshot({ childId })).child.recoveryFence?.reason, 'RECONCILIATION_UNVERIFIED');
+
+    const preflight = createChildTaskStore({ rootDir });
+    const source = (await preflight.read({ childId, resumeParentTaskId: parentTaskId })).child;
+    assert.equal(source.recoveryFence?.reason, hasFence ? 'IN_PROCESS_RECONCILIATION' : undefined);
+    const claim = () => cold.claimResume({ ...claimArgs, expectedBinding: reopenedBinding });
+    if (hasFence) {
+      await assert.rejects(claim, { code: 'RESUME_RECONCILIATION_REQUIRED' });
+      const after = (await cold.readSnapshot({ childId })).child;
+      assert.equal(after.status, 'cancelled');
+      assert.equal(after.historyHead.hash === saved.historyHead.hash, true);
+      assert.equal(after.recoveryFence?.reason, 'IN_PROCESS_RECONCILIATION');
+    } else {
+      const resumed = await claim();
+      assert.equal(resumed.child.status, 'starting');
+      assert.equal(resumed.messageId, null);
+      assert.equal(resumed.child.messages.length, saved.messages.length);
+    }
+  });
+}
+
 test('an in-process recovery fence survives an older reader and prevents a resume claim', async t => {
   const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
   const { childId } = await store.create(input);

@@ -1678,11 +1678,11 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     return publicOutput({ ...output, partial: true, invalidationUnverified: true,
       invalidationScanExhausted: true });
   }
-  async function reconciliationView(childId, state, { expectedHead = null, allowWalk = true } = {}) {
+  async function reconciliationView(childId, state, { expectedHead = null, allowWalk = true, completeScan = false } = {}) {
     if (state.outputReconciliation) return { outputReconciliation: state.outputReconciliation };
     if (state.recoveryFence) return { recoveryFence: state.recoveryFence };
     if (!['reconciliation-required', 'failed', 'cancelled'].includes(state.record?.status)) return {};
-    if (state.reconciliationCheckedSeq === state.seq) {
+    if (state.reconciliationCheckedSeq === state.seq && !(completeScan && state.reconciliationUnverified)) {
       return state.reconciliationUnverified ? { recoveryFence: { reason: 'RECONCILIATION_UNVERIFIED' } } : {};
     }
     // The state carries the answer only while the state itself survives. A
@@ -1690,7 +1690,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     // journal of the child. Keep the answer at the committed head instead.
     const memoKey = `reconciliation\u0000${childId}\u0000${state.seq}\u0000${state.hash}`;
     const memo = viewMemo.get(memoKey);
-    if (memo !== undefined) {
+    if (memo !== undefined && !(completeScan && memo.recoveryFence?.reason === 'RECONCILIATION_UNVERIFIED')) {
       const view = structuredClone(memo);
       if (view.outputReconciliation) state.outputReconciliation = view.outputReconciliation;
       // An incomplete scan is a head-specific observation, not a durable
@@ -1706,11 +1706,16 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     // lock-free read never walks: a missing memo means this head was never
     // derived under the lock.
     if (!allowWalk) throw needRepair();
+    // An explicit resume can prove the rest of a retained journal under the
+    // lock. Keep polling bounded and pin the longer scan to this exact head.
+    const log = journal(childId);
+    const scanHead = completeScan ? { seq: state.seq, hash: state.hash } : expectedHead;
+    const pageLimit = completeScan ? state.seq : MAX_OUTPUT_LOOKBACK_PAGES;
     let beforeSeq = state.seq + 1;
     let scopeFenceCleared = false;
-    for (let pageNumber = 0; pageNumber < MAX_OUTPUT_LOOKBACK_PAGES; pageNumber++) {
+    for (let pageNumber = 0; pageNumber < pageLimit; pageNumber++) {
       let page;
-      try { page = await journal(childId).readPage({ beforeSeq, ...(expectedHead ? { expectedHead } : {}) }); }
+      try { page = await log.readPage({ beforeSeq, ...(scanHead ? { expectedHead: scanHead } : {}) }); }
       catch (error) {
         if (error.code === 'PAGE_TOO_SMALL') {
           const view = { recoveryFence: { reason: 'RECONCILIATION_UNVERIFIED' } };
@@ -1882,7 +1887,9 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const state = await loadState(args.childId, { resolvePositions: !metadataOnly });
     const head = { seq: state.seq, hash: state.hash };
     const output = await outputView(args.childId, state, { head });
-    const reconciliation = await reconciliationView(args.childId, state);
+    const reconciliation = await reconciliationView(args.childId, state, {
+      completeScan: args.resumeParentTaskId === state.record.parentTaskId,
+    });
     const child = snapshot(countedRecord(state), { includeMessages: !metadataOnly });
     const resumeBinding = await readResumeBinding(args.childId, { cacheable: true, committedHeadSeq: head.seq });
     const messagePositions = metadataOnly ? undefined : await resolveMessagePositions(args.childId, state);
@@ -2194,7 +2201,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
           args.sessionHomeChildId !== homeId) {
         throw journalError('RESUME_PRIOR_CHANGED', 'the prior session or its durable home changed');
       }
-      const reconciliation = await reconciliationView(priorId, priorState);
+      const reconciliation = await reconciliationView(priorId, priorState, { completeScan: true });
       const output = await outputView(priorId, priorState);
       if (reconciliation.recoveryFence) {
         throw journalError('RESUME_RECONCILIATION_REQUIRED', 'the prior session has an unresolved recovery fence');
@@ -2679,7 +2686,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   }
   const readOp = locked(read);
   async function readApi(args) {
-    if (journalLockHeldInContext(root)) return readOp(args);
+    if (args.resumeParentTaskId !== undefined || journalLockHeldInContext(root)) return readOp(args);
     try { return await readFast(args); }
     catch (error) { if (!isNeedRepair(error)) throw error; return readOp(args); }
   }
