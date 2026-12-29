@@ -14,7 +14,7 @@ const provider = (api = 'openai-completions') => ({
   models: [{ id: 'same-model', name: 'Example model', contextWindow: 1000 }],
 });
 
-const openCodeGoCatalog = [
+const openCodeGoModels = [
   { id: 'deepseek-v4-pro', api: 'openai-completions', baseUrl: 'https://opencode.ai/inference/go/openai/v1',
     maxTokens: 32000, reasoning: true, compat: { maxTokensField: 'max_tokens' } },
   { id: 'minimax-m3', api: 'anthropic-messages', baseUrl: 'https://opencode.ai/inference/go/anthropic',
@@ -24,6 +24,8 @@ const openCodeGoCatalog = [
   { id: 'gemini-4-argon', api: 'google-generative-ai', baseUrl: 'https://opencode.ai/inference/go/google/v1beta' },
   { id: 'unsafe-route', api: 'openai-completions', baseUrl: 'https://untrusted.example/v1' },
 ];
+
+const openCodeGoCatalog = { 'opencode-go': { models: openCodeGoModels } };
 
 test('OpenCode Go inherits distinct installed model routes and keeps reasoning and credentials scoped', () => {
   const reasoningEfforts = { high: 'high' };
@@ -71,6 +73,54 @@ test('OpenCode Go limits keyed model overrides and preserves explicitly configur
   assert.deepEqual(normalizeDeepSeekProviderProfiles(noCatalog).publicRows, []);
   const invalid = { 'opencode-go': { api: 'invalid', models: [{ id: 'minimax-m3' }] } };
   assert.deepEqual(normalizeDeepSeekProviderProfiles(invalid, openCodeGoCatalog).publicRows, []);
+});
+
+test('Moonshot lists an explicit model using its installed shared protocol', () => {
+  const model = 'kimi-k3.2-flash';
+  const baseURL = 'https://moonshot.example/v1';
+  const result = normalizeDeepSeekProviderProfiles({
+    moonshotai: { baseURL, models: [{ id: model, maxTokens: 4096 }] },
+  }, {
+    moonshotai: { api: 'openai-completions', baseURL: 'https://api.moonshot.ai/v1', models: [] },
+  });
+  assert.deepEqual(result.publicRows, [{ id: `moonshotai/${model}`, provider: 'moonshotai', model }]);
+  const profile = result.providers.moonshotai;
+  assert.deepEqual(deepSeekCustomModelRoute(profile, model), {
+    api: 'openai-completions',
+    endpoint: `${baseURL}/chat/completions`,
+    maxTokens: 4096,
+    maxTokensField: undefined,
+  });
+  assert.equal(profile.apiKeyEnv, undefined);
+  const { moonshotai: guest } = deepSeekGuestCustomProviders(result.providers, 'http://127.0.0.1:1234');
+  assert.equal(guest.baseURL, 'http://127.0.0.1:1234/custom/moonshotai');
+  assert.equal(guest.api, undefined);
+  assert.equal(guest.modelRoutes, undefined);
+});
+
+test('installed defaults stay within their provider and keep route validation strict', () => {
+  const model = 'known-model';
+  const catalogModel = { id: model, api: 'openai-responses', baseUrl: 'https://catalog.example/v1' };
+  const result = normalizeDeepSeekProviderProfiles({
+    mixed: { models: [{ id: model }, { id: 'unlisted-model' }] },
+    lookalike: { baseURL: 'https://custom.example/v1', models: [{ id: model }] },
+    explicit: { api: 'anthropic-messages', models: [{ id: model }] },
+    shared: { models: [{ id: 'unlisted-model' }] },
+    unsupported: { api: 'unsupported-api', models: [{ id: model }] },
+    unsafe: { baseURL: 'http://remote.example/v1', models: [{ id: model }] },
+    'unsafe-default': { models: [{ id: 'unlisted-model' }] },
+  }, {
+    mixed: { baseURL: 'https://catalog.example/v1', models: [catalogModel] },
+    explicit: { models: [catalogModel] },
+    shared: { api: 'openai-responses', baseURL: 'https://shared.example/v1', models: [] },
+    unsupported: { models: [catalogModel] },
+    unsafe: { models: [catalogModel] },
+    'unsafe-default': { api: 'openai-completions', baseURL: 'http://remote.example/v1', models: [] },
+  });
+  assert.deepEqual(result.publicRows.map(row => row.id), [`mixed/${model}`, `explicit/${model}`, 'shared/unlisted-model']);
+  assert.equal(deepSeekCustomModelRoute(result.providers.mixed, model).endpoint, 'https://catalog.example/v1/responses');
+  assert.equal(deepSeekCustomModelRoute(result.providers.explicit, model).endpoint, 'https://catalog.example/v1/messages');
+  assert.equal(deepSeekCustomModelRoute(result.providers.shared, 'unlisted-model').endpoint, 'https://shared.example/v1/responses');
 });
 
 test('custom provider catalog preserves model identity without placing secrets or endpoints in the guest', () => {

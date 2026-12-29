@@ -67,23 +67,16 @@ export function deepSeekCustomEndpoint(baseURL, api) {
   return url.toString();
 }
 
-function openCodeGoDefaults(models) {
-  const defaults = new Map();
-  if (!Array.isArray(models)) return defaults;
-  for (const model of models) {
-    if (!validText(model?.id) || !deepSeekCustomEndpoint(model.baseUrl, model.api)) continue;
-    const url = new URL(model.baseUrl);
-    if (url.origin !== 'https://opencode.ai' || !url.pathname.startsWith('/inference/go/')) continue;
-    defaults.set(model.id, model);
-  }
-  return defaults;
+function isOpenCodeGoCatalogRoute(model) {
+  if (!deepSeekCustomEndpoint(model.baseUrl, model.api)) return false;
+  const url = new URL(model.baseUrl);
+  return url.origin === 'https://opencode.ai' && url.pathname.startsWith('/inference/go/');
 }
 
-export function normalizeDeepSeekProviderProfiles(value, installedOpenCodeGo = []) {
+export function normalizeDeepSeekProviderProfiles(value, installedBuiltins = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > MAX_PROVIDERS)
     throw Error('DeepSeek custom provider configuration is invalid');
   const providers = {}, publicRows = [];
-  const catalog = openCodeGoDefaults(installedOpenCodeGo);
   let modelCount = 0, omitted = 0;
   for (const [id, source] of Object.entries(value)) {
     if (!PROVIDER_ID.test(id) || id === 'deepseek-official' || !source || typeof source !== 'object' ||
@@ -92,9 +85,15 @@ export function normalizeDeepSeekProviderProfiles(value, installedOpenCodeGo = [
         !validDeepSeekProviderHeaders(source.headers) ||
         source.models !== undefined && !Array.isArray(source.models) ||
         source.models?.length && Object.keys(source.modelOverrides ?? {}).length) { omitted++; continue; }
-    const fromOverrides = id === OPENCODE_GO && !source.models?.length &&
+    const builtin = Object.hasOwn(installedBuiltins, id) ? installedBuiltins[id] : undefined;
+    // OpenCode Go's inherited routes must come from its allowlisted per-model endpoints.
+    const providerDefaults = id === OPENCODE_GO ? undefined : builtin;
+    const catalog = new Map((builtin?.models ?? [])
+      .filter(model => validText(model?.id) && (id !== OPENCODE_GO || isOpenCodeGoCatalogRoute(model)))
+      .map(model => [model.id, model]));
+    const fromOverrides = builtin && !source.models?.length &&
       source.modelOverrides && typeof source.modelOverrides === 'object' && !Array.isArray(source.modelOverrides);
-    const inherited = id === OPENCODE_GO && (fromOverrides || source.api === undefined || source.baseURL === undefined);
+    const inherited = builtin && (fromOverrides || source.api === undefined || source.baseURL === undefined);
     const configured = fromOverrides
       ? Object.entries(source.modelOverrides).flatMap(([modelId, override]) =>
         catalog.has(modelId) && override && typeof override === 'object' && !Array.isArray(override) &&
@@ -104,8 +103,9 @@ export function normalizeDeepSeekProviderProfiles(value, installedOpenCodeGo = [
     for (const model of configured) {
       if (!model || typeof model !== 'object' || Array.isArray(model) || !deepSeekCustomModelId(id, model.id)) continue;
       const base = inherited ? catalog.get(model.id) : undefined;
-      const api = source.api === undefined ? base?.api : source.api;
-      const baseURL = source.baseURL === undefined ? base?.baseUrl : source.baseURL;
+      // DSH uses the named model first, then a provider-wide default if it exists.
+      const api = source.api === undefined ? base?.api ?? providerDefaults?.api : source.api;
+      const baseURL = source.baseURL === undefined ? base?.baseUrl ?? providerDefaults?.baseURL : source.baseURL;
       if (!deepSeekCustomEndpoint(baseURL, api)) continue;
       if (++modelCount > MAX_MODELS) throw Error('DeepSeek custom model catalog exceeds its limit');
       models.push(Object.fromEntries(modelFields.filter(key => Object.hasOwn(model, key)).map(key => [key, model[key]])));
@@ -122,7 +122,7 @@ export function normalizeDeepSeekProviderProfiles(value, installedOpenCodeGo = [
     if (inherited) {
       profile.modelRoutes = Object.fromEntries(routes);
       // An explicit endpoint keeps its existing credential policy.
-      if (source.baseURL === undefined && source.apiKeyEnv === undefined)
+      if (id === OPENCODE_GO && source.baseURL === undefined && source.apiKeyEnv === undefined)
         profile.apiKeyEnv = OPENCODE_GO_CREDENTIAL;
     }
     providers[id] = profile;
@@ -154,18 +154,31 @@ if(!Array.isArray(value))throw Error('invalid profile');
 const rows=value.filter(row=>row&&row.id==='llm-pi-ai');
 if(rows.length>1)throw Error('ambiguous profile');
 const providers=rows[0]?.config?.providers??{};
-const profile=providers['opencode-go'];
-let installedOpenCodeGo=[];
-if(profile&&(profile.api===undefined||profile.baseURL===undefined||!profile.models?.length)){
+const requests=Object.entries(providers).filter(([,profile])=>profile&&
+  (profile.models?.length ? profile.api===undefined||profile.baseURL===undefined : profile.modelOverrides));
+let installedBuiltins={};
+if(requests.length){
   try{
     const catalogURL=import.meta.resolve('@earendil-works/pi-ai/providers/all',
       'file:///opt/dsh/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/provider-row.js');
-    const {getBuiltinModels}=await import(catalogURL);
-    installedOpenCodeGo=getBuiltinModels('opencode-go').map(({id,api,baseUrl,maxTokens,compat,reasoning,thinkingLevelMap})=>
-      ({id,api,baseUrl,maxTokens,compat,reasoning,thinkingLevelMap}));
+    const {builtinProviders,getBuiltinModels}=await import(catalogURL);
+    const catalog=new Map(builtinProviders().map(provider=>[provider.id,provider]));
+    installedBuiltins=Object.fromEntries(requests.flatMap(([id,profile])=>{
+      const provider=catalog.get(id);
+      if(!provider)return [];
+      const models=getBuiltinModels(id);
+      // Determine ambiguity from the entire provider catalog before projecting the requested models.
+      const apis=new Set(models.map(model=>model.api));
+      const requested=new Set(Array.isArray(profile.models)&&profile.models.length
+        ? profile.models.map(model=>model?.id) : Object.keys(profile.modelOverrides??{}));
+      return [[id,{baseURL:provider.baseUrl,api:apis.size===1?[...apis][0]:undefined,
+        models:models.filter(model=>requested.has(model.id))
+          .map(({id,api,baseUrl,maxTokens,compat,reasoning,thinkingLevelMap})=>
+            ({id,api,baseUrl,maxTokens,compat,reasoning,thinkingLevelMap}))}]];
+    }));
   }catch{}
 }
-process.stdout.write(JSON.stringify({providers,installedOpenCodeGo}));`;
+process.stdout.write(JSON.stringify({providers,installedBuiltins}));`;
 
 async function parseWithInstalledDsh(text, files) {
   if (![files?.bwrap, files?.node, files?.cliRoot].every(p => typeof p === 'string' && path.isAbsolute(p)))
@@ -225,7 +238,7 @@ export async function readDeepSeekProviderProfiles({ home, files, parse, include
       throw Error('DeepSeek custom provider profile changed while it was read');
     const text = bytes.toString('utf8');
     const parsed = parse ? { providers: await parse(text, files) } : await parseWithInstalledDsh(text, files);
-    return { ...normalizeDeepSeekProviderProfiles(parsed.providers, parsed.installedOpenCodeGo),
+    return { ...normalizeDeepSeekProviderProfiles(parsed.providers, parsed.installedBuiltins),
       providerSourceDigests: Object.fromEntries(Object.entries(parsed.providers)
         .map(([id, source]) => [id, deepSeekProviderSourceDigest(source)])),
       sourceDigest: createHash('sha256').update(bytes).digest('hex'), sourcePath: file,
