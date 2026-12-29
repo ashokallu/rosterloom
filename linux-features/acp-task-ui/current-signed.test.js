@@ -21,11 +21,19 @@ function scratch(t) {
     fs.copyFileSync(path.join(signed, "webview", "assets", name), destination, fs.constants.COPYFILE_FICLONE);
   }
   assert.deepEqual(listWebviewScriptAssets(root), names);
-  return { root, assets, names };
+  // The terminal patch also edits the main-process terminal host.
+  const main = findMainProcessChunks(signed);
+  assert.ok(main, "signed main-process chunks are required");
+  const buildDir = path.join(root, ".vite", "build"); fs.mkdirSync(buildDir, { recursive: true });
+  for (const name of main.chunks)
+    fs.copyFileSync(path.join(main.buildDir, name), path.join(buildDir, name), fs.constants.COPYFILE_FICLONE);
+  const files = [...names.map(name => path.join("webview", "assets", name)),
+    ...main.chunks.map(name => path.join(".vite", "build", name))];
+  return { root, names, files };
 }
-function snapshot(assets, names) {
-  return new Map(names.map(name => {
-    const source = fs.readFileSync(path.join(assets, name), "utf8");
+function snapshot({ root, files }) {
+  return new Map(files.map(name => {
+    const source = fs.readFileSync(path.join(root, name), "utf8");
     return [name, { hash: createHash("sha256").update(source).digest("hex"),
       claims: source.split("tryClaimExecution(").length - 1 }];
   }));
@@ -56,15 +64,15 @@ test("signed conversation keeps one ACP activity row outside both virtualized li
   support.validateModuleSyntax(patched, owners[0].name, "ACP inline activity");
 });
 test("current signed owners compose, preserve native claims, and reject partial installed patches", { skip: !signed }, t => {
-  const app = scratch(t), originals = snapshot(app.assets, app.names);
+  const app = scratch(t), originals = snapshot(app);
   assert.equal(feature("thread-tools-linux/patch.js").inspectThreadToolsAssets(app.root).reason, null);
   for (const [name, patch] of patchers) {
     const result = patch(app.root); assert.ok(result.changed > 0, name + ": " + result.reason);
   }
-  const after = snapshot(app.assets, app.names);
+  const after = snapshot(app);
   for (const [name, patch] of patchers) { const result = patch(app.root); assert.equal(result.changed, 0, name); assert.equal(result.reason ?? null, null, name); }
   assert.deepEqual(listWebviewScriptAssets(app.root), app.names);
-  assert.deepEqual(snapshot(app.assets, app.names), after);
+  assert.deepEqual(snapshot(app), after);
   const changed = [];
   let claims = 0;
   for (const [name, state] of after) {
@@ -72,12 +80,15 @@ test("current signed owners compose, preserve native claims, and reject partial 
     assert.equal(state.claims, original.claims, name + " native claim count");
     claims += original.claims;
     if (state.hash !== original.hash) {
-      const source = fs.readFileSync(path.join(app.assets, name), "utf8");
-      support.validateModuleSyntax(source, name, "current composed fixture");
+      const source = fs.readFileSync(path.join(app.root, name), "utf8");
+      if (name.startsWith(".vite")) assert.doesNotThrow(() => new vm.Script(source), name);
+      else support.validateModuleSyntax(source, name, "current composed fixture");
       changed.push({ name, source });
     }
   }
   assert.ok(claims > 0, "native claim check must inspect an actual claim");
+  assert.equal(changed.filter(({ name, source }) => name.startsWith(".vite") &&
+    source.includes("codexLinuxTerminalBindings")).length, 1, "one main-process chunk must own the terminal host");
   const executions = changed.filter(({ source }) => source.includes("executeDynamicToolCallRequest:()=>") &&
     source.includes("case `stage_thread_terminal_input`:") && source.includes("case `acp_send_child_task`:"));
   assert.equal(executions.length, 1, "one Rspack execution owner must contain both tool families");
@@ -89,12 +100,12 @@ test("current signed owners compose, preserve native claims, and reject partial 
     ["case `stage_thread_terminal_input`:", feature("multi-terminal-tools-linux/patch.js").applyMultiTerminalToolsLinuxAssets],
     ["case `acp_send_child_task`:", agents.applyAcpNativeAgentToolsPatch],
   ]) {
-    const file = path.join(app.assets, execution.name);
+    const file = path.join(app.root, execution.name);
     assert.equal(execution.source.split(needle).length, 2);
     const damaged = execution.source.replace(needle, "case `missing_case`:"); fs.writeFileSync(file, damaged);
     const result = patcher(app.root); assert.ok(result.reason); assert.equal(fs.readFileSync(file, "utf8"), damaged);
     fs.writeFileSync(file, execution.source);
-    assert.deepEqual(snapshot(app.assets, app.names), after, "partial rejection must not change any asset");
+    assert.deepEqual(snapshot(app), after, "partial rejection must not change any asset");
   }
 });
 
@@ -102,14 +113,14 @@ test("signed AppShots capture service preserves abort guards and rejects duplica
   const main = findMainProcessChunks(signed);
   assert.ok(main, "signed main-process chunks are required");
   const owners = main.chunks.map(name => ({ name, source: fs.readFileSync(path.join(main.buildDir, name), "utf8") }))
-    .filter(({ source }) => source.includes("async getFrontmostWindow(){return this.abortController.signal.aborted?null:") &&
+    .filter(({ source }) => source.includes("async getFrontmostWindow(){return this.abortController.signal.aborted") &&
       source.includes(".sendInlineMessageForView("));
   assert.equal(owners.length, 1, "AppShots capture service owner must be unique");
   const source = owners[0].source;
   const patch = feature("appshots/patch.js").applyLinuxAppshotMainProcessPatch;
   const result = patch(source); assert.notEqual(result, source); assert.equal(patch(result), result);
-  assert.match(result, /async getFrontmostWindow\(\)\{return this\.abortController\.signal\.aborted\?null:"linux"===process\.platform\?codexLinuxAppshotFrontmostWindow\(\):/);
-  assert.match(result, /if\(this\.abortController\.signal\.aborted\)return null;if\("linux"===process\.platform\)return codexLinuxAppshotStartCapture/);
+  assert.match(result, /async getFrontmostWindow\(\)\{return this\.abortController\.signal\.aborted\|\|this\.options\.origin\.isDestroyed\(\)\|\|this\.options\.windowManager\.accountWindows\.isCovered\(this\.options\.origin\)\?null:"linux"===process\.platform\?codexLinuxAppshotFrontmostWindow\(\):/);
+  assert.match(result, /if\(this\.abortController\.signal\.aborted\|\|(?<origin>[\w$]+)\.isDestroyed\(\)\|\|[\w$]+\.accountWindows\.isCovered\(\k<origin>\)\)return null;if\("linux"===process\.platform\)return codexLinuxAppshotStartCapture/);
   assert.doesNotThrow(() => new vm.Script(result));
   const missing = source.replace("async getFrontmostWindow(){return this.abortController.signal.aborted", "async differentWindow(){return this.abortController.signal.aborted");
   assert.notEqual(missing, source); assert.equal(patch(missing), missing);

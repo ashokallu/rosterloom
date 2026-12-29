@@ -16,9 +16,14 @@ let
   internalFeatureIds = lib.sort builtins.lessThan (
     map (manifest: manifest.id) (lib.filter (manifest: manifest.internal or false) manifests)
   );
+  # These features stage a prebuilt composed Codex CLI with an independently
+  # recorded digest. The flake source excludes target/ and no derivation builds
+  # that CLI, so selecting one could only fail later in its stage hook. Remove
+  # an ID here only when mkCodexDesktop supplies the verified CLI inputs.
+  composedCliFeatureIds = [ "project-codex-skills-only" "structured-user-decisions" ];
   supportedFeatureIds =
     if builtins.length manifestIds == builtins.length (lib.unique manifestIds)
-    then lib.filter (featureId: !(lib.elem featureId internalFeatureIds))
+    then lib.filter (featureId: !(lib.elem featureId (internalFeatureIds ++ composedCliFeatureIds)))
       (lib.sort builtins.lessThan manifestIds)
     else throw "Duplicate Linux feature IDs were discovered";
   manifestById = lib.listToAttrs (map (manifest: {
@@ -53,6 +58,7 @@ let
           (featureId: !(lib.elem featureId retiredFeatureIds))
           canonical);
         normalized = sortAndDeduplicate (lib.concatMap (expandFeature [ ]) selected);
+        composedCli = lib.filter (featureId: lib.elem featureId composedCliFeatureIds) normalized;
         unsupported = lib.filter (featureId: !(lib.elem featureId supportedFeatureIds)) normalized;
         dependencyErrors = lib.concatMap
           (featureId:
@@ -62,7 +68,9 @@ let
                 (lib.filter (conflict: lib.elem conflict normalized) (manifest.conflicts or [ ])))
           (lib.filter (featureId: lib.elem featureId supportedFeatureIds) normalized);
       in
-      if unsupported != [ ] then
+      if composedCli != [ ] then
+        throw "Nix Linux features need a composed Codex CLI that this flake does not provide: ${lib.concatStringsSep ", " composedCli}"
+      else if unsupported != [ ] then
         throw "Unsupported Nix Linux feature IDs: ${lib.concatStringsSep ", " unsupported}"
       else if dependencyErrors != [ ] then
         throw "Invalid Nix Linux feature selection: ${lib.concatStringsSep "; " dependencyErrors}"
@@ -87,7 +95,7 @@ let
         normalized;
 in
 {
-  inherit internalFeatureIds normalize normalizeAll retiredFeatureIds supportedFeatureIds;
+  inherit composedCliFeatureIds internalFeatureIds normalize normalizeAll retiredFeatureIds supportedFeatureIds;
 
   # Keep explicitly retired IDs valid while rejecting arbitrary unknown IDs
   # and dependency conflicts during option checking, even for custom packages.

@@ -12,11 +12,11 @@ check_rust_toolchain() {
 check_rust_toolchain
 
 repository_dir="$(CDPATH='' cd -- "$feature_dir/../.." && pwd)"
-patch_path="$feature_dir/codex-0.181.0-alpha.33.patch"
-skills_patch_path="$feature_dir/../project-codex-skills-only/codex-0.181.0-alpha.33.patch"
+patch_path="$feature_dir/codex-0.181.0-alpha.34.patch"
+skills_patch_path="$feature_dir/../project-codex-skills-only/codex-0.181.0-alpha.34.patch"
 source_url="https://github.com/openai/codex.git"
-source_tag="rust-v0.181.0-alpha.33"
-source_commit="cc4a41c7a94a85d3fa2207e8b2a0fd4ae1bbdcf9"
+source_tag="rust-v0.181.0-alpha.34"
+source_commit="ca3330cf1adbff537f9e28969c3708981d73b88f"
 output_dir="${CODEX_STRUCTURED_USER_DECISIONS_OUTPUT_DIR:-$feature_dir/target/release}"
 canonical_target="$repository_dir/target/structured-user-decisions-cli"
 target_dir="${CARGO_TARGET_DIR:-$canonical_target}"
@@ -30,10 +30,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[ -f "$patch_path" ] || {
-    echo "Structured user decision source patch is missing: $patch_path" >&2
-    exit 1
-}
+for required_patch in "$patch_path" "$skills_patch_path"; do
+    [ -f "$required_patch" ] || {
+        echo "Composed CLI source patch is missing: $required_patch" >&2
+        exit 1
+    }
+done
 
 if [ -n "$prepared_source" ]; then
     [[ "$prepared_source" == "$repository_dir/tmp/worktrees/"* && -d "$prepared_source/.git" && ! -L "$prepared_source" ]] || {
@@ -179,7 +181,7 @@ built_binary="$target_dir/release/codex"
     echo "Structured user decision Codex build did not produce an executable" >&2
     exit 1
 }
-[ "$($built_binary --version)" = "codex-cli 0.181.0-alpha.33" ] || {
+[ "$($built_binary --version)" = "codex-cli 0.181.0-alpha.34" ] || {
     echo "Structured user decision Codex build produced an unexpected version" >&2
     exit 1
 }

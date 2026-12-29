@@ -386,8 +386,10 @@ attached_cli_main() {
         return 1
     fi
     initial_snapshot=$ATTACHED_CLI_SNAPSHOT
-    if ! attached_cli_snapshot "$record_dir" "$proc_root"; then
-        attached_cli_print_snapshot_error "$ATTACHED_CLI_UNSAFE"
+    attached_cli_snapshot "$record_dir" "$proc_root"
+    snapshot_status=$?
+    if ((snapshot_status != 0)); then
+        attached_cli_print_snapshot_error "$snapshot_status"
         return 1
     fi
     if [[ $ATTACHED_CLI_SNAPSHOT != "$initial_snapshot" ]]; then

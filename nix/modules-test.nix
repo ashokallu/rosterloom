@@ -150,6 +150,14 @@ assert lib.assertMsg
   (!(builtins.tryEval (features.normalize [ "not-a-feature" ])).success)
   "an arbitrary unknown feature ID was accepted";
 assert lib.assertMsg
+  (features.composedCliFeatureIds != [ ] && lib.all
+    (featureId:
+      !(lib.elem featureId features.supportedFeatureIds)
+      && !(builtins.tryEval (features.normalize [ featureId ])).success
+      && !(builtins.tryEval (features.normalize [ "ui-tweaks" featureId ])).success)
+    features.composedCliFeatureIds)
+  "a feature needing the composed Codex CLI was accepted without that input";
+assert lib.assertMsg
   (!(builtins.tryEval (features.normalize [ "directory-only-working-tree-watch" "shallow-repository-watches" ])).success)
   "conflicting watcher features were accepted";
 assert lib.assertMsg

@@ -42,3 +42,26 @@ test("Nix Rust dependencies use the checksum-verified static crates.io endpoint"
   assert.equal((flake.match(/staticCratesBuildRustPackage \{/g) ?? []).length, 5);
   assert.doesNotMatch(flake, /pkgs\.rustPlatform\.buildRustPackage \{/);
 });
+
+test("Nix rejects every feature that stages the composed CLI until the flake supplies it", () => {
+  const root = path.resolve(__dirname, "../..");
+  const features = path.join(root, "linux-features");
+  // The composed CLI hook requires this independently recorded digest. A hook
+  // that delegates to it has the same requirement.
+  const needsComposedCli = fs.readdirSync(features, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .filter((id) => {
+      const hook = path.join(features, id, "stage.sh");
+      return fs.existsSync(hook)
+        && /CODEX_STRUCTURED_USER_DECISIONS_EXPECTED_SHA256|structured-user-decisions\/stage\.sh/.test(fs.readFileSync(hook, "utf8"));
+    })
+    .sort();
+  const nix = fs.readFileSync(path.join(root, "nix/linux-features.nix"), "utf8");
+  const declared = [.../composedCliFeatureIds = \[([^\]]*)\]/.exec(nix)[1].matchAll(/"([^"]+)"/g)].map(([, id]) => id);
+  assert.ok(needsComposedCli.length > 0);
+  assert.deepEqual(declared, needsComposedCli);
+  assert.match(nix, /internalFeatureIds \+\+ composedCliFeatureIds/);
+  assert.match(nix, /if composedCli != \[ \] then\s+throw /);
+  assert.doesNotMatch(flake, /CODEX_STRUCTURED_USER_DECISIONS_(?:SOURCE|EXPECTED_SHA256)/);
+});

@@ -24,16 +24,16 @@ The legacy `CODEX_STRUCTURED_USER_DECISIONS_*` candidate/provenance/digest
 variables are shared intentionally. Record the emitted binary SHA-256 and pass
 it to packaging as `CODEX_STRUCTURED_USER_DECISIONS_EXPECTED_SHA256`.
 
-The source is pinned to `rust-v0.181.0-alpha.33`, commit
-`cc4a41c7a94a85d3fa2207e8b2a0fd4ae1bbdcf9`. Receipt `patchSha256` hashes the
+The source is pinned to `rust-v0.181.0-alpha.34`, commit
+`ca3330cf1adbff537f9e28969c3708981d73b88f`. Receipt `patchSha256` hashes the
 ordered concatenation of the structured-decision patch followed by this
 feature's patch. Old single-patch receipts fail verification. Either feature
 alone stages the same composed CLI and preserves the upstream rollback copy;
 both together stage identical bytes. Update-builder carries both patch inputs
 and the verified candidate even when only this feature is selected.
 
-The current staging pair is signed stable `26.1218.51550` with official CLI
-`0.180.0-alpha.5.1` and a composed candidate built from `0.181.0-alpha.33`.
+The current staging pair is signed stable `26.1218.102019` with official CLI
+`0.180.0-alpha.5.1` and a composed candidate built from `0.181.0-alpha.34`.
 Both policies share the real provider-free
 [native compatibility check](../structured-user-decisions/README.md) and exact
 upstream rollback guard. Installed skill discovery and rendered user-decision
@@ -65,3 +65,9 @@ prove digest rejection, rollback preservation, both staging orders, and packaged
 patch-input consistency, not compiled CLI behavior. The full compiled loader,
 real package formats and installed slash-menu/model-catalog acceptance above
 remain pending for the next build.
+
+## Nix
+
+The flake does not build the composed CLI, so Nix package, Home Manager and
+NixOS selections reject this feature during evaluation. See
+[Nix](../../docs/nix.md).
