@@ -473,3 +473,63 @@ test('Qwen, MiMo and Mcode identities bind the browser boundary and host core th
     }
   }
 });
+
+test('each Grok identity binds everything it reaches without help from the other', async () => {
+  // The per-runtime check above joins every list in the file, so one Grok
+  // identity could hide an omission in the other.
+  const source = await readFile(path.join(feature, 'host-grok-runtime.mjs'), 'utf8');
+  const split = source.indexOf('const GROK_TRUSTED_HOST_SOURCE_FILES');
+  assert.ok(split > 0);
+  for (const [name, part] of [['confined', source.slice(0, split)], ['trusted-host', source.slice(split)]]) {
+    const listed = declaredSourceFiles(part);
+    assert.ok(listed.has('host-grok-runtime.mjs') && listed.has('host-grok-adapter.mjs'), name);
+    const unbound = [...(await reachableModules(listed)).keys()].filter(entry => !listed.has(entry));
+    assert.deepEqual(unbound, [], `the ${name} Grok identity does not bind: ${unbound.join(', ')}`);
+  }
+});
+
+test('every declared digest input exists and is staged with the feature', async () => {
+  // A runtime hashes its own staged directory, so an unstaged input would make
+  // the installed runtime unavailable instead of protecting it.
+  const { resources } = JSON.parse(await readFile(path.join(feature, 'feature.json'), 'utf8'));
+  const prefix = '.codex-linux/features/acp-task-ui/';
+  const staged = new Set(resources.map(resource => resource.target)
+    .filter(target => target.startsWith(prefix)).map(target => target.slice(prefix.length)));
+  for (const line of (await readFile(path.join(feature, 'acp-core-files.txt'), 'utf8')).split('\n')) {
+    const name = line.trim();
+    if (name && !name.startsWith('#')) staged.add(`acp/${name}`);
+  }
+  for (const [target, listed] of declaredByRuntime) for (const entry of listed) {
+    assert.ok(statSync(sourcePath(entry), { throwIfNoEntry: false })?.isFile(), `${target} lists ${entry}`);
+    assert.ok(staged.has(entry), `${target} hashes ${entry}, which is not staged`);
+  }
+});
+
+test('the Claude and trusted-host Grok identities move with every file they list', async t => {
+  const claude = await import('./host-claude-runtime.mjs');
+  const { collectGrokTrustedHostIdentity } = await import('./host-grok-runtime.mjs');
+  const grokSource = await readFile(path.join(feature, 'host-grok-runtime.mjs'), 'utf8');
+  const cases = [
+    ['claude', declaredByRuntime.get('host-claude-runtime.mjs'), claude.collectClaudeSourceIdentity],
+    ['grok', declaredSourceFiles(grokSource.slice(grokSource.indexOf('const GROK_TRUSTED_HOST_SOURCE_FILES'))),
+      async dirs => (await collectGrokTrustedHostIdentity(dirs)).runtimeRevision],
+  ];
+  assert.deepEqual([...claude.CLAUDE_SOURCE_FILES, ...claude.CLAUDE_CORE_FILES.map(name => `acp/${name}`)].sort(),
+    [...cases[0][1]].sort());
+  for (const [name, listed, identity] of cases) {
+    const root = await mkdtemp(path.join(os.tmpdir(), `identity-${name}-`));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const dirs = { featureDir: root, coreDir: path.join(root, 'acp') };
+    for (const entry of listed) {
+      await mkdir(path.dirname(path.join(root, entry)), { recursive: true });
+      await writeFile(path.join(root, entry), 'bound');
+    }
+    const initial = await identity(dirs);
+    for (const entry of listed) {
+      await writeFile(path.join(root, entry), 'changed');
+      assert.notEqual(await identity(dirs), initial, `${name} identity ignores ${entry}`);
+      await writeFile(path.join(root, entry), 'bound');
+    }
+    assert.equal(await identity(dirs), initial);
+  }
+});

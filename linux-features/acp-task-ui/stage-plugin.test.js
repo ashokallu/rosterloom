@@ -223,14 +223,26 @@ test("installed ACP command detects agents for a project with no source checkout
   assert.doesNotMatch(init.stderr, /council catalog not refreshed/);
   assert.match(init.stdout, /Enabled \(will check\): none/);
   assert.ok(fs.existsSync(path.join(project, ".codex-council/model-catalog.jsonc")));
-  const configPath = path.join(project, ".codex-council/agents.json");
-  const detect = () => spawnSync(path.join(core, "codex-desktop-acp"), ["council-agents", "--project-root", project], {
-    cwd: project, env: { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin`, CODEX_DESKTOP_ACP_NODE: "/missing-node" }, encoding: "utf8",
+  // New councils keep settings in config/; a second copy at the top level is an error.
+  const configPath = path.join(project, ".codex-council/config/agents.json");
+  const flatPath = path.join(project, ".codex-council/agents.json");
+  const detect = (target = project, ...extra) => spawnSync(path.join(core, "codex-desktop-acp"), ["council-agents", "--project-root", target, ...extra], {
+    cwd: target, env: { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin`, CODEX_DESKTOP_ACP_NODE: "/missing-node" }, encoding: "utf8",
   });
   const first = detect();
   assert.equal(first.status, 0, first.stderr);
+  // Initialization records every agent as disabled. Detection keeps recorded
+  // choices, so an installed agent turns on only when it is named.
+  const initial = JSON.parse(fs.readFileSync(configPath));
+  assert.ok(Object.values(initial.agents).every(state => state === "disabled"));
+  const absent = detect(project, "--enable", "vibe");
+  assert.notEqual(absent.status, 0);
+  assert.match(absent.stderr, /vibe is not installed/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configPath)), initial);
+  const enabled = detect(project, "--enable", "muse");
+  assert.equal(enabled.status, 0, enabled.stderr);
   const config = JSON.parse(fs.readFileSync(configPath));
-  assert.equal(config.agents.muse, "enabled");
+  assert.deepEqual(config.agents, { ...initial.agents, muse: "enabled" });
   config.agents.pi = "paused";
   fs.writeFileSync(configPath, JSON.stringify(config));
   const result = detect();
@@ -238,6 +250,25 @@ test("installed ACP command detects agents for a project with no source checkout
   const updated = JSON.parse(fs.readFileSync(configPath));
   assert.equal(updated.agents.muse, "enabled");
   assert.equal(updated.agents.pi, "paused");
+  assert.equal(fs.existsSync(flatPath), false);
+  // Earlier councils keep their settings at the top level. Detection fills only
+  // the agents they do not list.
+  const earlier = path.join(root, "earlier-project");
+  const earlierPath = path.join(earlier, ".codex-council/agents.json");
+  fs.mkdirSync(path.dirname(earlierPath), { recursive: true });
+  fs.writeFileSync(earlierPath, JSON.stringify({ schemaVersion: 1, agents: { pi: "paused" } }));
+  const kept = detect(earlier);
+  assert.equal(kept.status, 0, kept.stderr);
+  const earlierConfig = JSON.parse(fs.readFileSync(earlierPath));
+  assert.equal(earlierConfig.agents.muse, "enabled");
+  assert.equal(earlierConfig.agents.pi, "paused");
+  assert.equal(fs.existsSync(path.join(earlier, ".codex-council/config")), false);
+  // Two copies are ambiguous, so neither is changed.
+  fs.writeFileSync(flatPath, "{}");
+  assert.notEqual(detect().status, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(configPath)), updated);
+  assert.equal(fs.readFileSync(flatPath, "utf8"), "{}");
+  fs.unlinkSync(flatPath);
   fs.unlinkSync(appNode);
   const missingNode = spawnSync(path.join(core, "codex-desktop-acp"), ["council-agents", "--project-root", project], {
     cwd: project, env: { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin` }, encoding: "utf8",

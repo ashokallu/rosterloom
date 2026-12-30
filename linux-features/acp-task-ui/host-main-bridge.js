@@ -34,10 +34,13 @@ const EVIDENCE_POLICY_MODULE = "host-evidence-policy.mjs";
 const WORKSPACE_TRUST_MODULE = "host-workspace-trust.mjs";
 const CONNECTION_SHAPE_MODULE = "connection-shape.js";
 
-const {
-  applyHostBridge,
-  hostRouteRegistrationSource: registerHostRoutesSource,
-} = require("../../scripts/patches/lib/rspack-host-bridge.js");
+// Build-only, like the telemetry module above: the installed app does not ship it.
+function applyHostBridge(source) {
+  return require("../../scripts/patches/lib/rspack-host-bridge.js").applyHostBridge(source);
+}
+function registerHostRoutesSource(routes) {
+  return require("../../scripts/patches/lib/rspack-host-bridge.js").hostRouteRegistrationSource(routes);
+}
 
 // Turn history is read through the app server owner instead of the router.
 const TURN_HISTORY_GLOBAL = "__codexLinuxAcpTurnHistoryRouteV1";

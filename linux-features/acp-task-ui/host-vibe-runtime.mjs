@@ -79,7 +79,9 @@ export const VIBE_SOURCE_FILES = Object.freeze({
   'host-assignment-peer.mjs', 'host-assignment-qwen-permission.mjs', 'host-assignment-registration.mjs',
   'host-assignment-task-list-core.mjs', 'host-assignment-trusted.mjs', 'host-assignment-witness.mjs',
   'host-qwen-assignment.mjs',
-  ]),
+    'host-input-staging.mjs', 'host-project-folder-launch.mjs', 'host-project-folder.mjs',
+    'host-release-contracts.mjs',
+]),
   core: Object.freeze([
     'core.mjs',
     'protocol-v1.mjs',
@@ -99,7 +101,8 @@ export const VIBE_SOURCE_FILES = Object.freeze({
     'verify-schema-pin.mjs',
     'schema/v1/meta.json',
     'schema/v1/schema.json',
-  ]),
+    'claude-usage-limit-policy.mjs',
+]),
 });
 
 const PRIVATE_OWNER_FILE = Object.freeze({ privateMode: true, allowRootOwned: false });

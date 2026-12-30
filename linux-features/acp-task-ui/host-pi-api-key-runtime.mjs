@@ -62,6 +62,10 @@ const SOURCE_FILES = Object.freeze([
   "host-assignment-mcp.mjs", "host-assignment-peer.mjs", "host-assignment-qwen-permission.mjs",
   "host-assignment-registration.mjs", "host-assignment-task-list-core.mjs", "host-assignment-witness.mjs",
   "host-qwen-assignment.mjs",
+  "acp/claude-usage-limit-policy.mjs", "host-agent-config.mjs", "host-catalog-lease.mjs",
+  "host-council-defaults.mjs", "host-input-staging.mjs", "host-native-sessions.mjs",
+  "host-project-folder-launch.mjs", "host-project-folder.mjs", "host-reconciliation-progress.mjs",
+  "host-recovery-policy.mjs",
 ]);
 const PI_ROLES = Object.freeze(Object.fromEntries(PI_API_KEY_PROVIDERS.map(provider => [provider.id, provider])));
 

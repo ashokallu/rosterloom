@@ -73,6 +73,13 @@ const SOURCE_FILES = Object.freeze([
   "acp/protocol-v1.mjs", "acp/schema-v1-validator.mjs",
   "acp/verify-schema-pin.mjs", "acp/schema-pin.json",
   "acp/schema/v1/meta.json", "acp/schema/v1/schema.json",
+  "acp/claude-usage-limit-policy.mjs", "browser-playwright.json", "host-assignment-lane.mjs",
+  "host-assignment-launch.mjs", "host-assignment-mcp.mjs", "host-assignment-peer.mjs",
+  "host-assignment-qwen-permission.mjs", "host-assignment-registration.mjs",
+  "host-assignment-task-list-core.mjs", "host-assignment-trusted.mjs", "host-assignment-witness.mjs",
+  "host-browser-access.mjs", "host-input-staging.mjs", "host-project-folder-launch.mjs",
+  "host-project-folder.mjs", "host-qwen-assignment.mjs", "host-release-contracts.mjs",
+  "host-trusted-host-access.mjs",
 ]);
 
 // Config discovery is prompt-free. Every offered tuple is observed after

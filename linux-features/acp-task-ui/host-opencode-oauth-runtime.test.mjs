@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import https from 'node:https';
 import { resolveSystemExecutable } from './host-system-runtime.mjs';
+import zlib from 'node:zlib';
 import { createOpenCodeProxyCertificate } from '../../scripts/acp/opencode-credential-proxy.mjs';
 
 const featureRoot = path.resolve("linux-features/acp-task-ui");
@@ -25,11 +26,12 @@ delete process.env.XDG_STATE_HOME;
 test("OAuth runtime revision binds the observed system binary and source", () => {
   const source = readFileSync(path.join(featureRoot,
     "host-opencode-oauth-runtime.mjs"), "utf8");
-  const identity = source.match(/const runtimeRevision = createHash\("sha256"\)\.update\(JSON\.stringify\(\{([\s\S]*?)\}\)\)\.digest\("hex"\);/)?.[1];
+  const identity = source.match(/function revisionFor\(current\) \{\s*return createHash\("sha256"\)\.update\(JSON\.stringify\(\{([\s\S]*?)\}\)\)\.digest\("hex"\);/)?.[1];
   assert.ok(identity);
   assert.match(identity, /providerId, modelId, authority:.*binary: current\.binarySha256/);
   assert.match(identity, /bwrap: current\.bwrapSha256, socat: current\.socatSha256, source: current\.source/);
   assert.doesNotMatch(identity, /\bversion\s*:/);
+  assert.match(source, /runtimeRevision: revisionFor\(current\)/);
   assert.match(identity, /\bbinary\s*:/);
   assert.match(source, /executableSha256: current\.binarySha256/);
   assert.match(source, /resolveSystemExecutable\('opencode'/);
@@ -138,6 +140,14 @@ test('the Console OAuth writer keeps its selected provider, model and retained h
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// The OpenCode CLI may compress a request body, as a provider would accept.
+function requestJson(request, chunks) {
+  const decode = { gzip: zlib.gunzipSync, br: zlib.brotliDecompressSync, zstd: zlib.zstdDecompressSync,
+    identity: bytes => bytes }[request.headers['content-encoding'] ?? 'identity'];
+  assert.ok(decode, `unexpected request encoding ${request.headers['content-encoding']}`);
+  return JSON.parse(decode(Buffer.concat(chunks)).toString('utf8'));
+}
+
 test('Console OAuth opens a real confined writer with a placeholder credential', { timeout: 30000 }, async t => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'opencode-console-clone-'));
   const stage = path.join(root, 'stage'), source = path.join(root, 'source'), state = path.join(root, 'state');
@@ -160,10 +170,10 @@ test('Console OAuth opens a real confined writer with a placeholder credential',
       limit: { context: 131072, output: 16384 }, cost: { input: 0, output: 0 } } } } }));
   const cert = createOpenCodeProxyCertificate('opencode.ai'), requests = [];
   const server = https.createServer({ key: cert.key, cert: cert.certificate }, (request, response) => {
-    let data = '';
-    request.on('data', chunk => { data += chunk; });
+    const chunks = [];
+    request.on('data', chunk => { chunks.push(chunk); });
     request.on('end', () => {
-      requests.push({ authorization: request.headers.authorization, body: JSON.parse(data) });
+      requests.push({ authorization: request.headers.authorization, body: requestJson(request, chunks) });
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       for (const choice of [
         { index: 0, delta: { role: 'assistant', content: 'writer fixture' }, finish_reason: null },

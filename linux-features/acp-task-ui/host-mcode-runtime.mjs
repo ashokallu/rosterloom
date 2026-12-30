@@ -40,6 +40,7 @@ export const MCODE_SOURCE_FILES = Object.freeze([
   "host-trusted-host-access.mjs", "host-trusted-host-launch.mjs",
   "host-trusted-host-scopes.mjs", "host-usage-tokens.mjs",
   "host-writer-release-producer.mjs", "host-writer-release.mjs",
+  "host-catalog-lease.mjs", "host-project-folder-launch.mjs", "host-project-folder.mjs",
 ]);
 export const MCODE_CORE_FILES = Object.freeze([
   "browser-broker.mjs", "browser-cdp.mjs", "browser-confinement.mjs",

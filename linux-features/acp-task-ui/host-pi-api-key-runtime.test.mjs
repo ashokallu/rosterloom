@@ -69,33 +69,62 @@ test('qualification-only Pi adapter retains actual input and never infers numeri
   assert.equal(nativePiQualificationSource(changedVendor), changedVendor);
 });
 
-async function nativePiReplyFixture(events, cancelled = false) {
+// Runs the prepared session and prompt response from the installed adapter with
+// real Node modules and a synthetic SDK. Nothing spawns and no provider is called.
+class FixtureRequestError extends Error {
+  constructor(code, message, data) { super(message); this.code = code; this.data = data; }
+  static internalError(data, message) { return new FixtureRequestError(message, message, data); }
+  static authRequired(data, message) { return new FixtureRequestError(-32000, message, data); }
+}
+
+async function nativePiReplyFixture(events, { cancelled = false, disposition, rejection,
+  settling = [], afterwards = [] } = {}) {
   const adapter = await readFile((await inspectSystemPi()).adapter, 'utf8');
   const source = nativePiQualificationSource(adapter);
-  const start = source.indexOf('var PiAcpSession = class {');
-  assert.notEqual(start, -1);
-  const end = source.indexOf('\n};', start) + 3;
-  const resultCode = source.match(/    const result = await session\.prompt\(message, images\);\n[\s\S]*?    return \{ stopReason \};/)?.[0];
-  assert.ok(resultCode);
-  const context = vm.createContext({ Buffer, expandSlashCommand: message => message,
-    RequestError3: { internalError: (_data, code) => Object.assign(new Error(code), { code }) } });
-  const { Session, response } = vm.runInContext(source.slice(start, end) +
-    `;({ Session: PiAcpSession, response: async session => { const message = "fixture", images = []; ${resultCode} } })`, context);
+  assert.notEqual(source, adapter, 'the tested adapter layout must be prepared');
+  const end = source.indexOf('\nvar pkg = readNearestPackageJson(import.meta.url);');
+  const from = source.indexOf('    try {\n      return {\n        stopReason: await session.prompt(');
+  const close = '"PI_NATIVE_AGENT_ERROR");\n    }';
+  const responseCode = source.slice(from, source.indexOf(close, from) + close.length);
+  assert.ok(end > 0 && from > end && responseCode.endsWith(close));
+  const modules = { '@agentclientprotocol/sdk': { RequestError: FixtureRequestError },
+    'cross-spawn': { default() { throw Error('fixture must not spawn'); } } };
+  const load = name => modules[name] ?? process.getBuiltinModule(name);
+  const body = source.slice(source.indexOf('\n') + 1, end)
+    .replace(/^import \{([^}]*)\} from "([^"]+)";$/gmu, (_all, names, name) =>
+      `const {${names.replace(/ as /gu, ': ')}} = load("${name}");`)
+    .replace(/^import \* as (\w+) from "([^"]+)";$/gmu, 'const $1 = load("$2");')
+    .replace(/^import (\w+) from "([^"]+)";$/gmu, 'const { default: $1 } = load("$2");');
+  // The outer handler is the adapter's own: it converts whatever escapes.
+  let measured = 0;
+  const countingBuffer = Object.assign(Object.create(Buffer), { byteLength(value, ...rest) {
+    measured += value.length;
+    return Buffer.byteLength(value, ...rest);
+  } });
+  const { Session, response } = new Function('load', 'Buffer', `${body}
+    return { Session: PiAcpSession, response: async session => {
+      const message = "fixture", images = [], params = { prompt: [] };
+      try { ${responseCode} } catch (error) { throw toPromptError(error); }
+    } };`)(load, countingBuffer);
   let handle, session;
   const updates = [];
   const proc = { onEvent(callback) { handle = callback; }, async prompt() {
     if (cancelled) session.cancelRequested = true;
+    if (rejection) throw rejection;
+    if (disposition === 'handled') return disposition;
     handle({ type: 'agent_start' });
     for (const event of events) handle(event);
     handle({ type: 'agent_settled' });
+    for (const event of settling) handle(event);
   } };
   session = new Session({ sessionId: 'pi-fixture', cwd: '/workspace', mcpServers: [], proc,
     conn: { async sessionUpdate(frame) { updates.push(frame.update); } } });
   let result, error;
   try { result = await response(session); } catch (caught) { error = caught; }
+  for (const event of afterwards) handle(event);
   await session.flushEmits();
   return { result, error, text: updates.filter(row => row.sessionUpdate === 'agent_message_chunk')
-    .map(row => row.content.text).join(''), updates };
+    .map(row => row.content.text).join(''), updates, measured };
 }
 
 const replyStart = () => ({ type: 'message_start', message: { role: 'assistant' } });
@@ -143,7 +172,7 @@ test('ordinary Pi settlement cannot call missing or empty final output complete'
 });
 
 test('Pi qualification respects cancellation and lets a successful vendor retry recover', async () => {
-  const cancelled = await nativePiReplyFixture([replyStart(), replyEnd('', 'aborted')], true);
+  const cancelled = await nativePiReplyFixture([replyStart(), replyEnd('', 'aborted')], { cancelled: true });
   assert.equal(cancelled.result.stopReason, 'cancelled');
   const recovered = await nativePiReplyFixture([replyStart(), replyEnd('', 'error'),
     replyStart(), replyDelta('reply'), replyEnd('reply')]);
@@ -165,6 +194,90 @@ test('Pi qualification rejects changed final text, unknown stops and oversized r
   assert.equal(piProductionOutputTokens('deepseek'), 393216);
   assert.equal(piProductionOutputTokens('xiaomi-token-plan-sgp'), 131072);
   assert.throws(() => piProductionOutputTokens('other'), /PROVIDER_UNSUPPORTED/);
+});
+
+test('Pi provider and sign-in failures keep their kind without provider text', async () => {
+  const secret = 'synthetic-provider-detail';
+  const failure = replyEnd('', 'error');
+  failure.message.errorMessage = `401 unauthorized ${secret}`;
+  for (const [events, options, code] of [
+    [[replyStart(), failure], {}, -32000],
+    [[], { rejection: Error(`invalid api key ${secret}`) }, -32000],
+    [[], { rejection: Error(`upstream failed ${secret}`) }, 'PI_NATIVE_AGENT_ERROR'],
+  ]) {
+    const got = await nativePiReplyFixture(events, options);
+    assert.equal(got.result, undefined);
+    assert.equal(got.error?.code, code);
+    assert.equal(JSON.stringify([got.error.message, got.error.data, got.updates]).includes(secret), false);
+  }
+});
+
+test('Pi final text that arrives after its turn settled is not emitted', async () => {
+  const late = [replyStart(), replyEnd('late')];
+  for (const options of [{ settling: late }, { afterwards: late }]) {
+    const got = await nativePiReplyFixture([replyStart(), replyDelta('re'), replyEnd('reply')], options);
+    assert.equal(got.error, undefined);
+    assert.equal(got.result.stopReason, 'end_turn');
+    assert.equal(got.text, 'reply');
+  }
+  // A run that Pi starts by itself has no turn; its streamed text still shows once.
+  const untracked = await nativePiReplyFixture([replyStart(), replyEnd('reply')], { afterwards: [
+    { type: 'agent_start' }, replyStart(), replyDelta(' more'), replyEnd(' more'), { type: 'agent_settled' }] });
+  assert.equal(untracked.text, 'reply more');
+});
+
+test('Pi reply size accounting measures each delta once', async () => {
+  const deltas = Array.from({ length: 2048 }, () => replyDelta('x'.repeat(64)));
+  const text = 'x'.repeat(2048 * 64);
+  const got = await nativePiReplyFixture([replyStart(), ...deltas, replyEnd(text)]);
+  assert.equal(got.error, undefined);
+  assert.ok(got.text === text);
+  assert.ok(got.measured <= 4 * text.length, 'size checks must not remeasure the accumulated reply');
+});
+
+test('Pi streamed replies keep the exact 16 MiB ceiling across split characters', async () => {
+  const half = 8 * 1024 * 1024;
+  const parts = ['x'.repeat(half), 'x'.repeat(half - 4), '\ud83d', '\ude00'];
+  const full = await nativePiReplyFixture([replyStart(), ...parts.map(replyDelta), replyEnd(parts.join(''))]);
+  assert.equal(full.error, undefined);
+  assert.equal(full.result.stopReason, 'end_turn');
+  assert.ok(full.text === parts.join(''));
+  const over = [...parts, 'x'];
+  const rejected = await nativePiReplyFixture([replyStart(), ...over.map(replyDelta), replyEnd(over.join(''))]);
+  assert.equal(rejected.error?.code, 'PI_NATIVE_AGENT_ERROR');
+  assert.ok(rejected.text === parts.join(''));
+  // The next message starts with a fresh allowance.
+  const retried = await nativePiReplyFixture([replyStart(), ...over.map(replyDelta), replyEnd('', 'error'),
+    replyStart(), replyDelta('reply'), replyEnd('reply')]);
+  assert.equal(retried.error, undefined);
+  assert.equal(retried.result.stopReason, 'end_turn');
+  assert.ok(retried.text.endsWith('reply'));
+});
+
+test('a Pi command handled without the model ends normally', async () => {
+  const got = await nativePiReplyFixture([], { disposition: 'handled' });
+  assert.equal(got.error, undefined);
+  assert.equal(got.result.stopReason, 'end_turn');
+});
+
+test('Pi adapters that keep one session stop reason are still prepared', () => {
+  const markers = [
+    '      title: bashCommand(params.args) ?? params.toolName,\n      kind: "execute",',
+    '  return typeof exitCode === "number" ? exitCode : isError ? 1 : 0;',
+    '  lastEmit = Promise.resolve();',
+    '    const reason = this.cancelRequested ? "cancelled" : "end_turn";',
+    '    this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject };',
+    '      case "message_update": {',
+    '        if (ame?.type === "text_delta" && typeof ame.delta === "string") {',
+    '    const stopReason = result === "error" ? session.wasCancelRequested() ? "cancelled" : "end_turn" : result;',
+  ];
+  const prepared = nativePiQualificationSource(markers.join('\n'));
+  for (const expected of ['rawInput: params.args,', 'exitCode : null;', 'this.nativeAgentStop;',
+    'throw RequestError3.internalError({}, "PI_NATIVE_AGENT_ERROR")']) assert.ok(prepared.includes(expected));
+  for (let missing = 0; missing < markers.length; missing++) {
+    const partial = markers.filter((_marker, index) => index !== missing).join('\n');
+    assert.equal(nativePiQualificationSource(partial), partial);
+  }
 });
 
 test('Pi replies larger than the former 512 KiB bound are retained completely', async () => {

@@ -101,6 +101,16 @@ const SOURCE_FILES = Object.freeze([
   // The assigned folder and the checkout reuse producer are reached through
   // multi-line imports, which a single-line scan would not see.
   "host-assigned-folder.mjs", "host-checkout-reuse.mjs",
+  "acp/claude-usage-limit-policy.mjs", "contract.v1.json", "council-adapters.mjs", "council-judgment.mjs",
+  "council-obligations.mjs", "host-agent-config.mjs", "host-candidate-observation.mjs",
+  "host-council-admission.mjs", "host-council-attempts.mjs", "host-council-brief-compat.mjs",
+  "host-council-capture.mjs", "host-council-observation.mjs", "host-council-policy.mjs",
+  "host-council-production.mjs", "host-council-rollout.mjs", "host-council-store.mjs",
+  "host-evidence-policy.mjs", "host-native-sessions.mjs", "host-project-folder-launch.mjs",
+  "host-project-folder.mjs", "host-projectless-eligibility.mjs", "host-read-only-branch.mjs",
+  "host-reconciliation-progress.mjs", "host-resource-custody.mjs", "host-resource-identity.mjs",
+  "host-slash-commands.mjs", "host-task-context-resolver.mjs", "host-workspace-trust.mjs",
+  "markdown-preview/vendor/marked.umd.js",
 ]);
 
 export function openCodeCatalogPath(home = os.homedir()) {

@@ -687,6 +687,44 @@ export async function hashClaudeSources(groups, hashFile) {
   return sourceHash.digest("hex");
 }
 
+// Every module this runtime and its adapter load, in digest order. These are
+// named lists so host-source-digest-closure.test.mjs can check them.
+export const CLAUDE_SOURCE_FILES = Object.freeze([
+  "host-claude-runtime.mjs", "host-claude-system.mjs", "host-codex-system.mjs", "host-system-runtime.mjs", "host-session-home.mjs", "host-project-context.mjs", "host-claude-connect-proxy.mjs",
+  "host-claude-adapter.mjs", "host-recovery-policy.mjs", "host-memory-access.mjs", "host-browser-access.mjs", "browser-playwright.json", "host-trusted-host-access.mjs", "host-trusted-host-launch.mjs",
+  // The Claude adapter reaches the shared ACP assignment plane through a
+  // literal dynamic import, and the trusted host launcher reaches the
+  // writer release plane statically. A digest that skips those edges
+  // would not change when the modules they load change.
+  "host-assignment-trusted.mjs", "host-assignment-lane.mjs", "host-assignment-launch.mjs",
+  "host-assignment-mcp.mjs", "host-assignment-peer.mjs", "host-assignment-qwen-permission.mjs",
+  "host-assignment-registration.mjs", "host-assignment-task-list-core.mjs", "host-assignment-witness.mjs",
+  "host-qwen-assignment.mjs", "host-writer-release-producer.mjs", "host-writer-release.mjs",
+  "host-trusted-host-scopes.mjs", "child-task-journal.mjs",
+  // The shared bubblewrap argv grammar decides every sandbox mount
+  // boundary. Both the feature-local mirror and the staged core copy are
+  // bound: a digest that skips either cannot distinguish two builds.
+  "host-bwrap-argv.mjs",
+  "host-input-staging.mjs", "host-owner-mcp-broker.mjs", "host-owner-mcp-client.mjs",
+  "host-owner-mcp-config.mjs", "host-release-contracts.mjs", "host-route-timing.mjs",
+  "host-agent-config.mjs", "host-catalog-lease.mjs", "host-output-folder.mjs",
+  "host-project-folder-launch.mjs", "host-project-folder.mjs", "host-reconciliation-progress.mjs",
+]);
+export const CLAUDE_CORE_FILES = Object.freeze([
+  "core.mjs", "protocol-v1.mjs", "stdio-transport.mjs", "bubblewrap-argv.mjs",
+  'pi-tree-digest.mjs', 'project-tools.mjs', 'browser-broker.mjs', 'browser-cdp.mjs', 'browser-confinement.mjs', 'browser-proof.mjs', 'browser-playwright.mjs', 'browser-page.mjs', 'browser-playwright-child.mjs', 'project-tools-transport.mjs', 'project-tools-client.c', 'project-tools-provision.mjs', 'project-tools-bundle.mjs', 'project-search-worker.mjs', 'project-tools-policy.mjs', 'pi-project-tools.mjs', 'opencode-shell-broker.mjs',
+  // The ACP core loads its evidence, approval policy and pinned schema
+  // validator, and the validator loads the pinned schema itself.
+  "evidence.mjs", "muse-approval-policy.mjs", "schema-v1-validator.mjs", "verify-schema-pin.mjs",
+  "schema/v1/meta.json", "schema/v1/schema.json",
+  "claude-notification-transport.mjs",
+  "claude-usage-limit-policy.mjs",
+]);
+
+export async function collectClaudeSourceIdentity({ featureDir, coreDir = path.join(featureDir, "acp"), hashFile = digest }) {
+  return hashClaudeSources([[featureDir, CLAUDE_SOURCE_FILES], [coreDir, CLAUDE_CORE_FILES]], hashFile);
+}
+
 // Retry a transient local execution failure once. Never retry rejected login
 // or malformed output, and never publish the command, credential paths or stderr.
 export async function verifyConfinedClaudeLogin(files, { execute = execFileAsync } = {}) {
@@ -849,31 +887,7 @@ export function createClaudeRuntime({ featureDir, coreDir = path.join(featureDir
       enterStage("credential");
       await exactFile(files.credential, null, { privateFile: true });
       enterStage("source");
-      const featureSources = ["host-claude-runtime.mjs", "host-claude-system.mjs", "host-codex-system.mjs", "host-system-runtime.mjs", "host-session-home.mjs", "host-project-context.mjs", "host-claude-connect-proxy.mjs",
-        "host-claude-adapter.mjs", "host-recovery-policy.mjs", "host-memory-access.mjs", "host-browser-access.mjs", "browser-playwright.json", "host-trusted-host-access.mjs", "host-trusted-host-launch.mjs",
-        // The Claude adapter reaches the shared ACP assignment plane through a
-        // literal dynamic import, and the trusted host launcher reaches the
-        // writer release plane statically. A digest that skips those edges
-        // would not change when the modules they load change.
-        "host-assignment-trusted.mjs", "host-assignment-lane.mjs", "host-assignment-launch.mjs",
-        "host-assignment-mcp.mjs", "host-assignment-peer.mjs", "host-assignment-qwen-permission.mjs",
-        "host-assignment-registration.mjs", "host-assignment-task-list-core.mjs", "host-assignment-witness.mjs",
-        "host-qwen-assignment.mjs", "host-writer-release-producer.mjs", "host-writer-release.mjs",
-        "host-trusted-host-scopes.mjs", "child-task-journal.mjs",
-        // The shared bubblewrap argv grammar decides every sandbox mount
-        // boundary. Both the feature-local mirror and the staged core copy are
-        // bound: a digest that skips either cannot distinguish two builds.
-        "host-bwrap-argv.mjs",
-  "host-input-staging.mjs", "host-owner-mcp-broker.mjs", "host-owner-mcp-client.mjs",
-  "host-owner-mcp-config.mjs", "host-release-contracts.mjs", "host-route-timing.mjs"];
-      const coreSources = ["core.mjs", "protocol-v1.mjs", "stdio-transport.mjs", "bubblewrap-argv.mjs",
-        'pi-tree-digest.mjs', 'project-tools.mjs', 'browser-broker.mjs', 'browser-cdp.mjs', 'browser-confinement.mjs', 'browser-proof.mjs', 'browser-playwright.mjs', 'browser-page.mjs', 'browser-playwright-child.mjs', 'project-tools-transport.mjs', 'project-tools-client.c', 'project-tools-provision.mjs', 'project-tools-bundle.mjs', 'project-search-worker.mjs', 'project-tools-policy.mjs', 'pi-project-tools.mjs', 'opencode-shell-broker.mjs',
-        // The ACP core loads its evidence, approval policy and pinned schema
-        // validator, and the validator loads the pinned schema itself.
-        "evidence.mjs", "muse-approval-policy.mjs", "schema-v1-validator.mjs", "verify-schema-pin.mjs",
-        "schema/v1/meta.json", "schema/v1/schema.json",
-        "claude-notification-transport.mjs"];
-      sourceDigest = await hashClaudeSources([[featureDir, featureSources], [coreDir, coreSources]], hashFile);
+      sourceDigest = await collectClaudeSourceIdentity({ featureDir, coreDir, hashFile });
       updateIdentity = await claudeUpdateIdentity(observedSystem, { home,
         config: { source: sourceDigest, customModelOption: projectedModelOption(), modelSelectionSettings },
         account: accountIdentity?.accountUuid ? projectedAccount() : null });

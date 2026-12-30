@@ -70,12 +70,18 @@ const FEATURE_SOURCE_FILES = Object.freeze(["host-catalog-lease.mjs", "host-code
   "host-council-production.mjs", "host-council-production-routes.mjs", "host-council-capture.mjs", "host-council-rollout.mjs",
   "host-candidate-observation.mjs", "host-council-task-state.mjs", "host-owner-decisions.mjs",
   "host-input-staging.mjs", "host-live-usage-companion.mjs", "host-trusted-host-access.mjs",
-  "host-trusted-host-launch.mjs", "host-trusted-host-scopes.mjs", "host-usage-tokens.mjs"]);
+  "host-trusted-host-launch.mjs", "host-trusted-host-scopes.mjs", "host-usage-tokens.mjs",
+  "host-agent-config.mjs", "host-complete-result.mjs", "host-council-defaults.mjs",
+  "host-native-sessions.mjs", "host-output-inventory.mjs", "host-project-folder-launch.mjs",
+  "host-project-folder.mjs", "host-reconciliation-progress.mjs", "host-recovery-policy.mjs",
+]);
 const SOURCE_CORE_FILES = Object.freeze(["core.mjs", "protocol-v1.mjs", "stdio-transport.mjs",
   'pi-tree-digest.mjs', 'project-tools.mjs', 'browser-broker.mjs', 'browser-cdp.mjs', 'browser-confinement.mjs', 'browser-proof.mjs', 'browser-playwright.mjs', 'browser-page.mjs', 'browser-playwright-child.mjs', 'project-tools-transport.mjs', 'project-tools-client.c', 'project-tools-provision.mjs', 'project-tools-bundle.mjs', 'project-search-worker.mjs', 'project-tools-policy.mjs', 'pi-project-tools.mjs', 'opencode-shell-broker.mjs',
   "codex-notification-transport.mjs", "bubblewrap-argv.mjs",
   "evidence.mjs", "muse-approval-policy.mjs", "schema-v1-validator.mjs",
-  "verify-schema-pin.mjs", "schema/v1/meta.json", "schema/v1/schema.json"]);
+  "verify-schema-pin.mjs", "schema/v1/meta.json", "schema/v1/schema.json",
+  "claude-usage-limit-policy.mjs",
+]);
 
 export function codexSessionHomesRoot(home = os.homedir()) {
   if (typeof home !== "string" || !path.isAbsolute(home)) throw Error("CODEX_SESSION_HOME_INVALID");

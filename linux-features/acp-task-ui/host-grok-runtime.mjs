@@ -450,7 +450,18 @@ export async function collectGrokReadOnlyIdentity({ featureDir,
     "host-pi-runtime.mjs", "host-pi-system.mjs", "host-pi-trusted-host.mjs",
     "host-recovery-policy.mjs", "host-route-health.mjs", "host-send-intent.mjs",
     "host-session-lifecycle.mjs", "host-vibe-acp-session.mjs", "host-vibe-adapter.mjs",
-    "host-vibe-runtime.mjs", "pi-acp-reply-source.mjs"]) {
+    "host-vibe-runtime.mjs", "pi-acp-reply-source.mjs",
+    "contract.v1.json", "council-adapters.mjs", "council-judgment.mjs", "council-obligations.mjs",
+    "host-candidate-observation.mjs", "host-council-admission.mjs", "host-council-attempts.mjs",
+    "host-council-brief-compat.mjs", "host-council-capture.mjs", "host-council-observation.mjs",
+    "host-council-policy.mjs", "host-council-production-routes.mjs", "host-council-production.mjs",
+    "host-council-rollout.mjs", "host-council-routes.mjs", "host-council-store.mjs",
+    "host-evidence-policy.mjs", "host-mcode-xiaomi.mjs", "host-native-sessions.mjs",
+    "host-project-folder-launch.mjs", "host-project-folder.mjs", "host-projectless-eligibility.mjs",
+    "host-provider-accounts.mjs", "host-read-only-branch.mjs", "host-reconciliation-progress.mjs",
+    "host-resource-custody.mjs", "host-resource-identity.mjs", "host-slash-commands.mjs",
+    "host-workspace-trust.mjs", "markdown-preview/vendor/marked.umd.js",
+]) {
     hash.update(name + "\0" + await digest(path.join(featureDir, name)) + "\0");
   }
   for (const name of ["core.mjs", "protocol-v1.mjs", "stdio-transport.mjs",
@@ -464,7 +475,9 @@ export async function collectGrokReadOnlyIdentity({ featureDir,
     "muse-model-policy.mjs", "opencode-adapter.mjs", "opencode-credential-proxy.mjs",
     "opencode-credential-store.mjs", "pi-compat-transport.mjs",
     "opencode-development-shell.sh", "opencode-direct-key-candidates.mjs", "opencode-fileops.py",
-    "opencode-shell-client.py", "opencode-tool-contract.mjs", "tool-layout.mjs"]) {
+    "opencode-shell-client.py", "opencode-tool-contract.mjs", "tool-layout.mjs",
+    "claude-usage-limit-policy.mjs",
+]) {
     hash.update(name + "\0" + await digest(path.join(coreDir, name)) + "\0");
   }
   const runtimeRevision = createHash("sha256").update(JSON.stringify({
@@ -598,14 +611,20 @@ const GROK_TRUSTED_HOST_SOURCE_FILES = Object.freeze([
   // The trusted route loads these through computed imports of the Grok runtime
   // and the provider planes that route reaches.
   "host-input-staging.mjs", "host-codex-connect-proxy.mjs",
-  "host-opencode-xai-auth.mjs"]);
+  "host-opencode-xai-auth.mjs",
+  "host-council-defaults.mjs", "host-mcode-xiaomi.mjs", "host-native-sessions.mjs",
+  "host-project-folder-launch.mjs", "host-project-folder.mjs", "host-reconciliation-progress.mjs",
+  "host-recovery-policy.mjs",
+]);
 const GROK_TRUSTED_HOST_CORE_FILES = Object.freeze(["core.mjs", "protocol-v1.mjs", "stdio-transport.mjs",
   "project-tools.mjs", "browser-broker.mjs", "browser-cdp.mjs", "browser-confinement.mjs", "browser-proof.mjs", "browser-playwright.mjs", "browser-page.mjs", "browser-playwright-child.mjs",
   "evidence.mjs", "muse-approval-policy.mjs", "schema-v1-validator.mjs",
   "verify-schema-pin.mjs", "schema/v1/meta.json", "schema/v1/schema.json", "project-tools-provision.mjs", "project-tools-bundle.mjs", "pi-tree-digest.mjs", "bubblewrap-argv.mjs",
   "grok-connect-proxy.mjs", "connect-budget.mjs", "project-tools-transport.mjs",
   "opencode-credential-store.mjs", "pi-compat-transport.mjs",
-  "project-tools-research-transport.mjs", "opencode-shell-broker.mjs", "project-tools-client.c"]);
+  "project-tools-research-transport.mjs", "opencode-shell-broker.mjs", "project-tools-client.c",
+  "claude-usage-limit-policy.mjs",
+]);
 
 export function grokTrustedHostEnv(home, { grokHome, proxyBase = GROK_TRUSTED_HOST_PROXY_BASE } = {}) {
   if (typeof home !== "string" || !path.isAbsolute(home) || typeof grokHome !== "string" || !path.isAbsolute(grokHome) ||

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
-  rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -25,11 +24,6 @@ test("provider-free xAI ACP candidate echoes exact model and reaps every isolate
       mkdirSync(path.dirname(destination), { recursive: true });
       copyFileSync(original, destination);
     }
-    const binaryLink = path.join(home,
-      ".local/share/codex-desktop/acp-agents/opencode/2.2.5/node_modules/@opencode/cli-linux-x64/bin/opencode");
-    mkdirSync(path.dirname(binaryLink), { recursive: true });
-    symlinkSync(realpathSync(path.join(os.homedir(),
-      ".local/share/codex-desktop/acp-agents/opencode/2.2.5/node_modules/@opencode/cli-linux-x64/bin/opencode")), binaryLink);
     const authFile = path.join(home, ".local/share/opencode/auth.json");
     mkdirSync(path.dirname(authFile), { recursive: true });
     writeFileSync(authFile, JSON.stringify({ xai: { type: "oauth", access: "fake-access",

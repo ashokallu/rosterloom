@@ -102,6 +102,10 @@ const HOST_SOURCE_FILES = Object.freeze([
   "acp/opencode-shell-broker.mjs", "acp/pi-tree-digest.mjs", "acp/project-tools-bundle.mjs",
   "acp/project-tools-client.c", "acp/project-tools-provision.mjs", "acp/project-tools.mjs", "acp/browser-broker.mjs", "acp/browser-cdp.mjs", "acp/browser-confinement.mjs", "acp/browser-proof.mjs", "acp/browser-playwright.mjs", "acp/browser-page.mjs", "acp/browser-playwright-child.mjs",
   "host-owner-mcp-broker.mjs", "host-owner-mcp-client.mjs", "host-owner-mcp-config.mjs",
+  "acp/claude-usage-limit-policy.mjs", "host-agent-config.mjs", "host-catalog-lease.mjs",
+  "host-council-defaults.mjs", "host-input-staging.mjs", "host-native-sessions.mjs",
+  "host-project-folder-launch.mjs", "host-project-folder.mjs", "host-reconciliation-progress.mjs",
+  "host-recovery-policy.mjs",
 ]);
 
 function canonicalAbsolute(value) {

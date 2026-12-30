@@ -16,7 +16,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
@@ -35,6 +35,22 @@ test('ACP and task-list staged replay indexes stay identical', async () => {
     await readFile(path.join(REPO_ROOT, 'linux-features/live-task-list/replay-index.js')));
 });
 
+test('ACP stages the defaults its copied task-list store loads', async () => {
+  // stage.sh copies the store itself, but the updater's rebuild payload carries
+  // only that code when the task-list feature is off. ACP ships the defaults.
+  const defaults = 'task-list-core/default-reminders.json';
+  assert.deepEqual(await readFile(path.join(FEATURE_DIR, defaults)),
+    await readFile(path.join(REPO_ROOT, 'linux-features/live-task-list/default-reminders.json')));
+  const { manifest, stageOutputs } = await stagedFeature();
+  const staged = new Set([...manifest.resources.map(resource => resource.target),
+    ...[...stageOutputs.keys()].map(name => `.codex-linux/features/acp-task-ui/${name}`)]);
+  for (const name of ['coordinator.js', 'store.js', 'store-worker.js']) {
+    const source = await readFile(path.join(REPO_ROOT, 'linux-features/live-task-list', name), 'utf8');
+    for (const [, sibling] of source.matchAll(/require\(["']\.\/([^"']+)["']\)/gu))
+      assert.ok(staged.has(`.codex-linux/features/acp-task-ui/task-list-core/${sibling}`), `${name} loads ${sibling}`);
+  }
+});
+
 // The production entry points the installed host can load. The two CommonJS
 // modules are staged payloads and their sibling require() is part of the
 // installed closure.
@@ -51,6 +67,7 @@ const ENTRY_POINTS = Object.freeze([
 const BUILD_ONLY = new Set([
   'host-main-bridge.js\0../../scripts/patches/strategy-telemetry.js',
   'host-main-bridge.js\0../../scripts/patches/lib/minified-js.js',
+  'host-main-bridge.js\0../../scripts/patches/lib/rspack-host-bridge.js',
   'host-agent-tools.js\0../../scripts/patches/strategy-telemetry.js',
   'host-agent-tools.js\0../../scripts/patches/lib/assets.js',
   // Used lazily by applyAcpNativeToolContextSource during bundle patching;
@@ -65,6 +82,9 @@ const BUILD_ONLY = new Set([
 // its packaged sibling is checked against the feature resources below.
 const CORE_SOURCE_ONLY = new Set([
   'opencode-shell-broker.mjs\0../../linux-features/acp-task-ui/host-system-runtime.mjs',
+  // Named in a command shown from a source checkout. The installed app names
+  // the skill's copy instead, which the installed-layout test below checks.
+  'council-catalog.mjs\0./council-config.mjs',
 ]);
 
 // Route runtimes that the installed host loads through its dynamic route
@@ -458,7 +478,7 @@ await router.shutdown();`;
 
 function assertStagedRoutesLoaded(result) {
   assert.equal(result.ok, true, result.error);
-  assert.deepEqual(result.agents.map(agent => agent.kind).sort(), ['agy', 'claude-code', 'codex-acp', 'cursor', 'deepseek',
+  assert.deepEqual(result.agents.map(agent => agent.kind).sort(), ['agy', 'claude-code', 'codex-acp', 'deepseek',
     'grok-build', 'mimo', 'mcode', 'vibe', 'muse', 'opencode', 'pi', 'qwen-code'].sort());
   const unavailable = result.agents.filter(agent => agent.status === 'metadata-unavailable').map(agent => agent.kind);
   assert.deepEqual(unavailable, [], `staged candidate metadata unavailable: ${unavailable.join(', ')}`);
@@ -638,5 +658,25 @@ test('the staged catalog honors project agent states with no provider calls', { 
       return true;
     });
     assert.equal(await readFile(path.join(project, '.codex-council/model-catalog.jsonc'), 'utf8'), text);
+  } finally { await rm(fixture.root, { recursive: true, force: true }); }
+});
+
+test('the installed catalog names the initializer that ships with the app', { timeout: 30000 }, async () => {
+  const fixture = await stageLayout();
+  try {
+    const featureDir = path.join(fixture.root, '.codex-linux/features/acp-task-ui');
+    const project = path.join(fixture.root, 'project');
+    await mkdir(path.dirname(featureDir), { recursive: true });
+    await mkdir(project);
+    await rename(fixture.featureDir, featureDir);
+    const skill = 'plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/scripts/council-config.mjs';
+    await assert.rejects(execFileAsync(process.execPath,
+      [path.join(featureDir, 'acp/codex-desktop-acp.mjs'), 'council-catalog', '--project-root', project],
+      { env: { PATH: process.env.PATH, HOME: fixture.root } }), error => {
+      assert.ok(error.stderr.includes(path.join(fixture.root, 'resources', skill)), 'the installed initializer is named');
+      assert.ok(!error.stderr.includes('acp/council-config.mjs'), 'the unstaged source entrypoint is not named');
+      return true;
+    });
+    assert.ok((await stat(path.join(REPO_ROOT, skill))).isFile());
   } finally { await rm(fixture.root, { recursive: true, force: true }); }
 });

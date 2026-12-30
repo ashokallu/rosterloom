@@ -148,6 +148,16 @@ const SOURCE_FILES = Object.freeze([
   "acp/opencode-fileops.py", "acp/opencode-shell-client.py",
   "acp/opencode-tool-contract.mjs", "acp/pi-compat-transport.mjs",
   "acp/tool-layout.mjs",
+  "contract.v1.json", "council-adapters.mjs", "council-judgment.mjs", "council-obligations.mjs",
+  "host-candidate-observation.mjs", "host-council-admission.mjs", "host-council-attempts.mjs",
+  "host-council-brief-compat.mjs", "host-council-capture.mjs", "host-council-observation.mjs",
+  "host-council-policy.mjs", "host-council-production-routes.mjs", "host-council-production.mjs",
+  "host-council-rollout.mjs", "host-council-routes.mjs", "host-council-store.mjs",
+  "host-evidence-policy.mjs", "host-mcode-xiaomi.mjs", "host-native-sessions.mjs",
+  "host-projectless-eligibility.mjs", "host-provider-accounts.mjs", "host-qwen-tree-digest-worker.mjs",
+  "host-read-only-branch.mjs", "host-reconciliation-progress.mjs", "host-resource-custody.mjs",
+  "host-resource-identity.mjs", "host-slash-commands.mjs", "host-workspace-trust.mjs",
+  "markdown-preview/vendor/marked.umd.js",
 ]);
 
 const digest = systemFileDigest;

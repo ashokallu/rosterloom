@@ -48,6 +48,7 @@ export const QWEN_SOURCE_FILES = Object.freeze([
   "host-session-home.mjs", "host-system-runtime.mjs", "host-trusted-host-access.mjs",
   "host-trusted-host-launch.mjs", "host-trusted-host-scopes.mjs", "host-usage-tokens.mjs",
   "host-writer-release-producer.mjs", "host-writer-release.mjs",
+  "host-catalog-lease.mjs", "host-project-folder-launch.mjs", "host-project-folder.mjs",
 ]);
 export const QWEN_CORE_FILES = Object.freeze([
   "browser-broker.mjs", "browser-cdp.mjs", "browser-confinement.mjs",
@@ -59,6 +60,7 @@ export const QWEN_CORE_FILES = Object.freeze([
   "project-tools.mjs", "protocol-v1.mjs", "schema/v1/meta.json",
   "schema/v1/schema.json", "schema-v1-validator.mjs", "stdio-transport.mjs",
   "verify-schema-pin.mjs",
+  "claude-usage-limit-policy.mjs",
 ]);
 
 export async function collectQwenSourceIdentity({ featureDir, coreDir }) {
@@ -464,7 +466,7 @@ export function qwenInstallPaths(home = os.homedir()) {
 // absolute wrapper; npm installs expose the package entry through PATH.
 // No retained Desktop-owned copy is consulted.
 async function resolveQwenNpmNode() {
-  const coreDir = fileURLToPath(new URL('./acp', import.meta.url));
+  const coreDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'acp');
   if (coreDir.endsWith('/.codex-linux/features/acp-task-ui/acp') || process.versions.electron) {
     try {
       const { resolveDesktopProjectToolsNode } = await import(pathToFileURL(path.join(coreDir, 'project-tools.mjs')).href);

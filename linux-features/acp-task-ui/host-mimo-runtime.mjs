@@ -47,6 +47,7 @@ export const MIMO_SOURCE_FILES = Object.freeze([
   "host-release-contracts.mjs", "host-system-runtime.mjs", "host-trusted-host-access.mjs",
   "host-trusted-host-launch.mjs", "host-trusted-host-scopes.mjs",
   "host-writer-release-producer.mjs", "host-writer-release.mjs",
+  "host-catalog-lease.mjs", "host-project-folder-launch.mjs", "host-project-folder.mjs",
 ]);
 export const MIMO_CORE_FILES = Object.freeze([
   "browser-broker.mjs", "browser-cdp.mjs", "browser-confinement.mjs",

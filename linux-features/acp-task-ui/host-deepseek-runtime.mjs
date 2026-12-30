@@ -209,6 +209,10 @@ export const DEEPSEEK_SOURCE_FILES = Object.freeze([
   "host-session-home.mjs", "host-system-runtime.mjs", "host-trusted-host-access.mjs", "host-browser-access.mjs", "browser-playwright.json",
   "host-trusted-host-launch.mjs", "host-trusted-host-scopes.mjs", "host-usage-tokens.mjs",
   "host-writer-release-producer.mjs", "host-writer-release.mjs", "host-writer-scope.mjs",
+  "host-agent-config.mjs", "host-catalog-lease.mjs", "host-complete-result.mjs",
+  "host-council-defaults.mjs", "host-native-sessions.mjs", "host-output-inventory.mjs",
+  "host-project-folder-launch.mjs", "host-project-folder.mjs", "host-reconciliation-progress.mjs",
+  "host-recovery-policy.mjs",
 ]);
 export const DEEPSEEK_CORE_FILES = Object.freeze([
   "bubblewrap-argv.mjs", "opencode-shell-broker.mjs", "pi-tree-digest.mjs",

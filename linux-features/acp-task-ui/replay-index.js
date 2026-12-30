@@ -20,7 +20,11 @@ function createReplayIndex(root, { maxRecords = 1_000_000 } = {}) {
   const VALUE_CODES = new Map([["retired", 1], ["ambiguous", 2],
     ["desktop_task_list_read", 3], ["desktop_task_list_update", 4],
     ["acp_send_child_task", 5], ["acp_cancel_child_task", 6],
-    ["acp_dispatch_child_transfer", 7], ["acp_autopilot", 8]]);
+    ["acp_dispatch_child_transfer", 7], ["acp_autopilot", 8],
+    // Reminders ride the same persisted replay index (codes >= 5 use the
+    // digest form, matching the ingress fingerprint). Without these codes
+    // handleMcp records the item ambiguous and refuses as mcp_source_unverified.
+    ["desktop_reminders_read", 9], ["desktop_reminders_update", 10]]);
   const CODE_VALUES = new Map([...VALUE_CODES].map(([name, code]) => [code, name]));
   if (typeof root !== "string" || !path.isAbsolute(root) || path.normalize(root) !== root)
     throw Error("invalid replay index directory");
@@ -69,6 +73,12 @@ function createReplayIndex(root, { maxRecords = 1_000_000 } = {}) {
     }
     return null;
   };
+  // Codes 3, 4 (task list) and 9, 10 (reminders) are the task-list family
+  // stored by this feature's ingress as `fingerprint`. Codes 5-8 are ACP's
+  // `digest` family (kept for cross-copy compatibility; this ingress never
+  // stores ACP items). Ingress and the handleMcp witness both compare
+  // `fingerprint`, so reminders must stay in the fingerprint family.
+  const useFingerprint = code => code === 3 || code === 4 || code === 9 || code === 10;
   const get = (namespace, key) => {
     const record = find(namespace, key);
     if (!record) return undefined;
@@ -77,7 +87,7 @@ function createReplayIndex(root, { maxRecords = 1_000_000 } = {}) {
     const name = CODE_VALUES.get(code);
     if (!name) throw Error("invalid replay index value");
     return code <= 2 ? { [name]: true } : { tool: name,
-      [code <= 4 ? "fingerprint" : "digest"]: record.subarray(37, 69).toString("hex") };
+      [useFingerprint(code) ? "fingerprint" : "digest"]: record.subarray(37, 69).toString("hex") };
   };
   const set = (namespace, key, value = true) => {
     if (closed || count >= maxRecords || registry.records >= MAX_PROCESS_REPLAY_RECORDS) throw Error("replay index unavailable or shared capacity reached");
@@ -87,7 +97,7 @@ function createReplayIndex(root, { maxRecords = 1_000_000 } = {}) {
     if (value !== true) {
       const name = value?.retired ? "retired" : value?.ambiguous ? "ambiguous" : value?.tool;
       const code = VALUE_CODES.get(name);
-      const fingerprint = code <= 4 ? value?.fingerprint : value?.digest;
+      const fingerprint = useFingerprint(code) ? value?.fingerprint : value?.digest;
       if (!code || code >= 3 && !/^[a-f0-9]{64}$/u.test(fingerprint ?? ""))
         throw Error("invalid replay index value");
       record[36] = code;

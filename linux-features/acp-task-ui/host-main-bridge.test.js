@@ -1236,7 +1236,8 @@ test("the council activity view reuses an already-loaded host router for scoped 
     '    available: true,',
     '    host: {',
     '      list: async (params, options) => {',
-    '        log({ kind: "hostList", conversationId: params.conversationId, deferRecovery: options && options.deferRecovery, reconcileFirstLoad: options && options.reconcileFirstLoad });',
+    '        log({ kind: "hostList", conversationId: params.conversationId, grantOnly: params.grantOnly === true, deferRecovery: options && options.deferRecovery, reconcileFirstLoad: options && options.reconcileFirstLoad });',
+    '        if (params.grantOnly === true) return { ok: true, json: { threadId: "task-one", state: "active", turnId: "turn-one", roles: { activeRoles: ["workhorse"], mainRoles: [] } } };',
     '        const children = params.conversationId === "task-one" ? [{',
     '          childId: "ct_live_fixture", parentTaskId: "task-one", status: "running",',
     '          modelId: "minimax/MiniMax-M3.1-Flash",',
@@ -1311,11 +1312,23 @@ test("the council activity view reuses an already-loaded host router for scoped 
   assert.equal(calls.filter(call => call.kind === "router").length, 1);
   assert.equal(calls.some(call => call.kind === "storedList"), false);
   const hostLists = calls.filter(call => call.kind === "hostList");
-  assert.equal(hostLists.length, 2);
-  assert.equal(hostLists[0].conversationId, "task-one");
-  assert.equal(hostLists[0].deferRecovery, true);
-  assert.equal(hostLists[0].reconcileFirstLoad, false);
-  assert.equal(hostLists[1].conversationId, "task-two");
+  // Each view reads its own assignments. Only a chat with ACP on also reads its
+  // grant, and no read may start recovery.
+  const passive = { kind: "hostList", deferRecovery: true, reconcileFirstLoad: false };
+  assert.deepEqual(hostLists, [
+    { ...passive, conversationId: "task-one", grantOnly: false },
+    { ...passive, conversationId: "task-one", grantOnly: true },
+    { ...passive, conversationId: "task-two", grantOnly: false },
+  ]);
+  assert.deepEqual(view.json.availability.roles, ["workhorse"]);
+  // A grant that belongs to another chat is read but never reported.
+  assert.equal((await route("setAcpStartupEnabled", { conversationId: "task-two", enabled: true })).ok, true);
+  const foreignGrant = await route("readCouncilActivityView", { conversationId: "task-two" }, owner, sender);
+  assert.equal(foreignGrant.ok, true);
+  const later = (await fs.readFile(path.join(staged, "calls.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(later.filter(call => call.kind === "hostList" && call.grantOnly && call.conversationId === "task-two").length, 1);
+  assert.equal(later.filter(call => call.kind === "router").length, 1);
+  assert.equal((foreignGrant.json.availability.roles ?? []).includes("workhorse"), false);
 });
 
 // registry entry denied every live local caller and turned the denied poll

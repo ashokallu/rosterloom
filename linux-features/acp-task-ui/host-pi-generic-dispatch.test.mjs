@@ -1081,6 +1081,8 @@ test("Pi readSafeJson rejects symlinks and insecure file modes and never caches 
 
   // Insecure mode on auth.json (e.g. 0o644 readable by group/other) must be rejected
   await writeFile(path.join(agentDir, "auth.json"), JSON.stringify({ deepseek: { type: "api_key", key: "sk-insecure-key" } }), { mode: 0o644 });
+  // The process umask can remove the very bits this case is about.
+  await chmod(path.join(agentDir, "auth.json"), 0o644);
   const discoveredInsecure = await discoverInstalledPiProviders(home);
   assert.equal(discoveredInsecure.length, 0, "Non-private auth.json must be rejected");
 
@@ -1092,6 +1094,7 @@ test("Pi readSafeJson rejects symlinks and insecure file modes and never caches 
 
   // Insecure mode on models.json (group/other writable e.g. 0o666) must be rejected
   await writeFile(path.join(agentDir, "models.json"), JSON.stringify({ providers: { custom: { baseUrl: "https://api.custom.com:443" } } }), { mode: 0o666 });
+  await chmod(path.join(agentDir, "models.json"), 0o666);
   const discoveredInsecureModels = await discoverInstalledPiProviders(home);
   assert.ok(!discoveredInsecureModels.some(p => p.id === "custom"));
 

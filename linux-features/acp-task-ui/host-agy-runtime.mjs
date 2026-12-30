@@ -70,10 +70,13 @@ const SOURCE_FILES = Object.freeze([
   // Both the feature-local mirror and the staged core copy are bound: a digest
   // that skips either cannot distinguish two builds of this runtime.
   "host-bwrap-argv.mjs",
+  "host-agent-config.mjs", "host-output-folder.mjs", "host-project-folder-launch.mjs",
+  "host-project-folder.mjs",
 ]);
 const CORE_FILES = Object.freeze(["core.mjs", "protocol-v1.mjs", "stdio-transport.mjs", "evidence.mjs", "muse-approval-policy.mjs",
   "schema-v1-validator.mjs", "verify-schema-pin.mjs", "schema/v1/meta.json", "schema/v1/schema.json",
   'pi-tree-digest.mjs', 'project-tools.mjs', 'browser-broker.mjs', 'browser-cdp.mjs', 'browser-confinement.mjs', 'browser-proof.mjs', 'browser-playwright.mjs', 'browser-page.mjs', 'browser-playwright-child.mjs', 'project-tools-transport.mjs', 'project-tools-client.c', 'project-tools-provision.mjs', 'project-tools-bundle.mjs', 'project-search-worker.mjs', 'project-tools-policy.mjs', 'pi-project-tools.mjs', 'opencode-shell-broker.mjs', 'bubblewrap-argv.mjs',
+  "claude-usage-limit-policy.mjs",
 ]);
 
 export function requireAgyPersonalOAuthMethod(methods) {

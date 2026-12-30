@@ -37,6 +37,7 @@
     { "source": "host-model-wait-policy.mjs", "target": ".codex-linux/features/acp-task-ui/host-model-wait-policy.mjs", "mode": "0644" },
     { "source": "host-compaction.mjs", "target": ".codex-linux/features/acp-task-ui/host-compaction.mjs", "mode": "0644" },
     { "source": "host-assignment-mcp-client.mjs", "target": ".codex-linux/features/acp-task-ui/host-assignment-mcp-client.mjs", "mode": "0644" },
+    { "source": "task-list-core/default-reminders.json", "target": ".codex-linux/features/acp-task-ui/task-list-core/default-reminders.json", "mode": "0644" },
     { "source": "host-assignment-task-list-core.mjs", "target": ".codex-linux/features/acp-task-ui/host-assignment-task-list-core.mjs", "mode": "0644" },
     { "source": "host-assignment-lane.mjs", "target": ".codex-linux/features/acp-task-ui/host-assignment-lane.mjs", "mode": "0644" },
     { "source": "host-assignment-mcp.mjs", "target": ".codex-linux/features/acp-task-ui/host-assignment-mcp.mjs", "mode": "0644" },
